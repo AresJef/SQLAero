@@ -172,6 +172,7 @@ impl Writer {
         result
     }
 
+    #[inline(always)]
     fn append(&mut self, text: &str) -> Result<(), Error> {
         buffer::append_text(&mut self.output, text, usize::MAX)?;
         Ok(())
