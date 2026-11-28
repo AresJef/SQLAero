@@ -1606,6 +1606,7 @@ fn time_unit(unit: &ArrowTimeUnit) -> TimeUnit {
 }
 
 impl<'py> Prepared<'py> {
+    #[cfg_attr(not(Py_GIL_DISABLED), inline(never))]
     fn consume_cell_to(
         &mut self,
         row: usize,
