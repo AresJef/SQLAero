@@ -1606,7 +1606,6 @@ fn time_unit(unit: &ArrowTimeUnit) -> TimeUnit {
 }
 
 impl<'py> Prepared<'py> {
-    #[cfg_attr(not(Py_GIL_DISABLED), inline(never))]
     fn consume_cell_to(
         &mut self,
         row: usize,
@@ -1660,12 +1659,6 @@ impl<'py> Prepared<'py> {
             }
         }
         let value = cell_array(py, array, table, column)?;
-        // A selected physical table column has no compound shape or names.
-        // Keep an invalid row on the checked projection path.
-        #[cfg(not(Py_GIL_DISABLED))]
-        if table && projection::scalar_storage(value) && index < value.len() {
-            return consume_scalar(py, value, index, target, budget, &mut self.offsets);
-        }
         let node = if table && target.needs_field_names() && names::needed(value.data_type()) {
             self.names.child(0, names::Edge::Field(column), budget)?
         } else {
