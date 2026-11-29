@@ -507,6 +507,35 @@ impl Writer {
         self.unescaped_string(uuid.as_str())
     }
 
+    // Keep the rendering buffer out of the shared scalar dispatch stack frame.
+    #[inline(never)]
+    fn decimal_value(
+        &mut self,
+        negative: bool,
+        digits: sqlaero_transcode::decimal::Digits<'_>,
+        exponent: i64,
+        options: &Options,
+    ) -> Result<(), Error> {
+        use sqlaero_transcode::decimal::Render;
+
+        let header = digits.inspect(negative, exponent).map_err(Error::Range)?;
+        if let Some(layout) = self.decimal_start(header, options)? {
+            let mut render = Render::new(digits, layout).map_err(Error::Range)?;
+            let mut chunk = [0; 4096];
+            loop {
+                let n = render.read(&mut chunk);
+                if n == 0 {
+                    break;
+                }
+                let text = std::str::from_utf8(&chunk[..n])
+                    .map_err(|_| Error::State("decimal renderer emitted non-ASCII"))?;
+                self.decimal_fragment(text, options)?;
+            }
+            self.decimal_end(options)?;
+        }
+        Ok(())
+    }
+
     fn unescaped_string(&mut self, text: &str) -> Result<(), Error> {
         let comma = self.value_delimiter()?;
         self.output
@@ -623,23 +652,7 @@ impl Consumer for Writer {
                     digits,
                     exponent,
                 } => {
-                    use sqlaero_transcode::decimal::Render;
-                    let header = digits.inspect(negative, exponent).map_err(Error::Range)?;
-                    if let Some(layout) = writer.decimal_start(header, options)? {
-                        let mut render = Render::new(digits, layout).map_err(Error::Range)?;
-                        let mut chunk = [0; 4096];
-                        loop {
-                            let n = render.read(&mut chunk);
-                            if n == 0 {
-                                break;
-                            }
-                            let text = std::str::from_utf8(&chunk[..n])
-                                .map_err(|_| Error::State("decimal renderer emitted non-ASCII"))?;
-                            writer.decimal_fragment(text, options)?;
-                        }
-                        writer.decimal_end(options)?;
-                    }
-                    return Ok(());
+                    return writer.decimal_value(negative, digits, exponent, options);
                 }
                 ScalarRef::Uuid(value) => {
                     return writer.uuid(value);
