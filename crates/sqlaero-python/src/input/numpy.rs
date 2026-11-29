@@ -56,6 +56,27 @@ enum Kind {
     Duration,
 }
 
+const SCALAR_TYPES: [(&CStr, Kind); 16] = [
+    (c"int8", Kind::I8),
+    (c"int16", Kind::I16),
+    (c"int32", Kind::I32),
+    (c"int64", Kind::I64),
+    (c"uint8", Kind::U8),
+    (c"uint16", Kind::U16),
+    (c"uint32", Kind::U32),
+    (c"uint64", Kind::U64),
+    // LongLong can be a distinct scalar class even when its logical
+    // width equals Long. Never use C long for this conversion.
+    (c"longlong", Kind::I64),
+    (c"ulonglong", Kind::U64),
+    (c"float16", Kind::F16),
+    (c"float32", Kind::F32),
+    (c"float64", Kind::F64),
+    (c"bool_", Kind::Bool),
+    (c"datetime64", Kind::DateTime),
+    (c"timedelta64", Kind::Duration),
+];
+
 #[derive(Clone, Copy)]
 enum ScalarExport<'a> {
     Exact,
@@ -65,6 +86,7 @@ enum ScalarExport<'a> {
 /// Canonical type and function references owned by one Python module state.
 pub(crate) struct NumpyTypes {
     numeric: Vec<(Canonical, Kind)>,
+    exact_numeric: [(usize, usize); SCALAR_TYPES.len()],
     exact_export: bool,
     numeric_base: Option<Py<PyType>>,
     datetime_data: Py<PyAny>,
@@ -268,36 +290,21 @@ impl NumpyTypes {
     /// Prepare NumPy only on the actual optional-input path.
     pub(crate) fn new(py: Python<'_>, budget: Option<&dyn Checkpoint>) -> PyResult<Self> {
         let module = super::control::callback(py, budget, || errors::module(py, c"numpy"))?;
-        let definitions: &[(&CStr, Kind)] = &[
-            (c"int8", Kind::I8),
-            (c"int16", Kind::I16),
-            (c"int32", Kind::I32),
-            (c"int64", Kind::I64),
-            (c"uint8", Kind::U8),
-            (c"uint16", Kind::U16),
-            (c"uint32", Kind::U32),
-            (c"uint64", Kind::U64),
-            // LongLong can be a distinct scalar class even when its logical
-            // width equals Long. Never use C long for this conversion.
-            (c"longlong", Kind::I64),
-            (c"ulonglong", Kind::U64),
-            (c"float16", Kind::F16),
-            (c"float32", Kind::F32),
-            (c"float64", Kind::F64),
-            (c"bool_", Kind::Bool),
-            (c"datetime64", Kind::DateTime),
-            (c"timedelta64", Kind::Duration),
-        ];
         let mut numeric = Vec::new();
         numeric
-            .try_reserve_exact(definitions.len())
+            .try_reserve_exact(SCALAR_TYPES.len())
             .map_err(|_| errors::memory_error(py))?;
-        for &(name, kind) in definitions {
+        for (name, kind) in SCALAR_TYPES {
             numeric.push((
                 Canonical::new(exact_type(&module, name, budget)?, py)?,
                 kind,
             ));
         }
+        // The canonical table owns each type. Ordering by address and then
+        // registration position preserves the first entry for shared aliases.
+        let mut exact_numeric =
+            std::array::from_fn(|index| (numeric[index].0.typ(py).as_ptr() as usize, index));
+        exact_numeric.sort_unstable();
         let module_type = py.get_type::<PyModule>();
         let exact_export = numeric.iter().all(|(registered, _)| {
             // Canonical::new established immutable types. CPython allows
@@ -335,6 +342,7 @@ impl NumpyTypes {
         let arrays = NumpyArrayApi::new(&module, &numeric, &datetime_data, budget)?;
         Ok(Self {
             numeric,
+            exact_numeric,
             exact_export,
             numeric_base,
             datetime_data: datetime_data.unbind(),
@@ -414,12 +422,14 @@ impl NumpyTypes {
         let py = value.py();
         // Only compare the source's type pointer to retained canonical types.
         // A non-match uses a live type reference for subclass inspection.
-        let pointer = value.get_type_ptr().cast();
-        if let Some((registered, kind)) = self
-            .numeric
-            .iter()
-            .find(|(registered, _)| pointer == registered.typ(py).as_ptr())
+        let pointer = value.get_type_ptr() as usize;
+        let position = self
+            .exact_numeric
+            .partition_point(|&(address, _)| address < pointer);
+        if let Some(&(address, index)) = self.exact_numeric.get(position)
+            && pointer == address
         {
+            let (registered, kind) = &self.numeric[index];
             let export = if self.exact_export {
                 ScalarExport::Exact
             } else {
