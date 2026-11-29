@@ -3,7 +3,7 @@
 use super::Visit;
 use crate::errors;
 use crate::input::{
-    check,
+    StructuredInput, check,
     column::Column,
     custom_escape::{self, CustomEscape},
     sink,
@@ -47,8 +47,11 @@ impl Visit<'_> {
         output: Output<'_>,
         operand: Option<Role>,
     ) -> PyResult<bool> {
+        let Some(structure) = StructuredInput::recognize(value) else {
+            return Ok(false);
+        };
         let py = value.py();
-        if value.is_exact_instance_of::<CustomEscape>() {
+        if matches!(structure, StructuredInput::CustomEscape) {
             if !matches!(operand, None | Some(Role::Scalar)) {
                 return Err(errors::builtin_message::<PyTypeError>(
                     py,
@@ -69,9 +72,6 @@ impl Visit<'_> {
                 custom_escape::boundary(py, splices, output.len(), true)?;
             }
             return Ok(true);
-        }
-        if !value.is_instance_of::<SqlFunction>() {
-            return Ok(false);
         }
         let output = output.text(py, &self.context)?;
         let expression = SqlFunction::snapshot(value.cast::<SqlFunction>()?)?;

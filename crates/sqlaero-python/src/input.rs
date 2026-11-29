@@ -46,6 +46,24 @@ pub(crate) mod standard;
 pub(crate) mod transparent;
 pub(crate) mod unicode;
 
+/// The SQL structures are scalar inputs to provider shape discovery.
+pub(crate) enum StructuredInput {
+    Expression,
+    CustomEscape,
+}
+
+impl StructuredInput {
+    pub(crate) fn recognize(value: &Bound<'_, PyAny>) -> Option<Self> {
+        if value.is_exact_instance_of::<custom_escape::CustomEscape>() {
+            Some(Self::CustomEscape)
+        } else if value.is_instance_of::<sql_func::SqlFunction>() {
+            Some(Self::Expression)
+        } else {
+            None
+        }
+    }
+}
+
 /// Allocate one boundary-owned strategy fallibly, using the same global
 /// allocation/layout that Box will later release. No upstream storage is read.
 pub(crate) fn boxed<T>(py: Python<'_>, value: T) -> PyResult<Box<T>> {
