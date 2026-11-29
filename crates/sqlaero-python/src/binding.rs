@@ -6,7 +6,7 @@ use crate::input::custom_escape::{self, Conversions};
 use crate::input::sequence::{IterSequence, NativeIntegers, RangeSource, Sequence};
 use crate::input::sink::ParameterSink;
 use crate::input::source::{self, CellWriter, FragmentRole, PreparedSource, Shape};
-use crate::input::{ScalarTypes, StructuredInput, check};
+use crate::input::{ScalarTypes, check};
 use pyo3::prelude::*;
 use pyo3::types::{PyString, PyTuple};
 use smallvec::{SmallVec, smallvec};
@@ -41,10 +41,6 @@ fn mysql_source<'py>(
     types: &ScalarTypes,
     budget: &dyn Checkpoint,
 ) -> PyResult<Option<Box<dyn PreparedSource<'py> + 'py>>> {
-    // The binding writer handles SQL structures as scalar parameters.
-    if StructuredInput::recognize(value).is_some() {
-        return Ok(None);
-    }
     let prepared = source::prepare(value, types, budget)?;
     if prepared
         .as_ref()
