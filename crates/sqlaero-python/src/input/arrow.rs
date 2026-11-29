@@ -196,9 +196,62 @@ impl<'py> Read<'_, 'py> {
 enum FastPath {
     Dictionary(dictionary::Reader),
     Int64(Int64Views),
+    MixedNumbers(Vec<Option<TableNumber>>),
     Float32(FloatReader<f32>),
     Boolean(BooleanReader),
     Float64(FloatReader<f64>),
+}
+
+/// Already qualified numerical columns within the current owned table chunk.
+/// Other columns still use the original scalar or compound projection.
+enum TableNumber {
+    Int64(Int64Array),
+    Float64(FloatReader<f64>),
+}
+
+fn mixed_number_views(
+    py: Python<'_>,
+    array: &ArrayRef,
+    shape: Shape,
+    budget: &dyn Checkpoint,
+) -> PyResult<Option<FastPath>> {
+    let (Shape::Table { columns, .. }, ArrayRef::Record(record)) = (shape, array) else {
+        return Ok(None);
+    };
+    if array.len() < 32 || record.num_columns() != columns || array.null_count() != 0 {
+        return Ok(None);
+    }
+    let mut views = Vec::new();
+    for column in 0..columns {
+        if column != 0 && column.is_multiple_of(64) {
+            super::check(py, budget)?;
+        }
+        let value = record.column(column);
+        let view = match value.data_type().scalar() {
+            Some(DataType::Int64) => value
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .map(|value| TableNumber::Int64(value.clone())),
+            Some(DataType::Float64) => value.as_any().downcast_ref::<Float64Array>().map(|value| {
+                TableNumber::Float64(FloatReader {
+                    values: value.values().clone(),
+                    nulls: value.nulls().cloned(),
+                })
+            }),
+            _ => None,
+        };
+        if views.is_empty() {
+            if view.is_none() {
+                continue;
+            }
+            if views.try_reserve_exact(columns).is_err() {
+                return Ok(None);
+            }
+            views.resize_with(column, || None);
+        }
+        views.push(view);
+    }
+    Ok((!views.is_empty()).then_some(FastPath::MixedNumbers(views)))
 }
 
 /// Public typed arrays retain their own buffers and validity/offset metadata.
@@ -381,6 +434,9 @@ fn native_fast_path(
     }
     if let Some(views) = Int64Views::prepare(py, array, shape, budget)? {
         return Ok(Some(FastPath::Int64(views)));
+    }
+    if let Some(views) = mixed_number_views(py, array, shape, budget)? {
+        return Ok(Some(views));
     }
     if !matches!(shape, Shape::Vector { length } if length >= 32) || array.len() < 32 {
         return Ok(None);
@@ -1649,6 +1705,19 @@ impl<'py> Prepared<'py> {
                 }
                 FastPath::Dictionary(_) => None,
                 FastPath::Int64(reader) => return reader.write(py, index, column, target),
+                FastPath::MixedNumbers(views) => {
+                    if let Some(Some(view)) = views.get(column) {
+                        // The generic scalar visitor charges the same work.
+                        target.checkpoint(py, 1)?;
+                        return match view {
+                            TableNumber::Int64(values) => {
+                                Int64Views::write_value(py, values, index, target)
+                            }
+                            TableNumber::Float64(reader) => reader.write(py, index, target),
+                        };
+                    }
+                    None
+                }
                 FastPath::Float32(reader) => return reader.write(py, index, target),
                 FastPath::Float64(reader) => return reader.write(py, index, target),
                 FastPath::Boolean(reader) => Some(reader.read(py, index)?),
