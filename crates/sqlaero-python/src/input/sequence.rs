@@ -102,15 +102,28 @@ impl<'py> RangeSource<'py> {
 
 impl NativeIntegers {
     fn from_range(source: &Bound<'_, PyAny>, length: usize) -> PyResult<Option<Self>> {
-        if length < 32 {
+        if length < 32 && length != 1 {
             return Ok(None);
         }
         let start = source.getattr(c"start")?;
-        let step = source.getattr(c"step")?;
-        if !start.is_exact_instance_of::<PyInt>() || !step.is_exact_instance_of::<PyInt>() {
+        // A range with one item reads only its starting value.
+        let step = if length == 1 {
+            None
+        } else {
+            Some(source.getattr(c"step")?)
+        };
+        if !start.is_exact_instance_of::<PyInt>()
+            || step
+                .as_ref()
+                .is_some_and(|value| !value.is_exact_instance_of::<PyInt>())
+        {
             return Ok(None);
         }
-        let values = (|| Ok::<_, PyErr>((start.extract::<i64>()?, step.extract::<i64>()?)))();
+        let values = (|| {
+            let start = start.extract::<i64>()?;
+            let step = step.map_or(Ok(0), |value| value.extract::<i64>())?;
+            Ok::<_, PyErr>((start, step))
+        })();
         let (start, step) = match values {
             Ok(values) => values,
             Err(error) if error.is_instance_of::<PyOverflowError>(source.py()) => return Ok(None),

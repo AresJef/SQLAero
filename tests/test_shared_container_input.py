@@ -43,6 +43,9 @@ def test_true_container_subclasses_use_base_storage_for_both_targets(base: type,
 
 @pytest.mark.parametrize("source", [
     range(0),
+    range(-2**63, -2**63 - 1, -1),
+    range(2**63 - 1, 2**63, 2**70),
+    range(2**80, 2**80 + 1),
     range(31),
     range(32),
     range(-30, 40, 2),
