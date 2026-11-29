@@ -706,21 +706,28 @@ impl Consumer for Writer {
                 _ => (),
             }
             writer.value()?;
-            match value {
-                ScalarRef::Null => writer.append("null"),
-                ScalarRef::Boolean(value) => writer.append(if value { "true" } else { "false" }),
-                ScalarRef::Float(value) => {
-                    let mut buffer = number::FloatBuffer::new();
-                    match buffer.format(value) {
-                        Some(text) => writer.append(text),
-                        None if options.allow_nan => writer.append("null"),
-                        None => Err(Error::NonFinite),
+            let mut formatted = number::FloatBuffer::new();
+            let text = match value {
+                ScalarRef::Null => "null",
+                ScalarRef::Boolean(value) => {
+                    if value {
+                        "true"
+                    } else {
+                        "false"
                     }
                 }
-                _ => Err(Error::Unsupported(
-                    "a scalar family not connected to the JSON target yet",
-                )),
-            }
+                ScalarRef::Float(value) => match formatted.format(value) {
+                    Some(text) => text,
+                    None if options.allow_nan => "null",
+                    None => return Err(Error::NonFinite),
+                },
+                _ => {
+                    return Err(Error::Unsupported(
+                        "a scalar family not connected to the JSON target yet",
+                    ));
+                }
+            };
+            buffer::append_text(&mut writer.output, text, usize::MAX).map_err(Error::Capacity)
         })
     }
 
