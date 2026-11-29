@@ -1143,13 +1143,13 @@ fn consume_scalar<'py>(
         DataType::Int8 => target.scalar(py, ValueRef::Signed(i64::from(native!(Int8Array)))),
         DataType::Int16 => target.scalar(py, ValueRef::Signed(i64::from(native!(Int16Array)))),
         DataType::Int32 => target.scalar(py, ValueRef::Signed(i64::from(native!(Int32Array)))),
-        DataType::Int64 => target.scalar(py, ValueRef::Signed(native!(Int64Array))),
+        DataType::Int64 => target.signed(py, native!(Int64Array)),
         DataType::UInt8 => target.scalar(py, ValueRef::Unsigned(u64::from(native!(UInt8Array)))),
         DataType::UInt16 => target.scalar(py, ValueRef::Unsigned(u64::from(native!(UInt16Array)))),
         DataType::UInt32 => target.scalar(py, ValueRef::Unsigned(u64::from(native!(UInt32Array)))),
         DataType::UInt64 => target.scalar(py, ValueRef::Unsigned(native!(UInt64Array))),
         DataType::Float32 => target.scalar(py, ValueRef::Float(f64::from(native!(Float32Array)))),
-        DataType::Float64 => target.scalar(py, ValueRef::Float(native!(Float64Array))),
+        DataType::Float64 => target.float(py, native!(Float64Array)),
         DataType::Utf8
         | DataType::LargeUtf8
         | DataType::Utf8View
