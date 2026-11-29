@@ -101,9 +101,6 @@ pub(crate) trait Target {
     fn signed(&mut self, py: Python<'_>, value: i64) -> PyResult<()> {
         self.scalar(py, ScalarRef::Signed(value))
     }
-    fn boolean(&mut self, py: Python<'_>, value: bool) -> PyResult<()> {
-        self.scalar(py, ScalarRef::Boolean(value))
-    }
     fn native_text_start(&mut self, length: usize) -> Result<(), NativeFailure>;
     fn native_text_fragment(&mut self, value: &str) -> Result<(), NativeFailure>;
     fn native_text_end(&mut self) -> Result<(), NativeFailure>;
@@ -173,16 +170,6 @@ impl<D: Destination + ?Sized> Target for Mysql<'_, D> {
                 .map_err(|error| crate::errors::wire(py, error))
         } else {
             self.scalar(py, ScalarRef::Float(value))
-        }
-    }
-    fn boolean(&mut self, py: Python<'_>, value: bool) -> PyResult<()> {
-        let scalar = ScalarRef::Boolean(value);
-        if let Some(output) = self.output.text_buffer() {
-            output
-                .write(scalar, self.context)
-                .map_err(|error| sink::failure(py, error))
-        } else {
-            self.scalar(py, scalar)
         }
     }
     fn native_text_start(&mut self, length: usize) -> Result<(), NativeFailure> {

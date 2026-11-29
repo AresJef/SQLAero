@@ -1570,11 +1570,6 @@ impl NumpySource<'_> {
                 output.scalar(py, ScalarRef::Unsigned(u64::from(u32::from_ne_bytes(word))))
             };
         }
-        if matches!(kind, Kind::Bool)
-            && let Some(value) = self.copied_bool(row, column)
-        {
-            return output.boolean(py, value);
-        }
         let b = self.cell_bytes(row, column, budget)?;
         let value = self.scalar_fact(kind, b, budget)?;
         output.scalar(py, value)
