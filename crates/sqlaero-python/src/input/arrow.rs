@@ -1685,7 +1685,7 @@ impl<'py> Prepared<'py> {
             _ => return Err(invalid(py, "Arrow cell is outside its prepared shape")),
         };
         if let Some(reader) = self.fast_path.as_deref_mut() {
-            let value = match reader {
+            let float64: Option<&FloatReader<f64>> = match reader {
                 FastPath::Dictionary(reader) if reader.has_column(column) => {
                     let value = cell_array(py, array, table, column)?;
                     let Some(reference) = reader.reference(py, value, index, column)? else {
@@ -1709,22 +1709,26 @@ impl<'py> Prepared<'py> {
                     if let Some(Some(view)) = views.get(column) {
                         // The generic scalar visitor charges the same work.
                         target.checkpoint(py, 1)?;
-                        return match view {
+                        match view {
                             TableNumber::Int64(values) => {
-                                Int64Views::write_value(py, values, index, target)
+                                return Int64Views::write_value(py, values, index, target);
                             }
-                            TableNumber::Float64(reader) => reader.write(py, index, target),
-                        };
+                            TableNumber::Float64(reader) => Some(reader),
+                        }
+                    } else {
+                        None
                     }
-                    None
                 }
                 FastPath::Float32(reader) => return reader.write(py, index, target),
-                FastPath::Float64(reader) => return reader.write(py, index, target),
-                FastPath::Boolean(reader) => Some(reader.read(py, index)?),
+                FastPath::Float64(reader) => Some(reader),
+                FastPath::Boolean(reader) => {
+                    // Native buffer borrows end before target error/control work.
+                    let value = reader.read(py, index)?;
+                    return target.scalar(py, value);
+                }
             };
-            if let Some(value) = value {
-                // Native buffer borrows end before target error/control work.
-                return target.scalar(py, value);
+            if let Some(reader) = float64 {
+                return reader.write(py, index, target);
             }
         }
         let value = cell_array(py, array, table, column)?;
