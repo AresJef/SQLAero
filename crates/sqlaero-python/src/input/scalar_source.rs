@@ -33,26 +33,24 @@ pub(super) fn read<'a, 'py>(
     if value.is_exact_instance_of::<super::json::Json>() {
         return Ok(Some(Source::Json(value.cast_exact()?)));
     }
-    // Standard exact types do not pay optional-provider discovery costs.
-    if value.is_exact_instance_of::<PyDateTime>() {
+    // The interpreter's registry retains each canonical type for this check.
+    let type_ptr = value.get_type_ptr();
+    if type_ptr == types.datetime_type.bind(py).as_type_ptr() {
         return Ok(Some(Source::Datetime(value.cast_exact()?)));
     }
-    if value.is_exact_instance_of::<PyDate>() {
+    if type_ptr == types.date_type.bind(py).as_type_ptr() {
         return Ok(Some(Source::Native(ScalarRef::Date(date(
             value.cast::<PyDate>()?,
         )))));
     }
-    if value.is_exact_instance_of::<PyTime>() {
+    if type_ptr == types.time_type.bind(py).as_type_ptr() {
         return Ok(Some(Source::Clock(value.cast()?)));
     }
-    if value.is_exact_instance_of::<PyDelta>() {
+    if type_ptr == types.delta_type.bind(py).as_type_ptr() {
         return Ok(Some(Source::Native(ScalarRef::Duration(delta(
             value.cast::<PyDelta>()?,
         )))));
     }
-    // Both prepared types remain owned by this interpreter's registry.
-    // Compare the object's live type once without taking owned references.
-    let type_ptr = value.get_type_ptr();
     if type_ptr == types.decimal_type(py).as_type_ptr() {
         return Ok(Some(Source::Decimal(value)));
     }

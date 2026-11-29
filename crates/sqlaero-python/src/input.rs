@@ -96,6 +96,10 @@ pub(crate) fn actual_type_is_subtype(
 pub(crate) struct ScalarTypes {
     decimal: decimal::Api,
     utc: Py<PyAny>,
+    datetime_type: Py<PyType>,
+    date_type: Py<PyType>,
+    time_type: Py<PyType>,
+    delta_type: Py<PyType>,
     datetime_offset: Py<PyAny>,
     time_offset: Py<PyAny>,
     struct_time: Py<PyType>,
@@ -176,6 +180,8 @@ impl ScalarTypes {
         let decimal_type =
             errors::attribute(decimal.as_any(), c"Decimal")?.cast_into::<PyType>()?;
         let decimal_api = decimal::Api::new(&decimal_type)?;
+        let datetime_type = py.get_type::<PyDateTime>();
+        let time_type = py.get_type::<PyTime>();
         // SAFETY: the static name is terminated and Python is attached. The
         // returned string belongs to this interpreter's scalar registry.
         let struct_time_offset_name = unsafe {
@@ -189,10 +195,12 @@ impl ScalarTypes {
             uuid: std::sync::OnceLock::new(),
             enum_type: std::sync::OnceLock::new(),
             utc: errors::attribute(&timezone, c"utc")?.unbind(),
-            datetime_offset: errors::attribute(py.get_type::<PyDateTime>().as_any(), c"utcoffset")?
-                .unbind(),
-            time_offset: errors::attribute(py.get_type::<PyTime>().as_any(), c"utcoffset")?
-                .unbind(),
+            datetime_offset: errors::attribute(datetime_type.as_any(), c"utcoffset")?.unbind(),
+            time_offset: errors::attribute(time_type.as_any(), c"utcoffset")?.unbind(),
+            datetime_type: datetime_type.unbind(),
+            date_type: py.get_type::<PyDate>().unbind(),
+            time_type: time_type.unbind(),
+            delta_type: py.get_type::<PyDelta>().unbind(),
             struct_time: errors::attribute(errors::module(py, c"time")?.as_any(), c"struct_time")?
                 .cast_into::<PyType>()?
                 .unbind(),
