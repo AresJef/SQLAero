@@ -11,16 +11,13 @@ use crate::input::{
 };
 use pyo3::exceptions::{PyIndexError, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyIterator, PyModule, PyTuple, PyType};
+use pyo3::types::{PyModule, PyTuple, PyType};
 use sqlaero_core::bind::value::ValueRef;
 use sqlaero_transcode::temporal::TimeUnit;
 use std::ffi::CStr;
 
 mod multi;
 use std::fmt::Write;
-
-const PYTHON_STRING_ARRAY: usize = 4;
-const ARROW_STRING_ARRAY: usize = 5;
 
 /// Fixed public dtype families. Unsupported extension schemas never disappear
 /// merely because an array is empty or every value is missing.
@@ -156,7 +153,7 @@ impl SourceTypes {
             .map_err(|_| errors::memory_error(py))?;
         for (index, family) in [
             (0, Family::Categorical),
-            (PYTHON_STRING_ARRAY, Family::PythonString),
+            (4, Family::PythonString),
             (7, Family::Numpy),
             (8, Family::Numpy),
             (9, Family::Numpy),
@@ -311,11 +308,6 @@ impl SourceTypes {
         budget: &dyn crate::input::control::Checkpoint,
         catalog: &Py<Self>,
     ) -> PyResult<(Shape, Vec<Column<'py>>)> {
-        enum FrameColumns<'py> {
-            Items(Bound<'py, PyIterator>),
-            Positions(Bound<'py, PyAny>, Bound<'py, PyAny>),
-        }
-
         let py = value.py();
         let shape = errors::attribute(value, c"shape")?.cast_into::<PyTuple>()?;
         if shape.len() != 2 {
@@ -330,51 +322,13 @@ impl SourceTypes {
         columns
             .try_reserve_exact(count)
             .map_err(|_| errors::memory_error(py))?;
-        // Public items() also visits labels. Use the provider's standard
-        // label storage so positional reads avoid custom iterator and
-        // equality code on arbitrary label objects.
-        let use_items = {
-            let labels = errors::attribute(value, c"columns")?;
-            let label_type = labels.get_type();
-            label_type.is(self.range.bind(py))
-                || (label_type.is(self.index.bind(py))
-                    && errors::attribute(&labels, c"dtype")?
-                        .get_type()
-                        .is(self.string_dtype.bind(py))
-                    && {
-                        let storage = errors::attribute(&labels, c"array")?;
-                        let typ = storage.get_type();
-                        self.arrays[PYTHON_STRING_ARRAY..=ARROW_STRING_ARRAY]
-                            .iter()
-                            .any(|array| typ.is(array.bind(py)))
-                    })
-        };
-        let mut selector = if use_items {
-            let pairs = control::callback(py, Some(budget), || {
-                errors::attribute(self.frame.bind(py).as_any(), c"items")?
-                    .call1((value,))?
-                    .try_iter()
-            })?;
-            FrameColumns::Items(pairs)
-        } else {
-            FrameColumns::Positions(errors::attribute(value, c"iloc")?, full_slice(py)?)
-        };
+        let iloc = errors::attribute(value, c"iloc")?;
+        let all = full_slice(py)?;
         for index in 0..count {
-            let series = match &mut selector {
-                FrameColumns::Items(pairs) => {
-                    let pair = control::callback(py, Some(budget), || pairs.next().transpose())?
-                        .ok_or_else(|| {
-                            invalid(py, "Pandas DataFrame column iteration ended early")
-                        })?;
-                    pair.cast_into::<PyTuple>()?.get_item(1)?
-                }
-                FrameColumns::Positions(iloc, all) => {
-                    crate::input::check(py, budget)?;
-                    let position = crate::input::python_index(py, index)?;
-                    let key = crate::output::tuple_from_ready(py, [all.clone(), position])?;
-                    iloc.get_item(key)?
-                }
-            };
+            crate::input::check(py, budget)?;
+            let position = crate::input::python_index(py, index)?;
+            let key = crate::output::tuple_from_ready(py, [all.clone(), position])?;
+            let series = iloc.get_item(key)?;
             let storage = errors::attribute(&series, c"array")?;
             let column = self
                 .column(&storage, api, budget, catalog)
