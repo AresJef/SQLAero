@@ -1582,6 +1582,9 @@ impl NumpySource<'_> {
         {
             return output.scalar(py, ScalarRef::Unsigned(u64::from(value)));
         }
+        // On free-threaded Python 3.15 the shortcut regressed ordinary
+        // boolean lists. Use the generic checked read in that build.
+        #[cfg(not(all(Py_GIL_DISABLED, Py_3_15)))]
         if matches!(kind, Kind::U16)
             && !self.swap
             && column == 0
