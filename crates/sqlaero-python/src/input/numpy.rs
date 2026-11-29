@@ -452,34 +452,40 @@ impl NumpyTypes {
         budget: Option<&dyn Checkpoint>,
     ) -> PyResult<NumpyScalar> {
         let scalar = match kind {
-            Kind::I8 => {
-                NumpyScalar::Signed(i64::from(i8::from_ne_bytes(fixed_bytes(value, export)?)))
-            }
+            Kind::I8 => NumpyScalar::Signed(i64::from(i8::from_ne_bytes([fixed_bytes(
+                value, export, 1,
+            )?[0]]))),
             Kind::I16 => {
-                NumpyScalar::Signed(i64::from(i16::from_ne_bytes(fixed_bytes(value, export)?)))
+                let b = fixed_bytes(value, export, 2)?;
+                NumpyScalar::Signed(i64::from(i16::from_ne_bytes([b[0], b[1]])))
             }
             Kind::I32 => {
-                NumpyScalar::Signed(i64::from(i32::from_ne_bytes(fixed_bytes(value, export)?)))
+                let b = fixed_bytes(value, export, 4)?;
+                NumpyScalar::Signed(i64::from(i32::from_ne_bytes([b[0], b[1], b[2], b[3]])))
             }
-            Kind::I64 => NumpyScalar::Signed(i64::from_ne_bytes(fixed_bytes(value, export)?)),
-            Kind::U8 => NumpyScalar::Unsigned(u64::from(fixed_bytes::<1>(value, export)?[0])),
+            Kind::I64 => NumpyScalar::Signed(i64::from_ne_bytes(fixed_bytes(value, export, 8)?)),
+            Kind::U8 => NumpyScalar::Unsigned(u64::from(fixed_bytes(value, export, 1)?[0])),
             Kind::U16 => {
-                NumpyScalar::Unsigned(u64::from(u16::from_ne_bytes(fixed_bytes(value, export)?)))
+                let b = fixed_bytes(value, export, 2)?;
+                NumpyScalar::Unsigned(u64::from(u16::from_ne_bytes([b[0], b[1]])))
             }
             Kind::U32 => {
-                NumpyScalar::Unsigned(u64::from(u32::from_ne_bytes(fixed_bytes(value, export)?)))
+                let b = fixed_bytes(value, export, 4)?;
+                NumpyScalar::Unsigned(u64::from(u32::from_ne_bytes([b[0], b[1], b[2], b[3]])))
             }
-            Kind::U64 => NumpyScalar::Unsigned(u64::from_ne_bytes(fixed_bytes(value, export)?)),
+            Kind::U64 => NumpyScalar::Unsigned(u64::from_ne_bytes(fixed_bytes(value, export, 8)?)),
             Kind::F16 => {
-                NumpyScalar::Float(half_to_f64(u16::from_ne_bytes(fixed_bytes(value, export)?)))
+                let b = fixed_bytes(value, export, 2)?;
+                NumpyScalar::Float(half_to_f64(u16::from_ne_bytes([b[0], b[1]])))
             }
             Kind::F32 => {
-                NumpyScalar::Float(f64::from(f32::from_ne_bytes(fixed_bytes(value, export)?)))
+                let b = fixed_bytes(value, export, 4)?;
+                NumpyScalar::Float(f64::from(f32::from_ne_bytes([b[0], b[1], b[2], b[3]])))
             }
-            Kind::F64 => NumpyScalar::Float(f64::from_ne_bytes(fixed_bytes(value, export)?)),
-            Kind::Bool => NumpyScalar::Bool(fixed_bytes::<1>(value, export)?[0] != 0),
+            Kind::F64 => NumpyScalar::Float(f64::from_ne_bytes(fixed_bytes(value, export, 8)?)),
+            Kind::Bool => NumpyScalar::Bool(fixed_bytes(value, export, 1)?[0] != 0),
             Kind::DateTime | Kind::Duration => {
-                let ticks = i64::from_ne_bytes(fixed_bytes(value, export)?);
+                let ticks = i64::from_ne_bytes(fixed_bytes(value, export, 8)?);
                 let kind = match kind {
                     Kind::DateTime => TimeKind::DateTime,
                     _ => TimeKind::Duration,
@@ -600,26 +606,27 @@ fn exact_type(
     .unbind())
 }
 
-/// Copy the exact native-width payload from an immutable canonical scalar export.
-fn fixed_bytes<const WIDTH: usize>(
+/// Copy at most eight bytes from an immutable canonical scalar export.
+fn fixed_bytes(
     value: &Bound<'_, PyAny>,
     source: ScalarExport<'_>,
-) -> PyResult<[u8; WIDTH]> {
+    width: usize,
+) -> PyResult<[u8; 8]> {
     let py = value.py();
     let export = match source {
         ScalarExport::Exact => Export::acquire(value, pyo3::ffi::PyBUF_SIMPLE)?,
         ScalarExport::Qualified(base) => base.acquire(value, pyo3::ffi::PyBUF_SIMPLE)?,
     };
     let raw = &export.raw;
-    let valid = raw.len == WIDTH as isize && raw.readonly != 0 && !raw.buf.is_null();
-    let mut bytes = [0; WIDTH];
+    let valid = raw.len == width as isize && raw.readonly != 0 && !raw.buf.is_null();
+    let mut bytes = [0; 8];
     if valid {
         // SAFETY: only registered immutable canonical scalar classes reach
-        // this function. Their native contiguous export has exactly `WIDTH`
-        // bytes and remains owned until release.
+        // this function. Their native contiguous export has exactly `width`
+        // bytes, is owned until release, and width is fixed to 1, 2, 4 or 8.
         // No Python call, allocation or safepoint occurs during the copy.
         unsafe {
-            std::ptr::copy_nonoverlapping(raw.buf.cast::<u8>(), bytes.as_mut_ptr(), WIDTH);
+            std::ptr::copy_nonoverlapping(raw.buf.cast::<u8>(), bytes.as_mut_ptr(), width);
         }
     }
     // SAFETY: release the one successful export exactly once while attached;

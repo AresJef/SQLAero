@@ -60,7 +60,7 @@ impl<'py> Reader<'py> {
             value.extract().map(Some)
         } else if value.get_type().is(api.boolean.typ(value.py())) {
             Ok(Some(
-                super::fixed_bytes::<1>(value, ScalarExport::Qualified(&api.boolean))?[0] != 0,
+                super::fixed_bytes(value, ScalarExport::Qualified(&api.boolean), 1)?[0] != 0,
             ))
         } else {
             Ok(None)
