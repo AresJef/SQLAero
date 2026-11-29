@@ -1593,6 +1593,15 @@ impl NumpySource<'_> {
         {
             return output.scalar(py, ScalarRef::Unsigned(u64::from(u16::from_ne_bytes(word))));
         }
+        // Keep the generic read on free-threaded builds, where this shortcut
+        // regressed ordinary boolean lists in paired benchmarks.
+        #[cfg(not(Py_GIL_DISABLED))]
+        if matches!(kind, Kind::Bool)
+            && matches!(self.shape, Shape::Vector { .. })
+            && let Some(value) = self.copied_bool(row, column)
+        {
+            return output.scalar(py, ScalarRef::Boolean(value));
+        }
         let b = self.cell_bytes(row, column, budget)?;
         let value = self.scalar_fact(kind, b, budget)?;
         output.scalar(py, value)
