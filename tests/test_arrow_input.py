@@ -20,7 +20,7 @@ import weakref
 import pytest
 from _native_signal import NativeAlarm
 
-from sqlaero import _sqlaero
+from sqlaero import _sqlaero, json_dumps
 
 pa = pytest.importorskip("pyarrow")
 
@@ -494,6 +494,25 @@ def test_arrow_long_mixed_table_does_not_encode_a_future_bad_string_early() -> N
         _sqlaero._bind_sql("SELECT %s,%s", value, charset="ascii")
     assert caught.value.object == "🙂"
     assert "args[64][1]" in "\n".join(getattr(caught.value, "__notes__", []))
+
+
+def test_arrow_long_mixed_numeric_columns_follow_sliced_chunk_boundaries() -> None:
+    rows: list[dict[str, int | float | str | None]] = []
+    for i in range(72):
+        floating = -0.0 if i % 5 == 0 else i * 0.125
+        rows.append({
+            "i": None if i % 7 == 0 else i,
+            "f": None if i % 11 == 0 else floating,
+            "s": "中'" if i % 2 == 0 else "ascii",
+        })
+    batches = [pa.RecordBatch.from_pylist(rows[:36]), pa.RecordBatch.from_pylist(rows[36:])]
+    source = pa.Table.from_batches(batches).slice(2, 68)
+    selected = rows[2:70]
+    positional = [tuple(row.values()) for row in selected]
+    sql = "INSERT INTO t VALUES (%s,%s,%s)"
+    expected = _sqlaero._bind_sql(sql, positional, many=True)
+    assert _sqlaero._bind_sql(sql, source, many=True) == expected
+    assert json_dumps(source) == json_dumps(selected)
 
 
 @pytest.mark.parametrize("kind", ["int64", "float32", "float64", "boolean"])

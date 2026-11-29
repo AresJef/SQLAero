@@ -207,6 +207,7 @@ enum FastPath {
 enum Int64Views {
     Vector(Int64Array),
     Table(Vec<Int64Array>),
+    MixedTable(Vec<Option<Int64Array>>),
 }
 
 impl Int64Views {
@@ -243,7 +244,7 @@ impl Int64Views {
                         super::check(py, budget)?;
                     }
                     if !field.data_type().is_scalar(&DataType::Int64) {
-                        return Ok(None);
+                        return Self::prepare_mixed_table(py, array, columns, budget);
                     }
                 }
                 let data = array
@@ -274,20 +275,68 @@ impl Int64Views {
         Ok(Some(views))
     }
 
+    /// Retain the qualified integer columns in a mixed record with a checked
+    /// table width and valid parent rows.
+    fn prepare_mixed_table(
+        py: Python<'_>,
+        array: &ArrayRef,
+        columns: usize,
+        budget: &dyn Checkpoint,
+    ) -> PyResult<Option<Self>> {
+        let ArrayRef::Record(record) = array else {
+            return Ok(None);
+        };
+        if record.num_columns() != columns {
+            return Ok(None);
+        }
+        let mut views = Vec::new();
+        for column in 0..columns {
+            if column != 0 && column.is_multiple_of(64) {
+                super::check(py, budget)?;
+            }
+            let array = record.column(column);
+            let value = if array.data_type().is_scalar(&DataType::Int64) {
+                array.as_any().downcast_ref::<Int64Array>().cloned()
+            } else {
+                None
+            };
+            if views.is_empty() {
+                if value.is_none() {
+                    continue;
+                }
+                if views.try_reserve_exact(columns).is_err() {
+                    return Ok(None);
+                }
+                views.resize_with(column, || None);
+            }
+            views.push(value);
+        }
+        Ok((!views.is_empty()).then_some(Self::MixedTable(views)))
+    }
+
     fn write(
         &self,
         py: Python<'_>,
         row: usize,
         column: usize,
         target: &mut (impl Target + ?Sized),
-    ) -> PyResult<()> {
+    ) -> PyResult<bool> {
         let values = match self {
             Self::Vector(values) => values,
             Self::Table(columns) => columns
                 .get(column)
                 .ok_or_else(|| invalid(py, "Arrow source column is outside its prepared schema"))?,
+            Self::MixedTable(columns) => {
+                let Some(Some(values)) = columns.get(column) else {
+                    return Ok(false);
+                };
+                // Match the work charged by the ordinary scalar visitor.
+                target.checkpoint(py, 1)?;
+                values
+            }
         };
-        Self::write_value(py, values, row, target)
+        Self::write_value(py, values, row, target)?;
+        Ok(true)
     }
 
     fn write_value(
@@ -1648,7 +1697,12 @@ impl<'py> Prepared<'py> {
                     );
                 }
                 FastPath::Dictionary(_) => None,
-                FastPath::Int64(reader) => return reader.write(py, index, column, target),
+                FastPath::Int64(reader) => {
+                    if reader.write(py, index, column, target)? {
+                        return Ok(());
+                    }
+                    None
+                }
                 FastPath::Float32(reader) => return reader.write(py, index, target),
                 FastPath::Float64(reader) => return reader.write(py, index, target),
                 FastPath::Boolean(reader) => Some(reader.read(py, index)?),
