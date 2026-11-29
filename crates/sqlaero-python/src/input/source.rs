@@ -26,7 +26,6 @@ pub(crate) fn prepare<'py>(
         || value.is_instance_of::<PyDelta>()
         || value.get_type().is(types.decimal_type(value.py()))
         || value.get_type().is(types.struct_time.bind(value.py()))
-        || super::StructuredInput::recognize(value).is_some()
     {
         return Ok(None);
     }
