@@ -1570,6 +1570,18 @@ impl NumpySource<'_> {
                 output.scalar(py, ScalarRef::Unsigned(u64::from(u32::from_ne_bytes(word))))
             };
         }
+        // A checked vector block already owns this complete unsigned byte.
+        // The generic reader still acquires new blocks and handles misses.
+        if matches!(kind, Kind::U8)
+            && column == 0
+            && matches!(self.shape, Shape::Vector { length } if row < length)
+            && let Some(value) = self
+                .raw
+                .as_ref()
+                .and_then(|block| block.item(row, 1)?.first().copied())
+        {
+            return output.scalar(py, ScalarRef::Unsigned(u64::from(value)));
+        }
         let b = self.cell_bytes(row, column, budget)?;
         let value = self.scalar_fact(kind, b, budget)?;
         output.scalar(py, value)

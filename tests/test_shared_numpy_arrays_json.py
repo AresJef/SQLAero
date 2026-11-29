@@ -92,6 +92,20 @@ def test_signed64_extrema_across_owned_block_boundaries(reverse: bool) -> None:
     assert _sqlaero._encode_value(values).to_bytes() == sql.encode("ascii")
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_unsigned8_strides_across_owned_block_boundaries(reverse: bool) -> None:
+    expected = list(range(256)) * 4 + [255, 0, 128]
+    storage = np.zeros(2 * len(expected), dtype="u1")
+    values = storage[::2]
+    values[:] = expected
+    if reverse:
+        values = values[::-1]
+        expected.reverse()
+    assert json_dumps(values) == json.dumps(expected, separators=(",", ":")).encode("ascii")
+    sql = "(" + ",".join(map(str, expected)) + ")"
+    assert _sqlaero._encode_value(values).to_bytes() == sql.encode("ascii")
+
+
 @pytest.mark.parametrize("layout", ["contiguous", "reversed", "transposed"])
 def test_signed64_table_extrema_across_owned_block_boundaries(layout: str) -> None:
     values = np.arange(31 * 35, dtype="=i8").reshape(31, 35)
