@@ -66,6 +66,9 @@ impl<D: Destination + ?Sized> Target for Cell<'_, '_, '_, D> {
     fn native_scalar(&mut self, value: ScalarRef<'_>) -> Result<(), NativeFailure> {
         self.state.writer.write(value, &self.state.options)
     }
+    fn native_utf8(&mut self, value: &str) -> Result<(), NativeFailure> {
+        self.state.writer.string(value)
+    }
     fn signed(&mut self, py: Python<'_>, value: i64) -> PyResult<()> {
         self.state
             .writer

@@ -212,6 +212,13 @@ impl Writer {
         self.integer_value(number::IntegerBuffer::new().format(value))
     }
 
+    /// Write validated UTF-8 using the same quoting as a text scalar.
+    /// # Errors
+    /// Propagates the original writer state or reservation error.
+    pub fn string(&mut self, value: &str) -> Result<(), Error> {
+        self.perform(|writer| writer.string_value(value))
+    }
+
     fn integer_value(&mut self, text: &str) -> Result<(), Error> {
         if !self.value_delimiter()? {
             return self.append(text);
