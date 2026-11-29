@@ -1380,7 +1380,7 @@ fn consume_bytes(
         let length = source.len();
         let short = if length <= super::WORK_BYTES {
             Some(if text {
-                std::str::from_utf8(source).map(|value| target.native_utf8(value))
+                std::str::from_utf8(source).map(|value| target.native_scalar(ValueRef::Text(value)))
             } else {
                 Ok(target.native_scalar(ValueRef::Bytes(source)))
             })

@@ -92,9 +92,6 @@ pub(crate) trait Target {
     fn schema(&mut self, py: Python<'_>, schema: Schema) -> PyResult<()>;
     fn checkpoint(&mut self, py: Python<'_>, work: usize) -> PyResult<()>;
     fn native_scalar(&mut self, value: ScalarRef<'_>) -> Result<(), NativeFailure>;
-    fn native_utf8(&mut self, value: &str) -> Result<(), NativeFailure> {
-        self.native_scalar(ScalarRef::Text(value))
-    }
     fn scalar(&mut self, py: Python<'_>, value: ScalarRef<'_>) -> PyResult<()> {
         self.native_scalar(value).map_err(|error| error.python(py))
     }
