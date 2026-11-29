@@ -150,17 +150,16 @@ pub(super) fn consume<'py>(
     target: &mut (impl Target + ?Sized),
     budget: &dyn Checkpoint,
 ) -> PyResult<()> {
-    let (resolved, index) = resolve(read.owner.py(), array, index, budget)?;
-    let selected = kind(read.owner.py(), resolved, index)?;
+    let py = read.owner.py();
+    if scalar_storage(array) && index < array.len() {
+        // The retained array is already scalar. Its consumer still checks
+        // the checkpoint, bounds, and actual NULL bit before reading it.
+        return consume_scalar(py, array, index, target, budget, read.offsets);
+    }
+    let (resolved, index) = resolve(py, array, index, budget)?;
+    let selected = kind(py, resolved, index)?;
     if matches!(selected, Kind::Scalar) {
-        return consume_scalar(
-            read.owner.py(),
-            resolved,
-            index,
-            target,
-            budget,
-            read.offsets,
-        );
+        return consume_scalar(py, resolved, index, target, budget, read.offsets);
     }
     if matches!(array, ArrayRef::Dictionary(_)) && target.needs_field_names() {
         read.dictionary(array.data_type(), true, budget)?;
