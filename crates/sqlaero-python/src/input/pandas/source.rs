@@ -6,7 +6,7 @@ use crate::input::cell::{Schema, Target};
 use crate::input::control::{self, Checkpoint};
 use crate::input::source::{Child, PreparedSource, Selected, Shape};
 use crate::input::{
-    arrow,
+    actual_type_is_subtype, arrow,
     numpy::{NumpyArrayApi, NumpySource, NumpyTypes, RowValue},
 };
 use pyo3::exceptions::{PyIndexError, PyOverflowError, PyTypeError, PyValueError};
@@ -205,13 +205,16 @@ impl SourceTypes {
     ) -> PyResult<Option<Box<dyn PreparedSource<'py> + 'py>>> {
         let py = value.py();
         let original = value.clone();
-        let is_frame = inherits(value, self.frame.bind(py));
-        let is_series = inherits(value, self.series.bind(py));
-        let is_index = inherits(value, self.index.bind(py));
-        let is_array = self
-            .arrays
-            .iter()
-            .any(|array| inherits(value, array.bind(py)));
+        let (is_frame, is_series, is_index, is_array) = {
+            let typ = value.get_type();
+            let subtype = |base: &Bound<'_, PyType>| actual_type_is_subtype(&typ, base);
+            (
+                subtype(self.frame.bind(py)),
+                subtype(self.series.bind(py)),
+                subtype(self.index.bind(py)),
+                self.arrays.iter().any(|array| subtype(array.bind(py))),
+            )
+        };
         if !is_frame && !is_series && !is_index && !is_array {
             return Ok(None);
         }
@@ -242,15 +245,18 @@ impl SourceTypes {
             self.frame.bind(py)
         } else if is_series {
             self.series.bind(py)
-        } else if inherits(value, self.multi.bind(py)) {
-            self.multi.bind(py)
         } else {
-            self.native_indices
-                .iter()
-                .rev()
-                .find(|base| inherits(value, base.bind(py)))
-                .ok_or_else(|| invalid(py, "Pandas index has no supported base storage"))?
-                .bind(py)
+            let typ = value.get_type();
+            if actual_type_is_subtype(&typ, self.multi.bind(py)) {
+                self.multi.bind(py)
+            } else {
+                self.native_indices
+                    .iter()
+                    .rev()
+                    .find(|base| actual_type_is_subtype(&typ, base.bind(py)))
+                    .ok_or_else(|| invalid(py, "Pandas index has no supported base storage"))?
+                    .bind(py)
+            }
         };
         let receiver = self.receiver(value, base, budget)?;
         let value = &receiver;
@@ -438,11 +444,11 @@ impl SourceTypes {
         if let Some(family) = self
             .dtypes
             .iter()
-            .find_map(|(typ, family)| dtype.get_type().is(typ.bind(py)).then_some(*family))
+            .find_map(|(base, family)| typ.is(base.bind(py)).then_some(*family))
         {
             return Ok(family);
         }
-        if inherits(dtype, self.numpy_dtype.bind(py)) {
+        if actual_type_is_subtype(&typ, self.numpy_dtype.bind(py)) {
             return Ok(Family::Numpy);
         }
         Err(invalid(
