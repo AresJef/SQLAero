@@ -1582,6 +1582,17 @@ impl NumpySource<'_> {
         {
             return output.scalar(py, ScalarRef::Unsigned(u64::from(value)));
         }
+        if matches!(kind, Kind::U16)
+            && !self.swap
+            && column == 0
+            && matches!(self.shape, Shape::Vector { length } if row < length)
+            && let Some(word) = self
+                .raw
+                .as_ref()
+                .and_then(|block| block.item(row, 2)?.try_into().ok())
+        {
+            return output.scalar(py, ScalarRef::Unsigned(u64::from(u16::from_ne_bytes(word))));
+        }
         let b = self.cell_bytes(row, column, budget)?;
         let value = self.scalar_fact(kind, b, budget)?;
         output.scalar(py, value)

@@ -106,6 +106,21 @@ def test_unsigned8_strides_across_owned_block_boundaries(reverse: bool) -> None:
     assert _sqlaero._encode_value(values).to_bytes() == sql.encode("ascii")
 
 
+@pytest.mark.parametrize("dtype", ["<u2", ">u2"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_unsigned16_byte_order_across_owned_block_boundaries(dtype: str, reverse: bool) -> None:
+    expected = [0, 65535, 256, 32768, 1] * 205 + [256, 65535]
+    storage = np.zeros(2 * len(expected), dtype=dtype)
+    values = storage[::2]
+    values[:] = expected
+    if reverse:
+        values = values[::-1]
+        expected.reverse()
+    assert json_dumps(values) == json.dumps(expected, separators=(",", ":")).encode("ascii")
+    sql = "(" + ",".join(map(str, expected)) + ")"
+    assert _sqlaero._encode_value(values).to_bytes() == sql.encode("ascii")
+
+
 @pytest.mark.parametrize("layout", ["contiguous", "reversed", "transposed"])
 def test_signed64_table_extrema_across_owned_block_boundaries(layout: str) -> None:
     values = np.arange(31 * 35, dtype="=i8").reshape(31, 35)
