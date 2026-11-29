@@ -108,17 +108,6 @@ fn kind<'a>(py: Python<'_>, array: &'a ArrayRef, index: usize) -> PyResult<Kind<
     if array.is_null(index) {
         return Ok(Kind::Scalar);
     }
-    // The native importer constructs Sequence only for validated list layouts.
-    if let ArrayRef::Sequence(values) = array {
-        let (start, end) = values
-            .range(index)
-            .ok_or_else(|| invalid(py, "Arrow list offsets are outside the values array"))?;
-        return Ok(Kind::Slice {
-            values: values.values(),
-            start,
-            length: end - start,
-        });
-    }
     match array.data_type() {
         TypeView::Struct(_) => array
             .as_any()
@@ -126,7 +115,19 @@ fn kind<'a>(py: Python<'_>, array: &'a ArrayRef, index: usize) -> PyResult<Kind<
             .map(Kind::Record)
             .ok_or_else(|| invalid(py, "Arrow Struct physical type differs")),
         TypeView::List(_) | TypeView::LargeList(_) | TypeView::FixedSizeList(_, _) => {
-            Err(invalid(py, "Arrow list physical type differs"))
+            let ArrayRef::Sequence(values) = array else {
+                return Err(invalid(py, "Arrow list physical type differs"));
+            };
+            let (start, end) = values
+                .range(index)
+                .ok_or_else(|| invalid(py, "Arrow list offsets are outside the values array"))?;
+            // The existing range reader checked both offset order and the
+            // upper bound against this same retained child.
+            Ok(Kind::Slice {
+                values: values.values(),
+                start,
+                length: end - start,
+            })
         }
         _ => Ok(Kind::Scalar),
     }
