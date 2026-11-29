@@ -5,8 +5,10 @@
 //! facts and never repeat Python/provider type selection.
 
 use super::{ScalarTypes, clock, date, delta, numpy, pandas};
+use crate::errors;
 use pyo3::prelude::*;
 use pyo3::types::{PyDate, PyDateTime, PyDelta, PyTime, PyTuple};
+use sqlaero_core::error::ClientErrorCode;
 use sqlaero_transcode::value::ScalarRef;
 
 pub(super) enum Source<'a, 'py> {
@@ -33,26 +35,32 @@ pub(super) fn read<'a, 'py>(
     if value.is_exact_instance_of::<super::json::Json>() {
         return Ok(Some(Source::Json(value.cast_exact()?)));
     }
-    // Standard exact types do not pay optional-provider discovery costs.
-    if value.is_exact_instance_of::<PyDateTime>() {
+    // SAFETY: ScalarTypes::new initializes the C API while attached. The
+    // imported table retains its canonical type pointers for these reads.
+    let api = unsafe { pyo3::ffi::PyDateTimeAPI().as_ref() }.ok_or_else(|| {
+        errors::client(
+            py,
+            ClientErrorCode::InternalState,
+            "the datetime C API is unavailable after initialization",
+        )
+    })?;
+    let type_ptr = value.get_type_ptr();
+    if type_ptr == api.DateTimeType {
         return Ok(Some(Source::Datetime(value.cast_exact()?)));
     }
-    if value.is_exact_instance_of::<PyDate>() {
+    if type_ptr == api.DateType {
         return Ok(Some(Source::Native(ScalarRef::Date(date(
             value.cast::<PyDate>()?,
         )))));
     }
-    if value.is_exact_instance_of::<PyTime>() {
+    if type_ptr == api.TimeType {
         return Ok(Some(Source::Clock(value.cast()?)));
     }
-    if value.is_exact_instance_of::<PyDelta>() {
+    if type_ptr == api.DeltaType {
         return Ok(Some(Source::Native(ScalarRef::Duration(delta(
             value.cast::<PyDelta>()?,
         )))));
     }
-    // Both prepared types remain owned by this interpreter's registry.
-    // Compare the object's live type once without taking owned references.
-    let type_ptr = value.get_type_ptr();
     if type_ptr == types.decimal_type(py).as_type_ptr() {
         return Ok(Some(Source::Decimal(value)));
     }
