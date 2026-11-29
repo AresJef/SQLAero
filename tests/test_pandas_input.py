@@ -5,7 +5,7 @@
 import pytest
 import subprocess
 import sys
-from typing import Any, cast
+from typing import Any, Never, cast
 
 from sqlaero import _sqlaero
 from sqlaero._sqlaero import DataError, ProgrammingError
@@ -484,6 +484,31 @@ def test_pandas_dataframe_preserves_positions_and_duplicate_column_names(many: b
     sql = "SELECT %s,%s" if itemize else "SELECT %s"
     expected = [b"\x03SELECT 1,2", b"\x03SELECT 3,4"] if itemize else [b"\x03SELECT (1,2)", b"\x03SELECT (3,4)"]
     assert _sqlaero._bind_sql(sql, value, many=many, itemize=itemize) == expected
+
+
+def test_pandas_dataframe_column_preparation_preserves_positional_access() -> None:
+    def reject_items() -> Never:
+        raise AssertionError("Instance items must not replace the provider method")
+
+    class PositionalIndex(pd.Index):
+        def __iter__(self) -> Never:
+            raise AssertionError("Positional input must not iterate custom labels")
+
+    class PositionalStringArray(pd.arrays.StringArray):
+        def __iter__(self) -> Never:
+            raise AssertionError("Positional input must not iterate custom label storage")
+
+    standard = pd.DataFrame([[1, 2], [3, 4]], columns=["same", "same"])
+    standard.__dict__["items"] = reject_items
+    custom = pd.DataFrame([[1, 2], [3, 4]], columns=["left", "right"])
+    custom.columns.__class__ = PositionalIndex
+    assert type(custom.columns) is PositionalIndex
+    storage = pd.array(["left", "right"], dtype=pd.StringDtype(storage="python"))
+    custom_storage = pd.DataFrame([[1, 2], [3, 4]], columns=pd.Index(storage))
+    custom_storage.columns.array.__class__ = PositionalStringArray
+    assert type(custom_storage.columns.array) is PositionalStringArray
+    for frame in (standard, custom, custom_storage):
+        assert _sqlaero._bind_sql("SELECT %s,%s", frame) == [b"\x03SELECT 1,2", b"\x03SELECT 3,4"]
 
 
 def test_pandas_dataframe_mixed_extension_storage_uses_one_row_order() -> None:
