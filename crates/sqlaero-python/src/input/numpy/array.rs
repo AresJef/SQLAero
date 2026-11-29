@@ -79,6 +79,11 @@ impl RawBlock {
         true
     }
 
+    /// A checked, already owned native-endian signed 64-bit word.
+    fn signed64(&self, index: usize) -> Option<i64> {
+        Some(i64::from_ne_bytes(self.item(index, 8)?.try_into().ok()?))
+    }
+
     /// A checked, already owned native-endian floating-point word.
     fn float(&self, index: usize, kind: Kind) -> Option<f64> {
         match kind {
@@ -1542,15 +1547,11 @@ impl NumpySource<'_> {
         {
             return output.float(py, value);
         }
-        if matches!(kind, Kind::I64 | Kind::U64)
+        if matches!(kind, Kind::I64)
             && !self.swap
-            && let Some(word) = self.copied_integer64(row, column)
+            && let Some(value) = self.copied_signed64(row, column)
         {
-            return if matches!(kind, Kind::I64) {
-                output.signed(py, i64::from_ne_bytes(word))
-            } else {
-                output.scalar(py, ScalarRef::Unsigned(u64::from_ne_bytes(word)))
-            };
+            return output.signed(py, value);
         }
         // A checked copy already owns complete native vector words. Reuse
         // them directly without going through the generic eight-byte scratch.
@@ -1576,7 +1577,7 @@ impl NumpySource<'_> {
 
     /// The owned block is indexed in logical row-major order, including when
     /// its source used checked noncontiguous strides.
-    fn copied_integer64(&self, row: usize, column: usize) -> Option<[u8; 8]> {
+    fn copied_signed64(&self, row: usize, column: usize) -> Option<i64> {
         let block = self.raw.as_ref()?;
         let index = match self.shape {
             Shape::Vector { length } if column == 0 && row < length => row,
@@ -1585,6 +1586,6 @@ impl NumpySource<'_> {
             }
             _ => return None,
         };
-        block.item(index, 8)?.try_into().ok()
+        block.signed64(index)
     }
 }
