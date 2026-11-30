@@ -19,12 +19,11 @@ use output::Output;
 use pyo3::class::{PyTraverseError, PyVisit};
 use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyFloat, PyFloatMethods, PyInt};
+use pyo3::types::{PyBytes, PyInt};
 use smallvec::SmallVec;
 use sqlaero_core::bind::Context;
-use sqlaero_core::json::{Error, Options, float_text};
+use sqlaero_core::json::{Error, Options};
 use sqlaero_transcode::diagnostic::{Coordinate, Path};
-use sqlaero_transcode::number::FloatBuffer;
 use sqlaero_transcode::value::{Consumer, ScalarRef};
 
 /// Wrap data as one lazy JSON text parameter.
@@ -523,34 +522,11 @@ fn serialize_into<'a, D: Destination + ?Sized>(
         state.locate(py, &error, &root);
         return Err(error);
     }
-    state
-        .writer
-        .finish()
-        .map_err(|error| at_root(py, failure(py, error)))
-}
-
-fn at_root(py: Python<'_>, error: PyErr) -> PyErr {
-    let root = Path::root("data");
-    errors::note_format(py, &error, format_args!("while serializing JSON at {root}"));
-    error
-}
-
-fn stream_float<D: Destination + ?Sized>(
-    value: &Bound<'_, PyFloat>,
-    allow_nan: bool,
-    output: &mut D,
-    context: &Context,
-    budget: Option<&dyn Checkpoint>,
-) -> PyResult<()> {
-    let py = value.py();
-    super::checkpoint(py, budget)?;
-    let mut buffer = FloatBuffer::new();
-    let text = float_text(value.value(), allow_nan, &mut buffer)
-        .map_err(|error| at_root(py, failure(py, error)))?;
-    super::checkpoint(py, budget).map_err(|error| at_root(py, error))?;
-    output
-        .text_fragment(text, context)
-        .map_err(|error| at_root(py, failure(py, NativeFailure::Mysql(error))))
+    state.writer.finish().map_err(|error| {
+        let error = failure(py, error);
+        errors::note_format(py, &error, format_args!("while serializing JSON at {root}"));
+        error
+    })
 }
 
 /// Serialize one lazy wrapper as text, never as source SQL or binary input.
@@ -573,18 +549,13 @@ pub(crate) fn mysql<D: Destination + ?Sized>(
         output
             .text_start(None, context)
             .map_err(|error| super::sink::failure(py, error))?;
-        if let Some(value) = primitive::exact_float(data.bind(py)) {
-            // A complete token can go straight to the existing text sink.
-            stream_float(value, allow_nan, output, context, Some(budget))?;
-        } else {
-            serialize_into(
-                data.bind(py),
-                types,
-                allow_nan,
-                budget,
-                Output::streaming(output, context),
-            )?;
-        }
+        serialize_into(
+            data.bind(py),
+            types,
+            allow_nan,
+            budget,
+            Output::streaming(output, context),
+        )?;
         super::checkpoint(py, Some(budget))?;
         return output
             .text_end(context)
