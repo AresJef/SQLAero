@@ -1,7 +1,7 @@
 //! Incremental input-row adaptation and native positional request assembly.
 
 use crate::errors;
-use crate::input::control::{Checkpoint, LocalControl};
+use crate::input::control::Checkpoint;
 use crate::input::custom_escape::{self, Conversions};
 use crate::input::sequence::{IterSequence, NativeIntegers, RangeSource, Sequence};
 use crate::input::sink::ParameterSink;
@@ -1196,7 +1196,7 @@ impl<'r, 'py> Row<'r, 'py> {
         let py = self.value.py();
         check(py, budget)?;
         let width = self.width();
-        let progress = LocalControl::new(budget);
+        let progress = crate::input::control::Control::local(budget);
         let mut visit = Visit {
             dictionary: self.dictionary,
             types,
@@ -1638,7 +1638,7 @@ impl<'r, 'py> Row<'r, 'py> {
                 width = self.width();
             }
         }
-        let progress = LocalControl::new(budget);
+        let progress = crate::input::control::Control::local(budget);
         let mut visit = Visit {
             dictionary: self.dictionary,
             types,
@@ -1913,7 +1913,7 @@ struct Visit<'a> {
     // Copy only the native policy, so one SQL position can refine its temporal
     // precondition without mutating session facts or another position.
     context: Context,
-    budget: &'a LocalControl<'a>,
+    budget: &'a dyn Checkpoint,
     // Common shallow ancestry stays inline. This is an allocation hint, not
     // the nesting limit: deeper valid paths spill with checked reservation.
     active: SmallVec<[usize; 4]>,
@@ -1942,7 +1942,7 @@ pub(crate) fn encode_value(
 ) -> PyResult<Vec<u8>> {
     check(value.py(), budget)?;
     let mut output = Vec::new();
-    let progress = LocalControl::new(budget);
+    let progress = crate::input::control::Control::local(budget);
     let mut dictionary = None;
     Visit {
         dictionary: &mut dictionary,
