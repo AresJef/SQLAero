@@ -58,6 +58,34 @@ enum Piece {
     Value(usize),
 }
 
+/// A forward traversal of one complete encoded template.
+pub struct SlotCursor<'template> {
+    source: &'template [u8],
+    pieces: std::slice::Iter<'template, Piece>,
+}
+
+impl SlotCursor<'_> {
+    /// Append fixed bytes through the next position or the end of the template.
+    /// The caller writes a complete bound value before continuing traversal.
+    ///
+    /// # Errors
+    /// Returns the actual request-bound or native allocation failure.
+    #[inline]
+    pub fn append_until_slot(
+        &mut self,
+        output: &mut Vec<u8>,
+        limit: usize,
+    ) -> Result<Option<usize>, WireError> {
+        for piece in self.pieces.by_ref() {
+            match piece {
+                Piece::Bytes(bytes) => writer::append(output, &self.source[bytes.clone()], limit)?,
+                Piece::Value(offset) => return Ok(Some(*offset)),
+            }
+        }
+        Ok(None)
+    }
+}
+
 /// One encoded SQL template, shared by all rows under an unchanged context.
 /// Fixed fragments borrow ranges of this same owned buffer; %% never triggers
 /// a second scan, and there is no copied SQL string for each parameter.
@@ -232,6 +260,15 @@ impl Template {
         self.source.is_empty()
     }
 
+    /// Start writing the complete template from its first fixed fragment.
+    #[must_use]
+    pub fn slot_cursor(&self) -> SlotCursor<'_> {
+        SlotCursor {
+            source: &self.source,
+            pieces: self.pieces.iter(),
+        }
+    }
+
     /// Append fixed bytes through the next position, or the end of the template.
     /// The caller writes one complete value directly into this same request
     /// before calling again. The cursor is local to one row, never shared.
@@ -245,14 +282,16 @@ impl Template {
         output: &mut Vec<u8>,
         limit: usize,
     ) -> Result<Option<usize>, WireError> {
-        while let Some(piece) = self.pieces.get(*cursor) {
-            *cursor += 1;
-            match piece {
-                Piece::Bytes(bytes) => writer::append(output, &self.source[bytes.clone()], limit)?,
-                Piece::Value(offset) => return Ok(Some(*offset)),
-            }
-        }
-        Ok(None)
+        let Some(remaining) = self.pieces.get(*cursor..) else {
+            return Ok(None);
+        };
+        let mut slots = SlotCursor {
+            source: &self.source,
+            pieces: remaining.iter(),
+        };
+        let result = slots.append_until_slot(output, limit);
+        *cursor += remaining.len() - slots.pieces.len();
+        result
     }
 
     /// Append a selected source range through its next binding position.
