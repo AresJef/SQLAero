@@ -444,6 +444,28 @@ impl NumpyTypes {
             .is_some_and(|base| !super::actual_type_is_subtype(typ, base.bind(typ.py())))
     }
 
+    #[inline]
+    pub(super) fn value_outside_numeric_base(&self, value: &Bound<'_, PyAny>) -> bool {
+        #[cfg(Py_GIL_DISABLED)]
+        {
+            self.outside_numeric_base(&value.get_type())
+        }
+        #[cfg(not(Py_GIL_DISABLED))]
+        {
+            self.numeric_base.as_ref().is_some_and(|base| {
+                // SAFETY: The GIL and the live value keep its current type
+                // valid for this native subtype check. Neither reading the
+                // type nor checking its MRO calls back into Python.
+                unsafe {
+                    pyo3::ffi::PyType_IsSubtype(
+                        value.get_type_ptr(),
+                        base.bind(value.py()).as_type_ptr(),
+                    ) == 0
+                }
+            })
+        }
+    }
+
     fn read_classified(
         &self,
         value: &Bound<'_, PyAny>,
