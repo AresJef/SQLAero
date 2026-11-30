@@ -576,9 +576,12 @@ pub(crate) fn mysql<D: Destination + ?Sized>(
             .map_err(|error| super::sink::failure(py, error))?;
         let data = data.bind(py);
         let finite_float = data
-            .cast_exact::<PyFloat>()
-            .ok()
-            .map(PyFloatMethods::value)
+            .is_exact_instance_of::<PyFloat>()
+            .then(|| {
+                // SAFETY: the exact type check proves this borrow, and the
+                // attached owner remains live while the float is copied.
+                unsafe { data.cast_unchecked::<PyFloat>() }.value()
+            })
             .filter(|value| value.is_finite());
         if let Some(value) = finite_float {
             // The complete token fits in the formatter. Nonfinite values
