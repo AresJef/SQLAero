@@ -70,6 +70,23 @@ pub enum Error {
     Capacity(#[from] CapacityError),
 }
 
+/// Spell one complete JSON float or its configured nonfinite replacement.
+///
+/// # Errors
+/// Rejects a nonfinite number when `allow_nan` is false.
+#[inline]
+pub fn float_text(
+    value: f64,
+    allow_nan: bool,
+    buffer: &mut number::FloatBuffer,
+) -> Result<&str, Error> {
+    match buffer.format(value) {
+        Some(text) => Ok(text),
+        None if allow_nan => Ok("null"),
+        None => Err(Error::NonFinite),
+    }
+}
+
 enum Frame {
     Array { populated: bool },
     Object { populated: bool, waiting: bool },
@@ -709,14 +726,11 @@ impl Consumer for Writer {
             match value {
                 ScalarRef::Null => writer.append("null"),
                 ScalarRef::Boolean(value) => writer.append(if value { "true" } else { "false" }),
-                ScalarRef::Float(value) => {
-                    let mut buffer = number::FloatBuffer::new();
-                    match buffer.format(value) {
-                        Some(text) => writer.append(text),
-                        None if options.allow_nan => writer.append("null"),
-                        None => Err(Error::NonFinite),
-                    }
-                }
+                ScalarRef::Float(value) => writer.append(float_text(
+                    value,
+                    options.allow_nan,
+                    &mut number::FloatBuffer::new(),
+                )?),
                 _ => Err(Error::Unsupported(
                     "a scalar family not connected to the JSON target yet",
                 )),

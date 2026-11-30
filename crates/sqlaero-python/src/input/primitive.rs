@@ -40,9 +40,7 @@ pub(crate) fn read<'a, 'py>(value: &'a Bound<'py, PyAny>) -> PyResult<Option<Sou
             return Err(error);
         }
         ScalarRef::Signed(compact)
-    } else if value.is_exact_instance_of::<PyFloat>() {
-        // SAFETY: the exact native float check proves the borrowed type.
-        let value = unsafe { value.cast_unchecked::<PyFloat>() };
+    } else if let Some(value) = exact_float(value) {
         ScalarRef::Float(value.value())
     } else if let Some(value) = borrow_if::<PyString>(value) {
         // The Unicode type flag avoids a float subtype lookup for text.
@@ -55,6 +53,13 @@ pub(crate) fn read<'a, 'py>(value: &'a Bound<'py, PyAny>) -> PyResult<Option<Sou
         return Ok(None);
     };
     Ok(Some(Source::Native(scalar)))
+}
+
+#[inline]
+pub(super) fn exact_float<'a, 'py>(
+    value: &'a Bound<'py, PyAny>,
+) -> Option<&'a Bound<'py, PyFloat>> {
+    value.cast_exact::<PyFloat>().ok()
 }
 
 /// Probe a primitive type without building diagnostics for an expected miss.
