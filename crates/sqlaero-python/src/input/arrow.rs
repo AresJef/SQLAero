@@ -822,13 +822,16 @@ impl Storage {
     ) -> PyResult<(&ArrayRef, usize)> {
         match self {
             Self::Single(array) => Ok((array, row)),
-            Self::Stream(StreamStorage {
-                current: Some(array),
-                start,
-                end,
-                ..
-            }) if (*start..*end).contains(&row) => Ok((array, row - *start)),
-            Self::Stream(stream) => stream.load_or_replay(py, row, field, shape, fast_path, budget),
+            Self::Stream(stream) => {
+                if stream.current.is_none() || !(stream.start..stream.end).contains(&row) {
+                    return stream.load_or_replay(py, row, field, shape, fast_path, budget);
+                }
+                let array = stream
+                    .current
+                    .as_ref()
+                    .ok_or_else(|| invalid(py, "Arrow stream has no current chunk"))?;
+                Ok((array, row - stream.start))
+            }
         }
     }
 }
