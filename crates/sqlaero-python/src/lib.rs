@@ -230,7 +230,7 @@ fn _bind_sql<'py>(
         None,
         None,
     );
-    let budget = input::control::Control::local(&origin);
+    let budget = input::control::LocalControl::new(&origin);
     input::check(py, &budget)?;
     let owner = module.getattr(PyString::from_bytes(module.py(), b"_scalar_types")?)?;
     let types = owner.extract::<PyRef<'_, input::ScalarTypes>>()?;

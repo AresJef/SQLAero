@@ -1,7 +1,7 @@
 //! Canonical container facts and bounded forward acquisition at one boundary.
 
 use super::ScalarTypes;
-use super::control::{Checkpoint, Control, callback};
+use super::control::{Checkpoint, LocalControl, callback};
 use crate::errors;
 use pyo3::exceptions::{PyIndexError, PyOverflowError, PyRuntimeError};
 use pyo3::prelude::*;
@@ -300,7 +300,7 @@ impl<'py> IterSequence<'py> {
     /// Batch sources keep the general path for a retained rollover value.
     pub(crate) fn next_owned_value(
         &mut self,
-        budget: &Control<'_>,
+        budget: &LocalControl<'_>,
     ) -> PyResult<&Bound<'py, PyAny>> {
         let py = self.owner.py();
         let state = self.state.get_mut();

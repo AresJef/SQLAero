@@ -45,16 +45,6 @@ impl<'a> Control<'a> {
         }
     }
 
-    /// Local traversal accounting borrows the same authority and never starts
-    /// another deadline, including when the parent already validates owners.
-    pub(crate) fn local(parent: &'a dyn Checkpoint) -> Self {
-        Self {
-            parent: Some(parent),
-            validate: None,
-            bytes: Cell::new(0),
-        }
-    }
-
     /// Standalone JSON has signal/work control without a connection or clock.
     pub(crate) fn unlimited() -> Self {
         Self {
@@ -62,14 +52,6 @@ impl<'a> Control<'a> {
             validate: None,
             bytes: Cell::new(0),
         }
-    }
-
-    pub(crate) fn callback<T>(
-        &self,
-        py: Python<'_>,
-        invoke: impl FnOnce() -> PyResult<T>,
-    ) -> PyResult<T> {
-        checked_callback(|| self.checkpoint(py), invoke)
     }
 }
 
@@ -87,13 +69,54 @@ impl Checkpoint for Control<'_> {
     }
 
     fn bytes(&self, py: Python<'_>, amount: usize) -> PyResult<()> {
-        let used = self.bytes.get().saturating_add(amount);
-        self.bytes.set(used);
-        if used >= 16 * 1024 {
+        if charge_bytes(&self.bytes, amount) {
             self.checkpoint(py)?;
         }
         Ok(())
     }
+}
+
+/// Local traversal accounting uses the parent's checkpoint authority.
+pub(crate) struct LocalControl<'a> {
+    parent: &'a dyn Checkpoint,
+    bytes: Cell<usize>,
+}
+
+impl<'a> LocalControl<'a> {
+    pub(crate) fn new(parent: &'a dyn Checkpoint) -> Self {
+        Self {
+            parent,
+            bytes: Cell::new(0),
+        }
+    }
+
+    pub(crate) fn callback<T>(
+        &self,
+        py: Python<'_>,
+        invoke: impl FnOnce() -> PyResult<T>,
+    ) -> PyResult<T> {
+        checked_callback(|| self.checkpoint(py), invoke)
+    }
+}
+
+impl Checkpoint for LocalControl<'_> {
+    fn checkpoint(&self, py: Python<'_>) -> PyResult<()> {
+        self.bytes.set(0);
+        self.parent.checkpoint(py)
+    }
+
+    fn bytes(&self, py: Python<'_>, amount: usize) -> PyResult<()> {
+        if charge_bytes(&self.bytes, amount) {
+            self.checkpoint(py)?;
+        }
+        Ok(())
+    }
+}
+
+fn charge_bytes(bytes: &Cell<usize>, amount: usize) -> bool {
+    let used = bytes.get().saturating_add(amount);
+    bytes.set(used);
+    used >= 16 * 1024
 }
 
 /// Tiny leaves retain the caller's existing node-work bound. Medium leaves
