@@ -1,7 +1,7 @@
 //! Incremental input-row adaptation and native positional request assembly.
 
 use crate::errors;
-use crate::input::control::Checkpoint;
+use crate::input::control::{Checkpoint, Control};
 use crate::input::custom_escape::{self, Conversions};
 use crate::input::sequence::{IterSequence, NativeIntegers, RangeSource, Sequence};
 use crate::input::sink::ParameterSink;
@@ -1913,7 +1913,7 @@ struct Visit<'a> {
     // Copy only the native policy, so one SQL position can refine its temporal
     // precondition without mutating session facts or another position.
     context: Context,
-    budget: &'a dyn Checkpoint,
+    budget: &'a Control<'a>,
     // Common shallow ancestry stays inline. This is an allocation hint, not
     // the nesting limit: deeper valid paths spill with checked reservation.
     active: SmallVec<[usize; 4]>,
