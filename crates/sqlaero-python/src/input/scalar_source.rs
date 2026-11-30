@@ -72,7 +72,7 @@ pub(super) fn read<'a, 'py>(
         let mut missing = pandas.is_some_and(|types| types.is_missing(value));
         // The proven NumPy base rules out every registered scalar type. Only
         // then may a cached Pandas singleton skip the NumPy type-table scan.
-        if missing && numpy.value_outside_numeric_base(value) {
+        if missing && numpy.outside_numeric_base(&value.get_type()) {
             return Ok(Some(Source::Native(ScalarRef::Null)));
         }
         if let Some(facts) = numpy.read(value, budget)? {
