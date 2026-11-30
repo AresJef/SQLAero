@@ -1496,13 +1496,12 @@ impl<'r, 'py> Row<'r, 'py> {
         } = output;
         let py = self.value.py();
         check(py, budget)?;
-        let mut slots = template.slot_cursor();
-        let mut range_cursor = 0;
-        let mut append = |output: &mut Vec<u8>| {
+        let mut cursor = 0;
+        let append = |cursor: &mut usize, output: &mut Vec<u8>| {
             if FULL_TEMPLATE {
-                slots.append_until_slot(output, context.limit)
+                template.append_until_slot(cursor, output, context.limit)
             } else {
-                template.append_range_until_slot(&range, &mut range_cursor, output, context.limit)
+                template.append_range_until_slot(&range, cursor, output, context.limit)
             }
         };
         let walked = self.walk::<TRACK_ROLE>(
@@ -1513,7 +1512,7 @@ impl<'r, 'py> Row<'r, 'py> {
             Some(template),
             conversions,
             |_, output| {
-                if append(output)
+                if append(&mut cursor, output)
                     .map_err(|error| errors::wire(py, error))?
                     .is_none()
                 {
@@ -1527,7 +1526,7 @@ impl<'r, 'py> Row<'r, 'py> {
             },
             |_, _, _| Ok(()),
         )?;
-        if append(output)
+        if append(&mut cursor, output)
             .map_err(|error| errors::wire(py, error))?
             .is_some()
         {
