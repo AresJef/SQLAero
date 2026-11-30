@@ -123,15 +123,17 @@ struct RetainedChunks {
     chunks: Vec<(usize, ArrayRef)>,
 }
 
+struct StreamStorage {
+    stream: StreamAbi,
+    current: Option<ArrayRef>,
+    start: usize,
+    end: usize,
+    retained: Option<Box<RetainedChunks>>,
+}
+
 enum Storage {
     Single(ArrayRef),
-    Stream {
-        stream: StreamAbi,
-        current: Option<ArrayRef>,
-        start: usize,
-        end: usize,
-        retained: Option<Box<RetainedChunks>>,
-    },
+    Stream(StreamStorage),
 }
 
 /// Boundary-owned source. Rust Arrow buffers own the moved C release callback;
@@ -660,13 +662,13 @@ pub(crate) fn prepare_exported<'py>(
     validate_table_schema(py, &field, shape)?;
     super::check(py, budget)?;
     Ok(Prepared {
-        storage: Storage::Stream {
+        storage: Storage::Stream(StreamStorage {
             stream,
             current: None,
             start: 0,
             end: 0,
             retained: None,
-        },
+        }),
         fast_path: None,
         field,
         shape,
@@ -796,19 +798,19 @@ impl Prepared<'_> {
     pub(crate) fn enable_random(&mut self, budget: &dyn Checkpoint) -> PyResult<()> {
         let py = self.owner.py();
         super::check(py, budget)?;
-        if let Storage::Stream { retained, .. } = &mut self.storage
-            && retained.is_none()
+        if let Storage::Stream(stream) = &mut self.storage
+            && stream.retained.is_none()
         {
-            *retained = Some(super::boxed(py, RetainedChunks { chunks: Vec::new() })?);
+            stream.retained = Some(super::boxed(py, RetainedChunks { chunks: Vec::new() })?);
         }
         Ok(())
     }
 }
 
 impl Storage {
-    /// Borrow the root already owned by the single array, current stream
-    /// chunk or retained label history. Its owner stays alive through this
-    /// projection; individual provider byte borrows keep their own checks.
+    /// Borrow the root already owned by the single array or current chunk.
+    /// Only a missing or out-of-window chunk needs the stream state machine.
+    #[inline]
     fn current_array(
         &mut self,
         py: Python<'_>,
@@ -819,90 +821,109 @@ impl Storage {
         budget: &dyn Checkpoint,
     ) -> PyResult<(&ArrayRef, usize)> {
         match self {
-            Storage::Single(array) => Ok((array, row)),
-            Storage::Stream {
-                stream,
-                current,
+            Self::Single(array) => Ok((array, row)),
+            Self::Stream(StreamStorage {
+                current: Some(array),
                 start,
                 end,
-                retained,
-            } => {
-                if row < *start {
-                    if let Some(retained) = retained {
-                        // Numeric binary search takes at most pointer-width
-                        // steps and never scans labels or exported values.
-                        let after = retained.chunks.partition_point(|(start, _)| *start <= row);
-                        if let Some((begin, array)) = after
-                            .checked_sub(1)
-                            .and_then(|index| retained.chunks.get(index))
-                            && row - *begin < array.len()
-                        {
-                            *fast_path = None;
-                            return Ok((array, row - *begin));
-                        }
-                    }
-                    return Err(invalid(py, "Arrow stream cannot replay an earlier chunk"));
+                ..
+            }) if (*start..*end).contains(&row) => Ok((array, row - *start)),
+            Self::Stream(stream) => stream.load_or_replay(py, row, field, shape, fast_path, budget),
+        }
+    }
+}
+
+impl StreamStorage {
+    #[cold]
+    fn load_or_replay(
+        &mut self,
+        py: Python<'_>,
+        row: usize,
+        field: &Field,
+        shape: Shape,
+        fast_path: &mut Option<Box<FastPath>>,
+        budget: &dyn Checkpoint,
+    ) -> PyResult<(&ArrayRef, usize)> {
+        let Self {
+            stream,
+            current,
+            start,
+            end,
+            retained,
+        } = self;
+        if row < *start {
+            if let Some(retained) = retained {
+                // Numeric binary search takes at most pointer-width
+                // steps and never scans labels or exported values.
+                let after = retained.chunks.partition_point(|(start, _)| *start <= row);
+                if let Some((begin, array)) = after
+                    .checked_sub(1)
+                    .and_then(|index| retained.chunks.get(index))
+                    && row - *begin < array.len()
+                {
+                    *fast_path = None;
+                    return Ok((array, row - *begin));
                 }
-                while current.is_none() || row >= *end {
-                    super::check(py, budget)?;
-                    let Some(next) = stream.get_next else {
-                        return Err(invalid(
-                            py,
-                            "Arrow stream no longer has a get_next callback",
-                        ));
-                    };
-                    let mut raw = FFI_ArrowArray::empty();
-                    // SAFETY: the stream is live and uniquely held by this
-                    // attached source, and raw is a guarded empty out-value.
-                    let status = unsafe { next(stream, &mut raw) };
-                    current_python_error(py)?;
-                    if status != 0 {
-                        return Err(stream.failure(py, "get_next", status));
-                    }
-                    super::check(py, budget)?;
-                    if raw.is_released() {
-                        return Err(invalid(
-                            py,
-                            "Arrow stream ended before its declared row count",
-                        ));
-                    }
-                    let array = native::import(py, raw, field, budget)?;
-                    let next_end = end
-                        .checked_add(array.len())
-                        .ok_or_else(|| invalid(py, "Arrow stream length overflows usize"))?;
-                    let next_fast_path =
-                        if matches!(fast_path.as_deref(), Some(FastPath::Dictionary(_))) {
-                            None
-                        } else {
-                            native_fast_path(py, &array, shape, budget)?
-                                .map(|views| super::boxed(py, views))
-                                .transpose()?
-                        };
-                    if let Some(retained) = retained
-                        && let Some(previous) = current.as_ref()
-                        && !previous.is_empty()
-                    {
-                        retained
-                            .chunks
-                            .try_reserve(1)
-                            .map_err(|_| errors::memory_error(py))?;
-                        retained.chunks.push((*start, previous.clone()));
-                    }
-                    *start = *end;
-                    *end = next_end;
-                    *current = Some(array);
-                    if let Some(FastPath::Dictionary(reader)) = fast_path.as_deref_mut() {
-                        reader.clear_chunk();
-                    } else {
-                        *fast_path = next_fast_path;
-                    }
-                }
-                let array = current
-                    .as_ref()
-                    .ok_or_else(|| invalid(py, "Arrow stream has no current chunk"))?;
-                Ok((array, row - *start))
+            }
+            return Err(invalid(py, "Arrow stream cannot replay an earlier chunk"));
+        }
+        while current.is_none() || row >= *end {
+            super::check(py, budget)?;
+            let Some(next) = stream.get_next else {
+                return Err(invalid(
+                    py,
+                    "Arrow stream no longer has a get_next callback",
+                ));
+            };
+            let mut raw = FFI_ArrowArray::empty();
+            // SAFETY: the stream is live and uniquely held by this
+            // attached source, and raw is a guarded empty out-value.
+            let status = unsafe { next(stream, &mut raw) };
+            current_python_error(py)?;
+            if status != 0 {
+                return Err(stream.failure(py, "get_next", status));
+            }
+            super::check(py, budget)?;
+            if raw.is_released() {
+                return Err(invalid(
+                    py,
+                    "Arrow stream ended before its declared row count",
+                ));
+            }
+            let array = native::import(py, raw, field, budget)?;
+            let next_end = end
+                .checked_add(array.len())
+                .ok_or_else(|| invalid(py, "Arrow stream length overflows usize"))?;
+            let next_fast_path = if matches!(fast_path.as_deref(), Some(FastPath::Dictionary(_))) {
+                None
+            } else {
+                native_fast_path(py, &array, shape, budget)?
+                    .map(|views| super::boxed(py, views))
+                    .transpose()?
+            };
+            if let Some(retained) = retained
+                && let Some(previous) = current.as_ref()
+                && !previous.is_empty()
+            {
+                retained
+                    .chunks
+                    .try_reserve(1)
+                    .map_err(|_| errors::memory_error(py))?;
+                retained.chunks.push((*start, previous.clone()));
+            }
+            *start = *end;
+            *end = next_end;
+            *current = Some(array);
+            if let Some(FastPath::Dictionary(reader)) = fast_path.as_deref_mut() {
+                reader.clear_chunk();
+            } else {
+                *fast_path = next_fast_path;
             }
         }
+        let array = current
+            .as_ref()
+            .ok_or_else(|| invalid(py, "Arrow stream has no current chunk"))?;
+        Ok((array, row - *start))
     }
 }
 
