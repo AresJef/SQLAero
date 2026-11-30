@@ -19,11 +19,12 @@ use output::Output;
 use pyo3::class::{PyTraverseError, PyVisit};
 use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyInt};
+use pyo3::types::{PyBytes, PyFloat, PyFloatMethods, PyInt};
 use smallvec::SmallVec;
 use sqlaero_core::bind::Context;
 use sqlaero_core::json::{Error, Options};
 use sqlaero_transcode::diagnostic::{Coordinate, Path};
+use sqlaero_transcode::number::FloatBuffer;
 use sqlaero_transcode::value::{Consumer, ScalarRef};
 
 /// Wrap data as one lazy JSON text parameter.
@@ -529,6 +530,30 @@ fn serialize_into<'a, D: Destination + ?Sized>(
     })
 }
 
+#[inline(never)]
+fn stream_finite_float<D: Destination + ?Sized>(
+    py: Python<'_>,
+    value: f64,
+    output: &mut D,
+    context: &Context,
+    budget: &dyn Checkpoint,
+) -> PyResult<()> {
+    super::check(py, budget)?;
+    let root = Path::root("data");
+    let at_root = |error: PyErr| {
+        errors::note_format(py, &error, format_args!("while serializing JSON at {root}"));
+        error
+    };
+    let mut buffer = FloatBuffer::new();
+    let text = buffer
+        .format(value)
+        .ok_or_else(|| at_root(failure(py, Error::NonFinite)))?;
+    super::check(py, budget).map_err(at_root)?;
+    output
+        .text_fragment(text, context)
+        .map_err(|error| at_root(failure(py, NativeFailure::Mysql(error))))
+}
+
 /// Serialize one lazy wrapper as text, never as source SQL or binary input.
 #[inline(never)]
 pub(crate) fn mysql<D: Destination + ?Sized>(
@@ -549,13 +574,25 @@ pub(crate) fn mysql<D: Destination + ?Sized>(
         output
             .text_start(None, context)
             .map_err(|error| super::sink::failure(py, error))?;
-        serialize_into(
-            data.bind(py),
-            types,
-            allow_nan,
-            budget,
-            Output::streaming(output, context),
-        )?;
+        let data = data.bind(py);
+        let finite_float = data
+            .cast_exact::<PyFloat>()
+            .ok()
+            .map(PyFloatMethods::value)
+            .filter(|value| value.is_finite());
+        if let Some(value) = finite_float {
+            // The complete token fits in the formatter. Nonfinite values
+            // still go through the writer's configured null/error policy.
+            stream_finite_float(py, value, output, context, budget)?;
+        } else {
+            serialize_into(
+                data,
+                types,
+                allow_nan,
+                budget,
+                Output::streaming(output, context),
+            )?;
+        }
         super::checkpoint(py, Some(budget))?;
         return output
             .text_end(context)
