@@ -18,6 +18,18 @@ pub enum CapacityError {
     Allocation(#[from] TryReserveError),
 }
 
+#[inline]
+fn checked_len(length: usize, additional: usize, limit: usize) -> Result<usize, CapacityError> {
+    let required = length.checked_add(additional).ok_or(CapacityError::Limit {
+        required: usize::MAX,
+        limit,
+    })?;
+    if required > limit {
+        return Err(CapacityError::Limit { required, limit });
+    }
+    Ok(required)
+}
+
 /// Reserve additional bytes without changing the initialized output.
 ///
 /// # Errors
@@ -25,16 +37,7 @@ pub enum CapacityError {
 /// never bypasses the logical bound, and failure preserves initialized bytes.
 #[inline]
 pub fn reserve(output: &mut Vec<u8>, additional: usize, limit: usize) -> Result<(), CapacityError> {
-    let required = output
-        .len()
-        .checked_add(additional)
-        .ok_or(CapacityError::Limit {
-            required: usize::MAX,
-            limit,
-        })?;
-    if required > limit {
-        return Err(CapacityError::Limit { required, limit });
-    }
+    checked_len(output.len(), additional, limit)?;
     output.try_reserve(additional)?;
     Ok(())
 }
@@ -45,7 +48,18 @@ pub fn reserve(output: &mut Vec<u8>, additional: usize, limit: usize) -> Result<
 /// Returns a length bound or allocation failure before changing the content.
 #[inline]
 pub fn append(output: &mut Vec<u8>, bytes: &[u8], limit: usize) -> Result<(), CapacityError> {
-    reserve(output, bytes.len(), limit)?;
+    let required = checked_len(output.len(), bytes.len(), limit)?;
+    if required > output.capacity() {
+        return append_growing(output, bytes);
+    }
+    output.extend_from_slice(bytes);
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn append_growing(output: &mut Vec<u8>, bytes: &[u8]) -> Result<(), CapacityError> {
+    output.try_reserve(bytes.len())?;
     output.extend_from_slice(bytes);
     Ok(())
 }
