@@ -1509,28 +1509,47 @@ impl<'r, 'py> Row<'r, 'py> {
                 template.append_range_until_slot(&range, cursor, output, context.limit)
             }
         };
-        let walked = self.walk::<TRACK_ROLE, FULL_TEMPLATE>(
-            types,
-            context,
-            budget,
-            output,
-            Some(template),
-            conversions,
-            |_, output| {
-                if append(&mut cursor, output)
-                    .map_err(|error| errors::wire(py, error))?
-                    .is_none()
-                {
-                    return Err(errors::client(
-                        py,
-                        ClientErrorCode::ParameterCount,
-                        "binding position is unavailable",
-                    ));
-                }
-                Ok(false)
-            },
-            |_, _, _| Ok(()),
-        )?;
+        let before_slot = |_: usize, output: &mut Vec<u8>| {
+            if append(&mut cursor, output)
+                .map_err(|error| errors::wire(py, error))?
+                .is_none()
+            {
+                return Err(errors::client(
+                    py,
+                    ClientErrorCode::ParameterCount,
+                    "binding position is unavailable",
+                ));
+            }
+            Ok(false)
+        };
+        let after_slot = |_: usize, _: &mut Vec<u8>, _: FragmentRole| Ok(());
+        let borrow_tuple = FULL_TEMPLATE
+            && self.itemize
+            && matches!(&self.input, RowInput::Sequence(row)
+                if matches!(row.sequence(), Sequence::Tuple(_)));
+        let walked = if borrow_tuple {
+            self.walk::<TRACK_ROLE, true>(
+                types,
+                context,
+                budget,
+                output,
+                Some(template),
+                conversions,
+                before_slot,
+                after_slot,
+            )
+        } else {
+            self.walk::<TRACK_ROLE, false>(
+                types,
+                context,
+                budget,
+                output,
+                Some(template),
+                conversions,
+                before_slot,
+                after_slot,
+            )
+        }?;
         if append(&mut cursor, output)
             .map_err(|error| errors::wire(py, error))?
             .is_some()
@@ -1682,9 +1701,17 @@ impl<'r, 'py> Row<'r, 'py> {
             visit.enter(py, row.identity())?;
         }
         // The retained exact tuple keeps its slots alive across callbacks.
-        let tuple_items = match row {
-            Some(Sequence::Tuple(tuple)) if BORROW_TUPLE => Some(tuple.as_slice()),
-            _ => None,
+        let tuple_items = if BORROW_TUPLE {
+            let Some(Sequence::Tuple(tuple)) = row else {
+                return Err(errors::client(
+                    py,
+                    ClientErrorCode::InternalState,
+                    "borrowed tuple binding requires an exact tuple",
+                ));
+            };
+            tuple.as_slice()
+        } else {
+            &[]
         };
         let mut native = match &mut self.input {
             RowInput::Native(native) => Some(native),
@@ -1715,8 +1742,8 @@ impl<'r, 'py> Row<'r, 'py> {
                 visit.context = effective;
             }
             let owned_source;
-            let source = if let Some(items) = tuple_items {
-                &items[index]
+            let source = if BORROW_TUPLE {
+                &tuple_items[index]
             } else {
                 owned_source = if let Some(row) = row {
                     row.row_item(index, Some(budget)).inspect_err(|error| {
