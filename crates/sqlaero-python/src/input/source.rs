@@ -221,22 +221,22 @@ pub(crate) trait CellWriter {
     fn checkpoint(&mut self, py: Python<'_>, work: usize) -> PyResult<()>;
 }
 
-pub(crate) fn write_text_vector(
+pub(crate) fn write_text_vector<T>(
     py: Python<'_>,
-    length: usize,
+    values: impl IntoIterator<Item = T>,
     output: &mut Vec<u8>,
     context: &Context,
     visitor: &mut dyn CellWriter,
-    mut write: impl FnMut(usize, &mut Vec<u8>, &mut dyn CellWriter) -> PyResult<()>,
+    mut write: impl FnMut(usize, T, &mut Vec<u8>, &mut dyn CellWriter) -> PyResult<()>,
 ) -> PyResult<()> {
     writer::append(output, b"(", context.limit).map_err(|error| crate::errors::wire(py, error))?;
-    for index in 0..length {
+    for (index, value) in values.into_iter().enumerate() {
         if index != 0 {
             writer::append(output, b",", context.limit)
                 .map_err(|error| crate::errors::wire(py, error))?;
         }
         visitor.push_index(py, index)?;
-        write(index, output, visitor)?;
+        write(index, value, output, visitor)?;
         visitor.pop_index();
     }
     writer::append(output, b")", context.limit).map_err(|error| crate::errors::wire(py, error))

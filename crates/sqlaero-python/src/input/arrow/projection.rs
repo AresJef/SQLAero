@@ -3,14 +3,15 @@
 
 use super::schema::View as TypeView;
 use super::{
-    ArrayRef, Int64Array, Int64Views, Read, StructArray, consume_scalar, dictionary_label, invalid,
-    names,
+    Array, ArrayRef, Int64Array, Int64Views, Read, StructArray, consume_scalar, dictionary_label,
+    invalid, names,
 };
 use crate::input::cell::{Mysql, Target};
 use crate::input::control::Checkpoint;
 use crate::input::source::{CellWriter, PreparedSource, Shape, write_text_vector};
 use pyo3::prelude::*;
 use sqlaero_core::bind::Context;
+use sqlaero_core::bind::value::ValueRef;
 
 enum Kind<'a> {
     Scalar,
@@ -304,20 +305,30 @@ impl<'py> PreparedSource<'py> for View<'_, 'py> {
             return None;
         };
         let py = self.read.owner.py();
+        // The retained child range was validated during projection. Walk its
+        // values in order and test validity before reading each referenced value.
+        let Some(slice) = values.values().get(start..start + length) else {
+            return Some(Err(invalid(py, "Arrow child index is outside its array")));
+        };
+        let nulls = values.nulls();
         Some(write_text_vector(
             py,
-            length,
+            slice,
             output,
             context,
             visitor,
-            |row, output, visitor| {
+            |row, value, output, visitor| {
                 let mut target = Mysql {
                     output,
                     context,
                     visitor,
                 };
                 target.checkpoint(py, 1)?;
-                Int64Views::write_value(py, values, start + row, &mut target)
+                if nulls.is_some_and(|nulls| nulls.is_null(start + row)) {
+                    target.scalar(py, ValueRef::Null)
+                } else {
+                    target.signed(py, *value)
+                }
             },
         ))
     }

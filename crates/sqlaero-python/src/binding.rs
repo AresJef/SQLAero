@@ -2405,12 +2405,12 @@ impl Visit<'_> {
                 let budget = self.budget;
                 source::write_text_vector(
                     py,
-                    length,
+                    0..length,
                     output,
                     &context,
                     self,
-                    |index, output, visitor| {
-                        source.write_cell(index, 0, output, &context, budget, visitor)
+                    |_, row, output, visitor| {
+                        source.write_cell(row, 0, output, &context, budget, visitor)
                     },
                 )
             }
