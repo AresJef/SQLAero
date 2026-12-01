@@ -6,10 +6,11 @@ use super::{
     ArrayRef, Int64Array, Int64Views, Read, StructArray, consume_scalar, dictionary_label, invalid,
     names,
 };
-use crate::input::cell::Target;
+use crate::input::cell::{Mysql, Target};
 use crate::input::control::Checkpoint;
-use crate::input::source::{PreparedSource, Shape};
+use crate::input::source::{CellWriter, PreparedSource, Shape, write_text_vector};
 use pyo3::prelude::*;
+use sqlaero_core::bind::Context;
 
 enum Kind<'a> {
     Scalar,
@@ -287,6 +288,38 @@ impl<'py> PreparedSource<'py> for View<'_, 'py> {
     }
     fn shape(&self) -> Shape {
         self.selected.shape()
+    }
+    fn write_projected_text_vector(
+        &self,
+        output: &mut Vec<u8>,
+        context: &Context,
+        visitor: &mut dyn CellWriter,
+    ) -> Option<PyResult<()>> {
+        let Kind::Int64Slice {
+            values,
+            start,
+            length,
+        } = self.selected
+        else {
+            return None;
+        };
+        let py = self.read.owner.py();
+        Some(write_text_vector(
+            py,
+            length,
+            output,
+            context,
+            visitor,
+            |row, output, visitor| {
+                let mut target = Mysql {
+                    output,
+                    context,
+                    visitor,
+                };
+                target.checkpoint(py, 1)?;
+                Int64Views::write_value(py, values, start + row, &mut target)
+            },
+        ))
     }
     fn schema(&self, _target: &mut dyn Target) -> PyResult<()> {
         Ok(())

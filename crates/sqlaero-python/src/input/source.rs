@@ -2,7 +2,7 @@
 
 use super::sink::ParameterSink;
 use pyo3::prelude::*;
-use sqlaero_core::bind::Context;
+use sqlaero_core::bind::{Context, writer};
 pub(crate) use sqlaero_transcode::structure::Shape;
 
 /// Prepare a recognized typed provider at the Python boundary. The caller
@@ -221,6 +221,27 @@ pub(crate) trait CellWriter {
     fn checkpoint(&mut self, py: Python<'_>, work: usize) -> PyResult<()>;
 }
 
+pub(crate) fn write_text_vector(
+    py: Python<'_>,
+    length: usize,
+    output: &mut Vec<u8>,
+    context: &Context,
+    visitor: &mut dyn CellWriter,
+    mut write: impl FnMut(usize, &mut Vec<u8>, &mut dyn CellWriter) -> PyResult<()>,
+) -> PyResult<()> {
+    writer::append(output, b"(", context.limit).map_err(|error| crate::errors::wire(py, error))?;
+    for index in 0..length {
+        if index != 0 {
+            writer::append(output, b",", context.limit)
+                .map_err(|error| crate::errors::wire(py, error))?;
+        }
+        visitor.push_index(py, index)?;
+        write(index, output, visitor)?;
+        visitor.pop_index();
+    }
+    writer::append(output, b")", context.limit).map_err(|error| crate::errors::wire(py, error))
+}
+
 /// Own preparation and traversal of one provider, not a materialized value tree.
 /// A stream supports forward rows and re-encoding its most recent row only.
 /// No raw view or borrowed slot may survive a callback through `visitor`.
@@ -233,6 +254,16 @@ pub(crate) trait PreparedSource<'py> {
 
     /// Return the prepared logical shape without per-value Python metadata work.
     fn shape(&self) -> Shape;
+
+    /// Let an already projected nested vector select its text reader once.
+    fn write_projected_text_vector(
+        &self,
+        _output: &mut Vec<u8>,
+        _context: &Context,
+        _visitor: &mut dyn CellWriter,
+    ) -> Option<PyResult<()>> {
+        None
+    }
 
     /// Acquire complete name facts only when the caller needs them. Anonymous
     /// matrices return false; a named table can prepare its stable schema once.

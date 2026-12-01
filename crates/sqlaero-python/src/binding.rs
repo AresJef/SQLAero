@@ -2402,18 +2402,17 @@ impl Visit<'_> {
         match source.shape() {
             Shape::Scalar => source.write_cell(0, 0, output, &context, self.budget, self),
             Shape::Vector { length } => {
-                writer::append(output, b"(", self.context.limit)
-                    .map_err(|e| errors::wire(py, e))?;
-                for index in 0..length {
-                    if index != 0 {
-                        writer::append(output, b",", self.context.limit)
-                            .map_err(|e| errors::wire(py, e))?;
-                    }
-                    self.push_index(py, index)?;
-                    source.write_cell(index, 0, output, &context, self.budget, self)?;
-                    self.pop_index();
-                }
-                writer::append(output, b")", self.context.limit).map_err(|e| errors::wire(py, e))
+                let budget = self.budget;
+                source::write_text_vector(
+                    py,
+                    length,
+                    output,
+                    &context,
+                    self,
+                    |index, output, visitor| {
+                        source.write_cell(index, 0, output, &context, budget, visitor)
+                    },
+                )
             }
             Shape::Record { fields } => self.native_row(source, 0, fields, output),
             Shape::Tensor { .. } => Err(tensor_error(py)),
@@ -2507,11 +2506,21 @@ impl CellWriter for Visit<'_> {
         output: &mut Vec<u8>,
     ) -> PyResult<FragmentRole> {
         let py = source.owner().py();
-        let container = source.shape() != Shape::Scalar;
+        let shape = source.shape();
+        let container = shape != Shape::Scalar;
         if container {
             self.enter_native(py)?;
         }
-        let result = self.native_value(source, output);
+        let context = self.context;
+        let projected = if matches!(shape, Shape::Vector { .. }) {
+            source.write_projected_text_vector(output, &context, self)
+        } else {
+            None
+        };
+        let result = match projected {
+            Some(result) => result,
+            None => self.native_value(source, output),
+        };
         if container {
             self.leave_native();
         }
