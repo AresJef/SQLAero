@@ -304,25 +304,30 @@ impl<'py> IterSequence<'py> {
     ) -> PyResult<&Bound<'py, PyAny>> {
         let py = self.owner.py();
         let state = self.state.get_mut();
-        budget.checkpoint(py)?;
-        let iterator = state.iterator.as_mut().ok_or_else(|| {
-            errors::builtin_message::<PyRuntimeError>(py, "container acquisition was re-entered")
+        callback(py, Some(budget), || {
+            let iterator = state.iterator.as_mut().ok_or_else(|| {
+                errors::builtin_message::<PyRuntimeError>(
+                    py,
+                    "container acquisition was re-entered",
+                )
+            })?;
+            let observed = iterator.next().transpose()?.ok_or_else(|| {
+                errors::builtin_message::<PyRuntimeError>(
+                    py,
+                    "input container changed length during escape",
+                )
+            })?;
+            let next = if matches!(self.mode, IteratorMode::ItemValue) {
+                observed.cast::<PyTuple>()?.get_item(1)?
+            } else {
+                observed
+            };
+            state.consumed += 1;
+            // The old value can run a finalizer. Retain the newly acquired
+            // value and its source until after this state transition.
+            drop(state.current.replace(next));
+            Ok(())
         })?;
-        let observed = iterator.next().transpose()?.ok_or_else(|| {
-            errors::builtin_message::<PyRuntimeError>(
-                py,
-                "input container changed length during escape",
-            )
-        })?;
-        let next = if matches!(self.mode, IteratorMode::ItemValue) {
-            observed.cast::<PyTuple>()?.get_item(1)?
-        } else {
-            observed
-        };
-        state.consumed += 1;
-        // Recheck after releasing the previous item, whose finalizer can run Python.
-        drop(state.current.replace(next));
-        budget.checkpoint(py)?;
         state.current.as_ref().ok_or_else(|| {
             errors::builtin_message::<PyIndexError>(py, "current container item is unavailable")
         })
