@@ -1701,7 +1701,7 @@ impl<'r, 'py> Row<'r, 'py> {
             visit.enter(py, row.identity())?;
         }
         // The retained exact tuple keeps its slots alive across callbacks.
-        let tuple_items = if BORROW_TUPLE {
+        let mut tuple_items = if BORROW_TUPLE {
             let Some(Sequence::Tuple(tuple)) = row else {
                 return Err(errors::client(
                     py,
@@ -1712,7 +1712,8 @@ impl<'r, 'py> Row<'r, 'py> {
             tuple.as_slice()
         } else {
             &[]
-        };
+        }
+        .iter();
         let mut native = match &mut self.input {
             RowInput::Native(native) => Some(native),
             _ => None,
@@ -1743,7 +1744,13 @@ impl<'r, 'py> Row<'r, 'py> {
             }
             let owned_source;
             let source = if BORROW_TUPLE {
-                &tuple_items[index]
+                tuple_items.next().ok_or_else(|| {
+                    errors::client(
+                        py,
+                        ClientErrorCode::InternalState,
+                        "borrowed tuple slots ended before binding finished",
+                    )
+                })?
             } else {
                 owned_source = if let Some(row) = row {
                     row.row_item(index, Some(budget)).inspect_err(|error| {
