@@ -164,7 +164,7 @@ impl NativeCall {
             // per-value Python SQL strings. IN and INOUT occupy different
             // final requests, so their combined capture may exceed one packet.
             input::check(py, budget)?;
-            row.walk::<false>(
+            row.walk::<false, false>(
                 types,
                 &Context {
                     limit: context.limit.saturating_mul(2),
