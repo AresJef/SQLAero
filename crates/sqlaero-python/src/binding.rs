@@ -1777,7 +1777,7 @@ impl<'r, 'py> Row<'r, 'py> {
                     result
                 } else {
                     visit
-                        .native_value(native.source.source(), shape, output)
+                        .native_value(native.source.source(), output)
                         .map(|()| FragmentRole::Row)
                 }
             } else if let Some(sequence) = sequence.as_ref().filter(|_| !self.itemize) {
@@ -2363,8 +2363,7 @@ impl Visit<'_> {
             let Some(mut source) = mysql_source(value, self.types, self.budget)? else {
                 return Err(crate::input::unsupported(value));
             };
-            let shape = source.shape();
-            let container = shape != Shape::Scalar;
+            let container = source.shape() != Shape::Scalar;
             if container {
                 self.allow_row(py, operand)?;
             } else if operand == Some(Role::Row) {
@@ -2372,7 +2371,7 @@ impl Visit<'_> {
             }
             self.enter_source(py, value.as_ptr() as usize, container)?;
             let result = if container {
-                self.native_value(source.as_mut(), shape, output)
+                self.native_value(source.as_mut(), output)
                     .map(|()| FragmentRole::Row)
             } else {
                 let previous = std::mem::replace(&mut self.provider_operand, operand);
@@ -2396,12 +2395,11 @@ impl Visit<'_> {
     fn native_value<'py>(
         &mut self,
         source: &mut dyn PreparedSource<'py>,
-        shape: Shape,
         output: &mut Vec<u8>,
     ) -> PyResult<()> {
         let py = source.owner().py();
         let context = self.context;
-        match shape {
+        match source.shape() {
             Shape::Scalar => source.write_cell(0, 0, output, &context, self.budget, self),
             Shape::Vector { length } => {
                 let budget = self.budget;
@@ -2521,7 +2519,7 @@ impl CellWriter for Visit<'_> {
         };
         let result = match projected {
             Some(result) => result,
-            None => self.native_value(source, shape, output),
+            None => self.native_value(source, output),
         };
         if container {
             self.leave_native();
