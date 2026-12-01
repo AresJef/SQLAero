@@ -1116,7 +1116,7 @@ impl<'r, 'py> Row<'r, 'py> {
         let ProjectionScratch { encoded, values } = scratch;
         let mut single = None;
         check(py, budget)?;
-        self.walk::<false, false>(
+        self.walk::<false>(
             types,
             context,
             budget,
@@ -1509,48 +1509,72 @@ impl<'r, 'py> Row<'r, 'py> {
                 template.append_range_until_slot(&range, cursor, output, context.limit)
             }
         };
-        let before_slot = |_: usize, output: &mut Vec<u8>| {
-            if append(&mut cursor, output)
-                .map_err(|error| errors::wire(py, error))?
-                .is_none()
-            {
-                return Err(errors::client(
-                    py,
-                    ClientErrorCode::ParameterCount,
-                    "binding position is unavailable",
-                ));
+        #[cfg(not(Py_GIL_DISABLED))]
+        let walked = self.walk::<TRACK_ROLE>(
+            types,
+            context,
+            budget,
+            output,
+            Some(template),
+            conversions,
+            |_, output| {
+                if append(&mut cursor, output)
+                    .map_err(|error| errors::wire(py, error))?
+                    .is_none()
+                {
+                    return Err(errors::client(
+                        py,
+                        ClientErrorCode::ParameterCount,
+                        "binding position is unavailable",
+                    ));
+                }
+                Ok(false)
+            },
+            |_, _, _| Ok(()),
+        )?;
+        #[cfg(Py_GIL_DISABLED)]
+        let walked = {
+            let before_slot = |_: usize, output: &mut Vec<u8>| {
+                if append(&mut cursor, output)
+                    .map_err(|error| errors::wire(py, error))?
+                    .is_none()
+                {
+                    return Err(errors::client(
+                        py,
+                        ClientErrorCode::ParameterCount,
+                        "binding position is unavailable",
+                    ));
+                }
+                Ok(false)
+            };
+            let after_slot = |_: usize, _: &mut Vec<u8>, _: FragmentRole| Ok(());
+            let borrow_tuple = FULL_TEMPLATE
+                && self.itemize
+                && matches!(&self.input, RowInput::Sequence(row)
+                    if matches!(row.sequence(), Sequence::Tuple(_)));
+            if borrow_tuple {
+                self.walk_with_slots::<TRACK_ROLE, true>(
+                    types,
+                    context,
+                    budget,
+                    output,
+                    Some(template),
+                    conversions,
+                    before_slot,
+                    after_slot,
+                )
+            } else {
+                self.walk_with_slots::<TRACK_ROLE, false>(
+                    types,
+                    context,
+                    budget,
+                    output,
+                    Some(template),
+                    conversions,
+                    before_slot,
+                    after_slot,
+                )
             }
-            Ok(false)
-        };
-        let after_slot = |_: usize, _: &mut Vec<u8>, _: FragmentRole| Ok(());
-        // Free-threaded builds benefit most from avoiding per-slot refcounts.
-        let borrow_tuple = cfg!(Py_GIL_DISABLED)
-            && FULL_TEMPLATE
-            && self.itemize
-            && matches!(&self.input, RowInput::Sequence(row)
-                if matches!(row.sequence(), Sequence::Tuple(_)));
-        let walked = if borrow_tuple {
-            self.walk::<TRACK_ROLE, true>(
-                types,
-                context,
-                budget,
-                output,
-                Some(template),
-                conversions,
-                before_slot,
-                after_slot,
-            )
-        } else {
-            self.walk::<TRACK_ROLE, false>(
-                types,
-                context,
-                budget,
-                output,
-                Some(template),
-                conversions,
-                before_slot,
-                after_slot,
-            )
         }?;
         if append(&mut cursor, output)
             .map_err(|error| errors::wire(py, error))?
@@ -1587,7 +1611,79 @@ impl<'r, 'py> Row<'r, 'py> {
         clippy::too_many_arguments,
         reason = "One traversal shares projection, text and CALL framing; the optional template supplies per-slot facts without another visitor or allocation."
     )]
-    fn walk<const TRACK_ROLE: bool, const BORROW_TUPLE: bool>(
+    #[cfg(not(Py_GIL_DISABLED))]
+    fn walk<const TRACK_ROLE: bool>(
+        self,
+        types: &ScalarTypes,
+        context: &Context,
+        budget: &dyn Checkpoint,
+        output: &mut Vec<u8>,
+        template: Option<&Template>,
+        conversions: Option<&mut Conversions>,
+        before: impl FnMut(usize, &mut Vec<u8>) -> PyResult<bool>,
+        after: impl FnMut(usize, &mut Vec<u8>, FragmentRole) -> PyResult<()>,
+    ) -> PyResult<Walked> {
+        // Completed template facts are immutable during this traversal. Keep
+        // the common base context without refining it again for every value.
+        if context.utc_confirmed && template.is_some_and(Template::has_utc_overrides) {
+            self.walk_context::<TRACK_ROLE, true>(
+                types,
+                context,
+                budget,
+                output,
+                template,
+                conversions,
+                before,
+                after,
+            )
+        } else {
+            self.walk_context::<TRACK_ROLE, false>(
+                types,
+                context,
+                budget,
+                output,
+                template,
+                conversions,
+                before,
+                after,
+            )
+        }
+    }
+
+    #[cfg(Py_GIL_DISABLED)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Projection and CALL share the owned slot traversal."
+    )]
+    fn walk<const TRACK_ROLE: bool>(
+        self,
+        types: &ScalarTypes,
+        context: &Context,
+        budget: &dyn Checkpoint,
+        output: &mut Vec<u8>,
+        template: Option<&Template>,
+        conversions: Option<&mut Conversions>,
+        before: impl FnMut(usize, &mut Vec<u8>) -> PyResult<bool>,
+        after: impl FnMut(usize, &mut Vec<u8>, FragmentRole) -> PyResult<()>,
+    ) -> PyResult<Walked> {
+        self.walk_with_slots::<TRACK_ROLE, false>(
+            types,
+            context,
+            budget,
+            output,
+            template,
+            conversions,
+            before,
+            after,
+        )
+    }
+
+    #[cfg(Py_GIL_DISABLED)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "One traversal shares projection, text and CALL framing; the optional template supplies per-slot facts without another visitor or allocation."
+    )]
+    fn walk_with_slots<const TRACK_ROLE: bool, const BORROW_TUPLE: bool>(
         self,
         types: &ScalarTypes,
         context: &Context,
@@ -1629,7 +1725,11 @@ impl<'r, 'py> Row<'r, 'py> {
         clippy::too_many_arguments,
         reason = "One traversal retains framing and diagnostics while its immutable UTC policy is selected once."
     )]
-    fn walk_context<const TRACK_ROLE: bool, const REFINE_UTC: bool, const BORROW_TUPLE: bool>(
+    fn walk_context<
+        const TRACK_ROLE: bool,
+        const REFINE_UTC: bool,
+        #[cfg(Py_GIL_DISABLED)] const BORROW_TUPLE: bool,
+    >(
         mut self,
         types: &ScalarTypes,
         context: &Context,
@@ -1703,6 +1803,7 @@ impl<'r, 'py> Row<'r, 'py> {
             visit.enter(py, row.identity())?;
         }
         // The retained exact tuple keeps its slots alive across callbacks.
+        #[cfg(Py_GIL_DISABLED)]
         let mut tuple_items = if BORROW_TUPLE {
             let Some(Sequence::Tuple(tuple)) = row else {
                 return Err(errors::client(
@@ -1744,7 +1845,26 @@ impl<'r, 'py> Row<'r, 'py> {
             if REFINE_UTC {
                 visit.context = effective;
             }
+            #[cfg(not(Py_GIL_DISABLED))]
+            let source = if let Some(row) = row {
+                row.row_item(index, Some(budget)).inspect_err(|error| {
+                    errors::note_format(
+                        py,
+                        error,
+                        format_args!(
+                            "while binding {}[{index}]; current request was not sent",
+                            path_text(&visit.path)
+                        ),
+                    );
+                })?
+            } else {
+                self.value.clone()
+            };
+            #[cfg(not(Py_GIL_DISABLED))]
+            let source = &source;
+            #[cfg(Py_GIL_DISABLED)]
             let owned_source;
+            #[cfg(Py_GIL_DISABLED)]
             let source = if BORROW_TUPLE {
                 tuple_items.next().ok_or_else(|| {
                     errors::client(
