@@ -1523,7 +1523,9 @@ impl<'r, 'py> Row<'r, 'py> {
             Ok(false)
         };
         let after_slot = |_: usize, _: &mut Vec<u8>, _: FragmentRole| Ok(());
-        let borrow_tuple = FULL_TEMPLATE
+        // Free-threaded builds benefit most from avoiding per-slot refcounts.
+        let borrow_tuple = cfg!(Py_GIL_DISABLED)
+            && FULL_TEMPLATE
             && self.itemize
             && matches!(&self.input, RowInput::Sequence(row)
                 if matches!(row.sequence(), Sequence::Tuple(_)));
