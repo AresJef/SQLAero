@@ -826,6 +826,34 @@ impl Compiler {
     /// Percent and question mark bytes remain exactly as supplied.
     #[must_use]
     pub fn for_fragment(source: Vec<u8>, context: &super::Context) -> Self {
+        Self::fragment_at(source, 0, context)
+    }
+
+    /// Temporarily own an existing request and validate only its newly encoded suffix.
+    /// The suffix is interpreted independently from the preceding request bytes.
+    ///
+    /// # Errors
+    /// Returns a malformed request error if the suffix starts beyond the source.
+    pub fn for_fragment_suffix(
+        source: &mut Vec<u8>,
+        start: usize,
+        context: &super::Context,
+    ) -> Result<Self, WireError> {
+        if start > source.len() {
+            return Err(WireError::Malformed(
+                "SQL fragment lies outside the request",
+            ));
+        }
+        Ok(Self::fragment_at(std::mem::take(source), start, context))
+    }
+
+    /// Return the owned source after an incomplete or failed proof.
+    #[must_use]
+    pub fn into_source(self) -> Vec<u8> {
+        self.source
+    }
+
+    fn fragment_at(source: Vec<u8>, start: usize, context: &super::Context) -> Self {
         let mut compiler = Self::new(
             source,
             context.codec,
@@ -834,6 +862,8 @@ impl Compiler {
         );
         compiler.binding = false;
         compiler.context.enabled = false;
+        compiler.position = start;
+        compiler.copied = start;
         compiler.fragment = Some(Fragment::default());
         compiler
     }
@@ -1471,7 +1501,13 @@ impl Compiler {
             .min(self.source.len() - position)
     }
     fn source_position(&self, byte: usize) -> Result<usize, WireError> {
-        source_position(&self.source, self.codec, byte)
+        // Fragment mode does not edit or bind; copied remains the suffix start.
+        let start = if self.fragment.is_some() {
+            self.copied
+        } else {
+            0
+        };
+        source_position(&self.source[start..], self.codec, byte - start)
     }
     fn edit(&mut self, position: usize, value: bool) -> Result<(), WireError> {
         self.pieces.try_reserve(2)?;
@@ -1502,6 +1538,36 @@ mod tests {
     fn codec() -> Codec {
         Codec::new(crate::charset::resolve(None, None).unwrap().charset)
     }
+
+    #[test]
+    fn fragment_suffix_is_checked_independently_at_fragment_character_offsets() {
+        let context = crate::bind::Context {
+            codec: codec(),
+            no_backslash_escapes: false,
+            ansi_quotes: false,
+            utc_confirmed: false,
+            limit: 1024,
+        };
+        let prefix = "SELECT '前";
+        let source = format!("{prefix}ABS(7)").into_bytes();
+        let mut request = source.clone();
+        let mut valid =
+            Compiler::for_fragment_suffix(&mut request, prefix.len(), &context).unwrap();
+        let verified = valid.advance().unwrap().unwrap();
+        assert!(verified.fragment_is_scalar());
+        assert_eq!(verified.into_source(), source);
+
+        let malformed = format!("{prefix}é;").into_bytes();
+        let mut request = malformed.clone();
+        let mut invalid =
+            Compiler::for_fragment_suffix(&mut request, prefix.len(), &context).unwrap();
+        assert!(matches!(
+            invalid.advance(),
+            Err(TemplateError::Fragment { offset: 1, .. })
+        ));
+        assert_eq!(invalid.into_source(), malformed);
+    }
+
     #[test]
     fn active_positions_percent_and_protected_regions_are_distinct() {
         let source = b"SELECT '%s',\"%s\",`%s`,%%s,%%%s /* %s */ -- %s\n,%s".to_vec();

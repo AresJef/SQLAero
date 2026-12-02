@@ -9,7 +9,6 @@ use pyo3::types::PyString;
 use sqlaero_core::bind::{
     Context,
     template::{Compiler, SpliceBoundary},
-    writer,
 };
 use sqlaero_core::error::ClientErrorCode;
 use std::cell::Cell;
@@ -203,33 +202,39 @@ pub(crate) fn write(
     budget: &dyn Checkpoint,
 ) -> PyResult<bool> {
     let py = source.py();
-    let mut fragment = Vec::new();
-    super::text(
-        source,
-        &mut fragment,
-        &Context {
-            limit: context.limit.saturating_sub(output.len()),
-            ..*context
-        },
-        false,
-        Some(budget),
-    )?;
-    let mut compiler = Compiler::for_fragment(fragment, context);
+    let start = output.len();
+    if let Err(error) = super::text(source, output, context, false, Some(budget)) {
+        output.truncate(start);
+        return Err(error);
+    }
+    let mut compiler = Compiler::for_fragment_suffix(output, start, context)
+        .map_err(|error| errors::wire(py, error))?;
     let verified = loop {
-        let step = py
-            .detach(|| compiler.advance())
-            .map_err(|error| crate::binding::template_error(py, error))?;
-        super::check(py, budget)?;
-        if let Some(verified) = step {
-            break verified;
+        match py.detach(|| compiler.advance()) {
+            Ok(Some(verified)) => break Ok(verified),
+            Ok(None) => {
+                if let Err(error) = super::check(py, budget) {
+                    break Err(error);
+                }
+            }
+            Err(error) => break Err(crate::binding::template_error(py, error)),
         }
     };
-    let scalar = verified.fragment_is_scalar();
-    for chunk in verified.into_source().chunks(super::WORK_BYTES) {
-        super::check(py, budget)?;
-        writer::append(output, chunk, context.limit).map_err(|error| errors::wire(py, error))?;
+    let result = match verified {
+        Ok(verified) => {
+            let scalar = verified.fragment_is_scalar();
+            *output = verified.into_source();
+            super::check(py, budget).map(|()| scalar)
+        }
+        Err(error) => {
+            *output = compiler.into_source();
+            Err(error)
+        }
+    };
+    if result.is_err() {
+        output.truncate(start);
     }
-    Ok(scalar)
+    result
 }
 
 pub(crate) fn boundary(
