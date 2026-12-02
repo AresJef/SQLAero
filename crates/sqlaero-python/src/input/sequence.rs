@@ -446,6 +446,14 @@ impl<'py> Sequence<'py> {
     ) -> PyResult<Bound<'py, PyAny>> {
         match self {
             Self::List(value) => value.get_item(index),
+            // The attached tuple still owns the immutable slots. Keep the
+            // normal PyO3 read for its original out-of-range exception.
+            #[cfg(Py_GIL_DISABLED)]
+            Self::Tuple(value) => match value.as_slice().get(index) {
+                Some(item) => Ok(item.clone()),
+                None => value.get_item(index),
+            },
+            #[cfg(not(Py_GIL_DISABLED))]
             Self::Tuple(value) => value.get_item(index),
             Self::Iterator(_) => self.get(index, budget),
         }
