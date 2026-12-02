@@ -1,12 +1,12 @@
 //! Context-dependent syntax, compatibility functions, and session operations.
 
 use super::calls::{fixed_calls, sequence_snapshot, variadic_calls};
-use super::{Kind, SqlFunction, keyword};
+use super::{Kind, SqlFunction, is_literal, keyword};
 use crate::errors;
 use crate::input::sql_type;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyBytes, PyFloat, PyInt, PyString, PyTuple};
+use pyo3::types::{PyString, PyTuple};
 use smallvec::SmallVec;
 use sqlaero_core::bind::{
     sql_func::{Form, Part, Role},
@@ -167,13 +167,7 @@ impl NameConst {
             Part::Syntax(")"),
         ]);
         let py = name.py();
-        if !(value.is_none()
-            || value.is_exact_instance_of::<PyString>()
-            || value.is_exact_instance_of::<PyBytes>()
-            || value.is_exact_instance_of::<PyInt>()
-            || value.is_exact_instance_of::<PyFloat>()
-            || value.is_exact_instance_of::<PyBool>())
-        {
+        if !is_literal(&value, true) {
             return Err(errors::builtin_message::<PyTypeError>(
                 py,
                 "NAME_CONST value must be a string, bytes, number, boolean or None literal",

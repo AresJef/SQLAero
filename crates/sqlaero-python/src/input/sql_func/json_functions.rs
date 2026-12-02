@@ -1,13 +1,13 @@
 //! JSON document expressions, paired arguments, and literal-only clauses.
 
 use super::calls::{fixed_calls, optional_calls, prefix_arguments, variadic_calls};
-use super::{Kind, SqlFunction};
+use super::{Kind, SqlFunction, is_literal};
 use crate::config::Argument;
 use crate::errors;
 use crate::input::sql_type;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyFloat, PyInt, PyString, PyTuple};
+use pyo3::types::{PyString, PyTuple};
 use smallvec::SmallVec;
 use sqlaero_core::bind::{
     sql_func::{Form, Part, Role},
@@ -193,14 +193,6 @@ impl JsonSearch {
     }
 }
 
-fn literal_default(value: &Bound<'_, PyAny>) -> bool {
-    value.is_none()
-        || value.is_exact_instance_of::<PyString>()
-        || value.is_exact_instance_of::<PyInt>()
-        || value.is_exact_instance_of::<PyFloat>()
-        || value.is_exact_instance_of::<PyBool>()
-}
-
 fn append_policy<'py>(
     policy: Bound<'py, PyAny>,
     parameter: &str,
@@ -233,7 +225,7 @@ fn append_policy<'py>(
         let key = pair.get_item(0)?;
         let value = pair.get_item(1)?;
         let key = key.cast_exact::<PyString>().map_err(|_| invalid())?;
-        if !key.to_str()?.eq_ignore_ascii_case("default") || !literal_default(&value) {
+        if !key.to_str()?.eq_ignore_ascii_case("default") || !is_literal(&value, false) {
             return Err(invalid());
         }
         parts.push(Part::Syntax(" DEFAULT "));

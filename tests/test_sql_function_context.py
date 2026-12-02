@@ -35,6 +35,36 @@ def test_contextual_functions_reject_invalid_roles() -> None:
 
 
 @requires_mysql
+def test_literal_only_positions_read_builtin_subclass_values(connection: Connection) -> None:
+    class StoredInt(int):
+        def __int__(self) -> int:
+            pytest.fail("A literal must not call __int__")
+
+        def __index__(self) -> int:
+            pytest.fail("A literal must not call __index__")
+
+    class StoredText(str):
+        def __str__(self) -> str:
+            pytest.fail("A literal must not call __str__")
+
+    with connection.cursor() as cursor:
+        for source, expected in ((StoredInt(7), 7), (StoredText("O'Neill"), "O'Neill")):
+            named = sqlfunc.NAME_CONST(StoredText("label"), source)
+            cursor.execute("SELECT %s", named)
+            assert cursor.fetchone() == (expected,)
+            assert cursor.description is not None and cursor.description[0][0] == "label"
+
+            fallback = sqlfunc.JSON_VALUE(JSON({}), "$.missing", on_empty=("default", source))
+            cursor.execute("SELECT %s", fallback)
+            assert cursor.fetchone() == (str(expected),)
+
+    scalar_bytes = connection.escape(b"abc")
+    assert connection.escape(sqlfunc.NAME_CONST("payload", b"abc")) == f"NAME_CONST('payload',{scalar_bytes})"
+    with pytest.raises(TypeError, match="on_empty.*literal"):
+        sqlfunc.JSON_VALUE(JSON({}), "$.missing", on_empty=("default", b"abc"))  # type: ignore[arg-type]
+
+
+@requires_mysql
 def test_context_bound_queries(connection: Connection) -> None:
     with connection.cursor() as cursor:
         cursor.execute("CREATE TEMPORARY TABLE sqlaero_upsert (id INT PRIMARY KEY, price INT DEFAULT 5)")

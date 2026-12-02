@@ -5,7 +5,7 @@ use crate::errors;
 use pyo3::class::gc::{PyTraverseError, PyVisit};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyString, PyTuple};
+use pyo3::types::{PyBytes, PyFloat, PyInt, PyString, PyTuple};
 use sqlaero_core::bind::sql_func::{self, Form, Keyword, Part, Role};
 use sqlaero_core::bind::sql_intv::EXTRACT_UNITS;
 
@@ -21,6 +21,15 @@ mod spatial;
 mod strings;
 mod temporal;
 mod window;
+
+/// Match the native literal families without invoking conversion hooks.
+fn is_literal(value: &Bound<'_, PyAny>, allow_bytes: bool) -> bool {
+    value.is_none()
+        || value.is_instance_of::<PyString>()
+        || value.is_instance_of::<PyInt>()
+        || value.is_instance_of::<PyFloat>()
+        || (allow_bytes && value.is_instance_of::<PyBytes>())
+}
 
 /// The base has no Python constructor or public module export. Concrete
 /// classes are final and initialize the recipe through their own constructors.
