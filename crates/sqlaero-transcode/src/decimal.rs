@@ -389,12 +389,13 @@ impl<'a> Render<'a> {
                 Segment::Digits { length, .. } | Segment::Zeros(length) => length,
                 Segment::Exponent => self.suffix_len,
             };
-            if self.offset == length {
+            let available = length - self.offset;
+            if available == 0 {
                 self.segment += 1;
                 self.offset = 0;
                 continue;
             }
-            let n = (length - self.offset).min(output.len() - written);
+            let n = available.min(output.len() - written);
             let target = &mut output[written..written + n];
             match segment {
                 Segment::Text(text) => target.copy_from_slice(&text[self.offset..self.offset + n]),
@@ -405,8 +406,13 @@ impl<'a> Render<'a> {
                 }
                 Segment::Empty => unreachable!("zero-length segments advance before copying"),
             }
-            self.offset += n;
             written += n;
+            if n == available {
+                self.segment += 1;
+                self.offset = 0;
+            } else {
+                self.offset += n;
+            }
         }
         written
     }
