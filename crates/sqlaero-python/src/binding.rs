@@ -944,7 +944,9 @@ impl<'py> Rows<'py> {
         };
         let input = if let Some(sequence) = sequence {
             RowInput::Sequence(sequence)
-        } else if !self.empty && !self.structured_root {
+        } else if self.structured_root {
+            RowInput::StructuredRoot
+        } else if !self.empty {
             match mysql_source(&value, types, budget)? {
                 Some(source) => RowInput::Native(NativeRow {
                     source: SourceRef::Owned(source),
@@ -1035,6 +1037,7 @@ struct TextOutput<'a> {
 /// A row has one prepared strategy; ordinary scalars need neither provider.
 enum RowInput<'r, 'py> {
     Scalar,
+    StructuredRoot,
     Sequence(SequenceRef<'r, 'py>),
     Native(NativeRow<'r, 'py>),
 }
@@ -1084,7 +1087,7 @@ impl<'r, 'py> Row<'r, 'py> {
                 && match &self.input {
                     RowInput::Sequence(_) => true,
                     RowInput::Native(native) => native.source.shape() != Shape::Scalar,
-                    RowInput::Scalar => false,
+                    RowInput::Scalar | RowInput::StructuredRoot => false,
                 })
     }
 
@@ -1173,7 +1176,7 @@ impl<'r, 'py> Row<'r, 'py> {
                 _ => 1,
             },
             RowInput::Sequence(value) => value.sequence().len(),
-            RowInput::Scalar => 1,
+            RowInput::Scalar | RowInput::StructuredRoot => 1,
         }
     }
 
@@ -1656,6 +1659,7 @@ impl<'r, 'py> Row<'r, 'py> {
         if let Some(row) = row {
             visit.enter(py, row.identity())?;
         }
+        let structured_root = matches!(&self.input, RowInput::StructuredRoot);
         let mut native = match &mut self.input {
             RowInput::Native(native) => Some(native),
             _ => None,
@@ -1764,6 +1768,8 @@ impl<'r, 'py> Row<'r, 'py> {
                 visit
                     .sequence(sequence.sequence(), output, None)
                     .map(|()| FragmentRole::Row)
+            } else if structured_root {
+                visit.write_structured_root(&source, output)
             } else {
                 if TRACK_ROLE {
                     visit.value_role(&source, output, row.map(|_| index))
