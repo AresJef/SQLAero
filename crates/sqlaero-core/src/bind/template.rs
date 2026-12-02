@@ -248,7 +248,7 @@ impl Template {
         while let Some(piece) = self.pieces.get(*cursor) {
             *cursor += 1;
             match piece {
-                Piece::Bytes(bytes) => writer::append(output, &self.source[bytes.clone()], limit)?,
+                Piece::Bytes(bytes) => append_fixed(output, &self.source[bytes.clone()], limit)?,
                 Piece::Value(offset) => return Ok(Some(*offset)),
             }
         }
@@ -274,7 +274,7 @@ impl Template {
                     let start = bytes.start.max(range.start);
                     let end = bytes.end.min(range.end);
                     if start < end {
-                        writer::append(output, &self.source[start..end], limit)?;
+                        append_fixed(output, &self.source[start..end], limit)?;
                     }
                 }
                 Piece::Value(offset) if range.contains(offset) => return Ok(Some(*offset)),
@@ -283,6 +283,17 @@ impl Template {
         }
         Ok(None)
     }
+}
+
+#[inline]
+fn append_fixed(output: &mut Vec<u8>, fixed: &[u8], limit: usize) -> Result<(), WireError> {
+    if let [byte] = fixed {
+        writer::reserve(output, 1, limit)?;
+        output.push(*byte);
+    } else {
+        writer::append(output, fixed, limit)?;
+    }
+    Ok(())
 }
 
 /// Bounded native template mapping. The host checks signals/deadlines between
