@@ -1656,6 +1656,8 @@ impl<'r, 'py> Row<'r, 'py> {
         if let Some(row) = row {
             visit.enter(py, row.identity())?;
         }
+        #[cfg(Py_GIL_DISABLED)]
+        let allow_tuple_borrow = template.is_some();
         let mut native = match &mut self.input {
             RowInput::Native(native) => Some(native),
             _ => None,
@@ -1684,8 +1686,20 @@ impl<'r, 'py> Row<'r, 'py> {
             if REFINE_UTC {
                 visit.context = effective;
             }
+            let owned_source;
+            #[cfg(Py_GIL_DISABLED)]
+            let mut retained = None;
             let source = if let Some(row) = row {
-                row.row_item(index, Some(budget)).inspect_err(|error| {
+                #[cfg(Py_GIL_DISABLED)]
+                let item = row.row_item_borrowing_tuple(
+                    index,
+                    Some(budget),
+                    allow_tuple_borrow,
+                    &mut retained,
+                );
+                #[cfg(not(Py_GIL_DISABLED))]
+                let item = row.row_item(index, Some(budget));
+                let item = item.inspect_err(|error| {
                     errors::note_format(
                         py,
                         error,
@@ -1694,9 +1708,19 @@ impl<'r, 'py> Row<'r, 'py> {
                             path_text(&visit.path)
                         ),
                     );
-                })?
+                })?;
+                #[cfg(Py_GIL_DISABLED)]
+                {
+                    item
+                }
+                #[cfg(not(Py_GIL_DISABLED))]
+                {
+                    owned_source = item;
+                    &owned_source
+                }
             } else {
-                self.value.clone()
+                owned_source = self.value.clone();
+                &owned_source
             };
             let out = before(index, output)?;
             if let Some(splices) = &mut visit.splices {
@@ -1719,8 +1743,8 @@ impl<'r, 'py> Row<'r, 'py> {
                     })?;
                     visit.pop_index();
                 } else {
-                    call::require_none(&source, index)?;
-                    visit.native_python(&source, &mut sink, row.map(|_| index))?;
+                    call::require_none(source, index)?;
+                    visit.native_python(source, &mut sink, row.map(|_| index))?;
                 }
                 writer::append(output, b"NULL", context.limit)
                     .map_err(|error| errors::wire(py, error))?;
@@ -1766,10 +1790,10 @@ impl<'r, 'py> Row<'r, 'py> {
                     .map(|()| FragmentRole::Row)
             } else {
                 if TRACK_ROLE {
-                    visit.value_role(&source, output, row.map(|_| index))
+                    visit.value_role(source, output, row.map(|_| index))
                 } else {
                     visit
-                        .value(&source, output, row.map(|_| index))
+                        .value(source, output, row.map(|_| index))
                         .map(|()| FragmentRole::Scalar)
                 }
             };
