@@ -1,6 +1,6 @@
 //! A minimal column reference for SQL expression operands.
 
-use super::control::{Checkpoint, identifier};
+use super::control::{Checkpoint, validated_identifier};
 use crate::errors;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -50,20 +50,11 @@ impl Column {
         context: &Context,
         budget: &dyn Checkpoint,
     ) -> PyResult<()> {
-        for (qualifier, label) in [(&self.database, "database"), (&self.table, "table")] {
-            if let Some(qualifier) = qualifier {
-                identifier(qualifier.bind(py).as_any(), label, output, context, budget)?;
-                writer::append(output, b".", context.limit)
-                    .map_err(|error| errors::wire(py, error))?;
-            }
+        for qualifier in [&self.database, &self.table].into_iter().flatten() {
+            validated_identifier(qualifier.bind(py), output, context, budget)?;
+            writer::append(output, b".", context.limit).map_err(|error| errors::wire(py, error))?;
         }
-        identifier(
-            self.name.bind(py).as_any(),
-            "column name",
-            output,
-            context,
-            budget,
-        )
+        validated_identifier(self.name.bind(py), output, context, budget)
     }
 }
 

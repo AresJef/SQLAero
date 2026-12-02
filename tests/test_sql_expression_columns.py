@@ -4,7 +4,9 @@ from decimal import Decimal
 
 import pytest
 from sqlaero import Column, Connection, sqlfunc
+from sqlaero.errors import InterfaceError, OperationalError
 
+from test_feature_expansion_a_planner import plan
 from test_public_connection import connection as connection, requires_mysql
 
 
@@ -17,6 +19,18 @@ def test_column_checks_components_and_sum_option() -> None:
         Column("price", database="shop")
     with pytest.raises(TypeError, match="distinct"):
         sqlfunc.SUM(Column("price"), distinct=1)  # type: ignore[arg-type]
+
+
+def test_reused_column_is_encoded_and_limited_in_each_request_context() -> None:
+    expression = sqlfunc.SUM(Column("é`total", table="réceipts"))
+    utf8 = "\x03SELECT SUM(`réceipts`.`é``total`)".encode()
+    latin1 = "\x03SELECT SUM(`réceipts`.`é``total`)".encode("latin1")
+    assert plan("SELECT %s", [expression, expression], many=True, change_charset="latin1") == [
+        (utf8, 0, 1, False), (latin1, 1, 2, True),
+    ]
+    assert plan("SELECT %s", expression, limit=len(utf8)) == [(utf8, 0, 1, True)]
+    with pytest.raises(OperationalError):
+        plan("SELECT %s", expression, limit=len(utf8) - 1)
 
 
 @requires_mysql
@@ -35,3 +49,7 @@ def test_column_segments_are_quoted_and_original_strings_remain_data(
         assert cursor.fetchone() == (Decimal("11"),)
         cursor.execute(query, sqlfunc.SUM(Column("price"), distinct=True))
         assert cursor.fetchone() == (Decimal("7"),)
+        expression = sqlfunc.SUM(Column("price"))
+        cursor.close()
+        with pytest.raises(InterfaceError):
+            cursor.mogrify(query, expression)

@@ -167,6 +167,18 @@ pub(crate) fn identifier(
     identifier_write(source, text, output, context, budget)
 }
 
+/// Write a name whose immutable text was validated at construction.
+pub(super) fn validated_identifier(
+    source: &Bound<'_, PyString>,
+    output: &mut Vec<u8>,
+    context: &Context,
+    budget: &dyn Checkpoint,
+) -> PyResult<()> {
+    super::check(source.py(), budget)?;
+    let text = super::unicode(source, context)?;
+    identifier_write(source, text, output, context, budget)
+}
+
 fn identifier_text<'a, 'py>(
     name: &'a Bound<'py, PyAny>,
     name_label: &str,
