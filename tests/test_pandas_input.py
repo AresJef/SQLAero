@@ -7,7 +7,7 @@ import subprocess
 import sys
 from typing import Any, Never, cast
 
-from sqlaero import _sqlaero
+from sqlaero import _sqlaero, json_dumps
 from sqlaero._sqlaero import DataError, ProgrammingError
 
 pd = pytest.importorskip("pandas")
@@ -509,6 +509,26 @@ def test_pandas_dataframe_column_preparation_preserves_positional_access() -> No
     assert type(custom_storage.columns.array) is PositionalStringArray
     for frame in (standard, custom, custom_storage):
         assert _sqlaero._bind_sql("SELECT %s,%s", frame) == [b"\x03SELECT 1,2", b"\x03SELECT 3,4"]
+
+
+@pytest.mark.parametrize("labels", ["plain", "duplicate", "hash_override"])
+def test_pandas_python_string_columns_keep_positional_access(labels: str) -> None:
+    class UnhashableLabel(str):
+        def __hash__(self) -> Never:
+            raise AssertionError("Column access must not hash a string subclass")
+
+    first = UnhashableLabel("left") if labels == "hash_override" else "left"
+    second = "left" if labels == "duplicate" else "right"
+    columns = pd.Index(pd.array([first, second], dtype=pd.StringDtype(storage="python")))
+    if labels == "hash_override":
+        assert columns[0] is first
+    frame = pd.DataFrame([[7, 8]], columns=columns)
+    assert _sqlaero._bind_sql("SELECT %s,%s", frame) == [b"\x03SELECT 7,8"]
+    if labels == "duplicate":
+        with pytest.raises(ValueError):
+            json_dumps(frame)
+    else:
+        assert json_dumps(frame) == b'[{"left":7,"right":8}]'
 
 
 def test_pandas_dataframe_mixed_extension_storage_uses_one_row_order() -> None:

@@ -217,6 +217,19 @@ jobs:
         if: matrix.python.runtime == '3.13' && runner.os != 'Linux'
         timeout-minutes: 3
         run: python tools/benchmark.py smoke --seconds 180 --output validation-evidence
+      - name: Verify positional columns with Pandas 2.2.3
+        if: matrix.platform.name == 'macos-arm64' && matrix.python.runtime == '3.12' && !inputs.packaging_only
+        run: |
+          set -euo pipefail
+          python -m venv .pandas-compat
+          .pandas-compat/bin/python -m pip install --only-binary=:all: --report validation-evidence/pandas223-pip.json \
+            numpy==2.3.5 pandas==2.2.3 pytest==9.1.1
+          .pandas-compat/bin/python -m pip install --no-deps dist/*.whl
+          .pandas-compat/bin/python tools/release_artifacts.py identity --kind original \
+            --wheel dist/*.whl --sdist source-dist/*.tar.gz --output validation-evidence/pandas223-wheel.json
+          .pandas-compat/bin/python -m pytest -q -rA tests/test_pandas_input.py \
+            -k test_pandas_python_string_columns_keep_positional_access \
+            --junitxml=validation-evidence/pandas223-tests.xml
       - name: Unpack the exact independent sdist source
         if: runner.os != 'Linux'
         run: |

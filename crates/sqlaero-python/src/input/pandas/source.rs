@@ -330,9 +330,9 @@ impl SourceTypes {
         columns
             .try_reserve_exact(count)
             .map_err(|_| errors::memory_error(py))?;
-        // Public items() also visits labels. Use the provider's standard
-        // label storage so positional reads avoid custom iterator and
-        // equality code on arbitrary label objects.
+        // Some Pandas releases use label lookup inside items(). Python-backed
+        // strings can retain str subclasses, so read those columns by position.
+        // Arrow-backed labels and exact RangeIndex cannot retain such objects.
         let use_items = {
             let labels = errors::attribute(value, c"columns")?;
             let label_type = labels.get_type();
@@ -344,9 +344,7 @@ impl SourceTypes {
                     && {
                         let storage = errors::attribute(&labels, c"array")?;
                         let typ = storage.get_type();
-                        self.arrays[PYTHON_STRING_ARRAY..=ARROW_STRING_ARRAY]
-                            .iter()
-                            .any(|array| typ.is(array.bind(py)))
+                        typ.is(self.arrays[ARROW_STRING_ARRAY].bind(py))
                     })
         };
         let mut selector = if use_items {
