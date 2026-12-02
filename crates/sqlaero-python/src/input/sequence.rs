@@ -51,10 +51,8 @@ pub(super) fn is_known_row(value: &Bound<'_, PyAny>) -> PyResult<bool> {
                 .dict()
                 .get_item(PyString::from_bytes(py, b"_scalar_types")?)?
                 .ok_or_else(|| missing_scalar_registry(py))?;
-            Ok(!is_struct_time(
-                value,
-                &registry.extract::<PyRef<'_, ScalarTypes>>()?,
-            ))
+            let types = registry.extract::<PyRef<'_, ScalarTypes>>()?;
+            Ok(!is_struct_time(value, &types))
         }
         Some(_) => Ok(true),
     }
