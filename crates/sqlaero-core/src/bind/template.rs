@@ -245,10 +245,40 @@ impl Template {
         output: &mut Vec<u8>,
         limit: usize,
     ) -> Result<Option<usize>, WireError> {
+        self.append_slot::<false>(cursor, output, limit)
+    }
+
+    /// Append through the next slot using a direct write for one-byte pieces.
+    ///
+    /// # Errors
+    /// Returns a request-bound or allocation failure.
+    pub fn append_until_slot_with_single_byte(
+        &self,
+        cursor: &mut usize,
+        output: &mut Vec<u8>,
+        limit: usize,
+    ) -> Result<Option<usize>, WireError> {
+        self.append_slot::<true>(cursor, output, limit)
+    }
+
+    fn append_slot<const SINGLE_BYTE: bool>(
+        &self,
+        cursor: &mut usize,
+        output: &mut Vec<u8>,
+        limit: usize,
+    ) -> Result<Option<usize>, WireError> {
         while let Some(piece) = self.pieces.get(*cursor) {
             *cursor += 1;
             match piece {
-                Piece::Bytes(bytes) => writer::append(output, &self.source[bytes.clone()], limit)?,
+                Piece::Bytes(bytes) => {
+                    let fixed = &self.source[bytes.clone()];
+                    if SINGLE_BYTE && let [byte] = fixed {
+                        writer::reserve(output, 1, limit)?;
+                        output.push(*byte);
+                    } else {
+                        writer::append(output, fixed, limit)?;
+                    }
+                }
                 Piece::Value(offset) => return Ok(Some(*offset)),
             }
         }

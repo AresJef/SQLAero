@@ -1479,7 +1479,14 @@ impl<'r, 'py> Row<'r, 'py> {
         let mut cursor = 0;
         let append = |cursor: &mut usize, output: &mut Vec<u8>| {
             if FULL_TEMPLATE {
-                template.append_until_slot(cursor, output, context.limit)
+                #[cfg(Py_GIL_DISABLED)]
+                {
+                    template.append_until_slot_with_single_byte(cursor, output, context.limit)
+                }
+                #[cfg(not(Py_GIL_DISABLED))]
+                {
+                    template.append_until_slot(cursor, output, context.limit)
+                }
             } else {
                 template.append_range_until_slot(&range, cursor, output, context.limit)
             }
