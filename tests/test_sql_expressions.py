@@ -2,6 +2,7 @@
 
 from datetime import date
 from time import gmtime
+from typing import NamedTuple
 
 import pytest
 from sqlaero import Connection, CustomEscape, JSON, json_dumps, sqlfunc, sqlintv
@@ -60,11 +61,12 @@ def test_known_row_operands_fail_before_any_converter_runs(row: object) -> None:
 
 
 def test_namedtuple_is_a_row_in_a_scalar_operand() -> None:
-    from collections import namedtuple
+    class Row(NamedTuple):
+        x: int
+        y: int
 
-    row = namedtuple("Row", "x y")(1, 2)
     with pytest.raises(TypeError, match="ABS.*scalar"):
-        sqlfunc.ABS(row)
+        sqlfunc.ABS(Row(1, 2))
 
 
 def test_struct_time_is_still_a_scalar_operand() -> None:
