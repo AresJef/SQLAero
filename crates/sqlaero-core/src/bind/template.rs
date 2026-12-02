@@ -248,15 +248,7 @@ impl Template {
         while let Some(piece) = self.pieces.get(*cursor) {
             *cursor += 1;
             match piece {
-                Piece::Bytes(bytes) => {
-                    let fixed = &self.source[bytes.clone()];
-                    if let [byte] = fixed {
-                        writer::reserve(output, 1, limit)?;
-                        output.push(*byte);
-                    } else {
-                        writer::append(output, fixed, limit)?;
-                    }
-                }
+                Piece::Bytes(bytes) => writer::append(output, &self.source[bytes.clone()], limit)?,
                 Piece::Value(offset) => return Ok(Some(*offset)),
             }
         }
