@@ -1,9 +1,10 @@
 """Public construction, preview, and execution of native SQL expressions."""
 
 from datetime import date
+from time import gmtime
 
 import pytest
-from sqlaero import Connection, JSON, json_dumps, sqlfunc, sqlintv
+from sqlaero import Connection, CustomEscape, JSON, json_dumps, sqlfunc, sqlintv
 from sqlaero import _sqlaero  # pyright: ignore[reportPrivateUsage]
 from sqlaero.errors import DataError, NotSupportedError, OperationalError
 
@@ -31,6 +32,46 @@ def test_expression_construction_checks_static_roles() -> None:
         sqlfunc.ABS((1, 2))
     with pytest.raises(TypeError, match="ABS.*scalar"):
         sqlfunc.ABS({"x": 1})
+
+
+class TupleRow(tuple[int, ...]):
+    pass
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        TupleRow((1, 2)),
+        {"x": 1}.keys(),
+        {"x": 1}.values(),
+        {"x": 1}.items(),
+    ],
+)
+def test_known_row_operands_fail_before_any_converter_runs(row: object) -> None:
+    seen: list[int] = []
+
+    def convert(value: int) -> str:
+        seen.append(value)
+        return str(value)
+
+    with pytest.raises(TypeError, match="CONCAT argument 2 requires one scalar"):
+        sqlfunc.CONCAT(CustomEscape(7, convert), row)
+    assert seen == []
+
+
+def test_namedtuple_is_a_row_in_a_scalar_operand() -> None:
+    from collections import namedtuple
+
+    row = namedtuple("Row", "x y")(1, 2)
+    with pytest.raises(TypeError, match="ABS.*scalar"):
+        sqlfunc.ABS(row)
+
+
+def test_struct_time_is_still_a_scalar_operand() -> None:
+    timestamp = gmtime(0)
+    expression = sqlfunc.CONCAT("value ", timestamp)
+    bind = _sqlaero._bind_sql  # pyright: ignore[reportPrivateUsage]
+    assert bind("SELECT %s", expression) == [b"\x03SELECT CONCAT('value ','1970-01-01 00:00:00')"]
 
 
 def test_expression_bytes_count_toward_the_complete_packet() -> None:
