@@ -1,8 +1,7 @@
 name: SQL expression acceptance evidence
 
 on:
-  push:
-    branches: [codex/sql-expressions-v2-frozen-evidence]
+  workflow_call:
 
 permissions:
   contents: read
@@ -23,7 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
       - name: Verify the frozen source and successful installation lane
         shell: bash
@@ -31,8 +30,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^)" = "$FROZEN_SOURCE"
-          test "$(git rev-parse 'HEAD^^{tree}')" = "$FROZEN_TREE"
+          git merge-base --is-ancestor "$FROZEN_SOURCE" HEAD
+          test "$(git rev-parse "$FROZEN_SOURCE^{tree}")" = "$FROZEN_TREE"
+          git diff --quiet "$FROZEN_SOURCE" HEAD -- . \
+            ':(exclude).github/workflows/ci.yml' \
+            ':(exclude).github/workflows/sql-expression-acceptance.yml' \
+            ':(exclude).github/sql-expression-acceptance'
           test "$FORMAL_MATRIX_RUN" -gt 0
           run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$FORMAL_MATRIX_RUN" --jq .head_sha)
           test "$run" = "$FROZEN_SOURCE"
@@ -110,7 +113,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
@@ -121,8 +124,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^)" = "$FROZEN_SOURCE"
-          test "$(git rev-parse 'HEAD^^{tree}')" = "$FROZEN_TREE"
+          git merge-base --is-ancestor "$FROZEN_SOURCE" HEAD
+          test "$(git rev-parse "$FROZEN_SOURCE^{tree}")" = "$FROZEN_TREE"
+          git diff --quiet "$FROZEN_SOURCE" HEAD -- . \
+            ':(exclude).github/workflows/ci.yml' \
+            ':(exclude).github/workflows/sql-expression-acceptance.yml' \
+            ':(exclude).github/sql-expression-acceptance'
           mkdir -p qa-evidence
           patch=.github/sql-expression-acceptance/maintenance.patch
           hash=$(shasum -a 256 "$patch" | cut -d ' ' -f1)
