@@ -67,6 +67,8 @@ pub enum Form {
     Dynamic(Arc<[Part]>),
 }
 
+const CALL_OPERAND_ROLE: Role = Role::Scalar;
+
 impl Form {
     /// Stream a recipe in order. Plain calls need no allocation for syntax.
     pub fn parts(&self, count: usize) -> impl Iterator<Item = Part> + '_ {
@@ -79,7 +81,7 @@ impl Form {
                     0 => Some(Part::Syntax(open)),
                     1 if count == 0 => Some(Part::Syntax(")")),
                     n if count == 0 || (n - 1) / 2 >= count => None,
-                    n if n % 2 == 1 => Some(Part::Operand(n / 2, Role::Scalar)),
+                    n if n % 2 == 1 => Some(Part::Operand(n / 2, CALL_OPERAND_ROLE)),
                     n if n / 2 == count => Some(Part::Syntax(")")),
                     _ => Some(Part::Syntax(",")),
                 },
@@ -87,6 +89,25 @@ impl Form {
             index += 1;
             part
         })
+    }
+
+    /// Visit the operand roles in recipe order. Plain calls have a scalar
+    /// operand at every position, independent of the surrounding SQL syntax.
+    ///
+    /// # Errors
+    /// Returns the first error from the visitor.
+    pub fn try_for_each_operand<E>(
+        &self,
+        count: usize,
+        mut visit: impl FnMut(usize, Role) -> Result<(), E>,
+    ) -> Result<(), E> {
+        match self {
+            Self::Call(_) => (0..count).try_for_each(|index| visit(index, CALL_OPERAND_ROLE)),
+            _ => self.parts(count).try_for_each(|part| match part {
+                Part::Operand(index, role) => visit(index, role),
+                _ => Ok(()),
+            }),
+        }
     }
 }
 

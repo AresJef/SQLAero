@@ -6,7 +6,7 @@ use pyo3::class::gc::{PyTraverseError, PyVisit};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyFloat, PyInt, PyString, PyTuple};
-use sqlaero_core::bind::sql_func::{self, Form, Keyword, Part, Role};
+use sqlaero_core::bind::sql_func::{self, Form, Keyword, Role};
 use sqlaero_core::bind::sql_intv::EXTRACT_UNITS;
 
 mod aggregate;
@@ -61,15 +61,13 @@ impl SqlFunction {
         form: Form,
         operands: Bound<'_, PyTuple>,
     ) -> PyResult<Self> {
-        for part in form.parts(operands.len()) {
-            if let Part::Operand(index, role) = part {
-                if index.is_multiple_of(16_384) && index != 0 {
-                    operands.py().check_signals()?;
-                }
-                let value = operands.get_item(index)?;
-                validate_role(name, index, role, &value)?;
+        form.try_for_each_operand(operands.len(), |index, role| {
+            if index.is_multiple_of(16_384) && index != 0 {
+                operands.py().check_signals()?;
             }
-        }
+            let value = operands.get_borrowed_item(index)?;
+            validate_role(name, index, role, &value)
+        })?;
         Ok(Self {
             name,
             kind,
