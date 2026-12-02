@@ -5,7 +5,9 @@ use super::control::{Checkpoint, callback};
 use crate::errors;
 use pyo3::exceptions::{PyIndexError, PyOverflowError, PyRuntimeError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyFrozenSet, PyInt, PyIterator, PyList, PySet, PyTuple};
+use pyo3::types::{
+    PyDict, PyFrozenSet, PyInt, PyIterator, PyList, PyModule, PySet, PyString, PyTuple,
+};
 use std::cell::RefCell;
 
 /// Recognition is shared; a target selects the source projection it needs.
@@ -23,11 +25,55 @@ pub(super) enum Kind {
 }
 
 pub(super) fn kind(value: &Bound<'_, PyAny>, types: &ScalarTypes) -> Option<Kind> {
+    match container_kind(value) {
+        Some(Kind::Tuple) if is_struct_time(value, types) => None,
+        other => other,
+    }
+}
+
+/// Recognize statically known rows without reading their values or calling Python code.
+pub(super) fn is_known_row(value: &Bound<'_, PyAny>) -> PyResult<bool> {
+    match container_kind(value) {
+        None => Ok(false),
+        Some(Kind::Tuple) if !value.is_exact_instance_of::<PyTuple>() => {
+            let py = value.py();
+            // SAFETY: the borrowed module dictionary belongs to this attached
+            // interpreter. Take owned references without invoking import hooks.
+            let modules =
+                unsafe { Bound::from_borrowed_ptr(py, pyo3::ffi::PyImport_GetModuleDict()) }
+                    .cast_into::<PyDict>()?;
+            let Some(module) = modules.get_item(PyString::from_bytes(py, b"sqlaero._sqlaero")?)?
+            else {
+                return Err(missing_scalar_registry(py));
+            };
+            let registry = module
+                .cast::<PyModule>()?
+                .dict()
+                .get_item(PyString::from_bytes(py, b"_scalar_types")?)?
+                .ok_or_else(|| missing_scalar_registry(py))?;
+            Ok(!is_struct_time(
+                value,
+                &registry.extract::<PyRef<'_, ScalarTypes>>()?,
+            ))
+        }
+        Some(_) => Ok(true),
+    }
+}
+
+fn missing_scalar_registry(py: Python<'_>) -> PyErr {
+    errors::builtin_message::<PyRuntimeError>(py, "SQLAero scalar type registry is unavailable")
+}
+
+fn is_struct_time(value: &Bound<'_, PyAny>, types: &ScalarTypes) -> bool {
+    value.get_type().is(types.struct_time.bind(value.py()))
+}
+
+fn container_kind(value: &Bound<'_, PyAny>) -> Option<Kind> {
     if value.is_instance_of::<PyList>() {
         return Some(Kind::List);
     }
     if value.is_instance_of::<PyTuple>() {
-        return (!value.get_type().is(types.struct_time.bind(value.py()))).then_some(Kind::Tuple);
+        return Some(Kind::Tuple);
     }
     if value.is_instance_of::<PyDict>() {
         return Some(Kind::Dict);

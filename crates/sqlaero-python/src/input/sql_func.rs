@@ -5,7 +5,7 @@ use crate::errors;
 use pyo3::class::gc::{PyTraverseError, PyVisit};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyFrozenSet, PyList, PyRange, PySet, PyString, PyTuple};
+use pyo3::types::{PyString, PyTuple};
 use sqlaero_core::bind::sql_func::{self, Form, Keyword, Part, Role};
 use sqlaero_core::bind::sql_intv::EXTRACT_UNITS;
 
@@ -102,13 +102,7 @@ fn validate_role(name: &str, index: usize, role: Role, value: &Bound<'_, PyAny>)
         }
         Role::Interval if !value.is_instance_of::<SqlInterval>() => "an SQL interval",
         Role::Scalar | Role::Value
-            if value.is_instance_of::<PyList>()
-                || value.is_exact_instance_of::<PyTuple>()
-                || value.is_instance_of::<PyDict>()
-                || value.is_instance_of::<PySet>()
-                || value.is_instance_of::<PyFrozenSet>()
-                || value.is_instance_of::<PyRange>()
-                || value.is_instance_of::<SqlInterval>() =>
+            if super::sequence::is_known_row(value)? || value.is_instance_of::<SqlInterval>() =>
         {
             "one scalar value or expression"
         }
