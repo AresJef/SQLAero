@@ -160,18 +160,20 @@ pub(super) fn prefix_arguments<'py, const N: usize>(
     prefix: [Bound<'py, PyAny>; N],
     tail: &Bound<'py, PyTuple>,
 ) -> PyResult<Bound<'py, PyTuple>> {
-    let mut arguments = smallvec::SmallVec::<[Bound<'py, PyAny>; 6]>::new();
-    arguments
-        .try_reserve_exact(N + tail.len())
-        .map_err(|_| crate::errors::memory_error(py))?;
-    arguments.extend(prefix);
-    for (index, argument) in tail.iter().enumerate() {
-        if index.is_multiple_of(16_384) {
-            py.check_signals()?;
-        }
-        arguments.push(argument);
-    }
-    PyTuple::new(py, arguments)
+    let mut prefix = prefix.into_iter();
+    crate::output::tuple_from_values(
+        py,
+        (0..N + tail.len()).map(|index| {
+            if let Some(argument) = prefix.next() {
+                return Ok(argument);
+            }
+            let tail_index = index - N;
+            if tail_index.is_multiple_of(16_384) {
+                py.check_signals()?;
+            }
+            tail.get_item(tail_index)
+        }),
+    )
 }
 
 pub(super) use define_fixed_call;

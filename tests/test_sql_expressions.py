@@ -1,8 +1,10 @@
 """Public construction, preview, and execution of native SQL expressions."""
 
 from datetime import date
+from gc import collect
 from time import gmtime
 from typing import NamedTuple
+from weakref import ref
 
 import pytest
 from sqlaero import Connection, CustomEscape, JSON, json_dumps, sqlfunc, sqlintv
@@ -74,6 +76,29 @@ def test_struct_time_is_still_a_scalar_operand() -> None:
     expression = sqlfunc.CONCAT("value ", timestamp)
     bind = _sqlaero._bind_sql  # pyright: ignore[reportPrivateUsage]
     assert bind("SELECT %s", expression) == [b"\x03SELECT CONCAT('value ','1970-01-01 00:00:00')"]
+
+
+def test_variadic_constructor_keeps_argument_order_and_releases_rejected_values() -> None:
+    bind = _sqlaero._bind_sql  # pyright: ignore[reportPrivateUsage]
+    assert bind("SELECT %s", sqlfunc.CONCAT("first", "second")) == [b"\x03SELECT CONCAT('first','second')"]
+    count = 16_385
+    tail = (7,) * count
+    expression = sqlfunc.CONCAT("first", *tail, "last")
+    assert bind("SELECT %s", expression) == [b"\x03SELECT CONCAT('first'" + b",7" * count + b",'last')"]
+
+    class TrackedText(str):
+        pass
+
+    def reject() -> "ref[TrackedText]":
+        first = TrackedText("first")
+        owner = ref(first)
+        with pytest.raises(TypeError, match=f"CONCAT argument {count + 2} requires one scalar"):
+            sqlfunc.CONCAT(first, *tail, (1, 2))
+        return owner
+
+    owner = reject()
+    collect()
+    assert owner() is None
 
 
 def test_expression_bytes_count_toward_the_complete_packet() -> None:
