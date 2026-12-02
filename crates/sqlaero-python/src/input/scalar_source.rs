@@ -67,6 +67,9 @@ pub(super) fn read<'a, 'py>(
     if type_ptr == types.struct_time.bind(py).as_type_ptr() {
         return Ok(Some(Source::StructTime(value.cast()?)));
     }
+    if super::is_sql_structure(value) {
+        return Ok(None);
+    }
     if let Some(numpy) = types.numpy_types(py, budget)? {
         let mut pandas = types.pandas.get();
         let mut missing = pandas.is_some_and(|types| types.is_missing(value));
