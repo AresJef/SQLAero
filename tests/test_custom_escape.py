@@ -8,6 +8,7 @@ from uuid import uuid4
 
 import pytest
 from sqlaero import Connection, CustomEscape, JSON, json_dumps, sqlfunc, sqlintv
+from sqlaero import _sqlaero  # pyright: ignore[reportPrivateUsage]
 from sqlaero.errors import InterfaceBusyError, InterfaceError, NotSupportedError, ProgrammingError
 
 from test_feature_expansion_a_planner import plan
@@ -230,6 +231,33 @@ def test_custom_success_cannot_send_after_the_callback_closed_the_cursor(connect
 
     with pytest.raises(InterfaceError):
         cursor.execute("SELECT %s", CustomEscape(1, close))
+
+
+def test_text_probe_uses_the_same_row_merge_decision_as_the_planner() -> None:
+    sql = "INSERT INTO t VALUES (%s)"
+    calls: list[int] = []
+
+    def two_values(value: int) -> str:
+        calls.append(value)
+        return f"{value},{value + 1}"
+
+    rows = [CustomEscape(value, two_values) for value in (3, 4)]
+    expected = [b"\x03INSERT INTO t VALUES (3,4)", b"\x03INSERT INTO t VALUES (4,5)"]
+    bind = _sqlaero._bind_sql  # pyright: ignore[reportPrivateUsage]
+    assert bind(sql, rows, many=True) == expected
+    assert calls == [3, 4]
+    calls.clear()
+    assert [row[0] for row in plan(sql, rows, many=True)] == expected
+    assert calls == [3, 4]
+    assert bind(sql, [3, 4], many=True) == [b"\x03INSERT INTO t VALUES (3),(4)"]
+
+
+def test_text_probe_uses_ansi_quotes_for_template_and_fragment() -> None:
+    wrapped = CustomEscape('"a\\"b"', str)
+    bind = _sqlaero._bind_sql  # pyright: ignore[reportPrivateUsage]
+    assert bind("SELECT %s", wrapped) == [b'\x03SELECT "a\\"b"']
+    with pytest.raises(ProgrammingError, match="quote"):
+        bind("SELECT %s", wrapped, ansi_quotes=True)
 
 
 def test_pending_row_reencodes_the_saved_converter_result() -> None:

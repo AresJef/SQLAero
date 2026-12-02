@@ -219,7 +219,7 @@ fn _bind_sql<'py>(
     limit: usize,
 ) -> PyResult<Bound<'py, pyo3::types::PyList>> {
     use sqlaero_core::{
-        bind::{Context, template::Compiler},
+        bind::Context,
         charset::{codec::Codec, resolve},
         transport::deadline::{IoBudget, TimeoutKind},
     };
@@ -243,75 +243,22 @@ fn _bind_sql<'py>(
                 .charset,
         ),
         no_backslash_escapes: no_backslash,
-        ansi_quotes: false,
+        ansi_quotes,
         utc_confirmed: true,
         limit,
     };
-    let mut encoded = Vec::new();
-    // SQL source is not a sent request yet: the final binder applies its
-    // complete byte bound after placeholder replacement, not to this template.
-    let source_context = Context {
-        limit: usize::MAX,
-        ..context
-    };
-    input::text(sql, &mut encoded, &source_context, false, Some(&budget))?;
-    let mut rows = binding::Rows::new(args, many, itemize, &types, &budget)?;
-    let mut compiler = if rows.is_batch() && itemize {
-        Compiler::for_batch(encoded, context.codec, no_backslash, ansi_quotes)
-    } else {
-        Compiler::new(encoded, context.codec, no_backslash, ansi_quotes)
-    };
-    let mut template = loop {
-        let step = py
-            .detach(|| compiler.advance())
-            .map_err(|error| binding::template_error(py, error))?;
-        input::check(py, &budget)?;
-        if let Some(template) = step {
-            break template;
-        }
-    };
+    let mut planner = binding::Planner::new(
+        sql,
+        Some(args),
+        many,
+        itemize,
+        binding::PlanMode::Text,
+        &types,
+        &budget,
+    )?;
     let output = pyo3::types::PyList::empty(py);
-    if let Some(layout) = template.prepare_merge().filter(|layout| !layout.whole_row) {
-        let mut blocks = sqlaero_core::bind::batch::Blocks::new(&template, &layout, limit, limit)
-            .map_err(|error| errors::wire(py, error))?;
-        // One bounded native row fragment handles unknown expansion and normal
-        // rollover. Its allocation is reused; no per-row Python SQL exists.
-        let mut encoded = Vec::new();
-        while let Some(row) = rows.next(&types, &budget)? {
-            row.bind_fragment(
-                &template,
-                &types,
-                &context,
-                &budget,
-                layout.row.clone(),
-                &mut encoded,
-            )?;
-            if !blocks
-                .push(&encoded)
-                .map_err(|error| errors::wire(py, error))?
-            {
-                if let Some(request) = blocks.take().map_err(|error| errors::wire(py, error))? {
-                    output.append(PyBytes::new(py, &request))?;
-                }
-                if !blocks
-                    .push(&encoded)
-                    .map_err(|error| errors::wire(py, error))?
-                {
-                    return Err(crate::errors::builtin_message::<PyValueError>(
-                        py,
-                        "legal first row did not fit empty request",
-                    ));
-                }
-            }
-        }
-        if let Some(request) = blocks.take().map_err(|error| errors::wire(py, error))? {
-            output.append(PyBytes::new(py, &request))?;
-        }
-        return Ok(output);
-    }
-    while let Some(row) = rows.next(&types, &budget)? {
-        let request = row.bind(&template, &types, &context, &budget)?;
-        output.append(PyBytes::new(py, &request))?;
+    while let Some(request) = planner.next(py, &context, &budget)? {
+        output.append(PyBytes::new(py, &request.bytes))?;
     }
     Ok(output)
 }

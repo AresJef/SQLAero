@@ -189,7 +189,7 @@ def test_original_multiple_groups_cannot_be_split_to_satisfy_request_limit() -> 
         plan(sql, [(1, 2)], many=True, limit=len(request) - 1)
 
 
-def test_old_measurement_probe_does_not_guess_new_whole_row_roles() -> None:
+def test_text_probe_does_not_guess_whole_row_roles_from_strings() -> None:
     assert getattr(_sqlaero, "_bind_sql")("INSERT t VALUES %s", ["(1)", "(2)"], many=True) == [
         b"\x03INSERT t VALUES '(1)'", b"\x03INSERT t VALUES '(2)'",
     ]

@@ -130,7 +130,7 @@ pub(crate) fn _plan_sql<'py>(
     let mut planner =
         crate::binding::Planner::new(sql, args.0.as_ref(), many, itemize, mode, &types, &budget)?;
     let mut result = Vec::new();
-    while let Some(request) = planner.next(py, &context, false, &budget)? {
+    while let Some(request) = planner.next(py, &context, &budget)? {
         result
             .try_reserve(1)
             .map_err(|_| crate::errors::memory_error(py))?;

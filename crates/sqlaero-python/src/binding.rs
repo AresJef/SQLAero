@@ -265,9 +265,9 @@ impl<'types, 'py> Planner<'types, 'py> {
         &mut self,
         py: Python<'py>,
         context: &Context,
-        ansi: bool,
         budget: &dyn Checkpoint,
     ) -> PyResult<Option<Request>> {
+        let ansi = context.ansi_quotes;
         if self.finished {
             return Ok(None);
         }
@@ -1429,31 +1429,6 @@ impl<'r, 'py> Row<'r, 'py> {
             },
         )?;
         Ok(output)
-    }
-
-    /// Encode the one repeated row, without re-encoding it for rollover.
-    pub(crate) fn bind_fragment(
-        self,
-        template: &Template,
-        types: &ScalarTypes,
-        context: &Context,
-        budget: &dyn Checkpoint,
-        range: Range<usize>,
-        output: &mut Vec<u8>,
-    ) -> PyResult<()> {
-        output.clear();
-        self.fill::<false, false>(
-            template,
-            types,
-            context,
-            budget,
-            range,
-            TextOutput {
-                bytes: output,
-                conversions: None,
-            },
-        )
-        .map(|_| ())
     }
 
     /// Bind one repeated fragment and publish its writer-proven row role.

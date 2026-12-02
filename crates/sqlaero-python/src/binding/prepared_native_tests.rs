@@ -45,7 +45,7 @@ fn one_shared_template_and_fresh_native_types_for_every_row() {
         )
         .unwrap();
         let mut requests = Vec::new();
-        while let Some(request) = planner.next(py, &context, false, &budget()).unwrap() {
+        while let Some(request) = planner.next(py, &context, &budget()).unwrap() {
             requests.push(request);
         }
         assert_eq!(requests.len(), 4);
@@ -90,10 +90,7 @@ fn omitted_args_keep_raw_prepare_source_and_zero_parameter_execute() {
             &budget(),
         )
         .unwrap();
-        let request = planner
-            .next(py, &context, false, &budget())
-            .unwrap()
-            .unwrap();
+        let request = planner.next(py, &context, &budget()).unwrap().unwrap();
         assert_eq!(request.bytes, [23, 0, 0, 0, 0, 0, 1, 0, 0, 0]);
         let template = request.prepared.unwrap();
         assert_eq!(
@@ -116,7 +113,7 @@ fn omitted_args_keep_raw_prepare_source_and_zero_parameter_execute() {
                 &budget()
             )
             .unwrap()
-            .next(py, &context, false, &budget())
+            .next(py, &context, &budget())
             .is_err()
         );
     });
@@ -140,7 +137,7 @@ fn empty_roles_and_explicit_none_remain_distinct() {
             &budget(),
         )
         .unwrap();
-        let bound = bound.next(py, &context, false, &budget()).unwrap().unwrap();
+        let bound = bound.next(py, &context, &budget()).unwrap().unwrap();
         assert_eq!(bound.source_rows, 0..0);
         let mut unbound = Planner::new(
             &sql,
@@ -152,10 +149,7 @@ fn empty_roles_and_explicit_none_remain_distinct() {
             &budget(),
         )
         .unwrap();
-        let unbound = unbound
-            .next(py, &context, false, &budget())
-            .unwrap()
-            .unwrap();
+        let unbound = unbound.next(py, &context, &budget()).unwrap().unwrap();
         let (a, b) = (bound.prepared.unwrap(), unbound.prepared.unwrap());
         assert_eq!(a.request, b.request);
         assert!(a.key != b.key);
@@ -171,10 +165,7 @@ fn empty_roles_and_explicit_none_remain_distinct() {
             &budget(),
         )
         .unwrap();
-        let request = planner
-            .next(py, &context, false, &budget())
-            .unwrap()
-            .unwrap();
+        let request = planner.next(py, &context, &budget()).unwrap().unwrap();
         assert_eq!(request.source_rows, 0..1);
         assert_eq!(request.prepared.unwrap().parameters, 1);
         assert_eq!(&request.bytes[10..], &[1, 1, 6, 0]);
@@ -196,18 +187,12 @@ fn native_values_never_merge_and_structural_fragments_fail_locally() {
         ] {
             let mut planner =
                 Planner::new(&sql, Some(&args), true, true, mode, &types, &budget()).unwrap();
-            let first = planner
-                .next(py, &context, false, &budget())
-                .unwrap()
-                .unwrap();
+            let first = planner.next(py, &context, &budget()).unwrap().unwrap();
             if mode == PlanMode::Text {
                 assert_eq!(first.bytes, b"\x03INSERT t VALUES (1),(2)");
                 assert!(first.prepared.is_none() && first.final_request);
             } else {
-                let second = planner
-                    .next(py, &context, false, &budget())
-                    .unwrap()
-                    .unwrap();
+                let second = planner.next(py, &context, &budget()).unwrap().unwrap();
                 assert!(!first.final_request && second.final_request);
                 if mode == PlanMode::PreparedDisplay {
                     assert_eq!(first.bytes, b"\x03INSERT t VALUES (1)");
@@ -230,7 +215,7 @@ fn native_values_never_merge_and_structural_fragments_fail_locally() {
                 &budget(),
             )
             .unwrap()
-            .next(py, &context, false, &budget())
+            .next(py, &context, &budget())
             .err()
             .unwrap();
             assert!(error.is_instance_of::<crate::errors::NotSupportedError>(py));
@@ -258,10 +243,7 @@ fn each_python_protocol_is_read_once_and_later_rows_are_not_precollected() {
             &budget(),
         )
         .unwrap();
-        let first = planner
-            .next(py, &context, false, &budget())
-            .unwrap()
-            .unwrap();
+        let first = planner.next(py, &context, &budget()).unwrap().unwrap();
         assert_eq!(&first.bytes[14..], &41_i64.to_le_bytes());
         assert_eq!(
             namespace
@@ -272,7 +254,7 @@ fn each_python_protocol_is_read_once_and_later_rows_are_not_precollected() {
                 .unwrap(),
             [1]
         );
-        let error = planner.next(py, &context, false, &budget()).err().unwrap();
+        let error = planner.next(py, &context, &budget()).err().unwrap();
         assert!(error.is_instance_of::<pyo3::exceptions::PyRuntimeError>(py));
         assert_eq!(
             namespace
@@ -305,7 +287,7 @@ fn lexical_keys_change_without_treating_utc_or_packet_limit_as_server_prepare_co
         )
         .unwrap();
         let first = planner
-            .next(py, &context, false, &budget())
+            .next(py, &context, &budget())
             .unwrap()
             .unwrap()
             .prepared
@@ -313,7 +295,7 @@ fn lexical_keys_change_without_treating_utc_or_packet_limit_as_server_prepare_co
         context.utc_confirmed = false;
         context.limit = 8192;
         let second = planner
-            .next(py, &context, false, &budget())
+            .next(py, &context, &budget())
             .unwrap()
             .unwrap()
             .prepared
@@ -322,7 +304,14 @@ fn lexical_keys_change_without_treating_utc_or_packet_limit_as_server_prepare_co
         assert_eq!(first.request, second.request);
         context.no_backslash_escapes = true;
         let third = planner
-            .next(py, &context, true, &budget())
+            .next(
+                py,
+                &Context {
+                    ansi_quotes: true,
+                    ..context
+                },
+                &budget(),
+            )
             .unwrap()
             .unwrap()
             .prepared
@@ -350,7 +339,7 @@ fn native_capacity_counts_execute_bytes_and_complete_prepare_request() {
                 &budget(),
             )
             .unwrap()
-            .next(py, &context, false, &budget());
+            .next(py, &context, &budget());
             if success {
                 assert_eq!(result.unwrap().unwrap().bytes.len(), 115);
             } else {
@@ -370,7 +359,7 @@ fn native_capacity_counts_execute_bytes_and_complete_prepare_request() {
                 &budget()
             )
             .unwrap()
-            .next(py, &context, false, &budget())
+            .next(py, &context, &budget())
             .is_err()
         );
         let sql = PyString::from_bytes(
@@ -389,7 +378,7 @@ fn native_capacity_counts_execute_bytes_and_complete_prepare_request() {
                 &budget()
             )
             .unwrap()
-            .next(py, &context, false, &budget())
+            .next(py, &context, &budget())
             .is_err()
         );
     });
@@ -416,14 +405,8 @@ fn provider_tables_use_shared_rows_and_numbers_temporals_keep_sink_types() {
             &budget(),
         )
         .unwrap();
-        let first = planner
-            .next(py, &context, false, &budget())
-            .unwrap()
-            .unwrap();
-        let second = planner
-            .next(py, &context, false, &budget())
-            .unwrap()
-            .unwrap();
+        let first = planner.next(py, &context, &budget()).unwrap().unwrap();
+        let second = planner.next(py, &context, &budget()).unwrap().unwrap();
         assert_eq!(first.source_rows, 0..1);
         assert_eq!(second.source_rows, 1..2);
         assert!(Arc::ptr_eq(
@@ -442,10 +425,7 @@ fn provider_tables_use_shared_rows_and_numbers_temporals_keep_sink_types() {
             &budget(),
         )
         .unwrap();
-        let request = planner
-            .next(py, &context, false, &budget())
-            .unwrap()
-            .unwrap();
+        let request = planner.next(py, &context, &budget()).unwrap().unwrap();
         assert_eq!(&request.bytes[12..20], &[246, 0, 246, 0, 10, 0, 253, 0]);
         assert!(
             request
