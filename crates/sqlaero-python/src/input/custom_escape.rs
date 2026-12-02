@@ -20,7 +20,7 @@ use std::cell::Cell;
 /// must return a built-in str. Use ordinary parameters for untrusted data.
 /// Text execution and local previews accept this wrapper. Native prepared
 /// execution rejects it before invoking converter.
-#[pyclass(module = "sqlaero")]
+#[pyclass(module = "sqlaero", generic)]
 pub(crate) struct CustomEscape {
     value: Option<Py<PyAny>>,
     converter: Option<Py<PyAny>>,

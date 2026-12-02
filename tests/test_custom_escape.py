@@ -4,6 +4,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from inspect import signature
 from threading import Barrier
+from typing import get_args, get_origin, get_type_hints
 from uuid import uuid4
 
 import pytest
@@ -35,6 +36,18 @@ def test_custom_escape_constructor_keeps_read_only_references() -> None:
         setattr(wrapped, "converter", convert)
     with pytest.raises(TypeError, match="callable"):
         CustomEscape(values, 1)  # type: ignore[arg-type]
+
+
+def test_custom_escape_runtime_generic_alias() -> None:
+    def annotated(value: "CustomEscape[int]") -> "CustomEscape[int]":
+        return value
+
+    alias = CustomEscape[int]
+    assert get_origin(alias) is CustomEscape and get_args(alias) == (int,)
+    assert get_type_hints(annotated) == {"value": alias, "return": alias}
+    wrapped = alias(7, str)
+    assert type(wrapped) is CustomEscape
+    assert wrapped.value == 7 and wrapped.converter is str
 
 
 @requires_mysql
