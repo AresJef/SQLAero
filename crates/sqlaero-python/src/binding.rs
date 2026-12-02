@@ -6,7 +6,7 @@ use crate::input::custom_escape::{self, Conversions};
 use crate::input::sequence::{IterSequence, NativeIntegers, RangeSource, Sequence};
 use crate::input::sink::ParameterSink;
 use crate::input::source::{self, CellWriter, FragmentRole, PreparedSource, Shape};
-use crate::input::{ScalarTypes, check};
+use crate::input::{ScalarTypes, check, is_sql_structure};
 use pyo3::prelude::*;
 use pyo3::types::{PyString, PyTuple};
 use smallvec::{SmallVec, smallvec};
@@ -812,7 +812,7 @@ impl<'py> Rows<'py> {
         let sequence = Sequence::from(root, types, &[], Some(budget))?;
         // A single SQL structure is already a scalar binding. Its original
         // owner still goes to the visitor for role checks and conversion.
-        let structured_root = !many && sequence.is_none() && expression::is_structured_root(root);
+        let structured_root = !many && sequence.is_none() && is_sql_structure(root);
         let native = if sequence.is_none() && !structured_root {
             mysql_source(root, types, budget)?
         } else {
