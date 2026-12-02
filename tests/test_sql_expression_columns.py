@@ -50,6 +50,8 @@ def test_column_segments_are_quoted_and_original_strings_remain_data(
         cursor.execute(query, sqlfunc.SUM(Column("price"), distinct=True))
         assert cursor.fetchone() == (Decimal("7"),)
         expression = sqlfunc.SUM(Column("price"))
+        preview = cursor.mogrify(query, expression)
         cursor.close()
+        assert cursor.mogrify(query, expression) == preview
         with pytest.raises(InterfaceError):
-            cursor.mogrify(query, expression)
+            cursor.execute(query, expression)
