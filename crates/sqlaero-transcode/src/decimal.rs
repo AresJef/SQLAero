@@ -384,7 +384,9 @@ impl<'a> Render<'a> {
         while written < output.len() && self.segment < self.segments.len() {
             let segment = self.segments[self.segment];
             let length = match segment {
-                Segment::Empty => 0,
+                // Layouts fill the segment array from the front. The first
+                // unused slot marks EOF, including on subsequent reads.
+                Segment::Empty => break,
                 Segment::Text(text) => text.len(),
                 Segment::Digits { length, .. } | Segment::Zeros(length) => length,
                 Segment::Exponent => self.suffix_len,
@@ -403,7 +405,7 @@ impl<'a> Render<'a> {
                 Segment::Exponent => {
                     target.copy_from_slice(&self.suffix[self.offset..self.offset + n])
                 }
-                Segment::Empty => unreachable!("zero-length segments advance before copying"),
+                Segment::Empty => unreachable!("unused segments end the read before copying"),
             }
             self.offset += n;
             written += n;
