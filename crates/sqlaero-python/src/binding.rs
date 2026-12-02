@@ -1656,6 +1656,15 @@ impl<'r, 'py> Row<'r, 'py> {
         if let Some(row) = row {
             visit.enter(py, row.identity())?;
         }
+        // The retained tuple owns its immutable slots throughout text binding,
+        // including when a converter releases the outer batch.
+        #[cfg(Py_GIL_DISABLED)]
+        let tuple_slots = match (row, template) {
+            (Some(Sequence::Tuple(tuple)), Some(_)) => Some(tuple.as_slice()),
+            _ => None,
+        };
+        #[cfg(not(Py_GIL_DISABLED))]
+        let tuple_slots: Option<&[Bound<'py, PyAny>]> = None;
         let mut native = match &mut self.input {
             RowInput::Native(native) => Some(native),
             _ => None,
@@ -1684,19 +1693,25 @@ impl<'r, 'py> Row<'r, 'py> {
             if REFINE_UTC {
                 visit.context = effective;
             }
-            let source = if let Some(row) = row {
-                row.row_item(index, Some(budget)).inspect_err(|error| {
-                    errors::note_format(
-                        py,
-                        error,
-                        format_args!(
-                            "while binding {}[{index}]; current request was not sent",
-                            path_text(&visit.path)
-                        ),
-                    );
-                })?
+            let owned_source;
+            let source = if let Some(slot) = tuple_slots.and_then(|slots| slots.get(index)) {
+                slot
             } else {
-                self.value.clone()
+                owned_source = if let Some(row) = row {
+                    row.row_item(index, Some(budget)).inspect_err(|error| {
+                        errors::note_format(
+                            py,
+                            error,
+                            format_args!(
+                                "while binding {}[{index}]; current request was not sent",
+                                path_text(&visit.path)
+                            ),
+                        );
+                    })?
+                } else {
+                    self.value.clone()
+                };
+                &owned_source
             };
             let out = before(index, output)?;
             if let Some(splices) = &mut visit.splices {
@@ -1719,8 +1734,8 @@ impl<'r, 'py> Row<'r, 'py> {
                     })?;
                     visit.pop_index();
                 } else {
-                    call::require_none(&source, index)?;
-                    visit.native_python(&source, &mut sink, row.map(|_| index))?;
+                    call::require_none(source, index)?;
+                    visit.native_python(source, &mut sink, row.map(|_| index))?;
                 }
                 writer::append(output, b"NULL", context.limit)
                     .map_err(|error| errors::wire(py, error))?;
@@ -1766,10 +1781,10 @@ impl<'r, 'py> Row<'r, 'py> {
                     .map(|()| FragmentRole::Row)
             } else {
                 if TRACK_ROLE {
-                    visit.value_role(&source, output, row.map(|_| index))
+                    visit.value_role(source, output, row.map(|_| index))
                 } else {
                     visit
-                        .value(&source, output, row.map(|_| index))
+                        .value(source, output, row.map(|_| index))
                         .map(|()| FragmentRole::Scalar)
                 }
             };
