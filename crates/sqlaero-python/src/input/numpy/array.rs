@@ -1615,7 +1615,11 @@ impl NumpySource<'_> {
     fn copied_signed64(&self, row: usize, column: usize) -> Option<i64> {
         let block = self.raw.as_ref()?;
         let index = match self.shape {
-            Shape::Vector { length } if column == 0 && row < length => row,
+            Shape::Vector { length }
+            | Shape::Table {
+                rows: length,
+                columns: 1,
+            } if column == 0 && row < length => row,
             Shape::Table { rows, columns } if row < rows && column < columns => {
                 row.checked_mul(columns)?.checked_add(column)?
             }
