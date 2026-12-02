@@ -980,7 +980,7 @@ impl Compiler {
             .saturating_add(256 * 1024)
             .min(self.source.len());
         while self.position < boundary {
-            if CHECK_SPLICES && self.check_splice()? {
+            if CHECK_SPLICES && self.splice_due() && self.check_splice()? {
                 break;
             }
             let position = self.position;
@@ -1307,6 +1307,16 @@ impl Compiler {
             offset: self.source_position(position)?,
             reason,
         })
+    }
+
+    #[inline]
+    fn splice_due(&self) -> bool {
+        let splices = self.splices.as_ref().expect("selected splice scanner");
+        self.context.barrier.is_some()
+            || splices
+                .boundaries
+                .get(splices.next)
+                .is_some_and(|marker| marker.offset <= self.position)
     }
 
     /// A marker must be reached as ordinary code, never skipped by a token
