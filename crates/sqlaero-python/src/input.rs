@@ -46,6 +46,12 @@ pub(crate) mod standard;
 pub(crate) mod transparent;
 pub(crate) mod unicode;
 
+/// Recognize the library's explicit SQL inputs before probing external types.
+pub(crate) fn is_sql_structure(value: &Bound<'_, PyAny>) -> bool {
+    value.is_exact_instance_of::<custom_escape::CustomEscape>()
+        || value.is_instance_of::<sql_func::SqlFunction>()
+}
+
 /// Allocate one boundary-owned strategy fallibly, using the same global
 /// allocation/layout that Box will later release. No upstream storage is read.
 pub(crate) fn boxed<T>(py: Python<'_>, value: T) -> PyResult<Box<T>> {
