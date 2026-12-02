@@ -1,6 +1,6 @@
 //! Consume native grammar in the existing text visitor.
 
-use super::Visit;
+use super::{FragmentRole, Visit};
 use crate::errors;
 use crate::input::{
     check,
@@ -44,6 +44,28 @@ impl<'a> Output<'a> {
 }
 
 impl Visit<'_> {
+    /// A single known root can reach the shared writer without probing scalar providers.
+    pub(super) fn write_structured_root(
+        &mut self,
+        value: &Bound<'_, PyAny>,
+        output: &mut Vec<u8>,
+    ) -> PyResult<FragmentRole> {
+        debug_assert_eq!(self.work, 0);
+        // Count the root before writing its operands, just as the generic visitor does.
+        self.work = 1;
+        match self.structured(value, Output::Text(output), None) {
+            Ok(true) => Ok(FragmentRole::Scalar),
+            Ok(false) => {
+                self.work = 0;
+                self.value_role(value, output, None)
+            }
+            Err(error) => {
+                self.failed_value(value, None, &error);
+                Err(error)
+            }
+        }
+    }
+
     /// One input gate covers the library expression family and CustomEscape.
     /// Native prepared parameters reject both before reaching their writer.
     pub(super) fn structured(

@@ -944,7 +944,9 @@ impl<'py> Rows<'py> {
         };
         let input = if let Some(sequence) = sequence {
             RowInput::Sequence(sequence)
-        } else if !self.empty && !self.structured_root {
+        } else if self.structured_root {
+            RowInput::StructuredRoot
+        } else if !self.empty {
             match mysql_source(&value, types, budget)? {
                 Some(source) => RowInput::Native(NativeRow {
                     source: SourceRef::Owned(source),
@@ -1035,6 +1037,7 @@ struct TextOutput<'a> {
 /// A row has one prepared strategy; ordinary scalars need neither provider.
 enum RowInput<'r, 'py> {
     Scalar,
+    StructuredRoot,
     Sequence(SequenceRef<'r, 'py>),
     Native(NativeRow<'r, 'py>),
 }
@@ -1084,7 +1087,7 @@ impl<'r, 'py> Row<'r, 'py> {
                 && match &self.input {
                     RowInput::Sequence(_) => true,
                     RowInput::Native(native) => native.source.shape() != Shape::Scalar,
-                    RowInput::Scalar => false,
+                    RowInput::Scalar | RowInput::StructuredRoot => false,
                 })
     }
 
@@ -1116,7 +1119,7 @@ impl<'r, 'py> Row<'r, 'py> {
         let ProjectionScratch { encoded, values } = scratch;
         let mut single = None;
         check(py, budget)?;
-        self.walk::<false>(
+        self.walk::<false, false>(
             types,
             context,
             budget,
@@ -1173,7 +1176,7 @@ impl<'r, 'py> Row<'r, 'py> {
                 _ => 1,
             },
             RowInput::Sequence(value) => value.sequence().len(),
-            RowInput::Scalar => 1,
+            RowInput::Scalar | RowInput::StructuredRoot => 1,
         }
     }
 
@@ -1484,28 +1487,43 @@ impl<'r, 'py> Row<'r, 'py> {
                 template.append_range_until_slot(&range, cursor, output, context.limit)
             }
         };
-        let walked = self.walk::<TRACK_ROLE>(
-            types,
-            context,
-            budget,
-            output,
-            Some(template),
-            conversions,
-            |_, output| {
-                if append(&mut cursor, output)
-                    .map_err(|error| errors::wire(py, error))?
-                    .is_none()
-                {
-                    return Err(errors::client(
-                        py,
-                        ClientErrorCode::ParameterCount,
-                        "binding position is unavailable",
-                    ));
-                }
-                Ok(false)
-            },
-            |_, _, _| Ok(()),
-        )?;
+        let before = |_: usize, output: &mut Vec<u8>| {
+            if append(&mut cursor, output)
+                .map_err(|error| errors::wire(py, error))?
+                .is_none()
+            {
+                return Err(errors::client(
+                    py,
+                    ClientErrorCode::ParameterCount,
+                    "binding position is unavailable",
+                ));
+            }
+            Ok(false)
+        };
+        let after = |_: usize, _: &mut Vec<u8>, _: FragmentRole| Ok(());
+        let walked = if FULL_TEMPLATE && matches!(&self.input, RowInput::StructuredRoot) {
+            self.walk::<TRACK_ROLE, true>(
+                types,
+                context,
+                budget,
+                output,
+                Some(template),
+                conversions,
+                before,
+                after,
+            )
+        } else {
+            self.walk::<TRACK_ROLE, false>(
+                types,
+                context,
+                budget,
+                output,
+                Some(template),
+                conversions,
+                before,
+                after,
+            )
+        }?;
         if append(&mut cursor, output)
             .map_err(|error| errors::wire(py, error))?
             .is_some()
@@ -1541,7 +1559,7 @@ impl<'r, 'py> Row<'r, 'py> {
         clippy::too_many_arguments,
         reason = "One traversal shares projection, text and CALL framing; the optional template supplies per-slot facts without another visitor or allocation."
     )]
-    fn walk<const TRACK_ROLE: bool>(
+    fn walk<const TRACK_ROLE: bool, const STRUCTURED_ROOT: bool>(
         self,
         types: &ScalarTypes,
         context: &Context,
@@ -1555,7 +1573,7 @@ impl<'r, 'py> Row<'r, 'py> {
         // Completed template facts are immutable during this traversal. Keep
         // the common base context without refining it again for every value.
         if context.utc_confirmed && template.is_some_and(Template::has_utc_overrides) {
-            self.walk_context::<TRACK_ROLE, true>(
+            self.walk_context::<TRACK_ROLE, true, STRUCTURED_ROOT>(
                 types,
                 context,
                 budget,
@@ -1566,7 +1584,7 @@ impl<'r, 'py> Row<'r, 'py> {
                 after,
             )
         } else {
-            self.walk_context::<TRACK_ROLE, false>(
+            self.walk_context::<TRACK_ROLE, false, STRUCTURED_ROOT>(
                 types,
                 context,
                 budget,
@@ -1583,7 +1601,7 @@ impl<'r, 'py> Row<'r, 'py> {
         clippy::too_many_arguments,
         reason = "One traversal retains framing and diagnostics while its immutable UTC policy is selected once."
     )]
-    fn walk_context<const TRACK_ROLE: bool, const REFINE_UTC: bool>(
+    fn walk_context<const TRACK_ROLE: bool, const REFINE_UTC: bool, const STRUCTURED_ROOT: bool>(
         mut self,
         types: &ScalarTypes,
         context: &Context,
@@ -1764,6 +1782,8 @@ impl<'r, 'py> Row<'r, 'py> {
                 visit
                     .sequence(sequence.sequence(), output, None)
                     .map(|()| FragmentRole::Row)
+            } else if STRUCTURED_ROOT {
+                visit.write_structured_root(&source, output)
             } else {
                 if TRACK_ROLE {
                     visit.value_role(&source, output, row.map(|_| index))
