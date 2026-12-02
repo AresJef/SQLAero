@@ -446,6 +446,11 @@ impl<'py> Sequence<'py> {
     ) -> PyResult<Bound<'py, PyAny>> {
         match self {
             Self::List(value) => value.get_item(index),
+            // Keep the checked read and the owned reference explicit on the
+            // free-threaded path, where the combined wrapper was outlined.
+            #[cfg(Py_GIL_DISABLED)]
+            Self::Tuple(value) => value.get_borrowed_item(index).map(pyo3::Borrowed::to_owned),
+            #[cfg(not(Py_GIL_DISABLED))]
             Self::Tuple(value) => value.get_item(index),
             Self::Iterator(_) => self.get(index, budget),
         }
