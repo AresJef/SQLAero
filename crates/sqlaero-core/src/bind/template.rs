@@ -545,6 +545,7 @@ pub struct Compiler {
     no_backslash: bool,
     ansi_quotes: bool,
     position: usize,
+    // First byte pending a binding piece. Source-only verification uses the end.
     copied: usize,
     slots: usize,
     pieces: Vec<Piece>,
@@ -824,6 +825,7 @@ impl Compiler {
 
     /// Validate an independently embeddable fragment using the same lexer.
     /// Percent and question mark bytes remain exactly as supplied.
+    /// The result supplies the fragment classification and encoded source.
     #[must_use]
     pub fn for_fragment(source: Vec<u8>, context: &super::Context) -> Self {
         let mut compiler = Self::new(
@@ -833,13 +835,14 @@ impl Compiler {
             context.ansi_quotes,
         );
         compiler.binding = false;
+        compiler.copied = compiler.source.len();
         compiler.context.enabled = false;
         compiler.fragment = Some(Fragment::default());
         compiler
     }
 
     /// Verify already encoded COM_QUERY bytes around the supplied splice
-    /// positions. This pass does not interpret any placeholder syntax.
+    /// positions. This pass preserves all source bytes for `into_source`.
     ///
     /// # Errors
     /// Returns a malformed request error if the command byte or bounds differ.
@@ -859,6 +862,7 @@ impl Compiler {
         );
         compiler.position = 1;
         compiler.binding = false;
+        compiler.copied = compiler.source.len();
         compiler.splices = Some(Splices {
             boundaries,
             next: 0,
