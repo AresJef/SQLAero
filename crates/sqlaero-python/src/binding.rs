@@ -760,6 +760,7 @@ pub(crate) struct Rows<'py> {
     single: Option<Sequence<'py>>,
     native: Option<Box<dyn PreparedSource<'py> + 'py>>,
     dictionary: Option<Box<dictionary::Cache>>,
+    structured_root: bool,
     itemize: bool,
     many: bool,
     position: usize,
@@ -809,7 +810,10 @@ impl<'py> Rows<'py> {
         budget: &dyn Checkpoint,
     ) -> PyResult<Self> {
         let sequence = Sequence::from(root, types, &[], Some(budget))?;
-        let native = if sequence.is_none() {
+        // A single SQL structure is already a scalar binding. Its original
+        // owner still goes to the visitor for role checks and conversion.
+        let structured_root = !many && sequence.is_none() && expression::is_structured_root(root);
+        let native = if sequence.is_none() && !structured_root {
             mysql_source(root, types, budget)?
         } else {
             None
@@ -840,6 +844,7 @@ impl<'py> Rows<'py> {
             single,
             native,
             dictionary: None,
+            structured_root,
             itemize,
             many,
             position: 0,
@@ -939,7 +944,7 @@ impl<'py> Rows<'py> {
         };
         let input = if let Some(sequence) = sequence {
             RowInput::Sequence(sequence)
-        } else if !self.empty {
+        } else if !self.empty && !self.structured_root {
             match mysql_source(&value, types, budget)? {
                 Some(source) => RowInput::Native(NativeRow {
                     source: SourceRef::Owned(source),

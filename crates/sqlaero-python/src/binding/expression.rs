@@ -22,6 +22,11 @@ pub(super) enum Output<'a> {
     Parameter(&'a mut dyn sink::ParameterSink),
 }
 
+/// Recognize the writer's two supported structures during root preparation.
+pub(super) fn is_structured_root(value: &Bound<'_, PyAny>) -> bool {
+    value.is_exact_instance_of::<CustomEscape>() || value.is_instance_of::<SqlFunction>()
+}
+
 impl<'a> Output<'a> {
     fn text(
         self,
