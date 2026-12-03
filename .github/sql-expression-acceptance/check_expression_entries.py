@@ -3,7 +3,7 @@
 import json
 from pathlib import Path
 import sys
-from typing import Callable
+from collections.abc import Callable, Iterator
 
 from sqlaero import Connection, CustomEscape, connect, sqlfunc, sqlintv
 
@@ -46,7 +46,7 @@ def callback_contract(connection: Connection) -> dict[str, object]:
     events: list[tuple[str, int]] = []
 
     class AwaitableResult:
-        def __await__(self):
+        def __await__(self) -> Iterator[object]:
             events.append(("awaited", 7))
             return iter(())
 
@@ -94,7 +94,7 @@ def expression_entries(connection: Connection) -> dict[str, object]:
     control = (7, 29, "ABS(-7)")
     args = (*expressions, control[2])
     escaped = [connection.escape(expression) for expression in expressions]
-    assert escaped == ["ABS(-7)", "DAYOFMONTH(DATE_ADD('2026-11-27',INTERVAL 2 DAY))"], escaped
+    assert escaped == ["ABS(-7)", "DAY(DATE_ADD('2026-11-27',INTERVAL 2 DAY))"], escaped
     rows: dict[str, object] = {}
     for streaming, label in ((False, "buffered"), (True, "streaming")):
         with connection.cursor(streaming=streaming) as cursor:
