@@ -20,19 +20,22 @@ pub(crate) enum Source<'a, 'py> {
 /// Wider integers retain their owner for the target's checked native transfer.
 #[inline(always)]
 pub(crate) fn read<'a, 'py>(value: &'a Bound<'py, PyAny>) -> PyResult<Option<Source<'a, 'py>>> {
-    let scalar = if value.is_none() {
-        ScalarRef::Null
-    } else if value.is_exact_instance_of::<PyBool>() {
-        ScalarRef::Boolean(value.extract()?)
-    } else if let Some(value) = borrow_if::<PyInt>(value) {
+    let scalar = if let Some(integer) = borrow_if::<PyInt>(value) {
+        // bool has the integer subtype flag, but keeps its own value role.
+        if value.is_exact_instance_of::<PyBool>() {
+            return Ok(Some(Source::Native(ScalarRef::Boolean(value.extract()?))));
+        }
         let mut overflow = 0;
         // SAFETY: this is a true int, its owner remains live and Python stays
         // attached. The public conversion reads base storage without invoking
         // an overridden __int__ or __index__; overflow is reported separately.
         let compact =
-            unsafe { pyo3::ffi::PyLong_AsLongLongAndOverflow(value.as_ptr(), &mut overflow) };
+            unsafe { pyo3::ffi::PyLong_AsLongLongAndOverflow(integer.as_ptr(), &mut overflow) };
         if overflow != 0 {
-            return Ok(Some(Source::WideInteger { value, overflow }));
+            return Ok(Some(Source::WideInteger {
+                value: integer,
+                overflow,
+            }));
         }
         if compact == -1
             && let Some(error) = PyErr::take(value.py())
@@ -40,6 +43,8 @@ pub(crate) fn read<'a, 'py>(value: &'a Bound<'py, PyAny>) -> PyResult<Option<Sou
             return Err(error);
         }
         ScalarRef::Signed(compact)
+    } else if value.is_none() {
+        ScalarRef::Null
     } else if value.is_exact_instance_of::<PyFloat>() {
         // SAFETY: the exact native float check proves the borrowed type.
         let value = unsafe { value.cast_unchecked::<PyFloat>() };
