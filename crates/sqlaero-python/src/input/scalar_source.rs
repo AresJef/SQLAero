@@ -46,7 +46,10 @@ pub(super) fn read<'a, 'py>(
     })?;
     let type_ptr = value.get_type_ptr();
     if type_ptr == api.DateTimeType {
-        return Ok(Some(Source::Datetime(value.cast_exact()?)));
+        // SAFETY: the canonical datetime type matches the live, attached
+        // object exactly. The returned borrow keeps the original owner.
+        let datetime = unsafe { value.cast_unchecked::<PyDateTime>() };
+        return Ok(Some(Source::Datetime(datetime)));
     }
     if type_ptr == api.DateType {
         return Ok(Some(Source::Native(ScalarRef::Date(date(
