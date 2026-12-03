@@ -25,21 +25,7 @@ pub(crate) fn read<'a, 'py>(value: &'a Bound<'py, PyAny>) -> PyResult<Option<Sou
     } else if value.is_exact_instance_of::<PyBool>() {
         ScalarRef::Boolean(value.extract()?)
     } else if let Some(value) = borrow_if::<PyInt>(value) {
-        let mut overflow = 0;
-        // SAFETY: this is a true int, its owner remains live and Python stays
-        // attached. The public conversion reads base storage without invoking
-        // an overridden __int__ or __index__; overflow is reported separately.
-        let compact =
-            unsafe { pyo3::ffi::PyLong_AsLongLongAndOverflow(value.as_ptr(), &mut overflow) };
-        if overflow != 0 {
-            return Ok(Some(Source::WideInteger { value, overflow }));
-        }
-        if compact == -1
-            && let Some(error) = PyErr::take(value.py())
-        {
-            return Err(error);
-        }
-        ScalarRef::Signed(compact)
+        return read_integer(value).map(Some);
     } else if value.is_exact_instance_of::<PyFloat>() {
         // SAFETY: the exact native float check proves the borrowed type.
         let value = unsafe { value.cast_unchecked::<PyFloat>() };
@@ -55,6 +41,25 @@ pub(crate) fn read<'a, 'py>(value: &'a Bound<'py, PyAny>) -> PyResult<Option<Sou
         return Ok(None);
     };
     Ok(Some(Source::Native(scalar)))
+}
+
+/// Read an already identified integer, preserving wide values for the target.
+#[inline(always)]
+pub(crate) fn read_integer<'a, 'py>(value: &'a Bound<'py, PyInt>) -> PyResult<Source<'a, 'py>> {
+    let mut overflow = 0;
+    // SAFETY: this is a true int, its owner remains live and Python stays
+    // attached. The public conversion reads base storage without invoking
+    // an overridden __int__ or __index__; overflow is reported separately.
+    let compact = unsafe { pyo3::ffi::PyLong_AsLongLongAndOverflow(value.as_ptr(), &mut overflow) };
+    if overflow != 0 {
+        return Ok(Source::WideInteger { value, overflow });
+    }
+    if compact == -1
+        && let Some(error) = PyErr::take(value.py())
+    {
+        return Err(error);
+    }
+    Ok(Source::Native(ScalarRef::Signed(compact)))
 }
 
 /// Probe a primitive type without building diagnostics for an expected miss.

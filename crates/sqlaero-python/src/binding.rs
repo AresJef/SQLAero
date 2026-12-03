@@ -8,7 +8,7 @@ use crate::input::sink::ParameterSink;
 use crate::input::source::{self, CellWriter, FragmentRole, PreparedSource, Shape};
 use crate::input::{ScalarTypes, check, is_sql_structure};
 use pyo3::prelude::*;
-use pyo3::types::{PyString, PyTuple};
+use pyo3::types::{PyInt, PyString, PyTuple};
 use smallvec::{SmallVec, smallvec};
 use sqlaero_core::bind::{
     Context,
@@ -2081,18 +2081,7 @@ impl Visit<'_> {
         project: impl FnOnce(FragmentRole) -> T,
     ) -> PyResult<T> {
         let py = value.py();
-        self.work += 1;
-        if self.work >= 16384 {
-            if let Err(error) = check(py, self.budget) {
-                if let Some(index) = child
-                    && self.path.try_reserve(1).is_ok()
-                {
-                    self.path.push(index);
-                }
-                return Err(error);
-            }
-            self.work = 0;
-        }
+        self.charge_value(py, child)?;
         // Preserve the two exact-container checks in front of primitive
         // writes. Extended families are resolved only after scalar rejection.
         let sequence = if value.is_exact_instance_of::<pyo3::types::PyList>() {
@@ -2154,6 +2143,42 @@ impl Visit<'_> {
             self.native_or_unsupported(value, output, child, operand)
                 .map(project)
         }
+    }
+
+    #[inline(always)]
+    fn charge_value(&mut self, py: Python<'_>, child: Option<usize>) -> PyResult<()> {
+        self.work += 1;
+        if self.work >= 16384 {
+            if let Err(error) = check(py, self.budget) {
+                if let Some(index) = child
+                    && self.path.try_reserve(1).is_ok()
+                {
+                    self.path.push(index);
+                }
+                return Err(error);
+            }
+            self.work = 0;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn sequence_item(
+        &mut self,
+        value: &Bound<'_, PyAny>,
+        output: &mut Vec<u8>,
+        index: usize,
+    ) -> PyResult<()> {
+        if !value.is_exact_instance_of::<PyInt>() {
+            return self.value(value, output, Some(index));
+        }
+        self.charge_value(value.py(), Some(index))?;
+        // SAFETY: the exact type check proves this is a built-in int. The
+        // container item remains owned or borrowed from its live tuple.
+        let integer = unsafe { value.cast_unchecked::<PyInt>() };
+        self.types
+            .write_integer(integer, output, &self.context, Some(self.budget))
+            .inspect_err(|error| self.failed_value(value, Some(index), error))
     }
 
     #[inline(never)]
@@ -2280,7 +2305,7 @@ impl Visit<'_> {
                         let item = value.get_item(index).inspect_err(|_| {
                             visit.path.push(index);
                         })?;
-                        visit.value(&item, output, Some(index))
+                        visit.sequence_item(&item, output, index)
                     })
                 }
                 Sequence::Tuple(value) => self.tuple_items(value, output),
@@ -2306,7 +2331,7 @@ impl Visit<'_> {
     fn tuple_items(&mut self, value: &Bound<'_, PyTuple>, output: &mut Vec<u8>) -> PyResult<()> {
         let items = value.as_slice();
         self.sequence_items(value.py(), items.len(), output, |visit, index, output| {
-            visit.value(&items[index], output, Some(index))
+            visit.sequence_item(&items[index], output, index)
         })
     }
 
