@@ -260,21 +260,49 @@ impl ScalarTypes {
         context: &Context,
         budget: Option<&dyn Checkpoint>,
     ) -> PyResult<bool> {
-        let py = value.py();
         if let Some(source) = primitive::read(value)? {
-            match source {
-                primitive::Source::Native(ValueRef::Bytes(bytes)) => {
-                    output.binary(py, bytes, context, budget)?;
-                }
-                primitive::Source::Native(value) => emit(output, py, value, context)?,
-                primitive::Source::Text(value) => output.text(value, context, budget)?,
-                primitive::Source::WideInteger { value, overflow } => {
-                    integer_wide(value.as_any(), output, context, overflow)?;
-                }
-            }
+            Self::write_primitive_to(source, value.py(), output, context, budget)?;
             return Ok(true);
         }
         self.write_extended(value, output, context, budget)
+    }
+
+    /// Write an integer already identified by an attached input adapter.
+    #[inline]
+    pub(crate) fn write_integer(
+        &self,
+        value: &Bound<'_, PyInt>,
+        output: &mut Vec<u8>,
+        context: &Context,
+        budget: Option<&dyn Checkpoint>,
+    ) -> PyResult<()> {
+        Self::write_primitive_to(
+            primitive::read_integer(value)?,
+            value.py(),
+            output,
+            context,
+            budget,
+        )
+    }
+
+    #[inline(always)]
+    fn write_primitive_to<D: Destination + ?Sized>(
+        source: primitive::Source<'_, '_>,
+        py: Python<'_>,
+        output: &mut D,
+        context: &Context,
+        budget: Option<&dyn Checkpoint>,
+    ) -> PyResult<()> {
+        match source {
+            primitive::Source::Native(ValueRef::Bytes(bytes)) => {
+                output.binary(py, bytes, context, budget)
+            }
+            primitive::Source::Native(value) => emit(output, py, value, context),
+            primitive::Source::Text(value) => output.text(value, context, budget),
+            primitive::Source::WideInteger { value, overflow } => {
+                integer_wide(value.as_any(), output, context, overflow)
+            }
+        }
     }
 
     /// Read through the single extended registry, then consume source facts.

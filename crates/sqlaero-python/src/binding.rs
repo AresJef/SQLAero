@@ -8,7 +8,7 @@ use crate::input::sink::ParameterSink;
 use crate::input::source::{self, CellWriter, FragmentRole, PreparedSource, Shape};
 use crate::input::{ScalarTypes, check, is_sql_structure};
 use pyo3::prelude::*;
-use pyo3::types::{PyString, PyTuple};
+use pyo3::types::{PyInt, PyString, PyTuple};
 use smallvec::{SmallVec, smallvec};
 use sqlaero_core::bind::{
     Context,
@@ -2081,18 +2081,7 @@ impl Visit<'_> {
         project: impl FnOnce(FragmentRole) -> T,
     ) -> PyResult<T> {
         let py = value.py();
-        self.work += 1;
-        if self.work >= 16384 {
-            if let Err(error) = check(py, self.budget) {
-                if let Some(index) = child
-                    && self.path.try_reserve(1).is_ok()
-                {
-                    self.path.push(index);
-                }
-                return Err(error);
-            }
-            self.work = 0;
-        }
+        self.charge_value(py, child)?;
         // Preserve the two exact-container checks in front of primitive
         // writes. Extended families are resolved only after scalar rejection.
         let sequence = if value.is_exact_instance_of::<pyo3::types::PyList>() {
@@ -2154,6 +2143,45 @@ impl Visit<'_> {
             self.native_or_unsupported(value, output, child, operand)
                 .map(project)
         }
+    }
+
+    #[inline(always)]
+    fn charge_value(&mut self, py: Python<'_>, child: Option<usize>) -> PyResult<()> {
+        self.work += 1;
+        if self.work >= 16384 {
+            if let Err(error) = check(py, self.budget) {
+                if let Some(index) = child
+                    && self.path.try_reserve(1).is_ok()
+                {
+                    self.path.push(index);
+                }
+                return Err(error);
+            }
+            self.work = 0;
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn sequence_item(
+        &mut self,
+        value: &Bound<'_, PyAny>,
+        output: &mut Vec<u8>,
+        index: usize,
+        try_integer: bool,
+    ) -> PyResult<bool> {
+        if !try_integer || !value.is_exact_instance_of::<PyInt>() {
+            self.value(value, output, Some(index))?;
+            return Ok(false);
+        }
+        self.charge_value(value.py(), Some(index))?;
+        // SAFETY: the exact type check proves this is a built-in int. The
+        // container item remains owned or borrowed from its live tuple.
+        let integer = unsafe { value.cast_unchecked::<PyInt>() };
+        self.types
+            .write_integer(integer, output, &self.context, Some(self.budget))
+            .inspect_err(|error| self.failed_value(value, Some(index), error))?;
+        Ok(true)
     }
 
     #[inline(never)]
@@ -2275,14 +2303,17 @@ impl Visit<'_> {
             // Select one static getter for this container, while preserving
             // the original length observation after the opening write.
             match sequence {
-                Sequence::List(value) => {
-                    self.sequence_items(py, value.len(), output, |visit, index, output| {
+                Sequence::List(value) => self.sequence_with_integer_prefix(
+                    py,
+                    value.len(),
+                    output,
+                    |visit, index, output, try_integer| {
                         let item = value.get_item(index).inspect_err(|_| {
                             visit.path.push(index);
                         })?;
-                        visit.value(&item, output, Some(index))
-                    })
-                }
+                        visit.sequence_item(&item, output, index, try_integer)
+                    },
+                ),
                 Sequence::Tuple(value) => self.tuple_items(value, output),
                 _ => self.sequence_items(py, sequence.len(), output, |visit, index, output| {
                     sequence.with_item(index, Some(visit.budget), |value| {
@@ -2305,9 +2336,37 @@ impl Visit<'_> {
     #[inline(never)]
     fn tuple_items(&mut self, value: &Bound<'_, PyTuple>, output: &mut Vec<u8>) -> PyResult<()> {
         let items = value.as_slice();
-        self.sequence_items(value.py(), items.len(), output, |visit, index, output| {
-            visit.value(&items[index], output, Some(index))
-        })
+        self.sequence_with_integer_prefix(
+            value.py(),
+            items.len(),
+            output,
+            |visit, index, output, try_integer| {
+                visit.sequence_item(&items[index], output, index, try_integer)
+            },
+        )
+    }
+
+    /// Use the exact-integer adapter only until the first different element.
+    /// A mutable list still obtains each element at its original position.
+    fn sequence_with_integer_prefix(
+        &mut self,
+        py: Python<'_>,
+        width: usize,
+        output: &mut Vec<u8>,
+        mut value: impl FnMut(&mut Self, usize, &mut Vec<u8>, bool) -> PyResult<bool>,
+    ) -> PyResult<()> {
+        for index in 0..width {
+            self.sequence_separator(py, index, output)?;
+            if !value(self, index, output, true)? {
+                return self.sequence_items_from(
+                    py,
+                    index + 1..width,
+                    output,
+                    |visit, index, output| value(visit, index, output, false).map(|_| ()),
+                );
+            }
+        }
+        writer::append(output, b")", self.context.limit).map_err(|error| errors::wire(py, error))
     }
 
     fn sequence_items(
@@ -2315,16 +2374,37 @@ impl Visit<'_> {
         py: Python<'_>,
         width: usize,
         output: &mut Vec<u8>,
+        value: impl FnMut(&mut Self, usize, &mut Vec<u8>) -> PyResult<()>,
+    ) -> PyResult<()> {
+        self.sequence_items_from(py, 0..width, output, value)
+    }
+
+    fn sequence_items_from(
+        &mut self,
+        py: Python<'_>,
+        indices: Range<usize>,
+        output: &mut Vec<u8>,
         mut value: impl FnMut(&mut Self, usize, &mut Vec<u8>) -> PyResult<()>,
     ) -> PyResult<()> {
-        for index in 0..width {
-            if index != 0 {
-                writer::append(output, b",", self.context.limit)
-                    .map_err(|error| errors::wire(py, error))?;
-            }
+        for index in indices {
+            self.sequence_separator(py, index, output)?;
             value(self, index, output)?;
         }
         writer::append(output, b")", self.context.limit).map_err(|error| errors::wire(py, error))
+    }
+
+    #[inline]
+    fn sequence_separator(
+        &self,
+        py: Python<'_>,
+        index: usize,
+        output: &mut Vec<u8>,
+    ) -> PyResult<()> {
+        if index != 0 {
+            writer::append(output, b",", self.context.limit)
+                .map_err(|error| errors::wire(py, error))?;
+        }
+        Ok(())
     }
 
     #[cold]
