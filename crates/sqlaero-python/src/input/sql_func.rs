@@ -3,7 +3,7 @@
 use super::sql_intv::SqlInterval;
 use crate::errors;
 use pyo3::class::gc::{PyTraverseError, PyVisit};
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::exceptions::{PyIndexError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyFloat, PyInt, PyString, PyTuple};
 use sqlaero_core::bind::sql_func::{self, Form, Keyword, Part, Role};
@@ -61,21 +61,61 @@ impl SqlFunction {
         form: Form,
         operands: Bound<'_, PyTuple>,
     ) -> PyResult<Self> {
-        for part in form.parts(operands.len()) {
+        Self::check_operands(&form, operands.py(), operands.len(), |index, role| {
+            let value = operands.get_item(index)?;
+            validate_role(name, index, role, &value)
+        })?;
+        Ok(Self::with_validated_operands(name, kind, form, operands))
+    }
+
+    pub(super) fn new_fixed<'py, const N: usize>(
+        py: Python<'py>,
+        name: &'static str,
+        kind: Kind,
+        form: Form,
+        arguments: [Bound<'py, PyAny>; N],
+    ) -> PyResult<Self> {
+        // These arguments already have owners. Validate them before moving
+        // those owners into the tuple retained by the expression.
+        Self::check_operands(&form, py, N, |index, role| {
+            let value = arguments.get(index).ok_or_else(|| {
+                errors::builtin_message::<PyIndexError>(py, "tuple index out of range")
+            })?;
+            validate_role(name, index, role, value)
+        })?;
+        let operands = PyTuple::new(py, arguments)?;
+        Ok(Self::with_validated_operands(name, kind, form, operands))
+    }
+
+    fn check_operands(
+        form: &Form,
+        py: Python<'_>,
+        len: usize,
+        mut check_role: impl FnMut(usize, Role) -> PyResult<()>,
+    ) -> PyResult<()> {
+        for part in form.parts(len) {
             if let Part::Operand(index, role) = part {
                 if index.is_multiple_of(16_384) && index != 0 {
-                    operands.py().check_signals()?;
+                    py.check_signals()?;
                 }
-                let value = operands.get_item(index)?;
-                validate_role(name, index, role, &value)?;
+                check_role(index, role)?;
             }
         }
-        Ok(Self {
+        Ok(())
+    }
+
+    fn with_validated_operands(
+        name: &'static str,
+        kind: Kind,
+        form: Form,
+        operands: Bound<'_, PyTuple>,
+    ) -> Self {
+        Self {
             name,
             kind,
             form,
             operands: Some(operands.unbind()),
-        })
+        }
     }
 
     pub(crate) fn snapshot<'py>(value: &Bound<'py, Self>) -> PyResult<Expression<'py>> {
@@ -158,8 +198,13 @@ struct Date;
 impl Date {
     #[new]
     fn new(value: Bound<'_, PyAny>) -> PyResult<PyClassInitializer<Self>> {
-        let operands = PyTuple::new(value.py(), [value])?;
-        let expression = SqlFunction::new("DATE", Kind::Scalar, Form::Call("DATE("), operands)?;
+        let expression = SqlFunction::new_fixed(
+            value.py(),
+            "DATE",
+            Kind::Scalar,
+            Form::Call("DATE("),
+            [value],
+        )?;
         Ok(PyClassInitializer::from(expression).add_subclass(Self))
     }
 }
@@ -195,8 +240,8 @@ impl DateAdd {
         interval: Bound<'py, PyAny>,
     ) -> PyResult<PyClassInitializer<Self>> {
         const FORM: Form = Form::Static(&sql_func::date_shift("DATE_ADD(", Role::Interval));
-        let operands = PyTuple::new(date.py(), [date, interval])?;
-        let expression = SqlFunction::new("DATE_ADD", Kind::Scalar, FORM, operands)?;
+        let expression =
+            SqlFunction::new_fixed(date.py(), "DATE_ADD", Kind::Scalar, FORM, [date, interval])?;
         Ok(PyClassInitializer::from(expression).add_subclass(Self))
     }
 }

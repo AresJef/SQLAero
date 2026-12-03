@@ -28,8 +28,9 @@ macro_rules! single_units {
                 #[new]
                 fn new($quantity: Bound<'_, PyAny>) -> PyResult<PyClassInitializer<Self>> {
                     const FORM: Form = Form::Static(&sql_intv::single(concat!(" ", $unit)));
-                    let operands = PyTuple::new($quantity.py(), [$quantity])?;
-                    let expression = SqlFunction::new($unit, Kind::Interval, FORM, operands)?;
+                    let expression = SqlFunction::new_fixed(
+                        $quantity.py(), $unit, Kind::Interval, FORM, [$quantity],
+                    )?;
                     Ok(PyClassInitializer::from(expression)
                         .add_subclass(SqlInterval)
                         .add_subclass(Self))
