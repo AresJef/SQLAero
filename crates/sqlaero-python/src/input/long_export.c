@@ -1,4 +1,4 @@
-/* Narrow attached-Python ownership boundary for immutable integer digits.
+/* Narrow attached-Python ownership boundary for immutable integer storage.
  * CPython >=3.14 provides this API; the pinned upstream compatibility header
  * supplies the same contract on 3.12/3.13. Rust never duplicates PyLong layout.
  */
@@ -15,6 +15,19 @@ typedef struct {
     int8_t endian;
     uint8_t negative;
 } SqlaeroLongView;
+
+int64_t sqlaero_long_as_i64(PyObject *source, int *overflow)
+{
+#if defined(PyUnstable_Long_IsCompact) && defined(PyUnstable_Long_CompactValue)
+    /* The caller already holds an actual Python int or int subclass. */
+    const PyLongObject *value = (const PyLongObject *)source;
+    if (PyUnstable_Long_IsCompact(value)) {
+        *overflow = 0;
+        return (int64_t)PyUnstable_Long_CompactValue(value);
+    }
+#endif
+    return (int64_t)PyLong_AsLongLongAndOverflow(source, overflow);
+}
 
 int sqlaero_long_open(PyObject *source, SqlaeroLongView *view)
 {

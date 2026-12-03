@@ -26,11 +26,7 @@ pub(crate) fn read<'a, 'py>(value: &'a Bound<'py, PyAny>) -> PyResult<Option<Sou
         ScalarRef::Boolean(value.extract()?)
     } else if let Some(value) = borrow_if::<PyInt>(value) {
         let mut overflow = 0;
-        // SAFETY: this is a true int, its owner remains live and Python stays
-        // attached. The public conversion reads base storage without invoking
-        // an overridden __int__ or __index__; overflow is reported separately.
-        let compact =
-            unsafe { pyo3::ffi::PyLong_AsLongLongAndOverflow(value.as_ptr(), &mut overflow) };
+        let compact = super::integer::as_i64_with_overflow(value, &mut overflow);
         if overflow != 0 {
             return Ok(Some(Source::WideInteger { value, overflow }));
         }
