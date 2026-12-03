@@ -14,7 +14,12 @@ fn main() {
         !config.is_free_threaded() || version.minor >= 14,
         "SQLAero free-threaded builds require CPython 3.14t or 3.15t; 3.13t is not supported"
     );
+    let mut build = cc::Build::new();
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        // The Windows headers require an explicit free-threaded ABI define.
+        if config.is_free_threaded() {
+            build.define("Py_GIL_DISABLED", "1");
+        }
         // Python's Windows headers request the interpreter's import library.
         // Reuse PyO3's selected interpreter directory for the C shim as well.
         let directory = config
@@ -30,7 +35,6 @@ fn main() {
             "import sysconfig\np = sysconfig.get_paths()\nprint(p['include'])\nprint(p['platinclude'])\n",
         )
         .expect("cannot locate the selected CPython headers for native integer export");
-    let mut build = cc::Build::new();
     for include in includes.lines().filter(|line| !line.is_empty()) {
         build.include(include);
     }
