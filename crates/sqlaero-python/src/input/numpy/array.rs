@@ -45,6 +45,13 @@ impl RawBlock {
         self.bytes.get(self.item_range(index, width)?)
     }
 
+    /// Index complete words in the owned byte block. The slice bounds check
+    /// covers the whole word before any byte is read, including partial tails.
+    fn word<const WIDTH: usize>(&self, index: usize) -> Option<[u8; WIDTH]> {
+        let index = index.checked_sub(self.start)?;
+        self.bytes.as_chunks::<WIDTH>().0.get(index).copied()
+    }
+
     fn copy_item(&self, index: usize, output: &mut [u8]) -> bool {
         // Short fixed copies help on the GIL build. The free-threaded
         // build keeps its measured generic path for the two smallest widths.
@@ -66,35 +73,28 @@ impl RawBlock {
     }
 
     fn copy_word<const WIDTH: usize>(&self, index: usize, output: &mut [u8]) -> bool {
-        let Some(item) = self
-            .item(index, WIDTH)
-            .and_then(|item| item.first_chunk::<WIDTH>())
-        else {
+        let Some(item) = self.word::<WIDTH>(index) else {
             return false;
         };
         let Some(destination) = output.first_chunk_mut::<WIDTH>() else {
             return false;
         };
-        *destination = *item;
+        *destination = item;
         true
     }
 
     /// A checked, already owned native-endian signed 64-bit word.
     fn signed64(&self, index: usize) -> Option<i64> {
-        Some(i64::from_ne_bytes(self.item(index, 8)?.try_into().ok()?))
+        Some(i64::from_ne_bytes(self.word(index)?))
     }
 
     /// A checked, already owned native-endian floating-point word.
     fn float(&self, index: usize, kind: Kind) -> Option<f64> {
         match kind {
             #[cfg(Py_GIL_DISABLED)]
-            Kind::F16 => Some(half_to_f64(u16::from_ne_bytes(
-                self.item(index, 2)?.try_into().ok()?,
-            ))),
-            Kind::F32 => Some(f64::from(f32::from_ne_bytes(
-                self.item(index, 4)?.try_into().ok()?,
-            ))),
-            Kind::F64 => Some(f64::from_ne_bytes(self.item(index, 8)?.try_into().ok()?)),
+            Kind::F16 => Some(half_to_f64(u16::from_ne_bytes(self.word(index)?))),
+            Kind::F32 => Some(f64::from(f32::from_ne_bytes(self.word(index)?))),
+            Kind::F64 => Some(f64::from_ne_bytes(self.word(index)?)),
             _ => None,
         }
     }
@@ -1559,10 +1559,7 @@ impl NumpySource<'_> {
             && !self.swap
             && column == 0
             && matches!(self.shape, Shape::Vector { length } if row < length)
-            && let Some(word) = self
-                .raw
-                .as_ref()
-                .and_then(|block| block.item(row, 4)?.try_into().ok())
+            && let Some(word) = self.raw.as_ref().and_then(|block| block.word(row))
         {
             return if matches!(kind, Kind::I32) {
                 output.signed(py, i64::from(i32::from_ne_bytes(word)))
@@ -1575,10 +1572,7 @@ impl NumpySource<'_> {
         if matches!(kind, Kind::U8)
             && column == 0
             && matches!(self.shape, Shape::Vector { length } if row < length)
-            && let Some(value) = self
-                .raw
-                .as_ref()
-                .and_then(|block| block.item(row, 1)?.first().copied())
+            && let Some([value]) = self.raw.as_ref().and_then(|block| block.word::<1>(row))
         {
             return output.scalar(py, ScalarRef::Unsigned(u64::from(value)));
         }
@@ -1589,10 +1583,7 @@ impl NumpySource<'_> {
             && !self.swap
             && column == 0
             && matches!(self.shape, Shape::Vector { length } if row < length)
-            && let Some(word) = self
-                .raw
-                .as_ref()
-                .and_then(|block| block.item(row, 2)?.try_into().ok())
+            && let Some(word) = self.raw.as_ref().and_then(|block| block.word(row))
         {
             return output.scalar(py, ScalarRef::Unsigned(u64::from(u16::from_ne_bytes(word))));
         }
