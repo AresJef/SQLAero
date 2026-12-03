@@ -58,12 +58,19 @@ def stop_server(server: Path) -> None:
 def run_fixture(evidence: Path, name: str, actions: tuple[str, ...]) -> None:
     startup = evidence / f"{name}-startup.log"
     records = evidence / f"{name}-instances.json"
-    options = ["--election"] if name == "election" else []
+    supplemental = name == "supplemental-behavior"
+    options = ["--primary-only"] if supplemental else []
+    if name == "election":
+        options.append("--election")
     try:
         run_logged([sys.executable, str(SCRIPTS / "start_topology.py"), str(records), *options],
                    startup, 260)
         instances = json.loads(records.read_text())
-        assert len(instances["instances"]) == 4 and not instances["failures"]
+        assert len(instances["instances"]) == (2 if supplemental else 4) and not instances["failures"]
+        if supplemental:
+            run_logged([sys.executable, str(SCRIPTS / "check_expression_entries.py"), str(records),
+                        str(evidence / "callback-and-entry-results.json")],
+                       evidence / "callback-and-entry.log", 180)
         for action in actions:
             run_logged([sys.executable, str(SCRIPTS / "test_topology.py"), str(records), action],
                        evidence / f"{action}.log", 180)
@@ -102,6 +109,9 @@ def run_fixture(evidence: Path, name: str, actions: tuple[str, ...]) -> None:
 def main() -> None:
     evidence = Path(sys.argv[1]).resolve()
     evidence.mkdir(parents=True, exist_ok=True)
+    if "--supplemental-behavior" in sys.argv[2:]:
+        run_fixture(evidence, "supplemental-behavior", ())
+        return
     run_fixture(evidence, "standard", ("components", "replica", "group"))
     run_fixture(evidence, "election", ("election",))
 

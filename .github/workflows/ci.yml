@@ -41,6 +41,8 @@ jobs:
   expression-acceptance:
     if: ${{ github.event_name == 'workflow_dispatch' && github.ref_name == 'codex/sql-expressions-v2-frozen-evidence' }}
     uses: ./.github/workflows/sql-expression-acceptance.yml
+    with:
+      supplemental_behavior: true
     permissions:
       contents: read
       actions: read

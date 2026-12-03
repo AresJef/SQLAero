@@ -2,6 +2,10 @@ name: SQL expression acceptance evidence
 
 on:
   workflow_call:
+    inputs:
+      supplemental_behavior:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -16,13 +20,13 @@ env:
 
 jobs:
   e2-topology:
-    name: E2 / MySQL deployment conditions on the formal wheel
+    name: ${{ inputs.supplemental_behavior && 'E5 E6 / explicit callback and expression entry coverage' || 'E2 / MySQL deployment conditions on the formal wheel' }}
     runs-on: macos-26
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          fetch-depth: 3
+          fetch-depth: 4
           persist-credentials: false
       - name: Verify the frozen source and successful installation lane
         shell: bash
@@ -60,7 +64,7 @@ jobs:
           path: formal-report
           run-id: ${{ env.FORMAL_MATRIX_RUN }}
           github-token: ${{ github.token }}
-      - name: Verify the actual formal wheel and run both deployments
+      - name: Verify and install the actual formal wheel
         shell: bash
         run: |
           set -euo pipefail
@@ -95,16 +99,22 @@ jobs:
           }
           Path("qa-evidence/formal-wheel.json").write_text(json.dumps(result, indent=2) + "\n")
           PY
-          python .github/sql-expression-acceptance/run_topology.py qa-evidence
+      - name: Verify MySQL deployment conditions
+        if: ${{ !inputs.supplemental_behavior }}
+        run: python .github/sql-expression-acceptance/run_topology.py qa-evidence
+      - name: Verify the designated callback and expression entry behavior
+        if: ${{ inputs.supplemental_behavior }}
+        run: python .github/sql-expression-acceptance/run_topology.py qa-evidence --supplemental-behavior
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: e2-mysql-topology-evidence
+          name: ${{ inputs.supplemental_behavior && 'e5-e6-callback-and-expression-evidence' || 'e2-mysql-topology-evidence' }}
           path: qa-evidence/
           if-no-files-found: warn
           retention-days: 7
 
   h7-maintenance:
+    if: ${{ !inputs.supplemental_behavior }}
     name: H7 / isolated declaration changes derived from the frozen source
     runs-on: macos-26
     timeout-minutes: 25
@@ -113,7 +123,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          fetch-depth: 3
+          fetch-depth: 4
           persist-credentials: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:

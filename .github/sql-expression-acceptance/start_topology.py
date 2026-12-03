@@ -63,6 +63,7 @@ def start(root: Path, version: str, role: str, server_id: int, port: int) -> dic
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("evidence", type=Path)
+    parser.add_argument("--primary-only", action="store_true", help="One instance per MySQL version")
     parser.add_argument("--election", action="store_true", help="Fresh pairs for Group Replication")
     args = parser.parse_args()
     root = Path(tempfile.mkdtemp(prefix="sqlaero-topo.", dir="/private/tmp"))
@@ -73,6 +74,8 @@ def main() -> None:
     else:
         specs = [("8.4", "source", 841, 15484), ("8.4", "replica", 842, 15584),
                  ("9.7", "source", 971, 15497), ("9.7", "replica", 972, 15597)]
+    if args.primary_only:
+        specs = [spec for spec in specs if spec[1] == "source"]
     records: list[dict[str, object]] = []
     failures: list[str] = []
     with ThreadPoolExecutor(max_workers=4) as pool:
