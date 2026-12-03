@@ -102,6 +102,8 @@ pub(crate) fn actual_type_is_subtype(
 pub(crate) struct ScalarTypes {
     decimal: decimal::Api,
     utc: Py<PyAny>,
+    fixed_timezone: Py<PyType>,
+    fixed_timezone_offset: Py<PyAny>,
     datetime_offset: Py<PyAny>,
     time_offset: Py<PyAny>,
     struct_time: Py<PyType>,
@@ -177,8 +179,11 @@ impl ScalarTypes {
         // panic on a capsule-import failure. No temporary escapes this call.
         drop(PyDate::new(py, 1, 1, 1)?);
         let decimal = errors::module(py, c"decimal")?;
-        let datetime = errors::module(py, c"datetime")?;
-        let timezone = errors::attribute(datetime.as_any(), c"timezone")?;
+        // SAFETY: the datetime C API is initialized above. Its UTC singleton
+        // remains live and from_borrowed_ptr takes a reference for this registry.
+        let utc = unsafe { Bound::from_borrowed_ptr(py, pyo3::ffi::PyDateTime_TimeZone_UTC()) };
+        let fixed_timezone = utc.get_type();
+        let fixed_timezone_offset = errors::attribute(fixed_timezone.as_any(), c"utcoffset")?;
         let decimal_type =
             errors::attribute(decimal.as_any(), c"Decimal")?.cast_into::<PyType>()?;
         let decimal_api = decimal::Api::new(&decimal_type)?;
@@ -194,7 +199,9 @@ impl ScalarTypes {
             sequences: sequence::Types::new(py)?,
             uuid: std::sync::OnceLock::new(),
             enum_type: std::sync::OnceLock::new(),
-            utc: errors::attribute(&timezone, c"utc")?.unbind(),
+            utc: utc.unbind(),
+            fixed_timezone: fixed_timezone.unbind(),
+            fixed_timezone_offset: fixed_timezone_offset.unbind(),
             datetime_offset: errors::attribute(py.get_type::<PyDateTime>().as_any(), c"utcoffset")?
                 .unbind(),
             time_offset: errors::attribute(py.get_type::<PyTime>().as_any(), c"utcoffset")?
@@ -361,9 +368,14 @@ impl ScalarTypes {
         Ok(match datetime.get_tzinfo() {
             None => None,
             Some(zone) if zone.is(self.utc.bind(py)) => Some(0),
-            Some(_) => {
+            Some(zone) => {
                 let offset = control::callback(py, budget, || {
-                    self.datetime_offset.bind(py).call1((datetime,))
+                    if zone.get_type_ptr() == self.fixed_timezone.bind(py).as_type_ptr() {
+                        // The exact built-in stores a validated, immutable offset.
+                        self.fixed_timezone_offset.bind(py).call1((&zone, datetime))
+                    } else {
+                        self.datetime_offset.bind(py).call1((datetime,))
+                    }
                 })?;
                 if offset.is_none() {
                     None
