@@ -1639,6 +1639,15 @@ impl<'py> Prepared<'py> {
     ) -> PyResult<()> {
         let py = self.owner.py();
         target.checkpoint(py, 1)?;
+        // A Float64 reader is prepared only for a vector. For a single array
+        // it already owns the buffers at the root indices, with no stream
+        // state to resolve. The reader still checks the index and validity.
+        if column == 0
+            && matches!(self.storage, Storage::Single(_))
+            && let Some(FastPath::Float64(reader)) = self.fast_path.as_deref()
+        {
+            return reader.write(py, row, target);
+        }
         let (array, index) = self.storage.current_array(
             py,
             row,
