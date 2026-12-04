@@ -5,6 +5,16 @@ use pyo3::prelude::*;
 use sqlaero_core::bind::Context;
 pub(crate) use sqlaero_transcode::structure::Shape;
 
+/// A reader selected once from a prepared native provider's text vector.
+pub(crate) enum NativeTextVector<'source, 'py> {
+    Float64(super::numpy::VectorReader<'source, 'py, 8>),
+    ArrowFloat64(&'source super::arrow::FloatReader<f64>),
+    Signed64(super::numpy::VectorReader<'source, 'py, 8>),
+    MaskedSigned64(super::numpy::MaskedSigned64Reader<'source, 'py>),
+    Unsigned32(super::numpy::VectorReader<'source, 'py, 4>),
+    Unsigned64(super::numpy::VectorReader<'source, 'py, 8>),
+}
+
 /// Prepare a recognized typed provider at the Python boundary. The caller
 /// checks ordinary scalar and sequence paths first; no provider is imported
 /// merely because an unsupported object was supplied.
@@ -384,7 +394,7 @@ pub(crate) trait PreparedSource<'py> {
     }
 
     /// Select a typed reader once for a complete native text vector.
-    fn native_text_vector(&mut self) -> Option<super::numpy::NativeTextVector<'_, 'py>> {
+    fn native_text_vector(&mut self) -> Option<NativeTextVector<'_, 'py>> {
         None
     }
 }

@@ -30,7 +30,7 @@ use sqlaero_core::charset::codec::CodecError;
 use sqlaero_core::error::ClientErrorCode;
 use sqlaero_transcode::decimal::Coefficient;
 
-use super::source::{CellWriter, PreparedSource, Shape};
+use super::source::{CellWriter, NativeTextVector, PreparedSource, Shape};
 use crate::errors;
 use sqlaero_transcode::temporal::{TimeKind, TimeUnit};
 
@@ -313,26 +313,33 @@ impl Int64Views {
 /// Own only the two public buffers used by the native float vector readers.
 /// Logical slices already contain source offsets; never apply them twice.
 /// The two primitive instantiations convert to binary64 statically.
-struct FloatReader<T: ArrowNativeType + Into<f64>> {
+pub(crate) struct FloatReader<T: ArrowNativeType + Into<f64>> {
     values: ScalarBuffer<T>,
     nulls: Option<NullBuffer>,
 }
 
 impl<T: ArrowNativeType + Into<f64>> FloatReader<T> {
+    #[inline(always)]
+    pub(crate) fn value(&self, py: Python<'_>, row: usize) -> PyResult<Option<f64>> {
+        if row >= self.values.len() {
+            return Err(invalid(py, "Arrow child index is outside its array"));
+        }
+        if self.nulls.as_ref().is_some_and(|nulls| nulls.is_null(row)) {
+            return Ok(None);
+        }
+        Ok(Some(self.values[row].into()))
+    }
+
     fn write(
         &self,
         py: Python<'_>,
         row: usize,
         target: &mut (impl Target + ?Sized),
     ) -> PyResult<()> {
-        if row >= self.values.len() {
-            return Err(invalid(py, "Arrow child index is outside its array"));
+        match self.value(py, row)? {
+            Some(value) => target.float(py, value),
+            None => target.scalar(py, ValueRef::Null),
         }
-        if self.nulls.as_ref().is_some_and(|nulls| nulls.is_null(row)) {
-            return target.scalar(py, ValueRef::Null);
-        }
-        let value = self.values[row].into();
-        target.float(py, value)
     }
 }
 
@@ -937,6 +944,15 @@ impl<'py> PreparedSource<'py> for Prepared<'py> {
     fn shape(&self) -> Shape {
         self.shape
     }
+    fn native_text_vector(&mut self) -> Option<NativeTextVector<'_, 'py>> {
+        let (Storage::Single(_), Shape::Vector { length }, Some(FastPath::Float64(reader))) =
+            (&self.storage, self.shape, self.fast_path.as_deref())
+        else {
+            return None;
+        };
+        (reader.values.len() == length).then_some(NativeTextVector::ArrowFloat64(reader))
+    }
+
     fn prepare_field_names(&mut self, budget: &dyn Checkpoint) -> PyResult<bool> {
         let Shape::Table { columns, .. } = self.shape else {
             return Ok(false);

@@ -14,7 +14,7 @@ use crate::input::attribute::GetSet;
 use crate::input::buffer::Canonical;
 use crate::input::cell::{Schema, Target};
 use crate::input::control::Checkpoint;
-use crate::input::source::{PreparedSource, Shape};
+use crate::input::source::{NativeTextVector, PreparedSource, Shape};
 use pyo3::exceptions::{PyBufferError, PyIndexError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyString;
@@ -1452,15 +1452,6 @@ impl<'py> NumpySource<'py> {
         }
         Ok(true)
     }
-}
-
-/// The element type has been checked for the whole native-endian text vector.
-pub(crate) enum NativeTextVector<'source, 'py> {
-    Float64(VectorReader<'source, 'py, 8>),
-    Signed64(VectorReader<'source, 'py, 8>),
-    MaskedSigned64(super::MaskedSigned64Reader<'source, 'py>),
-    Unsigned32(VectorReader<'source, 'py, 4>),
-    Unsigned64(VectorReader<'source, 'py, 8>),
 }
 
 /// Retain the acquired source and read each item through its owned raw block.

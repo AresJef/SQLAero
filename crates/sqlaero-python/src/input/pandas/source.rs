@@ -5,12 +5,10 @@ use crate::input::attribute::{GetSet, receiver_view};
 use crate::input::cell::{Schema, Target};
 use crate::input::control::{self, Checkpoint};
 use crate::input::sequence::NativeIntegers;
-use crate::input::source::{Child, PreparedSource, Selected, Shape};
+use crate::input::source::{Child, NativeTextVector, PreparedSource, Selected, Shape};
 use crate::input::{
     arrow,
-    numpy::{
-        MaskedSigned64Reader, NativeTextVector, NumpyArrayApi, NumpySource, NumpyTypes, RowValue,
-    },
+    numpy::{MaskedSigned64Reader, NumpyArrayApi, NumpySource, NumpyTypes, RowValue},
 };
 use pyo3::exceptions::{PyIndexError, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;

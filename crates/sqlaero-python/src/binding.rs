@@ -1,14 +1,17 @@
 //! Incremental input-row adaptation and native positional request assembly.
 
 use crate::errors;
+use crate::input::arrow::FloatReader;
 use crate::input::control::Checkpoint;
 use crate::input::custom_escape::{self, Conversions};
 #[cfg(any(Py_3_15, all(Py_3_14, not(Py_GIL_DISABLED))))]
 use crate::input::integer;
-use crate::input::numpy::{MaskedSigned64Reader, NativeTextVector, VectorReader};
+use crate::input::numpy::{MaskedSigned64Reader, VectorReader};
 use crate::input::sequence::{IterSequence, NativeIntegers, RangeSource, Sequence};
 use crate::input::sink::ParameterSink;
-use crate::input::source::{self, CellWriter, FragmentRole, PreparedSource, Shape};
+use crate::input::source::{
+    self, CellWriter, FragmentRole, NativeTextVector, PreparedSource, Shape,
+};
 use crate::input::{ScalarTypes, check, is_sql_structure};
 use pyo3::prelude::*;
 #[cfg(any(Py_3_15, all(Py_3_14, not(Py_GIL_DISABLED))))]
@@ -2470,6 +2473,9 @@ impl Visit<'_> {
                                 scalar::float(output, f64::from_ne_bytes(word), limit)
                             },
                         ),
+                        NativeTextVector::ArrowFloat64(reader) => {
+                            self.native_arrow_float64_items(py, reader, length, output)
+                        }
                         NativeTextVector::Signed64(reader) => self.native_vector_items(
                             py,
                             reader,
@@ -2590,6 +2596,27 @@ impl Visit<'_> {
             let value = reader.read(py, index, visit.budget, visit)?;
             match value {
                 Some(value) => scalar::integer(output, value, visit.context.limit),
+                None => writer::append(output, b"NULL", visit.context.limit),
+            }
+            .map_err(|error| errors::wire(py, error))?;
+            visit.pop_index();
+            Ok(())
+        })
+    }
+
+    #[inline(never)]
+    fn native_arrow_float64_items(
+        &mut self,
+        py: Python<'_>,
+        reader: &FloatReader<f64>,
+        length: usize,
+        output: &mut Vec<u8>,
+    ) -> PyResult<()> {
+        self.sequence_items(py, length, output, |visit, index, output| {
+            visit.push_index(py, index)?;
+            visit.checkpoint(py, 1)?;
+            match reader.value(py, index)? {
+                Some(value) => scalar::float(output, value, visit.context.limit),
                 None => writer::append(output, b"NULL", visit.context.limit),
             }
             .map_err(|error| errors::wire(py, error))?;
