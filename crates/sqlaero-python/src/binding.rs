@@ -2419,7 +2419,7 @@ impl Visit<'_> {
                 }
                 writer::append(output, b")", self.context.limit).map_err(|e| errors::wire(py, e))
             }
-            Shape::Record { fields } => self.native_row(source, 0, fields, output),
+            Shape::Record { fields } => self.native_row(py, source, 0, fields, output),
             Shape::Tensor { .. } => Err(tensor_error(py)),
             Shape::Table { rows, columns } => {
                 writer::append(output, b"(", self.context.limit)
@@ -2431,7 +2431,7 @@ impl Visit<'_> {
                     }
                     self.push_index(py, row)?;
                     self.enter_native(py)?;
-                    let result = self.native_row(source, row, columns, output);
+                    let result = self.native_row(py, source, row, columns, output);
                     self.leave_native();
                     result?;
                     self.pop_index();
@@ -2443,12 +2443,12 @@ impl Visit<'_> {
 
     fn native_row<'py>(
         &mut self,
+        py: Python<'py>,
         source: &mut dyn PreparedSource<'py>,
         row: usize,
         columns: usize,
         output: &mut Vec<u8>,
     ) -> PyResult<()> {
-        let py = source.owner().py();
         let context = self.context;
         writer::append(output, b"(", self.context.limit).map_err(|e| errors::wire(py, e))?;
         for column in 0..columns {
