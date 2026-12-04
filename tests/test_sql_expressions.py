@@ -59,6 +59,27 @@ def test_fixed_unary_expression_keeps_its_operand_and_allows_collection_of_a_cyc
     assert owner() is None
 
 
+def test_two_operand_expression_keeps_both_operands_and_allows_cycle_collection() -> None:
+    class TrackedText(str):
+        expression: object
+
+    def make_cycle() -> tuple[ref[TrackedText], ref[TrackedText]]:
+        first = TrackedText("7")
+        second = TrackedText("1")
+        expression = sqlfunc.ROUND(first, second)
+        first.expression = expression
+        second.expression = expression
+        owners = ref(first), ref(second)
+        del first, second
+        assert all(owner() is not None for owner in owners)
+        return owners
+
+    first, second = make_cycle()
+    collect()
+    assert first() is None
+    assert second() is None
+
+
 @pytest.mark.parametrize(
     "row",
     [

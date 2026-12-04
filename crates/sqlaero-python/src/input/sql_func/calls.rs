@@ -69,9 +69,15 @@ macro_rules! define_optional_call {
                         )),
                     }
                 }
-                let operands = PyTuple::new(py, arguments)?;
                 let form = Form::Call(concat!($sql_name, "("));
-                let expression = SqlFunction::new($name, Kind::Scalar, form, operands)?;
+                let expression = if arguments.len() == 2 {
+                    let second = arguments.pop().expect("second optional-call operand");
+                    let first = arguments.pop().expect("first optional-call operand");
+                    SqlFunction::new_pair($name, form, [first, second])?
+                } else {
+                    let operands = PyTuple::new(py, arguments)?;
+                    SqlFunction::new($name, Kind::Scalar, form, operands)?
+                };
                 Ok(PyClassInitializer::from(expression).add_subclass(Self))
             }
         }
