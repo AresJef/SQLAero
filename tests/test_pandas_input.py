@@ -867,6 +867,8 @@ def test_pandas_nullable_native_float_keeps_subnormals_extremes_and_invalid_slot
     rows = _sqlaero._bind_sql("SELECT %s", value, many=True)
     actual = [None if row == b"\x03SELECT NULL" else float(row.removeprefix(b"\x03SELECT ")).hex() for row in rows]
     assert actual == expected * 5
+    fragments = [row.removeprefix(b"\x03SELECT ") for row in reversed(rows)]
+    assert _sqlaero._encode_value(value[::-1]).to_bytes() == b"(" + b",".join(fragments) + b")"
 
 
 @pytest.mark.parametrize("error_type", [MemoryError, KeyboardInterrupt])
