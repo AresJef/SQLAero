@@ -167,7 +167,7 @@ impl NameConst {
             Part::Syntax(")"),
         ]);
         let py = name.py();
-        if !is_literal(&value, true) {
+        if !is_literal::<false>(&value, true) {
             return Err(errors::builtin_message::<PyTypeError>(
                 py,
                 "NAME_CONST value must be a string, bytes, number, boolean or None literal",

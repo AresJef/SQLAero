@@ -225,7 +225,7 @@ fn append_policy<'py>(
         let key = pair.get_item(0)?;
         let value = pair.get_item(1)?;
         let key = key.cast_exact::<PyString>().map_err(|_| invalid())?;
-        if !key.to_str()?.eq_ignore_ascii_case("default") || !is_literal(&value, false) {
+        if !key.to_str()?.eq_ignore_ascii_case("default") || !is_literal::<false>(&value, false) {
             return Err(invalid());
         }
         parts.push(Part::Syntax(" DEFAULT "));

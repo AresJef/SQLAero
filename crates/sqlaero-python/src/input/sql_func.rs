@@ -5,7 +5,8 @@ use crate::errors;
 use pyo3::class::gc::{PyTraverseError, PyVisit};
 use pyo3::exceptions::{PyIndexError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyFloat, PyInt, PyString, PyTuple};
+use pyo3::types::{PyBool, PyBytes, PyFloat, PyInt, PyString, PyTuple};
+use pyo3::{PyTypeCheck, PyTypeInfo};
 use sqlaero_core::bind::sql_func::{self, Form, Keyword, Part, Role};
 use sqlaero_core::bind::sql_intv::EXTRACT_UNITS;
 
@@ -23,12 +24,22 @@ mod temporal;
 mod window;
 
 /// Match the native literal families without invoking conversion hooks.
-fn is_literal(value: &Bound<'_, PyAny>, allow_bytes: bool) -> bool {
+fn is_literal<const EXACT: bool>(value: &Bound<'_, PyAny>, allow_bytes: bool) -> bool {
     value.is_none()
-        || value.is_instance_of::<PyString>()
-        || value.is_instance_of::<PyInt>()
-        || value.is_instance_of::<PyFloat>()
-        || (allow_bytes && value.is_instance_of::<PyBytes>())
+        || literal_type::<PyString, EXACT>(value)
+        || literal_type::<PyInt, EXACT>(value)
+        || literal_type::<PyFloat, EXACT>(value)
+        || (allow_bytes && literal_type::<PyBytes, EXACT>(value))
+        || (EXACT && value.is_exact_instance_of::<PyBool>())
+}
+
+#[inline]
+fn literal_type<T: PyTypeCheck + PyTypeInfo, const EXACT: bool>(value: &Bound<'_, PyAny>) -> bool {
+    if EXACT {
+        value.is_exact_instance_of::<T>()
+    } else {
+        value.is_instance_of::<T>()
+    }
 }
 
 /// The base has no Python constructor or public module export. Concrete
@@ -176,6 +187,11 @@ fn operand_index(py: Python<'_>) -> PyErr {
 }
 
 fn validate_role(name: &str, index: usize, role: Role, value: &Bound<'_, PyAny>) -> PyResult<()> {
+    // Exact built-in scalars cannot have a row or structure role. Subclasses
+    // and other sources still use the full role checks.
+    if matches!(role, Role::Scalar | Role::Value) && is_literal::<true>(value, true) {
+        return Ok(());
+    }
     let expected = match role {
         Role::Identifier if !value.is_exact_instance_of::<super::column::Column>() => {
             "a Column reference"
