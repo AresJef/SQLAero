@@ -936,6 +936,14 @@ def test_numpy_primitive_float_runs_keep_actual_bits_and_per_cell_nonfinite_rule
             assert raw == b"NULL"
 
 
+def test_numpy_float64_whole_vector_preserves_strides_and_block_boundaries() -> None:
+    source = np.resize(np.array([0.1, -0.0, np.nan, np.inf, -np.inf, 1.5], dtype=np.float64), 2050)
+    value = source[::-2]
+    actual = _sqlaero._encode_value(value).to_bytes()
+    expected = _sqlaero._encode_value(value.tolist()).to_bytes()
+    assert actual == expected
+
+
 @pytest.mark.parametrize("kind", ["M8", "m8"])
 def test_numpy_primitive_time_runs_keep_nat_and_complete_units(kind: str) -> None:
     ticks = np.arange(1025, dtype=np.int64)

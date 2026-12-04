@@ -1454,6 +1454,23 @@ impl<'py> NumpySource<'py> {
     }
 }
 
+/// Read a prepared native-endian Float64 vector through its existing owned blocks.
+pub(crate) struct Float64Vector<'source, 'py>(&'source mut NumpySource<'py>);
+
+impl Float64Vector<'_, '_> {
+    pub(crate) fn read(&mut self, index: usize, budget: &dyn Checkpoint) -> PyResult<f64> {
+        if let Some(value) = self
+            .0
+            .raw
+            .as_ref()
+            .and_then(|block| block.float(index, Kind::F64))
+        {
+            return Ok(value);
+        }
+        self.0.cell_bytes(index, 0, budget).map(f64::from_ne_bytes)
+    }
+}
+
 impl<'py> PreparedSource<'py> for NumpySource<'py> {
     fn owner(&self) -> &Bound<'py, PyAny> {
         &self.owner
@@ -1461,6 +1478,13 @@ impl<'py> PreparedSource<'py> for NumpySource<'py> {
 
     fn shape(&self) -> Shape {
         self.shape
+    }
+
+    fn float64_vector(&mut self) -> Option<Float64Vector<'_, 'py>> {
+        (matches!(self.kind, ArrayKind::Scalar(Kind::F64))
+            && !self.swap
+            && matches!(self.shape, Shape::Vector { length } if length >= RAW_BLOCK_MINIMUM))
+        .then_some(Float64Vector(self))
     }
 
     fn python_child(
