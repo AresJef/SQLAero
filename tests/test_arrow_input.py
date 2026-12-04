@@ -93,6 +93,25 @@ def test_normalized_alias_python_and_arrow_share_the_exact_depth_boundary(native
         assert f"{expected_path} exceeds 64 active container levels" in str(caught.value)
 
 
+@pytest.mark.parametrize(("outer_depth", "rows"), [(62, [7, 8]), (63, []), (63, [7, 8])])
+def test_arrow_table_rows_share_depth_and_report_the_actual_first_row(
+    outer_depth: int, rows: list[int],
+) -> None:
+    value: object = pa.table({"number": pa.array(rows, type=pa.int64())})
+    for _ in range(outer_depth):
+        value = [value]
+    if outer_depth == 63 and rows:
+        with pytest.raises(_sqlaero.DataError) as caught:
+            _sqlaero._encode_value(value)
+        assert caught.value.code == 65543
+        expected_path = "args" + "[0]" * 64
+        assert f"{expected_path} exceeds 64 active container levels" in str(caught.value)
+    else:
+        result = b"((7),(8))" if rows else b"()"
+        expected = b"(" * outer_depth + result + b")" * outer_depth
+        assert _sqlaero._encode_value(value).to_bytes() == expected
+
+
 @pytest.mark.parametrize(
     ("value", "expected"),
     [

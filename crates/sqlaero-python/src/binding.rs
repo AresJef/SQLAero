@@ -2424,17 +2424,26 @@ impl Visit<'_> {
             Shape::Table { rows, columns } => {
                 writer::append(output, b"(", self.context.limit)
                     .map_err(|e| errors::wire(py, e))?;
-                for row in 0..rows {
-                    if row != 0 {
-                        writer::append(output, b",", self.context.limit)
-                            .map_err(|e| errors::wire(py, e))?;
-                    }
-                    self.push_index(py, row)?;
+                if rows != 0 {
+                    // Sibling rows have the same depth and operand role.
+                    // Keep the first row's path for a failed depth check.
+                    self.push_index(py, 0)?;
                     self.enter_native(py)?;
-                    let result = self.native_row(source, row, columns, output);
+                    self.pop_index();
+                    let result: PyResult<()> = (|| {
+                        for row in 0..rows {
+                            if row != 0 {
+                                writer::append(output, b",", self.context.limit)
+                                    .map_err(|e| errors::wire(py, e))?;
+                            }
+                            self.push_index(py, row)?;
+                            self.native_row(source, row, columns, output)?;
+                            self.pop_index();
+                        }
+                        Ok(())
+                    })();
                     self.leave_native();
                     result?;
-                    self.pop_index();
                 }
                 writer::append(output, b")", self.context.limit).map_err(|e| errors::wire(py, e))
             }
