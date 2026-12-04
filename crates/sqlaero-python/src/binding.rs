@@ -2472,26 +2472,17 @@ impl Visit<'_> {
             Shape::Table { rows, columns } => {
                 writer::append(output, b"(", self.context.limit)
                     .map_err(|e| errors::wire(py, e))?;
-                if rows != 0 {
+                if columns == 1 && rows != 0 {
                     // Sibling rows have the same depth and operand role.
                     // Keep the first row's path for a failed depth check.
                     self.push_index(py, 0)?;
                     self.enter_native(py)?;
                     self.pop_index();
-                    let result: PyResult<()> = (|| {
-                        for row in 0..rows {
-                            if row != 0 {
-                                writer::append(output, b",", self.context.limit)
-                                    .map_err(|e| errors::wire(py, e))?;
-                            }
-                            self.push_index(py, row)?;
-                            self.native_row(source, row, columns, output)?;
-                            self.pop_index();
-                        }
-                        Ok(())
-                    })();
+                    let result = self.native_table_rows::<true>(py, source, rows, columns, output);
                     self.leave_native();
                     result?;
+                } else {
+                    self.native_table_rows::<false>(py, source, rows, columns, output)?;
                 }
                 writer::append(output, b")", self.context.limit).map_err(|e| errors::wire(py, e))
             }
@@ -2518,6 +2509,33 @@ impl Visit<'_> {
             value = value.wrapping_add(step);
             Ok(())
         })
+    }
+
+    fn native_table_rows<'py, const SHARED_DEPTH: bool>(
+        &mut self,
+        py: Python<'py>,
+        source: &mut dyn PreparedSource<'py>,
+        rows: usize,
+        columns: usize,
+        output: &mut Vec<u8>,
+    ) -> PyResult<()> {
+        for row in 0..rows {
+            if row != 0 {
+                writer::append(output, b",", self.context.limit)
+                    .map_err(|e| errors::wire(py, e))?;
+            }
+            self.push_index(py, row)?;
+            if !SHARED_DEPTH {
+                self.enter_native(py)?;
+            }
+            let result = self.native_row(source, row, columns, output);
+            if !SHARED_DEPTH {
+                self.leave_native();
+            }
+            result?;
+            self.pop_index();
+        }
+        Ok(())
     }
 
     fn native_row<'py>(
