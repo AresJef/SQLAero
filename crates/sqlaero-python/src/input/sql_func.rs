@@ -176,16 +176,6 @@ impl SqlFunction {
         })
     }
 
-    pub(crate) fn new_single(
-        name: &'static str,
-        kind: Kind,
-        form: Form,
-        value: Bound<'_, PyAny>,
-    ) -> PyResult<Self> {
-        let py = value.py();
-        Self::from_operands(py, name, kind, form, Operands::Single(value))
-    }
-
     pub(crate) fn new(
         name: &'static str,
         kind: Kind,
