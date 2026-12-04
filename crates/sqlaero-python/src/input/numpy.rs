@@ -22,7 +22,7 @@ pub(crate) use record::RecordSource;
 mod mask;
 pub(crate) use mask::Reader as MaskReader;
 pub(crate) use mask::State as MaskState;
-pub(crate) use mask::{MaskedSigned64Reader, MaskedSource};
+pub(crate) use mask::{MaskedSigned64Reader, MaskedSource, MaskedVectorReader};
 
 /// A native value obtained without an intermediate Python numeric object.
 pub(crate) enum NumpyScalar {

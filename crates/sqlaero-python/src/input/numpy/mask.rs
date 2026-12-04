@@ -150,35 +150,49 @@ impl<'py> Reader<'py> {
     }
 }
 
-/// An already qualified native signed vector and its original live mask.
-pub(crate) struct MaskedSigned64Reader<'source, 'py> {
-    data: VectorReader<'source, 'py, 8>,
+/// An already qualified native vector and its original live mask.
+pub(crate) struct MaskedVectorReader<'source, 'py, const WIDTH: usize> {
+    data: VectorReader<'source, 'py, WIDTH>,
     mask: &'source mut Reader<'py>,
     state: &'source State<'py>,
 }
 
-impl<'source, 'py> MaskedSigned64Reader<'source, 'py> {
+pub(crate) type MaskedSigned64Reader<'source, 'py> = MaskedVectorReader<'source, 'py, 8>;
+
+impl<'source, 'py, const WIDTH: usize> MaskedVectorReader<'source, 'py, WIDTH> {
     pub(crate) fn new(
-        data: VectorReader<'source, 'py, 8>,
+        data: VectorReader<'source, 'py, WIDTH>,
         mask: &'source mut Reader<'py>,
         state: &'source State<'py>,
     ) -> Self {
         Self { data, mask, state }
     }
 
+    #[inline(always)]
+    pub(crate) fn read_word(
+        &mut self,
+        row: usize,
+        budget: &dyn Checkpoint,
+        checkpoint_value: impl FnOnce() -> PyResult<()>,
+    ) -> PyResult<Option<[u8; WIDTH]>> {
+        if self.mask.checked_vector_missing(self.state, row, budget)? {
+            self.data.validate_layout(budget)?;
+            return Ok(None);
+        }
+        checkpoint_value()?;
+        self.data.read(row, budget).map(Some)
+    }
+}
+
+impl MaskedVectorReader<'_, '_, 8> {
     pub(crate) fn read(
         &mut self,
         row: usize,
         budget: &dyn Checkpoint,
         checkpoint_value: impl FnOnce() -> PyResult<()>,
     ) -> PyResult<Option<i64>> {
-        if self.mask.checked_vector_missing(self.state, row, budget)? {
-            self.data.validate_layout(budget)?;
-            return Ok(None);
-        }
-        checkpoint_value()?;
-        let word = self.data.read(row, budget)?;
-        Ok(Some(i64::from_ne_bytes(word)))
+        let word = self.read_word(row, budget, checkpoint_value)?;
+        Ok(word.map(i64::from_ne_bytes))
     }
 }
 

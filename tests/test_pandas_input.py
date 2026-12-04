@@ -862,11 +862,15 @@ def test_pandas_nullable_all_missing_blocks_never_use_valid_looking_payload(kind
 def test_pandas_nullable_native_float_keeps_subnormals_extremes_and_invalid_slots(dtype: type, small: float, maximum: float, expected: list[str | None]) -> None:
     pytest.importorskip("pyarrow")
     data = np.array([0.1, -0.0, small, maximum, float("nan"), float("inf"), -float("inf"), 9.0] * 5, dtype=dtype)
-    mask = np.array([False] * 7 + [True], dtype=np.bool_)
-    value = pd.arrays.FloatingArray(data, np.tile(mask, 5))
+    mask = np.tile(np.array([False] * 7 + [True], dtype=np.bool_), 5)
+    value = pd.arrays.FloatingArray(data, mask)
     rows = _sqlaero._bind_sql("SELECT %s", value, many=True)
     actual = [None if row == b"\x03SELECT NULL" else float(row.removeprefix(b"\x03SELECT ")).hex() for row in rows]
     assert actual == expected * 5
+    repetitions = 32
+    fragments = [row.removeprefix(b"\x03SELECT ") for row in reversed(rows * repetitions)]
+    long_vector = pd.arrays.FloatingArray(np.tile(data, repetitions), np.tile(mask, repetitions))
+    assert _sqlaero._encode_value(long_vector[::-1]).to_bytes() == b"(" + b",".join(fragments) + b")"
 
 
 @pytest.mark.parametrize("error_type", [MemoryError, KeyboardInterrupt])

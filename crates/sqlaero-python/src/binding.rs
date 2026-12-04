@@ -5,7 +5,9 @@ use crate::input::control::Checkpoint;
 use crate::input::custom_escape::{self, Conversions};
 #[cfg(any(Py_3_15, all(Py_3_14, not(Py_GIL_DISABLED))))]
 use crate::input::integer;
-use crate::input::numpy::{MaskedSigned64Reader, NativeTextVector, VectorReader};
+use crate::input::numpy::{
+    MaskedSigned64Reader, MaskedVectorReader, NativeTextVector, VectorReader,
+};
 use crate::input::sequence::{IterSequence, NativeIntegers, RangeSource, Sequence};
 use crate::input::sink::ParameterSink;
 use crate::input::source::{self, CellWriter, FragmentRole, PreparedSource, Shape};
@@ -2483,6 +2485,18 @@ impl Visit<'_> {
                         NativeTextVector::MaskedSigned64(reader) => {
                             self.native_masked_signed64_items(py, reader, length, output)
                         }
+                        NativeTextVector::MaskedFloat32(reader) => {
+                            self.native_masked_float_items(py, reader, length, output, |word| {
+                                f64::from(f32::from_ne_bytes(word))
+                            })
+                        }
+                        NativeTextVector::MaskedFloat64(reader) => self.native_masked_float_items(
+                            py,
+                            reader,
+                            length,
+                            output,
+                            f64::from_ne_bytes,
+                        ),
                         NativeTextVector::Unsigned32(reader) => self.native_vector_items(
                             py,
                             reader,
@@ -2621,6 +2635,29 @@ impl Visit<'_> {
             let value = reader.read(index, visit.budget, || visit.checkpoint(py, 1))?;
             match value {
                 Some(value) => scalar::integer(output, value, visit.context.limit),
+                None => writer::append(output, b"NULL", visit.context.limit),
+            }
+            .map_err(|error| errors::wire(py, error))?;
+            visit.pop_index();
+            Ok(())
+        })
+    }
+
+    #[inline(never)]
+    fn native_masked_float_items<const WIDTH: usize>(
+        &mut self,
+        py: Python<'_>,
+        mut reader: MaskedVectorReader<'_, '_, WIDTH>,
+        length: usize,
+        output: &mut Vec<u8>,
+        to_float: impl Fn([u8; WIDTH]) -> f64,
+    ) -> PyResult<()> {
+        self.sequence_items(py, length, output, |visit, index, output| {
+            visit.push_index(py, index)?;
+            visit.checkpoint(py, 1)?;
+            let word = reader.read_word(index, visit.budget, || visit.checkpoint(py, 1))?;
+            match word {
+                Some(word) => scalar::float(output, to_float(word), visit.context.limit),
                 None => writer::append(output, b"NULL", visit.context.limit),
             }
             .map_err(|error| errors::wire(py, error))?;
