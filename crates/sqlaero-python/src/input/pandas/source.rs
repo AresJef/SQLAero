@@ -4,6 +4,7 @@ use crate::errors;
 use crate::input::attribute::{GetSet, receiver_view};
 use crate::input::cell::{Schema, Target};
 use crate::input::control::{self, Checkpoint};
+use crate::input::sequence::NativeIntegers;
 use crate::input::source::{Child, PreparedSource, Selected, Shape};
 use crate::input::{
     arrow,
@@ -710,6 +711,20 @@ impl<'py> PreparedSource<'py> for PandasSource<'py> {
     fn shape(&self) -> Shape {
         self.shape
     }
+    fn integer_range(&self) -> Option<NativeIntegers> {
+        match (self.shape, self.columns.as_slice()) {
+            (
+                Shape::Vector { length },
+                [
+                    Column::Range {
+                        native: Some(RangeValues::Compact(range)),
+                        ..
+                    },
+                ],
+            ) if length == range.length => Some(*range),
+            _ => None,
+        }
+    }
     fn prepare_field_names(&mut self, budget: &dyn Checkpoint) -> PyResult<bool> {
         let Shape::Table { columns, .. } = self.shape else {
             return Ok(false);
@@ -835,20 +850,16 @@ enum Column<'py> {
 }
 
 enum RangeValues {
-    Compact { start: i64, step: i64 },
+    Compact(NativeIntegers),
     Wide { start: i128, step: i128 },
 }
 
 impl RangeValues {
     fn new(start: i128, step: i128, length: usize) -> Self {
-        let offset = length.saturating_sub(1) as i128;
         if let (Ok(start), Ok(step)) = (i64::try_from(start), i64::try_from(step))
-            && offset
-                .checked_mul(i128::from(step))
-                .and_then(|last| last.checked_add(i128::from(start)))
-                .is_some_and(|last| i64::try_from(last).is_ok())
+            && let Some(range) = NativeIntegers::new(start, step, length)
         {
-            return Self::Compact { start, step };
+            return Self::Compact(range);
         }
         Self::Wide { start, step }
     }
@@ -913,21 +924,11 @@ impl Column<'_> {
                     target.python(&value, None)
                 }
             }
-            Self::Range {
-                owner,
-                length,
-                native,
-            } => {
-                if let Some(RangeValues::Compact { start, step }) = native
-                    && row < *length
+            Self::Range { owner, native, .. } => {
+                if let Some(RangeValues::Compact(range)) = native
+                    && let Some(number) = range.get(row)
                 {
-                    // Both endpoints fit i64, so every selected sum fits even
-                    // when its product alone overflows. Modular arithmetic
-                    // therefore gives the exact signed term.
-                    return target.signed(
-                        owner.py(),
-                        start.wrapping_add(step.wrapping_mul(row as i64)),
-                    );
+                    return target.signed(owner.py(), number);
                 }
                 if let Some(RangeValues::Wide { start, step }) = native
                     && let Some(value) = (row as i128)

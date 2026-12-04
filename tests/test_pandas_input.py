@@ -700,6 +700,15 @@ def test_pandas_dataframe_nested_as_a_cell_does_not_become_an_outer_batch() -> N
     assert _sqlaero._bind_sql("SELECT %s", (value,)) == [b"\x03SELECT ((1,2),(3,4))"]
 
 
+def test_pandas_range_index_whole_parameter_keeps_the_failing_cell_position() -> None:
+    value = pd.RangeIndex(2**63 - 1, -(2**63), -(2**63) + 1)
+    expected = b"\x03SELECT (9223372036854775807,0,-9223372036854775807)"
+    assert _sqlaero._bind_sql("SELECT %s", value, itemize=False) == [expected]
+    with pytest.raises(_sqlaero.OperationalError) as caught:
+        _sqlaero._bind_sql("SELECT %s", value, itemize=False, limit=expected.rindex(b",") + 1)
+    assert "args[2]" in "\n".join(getattr(caught.value, "__notes__", []))
+
+
 def test_pandas_basic_sources_do_not_require_pyarrow() -> None:
     script = r"""
 import importlib.abc,sys

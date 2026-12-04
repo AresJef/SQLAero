@@ -376,6 +376,11 @@ pub(crate) trait PreparedSource<'py> {
         budget: &dyn crate::input::control::Checkpoint,
         visitor: &mut dyn CellWriter,
     ) -> PyResult<()>;
+
+    /// Return already qualified integer facts for an entire vector, if known.
+    fn integer_range(&self) -> Option<super::sequence::NativeIntegers> {
+        None
+    }
 }
 
 /// Keep text statically specialized while sharing actual cell acquisition.
