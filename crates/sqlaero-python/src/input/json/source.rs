@@ -3,8 +3,9 @@
 use super::{Serialize, failure};
 use crate::input::cell::{NativeFailure, Schema, Target};
 use crate::input::control::Checkpoint;
+use crate::input::numpy::MaskedSigned64Reader;
 use crate::input::sink::Destination;
-use crate::input::source::{PreparedSource, Shape};
+use crate::input::source::{NativeTextVector, PreparedSource, Shape};
 use crate::{errors, input};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -45,7 +46,7 @@ impl<D: Destination + ?Sized> Target for Cell<'_, '_, '_, D> {
         source: &mut dyn PreparedSource<'_>,
         budget: &dyn Checkpoint,
     ) -> PyResult<()> {
-        self.state.typed_source(source, self.path, budget)
+        self.state.typed_source::<false>(source, self.path, budget)
     }
     fn schema(&mut self, py: Python<'_>, schema: Schema) -> PyResult<()> {
         match schema {
@@ -160,14 +161,15 @@ impl<D: Destination + ?Sized> Serialize<'_, D> {
             .try_reserve(1)
             .map_err(|_| errors::memory_error(py))?;
         self.active.push(value.as_ptr() as usize);
-        let result = self.typed_source(source.as_mut(), path, budget);
+        let result = self.typed_source::<true>(source.as_mut(), path, budget);
         self.active.pop();
         result.map(|()| true)
     }
 
     /// Native projections already belong to the original active input. Their
     /// actual output containers still pass through the writer's depth checks.
-    fn typed_source(
+    /// Only providers prepared from a Python input can expose a masked vector.
+    fn typed_source<const PREPARED_INPUT: bool>(
         &mut self,
         source: &mut dyn PreparedSource<'_>,
         path: &Path<'_>,
@@ -183,9 +185,16 @@ impl<D: Destination + ?Sized> Serialize<'_, D> {
                 self.writer
                     .array_start()
                     .map_err(|error| failure(py, error))?;
-                for row in 0..length {
-                    let child = path.child(Coordinate::Index(row));
-                    self.typed_cell(source, row, 0, &child, budget)?;
+                if PREPARED_INPUT
+                    && let Some(NativeTextVector::MaskedSigned64(reader)) =
+                        source.native_text_vector()
+                {
+                    self.masked_signed_vector(py, reader, length, path, budget)?;
+                } else {
+                    for row in 0..length {
+                        let child = path.child(Coordinate::Index(row));
+                        self.typed_cell(source, row, 0, &child, budget)?;
+                    }
                 }
                 self.writer
                     .array_end()
@@ -236,6 +245,39 @@ impl<D: Destination + ?Sized> Serialize<'_, D> {
                 }
             }
             Shape::Record { fields } => self.typed_record(source, fields, path, budget)?,
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn masked_signed_vector(
+        &mut self,
+        py: Python<'_>,
+        mut reader: MaskedSigned64Reader<'_, '_>,
+        length: usize,
+        path: &Path<'_>,
+        budget: &dyn Checkpoint,
+    ) -> PyResult<()> {
+        for row in 0..length {
+            let child = path.child(Coordinate::Index(row));
+            let mut cell = Cell {
+                state: self,
+                path: &child,
+            };
+            let result = (|| {
+                // Preserve the Pandas checkpoint and the unmasked NumPy
+                // checkpoint on either side of the original mask read.
+                cell.checkpoint(py, 1)?;
+                let value = reader.read(row, budget, || cell.checkpoint(py, 1))?;
+                match value {
+                    Some(value) => cell.signed(py, value),
+                    None => cell.scalar(py, ScalarRef::Null),
+                }
+            })();
+            if let Err(error) = result {
+                self.locate(py, &error, &child);
+                return Err(error);
+            }
         }
         Ok(())
     }
