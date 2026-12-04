@@ -89,6 +89,16 @@ def test_float_text_round_trips_and_remains_approximate(value: float) -> None:
     assert float(text).hex() == value.hex()
 
 
+def test_float_list_prefix_keeps_exact_values_and_continues_normal_traversal() -> None:
+    class FloatSubclass(float):
+        def __float__(self) -> float:
+            raise AssertionError("float subclass conversion ran")
+
+    values: list[object] = [-0.0, 5e-324, float("inf"), FloatSubclass(1.25), "a'b", 7, -0.0]
+    expected = b"(" + b",".join(_sqlaero._encode_scalar(value) for value in values) + b")"
+    assert _sqlaero._encode_value(values).to_bytes() == expected
+
+
 def test_decimal_is_independent_of_the_current_rounding_context() -> None:
     with localcontext() as context:
         context.prec = 2

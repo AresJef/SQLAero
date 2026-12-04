@@ -6,14 +6,13 @@ use crate::input::custom_escape::{self, Conversions};
 #[cfg(any(Py_3_15, all(Py_3_14, not(Py_GIL_DISABLED))))]
 use crate::input::integer;
 use crate::input::numpy::{MaskedSigned64Reader, NativeTextVector, VectorReader};
+use crate::input::primitive;
 use crate::input::sequence::{IterSequence, NativeIntegers, RangeSource, Sequence};
 use crate::input::sink::ParameterSink;
 use crate::input::source::{self, CellWriter, FragmentRole, PreparedSource, Shape};
 use crate::input::{ScalarTypes, check, is_sql_structure};
 use pyo3::prelude::*;
-#[cfg(any(Py_3_15, all(Py_3_14, not(Py_GIL_DISABLED))))]
-use pyo3::types::PyList;
-use pyo3::types::{PyString, PyTuple};
+use pyo3::types::{PyList, PyString, PyTuple};
 use smallvec::{SmallVec, smallvec};
 use sqlaero_core::bind::{
     Context,
@@ -2081,17 +2080,8 @@ impl Visit<'_> {
         self.value_with(value, output, child, None, std::convert::identity)
     }
 
-    /// Keep ordinary traversal unit-returning while shape consumers receive
-    /// the role from the same visitor. The projection is static native code.
-    fn value_with<T>(
-        &mut self,
-        value: &Bound<'_, PyAny>,
-        output: &mut Vec<u8>,
-        child: Option<usize>,
-        operand: Option<Role>,
-        project: impl FnOnce(FragmentRole) -> T,
-    ) -> PyResult<T> {
-        let py = value.py();
+    #[inline]
+    fn value_checkpoint(&mut self, py: Python<'_>, child: Option<usize>) -> PyResult<()> {
         self.work += 1;
         if self.work >= 16384 {
             if let Err(error) = check(py, self.budget) {
@@ -2104,6 +2094,21 @@ impl Visit<'_> {
             }
             self.work = 0;
         }
+        Ok(())
+    }
+
+    /// Keep ordinary traversal unit-returning while shape consumers receive
+    /// the role from the same visitor. The projection is static native code.
+    fn value_with<T>(
+        &mut self,
+        value: &Bound<'_, PyAny>,
+        output: &mut Vec<u8>,
+        child: Option<usize>,
+        operand: Option<Role>,
+        project: impl FnOnce(FragmentRole) -> T,
+    ) -> PyResult<T> {
+        let py = value.py();
+        self.value_checkpoint(py, child)?;
         // Preserve the two exact-container checks in front of primitive
         // writes. Extended families are resolved only after scalar rejection.
         let sequence = if value.is_exact_instance_of::<pyo3::types::PyList>() {
@@ -2289,14 +2294,7 @@ impl Visit<'_> {
                 // Other interpreter builds retain the shared loop.
                 #[cfg(any(Py_3_15, all(Py_3_14, not(Py_GIL_DISABLED))))]
                 Sequence::List(value) if WHOLE_PARAMETER => self.whole_list_items(value, output),
-                Sequence::List(value) => {
-                    self.sequence_items(py, value.len(), output, |visit, index, output| {
-                        let item = value.get_item(index).inspect_err(|_| {
-                            visit.path.push(index);
-                        })?;
-                        visit.value(&item, output, Some(index))
-                    })
-                }
+                Sequence::List(value) => self.list_items(value, output),
                 Sequence::Tuple(value) => self.tuple_items(value, output),
                 _ => self.sequence_items(py, sequence.len(), output, |visit, index, output| {
                     sequence.with_item(index, Some(visit.budget), |value| {
@@ -2314,6 +2312,31 @@ impl Visit<'_> {
             self.path.pop();
         }
         result
+    }
+
+    /// Exact floats have no nested or user-defined work. Every live list slot
+    /// remains owned, and the first other value restores normal traversal.
+    #[inline(never)]
+    fn list_items(&mut self, list: &Bound<'_, PyList>, output: &mut Vec<u8>) -> PyResult<()> {
+        let py = list.py();
+        let mut float_prefix = true;
+        self.sequence_items(py, list.len(), output, |visit, index, output| {
+            let item = list
+                .get_item(index)
+                .inspect_err(|_| visit.path.push(index))?;
+            if float_prefix {
+                if let Some(number) = primitive::exact_float(&item) {
+                    visit.value_checkpoint(py, Some(index))?;
+                    return scalar::float(output, number, visit.context.limit).map_err(|wire| {
+                        let error = errors::wire(py, wire);
+                        visit.failed_value(&item, Some(index), &error);
+                        error
+                    });
+                }
+                float_prefix = false;
+            }
+            visit.value(&item, output, Some(index))
+        })
     }
 
     /// A whole parameter retains the list as its single source. Keep this
