@@ -29,8 +29,8 @@ int64_t sqlaero_long_as_i64(PyObject *source, int *overflow)
     return (int64_t)PyLong_AsLongLongAndOverflow(source, overflow);
 }
 
-#if PY_VERSION_HEX >= 0x030F0000
-int sqlaero_long_compact_i64(PyObject *source, int64_t *output)
+#if PY_VERSION_HEX >= 0x030F0000 || (PY_VERSION_HEX >= 0x030E0000 && !defined(Py_GIL_DISABLED))
+static int read_compact_long(PyObject *source, int64_t *output)
 {
 #if defined(PyUnstable_Long_IsCompact) && defined(PyUnstable_Long_CompactValue)
     const PyLongObject *value = (const PyLongObject *)source;
@@ -44,6 +44,25 @@ int sqlaero_long_compact_i64(PyObject *source, int64_t *output)
 #endif
     return 0;
 }
+
+#if PY_VERSION_HEX >= 0x030F0000
+int sqlaero_long_compact_i64(PyObject *source, int64_t *output)
+{
+    return read_compact_long(source, output);
+}
+#else
+PyObject *sqlaero_list_compact_item(PyObject *source, Py_ssize_t index, int64_t *output, int *compact)
+{
+    /* The caller holds the GIL and a real list. No Python code runs between
+       the live bounds check, the read and the new owning reference. */
+    if (index < 0 || index >= PyList_GET_SIZE(source)) {
+        return PyList_GetItemRef(source, index);
+    }
+    PyObject *item = Py_NewRef(PyList_GET_ITEM(source, index));
+    *compact = PyLong_CheckExact(item) && read_compact_long(item, output);
+    return item;
+}
+#endif
 #endif
 
 int sqlaero_long_open(PyObject *source, SqlaeroLongView *view)

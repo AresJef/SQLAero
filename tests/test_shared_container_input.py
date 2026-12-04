@@ -253,7 +253,7 @@ def test_long_key_work_returns_to_signal_checks_without_publishing_a_prefix() ->
     assert result.returncode == 0, (result.stdout, result.stderr)
 
 
-@pytest.mark.parametrize("target", ["sql", "json", "bind"])
+@pytest.mark.parametrize("target", ["sql", "json", "bind", "whole"])
 @pytest.mark.parametrize("action", ["replace", "shrink", "append", "raise"])
 def test_list_acquisition_preserves_callback_mutation_and_original_failure(target: str, action: str) -> None:
     from datetime import datetime, timedelta, tzinfo
@@ -281,6 +281,8 @@ def test_list_acquisition_preserves_callback_mutation_and_original_failure(targe
             return _sqlaero._encode_value(source).to_bytes()
         if target == "json":
             return json_dumps(source)
+        if target == "whole":
+            return _sqlaero._bind_sql("SELECT %s", source, itemize=False)
         return _sqlaero._bind_sql("SELECT %s,%s", source)
 
     if action == "raise":
@@ -296,6 +298,8 @@ def test_list_acquisition_preserves_callback_mutation_and_original_failure(targe
             expected: bytes | list[bytes] = b'["2026-01-02T00:00:00+00:00",' + number + b"]"
         elif target == "sql":
             expected = b"('2026-01-02 00:00:00'," + number + b")"
+        elif target == "whole":
+            expected = [b"\x03SELECT ('2026-01-02 00:00:00'," + number + b")"]
         else:
             expected = [b"\x03SELECT '2026-01-02 00:00:00'," + number]
         assert convert() == expected

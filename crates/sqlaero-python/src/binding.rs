@@ -3,15 +3,15 @@
 use crate::errors;
 use crate::input::control::Checkpoint;
 use crate::input::custom_escape::{self, Conversions};
-#[cfg(Py_3_15)]
+#[cfg(any(Py_3_15, all(Py_3_14, not(Py_GIL_DISABLED))))]
 use crate::input::integer;
 use crate::input::sequence::{IterSequence, NativeIntegers, RangeSource, Sequence};
 use crate::input::sink::ParameterSink;
 use crate::input::source::{self, CellWriter, FragmentRole, PreparedSource, Shape};
 use crate::input::{ScalarTypes, check, is_sql_structure};
 use pyo3::prelude::*;
-#[cfg(Py_3_15)]
-use pyo3::types::{PyInt, PyList};
+#[cfg(any(Py_3_15, all(Py_3_14, not(Py_GIL_DISABLED))))]
+use pyo3::types::PyList;
 use pyo3::types::{PyString, PyTuple};
 use smallvec::{SmallVec, smallvec};
 use sqlaero_core::bind::{
@@ -1790,7 +1790,11 @@ impl<'r, 'py> Row<'r, 'py> {
                 }
             } else if let Some(sequence) = sequence.as_ref().filter(|_| !self.itemize) {
                 visit
-                    .sequence::<{ cfg!(Py_3_15) }>(sequence.sequence(), output, None)
+                    .sequence::<{ cfg!(any(Py_3_15, all(Py_3_14, not(Py_GIL_DISABLED)))) }>(
+                        sequence.sequence(),
+                        output,
+                        None,
+                    )
                     .map(|()| FragmentRole::Row)
             } else {
                 if TRACK_ROLE {
@@ -2279,8 +2283,8 @@ impl Visit<'_> {
             // Select one static getter for this container, while preserving
             // the original length observation after the opening write.
             match sequence {
-                // Earlier supported interpreters retain the shared loop.
-                #[cfg(Py_3_15)]
+                // Other interpreter builds retain the shared loop.
+                #[cfg(any(Py_3_15, all(Py_3_14, not(Py_GIL_DISABLED))))]
                 Sequence::List(value) if WHOLE_PARAMETER => self.whole_list_items(value, output),
                 Sequence::List(value) => {
                     self.sequence_items(py, value.len(), output, |visit, index, output| {
@@ -2311,7 +2315,7 @@ impl Visit<'_> {
 
     /// A whole parameter retains the list as its single source. Keep this
     /// specialization out of the recursively used sequence visitor.
-    #[cfg(Py_3_15)]
+    #[cfg(any(Py_3_15, all(Py_3_14, not(Py_GIL_DISABLED))))]
     #[inline(never)]
     fn whole_list_items(
         &mut self,
@@ -2320,14 +2324,10 @@ impl Visit<'_> {
     ) -> PyResult<()> {
         let py = value.py();
         self.sequence_items(py, value.len(), output, |visit, index, output| {
-            let item = value.get_item(index).inspect_err(|_| {
+            let (item, number) = integer::compact_list_item(value, index).inspect_err(|_| {
                 visit.path.push(index);
             })?;
-            let Some(number) = item
-                .cast_exact::<PyInt>()
-                .ok()
-                .and_then(integer::compact_i64)
-            else {
+            let Some(number) = number else {
                 return visit.value(&item, output, Some(index));
             };
             if let Err(error) = visit.checkpoint(py, 1) {
