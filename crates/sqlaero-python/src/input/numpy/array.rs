@@ -1513,6 +1513,8 @@ impl<'py> PreparedSource<'py> for NumpySource<'py> {
             ArrayKind::Scalar(Kind::DateTime) => {
                 Some(NativeTextVector::DateTime(VectorReader(self)))
             }
+            #[cfg(Py_GIL_DISABLED)]
+            ArrayKind::Scalar(Kind::Bool) => Some(NativeTextVector::Boolean(VectorReader(self))),
             _ => None,
         }
     }

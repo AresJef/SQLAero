@@ -14,6 +14,8 @@ pub(crate) enum NativeTextVector<'source, 'py> {
     Unsigned32(super::numpy::VectorReader<'source, 'py, 4>),
     Unsigned64(super::numpy::VectorReader<'source, 'py, 8>),
     DateTime(super::numpy::VectorReader<'source, 'py, 8>),
+    #[cfg(Py_GIL_DISABLED)]
+    Boolean(super::numpy::VectorReader<'source, 'py, 1>),
 }
 
 /// Prepare a recognized typed provider at the Python boundary. The caller
