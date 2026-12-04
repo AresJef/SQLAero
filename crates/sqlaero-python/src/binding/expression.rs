@@ -140,10 +140,12 @@ impl Visit<'_> {
         index: usize,
         role: Role,
     ) -> PyResult<()> {
-        if role == Role::Identifier
-            || (role == Role::Scalar && argument.is_exact_instance_of::<Column>())
-        {
-            let column = argument.cast_exact::<Column>()?;
+        let column = match role {
+            Role::Identifier => Some(argument.cast_exact::<Column>()?),
+            Role::Scalar => argument.cast_exact::<Column>().ok(),
+            _ => None,
+        };
+        if let Some(column) = column {
             return column
                 .get()
                 .write(argument.py(), output, &self.context, self.budget);
