@@ -951,12 +951,16 @@ def test_numpy_primitive_float_runs_keep_actual_bits_and_per_cell_nonfinite_rule
             assert raw == b"NULL"
 
 
-def test_numpy_float64_whole_vector_preserves_strides_and_block_boundaries() -> None:
-    source = np.resize(np.array([0.1, -0.0, np.nan, np.inf, -np.inf, 1.5], dtype=np.float64), 2050)
-    value = source[::-2]
-    actual = _sqlaero._encode_value(value).to_bytes()
-    expected = _sqlaero._encode_value(value.tolist()).to_bytes()
-    assert actual == expected
+@pytest.mark.parametrize("dtype", [np.float16, np.float64])
+def test_numpy_float_whole_vector_preserves_strides_and_block_boundaries(dtype: type) -> None:
+    values = [0.1, -0.0, np.nan, np.inf, -np.inf, 1.5, np.finfo(dtype).smallest_subnormal]
+    source = np.resize(np.array(values, dtype=dtype), 2050)
+    reversed_view = source[::-2]
+    swapped_view = reversed_view.astype(reversed_view.dtype.newbyteorder("S"))
+    for value in (reversed_view, swapped_view, source[:4]):
+        actual = _sqlaero._encode_value(value).to_bytes()
+        expected = _sqlaero._encode_value(value.tolist()).to_bytes()
+        assert actual == expected
 
 
 @pytest.mark.parametrize(

@@ -5,6 +5,8 @@ use crate::input::control::Checkpoint;
 use crate::input::custom_escape::{self, Conversions};
 #[cfg(any(Py_3_15, all(Py_3_14, not(Py_GIL_DISABLED))))]
 use crate::input::integer;
+#[cfg(not(Py_GIL_DISABLED))]
+use crate::input::numpy::half_to_f64;
 use crate::input::numpy::{MaskedSigned64Reader, NativeTextVector, VectorReader};
 use crate::input::sequence::{IterSequence, NativeIntegers, RangeSource, Sequence};
 use crate::input::sink::ParameterSink;
@@ -2513,6 +2515,16 @@ impl Visit<'_> {
                                 Ok(ValueRef::Boolean(byte != 0))
                             })
                         }
+                        #[cfg(not(Py_GIL_DISABLED))]
+                        NativeTextVector::Float16(reader) => self.native_vector_items(
+                            py,
+                            reader,
+                            length,
+                            output,
+                            |output, word, limit| {
+                                scalar::float(output, half_to_f64(u16::from_ne_bytes(word)), limit)
+                            },
+                        ),
                     };
                 }
                 for index in 0..length {
