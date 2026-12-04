@@ -107,6 +107,7 @@ fn is_range(value: &Bound<'_, PyAny>) -> bool {
 }
 
 /// An immutable sequence whose integer values are already native.
+#[derive(Clone, Copy)]
 pub(crate) struct NativeIntegers {
     pub(crate) length: usize,
     start: i64,
@@ -145,6 +146,20 @@ impl<'py> RangeSource<'py> {
 }
 
 impl NativeIntegers {
+    /// Qualify both endpoints so every selected term fits in signed storage.
+    pub(crate) fn new(start: i64, step: i64, length: usize) -> Option<Self> {
+        let offset = length.saturating_sub(1) as i128;
+        let end = offset
+            .checked_mul(i128::from(step))?
+            .checked_add(i128::from(start))?;
+        i64::try_from(end).ok()?;
+        Some(Self {
+            length,
+            start,
+            step,
+        })
+    }
+
     fn from_range(source: &Bound<'_, PyAny>, length: usize) -> PyResult<Option<Self>> {
         if length < 32 && length != 1 {
             return Ok(None);
@@ -173,19 +188,21 @@ impl NativeIntegers {
             Err(error) if error.is_instance_of::<PyOverflowError>(source.py()) => return Ok(None),
             Err(error) => return Err(error),
         };
-        // Length has passed the public Py_ssize_t boundary. The i128
-        // product fits, and qualified endpoints cover every visited term.
-        let end = i128::from(start) + (length - 1) as i128 * i128::from(step);
-        Ok(i64::try_from(end).is_ok().then_some(Self {
-            length,
-            start,
-            step,
-        }))
+        Ok(Self::new(start, step, length))
     }
 
     /// Qualification proves that terms at indices below length fit in i64.
     pub(crate) fn first_and_step(&self) -> (i64, i64) {
         (self.start, self.step)
+    }
+
+    pub(crate) fn get(&self, index: usize) -> Option<i64> {
+        // Both endpoints fit i64, so modular arithmetic gives the exact
+        // value even when the product alone exceeds the signed range.
+        (index < self.length).then(|| {
+            self.start
+                .wrapping_add(self.step.wrapping_mul(index as i64))
+        })
     }
 
     pub(crate) fn diagnostic_value(py: Python<'_>, value: i64) -> PyResult<Bound<'_, PyAny>> {

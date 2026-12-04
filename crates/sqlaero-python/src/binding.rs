@@ -2452,14 +2452,18 @@ impl Visit<'_> {
             Shape::Vector { length } => {
                 writer::append(output, b"(", self.context.limit)
                     .map_err(|e| errors::wire(py, e))?;
-                for index in 0..length {
-                    if index != 0 {
-                        writer::append(output, b",", self.context.limit)
-                            .map_err(|e| errors::wire(py, e))?;
+                if let Some(range) = source.integer_range() {
+                    self.native_range_items(py, range, output)?;
+                } else {
+                    for index in 0..length {
+                        if index != 0 {
+                            writer::append(output, b",", self.context.limit)
+                                .map_err(|e| errors::wire(py, e))?;
+                        }
+                        self.push_index(py, index)?;
+                        source.write_cell(index, 0, output, &context, self.budget, self)?;
+                        self.pop_index();
                     }
-                    self.push_index(py, index)?;
-                    source.write_cell(index, 0, output, &context, self.budget, self)?;
-                    self.pop_index();
                 }
                 writer::append(output, b")", self.context.limit).map_err(|e| errors::wire(py, e))
             }
@@ -2483,6 +2487,26 @@ impl Visit<'_> {
                 writer::append(output, b")", self.context.limit).map_err(|e| errors::wire(py, e))
             }
         }
+    }
+
+    #[inline(never)]
+    fn native_range_items(
+        &mut self,
+        py: Python<'_>,
+        range: NativeIntegers,
+        output: &mut Vec<u8>,
+    ) -> PyResult<()> {
+        let (mut value, step) = range.first_and_step();
+        self.sequence_items(py, range.length, output, |visit, index, output| {
+            visit.push_index(py, index)?;
+            visit.checkpoint(py, 1)?;
+            sqlaero_core::bind::scalar::integer(output, value, visit.context.limit)
+                .map_err(|error| errors::wire(py, error))?;
+            visit.pop_index();
+            // The endpoint proof covers every written item.
+            value = value.wrapping_add(step);
+            Ok(())
+        })
     }
 
     fn native_row<'py>(
