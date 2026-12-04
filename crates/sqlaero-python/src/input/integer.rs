@@ -23,8 +23,19 @@ struct RawView {
 
 unsafe extern "C" {
     fn sqlaero_long_as_i64(source: *mut pyo3::ffi::PyObject, overflow: *mut i32) -> i64;
+    fn sqlaero_long_compact_i64(source: *mut pyo3::ffi::PyObject, output: *mut i64) -> i32;
     fn sqlaero_long_open(value: *mut pyo3::ffi::PyObject, view: *mut RawView) -> i32;
     fn sqlaero_long_close(handle: *mut c_void);
+}
+
+/// Read the immutable compact representation without converting a wider integer.
+#[inline]
+pub(crate) fn compact_i64(source: &Bound<'_, PyInt>) -> Option<i64> {
+    let mut value = 0;
+    // SAFETY: the attached typed owner keeps the real integer alive while the
+    // shim reads its base storage and returns a copied value.
+    let compact = unsafe { sqlaero_long_compact_i64(source.as_ptr(), &mut value) };
+    (compact != 0).then_some(value)
 }
 
 #[inline]

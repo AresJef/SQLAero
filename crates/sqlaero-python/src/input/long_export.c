@@ -29,6 +29,21 @@ int64_t sqlaero_long_as_i64(PyObject *source, int *overflow)
     return (int64_t)PyLong_AsLongLongAndOverflow(source, overflow);
 }
 
+int sqlaero_long_compact_i64(PyObject *source, int64_t *output)
+{
+#if defined(PyUnstable_Long_IsCompact) && defined(PyUnstable_Long_CompactValue)
+    const PyLongObject *value = (const PyLongObject *)source;
+    if (PyUnstable_Long_IsCompact(value)) {
+        *output = (int64_t)PyUnstable_Long_CompactValue(value);
+        return 1;
+    }
+#else
+    (void)source;
+    (void)output;
+#endif
+    return 0;
+}
+
 int sqlaero_long_open(PyObject *source, SqlaeroLongView *view)
 {
     PyLongExport *exported = PyMem_Malloc(sizeof(*exported));

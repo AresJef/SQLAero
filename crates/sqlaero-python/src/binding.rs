@@ -6,9 +6,9 @@ use crate::input::custom_escape::{self, Conversions};
 use crate::input::sequence::{IterSequence, NativeIntegers, RangeSource, Sequence};
 use crate::input::sink::ParameterSink;
 use crate::input::source::{self, CellWriter, FragmentRole, PreparedSource, Shape};
-use crate::input::{ScalarTypes, check, is_sql_structure};
+use crate::input::{ScalarTypes, check, integer, is_sql_structure};
 use pyo3::prelude::*;
-use pyo3::types::{PyString, PyTuple};
+use pyo3::types::{PyInt, PyList, PyString, PyTuple};
 use smallvec::{SmallVec, smallvec};
 use sqlaero_core::bind::{
     Context,
@@ -1786,7 +1786,7 @@ impl<'r, 'py> Row<'r, 'py> {
                 }
             } else if let Some(sequence) = sequence.as_ref().filter(|_| !self.itemize) {
                 visit
-                    .sequence(sequence.sequence(), output, None)
+                    .sequence::<true>(sequence.sequence(), output, None)
                     .map(|()| FragmentRole::Row)
             } else {
                 if TRACK_ROLE {
@@ -2148,7 +2148,7 @@ impl Visit<'_> {
         };
         if let Some(sequence) = sequence {
             self.allow_row(py, operand)?;
-            self.sequence(&sequence, output, child)
+            self.sequence::<false>(&sequence, output, child)
                 .map(|()| project(FragmentRole::Row))
         } else {
             self.native_or_unsupported(value, output, child, operand)
@@ -2167,7 +2167,7 @@ impl Visit<'_> {
             Ok(RangeSource::Native(integers)) => {
                 self.native_integer_sequence(source, &integers, output, child)
             }
-            Ok(RangeSource::Iterated(sequence)) => self.sequence(&sequence, output, child),
+            Ok(RangeSource::Iterated(sequence)) => self.sequence::<false>(&sequence, output, child),
             Err(error) => {
                 self.failed_value(source, child, &error);
                 Err(error)
@@ -2258,7 +2258,7 @@ impl Visit<'_> {
     // Keep canonical entry/exit on its existing inlined traversal path.
     // Ownership and entry/exit stay here; the item loop remains shared below.
     #[inline(always)]
-    fn sequence(
+    fn sequence<const WHOLE_PARAMETER: bool>(
         &mut self,
         sequence: &Sequence<'_>,
         output: &mut Vec<u8>,
@@ -2275,6 +2275,7 @@ impl Visit<'_> {
             // Select one static getter for this container, while preserving
             // the original length observation after the opening write.
             match sequence {
+                Sequence::List(value) if WHOLE_PARAMETER => self.whole_list_items(value, output),
                 Sequence::List(value) => {
                     self.sequence_items(py, value.len(), output, |visit, index, output| {
                         let item = value.get_item(index).inspect_err(|_| {
@@ -2300,6 +2301,42 @@ impl Visit<'_> {
             self.path.pop();
         }
         result
+    }
+
+    /// A whole parameter retains the list as its single source. Keep this
+    /// specialization out of the recursively used sequence visitor.
+    #[inline(never)]
+    fn whole_list_items(
+        &mut self,
+        value: &Bound<'_, PyList>,
+        output: &mut Vec<u8>,
+    ) -> PyResult<()> {
+        let py = value.py();
+        self.sequence_items(py, value.len(), output, |visit, index, output| {
+            let item = value.get_item(index).inspect_err(|_| {
+                visit.path.push(index);
+            })?;
+            let Some(number) = item
+                .cast_exact::<PyInt>()
+                .ok()
+                .and_then(integer::compact_i64)
+            else {
+                return visit.value(&item, output, Some(index));
+            };
+            if let Err(error) = visit.checkpoint(py, 1) {
+                if visit.path.try_reserve(1).is_ok() {
+                    visit.path.push(index);
+                }
+                return Err(error);
+            }
+            sqlaero_core::bind::scalar::integer(output, number, visit.context.limit).map_err(
+                |wire| {
+                    let error = errors::wire(py, wire);
+                    visit.failed_value(&item, Some(index), &error);
+                    error
+                },
+            )
+        })
     }
 
     #[inline(never)]
