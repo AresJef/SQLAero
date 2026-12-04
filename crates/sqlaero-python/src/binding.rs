@@ -3,6 +3,7 @@
 use crate::errors;
 use crate::input::control::Checkpoint;
 use crate::input::custom_escape::{self, Conversions};
+use crate::input::numpy::Float64Vector;
 use crate::input::sequence::{IterSequence, NativeIntegers, RangeSource, Sequence};
 use crate::input::sink::ParameterSink;
 use crate::input::source::{self, CellWriter, FragmentRole, PreparedSource, Shape};
@@ -2408,6 +2409,9 @@ impl Visit<'_> {
             Shape::Vector { length } => {
                 writer::append(output, b"(", self.context.limit)
                     .map_err(|e| errors::wire(py, e))?;
+                if let Some(vector) = source.float64_vector() {
+                    return self.native_float64_items(py, vector, length, output);
+                }
                 for index in 0..length {
                     if index != 0 {
                         writer::append(output, b",", self.context.limit)
@@ -2439,6 +2443,25 @@ impl Visit<'_> {
                 writer::append(output, b")", self.context.limit).map_err(|e| errors::wire(py, e))
             }
         }
+    }
+
+    #[inline(never)]
+    fn native_float64_items(
+        &mut self,
+        py: Python<'_>,
+        mut vector: Float64Vector<'_, '_>,
+        length: usize,
+        output: &mut Vec<u8>,
+    ) -> PyResult<()> {
+        self.sequence_items(py, length, output, |visit, index, output| {
+            visit.push_index(py, index)?;
+            visit.checkpoint(py, 1)?;
+            let value = vector.read(index, visit.budget)?;
+            sqlaero_core::bind::scalar::float(output, value, visit.context.limit)
+                .map_err(|error| errors::wire(py, error))?;
+            visit.pop_index();
+            Ok(())
+        })
     }
 
     fn native_row<'py>(

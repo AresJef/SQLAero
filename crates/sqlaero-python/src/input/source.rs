@@ -376,6 +376,11 @@ pub(crate) trait PreparedSource<'py> {
         budget: &dyn crate::input::control::Checkpoint,
         visitor: &mut dyn CellWriter,
     ) -> PyResult<()>;
+
+    /// Select a prepared Float64 reader once for a complete native text vector.
+    fn float64_vector(&mut self) -> Option<super::numpy::Float64Vector<'_, 'py>> {
+        None
+    }
 }
 
 /// Keep text statically specialized while sharing actual cell acquisition.
