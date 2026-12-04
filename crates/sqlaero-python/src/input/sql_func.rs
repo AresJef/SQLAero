@@ -5,7 +5,7 @@ use crate::errors;
 use pyo3::class::gc::{PyTraverseError, PyVisit};
 use pyo3::exceptions::{PyIndexError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyBytes, PyFloat, PyInt, PyString, PyTuple};
+use pyo3::types::{PyBool, PyBytes, PyDate, PyFloat, PyInt, PyString, PyTuple};
 use pyo3::{PyTypeCheck, PyTypeInfo};
 use sqlaero_core::bind::sql_func::{self, Form, Keyword, Part, Role};
 use sqlaero_core::bind::sql_intv::EXTRACT_UNITS;
@@ -153,7 +153,16 @@ impl SqlFunction {
                 validate_role(name, index, role, &value)?;
             }
         }
-        Ok(Self {
+        Ok(Self::from_validated_operands(name, kind, form, operands))
+    }
+
+    fn from_validated_operands<'py>(
+        name: &'static str,
+        kind: Kind,
+        form: Form,
+        operands: Operands<Bound<'py, PyAny>, Bound<'py, PyTuple>>,
+    ) -> Self {
+        Self {
             name,
             kind,
             form,
@@ -162,7 +171,7 @@ impl SqlFunction {
                 Operands::Pair(values) => Operands::Pair(values.map(Bound::unbind)),
                 Operands::Tuple(values) => Operands::Tuple(values.unbind()),
             }),
-        })
+        }
     }
 
     pub(crate) fn snapshot<'py>(value: &Bound<'py, Self>) -> PyResult<Expression<'py>> {
@@ -268,7 +277,18 @@ struct Date;
 impl Date {
     #[new]
     fn new(value: Bound<'_, PyAny>) -> PyResult<PyClassInitializer<Self>> {
-        let expression = SqlFunction::new_single("DATE", Kind::Scalar, Form::Call("DATE("), value)?;
+        const FORM: Form = Form::Call("DATE(");
+        let expression = if value.is_exact_instance_of::<PyDate>() {
+            // An exact native date already satisfies this function's scalar role.
+            SqlFunction::from_validated_operands(
+                "DATE",
+                Kind::Scalar,
+                FORM,
+                Operands::Single(value),
+            )
+        } else {
+            SqlFunction::new_single("DATE", Kind::Scalar, FORM, value)?
+        };
         Ok(PyClassInitializer::from(expression).add_subclass(Self))
     }
 }
