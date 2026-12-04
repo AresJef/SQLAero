@@ -130,25 +130,25 @@ impl<'py> Reader<'py> {
             Self::Array(source) => source.copied_bool(row, column),
         }
     }
-
-    pub(crate) fn checked_vector_missing(
-        &mut self,
-        state: &State<'py>,
-        row: usize,
-        budget: &dyn Checkpoint,
-    ) -> PyResult<bool> {
-        // Validation may dispatch a signal handler. Retain only the already
-        // copied mask fact across it, as in the guarded mask read.
-        let copied = self.copied_missing::<true>(row, 0);
-        state.validate(budget)?;
-        if let Some(missing) = copied {
-            return Ok(missing);
-        }
-        let missing = self.missing(row, 0, budget)?;
-        state.validate(budget)?;
-        Ok(missing)
-    }
 }
+
+/// Evaluate the original mask checks in the caller's cell loop.
+macro_rules! checked_vector_missing {
+    ($mask:expr, $state:expr, $row:expr, $budget:expr) => {{
+        // Validation may dispatch a signal handler. Keep the already owned
+        // fact on its input side, as with the ordinary guarded mask read.
+        let copied = ($mask).copied_missing::<true>($row, 0);
+        ($state).validate($budget)?;
+        if let Some(missing) = copied {
+            missing
+        } else {
+            let missing = ($mask).missing($row, 0, $budget)?;
+            ($state).validate($budget)?;
+            missing
+        }
+    }};
+}
+pub(crate) use checked_vector_missing;
 
 /// An already qualified native signed vector and its original live mask.
 pub(crate) struct MaskedSigned64Reader<'source, 'py> {
@@ -173,7 +173,8 @@ impl<'source, 'py> MaskedSigned64Reader<'source, 'py> {
         budget: &dyn Checkpoint,
         visitor: &mut dyn CellWriter,
     ) -> PyResult<Option<i64>> {
-        if self.mask.checked_vector_missing(self.state, row, budget)? {
+        let missing = checked_vector_missing!(self.mask, self.state, row, budget);
+        if missing {
             self.data.validate_layout(budget)?;
             return Ok(None);
         }

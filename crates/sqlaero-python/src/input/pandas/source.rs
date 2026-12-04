@@ -10,6 +10,7 @@ use crate::input::{
     arrow,
     numpy::{
         MaskedSigned64Reader, NativeTextVector, NumpyArrayApi, NumpySource, NumpyTypes, RowValue,
+        checked_vector_missing,
     },
 };
 use pyo3::exceptions::{PyIndexError, PyOverflowError, PyTypeError, PyValueError};
@@ -1281,7 +1282,8 @@ impl Masked<'_> {
         budget: &dyn Checkpoint,
         _api: &NumpyArrayApi,
     ) -> PyResult<()> {
-        if self.mask.checked_vector_missing(&self.state, row, budget)? {
+        let missing = checked_vector_missing!(self.mask, self.state, row, budget);
+        if missing {
             self.data.validate_layout(budget)?;
             target.scalar(self.data.owner().py(), ValueRef::Null)
         } else {
