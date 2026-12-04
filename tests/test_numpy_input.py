@@ -944,6 +944,22 @@ def test_numpy_float64_whole_vector_preserves_strides_and_block_boundaries() -> 
     assert actual == expected
 
 
+@pytest.mark.parametrize(
+    ("dtype", "limits"),
+    [("i8", (-(2**63), 2**63 - 1)), ("u4", (0, 2**32 - 1)), ("u8", (0, 2**64 - 1))],
+)
+def test_numpy_integer_whole_vector_preserves_width_and_strides(
+    dtype: str, limits: tuple[int, int]
+) -> None:
+    source = np.resize(np.array([*limits, 29], dtype=dtype), 2050)
+    reversed_view = source[::-2]
+    swapped_view = reversed_view.astype(reversed_view.dtype.newbyteorder("S"))
+    for value in (reversed_view, swapped_view, source[:4]):
+        actual = _sqlaero._encode_value(value).to_bytes()
+        expected = _sqlaero._encode_value(value.tolist()).to_bytes()
+        assert actual == expected
+
+
 @pytest.mark.parametrize("kind", ["M8", "m8"])
 def test_numpy_primitive_time_runs_keep_nat_and_complete_units(kind: str) -> None:
     ticks = np.arange(1025, dtype=np.int64)

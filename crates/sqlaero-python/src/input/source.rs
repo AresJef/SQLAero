@@ -383,8 +383,8 @@ pub(crate) trait PreparedSource<'py> {
         None
     }
 
-    /// Select a prepared Float64 reader once for a complete native text vector.
-    fn float64_vector(&mut self) -> Option<super::numpy::Float64Vector<'_, 'py>> {
+    /// Select a typed reader once for a complete native text vector.
+    fn native_text_vector(&mut self) -> Option<super::numpy::NativeTextVector<'_, 'py>> {
         None
     }
 }

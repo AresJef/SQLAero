@@ -5,7 +5,7 @@ use crate::input::control::Checkpoint;
 use crate::input::custom_escape::{self, Conversions};
 #[cfg(any(Py_3_15, all(Py_3_14, not(Py_GIL_DISABLED))))]
 use crate::input::integer;
-use crate::input::numpy::Float64Vector;
+use crate::input::numpy::{NativeTextVector, VectorReader};
 use crate::input::sequence::{IterSequence, NativeIntegers, RangeSource, Sequence};
 use crate::input::sink::ParameterSink;
 use crate::input::source::{self, CellWriter, FragmentRole, PreparedSource, Shape};
@@ -18,11 +18,13 @@ use smallvec::{SmallVec, smallvec};
 use sqlaero_core::bind::{
     Context,
     batch::{Blocks, Layout},
+    scalar,
     sql_func::Role,
     template::{Compiler, SpliceBoundary, Template, TemplateError},
     writer,
 };
 use sqlaero_core::error::ClientErrorCode;
+use sqlaero_core::protocol::framing::WireError;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -2457,8 +2459,45 @@ impl Visit<'_> {
                 if let Some(range) = source.integer_range() {
                     return self.native_range_items(py, range, output);
                 }
-                if let Some(vector) = source.float64_vector() {
-                    return self.native_float64_items(py, vector, length, output);
+                if let Some(vector) = source.native_text_vector() {
+                    return match vector {
+                        NativeTextVector::Float64(reader) => self.native_vector_items(
+                            py,
+                            reader,
+                            length,
+                            output,
+                            |output, word, limit| {
+                                scalar::float(output, f64::from_ne_bytes(word), limit)
+                            },
+                        ),
+                        NativeTextVector::Signed64(reader) => self.native_vector_items(
+                            py,
+                            reader,
+                            length,
+                            output,
+                            |output, word, limit| {
+                                scalar::integer(output, i64::from_ne_bytes(word), limit)
+                            },
+                        ),
+                        NativeTextVector::Unsigned32(reader) => self.native_vector_items(
+                            py,
+                            reader,
+                            length,
+                            output,
+                            |output, word, limit| {
+                                scalar::integer(output, u32::from_ne_bytes(word), limit)
+                            },
+                        ),
+                        NativeTextVector::Unsigned64(reader) => self.native_vector_items(
+                            py,
+                            reader,
+                            length,
+                            output,
+                            |output, word, limit| {
+                                scalar::integer(output, u64::from_ne_bytes(word), limit)
+                            },
+                        ),
+                    };
                 }
                 for index in 0..length {
                     if index != 0 {
@@ -2516,19 +2555,19 @@ impl Visit<'_> {
     }
 
     #[inline(never)]
-    fn native_float64_items(
+    fn native_vector_items<const WIDTH: usize>(
         &mut self,
         py: Python<'_>,
-        mut vector: Float64Vector<'_, '_>,
+        mut reader: VectorReader<'_, '_, WIDTH>,
         length: usize,
         output: &mut Vec<u8>,
+        write: impl Fn(&mut Vec<u8>, [u8; WIDTH], usize) -> Result<(), WireError>,
     ) -> PyResult<()> {
         self.sequence_items(py, length, output, |visit, index, output| {
             visit.push_index(py, index)?;
             visit.checkpoint(py, 1)?;
-            let value = vector.read(index, visit.budget)?;
-            sqlaero_core::bind::scalar::float(output, value, visit.context.limit)
-                .map_err(|error| errors::wire(py, error))?;
+            let word = reader.read(index, visit.budget)?;
+            write(output, word, visit.context.limit).map_err(|error| errors::wire(py, error))?;
             visit.pop_index();
             Ok(())
         })
