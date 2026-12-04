@@ -273,6 +273,14 @@ fn validate_role(name: &str, index: usize, role: Role, value: &Bound<'_, PyAny>)
     if matches!(role, Role::Scalar | Role::Value) && is_literal::<true>(value, true) {
         return Ok(());
     }
+    // The native expression layout is distinct from the recognized row
+    // containers. Intervals still require an interval operand position.
+    if matches!(role, Role::Scalar)
+        && value.is_instance_of::<SqlFunction>()
+        && !value.is_instance_of::<SqlInterval>()
+    {
+        return Ok(());
+    }
     let expected = match role {
         Role::Identifier if !value.is_exact_instance_of::<super::column::Column>() => {
             "a Column reference"

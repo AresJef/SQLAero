@@ -31,6 +31,12 @@ def test_expression_construction_checks_static_roles() -> None:
         sqlfunc.EXTRACT("YEAR FROM 1", date(2026, 11, 27))
     with pytest.raises(TypeError, match="DATE_ADD.*interval"):
         sqlfunc.DATE_ADD(date(2026, 11, 27), "INTERVAL 2 DAY")  # type: ignore[arg-type]
+    interval = sqlintv.DAY(2)
+    assert isinstance(sqlfunc.DATE_ADD(sqlfunc.DATE("2026-11-27"), interval), sqlfunc.DATE_ADD)
+    with pytest.raises(TypeError, match="DATE_ADD argument 1 requires one scalar"):
+        sqlfunc.DATE_ADD(interval, interval)
+    with pytest.raises(TypeError, match="DATE_ADD argument 1 requires one scalar"):
+        sqlfunc.DATE_ADD(TupleRow((1, 2)), interval)
     with pytest.raises(TypeError, match="ABS.*scalar"):
         sqlfunc.ABS((1, 2))
     with pytest.raises(TypeError, match="ABS.*scalar"):
