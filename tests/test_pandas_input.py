@@ -14,6 +14,15 @@ pd = pytest.importorskip("pandas")
 np = pytest.importorskip("numpy")
 
 
+@pytest.mark.parametrize("kind", ["Series", "Index"])
+def test_prepared_numeric_pandas_vectors_keep_actual_strided_values(kind: str) -> None:
+    raw = np.resize(np.array([-(2**63), -6, 2**63 - 1], dtype=np.int64), 2050)[::-2]
+    value = getattr(pd, kind)(raw, copy=False)
+    expected = _sqlaero._encode_value(raw.tolist()).to_bytes()
+    assert _sqlaero._encode_value(value).to_bytes() == expected
+    assert _sqlaero._bind_sql("SELECT %s", (value,), itemize=True) == [b"\x03SELECT " + expected]
+
+
 @pytest.mark.parametrize("many", [False, True])
 @pytest.mark.parametrize("itemize", [False, True])
 @pytest.mark.parametrize("levels", [62, 63])
