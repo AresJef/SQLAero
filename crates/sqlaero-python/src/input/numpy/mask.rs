@@ -4,7 +4,7 @@ use super::{NumpyArrayApi, NumpySource, RecordSource, ScalarExport, VectorReader
 use crate::errors;
 use crate::input::cell::Target;
 use crate::input::control::Checkpoint;
-use crate::input::source::{CellWriter, PreparedSource, Shape};
+use crate::input::source::{PreparedSource, Shape};
 use pyo3::exceptions::{PyBufferError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyString};
@@ -168,16 +168,15 @@ impl<'source, 'py> MaskedSigned64Reader<'source, 'py> {
 
     pub(crate) fn read(
         &mut self,
-        py: Python<'_>,
         row: usize,
         budget: &dyn Checkpoint,
-        visitor: &mut dyn CellWriter,
+        checkpoint_value: impl FnOnce() -> PyResult<()>,
     ) -> PyResult<Option<i64>> {
         if self.mask.checked_vector_missing(self.state, row, budget)? {
             self.data.validate_layout(budget)?;
             return Ok(None);
         }
-        visitor.checkpoint(py, 1)?;
+        checkpoint_value()?;
         let word = self.data.read(row, budget)?;
         Ok(Some(i64::from_ne_bytes(word)))
     }

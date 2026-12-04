@@ -3,6 +3,7 @@
 use super::{Serialize, failure};
 use crate::input::cell::{NativeFailure, Schema, Target};
 use crate::input::control::Checkpoint;
+use crate::input::numpy::{MaskedSigned64Reader, NativeTextVector};
 use crate::input::sink::Destination;
 use crate::input::source::{PreparedSource, Shape};
 use crate::{errors, input};
@@ -183,9 +184,14 @@ impl<D: Destination + ?Sized> Serialize<'_, D> {
                 self.writer
                     .array_start()
                     .map_err(|error| failure(py, error))?;
-                for row in 0..length {
-                    let child = path.child(Coordinate::Index(row));
-                    self.typed_cell(source, row, 0, &child, budget)?;
+                if let Some(NativeTextVector::MaskedSigned64(reader)) = source.native_text_vector()
+                {
+                    self.masked_signed_vector(py, reader, length, path, budget)?;
+                } else {
+                    for row in 0..length {
+                        let child = path.child(Coordinate::Index(row));
+                        self.typed_cell(source, row, 0, &child, budget)?;
+                    }
                 }
                 self.writer
                     .array_end()
@@ -236,6 +242,39 @@ impl<D: Destination + ?Sized> Serialize<'_, D> {
                 }
             }
             Shape::Record { fields } => self.typed_record(source, fields, path, budget)?,
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn masked_signed_vector(
+        &mut self,
+        py: Python<'_>,
+        mut reader: MaskedSigned64Reader<'_, '_>,
+        length: usize,
+        path: &Path<'_>,
+        budget: &dyn Checkpoint,
+    ) -> PyResult<()> {
+        for row in 0..length {
+            let child = path.child(Coordinate::Index(row));
+            let mut cell = Cell {
+                state: self,
+                path: &child,
+            };
+            let result = (|| {
+                // Preserve the Pandas checkpoint and the unmasked NumPy
+                // checkpoint on either side of the original mask read.
+                cell.checkpoint(py, 1)?;
+                let value = reader.read(row, budget, || cell.checkpoint(py, 1))?;
+                match value {
+                    Some(value) => cell.signed(py, value),
+                    None => cell.scalar(py, ScalarRef::Null),
+                }
+            })();
+            if let Err(error) = result {
+                self.locate(py, &error, &child);
+                return Err(error);
+            }
         }
         Ok(())
     }

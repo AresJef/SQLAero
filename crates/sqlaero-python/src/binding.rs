@@ -2587,7 +2587,7 @@ impl Visit<'_> {
         self.sequence_items(py, length, output, |visit, index, output| {
             visit.push_index(py, index)?;
             visit.checkpoint(py, 1)?;
-            let value = reader.read(py, index, visit.budget, visit)?;
+            let value = reader.read(index, visit.budget, || visit.checkpoint(py, 1))?;
             match value {
                 Some(value) => scalar::integer(output, value, visit.context.limit),
                 None => writer::append(output, b"NULL", visit.context.limit),

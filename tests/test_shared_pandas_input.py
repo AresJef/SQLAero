@@ -10,7 +10,7 @@ from datetime import timezone, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
-from sqlaero import _sqlaero, json_dumps
+from sqlaero import JSON, _sqlaero, json_dumps
 
 pd = pytest.importorskip("pandas")
 np = pytest.importorskip("numpy")
@@ -134,6 +134,16 @@ def test_nullable_mask_is_distinct_from_an_actual_unmasked_nan() -> None:
         json_dumps(value, allow_nan=False)
     value = pd.arrays.FloatingArray(np.array([float("nan")]), np.array([True]))
     assert json_dumps(value, allow_nan=False) == b"[null]"
+
+
+def test_nullable_signed_vector_keeps_actual_mask_and_bounds_in_both_json_outputs() -> None:
+    expected = [-(2**63), None, 2**63 - 1, 0] * 275
+    values = np.array([-(2**63), 47, 2**63 - 1, 0] * 275, dtype=np.int64)
+    mask = np.array([False, True, False, False] * 275)
+    source = pd.Series(pd.arrays.IntegerArray(values[::-1], mask[::-1]), copy=False)
+    payload = json_dumps(expected[::-1])
+    assert json_dumps(source) == payload
+    assert _sqlaero._encode_value(JSON(source)).to_bytes() == b"'" + payload + b"'"
 
 
 def test_string_missing_nan_is_not_a_valid_nonfinite_float_value() -> None:
