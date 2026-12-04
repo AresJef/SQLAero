@@ -131,6 +131,7 @@ impl<'py> Reader<'py> {
         }
     }
 
+    #[inline(always)]
     pub(crate) fn checked_vector_missing(
         &mut self,
         state: &State<'py>,
