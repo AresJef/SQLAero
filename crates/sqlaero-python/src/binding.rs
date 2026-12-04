@@ -2612,8 +2612,15 @@ impl Visit<'_> {
         length: usize,
         output: &mut Vec<u8>,
     ) -> PyResult<()> {
+        // Every row uses the same path slot. Reserve it before the first
+        // row while keeping the parent path active between values.
+        if length != 0 {
+            self.path
+                .try_reserve(1)
+                .map_err(|_| errors::memory_error(py))?;
+        }
         self.sequence_items(py, length, output, |visit, index, output| {
-            visit.push_index(py, index)?;
+            visit.path.push(index);
             visit.checkpoint(py, 1)?;
             match reader.value(py, index)? {
                 Some(value) => scalar::float(output, value, visit.context.limit),
