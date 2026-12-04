@@ -29,6 +29,7 @@ int64_t sqlaero_long_as_i64(PyObject *source, int *overflow)
     return (int64_t)PyLong_AsLongLongAndOverflow(source, overflow);
 }
 
+#if PY_VERSION_HEX >= 0x030F0000
 int sqlaero_long_compact_i64(PyObject *source, int64_t *output)
 {
 #if defined(PyUnstable_Long_IsCompact) && defined(PyUnstable_Long_CompactValue)
@@ -43,6 +44,7 @@ int sqlaero_long_compact_i64(PyObject *source, int64_t *output)
 #endif
     return 0;
 }
+#endif
 
 int sqlaero_long_open(PyObject *source, SqlaeroLongView *view)
 {
