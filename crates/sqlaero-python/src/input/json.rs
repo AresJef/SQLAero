@@ -1,7 +1,7 @@
 //! JSON wrapper and native serialization at the single input boundary.
 
 use super::primitive::{self, Source};
-use super::sequence::{Kind, Projection};
+use super::sequence::{Kind, Projection, Sequence};
 use std::collections::hash_map::RandomState;
 
 mod keys;
@@ -331,10 +331,32 @@ impl<D: Destination + ?Sized> Serialize<'_, D> {
             .types
             .sequences
             .prepare(value, kind, projection, self.budget)?;
+        if object {
+            self.container_items::<true>(py, &sequence, record.as_ref(), path)?;
+            self.writer.object_end()
+        } else {
+            self.container_items::<false>(py, &sequence, None, path)?;
+            self.writer.array_end()
+        }
+        .map_err(|error| failure(py, error))?;
+        self.active.pop();
+        Ok(())
+    }
+
+    /// Specialize the same traversal once per container. Arrays need no
+    /// object-key state in their recursive frame.
+    #[inline(never)]
+    fn container_items<const OBJECT: bool>(
+        &mut self,
+        py: Python<'_>,
+        sequence: &Sequence<'_>,
+        record: Option<&super::record::Names<'_>>,
+        path: &Path<'_>,
+    ) -> PyResult<()> {
         let length = sequence.len();
-        let mut object_keys = object.then(|| (keys::Names::new(length), RandomState::new()));
+        let mut object_keys = OBJECT.then(|| (keys::Names::new(length), RandomState::new()));
         for index in 0..length {
-            let entry = path.child(if object {
+            let entry = path.child(if OBJECT {
                 Coordinate::Key(index)
             } else {
                 Coordinate::Index(index)
@@ -345,7 +367,7 @@ impl<D: Destination + ?Sized> Serialize<'_, D> {
                 }
                 let current = sequence.row_item(index, self.budget)?;
                 if let Some((names, seed)) = &mut object_keys {
-                    let (source_key, source_value) = if let Some(record) = &record {
+                    let (source_key, source_value) = if let Some(record) = record {
                         (record.get(index)?, current)
                     } else {
                         let pair = current.cast::<pyo3::types::PyTuple>()?;
@@ -389,13 +411,6 @@ impl<D: Destination + ?Sized> Serialize<'_, D> {
                 return Err(error);
             }
         }
-        if object {
-            self.writer.object_end()
-        } else {
-            self.writer.array_end()
-        }
-        .map_err(|error| failure(py, error))?;
-        self.active.pop();
         Ok(())
     }
 
