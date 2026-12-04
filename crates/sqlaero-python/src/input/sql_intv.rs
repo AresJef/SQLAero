@@ -1,7 +1,7 @@
 //! Native interval constructors using the same expression identity as functions.
 
 use super::control::Checkpoint;
-use super::sql_func::{Kind, SqlFunction};
+use super::sql_func::{Kind, SqlFunction, StaticForm};
 use super::{check, integer, primitive};
 use crate::errors;
 use pyo3::exceptions::PyTypeError;
@@ -27,8 +27,8 @@ macro_rules! single_units {
             impl $class {
                 #[new]
                 fn new($quantity: Bound<'_, PyAny>) -> PyResult<PyClassInitializer<Self>> {
-                    const FORM: Form = Form::Static(&sql_intv::single(concat!(" ", $unit)));
-                    let expression = SqlFunction::new_single($unit, Kind::Interval, FORM, $quantity)?;
+                    const FORM: StaticForm<1> = StaticForm::new(&sql_intv::single(concat!(" ", $unit)));
+                    let expression = SqlFunction::new_static_single($unit, Kind::Interval, FORM, $quantity)?;
                     Ok(PyClassInitializer::from(expression)
                         .add_subclass(SqlInterval)
                         .add_subclass(Self))

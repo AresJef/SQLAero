@@ -58,6 +58,33 @@ pub(crate) enum Operands<Single, Tuple> {
     Tuple(Tuple),
 }
 
+/// Static syntax with exactly one role for each operand, in argument order.
+pub(crate) struct StaticForm<const N: usize> {
+    parts: &'static [Part],
+    roles: [Role; N],
+}
+
+impl<const N: usize> StaticForm<N> {
+    pub(crate) const fn new(parts: &'static [Part]) -> Self {
+        let mut roles = [Role::Scalar; N];
+        let mut operand = 0;
+        let mut part = 0;
+        while part < parts.len() {
+            if let Part::Operand(index, role) = parts[part] {
+                assert!(
+                    index == operand && operand < N,
+                    "static operands must be in argument order"
+                );
+                roles[operand] = role;
+                operand += 1;
+            }
+            part += 1;
+        }
+        assert!(operand == N, "static form must declare every operand");
+        Self { parts, roles }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
     Scalar,
@@ -97,15 +124,56 @@ impl SqlFunction {
     pub(crate) fn new_fixed_call<'py, const N: usize>(
         py: Python<'py>,
         name: &'static str,
-        form: Form,
+        open: &'static str,
         arguments: [Bound<'py, PyAny>; N],
     ) -> PyResult<Self> {
+        let form = Form::Call(open);
         if N == 1 {
             let value = arguments.into_iter().next().expect("one fixed operand");
-            Self::new_single(name, Kind::Scalar, form, value)
+            Self::new_single_with_role(name, Kind::Scalar, form, Role::Scalar, value)
         } else {
             Self::new(name, Kind::Scalar, form, PyTuple::new(py, &arguments)?)
         }
+    }
+
+    pub(crate) fn new_static_single(
+        name: &'static str,
+        kind: Kind,
+        form: StaticForm<1>,
+        value: Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
+        Self::new_single_with_role(name, kind, Form::Static(form.parts), form.roles[0], value)
+    }
+
+    fn new_single_with_role(
+        name: &'static str,
+        kind: Kind,
+        form: Form,
+        role: Role,
+        value: Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
+        validate_role(name, 0, role, &value)?;
+        Ok(Self {
+            name,
+            kind,
+            form,
+            operands: Some(Operands::Single(value.unbind())),
+        })
+    }
+
+    fn new_static_pair<'py>(
+        name: &'static str,
+        form: StaticForm<2>,
+        values: [Bound<'py, PyAny>; 2],
+    ) -> PyResult<Self> {
+        validate_role(name, 0, form.roles[0], &values[0])?;
+        validate_role(name, 1, form.roles[1], &values[1])?;
+        Ok(Self {
+            name,
+            kind: Kind::Scalar,
+            form: Form::Static(form.parts),
+            operands: Some(Operands::Pair(values.map(Bound::unbind))),
+        })
     }
 
     pub(crate) fn new_single(
@@ -268,7 +336,7 @@ struct Date;
 impl Date {
     #[new]
     fn new(value: Bound<'_, PyAny>) -> PyResult<PyClassInitializer<Self>> {
-        let expression = SqlFunction::new_single("DATE", Kind::Scalar, Form::Call("DATE("), value)?;
+        let expression = SqlFunction::new_fixed_call(value.py(), "DATE", "DATE(", [value])?;
         Ok(PyClassInitializer::from(expression).add_subclass(Self))
     }
 }
@@ -303,8 +371,9 @@ impl DateAdd {
         date: Bound<'py, PyAny>,
         interval: Bound<'py, PyAny>,
     ) -> PyResult<PyClassInitializer<Self>> {
-        const FORM: Form = Form::Static(&sql_func::date_shift("DATE_ADD(", Role::Interval));
-        let expression = SqlFunction::new_pair("DATE_ADD", FORM, [date, interval])?;
+        const FORM: StaticForm<2> =
+            StaticForm::new(&sql_func::date_shift("DATE_ADD(", Role::Interval));
+        let expression = SqlFunction::new_static_pair("DATE_ADD", FORM, [date, interval])?;
         Ok(PyClassInitializer::from(expression).add_subclass(Self))
     }
 }
