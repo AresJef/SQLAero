@@ -149,6 +149,25 @@ impl SqlFunction {
         form: Form,
         values: [Bound<'py, PyAny>; 2],
     ) -> PyResult<Self> {
+        if let Form::Static(
+            [
+                Part::Syntax(_),
+                Part::Operand(0, first),
+                Part::Syntax(_),
+                Part::Operand(1, second),
+                Part::Syntax(_),
+            ],
+        ) = &form
+        {
+            validate_role(name, 0, *first, &values[0])?;
+            validate_role(name, 1, *second, &values[1])?;
+            return Ok(Self {
+                name,
+                kind: Kind::Scalar,
+                form,
+                operands: Some(Operands::Pair(values.map(Bound::unbind))),
+            });
+        }
         let py = values[0].py();
         Self::from_operands(py, name, Kind::Scalar, form, Operands::Pair(values))
     }
