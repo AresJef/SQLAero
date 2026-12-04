@@ -2527,16 +2527,7 @@ impl Visit<'_> {
                         ),
                     };
                 }
-                for index in 0..length {
-                    if index != 0 {
-                        writer::append(output, b",", self.context.limit)
-                            .map_err(|e| errors::wire(py, e))?;
-                    }
-                    self.push_index(py, index)?;
-                    source.write_cell(index, 0, output, &context, self.budget, self)?;
-                    self.pop_index();
-                }
-                writer::append(output, b")", self.context.limit).map_err(|e| errors::wire(py, e))
+                self.native_vector_cells(py, source, length, output)
             }
             Shape::Record { fields } => self.native_row(source, 0, fields, output),
             Shape::Tensor { .. } => Err(tensor_error(py)),
@@ -2558,6 +2549,28 @@ impl Visit<'_> {
                 writer::append(output, b")", self.context.limit).map_err(|e| errors::wire(py, e))
             }
         }
+    }
+
+    /// Write each cell through its prepared source and close the SQL sequence.
+    #[inline(never)]
+    fn native_vector_cells<'py>(
+        &mut self,
+        py: Python<'py>,
+        source: &mut dyn PreparedSource<'py>,
+        length: usize,
+        output: &mut Vec<u8>,
+    ) -> PyResult<()> {
+        let context = self.context;
+        for index in 0..length {
+            if index != 0 {
+                writer::append(output, b",", self.context.limit)
+                    .map_err(|e| errors::wire(py, e))?;
+            }
+            self.push_index(py, index)?;
+            source.write_cell(index, 0, output, &context, self.budget, self)?;
+            self.pop_index();
+        }
+        writer::append(output, b")", self.context.limit).map_err(|e| errors::wire(py, e))
     }
 
     /// Write the remaining range values and close the started SQL sequence.
