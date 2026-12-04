@@ -7,7 +7,7 @@ use crate::input::control::{self, Checkpoint};
 use crate::input::source::{Child, PreparedSource, Selected, Shape};
 use crate::input::{
     arrow,
-    numpy::{NumpyArrayApi, NumpySource, NumpyTypes, RowValue},
+    numpy::{NativeTextVector, NumpyArrayApi, NumpySource, NumpyTypes, RowValue},
 };
 use pyo3::exceptions::{PyIndexError, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -709,6 +709,12 @@ impl<'py> PreparedSource<'py> for PandasSource<'py> {
     }
     fn shape(&self) -> Shape {
         self.shape
+    }
+    fn native_text_vector(&mut self) -> Option<NativeTextVector<'_, 'py>> {
+        match (self.shape, self.columns.as_mut_slice()) {
+            (Shape::Vector { .. }, [Column::Numpy(source)]) => source.native_text_vector(),
+            _ => None,
+        }
     }
     fn prepare_field_names(&mut self, budget: &dyn Checkpoint) -> PyResult<bool> {
         let Shape::Table { columns, .. } = self.shape else {
