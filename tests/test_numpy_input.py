@@ -688,6 +688,13 @@ def test_numpy_boolean_array_uses_its_byte_storage_as_logical_boolean_values() -
     assert _sqlaero._bind_sql("SELECT %s", value, many=True) == [b"\x03SELECT 1", b"\x03SELECT 0", b"\x03SELECT 1"]
 
 
+def test_numpy_boolean_vector_preserves_noncanonical_true_bytes_in_strided_blocks() -> None:
+    storage = np.tile(np.array([0, 1, 2, 255], dtype=np.uint8), 1033)[::-1]
+    value = storage.view(np.bool_)
+    expected = b"(" + b",".join(b"1" if byte else b"0" for byte in storage) + b")"
+    assert _sqlaero._encode_value(value).to_bytes() == expected
+
+
 @pytest.mark.parametrize(("dtype", "literal"), [("S0", b"CAST(X'' AS BINARY)"), ("U0", b"''")])
 def test_numpy_actual_zero_width_text_storage_encodes_empty_cells(dtype: str, literal: bytes) -> None:
     value = np.ndarray((2,), dtype=dtype)

@@ -1462,6 +1462,8 @@ pub(crate) enum NativeTextVector<'source, 'py> {
     Unsigned32(VectorReader<'source, 'py, 4>),
     Unsigned64(VectorReader<'source, 'py, 8>),
     DateTime(VectorReader<'source, 'py, 8>),
+    #[cfg(Py_GIL_DISABLED)]
+    Boolean(VectorReader<'source, 'py, 1>),
 }
 
 /// Retain the acquired source and read each item through its owned raw block.
@@ -1523,6 +1525,8 @@ impl<'py> PreparedSource<'py> for NumpySource<'py> {
             ArrayKind::Scalar(Kind::DateTime) => {
                 Some(NativeTextVector::DateTime(VectorReader(self)))
             }
+            #[cfg(Py_GIL_DISABLED)]
+            ArrayKind::Scalar(Kind::Bool) => Some(NativeTextVector::Boolean(VectorReader(self))),
             _ => None,
         }
     }

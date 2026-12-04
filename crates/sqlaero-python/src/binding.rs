@@ -21,6 +21,7 @@ use sqlaero_core::bind::{
     scalar,
     sql_func::Role,
     template::{Compiler, SpliceBoundary, Template, TemplateError},
+    value::ValueRef,
     writer,
 };
 use sqlaero_core::error::ClientErrorCode;
@@ -2500,8 +2501,17 @@ impl Visit<'_> {
                                 scalar::integer(output, u64::from_ne_bytes(word), limit)
                             },
                         ),
-                        NativeTextVector::DateTime(reader) => {
-                            self.native_datetime_items(py, reader, length, output)
+                        NativeTextVector::DateTime(mut reader) => {
+                            self.native_vector_facts(py, length, output, |index, budget| {
+                                reader.read_datetime(index, budget)
+                            })
+                        }
+                        #[cfg(Py_GIL_DISABLED)]
+                        NativeTextVector::Boolean(mut reader) => {
+                            self.native_vector_facts(py, length, output, |index, budget| {
+                                let [byte] = reader.read(index, budget)?;
+                                Ok(ValueRef::Boolean(byte != 0))
+                            })
                         }
                     };
                 }
@@ -2580,17 +2590,17 @@ impl Visit<'_> {
     }
 
     #[inline(never)]
-    fn native_datetime_items(
+    fn native_vector_facts(
         &mut self,
         py: Python<'_>,
-        mut reader: VectorReader<'_, '_, 8>,
         length: usize,
         output: &mut Vec<u8>,
+        mut read: impl FnMut(usize, &dyn Checkpoint) -> PyResult<ValueRef<'static>>,
     ) -> PyResult<()> {
         self.sequence_items(py, length, output, |visit, index, output| {
             visit.push_index(py, index)?;
             visit.checkpoint(py, 1)?;
-            let value = reader.read_datetime(index, visit.budget)?;
+            let value = read(index, visit.budget)?;
             crate::input::sink::emit(output, py, value, &visit.context)?;
             visit.pop_index();
             Ok(())
