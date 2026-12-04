@@ -54,6 +54,7 @@ pub(crate) struct SqlFunction {
 
 pub(crate) enum Operands<Single, Tuple> {
     Single(Single),
+    Pair([Single; 2]),
     Tuple(Tuple),
 }
 
@@ -74,6 +75,7 @@ impl<'py> Operands<Bound<'py, PyAny>, Bound<'py, PyTuple>> {
     pub(crate) fn len(&self) -> usize {
         match self {
             Self::Single(_) => 1,
+            Self::Pair(_) => 2,
             Self::Tuple(values) => values.len(),
         }
     }
@@ -82,6 +84,10 @@ impl<'py> Operands<Bound<'py, PyAny>, Bound<'py, PyTuple>> {
         match self {
             Self::Single(value) if index == 0 => Ok(value.as_borrowed()),
             Self::Single(value) => Err(operand_index(value.py())),
+            Self::Pair(values) => values
+                .get(index)
+                .map(Bound::as_borrowed)
+                .ok_or_else(|| operand_index(values[0].py())),
             Self::Tuple(values) => values.get_borrowed_item(index),
         }
     }
@@ -122,6 +128,15 @@ impl SqlFunction {
         Self::from_operands(py, name, kind, form, Operands::Tuple(operands))
     }
 
+    pub(crate) fn new_pair<'py>(
+        name: &'static str,
+        form: Form,
+        values: [Bound<'py, PyAny>; 2],
+    ) -> PyResult<Self> {
+        let py = values[0].py();
+        Self::from_operands(py, name, Kind::Scalar, form, Operands::Pair(values))
+    }
+
     fn from_operands<'py>(
         py: Python<'py>,
         name: &'static str,
@@ -144,6 +159,7 @@ impl SqlFunction {
             form,
             operands: Some(match operands {
                 Operands::Single(value) => Operands::Single(value.unbind()),
+                Operands::Pair(values) => Operands::Pair(values.map(Bound::unbind)),
                 Operands::Tuple(values) => Operands::Tuple(values.unbind()),
             }),
         })
@@ -161,6 +177,9 @@ impl SqlFunction {
             form: expression.form.clone(),
             operands: match operands {
                 Operands::Single(value) => Operands::Single(value.bind(py).clone()),
+                Operands::Pair([first, second]) => {
+                    Operands::Pair([first.bind(py).clone(), second.bind(py).clone()])
+                }
                 Operands::Tuple(values) => Operands::Tuple(values.bind(py).clone()),
             },
         })
@@ -172,6 +191,10 @@ impl SqlFunction {
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
         match &self.operands {
             Some(Operands::Single(value)) => visit.call(value),
+            Some(Operands::Pair([first, second])) => {
+                visit.call(first)?;
+                visit.call(second)
+            }
             Some(Operands::Tuple(values)) => visit.call(values),
             None => Ok(()),
         }
@@ -281,8 +304,7 @@ impl DateAdd {
         interval: Bound<'py, PyAny>,
     ) -> PyResult<PyClassInitializer<Self>> {
         const FORM: Form = Form::Static(&sql_func::date_shift("DATE_ADD(", Role::Interval));
-        let operands = PyTuple::new(date.py(), [date, interval])?;
-        let expression = SqlFunction::new("DATE_ADD", Kind::Scalar, FORM, operands)?;
+        let expression = SqlFunction::new_pair("DATE_ADD", FORM, [date, interval])?;
         Ok(PyClassInitializer::from(expression).add_subclass(Self))
     }
 }
