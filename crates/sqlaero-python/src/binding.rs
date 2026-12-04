@@ -3,6 +3,8 @@
 use crate::errors;
 use crate::input::control::Checkpoint;
 use crate::input::custom_escape::{self, Conversions};
+#[cfg(not(Py_GIL_DISABLED))]
+use crate::input::numpy::half_to_f64;
 use crate::input::numpy::{NativeTextVector, VectorReader};
 use crate::input::sequence::{IterSequence, NativeIntegers, RangeSource, Sequence};
 use crate::input::sink::ParameterSink;
@@ -2413,6 +2415,16 @@ impl Visit<'_> {
                     .map_err(|e| errors::wire(py, e))?;
                 if let Some(vector) = source.native_text_vector() {
                     return match vector {
+                        #[cfg(not(Py_GIL_DISABLED))]
+                        NativeTextVector::Float16(reader) => self.native_vector_items(
+                            py,
+                            reader,
+                            length,
+                            output,
+                            |output, word, limit| {
+                                scalar::float(output, half_to_f64(u16::from_ne_bytes(word)), limit)
+                            },
+                        ),
                         NativeTextVector::Float64(reader) => self.native_vector_items(
                             py,
                             reader,

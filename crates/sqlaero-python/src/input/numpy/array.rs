@@ -1450,6 +1450,8 @@ impl<'py> NumpySource<'py> {
 
 /// The element type has been checked for the whole native-endian text vector.
 pub(crate) enum NativeTextVector<'source, 'py> {
+    #[cfg(not(Py_GIL_DISABLED))]
+    Float16(VectorReader<'source, 'py, 2>),
     Float64(VectorReader<'source, 'py, 8>),
     Signed64(VectorReader<'source, 'py, 8>),
     Unsigned32(VectorReader<'source, 'py, 4>),
@@ -1492,6 +1494,8 @@ impl<'py> PreparedSource<'py> for NumpySource<'py> {
             return None;
         }
         match self.kind {
+            #[cfg(not(Py_GIL_DISABLED))]
+            ArrayKind::Scalar(Kind::F16) => Some(NativeTextVector::Float16(VectorReader(self))),
             ArrayKind::Scalar(Kind::F64) => Some(NativeTextVector::Float64(VectorReader(self))),
             ArrayKind::Scalar(Kind::I64) => Some(NativeTextVector::Signed64(VectorReader(self))),
             ArrayKind::Scalar(Kind::U32) => Some(NativeTextVector::Unsigned32(VectorReader(self))),
