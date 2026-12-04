@@ -1,0 +1,185 @@
+name: SQL expression acceptance evidence
+
+on:
+  workflow_call:
+    inputs:
+      supplemental_behavior:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  FROZEN_SOURCE: 1fa7152eeecdb47ff837af80b2ef40ca3d62cef3
+  FROZEN_TREE: d010706a80ccb0c8171915323e3d1aef2651ac5c
+  FORMAL_MATRIX_RUN: '47427979763'
+  MACOSX_DEPLOYMENT_TARGET: '11.0'
+  HOMEBREW_NO_AUTO_UPDATE: '1'
+
+jobs:
+  e2-topology:
+    name: ${{ inputs.supplemental_behavior && 'E5 E6 / explicit callback and expression entry coverage' || 'E2 / MySQL deployment conditions on the formal wheel' }}
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 5
+          persist-credentials: false
+      - name: Verify the frozen source and successful installation lane
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor "$FROZEN_SOURCE" HEAD
+          test "$(git rev-parse "$FROZEN_SOURCE^{tree}")" = "$FROZEN_TREE"
+          git diff --quiet "$FROZEN_SOURCE" HEAD -- . \
+            ':(exclude).github/workflows/ci.yml' \
+            ':(exclude).github/workflows/sql-expression-acceptance.yml' \
+            ':(exclude).github/sql-expression-acceptance'
+          test "$FORMAL_MATRIX_RUN" -gt 0
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$FORMAL_MATRIX_RUN" --jq .head_sha)
+          test "$run" = "$FROZEN_SOURCE"
+          lane=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$FORMAL_MATRIX_RUN/jobs" \
+            --jq '.jobs[] | select(.name == "gil-nogil-validation / macos-arm64 / CPython 3.13" and .status == "completed" and .conclusion == "success") | .id')
+          test "$lane" -gt 0
+          printf 'FORMAL_LANE_ID=%s\n' "$lane" >> "$GITHUB_ENV"
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.13.17'
+          architecture: arm64
+      - uses: ./.github/actions/native-environment
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: distributions-macos-arm64-cp3.13
+          path: formal-wheel
+          run-id: ${{ env.FORMAL_MATRIX_RUN }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: validation-macos-arm64-cp3.13
+          path: formal-report
+          run-id: ${{ env.FORMAL_MATRIX_RUN }}
+          github-token: ${{ github.token }}
+      - name: Verify and install the actual formal wheel
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p qa-evidence
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+
+          metadata = Path("formal-report/original-wheel-identity.json")
+          identity = json.loads(metadata.read_text())
+          wheel, = Path("formal-wheel").glob("*.whl")
+          assert identity["source_commit"] == os.environ["FROZEN_SOURCE"]
+          assert (identity["kind"], identity["platform"], identity["abi"]) == (
+              "original", "macos-arm64", "cp313",
+          )
+          assert wheel.name == identity["file"]
+          assert hashlib.sha256(wheel.read_bytes()).hexdigest() == identity["sha256"]
+          subprocess.run([sys.executable, "-m", "pip", "install", "--no-deps", str(wheel)], check=True)
+          from sqlaero import _sqlaero
+          native = Path(_sqlaero.__file__).resolve()
+          assert native.is_relative_to(Path(sys.prefix))
+          assert hashlib.sha256(native.read_bytes()).hexdigest() == identity["native_sha256"]
+          assert sys._is_gil_enabled() and identity["gil_enabled"]
+          result = {
+              **identity, "formal_run": int(os.environ["FORMAL_MATRIX_RUN"]),
+              "formal_lane": int(os.environ["FORMAL_LANE_ID"]),
+              "source_tree": os.environ["FROZEN_TREE"], "actual_native_path": str(native),
+          }
+          Path("qa-evidence/formal-wheel.json").write_text(json.dumps(result, indent=2) + "\n")
+          PY
+      - name: Verify MySQL deployment conditions
+        if: ${{ !inputs.supplemental_behavior }}
+        run: python .github/sql-expression-acceptance/run_topology.py qa-evidence
+      - name: Verify the designated callback and expression entry behavior
+        if: ${{ inputs.supplemental_behavior }}
+        run: python .github/sql-expression-acceptance/run_topology.py qa-evidence --supplemental-behavior
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: ${{ inputs.supplemental_behavior && 'e5-e6-callback-and-expression-evidence' || 'e2-mysql-topology-evidence' }}
+          path: qa-evidence/
+          if-no-files-found: warn
+          retention-days: 7
+
+  h7-maintenance:
+    if: ${{ !inputs.supplemental_behavior }}
+    name: H7 / isolated declaration changes derived from the frozen source
+    runs-on: macos-26
+    timeout-minutes: 25
+    env:
+      SQLAERO_NATIVE_MYSQL: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 5
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.13.17'
+          architecture: arm64
+      - uses: ./.github/actions/native-environment
+      - name: Apply only the approved declarations and build the exercise wheel
+        shell: bash
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor "$FROZEN_SOURCE" HEAD
+          test "$(git rev-parse "$FROZEN_SOURCE^{tree}")" = "$FROZEN_TREE"
+          git diff --quiet "$FROZEN_SOURCE" HEAD -- . \
+            ':(exclude).github/workflows/ci.yml' \
+            ':(exclude).github/workflows/sql-expression-acceptance.yml' \
+            ':(exclude).github/sql-expression-acceptance'
+          mkdir -p qa-evidence
+          patch=.github/sql-expression-acceptance/maintenance.patch
+          hash=$(shasum -a 256 "$patch" | cut -d ' ' -f1)
+          test "$hash" = a880d052afae324cde8705189ffa42a6779fe6d3c5b63d7fd4ebef5a139bdc0f
+          git apply --check "$patch"
+          git apply "$patch"
+          git diff --check
+          git diff --name-only > qa-evidence/changed-paths.txt
+          python - <<'PY'
+          from pathlib import Path
+
+          paths = Path("qa-evidence/changed-paths.txt").read_text().splitlines()
+          assert set(paths) == {
+              "crates/sqlaero-python/src/input/sql_func.rs",
+              "crates/sqlaero-python/src/input/sql_func/numeric.rs",
+              "crates/sqlaero-python/src/input/sql_intv.rs",
+              "python/sqlaero/sqlfunc.py",
+              "python/sqlaero/sqlfunc.pyi",
+              "python/sqlaero/sqlintv.pyi",
+          }
+          PY
+          git diff > qa-evidence/maintenance.diff
+          python -m maturin build --release --locked --interpreter "$(command -v python)" --out exercise-wheel
+          python -m pip install --no-deps exercise-wheel/*.whl
+          shasum -a 256 exercise-wheel/*.whl > qa-evidence/wheel-sha256.txt
+          printf '%s\n' "$FROZEN_SOURCE" "$FROZEN_TREE" > qa-evidence/frozen-identity.txt
+      - name: Verify public signatures and run both MySQL versions
+        shell: bash
+        run: |
+          set -euo pipefail
+          python tools/mysql_fixture.py prepare > qa-evidence/mysql-instances.json
+          python .github/sql-expression-acceptance/check_maintenance.py qa-evidence/public-results.json
+      - name: Stop job-owned MySQL servers
+        if: always()
+        shell: bash
+        run: python tools/mysql_fixture.py stop
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: h7-isolated-declaration-evidence
+          path: qa-evidence/
+          if-no-files-found: warn
+          retention-days: 7
