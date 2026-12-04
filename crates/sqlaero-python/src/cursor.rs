@@ -1848,6 +1848,9 @@ macro_rules! cursor_api {
                             output=Some(list);
                         } else { first=Some(value); }
                         input::check(py,&budget)?;
+                        if request.final_request {
+                            break;
+                        }
                     }
                     match (output,first) {
                         (Some(output),_)=>Ok(output.into_any()),
