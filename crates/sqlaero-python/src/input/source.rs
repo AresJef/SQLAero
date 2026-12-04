@@ -13,6 +13,7 @@ pub(crate) enum NativeTextVector<'source, 'py> {
     MaskedSigned64(super::numpy::MaskedSigned64Reader<'source, 'py>),
     Unsigned32(super::numpy::VectorReader<'source, 'py, 4>),
     Unsigned64(super::numpy::VectorReader<'source, 'py, 8>),
+    DateTime(super::numpy::VectorReader<'source, 'py, 8>),
 }
 
 /// Prepare a recognized typed provider at the Python boundary. The caller

@@ -436,6 +436,14 @@ def test_numpy_temporal_array_keeps_full_multiplier_endian_and_nat(dtype: str) -
     ]
 
 
+def test_numpy_datetime_vector_preserves_nat_and_strided_block_values() -> None:
+    ticks = np.resize(np.array([0, 1, -1, np.iinfo(np.int64).min], dtype=np.int64), 2052)
+    values = ticks.view("datetime64[2D]")[::-1]
+    fragments = [_sqlaero._encode_scalar(value) for value in values]
+    assert fragments[0] == b"NULL"
+    assert _sqlaero._encode_value(values).to_bytes() == b"(" + b",".join(fragments) + b")"
+
+
 @pytest.mark.parametrize("dtype", ["i8", "S8", "U2", object])
 def test_numpy_out_of_allocation_strides_are_rejected_before_element_read(dtype: object) -> None:
     root = np.zeros(1, dtype=dtype)
