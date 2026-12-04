@@ -79,6 +79,12 @@ impl RawBlock {
         true
     }
 
+    /// Read a complete fixed-width word from the owned block.
+    fn native_word<const WIDTH: usize>(&self, index: usize) -> Option<[u8; WIDTH]> {
+        let index = index.checked_sub(self.start)?;
+        self.bytes.as_chunks::<WIDTH>().0.get(index).copied()
+    }
+
     /// A checked, already owned native-endian signed 64-bit word.
     fn signed64(&self, index: usize) -> Option<i64> {
         Some(i64::from_ne_bytes(self.item(index, 8)?.try_into().ok()?))
@@ -647,6 +653,29 @@ impl<'py> NumpySource<'py> {
 
     /// Read a signed native mask/code/time value without Python number boxing.
     pub(crate) fn signed_at(&mut self, row: usize, budget: &dyn Checkpoint) -> PyResult<i64> {
+        if !self.swap
+            && matches!(self.shape, Shape::Vector { length } if row < length)
+            && let Some(block) = &self.raw
+        {
+            let value = match self.kind {
+                ArrayKind::Scalar(Kind::I8) => {
+                    block.native_word(row).map(i8::from_ne_bytes).map(i64::from)
+                }
+                ArrayKind::Scalar(Kind::I16) => block
+                    .native_word(row)
+                    .map(i16::from_ne_bytes)
+                    .map(i64::from),
+                ArrayKind::Scalar(Kind::I32) => block
+                    .native_word(row)
+                    .map(i32::from_ne_bytes)
+                    .map(i64::from),
+                ArrayKind::Scalar(Kind::I64) => block.native_word(row).map(i64::from_ne_bytes),
+                _ => None,
+            };
+            if let Some(value) = value {
+                return Ok(value);
+            }
+        }
         let read = match self.kind {
             ArrayKind::Scalar(Kind::I8) => 1,
             ArrayKind::Scalar(Kind::I16) => 2,
@@ -659,23 +688,11 @@ impl<'py> NumpySource<'py> {
                 ));
             }
         };
-        let Shape::Vector { length } = self.shape else {
+        if !matches!(self.shape, Shape::Vector { .. }) {
             return Err(errors::builtin_message::<PyTypeError>(
                 self.owner.py(),
                 "NumPy codes or ticks require one dimension",
             ));
-        };
-        if !self.swap
-            && row < length
-            && let Some(value) = self
-                .raw
-                .as_ref()
-                .and_then(|block| block.item(row, read))
-                .and_then(signed_code)
-        {
-            // The block is owned by Rust. A new block or a non-native word
-            // still goes through the existing bounded copy and validation.
-            return Ok(value);
         }
         let bytes = self.cell_bytes(row, 0, budget)?;
         signed_code(&bytes[..read]).ok_or_else(|| {
