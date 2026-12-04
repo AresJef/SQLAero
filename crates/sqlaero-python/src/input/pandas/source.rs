@@ -1390,6 +1390,11 @@ impl<'py> PandasSource<'py> {
             )
         })?;
         target.checkpoint(py, 1)?;
+        if matches!(self.shape, Shape::Table { columns: 1, .. })
+            && let Column::Numpy(array) = source
+        {
+            return array.consume_cell(row, 0, target, budget);
+        }
         source.consume(row, target, budget, &self.numpy)
     }
 }
