@@ -6,9 +6,9 @@ use crate::input::custom_escape::{self, Conversions};
 use crate::input::sequence::{IterSequence, NativeIntegers, RangeSource, Sequence};
 use crate::input::sink::ParameterSink;
 use crate::input::source::{self, CellWriter, FragmentRole, PreparedSource, Shape};
-use crate::input::{ScalarTypes, check, is_sql_structure};
+use crate::input::{ScalarTypes, check, integer, is_sql_structure};
 use pyo3::prelude::*;
-use pyo3::types::{PyString, PyTuple};
+use pyo3::types::{PyInt, PyString, PyTuple};
 use smallvec::{SmallVec, smallvec};
 use sqlaero_core::bind::{
     Context,
@@ -2280,7 +2280,26 @@ impl Visit<'_> {
                         let item = value.get_item(index).inspect_err(|_| {
                             visit.path.push(index);
                         })?;
-                        visit.value(&item, output, Some(index))
+                        if let Some(number) = item
+                            .cast_exact::<PyInt>()
+                            .ok()
+                            .and_then(integer::compact_i64)
+                        {
+                            if let Err(error) = visit.checkpoint(py, 1) {
+                                if visit.path.try_reserve(1).is_ok() {
+                                    visit.path.push(index);
+                                }
+                                return Err(error);
+                            }
+                            sqlaero_core::bind::scalar::integer(output, number, visit.context.limit)
+                                .map_err(|wire| {
+                                    let error = errors::wire(py, wire);
+                                    visit.failed_value(&item, Some(index), &error);
+                                    error
+                                })
+                        } else {
+                            visit.value(&item, output, Some(index))
+                        }
                     })
                 }
                 Sequence::Tuple(value) => self.tuple_items(value, output),
