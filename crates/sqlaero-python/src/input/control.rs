@@ -4,6 +4,7 @@
 use crate::errors;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::pybacked::PyBackedStr;
 use pyo3::types::{PyBytes, PyList, PyString, PyTuple};
 use sqlaero_core::bind::{Context, writer};
 use sqlaero_core::charset::codec::{Codec, CodecError};
@@ -169,14 +170,20 @@ pub(crate) fn identifier(
 
 /// Write a name whose immutable text was validated at construction.
 pub(super) fn validated_identifier(
-    source: &Bound<'_, PyString>,
+    py: Python<'_>,
+    source: &PyBackedStr,
     output: &mut Vec<u8>,
     context: &Context,
     budget: &dyn Checkpoint,
 ) -> PyResult<()> {
-    super::check(source.py(), budget)?;
-    let text = super::unicode(source, context)?;
-    identifier_write(source, text, output, context, budget)
+    super::check(py, budget)?;
+    identifier_write(
+        source.as_py_str().bind(py),
+        source.as_str(),
+        output,
+        context,
+        budget,
+    )
 }
 
 fn identifier_text<'a, 'py>(

@@ -4,6 +4,7 @@ use super::control::{Checkpoint, validated_identifier};
 use crate::errors;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::pybacked::PyBackedStr;
 use pyo3::types::PyString;
 use sqlaero_core::bind::{Context, writer};
 
@@ -14,9 +15,9 @@ use sqlaero_core::bind::{Context, writer};
 /// that accept a column or scalar expression.
 #[pyclass(frozen, module = "sqlaero")]
 pub(crate) struct Column {
-    name: Py<PyString>,
-    table: Option<Py<PyString>>,
-    database: Option<Py<PyString>>,
+    name: PyBackedStr,
+    table: Option<PyBackedStr>,
+    database: Option<PyBackedStr>,
 }
 
 #[pymethods]
@@ -51,29 +52,35 @@ impl Column {
         budget: &dyn Checkpoint,
     ) -> PyResult<()> {
         for qualifier in [&self.database, &self.table].into_iter().flatten() {
-            validated_identifier(qualifier.bind(py), output, context, budget)?;
+            validated_identifier(py, qualifier, output, context, budget)?;
             writer::append(output, b".", context.limit).map_err(|error| errors::wire(py, error))?;
         }
-        validated_identifier(self.name.bind(py), output, context, budget)
+        validated_identifier(py, &self.name, output, context, budget)
     }
 }
 
-fn component(value: &Bound<'_, PyAny>, label: &str) -> PyResult<Py<PyString>> {
+fn component(value: &Bound<'_, PyAny>, label: &str) -> PyResult<PyBackedStr> {
     let py = value.py();
     let text = value.cast::<PyString>().map_err(|_| {
         errors::builtin_format::<PyTypeError>(py, format_args!("Column {label} must be str"))
     })?;
+    if value.is_exact_instance_of::<PyString>() {
+        let stored = PyBackedStr::try_from(text.clone())?;
+        validate_component(py, &stored, label)?;
+        return Ok(stored);
+    }
     let contents = text.to_str()?;
+    validate_component(py, contents, label)?;
+    // Retain base text without any subclass state or methods.
+    PyBackedStr::try_from(PyString::from_bytes(py, contents.as_bytes())?)
+}
+
+fn validate_component(py: Python<'_>, contents: &str, label: &str) -> PyResult<()> {
     if contents.is_empty() || contents.contains('\0') {
         return Err(errors::builtin_format::<PyValueError>(
             py,
             format_args!("Column {label} must be nonempty and contain no NUL"),
         ));
     }
-    if value.is_exact_instance_of::<PyString>() {
-        Ok(text.clone().unbind())
-    } else {
-        // Retain base text, without retaining any subclass state or methods.
-        Ok(PyString::from_bytes(py, contents.as_bytes())?.unbind())
-    }
+    Ok(())
 }
