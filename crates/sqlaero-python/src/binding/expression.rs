@@ -6,6 +6,7 @@ use crate::input::{
     check,
     column::Column,
     custom_escape::{self, CustomEscape},
+    primitive::borrow_if,
     sink,
     sql_func::{Kind, Operands, SqlFunction},
     sql_intv,
@@ -70,11 +71,11 @@ impl Visit<'_> {
             }
             return Ok(true);
         }
-        if !value.is_instance_of::<SqlFunction>() {
+        let Some(function) = borrow_if::<SqlFunction>(value) else {
             return Ok(false);
-        }
+        };
         let output = output.text(py, &self.context)?;
-        let expression = SqlFunction::snapshot(value.cast::<SqlFunction>()?)?;
+        let expression = SqlFunction::snapshot(function)?;
         let allowed = match operand {
             None => true,
             Some(Role::Scalar) => expression.kind == Kind::Scalar,

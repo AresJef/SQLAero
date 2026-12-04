@@ -53,9 +53,11 @@ pub(crate) fn read<'a, 'py>(value: &'a Bound<'py, PyAny>) -> PyResult<Option<Sou
     Ok(Some(Source::Native(scalar)))
 }
 
-/// Probe a primitive type without building diagnostics for an expected miss.
+/// Borrow a checked Python type without building diagnostics for an expected miss.
 #[inline]
-fn borrow_if<'a, 'py, T: PyTypeCheck>(value: &'a Bound<'py, PyAny>) -> Option<&'a Bound<'py, T>> {
+pub(crate) fn borrow_if<'a, 'py, T: PyTypeCheck>(
+    value: &'a Bound<'py, PyAny>,
+) -> Option<&'a Bound<'py, T>> {
     if !value.is_instance_of::<T>() {
         return None;
     }
