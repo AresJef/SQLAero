@@ -711,6 +711,7 @@ impl<'py> PreparedSource<'py> for PandasSource<'py> {
     fn shape(&self) -> Shape {
         self.shape
     }
+    #[cfg(Py_3_13)]
     fn integer_range(&self) -> Option<NativeIntegers> {
         match (self.shape, self.columns.as_slice()) {
             (

@@ -378,6 +378,7 @@ pub(crate) trait PreparedSource<'py> {
     ) -> PyResult<()>;
 
     /// Return already qualified integer facts for an entire vector, if known.
+    #[cfg(Py_3_13)]
     fn integer_range(&self) -> Option<super::sequence::NativeIntegers> {
         None
     }
