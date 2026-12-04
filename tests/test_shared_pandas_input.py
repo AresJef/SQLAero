@@ -143,6 +143,7 @@ def test_nullable_signed_vector_keeps_actual_mask_and_bounds_in_both_json_output
     source = pd.Series(pd.arrays.IntegerArray(values[::-1], mask[::-1]), copy=False)
     payload = json_dumps(expected[::-1])
     assert json_dumps(source) == payload
+    assert json_dumps([source]) == b"[" + payload + b"]"
     assert _sqlaero._encode_value(JSON(source)).to_bytes() == b"'" + payload + b"'"
 
 

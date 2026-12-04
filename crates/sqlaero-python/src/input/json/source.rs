@@ -46,7 +46,7 @@ impl<D: Destination + ?Sized> Target for Cell<'_, '_, '_, D> {
         source: &mut dyn PreparedSource<'_>,
         budget: &dyn Checkpoint,
     ) -> PyResult<()> {
-        self.state.typed_source(source, self.path, budget)
+        self.state.typed_source::<false>(source, self.path, budget)
     }
     fn schema(&mut self, py: Python<'_>, schema: Schema) -> PyResult<()> {
         match schema {
@@ -161,14 +161,15 @@ impl<D: Destination + ?Sized> Serialize<'_, D> {
             .try_reserve(1)
             .map_err(|_| errors::memory_error(py))?;
         self.active.push(value.as_ptr() as usize);
-        let result = self.typed_source(source.as_mut(), path, budget);
+        let result = self.typed_source::<true>(source.as_mut(), path, budget);
         self.active.pop();
         result.map(|()| true)
     }
 
     /// Native projections already belong to the original active input. Their
     /// actual output containers still pass through the writer's depth checks.
-    fn typed_source(
+    /// Only providers prepared from a Python input can expose a masked vector.
+    fn typed_source<const PREPARED_INPUT: bool>(
         &mut self,
         source: &mut dyn PreparedSource<'_>,
         path: &Path<'_>,
@@ -184,7 +185,9 @@ impl<D: Destination + ?Sized> Serialize<'_, D> {
                 self.writer
                     .array_start()
                     .map_err(|error| failure(py, error))?;
-                if let Some(NativeTextVector::MaskedSigned64(reader)) = source.native_text_vector()
+                if PREPARED_INPUT
+                    && let Some(NativeTextVector::MaskedSigned64(reader)) =
+                        source.native_text_vector()
                 {
                     self.masked_signed_vector(py, reader, length, path, budget)?;
                 } else {
