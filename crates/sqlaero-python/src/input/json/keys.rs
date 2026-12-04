@@ -5,11 +5,13 @@ use crate::errors;
 use crate::input::{control::Checkpoint, integer, primitive};
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
+use smallvec::SmallVec;
 use sqlaero_transcode::{
     buffer,
     value::{Consumer, ScalarRef},
 };
-use std::collections::hash_map::RandomState;
+use std::collections::HashMap;
+use std::collections::hash_map::{Entry, RandomState};
 use std::hash::{BuildHasher, Hasher};
 
 #[derive(Default)]
@@ -18,6 +20,87 @@ struct Text(String);
 pub(super) struct Key {
     pub(super) value: String,
     pub(super) hash: u64,
+}
+
+const INLINE_NAMES: usize = 4;
+type InlineNames = SmallVec<[Key; INLINE_NAMES]>;
+type EqualHash = SmallVec<[String; 1]>;
+
+/// Small objects keep normalized names in place. The indexed path retains
+/// one lookup per key for larger objects.
+pub(super) enum Names {
+    Inline(InlineNames),
+    Indexed(HashMap<u64, EqualHash>),
+}
+
+pub(super) enum Slot<'a> {
+    Inline(&'a mut InlineNames),
+    Indexed(Entry<'a, u64, EqualHash>),
+}
+
+impl Names {
+    pub(super) fn new(length: usize) -> Self {
+        if length <= INLINE_NAMES {
+            Self::Inline(SmallVec::new())
+        } else {
+            Self::Indexed(HashMap::new())
+        }
+    }
+
+    pub(super) fn slot(&mut self, py: Python<'_>, hash: u64) -> PyResult<Slot<'_>> {
+        match self {
+            Self::Inline(names) => Ok(Slot::Inline(names)),
+            Self::Indexed(names) => {
+                names.try_reserve(1).map_err(|_| errors::memory_error(py))?;
+                Ok(Slot::Indexed(names.entry(hash)))
+            }
+        }
+    }
+}
+
+impl Slot<'_> {
+    pub(super) fn contains(
+        &self,
+        py: Python<'_>,
+        key: &Key,
+        budget: Option<&dyn Checkpoint>,
+    ) -> PyResult<bool> {
+        match self {
+            Self::Inline(names) => {
+                for name in names.iter().filter(|name| name.hash == key.hash) {
+                    if same(py, &name.value, &key.value, budget)? {
+                        return Ok(true);
+                    }
+                }
+            }
+            Self::Indexed(Entry::Occupied(bucket)) => {
+                for name in bucket.get() {
+                    if same(py, name, &key.value, budget)? {
+                        return Ok(true);
+                    }
+                }
+            }
+            Self::Indexed(Entry::Vacant(_)) => {}
+        }
+        Ok(false)
+    }
+
+    pub(super) fn keep(self, py: Python<'_>, key: Key) -> PyResult<()> {
+        match self {
+            Self::Inline(names) => {
+                // The object traversal retains the selected length. Every
+                // earlier key occupies at most one inline slot.
+                debug_assert!(names.len() < INLINE_NAMES);
+                names.push(key);
+            }
+            Self::Indexed(bucket) => {
+                let names = bucket.or_default();
+                names.try_reserve(1).map_err(|_| errors::memory_error(py))?;
+                names.push(key.value);
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Consumer for Text {

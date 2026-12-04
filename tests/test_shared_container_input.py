@@ -170,6 +170,15 @@ def test_keys_keep_complete_unicode_names_and_reject_normalized_collisions() -> 
             json_dumps(value)
 
 
+@pytest.mark.parametrize("earlier_names", [2, 3])
+def test_key_collision_keeps_its_ordinal_on_each_side_of_the_inline_limit(earlier_names: int) -> None:
+    source: dict[str | int, object] = {f"field{index}": index for index in range(earlier_names)}
+    source[7] = "numeric key"
+    source["7"] = "string key"
+    with pytest.raises(ValueError, match=rf"after normalization at entry {earlier_names + 1}$"):
+        json_dumps(source)
+
+
 def test_true_key_subclasses_ignore_display_and_conversion_replacements() -> None:
     class Integer(int):
         def __int__(self):
