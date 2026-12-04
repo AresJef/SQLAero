@@ -4,7 +4,7 @@ use super::control::Checkpoint;
 use crate::errors;
 use pyo3::prelude::*;
 use pyo3::types::PyInt;
-#[cfg(any(Py_3_15, all(Py_3_14, not(Py_GIL_DISABLED))))]
+#[cfg(Py_3_14)]
 use pyo3::types::PyList;
 use sqlaero_core::error::ClientErrorCode;
 use sqlaero_transcode::integer::{DecimalDigits, Digits, Error};
@@ -25,7 +25,7 @@ struct RawView {
 
 unsafe extern "C" {
     fn sqlaero_long_as_i64(source: *mut pyo3::ffi::PyObject, overflow: *mut i32) -> i64;
-    #[cfg(Py_3_15)]
+    #[cfg(any(Py_3_15, all(Py_3_14, Py_GIL_DISABLED)))]
     fn sqlaero_long_compact_i64(source: *mut pyo3::ffi::PyObject, output: *mut i64) -> i32;
     #[cfg(all(Py_3_14, not(Py_3_15), not(Py_GIL_DISABLED)))]
     fn sqlaero_list_compact_item(
@@ -39,7 +39,7 @@ unsafe extern "C" {
 }
 
 /// Read the immutable compact representation without converting a wider integer.
-#[cfg(Py_3_15)]
+#[cfg(any(Py_3_15, all(Py_3_14, Py_GIL_DISABLED)))]
 #[inline]
 fn compact_i64(source: &Bound<'_, PyInt>) -> Option<i64> {
     let mut value = 0;
@@ -50,13 +50,13 @@ fn compact_i64(source: &Bound<'_, PyInt>) -> Option<i64> {
 }
 
 // These are positions from the length already observed by the list visitor.
-#[cfg(any(Py_3_15, all(Py_3_14, not(Py_GIL_DISABLED))))]
+#[cfg(Py_3_14)]
 #[inline]
 pub(crate) fn compact_list_item<'py>(
     list: &Bound<'py, PyList>,
     index: usize,
 ) -> PyResult<(Bound<'py, PyAny>, Option<i64>)> {
-    #[cfg(Py_3_15)]
+    #[cfg(any(Py_3_15, Py_GIL_DISABLED))]
     {
         let item = list.get_item(index)?;
         let number = item.cast_exact::<PyInt>().ok().and_then(compact_i64);
