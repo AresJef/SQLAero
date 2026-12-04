@@ -2500,6 +2500,9 @@ impl Visit<'_> {
                                 scalar::integer(output, u64::from_ne_bytes(word), limit)
                             },
                         ),
+                        NativeTextVector::DateTime(reader) => {
+                            self.native_datetime_items(py, reader, length, output)
+                        }
                     };
                 }
                 for index in 0..length {
@@ -2571,6 +2574,24 @@ impl Visit<'_> {
             visit.checkpoint(py, 1)?;
             let word = reader.read(index, visit.budget)?;
             write(output, word, visit.context.limit).map_err(|error| errors::wire(py, error))?;
+            visit.pop_index();
+            Ok(())
+        })
+    }
+
+    #[inline(never)]
+    fn native_datetime_items(
+        &mut self,
+        py: Python<'_>,
+        mut reader: VectorReader<'_, '_, 8>,
+        length: usize,
+        output: &mut Vec<u8>,
+    ) -> PyResult<()> {
+        self.sequence_items(py, length, output, |visit, index, output| {
+            visit.push_index(py, index)?;
+            visit.checkpoint(py, 1)?;
+            let value = reader.read_datetime(index, visit.budget)?;
+            crate::input::sink::emit(output, py, value, &visit.context)?;
             visit.pop_index();
             Ok(())
         })

@@ -1461,6 +1461,7 @@ pub(crate) enum NativeTextVector<'source, 'py> {
     MaskedSigned64(super::MaskedSigned64Reader<'source, 'py>),
     Unsigned32(VectorReader<'source, 'py, 4>),
     Unsigned64(VectorReader<'source, 'py, 8>),
+    DateTime(VectorReader<'source, 'py, 8>),
 }
 
 /// Retain the acquired source and read each item through its owned raw block.
@@ -1487,6 +1488,18 @@ impl<const WIDTH: usize> VectorReader<'_, '_, WIDTH> {
     }
 }
 
+impl VectorReader<'_, '_, 8> {
+    /// Consume a word from an already qualified native-endian datetime vector.
+    pub(crate) fn read_datetime(
+        &mut self,
+        index: usize,
+        budget: &dyn Checkpoint,
+    ) -> PyResult<ScalarRef<'static>> {
+        let ticks = i64::from_ne_bytes(self.read(index, budget)?);
+        self.0.temporal_fact(ticks, budget)
+    }
+}
+
 impl<'py> PreparedSource<'py> for NumpySource<'py> {
     fn owner(&self) -> &Bound<'py, PyAny> {
         &self.owner
@@ -1507,6 +1520,9 @@ impl<'py> PreparedSource<'py> for NumpySource<'py> {
             ArrayKind::Scalar(Kind::I64) => Some(NativeTextVector::Signed64(VectorReader(self))),
             ArrayKind::Scalar(Kind::U32) => Some(NativeTextVector::Unsigned32(VectorReader(self))),
             ArrayKind::Scalar(Kind::U64) => Some(NativeTextVector::Unsigned64(VectorReader(self))),
+            ArrayKind::Scalar(Kind::DateTime) => {
+                Some(NativeTextVector::DateTime(VectorReader(self)))
+            }
             _ => None,
         }
     }
