@@ -544,6 +544,12 @@ impl<'py> NumpySource<'py> {
             return None;
         }
         let index = row.checked_mul(columns)?.checked_add(column)?;
+        self.copied_bool_index(index)
+    }
+
+    /// Read an owned raw byte after the caller has established bool storage
+    /// and the logical index. Bounds are checked against the copied block.
+    pub(super) fn copied_bool_index(&self, index: usize) -> Option<bool> {
         self.raw
             .as_ref()?
             .item(index, 1)?

@@ -112,11 +112,21 @@ impl<'py> Reader<'py> {
         }
     }
 
-    /// These facts are Rust values already copied by the guarded reader.
-    /// No Python call, allocation, release or checkpoint occurs on this path.
-    pub(crate) fn copied_missing(&self, row: usize, column: usize) -> Option<bool> {
+    /// Read an owned fact without calling Python or crossing a checkpoint.
+    /// A vector caller has already prepared its one-dimensional source and
+    /// checked the row. Construction has verified the matching bool mask.
+    pub(crate) fn copied_missing<const VECTOR: bool>(
+        &self,
+        row: usize,
+        column: usize,
+    ) -> Option<bool> {
         match self {
             Self::Scalar(value) => Some(*value),
+            Self::Array(source) if VECTOR => {
+                debug_assert_eq!(column, 0);
+                debug_assert!(matches!(source.shape(), Shape::Vector { length } if row < length));
+                source.copied_bool_index(row)
+            }
             Self::Array(source) => source.copied_bool(row, column),
         }
     }
@@ -263,7 +273,7 @@ impl MaskedSource<'_> {
         // Acquire the owned fact before the final validation: that validation
         // can itself dispatch a signal handler after its dictionary lookup.
         let copied = match &self.data {
-            Data::Value { mask, .. } => mask.copied_missing(row, column),
+            Data::Value { mask, .. } => mask.copied_missing::<false>(row, column),
             Data::Record(_) => None,
         };
         self.state.validate(budget)?;
