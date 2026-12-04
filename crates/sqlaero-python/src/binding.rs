@@ -2452,6 +2452,7 @@ impl Visit<'_> {
             Shape::Vector { length } => {
                 writer::append(output, b"(", self.context.limit)
                     .map_err(|e| errors::wire(py, e))?;
+                #[cfg(Py_3_13)]
                 if let Some(range) = source.integer_range() {
                     return self.native_range_items(py, range, output);
                 }
@@ -2489,6 +2490,7 @@ impl Visit<'_> {
     }
 
     /// Write the remaining range values and close the started SQL sequence.
+    #[cfg(Py_3_13)]
     #[inline(never)]
     fn native_range_items(
         &mut self,
