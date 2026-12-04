@@ -1448,20 +1448,31 @@ impl<'py> NumpySource<'py> {
     }
 }
 
-/// Read a prepared native-endian Float64 vector through its existing owned blocks.
-pub(crate) struct Float64Vector<'source, 'py>(&'source mut NumpySource<'py>);
+/// The element type has been checked for the whole native-endian text vector.
+pub(crate) enum NativeTextVector<'source, 'py> {
+    Float64(VectorReader<'source, 'py, 8>),
+    Signed64(VectorReader<'source, 'py, 8>),
+    Unsigned32(VectorReader<'source, 'py, 4>),
+    Unsigned64(VectorReader<'source, 'py, 8>),
+}
 
-impl Float64Vector<'_, '_> {
-    pub(crate) fn read(&mut self, index: usize, budget: &dyn Checkpoint) -> PyResult<f64> {
+/// Retain the acquired source and read each item through its owned raw block.
+pub(crate) struct VectorReader<'source, 'py, const WIDTH: usize>(&'source mut NumpySource<'py>);
+
+impl<const WIDTH: usize> VectorReader<'_, '_, WIDTH> {
+    pub(crate) fn read(&mut self, index: usize, budget: &dyn Checkpoint) -> PyResult<[u8; WIDTH]> {
         if let Some(value) = self
             .0
             .raw
             .as_ref()
-            .and_then(|block| block.float(index, Kind::F64))
+            .and_then(|block| block.item(index, WIDTH)?.first_chunk::<WIDTH>())
         {
-            return Ok(value);
+            return Ok(*value);
         }
-        self.0.cell_bytes(index, 0, budget).map(f64::from_ne_bytes)
+        let bytes = self.0.cell_bytes(index, 0, budget)?;
+        let mut word = [0; WIDTH];
+        word.copy_from_slice(&bytes[..WIDTH]);
+        Ok(word)
     }
 }
 
@@ -1474,11 +1485,19 @@ impl<'py> PreparedSource<'py> for NumpySource<'py> {
         self.shape
     }
 
-    fn float64_vector(&mut self) -> Option<Float64Vector<'_, 'py>> {
-        (matches!(self.kind, ArrayKind::Scalar(Kind::F64))
-            && !self.swap
-            && matches!(self.shape, Shape::Vector { length } if length >= RAW_BLOCK_MINIMUM))
-        .then_some(Float64Vector(self))
+    fn native_text_vector(&mut self) -> Option<NativeTextVector<'_, 'py>> {
+        if self.swap
+            || !matches!(self.shape, Shape::Vector { length } if length >= RAW_BLOCK_MINIMUM)
+        {
+            return None;
+        }
+        match self.kind {
+            ArrayKind::Scalar(Kind::F64) => Some(NativeTextVector::Float64(VectorReader(self))),
+            ArrayKind::Scalar(Kind::I64) => Some(NativeTextVector::Signed64(VectorReader(self))),
+            ArrayKind::Scalar(Kind::U32) => Some(NativeTextVector::Unsigned32(VectorReader(self))),
+            ArrayKind::Scalar(Kind::U64) => Some(NativeTextVector::Unsigned64(VectorReader(self))),
+            _ => None,
+        }
     }
 
     fn python_child(
