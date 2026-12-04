@@ -7,6 +7,8 @@ pub(crate) use sqlaero_transcode::structure::Shape;
 
 /// A reader selected once from a prepared native provider's text vector.
 pub(crate) enum NativeTextVector<'source, 'py> {
+    #[cfg(not(Py_GIL_DISABLED))]
+    Float16(super::numpy::VectorReader<'source, 'py, 2>),
     Float64(super::numpy::VectorReader<'source, 'py, 8>),
     ArrowFloat64(&'source super::arrow::FloatReader<f64>),
     Signed64(super::numpy::VectorReader<'source, 'py, 8>),

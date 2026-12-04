@@ -1494,6 +1494,8 @@ impl<'py> PreparedSource<'py> for NumpySource<'py> {
             return None;
         }
         match self.kind {
+            #[cfg(not(Py_GIL_DISABLED))]
+            ArrayKind::Scalar(Kind::F16) => Some(NativeTextVector::Float16(VectorReader(self))),
             ArrayKind::Scalar(Kind::F64) => Some(NativeTextVector::Float64(VectorReader(self))),
             ArrayKind::Scalar(Kind::I64) => Some(NativeTextVector::Signed64(VectorReader(self))),
             ArrayKind::Scalar(Kind::U32) => Some(NativeTextVector::Unsigned32(VectorReader(self))),

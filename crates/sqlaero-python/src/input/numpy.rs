@@ -643,7 +643,7 @@ fn fixed_bytes(
 }
 
 /// Promote every IEEE binary16 bit pattern exactly into binary64.
-fn half_to_f64(bits: u16) -> f64 {
+pub(crate) fn half_to_f64(bits: u16) -> f64 {
     let sign = u64::from(bits & 0x8000) << 48;
     let exponent = u64::from((bits >> 10) & 0x1f);
     let fraction = u64::from(bits & 0x03ff);
