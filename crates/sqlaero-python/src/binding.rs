@@ -8,7 +8,7 @@ use crate::input::sink::ParameterSink;
 use crate::input::source::{self, CellWriter, FragmentRole, PreparedSource, Shape};
 use crate::input::{ScalarTypes, check, is_sql_structure};
 use pyo3::prelude::*;
-use pyo3::types::{PyString, PyTuple};
+use pyo3::types::{PyInt, PyString, PyTuple};
 use smallvec::{SmallVec, smallvec};
 use sqlaero_core::bind::{
     Context,
@@ -2070,17 +2070,25 @@ impl Visit<'_> {
         self.value_with(value, output, child, None, std::convert::identity)
     }
 
-    /// Keep ordinary traversal unit-returning while shape consumers receive
-    /// the role from the same visitor. The projection is static native code.
-    fn value_with<T>(
+    fn list_value(
         &mut self,
         value: &Bound<'_, PyAny>,
         output: &mut Vec<u8>,
-        child: Option<usize>,
-        operand: Option<Role>,
-        project: impl FnOnce(FragmentRole) -> T,
-    ) -> PyResult<T> {
-        let py = value.py();
+        index: usize,
+    ) -> PyResult<()> {
+        let Ok(integer) = value.cast_exact::<PyInt>() else {
+            return self.value(value, output, Some(index));
+        };
+        self.account_value(value.py(), Some(index))?;
+        let result = ScalarTypes::write_integer(integer, output, &self.context, self.budget);
+        if let Err(error) = &result {
+            self.failed_value(value, Some(index), error);
+        }
+        result
+    }
+
+    #[inline]
+    fn account_value(&mut self, py: Python<'_>, child: Option<usize>) -> PyResult<()> {
         self.work += 1;
         if self.work >= 16384 {
             if let Err(error) = check(py, self.budget) {
@@ -2093,6 +2101,21 @@ impl Visit<'_> {
             }
             self.work = 0;
         }
+        Ok(())
+    }
+
+    /// Keep ordinary traversal unit-returning while shape consumers receive
+    /// the role from the same visitor. The projection is static native code.
+    fn value_with<T>(
+        &mut self,
+        value: &Bound<'_, PyAny>,
+        output: &mut Vec<u8>,
+        child: Option<usize>,
+        operand: Option<Role>,
+        project: impl FnOnce(FragmentRole) -> T,
+    ) -> PyResult<T> {
+        let py = value.py();
+        self.account_value(py, child)?;
         // Preserve the two exact-container checks in front of primitive
         // writes. Extended families are resolved only after scalar rejection.
         let sequence = if value.is_exact_instance_of::<pyo3::types::PyList>() {
@@ -2280,7 +2303,7 @@ impl Visit<'_> {
                         let item = value.get_item(index).inspect_err(|_| {
                             visit.path.push(index);
                         })?;
-                        visit.value(&item, output, Some(index))
+                        visit.list_value(&item, output, index)
                     })
                 }
                 Sequence::Tuple(value) => self.tuple_items(value, output),
