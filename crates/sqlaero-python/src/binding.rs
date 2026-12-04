@@ -6,6 +6,7 @@ use crate::input::custom_escape::{self, Conversions};
 use crate::input::sequence::{IterSequence, NativeIntegers, RangeSource, Sequence};
 use crate::input::sink::ParameterSink;
 use crate::input::source::{self, CellWriter, FragmentRole, PreparedSource, Shape};
+use crate::input::sql_func::SqlFunction;
 use crate::input::{ScalarTypes, check, is_sql_structure};
 use pyo3::prelude::*;
 use pyo3::types::{PyString, PyTuple};
@@ -2092,6 +2093,18 @@ impl Visit<'_> {
                 return Err(error);
             }
             self.work = 0;
+        }
+        if operand == Some(Role::Interval) {
+            // The immutable recipe and its constructor require a native
+            // interval here. Retain the role check in the expression writer.
+            let result = value
+                .cast::<SqlFunction>()
+                .map_err(PyErr::from)
+                .and_then(|interval| self.write_function(interval, output, operand));
+            if let Err(error) = &result {
+                self.failed_value(value, child, error);
+            }
+            return result.map(|()| project(FragmentRole::Scalar));
         }
         // Preserve the two exact-container checks in front of primitive
         // writes. Extended families are resolved only after scalar rejection.

@@ -74,7 +74,18 @@ impl Visit<'_> {
             return Ok(false);
         }
         let output = output.text(py, &self.context)?;
-        let expression = SqlFunction::snapshot(value.cast::<SqlFunction>()?)?;
+        self.write_function(value.cast::<SqlFunction>()?, output, operand)?;
+        Ok(true)
+    }
+
+    pub(super) fn write_function(
+        &mut self,
+        value: &Bound<'_, SqlFunction>,
+        output: &mut Vec<u8>,
+        operand: Option<Role>,
+    ) -> PyResult<()> {
+        let py = value.py();
+        let expression = SqlFunction::snapshot(value)?;
         let allowed = match operand {
             None => true,
             Some(Role::Scalar) => expression.kind == Kind::Scalar,
@@ -137,8 +148,7 @@ impl Visit<'_> {
         })();
         self.active.pop();
         self.active_depth -= 1;
-        result?;
-        Ok(true)
+        result
     }
 
     fn operand(
