@@ -4,6 +4,8 @@ use super::control::Checkpoint;
 use crate::errors;
 use pyo3::prelude::*;
 use pyo3::types::PyInt;
+#[cfg(any(Py_3_15, all(Py_3_14, not(Py_GIL_DISABLED))))]
+use pyo3::types::PyList;
 use sqlaero_core::error::ClientErrorCode;
 use sqlaero_transcode::integer::{DecimalDigits, Digits, Error};
 use std::ffi::c_void;
@@ -25,6 +27,13 @@ unsafe extern "C" {
     fn sqlaero_long_as_i64(source: *mut pyo3::ffi::PyObject, overflow: *mut i32) -> i64;
     #[cfg(Py_3_15)]
     fn sqlaero_long_compact_i64(source: *mut pyo3::ffi::PyObject, output: *mut i64) -> i32;
+    #[cfg(all(Py_3_14, not(Py_3_15), not(Py_GIL_DISABLED)))]
+    fn sqlaero_list_compact_item(
+        list: *mut pyo3::ffi::PyObject,
+        index: pyo3::ffi::Py_ssize_t,
+        output: *mut i64,
+        compact: *mut i32,
+    ) -> *mut pyo3::ffi::PyObject;
     fn sqlaero_long_open(value: *mut pyo3::ffi::PyObject, view: *mut RawView) -> i32;
     fn sqlaero_long_close(handle: *mut c_void);
 }
@@ -32,12 +41,41 @@ unsafe extern "C" {
 /// Read the immutable compact representation without converting a wider integer.
 #[cfg(Py_3_15)]
 #[inline]
-pub(crate) fn compact_i64(source: &Bound<'_, PyInt>) -> Option<i64> {
+fn compact_i64(source: &Bound<'_, PyInt>) -> Option<i64> {
     let mut value = 0;
     // SAFETY: the attached typed owner keeps the real integer alive while the
     // shim reads its base storage and returns a copied value.
     let compact = unsafe { sqlaero_long_compact_i64(source.as_ptr(), &mut value) };
     (compact != 0).then_some(value)
+}
+
+// These are positions from the length already observed by the list visitor.
+#[cfg(any(Py_3_15, all(Py_3_14, not(Py_GIL_DISABLED))))]
+#[inline]
+pub(crate) fn compact_list_item<'py>(
+    list: &Bound<'py, PyList>,
+    index: usize,
+) -> PyResult<(Bound<'py, PyAny>, Option<i64>)> {
+    #[cfg(Py_3_15)]
+    {
+        let item = list.get_item(index)?;
+        let number = item.cast_exact::<PyInt>().ok().and_then(compact_i64);
+        Ok((item, number))
+    }
+    #[cfg(all(Py_3_14, not(Py_3_15), not(Py_GIL_DISABLED)))]
+    {
+        let mut number = 0;
+        let mut compact = 0;
+        // SAFETY: a typed list stays attached on this GIL build. The index
+        // came from a Py_ssize_t length, and the shim rechecks the live length
+        // before it reads an item and returns an owning reference.
+        let item = unsafe {
+            let pointer =
+                sqlaero_list_compact_item(list.as_ptr(), index as _, &mut number, &mut compact);
+            Bound::from_owned_ptr_or_err(list.py(), pointer)
+        }?;
+        Ok((item, (compact != 0).then_some(number)))
+    }
 }
 
 #[inline]
