@@ -256,9 +256,24 @@ fn _bind_sql<'py>(
         &types,
         &budget,
     )?;
-    let output = pyo3::types::PyList::empty(py);
+    use pyo3::types::PyList;
+
+    let Some(first) = planner.next(py, &context, &budget)? else {
+        return Ok(PyList::empty(py));
+    };
+    let first_bytes = PyBytes::new(py, &first.bytes);
+    if first.final_request {
+        return PyList::new(py, [first_bytes]);
+    }
+    drop(first);
+
+    let output = PyList::empty(py);
+    output.append(first_bytes)?;
     while let Some(request) = planner.next(py, &context, &budget)? {
         output.append(PyBytes::new(py, &request.bytes))?;
+        if request.final_request {
+            break;
+        }
     }
     Ok(output)
 }
