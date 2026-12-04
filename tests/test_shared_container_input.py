@@ -175,8 +175,11 @@ def test_key_collision_keeps_its_ordinal_on_each_side_of_the_inline_limit(earlie
     source: dict[str | int, object] = {f"field{index}": index for index in range(earlier_names)}
     source[7] = "numeric key"
     source["7"] = "string key"
-    with pytest.raises(ValueError, match=rf"after normalization at entry {earlier_names + 1}$"):
+    with pytest.raises(ValueError) as caught:
         json_dumps(source)
+    index = earlier_names + 1
+    assert str(caught.value) == f"JSON object keys collide after normalization at entry {index}"
+    assert f"while serializing JSON at data[key#{index}]" in getattr(caught.value, "__notes__", ())
 
 
 def test_true_key_subclasses_ignore_display_and_conversion_replacements() -> None:
