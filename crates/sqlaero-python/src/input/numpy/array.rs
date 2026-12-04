@@ -45,6 +45,19 @@ impl RawBlock {
         self.bytes.get(self.item_range(index, width)?)
     }
 
+    /// Read a complete word from an owned vector block.
+    fn vector_word<const WIDTH: usize>(&self, index: usize) -> Option<[u8; WIDTH]> {
+        #[cfg(Py_GIL_DISABLED)]
+        {
+            self.item(index, WIDTH)?.try_into().ok()
+        }
+        #[cfg(not(Py_GIL_DISABLED))]
+        {
+            let index = index.checked_sub(self.start)?;
+            self.bytes.as_chunks::<WIDTH>().0.get(index).copied()
+        }
+    }
+
     fn copy_item(&self, index: usize, output: &mut [u8]) -> bool {
         // Short fixed copies help on the GIL build. The free-threaded
         // build keeps its measured generic path for the two smallest widths.
@@ -94,7 +107,7 @@ impl RawBlock {
             Kind::F32 => Some(f64::from(f32::from_ne_bytes(
                 self.item(index, 4)?.try_into().ok()?,
             ))),
-            Kind::F64 => Some(f64::from_ne_bytes(self.item(index, 8)?.try_into().ok()?)),
+            Kind::F64 => Some(f64::from_ne_bytes(self.vector_word(index)?)),
             _ => None,
         }
     }
@@ -1559,10 +1572,7 @@ impl NumpySource<'_> {
             && !self.swap
             && column == 0
             && matches!(self.shape, Shape::Vector { length } if row < length)
-            && let Some(word) = self
-                .raw
-                .as_ref()
-                .and_then(|block| block.item(row, 4)?.try_into().ok())
+            && let Some(word) = self.raw.as_ref().and_then(|block| block.vector_word(row))
         {
             return if matches!(kind, Kind::I32) {
                 output.signed(py, i64::from(i32::from_ne_bytes(word)))
