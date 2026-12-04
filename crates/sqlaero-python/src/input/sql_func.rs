@@ -3,7 +3,7 @@
 use super::sql_intv::SqlInterval;
 use crate::errors;
 use pyo3::class::gc::{PyTraverseError, PyVisit};
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::exceptions::{PyIndexError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyFloat, PyInt, PyString, PyTuple};
 use sqlaero_core::bind::sql_func::{self, Form, Keyword, Part, Role};
@@ -38,7 +38,12 @@ pub(crate) struct SqlFunction {
     name: &'static str,
     kind: Kind,
     form: Form,
-    operands: Option<Py<PyTuple>>,
+    operands: Option<Operands<Py<PyAny>, Py<PyTuple>>>,
+}
+
+pub(crate) enum Operands<Single, Tuple> {
+    Single(Single),
+    Tuple(Tuple),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -51,22 +56,74 @@ pub(crate) struct Expression<'py> {
     pub(crate) name: &'static str,
     pub(crate) kind: Kind,
     pub(crate) form: Form,
-    pub(crate) operands: Bound<'py, PyTuple>,
+    pub(crate) operands: Operands<Bound<'py, PyAny>, Bound<'py, PyTuple>>,
+}
+
+impl<'py> Operands<Bound<'py, PyAny>, Bound<'py, PyTuple>> {
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Single(_) => 1,
+            Self::Tuple(values) => values.len(),
+        }
+    }
+
+    pub(crate) fn get(&self, index: usize) -> PyResult<Borrowed<'_, 'py, PyAny>> {
+        match self {
+            Self::Single(value) if index == 0 => Ok(value.as_borrowed()),
+            Self::Single(value) => Err(operand_index(value.py())),
+            Self::Tuple(values) => values.get_borrowed_item(index),
+        }
+    }
 }
 
 impl SqlFunction {
+    pub(crate) fn new_fixed_call<'py, const N: usize>(
+        py: Python<'py>,
+        name: &'static str,
+        form: Form,
+        arguments: [Bound<'py, PyAny>; N],
+    ) -> PyResult<Self> {
+        if N == 1 {
+            let value = arguments.into_iter().next().expect("one fixed operand");
+            Self::new_single(name, Kind::Scalar, form, value)
+        } else {
+            Self::new(name, Kind::Scalar, form, PyTuple::new(py, &arguments)?)
+        }
+    }
+
+    pub(crate) fn new_single(
+        name: &'static str,
+        kind: Kind,
+        form: Form,
+        value: Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
+        let py = value.py();
+        Self::from_operands(py, name, kind, form, Operands::Single(value))
+    }
+
     pub(crate) fn new(
         name: &'static str,
         kind: Kind,
         form: Form,
         operands: Bound<'_, PyTuple>,
     ) -> PyResult<Self> {
+        let py = operands.py();
+        Self::from_operands(py, name, kind, form, Operands::Tuple(operands))
+    }
+
+    fn from_operands<'py>(
+        py: Python<'py>,
+        name: &'static str,
+        kind: Kind,
+        form: Form,
+        operands: Operands<Bound<'py, PyAny>, Bound<'py, PyTuple>>,
+    ) -> PyResult<Self> {
         for part in form.parts(operands.len()) {
             if let Part::Operand(index, role) = part {
                 if index.is_multiple_of(16_384) && index != 0 {
-                    operands.py().check_signals()?;
+                    py.check_signals()?;
                 }
-                let value = operands.get_item(index)?;
+                let value = operands.get(index)?;
                 validate_role(name, index, role, &value)?;
             }
         }
@@ -74,7 +131,10 @@ impl SqlFunction {
             name,
             kind,
             form,
-            operands: Some(operands.unbind()),
+            operands: Some(match operands {
+                Operands::Single(value) => Operands::Single(value.unbind()),
+                Operands::Tuple(values) => Operands::Tuple(values.unbind()),
+            }),
         })
     }
 
@@ -88,7 +148,10 @@ impl SqlFunction {
             name: expression.name,
             kind: expression.kind,
             form: expression.form.clone(),
-            operands: operands.bind(py).clone(),
+            operands: match operands {
+                Operands::Single(value) => Operands::Single(value.bind(py).clone()),
+                Operands::Tuple(values) => Operands::Tuple(values.bind(py).clone()),
+            },
         })
     }
 }
@@ -96,12 +159,20 @@ impl SqlFunction {
 #[pymethods]
 impl SqlFunction {
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
-        visit.call(&self.operands)
+        match &self.operands {
+            Some(Operands::Single(value)) => visit.call(value),
+            Some(Operands::Tuple(values)) => visit.call(values),
+            None => Ok(()),
+        }
     }
 
     fn __clear__(&mut self) {
         self.operands = None;
     }
+}
+
+fn operand_index(py: Python<'_>) -> PyErr {
+    errors::builtin_message::<PyIndexError>(py, "SQL expression operand index out of range")
 }
 
 fn validate_role(name: &str, index: usize, role: Role, value: &Bound<'_, PyAny>) -> PyResult<()> {
@@ -158,8 +229,7 @@ struct Date;
 impl Date {
     #[new]
     fn new(value: Bound<'_, PyAny>) -> PyResult<PyClassInitializer<Self>> {
-        let operands = PyTuple::new(value.py(), [value])?;
-        let expression = SqlFunction::new("DATE", Kind::Scalar, Form::Call("DATE("), operands)?;
+        let expression = SqlFunction::new_single("DATE", Kind::Scalar, Form::Call("DATE("), value)?;
         Ok(PyClassInitializer::from(expression).add_subclass(Self))
     }
 }

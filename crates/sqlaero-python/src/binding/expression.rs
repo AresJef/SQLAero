@@ -7,7 +7,7 @@ use crate::input::{
     column::Column,
     custom_escape::{self, CustomEscape},
     sink,
-    sql_func::{Kind, SqlFunction},
+    sql_func::{Kind, Operands, SqlFunction},
     sql_intv,
 };
 use pyo3::exceptions::PyTypeError;
@@ -100,15 +100,23 @@ impl Visit<'_> {
                     Part::Target(target) => target
                         .write(output, self.context.limit)
                         .map_err(|error| errors::wire(py, error))?,
-                    Part::Compound(unit) => sql_intv::write_compound(
-                        unit,
-                        &expression.operands,
-                        output,
-                        self.context.limit,
-                        self.budget,
-                    )?,
+                    Part::Compound(unit) => {
+                        let Operands::Tuple(operands) = &expression.operands else {
+                            return Err(errors::builtin_message::<PyTypeError>(
+                                py,
+                                "compound SQL interval requires several operands",
+                            ));
+                        };
+                        sql_intv::write_compound(
+                            unit,
+                            operands,
+                            output,
+                            self.context.limit,
+                            self.budget,
+                        )?;
+                    }
                     Part::Operand(index, role) => {
-                        let argument = expression.operands.get_item(index)?;
+                        let argument = expression.operands.get(index)?;
                         let result = self.operand(&argument, output, index, role);
                         if let Err(error) = result {
                             errors::note_format(

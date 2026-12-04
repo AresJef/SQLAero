@@ -41,6 +41,24 @@ class TupleRow(tuple[int, ...]):
     pass
 
 
+def test_fixed_unary_expression_keeps_its_operand_and_allows_collection_of_a_cycle() -> None:
+    class TrackedText(str):
+        expression: object
+
+    def make_cycle() -> "ref[TrackedText]":
+        value = TrackedText("7")
+        expression = sqlfunc.ABS(value)
+        value.expression = expression
+        owner = ref(value)
+        del value
+        assert owner() is not None
+        return owner
+
+    owner = make_cycle()
+    collect()
+    assert owner() is None
+
+
 @pytest.mark.parametrize(
     "row",
     [
