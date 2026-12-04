@@ -1464,7 +1464,9 @@ pub(crate) enum NativeTextVector<'source, 'py> {
     DateTime(VectorReader<'source, 'py, 8>),
     #[cfg(Py_GIL_DISABLED)]
     Boolean(VectorReader<'source, 'py, 1>),
-    #[cfg(not(Py_GIL_DISABLED))]
+    // The variant changes code generation for the ordinary CPython 3.14
+    // integer and subclass text visitors. Keep their existing dispatch there.
+    #[cfg(all(not(Py_GIL_DISABLED), any(not(Py_3_14), Py_3_15)))]
     Float16(VectorReader<'source, 'py, 2>),
 }
 
@@ -1529,7 +1531,7 @@ impl<'py> PreparedSource<'py> for NumpySource<'py> {
             }
             #[cfg(Py_GIL_DISABLED)]
             ArrayKind::Scalar(Kind::Bool) => Some(NativeTextVector::Boolean(VectorReader(self))),
-            #[cfg(not(Py_GIL_DISABLED))]
+            #[cfg(all(not(Py_GIL_DISABLED), any(not(Py_3_14), Py_3_15)))]
             ArrayKind::Scalar(Kind::F16) => Some(NativeTextVector::Float16(VectorReader(self))),
             _ => None,
         }
