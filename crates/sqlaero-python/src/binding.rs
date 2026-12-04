@@ -242,6 +242,9 @@ impl<'types, 'py> Planner<'types, 'py> {
         self.rows.as_ref().is_some_and(Rows::is_batch)
     }
 
+    // Initialize the planner in the caller's slot, without moving the
+    // untouched prepared and pending buffers across a function return.
+    #[inline(always)]
     pub(crate) fn new(
         sql: &Bound<'py, PyString>,
         args: Option<&Bound<'py, PyAny>>,
