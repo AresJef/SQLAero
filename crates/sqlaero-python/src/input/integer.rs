@@ -24,6 +24,7 @@ struct RawView {
 }
 
 unsafe extern "C" {
+    #[cfg(not(all(Py_3_15, not(Py_GIL_DISABLED))))]
     fn sqlaero_long_as_i64(source: *mut pyo3::ffi::PyObject, overflow: *mut i32) -> i64;
     #[cfg(Py_3_15)]
     fn sqlaero_long_compact_i64(source: *mut pyo3::ffi::PyObject, output: *mut i64) -> i32;
@@ -81,9 +82,18 @@ pub(crate) fn compact_list_item<'py>(
 #[inline]
 pub(super) fn as_i64_with_overflow(source: &Bound<'_, PyInt>, overflow: &mut i32) -> i64 {
     // SAFETY: source is a verified int or subclass whose owner stays live
-    // while Python is attached. The shim reads its base value and writes
-    // overflow with the same contract as PyLong_AsLongLongAndOverflow.
-    unsafe { sqlaero_long_as_i64(source.as_ptr(), overflow) }
+    // while Python is attached. Both readers use the original integer's base
+    // value and report overflow through the same parameter.
+    unsafe {
+        #[cfg(all(Py_3_15, not(Py_GIL_DISABLED)))]
+        {
+            pyo3::ffi::PyLong_AsLongLongAndOverflow(source.as_ptr(), overflow)
+        }
+        #[cfg(not(all(Py_3_15, not(Py_GIL_DISABLED))))]
+        {
+            sqlaero_long_as_i64(source.as_ptr(), overflow)
+        }
+    }
 }
 
 /// Retains both the real Python owner and the API's export token. No raw view
