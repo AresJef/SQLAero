@@ -1458,6 +1458,7 @@ impl<'py> NumpySource<'py> {
 pub(crate) enum NativeTextVector<'source, 'py> {
     Float64(VectorReader<'source, 'py, 8>),
     Signed64(VectorReader<'source, 'py, 8>),
+    MaskedSigned64(super::MaskedSigned64Reader<'source, 'py>),
     Unsigned32(VectorReader<'source, 'py, 4>),
     Unsigned64(VectorReader<'source, 'py, 8>),
 }
@@ -1466,6 +1467,10 @@ pub(crate) enum NativeTextVector<'source, 'py> {
 pub(crate) struct VectorReader<'source, 'py, const WIDTH: usize>(&'source mut NumpySource<'py>);
 
 impl<const WIDTH: usize> VectorReader<'_, '_, WIDTH> {
+    pub(crate) fn validate_layout(&self, budget: &dyn Checkpoint) -> PyResult<()> {
+        self.0.validate_layout(budget)
+    }
+
     pub(crate) fn read(&mut self, index: usize, budget: &dyn Checkpoint) -> PyResult<[u8; WIDTH]> {
         if let Some(value) = self
             .0

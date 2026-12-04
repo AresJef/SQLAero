@@ -20,9 +20,9 @@ pub(crate) use array::{NativeTextVector, NumpySource, RowValue, VectorReader};
 mod record;
 pub(crate) use record::RecordSource;
 mod mask;
-pub(crate) use mask::MaskedSource;
 pub(crate) use mask::Reader as MaskReader;
 pub(crate) use mask::State as MaskState;
+pub(crate) use mask::{MaskedSigned64Reader, MaskedSource};
 
 /// A native value obtained without an intermediate Python numeric object.
 pub(crate) enum NumpyScalar {

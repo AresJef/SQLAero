@@ -8,7 +8,9 @@ use crate::input::sequence::NativeIntegers;
 use crate::input::source::{Child, PreparedSource, Selected, Shape};
 use crate::input::{
     arrow,
-    numpy::{NativeTextVector, NumpyArrayApi, NumpySource, NumpyTypes, RowValue},
+    numpy::{
+        MaskedSigned64Reader, NativeTextVector, NumpyArrayApi, NumpySource, NumpyTypes, RowValue,
+    },
 };
 use pyo3::exceptions::{PyIndexError, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -730,6 +732,16 @@ impl<'py> PreparedSource<'py> for PandasSource<'py> {
     fn native_text_vector(&mut self) -> Option<NativeTextVector<'_, 'py>> {
         match (self.shape, self.columns.as_mut_slice()) {
             (Shape::Vector { .. }, [Column::Numpy(source)]) => source.native_text_vector(),
+            (Shape::Vector { .. }, [Column::Masked(source)]) => {
+                let NativeTextVector::Signed64(data) = source.data.native_text_vector()? else {
+                    return None;
+                };
+                Some(NativeTextVector::MaskedSigned64(MaskedSigned64Reader::new(
+                    data,
+                    &mut source.mask,
+                    &source.state,
+                )))
+            }
             _ => None,
         }
     }
@@ -1269,18 +1281,7 @@ impl Masked<'_> {
         budget: &dyn Checkpoint,
         _api: &NumpyArrayApi,
     ) -> PyResult<()> {
-        // Validation may dispatch a signal handler. Keep this already owned
-        // fact on its input side, as with the ordinary guarded mask read.
-        let copied = self.mask.copied_missing::<true>(row, 0);
-        self.state.validate(budget)?;
-        let missing = if let Some(missing) = copied {
-            missing
-        } else {
-            let missing = self.mask.missing(row, 0, budget)?;
-            self.state.validate(budget)?;
-            missing
-        };
-        if missing {
+        if self.mask.checked_vector_missing(&self.state, row, budget)? {
             self.data.validate_layout(budget)?;
             target.scalar(self.data.owner().py(), ValueRef::Null)
         } else {

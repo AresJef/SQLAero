@@ -610,8 +610,11 @@ def test_pandas_series_subclass_replacement_storage_cannot_change_shape(values: 
 
 def test_pandas_nullable_blocks_preserve_values_across_block_boundaries() -> None:
     value = pd.array([None if i % 17 == 0 else i for i in range(2051)], dtype="Int64")
+    expected = [b"NULL" if i % 17 == 0 else str(i).encode("ascii") for i in range(2051)]
     rows = _sqlaero._bind_sql("SELECT %s", value, many=True)
-    assert rows == [b"\x03SELECT " + (b"NULL" if i % 17 == 0 else str(i).encode("ascii")) for i in range(2051)]
+    assert rows == [b"\x03SELECT " + item for item in expected]
+    expected_vector = b"(" + b",".join(reversed(expected)) + b")"
+    assert _sqlaero._encode_value(value[::-1]).to_bytes() == expected_vector
 
 
 def test_pandas_object_back_reference_uses_the_original_series_identity() -> None:

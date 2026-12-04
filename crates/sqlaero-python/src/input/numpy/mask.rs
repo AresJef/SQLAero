@@ -1,10 +1,10 @@
 //! MaskedArray base data and actual instance masks, without filled() or hooks.
 
-use super::{NumpyArrayApi, NumpySource, RecordSource, ScalarExport};
+use super::{NumpyArrayApi, NumpySource, RecordSource, ScalarExport, VectorReader};
 use crate::errors;
 use crate::input::cell::Target;
 use crate::input::control::Checkpoint;
-use crate::input::source::{PreparedSource, Shape};
+use crate::input::source::{CellWriter, PreparedSource, Shape};
 use pyo3::exceptions::{PyBufferError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyString};
@@ -129,6 +129,57 @@ impl<'py> Reader<'py> {
             }
             Self::Array(source) => source.copied_bool(row, column),
         }
+    }
+
+    pub(crate) fn checked_vector_missing(
+        &mut self,
+        state: &State<'py>,
+        row: usize,
+        budget: &dyn Checkpoint,
+    ) -> PyResult<bool> {
+        // Validation may dispatch a signal handler. Retain only the already
+        // copied mask fact across it, as in the guarded mask read.
+        let copied = self.copied_missing::<true>(row, 0);
+        state.validate(budget)?;
+        if let Some(missing) = copied {
+            return Ok(missing);
+        }
+        let missing = self.missing(row, 0, budget)?;
+        state.validate(budget)?;
+        Ok(missing)
+    }
+}
+
+/// An already qualified native signed vector and its original live mask.
+pub(crate) struct MaskedSigned64Reader<'source, 'py> {
+    data: VectorReader<'source, 'py, 8>,
+    mask: &'source mut Reader<'py>,
+    state: &'source State<'py>,
+}
+
+impl<'source, 'py> MaskedSigned64Reader<'source, 'py> {
+    pub(crate) fn new(
+        data: VectorReader<'source, 'py, 8>,
+        mask: &'source mut Reader<'py>,
+        state: &'source State<'py>,
+    ) -> Self {
+        Self { data, mask, state }
+    }
+
+    pub(crate) fn read(
+        &mut self,
+        py: Python<'_>,
+        row: usize,
+        budget: &dyn Checkpoint,
+        visitor: &mut dyn CellWriter,
+    ) -> PyResult<Option<i64>> {
+        if self.mask.checked_vector_missing(self.state, row, budget)? {
+            self.data.validate_layout(budget)?;
+            return Ok(None);
+        }
+        visitor.checkpoint(py, 1)?;
+        let word = self.data.read(row, budget)?;
+        Ok(Some(i64::from_ne_bytes(word)))
     }
 }
 
