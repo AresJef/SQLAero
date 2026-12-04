@@ -1264,7 +1264,7 @@ impl Masked<'_> {
     ) -> PyResult<()> {
         // Validation may dispatch a signal handler. Keep this already owned
         // fact on its input side, as with the ordinary guarded mask read.
-        let copied = self.mask.copied_missing(row, 0);
+        let copied = self.mask.copied_missing::<true>(row, 0);
         self.state.validate(budget)?;
         let missing = if let Some(missing) = copied {
             missing
