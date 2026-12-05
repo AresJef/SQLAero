@@ -2289,9 +2289,10 @@ impl Visit<'_> {
             // Select one static getter for this container, while preserving
             // the original length observation after the opening write.
             match sequence {
-                // Other interpreter builds retain the shared loop.
                 #[cfg(any(Py_3_15, all(Py_3_14, not(Py_GIL_DISABLED))))]
-                Sequence::List(value) if WHOLE_PARAMETER => self.whole_list_items(value, output),
+                Sequence::List(value) if WHOLE_PARAMETER || cfg!(all(Py_3_15, Py_GIL_DISABLED)) => {
+                    self.whole_list_items(value, output)
+                }
                 Sequence::List(value) => {
                     self.sequence_items(py, value.len(), output, |visit, index, output| {
                         let item = value.get_item(index).inspect_err(|_| {
@@ -2319,8 +2320,8 @@ impl Visit<'_> {
         result
     }
 
-    /// A whole parameter retains the list as its single source. Keep this
-    /// specialization out of the recursively used sequence visitor.
+    /// The sequence retains the list for the complete walk. Each item still
+    /// has its own attached reference and all noncompact items use the visitor.
     #[cfg(any(Py_3_15, all(Py_3_14, not(Py_GIL_DISABLED))))]
     #[inline(never)]
     fn whole_list_items(
