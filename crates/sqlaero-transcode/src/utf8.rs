@@ -50,10 +50,23 @@ pub fn codepoints<T: Copy + Into<u32>>(
     output: &mut String,
 ) -> Result<(), EncodeError> {
     prepare(output, source.len(), 4)?;
+    // SAFETY: the String remains empty while writing unused allocation. Only
+    // the complete, initialized UTF-8 prefix is published after the loop.
+    let bytes = unsafe { output.as_mut_vec() };
+    let start = bytes.as_mut_ptr();
+    let mut written = 0;
     for (index, point) in source.iter().copied().enumerate() {
         let point = point.into();
         let value = char::from_u32(point).ok_or(EncodeError::CodePoint { index, point })?;
-        output.push(value);
+        let mut encoded = [0; 4];
+        let width = value.encode_utf8(&mut encoded).len();
+        // SAFETY: at most four bytes were used for each preceding codepoint,
+        // and prepare reserved four per input. This unaligned byte array fits
+        // even on the last iteration. Any padding is overwritten or discarded.
+        unsafe { start.add(written).cast::<[u8; 4]>().write(encoded) };
+        written += width;
     }
+    // SAFETY: written counts only concatenated complete UTF-8 encodings.
+    unsafe { bytes.set_len(written) };
     Ok(())
 }
