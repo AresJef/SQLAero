@@ -8,9 +8,7 @@ use crate::input::sequence::NativeIntegers;
 use crate::input::source::{Child, PreparedSource, Selected, Shape};
 use crate::input::{
     arrow,
-    numpy::{
-        MaskedInteger64Reader, NativeTextVector, NumpyArrayApi, NumpySource, NumpyTypes, RowValue,
-    },
+    numpy::{Masked64Reader, NativeTextVector, NumpyArrayApi, NumpySource, NumpyTypes, RowValue},
 };
 use pyo3::exceptions::{PyIndexError, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -733,16 +731,22 @@ impl<'py> PreparedSource<'py> for PandasSource<'py> {
         match (self.shape, self.columns.as_mut_slice()) {
             (Shape::Vector { .. }, [Column::Numpy(source)]) => source.native_text_vector(),
             (Shape::Vector { .. }, [Column::Masked(source)]) => {
-                let (data, unsigned) = match source.data.native_text_vector()? {
-                    NativeTextVector::Signed64(data) => (data, false),
-                    NativeTextVector::Unsigned64(data) => (data, true),
+                enum Word {
+                    Signed,
+                    Unsigned,
+                    Float,
+                }
+                let (data, word) = match source.data.native_text_vector()? {
+                    NativeTextVector::Signed64(data) => (data, Word::Signed),
+                    NativeTextVector::Unsigned64(data) => (data, Word::Unsigned),
+                    NativeTextVector::Float64(data) => (data, Word::Float),
                     _ => return None,
                 };
-                let reader = MaskedInteger64Reader::new(data, &mut source.mask, &source.state);
-                Some(if unsigned {
-                    NativeTextVector::MaskedUnsigned64(reader)
-                } else {
-                    NativeTextVector::MaskedSigned64(reader)
+                let reader = Masked64Reader::new(data, &mut source.mask, &source.state);
+                Some(match word {
+                    Word::Signed => NativeTextVector::MaskedSigned64(reader),
+                    Word::Unsigned => NativeTextVector::MaskedUnsigned64(reader),
+                    Word::Float => NativeTextVector::MaskedFloat64(reader),
                 })
             }
             _ => None,

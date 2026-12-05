@@ -150,14 +150,14 @@ impl<'py> Reader<'py> {
     }
 }
 
-/// An already qualified native 64-bit integer vector and its original live mask.
-pub(crate) struct MaskedInteger64Reader<'source, 'py> {
+/// An already qualified native 64-bit vector and its original live mask.
+pub(crate) struct Masked64Reader<'source, 'py> {
     data: VectorReader<'source, 'py, 8>,
     mask: &'source mut Reader<'py>,
     state: &'source State<'py>,
 }
 
-impl<'source, 'py> MaskedInteger64Reader<'source, 'py> {
+impl<'source, 'py> Masked64Reader<'source, 'py> {
     pub(crate) fn new(
         data: VectorReader<'source, 'py, 8>,
         mask: &'source mut Reader<'py>,
