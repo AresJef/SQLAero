@@ -132,7 +132,7 @@ pub(crate) struct Mysql<'a, D: Destination + ?Sized> {
 }
 
 impl<D: Destination + ?Sized> Target for Mysql<'_, D> {
-    #[cfg(all(Py_GIL_DISABLED, Py_3_14, not(Py_3_15)))]
+    #[cfg(all(Py_GIL_DISABLED, Py_3_14))]
     fn signed_slice(
         &mut self,
         py: Python<'_>,
