@@ -1791,7 +1791,7 @@ impl<'r, 'py> Row<'r, 'py> {
                     result
                 } else {
                     visit
-                        .native_value(native.source.source(), output)
+                        .native_value::<true>(native.source.source(), output)
                         .map(|()| FragmentRole::Row)
                 }
             } else if let Some(sequence) = sequence.as_ref().filter(|_| !self.itemize) {
@@ -2425,7 +2425,7 @@ impl Visit<'_> {
             }
             self.enter_source(py, value.as_ptr() as usize, container)?;
             let result = if container {
-                self.native_value(source.as_mut(), output)
+                self.native_value::<true>(source.as_mut(), output)
                     .map(|()| FragmentRole::Row)
             } else {
                 let previous = std::mem::replace(&mut self.provider_operand, operand);
@@ -2446,7 +2446,9 @@ impl Visit<'_> {
         result
     }
 
-    fn native_value<'py>(
+    /// Prepared inputs can expose a qualified whole-vector reader, while
+    /// native projections already carry their selected cells.
+    fn native_value<'py, const PREPARED_INPUT: bool>(
         &mut self,
         source: &mut dyn PreparedSource<'py>,
         output: &mut Vec<u8>,
@@ -2459,10 +2461,10 @@ impl Visit<'_> {
                 writer::append(output, b"(", self.context.limit)
                     .map_err(|e| errors::wire(py, e))?;
                 #[cfg(Py_3_13)]
-                if let Some(range) = source.integer_range() {
+                if PREPARED_INPUT && let Some(range) = source.integer_range() {
                     return self.native_range_items(py, range, output);
                 }
-                if let Some(vector) = source.native_text_vector() {
+                if PREPARED_INPUT && let Some(vector) = source.native_text_vector() {
                     return match vector {
                         NativeTextVector::Float64(reader) => self.native_vector_items(
                             py,
@@ -2742,7 +2744,7 @@ impl CellWriter for Visit<'_> {
         if container {
             self.enter_native(py)?;
         }
-        let result = self.native_value(source, output);
+        let result = self.native_value::<false>(source, output);
         if container {
             self.leave_native();
         }
