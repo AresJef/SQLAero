@@ -808,6 +808,19 @@ impl Prepared<'_> {
 }
 
 impl Storage {
+    #[cfg(all(Py_3_15, not(Py_GIL_DISABLED)))]
+    fn retained_row(&self, row: usize) -> Option<usize> {
+        match self {
+            Self::Single(_) => Some(row),
+            Self::Stream(stream)
+                if stream.current.is_some() && (stream.start..stream.end).contains(&row) =>
+            {
+                Some(row - stream.start)
+            }
+            Self::Stream(_) => None,
+        }
+    }
+
     /// Borrow the root already owned by the single array or current chunk.
     /// Only a missing or out-of-window chunk needs the stream state machine.
     #[inline]
@@ -1044,6 +1057,9 @@ impl<'py> PreparedSource<'py> for Prepared<'py> {
         self.consume_cell_to(row, column, target, budget)
     }
 
+    #[cfg(all(Py_3_15, not(Py_GIL_DISABLED)))]
+    crate::input::source::cell_destinations!(write_text_cell);
+    #[cfg(not(all(Py_3_15, not(Py_GIL_DISABLED))))]
     crate::input::source::cell_destinations!();
 }
 
@@ -1639,6 +1655,17 @@ impl<'py> Prepared<'py> {
     ) -> PyResult<()> {
         let py = self.owner.py();
         target.checkpoint(py, 1)?;
+        self.consume_checked_cell(py, row, column, target, budget)
+    }
+
+    fn consume_checked_cell(
+        &mut self,
+        py: Python<'py>,
+        row: usize,
+        column: usize,
+        target: &mut (impl Target + ?Sized),
+        budget: &dyn Checkpoint,
+    ) -> PyResult<()> {
         let (array, index) = self.storage.current_array(
             py,
             row,
@@ -1700,6 +1727,47 @@ impl<'py> Prepared<'py> {
             target,
             budget,
         )
+    }
+
+    #[cfg(all(Py_3_15, not(Py_GIL_DISABLED)))]
+    fn write_text_cell(
+        &mut self,
+        row: usize,
+        column: usize,
+        output: &mut Vec<u8>,
+        context: &Context,
+        budget: &dyn Checkpoint,
+        visitor: &mut dyn CellWriter,
+    ) -> PyResult<()> {
+        let py = self.owner.py();
+        let mut target = super::cell::Mysql {
+            output,
+            context,
+            visitor,
+        };
+        target.checkpoint(py, 1)?;
+        // A table reader already owns these typed columns in the current
+        // window. Advancing or replaying a chunk still uses the general path.
+        if let Some(FastPath::Int64(Int64Views::Table(columns))) = self.fast_path.as_deref()
+            && let Some(values) = columns.get(column)
+            && let Some(index) = self.storage.retained_row(row)
+        {
+            return Int64Views::write_value(py, values, index, &mut target);
+        }
+        self.write_checked_text_cell(py, row, column, &mut target, budget)
+    }
+
+    #[cfg(all(Py_3_15, not(Py_GIL_DISABLED)))]
+    #[inline(never)]
+    fn write_checked_text_cell(
+        &mut self,
+        py: Python<'py>,
+        row: usize,
+        column: usize,
+        target: &mut super::cell::Mysql<'_, Vec<u8>>,
+        budget: &dyn Checkpoint,
+    ) -> PyResult<()> {
+        self.consume_checked_cell(py, row, column, target, budget)
     }
 
     fn write_cell_to(
