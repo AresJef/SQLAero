@@ -9,7 +9,7 @@ use crate::input::source::{Child, PreparedSource, Selected, Shape};
 use crate::input::{
     arrow,
     numpy::{
-        MaskedSigned64Reader, NativeTextVector, NumpyArrayApi, NumpySource, NumpyTypes, RowValue,
+        MaskedInteger64Reader, NativeTextVector, NumpyArrayApi, NumpySource, NumpyTypes, RowValue,
     },
 };
 use pyo3::exceptions::{PyIndexError, PyOverflowError, PyTypeError, PyValueError};
@@ -733,14 +733,17 @@ impl<'py> PreparedSource<'py> for PandasSource<'py> {
         match (self.shape, self.columns.as_mut_slice()) {
             (Shape::Vector { .. }, [Column::Numpy(source)]) => source.native_text_vector(),
             (Shape::Vector { .. }, [Column::Masked(source)]) => {
-                let NativeTextVector::Signed64(data) = source.data.native_text_vector()? else {
-                    return None;
+                let (data, unsigned) = match source.data.native_text_vector()? {
+                    NativeTextVector::Signed64(data) => (data, false),
+                    NativeTextVector::Unsigned64(data) => (data, true),
+                    _ => return None,
                 };
-                Some(NativeTextVector::MaskedSigned64(MaskedSigned64Reader::new(
-                    data,
-                    &mut source.mask,
-                    &source.state,
-                )))
+                let reader = MaskedInteger64Reader::new(data, &mut source.mask, &source.state);
+                Some(if unsigned {
+                    NativeTextVector::MaskedUnsigned64(reader)
+                } else {
+                    NativeTextVector::MaskedSigned64(reader)
+                })
             }
             _ => None,
         }
