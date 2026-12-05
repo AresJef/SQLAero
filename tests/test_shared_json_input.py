@@ -33,7 +33,8 @@ from test_public_connection import live, requires_mysql
     (1.5, b"1.5"), (-0.0, b"-0.0"),
     ("", b'""'), ("é中文😀", '"é中文😀"'.encode()),
     ('"\\\0\n', b'"\\\"\\\\\\u0000\\n"'),
-    ([], b"[]"), ((), b"[]"), ({}, b"{}"), ([{}], b"[{}]"),
+    ([], b"[]"), ((), b"[]"), (dict[str, object](), b"{}"),
+    ([dict[str, object]()], b"[{}]"),
     ([7, (None, True)], b"[7,[null,true]]"),
 ])
 def test_minimal_public_json_values(value: object, expected: bytes) -> None:
@@ -213,7 +214,7 @@ def test_wrapper_is_lazy_readonly_and_reads_current_payload_each_time() -> None:
     (None, "'null'"),
     (True, "'true'"),
     (False, "'false'"),
-    ({}, "'{}'"),
+    (dict[str, object](), "'{}'"),
     ([7, 8], "'[7,8]'"),
     (float("nan"), "'null'"),
 ])
