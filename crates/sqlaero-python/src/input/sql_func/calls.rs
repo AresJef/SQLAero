@@ -13,8 +13,9 @@ macro_rules! define_fixed_call {
                 py: Python<'py>,
                 $($argument: Bound<'py, PyAny>),*
             ) -> PyResult<PyClassInitializer<Self>> {
-                let form = Form::Call(concat!($sql_name, "("));
-                let expression = SqlFunction::new_fixed_call(py, $name, form, [$($argument),*])?;
+                let expression = SqlFunction::new_fixed_call(
+                    py, $name, concat!($sql_name, "("), [$($argument),*],
+                )?;
                 Ok(PyClassInitializer::from(expression).add_subclass(Self))
             }
         }
