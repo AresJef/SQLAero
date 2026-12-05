@@ -75,6 +75,15 @@ pub(crate) trait Target {
     ) -> PyResult<bool> {
         Ok(false)
     }
+    /// Accept an already selected native integer window as one array.
+    /// Targets that own another layout may use the usual projected cells.
+    fn signed_slice(
+        &mut self,
+        _py: Python<'_>,
+        _slice: &super::arrow::SignedSlice<'_>,
+    ) -> PyResult<bool> {
+        Ok(false)
+    }
     fn needs_field_names(&self) -> bool {
         false
     }

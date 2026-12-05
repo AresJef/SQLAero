@@ -19,11 +19,36 @@ enum Kind<'a> {
         start: usize,
         length: usize,
     },
-    Int64Slice {
-        values: &'a Int64Array,
-        start: usize,
-        length: usize,
-    },
+    Int64Slice(SignedSlice<'a>),
+}
+
+/// A checked logical window into an Arrow owner's signed child array.
+pub(crate) struct SignedSlice<'a> {
+    values: &'a Int64Array,
+    start: usize,
+    length: usize,
+}
+
+impl SignedSlice<'_> {
+    pub(crate) fn len(&self) -> usize {
+        self.length
+    }
+
+    pub(crate) fn write(
+        &self,
+        py: Python<'_>,
+        row: usize,
+        target: &mut (impl Target + ?Sized),
+    ) -> PyResult<()> {
+        if row >= self.length {
+            return Err(invalid(
+                py,
+                "Arrow selected cell is outside its actual row shape",
+            ));
+        }
+        target.checkpoint(py, 1)?;
+        Int64Views::write_value(py, self.values, self.start + row, target)
+    }
 }
 
 impl<'a> Kind<'a> {
@@ -33,9 +58,10 @@ impl<'a> Kind<'a> {
             Self::Record(record) => Shape::Record {
                 fields: record.num_columns(),
             },
-            Self::Slice { length, .. } | Self::Int64Slice { length, .. } => {
-                Shape::Vector { length: *length }
-            }
+            Self::Slice { length, .. } => Shape::Vector { length: *length },
+            Self::Int64Slice(slice) => Shape::Vector {
+                length: slice.len(),
+            },
         }
     }
 
@@ -52,11 +78,11 @@ impl<'a> Kind<'a> {
                     && let ArrayRef::Leaf(values) = values
                     && let Some(values) = values.as_any().downcast_ref::<Int64Array>()
                 {
-                    Self::Int64Slice {
+                    Self::Int64Slice(SignedSlice {
                         values,
                         start,
                         length,
-                    }
+                    })
                 } else {
                     Self::Slice {
                         values,
@@ -164,11 +190,17 @@ pub(super) fn consume<'py>(
     if matches!(array, ArrayRef::Dictionary(_)) && target.needs_field_names() {
         read.dictionary(array.data_type(), true, budget)?;
     }
+    let selected = selected.prepare_leaf();
+    if let Kind::Int64Slice(slice) = &selected
+        && target.signed_slice(py, slice)?
+    {
+        return Ok(());
+    }
     target.source(
         &mut View {
             read,
             index,
-            selected: selected.prepare_leaf(),
+            selected,
         },
         budget,
     )
@@ -220,15 +252,7 @@ fn consume_selected_child<'py>(
     budget: &dyn Checkpoint,
 ) -> PyResult<()> {
     match selected {
-        Kind::Int64Slice {
-            values,
-            start,
-            length,
-        } if row < *length && column == 0 => {
-            let py = read.owner.py();
-            target.checkpoint(py, 1)?;
-            Int64Views::write_value(py, values, *start + row, target)
-        }
+        Kind::Int64Slice(slice) if column == 0 => slice.write(read.owner.py(), row, target),
         Kind::Record(record) if row == 0 && column < record.num_columns() => {
             let value = record.column(column);
             // Imported fields share the parent's row window. Physical scalar
@@ -327,7 +351,7 @@ impl View<'_, '_> {
         // A list has one element schema. Keep its destination concrete, while
         // heterogeneous records retain the shared dynamic consumer to bound
         // the generated scalar paths for every record field and destination.
-        if matches!(self.selected, Kind::Slice { .. } | Kind::Int64Slice { .. }) {
+        if matches!(self.selected, Kind::Slice { .. } | Kind::Int64Slice(_)) {
             self.consume_selected_to(row, column, target, budget)
         } else {
             self.consume_cell(row, column, target, budget)

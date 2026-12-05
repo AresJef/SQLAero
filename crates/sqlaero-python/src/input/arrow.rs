@@ -41,6 +41,7 @@ pub(super) use native::ArrayRef;
 use native::Record as StructArray;
 mod offset;
 mod projection;
+pub(super) use projection::SignedSlice;
 mod schema;
 use projection::consume as consume_value;
 use schema::{Field, View as TypeView};

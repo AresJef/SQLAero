@@ -1,6 +1,7 @@
 //! JSON consumes the same checked provider cells as both MySQL destinations.
 
 use super::{Serialize, failure};
+use crate::input::arrow::SignedSlice;
 use crate::input::cell::{NativeFailure, Schema, Target};
 use crate::input::control::Checkpoint;
 use crate::input::numpy::{Masked64Reader, NativeTextVector};
@@ -35,6 +36,28 @@ impl SourceKey {
 }
 
 impl<D: Destination + ?Sized> Target for Cell<'_, '_, '_, D> {
+    fn signed_slice(&mut self, py: Python<'_>, slice: &SignedSlice<'_>) -> PyResult<bool> {
+        self.state
+            .writer
+            .array_start()
+            .map_err(|error| failure(py, error))?;
+        for row in 0..slice.len() {
+            let child = self.path.child(Coordinate::Index(row));
+            let mut cell = Cell {
+                state: self.state,
+                path: &child,
+            };
+            if let Err(error) = slice.write(py, row, &mut cell) {
+                self.state.locate(py, &error, &child);
+                return Err(error);
+            }
+        }
+        self.state
+            .writer
+            .array_end()
+            .map_err(|error| failure(py, error))?;
+        Ok(true)
+    }
     fn needs_field_names(&self) -> bool {
         true
     }
