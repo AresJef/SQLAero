@@ -45,7 +45,7 @@ static int read_compact_long(PyObject *source, int64_t *output)
     return 0;
 }
 
-#if PY_VERSION_HEX >= 0x030F0000
+#if defined(Py_GIL_DISABLED)
 int sqlaero_long_compact_i64(PyObject *source, int64_t *output)
 {
     return read_compact_long(source, output);
