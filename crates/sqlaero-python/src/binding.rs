@@ -7,7 +7,7 @@ use crate::input::custom_escape::{self, Conversions};
 use crate::input::integer;
 #[cfg(not(Py_GIL_DISABLED))]
 use crate::input::numpy::half_to_f64;
-use crate::input::numpy::{MaskedInteger64Reader, NativeTextVector, VectorReader};
+use crate::input::numpy::{Masked64Reader, NativeTextVector, VectorReader};
 use crate::input::sequence::{IterSequence, NativeIntegers, RangeSource, Sequence};
 use crate::input::sink::ParameterSink;
 use crate::input::source::{self, CellWriter, FragmentRole, PreparedSource, Shape};
@@ -2482,26 +2482,33 @@ impl Visit<'_> {
                                 scalar::integer(output, i64::from_ne_bytes(word), limit)
                             },
                         ),
-                        NativeTextVector::MaskedSigned64(reader) => self
-                            .native_masked_integer64_items(
-                                py,
-                                reader,
-                                length,
-                                output,
-                                |output, word, limit| {
-                                    scalar::integer(output, i64::from_ne_bytes(word), limit)
-                                },
-                            ),
-                        NativeTextVector::MaskedUnsigned64(reader) => self
-                            .native_masked_integer64_items(
-                                py,
-                                reader,
-                                length,
-                                output,
-                                |output, word, limit| {
-                                    scalar::integer(output, u64::from_ne_bytes(word), limit)
-                                },
-                            ),
+                        NativeTextVector::MaskedSigned64(reader) => self.native_masked64_items(
+                            py,
+                            reader,
+                            length,
+                            output,
+                            |output, word, limit| {
+                                scalar::integer(output, i64::from_ne_bytes(word), limit)
+                            },
+                        ),
+                        NativeTextVector::MaskedUnsigned64(reader) => self.native_masked64_items(
+                            py,
+                            reader,
+                            length,
+                            output,
+                            |output, word, limit| {
+                                scalar::integer(output, u64::from_ne_bytes(word), limit)
+                            },
+                        ),
+                        NativeTextVector::MaskedFloat64(reader) => self.native_masked64_items(
+                            py,
+                            reader,
+                            length,
+                            output,
+                            |output, word, limit| {
+                                scalar::float(output, f64::from_ne_bytes(word), limit)
+                            },
+                        ),
                         NativeTextVector::Unsigned32(reader) => self.native_vector_items(
                             py,
                             reader,
@@ -2637,10 +2644,10 @@ impl Visit<'_> {
     }
 
     #[inline(never)]
-    fn native_masked_integer64_items(
+    fn native_masked64_items(
         &mut self,
         py: Python<'_>,
-        mut reader: MaskedInteger64Reader<'_, '_>,
+        mut reader: Masked64Reader<'_, '_>,
         length: usize,
         output: &mut Vec<u8>,
         write: impl Fn(&mut Vec<u8>, [u8; 8], usize) -> Result<(), WireError>,

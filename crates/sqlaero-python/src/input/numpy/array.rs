@@ -1458,8 +1458,9 @@ impl<'py> NumpySource<'py> {
 pub(crate) enum NativeTextVector<'source, 'py> {
     Float64(VectorReader<'source, 'py, 8>),
     Signed64(VectorReader<'source, 'py, 8>),
-    MaskedSigned64(super::MaskedInteger64Reader<'source, 'py>),
-    MaskedUnsigned64(super::MaskedInteger64Reader<'source, 'py>),
+    MaskedSigned64(super::Masked64Reader<'source, 'py>),
+    MaskedUnsigned64(super::Masked64Reader<'source, 'py>),
+    MaskedFloat64(super::Masked64Reader<'source, 'py>),
     Unsigned32(VectorReader<'source, 'py, 4>),
     Unsigned64(VectorReader<'source, 'py, 8>),
     DateTime(VectorReader<'source, 'py, 8>),
