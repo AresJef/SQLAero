@@ -3,7 +3,7 @@
 use super::{Serialize, failure};
 use crate::input::cell::{NativeFailure, Schema, Target};
 use crate::input::control::Checkpoint;
-use crate::input::numpy::{MaskedSigned64Reader, NativeTextVector};
+use crate::input::numpy::{MaskedInteger64Reader, NativeTextVector};
 use crate::input::sink::Destination;
 use crate::input::source::{PreparedSource, Shape};
 use crate::{errors, input};
@@ -253,7 +253,7 @@ impl<D: Destination + ?Sized> Serialize<'_, D> {
     fn masked_signed_vector(
         &mut self,
         py: Python<'_>,
-        mut reader: MaskedSigned64Reader<'_, '_>,
+        mut reader: MaskedInteger64Reader<'_, '_>,
         length: usize,
         path: &Path<'_>,
         budget: &dyn Checkpoint,
@@ -270,7 +270,7 @@ impl<D: Destination + ?Sized> Serialize<'_, D> {
                 cell.checkpoint(py, 1)?;
                 let value = reader.read(row, budget, || cell.checkpoint(py, 1))?;
                 match value {
-                    Some(value) => cell.signed(py, value),
+                    Some(value) => cell.signed(py, i64::from_ne_bytes(value)),
                     None => cell.scalar(py, ScalarRef::Null),
                 }
             })();

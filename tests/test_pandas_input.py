@@ -103,6 +103,9 @@ def test_pandas_standalone_nullable_integer_array_uses_typed_data_and_mask(dtype
 def test_pandas_nullable_uint64_preserves_the_unsigned_maximum() -> None:
     value = pd.array([2**64 - 1, None, 0] * 11, dtype="UInt64")
     assert _sqlaero._bind_sql("SELECT %s", value, many=True) == [b"\x03SELECT 18446744073709551615", b"\x03SELECT NULL", b"\x03SELECT 0"] * 11
+    expected = _sqlaero._encode_value([2**64 - 1, None, 0] * 11).to_bytes()
+    assert _sqlaero._encode_value(value).to_bytes() == expected
+    assert json_dumps(value) == json_dumps([2**64 - 1, None, 0] * 11)
 
 
 @pytest.mark.parametrize("dtype", ["Float32", "Float64"])
