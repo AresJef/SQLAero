@@ -1696,6 +1696,7 @@ impl<'r, 'py> Row<'r, 'py> {
             if REFINE_UTC {
                 visit.context = effective;
             }
+            #[cfg(not(Py_GIL_DISABLED))]
             let owned_source;
             #[cfg(Py_GIL_DISABLED)]
             let mut retained = None;
@@ -1729,8 +1730,7 @@ impl<'r, 'py> Row<'r, 'py> {
                     &owned_source
                 }
             } else {
-                owned_source = self.value.clone();
-                &owned_source
+                &self.value
             };
             let out = before(index, output)?;
             if let Some(splices) = &mut visit.splices {
