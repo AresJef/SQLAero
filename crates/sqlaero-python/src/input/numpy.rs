@@ -16,7 +16,7 @@ use sqlaero_transcode::temporal::{TimeKind, TimeUnit};
 
 mod allocation;
 mod array;
-#[cfg(all(Py_GIL_DISABLED, Py_3_15))]
+#[cfg(Py_GIL_DISABLED)]
 pub(crate) use array::Signed64TableReader;
 pub(crate) use array::{NativeTextVector, NumpySource, RowValue, VectorReader};
 mod record;

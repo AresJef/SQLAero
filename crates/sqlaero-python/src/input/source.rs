@@ -389,7 +389,7 @@ pub(crate) trait PreparedSource<'py> {
     }
 
     /// Select the checked native-endian reader for a plain signed table.
-    #[cfg(all(Py_GIL_DISABLED, Py_3_15))]
+    #[cfg(Py_GIL_DISABLED)]
     fn native_signed64_table(&mut self) -> Option<super::numpy::Signed64TableReader<'_, 'py>> {
         None
     }

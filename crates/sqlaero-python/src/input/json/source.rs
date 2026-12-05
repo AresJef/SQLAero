@@ -271,7 +271,7 @@ impl<D: Destination + ?Sized> Serialize<'_, D> {
         budget: &dyn Checkpoint,
     ) -> PyResult<()> {
         let py = source.owner().py();
-        #[cfg(all(Py_GIL_DISABLED, Py_3_15))]
+        #[cfg(Py_GIL_DISABLED)]
         if let Some(mut reader) = source.native_signed64_table() {
             return self.array_rows(py, shape, path, budget, |state, row, column, current| {
                 let mut cell = Cell {

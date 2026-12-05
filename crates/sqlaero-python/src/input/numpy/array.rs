@@ -1537,7 +1537,7 @@ impl<'py> PreparedSource<'py> for NumpySource<'py> {
         }
     }
 
-    #[cfg(all(Py_GIL_DISABLED, Py_3_15))]
+    #[cfg(Py_GIL_DISABLED)]
     fn native_signed64_table(&mut self) -> Option<Signed64TableReader<'_, 'py>> {
         let Shape::Table { rows, columns } = self.shape else {
             return None;
@@ -1598,10 +1598,10 @@ impl<'py> PreparedSource<'py> for NumpySource<'py> {
 }
 
 /// Retain the qualified NumPy owner while reading its signed table cells.
-#[cfg(all(Py_GIL_DISABLED, Py_3_15))]
+#[cfg(Py_GIL_DISABLED)]
 pub(crate) struct Signed64TableReader<'source, 'py>(&'source mut NumpySource<'py>);
 
-#[cfg(all(Py_GIL_DISABLED, Py_3_15))]
+#[cfg(Py_GIL_DISABLED)]
 impl Signed64TableReader<'_, '_> {
     pub(crate) fn read(
         &mut self,
