@@ -2290,7 +2290,7 @@ impl Visit<'_> {
             // the original length observation after the opening write.
             match sequence {
                 // Other interpreter builds retain the shared loop.
-                #[cfg(any(Py_3_15, all(Py_3_14, not(Py_GIL_DISABLED))))]
+                #[cfg(any(Py_3_15, all(Py_3_13, not(Py_GIL_DISABLED))))]
                 Sequence::List(value) if WHOLE_PARAMETER => self.whole_list_items(value, output),
                 Sequence::List(value) => {
                     self.sequence_items(py, value.len(), output, |visit, index, output| {
@@ -2321,7 +2321,7 @@ impl Visit<'_> {
 
     /// A whole parameter retains the list as its single source. Keep this
     /// specialization out of the recursively used sequence visitor.
-    #[cfg(any(Py_3_15, all(Py_3_14, not(Py_GIL_DISABLED))))]
+    #[cfg(any(Py_3_15, all(Py_3_13, not(Py_GIL_DISABLED))))]
     #[inline(never)]
     fn whole_list_items(
         &mut self,
