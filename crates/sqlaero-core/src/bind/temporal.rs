@@ -531,13 +531,27 @@ fn components(
     limit: usize,
     quoted: bool,
 ) -> Result<(), ScalarError> {
-    if parts
-        .iter()
-        .any(|value| value.is_empty() || !value.iter().all(u8::is_ascii_digit))
-    {
-        return Err(ScalarError::Range(
-            "calendar components must contain nonnegative integer digits",
-        ));
+    let mut fixed_width = true;
+    for (value, width) in parts.iter().zip([4, 2, 2, 2, 2, 2]) {
+        if value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
+            return Err(ScalarError::Range(
+                "calendar components must contain nonnegative integer digits",
+            ));
+        }
+        fixed_width &= value.len() <= width;
+    }
+    if fixed_width {
+        const TEMPLATE: &[u8] = b"'0000-00-00 00:00:00'";
+        let trim = usize::from(!quoted);
+        let template = &TEMPLATE[trim..TEMPLATE.len() - trim];
+        writer::reserve(output, template.len(), limit)?;
+        let start = output.len();
+        output.extend_from_slice(template);
+        for (end, digits) in [5, 8, 11, 14, 17, 20].into_iter().zip(parts) {
+            let end = start + end - trim;
+            output[end - digits.len()..end].copy_from_slice(digits);
+        }
+        return Ok(());
     }
     let size = parts.iter().enumerate().try_fold(
         5 + 2 * usize::from(quoted),
