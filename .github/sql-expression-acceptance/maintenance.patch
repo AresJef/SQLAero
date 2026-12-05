@@ -1,0 +1,89 @@
+--- a/crates/sqlaero-python/src/input/sql_func.rs
++++ b/crates/sqlaero-python/src/input/sql_func.rs
+@@ -170,10 +170,10 @@
+     #[new]
+     fn new<'py>(
+         unit: &Bound<'py, PyAny>,
+-        value: Bound<'py, PyAny>,
++        source: Bound<'py, PyAny>,
+     ) -> PyResult<PyClassInitializer<Self>> {
+         let unit = keyword("EXTRACT", "unit", unit, EXTRACT_UNITS)?;
+-        let operands = PyTuple::new(value.py(), [value])?;
++        let operands = PyTuple::new(source.py(), [source])?;
+         let form = Form::Dynamic(sql_func::extract(unit).into());
+         let expression = SqlFunction::new("EXTRACT", Kind::Scalar, form, operands)?;
+         Ok(PyClassInitializer::from(expression).add_subclass(Self))
+--- a/crates/sqlaero-python/src/input/sql_func/numeric.rs
++++ b/crates/sqlaero-python/src/input/sql_func/numeric.rs
+@@ -24,7 +24,6 @@
+     Log10, "LOG10", (value), "Return the base-ten logarithm.";
+     Log2, "LOG2", (value), "Return the base-two logarithm.";
+     Mod, "MOD", (dividend, divisor), "Return the remainder after dividing dividend by divisor.";
+-    Pi, "PI", (), "Return the value of pi.";
+     Pow, "POW", (base, exponent), "Raise base to the given exponent." => [Power, "POWER"];
+     Radians, "RADIANS", (degrees), "Convert an angle from degrees to radians.";
+     Sign, "SIGN", (value), "Return -1, 0, or 1 according to the sign of value.";
+--- a/crates/sqlaero-python/src/input/sql_intv.rs
++++ b/crates/sqlaero-python/src/input/sql_intv.rs
+@@ -50,7 +50,7 @@
+     Year, "YEAR", years, "Create a MySQL interval measured in calendar years.";
+     Quarter, "QUARTER", quarters, "Create a MySQL interval measured in calendar quarters.";
+     Month, "MONTH", months, "Create a MySQL interval measured in calendar months.";
+-    Week, "WEEK", weeks, "Create a MySQL interval measured in weeks.";
++    Week, "WEEK", whole_weeks, "Create a MySQL interval measured in weeks.";
+     Day, "DAY", days, "Create a MySQL interval measured in days.";
+     Hour, "HOUR", hours, "Create a MySQL interval measured in hours.";
+     Minute, "MINUTE", minutes, "Create a MySQL interval measured in minutes.";
+--- a/python/sqlaero/sqlfunc.py
++++ b/python/sqlaero/sqlfunc.py
+@@ -200,7 +200,6 @@
+ PERCENT_RANK = _sqlfunc.PERCENT_RANK
+ PERIOD_ADD = _sqlfunc.PERIOD_ADD
+ PERIOD_DIFF = _sqlfunc.PERIOD_DIFF
+-PI = _sqlfunc.PI
+ POSITION = _sqlfunc.POSITION
+ POW = _sqlfunc.POW
+ POWER = _sqlfunc.POWER
+@@ -445,7 +444,7 @@
+     'MBRWithin', 'MD5', 'MICROSECOND', 'MID', 'MIN', 'MINUTE', 'MOD',
+     'MONTH', 'MONTHNAME', 'MultiLineString', 'MultiPoint', 'MultiPolygon', 'NAME_CONST', 'NOW',
+     'NTH_VALUE', 'NTILE', 'NULLIF', 'OCT', 'OCTET_LENGTH', 'ORD', 'PERCENT_RANK',
+-    'PERIOD_ADD', 'PERIOD_DIFF', 'PI', 'POSITION', 'POW', 'POWER', 'PS_CURRENT_THREAD_ID',
++    'PERIOD_ADD', 'PERIOD_DIFF', 'POSITION', 'POW', 'POWER', 'PS_CURRENT_THREAD_ID',
+     'PS_THREAD_ID', 'Point', 'Polygon', 'QUARTER', 'QUOTE', 'RADIANS', 'RAND',
+     'RANDOM_BYTES', 'RANK', 'REGEXP_INSTR', 'REGEXP_LIKE', 'REGEXP_REPLACE', 'REGEXP_SUBSTR', 'RELEASE_ALL_LOCKS',
+     'RELEASE_LOCK', 'REPEAT', 'REPLACE', 'REVERSE', 'RIGHT', 'ROLES_GRAPHML', 'ROUND',
+--- a/python/sqlaero/sqlfunc.pyi
++++ b/python/sqlaero/sqlfunc.pyi
+@@ -116,11 +116,6 @@
+     def __init__(self, dividend: object, divisor: object) -> None: ...
+ 
+ @final
+-class PI(_SQLFunction):
+-    """Return the value of pi."""
+-    def __init__(self) -> None: ...
+-
+-@final
+ class POW(_SQLFunction):
+     """Raise base to the given exponent."""
+     def __init__(self, base: object, exponent: object) -> None: ...
+@@ -173,7 +168,7 @@
+ @final
+ class EXTRACT(_SQLFunction):
+     """Extract the requested MySQL temporal unit from a scalar expression."""
+-    def __init__(self, unit: str, value: object) -> None: ...
++    def __init__(self, unit: str, source: object) -> None: ...
+ 
+ @final
+ class DATE_ADD(_SQLFunction):
+--- a/python/sqlaero/sqlintv.pyi
++++ b/python/sqlaero/sqlintv.pyi
+@@ -23,7 +23,7 @@
+ @final
+ class WEEK(_SQLInterval):
+     """Create a MySQL interval measured in weeks."""
+-    def __init__(self, weeks: object) -> None: ...
++    def __init__(self, whole_weeks: object) -> None: ...
+ 
+ @final
+ class DAY(_SQLInterval):
