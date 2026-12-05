@@ -372,9 +372,13 @@ impl<'types, 'py> Planner<'types, 'py> {
                 let mut fragment = Vec::new();
                 let mut end = start;
                 let mut ordinary = None;
+                // Reuse the empty state on the GIL build where it reduced wide-row binding costs.
+                #[cfg(all(Py_3_15, not(Py_GIL_DISABLED)))]
+                let mut conversions = Conversions::default();
                 loop {
                     let index;
                     let role;
+                    #[cfg(not(all(Py_3_15, not(Py_GIL_DISABLED))))]
                     let mut conversions;
                     if let Some(previous) = self.pending.take() {
                         index = previous.index;
@@ -403,7 +407,10 @@ impl<'types, 'py> Planner<'types, 'py> {
                         let Some(row) = rows.next(self.types, budget)? else {
                             break;
                         };
-                        conversions = Conversions::default();
+                        #[cfg(not(all(Py_3_15, not(Py_GIL_DISABLED))))]
+                        {
+                            conversions = Conversions::default();
+                        }
                         role = row.bind_repeated(
                             &prepared.template,
                             self.types,
@@ -435,6 +442,8 @@ impl<'types, 'py> Planner<'types, 'py> {
                                     .map_err(|error| errors::wire(py, error))?,
                             );
                             end = if empty { 0 } else { index + 1 };
+                            #[cfg(all(Py_3_15, not(Py_GIL_DISABLED)))]
+                            drop(conversions);
                         }
                         break;
                     }
@@ -452,6 +461,8 @@ impl<'types, 'py> Planner<'types, 'py> {
                         break;
                     }
                     end = if empty { 0 } else { index + 1 };
+                    #[cfg(all(Py_3_15, not(Py_GIL_DISABLED)))]
+                    conversions.finish_row();
                 }
                 let bytes = match ordinary {
                     Some(bytes) => bytes,

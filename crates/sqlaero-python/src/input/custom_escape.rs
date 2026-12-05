@@ -87,6 +87,14 @@ pub(crate) struct Conversions {
 }
 
 impl Conversions {
+    /// Release a completed row's results before advancing to the next row.
+    #[cfg(all(Py_3_15, not(Py_GIL_DISABLED)))]
+    pub(crate) fn finish_row(&mut self) {
+        if self.values.capacity() != 0 {
+            self.values = Vec::new();
+        }
+    }
+
     pub(crate) fn begin_replay(&mut self) {
         self.replay = Some(0);
     }
