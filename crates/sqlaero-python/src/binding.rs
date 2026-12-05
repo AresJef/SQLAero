@@ -1796,11 +1796,12 @@ impl<'r, 'py> Row<'r, 'py> {
                 }
             } else if let Some(sequence) = sequence.as_ref().filter(|_| !self.itemize) {
                 visit
-                    .sequence::<{ cfg!(any(Py_3_15, all(Py_3_14, not(Py_GIL_DISABLED)))) }>(
-                        sequence.sequence(),
-                        output,
-                        None,
-                    )
+                    .sequence::<{
+                        cfg!(any(
+                            all(Py_3_15, Py_GIL_DISABLED),
+                            all(Py_3_14, not(Py_3_15), not(Py_GIL_DISABLED))
+                        ))
+                    }>(sequence.sequence(), output, None)
                     .map(|()| FragmentRole::Row)
             } else {
                 if TRACK_ROLE {
