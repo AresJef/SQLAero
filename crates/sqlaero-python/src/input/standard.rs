@@ -110,46 +110,55 @@ pub(super) fn struct_time<D: Destination + ?Sized>(
     let mut parts = [&[][..]; 6];
     // Keep the actual immutable tuple owner across all component reads.
     let slots = value.as_slice();
+    #[cfg(all(Py_3_14, not(Py_3_15), not(Py_GIL_DISABLED)))]
+    let known_parts = super::integer::compact_struct_time_parts(value);
+    #[cfg(not(all(Py_3_14, not(Py_3_15), not(Py_GIL_DISABLED))))]
+    let known_parts: Option<[i64; 6]> = None;
     for (index, ((part, compact), wide)) in parts
         .iter_mut()
         .zip(&mut compact)
         .zip(&mut wide)
         .enumerate()
     {
-        let source = slots.get(index).ok_or_else(|| {
-            errors::builtin_message::<pyo3::exceptions::PyIndexError>(
-                py,
-                "tuple index out of range",
-            )
-        })?;
-        let converted = integer(source, index, budget)?;
-        let (number, overflow) = compact_integer(&converted)?;
-        if overflow < 0 || (overflow == 0 && number < 0) {
-            return Err(errors::builtin_format::<PyValueError>(
-                py,
-                format_args!(
-                    "struct_time component [{index}] must be nonnegative; negative separators cannot be encoded accurately"
-                ),
-            ));
-        }
-        *part = if overflow > 0 {
-            integer_wide(&converted, wide, context, overflow)?;
-            wide.as_slice()
+        let number = if let Some(numbers) = &known_parts {
+            numbers[index]
         } else {
-            let digits = compact.format(number).as_bytes();
-            // Preserve the original per-component failure before reading the
-            // next slot, whose integer protocol may call back into Python.
-            if digits.len() > context.limit {
-                return Err(errors::wire(
+            let source = slots.get(index).ok_or_else(|| {
+                errors::builtin_message::<pyo3::exceptions::PyIndexError>(
                     py,
-                    WireError::Limit {
-                        required: digits.len(),
-                        limit: context.limit,
-                    },
+                    "tuple index out of range",
+                )
+            })?;
+            let converted = integer(source, index, budget)?;
+            let (number, overflow) = compact_integer(&converted)?;
+            if overflow < 0 || (overflow == 0 && number < 0) {
+                return Err(errors::builtin_format::<PyValueError>(
+                    py,
+                    format_args!(
+                        "struct_time component [{index}] must be nonnegative; negative separators cannot be encoded accurately"
+                    ),
                 ));
             }
-            digits
+            if overflow > 0 {
+                integer_wide(&converted, wide, context, overflow)?;
+                *part = wide.as_slice();
+                continue;
+            }
+            number
         };
+        let digits = compact.format(number).as_bytes();
+        // Preserve the original per-component failure before reading the
+        // next slot, whose integer protocol may call back into Python.
+        if digits.len() > context.limit {
+            return Err(errors::wire(
+                py,
+                WireError::Limit {
+                    required: digits.len(),
+                    limit: context.limit,
+                },
+            ));
+        }
+        *part = digits;
     }
     emit(
         result,
