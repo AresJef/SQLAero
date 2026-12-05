@@ -334,7 +334,8 @@ impl<D: Destination + ?Sized> Serialize<'_, D> {
             .sequences
             .prepare(value, kind, projection, self.budget)?;
         let length = sequence.len();
-        let mut object_keys = object.then(|| (keys::Names::new(length), RandomState::new()));
+        let mut object_keys =
+            (object && length != 0).then(|| (keys::Names::new(length), RandomState::new()));
         for index in 0..length {
             let entry = path.child(if object {
                 Coordinate::Key(index)
