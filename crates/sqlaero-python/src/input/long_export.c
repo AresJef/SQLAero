@@ -62,6 +62,23 @@ PyObject *sqlaero_list_compact_item(PyObject *source, Py_ssize_t index, int64_t 
     *compact = PyLong_CheckExact(item) && read_compact_long(item, output);
     return item;
 }
+
+int sqlaero_struct_time_compact_parts(PyObject *source, int64_t output[6])
+{
+    /* The attached owner is a real tuple. These slots are immutable, and
+       the check below cannot invoke Python or read another object's value. */
+    if (PyTuple_GET_SIZE(source) < 6) {
+        return 0;
+    }
+    for (Py_ssize_t index = 0; index < 6; ++index) {
+        PyObject *part = PyTuple_GET_ITEM(source, index);
+        if (!PyLong_CheckExact(part) || !read_compact_long(part, &output[index])
+                || output[index] < 0) {
+            return 0;
+        }
+    }
+    return 1;
+}
 #endif
 #endif
 
