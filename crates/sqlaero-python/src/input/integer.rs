@@ -34,6 +34,9 @@ unsafe extern "C" {
         output: *mut i64,
         compact: *mut i32,
     ) -> *mut pyo3::ffi::PyObject;
+    #[cfg(all(Py_3_14, not(Py_3_15), not(Py_GIL_DISABLED)))]
+    fn sqlaero_struct_time_compact_parts(source: *mut pyo3::ffi::PyObject, output: *mut i64)
+    -> i32;
     fn sqlaero_long_open(value: *mut pyo3::ffi::PyObject, view: *mut RawView) -> i32;
     fn sqlaero_long_close(handle: *mut c_void);
 }
@@ -76,6 +79,20 @@ pub(crate) fn compact_list_item<'py>(
         }?;
         Ok((item, (compact != 0).then_some(number)))
     }
+}
+
+/// Read all six ordinary calendar components in one attached operation.
+/// The wider or dynamic cases remain with the canonical component reader.
+#[cfg(all(Py_3_14, not(Py_3_15), not(Py_GIL_DISABLED)))]
+pub(super) fn compact_struct_time_parts(
+    value: &Bound<'_, pyo3::types::PyTuple>,
+) -> Option<[i64; 6]> {
+    let mut parts = [0; 6];
+    // SAFETY: a live, attached tuple owns its immutable slots. The shim
+    // checks the width and copies only actual exact-int values, without
+    // calling back into Python. The stack output has six writable slots.
+    let compact = unsafe { sqlaero_struct_time_compact_parts(value.as_ptr(), parts.as_mut_ptr()) };
+    (compact != 0).then_some(parts)
 }
 
 #[inline]
