@@ -372,10 +372,10 @@ impl<'types, 'py> Planner<'types, 'py> {
                 let mut fragment = Vec::new();
                 let mut end = start;
                 let mut ordinary = None;
+                let mut conversions = Conversions::default();
                 loop {
                     let index;
                     let role;
-                    let mut conversions;
                     if let Some(previous) = self.pending.take() {
                         index = previous.index;
                         fragment = previous.fragment;
@@ -403,7 +403,6 @@ impl<'types, 'py> Planner<'types, 'py> {
                         let Some(row) = rows.next(self.types, budget)? else {
                             break;
                         };
-                        conversions = Conversions::default();
                         role = row.bind_repeated(
                             &prepared.template,
                             self.types,
@@ -435,6 +434,7 @@ impl<'types, 'py> Planner<'types, 'py> {
                                     .map_err(|error| errors::wire(py, error))?,
                             );
                             end = if empty { 0 } else { index + 1 };
+                            drop(conversions);
                         }
                         break;
                     }
@@ -452,6 +452,7 @@ impl<'types, 'py> Planner<'types, 'py> {
                         break;
                     }
                     end = if empty { 0 } else { index + 1 };
+                    conversions.finish_row();
                 }
                 let bytes = match ordinary {
                     Some(bytes) => bytes,
