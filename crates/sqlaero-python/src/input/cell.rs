@@ -132,6 +132,43 @@ pub(crate) struct Mysql<'a, D: Destination + ?Sized> {
 }
 
 impl<D: Destination + ?Sized> Target for Mysql<'_, D> {
+    #[cfg(all(Py_GIL_DISABLED, Py_3_14, not(Py_3_15)))]
+    fn signed_slice(
+        &mut self,
+        py: Python<'_>,
+        slice: &super::arrow::SignedSlice<'_>,
+    ) -> PyResult<bool> {
+        // Destinations that track a role or bind a parameter classify the row.
+        let Some(output) = self.output.text_buffer() else {
+            return Ok(false);
+        };
+        let mut target = Mysql {
+            output,
+            context: self.context,
+            visitor: &mut *self.visitor,
+        };
+        let limit = target.context.limit;
+        let append = |output: &mut Vec<u8>, bytes: &[u8]| {
+            sqlaero_core::bind::writer::append(output, bytes, limit)
+                .map_err(|error| crate::errors::wire(py, error))
+        };
+        target.visitor.enter_native(py)?;
+        let result = (|| {
+            append(target.output, b"(")?;
+            for index in 0..slice.len() {
+                if index != 0 {
+                    append(target.output, b",")?;
+                }
+                target.visitor.push_index(py, index)?;
+                slice.write(py, index, &mut target)?;
+                target.visitor.pop_index();
+            }
+            append(target.output, b")")
+        })();
+        target.visitor.leave_native();
+        result.map(|()| true)
+    }
+
     fn referenced_text(
         &mut self,
         py: Python<'_>,
