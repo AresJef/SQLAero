@@ -584,15 +584,11 @@ pub(crate) fn mysql<D: Destination + ?Sized>(
             .text_start(None, context)
             .map_err(|error| super::sink::failure(py, error))?;
         let data = data.bind(py);
-        let finite_float = || {
-            data.cast_exact::<PyFloat>()
-                .ok()
-                .map(PyFloatMethods::value)
-                .filter(|value| value.is_finite())
-                .map(ScalarFragment::FiniteFloat)
-        };
+        let exact_float = || data.cast_exact::<PyFloat>().ok().map(PyFloatMethods::value);
         #[cfg(Py_GIL_DISABLED)]
-        let fragment = finite_float();
+        let fragment = exact_float()
+            .filter(|value| value.is_finite())
+            .map(ScalarFragment::FiniteFloat);
         #[cfg(not(Py_GIL_DISABLED))]
         let fragment = if data.is_none() {
             Some(ScalarFragment::Literal("null"))
@@ -603,11 +599,17 @@ pub(crate) fn mysql<D: Destination + ?Sized>(
                 "false"
             }))
         } else {
-            finite_float()
+            exact_float().and_then(|value| {
+                if value.is_finite() {
+                    Some(ScalarFragment::FiniteFloat(value))
+                } else {
+                    allow_nan.then_some(ScalarFragment::Literal("null"))
+                }
+            })
         };
         if let Some(fragment) = fragment {
             // Emit a complete token with the same root checks and SQL writer.
-            // Nonfinite floats retain the configured null/error policy.
+            // The configured strict error still comes from the JSON writer.
             stream_scalar_fragment(py, fragment, output, context, budget)?;
         } else {
             serialize_into(

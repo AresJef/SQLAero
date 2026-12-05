@@ -140,8 +140,11 @@ def test_large_integer_returns_to_signal_control_during_native_work() -> None:
 @pytest.mark.parametrize("value", [math.nan, math.inf, -math.inf])
 def test_nonfinite_is_null_or_an_explicit_strict_error(value: float) -> None:
     assert json_dumps(value) == b"null"
+    assert _sqlaero._encode_native_scalar(JSON(value)) == b"'null'"
     with pytest.raises(ValueError, match="allow_nan"):
         json_dumps(value, allow_nan=False)
+    with pytest.raises(ValueError, match="allow_nan"):
+        _sqlaero._encode_native_scalar(JSON(value, allow_nan=False))
 
 
 def test_both_public_signatures_show_the_real_default() -> None:
