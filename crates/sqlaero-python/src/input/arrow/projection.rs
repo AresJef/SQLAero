@@ -288,6 +288,10 @@ impl<'py> PreparedSource<'py> for View<'_, 'py> {
     fn shape(&self) -> Shape {
         self.selected.shape()
     }
+    #[cfg(Py_GIL_DISABLED)]
+    fn is_selected_signed_vector(&self) -> bool {
+        matches!(self.selected, Kind::Int64Slice { .. })
+    }
     fn schema(&self, _target: &mut dyn Target) -> PyResult<()> {
         Ok(())
     }

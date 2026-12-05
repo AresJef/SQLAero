@@ -2781,9 +2781,13 @@ impl CellWriter for Visit<'_> {
             self.enter_native(py)?;
         }
         #[cfg(Py_GIL_DISABLED)]
-        let result = self.native_value(source, output);
+        let selected_vector =
+            matches!(shape, Shape::Vector { .. }) && source.is_selected_signed_vector();
         #[cfg(not(Py_GIL_DISABLED))]
-        let result = if let Shape::Vector { length } = shape {
+        let selected_vector = true;
+        let result = if let Shape::Vector { length } = shape
+            && selected_vector
+        {
             // The provider has already selected these cells. Only the
             // prepared-input path needs to discover whole-vector readers.
             writer::append(output, b"(", self.context.limit)
