@@ -1766,12 +1766,14 @@ impl<'r, 'py> Row<'r, 'py> {
                 } else if self.itemize {
                     visit.push_index(py, index)?;
                     let result = match shape {
-                        Shape::Vector { .. } => visit.native_cell::<TRACK_ROLE>(
-                            native.source.source(),
-                            index,
-                            0,
-                            output,
-                        ),
+                        Shape::Vector { .. } => match &mut native.source {
+                            SourceRef::Selected(selected) if !TRACK_ROLE => {
+                                visit.native_cell::<TRACK_ROLE>(selected, index, 0, output)
+                            }
+                            source => {
+                                visit.native_cell::<TRACK_ROLE>(source.source(), index, 0, output)
+                            }
+                        },
                         Shape::Record { .. } => visit.native_cell::<TRACK_ROLE>(
                             native.source.source(),
                             0,
@@ -1997,9 +1999,9 @@ impl Visit<'_> {
         writer.validate(py)
     }
 
-    fn native_cell<const TRACK_ROLE: bool>(
+    fn native_cell<'py, const TRACK_ROLE: bool>(
         &mut self,
-        source: &mut dyn PreparedSource<'_>,
+        source: &mut (impl PreparedSource<'py> + ?Sized),
         row: usize,
         column: usize,
         output: &mut Vec<u8>,
