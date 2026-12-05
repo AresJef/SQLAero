@@ -1,6 +1,7 @@
 """Explicit array layout and failed-prefix examples from the approved table."""
 
 # pyright: reportPrivateUsage=false
+import json
 from typing import Any
 
 
@@ -8,7 +9,7 @@ import pathlib
 
 import pytest
 
-from sqlaero import Cursor, DictCursor, SSCursor, SSDictCursor, _sqlaero, json_dumps
+from sqlaero import JSON, Cursor, DictCursor, SSCursor, SSDictCursor, _sqlaero, json_dumps
 from sqlaero.errors import DataError
 from test_public_connection import live, requires_mysql
 
@@ -148,6 +149,17 @@ def test_record_array_names_change_only_json_keys_not_root_sql_positions(many: b
 def test_numpy_array_table_exact_root_target_exits(source: Any, sql: Any, document: bytes) -> None:
     assert _sqlaero._escape_projection(source) == sql
     assert json_dumps(source) == document
+
+
+def test_signed_integer_table_json_preserves_reverse_strides_across_owned_blocks() -> None:
+    source = np.arange(-1028, 1028, dtype=np.int64).reshape(514, 4)[::-1, ::-1]
+    source[255, 3] = -(1 << 63)
+    source[256, 0] = (1 << 63) - 1
+    logical_rows = source.tolist()
+    expected = json.dumps(logical_rows, separators=(",", ":")).encode("ascii")
+
+    assert json_dumps(source) == expected
+    assert _sqlaero._escape_projection(JSON(source)) == _sqlaero._escape_projection(JSON(logical_rows))
 
 
 @pytest.mark.parametrize("source", [np.array([[[7]]]),np.ma.array([[[7]]],mask=False)], ids=["041-09","114-13"])

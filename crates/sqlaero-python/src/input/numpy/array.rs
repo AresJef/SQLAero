@@ -1537,6 +1537,21 @@ impl<'py> PreparedSource<'py> for NumpySource<'py> {
         }
     }
 
+    #[cfg(all(Py_GIL_DISABLED, Py_3_15))]
+    fn native_signed64_table(&mut self) -> Option<Signed64TableReader<'_, 'py>> {
+        let Shape::Table { rows, columns } = self.shape else {
+            return None;
+        };
+        if !matches!(self.kind, ArrayKind::Scalar(Kind::I64))
+            || self.swap
+            || self.width != 8
+            || rows.checked_mul(columns)? < RAW_BLOCK_MINIMUM
+        {
+            return None;
+        }
+        Some(Signed64TableReader(self))
+    }
+
     fn python_child(
         &mut self,
         index: usize,
@@ -1580,6 +1595,27 @@ impl<'py> PreparedSource<'py> for NumpySource<'py> {
     }
 
     crate::input::source::cell_destinations!();
+}
+
+/// Retain the qualified NumPy owner while reading its signed table cells.
+#[cfg(all(Py_GIL_DISABLED, Py_3_15))]
+pub(crate) struct Signed64TableReader<'source, 'py>(&'source mut NumpySource<'py>);
+
+#[cfg(all(Py_GIL_DISABLED, Py_3_15))]
+impl Signed64TableReader<'_, '_> {
+    pub(crate) fn read(
+        &mut self,
+        row: usize,
+        column: usize,
+        budget: &dyn Checkpoint,
+    ) -> PyResult<i64> {
+        if let Some(value) = self.0.copied_signed64(row, column) {
+            return Ok(value);
+        }
+        self.0
+            .cell_bytes(row, column, budget)
+            .map(i64::from_ne_bytes)
+    }
 }
 
 impl NumpySource<'_> {

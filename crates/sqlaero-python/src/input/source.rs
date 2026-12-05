@@ -387,6 +387,12 @@ pub(crate) trait PreparedSource<'py> {
     fn native_text_vector(&mut self) -> Option<super::numpy::NativeTextVector<'_, 'py>> {
         None
     }
+
+    /// Select the checked native-endian reader for a plain signed table.
+    #[cfg(all(Py_GIL_DISABLED, Py_3_15))]
+    fn native_signed64_table(&mut self) -> Option<super::numpy::Signed64TableReader<'_, 'py>> {
+        None
+    }
 }
 
 /// Keep text statically specialized while sharing actual cell acquisition.

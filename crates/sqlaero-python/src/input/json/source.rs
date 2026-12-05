@@ -232,23 +232,14 @@ impl<D: Destination + ?Sized> Serialize<'_, D> {
                 self.writer
                     .array_start()
                     .map_err(|error| failure(py, error))?;
-                for row in 0..rows {
-                    input::checkpoint(py, Some(budget))?;
-                    let current = path.child(Coordinate::Index(row));
-                    if let Some(keys) = &keys {
+                if let Some(keys) = &keys {
+                    for row in 0..rows {
+                        input::checkpoint(py, Some(budget))?;
+                        let current = path.child(Coordinate::Index(row));
                         self.record_cells(source, row, keys, &current, budget)?;
-                    } else {
-                        self.writer
-                            .array_start()
-                            .map_err(|error| failure(py, error))?;
-                        for column in 0..columns {
-                            let child = current.child(Coordinate::Index(column));
-                            self.typed_cell(source, row, column, &child, budget)?;
-                        }
-                        self.writer
-                            .array_end()
-                            .map_err(|error| failure(py, error))?;
                     }
+                } else {
+                    self.unnamed_table_rows(source, (rows, columns), path, budget)?;
                 }
                 self.writer
                     .array_end()
@@ -268,6 +259,61 @@ impl<D: Destination + ?Sized> Serialize<'_, D> {
                 }
             }
             Shape::Record { fields } => self.typed_record(source, fields, path, budget)?,
+        }
+        Ok(())
+    }
+
+    fn unnamed_table_rows(
+        &mut self,
+        source: &mut dyn PreparedSource<'_>,
+        shape: (usize, usize),
+        path: &Path<'_>,
+        budget: &dyn Checkpoint,
+    ) -> PyResult<()> {
+        let py = source.owner().py();
+        #[cfg(all(Py_GIL_DISABLED, Py_3_15))]
+        if let Some(mut reader) = source.native_signed64_table() {
+            return self.array_rows(py, shape, path, budget, |state, row, column, current| {
+                let mut cell = Cell {
+                    state,
+                    path: current,
+                };
+                let result = cell
+                    .checkpoint(py, 1)
+                    .and_then(|()| reader.read(row, column, budget))
+                    .and_then(|value| cell.signed(py, value));
+                if let Err(error) = &result {
+                    state.locate(py, error, &current.child(Coordinate::Index(column)));
+                }
+                result
+            });
+        }
+        self.array_rows(py, shape, path, budget, |state, row, column, current| {
+            let child = current.child(Coordinate::Index(column));
+            state.typed_cell(source, row, column, &child, budget)
+        })
+    }
+
+    fn array_rows(
+        &mut self,
+        py: Python<'_>,
+        (rows, columns): (usize, usize),
+        path: &Path<'_>,
+        budget: &dyn Checkpoint,
+        mut consume: impl FnMut(&mut Self, usize, usize, &Path<'_>) -> PyResult<()>,
+    ) -> PyResult<()> {
+        for row in 0..rows {
+            input::checkpoint(py, Some(budget))?;
+            let current = path.child(Coordinate::Index(row));
+            self.writer
+                .array_start()
+                .map_err(|error| failure(py, error))?;
+            for column in 0..columns {
+                consume(self, row, column, &current)?;
+            }
+            self.writer
+                .array_end()
+                .map_err(|error| failure(py, error))?;
         }
         Ok(())
     }
