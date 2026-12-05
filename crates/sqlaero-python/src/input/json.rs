@@ -16,6 +16,8 @@ use output::Output;
 use pyo3::class::{PyTraverseError, PyVisit};
 use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
+#[cfg(not(Py_GIL_DISABLED))]
+use pyo3::types::{PyBool, PyBoolMethods};
 use pyo3::types::{PyBytes, PyFloat, PyFloatMethods, PyInt};
 use sqlaero_core::bind::Context;
 use sqlaero_core::json::{Error, Options};
@@ -510,10 +512,16 @@ fn serialize_into<'a, D: Destination + ?Sized>(
     })
 }
 
+enum ScalarFragment {
+    #[cfg(not(Py_GIL_DISABLED))]
+    Literal(&'static str),
+    FiniteFloat(f64),
+}
+
 #[inline(never)]
-fn stream_finite_float<D: Destination + ?Sized>(
+fn stream_scalar_fragment<D: Destination + ?Sized>(
     py: Python<'_>,
-    value: f64,
+    fragment: ScalarFragment,
     output: &mut D,
     context: &Context,
     budget: &dyn Checkpoint,
@@ -524,10 +532,17 @@ fn stream_finite_float<D: Destination + ?Sized>(
         errors::note_format(py, &error, format_args!("while serializing JSON at {root}"));
         error
     };
-    let mut buffer = FloatBuffer::new();
-    let text = buffer
-        .format(value)
-        .ok_or_else(|| at_root(failure(py, Error::NonFinite)))?;
+    let mut buffer;
+    let text = match fragment {
+        #[cfg(not(Py_GIL_DISABLED))]
+        ScalarFragment::Literal(text) => text,
+        ScalarFragment::FiniteFloat(value) => {
+            buffer = FloatBuffer::new();
+            buffer
+                .format(value)
+                .ok_or_else(|| at_root(failure(py, Error::NonFinite)))?
+        }
+    };
     super::check(py, budget).map_err(at_root)?;
     output
         .text_fragment(text, context)
@@ -555,18 +570,31 @@ pub(crate) fn mysql<D: Destination + ?Sized>(
             .text_start(None, context)
             .map_err(|error| super::sink::failure(py, error))?;
         let data = data.bind(py);
-        let finite_float = data
-            .is_exact_instance_of::<PyFloat>()
-            .then(|| {
-                // SAFETY: the exact type check proves this borrow, and the
-                // attached owner remains live while the float is copied.
-                unsafe { data.cast_unchecked::<PyFloat>() }.value()
-            })
-            .filter(|value| value.is_finite());
-        if let Some(value) = finite_float {
-            // The complete token fits in the formatter. Nonfinite values
-            // still go through the writer's configured null/error policy.
-            stream_finite_float(py, value, output, context, budget)?;
+        let finite_float = || {
+            data.cast_exact::<PyFloat>()
+                .ok()
+                .map(PyFloatMethods::value)
+                .filter(|value| value.is_finite())
+                .map(ScalarFragment::FiniteFloat)
+        };
+        #[cfg(Py_GIL_DISABLED)]
+        let fragment = finite_float();
+        #[cfg(not(Py_GIL_DISABLED))]
+        let fragment = if data.is_none() {
+            Some(ScalarFragment::Literal("null"))
+        } else if let Ok(value) = data.cast_exact::<PyBool>() {
+            Some(ScalarFragment::Literal(if value.is_true() {
+                "true"
+            } else {
+                "false"
+            }))
+        } else {
+            finite_float()
+        };
+        if let Some(fragment) = fragment {
+            // Emit a complete token with the same root checks and SQL writer.
+            // Nonfinite floats retain the configured null/error policy.
+            stream_scalar_fragment(py, fragment, output, context, budget)?;
         } else {
             serialize_into(
                 data,

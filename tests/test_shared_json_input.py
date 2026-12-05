@@ -208,7 +208,13 @@ def test_wrapper_is_lazy_readonly_and_reads_current_payload_each_time() -> None:
 
 @pytest.mark.parametrize("many",[False,True])
 @pytest.mark.parametrize("itemize",[False,True])
-@pytest.mark.parametrize(("payload","literal"),[(None,"'null'"),([7,8],"'[7,8]'"),(float("nan"),"'null'")])
+@pytest.mark.parametrize(("payload", "literal"), [
+    (None, "'null'"),
+    (True, "'true'"),
+    (False, "'false'"),
+    ([7, 8], "'[7,8]'"),
+    (float("nan"), "'null'"),
+])
 def test_json_wrapper_is_one_text_parameter_for_all_root_flags(payload: object,literal: str,many: bool,itemize: bool) -> None:
     wrapped=JSON(payload)
     assert _sqlaero._escape_projection(wrapped,many=many,itemize=itemize)==literal
