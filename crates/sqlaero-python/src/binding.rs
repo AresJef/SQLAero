@@ -3,7 +3,7 @@
 use crate::errors;
 use crate::input::control::Checkpoint;
 use crate::input::custom_escape::{self, Conversions};
-#[cfg(any(Py_3_15, all(Py_3_14, not(Py_GIL_DISABLED))))]
+#[cfg(any(Py_3_15, all(Py_3_13, not(Py_GIL_DISABLED))))]
 use crate::input::integer;
 #[cfg(not(Py_GIL_DISABLED))]
 use crate::input::numpy::half_to_f64;
@@ -13,7 +13,7 @@ use crate::input::sink::ParameterSink;
 use crate::input::source::{self, CellWriter, FragmentRole, PreparedSource, Shape};
 use crate::input::{ScalarTypes, check, is_sql_structure};
 use pyo3::prelude::*;
-#[cfg(any(Py_3_15, all(Py_3_14, not(Py_GIL_DISABLED))))]
+#[cfg(any(Py_3_15, all(Py_3_13, not(Py_GIL_DISABLED))))]
 use pyo3::types::PyList;
 use pyo3::types::{PyString, PyTuple};
 use smallvec::{SmallVec, smallvec};
@@ -1796,7 +1796,7 @@ impl<'r, 'py> Row<'r, 'py> {
                 }
             } else if let Some(sequence) = sequence.as_ref().filter(|_| !self.itemize) {
                 visit
-                    .sequence::<{ cfg!(any(Py_3_15, all(Py_3_14, not(Py_GIL_DISABLED)))) }>(
+                    .sequence::<{ cfg!(any(Py_3_15, all(Py_3_13, not(Py_GIL_DISABLED)))) }>(
                         sequence.sequence(),
                         output,
                         None,
@@ -2290,7 +2290,7 @@ impl Visit<'_> {
             // the original length observation after the opening write.
             match sequence {
                 // Other interpreter builds retain the shared loop.
-                #[cfg(any(Py_3_15, all(Py_3_14, not(Py_GIL_DISABLED))))]
+                #[cfg(any(Py_3_15, all(Py_3_13, not(Py_GIL_DISABLED))))]
                 Sequence::List(value) if WHOLE_PARAMETER => self.whole_list_items(value, output),
                 Sequence::List(value) => {
                     self.sequence_items(py, value.len(), output, |visit, index, output| {
@@ -2321,7 +2321,7 @@ impl Visit<'_> {
 
     /// A whole parameter retains the list as its single source. Keep this
     /// specialization out of the recursively used sequence visitor.
-    #[cfg(any(Py_3_15, all(Py_3_14, not(Py_GIL_DISABLED))))]
+    #[cfg(any(Py_3_15, all(Py_3_13, not(Py_GIL_DISABLED))))]
     #[inline(never)]
     fn whole_list_items(
         &mut self,
