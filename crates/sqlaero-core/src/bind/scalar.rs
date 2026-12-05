@@ -32,11 +32,18 @@ pub fn integer<T: number::Integer>(
     value: T,
     limit: usize,
 ) -> Result<(), WireError> {
-    append(
-        output,
-        number::IntegerBuffer::new().format(value).as_bytes(),
-        limit,
-    )
+    let mut buffer = number::IntegerBuffer::new();
+    let digits = buffer.format(value).as_bytes();
+    reserve(output, digits.len(), limit)?;
+    // Fixed-width writes avoid a variable-length copy for short literals.
+    match *digits {
+        [a] => output.push(a),
+        [a, b] => output.extend_from_slice(&[a, b]),
+        [a, b, c] => output.extend_from_slice(&[a, b, c]),
+        [a, b, c, d] => output.extend_from_slice(&[a, b, c, d]),
+        _ => output.extend_from_slice(digits),
+    }
+    Ok(())
 }
 
 /// Write a large exact integer, rejecting more than 65 decimal digits before
