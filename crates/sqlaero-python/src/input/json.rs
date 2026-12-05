@@ -17,7 +17,7 @@ use pyo3::class::{PyTraverseError, PyVisit};
 use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 #[cfg(not(Py_GIL_DISABLED))]
-use pyo3::types::{PyBool, PyBoolMethods};
+use pyo3::types::{PyBool, PyBoolMethods, PyDict};
 use pyo3::types::{PyBytes, PyFloat, PyFloatMethods, PyInt};
 use sqlaero_core::bind::Context;
 use sqlaero_core::json::{Error, Options};
@@ -324,6 +324,20 @@ impl<D: Destination + ?Sized> Serialize<'_, D> {
             self.writer.array_start()
         }
         .map_err(|error| failure(py, error))?;
+        #[cfg(not(Py_GIL_DISABLED))]
+        if kind == Kind::Dict
+            && let Ok(dict) = value.cast_exact::<PyDict>()
+            && dict.is_empty()
+            // A pre-check can run a Python signal handler. Read the size at
+            // the original acquisition boundary before committing to empty.
+            && super::control::callback(py, self.budget, || Ok(dict.is_empty()))?
+        {
+            self.writer
+                .object_end()
+                .map_err(|error| failure(py, error))?;
+            self.active.pop();
+            return Ok(());
+        }
         let projection = if object || kind == Kind::Items {
             Projection::Entries
         } else {
