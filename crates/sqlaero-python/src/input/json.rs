@@ -16,6 +16,8 @@ use output::Output;
 use pyo3::class::{PyTraverseError, PyVisit};
 use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
+#[cfg(all(Py_3_15, not(Py_GIL_DISABLED)))]
+use pyo3::types::PyList;
 #[cfg(not(Py_GIL_DISABLED))]
 use pyo3::types::{PyBool, PyBoolMethods, PyDict};
 use pyo3::types::{PyBytes, PyFloat, PyFloatMethods, PyInt};
@@ -172,7 +174,7 @@ impl<D: Destination + ?Sized> Serialize<'_, D> {
             ));
         }
         if let Some(kind) = super::sequence::kind(value, self.types) {
-            return self.container(value, kind, path);
+            return self.container::<false>(value, kind, path);
         }
         // Reject active source identity before any provider preparation or
         // required protocol, just as on the common MySQL input boundary.
@@ -299,7 +301,12 @@ impl<D: Destination + ?Sized> Serialize<'_, D> {
         ))
     }
 
-    fn container(&mut self, value: &Bound<'_, PyAny>, kind: Kind, path: &Path<'_>) -> PyResult<()> {
+    fn container<const COMPACT_ROOT: bool>(
+        &mut self,
+        value: &Bound<'_, PyAny>,
+        kind: Kind,
+        path: &Path<'_>,
+    ) -> PyResult<()> {
         let py = value.py();
         let identity = value.as_ptr() as usize;
         if super::transparent::contains(py, &self.active, identity, self.budget)? {
@@ -348,8 +355,19 @@ impl<D: Destination + ?Sized> Serialize<'_, D> {
             .sequences
             .prepare(value, kind, projection, self.budget)?;
         let length = sequence.len();
+        #[cfg(all(Py_3_15, not(Py_GIL_DISABLED)))]
+        let start = if COMPACT_ROOT
+            && length >= 32
+            && let super::sequence::Sequence::List(list) = &sequence
+        {
+            self.compact_list_prefix(list, length, path)?
+        } else {
+            0
+        };
+        #[cfg(not(all(Py_3_15, not(Py_GIL_DISABLED))))]
+        let start = 0;
         let mut object_keys = object.then(|| (keys::Names::new(length), RandomState::new()));
-        for index in 0..length {
+        for index in start..length {
             let entry = path.child(if object {
                 Coordinate::Key(index)
             } else {
@@ -413,6 +431,46 @@ impl<D: Destination + ?Sized> Serialize<'_, D> {
         .map_err(|error| failure(py, error))?;
         self.active.pop();
         Ok(())
+    }
+
+    /// Write compact integers from live, owned list slots. The first other
+    /// value uses the general writer, and the caller resumes after that slot.
+    #[cfg(all(Py_3_15, not(Py_GIL_DISABLED)))]
+    #[inline(never)]
+    fn compact_list_prefix(
+        &mut self,
+        list: &Bound<'_, pyo3::types::PyList>,
+        length: usize,
+        path: &Path<'_>,
+    ) -> PyResult<usize> {
+        let py = list.py();
+        for index in 0..length {
+            let entry = path.child(Coordinate::Index(index));
+            let result = (|| {
+                if index.is_multiple_of(256) {
+                    super::checkpoint(py, self.budget)?;
+                }
+                let (value, compact) = integer::compact_list_item(list, index)?;
+                if let Some(number) = compact {
+                    self.writer
+                        .write(ScalarRef::Signed(number), &self.options)
+                        .map_err(|error| failure(py, error))?;
+                    Ok(true)
+                } else {
+                    self.value_at(&value, &entry)?;
+                    Ok(false)
+                }
+            })();
+            match result {
+                Ok(true) => (),
+                Ok(false) => return Ok(index + 1),
+                Err(error) => {
+                    self.locate(py, &error, &entry);
+                    return Err(error);
+                }
+            }
+        }
+        Ok(length)
     }
 
     fn integer(&mut self, source: &Bound<'_, PyInt>) -> PyResult<()> {
@@ -514,7 +572,23 @@ fn serialize_into<'a, D: Destination + ?Sized>(
         nodes: 0,
     };
     let root = Path::root("data");
-    state.value_at(value, &root)?;
+    #[cfg(all(Py_3_15, not(Py_GIL_DISABLED)))]
+    let compact_root = value.cast_exact::<PyList>().is_ok_and(|list| {
+        list.len() >= 32
+            && integer::compact_list_item(list, 0).is_ok_and(|(_, number)| number.is_some())
+    });
+    #[cfg(not(all(Py_3_15, not(Py_GIL_DISABLED))))]
+    let compact_root = false;
+    if compact_root {
+        // The probe only selects traversal. The container reads live slots
+        // after the normal checkpoints and records the same error locations.
+        if let Err(error) = state.container::<true>(value, Kind::List, &root) {
+            state.locate(py, &error, &root);
+            return Err(error);
+        }
+    } else {
+        state.value_at(value, &root)?;
+    }
     if let Err(error) = super::checkpoint(py, budget) {
         state.locate(py, &error, &root);
         return Err(error);

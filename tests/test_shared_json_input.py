@@ -42,6 +42,26 @@ def test_minimal_public_json_values(value: object, expected: bytes) -> None:
     assert type(actual) is bytes and actual == expected
 
 
+def test_json_list_uses_live_slots_after_writing_compact_integers() -> None:
+    from datetime import datetime, timedelta, tzinfo
+
+    source: list[object] = []
+    calls: list[str] = []
+
+    class ClearingZone(tzinfo):
+        def utcoffset(self, dt: datetime | None) -> timedelta:
+            calls.append("offset")
+            source.clear()
+            return timedelta(0)
+
+    source.extend([1, datetime(2024, 1, 1, tzinfo=ClearingZone())])
+    source.extend([7] * 32)
+    with pytest.raises(IndexError) as caught:
+        json_dumps(source)
+    assert calls == ["offset"]
+    assert "while serializing JSON at data[2]" in "\n".join(caught.value.__notes__)
+
+
 @pytest.mark.parametrize("digits", [21, 65, 66, 1000, 6000])
 @pytest.mark.parametrize("negative", [False, True])
 def test_json_integer_precision_has_no_sql_or_python_string_limit(digits: int, negative: bool) -> None:
