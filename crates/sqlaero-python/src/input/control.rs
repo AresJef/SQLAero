@@ -15,6 +15,11 @@ use std::cell::Cell;
 pub(crate) trait Checkpoint {
     fn checkpoint(&self, py: Python<'_>) -> PyResult<()>;
 
+    #[cfg(all(Py_3_15, Py_GIL_DISABLED))]
+    fn as_control(&self) -> Option<&Control<'_>> {
+        None
+    }
+
     /// Legacy single-value callers remain safe without an aggregate view.
     fn bytes(&self, py: Python<'_>, _amount: usize) -> PyResult<()> {
         self.checkpoint(py)
@@ -63,9 +68,23 @@ impl<'a> Control<'a> {
             bytes: Cell::new(0),
         }
     }
+
+    #[cfg(all(Py_3_15, Py_GIL_DISABLED))]
+    pub(crate) fn callback<T>(
+        &self,
+        py: Python<'_>,
+        invoke: impl FnOnce() -> PyResult<T>,
+    ) -> PyResult<T> {
+        checked_callback(|| self.checkpoint(py), invoke)
+    }
 }
 
 impl Checkpoint for Control<'_> {
+    #[cfg(all(Py_3_15, Py_GIL_DISABLED))]
+    fn as_control(&self) -> Option<&Control<'_>> {
+        Some(self)
+    }
+
     fn checkpoint(&self, py: Python<'_>) -> PyResult<()> {
         self.bytes.set(0);
         match self.parent {
@@ -113,12 +132,19 @@ pub(crate) fn callback<T>(
     control: Option<&dyn Checkpoint>,
     invoke: impl FnOnce() -> PyResult<T>,
 ) -> PyResult<T> {
+    checked_callback(|| super::checkpoint(py, control), invoke)
+}
+
+fn checked_callback<T>(
+    mut checkpoint: impl FnMut() -> PyResult<()>,
+    invoke: impl FnOnce() -> PyResult<T>,
+) -> PyResult<T> {
     // An earlier owner's release can itself run Python finalizers after its
     // last explicit protocol returned. Never enter a later protocol relying on
     // that older success check. Ordinary scalar reads do not use this helper.
-    super::checkpoint(py, control)?;
+    checkpoint()?;
     let value = invoke()?;
-    super::checkpoint(py, control)?;
+    checkpoint()?;
     Ok(value)
 }
 

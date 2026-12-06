@@ -2262,11 +2262,20 @@ impl Visit<'_> {
             self.path.push(index);
         }
         self.enter(py, items.identity())?;
+        #[cfg(all(Py_3_15, Py_GIL_DISABLED))]
+        let control = {
+            let budget = self.budget;
+            budget.as_control()
+        };
         let result = (|| {
             writer::append(output, b"(", self.context.limit)
                 .map_err(|error| errors::wire(py, error))?;
             self.sequence_items(py, items.len(), output, |visit, index, output| {
-                let value = items.next_owned_value(visit.budget).inspect_err(|_| {
+                #[cfg(all(Py_3_15, Py_GIL_DISABLED))]
+                let next = items.next_owned_value(visit.budget, control);
+                #[cfg(not(all(Py_3_15, Py_GIL_DISABLED)))]
+                let next = items.next_owned_value(visit.budget);
+                let value = next.inspect_err(|_| {
                     visit.path.push(index);
                 })?;
                 visit.value(value, output, Some(index))
