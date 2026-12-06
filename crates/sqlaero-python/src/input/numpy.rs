@@ -247,6 +247,7 @@ impl NumpyArrayApi {
         let actual = dtype.get_type();
         self.schemas
             .bind(dtype.py())
+            .as_slice()
             .iter()
             .any(|typ| typ.is(&actual))
     }
