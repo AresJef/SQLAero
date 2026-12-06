@@ -2302,7 +2302,12 @@ impl Visit<'_> {
             match sequence {
                 // Other interpreter builds retain the shared loop.
                 #[cfg(any(Py_3_15, all(Py_3_13, not(Py_GIL_DISABLED))))]
-                Sequence::List(value) if WHOLE_PARAMETER => self.whole_list_items(value, output),
+                Sequence::List(value)
+                    if WHOLE_PARAMETER
+                        || cfg!(all(Py_3_13, not(Py_3_14), not(Py_GIL_DISABLED))) =>
+                {
+                    self.whole_list_items(value, output)
+                }
                 Sequence::List(value) => {
                     self.sequence_items(py, value.len(), output, |visit, index, output| {
                         let item = value.get_item(index).inspect_err(|_| {
@@ -2330,8 +2335,8 @@ impl Visit<'_> {
         result
     }
 
-    /// A whole parameter retains the list as its single source. Keep this
-    /// specialization out of the recursively used sequence visitor.
+    /// Write an entire list with an owning read of each live slot. The caller
+    /// retains the list and selects which traversal paths use this reader.
     #[cfg(any(Py_3_15, all(Py_3_13, not(Py_GIL_DISABLED))))]
     #[inline(never)]
     fn whole_list_items(
