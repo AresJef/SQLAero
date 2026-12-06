@@ -348,8 +348,18 @@ impl<D: Destination + ?Sized> Serialize<'_, D> {
             .sequences
             .prepare(value, kind, projection, self.budget)?;
         let length = sequence.len();
+        #[cfg(all(Py_3_15, not(Py_GIL_DISABLED)))]
+        let start = match &sequence {
+            // Longer lists amortize entering and leaving the compact traversal.
+            super::sequence::Sequence::List(list) if length >= 32 => {
+                self.compact_list_prefix(list, length, path)?
+            }
+            _ => 0,
+        };
+        #[cfg(not(all(Py_3_15, not(Py_GIL_DISABLED))))]
+        let start = 0;
         let mut object_keys = object.then(|| (keys::Names::new(length), RandomState::new()));
-        for index in 0..length {
+        for index in start..length {
             let entry = path.child(if object {
                 Coordinate::Key(index)
             } else {
@@ -413,6 +423,46 @@ impl<D: Destination + ?Sized> Serialize<'_, D> {
         .map_err(|error| failure(py, error))?;
         self.active.pop();
         Ok(())
+    }
+
+    /// Write compact integers from live, owned list slots. The first other
+    /// value uses the general writer, and the caller resumes after that slot.
+    #[cfg(all(Py_3_15, not(Py_GIL_DISABLED)))]
+    #[inline(never)]
+    fn compact_list_prefix(
+        &mut self,
+        list: &Bound<'_, pyo3::types::PyList>,
+        length: usize,
+        path: &Path<'_>,
+    ) -> PyResult<usize> {
+        let py = list.py();
+        for index in 0..length {
+            let entry = path.child(Coordinate::Index(index));
+            let result = (|| {
+                if index.is_multiple_of(256) {
+                    super::checkpoint(py, self.budget)?;
+                }
+                let (value, compact) = integer::compact_list_item(list, index)?;
+                if let Some(number) = compact {
+                    self.writer
+                        .write(ScalarRef::Signed(number), &self.options)
+                        .map_err(|error| failure(py, error))?;
+                    Ok(true)
+                } else {
+                    self.value_at(&value, &entry)?;
+                    Ok(false)
+                }
+            })();
+            match result {
+                Ok(true) => (),
+                Ok(false) => return Ok(index + 1),
+                Err(error) => {
+                    self.locate(py, &error, &entry);
+                    return Err(error);
+                }
+            }
+        }
+        Ok(length)
     }
 
     fn integer(&mut self, source: &Bound<'_, PyInt>) -> PyResult<()> {
