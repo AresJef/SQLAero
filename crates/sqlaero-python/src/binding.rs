@@ -1,7 +1,7 @@
 //! Incremental input-row adaptation and native positional request assembly.
 
 use crate::errors;
-use crate::input::control::Checkpoint;
+use crate::input::control::{Checkpoint, VisitBudget};
 use crate::input::custom_escape::{self, Conversions};
 #[cfg(any(Py_3_15, all(Py_3_13, not(Py_GIL_DISABLED))))]
 use crate::input::integer;
@@ -1942,7 +1942,7 @@ struct Visit<'a> {
     // Copy only the native policy, so one SQL position can refine its temporal
     // precondition without mutating session facts or another position.
     context: Context,
-    budget: &'a dyn Checkpoint,
+    budget: &'a VisitBudget<'a>,
     // Common shallow ancestry stays inline. This is an allocation hint, not
     // the nesting limit: deeper valid paths spill with checked reservation.
     active: SmallVec<[usize; 4]>,

@@ -1,7 +1,7 @@
 //! Canonical container facts and bounded forward acquisition at one boundary.
 
 use super::ScalarTypes;
-use super::control::{Checkpoint, callback};
+use super::control::{Checkpoint, VisitBudget, callback};
 use crate::errors;
 use pyo3::exceptions::{PyIndexError, PyOverflowError, PyRuntimeError};
 use pyo3::prelude::*;
@@ -361,11 +361,11 @@ impl<'py> IterSequence<'py> {
     /// Batch sources keep the general path for a retained rollover value.
     pub(crate) fn next_owned_value(
         &mut self,
-        budget: &dyn Checkpoint,
+        budget: &VisitBudget<'_>,
     ) -> PyResult<&Bound<'py, PyAny>> {
         let py = self.owner.py();
         let state = self.state.get_mut();
-        callback(py, Some(budget), || {
+        let acquire = || {
             let iterator = state.iterator.as_mut().ok_or_else(|| {
                 errors::builtin_message::<PyRuntimeError>(
                     py,
@@ -388,7 +388,11 @@ impl<'py> IterSequence<'py> {
             // value and its source until after this state transition.
             drop(state.current.replace(next));
             Ok(())
-        })?;
+        };
+        #[cfg(all(Py_3_15, Py_GIL_DISABLED))]
+        budget.callback(py, acquire)?;
+        #[cfg(not(all(Py_3_15, Py_GIL_DISABLED)))]
+        callback(py, Some(budget), acquire)?;
         state.current.as_ref().ok_or_else(|| {
             errors::builtin_message::<PyIndexError>(py, "current container item is unavailable")
         })

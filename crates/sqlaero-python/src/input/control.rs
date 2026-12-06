@@ -36,6 +36,11 @@ pub(crate) struct Control<'a> {
     bytes: Cell<usize>,
 }
 
+#[cfg(all(Py_3_15, Py_GIL_DISABLED))]
+pub(crate) type VisitBudget<'a> = Control<'a>;
+#[cfg(not(all(Py_3_15, Py_GIL_DISABLED)))]
+pub(crate) type VisitBudget<'a> = dyn Checkpoint + 'a;
+
 impl<'a> Control<'a> {
     pub(crate) fn new(budget: &'a IoBudget, validate: &'a dyn Fn() -> PyResult<()>) -> Self {
         Self {
@@ -62,6 +67,15 @@ impl<'a> Control<'a> {
             validate: None,
             bytes: Cell::new(0),
         }
+    }
+
+    #[cfg(all(Py_3_15, Py_GIL_DISABLED))]
+    pub(crate) fn callback<T>(
+        &self,
+        py: Python<'_>,
+        invoke: impl FnOnce() -> PyResult<T>,
+    ) -> PyResult<T> {
+        checked_callback(|| self.checkpoint(py), invoke)
     }
 }
 
@@ -113,12 +127,19 @@ pub(crate) fn callback<T>(
     control: Option<&dyn Checkpoint>,
     invoke: impl FnOnce() -> PyResult<T>,
 ) -> PyResult<T> {
+    checked_callback(|| super::checkpoint(py, control), invoke)
+}
+
+fn checked_callback<T>(
+    mut checkpoint: impl FnMut() -> PyResult<()>,
+    invoke: impl FnOnce() -> PyResult<T>,
+) -> PyResult<T> {
     // An earlier owner's release can itself run Python finalizers after its
     // last explicit protocol returned. Never enter a later protocol relying on
     // that older success check. Ordinary scalar reads do not use this helper.
-    super::checkpoint(py, control)?;
+    checkpoint()?;
     let value = invoke()?;
-    super::checkpoint(py, control)?;
+    checkpoint()?;
     Ok(value)
 }
 
