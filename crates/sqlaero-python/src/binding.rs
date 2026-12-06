@@ -2302,7 +2302,13 @@ impl Visit<'_> {
             match sequence {
                 // Other interpreter builds retain the shared loop.
                 #[cfg(any(Py_3_15, all(Py_3_13, not(Py_GIL_DISABLED))))]
-                Sequence::List(value) if WHOLE_PARAMETER => self.whole_list_items(value, output),
+                Sequence::List(value) if WHOLE_PARAMETER => {
+                    self.whole_list_items::<false>(value, output)
+                }
+                #[cfg(all(Py_3_13, not(Py_3_14), not(Py_GIL_DISABLED)))]
+                Sequence::List(value) if !value.is_exact_instance_of::<PyList>() => {
+                    self.whole_list_items::<true>(value, output)
+                }
                 Sequence::List(value) => {
                     self.sequence_items(py, value.len(), output, |visit, index, output| {
                         let item = value.get_item(index).inspect_err(|_| {
@@ -2330,21 +2336,28 @@ impl Visit<'_> {
         result
     }
 
-    /// A whole parameter retains the list as its single source. Keep this
-    /// specialization out of the recursively used sequence visitor.
+    /// Read each live list slot with an owning reference. A shared subclass
+    /// traversal can return to the general getter on its first other value.
     #[cfg(any(Py_3_15, all(Py_3_13, not(Py_GIL_DISABLED))))]
     #[inline(never)]
-    fn whole_list_items(
+    fn whole_list_items<const FALL_BACK_ON_MISS: bool>(
         &mut self,
         value: &Bound<'_, PyList>,
         output: &mut Vec<u8>,
     ) -> PyResult<()> {
         let py = value.py();
+        let mut compact = true;
         self.sequence_items(py, value.len(), output, |visit, index, output| {
-            let (item, number) = integer::compact_list_item(value, index).inspect_err(|_| {
+            let item = if FALL_BACK_ON_MISS && !compact {
+                value.get_item(index).map(|item| (item, None))
+            } else {
+                integer::compact_list_item(value, index)
+            };
+            let (item, number) = item.inspect_err(|_| {
                 visit.path.push(index);
             })?;
             let Some(number) = number else {
+                compact = false;
                 return visit.value(&item, output, Some(index));
             };
             if let Err(error) = visit.checkpoint(py, 1) {

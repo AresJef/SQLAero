@@ -405,3 +405,25 @@ def test_recursive_list_shrink_keeps_the_checked_getter_failure_location() -> No
     assert "while binding args[0][1]; current request was not sent" in "\n".join(
         getattr(caught.value, "__notes__", [])
     )
+
+
+def test_list_subclass_uses_live_slots_after_leaving_compact_integers() -> None:
+    class ListSubclass(list[object]):
+        pass
+
+    source = ListSubclass()
+    calls: list[str] = []
+
+    class ClearingZone(tzinfo):
+        def utcoffset(self, dt: datetime | None) -> timedelta:
+            calls.append("offset")
+            source.clear()
+            return timedelta(0)
+
+    source.extend([1, datetime(2024, 1, 1, tzinfo=ClearingZone()), 7])
+    with pytest.raises(IndexError) as caught:
+        _sqlaero._bind_sql("SELECT %s", (source,))
+    assert calls == ["offset"]
+    assert "while binding args[0][2]; current request was not sent" in "\n".join(
+        getattr(caught.value, "__notes__", [])
+    )
