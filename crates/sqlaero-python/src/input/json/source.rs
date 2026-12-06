@@ -114,8 +114,8 @@ impl<D: Destination + ?Sized> Target for Cell<'_, '_, '_, D> {
         match child {
             Some(index) => self
                 .state
-                .value_at(value, &self.path.child(Coordinate::Index(index))),
-            None => self.state.value_at(value, self.path),
+                .value_at::<false>(value, &self.path.child(Coordinate::Index(index))),
+            None => self.state.value_at::<false>(value, self.path),
         }
     }
     fn text(&mut self, value: &Bound<'_, PyString>, budget: &dyn Checkpoint) -> PyResult<()> {

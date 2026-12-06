@@ -16,6 +16,8 @@ use output::Output;
 use pyo3::class::{PyTraverseError, PyVisit};
 use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
+#[cfg(all(Py_3_15, not(Py_GIL_DISABLED)))]
+use pyo3::types::PyList;
 #[cfg(not(Py_GIL_DISABLED))]
 use pyo3::types::{PyBool, PyBoolMethods, PyDict};
 use pyo3::types::{PyBytes, PyFloat, PyFloatMethods, PyInt};
@@ -124,15 +126,23 @@ impl<D: Destination + ?Sized> Serialize<'_, D> {
         }
     }
 
-    fn value_at(&mut self, value: &Bound<'_, PyAny>, path: &Path<'_>) -> PyResult<()> {
-        let result = self.value(value, path);
+    fn value_at<const ROOT: bool>(
+        &mut self,
+        value: &Bound<'_, PyAny>,
+        path: &Path<'_>,
+    ) -> PyResult<()> {
+        let result = self.value::<ROOT>(value, path);
         if let Err(error) = &result {
             self.locate(value.py(), error, path);
         }
         result
     }
 
-    fn value(&mut self, value: &Bound<'_, PyAny>, path: &Path<'_>) -> PyResult<()> {
+    fn value<const ROOT: bool>(
+        &mut self,
+        value: &Bound<'_, PyAny>,
+        path: &Path<'_>,
+    ) -> PyResult<()> {
         let py = value.py();
         if let Some(source) = primitive::read(value)? {
             return match source {
@@ -172,7 +182,18 @@ impl<D: Destination + ?Sized> Serialize<'_, D> {
             ));
         }
         if let Some(kind) = super::sequence::kind(value, self.types) {
-            return self.container(value, kind, path);
+            #[cfg(all(Py_3_15, not(Py_GIL_DISABLED)))]
+            if ROOT
+                && kind == Kind::List
+                && let Ok(list) = value.cast_exact::<PyList>()
+                && list.len() >= 32
+                && integer::compact_list_item(list, 0).is_ok_and(|(_, number)| number.is_some())
+            {
+                // The probe only selects traversal. The container rereads
+                // live slots after the regular checks, including slot zero.
+                return self.container::<true>(value, kind, path);
+            }
+            return self.container::<false>(value, kind, path);
         }
         // Reject active source identity before any provider preparation or
         // required protocol, just as on the common MySQL input boundary.
@@ -288,7 +309,7 @@ impl<D: Destination + ?Sized> Serialize<'_, D> {
                 self.active.truncate(previous);
                 return Err(error);
             }
-            let result = self.value_at(source.payload(), path);
+            let result = self.value_at::<false>(source.payload(), path);
             self.active.truncate(previous);
             return result;
         }
@@ -299,7 +320,12 @@ impl<D: Destination + ?Sized> Serialize<'_, D> {
         ))
     }
 
-    fn container(&mut self, value: &Bound<'_, PyAny>, kind: Kind, path: &Path<'_>) -> PyResult<()> {
+    fn container<const COMPACT_ROOT: bool>(
+        &mut self,
+        value: &Bound<'_, PyAny>,
+        kind: Kind,
+        path: &Path<'_>,
+    ) -> PyResult<()> {
         let py = value.py();
         let identity = value.as_ptr() as usize;
         if super::transparent::contains(py, &self.active, identity, self.budget)? {
@@ -348,8 +374,19 @@ impl<D: Destination + ?Sized> Serialize<'_, D> {
             .sequences
             .prepare(value, kind, projection, self.budget)?;
         let length = sequence.len();
+        #[cfg(all(Py_3_15, not(Py_GIL_DISABLED)))]
+        let start = if COMPACT_ROOT
+            && length >= 32
+            && let super::sequence::Sequence::List(list) = &sequence
+        {
+            self.compact_list_prefix(list, length, path)?
+        } else {
+            0
+        };
+        #[cfg(not(all(Py_3_15, not(Py_GIL_DISABLED))))]
+        let start = 0;
         let mut object_keys = object.then(|| (keys::Names::new(length), RandomState::new()));
-        for index in 0..length {
+        for index in start..length {
             let entry = path.child(if object {
                 Coordinate::Key(index)
             } else {
@@ -392,11 +429,11 @@ impl<D: Destination + ?Sized> Serialize<'_, D> {
                         name: &key.value,
                         ordinal: index,
                     });
-                    self.value_at(&source_value, &child)?;
+                    self.value_at::<false>(&source_value, &child)?;
                     // Children retain their own names during recursive writes.
                     key_slot.keep(py, key)?;
                 } else {
-                    self.value_at(&current, &entry)?;
+                    self.value_at::<false>(&current, &entry)?;
                 }
                 Ok(())
             })();
@@ -413,6 +450,46 @@ impl<D: Destination + ?Sized> Serialize<'_, D> {
         .map_err(|error| failure(py, error))?;
         self.active.pop();
         Ok(())
+    }
+
+    /// Write compact integers from live, owned list slots. The first other
+    /// value uses the general writer, and the caller resumes after that slot.
+    #[cfg(all(Py_3_15, not(Py_GIL_DISABLED)))]
+    #[inline(never)]
+    fn compact_list_prefix(
+        &mut self,
+        list: &Bound<'_, pyo3::types::PyList>,
+        length: usize,
+        path: &Path<'_>,
+    ) -> PyResult<usize> {
+        let py = list.py();
+        for index in 0..length {
+            let entry = path.child(Coordinate::Index(index));
+            let result = (|| {
+                if index.is_multiple_of(256) {
+                    super::checkpoint(py, self.budget)?;
+                }
+                let (value, compact) = integer::compact_list_item(list, index)?;
+                if let Some(number) = compact {
+                    self.writer
+                        .write(ScalarRef::Signed(number), &self.options)
+                        .map_err(|error| failure(py, error))?;
+                    Ok(true)
+                } else {
+                    self.value_at::<false>(&value, &entry)?;
+                    Ok(false)
+                }
+            })();
+            match result {
+                Ok(true) => (),
+                Ok(false) => return Ok(index + 1),
+                Err(error) => {
+                    self.locate(py, &error, &entry);
+                    return Err(error);
+                }
+            }
+        }
+        Ok(length)
     }
 
     fn integer(&mut self, source: &Bound<'_, PyInt>) -> PyResult<()> {
@@ -467,7 +544,7 @@ impl<D: Destination + ?Sized> Serialize<'_, D> {
                 ordinal: index,
             });
             let value = super::standard::struct_field(source, index)?;
-            self.value_at(&value, &child)?;
+            self.value_at::<false>(&value, &child)?;
         }
         self.writer
             .object_end()
@@ -514,7 +591,7 @@ fn serialize_into<'a, D: Destination + ?Sized>(
         nodes: 0,
     };
     let root = Path::root("data");
-    state.value_at(value, &root)?;
+    state.value_at::<{ cfg!(all(Py_3_15, not(Py_GIL_DISABLED))) }>(value, &root)?;
     if let Err(error) = super::checkpoint(py, budget) {
         state.locate(py, &error, &root);
         return Err(error);
