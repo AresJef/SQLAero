@@ -93,7 +93,9 @@ pub(crate) struct NumpyArrayApi {
     record_array: Py<PyAny>,
     array_view: Py<PyAny>,
     boolean: Canonical,
+    #[cfg(all(Py_GIL_DISABLED, Py_3_15))]
     dtype_kind_key: Py<PyString>,
+    #[cfg(all(Py_GIL_DISABLED, Py_3_15))]
     dtype_native_key: Py<PyString>,
 }
 
@@ -181,7 +183,9 @@ impl NumpyArrayApi {
             record_array,
             array_view,
             boolean,
+            #[cfg(all(Py_GIL_DISABLED, Py_3_15))]
             dtype_kind_key: PyString::from_bytes(py, b"kind")?.unbind(),
+            #[cfg(all(Py_GIL_DISABLED, Py_3_15))]
             dtype_native_key: PyString::from_bytes(py, b"isnative")?.unbind(),
         })
     }
@@ -202,7 +206,9 @@ impl NumpyArrayApi {
             record_array: self.record_array.clone_ref(py),
             array_view: self.array_view.clone_ref(py),
             boolean: self.boolean.clone_ref(py),
+            #[cfg(all(Py_GIL_DISABLED, Py_3_15))]
             dtype_kind_key: self.dtype_kind_key.clone_ref(py),
+            #[cfg(all(Py_GIL_DISABLED, Py_3_15))]
             dtype_native_key: self.dtype_native_key.clone_ref(py),
         }
     }
