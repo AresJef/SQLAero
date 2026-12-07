@@ -157,8 +157,10 @@ impl Prepared {
         )?;
         // Avoid a thread-state round trip for small, already-owned text templates.
         const ATTACHED_TEXT_LIMIT: usize = 128;
-        let scan_attached = cfg!(all(Py_3_13, not(Py_3_15), not(Py_GIL_DISABLED)))
-            && mode == PlanMode::Text
+        let scan_attached = cfg!(any(
+            all(Py_3_13, not(Py_3_15), not(Py_GIL_DISABLED)),
+            all(Py_3_15, Py_GIL_DISABLED)
+        )) && mode == PlanMode::Text
             && encoded.len() <= ATTACHED_TEXT_LIMIT;
         let mut compiler = if mode == PlanMode::PreparedNative {
             Compiler::for_prepared(encoded, context.codec, context.no_backslash_escapes, ansi)
