@@ -4,6 +4,8 @@ use crate::errors;
 use crate::input::attribute::{GetSet, receiver_view};
 use crate::input::cell::{Schema, Target};
 use crate::input::control::{self, Checkpoint};
+#[cfg(not(Py_GIL_DISABLED))]
+use crate::input::numpy::MaskedWordReader;
 use crate::input::sequence::NativeIntegers;
 use crate::input::source::{Child, PreparedSource, Selected, Shape};
 use crate::input::{
@@ -752,6 +754,17 @@ impl<'py> PreparedSource<'py> for PandasSource<'py> {
             _ => None,
         }
     }
+
+    #[cfg(not(Py_GIL_DISABLED))]
+    fn native_masked_float32(&mut self) -> Option<MaskedWordReader<'_, 'py, 4>> {
+        match (self.shape, self.columns.as_mut_slice()) {
+            (Shape::Vector { .. }, [Column::Masked(source)]) => source
+                .data
+                .native_masked_float32(&mut source.mask, &source.state),
+            _ => None,
+        }
+    }
+
     fn prepare_field_names(&mut self, budget: &dyn Checkpoint) -> PyResult<bool> {
         let Shape::Table { columns, .. } = self.shape else {
             return Ok(false);

@@ -9,6 +9,8 @@
 
 use super::allocation::{Allocation, Export};
 use super::{Kind, NumpyArrayApi, NumpyScalar, half_to_f64};
+#[cfg(not(Py_GIL_DISABLED))]
+use super::{MaskReader, MaskState, MaskedWordReader};
 use crate::errors;
 use crate::input::attribute::GetSet;
 use crate::input::buffer::Canonical;
@@ -1503,6 +1505,24 @@ impl VectorReader<'_, '_, 8> {
     ) -> PyResult<ScalarRef<'static>> {
         let ticks = i64::from_ne_bytes(self.read(index, budget)?);
         self.0.temporal_fact(ticks, budget)
+    }
+}
+
+#[cfg(not(Py_GIL_DISABLED))]
+impl<'py> NumpySource<'py> {
+    pub(crate) fn native_masked_float32<'source>(
+        &'source mut self,
+        mask: &'source mut MaskReader<'py>,
+        state: &'source MaskState<'py>,
+    ) -> Option<MaskedWordReader<'source, 'py, 4>> {
+        match (self.kind, self.shape) {
+            (ArrayKind::Scalar(Kind::F32), Shape::Vector { length })
+                if !self.swap && length >= RAW_BLOCK_MINIMUM =>
+            {
+                Some(MaskedWordReader::new(VectorReader(self), mask, state))
+            }
+            _ => None,
+        }
     }
 }
 

@@ -7,7 +7,7 @@ use crate::input::custom_escape::{self, Conversions};
 use crate::input::integer;
 #[cfg(not(Py_GIL_DISABLED))]
 use crate::input::numpy::half_to_f64;
-use crate::input::numpy::{Masked64Reader, NativeTextVector, VectorReader};
+use crate::input::numpy::{MaskedWordReader, NativeTextVector, VectorReader};
 use crate::input::sequence::{IterSequence, NativeIntegers, RangeSource, Sequence};
 use crate::input::sink::ParameterSink;
 use crate::input::source::{self, CellWriter, FragmentRole, PreparedSource, Shape};
@@ -2514,7 +2514,7 @@ impl Visit<'_> {
                                 scalar::integer(output, i64::from_ne_bytes(word), limit)
                             },
                         ),
-                        NativeTextVector::MaskedSigned64(reader) => self.native_masked64_items(
+                        NativeTextVector::MaskedSigned64(reader) => self.native_masked_items(
                             py,
                             reader,
                             length,
@@ -2523,7 +2523,7 @@ impl Visit<'_> {
                                 scalar::integer(output, i64::from_ne_bytes(word), limit)
                             },
                         ),
-                        NativeTextVector::MaskedUnsigned64(reader) => self.native_masked64_items(
+                        NativeTextVector::MaskedUnsigned64(reader) => self.native_masked_items(
                             py,
                             reader,
                             length,
@@ -2532,7 +2532,7 @@ impl Visit<'_> {
                                 scalar::integer(output, u64::from_ne_bytes(word), limit)
                             },
                         ),
-                        NativeTextVector::MaskedFloat64(reader) => self.native_masked64_items(
+                        NativeTextVector::MaskedFloat64(reader) => self.native_masked_items(
                             py,
                             reader,
                             length,
@@ -2582,6 +2582,18 @@ impl Visit<'_> {
                             },
                         ),
                     };
+                }
+                #[cfg(not(Py_GIL_DISABLED))]
+                if let Some(reader) = source.native_masked_float32() {
+                    return self.native_masked_items(
+                        py,
+                        reader,
+                        length,
+                        output,
+                        |output, word, limit| {
+                            scalar::float(output, f64::from(f32::from_ne_bytes(word)), limit)
+                        },
+                    );
                 }
                 self.native_vector_cells(py, source, length, output)
             }
@@ -2688,13 +2700,13 @@ impl Visit<'_> {
     }
 
     #[inline(never)]
-    fn native_masked64_items(
+    fn native_masked_items<const WIDTH: usize>(
         &mut self,
         py: Python<'_>,
-        mut reader: Masked64Reader<'_, '_>,
+        mut reader: MaskedWordReader<'_, '_, WIDTH>,
         length: usize,
         output: &mut Vec<u8>,
-        write: impl Fn(&mut Vec<u8>, [u8; 8], usize) -> Result<(), WireError>,
+        write: impl Fn(&mut Vec<u8>, [u8; WIDTH], usize) -> Result<(), WireError>,
     ) -> PyResult<()> {
         self.sequence_items(py, length, output, |visit, index, output| {
             visit.push_index(py, index)?;

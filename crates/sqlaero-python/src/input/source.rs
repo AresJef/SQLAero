@@ -393,6 +393,12 @@ pub(crate) trait PreparedSource<'py> {
     fn native_signed64_table(&mut self) -> Option<super::numpy::Signed64TableReader<'_, 'py>> {
         None
     }
+
+    /// Select a qualified nullable Float32 vector for SQL text emission.
+    #[cfg(not(Py_GIL_DISABLED))]
+    fn native_masked_float32(&mut self) -> Option<super::numpy::MaskedWordReader<'_, 'py, 4>> {
+        None
+    }
 }
 
 /// Keep text statically specialized while sharing actual cell acquisition.
