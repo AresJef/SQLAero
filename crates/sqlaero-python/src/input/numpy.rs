@@ -11,6 +11,7 @@ use pyo3::exceptions::{PyBufferError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyInt, PyModule, PyString, PyTuple, PyType};
 use std::ffi::CStr;
+use std::sync::Arc;
 
 use sqlaero_transcode::temporal::{TimeKind, TimeUnit};
 
@@ -83,7 +84,7 @@ pub(crate) struct NumpyArrayApi {
     dtype: super::attribute::GetSet,
     base: super::attribute::GetSet,
     flags: super::attribute::GetSet,
-    schemas: Py<PyTuple>,
+    schemas: Arc<[Py<PyType>]>,
     masked: Py<PyType>,
     datetime_data: Py<PyAny>,
     item: pyo3::ffi::binaryfunc,
@@ -142,14 +143,16 @@ impl NumpyArrayApi {
         for (canonical, _) in numeric {
             let args = crate::output::tuple_from_ready(py, [canonical.typ(py).clone().into_any()])?;
             let value = super::control::callback(py, budget, || constructor.call1(args))?;
-            schemas.push(value.get_type().into_any().unbind());
+            schemas.push(value.get_type().unbind());
         }
         for name in [c"str_", c"bytes_", c"object_", c"void"] {
             let typ = exact_type(module, name, budget)?;
             let args = crate::output::tuple_from_ready(py, [typ.into_bound(py).into_any()])?;
             let value = super::control::callback(py, budget, || constructor.call1(args))?;
-            schemas.push(value.get_type().into_any().unbind());
+            schemas.push(value.get_type().unbind());
         }
+        // Retain the canonical type owners and order their stable identities once.
+        schemas.sort_unstable_by_key(|typ| typ.as_ptr().addr());
         // SAFETY: this retained immutable native ndarray type owns the public
         // mapping subscript slot. Its exact signature is binaryfunc.
         let item = unsafe {
@@ -169,7 +172,7 @@ impl NumpyArrayApi {
             dtype,
             base,
             flags,
-            schemas: crate::output::tuple_from_ready_vec(py, schemas)?.unbind(),
+            schemas: schemas.into(),
             masked,
             datetime_data: datetime_data.clone().unbind(),
             item,
@@ -188,7 +191,7 @@ impl NumpyArrayApi {
             dtype: self.dtype.clone_ref(py),
             base: self.base.clone_ref(py),
             flags: self.flags.clone_ref(py),
-            schemas: self.schemas.clone_ref(py),
+            schemas: Arc::clone(&self.schemas),
             masked: self.masked.clone_ref(py),
             datetime_data: self.datetime_data.clone_ref(py),
             item: self.item,
@@ -244,11 +247,9 @@ impl NumpyArrayApi {
     }
 
     fn supports_dtype(&self, dtype: &Bound<'_, PyAny>) -> bool {
-        let actual = dtype.get_type();
         self.schemas
-            .bind(dtype.py())
-            .iter()
-            .any(|typ| typ.is(&actual))
+            .binary_search_by_key(&dtype.get_type_ptr().addr(), |typ| typ.as_ptr().addr())
+            .is_ok()
     }
 }
 
