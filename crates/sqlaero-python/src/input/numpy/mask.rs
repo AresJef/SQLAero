@@ -150,16 +150,18 @@ impl<'py> Reader<'py> {
     }
 }
 
-/// An already qualified native 64-bit vector and its original live mask.
-pub(crate) struct Masked64Reader<'source, 'py> {
-    data: VectorReader<'source, 'py, 8>,
+/// An already qualified native word vector and its original live mask.
+pub(crate) struct MaskedWordReader<'source, 'py, const WIDTH: usize> {
+    data: VectorReader<'source, 'py, WIDTH>,
     mask: &'source mut Reader<'py>,
     state: &'source State<'py>,
 }
 
-impl<'source, 'py> Masked64Reader<'source, 'py> {
+pub(crate) type Masked64Reader<'source, 'py> = MaskedWordReader<'source, 'py, 8>;
+
+impl<'source, 'py, const WIDTH: usize> MaskedWordReader<'source, 'py, WIDTH> {
     pub(crate) fn new(
-        data: VectorReader<'source, 'py, 8>,
+        data: VectorReader<'source, 'py, WIDTH>,
         mask: &'source mut Reader<'py>,
         state: &'source State<'py>,
     ) -> Self {
@@ -171,7 +173,7 @@ impl<'source, 'py> Masked64Reader<'source, 'py> {
         row: usize,
         budget: &dyn Checkpoint,
         checkpoint_value: impl FnOnce() -> PyResult<()>,
-    ) -> PyResult<Option<[u8; 8]>> {
+    ) -> PyResult<Option<[u8; WIDTH]>> {
         if self.mask.checked_vector_missing(self.state, row, budget)? {
             self.data.validate_layout(budget)?;
             return Ok(None);

@@ -8,7 +8,9 @@
 //! Weak references guard normal resize, not arbitrary external NumPy/C writers.
 
 use super::allocation::{Allocation, Export};
-use super::{Kind, NumpyArrayApi, NumpyScalar, half_to_f64};
+use super::{
+    Kind, MaskReader, MaskState, MaskedWordReader, NumpyArrayApi, NumpyScalar, half_to_f64,
+};
 use crate::errors;
 use crate::input::attribute::GetSet;
 use crate::input::buffer::Canonical;
@@ -1461,6 +1463,8 @@ pub(crate) enum NativeTextVector<'source, 'py> {
     MaskedSigned64(super::Masked64Reader<'source, 'py>),
     MaskedUnsigned64(super::Masked64Reader<'source, 'py>),
     MaskedFloat64(super::Masked64Reader<'source, 'py>),
+    #[cfg(not(Py_GIL_DISABLED))]
+    MaskedFloat32(MaskedWordReader<'source, 'py, 4>),
     Unsigned32(VectorReader<'source, 'py, 4>),
     Unsigned64(VectorReader<'source, 'py, 8>),
     DateTime(VectorReader<'source, 'py, 8>),
@@ -1506,6 +1510,42 @@ impl VectorReader<'_, '_, 8> {
     }
 }
 
+impl<'py> NumpySource<'py> {
+    fn supports_native_text_vector(&self) -> bool {
+        !self.swap && matches!(self.shape, Shape::Vector { length } if length >= RAW_BLOCK_MINIMUM)
+    }
+
+    pub(crate) fn native_masked_text_vector<'source>(
+        &'source mut self,
+        mask: &'source mut MaskReader<'py>,
+        state: &'source MaskState<'py>,
+    ) -> Option<NativeTextVector<'source, 'py>> {
+        if !self.supports_native_text_vector() {
+            return None;
+        }
+        Some(match self.kind {
+            ArrayKind::Scalar(Kind::I64) => NativeTextVector::MaskedSigned64(
+                MaskedWordReader::new(VectorReader(self), mask, state),
+            ),
+            ArrayKind::Scalar(Kind::U64) => NativeTextVector::MaskedUnsigned64(
+                MaskedWordReader::new(VectorReader(self), mask, state),
+            ),
+            ArrayKind::Scalar(Kind::F64) => NativeTextVector::MaskedFloat64(MaskedWordReader::new(
+                VectorReader(self),
+                mask,
+                state,
+            )),
+            #[cfg(not(Py_GIL_DISABLED))]
+            ArrayKind::Scalar(Kind::F32) => NativeTextVector::MaskedFloat32(MaskedWordReader::new(
+                VectorReader(self),
+                mask,
+                state,
+            )),
+            _ => return None,
+        })
+    }
+}
+
 impl<'py> PreparedSource<'py> for NumpySource<'py> {
     fn owner(&self) -> &Bound<'py, PyAny> {
         &self.owner
@@ -1516,9 +1556,7 @@ impl<'py> PreparedSource<'py> for NumpySource<'py> {
     }
 
     fn native_text_vector(&mut self) -> Option<NativeTextVector<'_, 'py>> {
-        if self.swap
-            || !matches!(self.shape, Shape::Vector { length } if length >= RAW_BLOCK_MINIMUM)
-        {
+        if !self.supports_native_text_vector() {
             return None;
         }
         match self.kind {
