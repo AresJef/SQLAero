@@ -572,6 +572,29 @@ impl<'py> NumpySource<'py> {
         Ok(self.cell_bytes(row, column, budget)?[0] != 0)
     }
 
+    /// Consume a qualified byte-backed Boolean with the usual cell checkpoint.
+    #[cfg(all(Py_GIL_DISABLED, Py_3_15))]
+    pub(crate) fn try_consume_boolean_vector_cell(
+        &mut self,
+        row: usize,
+        target: &mut dyn Target,
+        budget: &dyn Checkpoint,
+    ) -> PyResult<bool> {
+        if !self.is_boolean()
+            || !matches!(self.shape, Shape::Vector { length } if length >= RAW_BLOCK_MINIMUM && row < length)
+        {
+            return Ok(false);
+        }
+        let py = self.owner.py();
+        target.checkpoint(py, 1)?;
+        let value = match self.copied_bool_index(row) {
+            Some(value) => value,
+            None => self.bool_cell(row, 0, budget)?,
+        };
+        target.scalar(py, ScalarRef::Boolean(value))?;
+        Ok(true)
+    }
+
     /// Finite unit facts are prepared once, after actual NaT recognition. The
     /// protocol cannot conceal a retired operation or a changed source layout.
     fn finite_temporal(&mut self, budget: &dyn Checkpoint) -> PyResult<(TimeUnit, u64, TimeKind)> {

@@ -1290,10 +1290,16 @@ impl Masked<'_> {
     ) -> PyResult<()> {
         if self.mask.checked_vector_missing(&self.state, row, budget)? {
             self.data.validate_layout(budget)?;
-            target.scalar(self.data.owner().py(), ValueRef::Null)
-        } else {
-            self.data.consume_cell(row, 0, target, budget)
+            return target.scalar(self.data.owner().py(), ValueRef::Null);
         }
+        #[cfg(all(Py_GIL_DISABLED, Py_3_15))]
+        if self
+            .data
+            .try_consume_boolean_vector_cell(row, target, budget)?
+        {
+            return Ok(());
+        }
+        self.data.consume_cell(row, 0, target, budget)
     }
 }
 
