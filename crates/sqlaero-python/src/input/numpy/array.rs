@@ -445,7 +445,13 @@ impl<'py> NumpySource<'py> {
             }
         };
         #[cfg(all(Py_GIL_DISABLED, Py_3_15))]
-        let tag = dtype.getattr(api.dtype_kind_key.bind(py))?;
+        let reuse_dtype_names = elements == Some(1);
+        #[cfg(all(Py_GIL_DISABLED, Py_3_15))]
+        let tag = if reuse_dtype_names {
+            dtype.getattr(api.dtype_kind_key.bind(py))?
+        } else {
+            errors::attribute(&dtype, c"kind")?
+        };
         #[cfg(not(all(Py_GIL_DISABLED, Py_3_15)))]
         let tag = errors::attribute(&dtype, c"kind")?;
         let tag = tag.extract::<&str>()?;
@@ -453,10 +459,14 @@ impl<'py> NumpySource<'py> {
         // A structural layout never reads numeric payload bytes. Its leaf
         // readers prepare their own byte order; do not rescan a compound dtype.
         #[cfg(all(Py_GIL_DISABLED, Py_3_15))]
-        let native_order = record
-            || dtype
-                .getattr(api.dtype_native_key.bind(py))?
-                .extract::<bool>()?;
+        let native_order = record || {
+            let order = if reuse_dtype_names {
+                dtype.getattr(api.dtype_native_key.bind(py))?
+            } else {
+                errors::attribute(&dtype, c"isnative")?
+            };
+            order.extract::<bool>()?
+        };
         #[cfg(not(all(Py_GIL_DISABLED, Py_3_15)))]
         let native_order = record || errors::attribute(&dtype, c"isnative")?.extract::<bool>()?;
         let temporal_reader = matches!(kind, ArrayKind::Scalar(Kind::DateTime | Kind::Duration))
