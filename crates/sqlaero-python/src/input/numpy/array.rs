@@ -444,12 +444,15 @@ impl<'py> NumpySource<'py> {
                 }
             }
         };
-        let tag = errors::attribute(&dtype, c"kind")?;
+        let tag = dtype.getattr(api.dtype_kind_key.bind(py))?;
         let tag = tag.extract::<&str>()?;
         let kind = dtype_kind(py, tag, width, record)?;
         // A structural layout never reads numeric payload bytes. Its leaf
         // readers prepare their own byte order; do not rescan a compound dtype.
-        let native_order = record || errors::attribute(&dtype, c"isnative")?.extract::<bool>()?;
+        let native_order = record
+            || dtype
+                .getattr(api.dtype_native_key.bind(py))?
+                .extract::<bool>()?;
         let temporal_reader = matches!(kind, ArrayKind::Scalar(Kind::DateTime | Kind::Duration))
             .then(|| api.datetime_data.clone_ref(py));
         Ok(Self {
