@@ -38,6 +38,9 @@ mod prepared_display;
 #[cfg(test)]
 mod prepared_native_tests;
 
+/// Bound the callback-free text scanning done while the interpreter is attached.
+pub(crate) const ATTACHED_TEXT_LIMIT: usize = 128;
+
 fn tensor_error(py: Python<'_>) -> PyErr {
     errors::builtin_message::<pyo3::exceptions::PyValueError>(
         py,
@@ -156,7 +159,6 @@ impl Prepared {
             Some(budget),
         )?;
         // Avoid a thread-state round trip for small, already-owned text templates.
-        const ATTACHED_TEXT_LIMIT: usize = 128;
         let scan_attached = cfg!(not(Py_GIL_DISABLED))
             && mode == PlanMode::Text
             && encoded.len() <= ATTACHED_TEXT_LIMIT;

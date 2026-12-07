@@ -8,7 +8,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyString;
 use sqlaero_core::bind::{
     Context,
-    template::{Compiler, SpliceBoundary},
+    template::{Compiler, SpliceBoundary, Template},
     writer,
 };
 use sqlaero_core::error::ClientErrorCode;
@@ -222,16 +222,9 @@ pub(crate) fn write(
         false,
         Some(budget),
     )?;
-    let mut compiler = Compiler::for_fragment(fragment, context);
-    let verified = loop {
-        let step = py
-            .detach(|| compiler.advance())
-            .map_err(|error| crate::binding::template_error(py, error))?;
-        super::check(py, budget)?;
-        if let Some(verified) = step {
-            break verified;
-        }
-    };
+    let length = fragment.len();
+    let compiler = Compiler::for_fragment(fragment, context);
+    let verified = verify_text(py, compiler, length, budget)?;
     let scalar = verified.fragment_is_scalar();
     for chunk in verified.into_source().chunks(super::WORK_BYTES) {
         super::check(py, budget)?;
@@ -270,15 +263,29 @@ pub(crate) fn verify_splices(
     let Some(boundaries) = boundaries else {
         return Ok(output);
     };
-    let mut compiler = Compiler::for_spliced_query(output, boundaries, context)
+    let length = output.len();
+    let compiler = Compiler::for_spliced_query(output, boundaries, context)
         .map_err(|error| errors::wire(py, error))?;
+    Ok(verify_text(py, compiler, length, budget)?.into_source())
+}
+
+fn verify_text(
+    py: Python<'_>,
+    mut compiler: Compiler,
+    length: usize,
+    budget: &dyn Checkpoint,
+) -> PyResult<Template> {
+    let scan_attached = cfg!(not(Py_GIL_DISABLED)) && length <= crate::binding::ATTACHED_TEXT_LIMIT;
     loop {
-        let step = py
-            .detach(|| compiler.advance())
-            .map_err(|error| crate::binding::template_error(py, error))?;
+        let step = if scan_attached {
+            compiler.advance()
+        } else {
+            py.detach(|| compiler.advance())
+        }
+        .map_err(|error| crate::binding::template_error(py, error))?;
         super::check(py, budget)?;
         if let Some(verified) = step {
-            return Ok(verified.into_source());
+            return Ok(verified);
         }
     }
 }
