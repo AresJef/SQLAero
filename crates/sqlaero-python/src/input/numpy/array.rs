@@ -444,8 +444,11 @@ impl<'py> NumpySource<'py> {
                 }
             }
         };
-        // Name reuse is limited to the small sources below the raw block threshold.
-        let reuse_names = elements.is_some_and(|length| length < RAW_BLOCK_MINIMUM);
+        // Reuse names across source sizes on free-threaded 3.15. On
+        // GIL-enabled 3.14, reuse them only below the raw block threshold.
+        let reuse_names = cfg!(all(Py_GIL_DISABLED, Py_3_15))
+            || (cfg!(all(not(Py_GIL_DISABLED), Py_3_14, not(Py_3_15)))
+                && elements.is_some_and(|length| length < RAW_BLOCK_MINIMUM));
         let tag = if reuse_names {
             dtype.getattr(api.dtype_kind_key.bind(py))?
         } else {
