@@ -2313,7 +2313,10 @@ impl Visit<'_> {
                 Sequence::List(value) if WHOLE_PARAMETER => {
                     self.whole_list_items::<false>(value, output)
                 }
-                #[cfg(all(Py_3_13, not(Py_3_14), not(Py_GIL_DISABLED)))]
+                #[cfg(any(
+                    all(Py_3_13, not(Py_3_14), not(Py_GIL_DISABLED)),
+                    all(Py_3_14, not(Py_3_15), Py_GIL_DISABLED)
+                ))]
                 Sequence::List(value) if !value.is_exact_instance_of::<PyList>() => {
                     self.whole_list_items::<true>(value, output)
                 }
