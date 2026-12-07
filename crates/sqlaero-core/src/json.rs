@@ -414,12 +414,19 @@ impl Writer {
             .into_iter()
             .chain(rest.iter().copied().map_while(Self::ascii_escape));
         for escape in escapes {
-            if used + escape.len() > buffer.len() {
+            let bytes = escape.as_bytes();
+            if used + bytes.len() > buffer.len() {
                 self.append_ascii_escapes(&buffer[..used])?;
                 used = 0;
             }
-            let end = used + escape.len();
-            buffer[used..end].copy_from_slice(escape.as_bytes());
+            let end = used + bytes.len();
+            let destination = &mut buffer[used..end];
+            // Expose both JSON escape widths so the compiler can inline their copies.
+            match bytes.len() {
+                2 => destination.copy_from_slice(&bytes[..2]),
+                6 => destination.copy_from_slice(&bytes[..6]),
+                _ => destination.copy_from_slice(bytes),
+            }
             used = end;
             consumed += 1;
         }
