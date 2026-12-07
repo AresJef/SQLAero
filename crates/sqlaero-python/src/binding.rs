@@ -2309,7 +2309,7 @@ impl Visit<'_> {
             // the original length observation after the opening write.
             match sequence {
                 // Other interpreter builds retain the shared loop.
-                #[cfg(any(Py_3_15, all(Py_3_13, not(Py_GIL_DISABLED))))]
+                #[cfg(any(Py_3_14, all(Py_3_13, not(Py_GIL_DISABLED))))]
                 Sequence::List(value) if WHOLE_PARAMETER => {
                     self.whole_list_items::<false>(value, output)
                 }
@@ -2346,7 +2346,7 @@ impl Visit<'_> {
 
     /// Read each live list slot with an owning reference. A shared subclass
     /// traversal can return to the general getter on its first other value.
-    #[cfg(any(Py_3_15, all(Py_3_13, not(Py_GIL_DISABLED))))]
+    #[cfg(any(Py_3_14, all(Py_3_13, not(Py_GIL_DISABLED))))]
     #[inline(never)]
     fn whole_list_items<const FALL_BACK_ON_MISS: bool>(
         &mut self,

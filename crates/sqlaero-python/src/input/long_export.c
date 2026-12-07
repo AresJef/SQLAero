@@ -29,7 +29,7 @@ int64_t sqlaero_long_as_i64(PyObject *source, int *overflow)
     return (int64_t)PyLong_AsLongLongAndOverflow(source, overflow);
 }
 
-#if PY_VERSION_HEX >= 0x030F0000 || (PY_VERSION_HEX >= 0x030D0000 && !defined(Py_GIL_DISABLED))
+#if PY_VERSION_HEX >= 0x030E0000 || (PY_VERSION_HEX >= 0x030D0000 && !defined(Py_GIL_DISABLED))
 static int read_compact_long(PyObject *source, int64_t *output)
 {
 #if defined(PyUnstable_Long_IsCompact) && defined(PyUnstable_Long_CompactValue)
@@ -53,17 +53,24 @@ int sqlaero_long_compact_i64(PyObject *source, int64_t *output)
 #else
 PyObject *sqlaero_list_compact_item(PyObject *source, Py_ssize_t index, int64_t *output, int *compact)
 {
+#if defined(Py_GIL_DISABLED)
+    PyObject *item = PyList_GetItemRef(source, index);
+    if (item == NULL) {
+        return NULL;
+    }
+#else
     /* The caller holds the GIL and a real list. No Python code runs between
        the live bounds check, the read and the new owning reference. */
     if (index < 0 || index >= PyList_GET_SIZE(source)) {
         return PyList_GetItemRef(source, index);
     }
     PyObject *item = Py_NewRef(PyList_GET_ITEM(source, index));
+#endif
     *compact = PyLong_CheckExact(item) && read_compact_long(item, output);
     return item;
 }
 
-#if PY_VERSION_HEX >= 0x030E0000
+#if PY_VERSION_HEX >= 0x030E0000 && !defined(Py_GIL_DISABLED)
 int sqlaero_struct_time_compact_parts(PyObject *source, int64_t output[6])
 {
     /* The attached owner is a real tuple. These slots are immutable, and
