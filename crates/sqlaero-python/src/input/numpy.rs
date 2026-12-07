@@ -84,8 +84,6 @@ pub(crate) struct NumpyArrayApi {
     base: super::attribute::GetSet,
     flags: super::attribute::GetSet,
     schemas: Py<PyTuple>,
-    dtype_kind_key: Py<PyString>,
-    dtype_native_key: Py<PyString>,
     masked: Py<PyType>,
     datetime_data: Py<PyAny>,
     item: pyo3::ffi::binaryfunc,
@@ -95,6 +93,8 @@ pub(crate) struct NumpyArrayApi {
     record_array: Py<PyAny>,
     array_view: Py<PyAny>,
     boolean: Canonical,
+    dtype_kind_key: Py<PyString>,
+    dtype_native_key: Py<PyString>,
 }
 
 impl NumpyArrayApi {
@@ -172,8 +172,6 @@ impl NumpyArrayApi {
             base,
             flags,
             schemas: crate::output::tuple_from_ready_vec(py, schemas)?.unbind(),
-            dtype_kind_key: PyString::from_bytes(py, b"kind")?.unbind(),
-            dtype_native_key: PyString::from_bytes(py, b"isnative")?.unbind(),
             masked,
             datetime_data: datetime_data.clone().unbind(),
             item,
@@ -183,6 +181,8 @@ impl NumpyArrayApi {
             record_array,
             array_view,
             boolean,
+            dtype_kind_key: PyString::from_bytes(py, b"kind")?.unbind(),
+            dtype_native_key: PyString::from_bytes(py, b"isnative")?.unbind(),
         })
     }
 
@@ -193,8 +193,6 @@ impl NumpyArrayApi {
             base: self.base.clone_ref(py),
             flags: self.flags.clone_ref(py),
             schemas: self.schemas.clone_ref(py),
-            dtype_kind_key: self.dtype_kind_key.clone_ref(py),
-            dtype_native_key: self.dtype_native_key.clone_ref(py),
             masked: self.masked.clone_ref(py),
             datetime_data: self.datetime_data.clone_ref(py),
             item: self.item,
@@ -204,6 +202,8 @@ impl NumpyArrayApi {
             record_array: self.record_array.clone_ref(py),
             array_view: self.array_view.clone_ref(py),
             boolean: self.boolean.clone_ref(py),
+            dtype_kind_key: self.dtype_kind_key.clone_ref(py),
+            dtype_native_key: self.dtype_native_key.clone_ref(py),
         }
     }
 
