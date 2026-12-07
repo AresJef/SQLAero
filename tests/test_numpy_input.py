@@ -444,6 +444,16 @@ def test_numpy_datetime_vector_preserves_nat_and_strided_block_values() -> None:
     assert _sqlaero._encode_value(values).to_bytes() == b"(" + b",".join(fragments) + b")"
 
 
+def test_numpy_unaligned_reverse_float32_keeps_order_across_blocks() -> None:
+    storage = bytearray(2052 * 4 + 1)
+    source = np.frombuffer(storage, dtype=np.float32, offset=1)
+    source[:] = np.arange(source.size, dtype=np.float32) / 4
+    values = source[1:-1][::-1]
+    assert not values.flags.aligned
+    encoder = _sqlaero._prepare_encoder()
+    assert encoder.encode(values).to_bytes() == encoder.encode(values.copy()).to_bytes()
+
+
 @pytest.mark.parametrize("dtype", ["i8", "S8", "U2", object])
 def test_numpy_out_of_allocation_strides_are_rejected_before_element_read(dtype: object) -> None:
     root = np.zeros(1, dtype=dtype)
@@ -452,9 +462,14 @@ def test_numpy_out_of_allocation_strides_are_rejected_before_element_read(dtype:
         _sqlaero._encode_value(invalid)
 
 
-def test_numpy_negative_stride_cannot_walk_before_the_real_allocation() -> None:
-    root = np.arange(3, dtype=np.int64)
-    invalid = np.lib.stride_tricks.as_strided(root[1:2], shape=(3,), strides=(-8,))
+@pytest.mark.parametrize(("dtype", "start", "length"), [("i8", 1, 3), ("f4", 1025, 1300)])
+def test_numpy_negative_stride_cannot_walk_before_the_real_allocation(
+    dtype: str, start: int, length: int,
+) -> None:
+    root = np.arange(start + 2, dtype=dtype)
+    invalid = np.lib.stride_tricks.as_strided(
+        root[start:start + 1], shape=(length,), strides=(-root.itemsize,),
+    )
     with pytest.raises(BufferError, match="physical allocation"):
         _sqlaero._encode_value(invalid)
 

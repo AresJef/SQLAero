@@ -1017,7 +1017,7 @@ impl<'py> NumpySource<'py> {
         let mut copied = 0;
         if let Some(offset) = first {
             // A full positive contiguous span needs only one range proof and
-            // one native copy. Other layouts retain per-coordinate proofs.
+            // one native copy.
             // SAFETY: offset came from this actual root and names one item.
             let pointer = unsafe { view.root.raw.buf.cast::<u8>().add(offset) };
             if view.contiguous() && view.root.contains(pointer, length) {
@@ -1025,6 +1025,26 @@ impl<'py> NumpySource<'py> {
                 // finished before exports were acquired. The destination is
                 // unique spare storage for exactly length initialized bytes.
                 unsafe { std::ptr::copy_nonoverlapping(pointer, block.bytes.as_mut_ptr(), length) };
+                copied = length;
+            } else if view.dimensions == 1
+                && columns == 1
+                && self.width == 4
+                && view.strides[0] == -4
+                && count != 0
+                && let Some(last) = view.offset(start + count - 1, 0)
+                && offset.checked_sub(last) == Some(length - 4)
+            {
+                let source = pointer.cast::<[u8; 4]>();
+                let destination = block.bytes.as_mut_ptr().cast::<[u8; 4]>();
+                for index in 0..count {
+                    // SAFETY: both ends belong to the same physical root and
+                    // the stride covers its proven span without gaps. Byte
+                    // arrays require no alignment beyond that of the view.
+                    // The reserved destination has room for all count words.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(source.sub(index), destination.add(index), 1)
+                    };
+                }
                 copied = length;
             } else {
                 for index in start..start + count {
