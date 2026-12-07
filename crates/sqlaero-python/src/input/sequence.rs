@@ -379,7 +379,15 @@ impl<'py> IterSequence<'py> {
                 )
             })?;
             let next = if matches!(self.mode, IteratorMode::ItemValue) {
-                observed.cast::<PyTuple>()?.get_item(1)?
+                let pair = observed.cast::<PyTuple>()?;
+                #[cfg(all(Py_3_15, Py_GIL_DISABLED))]
+                let value = match pair.as_slice().get(1) {
+                    Some(value) => value.clone(),
+                    None => pair.get_item(1)?,
+                };
+                #[cfg(not(all(Py_3_15, Py_GIL_DISABLED)))]
+                let value = pair.get_item(1)?;
+                value
             } else {
                 observed
             };
