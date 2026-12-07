@@ -155,6 +155,11 @@ impl Prepared {
             false,
             Some(budget),
         )?;
+        // Avoid a thread-state round trip for small, already-owned text templates.
+        const ATTACHED_TEXT_LIMIT: usize = 128;
+        let scan_attached = cfg!(not(Py_GIL_DISABLED))
+            && mode == PlanMode::Text
+            && encoded.len() <= ATTACHED_TEXT_LIMIT;
         let mut compiler = if mode == PlanMode::PreparedNative {
             Compiler::for_prepared(encoded, context.codec, context.no_backslash_escapes, ansi)
         } else if mode == PlanMode::PreparedDisplay {
@@ -170,9 +175,12 @@ impl Prepared {
             Compiler::new(encoded, context.codec, context.no_backslash_escapes, ansi)
         };
         let mut template = loop {
-            let step = py
-                .detach(|| compiler.advance())
-                .map_err(|error| template_error(py, error))?;
+            let step = if scan_attached {
+                compiler.advance()
+            } else {
+                py.detach(|| compiler.advance())
+            }
+            .map_err(|error| template_error(py, error))?;
             check(py, budget)?;
             if let Some(template) = step {
                 break template;
