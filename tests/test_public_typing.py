@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 
 import sqlaero
-from sqlaero import Connection, Cursor
+from sqlaero import Connection, Cursor, sqlfunc, sqltype
 
 
 def test_public_stub_modules_export_the_same_native_identities() -> None:
@@ -137,6 +137,66 @@ def rejected(cursor: Cursor) -> None:
     assert result.returncode == 1 and len(errors) == 3, result.stdout + result.stderr
     assert all(Path(entry["file"]).name == "negative.py" for entry in errors), result.stdout
     assert {entry["range"]["start"]["line"] for entry in errors} == {3, 4, 5}
+
+
+def test_installed_json_value_returning_matches_the_runtime_targets(tmp_path: Path) -> None:
+    descriptors = {
+        "FLOAT": "FLOAT(10)",
+        "DOUBLE": "DOUBLE()",
+        "DECIMAL": "DECIMAL(10, 2)",
+        "SIGNED": "SIGNED()",
+        "UNSIGNED": "UNSIGNED()",
+        "DATE": "DATE()",
+        "TIME": "TIME(6)",
+        "DATETIME": "DATETIME(6)",
+        "YEAR": "YEAR()",
+        "CHAR": "CHAR(5)",
+    }
+    targets = [*descriptors, *descriptors.values(), "JSON"]
+    positive = [
+        "from sqlaero import sqlfunc, sqltype",
+        'sqlfunc.JSON_VALUE("{}", "$.price", on_empty=("default", None))',
+        'sqlfunc.JSON_VALUE("{}", "$.price", returning=None)',
+        *(f'sqlfunc.JSON_VALUE("{{}}", "$.price", returning=sqltype.{target})' for target in targets),
+        'sqlfunc.CAST("POINT(1 2)", sqltype.POINT)',
+        'sqlfunc.CONVERT("text", sqltype.BINARY)',
+    ]
+    negative = [
+        "from sqlaero import sqlfunc, sqltype",
+        'sqlfunc.JSON_VALUE("{}", "$.price", returning=sqltype.POINT)',
+        'sqlfunc.JSON_VALUE("{}", "$.price", returning=sqltype.BINARY(4))',
+        'sqlfunc.JSON_VALUE("{}", "$.price", returning=sqltype.JSON({}))',
+        'sqlfunc.JSON_VALUE("{}", 3)',
+    ]
+    for name, lines in (("positive.py", positive), ("negative.py", negative)):
+        (tmp_path / name).write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    configuration = tmp_path / "pyrightconfig.json"
+    configuration.write_text(json.dumps({
+        "include": ["positive.py", "negative.py"], "typeCheckingMode": "strict",
+        "pythonVersion": f"{sys.version_info.major}.{sys.version_info.minor}",
+        "extraPaths": [str(Path(sqlaero.__file__).parent.parent)],
+    }), encoding="utf-8")
+    result = subprocess.run(
+        ["pyright", "--outputjson", "--pythonpath", sys.executable, "--project", str(configuration)],
+        text=True, capture_output=True, timeout=30, check=False,
+    )
+    report: dict[str, Any] = json.loads(result.stdout)
+    diagnostics = report["generalDiagnostics"]
+    assert result.returncode == 1 and len(diagnostics) == len(negative) - 1, result.stdout + result.stderr
+    assert all(Path(entry["file"]).name == "negative.py" and entry["severity"] == "error"
+               and entry["rule"] == "reportArgumentType" for entry in diagnostics), result.stdout
+    assert {entry["range"]["start"]["line"] for entry in diagnostics} == set(range(1, len(negative)))
+
+    for target in (sqltype.FLOAT, sqltype.DOUBLE, sqltype.DECIMAL(10, 2), sqltype.SIGNED,
+                   sqltype.UNSIGNED, sqltype.DATE, sqltype.TIME(6), sqltype.DATETIME(6),
+                   sqltype.YEAR, sqltype.CHAR(5), sqltype.JSON):
+        assert type(sqlfunc.JSON_VALUE("{}", "$.price", returning=target)) is sqlfunc.JSON_VALUE
+    for target in (sqltype.POINT, sqltype.BINARY(4), sqltype.JSON({})):
+        with pytest.raises((ValueError, TypeError), match="JSON_VALUE RETURNING|JSON"):
+            sqlfunc.JSON_VALUE("{}", "$.price", returning=target)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        sqlfunc.JSON_VALUE("{}", 3)  # type: ignore[arg-type]
 
 
 def test_decode_and_close_docs_explain_both_values_and_deadline_boundaries() -> None:

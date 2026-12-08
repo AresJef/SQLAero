@@ -125,3 +125,35 @@ def test_json_value_empty_error_and_exact_money(connection: Connection) -> None:
             with pytest.raises(SQLAeroError) as caught:
                 cursor.execute("SELECT %s", invalid)
             assert caught.value.is_server_error
+
+
+@requires_mysql
+@pytest.mark.parametrize(("policy", "clause", "expected"), (
+    pytest.param("null", "NULL", None, id="null"),
+    pytest.param(("default", None), "NULL", None, id="default-none"),
+    pytest.param(("default", 0), "DEFAULT 0", 0, id="default-zero"),
+))
+def test_json_value_null_and_zero_policies(
+    connection: Connection,
+    policy: Literal["null"] | tuple[Literal["default"], int | None],
+    clause: str,
+    expected: int | None,
+) -> None:
+    missing = sqlfunc.JSON_VALUE(
+        "{}", "$.price", returning=sqltype.SIGNED, on_empty=policy, on_error="error",
+    )
+    invalid = sqlfunc.JSON_VALUE(
+        '{"price":"unavailable"}', "$.price", returning=sqltype.SIGNED, on_empty="error", on_error=policy,
+    )
+    with connection.cursor() as cursor:
+        assert str(cursor.mogrify("SELECT %s", missing)).endswith(
+            f" RETURNING SIGNED {clause} ON EMPTY ERROR ON ERROR)"
+        )
+        assert str(cursor.mogrify("SELECT %s", invalid)).endswith(
+            f" RETURNING SIGNED ERROR ON EMPTY {clause} ON ERROR)"
+        )
+        cursor.execute("SELECT %s,%s", (missing, invalid))
+        row = cursor.fetchone()
+        assert row == (expected, expected)
+        if expected == 0:
+            assert row is not None and all(type(value) is int for value in row)

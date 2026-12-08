@@ -1,5 +1,6 @@
 """Verify supported aggregate and window function bodies on both MySQL servers."""
 
+from collections.abc import Callable
 from datetime import datetime
 from inspect import signature
 
@@ -7,6 +8,7 @@ import pytest
 from sqlaero import Column, Connection, CustomEscape, sqlfunc
 from sqlaero.typing import EscapeInput
 
+from test_custom_escape import text_command_count
 from test_public_connection import connection as connection, requires_mysql
 
 
@@ -147,3 +149,48 @@ def test_window_functions_match_native(connection: Connection) -> None:
             )
             rows = cursor.fetchall()
             assert len(rows) == 3 and all(row[0] == row[1] for row in rows)
+
+
+@requires_mysql
+@pytest.mark.parametrize(("name", "argument", "minimum", "expected"), (
+    ("LAG", "offset", 0, None),
+    ("LEAD", "offset", 0, None),
+    ("NTH_VALUE", "position", 1, None),
+    ("NTILE", "buckets", 1, 1),
+))
+def test_window_integer_limits(
+    connection: Connection, name: str, argument: str, minimum: int, expected: int | None,
+) -> None:
+    builders: dict[str, Callable[[int], EscapeInput]] = {
+        "LAG": lambda limit: sqlfunc.LAG(1, limit),
+        "LEAD": lambda limit: sqlfunc.LEAD(1, limit),
+        "NTH_VALUE": lambda limit: sqlfunc.NTH_VALUE(1, limit),
+        "NTILE": sqlfunc.NTILE,
+    }
+    build = builders[name]
+    maximum = 2**63 - 1
+    parameters = str(maximum) if name == "NTILE" else f"1,{maximum}"
+    native = f"{name}({parameters}) OVER ()"
+    with connection.cursor() as cursor:
+        assert cursor.mogrify("SELECT %s OVER ()", build(maximum)) == f"SELECT {native}"
+        cursor.execute(f"SELECT %s OVER (), {native}", build(maximum))
+        assert cursor.fetchone() == (expected, expected)
+
+    before = text_command_count(connection, "Com_select")
+    assert build(minimum) is not None
+    for limit in (maximum + 1, minimum - 1, -1):
+        with pytest.raises(ValueError, match=rf"{name} {argument}.*{minimum}\.\.={maximum}"):
+            build(limit)
+    with pytest.raises(TypeError, match=f"{name} {argument}"):
+        build(True)
+    if name == "LAG":
+        calls: list[int] = []
+
+        def convert(value: int) -> str:
+            calls.append(value)
+            return "1"
+
+        with pytest.raises(ValueError, match="LAG offset"):
+            sqlfunc.LAG(CustomEscape(1, convert), maximum + 1)
+        assert calls == []
+    assert text_command_count(connection, "Com_select") == before

@@ -6,7 +6,7 @@ use super::{Kind, SqlFunction, keyword};
 use crate::config::Argument;
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
-use sqlaero_core::bind::sql_func::{Form, Part, Role, date_shift};
+use sqlaero_core::bind::sql_func::{Form, Keyword, Part, Role, date_shift};
 
 fixed_calls! {
     Addtime, "ADDTIME", (value, time), "Add a time value to a time or datetime.";
@@ -232,6 +232,12 @@ macro_rules! timestamp_units_calls {
                     $to: Bound<'py, PyAny>,
                 ) -> PyResult<PyClassInitializer<Self>> {
                     let unit = keyword($name, "unit", unit, TIMESTAMP_UNITS)?;
+                    let unit = if unit.as_str() == "SQL_TSI_MICROSECOND" {
+                        Keyword::select("MICROSECOND", TIMESTAMP_UNITS)
+                            .expect("MICROSECOND is a supported timestamp unit")
+                    } else {
+                        unit
+                    };
                     let form = Form::Dynamic(
                         [
                             Part::Syntax(concat!($name, "(")),

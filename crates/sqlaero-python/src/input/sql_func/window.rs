@@ -18,7 +18,7 @@ fixed_calls! {
     RowNumber, "ROW_NUMBER", (), "Return the sequential number of the current row in its partition.";
 }
 
-const MAX_WINDOW_NUMBER: u64 = 1 << 63;
+const MAX_WINDOW_NUMBER: u64 = i64::MAX as u64;
 const NULL_TREATMENTS: &[&str] = &["RESPECT NULLS"];
 const START_POSITIONS: &[&str] = &["FIRST"];
 

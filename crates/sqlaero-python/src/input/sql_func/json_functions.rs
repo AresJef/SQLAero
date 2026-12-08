@@ -228,9 +228,13 @@ fn append_policy<'py>(
         if !key.to_str()?.eq_ignore_ascii_case("default") || !is_literal::<false>(&value, false) {
             return Err(invalid());
         }
-        parts.push(Part::Syntax(" DEFAULT "));
-        parts.push(Part::Operand(operands.len(), Role::Value));
-        operands.push(value);
+        if value.is_none() {
+            parts.push(Part::Syntax(" NULL"));
+        } else {
+            parts.push(Part::Syntax(" DEFAULT "));
+            parts.push(Part::Operand(operands.len(), Role::Value));
+            operands.push(value);
+        }
     }
     parts.push(Part::Syntax(suffix));
     Ok(())
@@ -239,8 +243,9 @@ fn append_policy<'py>(
 /// Extract a JSON scalar at a literal path, optionally with a conversion target.
 ///
 /// Use "null", "error", or ("default", literal) independently for on_empty
-/// and on_error. Both policies default to NULL. Invalid documents or paths
-/// raise server errors before either policy is applied.
+/// and on_error. Both policies default to NULL, and ("default", None) has
+/// the same effect as "null". Invalid documents or paths raise server errors
+/// before either policy is applied.
 #[pyclass(extends = SqlFunction, name = "JSON_VALUE", module = "sqlaero.sqlfunc")]
 struct JsonValue;
 

@@ -8,6 +8,7 @@ import pytest
 from sqlaero import Connection, CustomEscape, sqlfunc, sqlintv
 from sqlaero.typing import EscapeInput
 
+from test_custom_escape import text_command_count
 from test_public_connection import connection as connection, requires_mysql
 
 
@@ -146,3 +147,37 @@ def test_clocks_and_date_interval_variants(connection: Connection) -> None:
             sqlfunc.DATE_SUB(target, sqlintv.YEAR_MONTH(1, 2)),
         ))
         assert cursor.fetchone() == (date(2026, 11, 29), date(2026, 11, 25), date(2025, 9, 27))
+
+
+@requires_mysql
+def test_timestamp_microsecond_alias_and_invalid_unit_send_boundary(connection: Connection) -> None:
+    start = "2024-01-01 00:00:00.000000"
+    end = "2024-01-02 00:00:00.000000"
+    calls: list[int] = []
+
+    def convert(value: int) -> str:
+        calls.append(value)
+        return "1"
+
+    with connection.cursor() as cursor:
+        for spelling in ("MICROSECOND", "sql_tsi_microsecond", "SQL_TSI_MICROSECOND"):
+            add = sqlfunc.TIMESTAMPADD(spelling, 1, end)
+            diff = sqlfunc.TIMESTAMPDIFF(spelling, start, end)
+            assert cursor.mogrify("SELECT %s", add) == f"SELECT TIMESTAMPADD(MICROSECOND,1,'{end}')"
+            assert cursor.mogrify("SELECT %s", diff) == f"SELECT TIMESTAMPDIFF(MICROSECOND,'{start}','{end}')"
+            cursor.execute("SELECT %s,%s", (add, diff))
+            assert cursor.fetchone() == (datetime(2024, 1, 2, 0, 0, 0, 1), 86_400_000_000)
+
+        day = sqlfunc.TIMESTAMPDIFF("SQL_TSI_DAY", start, end)
+        assert cursor.mogrify("SELECT %s", day) == f"SELECT TIMESTAMPDIFF(SQL_TSI_DAY,'{start}','{end}')"
+        cursor.execute("SELECT %s", day)
+        assert cursor.fetchone() == (1,)
+
+    before = text_command_count(connection, "Com_select")
+    wrapped = CustomEscape(1, convert)
+    with pytest.raises(ValueError, match="TIMESTAMPADD.*unit"):
+        sqlfunc.TIMESTAMPADD("DAY_SECOND", wrapped, end)
+    with pytest.raises(ValueError, match="TIMESTAMPDIFF.*unit"):
+        sqlfunc.TIMESTAMPDIFF("DAY_SECOND", wrapped, end)
+    assert calls == []
+    assert text_command_count(connection, "Com_select") == before

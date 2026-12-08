@@ -1,6 +1,7 @@
 """Concrete MySQL function expression classes."""
 
-from typing import Literal, final, overload
+from typing import Literal, TypeAlias, final, overload
+from . import sqltype as _sqltype
 from ._sqlaero import Column, _SQLFunction, _SQLInterval  # pyright: ignore[reportPrivateUsage]
 from .sqltype import BINARY as _BinaryTarget, CHAR as _CharTarget
 from .sqltype import _Target  # pyright: ignore[reportPrivateUsage]
@@ -704,12 +705,17 @@ class JSON_SET(_SQLFunction):
     def __init__(self, document: object, path: object, value: object, *path_values: object) -> None: ...
 
 _JsonPolicy = Literal["null", "error"] | tuple[Literal["default"], str | int | float | None]
+_JsonValueType: TypeAlias = (
+    _sqltype.FLOAT | _sqltype.DOUBLE | _sqltype.DECIMAL | _sqltype.SIGNED | _sqltype.UNSIGNED
+    | _sqltype.DATE | _sqltype.TIME | _sqltype.DATETIME | _sqltype.YEAR | _sqltype.CHAR
+)
+_JsonValueTarget: TypeAlias = _JsonValueType | type[_JsonValueType] | type[_sqltype.JSON]
 
 @final
 class JSON_VALUE(_SQLFunction):
     """Extract a JSON scalar at a literal path, optionally with a conversion target."""
     def __init__(
-        self, document: object, path: str, *, returning: _Target | None = None,
+        self, document: object, path: str, *, returning: _JsonValueTarget | None = None,
         on_empty: _JsonPolicy | None = None, on_error: _JsonPolicy | None = None,
     ) -> None: ...
 
