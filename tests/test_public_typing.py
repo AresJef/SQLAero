@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 
 import sqlaero
-from sqlaero import Connection, Cursor, sqlfunc, sqltype
+from sqlaero import Connection, Cursor, sqlfunc, sqlintv, sqltype
 
 
 def test_public_stub_modules_export_the_same_native_identities() -> None:
@@ -28,6 +28,10 @@ def test_public_stub_modules_export_the_same_native_identities() -> None:
     assert errors.MySQLErrorCode is MySQLErrorCode is _sqlaero.MySQLErrorCode
     assert errors.SQLAeroErrorCode is SQLAeroErrorCode is _sqlaero.SQLAeroErrorCode
     assert sqlaero.Connection is _sqlaero.Connection
+    assert sqlaero.CustomEscape is _sqlaero.CustomEscape
+    assert len(sqlfunc.__all__) == len(set(sqlfunc.__all__)) == 411
+    assert len(sqlintv.__all__) == len(set(sqlintv.__all__)) == 20
+    assert len({getattr(sqltype, name) for name in sqltype.__all__}) == 21
 
 
 def test_installed_types_reject_forbidden_construction_and_subclassing(tmp_path: Path) -> None:
