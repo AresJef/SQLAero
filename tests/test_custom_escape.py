@@ -3,6 +3,8 @@
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from inspect import signature
+import json
+from pathlib import Path
 from threading import Barrier
 from typing import Literal, get_args, get_origin, get_type_hints
 from uuid import uuid4
@@ -110,7 +112,9 @@ def test_custom_accepts_only_exact_strings(connection: Connection) -> None:
 
 
 @requires_mysql
-def test_prepared_custom_preview_and_json_never_cross_execution_boundaries(connection: Connection) -> None:
+def test_prepared_custom_preview_and_json_never_cross_execution_boundaries(
+    connection: Connection, record_property: Callable[[str, object], None],
+) -> None:
     calls: list[int] = []
 
     def convert(value: int) -> str:
@@ -120,26 +124,38 @@ def test_prepared_custom_preview_and_json_never_cross_execution_boundaries(conne
     with connection.cursor() as cursor:
         day = sqlfunc.DAY(sqlfunc.DATE_ADD("2024-01-01", sqlintv.DAY(1)))
         cursor.execute("SELECT %s", day)
-        assert cursor.fetchone() == (2,)
+        text_result = cursor.fetchone()
+        assert text_result == (2,)
 
     wrapped = CustomEscape(7, convert)
     with connection.cursor(prepared=True) as cursor:
         doc = cursor.mogrify.__doc__ or ""
         assert all(term in doc for term in ("native parameter validation", "CustomEscape", "structural parameters"))
         before = statement_counts(connection)
-        selects = text_command_count(connection, "Com_select")
-        assert cursor.mogrify("SELECT %s", wrapped) == "SELECT 7"
-        assert calls == [7]
-        assert statement_counts(connection) == before
-        assert text_command_count(connection, "Com_select") == selects
+        before["Com_select"] = text_command_count(connection, "Com_select")
+        preview = cursor.mogrify("SELECT %s", wrapped)
+        preview_calls = calls.copy()
+        after_preview = statement_counts(connection)
+        after_preview["Com_select"] = text_command_count(connection, "Com_select")
+        assert preview == "SELECT 7"
+        assert preview_calls == [7]
+        assert after_preview == before
         with pytest.raises(NotSupportedError) as caught:
             cursor.execute("SELECT %s", wrapped)
+        after_rejection = statement_counts(connection)
+        after_rejection["Com_select"] = text_command_count(connection, "Com_select")
         assert not caught.value.is_server_error
-        assert calls == [7]
-        assert statement_counts(connection) == before
-        assert text_command_count(connection, "Com_select") == selects
+        assert calls == preview_calls
+        assert after_rejection == before
         cursor.execute("SELECT ABS(%s)", (-7,))
-        assert cursor.fetchone() == (7,)
+        prepared_result = cursor.fetchone()
+        assert prepared_result == (7,)
+    record_property("f5_observed", json.dumps({
+        "mysql": connection.server_version, "text_result": text_result, "preview": preview,
+        "preview_calls": preview_calls, "prepared_calls": calls,
+        "before": before, "after_preview": after_preview, "after_rejection": after_rejection,
+        "rejection": type(caught.value).__name__, "prepared_result": prepared_result,
+    }))
     with pytest.raises(TypeError):
         sqlintv.DAY_SECOND(0, 0, 0, wrapped)  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="CustomEscape"):
@@ -147,6 +163,18 @@ def test_prepared_custom_preview_and_json_never_cross_execution_boundaries(conne
     with pytest.raises(TypeError, match="CustomEscape"):
         connection.escape(JSON({"x": wrapped}))
     assert calls == [7]
+
+
+@requires_mysql
+def test_readme_expression_and_prepared_preview_example(connection: Connection) -> None:
+    readme = Path(__file__).resolve().parents[1] / "README.md"
+    blocks = readme.read_text(encoding="utf-8").split("\x60\x60\x60python\n")[1:]
+    examples = [
+        block.split("\n\x60\x60\x60", 1)[0] for block in blocks
+        if block.startswith("from sqlaero import CustomEscape, sqlfunc, sqlintv\n")
+    ]
+    assert len(examples) == 1
+    exec(compile(examples[0], str(readme), "exec"), {"connection": connection})
 
 
 @requires_mysql
@@ -258,7 +286,7 @@ def test_safe_values_merge_and_a_top_level_separator_uses_single_rows(connection
 @requires_mysql
 @pytest.mark.parametrize("catch_busy", (False, True), ids=("propagates", "caught"))
 def test_custom_close_on_busy_cursor_preserves_cursor_and_send_state(
-    connection: Connection, catch_busy: bool,
+    connection: Connection, catch_busy: bool, record_property: Callable[[str, object], None],
 ) -> None:
     events: list[str] = []
     busy: list[InterfaceBusyError] = []
@@ -278,18 +306,26 @@ def test_custom_close_on_busy_cursor_preserves_cursor_and_send_state(
     with connection.cursor() as cursor:
         before = text_command_count(connection, "Com_select")
         wrapped = CustomEscape(7, close)
+        outcome: dict[str, object]
         if catch_busy:
             cursor.execute("SELECT %s", wrapped)
-            assert cursor.fetchone() == (7,)
+            result = cursor.fetchone()
+            assert result == (7,)
             assert events == ["entered", "busy", "returning"]
-            assert text_command_count(connection, "Com_select") == before + 1
+            outcome = {"result": result}
         else:
             with pytest.raises(InterfaceBusyError) as caught:
                 cursor.execute("SELECT %s", wrapped)
             assert caught.value is busy[0]
             assert events == ["entered", "busy"]
-            assert text_command_count(connection, "Com_select") == before
+            outcome = {"exception": type(caught.value).__name__}
+        sent = text_command_count(connection, "Com_select") - before
+        assert sent == int(catch_busy)
         assert not cursor.closed
+        record_property("f6_observed", json.dumps({
+            "mysql": connection.server_version, "events": events, "closed": cursor.closed,
+            "Com_select_delta": sent, **outcome,
+        }))
 
 
 def test_text_probe_uses_the_same_row_merge_decision_as_the_planner() -> None:
@@ -403,7 +439,7 @@ def test_call_uses_custom_in_and_inout_and_requires_literal_none_for_out(connect
 @requires_mysql
 @pytest.mark.parametrize("raises", (False, True))
 def test_custom_callback_retiring_a_transaction_preserves_the_actual_state(
-    connection: Connection, raises: bool,
+    connection: Connection, raises: bool, record_property: Callable[[str, object], None],
 ) -> None:
     with connection.cursor() as setup:
         setup.execute("CREATE TEMPORARY TABLE escape_retire (n INT)")
@@ -434,7 +470,8 @@ def test_custom_callback_retiring_a_transaction_preserves_the_actual_state(
         with pytest.raises(RuntimeError if raises else InterfaceError) as caught:
             current.execute("INSERT INTO escape_retire VALUES (%s)", CustomEscape(7, convert))
         assert exited and current.closed
-        assert text_command_count(connection, "Com_insert") == before
+        sent = text_command_count(connection, "Com_insert") - before
+        assert sent == 0
         if raises:
             assert events == ["entered", "busy", "raising"]
             assert caught.value is original
@@ -443,7 +480,13 @@ def test_custom_callback_retiring_a_transaction_preserves_the_actual_state(
             assert type(caught.value) is InterfaceError and not caught.value.is_server_error
         with connection.cursor() as check:
             check.execute("SELECT COUNT(*) FROM escape_retire")
-            assert check.fetchone() == (0,)
+            rows = check.fetchone()
+            assert rows == (0,)
+        record_property("f6_observed", json.dumps({
+            "mysql": connection.server_version, "events": events, "closed": current.closed,
+            "exception": type(caught.value).__name__, "Com_insert_delta": sent,
+            "preserved_exception": caught.value is original, "rows": rows,
+        }))
     finally:
         if not exited:
             transaction.__exit__(None, None, None)

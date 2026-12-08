@@ -5,6 +5,7 @@
 
 import inspect
 import json
+from collections.abc import Callable
 from pathlib import Path
 import subprocess
 import sys
@@ -139,7 +140,9 @@ def rejected(cursor: Cursor) -> None:
     assert {entry["range"]["start"]["line"] for entry in errors} == {3, 4, 5}
 
 
-def test_installed_json_value_returning_matches_the_runtime_targets(tmp_path: Path) -> None:
+def test_installed_json_value_returning_matches_the_runtime_targets(
+    tmp_path: Path, record_property: Callable[[str, object], None],
+) -> None:
     descriptors = {
         "FLOAT": "FLOAT(10)",
         "DOUBLE": "DOUBLE()",
@@ -183,6 +186,8 @@ def test_installed_json_value_returning_matches_the_runtime_targets(tmp_path: Pa
     )
     report: dict[str, Any] = json.loads(result.stdout)
     diagnostics = report["generalDiagnostics"]
+    record_property("f4_installed_stub", str(Path(sqlaero.__file__).with_name("sqlfunc.pyi")))
+    record_property("f4_pyright_report", result.stdout)
     assert result.returncode == 1 and len(diagnostics) == len(negative) - 1, result.stdout + result.stderr
     assert all(Path(entry["file"]).name == "negative.py" and entry["severity"] == "error"
                and entry["rule"] == "reportArgumentType" for entry in diagnostics), result.stdout

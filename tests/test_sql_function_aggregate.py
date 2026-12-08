@@ -3,6 +3,7 @@
 from collections.abc import Callable
 from datetime import datetime
 from inspect import signature
+import json
 
 import pytest
 from sqlaero import Column, Connection, CustomEscape, sqlfunc
@@ -160,6 +161,7 @@ def test_window_functions_match_native(connection: Connection) -> None:
 ))
 def test_window_integer_limits(
     connection: Connection, name: str, argument: str, minimum: int, expected: int | None,
+    record_property: Callable[[str, object], None],
 ) -> None:
     builders: dict[str, Callable[[int], EscapeInput]] = {
         "LAG": lambda limit: sqlfunc.LAG(1, limit),
@@ -172,9 +174,11 @@ def test_window_integer_limits(
     parameters = str(maximum) if name == "NTILE" else f"1,{maximum}"
     native = f"{name}({parameters}) OVER ()"
     with connection.cursor() as cursor:
-        assert cursor.mogrify("SELECT %s OVER ()", build(maximum)) == f"SELECT {native}"
+        preview = cursor.mogrify("SELECT %s OVER ()", build(maximum))
+        assert preview == f"SELECT {native}"
         cursor.execute(f"SELECT %s OVER (), {native}", build(maximum))
-        assert cursor.fetchone() == (expected, expected)
+        row = cursor.fetchone()
+        assert row == (expected, expected)
 
     before = text_command_count(connection, "Com_select")
     assert build(minimum) is not None
@@ -183,9 +187,8 @@ def test_window_integer_limits(
             build(limit)
     with pytest.raises(TypeError, match=f"{name} {argument}"):
         build(True)
+    calls: list[int] = []
     if name == "LAG":
-        calls: list[int] = []
-
         def convert(value: int) -> str:
             calls.append(value)
             return "1"
@@ -193,4 +196,10 @@ def test_window_integer_limits(
         with pytest.raises(ValueError, match="LAG offset"):
             sqlfunc.LAG(CustomEscape(1, convert), maximum + 1)
         assert calls == []
-    assert text_command_count(connection, "Com_select") == before
+    sent = text_command_count(connection, "Com_select") - before
+    assert sent == 0
+    record_property("f3_observed", json.dumps({
+        "mysql": connection.server_version, "function": name, "minimum": minimum, "maximum": maximum,
+        "preview": preview, "result_with_native_control": row, "overflow_Com_select_delta": sent,
+        "overflow_callbacks": calls if name == "LAG" else None,
+    }))

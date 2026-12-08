@@ -3,6 +3,7 @@
 from collections.abc import Callable
 from decimal import Decimal
 from inspect import signature
+import json
 from typing import Literal
 
 import pytest
@@ -138,6 +139,7 @@ def test_json_value_null_and_zero_policies(
     policy: Literal["null"] | tuple[Literal["default"], int | None],
     clause: str,
     expected: int | None,
+    record_property: Callable[[str, object], None],
 ) -> None:
     missing = sqlfunc.JSON_VALUE(
         "{}", "$.price", returning=sqltype.SIGNED, on_empty=policy, on_error="error",
@@ -146,14 +148,16 @@ def test_json_value_null_and_zero_policies(
         '{"price":"unavailable"}', "$.price", returning=sqltype.SIGNED, on_empty="error", on_error=policy,
     )
     with connection.cursor() as cursor:
-        assert str(cursor.mogrify("SELECT %s", missing)).endswith(
-            f" RETURNING SIGNED {clause} ON EMPTY ERROR ON ERROR)"
-        )
-        assert str(cursor.mogrify("SELECT %s", invalid)).endswith(
-            f" RETURNING SIGNED ERROR ON EMPTY {clause} ON ERROR)"
-        )
+        empty_sql = str(cursor.mogrify("SELECT %s", missing))
+        error_sql = str(cursor.mogrify("SELECT %s", invalid))
+        assert empty_sql.endswith(f" RETURNING SIGNED {clause} ON EMPTY ERROR ON ERROR)")
+        assert error_sql.endswith(f" RETURNING SIGNED ERROR ON EMPTY {clause} ON ERROR)")
         cursor.execute("SELECT %s,%s", (missing, invalid))
         row = cursor.fetchone()
         assert row == (expected, expected)
         if expected == 0:
             assert row is not None and all(type(value) is int for value in row)
+    record_property("f1_observed", json.dumps({
+        "mysql": connection.server_version, "policy": policy, "empty_sql": empty_sql,
+        "error_sql": error_sql, "result": row,
+    }))

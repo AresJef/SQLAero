@@ -3,6 +3,7 @@
 from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from inspect import signature
+import json
 
 import pytest
 from sqlaero import Connection, CustomEscape, sqlfunc, sqlintv
@@ -150,10 +151,13 @@ def test_clocks_and_date_interval_variants(connection: Connection) -> None:
 
 
 @requires_mysql
-def test_timestamp_microsecond_alias_and_invalid_unit_send_boundary(connection: Connection) -> None:
+def test_timestamp_microsecond_alias_and_invalid_unit_send_boundary(
+    connection: Connection, record_property: Callable[[str, object], None],
+) -> None:
     start = "2024-01-01 00:00:00.000000"
     end = "2024-01-02 00:00:00.000000"
     calls: list[int] = []
+    observed: dict[str, object] = {}
 
     def convert(value: int) -> str:
         calls.append(value)
@@ -163,15 +167,21 @@ def test_timestamp_microsecond_alias_and_invalid_unit_send_boundary(connection: 
         for spelling in ("MICROSECOND", "sql_tsi_microsecond", "SQL_TSI_MICROSECOND"):
             add = sqlfunc.TIMESTAMPADD(spelling, 1, end)
             diff = sqlfunc.TIMESTAMPDIFF(spelling, start, end)
-            assert cursor.mogrify("SELECT %s", add) == f"SELECT TIMESTAMPADD(MICROSECOND,1,'{end}')"
-            assert cursor.mogrify("SELECT %s", diff) == f"SELECT TIMESTAMPDIFF(MICROSECOND,'{start}','{end}')"
+            add_sql = cursor.mogrify("SELECT %s", add)
+            diff_sql = cursor.mogrify("SELECT %s", diff)
+            assert add_sql == f"SELECT TIMESTAMPADD(MICROSECOND,1,'{end}')"
+            assert diff_sql == f"SELECT TIMESTAMPDIFF(MICROSECOND,'{start}','{end}')"
             cursor.execute("SELECT %s,%s", (add, diff))
-            assert cursor.fetchone() == (datetime(2024, 1, 2, 0, 0, 0, 1), 86_400_000_000)
+            row = cursor.fetchone()
+            assert row == (datetime(2024, 1, 2, 0, 0, 0, 1), 86_400_000_000)
+            observed[spelling] = {"add_sql": add_sql, "diff_sql": diff_sql, "result": row}
 
         day = sqlfunc.TIMESTAMPDIFF("SQL_TSI_DAY", start, end)
-        assert cursor.mogrify("SELECT %s", day) == f"SELECT TIMESTAMPDIFF(SQL_TSI_DAY,'{start}','{end}')"
+        day_sql = cursor.mogrify("SELECT %s", day)
+        assert day_sql == f"SELECT TIMESTAMPDIFF(SQL_TSI_DAY,'{start}','{end}')"
         cursor.execute("SELECT %s", day)
-        assert cursor.fetchone() == (1,)
+        day_result = cursor.fetchone()
+        assert day_result == (1,)
 
     before = text_command_count(connection, "Com_select")
     wrapped = CustomEscape(1, convert)
@@ -180,4 +190,9 @@ def test_timestamp_microsecond_alias_and_invalid_unit_send_boundary(connection: 
     with pytest.raises(ValueError, match="TIMESTAMPDIFF.*unit"):
         sqlfunc.TIMESTAMPDIFF("DAY_SECOND", wrapped, end)
     assert calls == []
-    assert text_command_count(connection, "Com_select") == before
+    sent = text_command_count(connection, "Com_select") - before
+    assert sent == 0
+    record_property("f2_observed", json.dumps({
+        "mysql": connection.server_version, "microsecond": observed, "day_sql": day_sql,
+        "day_result": day_result, "invalid_unit_callbacks": calls, "invalid_unit_Com_select_delta": sent,
+    }, default=str))
