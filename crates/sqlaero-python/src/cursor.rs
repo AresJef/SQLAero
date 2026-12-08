@@ -1828,9 +1828,11 @@ macro_rules! cursor_api {
             /// Ordinary prepared parameters use native parameter validation
             /// and wire limits. Prepared previews can render SQL functions,
             /// intervals and CustomEscape as text, calling the converter once
-            /// per visited position. Actual prepared execution rejects these
-            /// structural parameters locally before calling converters or
-            /// sending a request.
+            /// per visited position. Actual prepared execution rejects a row
+            /// with structural parameters locally, before sending that row
+            /// or invoking any converter for it. With executemany, earlier
+            /// rows may already have executed. The transaction determines
+            /// whether those rows have been committed.
             #[pyo3(signature=(sql,args=Argument::default(),*,many=Argument::default(),itemize=Argument::default()))]
             #[pyo3(text_signature="($self, sql, args=..., *, many=False, itemize=True)")]
             fn mogrify<'py>(&self,py:Python<'py>,sql:&Bound<'py,PyAny>,args:Argument<'py>,many:Argument<'_>,itemize:Argument<'_>)->PyResult<Bound<'py,PyAny>> {

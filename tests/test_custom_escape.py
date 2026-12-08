@@ -168,6 +168,57 @@ def test_prepared_custom_preview_and_json_never_cross_execution_boundaries(
 
 
 @requires_mysql
+def test_prepared_many_custom_escape_rejection_keeps_the_executed_prefix(
+    connection: Connection, record_property: Callable[[str, object], None],
+) -> None:
+    calls: list[int] = []
+
+    def convert(value: int) -> str:
+        calls.append(value)
+        return "7"
+
+    with connection.cursor() as setup:
+        setup.execute("CREATE TEMPORARY TABLE f5_batch_prefix (n INT) ENGINE=InnoDB")
+
+    connection.begin()
+    try:
+        with connection.cursor(prepared=True) as cursor:
+            doc = " ".join((cursor.mogrify.__doc__ or "").split())
+            assert "before sending that row or invoking any converter for it" in doc
+            assert "earlier rows may already have executed" in doc
+            assert "The transaction determines whether those rows have been committed" in doc
+            before = statement_counts(connection)
+            inserts = text_command_count(connection, "Com_insert")
+            with pytest.raises(NotSupportedError) as caught:
+                cursor.executemany(
+                    "INSERT INTO f5_batch_prefix VALUES (%s)",
+                    [(3,), (CustomEscape(7, convert),)],
+                )
+            error = caught.value
+            assert error.code == 65551 and error.is_server_error is False
+            assert calls == []
+            after = statement_counts(connection)
+            delta = {
+                "Com_stmt_prepare": after["Com_stmt_prepare"] - before["Com_stmt_prepare"],
+                "Com_stmt_execute": after["Com_stmt_execute"] - before["Com_stmt_execute"],
+                "Com_insert": text_command_count(connection, "Com_insert") - inserts,
+            }
+            assert delta == {"Com_stmt_prepare": 1, "Com_stmt_execute": 1, "Com_insert": 1}
+            with connection.cursor() as check:
+                check.execute("SELECT n FROM f5_batch_prefix")
+                rows = check.fetchall()
+                assert rows == ((3,),)
+                observation = json.dumps({
+                    "mysql": connection.server_version, "error": type(error).__name__,
+                    "code": error.code, "is_server_error": error.is_server_error,
+                    "second_row_callbacks": len(calls), "counter_delta": delta, "rows": rows,
+                })
+                record_property("f5_batch_observed", observation)
+    finally:
+        connection.rollback()
+
+
+@requires_mysql
 def test_readme_expression_and_prepared_preview_example(connection: Connection) -> None:
     readme = Path(__file__).resolve().parents[1] / "README.md"
     blocks = readme.read_text(encoding="utf-8").split("\x60\x60\x60python\n")[1:]

@@ -255,9 +255,11 @@ next explicit execution. Execution does not automatically fall back or replay.
 Use SQL function and interval expressions as parameters on a text Cursor.
 Ordinary prepared parameters still use native parameter validation. A prepared
 preview can show function, interval and `CustomEscape` input as text and calls
-the converter once per visited position. Actual prepared execution rejects
-these structural inputs before calling converters or sending a request. Put
-fixed SQL functions in the prepared template and bind ordinary values.
+the converter once per visited position. Actual prepared execution rejects a
+row with structural parameters locally, before sending that row or invoking
+any converter for it. With `executemany`, earlier rows may already have
+executed. The transaction determines whether those rows have been committed.
+Put fixed SQL functions in the prepared template and bind ordinary values.
 
 ```python
 from sqlaero import CustomEscape, sqlfunc, sqlintv

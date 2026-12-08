@@ -1200,8 +1200,10 @@ class _CursorCore(Generic[_RowT, _ExecutionCountT]):
         use native parameter validation and wire limits. A prepared preview can
         render SQL functions, intervals and CustomEscape as text. It invokes
         the CustomEscape converter once per visited position. Actual prepared
-        execution rejects these structural parameters locally before invoking
-        converters or sending a request. Displayed SQL is not the native
+        execution rejects a row with structural parameters locally, before
+        sending that row or invoking any converter for it. With executemany,
+        earlier rows may already have executed. The transaction determines
+        whether those rows have been committed. Displayed SQL is not the native
         payload length. Output is not truncated or concatenated into extra SQL.
         The latest complete confirmed Connection reference is captured once.
         Busy, unread-stream, close and unknown current facts do not alone block
