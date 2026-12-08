@@ -124,13 +124,13 @@ def test_prepared_custom_preview_and_json_never_cross_execution_boundaries(
         calls.append(value)
         return "7"
 
+    wrapped = CustomEscape(7, convert)
     with connection.cursor() as text, connection.cursor(prepared=True) as cursor:
         day = sqlfunc.DAY(sqlfunc.DATE_ADD("2024-01-01", sqlintv.DAY(1)))
         text.execute("SELECT %s", day)
         text_result = text.fetchone()
         assert text_result == (2,)
 
-        wrapped = CustomEscape(7, convert)
         doc = cursor.mogrify.__doc__ or ""
         assert all(term in doc for term in ("native parameter validation", "CustomEscape", "structural parameters"))
         before = statement_counts(connection)
