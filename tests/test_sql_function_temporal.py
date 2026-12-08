@@ -164,6 +164,9 @@ def test_timestamp_microsecond_alias_and_invalid_unit_send_boundary(
         return "1"
 
     with connection.cursor() as cursor:
+        cursor.execute("SELECT TIMESTAMPADD(MICROSECOND,1,%s),TIMESTAMPDIFF(MICROSECOND,%s,%s)", (end, start, end))
+        native = cursor.fetchone()
+        assert native == ("2024-01-02 00:00:00.000001", 86_400_000_000)
         for spelling in ("MICROSECOND", "sql_tsi_microsecond", "SQL_TSI_MICROSECOND"):
             add = sqlfunc.TIMESTAMPADD(spelling, 1, end)
             diff = sqlfunc.TIMESTAMPDIFF(spelling, start, end)
@@ -173,7 +176,7 @@ def test_timestamp_microsecond_alias_and_invalid_unit_send_boundary(
             assert diff_sql == f"SELECT TIMESTAMPDIFF(MICROSECOND,'{start}','{end}')"
             cursor.execute("SELECT %s,%s", (add, diff))
             row = cursor.fetchone()
-            assert row == (datetime(2024, 1, 2, 0, 0, 0, 1), 86_400_000_000)
+            assert row == native
             observed[spelling] = {"add_sql": add_sql, "diff_sql": diff_sql, "result": row}
 
         day = sqlfunc.TIMESTAMPDIFF("SQL_TSI_DAY", start, end)
@@ -193,6 +196,6 @@ def test_timestamp_microsecond_alias_and_invalid_unit_send_boundary(
         sent = text_command_count(connection, "Com_select") - before
         assert sent == 0
         record_property("f2_observed", json.dumps({
-            "mysql": connection.server_version, "microsecond": observed, "day_sql": day_sql,
+            "mysql": connection.server_version, "microsecond": observed, "native": native, "day_sql": day_sql,
             "day_result": day_result, "invalid_unit_callbacks": calls, "invalid_unit_Com_select_delta": sent,
         }, default=str))
