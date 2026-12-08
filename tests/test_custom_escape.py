@@ -23,8 +23,11 @@ def text_command_count(connection: Connection, command: Literal["Com_select", "C
     with connection.cursor() as observer:
         observer.execute(f"SHOW SESSION STATUS LIKE '{command}'")
         row = observer.fetchone()
-    assert row is not None and row[0] == command and isinstance(row[1], str)
-    return int(row[1])
+        assert row is not None and row[0] == command
+        value = row[1]
+        assert isinstance(value, str)
+        return int(value)
+    raise AssertionError(f"Unable to read {command} from the MySQL session")
 
 
 def test_custom_escape_constructor_keeps_read_only_references() -> None:
@@ -121,14 +124,13 @@ def test_prepared_custom_preview_and_json_never_cross_execution_boundaries(
         calls.append(value)
         return "7"
 
-    with connection.cursor() as cursor:
+    with connection.cursor() as text, connection.cursor(prepared=True) as cursor:
         day = sqlfunc.DAY(sqlfunc.DATE_ADD("2024-01-01", sqlintv.DAY(1)))
-        cursor.execute("SELECT %s", day)
-        text_result = cursor.fetchone()
+        text.execute("SELECT %s", day)
+        text_result = text.fetchone()
         assert text_result == (2,)
 
-    wrapped = CustomEscape(7, convert)
-    with connection.cursor(prepared=True) as cursor:
+        wrapped = CustomEscape(7, convert)
         doc = cursor.mogrify.__doc__ or ""
         assert all(term in doc for term in ("native parameter validation", "CustomEscape", "structural parameters"))
         before = statement_counts(connection)
@@ -150,12 +152,12 @@ def test_prepared_custom_preview_and_json_never_cross_execution_boundaries(
         cursor.execute("SELECT ABS(%s)", (-7,))
         prepared_result = cursor.fetchone()
         assert prepared_result == (7,)
-    record_property("f5_observed", json.dumps({
-        "mysql": connection.server_version, "text_result": text_result, "preview": preview,
-        "preview_calls": preview_calls, "prepared_calls": calls,
-        "before": before, "after_preview": after_preview, "after_rejection": after_rejection,
-        "rejection": type(caught.value).__name__, "prepared_result": prepared_result,
-    }))
+        record_property("f5_observed", json.dumps({
+            "mysql": connection.server_version, "text_result": text_result, "preview": preview,
+            "preview_calls": preview_calls, "prepared_calls": calls,
+            "before": before, "after_preview": after_preview, "after_rejection": after_rejection,
+            "rejection": type(caught.value).__name__, "prepared_result": prepared_result,
+        }))
     with pytest.raises(TypeError):
         sqlintv.DAY_SECOND(0, 0, 0, wrapped)  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="CustomEscape"):
@@ -482,11 +484,11 @@ def test_custom_callback_retiring_a_transaction_preserves_the_actual_state(
             check.execute("SELECT COUNT(*) FROM escape_retire")
             rows = check.fetchone()
             assert rows == (0,)
-        record_property("f6_observed", json.dumps({
-            "mysql": connection.server_version, "events": events, "closed": current.closed,
-            "exception": type(caught.value).__name__, "Com_insert_delta": sent,
-            "preserved_exception": caught.value is original, "rows": rows,
-        }))
+            record_property("f6_observed", json.dumps({
+                "mysql": connection.server_version, "events": events, "closed": current.closed,
+                "exception": type(caught.value).__name__, "Com_insert_delta": sent,
+                "preserved_exception": caught.value is original, "rows": rows,
+            }))
     finally:
         if not exited:
             transaction.__exit__(None, None, None)

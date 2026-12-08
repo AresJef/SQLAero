@@ -69,7 +69,7 @@ def test_json_function_catalog_and_special_parameter_roles() -> None:
     with pytest.raises(TypeError):
         sqlfunc.JSON_VALUE(JSON({}), raw)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="RETURNING"):
-        sqlfunc.JSON_VALUE(JSON({}), "$", returning=sqltype.BINARY)
+        sqlfunc.JSON_VALUE(JSON({}), "$", returning=sqltype.BINARY)  # type: ignore[arg-type]
     assert not seen
 
 
@@ -157,7 +157,7 @@ def test_json_value_null_and_zero_policies(
         assert row == (expected, expected)
         if expected == 0:
             assert row is not None and all(type(value) is int for value in row)
-    record_property("f1_observed", json.dumps({
-        "mysql": connection.server_version, "policy": policy, "empty_sql": empty_sql,
-        "error_sql": error_sql, "result": row,
-    }))
+        record_property("f1_observed", json.dumps({
+            "mysql": connection.server_version, "policy": policy, "empty_sql": empty_sql,
+            "error_sql": error_sql, "result": row,
+        }))

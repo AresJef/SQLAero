@@ -183,16 +183,16 @@ def test_timestamp_microsecond_alias_and_invalid_unit_send_boundary(
         day_result = cursor.fetchone()
         assert day_result == (1,)
 
-    before = text_command_count(connection, "Com_select")
-    wrapped = CustomEscape(1, convert)
-    with pytest.raises(ValueError, match="TIMESTAMPADD.*unit"):
-        sqlfunc.TIMESTAMPADD("DAY_SECOND", wrapped, end)
-    with pytest.raises(ValueError, match="TIMESTAMPDIFF.*unit"):
-        sqlfunc.TIMESTAMPDIFF("DAY_SECOND", wrapped, end)
-    assert calls == []
-    sent = text_command_count(connection, "Com_select") - before
-    assert sent == 0
-    record_property("f2_observed", json.dumps({
-        "mysql": connection.server_version, "microsecond": observed, "day_sql": day_sql,
-        "day_result": day_result, "invalid_unit_callbacks": calls, "invalid_unit_Com_select_delta": sent,
-    }, default=str))
+        before = text_command_count(connection, "Com_select")
+        wrapped = CustomEscape(1, convert)
+        with pytest.raises(ValueError, match="TIMESTAMPADD.*unit"):
+            sqlfunc.TIMESTAMPADD("DAY_SECOND", wrapped, end)
+        with pytest.raises(ValueError, match="TIMESTAMPDIFF.*unit"):
+            sqlfunc.TIMESTAMPDIFF("DAY_SECOND", wrapped, end)
+        assert calls == []
+        sent = text_command_count(connection, "Com_select") - before
+        assert sent == 0
+        record_property("f2_observed", json.dumps({
+            "mysql": connection.server_version, "microsecond": observed, "day_sql": day_sql,
+            "day_result": day_result, "invalid_unit_callbacks": calls, "invalid_unit_Com_select_delta": sent,
+        }, default=str))

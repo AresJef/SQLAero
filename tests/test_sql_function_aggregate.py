@@ -180,26 +180,26 @@ def test_window_integer_limits(
         row = cursor.fetchone()
         assert row == (expected, expected)
 
-    before = text_command_count(connection, "Com_select")
-    assert build(minimum) is not None
-    for limit in (maximum + 1, minimum - 1, -1):
-        with pytest.raises(ValueError, match=rf"{name} {argument}.*{minimum}\.\.={maximum}"):
-            build(limit)
-    with pytest.raises(TypeError, match=f"{name} {argument}"):
-        build(True)
-    calls: list[int] = []
-    if name == "LAG":
-        def convert(value: int) -> str:
-            calls.append(value)
-            return "1"
+        before = text_command_count(connection, "Com_select")
+        assert build(minimum) is not None
+        for limit in (maximum + 1, minimum - 1, -1):
+            with pytest.raises(ValueError, match=rf"{name} {argument}.*{minimum}\.\.={maximum}"):
+                build(limit)
+        with pytest.raises(TypeError, match=f"{name} {argument}"):
+            build(True)
+        calls: list[int] = []
+        if name == "LAG":
+            def convert(value: int) -> str:
+                calls.append(value)
+                return "1"
 
-        with pytest.raises(ValueError, match="LAG offset"):
-            sqlfunc.LAG(CustomEscape(1, convert), maximum + 1)
-        assert calls == []
-    sent = text_command_count(connection, "Com_select") - before
-    assert sent == 0
-    record_property("f3_observed", json.dumps({
-        "mysql": connection.server_version, "function": name, "minimum": minimum, "maximum": maximum,
-        "preview": preview, "result_with_native_control": row, "overflow_Com_select_delta": sent,
-        "overflow_callbacks": calls if name == "LAG" else None,
-    }))
+            with pytest.raises(ValueError, match="LAG offset"):
+                sqlfunc.LAG(CustomEscape(1, convert), maximum + 1)
+            assert calls == []
+        sent = text_command_count(connection, "Com_select") - before
+        assert sent == 0
+        record_property("f3_observed", json.dumps({
+            "mysql": connection.server_version, "function": name, "minimum": minimum, "maximum": maximum,
+            "preview": preview, "result_with_native_control": row, "overflow_Com_select_delta": sent,
+            "overflow_callbacks": calls if name == "LAG" else None,
+        }))
