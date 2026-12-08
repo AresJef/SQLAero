@@ -1196,8 +1196,12 @@ class _CursorCore(Generic[_RowT, _ExecutionCountT]):
 
         One actual request returns str; multiple requests return an ordered
         list[str], including automatic VALUES chunks or repeated full templates.
-        many alone does not determine the shape. Prepared previews share native
-        parameter validation and wire limits; displayed SQL is not the native
+        many alone does not determine the shape. Ordinary prepared parameters
+        use native parameter validation and wire limits. A prepared preview can
+        render SQL functions, intervals and CustomEscape as text. It invokes
+        the CustomEscape converter once per visited position. Actual prepared
+        execution rejects these structural parameters locally before invoking
+        converters or sending a request. Displayed SQL is not the native
         payload length. Output is not truncated or concatenated into extra SQL.
         The latest complete confirmed Connection reference is captured once.
         Busy, unread-stream, close and unknown current facts do not alone block

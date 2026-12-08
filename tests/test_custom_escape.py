@@ -4,7 +4,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from inspect import signature
 from threading import Barrier
-from typing import get_args, get_origin, get_type_hints
+from typing import Literal, get_args, get_origin, get_type_hints
 from uuid import uuid4
 
 import pytest
@@ -15,6 +15,14 @@ from sqlaero.errors import InterfaceBusyError, InterfaceError, NotSupportedError
 from test_feature_expansion_a_planner import plan
 from test_prepared_cursor import statement_counts
 from test_public_connection import connection as connection, live, requires_mysql
+
+
+def text_command_count(connection: Connection, command: Literal["Com_select", "Com_insert"]) -> int:
+    with connection.cursor() as observer:
+        observer.execute(f"SHOW SESSION STATUS LIKE '{command}'")
+        row = observer.fetchone()
+    assert row is not None and row[0] == command and isinstance(row[1], str)
+    return int(row[1])
 
 
 def test_custom_escape_constructor_keeps_read_only_references() -> None:
@@ -107,18 +115,31 @@ def test_prepared_custom_preview_and_json_never_cross_execution_boundaries(conne
 
     def convert(value: int) -> str:
         calls.append(value)
-        return str(value)
+        return "7"
+
+    with connection.cursor() as cursor:
+        day = sqlfunc.DAY(sqlfunc.DATE_ADD("2024-01-01", sqlintv.DAY(1)))
+        cursor.execute("SELECT %s", day)
+        assert cursor.fetchone() == (2,)
 
     wrapped = CustomEscape(7, convert)
     with connection.cursor(prepared=True) as cursor:
+        doc = cursor.mogrify.__doc__ or ""
+        assert all(term in doc for term in ("native parameter validation", "CustomEscape", "structural parameters"))
         before = statement_counts(connection)
-        with pytest.raises(NotSupportedError):
-            cursor.execute("SELECT %s", wrapped)
-        assert statement_counts(connection) == before
-        assert not calls
+        selects = text_command_count(connection, "Com_select")
         assert cursor.mogrify("SELECT %s", wrapped) == "SELECT 7"
+        assert calls == [7]
         assert statement_counts(connection) == before
-    assert calls == [7]
+        assert text_command_count(connection, "Com_select") == selects
+        with pytest.raises(NotSupportedError) as caught:
+            cursor.execute("SELECT %s", wrapped)
+        assert not caught.value.is_server_error
+        assert calls == [7]
+        assert statement_counts(connection) == before
+        assert text_command_count(connection, "Com_select") == selects
+        cursor.execute("SELECT ABS(%s)", (-7,))
+        assert cursor.fetchone() == (7,)
     with pytest.raises(TypeError):
         sqlintv.DAY_SECOND(0, 0, 0, wrapped)  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="CustomEscape"):
@@ -235,15 +256,40 @@ def test_safe_values_merge_and_a_top_level_separator_uses_single_rows(connection
 
 
 @requires_mysql
-def test_custom_success_cannot_send_after_the_callback_closed_the_cursor(connection: Connection) -> None:
-    cursor = connection.cursor()
+@pytest.mark.parametrize("catch_busy", (False, True), ids=("propagates", "caught"))
+def test_custom_close_on_busy_cursor_preserves_cursor_and_send_state(
+    connection: Connection, catch_busy: bool,
+) -> None:
+    events: list[str] = []
+    busy: list[InterfaceBusyError] = []
 
     def close(value: int) -> str:
-        cursor.close()
+        events.append("entered")
+        try:
+            cursor.close()
+        except InterfaceBusyError as error:
+            events.append("busy")
+            busy.append(error)
+            if not catch_busy:
+                raise
+        events.append("returning")
         return str(value)
 
-    with pytest.raises(InterfaceError):
-        cursor.execute("SELECT %s", CustomEscape(1, close))
+    with connection.cursor() as cursor:
+        before = text_command_count(connection, "Com_select")
+        wrapped = CustomEscape(7, close)
+        if catch_busy:
+            cursor.execute("SELECT %s", wrapped)
+            assert cursor.fetchone() == (7,)
+            assert events == ["entered", "busy", "returning"]
+            assert text_command_count(connection, "Com_select") == before + 1
+        else:
+            with pytest.raises(InterfaceBusyError) as caught:
+                cursor.execute("SELECT %s", wrapped)
+            assert caught.value is busy[0]
+            assert events == ["entered", "busy"]
+            assert text_command_count(connection, "Com_select") == before
+        assert not cursor.closed
 
 
 def test_text_probe_uses_the_same_row_merge_decision_as_the_planner() -> None:
@@ -364,26 +410,37 @@ def test_custom_callback_retiring_a_transaction_preserves_the_actual_state(
     transaction = connection.transaction()
     current = transaction.__enter__()
     original = RuntimeError("callback retired its transaction")
+    events: list[str] = []
     exited = False
 
     def convert(value: int) -> str:
         nonlocal exited
+        events.append("entered")
         try:
             transaction.__exit__(None, None, None)
         except InterfaceBusyError:
-            pass
+            events.append("busy")
         finally:
             exited = True
+        assert current.closed
         if raises:
+            events.append("raising")
             raise original
+        events.append("returning")
         return str(value)
 
     try:
+        before = text_command_count(connection, "Com_insert")
         with pytest.raises(RuntimeError if raises else InterfaceError) as caught:
             current.execute("INSERT INTO escape_retire VALUES (%s)", CustomEscape(7, convert))
         assert exited and current.closed
+        assert text_command_count(connection, "Com_insert") == before
         if raises:
+            assert events == ["entered", "busy", "raising"]
             assert caught.value is original
+        else:
+            assert events == ["entered", "busy", "returning"]
+            assert type(caught.value) is InterfaceError and not caught.value.is_server_error
         with connection.cursor() as check:
             check.execute("SELECT COUNT(*) FROM escape_retire")
             assert check.fetchone() == (0,)

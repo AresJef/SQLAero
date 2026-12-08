@@ -252,6 +252,43 @@ fragments and approved automatic VALUES merging. A prepared Cursor manages its
 current server handle; changing SQL or its required context rebuilds it on the
 next explicit execution. Execution does not automatically fall back or replay.
 
+Use SQL function and interval expressions as parameters on a text Cursor.
+Ordinary prepared parameters still use native parameter validation. A prepared
+preview can show function, interval and `CustomEscape` input as text and calls
+the converter once per visited position. Actual prepared execution rejects
+these structural inputs before calling converters or sending a request. Put
+fixed SQL functions in the prepared template and bind ordinary values.
+
+```python
+from sqlaero import CustomEscape, sqlfunc, sqlintv
+from sqlaero.errors import NotSupportedError
+
+with connection.cursor() as cursor:
+    day = sqlfunc.DAY(sqlfunc.DATE_ADD("2024-01-01", sqlintv.DAY(1)))
+    cursor.execute("SELECT %s", day)
+    assert cursor.fetchone() == (2,)
+
+visits: list[int] = []
+
+def trusted_seven(value: int) -> str:
+    visits.append(value)
+    return "7"  # The converter supplies a fixed, trusted SQL fragment.
+
+wrapped = CustomEscape(7, trusted_seven)
+with connection.cursor(prepared=True) as cursor:
+    assert cursor.mogrify("SELECT %s", wrapped) == "SELECT 7"
+    assert visits == [7]
+    try:
+        cursor.execute("SELECT %s", wrapped)
+    except NotSupportedError:
+        pass
+    else:
+        raise AssertionError("Prepared execution must reject structural parameters")
+    assert visits == [7]
+    cursor.execute("SELECT ABS(%s)", (-7,))
+    assert cursor.fetchone() == (7,)
+```
+
 `multi_statements` defaults to True. `nextset()` advances through every result
 in order, including independent no-row states, returning True on a switch and
 None at the normal end. Batch results are retained in the same order. After a

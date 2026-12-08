@@ -1824,6 +1824,13 @@ macro_rules! cursor_api {
             /// closed. No operation timeout or result-memory quota is consumed.
             /// Unrepresentable lossless text raises ValueError; omitted args
             /// and an explicit None retain their normal execute meanings.
+            ///
+            /// Ordinary prepared parameters use native parameter validation
+            /// and wire limits. Prepared previews can render SQL functions,
+            /// intervals and CustomEscape as text, calling the converter once
+            /// per visited position. Actual prepared execution rejects these
+            /// structural parameters locally before calling converters or
+            /// sending a request.
             #[pyo3(signature=(sql,args=Argument::default(),*,many=Argument::default(),itemize=Argument::default()))]
             #[pyo3(text_signature="($self, sql, args=..., *, many=False, itemize=True)")]
             fn mogrify<'py>(&self,py:Python<'py>,sql:&Bound<'py,PyAny>,args:Argument<'py>,many:Argument<'_>,itemize:Argument<'_>)->PyResult<Bound<'py,PyAny>> {
