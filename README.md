@@ -418,6 +418,28 @@ a development dependency here, not a runtime requirement of SQLAero.
 
 ## Performance and development
 
+### Repository map
+
+Use these paths in a Git checkout:
+
+- [Python API and type stubs](python/sqlaero/) and the [Rust workspace](crates/).
+  The workspace contains the protocol core, shared transcoder, and Python binding.
+- [Tests and fixtures](tests/) and the [benchmark entry point](tools/benchmark.py).
+  Run `python tools/benchmark.py list` to see the available measurements.
+- [Python input contracts](docs/python-boundary-extension-contracts.md) and the
+  [shared transcode and JSON guide](docs/shared-transcode-json.md). The
+  [task directory](tasks/) holds work plans, with local handoffs and evidence
+  where available.
+
+On the local development checkout, `AGENTS.md` points to the active
+specifications, development rules, and validation gates. Source
+`.runtime/env.sh` from the checkout root to enter the selected Python
+environment. `dist/local-development/LOCAL.json` records the selected build and
+artifact hashes. These entries are specific to the local checkout. Use
+[Build from source](#build-from-source) to set up a fresh checkout.
+
+### Historical measurements
+
 The following figures belong to the original alpha evidence and do not describe
 the later repair artifacts or this Beta. The [Beta release notes](docs/releases/v0.2.0b2.md)
 explain those boundaries. Native build, installed-package and source-rebuild
