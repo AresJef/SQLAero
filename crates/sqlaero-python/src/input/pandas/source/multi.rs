@@ -205,17 +205,6 @@ impl<'py> Multi<'py> {
             budget,
         )
     }
-
-    crate::input::cell::destinations!();
-    fn consume_cell_to(
-        &mut self,
-        row: usize,
-        column: usize,
-        target: &mut dyn ProviderSink,
-        budget: &dyn Checkpoint,
-    ) -> PyResult<()> {
-        self.read_cell(row, column, target, budget)
-    }
 }
 
 impl<'py> PreparedSource<'py> for Multi<'py> {
@@ -287,7 +276,9 @@ impl<'py> PreparedSource<'py> for Multi<'py> {
             budget,
         )
     }
-    crate::input::source::cell_destinations!();
+    fn as_source(&mut self) -> &mut dyn PreparedSource<'py> {
+        self
+    }
 }
 
 fn consume_leaf(
@@ -360,17 +351,7 @@ impl<'py> PreparedSource<'py> for Row<'_, 'py> {
             budget,
         )
     }
-    crate::input::source::cell_destinations!();
-}
-impl Row<'_, '_> {
-    crate::input::cell::destinations!();
-    fn consume_cell_to(
-        &mut self,
-        row: usize,
-        column: usize,
-        target: &mut dyn ProviderSink,
-        budget: &dyn Checkpoint,
-    ) -> PyResult<()> {
-        self.read_cell(row, column, target, budget)
+    fn as_source(&mut self) -> &mut dyn PreparedSource<'py> {
+        self
     }
 }

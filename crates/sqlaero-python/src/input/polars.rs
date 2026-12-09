@@ -1,6 +1,6 @@
 //! Public Polars C exports, with Object values separated before any export.
 
-use crate::input::cell::Target;
+use crate::input::cell::ProviderSink;
 use crate::input::control::{self, Checkpoint};
 use std::ffi::CStr;
 use std::sync::OnceLock;
@@ -392,15 +392,15 @@ impl<'py> PreparedSource<'py> for Prepared<'py> {
             .map(Option::flatten)
     }
 
-    fn schema(&self, target: &mut dyn Target) -> PyResult<()> {
+    fn check_schema(&self, target: &mut dyn ProviderSink) -> PyResult<()> {
         match &self.storage {
-            Storage::Native(source) => source.schema(target),
+            Storage::Native(source) => source.check_schema(target),
             Storage::Object(_) => Ok(()),
             Storage::Columns(columns) => {
                 for column in columns {
                     target.checkpoint(self.owner.py(), 1)?;
                     if let Column::Native(source) = column {
-                        source.schema(target)?;
+                        source.check_schema(target)?;
                     }
                 }
                 Ok(())
@@ -422,17 +422,38 @@ impl<'py> PreparedSource<'py> for Prepared<'py> {
         }
     }
 
-    fn consume_cell(
+    fn read_cell(
         &mut self,
         row: usize,
         column: usize,
-        target: &mut dyn Target,
+        target: &mut dyn ProviderSink,
         budget: &dyn Checkpoint,
     ) -> PyResult<()> {
-        self.consume_cell_to(row, column, target, budget)
+        let py = self.owner.py();
+        target.checkpoint(py, 1)?;
+        match &mut self.storage {
+            Storage::Native(source) => source.read_cell(row, column, target, budget),
+            Storage::Object(object) => {
+                if column != 0 {
+                    return Err(invalid(py, "Polars Series has only one cell per row"));
+                }
+                target.python(&object.value(row, budget)?, None)
+            }
+            Storage::Columns(columns) => {
+                let column = columns
+                    .get_mut(column)
+                    .ok_or_else(|| invalid(py, "Polars column is outside its prepared table"))?;
+                match column {
+                    Column::Native(source) => source.read_cell(row, 0, target, budget),
+                    Column::Object(object) => target.python(&object.value(row, budget)?, None),
+                }
+            }
+        }
     }
 
-    crate::input::source::cell_destinations!();
+    fn as_source(&mut self) -> &mut dyn PreparedSource<'py> {
+        self
+    }
 }
 
 impl<'py> ObjectColumn<'py> {
@@ -460,37 +481,5 @@ impl<'py> ObjectColumn<'py> {
             };
             self.series.call_method1(&*name, (index,))
         })
-    }
-}
-
-impl<'py> Prepared<'py> {
-    crate::input::cell::destinations!();
-    fn consume_cell_to(
-        &mut self,
-        row: usize,
-        column: usize,
-        target: &mut dyn Target,
-        budget: &dyn Checkpoint,
-    ) -> PyResult<()> {
-        let py = self.owner.py();
-        target.checkpoint(py, 1)?;
-        match &mut self.storage {
-            Storage::Native(source) => source.consume_cell(row, column, target, budget),
-            Storage::Object(object) => {
-                if column != 0 {
-                    return Err(invalid(py, "Polars Series has only one cell per row"));
-                }
-                target.python(&object.value(row, budget)?, None)
-            }
-            Storage::Columns(columns) => {
-                let column = columns
-                    .get_mut(column)
-                    .ok_or_else(|| invalid(py, "Polars column is outside its prepared table"))?;
-                match column {
-                    Column::Native(source) => source.consume_cell(row, 0, target, budget),
-                    Column::Object(object) => target.python(&object.value(row, budget)?, None),
-                }
-            }
-        }
     }
 }

@@ -4,18 +4,19 @@ use super::{Serialize, failure};
 use crate::input::arrow::SignedSlice;
 use crate::input::cell::{NativeFailure, ProviderSink, Schema};
 use crate::input::control::Checkpoint;
-use crate::input::sink::Destination;
 use crate::input::source::{PreparedSource, Shape};
 use crate::{errors, input};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyString;
 use smallvec::SmallVec;
+use sqlaero_core::bind::Context;
+use sqlaero_core::bind::value::ValueError;
 use sqlaero_core::json::{DirectKey, Error};
 use sqlaero_transcode::diagnostic::{Coordinate, Path};
 use sqlaero_transcode::value::{ChunkRef, Consumer, ScalarRef};
 
-struct Cell<'a, 'b, 'c, D: Destination + ?Sized> {
+struct Cell<'a, 'b, 'c, D: Consumer<Context = Context, Error = ValueError> + ?Sized> {
     state: &'a mut Serialize<'b, D>,
     path: &'a Path<'c>,
 }
@@ -34,7 +35,9 @@ impl SourceKey {
     }
 }
 
-impl<D: Destination + ?Sized> ProviderSink for Cell<'_, '_, '_, D> {
+impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> ProviderSink
+    for Cell<'_, '_, '_, D>
+{
     fn write_chunk(
         &mut self,
         py: Python<'_>,
@@ -201,7 +204,7 @@ impl<D: Destination + ?Sized> ProviderSink for Cell<'_, '_, '_, D> {
     }
 }
 
-impl<D: Destination + ?Sized> Serialize<'_, D> {
+impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Serialize<'_, D> {
     pub(super) fn typed(&mut self, value: &Bound<'_, PyAny>, path: &Path<'_>) -> PyResult<bool> {
         let py = value.py();
         let budget = self.budget.ok_or_else(|| {
@@ -294,42 +297,11 @@ impl<D: Destination + ?Sized> Serialize<'_, D> {
     fn unnamed_table_rows(
         &mut self,
         source: &mut dyn PreparedSource<'_>,
-        shape: (usize, usize),
+        (rows, columns): (usize, usize),
         path: &Path<'_>,
         budget: &dyn Checkpoint,
     ) -> PyResult<()> {
         let py = source.owner().py();
-        #[cfg(all(Py_GIL_DISABLED, Py_3_15))]
-        if let Some(mut reader) = source.native_signed64_table() {
-            return self.array_rows(py, shape, path, budget, |state, row, column, current| {
-                let mut cell = Cell {
-                    state,
-                    path: current,
-                };
-                let result = cell
-                    .checkpoint(py, 1)
-                    .and_then(|()| reader.read(row, column, budget))
-                    .and_then(|value| cell.signed(py, value));
-                if let Err(error) = &result {
-                    state.locate(py, error, &current.child(Coordinate::Index(column)));
-                }
-                result
-            });
-        }
-        self.array_rows(py, shape, path, budget, |state, row, column, current| {
-            let child = current.child(Coordinate::Index(column));
-            state.typed_cell(source, row, column, &child, budget)
-        })
-    }
-
-    fn array_rows(
-        &mut self,
-        py: Python<'_>,
-        (rows, columns): (usize, usize),
-        path: &Path<'_>,
-        budget: &dyn Checkpoint,
-        mut consume: impl FnMut(&mut Self, usize, usize, &Path<'_>) -> PyResult<()>,
-    ) -> PyResult<()> {
         for row in 0..rows {
             input::checkpoint(py, Some(budget))?;
             let current = path.child(Coordinate::Index(row));
@@ -337,7 +309,8 @@ impl<D: Destination + ?Sized> Serialize<'_, D> {
                 .array_start()
                 .map_err(|error| failure(py, error))?;
             for column in 0..columns {
-                consume(self, row, column, &current)?;
+                let child = current.child(Coordinate::Index(column));
+                self.typed_cell(source, row, column, &child, budget)?;
             }
             self.writer
                 .array_end()

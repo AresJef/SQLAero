@@ -1459,58 +1459,6 @@ impl<'py> NumpySource<'py> {
     }
 }
 
-/// The element type has been checked for the whole native-endian text vector.
-pub(crate) enum NativeTextVector<'source, 'py> {
-    Float64(VectorReader<'source, 'py, 8>),
-    Signed64(VectorReader<'source, 'py, 8>),
-    MaskedSigned64(super::Masked64Reader<'source, 'py>),
-    MaskedUnsigned64(super::Masked64Reader<'source, 'py>),
-    MaskedFloat64(super::Masked64Reader<'source, 'py>),
-    Unsigned32(VectorReader<'source, 'py, 4>),
-    Unsigned64(VectorReader<'source, 'py, 8>),
-    DateTime(VectorReader<'source, 'py, 8>),
-    #[cfg(Py_GIL_DISABLED)]
-    Boolean(VectorReader<'source, 'py, 1>),
-    #[cfg(not(Py_GIL_DISABLED))]
-    Float16(VectorReader<'source, 'py, 2>),
-}
-
-/// Retain the acquired source and read each item through its owned raw block.
-pub(crate) struct VectorReader<'source, 'py, const WIDTH: usize>(&'source mut NumpySource<'py>);
-
-impl<const WIDTH: usize> VectorReader<'_, '_, WIDTH> {
-    pub(crate) fn validate_layout(&self, budget: &dyn Checkpoint) -> PyResult<()> {
-        self.0.validate_layout(budget)
-    }
-
-    pub(crate) fn read(&mut self, index: usize, budget: &dyn Checkpoint) -> PyResult<[u8; WIDTH]> {
-        if let Some(value) = self
-            .0
-            .raw
-            .as_ref()
-            .and_then(|block| block.item(index, WIDTH)?.first_chunk::<WIDTH>())
-        {
-            return Ok(*value);
-        }
-        let bytes = self.0.cell_bytes(index, 0, budget)?;
-        let mut word = [0; WIDTH];
-        word.copy_from_slice(&bytes[..WIDTH]);
-        Ok(word)
-    }
-}
-
-impl VectorReader<'_, '_, 8> {
-    /// Consume a word from an already qualified native-endian datetime vector.
-    pub(crate) fn read_datetime(
-        &mut self,
-        index: usize,
-        budget: &dyn Checkpoint,
-    ) -> PyResult<ScalarRef<'static>> {
-        let ticks = i64::from_ne_bytes(self.read(index, budget)?);
-        self.0.temporal_fact(ticks, budget)
-    }
-}
-
 impl<'py> PreparedSource<'py> for NumpySource<'py> {
     fn owner(&self) -> &Bound<'py, PyAny> {
         &self.owner
@@ -1518,43 +1466,6 @@ impl<'py> PreparedSource<'py> for NumpySource<'py> {
 
     fn shape(&self) -> Shape {
         self.shape
-    }
-
-    fn native_text_vector(&mut self) -> Option<NativeTextVector<'_, 'py>> {
-        if self.swap
-            || !matches!(self.shape, Shape::Vector { length } if length >= RAW_BLOCK_MINIMUM)
-        {
-            return None;
-        }
-        match self.kind {
-            ArrayKind::Scalar(Kind::F64) => Some(NativeTextVector::Float64(VectorReader(self))),
-            ArrayKind::Scalar(Kind::I64) => Some(NativeTextVector::Signed64(VectorReader(self))),
-            ArrayKind::Scalar(Kind::U32) => Some(NativeTextVector::Unsigned32(VectorReader(self))),
-            ArrayKind::Scalar(Kind::U64) => Some(NativeTextVector::Unsigned64(VectorReader(self))),
-            ArrayKind::Scalar(Kind::DateTime) => {
-                Some(NativeTextVector::DateTime(VectorReader(self)))
-            }
-            #[cfg(Py_GIL_DISABLED)]
-            ArrayKind::Scalar(Kind::Bool) => Some(NativeTextVector::Boolean(VectorReader(self))),
-            #[cfg(not(Py_GIL_DISABLED))]
-            ArrayKind::Scalar(Kind::F16) => Some(NativeTextVector::Float16(VectorReader(self))),
-            _ => None,
-        }
-    }
-
-    #[cfg(all(Py_GIL_DISABLED, Py_3_15))]
-    fn native_signed64_table(&mut self) -> Option<Signed64TableReader<'_, 'py>> {
-        let Shape::Table { rows, columns } = self.shape else {
-            return None;
-        };
-        if !matches!(self.kind, ArrayKind::Scalar(Kind::I64))
-            || self.swap
-            || self.width != 8
-            || rows.checked_mul(columns)? < RAW_BLOCK_MINIMUM
-        {
-            return None;
-        }
-        Some(Signed64TableReader(self))
     }
 
     fn python_child(
@@ -1604,36 +1515,110 @@ impl<'py> PreparedSource<'py> for NumpySource<'py> {
         target: &mut dyn ProviderSink,
         budget: &dyn Checkpoint,
     ) -> PyResult<()> {
-        self.consume_cell_to(row, column, target, budget)
+        let py = self.owner.py();
+        target.checkpoint(py, 1)?;
+        let kind = match self.kind {
+            ArrayKind::Scalar(kind) => kind,
+            ArrayKind::RecordLayout => {
+                return Err(errors::builtin_message::<PyTypeError>(
+                    py,
+                    "record layout facts require the field-aware source consumer",
+                ));
+            }
+            ArrayKind::Bytes => return self.write_bytes(row, column, target, budget),
+            ArrayKind::Unicode => return self.write_unicode(row, column, target, budget),
+            ArrayKind::Object => {
+                // Retain the public getter's owning reference. Never hold a raw
+                // mutable Object slot across recursive target consumption.
+                let value = self.element(row, column, budget)?;
+                crate::input::check(py, budget)?;
+                return target.python(&value, None);
+            }
+        };
+        // The copied block already proved these native vector positions.
+        // Keep short values, block misses, other layouts and byte orders on
+        // the existing checked read and preserve every target checkpoint.
+        // The shared half decoder stays in both builds. Only free-threaded
+        // builds use it here because enabling this shortcut on the GIL build
+        // regressed unrelated native integer workloads.
+        if (matches!(kind, Kind::F32 | Kind::F64)
+            || (cfg!(Py_GIL_DISABLED) && matches!(kind, Kind::F16)))
+            && !self.swap
+            && column == 0
+            && matches!(self.shape, Shape::Vector { length } if row < length)
+            && let Some(value) = self.raw.as_ref().and_then(|block| block.float(row, kind))
+        {
+            return target.float(py, value);
+        }
+        if matches!(kind, Kind::I64)
+            && !self.swap
+            && let Some(value) = self.copied_signed64(row, column)
+        {
+            return target.signed(py, value);
+        }
+        // A checked copy already owns complete native vector words. Reuse
+        // them directly without going through the generic eight-byte scratch.
+        if matches!(kind, Kind::I32 | Kind::U32)
+            && !self.swap
+            && column == 0
+            && matches!(self.shape, Shape::Vector { length } if row < length)
+            && let Some(word) = self
+                .raw
+                .as_ref()
+                .and_then(|block| block.item(row, 4)?.try_into().ok())
+        {
+            return if matches!(kind, Kind::I32) {
+                target.signed(py, i64::from(i32::from_ne_bytes(word)))
+            } else {
+                target.scalar(py, ScalarRef::Unsigned(u64::from(u32::from_ne_bytes(word))))
+            };
+        }
+        // A checked vector block already owns this complete unsigned byte.
+        // The generic reader still acquires new blocks and handles misses.
+        if matches!(kind, Kind::U8)
+            && column == 0
+            && matches!(self.shape, Shape::Vector { length } if row < length)
+            && let Some(value) = self
+                .raw
+                .as_ref()
+                .and_then(|block| block.item(row, 1)?.first().copied())
+        {
+            return target.scalar(py, ScalarRef::Unsigned(u64::from(value)));
+        }
+        // On free-threaded Python 3.15 the shortcut regressed ordinary
+        // boolean lists. Use the generic checked read in that build.
+        #[cfg(not(all(Py_GIL_DISABLED, Py_3_15)))]
+        if matches!(kind, Kind::U16)
+            && !self.swap
+            && column == 0
+            && matches!(self.shape, Shape::Vector { length } if row < length)
+            && let Some(word) = self
+                .raw
+                .as_ref()
+                .and_then(|block| block.item(row, 2)?.try_into().ok())
+        {
+            return target.scalar(py, ScalarRef::Unsigned(u64::from(u16::from_ne_bytes(word))));
+        }
+        // Keep the generic read on free-threaded builds, where this shortcut
+        // regressed ordinary boolean lists in paired benchmarks.
+        #[cfg(not(Py_GIL_DISABLED))]
+        if matches!(kind, Kind::Bool)
+            && matches!(self.shape, Shape::Vector { .. })
+            && let Some(value) = self.copied_bool(row, column)
+        {
+            return target.scalar(py, ScalarRef::Boolean(value));
+        }
+        let b = self.cell_bytes(row, column, budget)?;
+        let value = self.scalar_fact(kind, b, budget)?;
+        target.scalar(py, value)
     }
 
-    crate::input::source::cell_destinations!();
-}
-
-/// Retain the qualified NumPy owner while reading its signed table cells.
-#[cfg(all(Py_GIL_DISABLED, Py_3_15))]
-pub(crate) struct Signed64TableReader<'source, 'py>(&'source mut NumpySource<'py>);
-
-#[cfg(all(Py_GIL_DISABLED, Py_3_15))]
-impl Signed64TableReader<'_, '_> {
-    pub(crate) fn read(
-        &mut self,
-        row: usize,
-        column: usize,
-        budget: &dyn Checkpoint,
-    ) -> PyResult<i64> {
-        if let Some(value) = self.0.copied_signed64(row, column) {
-            return Ok(value);
-        }
-        self.0
-            .cell_bytes(row, column, budget)
-            .map(i64::from_ne_bytes)
+    fn as_source(&mut self) -> &mut dyn PreparedSource<'py> {
+        self
     }
 }
 
 impl NumpySource<'_> {
-    crate::input::cell::destinations!();
-
     /// Drain the same owned windows used by ordinary NumPy reads, keeping
     /// acquisition of each window at the first element's diagnostic position.
     pub(crate) fn drain_vector(
@@ -1709,109 +1694,40 @@ impl NumpySource<'_> {
         Ok(true)
     }
 
-    pub(super) fn consume_cell_to(
+    /// Read mask and payload in order, retaining only copied scalar facts
+    /// across checkpoints and writing each item before acquiring the next.
+    pub(crate) fn drain_masked_vector<'py>(
         &mut self,
-        row: usize,
-        column: usize,
-        output: &mut (impl ProviderSink + ?Sized),
+        mask: &mut super::MaskReader<'py>,
+        state: &super::MaskState<'py>,
+        sink: &mut dyn ProviderSink,
         budget: &dyn Checkpoint,
-    ) -> PyResult<()> {
-        let py = self.owner.py();
-        output.checkpoint(py, 1)?;
-        let kind = match self.kind {
-            ArrayKind::Scalar(kind) => kind,
-            ArrayKind::RecordLayout => {
-                return Err(errors::builtin_message::<PyTypeError>(
-                    py,
-                    "record layout facts require the field-aware source consumer",
-                ));
-            }
-            ArrayKind::Bytes => return self.write_bytes(row, column, output, budget),
-            ArrayKind::Unicode => return self.write_unicode(row, column, output, budget),
-            ArrayKind::Object => {
-                // Retain the public getter's owning reference. Never hold a raw
-                // mutable Object slot across recursive target consumption.
-                let value = self.element(row, column, budget)?;
-                crate::input::check(py, budget)?;
-                return output.python(&value, None);
-            }
+    ) -> PyResult<bool> {
+        let Shape::Vector { length } = self.shape else {
+            return Ok(false);
         };
-        // The copied block already proved these native vector positions.
-        // Keep short values, block misses, other layouts and byte orders on
-        // the existing checked read and preserve every target checkpoint.
-        // The shared half decoder stays in both builds. Only free-threaded
-        // builds use it here because enabling this shortcut on the GIL build
-        // regressed unrelated native integer workloads.
-        if (matches!(kind, Kind::F32 | Kind::F64)
-            || (cfg!(Py_GIL_DISABLED) && matches!(kind, Kind::F16)))
-            && !self.swap
-            && column == 0
-            && matches!(self.shape, Shape::Vector { length } if row < length)
-            && let Some(value) = self.raw.as_ref().and_then(|block| block.float(row, kind))
-        {
-            return output.float(py, value);
+        let ArrayKind::Scalar(kind @ (Kind::I64 | Kind::U64 | Kind::F64)) = self.kind else {
+            return Ok(false);
+        };
+        if self.swap || length < RAW_BLOCK_MINIMUM {
+            return Ok(false);
         }
-        if matches!(kind, Kind::I64)
-            && !self.swap
-            && let Some(value) = self.copied_signed64(row, column)
-        {
-            return output.signed(py, value);
+        let py = self.owner.py();
+        for index in 0..length {
+            sink.with_vector_item(py, index, &mut |sink| {
+                sink.checkpoint(py, 1)?;
+                let value = if mask.checked_vector_missing(state, index, budget)? {
+                    self.validate_layout(budget)?;
+                    ScalarRef::Null
+                } else {
+                    sink.checkpoint(py, 1)?;
+                    let bytes = self.cell_bytes(index, 0, budget)?;
+                    self.scalar_fact(kind, bytes, budget)?
+                };
+                sink.vector_value(py, value)
+            })?;
         }
-        // A checked copy already owns complete native vector words. Reuse
-        // them directly without going through the generic eight-byte scratch.
-        if matches!(kind, Kind::I32 | Kind::U32)
-            && !self.swap
-            && column == 0
-            && matches!(self.shape, Shape::Vector { length } if row < length)
-            && let Some(word) = self
-                .raw
-                .as_ref()
-                .and_then(|block| block.item(row, 4)?.try_into().ok())
-        {
-            return if matches!(kind, Kind::I32) {
-                output.signed(py, i64::from(i32::from_ne_bytes(word)))
-            } else {
-                output.scalar(py, ScalarRef::Unsigned(u64::from(u32::from_ne_bytes(word))))
-            };
-        }
-        // A checked vector block already owns this complete unsigned byte.
-        // The generic reader still acquires new blocks and handles misses.
-        if matches!(kind, Kind::U8)
-            && column == 0
-            && matches!(self.shape, Shape::Vector { length } if row < length)
-            && let Some(value) = self
-                .raw
-                .as_ref()
-                .and_then(|block| block.item(row, 1)?.first().copied())
-        {
-            return output.scalar(py, ScalarRef::Unsigned(u64::from(value)));
-        }
-        // On free-threaded Python 3.15 the shortcut regressed ordinary
-        // boolean lists. Use the generic checked read in that build.
-        #[cfg(not(all(Py_GIL_DISABLED, Py_3_15)))]
-        if matches!(kind, Kind::U16)
-            && !self.swap
-            && column == 0
-            && matches!(self.shape, Shape::Vector { length } if row < length)
-            && let Some(word) = self
-                .raw
-                .as_ref()
-                .and_then(|block| block.item(row, 2)?.try_into().ok())
-        {
-            return output.scalar(py, ScalarRef::Unsigned(u64::from(u16::from_ne_bytes(word))));
-        }
-        // Keep the generic read on free-threaded builds, where this shortcut
-        // regressed ordinary boolean lists in paired benchmarks.
-        #[cfg(not(Py_GIL_DISABLED))]
-        if matches!(kind, Kind::Bool)
-            && matches!(self.shape, Shape::Vector { .. })
-            && let Some(value) = self.copied_bool(row, column)
-        {
-            return output.scalar(py, ScalarRef::Boolean(value));
-        }
-        let b = self.cell_bytes(row, column, budget)?;
-        let value = self.scalar_fact(kind, b, budget)?;
-        output.scalar(py, value)
+        Ok(true)
     }
 
     /// The owned block is indexed in logical row-major order, including when

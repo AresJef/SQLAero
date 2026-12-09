@@ -1,15 +1,16 @@
 //! The standard struct_time source and its two field projections.
 
-use super::sink::{Destination, emit};
+use super::sink::emit;
 use crate::errors;
 use crate::input::control::Checkpoint;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyInt, PyString, PyTuple};
 use sqlaero_core::bind::Context;
+use sqlaero_core::bind::value::{TextSink, ValueError};
 use sqlaero_core::protocol::framing::WireError;
 use sqlaero_transcode::number::IntegerBuffer;
-use sqlaero_transcode::value::ScalarRef;
+use sqlaero_transcode::value::{Consumer, ScalarRef};
 use std::borrow::Cow;
 
 pub(super) const STRUCT_FIELDS: [&str; 11] = [
@@ -81,7 +82,7 @@ fn compact_integer(value: &Bound<'_, PyAny>) -> PyResult<(i64, i32)> {
 
 /// Read six calendar components and the optional offset for SQL binding.
 #[inline(never)]
-pub(super) fn struct_time<D: Destination + ?Sized>(
+pub(super) fn struct_time<D: Consumer<Context = Context, Error = ValueError> + ?Sized>(
     value: &Bound<'_, PyTuple>,
     offset_name: &Bound<'_, PyString>,
     result: &mut D,
@@ -157,7 +158,14 @@ pub(super) fn struct_time<D: Destination + ?Sized>(
             ));
         }
         *part = if overflow > 0 {
-            wide.integer(converted.cast()?, overflow, context, budget)?;
+            super::integer::write_wide(
+                converted.cast()?,
+                overflow,
+                &mut TextSink::new(wide),
+                context,
+                budget,
+                |error| super::sink::failure(py, error),
+            )?;
             wide.as_slice()
         } else {
             compact_digits!(compact, number)

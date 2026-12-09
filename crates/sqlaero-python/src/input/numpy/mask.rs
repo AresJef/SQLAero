@@ -1,6 +1,6 @@
 //! MaskedArray base data and actual instance masks, without filled() or hooks.
 
-use super::{NumpyArrayApi, NumpySource, RecordSource, ScalarExport, VectorReader};
+use super::{NumpyArrayApi, NumpySource, RecordSource, ScalarExport};
 use crate::errors;
 use crate::input::cell::ProviderSink;
 use crate::input::control::Checkpoint;
@@ -150,37 +150,6 @@ impl<'py> Reader<'py> {
     }
 }
 
-/// An already qualified native 64-bit vector and its original live mask.
-pub(crate) struct Masked64Reader<'source, 'py> {
-    data: VectorReader<'source, 'py, 8>,
-    mask: &'source mut Reader<'py>,
-    state: &'source State<'py>,
-}
-
-impl<'source, 'py> Masked64Reader<'source, 'py> {
-    pub(crate) fn new(
-        data: VectorReader<'source, 'py, 8>,
-        mask: &'source mut Reader<'py>,
-        state: &'source State<'py>,
-    ) -> Self {
-        Self { data, mask, state }
-    }
-
-    pub(crate) fn read(
-        &mut self,
-        row: usize,
-        budget: &dyn Checkpoint,
-        checkpoint_value: impl FnOnce() -> PyResult<()>,
-    ) -> PyResult<Option<[u8; 8]>> {
-        if self.mask.checked_vector_missing(self.state, row, budget)? {
-            self.data.validate_layout(budget)?;
-            return Ok(None);
-        }
-        checkpoint_value()?;
-        self.data.read(row, budget).map(Some)
-    }
-}
-
 /// Read actual mask first, then acquire payload only at an unmasked position.
 pub(crate) struct MaskedSource<'py> {
     data: Data<'py>,
@@ -270,8 +239,8 @@ impl<'py> PreparedSource<'py> for MaskedSource<'py> {
         match &mut self.data {
             Data::Record(source) => source.consume_child(index, row, column, target, budget),
             Data::Value { source, .. } => match source.shape() {
-                Shape::Vector { .. } => self.consume_cell_to(index, 0, target, budget),
-                Shape::Table { .. } => self.consume_cell_to(index, row, target, budget),
+                Shape::Vector { .. } => self.read_cell(index, 0, target, budget),
+                Shape::Table { .. } => self.read_cell(index, row, target, budget),
                 _ => Err(errors::builtin_message::<PyTypeError>(
                     self.owner().py(),
                     "masked source child requires a source axis",
@@ -304,20 +273,6 @@ impl<'py> PreparedSource<'py> for MaskedSource<'py> {
         target: &mut dyn ProviderSink,
         budget: &dyn Checkpoint,
     ) -> PyResult<()> {
-        self.consume_cell_to(row, column, target, budget)
-    }
-    crate::input::source::cell_destinations!();
-}
-
-impl MaskedSource<'_> {
-    crate::input::cell::destinations!();
-    fn consume_cell_to(
-        &mut self,
-        row: usize,
-        column: usize,
-        target: &mut (impl ProviderSink + ?Sized),
-        budget: &dyn Checkpoint,
-    ) -> PyResult<()> {
         target.checkpoint(self.owner().py(), 1)?;
         // Acquire the owned fact before the final validation: that validation
         // can itself dispatch a signal handler after its dictionary lookup.
@@ -327,7 +282,7 @@ impl MaskedSource<'_> {
         };
         self.state.validate(budget)?;
         match &mut self.data {
-            Data::Record(source) => source.consume_cell_to(row, column, target, budget),
+            Data::Record(source) => source.read_cell(row, column, target, budget),
             Data::Value { source, mask } => {
                 let missing = if let Some(missing) = copied {
                     missing
@@ -340,9 +295,12 @@ impl MaskedSource<'_> {
                     source.validate_layout(budget)?;
                     target.scalar(self.state.owner.py(), ScalarRef::Null)
                 } else {
-                    source.consume_cell_to(row, column, target, budget)
+                    source.read_cell(row, column, target, budget)
                 }
             }
         }
+    }
+    fn as_source(&mut self) -> &mut dyn PreparedSource<'py> {
+        self
     }
 }

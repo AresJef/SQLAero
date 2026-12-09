@@ -5,11 +5,12 @@ use crate::input::control::Checkpoint;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDate, PyDateTime, PyString, PyTime, PyType};
-use sink::{Destination, emit};
+use sink::emit;
+use sqlaero_core::bind::Context;
 use sqlaero_core::bind::scalar::ScalarError;
-use sqlaero_core::bind::{Context, writer};
+use sqlaero_core::bind::value::{TextSink, ValueError};
 use sqlaero_core::error::ClientErrorCode;
-use sqlaero_transcode::value::ScalarRef;
+use sqlaero_transcode::value::{Consumer, ScalarRef};
 
 pub(crate) mod arrow;
 mod attribute;
@@ -244,57 +245,71 @@ impl ScalarTypes {
         context: &Context,
         budget: Option<&dyn Checkpoint>,
     ) -> PyResult<bool> {
-        self.try_write_to(value, output, context, budget)
+        self.try_write_to(value, &mut TextSink::new(output), context, budget, true)
     }
 
     /// Consume one scalar through the common recognition and protocol boundary.
-    pub(crate) fn write_native<S: sink::ParameterSink>(
+    pub(crate) fn write_native<S: sink::ParameterSink + ?Sized>(
         &self,
         value: &Bound<'_, PyAny>,
         sink: &mut S,
         context: &Context,
         budget: Option<&dyn Checkpoint>,
     ) -> PyResult<()> {
-        if self.try_write_to(value, &mut sink::Native(sink), context, budget)? {
+        if self.try_write_native(value, sink, context, budget)? {
             Ok(())
         } else {
             Err(unsupported(value))
         }
     }
 
+    pub(crate) fn try_write_native(
+        &self,
+        value: &Bound<'_, PyAny>,
+        output: &mut (impl sink::ParameterSink + ?Sized),
+        context: &Context,
+        budget: Option<&dyn Checkpoint>,
+    ) -> PyResult<bool> {
+        self.try_write_to(value, output, context, budget, false)
+    }
+
     #[inline(always)]
-    pub(crate) fn try_write_to<D: Destination + ?Sized>(
+    fn try_write_to<D: Consumer<Context = Context, Error = ValueError> + ?Sized>(
         &self,
         value: &Bound<'_, PyAny>,
         output: &mut D,
         context: &Context,
         budget: Option<&dyn Checkpoint>,
+        text_output: bool,
     ) -> PyResult<bool> {
         let py = value.py();
         if let Some(source) = primitive::read(value)? {
             match source {
                 primitive::Source::Native(ScalarRef::Bytes(bytes)) => {
-                    output.binary(py, bytes, context, budget)?;
+                    binary(py, bytes, output, context, budget, text_output)?;
                 }
                 primitive::Source::Native(value) => emit(output, py, value, context)?,
-                primitive::Source::Text(value) => output.text(value, context, budget)?,
+                primitive::Source::Text(value) => unicode::mysql(value, output, context, budget)?,
                 primitive::Source::WideInteger { value, overflow } => {
-                    output.integer(value, overflow, context, budget)?;
+                    integer::write_wide(value, overflow, output, context, budget, |error| {
+                        sink::failure(py, error)
+                    })?;
                 }
             }
             return Ok(true);
         }
-        self.write_extended(value, output, context, budget)
+        self.write_extended(value, output, context, budget, text_output)
     }
 
     /// Read through the single extended registry, then consume source facts.
     #[inline(never)]
-    fn write_extended<D: Destination + ?Sized>(
+    fn write_extended<D: Consumer<Context = Context, Error = ValueError> + ?Sized>(
         &self,
         value: &Bound<'_, PyAny>,
         output: &mut D,
         context: &Context,
         budget: Option<&dyn Checkpoint>,
+        text_output: bool,
     ) -> PyResult<bool> {
         let py = value.py();
         let Some(source) = scalar_source::read(self, value, false, budget)? else {
@@ -305,18 +320,11 @@ impl ScalarTypes {
             scalar_source::Source::Decimal(value) => {
                 self.decimal.read(value, budget, |source| {
                     let (header, digits) = (source.header, source.digits);
-                    decimal::consume(
-                        py,
-                        source,
-                        &mut sink::Adapter(output),
-                        context,
-                        budget,
-                        |error| {
-                            let error = sink::failure(py, error);
-                            decimal::note(py, &error, header, digits);
-                            error
-                        },
-                    )
+                    decimal::consume(py, source, output, context, budget, |error| {
+                        let error = sink::failure(py, error);
+                        decimal::note(py, &error, header, digits);
+                        error
+                    })
                 })?;
             }
             scalar_source::Source::StructTime(value) => {
@@ -329,7 +337,7 @@ impl ScalarTypes {
                 )?;
             }
             scalar_source::Source::Json(value) => {
-                json::mysql(value, self, output, context, budget)?
+                json::mysql(value, self, output, context, budget, text_output)?
             }
         }
         Ok(true)
@@ -427,35 +435,37 @@ fn scalar_error(py: Python<'_>, error: ScalarError) -> PyErr {
 const WORK_BYTES: usize = 256 * 1024;
 
 #[inline(never)]
-pub(crate) fn binary(
+fn binary(
     py: Python<'_>,
     source: &[u8],
-    output: &mut Vec<u8>,
-    limit: usize,
+    output: &mut (impl Consumer<Context = Context, Error = ValueError> + ?Sized),
+    context: &Context,
     budget: Option<&dyn Checkpoint>,
+    text_output: bool,
 ) -> PyResult<()> {
+    let failure = |error| sink::failure(py, error);
     if source.len() <= WORK_BYTES {
-        control::bytes(py, budget, source.len().saturating_mul(2))?;
-        return writer::binary(output, source, limit).map_err(|error| errors::wire(py, error));
-    }
-    binary_long(py, source, output, limit, budget)
-}
-
-#[inline(never)]
-fn binary_long(
-    py: Python<'_>,
-    source: &[u8],
-    output: &mut Vec<u8>,
-    limit: usize,
-    budget: Option<&dyn Checkpoint>,
-) -> PyResult<()> {
-    checkpoint(py, budget)?;
-    writer::binary_start(output, source.len(), limit).map_err(|error| errors::wire(py, error))?;
-    for chunk in source.chunks(WORK_BYTES) {
+        if text_output {
+            control::bytes(py, budget, source.len().saturating_mul(2))?;
+        } else {
+            checkpoint(py, budget)?;
+        }
+        output
+            .write(ScalarRef::Bytes(source), context)
+            .map_err(failure)?;
+    } else {
         checkpoint(py, budget)?;
-        writer::binary_fragment(output, chunk, limit).map_err(|error| errors::wire(py, error))?;
+        output.bytes_start(source.len(), context).map_err(failure)?;
+        for chunk in source.chunks(WORK_BYTES) {
+            checkpoint(py, budget)?;
+            output.bytes_fragment(chunk, context).map_err(failure)?;
+        }
+        output.bytes_end(context).map_err(failure)?;
     }
-    writer::binary_end(output, limit).map_err(|error| errors::wire(py, error))
+    if !text_output {
+        checkpoint(py, budget)?;
+    }
+    Ok(())
 }
 
 /// Check the original whole-operation budget and actual pending Python signal.

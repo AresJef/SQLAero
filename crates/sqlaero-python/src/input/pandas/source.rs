@@ -8,13 +8,13 @@ use crate::input::sequence::NativeIntegers;
 use crate::input::source::{Child, PreparedSource, Selected, Shape};
 use crate::input::{
     arrow,
-    numpy::{Masked64Reader, NativeTextVector, NumpyArrayApi, NumpySource, NumpyTypes, RowValue},
+    numpy::{NumpyArrayApi, NumpySource, NumpyTypes, RowValue},
 };
 use pyo3::exceptions::{PyIndexError, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyIterator, PyModule, PyTuple, PyType};
 use sqlaero_transcode::temporal::TimeUnit;
-use sqlaero_transcode::value::{ChunkRef, ScalarRef, Validity};
+use sqlaero_transcode::value::{ChunkRef, ScalarRef};
 use std::ffi::CStr;
 
 mod multi;
@@ -711,47 +711,6 @@ impl<'py> PreparedSource<'py> for PandasSource<'py> {
     fn shape(&self) -> Shape {
         self.shape
     }
-    #[cfg(Py_3_13)]
-    fn integer_range(&self) -> Option<NativeIntegers> {
-        match (self.shape, self.columns.as_slice()) {
-            (
-                Shape::Vector { length },
-                [
-                    Column::Range {
-                        native: Some(RangeValues::Compact(range)),
-                        ..
-                    },
-                ],
-            ) if length == range.length => Some(*range),
-            _ => None,
-        }
-    }
-
-    fn native_text_vector(&mut self) -> Option<NativeTextVector<'_, 'py>> {
-        match (self.shape, self.columns.as_mut_slice()) {
-            (Shape::Vector { .. }, [Column::Numpy(source)]) => source.native_text_vector(),
-            (Shape::Vector { .. }, [Column::Masked(source)]) => {
-                enum Word {
-                    Signed,
-                    Unsigned,
-                    Float,
-                }
-                let (data, word) = match source.data.native_text_vector()? {
-                    NativeTextVector::Signed64(data) => (data, Word::Signed),
-                    NativeTextVector::Unsigned64(data) => (data, Word::Unsigned),
-                    NativeTextVector::Float64(data) => (data, Word::Float),
-                    _ => return None,
-                };
-                let reader = Masked64Reader::new(data, &mut source.mask, &source.state);
-                Some(match word {
-                    Word::Signed => NativeTextVector::MaskedSigned64(reader),
-                    Word::Unsigned => NativeTextVector::MaskedUnsigned64(reader),
-                    Word::Float => NativeTextVector::MaskedFloat64(reader),
-                })
-            }
-            _ => None,
-        }
-    }
     fn prepare_field_names(&mut self, budget: &dyn Checkpoint) -> PyResult<bool> {
         let Shape::Table { columns, .. } = self.shape else {
             return Ok(false);
@@ -887,9 +846,40 @@ impl<'py> PreparedSource<'py> for PandasSource<'py> {
         target: &mut dyn ProviderSink,
         budget: &dyn Checkpoint,
     ) -> PyResult<()> {
-        self.consume_cell_to(row, column, target, budget)
+        let py = self.owner.py();
+        let length = match self.shape {
+            Shape::Vector { length } => length,
+            Shape::Table { rows, .. } => rows,
+            Shape::Record { .. } | Shape::Scalar | Shape::Tensor { .. } => {
+                return Err(invalid(
+                    py,
+                    "Pandas source requires a vector or table shape",
+                ));
+            }
+        };
+        if row >= length {
+            return Err(errors::builtin_message::<PyIndexError>(
+                py,
+                "Pandas row is outside its prepared shape",
+            ));
+        }
+        let source = self.columns.get_mut(column).ok_or_else(|| {
+            errors::builtin_message::<PyIndexError>(
+                py,
+                "Pandas column is outside its prepared shape",
+            )
+        })?;
+        target.checkpoint(py, 1)?;
+        if matches!(self.shape, Shape::Table { columns: 1, .. })
+            && let Column::Numpy(array) = source
+        {
+            return array.read_cell(row, 0, target, budget);
+        }
+        source.consume(row, target, budget, &self.numpy)
     }
-    crate::input::source::cell_destinations!();
+    fn as_source(&mut self) -> &mut dyn PreparedSource<'py> {
+        self
+    }
 }
 
 enum Column<'py> {
@@ -1323,25 +1313,8 @@ impl Masked<'_> {
         sink: &mut dyn ProviderSink,
         budget: &dyn Checkpoint,
     ) -> PyResult<bool> {
-        let py = self.data.owner().py();
-        let (data, make_chunk) = match self.data.native_text_vector() {
-            Some(NativeTextVector::Signed64(data)) => (data, masked_signed as MaskedChunk),
-            Some(NativeTextVector::Unsigned64(data)) => (data, masked_unsigned as MaskedChunk),
-            Some(NativeTextVector::Float64(data)) => (data, masked_float as MaskedChunk),
-            _ => return Ok(false),
-        };
-        let mut reader = Masked64Reader::new(data, &mut self.mask, &self.state);
-        for index in 0..self.length {
-            // Each mask lookup can dispatch a signal handler or find changed
-            // storage. Resolve and write one position before validating the
-            // next so a later interruption cannot replace an earlier failure.
-            sink.with_vector_item(py, index, &mut |sink| {
-                sink.checkpoint(py, 1)?;
-                let value = reader.read(index, budget, || sink.checkpoint(py, 1))?;
-                make_chunk(sink, py, value)
-            })?;
-        }
-        Ok(true)
+        self.data
+            .drain_masked_vector(&mut self.mask, &self.state, sink, budget)
     }
 
     fn consume(
@@ -1359,28 +1332,6 @@ impl Masked<'_> {
         }
     }
 }
-
-type MaskedChunk = fn(&mut dyn ProviderSink, Python<'_>, Option<[u8; 8]>) -> PyResult<()>;
-
-macro_rules! masked_word_chunk {
-    ($name:ident, $type:ty, $constructor:ident) => {
-        fn $name(
-            sink: &mut dyn ProviderSink,
-            py: Python<'_>,
-            value: Option<[u8; 8]>,
-        ) -> PyResult<()> {
-            let validity = [value.is_some()];
-            let values = [<$type>::from_ne_bytes(value.unwrap_or_default())];
-            let chunk = ChunkRef::$constructor(&values, Validity::Bools(&validity))
-                .ok_or_else(|| invalid(py, "Pandas mask does not cover its value"))?;
-            sink.write_framed_chunk(py, chunk)
-        }
-    };
-}
-
-masked_word_chunk!(masked_signed, i64, masked_i64);
-masked_word_chunk!(masked_unsigned, u64, masked_u64);
-masked_word_chunk!(masked_float, f64, masked_f64);
 
 fn require_vector(source: &NumpySource<'_>) -> PyResult<usize> {
     match source.shape() {
@@ -1455,46 +1406,4 @@ fn column_error(py: Python<'_>, error: PyErr, column: usize) -> PyErr {
         errors::note(py, &error, message);
     }
     error
-}
-
-impl<'py> PandasSource<'py> {
-    crate::input::cell::destinations!();
-    fn consume_cell_to(
-        &mut self,
-        row: usize,
-        column: usize,
-        target: &mut dyn ProviderSink,
-        budget: &dyn crate::input::control::Checkpoint,
-    ) -> PyResult<()> {
-        let py = self.owner.py();
-        let length = match self.shape {
-            Shape::Vector { length } => length,
-            Shape::Table { rows, .. } => rows,
-            Shape::Record { .. } | Shape::Scalar | Shape::Tensor { .. } => {
-                return Err(invalid(
-                    py,
-                    "Pandas source requires a vector or table shape",
-                ));
-            }
-        };
-        if row >= length {
-            return Err(errors::builtin_message::<PyIndexError>(
-                py,
-                "Pandas row is outside its prepared shape",
-            ));
-        }
-        let source = self.columns.get_mut(column).ok_or_else(|| {
-            errors::builtin_message::<PyIndexError>(
-                py,
-                "Pandas column is outside its prepared shape",
-            )
-        })?;
-        target.checkpoint(py, 1)?;
-        if matches!(self.shape, Shape::Table { columns: 1, .. })
-            && let Column::Numpy(array) = source
-        {
-            return array.read_cell(row, 0, target, budget);
-        }
-        source.consume(row, target, budget, &self.numpy)
-    }
 }

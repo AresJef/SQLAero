@@ -1,14 +1,12 @@
 //! Incremental input-row adaptation and native positional request assembly.
 
 use crate::errors;
+use crate::input::cell::Mysql;
 use crate::input::control::Checkpoint;
 use crate::input::custom_escape::{self, Conversions};
 use crate::input::dict;
 #[cfg(any(Py_3_14, all(Py_3_13, not(Py_GIL_DISABLED))))]
 use crate::input::integer;
-#[cfg(not(Py_GIL_DISABLED))]
-use crate::input::numpy::half_to_f64;
-use crate::input::numpy::{Masked64Reader, NativeTextVector, VectorReader};
 use crate::input::rollover::RolloverSequence;
 use crate::input::sequence::{self, Forward, Kind, NativeIntegers, RangeSource, Sequence};
 use crate::input::sink::ParameterSink;
@@ -20,14 +18,11 @@ use smallvec::{SmallVec, smallvec};
 use sqlaero_core::bind::{
     Context,
     batch::{Blocks, Layout},
-    scalar,
     sql_func::Role,
     template::{Compiler, SpliceBoundary, Template, TemplateError},
     writer,
 };
 use sqlaero_core::error::ClientErrorCode;
-use sqlaero_core::protocol::framing::WireError;
-use sqlaero_transcode::value::ScalarRef;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -1299,18 +1294,31 @@ impl<'r, 'py> Row<'r, 'py> {
                     if positional {
                         visit.push_index(py, index)?;
                     }
-                    let result =
-                        if require_none {
-                            visit.with_literal_none(py, index, |writer| {
-                                native.source.source().write_parameter_cell(
-                                    row, column, sink, &effective, budget, writer,
-                                )
-                            })
-                        } else {
-                            native.source.source().write_parameter_cell(
-                                row, column, sink, &effective, budget, &mut visit,
+                    let result = if require_none {
+                        visit.with_literal_none(py, index, |writer| {
+                            native.source.source().read_cell(
+                                row,
+                                column,
+                                &mut Mysql {
+                                    output: sink as &mut dyn ParameterSink,
+                                    context: &effective,
+                                    visitor: writer,
+                                },
+                                budget,
                             )
-                        };
+                        })
+                    } else {
+                        native.source.source().read_cell(
+                            row,
+                            column,
+                            &mut Mysql {
+                                output: sink as &mut dyn ParameterSink,
+                                context: &effective,
+                                visitor: &mut visit,
+                            },
+                            budget,
+                        )
+                    };
                     if result.is_ok() && positional {
                         visit.pop_index();
                     }
@@ -1767,8 +1775,15 @@ impl<'r, 'py> Row<'r, 'py> {
                     };
                     visit.push_index(py, index)?;
                     visit.with_literal_none(py, index, |writer| {
-                        native.source.source().write_parameter_cell(
-                            source_row, column, &mut sink, &effective, budget, writer,
+                        native.source.source().read_cell(
+                            source_row,
+                            column,
+                            &mut Mysql {
+                                output: &mut sink as &mut dyn ParameterSink,
+                                context: &effective,
+                                visitor: writer,
+                            },
+                            budget,
                         )
                     })?;
                     visit.pop_index();
@@ -2025,11 +2040,32 @@ impl Visit<'_> {
         output: &mut Vec<u8>,
     ) -> PyResult<FragmentRole> {
         let context = self.context;
+        let budget = self.budget;
         if TRACK_ROLE {
-            source.write_role_cell(row, column, output, &context, self.budget, self)
+            let mut output = crate::input::sink::RoleSink::new(output);
+            source.read_cell(
+                row,
+                column,
+                &mut Mysql {
+                    output: &mut output,
+                    context: &context,
+                    visitor: self,
+                },
+                budget,
+            )?;
+            Ok(output.role())
         } else {
             source
-                .write_cell(row, column, output, &context, self.budget, self)
+                .read_cell(
+                    row,
+                    column,
+                    &mut Mysql {
+                        output,
+                        context: &context,
+                        visitor: self,
+                    },
+                    budget,
+                )
                 .map(|()| FragmentRole::Scalar)
         }
     }
@@ -2565,14 +2601,23 @@ impl Visit<'_> {
     ) -> PyResult<()> {
         let py = source.owner().py();
         let context = self.context;
+        let budget = self.budget;
         match source.shape() {
-            Shape::Scalar => source.write_cell(0, 0, output, &context, self.budget, self),
+            Shape::Scalar => source.read_cell(
+                0,
+                0,
+                &mut Mysql {
+                    output,
+                    context: &context,
+                    visitor: self,
+                },
+                budget,
+            ),
             Shape::Vector { length } => {
                 writer::append(output, b"(", self.context.limit)
                     .map_err(|e| errors::wire(py, e))?;
-                let budget = self.budget;
                 if source.drain_chunks(
-                    &mut crate::input::cell::Mysql {
+                    &mut Mysql {
                         output,
                         context: &context,
                         visitor: self,
@@ -2581,99 +2626,6 @@ impl Visit<'_> {
                 )? {
                     return writer::append(output, b")", context.limit)
                         .map_err(|error| errors::wire(py, error));
-                }
-                #[cfg(Py_3_13)]
-                if let Some(range) = source.integer_range() {
-                    return self.native_range_items(py, range, output);
-                }
-                if let Some(vector) = source.native_text_vector() {
-                    return match vector {
-                        NativeTextVector::Float64(reader) => self.native_vector_items(
-                            py,
-                            reader,
-                            length,
-                            output,
-                            |output, word, limit| {
-                                scalar::float(output, f64::from_ne_bytes(word), limit)
-                            },
-                        ),
-                        NativeTextVector::Signed64(reader) => self.native_vector_items(
-                            py,
-                            reader,
-                            length,
-                            output,
-                            |output, word, limit| {
-                                scalar::integer(output, i64::from_ne_bytes(word), limit)
-                            },
-                        ),
-                        NativeTextVector::MaskedSigned64(reader) => self.native_masked64_items(
-                            py,
-                            reader,
-                            length,
-                            output,
-                            |output, word, limit| {
-                                scalar::integer(output, i64::from_ne_bytes(word), limit)
-                            },
-                        ),
-                        NativeTextVector::MaskedUnsigned64(reader) => self.native_masked64_items(
-                            py,
-                            reader,
-                            length,
-                            output,
-                            |output, word, limit| {
-                                scalar::integer(output, u64::from_ne_bytes(word), limit)
-                            },
-                        ),
-                        NativeTextVector::MaskedFloat64(reader) => self.native_masked64_items(
-                            py,
-                            reader,
-                            length,
-                            output,
-                            |output, word, limit| {
-                                scalar::float(output, f64::from_ne_bytes(word), limit)
-                            },
-                        ),
-                        NativeTextVector::Unsigned32(reader) => self.native_vector_items(
-                            py,
-                            reader,
-                            length,
-                            output,
-                            |output, word, limit| {
-                                scalar::integer(output, u32::from_ne_bytes(word), limit)
-                            },
-                        ),
-                        NativeTextVector::Unsigned64(reader) => self.native_vector_items(
-                            py,
-                            reader,
-                            length,
-                            output,
-                            |output, word, limit| {
-                                scalar::integer(output, u64::from_ne_bytes(word), limit)
-                            },
-                        ),
-                        NativeTextVector::DateTime(mut reader) => {
-                            self.native_vector_facts(py, length, output, |index, budget| {
-                                reader.read_datetime(index, budget)
-                            })
-                        }
-                        #[cfg(Py_GIL_DISABLED)]
-                        NativeTextVector::Boolean(mut reader) => {
-                            self.native_vector_facts(py, length, output, |index, budget| {
-                                let [byte] = reader.read(index, budget)?;
-                                Ok(ScalarRef::Boolean(byte != 0))
-                            })
-                        }
-                        #[cfg(not(Py_GIL_DISABLED))]
-                        NativeTextVector::Float16(reader) => self.native_vector_items(
-                            py,
-                            reader,
-                            length,
-                            output,
-                            |output, word, limit| {
-                                scalar::float(output, half_to_f64(u16::from_ne_bytes(word)), limit)
-                            },
-                        ),
-                    };
                 }
                 self.native_vector_cells(py, source, length, output)
             }
@@ -2709,100 +2661,26 @@ impl Visit<'_> {
         output: &mut Vec<u8>,
     ) -> PyResult<()> {
         let context = self.context;
-        self.native_vector_positions(py, length, output, |visit, index, output| {
-            source.write_cell(index, 0, output, &context, visit.budget, visit)
-        })
-    }
-
-    /// Retain the cell coordinate during both vector framing and value writing.
-    fn native_vector_positions(
-        &mut self,
-        py: Python<'_>,
-        length: usize,
-        output: &mut Vec<u8>,
-        mut consume: impl FnMut(&mut Self, usize, &mut Vec<u8>) -> PyResult<()>,
-    ) -> PyResult<()> {
-        let limit = self.context.limit;
+        let budget = self.budget;
+        let limit = context.limit;
         for index in 0..length {
             self.push_index(py, index)?;
             if index != 0 {
                 writer::append(output, b",", limit).map_err(|error| errors::wire(py, error))?;
             }
-            consume(self, index, output)?;
+            source.read_cell(
+                index,
+                0,
+                &mut Mysql {
+                    output,
+                    context: &context,
+                    visitor: self,
+                },
+                budget,
+            )?;
             self.pop_index();
         }
         writer::append(output, b")", limit).map_err(|error| errors::wire(py, error))
-    }
-
-    /// Write the remaining range values and close the started SQL sequence.
-    #[cfg(Py_3_13)]
-    #[inline(never)]
-    fn native_range_items(
-        &mut self,
-        py: Python<'_>,
-        range: NativeIntegers,
-        output: &mut Vec<u8>,
-    ) -> PyResult<()> {
-        let (mut value, step) = range.first_and_step();
-        self.native_vector_positions(py, range.length, output, |visit, _, output| {
-            visit.checkpoint(py, 1)?;
-            sqlaero_core::bind::scalar::integer(output, value, visit.context.limit)
-                .map_err(|error| errors::wire(py, error))?;
-            // The endpoint proof covers every written item.
-            value = value.wrapping_add(step);
-            Ok(())
-        })
-    }
-
-    #[inline(never)]
-    fn native_vector_items<const WIDTH: usize>(
-        &mut self,
-        py: Python<'_>,
-        mut reader: VectorReader<'_, '_, WIDTH>,
-        length: usize,
-        output: &mut Vec<u8>,
-        write: impl Fn(&mut Vec<u8>, [u8; WIDTH], usize) -> Result<(), WireError>,
-    ) -> PyResult<()> {
-        self.native_vector_positions(py, length, output, |visit, index, output| {
-            visit.checkpoint(py, 1)?;
-            let word = reader.read(index, visit.budget)?;
-            write(output, word, visit.context.limit).map_err(|error| errors::wire(py, error))
-        })
-    }
-
-    #[inline(never)]
-    fn native_vector_facts(
-        &mut self,
-        py: Python<'_>,
-        length: usize,
-        output: &mut Vec<u8>,
-        mut read: impl FnMut(usize, &dyn Checkpoint) -> PyResult<ScalarRef<'static>>,
-    ) -> PyResult<()> {
-        self.native_vector_positions(py, length, output, |visit, index, output| {
-            visit.checkpoint(py, 1)?;
-            let value = read(index, visit.budget)?;
-            crate::input::sink::emit(output, py, value, &visit.context)
-        })
-    }
-
-    #[inline(never)]
-    fn native_masked64_items(
-        &mut self,
-        py: Python<'_>,
-        mut reader: Masked64Reader<'_, '_>,
-        length: usize,
-        output: &mut Vec<u8>,
-        write: impl Fn(&mut Vec<u8>, [u8; 8], usize) -> Result<(), WireError>,
-    ) -> PyResult<()> {
-        self.native_vector_positions(py, length, output, |visit, index, output| {
-            visit.checkpoint(py, 1)?;
-            let value = reader.read(index, visit.budget, || visit.checkpoint(py, 1))?;
-            match value {
-                Some(value) => write(output, value, visit.context.limit),
-                None => writer::append(output, b"NULL", visit.context.limit),
-            }
-            .map_err(|error| errors::wire(py, error))
-        })
     }
 
     fn native_table_rows<'py, const SHARED_DEPTH: bool>(
@@ -2841,6 +2719,7 @@ impl Visit<'_> {
     ) -> PyResult<()> {
         let py = source.owner().py();
         let context = self.context;
+        let budget = self.budget;
         writer::append(output, b"(", self.context.limit).map_err(|e| errors::wire(py, e))?;
         for column in 0..columns {
             if column != 0 {
@@ -2848,7 +2727,16 @@ impl Visit<'_> {
                     .map_err(|e| errors::wire(py, e))?;
             }
             self.push_index(py, column)?;
-            source.write_cell(row, column, output, &context, self.budget, self)?;
+            source.read_cell(
+                row,
+                column,
+                &mut Mysql {
+                    output,
+                    context: &context,
+                    visitor: self,
+                },
+                budget,
+            )?;
             self.pop_index();
         }
         writer::append(output, b")", self.context.limit).map_err(|e| errors::wire(py, e))
@@ -2907,18 +2795,7 @@ impl CellWriter for Visit<'_> {
         if container {
             self.enter_native(py)?;
         }
-        #[cfg(Py_GIL_DISABLED)]
         let result = self.native_value(source, output);
-        #[cfg(not(Py_GIL_DISABLED))]
-        let result = if let Shape::Vector { length } = shape {
-            // The provider has already selected these cells. Only the
-            // prepared-input path needs to discover whole-vector readers.
-            writer::append(output, b"(", self.context.limit)
-                .map_err(|e| errors::wire(py, e))
-                .and_then(|()| self.native_vector_cells(py, source, length, output))
-        } else {
-            self.native_value(source, output)
-        };
         if container {
             self.leave_native();
         }
@@ -2952,12 +2829,10 @@ impl CellWriter for Visit<'_> {
         let py = value.py();
         let result = (|| {
             self.checkpoint(py, 1)?;
-            if self.types.try_write_to(
-                value,
-                &mut crate::input::sink::Native(sink),
-                &self.context,
-                Some(self.budget),
-            )? {
+            if self
+                .types
+                .try_write_native(value, sink, &self.context, Some(self.budget))?
+            {
                 return Ok(());
             }
             if self.structured(value, expression::Output::Parameter(sink), None)? {

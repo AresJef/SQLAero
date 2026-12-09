@@ -4,8 +4,7 @@ use crate::input::control::Checkpoint;
 use std::ffi::{c_char, c_int, c_void};
 use std::ptr;
 
-use super::cell::{NativeFailure, Schema, Target};
-use super::sink::Destination;
+use super::cell::{NativeFailure, ProviderSink, Schema};
 use arrow_array::ffi::FFI_ArrowArray;
 use arrow_array::types::{
     Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
@@ -24,14 +23,13 @@ use arrow_schema::{DataType, TimeUnit as ArrowTimeUnit, ffi::FFI_ArrowSchema};
 use pyo3::exceptions::{PyBufferError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString, PyTuple, PyType};
-use sqlaero_core::bind::Context;
 use sqlaero_core::bind::value::ValueError;
 use sqlaero_core::charset::codec::CodecError;
 use sqlaero_core::error::ClientErrorCode;
 use sqlaero_transcode::decimal::Coefficient;
 use sqlaero_transcode::value::ScalarRef;
 
-use super::source::{CellWriter, PreparedSource, Shape};
+use super::source::{PreparedSource, Shape};
 use crate::errors;
 use sqlaero_transcode::temporal::{TimeKind, TimeUnit};
 
@@ -283,7 +281,7 @@ impl Int64Views {
         py: Python<'_>,
         row: usize,
         column: usize,
-        target: &mut (impl Target + ?Sized),
+        target: &mut (impl ProviderSink + ?Sized),
     ) -> PyResult<()> {
         let values = match self {
             Self::Vector(values) => values,
@@ -298,7 +296,7 @@ impl Int64Views {
         py: Python<'_>,
         values: &Int64Array,
         row: usize,
-        target: &mut (impl Target + ?Sized),
+        target: &mut (impl ProviderSink + ?Sized),
     ) -> PyResult<()> {
         if row >= values.len() {
             return Err(invalid(py, "Arrow child index is outside its array"));
@@ -325,7 +323,7 @@ impl<T: ArrowNativeType + Into<f64>> FloatReader<T> {
         &self,
         py: Python<'_>,
         row: usize,
-        target: &mut (impl Target + ?Sized),
+        target: &mut (impl ProviderSink + ?Sized),
     ) -> PyResult<()> {
         if row >= self.values.len() {
             return Err(invalid(py, "Arrow child index is outside its array"));
@@ -950,7 +948,7 @@ impl<'py> PreparedSource<'py> for Prepared<'py> {
         self.names.field(0, column)
     }
 
-    fn schema(&self, target: &mut dyn Target) -> PyResult<()> {
+    fn check_schema(&self, target: &mut dyn ProviderSink) -> PyResult<()> {
         consume_schema(self.owner.py(), self.field.data_type(), target)
     }
 
@@ -993,7 +991,7 @@ impl<'py> PreparedSource<'py> for Prepared<'py> {
         index: usize,
         row: usize,
         column: usize,
-        target: &mut dyn Target,
+        target: &mut dyn ProviderSink,
         budget: &dyn Checkpoint,
     ) -> PyResult<()> {
         if matches!(self.shape, Shape::Table { .. }) {
@@ -1003,7 +1001,7 @@ impl<'py> PreparedSource<'py> for Prepared<'py> {
                     "Arrow table row has only one positional axis",
                 ));
             }
-            return self.consume_cell(index, row, target, budget);
+            return self.read_cell(index, row, target, budget);
         }
         let (array, local) = self.storage.current_array(
             self.owner.py(),
@@ -1018,7 +1016,7 @@ impl<'py> PreparedSource<'py> for Prepared<'py> {
             && (self.fast_path.is_some()
                 || projection::shape(&self.owner, array, local, budget)? == Shape::Scalar)
         {
-            return self.consume_cell(index, 0, target, budget);
+            return self.read_cell(index, 0, target, budget);
         }
         projection::consume_child(
             Read {
@@ -1036,20 +1034,88 @@ impl<'py> PreparedSource<'py> for Prepared<'py> {
         )
     }
 
-    fn consume_cell(
+    fn read_cell(
         &mut self,
         row: usize,
         column: usize,
-        target: &mut dyn Target,
+        target: &mut dyn ProviderSink,
         budget: &dyn Checkpoint,
     ) -> PyResult<()> {
-        self.consume_cell_to(row, column, target, budget)
+        let py = self.owner.py();
+        target.checkpoint(py, 1)?;
+        let (array, index) = self.storage.current_array(
+            py,
+            row,
+            &self.field,
+            self.shape,
+            &mut self.fast_path,
+            budget,
+        )?;
+        let table = match self.shape {
+            Shape::Table { columns, .. } if column < columns => true,
+            Shape::Vector { .. } if column == 0 => false,
+            _ => return Err(invalid(py, "Arrow cell is outside its prepared shape")),
+        };
+        if let Some(reader) = self.fast_path.as_deref_mut() {
+            let value = match reader {
+                FastPath::Dictionary(reader) if reader.has_column(column) => {
+                    let value = cell_array(py, array, table, column)?;
+                    let Some(reference) = reader.reference(py, value, index, column)? else {
+                        return target.scalar(py, ScalarRef::Null);
+                    };
+                    if target.referenced_text(py, reference, budget)? {
+                        return Ok(());
+                    }
+                    return consume_scalar(
+                        py,
+                        reference.values,
+                        reference.index,
+                        target,
+                        budget,
+                        &mut self.offsets,
+                    );
+                }
+                FastPath::Dictionary(_) => None,
+                FastPath::Int64(reader) => return reader.write(py, index, column, target),
+                FastPath::Float32(reader) => return reader.write(py, index, target),
+                FastPath::Float64(reader) => return reader.write(py, index, target),
+                FastPath::Boolean(reader) => Some(reader.read(py, index)?),
+            };
+            if let Some(value) = value {
+                // Native buffer borrows end before target error/control work.
+                return target.scalar(py, value);
+            }
+        }
+        let value = cell_array(py, array, table, column)?;
+        let node = if table && target.needs_field_names() && names::needed(value.data_type()) {
+            self.names.child(0, names::Edge::Field(column), budget)?
+        } else {
+            0
+        };
+        consume_value(
+            Read {
+                owner: &self.owner,
+                offsets: &mut self.offsets,
+                names: &mut self.names,
+                node,
+            },
+            value,
+            index,
+            target,
+            budget,
+        )
     }
 
-    crate::input::source::cell_destinations!();
+    fn as_source(&mut self) -> &mut dyn PreparedSource<'py> {
+        self
+    }
 }
 
-fn consume_schema(py: Python<'_>, dtype: TypeView<'_>, target: &mut dyn Target) -> PyResult<()> {
+fn consume_schema(
+    py: Python<'_>,
+    dtype: TypeView<'_>,
+    target: &mut dyn ProviderSink,
+) -> PyResult<()> {
     if binary_schema(dtype, &mut || target.checkpoint(py, 1))? {
         target.schema(py, Schema::Binary)?;
     }
@@ -1139,7 +1205,7 @@ fn consume_scalar<'py>(
     py: Python<'py>,
     array: &ArrayRef,
     index: usize,
-    target: &mut (impl Target + ?Sized),
+    target: &mut (impl ProviderSink + ?Sized),
     budget: &dyn Checkpoint,
     offsets: &mut Option<Box<offset::Offsets<'py>>>,
 ) -> PyResult<()> {
@@ -1326,7 +1392,7 @@ fn cell_array<'a>(
 pub(crate) fn consume_text_reference(
     py: Python<'_>,
     reference: super::cell::TextReference<'_>,
-    target: &mut dyn Target,
+    target: &mut dyn ProviderSink,
     budget: &dyn Checkpoint,
 ) -> PyResult<()> {
     consume_scalar(
@@ -1394,7 +1460,7 @@ fn consume_bytes(
     py: Python<'_>,
     array: &ArrayRef,
     index: usize,
-    target: &mut (impl Target + ?Sized),
+    target: &mut (impl ProviderSink + ?Sized),
     budget: &dyn Checkpoint,
 ) -> PyResult<()> {
     let text = matches!(
@@ -1629,100 +1695,5 @@ fn time_unit(unit: &ArrowTimeUnit) -> TimeUnit {
         ArrowTimeUnit::Millisecond => TimeUnit::Millisecond,
         ArrowTimeUnit::Microsecond => TimeUnit::Microsecond,
         ArrowTimeUnit::Nanosecond => TimeUnit::Nanosecond,
-    }
-}
-
-impl<'py> Prepared<'py> {
-    fn consume_cell_to(
-        &mut self,
-        row: usize,
-        column: usize,
-        target: &mut (impl Target + ?Sized),
-        budget: &dyn Checkpoint,
-    ) -> PyResult<()> {
-        let py = self.owner.py();
-        target.checkpoint(py, 1)?;
-        let (array, index) = self.storage.current_array(
-            py,
-            row,
-            &self.field,
-            self.shape,
-            &mut self.fast_path,
-            budget,
-        )?;
-        let table = match self.shape {
-            Shape::Table { columns, .. } if column < columns => true,
-            Shape::Vector { .. } if column == 0 => false,
-            _ => return Err(invalid(py, "Arrow cell is outside its prepared shape")),
-        };
-        if let Some(reader) = self.fast_path.as_deref_mut() {
-            let value = match reader {
-                FastPath::Dictionary(reader) if reader.has_column(column) => {
-                    let value = cell_array(py, array, table, column)?;
-                    let Some(reference) = reader.reference(py, value, index, column)? else {
-                        return target.scalar(py, ScalarRef::Null);
-                    };
-                    if target.referenced_text(py, reference, budget)? {
-                        return Ok(());
-                    }
-                    return consume_scalar(
-                        py,
-                        reference.values,
-                        reference.index,
-                        target,
-                        budget,
-                        &mut self.offsets,
-                    );
-                }
-                FastPath::Dictionary(_) => None,
-                FastPath::Int64(reader) => return reader.write(py, index, column, target),
-                FastPath::Float32(reader) => return reader.write(py, index, target),
-                FastPath::Float64(reader) => return reader.write(py, index, target),
-                FastPath::Boolean(reader) => Some(reader.read(py, index)?),
-            };
-            if let Some(value) = value {
-                // Native buffer borrows end before target error/control work.
-                return target.scalar(py, value);
-            }
-        }
-        let value = cell_array(py, array, table, column)?;
-        let node = if table && target.needs_field_names() && names::needed(value.data_type()) {
-            self.names.child(0, names::Edge::Field(column), budget)?
-        } else {
-            0
-        };
-        consume_value(
-            Read {
-                owner: &self.owner,
-                offsets: &mut self.offsets,
-                names: &mut self.names,
-                node,
-            },
-            value,
-            index,
-            target,
-            budget,
-        )
-    }
-
-    fn write_cell_to(
-        &mut self,
-        row: usize,
-        column: usize,
-        output: &mut (impl Destination + ?Sized),
-        context: &Context,
-        budget: &dyn Checkpoint,
-        visitor: &mut dyn CellWriter,
-    ) -> PyResult<()> {
-        self.consume_cell_to(
-            row,
-            column,
-            &mut super::cell::Mysql {
-                output,
-                context,
-                visitor,
-            },
-            budget,
-        )
     }
 }

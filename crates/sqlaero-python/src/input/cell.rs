@@ -4,7 +4,7 @@
 //! SQL context is passed to a source reader or fabricated for JSON.
 
 use super::control::Checkpoint;
-use super::sink::{self, Destination};
+use super::sink::{self, MysqlSink};
 use super::source::{CellWriter, PreparedSource};
 use pyo3::prelude::*;
 use pyo3::types::PyString;
@@ -85,15 +85,6 @@ pub(crate) trait ProviderSink {
         consume: &mut dyn FnMut(&mut dyn ProviderSink) -> PyResult<()>,
     ) -> PyResult<()>;
 
-    /// Consume the chunk acquired inside one already framed vector position.
-    /// The source completed its live checks and released all external borrows.
-    fn write_framed_chunk(&mut self, py: Python<'_>, chunk: ChunkRef<'_>) -> PyResult<()> {
-        for value in chunk.iter() {
-            self.vector_value(py, value)?;
-        }
-        Ok(())
-    }
-
     /// Write one already framed vector value from owned data.
     fn vector_value(&mut self, py: Python<'_>, value: ScalarRef<'_>) -> PyResult<()> {
         self.scalar(py, value)
@@ -158,16 +149,14 @@ pub(crate) trait ProviderSink {
     fn bytes_end(&mut self, py: Python<'_>) -> PyResult<()>;
 }
 
-pub(crate) use ProviderSink as Target;
-
 /// Statically specialized adapter for existing text/role/prepared destinations.
-pub(crate) struct Mysql<'a, D: Destination + ?Sized> {
+pub(crate) struct Mysql<'a, D: MysqlSink + ?Sized> {
     pub(crate) output: &'a mut D,
     pub(crate) context: &'a Context,
     pub(crate) visitor: &'a mut dyn CellWriter,
 }
 
-impl<D: Destination + ?Sized> ProviderSink for Mysql<'_, D> {
+impl<D: MysqlSink + ?Sized> ProviderSink for Mysql<'_, D> {
     fn write_chunk(
         &mut self,
         py: Python<'_>,
@@ -284,7 +273,7 @@ impl<D: Destination + ?Sized> ProviderSink for Mysql<'_, D> {
     #[inline(always)]
     fn native_scalar(&mut self, value: ScalarRef<'_>) -> Result<(), NativeFailure> {
         self.output
-            .write(value, self.context)
+            .consume(|output| output.write(value, self.context))
             .map_err(NativeFailure::Mysql)
     }
     fn signed(&mut self, py: Python<'_>, value: i64) -> PyResult<()> {
@@ -307,17 +296,17 @@ impl<D: Destination + ?Sized> ProviderSink for Mysql<'_, D> {
     }
     fn native_text_start(&mut self, length: usize) -> Result<(), NativeFailure> {
         self.output
-            .text_start(Some(length), self.context)
+            .consume(|output| output.text_start(Some(length), self.context))
             .map_err(NativeFailure::Mysql)
     }
     fn native_text_fragment(&mut self, value: &str) -> Result<(), NativeFailure> {
         self.output
-            .text_fragment(value, self.context)
+            .consume(|output| output.text_fragment(value, self.context))
             .map_err(NativeFailure::Mysql)
     }
     fn native_text_end(&mut self) -> Result<(), NativeFailure> {
         self.output
-            .text_end(self.context)
+            .consume(|output| output.text_end(self.context))
             .map_err(NativeFailure::Mysql)
     }
     fn text_encoding(&self) -> &'static str {
@@ -327,61 +316,46 @@ impl<D: Destination + ?Sized> ProviderSink for Mysql<'_, D> {
         self.output.python(self.visitor, value, child)
     }
     fn text(&mut self, value: &Bound<'_, PyString>, budget: &dyn Checkpoint) -> PyResult<()> {
-        self.output.text(value, self.context, Some(budget))
+        self.output
+            .consume(|output| super::unicode::mysql(value, output, self.context, Some(budget)))
     }
     fn text_utf8(&mut self, py: Python<'_>, value: &str, budget: &dyn Checkpoint) -> PyResult<()> {
-        super::unicode::text_utf8(py, value, self.output, self.context, Some(budget))
+        self.output.consume(|output| {
+            super::unicode::text_utf8(py, value, output, self.context, Some(budget))
+        })
     }
     fn text_minimum(&self, py: Python<'_>, characters: usize) -> PyResult<()> {
-        self.output
-            .check_text_minimum(characters, self.context)
-            .map_err(|error| crate::errors::wire(py, error))
+        let required = match self.output.text_len() {
+            Some(length) => length
+                .checked_add(characters)
+                .and_then(|n| n.checked_add(2)),
+            None => Some(characters),
+        };
+        sink::minimum(required, self.context.limit).map_err(|error| crate::errors::wire(py, error))
     }
     fn binary_minimum(&self, py: Python<'_>, length: usize) -> PyResult<()> {
-        self.output
-            .check_binary_width(length, self.context)
-            .map_err(|error| crate::errors::wire(py, error))
+        match self.output.text_len() {
+            Some(current) => {
+                sqlaero_core::bind::writer::binary_width(current, length, self.context.limit)
+                    .map(|_| ())
+            }
+            None => sink::minimum(Some(length), self.context.limit),
+        }
+        .map_err(|error| crate::errors::wire(py, error))
     }
     fn bytes_start(&mut self, py: Python<'_>, length: usize) -> PyResult<()> {
         self.output
-            .bytes_start(length, self.context)
+            .consume(|output| output.bytes_start(length, self.context))
             .map_err(|error| sink::failure(py, error))
     }
     fn bytes_fragment(&mut self, py: Python<'_>, value: &[u8]) -> PyResult<()> {
         self.output
-            .bytes_fragment(value, self.context)
+            .consume(|output| output.bytes_fragment(value, self.context))
             .map_err(|error| sink::failure(py, error))
     }
     fn bytes_end(&mut self, py: Python<'_>) -> PyResult<()> {
         self.output
-            .bytes_end(self.context)
+            .consume(|output| output.bytes_end(self.context))
             .map_err(|error| sink::failure(py, error))
     }
 }
-
-/// Reuse the shared source acquisition while preserving specialized SQL sinks.
-macro_rules! destinations {
-    () => {
-        fn write_cell_to(
-            &mut self,
-            row: usize,
-            column: usize,
-            output: &mut (impl $crate::input::sink::Destination + ?Sized),
-            context: &sqlaero_core::bind::Context,
-            budget: &dyn $crate::input::control::Checkpoint,
-            visitor: &mut dyn $crate::input::source::CellWriter,
-        ) -> pyo3::PyResult<()> {
-            self.consume_cell_to(
-                row,
-                column,
-                &mut $crate::input::cell::Mysql {
-                    output,
-                    context,
-                    visitor,
-                },
-                budget,
-            )
-        }
-    };
-}
-pub(crate) use destinations;

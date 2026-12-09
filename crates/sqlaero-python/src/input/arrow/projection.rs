@@ -6,7 +6,7 @@ use super::{
     ArrayRef, Int64Array, Int64Views, Read, StructArray, consume_scalar, dictionary_label, invalid,
     names,
 };
-use crate::input::cell::Target;
+use crate::input::cell::ProviderSink;
 use crate::input::control::Checkpoint;
 use crate::input::source::{PreparedSource, Shape};
 use pyo3::prelude::*;
@@ -38,7 +38,7 @@ impl SignedSlice<'_> {
         &self,
         py: Python<'_>,
         row: usize,
-        target: &mut (impl Target + ?Sized),
+        target: &mut (impl ProviderSink + ?Sized),
     ) -> PyResult<()> {
         if row >= self.length {
             return Err(invalid(
@@ -173,7 +173,7 @@ pub(super) fn consume<'py>(
     mut read: Read<'_, 'py>,
     array: &ArrayRef,
     index: usize,
-    target: &mut (impl Target + ?Sized),
+    target: &mut (impl ProviderSink + ?Sized),
     budget: &dyn Checkpoint,
 ) -> PyResult<()> {
     let py = read.owner.py();
@@ -212,7 +212,7 @@ pub(super) fn consume_child<'py>(
     index: usize,
     row: usize,
     column: usize,
-    target: &mut (impl Target + ?Sized),
+    target: &mut (impl ProviderSink + ?Sized),
     budget: &dyn Checkpoint,
 ) -> PyResult<()> {
     let (resolved, index) = resolve(read.owner.py(), array, index, budget)?;
@@ -248,7 +248,7 @@ fn consume_selected_child<'py>(
     index: usize,
     row: usize,
     column: usize,
-    target: &mut (impl Target + ?Sized),
+    target: &mut (impl ProviderSink + ?Sized),
     budget: &dyn Checkpoint,
 ) -> PyResult<()> {
     match selected {
@@ -312,7 +312,7 @@ impl<'py> PreparedSource<'py> for View<'_, 'py> {
     fn shape(&self) -> Shape {
         self.selected.shape()
     }
-    fn schema(&self, _target: &mut dyn Target) -> PyResult<()> {
+    fn check_schema(&self, _target: &mut dyn ProviderSink) -> PyResult<()> {
         Ok(())
     }
     fn prepare_field_names(&mut self, budget: &dyn Checkpoint) -> PyResult<bool> {
@@ -327,42 +327,11 @@ impl<'py> PreparedSource<'py> for View<'_, 'py> {
     fn field_name(&self, column: usize) -> PyResult<Option<Bound<'py, PyAny>>> {
         self.read.names.field(self.read.node, column)
     }
-    fn consume_cell(
+    fn read_cell(
         &mut self,
         row: usize,
         column: usize,
-        target: &mut dyn Target,
-        budget: &dyn Checkpoint,
-    ) -> PyResult<()> {
-        self.consume_selected_to(row, column, target, budget)
-    }
-    crate::input::source::cell_destinations!();
-}
-
-impl View<'_, '_> {
-    crate::input::cell::destinations!();
-    fn consume_cell_to(
-        &mut self,
-        row: usize,
-        column: usize,
-        target: &mut impl Target,
-        budget: &dyn Checkpoint,
-    ) -> PyResult<()> {
-        // A list has one element schema. Keep its destination concrete, while
-        // heterogeneous records retain the shared dynamic consumer to bound
-        // the generated scalar paths for every record field and destination.
-        if matches!(self.selected, Kind::Slice { .. } | Kind::Int64Slice(_)) {
-            self.consume_selected_to(row, column, target, budget)
-        } else {
-            self.consume_cell(row, column, target, budget)
-        }
-    }
-
-    fn consume_selected_to(
-        &mut self,
-        row: usize,
-        column: usize,
-        target: &mut (impl Target + ?Sized),
+        target: &mut dyn ProviderSink,
         budget: &dyn Checkpoint,
     ) -> PyResult<()> {
         let node = self.read.node;
@@ -375,5 +344,8 @@ impl View<'_, '_> {
             target,
             budget,
         )
+    }
+    fn as_source(&mut self) -> &mut dyn PreparedSource<'py> {
+        self
     }
 }

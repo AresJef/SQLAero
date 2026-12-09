@@ -10,7 +10,6 @@ mod keys;
 mod output;
 mod source;
 use super::cell::NativeFailure;
-use super::sink::Destination;
 use super::{ScalarTypes, integer};
 use crate::input::control::Checkpoint;
 use crate::{config, errors};
@@ -24,6 +23,7 @@ use pyo3::types::PyList;
 use pyo3::types::{PyBool, PyBoolMethods};
 use pyo3::types::{PyBytes, PyFloat, PyFloatMethods};
 use sqlaero_core::bind::Context;
+use sqlaero_core::bind::value::{TextSink, ValueError};
 use sqlaero_core::json::{Error, Options};
 use sqlaero_transcode::diagnostic::{Coordinate, Path};
 use sqlaero_transcode::number::FloatBuffer;
@@ -112,7 +112,7 @@ pub(super) fn failure(py: Python<'_>, error: impl Into<NativeFailure>) -> PyErr 
     }
 }
 
-struct Serialize<'a, D: Destination + ?Sized = Vec<u8>> {
+struct Serialize<'a, D: Consumer<Context = Context, Error = ValueError> + ?Sized = TextSink<'a>> {
     types: &'a ScalarTypes,
     options: Options,
     budget: Option<&'a dyn Checkpoint>,
@@ -123,7 +123,7 @@ struct Serialize<'a, D: Destination + ?Sized = Vec<u8>> {
     nodes: usize,
 }
 
-impl<D: Destination + ?Sized> Serialize<'_, D> {
+impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Serialize<'_, D> {
     fn locate(&mut self, py: Python<'_>, error: &PyErr, path: &Path<'_>) {
         if !self.failure_located {
             errors::note_format(py, error, format_args!("while serializing JSON at {path}"));
@@ -517,11 +517,11 @@ pub(crate) fn serialize(
         types,
         allow_nan,
         budget,
-        Output::<Vec<u8>>::buffered(),
+        Output::<TextSink<'_>>::buffered(),
     )
 }
 
-fn serialize_into<'a, D: Destination + ?Sized>(
+fn serialize_into<'a, D: Consumer<Context = Context, Error = ValueError> + ?Sized>(
     value: &Bound<'a, PyAny>,
     types: &'a ScalarTypes,
     allow_nan: bool,
@@ -561,7 +561,7 @@ enum ScalarFragment {
 }
 
 #[inline(never)]
-fn stream_scalar_fragment<D: Destination + ?Sized>(
+fn stream_scalar_fragment<D: Consumer<Context = Context, Error = ValueError> + ?Sized>(
     py: Python<'_>,
     fragment: ScalarFragment,
     output: &mut D,
@@ -593,19 +593,20 @@ fn stream_scalar_fragment<D: Destination + ?Sized>(
 
 /// Serialize one lazy wrapper as text, never as source SQL or binary input.
 #[inline(never)]
-pub(crate) fn mysql<D: Destination + ?Sized>(
+pub(crate) fn mysql<D: Consumer<Context = Context, Error = ValueError> + ?Sized>(
     value: &Bound<'_, Json>,
     types: &ScalarTypes,
     output: &mut D,
     context: &Context,
     budget: Option<&dyn Checkpoint>,
+    text_output: bool,
 ) -> PyResult<()> {
     let py = value.py();
     let (data, allow_nan) = {
         let value = value.try_borrow()?;
         (value.data(py), value.allow_nan)
     };
-    if context.codec.name() == "utf8mb4" && output.can_stream_text() {
+    if context.codec.name() == "utf8mb4" && text_output {
         let local = super::control::Control::unlimited();
         let budget = budget.unwrap_or(&local as &dyn Checkpoint);
         output

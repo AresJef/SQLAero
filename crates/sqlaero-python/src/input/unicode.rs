@@ -624,6 +624,23 @@ pub(crate) fn sql(
     })
 }
 
+/// Encode Python text through the selected MySQL consumer.
+pub(super) fn mysql(
+    source: &Bound<'_, PyString>,
+    output: &mut (impl Consumer<Context = Context, Error = ValueError> + ?Sized),
+    context: &Context,
+    budget: Option<&dyn Checkpoint>,
+) -> PyResult<()> {
+    write(
+        source,
+        output,
+        context,
+        budget,
+        context.codec.name(),
+        |error, start, fragment| value_error(source, context, error, start, fragment),
+    )
+}
+
 /// Keep the existing CustomEscape call shape while using shared text readers.
 pub(super) fn sql_fragment(
     source: &Bound<'_, PyString>,
@@ -633,7 +650,12 @@ pub(super) fn sql_fragment(
     budget: Option<&dyn Checkpoint>,
 ) -> PyResult<()> {
     if quoted {
-        return sink::Destination::text(output, source, context, budget);
+        return mysql(
+            source,
+            &mut sqlaero_core::bind::value::TextSink::new(output),
+            context,
+            budget,
+        );
     }
     let unlimited = control::Control::unlimited();
     sql(source, output, context, budget.unwrap_or(&unlimited))
@@ -713,7 +735,7 @@ fn native_codec_error(
 pub(crate) fn text_utf8(
     py: Python<'_>,
     source: &str,
-    output: &mut (impl sink::Destination + ?Sized),
+    output: &mut (impl Consumer<Context = Context, Error = ValueError> + ?Sized),
     context: &Context,
     budget: Option<&dyn Checkpoint>,
 ) -> PyResult<()> {

@@ -16,15 +16,13 @@ use sqlaero_transcode::temporal::{TimeKind, TimeUnit};
 
 mod allocation;
 mod array;
-#[cfg(all(Py_GIL_DISABLED, Py_3_15))]
-pub(crate) use array::Signed64TableReader;
-pub(crate) use array::{NativeTextVector, NumpySource, RowValue, VectorReader};
+pub(crate) use array::{NumpySource, RowValue};
 mod record;
 pub(crate) use record::RecordSource;
 mod mask;
+pub(crate) use mask::MaskedSource;
 pub(crate) use mask::Reader as MaskReader;
 pub(crate) use mask::State as MaskState;
-pub(crate) use mask::{Masked64Reader, MaskedSource};
 
 /// A native value obtained without an intermediate Python numeric object.
 pub(crate) enum NumpyScalar {

@@ -4,8 +4,8 @@
 //! being written. The existing source driver retains all original work checks.
 
 use crate::input::cell::NativeFailure;
-use crate::input::sink::Destination;
 use sqlaero_core::bind::Context;
+use sqlaero_core::bind::value::{TextSink, ValueError};
 use sqlaero_core::json::{DirectKey, Error, Options, Writer};
 use sqlaero_transcode::decimal::{Header, Layout};
 use sqlaero_transcode::value::{Consumer, ScalarRef};
@@ -16,14 +16,17 @@ impl From<Error> for NativeFailure {
     }
 }
 
-struct Stream<'a, D: Destination + ?Sized> {
+struct Stream<'a, D: Consumer<Context = Context, Error = ValueError> + ?Sized> {
     output: &'a mut D,
     context: &'a Context,
 }
 
 /// The same JSON traversal either retains its document or drains native text
 /// fragments. A streaming failure never publishes a request or resets state.
-pub(super) struct Output<'a, D: Destination + ?Sized = Vec<u8>> {
+pub(super) struct Output<
+    'a,
+    D: Consumer<Context = Context, Error = ValueError> + ?Sized = TextSink<'a>,
+> {
     writer: Writer,
     stream: Option<Stream<'a, D>>,
 }
@@ -36,7 +39,7 @@ macro_rules! structural {
     };
 }
 
-impl<'a, D: Destination + ?Sized> Output<'a, D> {
+impl<'a, D: Consumer<Context = Context, Error = ValueError> + ?Sized> Output<'a, D> {
     pub(super) fn buffered() -> Self {
         Self {
             writer: Writer::new(),
@@ -92,7 +95,7 @@ impl<'a, D: Destination + ?Sized> Output<'a, D> {
     structural!(signed, value: i64);
 }
 
-impl<D: Destination + ?Sized> Consumer for Output<'_, D> {
+impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Consumer for Output<'_, D> {
     type Context = Options;
     type Error = NativeFailure;
 
