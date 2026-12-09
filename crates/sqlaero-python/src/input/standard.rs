@@ -8,9 +8,9 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyInt, PyString, PyTuple};
 use sqlaero_core::bind::Context;
-use sqlaero_core::bind::value::ValueRef;
 use sqlaero_core::protocol::framing::WireError;
 use sqlaero_transcode::number::IntegerBuffer;
+use sqlaero_transcode::value::ScalarRef;
 use std::borrow::Cow;
 
 pub(super) const STRUCT_FIELDS: [&str; 11] = [
@@ -157,7 +157,7 @@ pub(super) fn struct_time<D: Destination + ?Sized>(
             ));
         }
         *part = if overflow > 0 {
-            integer_wide(&converted, wide, context, overflow)?;
+            integer_wide(&converted, wide, context, overflow, budget)?;
             wide.as_slice()
         } else {
             compact_digits!(compact, number)
@@ -166,7 +166,7 @@ pub(super) fn struct_time<D: Destination + ?Sized>(
     emit(
         result,
         py,
-        ValueRef::CalendarComponents {
+        ScalarRef::CalendarComponents {
             parts: &parts,
             offset_seconds,
         },

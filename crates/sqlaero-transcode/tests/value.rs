@@ -1,23 +1,39 @@
 //! Native contract tests independent of any target format.
 
-use num_bigint::BigInt;
 use sqlaero_transcode::value::{Consumer, ScalarRef};
 
 #[test]
 fn native_facts_reach_a_non_sql_consumer_without_numeric_policy() {
-    struct Inspect;
+    #[derive(Default)]
+    struct Inspect(String);
     impl Consumer for Inspect {
         type Context = ();
         type Error = &'static str;
 
         fn write(&mut self, value: ScalarRef<'_>, _: &()) -> Result<(), Self::Error> {
             match value {
-                ScalarRef::BigInteger(value) => {
-                    assert_eq!(value.bits(), 333);
-                }
                 ScalarRef::Float(value) => assert_eq!(value.to_bits(), (-0.0_f64).to_bits()),
                 _ => return Err("unexpected scalar"),
             }
+            Ok(())
+        }
+        fn integer_start(
+            &mut self,
+            negative: bool,
+            bits: Option<usize>,
+            _: &(),
+        ) -> Result<(), Self::Error> {
+            assert!(negative);
+            assert_eq!(bits, Some(333));
+            self.0.push('-');
+            Ok(())
+        }
+        fn integer_fragment(&mut self, ascii: &str, _: &()) -> Result<(), Self::Error> {
+            self.0.push_str(ascii);
+            Ok(())
+        }
+        fn integer_end(&mut self, _: &()) -> Result<(), Self::Error> {
+            assert_eq!(self.0, format!("-1{}", "0".repeat(100)));
             Ok(())
         }
         fn decimal_start(
@@ -53,7 +69,11 @@ fn native_facts_reach_a_non_sql_consumer_without_numeric_policy() {
         }
     }
 
-    let integer = BigInt::from(10_u8).pow(100);
-    Inspect.write(ScalarRef::BigInteger(&integer), &()).unwrap();
-    Inspect.write(ScalarRef::Float(-0.0), &()).unwrap();
+    let mut inspect = Inspect::default();
+    let sink: &mut dyn Consumer<Context = (), Error = &'static str> = &mut inspect;
+    sink.integer_start(true, Some(333), &()).unwrap();
+    sink.integer_fragment("1", &()).unwrap();
+    sink.integer_fragment(&"0".repeat(100), &()).unwrap();
+    sink.integer_end(&()).unwrap();
+    sink.write(ScalarRef::Float(-0.0), &()).unwrap();
 }

@@ -4,16 +4,19 @@ use crate::input::sink::ParameterSink;
 use sqlaero_core::bind::{
     Context,
     template::{SpliceBoundary, Template},
-    value::{TextSink, ValueError, ValueRef, ValueSink},
+    value::{TextSink, ValueError},
     writer,
 };
 use sqlaero_core::protocol::{framing::WireError, prepared::Parameters};
+use sqlaero_transcode::stack::StackBuf;
+use sqlaero_transcode::value::{Consumer, ScalarRef};
 
 pub(super) struct DisplaySink<'template> {
     native: Parameters,
     template: &'template Template,
     output: Vec<u8>,
     cursor: usize,
+    integer: StackBuf<66>,
     splices: Option<Vec<SpliceBoundary>>,
 }
 
@@ -22,7 +25,7 @@ impl ParameterSink for DisplaySink<'_> {
         // Keep ordinary neighbors subject to their native capacity checks.
         // An expression itself has no native parameter representation, so
         // only its position is counted in the local validation artifact.
-        self.native.write(ValueRef::Null, context)?;
+        self.native.write(ScalarRef::Null, context)?;
         self.before()?;
         Ok(Some(&mut self.output))
     }
@@ -53,6 +56,7 @@ impl<'template> DisplaySink<'template> {
             template,
             output,
             cursor: 0,
+            integer: StackBuf::new(),
             splices: None,
         })
     }
@@ -80,6 +84,7 @@ impl<'template> DisplaySink<'template> {
             mut output,
             mut cursor,
             splices,
+            ..
         } = self;
         // This payload is a local validation artifact only. Neither statement
         // id zero nor any byte here is sent, and the native buffer is released
@@ -94,14 +99,42 @@ impl<'template> DisplaySink<'template> {
         Ok((output, splices))
     }
 }
-impl ValueSink for DisplaySink<'_> {
+impl Consumer for DisplaySink<'_> {
     type Context = Context;
     type Error = ValueError;
-    fn write(&mut self, value: ValueRef<'_>, context: &Context) -> Result<(), ValueError> {
+    fn write(&mut self, value: ScalarRef<'_>, context: &Context) -> Result<(), ValueError> {
         self.native.write(value, context)?;
         self.before()?;
         TextSink::new(&mut self.output).write(value, context)
     }
+    fn integer_start(
+        &mut self,
+        negative: bool,
+        bit_len: Option<usize>,
+        context: &Context,
+    ) -> Result<(), ValueError> {
+        self.native.integer_start(negative, bit_len, context)?;
+        if negative {
+            self.integer.push_str("-").map_err(WireError::from)?;
+        }
+        Ok(())
+    }
+
+    fn integer_fragment(&mut self, ascii: &str, context: &Context) -> Result<(), ValueError> {
+        self.native.integer_fragment(ascii, context)?;
+        self.integer.push_str(ascii).map_err(WireError::from)?;
+        Ok(())
+    }
+
+    fn integer_end(&mut self, context: &Context) -> Result<(), ValueError> {
+        // Native validation and capacity checks precede display splicing.
+        self.native.integer_end(context)?;
+        self.before()?;
+        let text = std::mem::take(&mut self.integer);
+        writer::append(&mut self.output, text.as_bytes(), context.limit)?;
+        Ok(())
+    }
+
     fn decimal_start(
         &mut self,
         header: sqlaero_transcode::decimal::Header,

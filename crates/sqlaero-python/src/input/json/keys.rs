@@ -126,6 +126,18 @@ impl Consumer for Text {
         };
         self.text_fragment(text, &())
     }
+    fn integer_start(&mut self, negative: bool, _: Option<usize>, _: &()) -> Result<(), Error> {
+        if negative {
+            self.text_fragment("-", &())?;
+        }
+        Ok(())
+    }
+    fn integer_fragment(&mut self, ascii: &str, _: &()) -> Result<(), Error> {
+        self.text_fragment(ascii, &())
+    }
+    fn integer_end(&mut self, _: &()) -> Result<(), Error> {
+        Ok(())
+    }
     fn decimal_start(
         &mut self,
         _: sqlaero_transcode::decimal::Header,
@@ -183,17 +195,7 @@ pub(super) fn read(
                 .map_err(|error| failure(py, error))?;
         }
         Some(primitive::Source::WideInteger { value, .. }) => {
-            let integer = integer::Decimal::acquire(value, budget)?;
-            if integer.negative {
-                output
-                    .text_fragment("-", &())
-                    .map_err(|error| failure(py, error))?;
-            }
-            integer.fragments(py, budget, |text| {
-                output
-                    .text_fragment(text, &())
-                    .map_err(|error| failure(py, error))
-            })?;
+            integer::write(value, &mut output, &(), budget, |error| failure(py, error))?;
         }
         None => {
             let numeric = if let Some(numpy) = types.numpy_types(py, budget)? {

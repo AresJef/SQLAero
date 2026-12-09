@@ -33,7 +33,7 @@ fn native_protocol_states_satisfy_the_host_detached_work_send_bound() {
     send::<sqlaero_core::result::text::RowBatch>();
     send::<sqlaero_core::result::text::Header>();
     send::<sqlaero_core::result::text::StreamEvent>();
-    send::<sqlaero_core::bind::value::ValueRef<'static>>();
+    send::<sqlaero_transcode::value::ScalarRef<'static>>();
     share::<sqlaero_core::transport::compression::Options>();
     share::<sqlaero_core::bind::Context>();
 }

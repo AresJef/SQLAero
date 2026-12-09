@@ -486,8 +486,8 @@ impl Writer {
         })
     }
 
-    fn temporal(&mut self, text: temporal::Text) -> Result<(), Error> {
-        let text = text.as_str()?;
+    fn temporal(&mut self, text: temporal::Formatter) -> Result<(), Error> {
+        let text = text.as_str();
         self.value()?;
         // The temporal formatter supplies only digits and fixed JSON-safe
         // punctuation or unit letters. Its bounded output needs no quoting scan.
@@ -540,68 +540,28 @@ impl Writer {
         self.string_end()
     }
 
-    /// Start one exact integer; callers may return control between digit blocks.
+    /// Start an exact integer with no bit-length hint.
     /// # Errors
     /// Propagates an actual writer-state or output-capacity error.
     pub fn integer_start(&mut self, negative: bool) -> Result<(), Error> {
-        self.perform(|writer| {
-            writer.value()?;
-            if negative {
-                writer.append("-")?;
-            }
-            writer.integer = Some(Integer {
-                populated: false,
-                zero: false,
-            });
-            Ok(())
-        })
+        Consumer::integer_start(self, negative, None, &Options::default())
     }
 
-    /// Append admitted ASCII decimal digits without a whole-value string.
+    /// Append ASCII magnitude digits from a byte slice.
     /// # Errors
-    /// Rejects non-digits, empty blocks and leading zero spellings.
+    /// Rejects invalid, empty or noncanonical digit blocks.
     pub fn integer_fragment(&mut self, digits: &[u8]) -> Result<(), Error> {
-        self.perform(|writer| {
-            let Some(integer) = writer.integer.as_ref() else {
-                return Err(Error::State("integer fragment has no active integer"));
-            };
-            if digits.is_empty()
-                || !digits.iter().all(u8::is_ascii_digit)
-                || (integer.populated && integer.zero)
-                || (!integer.populated && digits[0] == b'0' && digits.len() != 1)
-            {
-                return Err(Error::State("invalid integer digit fragment"));
-            }
-            let zero = !integer.populated && digits == b"0";
-            writer.append(
-                std::str::from_utf8(digits)
-                    .map_err(|_| Error::State("integer digits were not ASCII"))?,
-            )?;
-            writer.integer = Some(Integer {
-                populated: true,
-                zero,
-            });
-            Ok(())
-        })
+        match std::str::from_utf8(digits) {
+            Ok(digits) => Consumer::integer_fragment(self, digits, &Options::default()),
+            Err(_) => self.perform(|_| Err(Error::State("invalid integer digit fragment"))),
+        }
     }
 
-    /// Finish a nonempty exact integer before another value or publication.
+    /// Finish the current exact integer.
     /// # Errors
     /// Rejects an empty or mismatched integer boundary.
     pub fn integer_end(&mut self) -> Result<(), Error> {
-        self.perform(|writer| {
-            if !matches!(
-                writer.integer,
-                Some(Integer {
-                    populated: true,
-                    ..
-                })
-            ) {
-                return Err(Error::State("integer end has no complete integer"));
-            }
-            writer.integer = None;
-            Ok(())
-        })
+        Consumer::integer_end(self, &Options::default())
     }
 }
 
@@ -645,14 +605,14 @@ impl Consumer for Writer {
                     return writer.uuid(value);
                 }
                 ScalarRef::Date(date) => {
-                    return writer.temporal(temporal::Text::calendar(date, None, None)?);
+                    return writer.temporal(temporal::Formatter::calendar(date, None, None)?);
                 }
                 ScalarRef::Datetime {
                     date,
                     clock,
                     offset_micros,
                 } => {
-                    return writer.temporal(temporal::Text::calendar(
+                    return writer.temporal(temporal::Formatter::calendar(
                         date,
                         Some(clock),
                         offset_micros,
@@ -661,9 +621,9 @@ impl Consumer for Writer {
                 ScalarRef::Time {
                     clock,
                     offset_micros,
-                } => return writer.temporal(temporal::Text::time(clock, offset_micros)?),
+                } => return writer.temporal(temporal::Formatter::time(clock, offset_micros)?),
                 ScalarRef::Duration(micros) => {
-                    return writer.temporal(temporal::Text::duration(micros)?);
+                    return writer.temporal(temporal::Formatter::duration(micros)?);
                 }
                 ScalarRef::Ticks {
                     value,
@@ -674,7 +634,7 @@ impl Consumer for Writer {
                     let value =
                         sqlaero_transcode::temporal::decompose(value, unit, multiplier, kind)
                             .map_err(temporal::source_error)?;
-                    return writer.temporal(temporal::Text::native(value)?);
+                    return writer.temporal(temporal::Formatter::native(value)?);
                 }
                 ScalarRef::UtcTicks {
                     value,
@@ -685,8 +645,9 @@ impl Consumer for Writer {
                     let offset = offset_micros.ok_or(Error::State(
                         "aware datetime source did not acquire its requested local offset",
                     ))?;
-                    return writer
-                        .temporal(temporal::Text::utc_ticks(value, unit, multiplier, offset)?);
+                    return writer.temporal(temporal::Formatter::utc_ticks(
+                        value, unit, multiplier, offset,
+                    )?);
                 }
                 ScalarRef::ClockTicks {
                     value,
@@ -696,12 +657,12 @@ impl Consumer for Writer {
                     let value =
                         sqlaero_transcode::temporal::decompose_clock(value, unit, multiplier)
                             .map_err(temporal::source_error)?;
-                    return writer.temporal(temporal::Text::native(value)?);
+                    return writer.temporal(temporal::Formatter::native(value)?);
                 }
                 ScalarRef::DateDays(value) => {
                     let value = sqlaero_transcode::temporal::decompose_date(value)
                         .map_err(temporal::source_error)?;
-                    return writer.temporal(temporal::Text::native(value)?);
+                    return writer.temporal(temporal::Formatter::native(value)?);
                 }
                 _ => (),
             }
@@ -721,6 +682,64 @@ impl Consumer for Writer {
                     "a scalar family not connected to the JSON target yet",
                 )),
             }
+        })
+    }
+
+    fn integer_start(
+        &mut self,
+        negative: bool,
+        _: Option<usize>,
+        _: &Options,
+    ) -> Result<(), Error> {
+        self.perform(|writer| {
+            writer.value()?;
+            if negative {
+                writer.append("-")?;
+            }
+            writer.integer = Some(Integer {
+                populated: false,
+                zero: false,
+            });
+            Ok(())
+        })
+    }
+
+    fn integer_fragment(&mut self, ascii: &str, _: &Options) -> Result<(), Error> {
+        let digits = ascii.as_bytes();
+        self.perform(|writer| {
+            let Some(integer) = writer.integer.as_ref() else {
+                return Err(Error::State("integer fragment has no active integer"));
+            };
+            if digits.is_empty()
+                || !digits.iter().all(u8::is_ascii_digit)
+                || (integer.populated && integer.zero)
+                || (!integer.populated && digits[0] == b'0' && digits.len() != 1)
+            {
+                return Err(Error::State("invalid integer digit fragment"));
+            }
+            let zero = !integer.populated && digits == b"0";
+            writer.append(ascii)?;
+            writer.integer = Some(Integer {
+                populated: true,
+                zero,
+            });
+            Ok(())
+        })
+    }
+
+    fn integer_end(&mut self, _: &Options) -> Result<(), Error> {
+        self.perform(|writer| {
+            if !matches!(
+                writer.integer,
+                Some(Integer {
+                    populated: true,
+                    ..
+                })
+            ) {
+                return Err(Error::State("integer end has no complete integer"));
+            }
+            writer.integer = None;
+            Ok(())
         })
     }
 
@@ -773,5 +792,39 @@ impl Consumer for Writer {
     }
     fn bytes_end(&mut self, _: &Options) -> Result<(), Error> {
         self.perform(|_| Err(Error::Unsupported("binary")))
+    }
+}
+
+#[cfg(test)]
+mod integer_stream_tests {
+    use super::*;
+
+    #[test]
+    fn consumer_writes_a_negative_integer_beyond_the_sql_width() {
+        let mut writer = Writer::new();
+        let consumer: &mut dyn Consumer<Context = Options, Error = Error> = &mut writer;
+        let options = Options::default();
+        let digits = "1234567890".repeat(100);
+        consumer.integer_start(true, Some(3319), &options).unwrap();
+        for fragment in [&digits[..150], &digits[150..]] {
+            consumer.integer_fragment(fragment, &options).unwrap();
+        }
+        consumer.integer_end(&options).unwrap();
+        assert_eq!(writer.finish().unwrap(), format!("-{digits}"));
+    }
+
+    #[test]
+    fn consumer_rejects_invalid_digits_and_incomplete_integers() {
+        let options = Options::default();
+        for ascii in ["", "01", "1é", "-2"] {
+            let mut writer = Writer::new();
+            Consumer::integer_start(&mut writer, false, None, &options).unwrap();
+            assert!(Consumer::integer_fragment(&mut writer, ascii, &options).is_err());
+            assert!(writer.finish().is_err());
+        }
+        let mut writer = Writer::new();
+        Consumer::integer_start(&mut writer, true, None, &options).unwrap();
+        assert!(Consumer::integer_end(&mut writer, &options).is_err());
+        assert!(writer.finish().is_err());
     }
 }

@@ -17,6 +17,9 @@ pub fn scan_json_text(bytes: &[u8]) -> TextScan {
 
 /// Find the first byte that needs escaping in a MySQL string literal.
 /// With backslash escapes disabled, only the single quote needs escaping.
+/// This scans raw bytes. The caller must use an encoding where each matched
+/// byte represents a standalone character, such as UTF-8. Do not scan Shift_JIS
+/// or GBK directly because a matching byte can be a multibyte trail byte.
 pub fn scan_mysql_text(bytes: &[u8], no_backslash: bool) -> TextScan {
     if no_backslash {
         scan(bytes, |byte| byte == b'\'')

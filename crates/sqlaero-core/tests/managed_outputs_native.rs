@@ -1,7 +1,6 @@
 //! Managed OUT delivery through actual prepared CALL on the owned servers.
 
 use sqlaero_core::bind::Context;
-use sqlaero_core::bind::value::{ValueRef, ValueSink};
 use sqlaero_core::charset::{self, codec::Codec};
 use sqlaero_core::memory::{Pool, Scope};
 use sqlaero_core::protocol::prepared::{Close, Parameters, Prepare, Statement};
@@ -14,6 +13,7 @@ use sqlaero_core::session::query::{Managed, Query};
 use sqlaero_core::transport::channel::Step;
 use sqlaero_core::transport::compression;
 use sqlaero_core::transport::deadline::{IoBudget, TimeoutKind};
+use sqlaero_transcode::value::{Consumer, ScalarRef};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -174,7 +174,7 @@ fn real_managed_call_retains_business_sets_output_status_tracking_and_tail() {
                     limit: LIMIT,
                 };
                 let mut parameters = Parameters::new(statement.id, 3, LIMIT).unwrap();
-                for value in [ValueRef::Signed(5), ValueRef::Null, ValueRef::Signed(10)] {
+                for value in [ScalarRef::Signed(5), ScalarRef::Null, ScalarRef::Signed(10)] {
                     parameters.write(value, &context).unwrap();
                 }
                 let query = Query::new(

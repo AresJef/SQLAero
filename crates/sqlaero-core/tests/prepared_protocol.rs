@@ -2,7 +2,6 @@
 
 use sqlaero_core::bind::Context;
 use sqlaero_core::bind::scalar::{Clock, Date};
-use sqlaero_core::bind::value::{ValueRef, ValueSink};
 use sqlaero_core::charset::{self, codec::Codec};
 use sqlaero_core::memory::Pool;
 use sqlaero_core::protocol::prepared::{Close, Parameters, Prepare, Statement};
@@ -17,6 +16,7 @@ use sqlaero_core::session::query::{Query, QueryError};
 use sqlaero_core::transport::channel::Step;
 use sqlaero_core::transport::deadline::{IoBudget, TimeoutKind};
 use sqlaero_core::transport::{compression, tls};
+use sqlaero_transcode::value::{Consumer, ScalarRef};
 use std::path::PathBuf;
 use std::time::Duration;
 use zeroize::Zeroizing;
@@ -183,17 +183,23 @@ fn real_prepared_parameters_preserve_native_values_long_chunks_and_reusable_hand
         )
         .unwrap();
         assert_eq!(statement.parameters, 8);
-        let big = num_bigint::BigInt::parse_bytes(b"1234567890123456789012345678901234567890", 10)
-            .unwrap();
         let text = "中'\\\0🙂".repeat(40_000);
         let binary = vec![0xa5; 500_000];
         let mut parameters = Parameters::new(statement.id, statement.parameters, LIMIT).unwrap();
         for value in [
-            ValueRef::Signed(1),
-            ValueRef::Signed(i64::MIN),
-            ValueRef::Unsigned(u64::MAX),
-            ValueRef::BigInteger(&big),
-            ValueRef::Datetime {
+            ScalarRef::Signed(1),
+            ScalarRef::Signed(i64::MIN),
+            ScalarRef::Unsigned(u64::MAX),
+        ] {
+            parameters.write(value, &context()).unwrap();
+        }
+        parameters.integer_start(false, None, &context()).unwrap();
+        parameters
+            .integer_fragment("1234567890123456789012345678901234567890", &context())
+            .unwrap();
+        parameters.integer_end(&context()).unwrap();
+        for value in [
+            ScalarRef::Datetime {
                 date: Date {
                     year: 2026,
                     month: 11,
@@ -207,7 +213,7 @@ fn real_prepared_parameters_preserve_native_values_long_chunks_and_reusable_hand
                 },
                 offset_micros: None,
             },
-            ValueRef::Duration(-183_845_123_456),
+            ScalarRef::Duration(-183_845_123_456),
         ] {
             parameters.write(value, &context()).unwrap();
         }
@@ -234,20 +240,20 @@ fn real_prepared_parameters_preserve_native_values_long_chunks_and_reusable_hand
             let mut parameters =
                 Parameters::new(statement.id, statement.parameters, LIMIT).unwrap();
             for value in [
-                ValueRef::Signed(id),
-                ValueRef::Null,
-                ValueRef::Unsigned(0),
-                ValueRef::Decimal {
+                ScalarRef::Signed(id),
+                ScalarRef::Null,
+                ScalarRef::Unsigned(0),
+                ScalarRef::Decimal {
                     negative: false,
                     digits: sqlaero_transcode::decimal::Digits::Values(&[1, 2, 3, 4, 5]),
                     exponent: -3,
                 },
-                ValueRef::Date(Date {
+                ScalarRef::Date(Date {
                     year: 2026,
                     month: 11,
                     day: 5,
                 }),
-                ValueRef::Time {
+                ScalarRef::Time {
                     clock: Clock {
                         hour: 1,
                         minute: 2,
@@ -256,8 +262,8 @@ fn real_prepared_parameters_preserve_native_values_long_chunks_and_reusable_hand
                     },
                     offset_micros: None,
                 },
-                ValueRef::Signed(7),
-                ValueRef::Bytes(b""),
+                ScalarRef::Signed(7),
+                ScalarRef::Bytes(b""),
             ] {
                 parameters.write(value, &context()).unwrap();
             }
@@ -331,14 +337,14 @@ fn real_binary_select_uses_native_fields_and_server_current_metadata() {
             let mut parameters =
                 Parameters::new(statement.id, statement.parameters, LIMIT).unwrap();
             for value in [
-                ValueRef::Signed(i64::MIN),
-                ValueRef::Unsigned(u64::MAX),
-                ValueRef::Decimal {
+                ScalarRef::Signed(i64::MIN),
+                ScalarRef::Unsigned(u64::MAX),
+                ScalarRef::Decimal {
                     negative: false,
                     digits: sqlaero_transcode::decimal::Digits::Ascii(b"12", b"345"),
                     exponent: -3,
                 },
-                ValueRef::Datetime {
+                ScalarRef::Datetime {
                     date: Date {
                         year: 2026,
                         month: 11,
@@ -352,9 +358,9 @@ fn real_binary_select_uses_native_fields_and_server_current_metadata() {
                     },
                     offset_micros: None,
                 },
-                ValueRef::Duration(-183_845_123_456),
-                ValueRef::Text(text),
-                ValueRef::Bytes(b"\0\xffraw"),
+                ScalarRef::Duration(-183_845_123_456),
+                ScalarRef::Text(text),
+                ScalarRef::Bytes(b"\0\xffraw"),
             ] {
                 parameters.write(value, &context()).unwrap();
             }
@@ -428,7 +434,7 @@ fn real_prepared_call_preserves_business_sets_out_marker_and_final_status() {
                 prepare(&mut connection, "CALL c_prepared_protocol_call(?,?,?)").unwrap();
             let mut parameters =
                 Parameters::new(statement.id, statement.parameters, LIMIT).unwrap();
-            for value in [ValueRef::Signed(5), ValueRef::Null, ValueRef::Signed(10)] {
+            for value in [ScalarRef::Signed(5), ScalarRef::Null, ScalarRef::Signed(10)] {
                 parameters.write(value, &context()).unwrap();
             }
             let mut query = Query::new(
@@ -586,7 +592,7 @@ fn real_compression_preserves_text_prepared_tls_and_actual_negotiated_status() {
                 }
                 parameters.text_end(&context()).unwrap();
                 parameters
-                    .write(ValueRef::Unsigned(u64::MAX), &context())
+                    .write(ScalarRef::Unsigned(u64::MAX), &context())
                     .unwrap();
                 parameters.bytes_start(bytes.len(), &context()).unwrap();
                 for fragment in bytes.chunks(64 * 1024) {

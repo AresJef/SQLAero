@@ -8,6 +8,7 @@ use pyo3::types::PyInt;
 use pyo3::types::PyList;
 use sqlaero_core::error::ClientErrorCode;
 use sqlaero_transcode::integer::{DecimalDigits, Digits, Error};
+use sqlaero_transcode::value::Consumer;
 use std::ffi::c_void;
 
 #[repr(C)]
@@ -120,55 +121,67 @@ enum Coefficient {
     Blocks(Vec<u32>),
 }
 
-/// An acquired exact integer, shared by number output and normalized keys.
-/// Native base-1e9 blocks are arithmetic state, never a Python decimal string.
-pub(crate) struct Decimal {
-    pub(crate) negative: bool,
-    coefficient: Coefficient,
+/// Feed the same integer stream to SQL, JSON or a normalized JSON key.
+pub(super) fn write<C: Consumer + ?Sized>(
+    source: &Bound<'_, PyInt>,
+    sink: &mut C,
+    context: &C::Context,
+    budget: Option<&dyn Checkpoint>,
+    failure: impl Fn(C::Error) -> PyErr,
+) -> PyResult<()> {
+    let py = source.py();
+    super::checkpoint(py, budget)?;
+    let owner = Export::new(source)?;
+    let value = owner.value()?;
+    let (negative, bit_len) = match value {
+        Value::Compact(value) => (
+            value < 0,
+            (u64::BITS - value.unsigned_abs().leading_zeros()) as usize,
+        ),
+        Value::Digits { negative, source } => (
+            negative,
+            source.bit_len().map_err(|error| self::failure(py, error))?,
+        ),
+    };
+    sink.integer_start(negative, Some(bit_len), context)
+        .map_err(&failure)?;
+    let coefficient = match value {
+        Value::Compact(value) => Coefficient::Compact(value.unsigned_abs()),
+        Value::Digits { source, .. } => {
+            let mut digits =
+                DecimalDigits::new(source).map_err(|error| self::failure(py, error))?;
+            while !digits
+                .step(4096)
+                .map_err(|error| self::failure(py, error))?
+            {
+                super::checkpoint(py, budget)?;
+            }
+            super::checkpoint(py, budget)?;
+            Coefficient::Blocks(digits.into_groups().ok_or_else(|| {
+                errors::client(
+                    py,
+                    ClientErrorCode::InternalState,
+                    "integer conversion did not finish",
+                )
+            })?)
+        }
+    };
+    coefficient.fragments(py, budget, |text| {
+        sink.integer_fragment(text, context).map_err(&failure)
+    })?;
+    sink.integer_end(context).map_err(failure)
 }
 
-impl Decimal {
-    pub(crate) fn acquire(
-        source: &Bound<'_, PyInt>,
-        budget: Option<&dyn Checkpoint>,
-    ) -> PyResult<Self> {
-        let py = source.py();
-        super::checkpoint(py, budget)?;
-        let owner = Export::new(source)?;
-        match owner.value()? {
-            Value::Compact(value) => Ok(Self {
-                negative: value < 0,
-                coefficient: Coefficient::Compact(value.unsigned_abs()),
-            }),
-            Value::Digits { negative, source } => {
-                let mut digits = DecimalDigits::new(source).map_err(|error| failure(py, error))?;
-                while !digits.step(4096).map_err(|error| failure(py, error))? {
-                    super::checkpoint(py, budget)?;
-                }
-                super::checkpoint(py, budget)?;
-                Ok(Self {
-                    negative,
-                    coefficient: Coefficient::Blocks(digits.into_groups().ok_or_else(|| {
-                        errors::client(
-                            py,
-                            ClientErrorCode::InternalState,
-                            "integer conversion did not finish",
-                        )
-                    })?),
-                })
-            }
-        }
-    }
-
-    pub(crate) fn fragments(
+impl Coefficient {
+    fn fragments(
         &self,
         py: Python<'_>,
         budget: Option<&dyn Checkpoint>,
         mut consume: impl FnMut(&str) -> PyResult<()>,
     ) -> PyResult<()> {
-        match &self.coefficient {
-            Coefficient::Compact(value) => consume(itoa::Buffer::new().format(*value))?,
-            Coefficient::Blocks(groups) => {
+        match self {
+            Self::Compact(value) => consume(itoa::Buffer::new().format(*value))?,
+            Self::Blocks(groups) => {
                 for (index, group) in groups.iter().rev().enumerate() {
                     if index.is_multiple_of(1024) {
                         super::checkpoint(py, budget)?;

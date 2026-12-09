@@ -38,6 +38,24 @@ impl<'a> Digits<'a> {
         self.len()
     }
 
+    /// Return the exact magnitude bit length, with zero represented by length zero.
+    /// Work is constant for canonical storage and proportional to the number of
+    /// high zero digits in padded storage. Lower digits are not scanned.
+    /// # Errors
+    /// Returns an invalid digit or a bit length that cannot fit in `usize`.
+    pub fn bit_len(self) -> Result<usize, Error> {
+        for index in (0..self.len()).rev() {
+            let word = self.word(index)?;
+            if word != 0 {
+                return index
+                    .checked_mul(usize::from(self.bits))
+                    .and_then(|bits| bits.checked_add((u32::BITS - word.leading_zeros()) as usize))
+                    .ok_or(Error::Representation);
+            }
+        }
+        Ok(0)
+    }
+
     /// Read one digit in least-significant-first order, zero extending it.
     /// # Errors
     /// Returns an error if a stored digit is outside the declared radix.

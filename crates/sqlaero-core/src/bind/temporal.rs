@@ -4,101 +4,45 @@ use super::{
     scalar::{FIXED_DATE_TIME_WIDTH, ScalarError, fixed_date_time},
     writer,
 };
+use sqlaero_transcode::stack::{StackBuf, StackError};
 pub use sqlaero_transcode::temporal::{TimeKind, TimeUnit};
 use sqlaero_transcode::temporal::{fixed_calendar, fixed_clock};
-
-/// A bounded stack formatter; all supported i128 dates fit well below 128 bytes.
-struct Stamp {
-    bytes: [u8; 128],
-    length: usize,
-}
-
-impl Stamp {
-    fn new() -> Self {
-        Self {
-            bytes: [0; 128],
-            length: 0,
-        }
-    }
-
-    fn append(&mut self, text: &[u8]) -> Result<(), ScalarError> {
-        let end = self
-            .length
-            .checked_add(text.len())
-            .ok_or_else(stamp_bound)?;
-        let target = self
-            .bytes
-            .get_mut(self.length..end)
-            .ok_or_else(stamp_bound)?;
-        target.copy_from_slice(text);
-        self.length = end;
-        Ok(())
-    }
-
-    /// Write ASCII digits directly; padding never allocates or uses fmt.
-    fn padded<T: itoa::Integer>(&mut self, value: T, minimum: usize) -> Result<(), ScalarError> {
-        let mut buffer = itoa::Buffer::new();
-        let text = buffer.format(value).as_bytes();
-        let zeroes = minimum.saturating_sub(text.len());
-        let end = self
-            .length
-            .checked_add(zeroes)
-            .and_then(|n| n.checked_add(text.len()))
-            .ok_or_else(stamp_bound)?;
-        let target = self
-            .bytes
-            .get_mut(self.length..end)
-            .ok_or_else(stamp_bound)?;
-        target[..zeroes].fill(b'0');
-        target[zeroes..].copy_from_slice(text);
-        self.length = end;
-        Ok(())
-    }
-
-    fn finish(self, output: &mut Vec<u8>, limit: usize) -> Result<(), ScalarError> {
-        writer::append(output, &self.bytes[..self.length], limit).map_err(Into::into)
-    }
-}
-
-fn stamp_bound() -> ScalarError {
-    ScalarError::Range("temporal text exceeds its native formatting bound")
-}
 
 fn range() -> ScalarError {
     ScalarError::Range("temporal ticks or unit multiplier exceed the native exact range")
 }
 
-fn date(stamp: &mut Stamp, year: i128, month: u8, day: u8) -> Result<(), ScalarError> {
+fn date(stamp: &mut StackBuf<128>, year: i128, month: u8, day: u8) -> Result<(), StackError> {
     if let Some(text) = fixed_calendar(year, month, day) {
-        return stamp.append(&text);
+        return stamp.push_bytes(&text);
     }
     if year < 0 {
-        stamp.append(b"-")?;
+        stamp.push_bytes(b"-")?;
     }
-    stamp.padded(year.unsigned_abs(), 4)?;
-    stamp.append(b"-")?;
-    stamp.padded(month, 2)?;
-    stamp.append(b"-")?;
-    stamp.padded(day, 2)
+    stamp.push_padded_uint(year.unsigned_abs(), 4)?;
+    stamp.push_bytes(b"-")?;
+    stamp.push_padded_uint(month, 2)?;
+    stamp.push_bytes(b"-")?;
+    stamp.push_padded_uint(day, 2)
 }
 
 /// Callers supply a nonnegative, already decomposed second count.
-fn clock(stamp: &mut Stamp, second: u128, micros: u32) -> Result<(), ScalarError> {
+fn clock(stamp: &mut StackBuf<128>, second: u128, micros: u32) -> Result<(), StackError> {
     let hours = second / 3_600;
     let minutes = (second / 60 % 60) as u8;
     let seconds = (second % 60) as u8;
     let mut text = [0; 15];
     if let Some(width) = fixed_clock(hours, minutes, seconds, micros, &mut text) {
-        return stamp.append(&text[..width]);
+        return stamp.push_bytes(&text[..width]);
     }
-    stamp.padded(hours, 2)?;
-    stamp.append(b":")?;
-    stamp.padded(minutes, 2)?;
-    stamp.append(b":")?;
-    stamp.padded(seconds, 2)?;
+    stamp.push_padded_uint(hours, 2)?;
+    stamp.push_bytes(b":")?;
+    stamp.push_padded_uint(minutes, 2)?;
+    stamp.push_bytes(b":")?;
+    stamp.push_padded_uint(seconds, 2)?;
     if micros != 0 {
-        stamp.append(b".")?;
-        stamp.padded(micros, 6)?;
+        stamp.push_bytes(b".")?;
+        stamp.push_padded_uint(micros, 6)?;
     }
     Ok(())
 }
@@ -242,7 +186,9 @@ fn write_stamp(
     if let Some(width) = fixed_temporal(&mut text, value, quoted)? {
         return writer::append(output, &text[..width], limit).map_err(Into::into);
     }
-    stamp(mysql_precision(value)?, quoted)?.finish(output, limit)
+    let value = mysql_precision(value)?;
+    let text = stamp(value, quoted)?;
+    writer::append(output, text.as_bytes(), limit).map_err(Into::into)
 }
 
 fn fixed_temporal(
@@ -325,13 +271,16 @@ fn fixed_clock_literal(
     Some(end)
 }
 
-fn stamp(value: Temporal, quoted: bool) -> Result<Stamp, ScalarError> {
-    let mut stamp = Stamp::new();
+fn stamp(value: Temporal, quoted: bool) -> Result<StackBuf<128>, ScalarError> {
+    fn bound(_: StackError) -> ScalarError {
+        ScalarError::Range("temporal text exceeds its native formatting bound")
+    }
+    let mut stamp = StackBuf::new();
     if quoted {
-        stamp.append(b"'")?;
+        stamp.push_bytes(b"'").map_err(bound)?;
     }
     match value {
-        Temporal::Date { year, month, day } => date(&mut stamp, year, month, day)?,
+        Temporal::Date { year, month, day } => date(&mut stamp, year, month, day).map_err(bound)?,
         Temporal::Datetime {
             year,
             month,
@@ -339,9 +288,9 @@ fn stamp(value: Temporal, quoted: bool) -> Result<Stamp, ScalarError> {
             second,
             nanosecond,
         } => {
-            date(&mut stamp, year, month, day)?;
-            stamp.append(b" ")?;
-            clock(&mut stamp, u128::from(second), nanosecond / 1000)?;
+            date(&mut stamp, year, month, day).map_err(bound)?;
+            stamp.push_bytes(b" ").map_err(bound)?;
+            clock(&mut stamp, u128::from(second), nanosecond / 1000).map_err(bound)?;
         }
         Temporal::Clock {
             negative,
@@ -349,9 +298,9 @@ fn stamp(value: Temporal, quoted: bool) -> Result<Stamp, ScalarError> {
             nanosecond,
         } => {
             if negative {
-                stamp.append(b"-")?;
+                stamp.push_bytes(b"-").map_err(bound)?;
             }
-            clock(&mut stamp, second, nanosecond / 1000)?;
+            clock(&mut stamp, second, nanosecond / 1000).map_err(bound)?;
         }
         Temporal::Period { .. } => return Err(range()),
         Temporal::Duration {
@@ -360,13 +309,13 @@ fn stamp(value: Temporal, quoted: bool) -> Result<Stamp, ScalarError> {
             nanosecond,
         } => {
             if negative {
-                stamp.append(b"-")?;
+                stamp.push_bytes(b"-").map_err(bound)?;
             }
-            clock(&mut stamp, second, nanosecond / 1000)?;
+            clock(&mut stamp, second, nanosecond / 1000).map_err(bound)?;
         }
     }
     if quoted {
-        stamp.append(b"'")?;
+        stamp.push_bytes(b"'").map_err(bound)?;
     }
     Ok(stamp)
 }

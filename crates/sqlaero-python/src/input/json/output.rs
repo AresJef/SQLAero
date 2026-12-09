@@ -90,9 +90,6 @@ impl<'a, D: Destination + ?Sized> Output<'a, D> {
     structural!(key_start, length: usize);
     structural!(direct_key, key: &DirectKey);
     structural!(signed, value: i64);
-    structural!(integer_start, negative: bool);
-    structural!(integer_fragment, digits: &[u8]);
-    structural!(integer_end);
 }
 
 impl<D: Destination + ?Sized> Consumer for Output<'_, D> {
@@ -101,6 +98,20 @@ impl<D: Destination + ?Sized> Consumer for Output<'_, D> {
 
     fn write(&mut self, value: ScalarRef<'_>, context: &Options) -> Result<(), NativeFailure> {
         self.apply(|writer| writer.write(value, context))
+    }
+    fn integer_start(
+        &mut self,
+        negative: bool,
+        bit_len: Option<usize>,
+        context: &Options,
+    ) -> Result<(), NativeFailure> {
+        self.apply(|writer| Consumer::integer_start(writer, negative, bit_len, context))
+    }
+    fn integer_fragment(&mut self, ascii: &str, context: &Options) -> Result<(), NativeFailure> {
+        self.apply(|writer| Consumer::integer_fragment(writer, ascii, context))
+    }
+    fn integer_end(&mut self, context: &Options) -> Result<(), NativeFailure> {
+        self.apply(|writer| Consumer::integer_end(writer, context))
     }
     fn decimal_start(
         &mut self,

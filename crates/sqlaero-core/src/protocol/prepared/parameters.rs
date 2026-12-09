@@ -2,9 +2,10 @@
 
 use crate::bind::temporal::MysqlTemporal;
 use crate::bind::temporal::Temporal;
-use crate::bind::value::{ValueError, ValueRef, ValueSink};
+use crate::bind::value::ValueError;
 use crate::bind::{Context, scalar, temporal, writer};
 use crate::protocol::framing::{MAX_MESSAGE_PAYLOAD, WireError};
+use sqlaero_transcode::value::{Consumer, ScalarRef};
 
 /// One current EXECUTE payload, written directly from native adapted values.
 pub struct Parameters {
@@ -26,6 +27,7 @@ enum Fragment {
     Bytes {
         remaining: usize,
     },
+    Integer(scalar::ExactInteger),
     Decimal {
         remaining: usize,
     },
@@ -275,33 +277,31 @@ impl Parameters {
         Ok(())
     }
 
-    fn encode(&mut self, value: ValueRef<'_>, context: &Context) -> Result<(u8, bool), ValueError> {
+    fn encode(
+        &mut self,
+        value: ScalarRef<'_>,
+        context: &Context,
+    ) -> Result<(u8, bool), ValueError> {
         let kind = match value {
-            ValueRef::Null => 6,
-            ValueRef::Boolean(value) => {
+            ScalarRef::Null => 6,
+            ScalarRef::Boolean(value) => {
                 self.append(&[u8::from(value)])?;
                 1
             }
-            ValueRef::Signed(value) => {
+            ScalarRef::Signed(value) => {
                 self.append(&value.to_le_bytes())?;
                 8
             }
-            ValueRef::Unsigned(value) => {
+            ScalarRef::Unsigned(value) => {
                 self.append(&value.to_le_bytes())?;
                 return Ok((8, true));
             }
-            ValueRef::Float(value) if !value.is_finite() => 6,
-            ValueRef::Float(value) => {
+            ScalarRef::Float(value) if !value.is_finite() => 6,
+            ScalarRef::Float(value) => {
                 self.append(&value.to_le_bytes())?;
                 5
             }
-            ValueRef::BigInteger(value) => {
-                let mut text = Vec::new();
-                scalar::large_integer(&mut text, value, self.limit)?;
-                self.bytes(&text)?;
-                246
-            }
-            ValueRef::Decimal {
+            ScalarRef::Decimal {
                 negative,
                 digits,
                 exponent,
@@ -324,29 +324,29 @@ impl Parameters {
                 self.finish_bytes()?;
                 246
             }
-            ValueRef::Bytes(value) => {
+            ScalarRef::Bytes(value) => {
                 self.bytes(value)?;
                 252
             }
-            ValueRef::Text(value) => {
+            ScalarRef::Text(value) => {
                 self.begin_text(Some(value.len()))?;
                 self.append_text(value, context)?;
                 self.finish_text()?;
                 253
             }
-            ValueRef::Uuid(value) => {
+            ScalarRef::Uuid(value) => {
                 let text = sqlaero_transcode::identifier::UuidText::new(value);
                 self.begin_text(Some(36))?;
                 self.append_text(text.as_str(), context)?;
                 self.finish_text()?;
                 253
             }
-            ValueRef::Date(value) => self.temporal(Temporal::Date {
+            ScalarRef::Date(value) => self.temporal(Temporal::Date {
                 year: i128::from(value.year),
                 month: value.month,
                 day: value.day,
             })?,
-            ValueRef::Datetime {
+            ScalarRef::Datetime {
                 date,
                 clock,
                 offset_micros,
@@ -363,14 +363,14 @@ impl Parameters {
                     nanosecond: clock.microsecond * 1000,
                 })?
             }
-            ValueRef::Time { clock, .. } => self.temporal(Temporal::Clock {
+            ScalarRef::Time { clock, .. } => self.temporal(Temporal::Clock {
                 negative: false,
                 second: u128::from(clock.hour) * 3600
                     + u128::from(clock.minute) * 60
                     + u128::from(clock.second),
                 nanosecond: clock.microsecond * 1000,
             })?,
-            ValueRef::Duration(micros) => {
+            ScalarRef::Duration(micros) => {
                 let absolute = micros.unsigned_abs();
                 self.temporal(Temporal::Duration {
                     negative: micros < 0,
@@ -378,13 +378,13 @@ impl Parameters {
                     nanosecond: (absolute % 1_000_000) as u32 * 1000,
                 })?
             }
-            ValueRef::Ticks {
+            ScalarRef::Ticks {
                 value,
                 unit,
                 multiplier,
                 kind,
             } => self.temporal(temporal::decompose(value, unit, multiplier, kind)?)?,
-            ValueRef::UtcTicks {
+            ScalarRef::UtcTicks {
                 value,
                 unit,
                 multiplier,
@@ -400,13 +400,13 @@ impl Parameters {
                     sqlaero_transcode::temporal::TimeKind::DateTime,
                 )?)?
             }
-            ValueRef::ClockTicks {
+            ScalarRef::ClockTicks {
                 value,
                 unit,
                 multiplier,
             } => self.temporal(temporal::decompose_clock(value, unit, multiplier)?)?,
-            ValueRef::DateDays(value) => self.temporal(temporal::decompose_date(value)?)?,
-            ValueRef::CalendarComponents {
+            ScalarRef::DateDays(value) => self.temporal(temporal::decompose_date(value)?)?,
+            ScalarRef::CalendarComponents {
                 parts,
                 offset_seconds,
             } => {
@@ -474,11 +474,11 @@ impl Parameters {
     }
 }
 
-impl ValueSink for Parameters {
+impl Consumer for Parameters {
     type Context = Context;
     type Error = ValueError;
 
-    fn write(&mut self, value: ValueRef<'_>, context: &Context) -> Result<(), ValueError> {
+    fn write(&mut self, value: ScalarRef<'_>, context: &Context) -> Result<(), ValueError> {
         if let Err(error) = self.ready() {
             self.failed = true;
             return Err(error);
@@ -498,6 +498,64 @@ impl ValueSink for Parameters {
         }
     }
 
+    fn integer_start(
+        &mut self,
+        negative: bool,
+        bit_len: Option<usize>,
+        _: &Context,
+    ) -> Result<(), ValueError> {
+        let result = (|| {
+            self.ready()?;
+            self.fragment = Some(Fragment::Integer(scalar::ExactInteger::new(
+                negative, bit_len,
+            )?));
+            Ok(())
+        })();
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+
+    fn integer_fragment(&mut self, ascii: &str, _: &Context) -> Result<(), ValueError> {
+        let result = match &mut self.fragment {
+            Some(Fragment::Integer(integer)) if !self.failed => {
+                integer.push(ascii).map_err(Into::into)
+            }
+            _ => Err(WireError::Malformed("integer fragment without an active parameter").into()),
+        };
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+
+    fn integer_end(&mut self, _: &Context) -> Result<(), ValueError> {
+        let result = (|| {
+            if self.failed || !matches!(self.fragment, Some(Fragment::Integer(_))) {
+                return Err(WireError::Malformed("integer end without an active parameter").into());
+            }
+            let Some(Fragment::Integer(integer)) = self.fragment.take() else {
+                return Err(WireError::Malformed("integer end without an active parameter").into());
+            };
+            let text = integer.finish()?;
+            if text.len() > self.limit {
+                return Err(WireError::Limit {
+                    required: text.len(),
+                    limit: self.limit,
+                }
+                .into());
+            }
+            self.bytes(text.as_bytes())?;
+            self.complete(246, false);
+            Ok(())
+        })();
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+
     fn decimal_start(
         &mut self,
         header: sqlaero_transcode::decimal::Header,
@@ -505,7 +563,7 @@ impl ValueSink for Parameters {
     ) -> Result<Option<sqlaero_transcode::decimal::Layout>, ValueError> {
         let result = (|| {
             if header.category().is_some() {
-                self.write(ValueRef::Null, context)?;
+                self.write(ScalarRef::Null, context)?;
                 return Ok(None);
             }
             let layout = scalar::decimal_layout(header)?;
@@ -677,10 +735,10 @@ mod tests {
     fn execute_header_null_bitmap_and_type_table_describe_each_current_value() {
         let mut writer = Parameters::new(0x1234_5678, 4, 4096).unwrap();
         for value in [
-            ValueRef::Signed(i64::MIN),
-            ValueRef::Unsigned(u64::MAX),
-            ValueRef::Null,
-            ValueRef::Float(-0.0),
+            ScalarRef::Signed(i64::MIN),
+            ScalarRef::Unsigned(u64::MAX),
+            ScalarRef::Null,
+            ScalarRef::Float(-0.0),
         ] {
             writer.write(value, &context()).unwrap();
         }
@@ -698,14 +756,14 @@ mod tests {
     #[test]
     fn exact_decimal_payload_keeps_numeric_type_and_full_digits() {
         let mut writer = Parameters::new(9, 2, 4096).unwrap();
-        let big = num_bigint::BigInt::parse_bytes(b"1234567890123456789012345678901234567890", 10)
-            .unwrap();
+        writer.integer_start(false, None, &context()).unwrap();
         writer
-            .write(ValueRef::BigInteger(&big), &context())
+            .integer_fragment("1234567890123456789012345678901234567890", &context())
             .unwrap();
+        writer.integer_end(&context()).unwrap();
         writer
             .write(
-                ValueRef::Decimal {
+                ScalarRef::Decimal {
                     negative: true,
                     digits: sqlaero_transcode::decimal::Digits::Values(&[1, 2, 3, 4, 5, 0, 0]),
                     exponent: -5,
@@ -719,6 +777,73 @@ mod tests {
             &bytes[16..],
             b"\x281234567890123456789012345678901234567890\x09-12.34500"
         );
+    }
+
+    #[test]
+    fn fragmented_integer_encodes_a_length_prefixed_exact_decimal() {
+        let context = context();
+        let mut parameters = Parameters::new(9, 1, 4096).unwrap();
+        let digits = "9".repeat(65);
+        parameters.integer_start(true, Some(216), &context).unwrap();
+        parameters
+            .integer_fragment(&digits[..30], &context)
+            .unwrap();
+        parameters
+            .integer_fragment(&digits[30..], &context)
+            .unwrap();
+        assert_eq!(parameters.output.len(), 14);
+        parameters.integer_end(&context).unwrap();
+        let payload = parameters.finish().unwrap();
+        assert_eq!(&payload[12..16], &[246, 0, 66, b'-']);
+        assert_eq!(&payload[16..], digits.as_bytes());
+    }
+
+    #[test]
+    fn fragmented_integer_rejections_do_not_publish_a_parameter() {
+        let context = context();
+        let mut parameters = Parameters::new(9, 1, 4096).unwrap();
+        let before = parameters.output.clone();
+        assert!(matches!(
+            parameters.integer_start(false, Some(217), &context),
+            Err(ValueError::Scalar(scalar::ScalarError::Range(
+                "integer exceeds the 65-digit exact SQL range"
+            )))
+        ));
+        assert_eq!(parameters.output, before);
+        assert!(parameters.finish().is_err());
+
+        for invalid in ["9", "x", "00", "", "２"] {
+            let mut parameters = Parameters::new(9, 1, 4096).unwrap();
+            parameters.integer_start(false, None, &context).unwrap();
+            if invalid == "9" {
+                parameters
+                    .integer_fragment(&"9".repeat(65), &context)
+                    .unwrap();
+            }
+            let error = parameters.integer_fragment(invalid, &context).unwrap_err();
+            if invalid == "9" {
+                assert!(matches!(
+                    error,
+                    ValueError::Scalar(scalar::ScalarError::Range(_))
+                ));
+            }
+            assert_eq!(parameters.output, before);
+            assert!(parameters.integer_end(&context).is_err());
+            assert!(parameters.finish().is_err());
+        }
+
+        let mut limited = Parameters::new(9, 1, 15).unwrap();
+        limited.integer_start(true, None, &context).unwrap();
+        limited.integer_fragment("1", &context).unwrap();
+        assert!(matches!(
+            limited.integer_end(&context),
+            Err(ValueError::Wire(WireError::Limit {
+                required: 17,
+                limit: 15
+            }))
+        ));
+        assert_eq!(limited.output, before);
+        assert!(limited.finish().is_err());
     }
 
     #[test]
@@ -763,7 +888,7 @@ mod tests {
         let mut writer = Parameters::new(9, 2, 4096).unwrap();
         writer
             .write(
-                ValueRef::Datetime {
+                ScalarRef::Datetime {
                     date: Date {
                         year: 2026,
                         month: 11,
@@ -781,7 +906,7 @@ mod tests {
             )
             .unwrap();
         writer
-            .write(ValueRef::Duration(-183_845_123_456), &context())
+            .write(ScalarRef::Duration(-183_845_123_456), &context())
             .unwrap();
         let bytes = writer.finish().unwrap();
         assert_eq!(&bytes[12..16], &[12, 0, 11, 0]);
@@ -802,7 +927,7 @@ mod tests {
         assert!(
             Parameters::new(1, 0, 4096)
                 .unwrap()
-                .write(ValueRef::Null, &context())
+                .write(ScalarRef::Null, &context())
                 .is_err()
         );
         assert!(Parameters::new(1, u16::MAX, 4096).is_err());
@@ -821,7 +946,7 @@ mod tests {
         writer.text_fragment("é", &context).unwrap();
         writer.text_fragment("'", &context).unwrap();
         writer.text_end(&context).unwrap();
-        writer.write(ValueRef::Signed(7), &context).unwrap();
+        writer.write(ScalarRef::Signed(7), &context).unwrap();
         let bytes = writer.finish().unwrap();
         assert_eq!(&bytes[12..16], &[253, 0, 8, 0]);
         assert_eq!(&bytes[16..27], &[254, 2, 0, 0, 0, 0, 0, 0, 0, 0xe9, b'\'']);
@@ -879,7 +1004,7 @@ mod tests {
         let mut writer = Parameters::new(1, 3, 4096).unwrap();
         writer
             .write(
-                ValueRef::Date(Date {
+                ScalarRef::Date(Date {
                     year: 10000,
                     month: 1,
                     day: 1,
@@ -889,7 +1014,7 @@ mod tests {
             .unwrap();
         writer
             .write(
-                ValueRef::Ticks {
+                ScalarRef::Ticks {
                     value: 1,
                     unit: temporal::TimeUnit::Nanosecond,
                     multiplier: 1,
@@ -900,7 +1025,7 @@ mod tests {
             .unwrap();
         writer
             .write(
-                ValueRef::CalendarComponents {
+                ScalarRef::CalendarComponents {
                     parts: &[b"2026", b"13", b"32", b"24", b"60", b"61"],
                     offset_seconds: None,
                 },

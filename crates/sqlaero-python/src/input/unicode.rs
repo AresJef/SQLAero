@@ -61,6 +61,15 @@ pub(crate) fn snapshot(source: &Bound<'_, PyString>, budget: &dyn Checkpoint) ->
             };
             self.text_fragment(value, &())
         }
+        fn integer_start(&mut self, _: bool, _: Option<usize>, _: &()) -> Result<(), ()> {
+            Err(())
+        }
+        fn integer_fragment(&mut self, _: &str, _: &()) -> Result<(), ()> {
+            Err(())
+        }
+        fn integer_end(&mut self, _: &()) -> Result<(), ()> {
+            Err(())
+        }
         fn decimal_start(
             &mut self,
             _: sqlaero_transcode::decimal::Header,

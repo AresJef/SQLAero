@@ -1,7 +1,6 @@
 //! Actual streaming over the shared text, binary and compressed exchange.
 
 use sqlaero_core::bind::Context;
-use sqlaero_core::bind::value::{ValueRef, ValueSink};
 use sqlaero_core::charset::{self, codec::Codec};
 use sqlaero_core::memory::Pool;
 use sqlaero_core::protocol::prepared::{Close, Parameters, Prepare, Statement};
@@ -16,6 +15,7 @@ use sqlaero_core::session::query::{Query, QueryError};
 use sqlaero_core::transport::channel::Step;
 use sqlaero_core::transport::deadline::{IoBudget, TimeoutKind};
 use sqlaero_core::transport::{compression, tls};
+use sqlaero_transcode::value::{Consumer, ScalarRef};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -332,8 +332,8 @@ fn real_stream_text_binary_and_multiple_sets_share_the_original_channel() {
             );
             let statement = prepare(&mut connection, "SELECT ? AS n UNION ALL SELECT ?").unwrap();
             let mut params = Parameters::new(statement.id, 2, LIMIT).unwrap();
-            params.write(ValueRef::Signed(3), &context()).unwrap();
-            params.write(ValueRef::Signed(4), &context()).unwrap();
+            params.write(ScalarRef::Signed(3), &context()).unwrap();
+            params.write(ScalarRef::Signed(4), &context()).unwrap();
             let (_, ends) = stream(
                 &mut connection,
                 params.finish().unwrap(),
@@ -343,8 +343,8 @@ fn real_stream_text_binary_and_multiple_sets_share_the_original_channel() {
             assert_eq!(ends.len(), 1);
             assert_eq!(ends[0].0, Some(2));
             let mut params = Parameters::new(statement.id, 2, LIMIT).unwrap();
-            params.write(ValueRef::Signed(3), &context()).unwrap();
-            params.write(ValueRef::Signed(4), &context()).unwrap();
+            params.write(ScalarRef::Signed(3), &context()).unwrap();
+            params.write(ScalarRef::Signed(4), &context()).unwrap();
             short_tail(&mut connection, params.finish().unwrap(), &[&[3], &[4]]);
             close(&mut connection, statement);
             sql(&mut connection, "DROP PROCEDURE IF EXISTS c_stream_sets").unwrap();
@@ -377,7 +377,7 @@ fn real_stream_prepared_call_reports_only_actual_out_parameter_markers() {
         sql(&mut connection, "CREATE PROCEDURE c_stream_out(IN n INT,OUT v BIGINT,INOUT counter INT) BEGIN SELECT n AS n; SELECT n+1 AS n; SET v=-9223372036854775808; SET counter=counter+1; END").unwrap();
         let statement = prepare(&mut connection, "CALL c_stream_out(?,?,?)").unwrap();
         let mut params = Parameters::new(statement.id, 3, LIMIT).unwrap();
-        for value in [ValueRef::Signed(5), ValueRef::Null, ValueRef::Signed(10)] {
+        for value in [ScalarRef::Signed(5), ScalarRef::Null, ScalarRef::Signed(10)] {
             params.write(value, &context()).unwrap();
         }
         let (headers, ends) = stream(

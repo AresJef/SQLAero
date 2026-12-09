@@ -23,11 +23,11 @@ use sqlaero_core::bind::{
     scalar,
     sql_func::Role,
     template::{Compiler, SpliceBoundary, Template, TemplateError},
-    value::ValueRef,
     writer,
 };
 use sqlaero_core::error::ClientErrorCode;
 use sqlaero_core::protocol::framing::WireError;
+use sqlaero_transcode::value::ScalarRef;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -2571,7 +2571,7 @@ impl Visit<'_> {
                         NativeTextVector::Boolean(mut reader) => {
                             self.native_vector_facts(py, length, output, |index, budget| {
                                 let [byte] = reader.read(index, budget)?;
-                                Ok(ValueRef::Boolean(byte != 0))
+                                Ok(ScalarRef::Boolean(byte != 0))
                             })
                         }
                         #[cfg(not(Py_GIL_DISABLED))]
@@ -2678,7 +2678,7 @@ impl Visit<'_> {
         py: Python<'_>,
         length: usize,
         output: &mut Vec<u8>,
-        mut read: impl FnMut(usize, &dyn Checkpoint) -> PyResult<ValueRef<'static>>,
+        mut read: impl FnMut(usize, &dyn Checkpoint) -> PyResult<ScalarRef<'static>>,
     ) -> PyResult<()> {
         self.sequence_items(py, length, output, |visit, index, output| {
             visit.push_index(py, index)?;

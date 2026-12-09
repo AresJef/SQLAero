@@ -7,10 +7,11 @@ use crate::{errors, input};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyString, PyTuple};
-use sqlaero_core::bind::value::{ValueError, ValueRef, ValueSink};
+use sqlaero_core::bind::value::ValueError;
 use sqlaero_core::bind::{Context, scalar, writer};
 use sqlaero_core::error::ClientErrorCode;
 use sqlaero_core::protocol::prepared::Parameters;
+use sqlaero_transcode::value::{Consumer, ScalarRef};
 use std::{cell::Cell, sync::Arc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -533,10 +534,24 @@ impl CellWriter for LiteralNoneWriter<'_> {
 pub(super) struct DiscardValue;
 impl crate::input::sink::ParameterSink for DiscardValue {}
 
-impl ValueSink for DiscardValue {
+impl Consumer for DiscardValue {
     type Context = Context;
     type Error = ValueError;
-    fn write(&mut self, _: ValueRef<'_>, _: &Context) -> Result<(), ValueError> {
+    fn write(&mut self, _: ScalarRef<'_>, _: &Context) -> Result<(), ValueError> {
+        Ok(())
+    }
+    fn integer_start(
+        &mut self,
+        _: bool,
+        _: Option<usize>,
+        _: &Self::Context,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn integer_fragment(&mut self, _: &str, _: &Self::Context) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn integer_end(&mut self, _: &Self::Context) -> Result<(), Self::Error> {
         Ok(())
     }
     fn decimal_start(

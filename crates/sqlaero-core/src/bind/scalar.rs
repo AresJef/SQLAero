@@ -2,9 +2,9 @@
 
 use super::writer::{append, reserve};
 use crate::protocol::framing::WireError;
-use num_bigint::BigInt;
 use sqlaero_transcode::decimal::{Digits, Render};
 use sqlaero_transcode::number;
+use sqlaero_transcode::stack::StackBuf;
 use sqlaero_transcode::temporal::{fixed_calendar, fixed_clock};
 
 /// Necessary bit bound before formatting a signed value with at most 65 digits.
@@ -39,29 +39,53 @@ pub fn integer<T: number::Integer>(
     )
 }
 
-/// Write a large exact integer, rejecting more than 65 decimal digits before
-/// any value is added to the request. The initial bit bound caps formatting work.
-///
-/// # Errors
-/// Returns a numeric-policy or request-buffer error.
-pub fn large_integer(
-    output: &mut Vec<u8>,
-    value: &BigInt,
-    limit: usize,
-) -> Result<(), ScalarError> {
-    if value.bits() > MAX_INTEGER_BITS {
-        return Err(ScalarError::Range(
-            "integer exceeds the 65-digit exact SQL range",
-        ));
+const MAX_INTEGER_DIGITS: usize = 65;
+
+fn integer_range() -> ScalarError {
+    ScalarError::Range("integer exceeds the 65-digit exact SQL range")
+}
+
+/// A complete SQL integer is staged on the stack before either SQL target writes.
+pub(crate) struct ExactInteger(StackBuf<66>);
+
+impl ExactInteger {
+    pub(crate) fn new(negative: bool, bit_len: Option<usize>) -> Result<Self, ScalarError> {
+        if bit_len.is_some_and(|bits| bits > MAX_INTEGER_BITS as usize) {
+            return Err(integer_range());
+        }
+        let mut text = StackBuf::new();
+        if negative {
+            text.push_str("-").map_err(|_| integer_range())?;
+        }
+        Ok(Self(text))
     }
-    let text = value.to_str_radix(10);
-    if text.trim_start_matches('-').len() > 65 {
-        return Err(ScalarError::Range(
-            "integer exceeds the 65-digit exact SQL range",
-        ));
+
+    fn digits(&self) -> &[u8] {
+        let bytes = self.0.as_bytes();
+        bytes.strip_prefix(b"-").unwrap_or(bytes)
     }
-    append(output, text.as_bytes(), limit)?;
-    Ok(())
+
+    pub(crate) fn push(&mut self, ascii: &str) -> Result<(), ScalarError> {
+        let digits = self.digits();
+        if ascii.len() > MAX_INTEGER_DIGITS - digits.len() {
+            return Err(integer_range());
+        }
+        if ascii.is_empty()
+            || !ascii.bytes().all(|byte| byte.is_ascii_digit())
+            || digits == b"0"
+            || (digits.is_empty() && ascii.starts_with('0') && ascii.len() > 1)
+        {
+            return Err(WireError::Malformed("invalid integer digit fragment").into());
+        }
+        self.0.push_str(ascii).map_err(|_| integer_range())
+    }
+
+    pub(crate) fn finish(self) -> Result<StackBuf<66>, ScalarError> {
+        if self.digits().is_empty() {
+            return Err(WireError::Malformed("integer has no digits").into());
+        }
+        Ok(self.0)
+    }
 }
 
 /// Write binary64 through the already selected native shortest formatter.

@@ -5,12 +5,13 @@ use super::{binary, scalar_error};
 use crate::errors;
 use crate::input::control::Checkpoint;
 use pyo3::prelude::*;
-use pyo3::types::PyString;
+use pyo3::types::{PyInt, PyString};
 use sqlaero_core::bind::Context;
 use sqlaero_core::bind::template::SpliceBoundary;
-use sqlaero_core::bind::value::{TextSink, ValueError, ValueRef, ValueSink};
+use sqlaero_core::bind::value::{TextSink, ValueError};
 use sqlaero_core::charset::codec::CodecError;
 use sqlaero_core::protocol::framing::WireError;
+use sqlaero_transcode::value::{Consumer, ScalarRef};
 
 /// A destination receives an adapted value immediately. Python-specific text
 /// diagnostics and signal checks remain at this boundary.
@@ -22,7 +23,13 @@ pub(crate) trait Destination {
         budget: &dyn Checkpoint,
         visitor: &mut dyn CellWriter,
     ) -> PyResult<()>;
-    fn write(&mut self, value: ValueRef<'_>, context: &Context) -> Result<(), ValueError>;
+    fn write(&mut self, value: ScalarRef<'_>, context: &Context) -> Result<(), ValueError>;
+    fn integer(
+        &mut self,
+        source: &Bound<'_, PyInt>,
+        context: &Context,
+        budget: Option<&dyn Checkpoint>,
+    ) -> PyResult<()>;
     fn decimal_start(
         &mut self,
         header: sqlaero_transcode::decimal::Header,
@@ -87,8 +94,18 @@ impl Destination for Vec<u8> {
         visitor.source(source, self).map(|_| ())
     }
     #[inline(always)]
-    fn write(&mut self, value: ValueRef<'_>, context: &Context) -> Result<(), ValueError> {
+    fn write(&mut self, value: ScalarRef<'_>, context: &Context) -> Result<(), ValueError> {
         TextSink::new(self).write(value, context)
+    }
+    fn integer(
+        &mut self,
+        source: &Bound<'_, PyInt>,
+        context: &Context,
+        budget: Option<&dyn Checkpoint>,
+    ) -> PyResult<()> {
+        super::integer::write(source, &mut TextSink::new(self), context, budget, |error| {
+            failure(source.py(), error)
+        })
     }
     fn decimal_start(
         &mut self,
@@ -171,14 +188,23 @@ impl Destination for Vec<u8> {
     }
 }
 
-/// Borrow a boundary destination as the same native Consumer contract. This
-/// forwards facts/fragments only; it never recognizes a Python input again.
+/// Forward native decimal rendering through a boundary destination. The
+/// integer driver instead borrows one persistent native consumer for its stream.
 pub(super) struct Adapter<'a, D: Destination + ?Sized>(pub(super) &'a mut D);
-impl<D: Destination + ?Sized> ValueSink for Adapter<'_, D> {
+impl<D: Destination + ?Sized> Consumer for Adapter<'_, D> {
     type Context = Context;
     type Error = ValueError;
-    fn write(&mut self, value: ValueRef<'_>, context: &Context) -> Result<(), ValueError> {
+    fn write(&mut self, value: ScalarRef<'_>, context: &Context) -> Result<(), ValueError> {
         self.0.write(value, context)
+    }
+    fn integer_start(&mut self, _: bool, _: Option<usize>, _: &Context) -> Result<(), ValueError> {
+        Err(WireError::Malformed("integer stream requires a persistent sink").into())
+    }
+    fn integer_fragment(&mut self, _: &str, _: &Context) -> Result<(), ValueError> {
+        Err(WireError::Malformed("integer stream requires a persistent sink").into())
+    }
+    fn integer_end(&mut self, _: &Context) -> Result<(), ValueError> {
+        Err(WireError::Malformed("integer stream requires a persistent sink").into())
     }
     fn decimal_start(
         &mut self,
@@ -215,7 +241,7 @@ impl<D: Destination + ?Sized> ValueSink for Adapter<'_, D> {
 
 /// A native scalar destination can optionally be a local SQL preview.
 /// Protocol parameters never expose a SQL buffer.
-pub(crate) trait ParameterSink: ValueSink<Context = Context, Error = ValueError> {
+pub(crate) trait ParameterSink: Consumer<Context = Context, Error = ValueError> {
     fn expression_output(
         &mut self,
         _context: &Context,
@@ -251,8 +277,18 @@ impl Destination for Native<'_> {
         }
         source.write_parameter_cell(0, 0, self.0, context, budget, visitor)
     }
-    fn write(&mut self, value: ValueRef<'_>, context: &Context) -> Result<(), ValueError> {
+    fn write(&mut self, value: ScalarRef<'_>, context: &Context) -> Result<(), ValueError> {
         self.0.write(value, context)
+    }
+    fn integer(
+        &mut self,
+        source: &Bound<'_, PyInt>,
+        context: &Context,
+        budget: Option<&dyn Checkpoint>,
+    ) -> PyResult<()> {
+        super::integer::write(source, self.0, context, budget, |error| {
+            failure(source.py(), error)
+        })
     }
     fn decimal_start(
         &mut self,
@@ -294,7 +330,7 @@ impl Destination for Native<'_> {
         super::checkpoint(py, budget)?;
         if source.len() <= super::WORK_BYTES {
             self.0
-                .write(ValueRef::Bytes(source), context)
+                .write(ScalarRef::Bytes(source), context)
                 .map_err(|error| failure(py, error))?;
         } else {
             self.0
@@ -373,7 +409,7 @@ pub(crate) fn fragment_error(py: Python<'_>) -> PyErr {
 pub(crate) fn emit(
     destination: &mut (impl Destination + ?Sized),
     py: Python<'_>,
-    value: ValueRef<'_>,
+    value: ScalarRef<'_>,
     context: &Context,
 ) -> PyResult<()> {
     destination
@@ -469,9 +505,18 @@ impl Destination for RoleSink<'_> {
         self.observe(role);
         Ok(())
     }
-    fn write(&mut self, value: ValueRef<'_>, context: &Context) -> Result<(), ValueError> {
+    fn write(&mut self, value: ScalarRef<'_>, context: &Context) -> Result<(), ValueError> {
         self.scalar();
         self.output.write(value, context)
+    }
+    fn integer(
+        &mut self,
+        source: &Bound<'_, PyInt>,
+        context: &Context,
+        budget: Option<&dyn Checkpoint>,
+    ) -> PyResult<()> {
+        self.scalar();
+        self.output.integer(source, context, budget)
     }
     fn decimal_start(
         &mut self,

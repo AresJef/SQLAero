@@ -227,8 +227,9 @@ pub(crate) fn integer_value(value: &Bound<'_, PyAny>) -> PyResult<BigInt> {
 /// Insufficient capacity is rejected before consuming any truncated value;
 /// success preserves the whole original signed value, even when the supplied
 /// hint understates its width. The caller chooses the maximum native storage.
+#[cfg(not(Py_3_13))]
 #[inline]
-pub(crate) fn integer_value_with_bits(value: &Bound<'_, PyInt>, bits: usize) -> PyResult<BigInt> {
+fn integer_value_with_bits(value: &Bound<'_, PyInt>, bits: usize) -> PyResult<BigInt> {
     if bits == 0 {
         return Ok(BigInt::from(0u8));
     }

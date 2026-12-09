@@ -10,11 +10,12 @@ use pyo3::types::{
 };
 use sink::{Destination, emit};
 use sqlaero_core::bind::scalar::{Clock, Date, ScalarError};
-use sqlaero_core::bind::value::{ValueError, ValueRef};
+use sqlaero_core::bind::value::ValueError;
 use sqlaero_core::bind::{Context, writer};
 use sqlaero_core::charset::codec::CodecError;
 use sqlaero_core::error::ClientErrorCode;
 use sqlaero_transcode::temporal;
+use sqlaero_transcode::value::ScalarRef;
 
 pub(crate) mod arrow;
 mod attribute;
@@ -270,13 +271,13 @@ impl ScalarTypes {
         let py = value.py();
         if let Some(source) = primitive::read(value)? {
             match source {
-                primitive::Source::Native(ValueRef::Bytes(bytes)) => {
+                primitive::Source::Native(ScalarRef::Bytes(bytes)) => {
                     output.binary(py, bytes, context, budget)?;
                 }
                 primitive::Source::Native(value) => emit(output, py, value, context)?,
                 primitive::Source::Text(value) => output.text(value, context, budget)?,
                 primitive::Source::WideInteger { value, overflow } => {
-                    integer_wide(value.as_any(), output, context, overflow)?;
+                    integer_wide(value.as_any(), output, context, overflow, budget)?;
                 }
             }
             return Ok(true);
@@ -348,9 +349,9 @@ impl ScalarTypes {
         &self,
         datetime: &Bound<'_, PyDateTime>,
         budget: Option<&dyn Checkpoint>,
-    ) -> PyResult<ValueRef<'static>> {
+    ) -> PyResult<ScalarRef<'static>> {
         let offset_micros = self.read_datetime_offset(datetime, budget)?;
-        Ok(ValueRef::Datetime {
+        Ok(ScalarRef::Datetime {
             date: date(datetime),
             clock: clock(datetime),
             offset_micros,
@@ -391,7 +392,7 @@ impl ScalarTypes {
         &self,
         time: &Bound<'_, PyTime>,
         budget: Option<&dyn Checkpoint>,
-    ) -> PyResult<ValueRef<'static>> {
+    ) -> PyResult<ScalarRef<'static>> {
         let py = time.py();
         let offset_micros = match time.get_tzinfo() {
             None => None,
@@ -406,7 +407,7 @@ impl ScalarTypes {
                 }
             }
         };
-        Ok(ValueRef::Time {
+        Ok(ScalarRef::Time {
             clock: clock(time),
             offset_micros,
         })
@@ -487,16 +488,16 @@ impl ScalarTypes {
             aware,
         } = scalar;
         let value = if ticks == i64::MIN {
-            ValueRef::Null
+            ScalarRef::Null
         } else if aware {
-            ValueRef::UtcTicks {
+            ScalarRef::UtcTicks {
                 value: ticks,
                 unit,
                 multiplier,
                 offset_micros: None,
             }
         } else {
-            ValueRef::Ticks {
+            ScalarRef::Ticks {
                 value: ticks,
                 unit,
                 multiplier,
@@ -515,10 +516,10 @@ impl ScalarTypes {
     ) -> PyResult<()> {
         use numpy::NumpyScalar;
         match scalar {
-            NumpyScalar::Signed(value) => emit(output, py, ValueRef::Signed(value), context),
-            NumpyScalar::Unsigned(value) => emit(output, py, ValueRef::Unsigned(value), context),
-            NumpyScalar::Float(value) => emit(output, py, ValueRef::Float(value), context),
-            NumpyScalar::Bool(value) => emit(output, py, ValueRef::Boolean(value), context),
+            NumpyScalar::Signed(value) => emit(output, py, ScalarRef::Signed(value), context),
+            NumpyScalar::Unsigned(value) => emit(output, py, ScalarRef::Unsigned(value), context),
+            NumpyScalar::Float(value) => emit(output, py, ScalarRef::Float(value), context),
+            NumpyScalar::Bool(value) => emit(output, py, ScalarRef::Boolean(value), context),
             NumpyScalar::Temporal {
                 ticks,
                 unit,
@@ -539,7 +540,7 @@ fn temporal_to(
     context: &Context,
 ) -> PyResult<()> {
     if ticks == i64::MIN {
-        return emit(output, py, ValueRef::Null, context);
+        return emit(output, py, ScalarRef::Null, context);
     }
     if multiplier == 0 {
         return Err(errors::builtin_message::<PyTypeError>(
@@ -550,7 +551,7 @@ fn temporal_to(
     emit(
         output,
         py,
-        ValueRef::Ticks {
+        ScalarRef::Ticks {
             value: ticks,
             unit,
             multiplier,
@@ -582,40 +583,26 @@ pub(crate) fn unsupported(value: &Bound<'_, PyAny>) -> PyErr {
     }
 }
 
-/// Keep owned big-integer storage and error construction off the compact
-/// integer writer's frame. The public conversion and range policy are shared.
+/// Preserve the native unsigned lane before starting a fragmented integer.
 #[inline(never)]
 fn integer_wide(
     value: &Bound<'_, PyAny>,
     output: &mut (impl Destination + ?Sized),
     context: &Context,
     overflow: i32,
+    budget: Option<&dyn Checkpoint>,
 ) -> PyResult<()> {
     let py = value.py();
     if overflow > 0 {
         match value.extract::<u64>() {
             Ok(unsigned) => {
-                return emit(output, py, ValueRef::Unsigned(unsigned), context);
+                return emit(output, py, ScalarRef::Unsigned(unsigned), context);
             }
             Err(error) if error.is_instance_of::<pyo3::exceptions::PyOverflowError>(py) => {}
             Err(error) => return Err(error),
         }
     }
-    let value = match errors::integer_value_with_bits(value.cast::<PyInt>()?, 255) {
-        // A fixed 32-byte transfer avoids Python bit_length and the generic
-        // extractor's separate size query. The core still checks the actual
-        // 216-bit and 65-decimal-digit policy before formatting or appending.
-        Ok(value) => value,
-        Err(error) if error.is_instance_of::<pyo3::exceptions::PyOverflowError>(py) => {
-            return Err(errors::client(
-                py,
-                ClientErrorCode::NumericRange,
-                "integer exceeds the 65-digit exact SQL range",
-            ));
-        }
-        Err(error) => return Err(error),
-    };
-    emit(output, py, ValueRef::BigInteger(&value), context)
+    output.integer(value.cast::<PyInt>()?, context, budget)
 }
 
 fn scalar_error(py: Python<'_>, error: ScalarError) -> PyErr {
@@ -843,7 +830,7 @@ pub(crate) fn text_utf8(
     if source.len() <= WORK_BYTES {
         control::bytes(py, budget, source.len())?;
         return output
-            .write(ValueRef::Text(source), context)
+            .write(ScalarRef::Text(source), context)
             .map_err(|error| convert_error(error, 0));
     }
     checkpoint(py, budget)?;

@@ -1,7 +1,8 @@
 //! JSON spellings for original temporal facts. This target never normalizes UTC.
 
 use super::Error;
-use sqlaero_transcode::number::{Integer, IntegerBuffer};
+use sqlaero_transcode::number::Integer;
+use sqlaero_transcode::stack::{StackBuf, StackError};
 use sqlaero_transcode::temporal::{Clock, Date, TimeUnit, Value, fixed_calendar, fixed_clock};
 
 pub(super) fn source_error(error: sqlaero_transcode::temporal::Error) -> Error {
@@ -10,42 +11,29 @@ pub(super) fn source_error(error: sqlaero_transcode::temporal::Error) -> Error {
     }
 }
 
-/// Every admitted fixed-width date, offset and i128 duration fits this stack
-/// owner. It contains only ASCII; a checked view avoids an unsafe UTF-8 cast.
-pub(super) struct Text {
-    bytes: [u8; 128],
-    length: usize,
+/// Formats fixed-width temporal facts into one checked stack buffer.
+pub(super) struct Formatter(StackBuf<128>);
+
+fn formatting_error(error: StackError) -> Error {
+    match error {
+        StackError::Capacity(_) => Error::State("temporal text exceeds its native width"),
+        _ => Error::State("temporal text was not ASCII"),
+    }
 }
 
-impl Text {
+impl Formatter {
     fn new() -> Self {
-        Self {
-            bytes: [0; 128],
-            length: 0,
-        }
+        Self(StackBuf::new())
     }
 
     fn put(&mut self, text: &[u8]) -> Result<(), Error> {
-        let end = self
-            .length
-            .checked_add(text.len())
-            .ok_or(Error::State("temporal text width overflow"))?;
-        let target = self
-            .bytes
-            .get_mut(self.length..end)
-            .ok_or(Error::State("temporal text exceeds its native width"))?;
-        target.copy_from_slice(text);
-        self.length = end;
-        Ok(())
+        self.0.push_bytes(text).map_err(formatting_error)
     }
 
     fn number(&mut self, value: impl Integer, width: usize) -> Result<(), Error> {
-        let mut buffer = IntegerBuffer::new();
-        let text = buffer.format(value).as_bytes();
-        for _ in text.len()..width {
-            self.put(b"0")?;
-        }
-        self.put(text)
+        self.0
+            .push_padded_uint(value, width)
+            .map_err(formatting_error)
     }
 
     fn date(&mut self, date: Date) -> Result<(), Error> {
@@ -259,9 +247,8 @@ impl Text {
         Ok(text)
     }
 
-    pub(super) fn as_str(&self) -> Result<&str, Error> {
-        std::str::from_utf8(&self.bytes[..self.length])
-            .map_err(|_| Error::State("temporal text was not ASCII"))
+    pub(super) fn as_str(&self) -> &str {
+        self.0.as_str()
     }
 }
 
@@ -272,7 +259,7 @@ mod tests {
     #[test]
     fn temporal_minimum_width_keeps_values_wider_than_two_digits() {
         for value in [0_u8, 9, 10, 59, 99, 100, 255] {
-            let text = Text::calendar(
+            let text = Formatter::calendar(
                 Date {
                     year: 2024,
                     month: 1,
@@ -288,7 +275,7 @@ mod tests {
             )
             .unwrap();
             let expected = format!("2024-01-01T{value:02}:{value:02}:{value:02}.000001");
-            assert_eq!(text.as_str().unwrap(), expected);
+            assert_eq!(text.as_str(), expected);
         }
     }
 }

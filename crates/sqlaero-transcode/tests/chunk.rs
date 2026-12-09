@@ -42,6 +42,20 @@ impl Consumer for Recorder {
         Ok(())
     }
 
+    fn integer_start(
+        &mut self,
+        _: bool,
+        _: Option<usize>,
+        _: &Self::Context,
+    ) -> Result<(), Self::Error> {
+        Err("unexpected fragment")
+    }
+    fn integer_fragment(&mut self, _: &str, _: &Self::Context) -> Result<(), Self::Error> {
+        Err("unexpected fragment")
+    }
+    fn integer_end(&mut self, _: &Self::Context) -> Result<(), Self::Error> {
+        Err("unexpected fragment")
+    }
     fn decimal_start(
         &mut self,
         _: Header,

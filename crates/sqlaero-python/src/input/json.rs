@@ -494,18 +494,13 @@ impl<D: Destination + ?Sized> Serialize<'_, D> {
 
     fn integer(&mut self, source: &Bound<'_, PyInt>) -> PyResult<()> {
         let py = source.py();
-        let integer = integer::Decimal::acquire(source, self.budget)?;
-        self.writer
-            .integer_start(integer.negative)
-            .map_err(|error| failure(py, error))?;
-        integer.fragments(py, self.budget, |text| {
-            self.writer
-                .integer_fragment(text.as_bytes())
-                .map_err(|error| failure(py, error))
-        })?;
-        self.writer
-            .integer_end()
-            .map_err(|error| failure(py, error))?;
+        integer::write(
+            source,
+            &mut self.writer,
+            &self.options,
+            self.budget,
+            |error| failure(py, error),
+        )?;
         super::checkpoint(py, self.budget)
     }
 

@@ -25,10 +25,11 @@ use pyo3::exceptions::{PyBufferError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString, PyTuple, PyType};
 use sqlaero_core::bind::Context;
-use sqlaero_core::bind::value::{ValueError, ValueRef};
+use sqlaero_core::bind::value::ValueError;
 use sqlaero_core::charset::codec::CodecError;
 use sqlaero_core::error::ClientErrorCode;
 use sqlaero_transcode::decimal::Coefficient;
+use sqlaero_transcode::value::ScalarRef;
 
 use super::source::{CellWriter, PreparedSource, Shape};
 use crate::errors;
@@ -303,7 +304,7 @@ impl Int64Views {
             return Err(invalid(py, "Arrow child index is outside its array"));
         }
         if values.is_null(row) {
-            target.scalar(py, ValueRef::Null)
+            target.scalar(py, ScalarRef::Null)
         } else {
             let value = values.value(row);
             target.signed(py, value)
@@ -330,7 +331,7 @@ impl<T: ArrowNativeType + Into<f64>> FloatReader<T> {
             return Err(invalid(py, "Arrow child index is outside its array"));
         }
         if self.nulls.as_ref().is_some_and(|nulls| nulls.is_null(row)) {
-            return target.scalar(py, ValueRef::Null);
+            return target.scalar(py, ScalarRef::Null);
         }
         let value = self.values[row].into();
         target.float(py, value)
@@ -357,15 +358,15 @@ impl BooleanReader {
         })
     }
 
-    fn read(&self, py: Python<'_>, row: usize) -> PyResult<ValueRef<'static>> {
+    fn read(&self, py: Python<'_>, row: usize) -> PyResult<ScalarRef<'static>> {
         if row >= self.values.len() {
             return Err(invalid(py, "Arrow child index is outside its array"));
         }
         Ok(
             if self.nulls.as_ref().is_some_and(|nulls| nulls.is_null(row)) {
-                ValueRef::Null
+                ScalarRef::Null
             } else {
-                ValueRef::Boolean(self.values.value(row))
+                ScalarRef::Boolean(self.values.value(row))
             },
         )
     }
@@ -1147,7 +1148,7 @@ fn consume_scalar<'py>(
         return Err(invalid(py, "Arrow child index is outside its array"));
     }
     if array.is_null(index) {
-        return target.scalar(py, ValueRef::Null);
+        return target.scalar(py, ScalarRef::Null);
     }
     macro_rules! native {
         ($kind:ty) => {
@@ -1163,18 +1164,18 @@ fn consume_scalar<'py>(
         .scalar()
         .ok_or_else(|| invalid(py, "Arrow compound reached the scalar input boundary"))?
     {
-        DataType::Null => target.scalar(py, ValueRef::Null),
-        DataType::Boolean => target.scalar(py, ValueRef::Boolean(native!(BooleanArray))),
-        DataType::Int8 => target.scalar(py, ValueRef::Signed(i64::from(native!(Int8Array)))),
-        DataType::Int16 => target.scalar(py, ValueRef::Signed(i64::from(native!(Int16Array)))),
-        DataType::Int32 => target.scalar(py, ValueRef::Signed(i64::from(native!(Int32Array)))),
-        DataType::Int64 => target.scalar(py, ValueRef::Signed(native!(Int64Array))),
-        DataType::UInt8 => target.scalar(py, ValueRef::Unsigned(u64::from(native!(UInt8Array)))),
-        DataType::UInt16 => target.scalar(py, ValueRef::Unsigned(u64::from(native!(UInt16Array)))),
-        DataType::UInt32 => target.scalar(py, ValueRef::Unsigned(u64::from(native!(UInt32Array)))),
-        DataType::UInt64 => target.scalar(py, ValueRef::Unsigned(native!(UInt64Array))),
-        DataType::Float32 => target.scalar(py, ValueRef::Float(f64::from(native!(Float32Array)))),
-        DataType::Float64 => target.scalar(py, ValueRef::Float(native!(Float64Array))),
+        DataType::Null => target.scalar(py, ScalarRef::Null),
+        DataType::Boolean => target.scalar(py, ScalarRef::Boolean(native!(BooleanArray))),
+        DataType::Int8 => target.scalar(py, ScalarRef::Signed(i64::from(native!(Int8Array)))),
+        DataType::Int16 => target.scalar(py, ScalarRef::Signed(i64::from(native!(Int16Array)))),
+        DataType::Int32 => target.scalar(py, ScalarRef::Signed(i64::from(native!(Int32Array)))),
+        DataType::Int64 => target.scalar(py, ScalarRef::Signed(native!(Int64Array))),
+        DataType::UInt8 => target.scalar(py, ScalarRef::Unsigned(u64::from(native!(UInt8Array)))),
+        DataType::UInt16 => target.scalar(py, ScalarRef::Unsigned(u64::from(native!(UInt16Array)))),
+        DataType::UInt32 => target.scalar(py, ScalarRef::Unsigned(u64::from(native!(UInt32Array)))),
+        DataType::UInt64 => target.scalar(py, ScalarRef::Unsigned(native!(UInt64Array))),
+        DataType::Float32 => target.scalar(py, ScalarRef::Float(f64::from(native!(Float32Array)))),
+        DataType::Float64 => target.scalar(py, ScalarRef::Float(native!(Float64Array))),
         DataType::Utf8
         | DataType::LargeUtf8
         | DataType::Utf8View
@@ -1182,7 +1183,7 @@ fn consume_scalar<'py>(
         | DataType::LargeBinary
         | DataType::BinaryView
         | DataType::FixedSizeBinary(_) => consume_bytes(py, array, index, target, budget),
-        DataType::Date32 => target.scalar(py, ValueRef::DateDays(i64::from(native!(Date32Array)))),
+        DataType::Date32 => target.scalar(py, ScalarRef::DateDays(i64::from(native!(Date32Array)))),
         DataType::Date64 => {
             let value = native!(Date64Array);
             if value % 86_400_000 != 0 {
@@ -1192,7 +1193,7 @@ fn consume_scalar<'py>(
                     "Arrow date64 is not an integral day",
                 ));
             }
-            target.scalar(py, ValueRef::DateDays(value / 86_400_000))
+            target.scalar(py, ScalarRef::DateDays(value / 86_400_000))
         }
         DataType::Timestamp(unit, zone) => {
             let value = match unit {
@@ -1202,7 +1203,7 @@ fn consume_scalar<'py>(
                 ArrowTimeUnit::Nanosecond => native!(TimestampNanosecondArray),
             };
             let fact = if let Some(zone) = zone {
-                ValueRef::UtcTicks {
+                ScalarRef::UtcTicks {
                     value,
                     unit: time_unit(unit),
                     multiplier: 1,
@@ -1223,7 +1224,7 @@ fn consume_scalar<'py>(
                     },
                 }
             } else {
-                ValueRef::Ticks {
+                ScalarRef::Ticks {
                     value,
                     unit: time_unit(unit),
                     multiplier: 1,
@@ -1241,7 +1242,7 @@ fn consume_scalar<'py>(
             };
             target.scalar(
                 py,
-                ValueRef::Ticks {
+                ScalarRef::Ticks {
                     value,
                     unit: time_unit(unit),
                     multiplier: 1,
@@ -1257,7 +1258,7 @@ fn consume_scalar<'py>(
             };
             target.scalar(
                 py,
-                ValueRef::ClockTicks {
+                ScalarRef::ClockTicks {
                     value,
                     unit: time_unit(unit),
                     multiplier: 1,
@@ -1272,7 +1273,7 @@ fn consume_scalar<'py>(
             };
             target.scalar(
                 py,
-                ValueRef::ClockTicks {
+                ScalarRef::ClockTicks {
                     value,
                     unit: time_unit(unit),
                     multiplier: 1,
@@ -1405,9 +1406,10 @@ fn consume_bytes(
         let length = source.len();
         let short = if length <= super::WORK_BYTES {
             Some(if text {
-                std::str::from_utf8(source).map(|value| target.native_scalar(ValueRef::Text(value)))
+                std::str::from_utf8(source)
+                    .map(|value| target.native_scalar(ScalarRef::Text(value)))
             } else {
-                Ok(target.native_scalar(ValueRef::Bytes(source)))
+                Ok(target.native_scalar(ScalarRef::Bytes(source)))
             })
         } else {
             None
@@ -1658,7 +1660,7 @@ impl<'py> Prepared<'py> {
                 FastPath::Dictionary(reader) if reader.has_column(column) => {
                     let value = cell_array(py, array, table, column)?;
                     let Some(reference) = reader.reference(py, value, index, column)? else {
-                        return target.scalar(py, ValueRef::Null);
+                        return target.scalar(py, ScalarRef::Null);
                     };
                     if target.referenced_text(py, reference, budget)? {
                         return Ok(());

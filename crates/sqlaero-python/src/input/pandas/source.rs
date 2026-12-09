@@ -13,8 +13,8 @@ use crate::input::{
 use pyo3::exceptions::{PyIndexError, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyIterator, PyModule, PyTuple, PyType};
-use sqlaero_core::bind::value::ValueRef;
 use sqlaero_transcode::temporal::TimeUnit;
+use sqlaero_transcode::value::ScalarRef;
 use std::ffi::CStr;
 
 mod multi;
@@ -946,7 +946,7 @@ impl Column<'_> {
                         .cast::<pyo3::types::PyFloat>()
                         .is_ok_and(|number| number.value().is_nan())
                 {
-                    target.scalar(py, ValueRef::Null)
+                    target.scalar(py, ScalarRef::Null)
                 } else {
                     target.python(&value, None)
                 }
@@ -963,10 +963,10 @@ impl Column<'_> {
                         .and_then(|delta| delta.checked_add(*start))
                 {
                     if let Ok(value) = i64::try_from(value) {
-                        return target.scalar(owner.py(), ValueRef::Signed(value));
+                        return target.scalar(owner.py(), ScalarRef::Signed(value));
                     }
                     if let Ok(value) = u64::try_from(value) {
-                        return target.scalar(owner.py(), ValueRef::Unsigned(value));
+                        return target.scalar(owner.py(), ScalarRef::Unsigned(value));
                     }
                 }
                 let value = control::callback(owner.py(), Some(budget), || {
@@ -978,8 +978,8 @@ impl Column<'_> {
             Self::Time { ticks, offset, .. } => {
                 let py = ticks.owner().py();
                 match ticks.temporal_at(row, budget)? {
-                    ValueRef::Null => target.scalar(py, ValueRef::Null),
-                    ValueRef::Ticks {
+                    ScalarRef::Null => target.scalar(py, ScalarRef::Null),
+                    ScalarRef::Ticks {
                         value,
                         unit,
                         multiplier,
@@ -992,7 +992,7 @@ impl Column<'_> {
                         };
                         target.scalar(
                             py,
-                            ValueRef::UtcTicks {
+                            ScalarRef::UtcTicks {
                                 value,
                                 unit,
                                 multiplier,
@@ -1263,7 +1263,7 @@ impl<'py> Category<'py> {
     ) -> PyResult<()> {
         let py = self.categories.py();
         let Some(code) = self.code(row, budget)? else {
-            return target.scalar(py, ValueRef::Null);
+            return target.scalar(py, ScalarRef::Null);
         };
         self.prepare_labels(api, budget)?;
         self.native
@@ -1290,7 +1290,7 @@ impl Masked<'_> {
     ) -> PyResult<()> {
         if self.mask.checked_vector_missing(&self.state, row, budget)? {
             self.data.validate_layout(budget)?;
-            target.scalar(self.data.owner().py(), ValueRef::Null)
+            target.scalar(self.data.owner().py(), ScalarRef::Null)
         } else {
             self.data.consume_cell(row, 0, target, budget)
         }

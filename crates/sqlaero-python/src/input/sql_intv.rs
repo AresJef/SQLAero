@@ -10,8 +10,8 @@ use pyo3::types::{PyBool, PyInt, PyTuple};
 use smallvec::SmallVec;
 use sqlaero_core::bind::sql_func::{Form, Part};
 use sqlaero_core::bind::sql_intv::{self, Component, Compound, CompoundError, Reduce};
-use sqlaero_core::bind::value::ValueRef;
 use sqlaero_core::error::ClientErrorCode;
+use sqlaero_transcode::value::ScalarRef;
 
 #[pyclass(subclass, extends = SqlFunction, name = "_SQLInterval", module = "sqlaero._sqlaero")]
 pub(crate) struct SqlInterval;
@@ -134,7 +134,7 @@ pub(crate) fn write_compound(
     let mut integers = SmallVec::<[Integer<'_, '_>; 5]>::new();
     for value in &values {
         let integer = match primitive::read(value)? {
-            Some(primitive::Source::Native(ValueRef::Signed(value))) => Integer::Compact(value),
+            Some(primitive::Source::Native(ScalarRef::Signed(value))) => Integer::Compact(value),
             Some(primitive::Source::WideInteger { value, .. }) => {
                 Integer::Wide(integer::Export::new(value)?)
             }

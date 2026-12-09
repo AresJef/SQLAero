@@ -6,7 +6,6 @@
 
 use crate::structure::DictionaryId;
 use crate::temporal::{Clock, Date, TimeKind, TimeUnit};
-use num_bigint::BigInt;
 
 /// One native scalar, without a formatted SQL or JSON representation.
 /// Target-specific limits and spelling are deliberately absent.
@@ -22,8 +21,6 @@ pub enum ScalarRef<'a> {
     Unsigned(u64),
     /// Actual UUID bits, without a target's binary or textual representation.
     Uuid(u128),
-    /// A borrowed arbitrary-precision integer, with no digit limit here.
-    BigInteger(&'a BigInt),
     /// Original binary64 bits, including negative zero and nonfinite values.
     Float(f64),
     /// Exact coefficient and exponent, retaining scale and signed zero.
@@ -334,6 +331,31 @@ pub trait Consumer {
     ) -> Result<(), Self::Error> {
         self.write(ScalarRef::Text(text), context)
     }
+
+    /// Begin one exact integer with its sign and optional magnitude bit length.
+    /// # Errors
+    /// Returns the target's admission, state or capacity failure.
+    fn integer_start(
+        &mut self,
+        negative: bool,
+        bit_len: Option<usize>,
+        context: &Self::Context,
+    ) -> Result<(), Self::Error>;
+
+    /// Consume a nonempty block of ASCII magnitude digits in source order.
+    /// The complete magnitude has no leading zero unless it is exactly zero.
+    /// # Errors
+    /// Returns the target's digit, state or capacity failure.
+    fn integer_fragment(
+        &mut self,
+        ascii_digits: &str,
+        context: &Self::Context,
+    ) -> Result<(), Self::Error>;
+
+    /// Finish the current integer after its last digit.
+    /// # Errors
+    /// Returns an incomplete value, state or destination failure.
+    fn integer_end(&mut self, context: &Self::Context) -> Result<(), Self::Error>;
 
     /// Select decimal notation/policy and begin one value. None means that the
     /// target completely consumed a nonfinite fact (for example as null).
