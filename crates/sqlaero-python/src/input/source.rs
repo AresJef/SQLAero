@@ -1,5 +1,7 @@
 //! Prepared input shapes and the shared, boundary-only native column contract.
 
+use super::cell::ProviderSink;
+use super::control::Checkpoint;
 use super::sink::ParameterSink;
 use pyo3::prelude::*;
 use sqlaero_core::bind::Context;
@@ -111,15 +113,15 @@ impl<'py> PreparedSource<'py> for Selected<'_, 'py> {
     fn shape(&self) -> Shape {
         self.shape
     }
-    fn schema(&self, _target: &mut dyn super::cell::Target) -> PyResult<()> {
+    fn check_schema(&self, _target: &mut dyn ProviderSink) -> PyResult<()> {
         // The retained root already admitted its complete schema.
         Ok(())
     }
-    fn consume_cell(
+    fn read_cell(
         &mut self,
         row: usize,
         column: usize,
-        target: &mut dyn super::cell::Target,
+        target: &mut dyn ProviderSink,
         budget: &dyn crate::input::control::Checkpoint,
     ) -> PyResult<()> {
         self.consume_cell_to(row, column, target, budget)
@@ -150,7 +152,7 @@ impl Selected<'_, '_> {
         &mut self,
         row: usize,
         column: usize,
-        target: &mut dyn super::cell::Target,
+        target: &mut dyn ProviderSink,
         budget: &dyn crate::input::control::Checkpoint,
     ) -> PyResult<()> {
         self.parent
@@ -282,12 +284,12 @@ pub(crate) trait PreparedSource<'py> {
         index: usize,
         row: usize,
         _column: usize,
-        target: &mut dyn super::cell::Target,
+        target: &mut dyn ProviderSink,
         budget: &dyn crate::input::control::Checkpoint,
     ) -> PyResult<()> {
         match self.shape() {
-            Shape::Vector { .. } => self.consume_cell(index, 0, target, budget),
-            Shape::Table { .. } => self.consume_cell(index, row, target, budget),
+            Shape::Vector { .. } => self.read_cell(index, 0, target, budget),
+            Shape::Table { .. } => self.read_cell(index, row, target, budget),
             _ => Err(crate::errors::builtin_message::<
                 pyo3::exceptions::PyTypeError,
             >(
@@ -314,9 +316,35 @@ pub(crate) trait PreparedSource<'py> {
         }
     }
 
+    /// Present source schema facts without acquiring payload cells.
+    fn check_schema(&self, sink: &mut dyn ProviderSink) -> PyResult<()> {
+        self.schema(sink)
+    }
+
+    /// Drain a complete vector in bounded native windows. A false return
+    /// leaves both the output and the logical read position untouched.
+    fn drain_chunks(
+        &mut self,
+        _sink: &mut dyn ProviderSink,
+        _budget: &dyn Checkpoint,
+    ) -> PyResult<bool> {
+        Ok(false)
+    }
+
+    /// Consume the actual value at one logical coordinate.
+    fn read_cell(
+        &mut self,
+        row: usize,
+        column: usize,
+        sink: &mut dyn ProviderSink,
+        budget: &dyn Checkpoint,
+    ) -> PyResult<()> {
+        self.consume_cell(row, column, sink, budget)
+    }
+
     /// Present source schema facts without reading values or formatting output.
     /// Each target independently admits the schema it can represent.
-    fn schema(&self, _target: &mut dyn super::cell::Target) -> PyResult<()> {
+    fn schema(&self, _target: &mut dyn ProviderSink) -> PyResult<()> {
         Err(crate::errors::builtin_message::<
             pyo3::exceptions::PyTypeError,
         >(
@@ -331,7 +359,7 @@ pub(crate) trait PreparedSource<'py> {
         &mut self,
         _row: usize,
         _column: usize,
-        _target: &mut dyn super::cell::Target,
+        _target: &mut dyn ProviderSink,
         _budget: &dyn crate::input::control::Checkpoint,
     ) -> PyResult<()> {
         Err(crate::errors::builtin_message::<

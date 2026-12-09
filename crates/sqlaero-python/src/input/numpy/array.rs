@@ -12,14 +12,14 @@ use super::{Kind, NumpyArrayApi, NumpyScalar, half_to_f64};
 use crate::errors;
 use crate::input::attribute::GetSet;
 use crate::input::buffer::Canonical;
-use crate::input::cell::{Schema, Target};
+use crate::input::cell::{ProviderSink, Schema};
 use crate::input::control::Checkpoint;
 use crate::input::source::{PreparedSource, Shape};
 use pyo3::exceptions::{PyBufferError, PyIndexError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyString;
 use sqlaero_transcode::temporal::{TimeKind, TimeUnit};
-use sqlaero_transcode::value::ScalarRef;
+use sqlaero_transcode::value::{ChunkRef, ScalarRef};
 
 const RAW_BLOCK_ITEMS: usize = 1024;
 const RAW_BLOCK_BYTES: usize = 8192;
@@ -331,6 +331,7 @@ pub(crate) struct NumpySource<'py> {
     kind: ArrayKind,
     width: usize,
     swap: bool,
+    contiguous_vector: bool,
     temporal: Option<(TimeUnit, u64, TimeKind)>,
     temporal_reader: Option<Py<PyAny>>,
     raw: Option<RawBlock>,
@@ -411,6 +412,9 @@ impl<'py> NumpySource<'py> {
                     == Some(raw.len as usize);
             }
         }
+        // SAFETY: validity proves a live one-entry stride vector when ndim is one.
+        let contiguous_vector =
+            valid && dimensions == Some(1) && unsafe { *raw.strides == raw.itemsize };
         drop(export);
         crate::input::check(py, budget)?;
         if !valid {
@@ -464,6 +468,7 @@ impl<'py> NumpySource<'py> {
             kind,
             width,
             swap: !native_order,
+            contiguous_vector,
             temporal: None,
             temporal_reader,
             raw: None,
@@ -1262,7 +1267,7 @@ impl<'py> NumpySource<'py> {
         &mut self,
         row: usize,
         column: usize,
-        output: &mut (impl Target + ?Sized),
+        output: &mut (impl ProviderSink + ?Sized),
         budget: &dyn Checkpoint,
     ) -> PyResult<()> {
         let py = self.owner.py();
@@ -1313,7 +1318,7 @@ impl<'py> NumpySource<'py> {
         &mut self,
         row: usize,
         column: usize,
-        output: &mut (impl Target + ?Sized),
+        output: &mut (impl ProviderSink + ?Sized),
         budget: &dyn Checkpoint,
     ) -> PyResult<()> {
         let py = self.owner.py();
@@ -1391,7 +1396,7 @@ impl<'py> NumpySource<'py> {
         py: Python<'_>,
         cell: &[u8],
         swap: bool,
-        output: &(impl Target + ?Sized),
+        output: &(impl ProviderSink + ?Sized),
         budget: &dyn Checkpoint,
         scratch: &mut Option<Box<UnicodeScratch>>,
     ) -> PyResult<bool> {
@@ -1577,18 +1582,26 @@ impl<'py> PreparedSource<'py> for NumpySource<'py> {
         }
     }
 
-    fn schema(&self, target: &mut dyn Target) -> PyResult<()> {
+    fn check_schema(&self, target: &mut dyn ProviderSink) -> PyResult<()> {
         if matches!(self.kind, ArrayKind::Bytes) {
             target.schema(self.owner.py(), Schema::Binary)?;
         }
         Ok(())
     }
 
-    fn consume_cell(
+    fn drain_chunks(
+        &mut self,
+        sink: &mut dyn ProviderSink,
+        budget: &dyn Checkpoint,
+    ) -> PyResult<bool> {
+        self.drain_vector(sink, budget, 1)
+    }
+
+    fn read_cell(
         &mut self,
         row: usize,
         column: usize,
-        target: &mut dyn Target,
+        target: &mut dyn ProviderSink,
         budget: &dyn Checkpoint,
     ) -> PyResult<()> {
         self.consume_cell_to(row, column, target, budget)
@@ -1621,11 +1634,86 @@ impl Signed64TableReader<'_, '_> {
 impl NumpySource<'_> {
     crate::input::cell::destinations!();
 
+    /// Drain the same owned windows used by ordinary NumPy reads, keeping
+    /// acquisition of each window at the first element's diagnostic position.
+    pub(crate) fn drain_vector(
+        &mut self,
+        sink: &mut dyn ProviderSink,
+        budget: &dyn Checkpoint,
+        work: usize,
+    ) -> PyResult<bool> {
+        let Shape::Vector { length } = self.shape else {
+            return Ok(false);
+        };
+        let ArrayKind::Scalar(kind @ (Kind::I64 | Kind::U64 | Kind::F64 | Kind::Bool)) = self.kind
+        else {
+            return Ok(false);
+        };
+        if self.swap || !self.contiguous_vector || length < RAW_BLOCK_MINIMUM {
+            return Ok(false);
+        }
+
+        let py = self.owner.py();
+        let mut index = 0;
+        while index < length {
+            sink.with_vector_item(py, index, &mut |sink| {
+                for _ in 0..work {
+                    sink.checkpoint(py, 1)?;
+                }
+                let bytes = self.cell_bytes(index, 0, budget)?;
+                let value = self.scalar_fact(kind, bytes, budget)?;
+                sink.vector_value(py, value)
+            })?;
+            index += 1;
+
+            // The first read either reused or acquired a bounded owned block.
+            // Any inaccessible suffix stays on the checked first-item path.
+            let Some(block) = &self.raw else {
+                continue;
+            };
+            let Some(offset) = block.item_range(index, self.width).map(|range| range.start) else {
+                continue;
+            };
+            let Some(bytes) = block.bytes.get(offset..).filter(|bytes| !bytes.is_empty()) else {
+                continue;
+            };
+            match kind {
+                Kind::I64 => {
+                    write_owned_chunk(sink, py, index, bytes, work, i64::from_ne_bytes, |values| {
+                        ChunkRef::I64(values)
+                    })?
+                }
+                Kind::U64 => {
+                    write_owned_chunk(sink, py, index, bytes, work, u64::from_ne_bytes, |values| {
+                        ChunkRef::U64(values)
+                    })?
+                }
+                Kind::F64 => {
+                    write_owned_chunk(sink, py, index, bytes, work, f64::from_ne_bytes, |values| {
+                        ChunkRef::F64(values)
+                    })?
+                }
+                Kind::Bool => write_owned_chunk(
+                    sink,
+                    py,
+                    index,
+                    bytes,
+                    work,
+                    |[byte]| byte != 0,
+                    |values| ChunkRef::Bool(values),
+                )?,
+                _ => return Err(self.changed_layout()),
+            }
+            index += bytes.len() / self.width;
+        }
+        Ok(true)
+    }
+
     pub(super) fn consume_cell_to(
         &mut self,
         row: usize,
         column: usize,
-        output: &mut (impl Target + ?Sized),
+        output: &mut (impl ProviderSink + ?Sized),
         budget: &dyn Checkpoint,
     ) -> PyResult<()> {
         let py = self.owner.py();
@@ -1739,4 +1827,23 @@ impl NumpySource<'_> {
         };
         block.signed64(index)
     }
+}
+
+// Decode the bounded owned byte run without borrowing external storage or
+// relying on allocator alignment. NumPy bool bytes need not be canonical.
+fn write_owned_chunk<T: Copy + Default, const WIDTH: usize>(
+    sink: &mut dyn ProviderSink,
+    py: Python<'_>,
+    index: usize,
+    bytes: &[u8],
+    work: usize,
+    decode: impl Fn([u8; WIDTH]) -> T,
+    chunk: impl for<'a> Fn(&'a [T]) -> ChunkRef<'a>,
+) -> PyResult<()> {
+    let (words, _) = bytes.as_chunks::<WIDTH>();
+    let mut values = [T::default(); RAW_BLOCK_ITEMS];
+    for (value, word) in values.iter_mut().zip(words) {
+        *value = decode(*word);
+    }
+    sink.write_chunk(py, index, chunk(&values[..words.len()]), work)
 }

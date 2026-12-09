@@ -2,7 +2,7 @@
 
 use crate::errors;
 use crate::input::attribute::{GetSet, receiver_view};
-use crate::input::cell::{Schema, Target};
+use crate::input::cell::{ProviderSink, Schema};
 use crate::input::control::{self, Checkpoint};
 use crate::input::sequence::NativeIntegers;
 use crate::input::source::{Child, PreparedSource, Selected, Shape};
@@ -14,7 +14,7 @@ use pyo3::exceptions::{PyIndexError, PyOverflowError, PyTypeError, PyValueError}
 use pyo3::prelude::*;
 use pyo3::types::{PyIterator, PyModule, PyTuple, PyType};
 use sqlaero_transcode::temporal::TimeUnit;
-use sqlaero_transcode::value::ScalarRef;
+use sqlaero_transcode::value::{ChunkRef, ScalarRef, Validity};
 use std::ffi::CStr;
 
 mod multi;
@@ -807,10 +807,10 @@ impl<'py> PreparedSource<'py> for PandasSource<'py> {
             .and_then(|names| names.get(column))
             .cloned())
     }
-    fn schema(&self, target: &mut dyn Target) -> PyResult<()> {
+    fn check_schema(&self, target: &mut dyn ProviderSink) -> PyResult<()> {
         for source in &self.columns {
             target.checkpoint(self.owner.py(), 1)?;
-            source.schema(target)?;
+            source.check_schema(target)?;
         }
         Ok(())
     }
@@ -843,11 +843,48 @@ impl<'py> PreparedSource<'py> for PandasSource<'py> {
             Ok(None)
         }
     }
-    fn consume_cell(
+    fn drain_chunks(
+        &mut self,
+        sink: &mut dyn ProviderSink,
+        budget: &dyn Checkpoint,
+    ) -> PyResult<bool> {
+        let Shape::Vector { length } = self.shape else {
+            return Ok(false);
+        };
+        let py = self.owner.py();
+        match self.columns.as_mut_slice() {
+            [
+                Column::Range {
+                    native: Some(RangeValues::Compact(range)),
+                    ..
+                },
+            ] if range.length == length => {
+                let (_, step) = range.first_and_step();
+                const WINDOW: usize = 1024;
+                for index in (0..length).step_by(WINDOW) {
+                    let chunk = range
+                        .get(index)
+                        .and_then(|start| {
+                            ChunkRef::range(start, step, (length - index).min(WINDOW))
+                        })
+                        .ok_or_else(|| {
+                            invalid(py, "Pandas range left its prepared integer bounds")
+                        })?;
+                    sink.write_chunk(py, index, chunk, 1)?;
+                }
+            }
+            [Column::Numpy(source)] => return source.drain_vector(sink, budget, 2),
+            [Column::Masked(source)] => return source.drain_chunks(sink, budget),
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn read_cell(
         &mut self,
         row: usize,
         column: usize,
-        target: &mut dyn Target,
+        target: &mut dyn ProviderSink,
         budget: &dyn Checkpoint,
     ) -> PyResult<()> {
         self.consume_cell_to(row, column, target, budget)
@@ -910,11 +947,11 @@ impl Column<'_> {
         }
     }
 
-    fn schema(&self, target: &mut dyn Target) -> PyResult<()> {
+    fn check_schema(&self, target: &mut dyn ProviderSink) -> PyResult<()> {
         match self {
-            Self::Numpy(source) | Self::String { data: source, .. } => source.schema(target),
-            Self::Arrow(source) => source.schema(target),
-            Self::Time { ticks, .. } => ticks.schema(target),
+            Self::Numpy(source) | Self::String { data: source, .. } => source.check_schema(target),
+            Self::Arrow(source) => source.check_schema(target),
+            Self::Time { ticks, .. } => ticks.check_schema(target),
             Self::Categorical(source) => {
                 if let Some(schema) = source.declared {
                     target.schema(source.categories.py(), schema)?;
@@ -928,13 +965,13 @@ impl Column<'_> {
     fn consume(
         &mut self,
         row: usize,
-        target: &mut dyn Target,
+        target: &mut dyn ProviderSink,
         budget: &dyn Checkpoint,
         api: &NumpyArrayApi,
     ) -> PyResult<()> {
         match self {
-            Self::Numpy(source) => source.consume_cell(row, 0, target, budget),
-            Self::Arrow(source) => source.consume_cell(row, 0, target, budget),
+            Self::Numpy(source) => source.read_cell(row, 0, target, budget),
+            Self::Arrow(source) => source.read_cell(row, 0, target, budget),
             Self::Masked(source) => source.consume(row, target, budget, api),
             Self::String { data, .. } => {
                 let py = data.owner().py();
@@ -1257,7 +1294,7 @@ impl<'py> Category<'py> {
     fn consume(
         &mut self,
         row: usize,
-        target: &mut dyn Target,
+        target: &mut dyn ProviderSink,
         budget: &dyn crate::input::control::Checkpoint,
         api: &NumpyArrayApi,
     ) -> PyResult<()> {
@@ -1281,10 +1318,36 @@ struct Masked<'py> {
 }
 
 impl Masked<'_> {
+    fn drain_chunks(
+        &mut self,
+        sink: &mut dyn ProviderSink,
+        budget: &dyn Checkpoint,
+    ) -> PyResult<bool> {
+        let py = self.data.owner().py();
+        let (data, make_chunk) = match self.data.native_text_vector() {
+            Some(NativeTextVector::Signed64(data)) => (data, masked_signed as MaskedChunk),
+            Some(NativeTextVector::Unsigned64(data)) => (data, masked_unsigned as MaskedChunk),
+            Some(NativeTextVector::Float64(data)) => (data, masked_float as MaskedChunk),
+            _ => return Ok(false),
+        };
+        let mut reader = Masked64Reader::new(data, &mut self.mask, &self.state);
+        for index in 0..self.length {
+            // Each mask lookup can dispatch a signal handler or find changed
+            // storage. Resolve and write one position before validating the
+            // next so a later interruption cannot replace an earlier failure.
+            sink.with_vector_item(py, index, &mut |sink| {
+                sink.checkpoint(py, 1)?;
+                let value = reader.read(index, budget, || sink.checkpoint(py, 1))?;
+                make_chunk(sink, py, value)
+            })?;
+        }
+        Ok(true)
+    }
+
     fn consume(
         &mut self,
         row: usize,
-        target: &mut dyn Target,
+        target: &mut dyn ProviderSink,
         budget: &dyn Checkpoint,
         _api: &NumpyArrayApi,
     ) -> PyResult<()> {
@@ -1292,10 +1355,32 @@ impl Masked<'_> {
             self.data.validate_layout(budget)?;
             target.scalar(self.data.owner().py(), ScalarRef::Null)
         } else {
-            self.data.consume_cell(row, 0, target, budget)
+            self.data.read_cell(row, 0, target, budget)
         }
     }
 }
+
+type MaskedChunk = fn(&mut dyn ProviderSink, Python<'_>, Option<[u8; 8]>) -> PyResult<()>;
+
+macro_rules! masked_word_chunk {
+    ($name:ident, $type:ty, $constructor:ident) => {
+        fn $name(
+            sink: &mut dyn ProviderSink,
+            py: Python<'_>,
+            value: Option<[u8; 8]>,
+        ) -> PyResult<()> {
+            let validity = [value.is_some()];
+            let values = [<$type>::from_ne_bytes(value.unwrap_or_default())];
+            let chunk = ChunkRef::$constructor(&values, Validity::Bools(&validity))
+                .ok_or_else(|| invalid(py, "Pandas mask does not cover its value"))?;
+            sink.write_framed_chunk(py, chunk)
+        }
+    };
+}
+
+masked_word_chunk!(masked_signed, i64, masked_i64);
+masked_word_chunk!(masked_unsigned, u64, masked_u64);
+masked_word_chunk!(masked_float, f64, masked_f64);
 
 fn require_vector(source: &NumpySource<'_>) -> PyResult<usize> {
     match source.shape() {
@@ -1378,7 +1463,7 @@ impl<'py> PandasSource<'py> {
         &mut self,
         row: usize,
         column: usize,
-        target: &mut dyn Target,
+        target: &mut dyn ProviderSink,
         budget: &dyn crate::input::control::Checkpoint,
     ) -> PyResult<()> {
         let py = self.owner.py();
@@ -1408,7 +1493,7 @@ impl<'py> PandasSource<'py> {
         if matches!(self.shape, Shape::Table { columns: 1, .. })
             && let Column::Numpy(array) = source
         {
-            return array.consume_cell(row, 0, target, budget);
+            return array.read_cell(row, 0, target, budget);
         }
         source.consume(row, target, budget, &self.numpy)
     }

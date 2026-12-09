@@ -2570,6 +2570,18 @@ impl Visit<'_> {
             Shape::Vector { length } => {
                 writer::append(output, b"(", self.context.limit)
                     .map_err(|e| errors::wire(py, e))?;
+                let budget = self.budget;
+                if source.drain_chunks(
+                    &mut crate::input::cell::Mysql {
+                        output,
+                        context: &context,
+                        visitor: self,
+                    },
+                    budget,
+                )? {
+                    return writer::append(output, b")", context.limit)
+                        .map_err(|error| errors::wire(py, error));
+                }
                 #[cfg(Py_3_13)]
                 if let Some(range) = source.integer_range() {
                     return self.native_range_items(py, range, output);
@@ -2697,15 +2709,29 @@ impl Visit<'_> {
         output: &mut Vec<u8>,
     ) -> PyResult<()> {
         let context = self.context;
+        self.native_vector_positions(py, length, output, |visit, index, output| {
+            source.write_cell(index, 0, output, &context, visit.budget, visit)
+        })
+    }
+
+    /// Retain the cell coordinate during both vector framing and value writing.
+    fn native_vector_positions(
+        &mut self,
+        py: Python<'_>,
+        length: usize,
+        output: &mut Vec<u8>,
+        mut consume: impl FnMut(&mut Self, usize, &mut Vec<u8>) -> PyResult<()>,
+    ) -> PyResult<()> {
+        let limit = self.context.limit;
         for index in 0..length {
-            if index != 0 {
-                writer::append(output, b",", context.limit).map_err(|e| errors::wire(py, e))?;
-            }
             self.push_index(py, index)?;
-            source.write_cell(index, 0, output, &context, self.budget, self)?;
+            if index != 0 {
+                writer::append(output, b",", limit).map_err(|error| errors::wire(py, error))?;
+            }
+            consume(self, index, output)?;
             self.pop_index();
         }
-        writer::append(output, b")", context.limit).map_err(|e| errors::wire(py, e))
+        writer::append(output, b")", limit).map_err(|error| errors::wire(py, error))
     }
 
     /// Write the remaining range values and close the started SQL sequence.
@@ -2718,12 +2744,10 @@ impl Visit<'_> {
         output: &mut Vec<u8>,
     ) -> PyResult<()> {
         let (mut value, step) = range.first_and_step();
-        self.sequence_items(py, range.length, output, |visit, index, output| {
-            visit.push_index(py, index)?;
+        self.native_vector_positions(py, range.length, output, |visit, _, output| {
             visit.checkpoint(py, 1)?;
             sqlaero_core::bind::scalar::integer(output, value, visit.context.limit)
                 .map_err(|error| errors::wire(py, error))?;
-            visit.pop_index();
             // The endpoint proof covers every written item.
             value = value.wrapping_add(step);
             Ok(())
@@ -2739,13 +2763,10 @@ impl Visit<'_> {
         output: &mut Vec<u8>,
         write: impl Fn(&mut Vec<u8>, [u8; WIDTH], usize) -> Result<(), WireError>,
     ) -> PyResult<()> {
-        self.sequence_items(py, length, output, |visit, index, output| {
-            visit.push_index(py, index)?;
+        self.native_vector_positions(py, length, output, |visit, index, output| {
             visit.checkpoint(py, 1)?;
             let word = reader.read(index, visit.budget)?;
-            write(output, word, visit.context.limit).map_err(|error| errors::wire(py, error))?;
-            visit.pop_index();
-            Ok(())
+            write(output, word, visit.context.limit).map_err(|error| errors::wire(py, error))
         })
     }
 
@@ -2757,13 +2778,10 @@ impl Visit<'_> {
         output: &mut Vec<u8>,
         mut read: impl FnMut(usize, &dyn Checkpoint) -> PyResult<ScalarRef<'static>>,
     ) -> PyResult<()> {
-        self.sequence_items(py, length, output, |visit, index, output| {
-            visit.push_index(py, index)?;
+        self.native_vector_positions(py, length, output, |visit, index, output| {
             visit.checkpoint(py, 1)?;
             let value = read(index, visit.budget)?;
-            crate::input::sink::emit(output, py, value, &visit.context)?;
-            visit.pop_index();
-            Ok(())
+            crate::input::sink::emit(output, py, value, &visit.context)
         })
     }
 
@@ -2776,17 +2794,14 @@ impl Visit<'_> {
         output: &mut Vec<u8>,
         write: impl Fn(&mut Vec<u8>, [u8; 8], usize) -> Result<(), WireError>,
     ) -> PyResult<()> {
-        self.sequence_items(py, length, output, |visit, index, output| {
-            visit.push_index(py, index)?;
+        self.native_vector_positions(py, length, output, |visit, index, output| {
             visit.checkpoint(py, 1)?;
             let value = reader.read(index, visit.budget, || visit.checkpoint(py, 1))?;
             match value {
                 Some(value) => write(output, value, visit.context.limit),
                 None => writer::append(output, b"NULL", visit.context.limit),
             }
-            .map_err(|error| errors::wire(py, error))?;
-            visit.pop_index();
-            Ok(())
+            .map_err(|error| errors::wire(py, error))
         })
     }
 

@@ -5,7 +5,7 @@ use super::mask::{Reader, State};
 use super::{Kind, NumpyArrayApi, NumpySource};
 use crate::errors;
 use crate::input::attribute::GetSet;
-use crate::input::cell::Target;
+use crate::input::cell::ProviderSink;
 use crate::input::control::Checkpoint;
 use crate::input::source::{PreparedSource, Shape};
 use pyo3::exceptions::{PyIndexError, PyTypeError};
@@ -244,7 +244,7 @@ impl<'py> Record<'py> {
         (row, column): (usize, usize),
         offset: usize,
         width: usize,
-        target: &mut (impl Target + ?Sized),
+        target: &mut (impl ProviderSink + ?Sized),
         budget: &dyn Checkpoint,
     ) -> PyResult<()> {
         use crate::input::unicode::{SHORT_UCS4_BYTES, short_ucs4_count, short_ucs4_text};
@@ -485,7 +485,7 @@ impl<'py> RecordSource<'py> {
         node: usize,
         prefix: usize,
         index: usize,
-        target: &mut (impl Target + ?Sized),
+        target: &mut (impl ProviderSink + ?Sized),
         budget: &dyn Checkpoint,
     ) -> PyResult<()> {
         let shape = self.shape_at(node, prefix)?;
@@ -506,7 +506,7 @@ impl<'py> RecordSource<'py> {
         &mut self,
         node: usize,
         index: usize,
-        target: &mut (impl Target + ?Sized),
+        target: &mut (impl ProviderSink + ?Sized),
         budget: &dyn Checkpoint,
     ) -> PyResult<()> {
         let prefix = rank(self.nodes[node].storage().shape());
@@ -518,7 +518,7 @@ impl<'py> RecordSource<'py> {
         node: usize,
         index: usize,
         column: usize,
-        target: &mut (impl Target + ?Sized),
+        target: &mut (impl ProviderSink + ?Sized),
         budget: &dyn Checkpoint,
     ) -> PyResult<()> {
         let py = self.nodes[node].owner().py();
@@ -582,7 +582,7 @@ impl<'py> RecordSource<'py> {
         &mut self,
         node: usize,
         index: usize,
-        target: &mut (impl Target + ?Sized),
+        target: &mut (impl ProviderSink + ?Sized),
         budget: &dyn Checkpoint,
     ) -> PyResult<()> {
         match &mut self.nodes[node] {
@@ -720,7 +720,7 @@ impl<'py> PreparedSource<'py> for RecordSource<'py> {
         index: usize,
         row: usize,
         column: usize,
-        target: &mut dyn Target,
+        target: &mut dyn ProviderSink,
         budget: &dyn Checkpoint,
     ) -> PyResult<()> {
         match self.shape() {
@@ -767,7 +767,7 @@ impl<'py> PreparedSource<'py> for RecordSource<'py> {
                     start: 0,
                     shape,
                 }
-                .consume_cell(row, column, target, budget)
+                .read_cell(row, column, target, budget)
             }
             _ => Err(errors::builtin_message::<PyTypeError>(
                 self.owner().py(),
@@ -784,21 +784,21 @@ impl<'py> PreparedSource<'py> for RecordSource<'py> {
         self.field_name_at(0, column)
     }
 
-    fn schema(&self, target: &mut dyn Target) -> PyResult<()> {
+    fn check_schema(&self, target: &mut dyn ProviderSink) -> PyResult<()> {
         for node in &self.nodes {
             target.checkpoint(self.owner().py(), 1)?;
             if let Node::Value(value) = node {
-                value.data.schema(target)?;
+                value.data.check_schema(target)?;
             }
         }
         Ok(())
     }
 
-    fn consume_cell(
+    fn read_cell(
         &mut self,
         row: usize,
         column: usize,
-        target: &mut dyn Target,
+        target: &mut dyn ProviderSink,
         budget: &dyn Checkpoint,
     ) -> PyResult<()> {
         self.consume_cell_to(row, column, target, budget)
@@ -812,7 +812,7 @@ impl RecordSource<'_> {
         &mut self,
         row: usize,
         column: usize,
-        target: &mut (impl Target + ?Sized),
+        target: &mut (impl ProviderSink + ?Sized),
         budget: &dyn Checkpoint,
     ) -> PyResult<()> {
         target.checkpoint(self.owner().py(), 1)?;
@@ -848,15 +848,15 @@ impl<'py> PreparedSource<'py> for Projection<'_, 'py> {
     fn field_name(&self, column: usize) -> PyResult<Option<Bound<'py, PyAny>>> {
         self.source.field_name_at(self.node, column)
     }
-    fn schema(&self, _target: &mut dyn Target) -> PyResult<()> {
+    fn check_schema(&self, _target: &mut dyn ProviderSink) -> PyResult<()> {
         // Complete admission belongs to the root, including empty/binary fields.
         Ok(())
     }
-    fn consume_cell(
+    fn read_cell(
         &mut self,
         row: usize,
         column: usize,
-        target: &mut dyn Target,
+        target: &mut dyn ProviderSink,
         budget: &dyn Checkpoint,
     ) -> PyResult<()> {
         self.consume_cell_to(row, column, target, budget)
@@ -870,7 +870,7 @@ impl Projection<'_, '_> {
         &mut self,
         row: usize,
         column: usize,
-        target: &mut (impl Target + ?Sized),
+        target: &mut (impl ProviderSink + ?Sized),
         budget: &dyn Checkpoint,
     ) -> PyResult<()> {
         if matches!(self.shape, Shape::Record { .. }) {

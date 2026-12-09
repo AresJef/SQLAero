@@ -2,9 +2,8 @@
 
 use super::{Serialize, failure};
 use crate::input::arrow::SignedSlice;
-use crate::input::cell::{NativeFailure, Schema, Target};
+use crate::input::cell::{NativeFailure, ProviderSink, Schema};
 use crate::input::control::Checkpoint;
-use crate::input::numpy::{Masked64Reader, NativeTextVector};
 use crate::input::sink::Destination;
 use crate::input::source::{PreparedSource, Shape};
 use crate::{errors, input};
@@ -14,7 +13,7 @@ use pyo3::types::PyString;
 use smallvec::SmallVec;
 use sqlaero_core::json::{DirectKey, Error};
 use sqlaero_transcode::diagnostic::{Coordinate, Path};
-use sqlaero_transcode::value::{Consumer, ScalarRef};
+use sqlaero_transcode::value::{ChunkRef, Consumer, ScalarRef};
 
 struct Cell<'a, 'b, 'c, D: Destination + ?Sized> {
     state: &'a mut Serialize<'b, D>,
@@ -35,7 +34,42 @@ impl SourceKey {
     }
 }
 
-impl<D: Destination + ?Sized> Target for Cell<'_, '_, '_, D> {
+impl<D: Destination + ?Sized> ProviderSink for Cell<'_, '_, '_, D> {
+    fn write_chunk(
+        &mut self,
+        py: Python<'_>,
+        start_index: usize,
+        chunk: ChunkRef<'_>,
+        work: usize,
+    ) -> PyResult<()> {
+        for (offset, value) in chunk.iter().enumerate() {
+            self.with_vector_item(py, start_index + offset, &mut |sink| {
+                for _ in 0..work {
+                    sink.checkpoint(py, 1)?;
+                }
+                sink.scalar(py, value)
+            })?;
+        }
+        Ok(())
+    }
+
+    fn with_vector_item(
+        &mut self,
+        py: Python<'_>,
+        index: usize,
+        consume: &mut dyn FnMut(&mut dyn ProviderSink) -> PyResult<()>,
+    ) -> PyResult<()> {
+        let child = self.path.child(Coordinate::Index(index));
+        let result = consume(&mut Cell {
+            state: self.state,
+            path: &child,
+        });
+        if let Err(error) = &result {
+            self.state.locate(py, error, &child);
+        }
+        result
+    }
+
     fn signed_slice(&mut self, py: Python<'_>, slice: &SignedSlice<'_>) -> PyResult<bool> {
         self.state
             .writer
@@ -69,7 +103,7 @@ impl<D: Destination + ?Sized> Target for Cell<'_, '_, '_, D> {
         source: &mut dyn PreparedSource<'_>,
         budget: &dyn Checkpoint,
     ) -> PyResult<()> {
-        self.state.typed_source::<false>(source, self.path, budget)
+        self.state.typed_source(source, self.path, budget)
     }
     fn schema(&mut self, py: Python<'_>, schema: Schema) -> PyResult<()> {
         match schema {
@@ -184,22 +218,21 @@ impl<D: Destination + ?Sized> Serialize<'_, D> {
             .try_reserve(1)
             .map_err(|_| errors::memory_error(py))?;
         self.active.push(value.as_ptr() as usize);
-        let result = self.typed_source::<true>(source.as_mut(), path, budget);
+        let result = self.typed_source(source.as_mut(), path, budget);
         self.active.pop();
         result.map(|()| true)
     }
 
     /// Native projections already belong to the original active input. Their
     /// actual output containers still pass through the writer's depth checks.
-    /// Only providers prepared from a Python input can expose a masked vector.
-    fn typed_source<const PREPARED_INPUT: bool>(
+    fn typed_source(
         &mut self,
         source: &mut dyn PreparedSource<'_>,
         path: &Path<'_>,
         budget: &dyn Checkpoint,
     ) -> PyResult<()> {
         let py = source.owner().py();
-        source.schema(&mut Cell { state: self, path })?;
+        source.check_schema(&mut Cell { state: self, path })?;
         match source.shape() {
             Shape::Scalar => {
                 self.typed_cell(source, 0, 0, path, budget)?;
@@ -208,12 +241,7 @@ impl<D: Destination + ?Sized> Serialize<'_, D> {
                 self.writer
                     .array_start()
                     .map_err(|error| failure(py, error))?;
-                if PREPARED_INPUT
-                    && let Some(NativeTextVector::MaskedSigned64(reader)) =
-                        source.native_text_vector()
-                {
-                    self.masked_signed_vector(py, reader, length, path, budget)?;
-                } else {
+                if !source.drain_chunks(&mut Cell { state: self, path }, budget)? {
                     for row in 0..length {
                         let child = path.child(Coordinate::Index(row));
                         self.typed_cell(source, row, 0, &child, budget)?;
@@ -314,39 +342,6 @@ impl<D: Destination + ?Sized> Serialize<'_, D> {
             self.writer
                 .array_end()
                 .map_err(|error| failure(py, error))?;
-        }
-        Ok(())
-    }
-
-    #[inline(never)]
-    fn masked_signed_vector(
-        &mut self,
-        py: Python<'_>,
-        mut reader: Masked64Reader<'_, '_>,
-        length: usize,
-        path: &Path<'_>,
-        budget: &dyn Checkpoint,
-    ) -> PyResult<()> {
-        for row in 0..length {
-            let child = path.child(Coordinate::Index(row));
-            let mut cell = Cell {
-                state: self,
-                path: &child,
-            };
-            let result = (|| {
-                // Preserve the Pandas checkpoint and the unmasked NumPy
-                // checkpoint on either side of the original mask read.
-                cell.checkpoint(py, 1)?;
-                let value = reader.read(row, budget, || cell.checkpoint(py, 1))?;
-                match value {
-                    Some(value) => cell.signed(py, i64::from_ne_bytes(value)),
-                    None => cell.scalar(py, ScalarRef::Null),
-                }
-            })();
-            if let Err(error) = result {
-                self.locate(py, &error, &child);
-                return Err(error);
-            }
         }
         Ok(())
     }
@@ -467,7 +462,7 @@ impl<D: Destination + ?Sized> Serialize<'_, D> {
         path: &Path<'_>,
         budget: &dyn Checkpoint,
     ) -> PyResult<()> {
-        let result = source.consume_cell(row, column, &mut Cell { state: self, path }, budget);
+        let result = source.read_cell(row, column, &mut Cell { state: self, path }, budget);
         if let Err(error) = &result {
             self.locate(source.owner().py(), error, path);
         }

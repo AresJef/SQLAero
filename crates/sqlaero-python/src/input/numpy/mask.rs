@@ -2,7 +2,7 @@
 
 use super::{NumpyArrayApi, NumpySource, RecordSource, ScalarExport, VectorReader};
 use crate::errors;
-use crate::input::cell::Target;
+use crate::input::cell::ProviderSink;
 use crate::input::control::Checkpoint;
 use crate::input::source::{PreparedSource, Shape};
 use pyo3::exceptions::{PyBufferError, PyTypeError};
@@ -263,7 +263,7 @@ impl<'py> PreparedSource<'py> for MaskedSource<'py> {
         index: usize,
         row: usize,
         column: usize,
-        target: &mut dyn Target,
+        target: &mut dyn ProviderSink,
         budget: &dyn Checkpoint,
     ) -> PyResult<()> {
         self.state.validate(budget)?;
@@ -291,17 +291,17 @@ impl<'py> PreparedSource<'py> for MaskedSource<'py> {
             Data::Record(source) => source.field_name(column),
         }
     }
-    fn schema(&self, target: &mut dyn Target) -> PyResult<()> {
+    fn check_schema(&self, target: &mut dyn ProviderSink) -> PyResult<()> {
         match &self.data {
-            Data::Value { source, .. } => source.schema(target),
-            Data::Record(source) => source.schema(target),
+            Data::Value { source, .. } => source.check_schema(target),
+            Data::Record(source) => source.check_schema(target),
         }
     }
-    fn consume_cell(
+    fn read_cell(
         &mut self,
         row: usize,
         column: usize,
-        target: &mut dyn Target,
+        target: &mut dyn ProviderSink,
         budget: &dyn Checkpoint,
     ) -> PyResult<()> {
         self.consume_cell_to(row, column, target, budget)
@@ -315,7 +315,7 @@ impl MaskedSource<'_> {
         &mut self,
         row: usize,
         column: usize,
-        target: &mut (impl Target + ?Sized),
+        target: &mut (impl ProviderSink + ?Sized),
         budget: &dyn Checkpoint,
     ) -> PyResult<()> {
         target.checkpoint(self.owner().py(), 1)?;

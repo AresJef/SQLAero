@@ -2,7 +2,7 @@
 //! either target emits that row. No Python tuple or formatted row is built.
 
 use super::{Column, SourceTypes, inherits, invalid, numpy_source};
-use crate::input::cell::{Schema, Target};
+use crate::input::cell::{ProviderSink, Schema};
 use crate::input::control::{self, Checkpoint};
 use crate::input::numpy::{NumpyArrayApi, NumpySource, RowValue};
 use crate::input::source::{Child, PreparedSource, Selected, Shape};
@@ -192,7 +192,7 @@ impl<'py> Multi<'py> {
     fn leaf(
         &mut self,
         index: usize,
-        target: &mut dyn Target,
+        target: &mut dyn ProviderSink,
         budget: &dyn Checkpoint,
     ) -> PyResult<()> {
         consume_leaf(
@@ -211,10 +211,10 @@ impl<'py> Multi<'py> {
         &mut self,
         row: usize,
         column: usize,
-        target: &mut dyn Target,
+        target: &mut dyn ProviderSink,
         budget: &dyn Checkpoint,
     ) -> PyResult<()> {
-        self.consume_cell(row, column, target, budget)
+        self.read_cell(row, column, target, budget)
     }
 }
 
@@ -227,14 +227,14 @@ impl<'py> PreparedSource<'py> for Multi<'py> {
             length: self.length,
         }
     }
-    fn schema(&self, target: &mut dyn Target) -> PyResult<()> {
+    fn check_schema(&self, target: &mut dyn ProviderSink) -> PyResult<()> {
         for level in &self.levels {
             target.checkpoint(self.owner.py(), 1)?;
             if let Some(schema) = level.declared {
                 target.schema(self.owner.py(), schema)?;
             }
             if let Some(column) = &level.column {
-                column.schema(target)?;
+                column.check_schema(target)?;
             }
         }
         Ok(())
@@ -251,7 +251,7 @@ impl<'py> PreparedSource<'py> for Multi<'py> {
         index: usize,
         row: usize,
         column: usize,
-        target: &mut dyn Target,
+        target: &mut dyn ProviderSink,
         budget: &dyn Checkpoint,
     ) -> PyResult<()> {
         self.row(index, budget)?;
@@ -263,11 +263,11 @@ impl<'py> PreparedSource<'py> for Multi<'py> {
         }
         self.leaf(row, target, budget)
     }
-    fn consume_cell(
+    fn read_cell(
         &mut self,
         row: usize,
         column: usize,
-        target: &mut dyn Target,
+        target: &mut dyn ProviderSink,
         budget: &dyn Checkpoint,
     ) -> PyResult<()> {
         if column != 0 {
@@ -296,7 +296,7 @@ fn consume_leaf(
     levels: &mut [Level<'_>],
     numpy: &NumpyArrayApi,
     index: usize,
-    target: &mut dyn Target,
+    target: &mut dyn ProviderSink,
     budget: &dyn Checkpoint,
 ) -> PyResult<()> {
     target.checkpoint(owner.py(), 1)?;
@@ -334,14 +334,14 @@ impl<'py> PreparedSource<'py> for Row<'_, 'py> {
             length: self.values.len(),
         }
     }
-    fn schema(&self, _target: &mut dyn Target) -> PyResult<()> {
+    fn check_schema(&self, _target: &mut dyn ProviderSink) -> PyResult<()> {
         Ok(())
     }
-    fn consume_cell(
+    fn read_cell(
         &mut self,
         row: usize,
         column: usize,
-        target: &mut dyn Target,
+        target: &mut dyn ProviderSink,
         budget: &dyn Checkpoint,
     ) -> PyResult<()> {
         if column != 0 {
@@ -368,9 +368,9 @@ impl Row<'_, '_> {
         &mut self,
         row: usize,
         column: usize,
-        target: &mut dyn Target,
+        target: &mut dyn ProviderSink,
         budget: &dyn Checkpoint,
     ) -> PyResult<()> {
-        self.consume_cell(row, column, target, budget)
+        self.read_cell(row, column, target, budget)
     }
 }

@@ -11,6 +11,8 @@ from zoneinfo import ZoneInfo
 
 import pytest
 from sqlaero import JSON, _sqlaero, json_dumps
+from sqlaero.error_codes import SQLAeroErrorCode
+from sqlaero.errors import OperationalError
 
 pd = pytest.importorskip("pandas")
 np = pytest.importorskip("numpy")
@@ -150,3 +152,65 @@ def test_nullable_signed_vector_keeps_actual_mask_and_bounds_in_both_json_output
 def test_string_missing_nan_is_not_a_valid_nonfinite_float_value() -> None:
     value = pd.array(["ab", None], dtype=pd.StringDtype(storage="python", na_value=np.nan))
     assert json_dumps(value, allow_nan=False) == b'["ab",null]'
+
+
+@pytest.mark.parametrize("nullable", [False, True])
+def test_native_float_vector_failure_keeps_the_cross_window_coordinate(nullable: bool) -> None:
+    values = np.zeros(1030, dtype=np.float64)
+    values[1023:1026] = [float("nan"), -0.0, float("inf")]
+    if nullable:
+        mask = np.zeros(len(values), dtype=np.bool_)
+        mask[1023] = True
+        source = pd.arrays.FloatingArray(values, mask)
+        failed = 1025
+    else:
+        source = values
+        failed = 1023
+
+    with pytest.raises(ValueError, match="nonfinite") as caught:
+        json_dumps({"values": source}, allow_nan=False)
+    assert f"data.values[{failed}]" in " ".join(caught.value.__notes__)
+
+
+def test_compact_pandas_range_preserves_order_across_windows() -> None:
+    source = pd.RangeIndex(2048, -10, -2)
+    expected = list(range(2048, -10, -2))
+    assert json_dumps(source) == json_dumps(expected)
+    assert _sqlaero._encode_value(source).to_bytes() == _sqlaero._encode_value(expected).to_bytes()
+
+
+@pytest.mark.parametrize("limit", [2056, 2057])
+def test_native_vector_packet_limit_locates_the_actual_position(limit: int) -> None:
+    values = np.full(1050, 1, dtype=np.int64)
+    values[1024] = 1234567890
+    strided = np.empty(2 * len(values), dtype=np.int64)[::2]
+    strided[:] = values
+    for source in (values, strided):
+        with pytest.raises(OperationalError) as caught:
+            _sqlaero._bind_sql("SELECT %s", (source,), limit=limit)
+        error = caught.value
+        assert error.code == SQLAeroErrorCode.RESOURCE_LIMIT
+        assert error.is_server_error is False
+        assert "args[0][1024]" in " ".join(error.__notes__)
+        if source is values and limit == 2057:
+            assert "1234567890" in " ".join(error.__notes__)
+
+
+@pytest.mark.parametrize(("dtype", "expected"), [
+    ("i8", [-2**63, 2**63 - 1]),
+    ("u8", [0, 2**64 - 1]),
+    ("f8", [-0.0, 8.5]),
+    ("?", [False, True]),
+])
+def test_native_contiguous_and_strided_vectors_reach_both_writers(
+    dtype: str, expected: list[object],
+) -> None:
+    values = expected * 515
+    packed = np.array(values, dtype=dtype)
+    strided = np.empty(2 * len(values), dtype=dtype)[::2]
+    strided[:] = packed
+    sql = _sqlaero._encode_value(values).to_bytes()
+    document = json_dumps(values)
+    for source in (packed, strided):
+        assert _sqlaero._encode_value(source).to_bytes() == sql
+        assert json_dumps(source) == document

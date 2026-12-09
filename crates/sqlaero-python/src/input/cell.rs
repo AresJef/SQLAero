@@ -9,7 +9,7 @@ use super::source::{CellWriter, PreparedSource};
 use pyo3::prelude::*;
 use pyo3::types::PyString;
 use sqlaero_core::bind::Context;
-use sqlaero_transcode::value::ScalarRef;
+use sqlaero_transcode::value::{ChunkRef, ScalarRef};
 
 /// A target failure produced without invoking Python while an external native
 /// source is borrowed. Normalize it only after that borrow has ended.
@@ -64,7 +64,41 @@ pub(crate) struct TextReference<'a> {
 
 /// Consume borrowed facts before returning. Python references never leave this
 /// attached boundary, and sources retain no target-formatted answers.
-pub(crate) trait Target {
+pub(crate) trait ProviderSink {
+    /// Consume a bounded window of Rust-owned or intrinsically stable values.
+    /// Charge the same per-position work as a cell read. A provider must end
+    /// external buffer borrows before calling this checkpoint-capable method.
+    fn write_chunk(
+        &mut self,
+        py: Python<'_>,
+        start_index: usize,
+        chunk: ChunkRef<'_>,
+        work: usize,
+    ) -> PyResult<()>;
+
+    /// Frame a vector position before acquiring a value that needs live
+    /// validation. The target retains the position if acquisition or writing fails.
+    fn with_vector_item(
+        &mut self,
+        py: Python<'_>,
+        index: usize,
+        consume: &mut dyn FnMut(&mut dyn ProviderSink) -> PyResult<()>,
+    ) -> PyResult<()>;
+
+    /// Consume the chunk acquired inside one already framed vector position.
+    /// The source completed its live checks and released all external borrows.
+    fn write_framed_chunk(&mut self, py: Python<'_>, chunk: ChunkRef<'_>) -> PyResult<()> {
+        for value in chunk.iter() {
+            self.vector_value(py, value)?;
+        }
+        Ok(())
+    }
+
+    /// Write one already framed vector value from owned data.
+    fn vector_value(&mut self, py: Python<'_>, value: ScalarRef<'_>) -> PyResult<()> {
+        self.scalar(py, value)
+    }
+
     /// Optional reuse of stable native text. JSON/prepared targets decline
     /// SQL byte reuse and consume the same already referenced scalar facts.
     fn referenced_text(
@@ -124,6 +158,8 @@ pub(crate) trait Target {
     fn bytes_end(&mut self, py: Python<'_>) -> PyResult<()>;
 }
 
+pub(crate) use ProviderSink as Target;
+
 /// Statically specialized adapter for existing text/role/prepared destinations.
 pub(crate) struct Mysql<'a, D: Destination + ?Sized> {
     pub(crate) output: &'a mut D,
@@ -131,7 +167,58 @@ pub(crate) struct Mysql<'a, D: Destination + ?Sized> {
     pub(crate) visitor: &'a mut dyn CellWriter,
 }
 
-impl<D: Destination + ?Sized> Target for Mysql<'_, D> {
+impl<D: Destination + ?Sized> ProviderSink for Mysql<'_, D> {
+    fn write_chunk(
+        &mut self,
+        py: Python<'_>,
+        start_index: usize,
+        chunk: ChunkRef<'_>,
+        work: usize,
+    ) -> PyResult<()> {
+        for (offset, value) in chunk.iter().enumerate() {
+            self.with_vector_item(py, start_index + offset, &mut |sink| {
+                for _ in 0..work {
+                    sink.checkpoint(py, 1)?;
+                }
+                sink.vector_value(py, value)
+            })?;
+        }
+        Ok(())
+    }
+
+    fn with_vector_item(
+        &mut self,
+        py: Python<'_>,
+        index: usize,
+        consume: &mut dyn FnMut(&mut dyn ProviderSink) -> PyResult<()>,
+    ) -> PyResult<()> {
+        self.visitor.push_index(py, index)?;
+        if index != 0 {
+            let output = self.output.text_buffer().ok_or_else(|| {
+                crate::errors::client_format(
+                    py,
+                    sqlaero_core::error::ClientErrorCode::InternalState,
+                    format_args!("native vector chunks require a MySQL text destination"),
+                )
+            })?;
+            sqlaero_core::bind::writer::append(output, b",", self.context.limit)
+                .map_err(|error| crate::errors::wire(py, error))?;
+        }
+        consume(self)?;
+        self.visitor.pop_index();
+        Ok(())
+    }
+
+    fn vector_value(&mut self, py: Python<'_>, value: ScalarRef<'_>) -> PyResult<()> {
+        self.scalar(py, value).inspect_err(|error| {
+            crate::errors::note_format(
+                py,
+                error,
+                format_args!("failed native vector value: {value:?}"),
+            );
+        })
+    }
+
     #[cfg(all(Py_GIL_DISABLED, Py_3_14, not(Py_3_15)))]
     fn signed_slice(
         &mut self,
