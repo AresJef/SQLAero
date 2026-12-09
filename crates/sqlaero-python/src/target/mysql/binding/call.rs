@@ -1,8 +1,11 @@
 //! One CALL's attached input preparation and owned native target requests.
 
+use super::super::{
+    cell::{CellWriter, FragmentRole},
+    sink::{self, ParameterSink},
+};
 use super::{PlanMode, PreparedKey, PreparedTemplate, Request, Rows, ScalarTypes};
 use crate::input::control::Checkpoint;
-use crate::input::source::{CellWriter, FragmentRole};
 use crate::{errors, input};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -107,7 +110,7 @@ impl NativeCall {
         if mode == PlanMode::PreparedNative {
             let parameters = super::prepared_count(py, width)?;
             let mut sink = Parameters::new(0, parameters, context.limit)
-                .map_err(|error| input::sink::failure(py, error))?;
+                .map_err(|error| sink::failure(py, error))?;
             if let Some(row) = row {
                 row.write_parameters_checked(types, context, budget, &mut sink, None, |index| {
                     let direction = directions.get(index).ok_or_else(|| {
@@ -120,9 +123,7 @@ impl NativeCall {
                     Ok(*direction == Direction::Out)
                 })?;
             }
-            let bytes = sink
-                .finish()
-                .map_err(|error| input::sink::failure(py, error))?;
+            let bytes = sink.finish().map_err(|error| sink::failure(py, error))?;
             let mut request = Vec::new();
             append(py, &mut request, &[0x16], context.limit)?;
             append_chunks(py, &mut request, &target, context.limit, budget)?;
@@ -499,7 +500,7 @@ impl CellWriter for LiteralNoneWriter<'_> {
     fn native_python(
         &mut self,
         value: &Bound<'_, PyAny>,
-        sink: &mut dyn crate::input::sink::ParameterSink,
+        sink: &mut dyn ParameterSink,
         child: Option<usize>,
     ) -> PyResult<()> {
         self.observe(value)?;
@@ -532,7 +533,7 @@ impl CellWriter for LiteralNoneWriter<'_> {
 /// Text CALL substitutes its own NULL after the source check. Consume the
 /// existing cell read without formatting or treating an adapted NULL as proof.
 pub(super) struct DiscardValue;
-impl crate::input::sink::ParameterSink for DiscardValue {}
+impl ParameterSink for DiscardValue {}
 
 impl Consumer for DiscardValue {
     type Context = Context;

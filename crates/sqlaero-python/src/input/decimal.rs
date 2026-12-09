@@ -57,15 +57,15 @@ fn optional_attribute<'py>(
 
 /// Module-owned canonical source API. Only immutable native base slots may be
 /// cached; the legacy nonnative source retains its live base as_tuple protocol.
-pub(super) struct Api {
+pub(crate) struct Api {
     typ: Py<PyType>,
     string: Option<pyo3::ffi::reprfunc>,
 }
 
 /// Original decimal facts and an optional unchanged short plain spelling.
-pub(super) struct Snapshot<'a> {
-    pub(super) header: Header,
-    pub(super) digits: Digits<'a>,
+pub(crate) struct Snapshot<'a> {
+    pub(crate) header: Header,
+    pub(crate) digits: Digits<'a>,
     plain: Option<&'a str>,
 }
 
@@ -100,7 +100,7 @@ impl Api {
     /// Acquire once, then lend original facts only for immediate consumption.
     /// The approved native source call itself is atomic inside CPython; every
     /// later parse and target fragment returns through the original Control.
-    pub(super) fn read(
+    pub(crate) fn read(
         &self,
         value: &Bound<'_, PyAny>,
         budget: Option<&dyn Checkpoint>,
@@ -328,7 +328,7 @@ fn parse<'a>(
 
 /// Consume the same coefficient with a target-selected layout and native sink.
 /// Python control remains here, never inside a pure native target.
-pub(super) fn consume<C: Consumer + ?Sized>(
+pub(crate) fn consume<C: Consumer + ?Sized>(
     py: Python<'_>,
     source: Snapshot<'_>,
     target: &mut C,
@@ -380,7 +380,7 @@ fn fragments<C: Consumer + ?Sized, const N: usize>(
 }
 
 /// Add bounded original component facts only for an actual target range error.
-pub(super) fn note(py: Python<'_>, error: &PyErr, header: Header, digits: Digits<'_>) {
+pub(crate) fn note(py: Python<'_>, error: &PyErr, header: Header, digits: Digits<'_>) {
     if error.is_instance_of::<errors::DataError>(py) {
         let mut preview = [0; 16];
         if let Ok(n) = digits.preview(header, &mut preview) {

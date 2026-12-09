@@ -1,6 +1,6 @@
 //! One native adaptation writes both real-capacity validation and readable SQL.
 
-use crate::input::sink::ParameterSink;
+use super::super::sink::ParameterSink;
 use sqlaero_core::bind::{
     Context,
     template::{SpliceBoundary, Template},

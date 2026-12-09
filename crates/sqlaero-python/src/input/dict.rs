@@ -6,13 +6,13 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString, PyTuple};
 
 /// Storage facts observed before any entry is read.
-pub(super) struct DictFacts {
+pub(crate) struct DictFacts {
     pub len: usize,
     pub exact_dict: bool,
 }
 
 /// Owned references from one canonical dictionary entry.
-pub(super) struct DictEntry<'py> {
+pub(crate) struct DictEntry<'py> {
     pub key: Bound<'py, PyAny>,
     pub value: Bound<'py, PyAny>,
     pub exact_str_key: bool,
@@ -49,7 +49,7 @@ impl DictTypes {
     }
 
     /// Visit dictionary entries with their original keys and values.
-    pub(super) fn visit_entries<'py, T>(
+    pub(crate) fn visit_entries<'py, T>(
         &self,
         source: &Bound<'py, PyAny>,
         budget: Option<&dyn Checkpoint>,

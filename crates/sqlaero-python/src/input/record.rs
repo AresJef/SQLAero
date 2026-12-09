@@ -7,32 +7,32 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString, PyTuple, PyType};
 
 /// The most recently validated immutable schema in this serialization.
-pub(super) struct RecordCache<'py> {
+pub(crate) struct RecordCache<'py> {
     py: Python<'py>,
     fields: Option<Py<PyTuple>>,
 }
 
 impl<'py> RecordCache<'py> {
     /// Start a cache tied to this attached serialization.
-    pub(super) fn new(py: Python<'py>) -> Self {
+    pub(crate) fn new(py: Python<'py>) -> Self {
         Self { py, fields: None }
     }
 }
 
 /// Names retained only for the current record unless the cache proves them safe.
-pub(super) struct Names<'py> {
+pub(crate) struct Names<'py> {
     fields: Bound<'py, PyTuple>,
 }
 
 impl<'py> Names<'py> {
     /// Read the original name at its positional slot.
-    pub(super) fn get(&self, index: usize) -> PyResult<Bound<'py, PyAny>> {
+    pub(crate) fn get(&self, index: usize) -> PyResult<Bound<'py, PyAny>> {
         self.fields.get_item(index)
     }
 }
 
 /// Resolve the live schema and validate the width of this particular record.
-pub(super) fn names<'py>(
+pub(crate) fn names<'py>(
     value: &Bound<'py, PyAny>,
     budget: Option<&dyn Checkpoint>,
     cache: &mut RecordCache<'_>,

@@ -1,7 +1,7 @@
 //! Bounded, base-storage Unicode reading shared by native output targets.
 
 use super::control::{self, Checkpoint};
-use super::{WORK_BYTES, check, checkpoint, python_index, sink};
+use super::{WORK_BYTES, cell::mysql_failure, check, checkpoint, python_index};
 use crate::errors;
 use pyo3::exceptions::PyUnicodeEncodeError;
 use pyo3::prelude::*;
@@ -625,7 +625,7 @@ pub(crate) fn sql(
 }
 
 /// Encode Python text through the selected MySQL consumer.
-pub(super) fn mysql(
+pub(crate) fn mysql(
     source: &Bound<'_, PyString>,
     output: &mut (impl Consumer<Context = Context, Error = ValueError> + ?Sized),
     context: &Context,
@@ -639,26 +639,6 @@ pub(super) fn mysql(
         context.codec.name(),
         |error, start, fragment| value_error(source, context, error, start, fragment),
     )
-}
-
-/// Keep the existing CustomEscape call shape while using shared text readers.
-pub(super) fn sql_fragment(
-    source: &Bound<'_, PyString>,
-    output: &mut Vec<u8>,
-    context: &Context,
-    quoted: bool,
-    budget: Option<&dyn Checkpoint>,
-) -> PyResult<()> {
-    if quoted {
-        return mysql(
-            source,
-            &mut sqlaero_core::bind::value::TextSink::new(output),
-            context,
-            budget,
-        );
-    }
-    let unlimited = control::Control::unlimited();
-    sql(source, output, context, budget.unwrap_or(&unlimited))
 }
 
 fn encode_position(text: &str, error: &CodecError) -> usize {
@@ -744,7 +724,7 @@ pub(crate) fn text_utf8(
             ValueError::Encoding(error) => {
                 native_codec_error(py, source, context, error, start, budget)
             }
-            error => sink::failure(py, error),
+            error => mysql_failure(py, error),
         }
     };
     if source.len() <= WORK_BYTES {
@@ -871,7 +851,7 @@ pub(super) fn value_error(
             let position = start + encode_position(fragment, &error);
             codec_failure(source, context.codec.name(), error, position)
         }
-        error => sink::failure(source.py(), error),
+        error => mysql_failure(source.py(), error),
     }
 }
 

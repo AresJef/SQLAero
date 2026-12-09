@@ -88,7 +88,7 @@ pub(crate) struct Handle {
 }
 
 pub(crate) struct Cached {
-    template: crate::binding::PreparedTemplate,
+    template: crate::target::mysql::binding::PreparedTemplate,
     context: Context,
     handle: Handle,
 }
@@ -108,7 +108,7 @@ pub(crate) fn resolve(
     py: Python<'_>,
     connection: &Connection,
     lease: &mut CommandLease<'_>,
-    template: crate::binding::PreparedTemplate,
+    template: crate::target::mysql::binding::PreparedTemplate,
     budget: &mut IoBudget,
     slot: &mut Option<Cached>,
 ) -> PyResult<u32> {

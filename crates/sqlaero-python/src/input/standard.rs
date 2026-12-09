@@ -1,19 +1,18 @@
 //! The standard struct_time source and its two field projections.
 
-use super::sink::emit;
 use crate::errors;
 use crate::input::control::Checkpoint;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyInt, PyString, PyTuple};
 use sqlaero_core::bind::Context;
-use sqlaero_core::bind::value::{TextSink, ValueError};
+use sqlaero_core::bind::value::TextSink;
 use sqlaero_core::protocol::framing::WireError;
 use sqlaero_transcode::number::IntegerBuffer;
-use sqlaero_transcode::value::{Consumer, ScalarRef};
+use sqlaero_transcode::value::ScalarRef;
 use std::borrow::Cow;
 
-pub(super) const STRUCT_FIELDS: [&str; 11] = [
+pub(crate) const STRUCT_FIELDS: [&str; 11] = [
     "tm_year",
     "tm_mon",
     "tm_mday",
@@ -29,7 +28,7 @@ pub(super) const STRUCT_FIELDS: [&str; 11] = [
 
 /// The source is an exact, non-subclassable standard struct_time. Only its
 /// first nine fields are tuple slots; extra facts use its public attributes.
-pub(super) fn struct_field<'py>(
+pub(crate) fn struct_field<'py>(
     value: &Bound<'py, PyTuple>,
     index: usize,
 ) -> PyResult<Bound<'py, PyAny>> {
@@ -82,12 +81,12 @@ fn compact_integer(value: &Bound<'_, PyAny>) -> PyResult<(i64, i32)> {
 
 /// Read six calendar components and the optional offset for SQL binding.
 #[inline(never)]
-pub(super) fn struct_time<D: Consumer<Context = Context, Error = ValueError> + ?Sized>(
+pub(crate) fn struct_time(
     value: &Bound<'_, PyTuple>,
     offset_name: &Bound<'_, PyString>,
-    result: &mut D,
     context: &Context,
     budget: Option<&dyn Checkpoint>,
+    consume: impl FnOnce(ScalarRef<'_>) -> PyResult<()>,
 ) -> PyResult<()> {
     let py = value.py();
     let offset = value.as_any().getattr(offset_name)?;
@@ -128,19 +127,12 @@ pub(super) fn struct_time<D: Consumer<Context = Context, Error = ValueError> + ?
             digits
         }};
     }
-    #[cfg(all(Py_3_14, not(Py_3_15), not(Py_GIL_DISABLED)))]
-    let known_parts = super::integer::compact_struct_time_parts(value);
     for (index, ((part, compact), wide)) in parts
         .iter_mut()
         .zip(&mut compact)
         .zip(&mut wide)
         .enumerate()
     {
-        #[cfg(all(Py_3_14, not(Py_3_15), not(Py_GIL_DISABLED)))]
-        if let Some(numbers) = &known_parts {
-            *part = compact_digits!(compact, numbers[index]);
-            continue;
-        }
         let source = slots.get(index).ok_or_else(|| {
             errors::builtin_message::<pyo3::exceptions::PyIndexError>(
                 py,
@@ -164,20 +156,15 @@ pub(super) fn struct_time<D: Consumer<Context = Context, Error = ValueError> + ?
                 &mut TextSink::new(wide),
                 context,
                 budget,
-                |error| super::sink::failure(py, error),
+                |error| super::cell::mysql_failure(py, error),
             )?;
             wide.as_slice()
         } else {
             compact_digits!(compact, number)
         };
     }
-    emit(
-        result,
-        py,
-        ScalarRef::CalendarComponents {
-            parts: &parts,
-            offset_seconds,
-        },
-        context,
-    )
+    consume(ScalarRef::CalendarComponents {
+        parts: &parts,
+        offset_seconds,
+    })
 }

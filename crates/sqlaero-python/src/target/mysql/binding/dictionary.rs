@@ -2,11 +2,11 @@
 //!
 //! Readers supply validated native coordinates. This target interprets no
 //! Python types, dictionary keys or source conversion protocols.
+use super::super::cell::{CellWriter, Mysql};
 use crate::errors;
 use crate::input::arrow::consume_text_reference;
 use crate::input::cell::{TextIdentity, TextReference};
 use crate::input::control::Checkpoint;
-use crate::input::source::CellWriter;
 use pyo3::prelude::*;
 use sqlaero_core::bind::{Context, writer};
 
@@ -51,7 +51,7 @@ impl Cache {
             return consume_text_reference(
                 py,
                 reference,
-                &mut crate::input::cell::Mysql {
+                &mut Mysql {
                     output,
                     context,
                     visitor,
@@ -119,7 +119,7 @@ impl Cache {
         consume_text_reference(
             py,
             reference,
-            &mut crate::input::cell::Mysql {
+            &mut Mysql {
                 output,
                 context,
                 visitor,

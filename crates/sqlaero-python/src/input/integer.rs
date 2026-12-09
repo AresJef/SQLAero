@@ -5,8 +5,6 @@ use crate::errors;
 use pyo3::exceptions::PyOverflowError;
 use pyo3::prelude::*;
 use pyo3::types::PyInt;
-#[cfg(any(Py_3_14, all(Py_3_13, not(Py_GIL_DISABLED))))]
-use pyo3::types::PyList;
 use sqlaero_core::error::ClientErrorCode;
 use sqlaero_transcode::integer::{DecimalDigits, Digits, Error};
 use sqlaero_transcode::value::{Consumer, ScalarRef};
@@ -27,74 +25,8 @@ struct RawView {
 
 unsafe extern "C" {
     fn sqlaero_long_as_i64(source: *mut pyo3::ffi::PyObject, overflow: *mut i32) -> i64;
-    #[cfg(Py_3_15)]
-    fn sqlaero_long_compact_i64(source: *mut pyo3::ffi::PyObject, output: *mut i64) -> i32;
-    #[cfg(all(not(Py_3_15), any(Py_3_14, all(Py_3_13, not(Py_GIL_DISABLED)))))]
-    fn sqlaero_list_compact_item(
-        list: *mut pyo3::ffi::PyObject,
-        index: pyo3::ffi::Py_ssize_t,
-        output: *mut i64,
-        compact: *mut i32,
-    ) -> *mut pyo3::ffi::PyObject;
-    #[cfg(all(Py_3_14, not(Py_3_15), not(Py_GIL_DISABLED)))]
-    fn sqlaero_struct_time_compact_parts(source: *mut pyo3::ffi::PyObject, output: *mut i64)
-    -> i32;
     fn sqlaero_long_open(value: *mut pyo3::ffi::PyObject, view: *mut RawView) -> i32;
     fn sqlaero_long_close(handle: *mut c_void);
-}
-
-/// Read the immutable compact representation without converting a wider integer.
-#[cfg(Py_3_15)]
-#[inline]
-fn compact_i64(source: &Bound<'_, PyInt>) -> Option<i64> {
-    let mut value = 0;
-    // SAFETY: the attached typed owner keeps the real integer alive while the
-    // shim reads its base storage and returns a copied value.
-    let compact = unsafe { sqlaero_long_compact_i64(source.as_ptr(), &mut value) };
-    (compact != 0).then_some(value)
-}
-
-// These are positions from the length already observed by the list visitor.
-#[cfg(any(Py_3_14, all(Py_3_13, not(Py_GIL_DISABLED))))]
-#[inline]
-pub(crate) fn compact_list_item<'py>(
-    list: &Bound<'py, PyList>,
-    index: usize,
-) -> PyResult<(Bound<'py, PyAny>, Option<i64>)> {
-    #[cfg(Py_3_15)]
-    {
-        let item = list.get_item(index)?;
-        let number = item.cast_exact::<PyInt>().ok().and_then(compact_i64);
-        Ok((item, number))
-    }
-    #[cfg(all(not(Py_3_15), any(Py_3_14, all(Py_3_13, not(Py_GIL_DISABLED)))))]
-    {
-        let mut number = 0;
-        let mut compact = 0;
-        // SAFETY: the attached list is live, and the index came from a
-        // Py_ssize_t length. The shim acquires an owning reference through a
-        // checked live slot, using PyList_GetItemRef without the GIL.
-        let item = unsafe {
-            let pointer =
-                sqlaero_list_compact_item(list.as_ptr(), index as _, &mut number, &mut compact);
-            Bound::from_owned_ptr_or_err(list.py(), pointer)
-        }?;
-        Ok((item, (compact != 0).then_some(number)))
-    }
-}
-
-/// Read all six ordinary calendar components in one attached operation.
-/// The wider or dynamic cases remain with the canonical component reader.
-#[cfg(all(Py_3_14, not(Py_3_15), not(Py_GIL_DISABLED)))]
-pub(super) fn compact_struct_time_parts(
-    value: &Bound<'_, pyo3::types::PyTuple>,
-) -> Option<[i64; 6]> {
-    let mut parts = [0; 6];
-    // SAFETY: a live, attached tuple owns its immutable slots. The shim
-    // checks the width and copies only actual exact-int values, without
-    // calling back into Python. The stack output has six writable slots.
-    let compact = unsafe { sqlaero_struct_time_compact_parts(value.as_ptr(), parts.as_mut_ptr()) };
-    (compact != 0).then_some(parts)
 }
 
 #[inline]
@@ -125,7 +57,7 @@ enum Coefficient {
 /// Preserve the unsigned scalar lane before falling back to exact digit streaming.
 /// Returns true when the streaming lane was used.
 #[inline(never)]
-pub(super) fn write_wide<C: Consumer + ?Sized>(
+pub(crate) fn write_wide<C: Consumer + ?Sized>(
     source: &Bound<'_, PyInt>,
     overflow: i32,
     sink: &mut C,
@@ -149,7 +81,7 @@ pub(super) fn write_wide<C: Consumer + ?Sized>(
 }
 
 /// Feed the same integer stream to SQL, JSON or a normalized JSON key.
-pub(super) fn write<C: Consumer + ?Sized>(
+pub(crate) fn write<C: Consumer + ?Sized>(
     source: &Bound<'_, PyInt>,
     sink: &mut C,
     context: &C::Context,

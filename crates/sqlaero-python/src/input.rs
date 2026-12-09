@@ -5,12 +5,6 @@ use crate::input::control::Checkpoint;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDate, PyDateTime, PyString, PyTime, PyType};
-use sink::emit;
-use sqlaero_core::bind::Context;
-use sqlaero_core::bind::scalar::ScalarError;
-use sqlaero_core::bind::value::{TextSink, ValueError};
-use sqlaero_core::error::ClientErrorCode;
-use sqlaero_transcode::value::{Consumer, ScalarRef};
 
 pub(crate) mod arrow;
 mod attribute;
@@ -19,34 +13,31 @@ pub(crate) mod cell;
 pub(crate) mod column;
 pub(crate) mod control;
 pub(crate) mod custom_escape;
-mod decimal;
+pub(crate) mod decimal;
 mod diagnostic;
 pub(crate) mod dict;
 mod identifier;
 pub(crate) mod integer;
-pub(crate) mod json;
-pub(crate) mod sink;
+pub(crate) mod json_wrapper;
 pub(crate) use diagnostic::binary_diagnostic;
 pub(crate) mod numpy;
 pub(crate) mod pandas;
 pub(crate) mod polars;
 pub(crate) mod primitive;
-pub(crate) mod probe;
-mod record;
+pub(crate) mod record;
 pub(crate) mod rollover;
-mod scalar_source;
+pub(crate) mod scalar_source;
 pub(crate) mod sequence;
 pub(crate) mod source;
 pub(crate) mod sql_func;
 pub(crate) mod sql_intv;
 pub(crate) mod sql_type;
-mod standard;
+pub(crate) mod standard;
 mod temporal;
 pub(crate) use temporal::delta;
 pub(crate) mod transparent;
 pub(crate) mod unicode;
 pub(crate) use unicode::sql_utf8;
-use unicode::{codec_error, sql_fragment as text};
 
 /// Recognize the library's explicit SQL inputs before probing external types.
 pub(crate) fn is_sql_structure(value: &Bound<'_, PyAny>) -> bool {
@@ -150,6 +141,14 @@ impl ScalarTypes {
     pub(crate) fn diagnostic(&self, value: &Bound<'_, PyAny>) -> PyResult<String> {
         diagnostic::value(value)
     }
+    pub(crate) fn decimal(&self) -> &decimal::Api {
+        &self.decimal
+    }
+
+    pub(crate) fn struct_time_offset_name<'py>(&self, py: Python<'py>) -> &Bound<'py, PyString> {
+        self.struct_time_offset_name.bind(py)
+    }
+
     pub(crate) fn decimal_type<'py>(&self, py: Python<'py>) -> &Bound<'py, PyType> {
         self.decimal.typ(py)
     }
@@ -218,129 +217,6 @@ impl ScalarTypes {
             pandas: std::sync::OnceLock::new(),
             polars: std::sync::OnceLock::new(),
         })
-    }
-
-    /// Retain the scalar-only probe contract without treating a recognized
-    /// provider failure as an unsupported-type sentinel.
-    pub(crate) fn write(
-        &self,
-        value: &Bound<'_, PyAny>,
-        output: &mut Vec<u8>,
-        context: &Context,
-        budget: Option<&dyn Checkpoint>,
-    ) -> PyResult<()> {
-        if self.try_write(value, output, context, budget)? {
-            Ok(())
-        } else {
-            Err(unsupported(value))
-        }
-    }
-
-    /// Read one supported exact scalar directly into the native request.
-    /// Approved tzinfo code executes only here, while attached to Python.
-    pub(crate) fn try_write(
-        &self,
-        value: &Bound<'_, PyAny>,
-        output: &mut Vec<u8>,
-        context: &Context,
-        budget: Option<&dyn Checkpoint>,
-    ) -> PyResult<bool> {
-        self.try_write_to(value, &mut TextSink::new(output), context, budget, true)
-    }
-
-    /// Consume one scalar through the common recognition and protocol boundary.
-    pub(crate) fn write_native<S: sink::ParameterSink + ?Sized>(
-        &self,
-        value: &Bound<'_, PyAny>,
-        sink: &mut S,
-        context: &Context,
-        budget: Option<&dyn Checkpoint>,
-    ) -> PyResult<()> {
-        if self.try_write_native(value, sink, context, budget)? {
-            Ok(())
-        } else {
-            Err(unsupported(value))
-        }
-    }
-
-    pub(crate) fn try_write_native(
-        &self,
-        value: &Bound<'_, PyAny>,
-        output: &mut (impl sink::ParameterSink + ?Sized),
-        context: &Context,
-        budget: Option<&dyn Checkpoint>,
-    ) -> PyResult<bool> {
-        self.try_write_to(value, output, context, budget, false)
-    }
-
-    #[inline(always)]
-    fn try_write_to<D: Consumer<Context = Context, Error = ValueError> + ?Sized>(
-        &self,
-        value: &Bound<'_, PyAny>,
-        output: &mut D,
-        context: &Context,
-        budget: Option<&dyn Checkpoint>,
-        text_output: bool,
-    ) -> PyResult<bool> {
-        let py = value.py();
-        if let Some(source) = primitive::read(value)? {
-            match source {
-                primitive::Source::Native(ScalarRef::Bytes(bytes)) => {
-                    binary(py, bytes, output, context, budget, text_output)?;
-                }
-                primitive::Source::Native(value) => emit(output, py, value, context)?,
-                primitive::Source::Text(value) => unicode::mysql(value, output, context, budget)?,
-                primitive::Source::WideInteger { value, overflow } => {
-                    integer::write_wide(value, overflow, output, context, budget, |error| {
-                        sink::failure(py, error)
-                    })?;
-                }
-            }
-            return Ok(true);
-        }
-        self.write_extended(value, output, context, budget, text_output)
-    }
-
-    /// Read through the single extended registry, then consume source facts.
-    #[inline(never)]
-    fn write_extended<D: Consumer<Context = Context, Error = ValueError> + ?Sized>(
-        &self,
-        value: &Bound<'_, PyAny>,
-        output: &mut D,
-        context: &Context,
-        budget: Option<&dyn Checkpoint>,
-        text_output: bool,
-    ) -> PyResult<bool> {
-        let py = value.py();
-        let Some(source) = scalar_source::read(self, value, false, budget)? else {
-            return Ok(false);
-        };
-        match source {
-            scalar_source::Source::Native(value) => emit(output, py, value, context)?,
-            scalar_source::Source::Decimal(value) => {
-                self.decimal.read(value, budget, |source| {
-                    let (header, digits) = (source.header, source.digits);
-                    decimal::consume(py, source, output, context, budget, |error| {
-                        let error = sink::failure(py, error);
-                        decimal::note(py, &error, header, digits);
-                        error
-                    })
-                })?;
-            }
-            scalar_source::Source::StructTime(value) => {
-                standard::struct_time(
-                    value,
-                    self.struct_time_offset_name.bind(py),
-                    output,
-                    context,
-                    budget,
-                )?;
-            }
-            scalar_source::Source::Json(value) => {
-                json::mysql(value, self, output, context, budget, text_output)?
-            }
-        }
-        Ok(true)
     }
 
     /// Discover an already-used optional provider, outside every primitive path.
@@ -426,47 +302,7 @@ pub(crate) fn unsupported(value: &Bound<'_, PyAny>) -> PyErr {
     }
 }
 
-fn scalar_error(py: Python<'_>, error: ScalarError) -> PyErr {
-    match error {
-        ScalarError::Wire(error) => errors::wire(py, error),
-        ScalarError::Range(message) => errors::client(py, ClientErrorCode::NumericRange, message),
-    }
-}
-const WORK_BYTES: usize = 256 * 1024;
-
-#[inline(never)]
-fn binary(
-    py: Python<'_>,
-    source: &[u8],
-    output: &mut (impl Consumer<Context = Context, Error = ValueError> + ?Sized),
-    context: &Context,
-    budget: Option<&dyn Checkpoint>,
-    text_output: bool,
-) -> PyResult<()> {
-    let failure = |error| sink::failure(py, error);
-    if source.len() <= WORK_BYTES {
-        if text_output {
-            control::bytes(py, budget, source.len().saturating_mul(2))?;
-        } else {
-            checkpoint(py, budget)?;
-        }
-        output
-            .write(ScalarRef::Bytes(source), context)
-            .map_err(failure)?;
-    } else {
-        checkpoint(py, budget)?;
-        output.bytes_start(source.len(), context).map_err(failure)?;
-        for chunk in source.chunks(WORK_BYTES) {
-            checkpoint(py, budget)?;
-            output.bytes_fragment(chunk, context).map_err(failure)?;
-        }
-        output.bytes_end(context).map_err(failure)?;
-    }
-    if !text_output {
-        checkpoint(py, budget)?;
-    }
-    Ok(())
-}
+pub(crate) const WORK_BYTES: usize = 256 * 1024;
 
 /// Check the original whole-operation budget and actual pending Python signal.
 // Keep the Python-error path out of the recursive value visitor's stack frame.

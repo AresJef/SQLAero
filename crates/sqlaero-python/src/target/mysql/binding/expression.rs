@@ -1,12 +1,12 @@
 //! Consume native grammar in the existing text visitor.
 
+use super::super::sink;
 use super::Visit;
 use crate::errors;
 use crate::input::{
     check,
     column::Column,
     custom_escape::{self, CustomEscape},
-    sink,
     sql_func::{Kind, Operands, SqlFunction},
     sql_intv,
 };

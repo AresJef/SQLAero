@@ -1109,7 +1109,7 @@ macro_rules! connection_api {
                     let many=many.0.as_ref().map_or(Ok(false),|value|config::boolean(value,"many"))?;
                     let itemize=itemize.0.as_ref().map_or(Ok(true),|value|config::boolean(value,"itemize"))?;
                     let reference=self.auxiliary_context(py)?;
-                    crate::binding::escape(data,many,itemize,&self.types.borrow(py),&reference.binding)
+                    crate::target::mysql::binding::escape(data,many,itemize,&self.types.borrow(py),&reference.binding)
                 })().map_err(|error|errors::at(py,error,"connection.escape"))
             }
             $(#[getter] #[doc=$doc]

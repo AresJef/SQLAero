@@ -1,6 +1,5 @@
 //! Python input and output boundary for SQLAero's native MySQL core.
 
-mod binding;
 mod call;
 mod call_output;
 mod compression;
@@ -18,12 +17,14 @@ mod reader;
 mod retry;
 mod statement;
 mod stream;
+mod target;
 mod tls_info;
 mod transaction;
 
 use pyo3::exceptions::{PyUnicodeDecodeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyString};
+use target::mysql::binding;
 
 /// Exercise the shared native size parser through the installed extension.
 ///
@@ -65,7 +66,7 @@ fn _encode_scalar<'py>(
         utc_confirmed,
         limit,
     };
-    types.write(data, &mut request, &context, None)?;
+    target::mysql::scalar::write(&types, data, &mut request, &context, None)?;
     Ok(PyBytes::new(module.py(), &request))
 }
 
@@ -127,10 +128,10 @@ impl _ValueEncoder {
         data: &Bound<'_, PyAny>,
         allow_nan: config::Argument<'_>,
     ) -> PyResult<_EncodedValue> {
-        input::json::serialize(
+        target::json::serialize(
             data,
             &self.types.borrow(data.py()),
-            input::json::option(allow_nan)?,
+            input::json_wrapper::option(allow_nan)?,
             None,
         )
         .map(|text| _EncodedValue {
@@ -389,21 +390,27 @@ fn _sqlaero(module: &Bound<'_, PyModule>) -> PyResult<()> {
     )?;
     module.add_function(wrap_pyfunction!(_parse_size, module)?)?;
     module.add_function(wrap_pyfunction!(_decode_json, module)?)?;
-    module.add_class::<input::json::Json>()?;
+    module.add_class::<input::json_wrapper::Json>()?;
     module.add_class::<input::column::Column>()?;
     module.add_class::<input::custom_escape::CustomEscape>()?;
     input::sql_func::register(module)?;
     input::sql_intv::register(module)?;
     input::sql_type::register(module)?;
-    module.add_function(wrap_pyfunction!(input::json::json_dumps, module)?)?;
+    module.add_function(wrap_pyfunction!(target::json::json_dumps, module)?)?;
     module.add_function(wrap_pyfunction!(_encode_scalar, module)?)?;
     module.add_function(wrap_pyfunction!(
-        input::probe::_encode_native_scalar,
+        target::mysql::probe::_encode_native_scalar,
         module
     )?)?;
-    module.add_function(wrap_pyfunction!(input::probe::_encode_native_rows, module)?)?;
-    module.add_function(wrap_pyfunction!(input::probe::_plan_sql, module)?)?;
-    module.add_function(wrap_pyfunction!(input::probe::_escape_projection, module)?)?;
+    module.add_function(wrap_pyfunction!(
+        target::mysql::probe::_encode_native_rows,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(target::mysql::probe::_plan_sql, module)?)?;
+    module.add_function(wrap_pyfunction!(
+        target::mysql::probe::_escape_projection,
+        module
+    )?)?;
     module.add_function(wrap_pyfunction!(
         input::control::_savepoint_request,
         module

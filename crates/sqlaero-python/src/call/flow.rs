@@ -1,8 +1,8 @@
 //! One CALL's native request sequence; public result ownership stays outside.
 
 use super::Output;
-use crate::binding::call::{Direction, NativeCall};
 use crate::connection::{CommandRole, Connection, DriveFailure, ResourcePause};
+use crate::target::mysql::binding::call::{Direction, NativeCall};
 use crate::{errors, input};
 use pyo3::prelude::*;
 use sqlaero_core::charset::output::OutputCodec;
@@ -988,7 +988,7 @@ mod tests {
         );
     }
 
-    use crate::binding::PlanMode;
+    use crate::target::mysql::binding::PlanMode;
     use pyo3::types::{PyDict, PyModule, PyString};
     use sqlaero_core::result::decode::Options;
     use sqlaero_core::result::value::{FieldValue, RowEncoding};

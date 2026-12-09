@@ -35,7 +35,7 @@ pub(crate) fn slot_prefix<'a>(
         let mut name = String::new();
         name.try_reserve_exact(32)
             .map_err(|_| errors::memory_error(py))?;
-        name.push_str(crate::binding::call::SLOT_NAMESPACE);
+        name.push_str(crate::target::mysql::binding::call::SLOT_NAMESPACE);
         const HEX: &[u8; 16] = b"0123456789abcdef";
         for byte in random {
             name.push(char::from(HEX[(byte >> 4) as usize]));

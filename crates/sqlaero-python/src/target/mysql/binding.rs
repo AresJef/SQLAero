@@ -1,25 +1,25 @@
 //! Incremental input-row adaptation and native positional request assembly.
 
+use super::cell::{CellWriter, FragmentRole, Mysql};
+use super::{scalar, sink};
 use crate::errors;
-use crate::input::cell::Mysql;
+pub(crate) use crate::errors::template_error;
 use crate::input::control::Checkpoint;
 use crate::input::custom_escape::{self, Conversions};
 use crate::input::dict;
-#[cfg(any(Py_3_14, all(Py_3_13, not(Py_GIL_DISABLED))))]
-use crate::input::integer;
 use crate::input::rollover::RolloverSequence;
 use crate::input::sequence::{self, Forward, Kind, NativeIntegers, RangeSource, Sequence};
-use crate::input::sink::ParameterSink;
-use crate::input::source::{self, CellWriter, FragmentRole, PreparedSource, Shape};
+use crate::input::source::{self, PreparedSource, Shape};
 use crate::input::{ScalarTypes, check, is_sql_structure};
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyString, PyTuple};
+use sink::ParameterSink;
 use smallvec::{SmallVec, smallvec};
 use sqlaero_core::bind::{
     Context,
     batch::{Blocks, Layout},
     sql_func::Role,
-    template::{Compiler, SpliceBoundary, Template, TemplateError},
+    template::{Compiler, SpliceBoundary, Template},
     writer,
 };
 use sqlaero_core::error::ClientErrorCode;
@@ -151,7 +151,7 @@ impl Prepared {
         )?;
         // Avoid a thread-state round trip for small, already-owned text templates.
         const ATTACHED_TEXT_LIMIT: usize = 128;
-        let scan_attached = cfg!(all(Py_3_12, not(Py_3_15), not(Py_GIL_DISABLED)))
+        let scan_attached = cfg!(not(Py_GIL_DISABLED))
             && mode == PlanMode::Text
             && encoded.len() <= ATTACHED_TEXT_LIMIT;
         let mut compiler = if mode == PlanMode::PreparedNative {
@@ -314,7 +314,7 @@ impl<'types, 'py> Planner<'types, 'py> {
                 use sqlaero_core::protocol::prepared::Parameters;
                 let native = Parameters::new(0, 0, context.limit)
                     .and_then(Parameters::finish)
-                    .map_err(|error| crate::input::sink::failure(py, error))?;
+                    .map_err(|error| sink::failure(py, error))?;
                 let mut bytes =
                     validate_prepared_template(py, &template, context.limit, true, budget)?;
                 if self.mode == PlanMode::PreparedNative {
@@ -373,14 +373,10 @@ impl<'types, 'py> Planner<'types, 'py> {
                 let mut fragment = Vec::new();
                 let mut end = start;
                 let mut ordinary = None;
-                // Reuse the empty state on the GIL build where it reduced wide-row binding costs.
-                #[cfg(all(Py_3_15, not(Py_GIL_DISABLED)))]
                 let mut conversions = Conversions::default();
                 loop {
                     let index;
                     let role;
-                    #[cfg(not(all(Py_3_15, not(Py_GIL_DISABLED))))]
-                    let mut conversions;
                     if let Some(previous) = self.pending.take() {
                         index = previous.index;
                         fragment = previous.fragment;
@@ -408,10 +404,6 @@ impl<'types, 'py> Planner<'types, 'py> {
                         let Some(row) = rows.next(self.types, budget)? else {
                             break;
                         };
-                        #[cfg(not(all(Py_3_15, not(Py_GIL_DISABLED))))]
-                        {
-                            conversions = Conversions::default();
-                        }
                         role = row.bind_repeated(
                             &prepared.template,
                             self.types,
@@ -443,7 +435,6 @@ impl<'types, 'py> Planner<'types, 'py> {
                                     .map_err(|error| errors::wire(py, error))?,
                             );
                             end = if empty { 0 } else { index + 1 };
-                            #[cfg(all(Py_3_15, not(Py_GIL_DISABLED)))]
                             drop(conversions);
                         }
                         break;
@@ -462,7 +453,6 @@ impl<'types, 'py> Planner<'types, 'py> {
                         break;
                     }
                     end = if empty { 0 } else { index + 1 };
-                    #[cfg(all(Py_3_15, not(Py_GIL_DISABLED)))]
                     conversions.finish_row();
                 }
                 let bytes = match ordinary {
@@ -1324,7 +1314,7 @@ impl<'r, 'py> Row<'r, 'py> {
                     }
                     result
                 } else {
-                    Err(crate::input::sink::fragment_error(py))
+                    Err(sink::fragment_error(py))
                 }
             } else {
                 let value =
@@ -1393,12 +1383,11 @@ impl<'r, 'py> Row<'r, 'py> {
         self.parameter_count(usize::from(expected))?;
         let mut sink =
             sqlaero_core::protocol::prepared::Parameters::new(0, expected, context.limit)
-                .map_err(|error| crate::input::sink::failure(py, error))?;
+                .map_err(|error| sink::failure(py, error))?;
         self.write_parameters_checked(types, context, budget, &mut sink, Some(template), |_| {
             Ok(false)
         })?;
-        sink.finish()
-            .map_err(|error| crate::input::sink::failure(py, error))
+        sink.finish().map_err(|error| sink::failure(py, error))
     }
 
     fn display_parameters(
@@ -1411,7 +1400,7 @@ impl<'r, 'py> Row<'r, 'py> {
         let py = self.value.py();
         let expected = self.parameter_count(template.slots())?;
         let mut sink = prepared_display::DisplaySink::new(template, expected, context.limit)
-            .map_err(|error| crate::input::sink::failure(py, error))?;
+            .map_err(|error| sink::failure(py, error))?;
         self.write_parameters_checked(
             types,
             &Context {
@@ -1423,9 +1412,7 @@ impl<'r, 'py> Row<'r, 'py> {
             Some(template),
             |_| Ok(false),
         )?;
-        let (output, splices) = sink
-            .finish()
-            .map_err(|error| crate::input::sink::failure(py, error))?;
+        let (output, splices) = sink.finish().map_err(|error| sink::failure(py, error))?;
         custom_escape::verify_splices(py, output, splices, context, budget)
     }
 
@@ -1771,7 +1758,7 @@ impl<'r, 'py> Row<'r, 'py> {
                         Shape::Scalar => (0, 0),
                         Shape::Vector { .. } if self.itemize => (index, 0),
                         Shape::Record { .. } if self.itemize => (0, index),
-                        _ => return Err(crate::input::sink::fragment_error(py)),
+                        _ => return Err(sink::fragment_error(py)),
                     };
                     visit.push_index(py, index)?;
                     visit.with_literal_none(py, index, |writer| {
@@ -1831,11 +1818,7 @@ impl<'r, 'py> Row<'r, 'py> {
                 }
             } else if let Some(sequence) = sequence.as_ref().filter(|_| !self.itemize) {
                 visit
-                    .row_sequence::<{ cfg!(any(Py_3_14, all(Py_3_13, not(Py_GIL_DISABLED)))) }>(
-                        sequence.sequence(),
-                        output,
-                        None,
-                    )
+                    .row_sequence(sequence.sequence(), output, None)
                     .map(|()| FragmentRole::Row)
             } else {
                 if TRACK_ROLE {
@@ -2042,7 +2025,7 @@ impl Visit<'_> {
         let context = self.context;
         let budget = self.budget;
         if TRACK_ROLE {
-            let mut output = crate::input::sink::RoleSink::new(output);
+            let mut output = sink::RoleSink::new(output);
             source.read_cell(
                 row,
                 column,
@@ -2172,10 +2155,7 @@ impl Visit<'_> {
                 value.cast::<pyo3::types::PyTuple>()?.clone(),
             ))
         } else {
-            match self
-                .types
-                .try_write(value, output, &self.context, Some(self.budget))
-            {
+            match scalar::try_write(self.types, value, output, &self.context, Some(self.budget)) {
                 Ok(true) if operand == Some(Role::Row) => {
                     let error = expression::requires_row(py);
                     self.failed_value(value, child, &error);
@@ -2237,7 +2217,7 @@ impl Visit<'_> {
         };
         if let Some(mut sequence) = sequence {
             self.allow_row(py, operand)?;
-            self.sequence::<false>(&mut sequence, output, child)
+            self.sequence(&mut sequence, output, child)
                 .map(|()| project(FragmentRole::Row))
         } else {
             self.native_or_unsupported(value, output, child, operand)
@@ -2257,7 +2237,7 @@ impl Visit<'_> {
                 self.native_integer_sequence(source, &integers, output, child)
             }
             Ok(RangeSource::Iterated(items)) => {
-                self.sequence::<false>(&mut Sequence::Iterator(items), output, child)
+                self.sequence(&mut Sequence::Iterator(items), output, child)
             }
             Err(error) => {
                 self.failed_value(source, child, &error);
@@ -2348,7 +2328,7 @@ impl Visit<'_> {
 
     // Keep the existing specialized list and tuple paths for both consumers.
     #[inline(always)]
-    fn sequence<const WHOLE_PARAMETER: bool>(
+    fn sequence(
         &mut self,
         sequence: &mut Sequence<'_>,
         output: &mut Vec<u8>,
@@ -2362,7 +2342,7 @@ impl Visit<'_> {
             output,
             child,
             |visit, output| match sequence {
-                Sequence::List(list) => visit.list_items::<WHOLE_PARAMETER>(list, output),
+                Sequence::List(list) => visit.list_items(list, output),
                 Sequence::Tuple(tuple) => visit.tuple_items(tuple, output),
                 Sequence::Iterator(items) => {
                     visit.sequence_items(py, items.length, output, |visit, index, output| {
@@ -2382,7 +2362,7 @@ impl Visit<'_> {
         )
     }
 
-    fn row_sequence<const WHOLE_PARAMETER: bool>(
+    fn row_sequence(
         &mut self,
         row: &RolloverSequence<'_>,
         output: &mut Vec<u8>,
@@ -2396,7 +2376,7 @@ impl Visit<'_> {
             output,
             child,
             |visit, output| match row {
-                RolloverSequence::List(list) => visit.list_items::<WHOLE_PARAMETER>(list, output),
+                RolloverSequence::List(list) => visit.list_items(list, output),
                 RolloverSequence::Tuple(tuple) => visit.tuple_items(tuple, output),
                 RolloverSequence::Iterator(_) => {
                     visit.sequence_items(py, row.len(), output, |visit, index, output| {
@@ -2436,67 +2416,12 @@ impl Visit<'_> {
         result
     }
 
-    fn list_items<const WHOLE_PARAMETER: bool>(
-        &mut self,
-        value: &Bound<'_, PyList>,
-        output: &mut Vec<u8>,
-    ) -> PyResult<()> {
-        #[cfg(any(Py_3_14, all(Py_3_13, not(Py_GIL_DISABLED))))]
-        if WHOLE_PARAMETER {
-            return self.whole_list_items::<false>(value, output);
-        }
-        #[cfg(any(
-            all(Py_3_13, not(Py_3_14), not(Py_GIL_DISABLED)),
-            all(Py_3_14, not(Py_3_15), Py_GIL_DISABLED)
-        ))]
-        if !value.is_exact_instance_of::<PyList>() {
-            return self.whole_list_items::<true>(value, output);
-        }
+    fn list_items(&mut self, value: &Bound<'_, PyList>, output: &mut Vec<u8>) -> PyResult<()> {
         self.sequence_items(value.py(), value.len(), output, |visit, index, output| {
             let item = value.get_item(index).inspect_err(|_| {
                 visit.path.push(index);
             })?;
             visit.value(&item, output, Some(index))
-        })
-    }
-
-    /// Read each live list slot with an owning reference. A shared subclass
-    /// traversal can return to the general getter on its first other value.
-    #[cfg(any(Py_3_14, all(Py_3_13, not(Py_GIL_DISABLED))))]
-    #[inline(never)]
-    fn whole_list_items<const FALL_BACK_ON_MISS: bool>(
-        &mut self,
-        value: &Bound<'_, PyList>,
-        output: &mut Vec<u8>,
-    ) -> PyResult<()> {
-        let py = value.py();
-        let mut compact = true;
-        self.sequence_items(py, value.len(), output, |visit, index, output| {
-            let item = if FALL_BACK_ON_MISS && !compact {
-                value.get_item(index).map(|item| (item, None))
-            } else {
-                integer::compact_list_item(value, index)
-            };
-            let (item, number) = item.inspect_err(|_| {
-                visit.path.push(index);
-            })?;
-            let Some(number) = number else {
-                compact = false;
-                return visit.value(&item, output, Some(index));
-            };
-            if let Err(error) = visit.checkpoint(py, 1) {
-                if visit.path.try_reserve(1).is_ok() {
-                    visit.path.push(index);
-                }
-                return Err(error);
-            }
-            sqlaero_core::bind::scalar::integer(output, number, visit.context.limit).map_err(
-                |wire| {
-                    let error = errors::wire(py, wire);
-                    visit.failed_value(&item, Some(index), &error);
-                    error
-                },
-            )
         })
     }
 
@@ -2829,16 +2754,14 @@ impl CellWriter for Visit<'_> {
         let py = value.py();
         let result = (|| {
             self.checkpoint(py, 1)?;
-            if self
-                .types
-                .try_write_native(value, sink, &self.context, Some(self.budget))?
+            if scalar::try_write_native(self.types, value, sink, &self.context, Some(self.budget))?
             {
                 return Ok(());
             }
             if self.structured(value, expression::Output::Parameter(sink), None)? {
                 if let Some(splices) = self.splices.take() {
                     sink.add_splices(splices)
-                        .map_err(|error| crate::input::sink::failure(py, error))?;
+                        .map_err(|error| sink::failure(py, error))?;
                 }
                 return Ok(());
             }
@@ -2861,10 +2784,10 @@ impl CellWriter for Visit<'_> {
                             .prepare(value, kind, Some(self.budget))?;
                     }
                 }
-                return Err(crate::input::sink::fragment_error(py));
+                return Err(sink::fragment_error(py));
             }
             if mysql_source(value, self.types, self.budget)?.is_some() {
-                return Err(crate::input::sink::fragment_error(py));
+                return Err(sink::fragment_error(py));
             }
             Err(crate::input::unsupported(value))
         })();
@@ -2922,14 +2845,4 @@ impl CellWriter for Visit<'_> {
 
 fn path_text(path: &[usize]) -> sqlaero_transcode::diagnostic::Indices<'_> {
     sqlaero_transcode::diagnostic::Indices::new("args", path)
-}
-pub(crate) fn template_error(py: Python<'_>, error: TemplateError) -> PyErr {
-    match error {
-        TemplateError::Wire(error) => errors::wire(py, error),
-        error => errors::client_format(
-            py,
-            ClientErrorCode::TemplateBinding,
-            format_args!("{error}"),
-        ),
-    }
 }

@@ -14,15 +14,15 @@ use sqlaero_core::error::ClientErrorCode;
 use sqlaero_transcode::value::ScalarRef;
 
 /// Native scalar facts and the three source-owned values with separate readers.
-pub(super) enum Source<'a, 'py> {
+pub(crate) enum Source<'a, 'py> {
     Native(ScalarRef<'a>),
     Decimal(&'a Bound<'py, PyAny>),
     StructTime(&'a Bound<'py, PyTuple>),
-    Json(&'a Bound<'py, super::json::Json>),
+    Json(&'a Bound<'py, super::json_wrapper::Json>),
 }
 
 /// Read extended scalars, acquiring optional local offsets only on request.
-pub(super) fn read<'a, 'py>(
+pub(crate) fn read<'a, 'py>(
     types: &ScalarTypes,
     value: &'a Bound<'py, PyAny>,
     need_local_offset: bool,
@@ -30,7 +30,7 @@ pub(super) fn read<'a, 'py>(
 ) -> PyResult<Option<Source<'a, 'py>>> {
     let py = value.py();
     // JSON is final. Probe its exact type without creating errors for other scalars.
-    if value.is_exact_instance_of::<super::json::Json>() {
+    if value.is_exact_instance_of::<super::json_wrapper::Json>() {
         return Ok(Some(Source::Json(value.cast_exact()?)));
     }
     // SAFETY: ScalarTypes::new initializes the C API while attached. The

@@ -88,7 +88,6 @@ pub(crate) struct Conversions {
 
 impl Conversions {
     /// Release a completed row's results before advancing to the next row.
-    #[cfg(all(Py_3_15, not(Py_GIL_DISABLED)))]
     pub(crate) fn finish_row(&mut self) {
         if self.values.capacity() != 0 {
             self.values = Vec::new();
@@ -212,21 +211,20 @@ pub(crate) fn write(
 ) -> PyResult<bool> {
     let py = source.py();
     let mut fragment = Vec::new();
-    super::text(
+    super::unicode::sql(
         source,
         &mut fragment,
         &Context {
             limit: context.limit.saturating_sub(output.len()),
             ..*context
         },
-        false,
-        Some(budget),
+        budget,
     )?;
     let mut compiler = Compiler::for_fragment(fragment, context);
     let verified = loop {
         let step = py
             .detach(|| compiler.advance())
-            .map_err(|error| crate::binding::template_error(py, error))?;
+            .map_err(|error| errors::template_error(py, error))?;
         super::check(py, budget)?;
         if let Some(verified) = step {
             break verified;
@@ -275,7 +273,7 @@ pub(crate) fn verify_splices(
     loop {
         let step = py
             .detach(|| compiler.advance())
-            .map_err(|error| crate::binding::template_error(py, error))?;
+            .map_err(|error| errors::template_error(py, error))?;
         super::check(py, budget)?;
         if let Some(verified) = step {
             return Ok(verified.into_source());

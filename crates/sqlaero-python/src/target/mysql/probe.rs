@@ -1,5 +1,6 @@
 //! Installed diagnostic access to the native single-scalar sink contract.
 
+use crate::input::ScalarTypes;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyString};
@@ -22,7 +23,7 @@ pub(crate) fn _encode_native_scalar<'py>(
 ) -> PyResult<Bound<'py, PyBytes>> {
     let py = module.py();
     let owner = module.getattr(PyString::from_bytes(py, b"_scalar_types")?)?;
-    let types = owner.extract::<PyRef<'_, super::ScalarTypes>>()?;
+    let types = owner.extract::<PyRef<'_, ScalarTypes>>()?;
     let encoding = sqlaero_core::charset::resolve(charset, None)
         .map_err(|error| crate::errors::builtin_message::<PyValueError>(py, error.to_string()))?;
     let context = Context {
@@ -33,7 +34,13 @@ pub(crate) fn _encode_native_scalar<'py>(
         limit,
     };
     let mut request = Vec::new();
-    types.write_native(data, &mut TextSink::new(&mut request), &context, None)?;
+    super::scalar::write_native(
+        &types,
+        data,
+        &mut TextSink::new(&mut request),
+        &context,
+        None,
+    )?;
     Ok(PyBytes::new(py, &request))
 }
 
@@ -51,7 +58,7 @@ pub(crate) fn _encode_native_rows<'py>(
 ) -> PyResult<Vec<Py<PyBytes>>> {
     let py = module.py();
     let owner = module.getattr(PyString::from_bytes(py, b"_scalar_types")?)?;
-    let types = owner.extract::<PyRef<'_, super::ScalarTypes>>()?;
+    let types = owner.extract::<PyRef<'_, ScalarTypes>>()?;
     let encoding = sqlaero_core::charset::resolve(charset, None)
         .map_err(|error| crate::errors::builtin_message::<PyValueError>(py, error.to_string()))?;
     let context = Context {
@@ -62,7 +69,7 @@ pub(crate) fn _encode_native_rows<'py>(
         limit: 67_108_864,
     };
     let budget = IoBudget::new(TimeoutKind::Operation, None, None, None);
-    let mut rows = crate::binding::Rows::new(data, many, itemize, &types, &budget)?;
+    let mut rows = super::binding::Rows::new(data, many, itemize, &types, &budget)?;
     let mut result = Vec::new();
     while let Some(row) = rows.next(&types, &budget)? {
         let mut encoded = Vec::new();
@@ -98,7 +105,7 @@ pub(crate) fn _plan_sql<'py>(
 ) -> PyResult<Vec<PlannedRequest>> {
     let py = module.py();
     let owner = module.getattr(PyString::from_bytes(py, b"_scalar_types")?)?;
-    let types = owner.extract::<PyRef<'_, super::ScalarTypes>>()?;
+    let types = owner.extract::<PyRef<'_, ScalarTypes>>()?;
     let mut context = Context {
         codec: Codec::new(
             sqlaero_core::charset::resolve(None, None)
@@ -123,12 +130,12 @@ pub(crate) fn _plan_sql<'py>(
         .transpose()?;
     let budget = IoBudget::new(TimeoutKind::Operation, None, None, None);
     let mode = if prepared {
-        crate::binding::PlanMode::PreparedDisplay
+        super::binding::PlanMode::PreparedDisplay
     } else {
-        crate::binding::PlanMode::Text
+        super::binding::PlanMode::Text
     };
     let mut planner =
-        crate::binding::Planner::new(sql, args.0.as_ref(), many, itemize, mode, &types, &budget)?;
+        super::binding::Planner::new(sql, args.0.as_ref(), many, itemize, mode, &types, &budget)?;
     let mut result = Vec::new();
     while let Some(request) = planner.next(py, &context, &budget)? {
         result
@@ -161,7 +168,7 @@ pub(crate) fn _escape_projection<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     let py = module.py();
     let owner = module.getattr(PyString::from_bytes(py, b"_scalar_types")?)?;
-    let types = owner.extract::<PyRef<'_, super::ScalarTypes>>()?;
+    let types = owner.extract::<PyRef<'_, ScalarTypes>>()?;
     let encoding = sqlaero_core::charset::resolve(charset, None)
         .map_err(|error| crate::errors::builtin_message::<PyValueError>(py, error.to_string()))?;
     let context = Context {
@@ -171,5 +178,5 @@ pub(crate) fn _escape_projection<'py>(
         utc_confirmed: true,
         limit: 1,
     };
-    crate::binding::escape(data, many, itemize, &types, &context)
+    super::binding::escape(data, many, itemize, &types, &context)
 }

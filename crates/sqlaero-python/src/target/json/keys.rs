@@ -22,33 +22,24 @@ pub(super) struct Key {
     pub(super) hash: u64,
 }
 
-#[cfg(all(Py_3_15, Py_GIL_DISABLED))]
 const INLINE_NAMES: usize = 4;
-#[cfg(all(Py_3_15, Py_GIL_DISABLED))]
 type InlineNames = SmallVec<[Key; INLINE_NAMES]>;
 type EqualHash = SmallVec<[String; 1]>;
 
 /// Small objects keep normalized names in place. The indexed path retains
 /// one lookup per key for larger objects.
 pub(super) enum Names {
-    #[cfg(all(Py_3_15, Py_GIL_DISABLED))]
     Inline(InlineNames),
     Indexed(HashMap<u64, EqualHash>),
 }
 
 pub(super) enum Slot<'a> {
-    #[cfg(all(Py_3_15, Py_GIL_DISABLED))]
     Inline(&'a mut InlineNames),
     Indexed(Entry<'a, u64, EqualHash>),
 }
 
 impl Names {
     pub(super) fn new(length: usize) -> Self {
-        // Other supported runtimes retain the indexed representation.
-        #[cfg(not(all(Py_3_15, Py_GIL_DISABLED)))]
-        let _ = length;
-
-        #[cfg(all(Py_3_15, Py_GIL_DISABLED))]
         if length <= INLINE_NAMES {
             return Self::Inline(SmallVec::new());
         }
@@ -58,7 +49,6 @@ impl Names {
 
     pub(super) fn slot(&mut self, py: Python<'_>, hash: u64) -> PyResult<Slot<'_>> {
         match self {
-            #[cfg(all(Py_3_15, Py_GIL_DISABLED))]
             Self::Inline(names) => Ok(Slot::Inline(names)),
             Self::Indexed(names) => {
                 names.try_reserve(1).map_err(|_| errors::memory_error(py))?;
@@ -76,7 +66,6 @@ impl Slot<'_> {
         budget: Option<&dyn Checkpoint>,
     ) -> PyResult<bool> {
         match self {
-            #[cfg(all(Py_3_15, Py_GIL_DISABLED))]
             Self::Inline(names) => {
                 for name in names.iter().filter(|name| name.hash == key.hash) {
                     if same(py, &name.value, &key.value, budget)? {
@@ -98,7 +87,6 @@ impl Slot<'_> {
 
     pub(super) fn keep(self, py: Python<'_>, key: Key) -> PyResult<()> {
         match self {
-            #[cfg(all(Py_3_15, Py_GIL_DISABLED))]
             Self::Inline(names) => {
                 // The object traversal retains the selected length. Every
                 // earlier key occupies at most one inline slot.

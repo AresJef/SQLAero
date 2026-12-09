@@ -5,6 +5,7 @@ use num_bigint::BigInt;
 use pyo3::exceptions::{PyException, PyRuntimeError, PyTypeError, PyWarning};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyInt, PyString, PyTuple, PyType};
+use sqlaero_core::bind::template::TemplateError;
 use sqlaero_core::error::{ClientErrorCode, ExceptionClass};
 use sqlaero_core::protocol::framing::WireError;
 use std::ffi::CStr;
@@ -12,6 +13,17 @@ use std::sync::Mutex;
 
 mod diagnostics;
 pub(crate) use diagnostics::ErrorInfo;
+
+pub(crate) fn template_error(py: Python<'_>, error: TemplateError) -> PyErr {
+    match error {
+        TemplateError::Wire(error) => wire(py, error),
+        error => client_format(
+            py,
+            ClientErrorCode::TemplateBinding,
+            format_args!("{error}"),
+        ),
+    }
+}
 
 /// Read a named Python attribute without an infallible temporary name object.
 pub(crate) fn attribute<'py>(

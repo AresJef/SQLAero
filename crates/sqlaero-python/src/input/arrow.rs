@@ -40,7 +40,7 @@ pub(super) use native::ArrayRef;
 use native::Record as StructArray;
 mod offset;
 mod projection;
-pub(super) use projection::SignedSlice;
+pub(crate) use projection::SignedSlice;
 mod schema;
 use projection::consume as consume_value;
 use schema::{Field, View as TypeView};
@@ -1630,7 +1630,7 @@ fn byte_codec_error(
         // validation or Python UTF-8-cache conversion is needed.
         let text = unsafe { std::str::from_utf8_unchecked(&owned) };
         let original = super::unicode::from_utf8(py, text, budget)?;
-        Ok(super::codec_error(
+        Ok(super::unicode::codec_error(
             &original,
             text,
             encoding,

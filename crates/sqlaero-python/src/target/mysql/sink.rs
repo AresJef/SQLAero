@@ -1,15 +1,15 @@
 //! MySQL scalar diagnostics and Python-only routing around native consumers.
 
-use super::cell::Mysql;
-use super::control::Checkpoint;
-use super::scalar_error;
-use super::source::{CellWriter, PreparedSource, Shape};
+use super::cell::{CellWriter, FragmentRole, Mysql};
 use crate::errors;
+use crate::input::{
+    control::Checkpoint,
+    source::{PreparedSource, Shape},
+};
 use pyo3::prelude::*;
 use sqlaero_core::bind::Context;
 use sqlaero_core::bind::template::SpliceBoundary;
 use sqlaero_core::bind::value::{TextSink, ValueError};
-use sqlaero_core::charset::codec::CodecError;
 use sqlaero_core::protocol::framing::WireError;
 use sqlaero_transcode::value::{Consumer, ScalarRef};
 
@@ -176,46 +176,27 @@ pub(crate) fn emit(
         .map_err(|error| failure(py, error))
 }
 
-pub(crate) fn failure(py: Python<'_>, error: ValueError) -> PyErr {
-    match error {
-        ValueError::UtcRequired => errors::client(
-            py,
-            sqlaero_core::error::ClientErrorCode::SessionState,
-            error.to_string(),
-        ),
-        ValueError::Scalar(error) => scalar_error(py, error),
-        ValueError::Calendar(error) => errors::builtin_format::<pyo3::exceptions::PyValueError>(
-            py,
-            format_args!("invalid calendar components with UTC offset: {error}"),
-        ),
-        ValueError::Wire(error) | ValueError::Encoding(CodecError::Wire(error)) => {
-            errors::wire(py, error)
-        }
-        ValueError::Encoding(error) => {
-            errors::builtin_message::<pyo3::exceptions::PyValueError>(py, error.to_string())
-        }
-    }
-}
+pub(super) use crate::input::cell::mysql_failure as failure;
 
 /// Observe only explicit writer operations, never parse escaped SQL bytes.
 /// This destination is instantiated solely for a whole-row layout proof;
 /// ordinary text and native parameter hot paths keep their static sinks.
 pub(crate) struct RoleSink<'a> {
     output: &'a mut Vec<u8>,
-    role: Option<super::source::FragmentRole>,
+    role: Option<FragmentRole>,
 }
 impl<'a> RoleSink<'a> {
     pub(crate) fn new(output: &'a mut Vec<u8>) -> Self {
         Self { output, role: None }
     }
-    pub(crate) fn role(&self) -> super::source::FragmentRole {
-        self.role.unwrap_or(super::source::FragmentRole::Scalar)
+    pub(crate) fn role(&self) -> FragmentRole {
+        self.role.unwrap_or(FragmentRole::Scalar)
     }
-    fn observe(&mut self, role: super::source::FragmentRole) {
+    fn observe(&mut self, role: FragmentRole) {
         self.role.get_or_insert(role);
     }
     fn scalar(&mut self) {
-        self.observe(super::source::FragmentRole::Scalar);
+        self.observe(FragmentRole::Scalar);
     }
 }
 impl MysqlSink for RoleSink<'_> {

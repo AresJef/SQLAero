@@ -2,7 +2,6 @@
 
 use super::cell::ProviderSink;
 use super::control::Checkpoint;
-use super::sink::ParameterSink;
 use pyo3::prelude::*;
 pub(crate) use sqlaero_transcode::structure::Shape;
 
@@ -55,14 +54,6 @@ pub(crate) fn prepare<'py>(
         return Ok(Some(super::boxed(value.py(), source)?));
     }
     Ok(None)
-}
-
-/// The writer's structural role, independent of literal bytes or Python type.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FragmentRole {
-    Scalar,
-    Row,
-    Standalone,
 }
 
 /// One actual child, not a normalized Python scalar or an encoded answer.
@@ -133,69 +124,6 @@ impl<'py> PreparedSource<'py> for Selected<'_, 'py> {
         self.parent
             .consume_child(self.index, row, column, target, budget)
     }
-}
-
-/// Reuse the production visitor for Python leaves and native nesting facts.
-/// Implementations live at the attached Python boundary, never in the core.
-pub(crate) trait CellWriter {
-    /// Reuse target-formatted native text within one operation. Validators
-    /// decline it so source checks cannot be bypassed by a successful cache.
-    fn referenced_text(
-        &mut self,
-        _py: Python<'_>,
-        _reference: super::cell::TextReference<'_>,
-        _output: &mut Vec<u8>,
-        _budget: &dyn crate::input::control::Checkpoint,
-    ) -> PyResult<bool> {
-        Ok(false)
-    }
-
-    /// Consume an already prepared native projection, without recognizing a
-    /// Python class again or treating its retained owner as a new input cycle.
-    fn source(
-        &mut self,
-        source: &mut dyn PreparedSource<'_>,
-        output: &mut Vec<u8>,
-    ) -> PyResult<FragmentRole>;
-
-    /// Write a Python leaf or nested value without an intermediate SQL object.
-    fn python(
-        &mut self,
-        value: &Bound<'_, PyAny>,
-        output: &mut Vec<u8>,
-        child: Option<usize>,
-    ) -> PyResult<()>;
-
-    /// Return the structural role from the same actual value traversal.
-    fn python_role(
-        &mut self,
-        value: &Bound<'_, PyAny>,
-        output: &mut Vec<u8>,
-        child: Option<usize>,
-    ) -> PyResult<FragmentRole>;
-
-    /// Read the same Python leaf into one immediate native scalar sink.
-    fn native_python(
-        &mut self,
-        value: &Bound<'_, PyAny>,
-        sink: &mut dyn ParameterSink,
-        child: Option<usize>,
-    ) -> PyResult<()>;
-
-    /// Account for a native nested sequence under the common depth limit.
-    fn enter_native(&mut self, py: Python<'_>) -> PyResult<()>;
-
-    /// Leave a successfully entered native sequence.
-    fn leave_native(&mut self);
-
-    /// Retain an element or field position without formatting a diagnostic.
-    fn push_index(&mut self, py: Python<'_>, index: usize) -> PyResult<()>;
-
-    /// Restore the parent position after successful child processing.
-    fn pop_index(&mut self);
-
-    /// Charge actual work to the existing signal and operation deadline checks.
-    fn checkpoint(&mut self, py: Python<'_>, work: usize) -> PyResult<()>;
 }
 
 /// Own preparation and traversal of one provider, not a materialized value tree.

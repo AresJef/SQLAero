@@ -1,13 +1,13 @@
 //! Thin public Cursor over one native incremental request and buffered Reader.
 
 use crate::{
-    binding,
     config::{self, Argument},
     connection::{CommandRole, Connection},
     errors,
     input::{self, ScalarTypes},
     metadata, output,
     reader::Reader,
+    target::mysql::binding,
 };
 use num_bigint::BigUint;
 use pyo3::exceptions::PyStopIteration;

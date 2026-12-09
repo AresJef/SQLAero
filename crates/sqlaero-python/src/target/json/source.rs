@@ -151,8 +151,8 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> ProviderSink
         match child {
             Some(index) => self
                 .state
-                .value_at::<false>(value, &self.path.child(Coordinate::Index(index))),
-            None => self.state.value_at::<false>(value, self.path),
+                .value_at(value, &self.path.child(Coordinate::Index(index))),
+            None => self.state.value_at(value, self.path),
         }
     }
     fn text(&mut self, value: &Bound<'_, PyString>, budget: &dyn Checkpoint) -> PyResult<()> {
