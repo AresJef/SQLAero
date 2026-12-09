@@ -27,7 +27,8 @@ fn all_single_bytes_match_the_escape_sets() {
 
 #[test]
 fn scans_report_the_first_escape_at_its_byte_offset() {
-    let scanners: [(fn(&[u8]) -> TextScan, &str); 3] = [
+    type Scanner = fn(&[u8]) -> TextScan;
+    let scanners: [(Scanner, &str); 3] = [
         (scan_json_text, "\""),
         (|bytes| scan_mysql_text(bytes, false), "\\"),
         (|bytes| scan_mysql_text(bytes, true), "'"),

@@ -23,7 +23,9 @@ def test_omitted_arguments_keep_original_template_and_empty_source_range() -> No
 
 @pytest.mark.parametrize("prepared", [False, True])
 @pytest.mark.parametrize("bound", [False, True])
-@pytest.mark.parametrize("prefix", ["a" * 65527, "😀" + "a" * 285000])
+@pytest.mark.parametrize(
+    "prefix", ["a" * 65527, "😀" + "a" * 285000], ids=["ucs2-window", "ucs4-window"],
+)
 def test_sql_source_preserves_surrogate_runs_across_read_windows(
     prepared: bool, bound: bool, prefix: str,
 ) -> None:
