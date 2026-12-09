@@ -10,10 +10,15 @@ scripts:
     set -eu
     mkdir -p .local
 
+    for d in /opt/homebrew/opt/rustup/bin "$HOME/.cargo/bin" /opt/homebrew/bin; do
+      case ":$PATH:" in
+        *":$d:"*) ;;
+        *) [ -d "$d" ] && PATH="$d:$PATH" ;;
+      esac
+    done
+    export PATH
+
     if [ -n "${ORCA_ROOT_PATH:-}" ] && [ "$ORCA_ROOT_PATH" != "$PWD" ]; then
-      if [ -d "$ORCA_ROOT_PATH/.runtime" ] && [ ! -e .runtime ]; then
-        ln -s "$ORCA_ROOT_PATH/.runtime" .runtime
-      fi
       if [ -d "$ORCA_ROOT_PATH/dist" ] && [ ! -e dist ]; then
         ln -s "$ORCA_ROOT_PATH/dist" dist
       fi
@@ -43,11 +48,9 @@ scripts:
       fi
     fi
 
-    if [ -f .runtime/env.sh ]; then
-      # shellcheck disable=SC1091
-      . ./.runtime/env.sh
+    if command -v rustc >/dev/null 2>&1; then
       rustc --version
-      if [ -x .venv/bin/python ]; then
-        .venv/bin/python --version
-      fi
+    fi
+    if [ -x .venv/bin/python ]; then
+      .venv/bin/python --version
     fi

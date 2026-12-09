@@ -4,7 +4,7 @@ SQLAero 是 Python 同步 MySQL 客户端（Rust 原生核心 + PyO3 / C shim �
 
 ## 本机开发入口
 
-本机运行 `source .runtime/env.sh` 启用锁定 Rust（`1.99.1` / edition `2024`）与 `.venv`；新检出或独立 worktree 按 [README 构建说明](README.md#build-from-source) 建隔离环境。稳态离线基线包见 [LOCAL.json](dist/local-development/LOCAL.json)（同版本号按构建号与 SHA-256 区分）。改 Python 或 Rust 源码后须重编安装再验证：日常快编用 `maturin develop --release --locked -m crates/sqlaero-python/Cargo.toml` 时须知其会覆写当前环境并在 `python/sqlaero/` 落地 `.so`（切回验包或恢复基线前须清掉该 `.so`）；正式验收、验包与比对 `LOCAL.json` 时，统一用 `maturin build --release --locked` 打 wheel 装入 `.local/` 隔离环境，并以 `python -I -B` 核对 `sqlaero._sqlaero.__file__` 与 SHA-256（勿设 `PYTHONPATH=python`）。
+本机直接使用全局 `rustup`（由 [rust-toolchain.toml](rust-toolchain.toml) 自动锁定 Rust `1.99.1` / edition `2024`）、Node 与 `source .venv/bin/activate`；新检出按 [README 构建说明](README.md#build-from-source) 建环境，Orca 新建 worktree 由 [orca.yaml](orca.yaml) 自动准备隔离 `.venv`。稳态离线基线包见 [LOCAL.json](dist/local-development/LOCAL.json)（同版本号按构建号与 SHA-256 区分）。改 Python 或 Rust 源码后须重编安装再验证：日常快编用 `maturin develop --release --locked -m crates/sqlaero-python/Cargo.toml` 时须知其会覆写当前环境并在 `python/sqlaero/` 落地 `.so`（切回验包或恢复基线前须清掉该 `.so`）；正式验收、验包与比对 `LOCAL.json` 时，统一用 `maturin build --release --locked` 打 wheel 装入 `.local/` 隔离环境，并以 `python -I -B` 核对 `sqlaero._sqlaero.__file__` 与 SHA-256（勿设 `PYTHONPATH=python`）。
 
 | 路径 | 职责与边界 |
 |---|---|

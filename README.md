@@ -432,10 +432,11 @@ Use these paths in a Git checkout:
   where available.
 
 On the local development checkout, `AGENTS.md` points to the active
-specifications, development rules, and validation gates. Source
-`.runtime/env.sh` from the checkout root to enter the selected Python
-environment. `dist/local-development/LOCAL.json` records the selected build and
-artifact hashes. These entries are specific to the local checkout. Use
+specifications, development rules, and validation gates. Activate `.venv` from
+the checkout root (with `rustup` selecting the toolchain in
+`rust-toolchain.toml`); Orca worktrees bootstrap via `orca.yaml`.
+`dist/local-development/LOCAL.json` records the selected build and artifact
+hashes. These entries are specific to the local checkout. Use
 [Build from source](#build-from-source) to set up a fresh checkout.
 
 ### Historical measurements
