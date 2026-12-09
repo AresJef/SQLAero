@@ -4,6 +4,7 @@
 //! must finish using each borrowed fact before the call returns. Keeping bytes
 //! for a later call requires an independently owned destination.
 
+use crate::structure::DictionaryId;
 use crate::temporal::{Clock, Date, TimeKind, TimeUnit};
 use num_bigint::BigInt;
 
@@ -104,7 +105,179 @@ pub enum ScalarRef<'a> {
     },
 }
 
-/// Immediate consumption of a scalar or bounded fragments of one value.
+/// Borrowed source validity, where a true value or set bit marks a present value.
+#[derive(Debug, Clone, Copy)]
+pub enum Validity<'a> {
+    /// One boolean per source value.
+    Bools(&'a [bool]),
+    /// Packed LSB-first bits and the bit offset of the first source value.
+    Bitmap(&'a [u8], usize),
+}
+
+impl Validity<'_> {
+    /// Report whether the indexed source value is present.
+    /// An index outside the borrowed storage returns false.
+    pub fn is_valid(self, index: usize) -> bool {
+        match self {
+            Self::Bools(values) => values.get(index).copied().unwrap_or(false),
+            Self::Bitmap(bytes, offset) => offset.checked_add(index).is_some_and(|bit| {
+                bytes
+                    .get(bit / 8)
+                    .is_some_and(|byte| byte & (1 << (bit % 8)) != 0)
+            }),
+        }
+    }
+
+    /// Check that the first `len` positions are backed by the borrowed storage.
+    /// An empty bitmap window may start at the end of the storage.
+    pub fn covers(self, len: usize) -> bool {
+        match self {
+            Self::Bools(values) => len <= values.len(),
+            Self::Bitmap(bytes, offset) => match len.checked_sub(1) {
+                Some(last) => offset
+                    .checked_add(last)
+                    .is_some_and(|bit| bit / 8 < bytes.len()),
+                None => offset.div_ceil(8) <= bytes.len(),
+            },
+        }
+    }
+}
+
+/// A checked arithmetic progression whose values all fit in `i64`.
+#[derive(Debug, Clone, Copy)]
+pub struct ChunkRange {
+    start: i64,
+    step: i64,
+    len: usize,
+}
+
+impl ChunkRange {
+    /// Return the original start, step and length for a whole-block consumer.
+    pub fn parts(self) -> (i64, i64, usize) {
+        (self.start, self.step, self.len)
+    }
+}
+
+/// Borrowed native values paired with validity covering the entire slice.
+#[derive(Debug, Clone, Copy)]
+pub struct MaskedSlice<'a, T> {
+    values: &'a [T],
+    validity: Validity<'a>,
+}
+
+impl<'a, T> MaskedSlice<'a, T> {
+    /// Borrow the values and their validity for a whole-block consumer.
+    pub fn parts(&self) -> (&'a [T], Validity<'a>) {
+        (self.values, self.validity)
+    }
+
+    fn new(values: &'a [T], validity: Validity<'a>) -> Option<Self> {
+        validity
+            .covers(values.len())
+            .then_some(Self { values, validity })
+    }
+
+    fn value(&self, index: usize) -> Option<T>
+    where
+        T: Copy,
+    {
+        self.validity.is_valid(index).then(|| self.values[index])
+    }
+}
+
+/// One bounded block of native values in source order.
+/// Construct ranges and masked blocks with the checked constructors.
+#[derive(Debug, Clone, Copy)]
+pub enum ChunkRef<'a> {
+    /// Signed native-width integers.
+    I64(&'a [i64]),
+    /// Unsigned native-width integers.
+    U64(&'a [u64]),
+    /// Original binary64 values.
+    F64(&'a [f64]),
+    /// Native boolean values.
+    Bool(&'a [bool]),
+    /// An arithmetic progression in which every element fits in `i64`.
+    Range(ChunkRange),
+    /// Signed integers paired with their source validity.
+    MaskedI64(MaskedSlice<'a, i64>),
+    /// Unsigned integers paired with their source validity.
+    MaskedU64(MaskedSlice<'a, u64>),
+    /// Binary64 values paired with their source validity.
+    MaskedF64(MaskedSlice<'a, f64>),
+}
+
+impl<'a> ChunkRef<'a> {
+    /// Construct a range, returning `None` if its last value is outside `i64`.
+    pub fn range(start: i64, step: i64, len: usize) -> Option<Self> {
+        if let Some(last) = len.checked_sub(1) {
+            i64::try_from(range_value(start, step, last)).ok()?;
+        }
+        Some(Self::Range(ChunkRange { start, step, len }))
+    }
+
+    /// Borrow signed values, returning `None` if validity does not cover them.
+    pub fn masked_i64(values: &'a [i64], validity: Validity<'a>) -> Option<Self> {
+        MaskedSlice::new(values, validity).map(Self::MaskedI64)
+    }
+
+    /// Borrow unsigned values, returning `None` if validity does not cover them.
+    pub fn masked_u64(values: &'a [u64], validity: Validity<'a>) -> Option<Self> {
+        MaskedSlice::new(values, validity).map(Self::MaskedU64)
+    }
+
+    /// Borrow binary64 values, returning `None` if validity does not cover them.
+    pub fn masked_f64(values: &'a [f64], validity: Validity<'a>) -> Option<Self> {
+        MaskedSlice::new(values, validity).map(Self::MaskedF64)
+    }
+
+    /// Return the number of logical values, including masked positions.
+    pub fn len(self) -> usize {
+        match self {
+            Self::I64(values) => values.len(),
+            Self::U64(values) => values.len(),
+            Self::F64(values) => values.len(),
+            Self::Bool(values) => values.len(),
+            Self::Range(range) => range.len,
+            Self::MaskedI64(slice) => slice.values.len(),
+            Self::MaskedU64(slice) => slice.values.len(),
+            Self::MaskedF64(slice) => slice.values.len(),
+        }
+    }
+
+    /// Report whether this block contains zero logical values.
+    pub fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
+    /// Visit each logical value in order, yielding null without reading a masked payload.
+    pub fn iter(self) -> impl ExactSizeIterator<Item = ScalarRef<'a>> {
+        (0..self.len()).map(move |index| match self {
+            Self::I64(values) => ScalarRef::Signed(values[index]),
+            Self::U64(values) => ScalarRef::Unsigned(values[index]),
+            Self::F64(values) => ScalarRef::Float(values[index]),
+            Self::Bool(values) => ScalarRef::Boolean(values[index]),
+            Self::Range(range) => {
+                // The constructor checks the endpoint, and the progression is monotonic.
+                ScalarRef::Signed(range_value(range.start, range.step, index) as i64)
+            }
+            Self::MaskedI64(slice) => slice
+                .value(index)
+                .map_or(ScalarRef::Null, ScalarRef::Signed),
+            Self::MaskedU64(slice) => slice
+                .value(index)
+                .map_or(ScalarRef::Null, ScalarRef::Unsigned),
+            Self::MaskedF64(slice) => slice.value(index).map_or(ScalarRef::Null, ScalarRef::Float),
+        })
+    }
+}
+
+fn range_value(start: i64, step: i64, index: usize) -> i128 {
+    // Even the sum of an i64 and an i64 times a u64 fits in i128.
+    i128::from(start) + i128::from(step) * index as i128
+}
+
+/// Immediate consumption of scalars, bounded native blocks or fragments of one value.
 /// Concrete targets choose their own context and actual error type.
 pub trait Consumer {
     /// Prepared target policy, independent of source recognition.
@@ -116,6 +289,51 @@ pub trait Consumer {
     /// # Errors
     /// Returns the target's actual policy, encoding or capacity failure.
     fn write(&mut self, value: ScalarRef<'_>, context: &Self::Context) -> Result<(), Self::Error>;
+
+    /// Consume a native block in source order using scalar semantics by default.
+    ///
+    /// # Errors
+    /// Returns the first target failure and leaves any earlier successful writes in place.
+    fn write_chunk(
+        &mut self,
+        chunk: ChunkRef<'_>,
+        context: &Self::Context,
+    ) -> Result<(), Self::Error> {
+        for value in chunk.iter() {
+            self.write(value, context)?;
+        }
+        Ok(())
+    }
+
+    /// Try to write a previously cached dictionary entry without acquiring its text.
+    /// `Ok(true)` means the value was consumed; `Ok(false)` leaves the output unchanged.
+    /// An override may reuse an entry only under the applicable target context.
+    ///
+    /// # Errors
+    /// Returns the actual target failure while writing a cache hit.
+    fn write_dict_cached(
+        &mut self,
+        _dict: DictionaryId,
+        _index: usize,
+        _context: &Self::Context,
+    ) -> Result<bool, Self::Error> {
+        Ok(false)
+    }
+
+    /// Write the resolved text of a dictionary entry after a cache miss.
+    /// An override can retain its own representation under this identity and context.
+    ///
+    /// # Errors
+    /// Returns the actual target failure while writing the text.
+    fn write_dict_text(
+        &mut self,
+        _dict: DictionaryId,
+        _index: usize,
+        text: &str,
+        context: &Self::Context,
+    ) -> Result<(), Self::Error> {
+        self.write(ScalarRef::Text(text), context)
+    }
 
     /// Select decimal notation/policy and begin one value. None means that the
     /// target completely consumed a nonfinite fact (for example as null).

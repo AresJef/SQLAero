@@ -9,6 +9,8 @@ pub mod diagnostic;
 pub mod identifier;
 pub mod integer;
 pub mod number;
+pub mod scan;
+pub mod stack;
 pub mod structure;
 pub mod temporal;
 pub mod utf8;
