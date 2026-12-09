@@ -1,9 +1,9 @@
-/.runtime/
+/.runtime
 /.local/
 /.venv/
 /.build-cache/
 /target/
-/dist/
+/dist
 /evidence/
 /experimental/
 /reference/

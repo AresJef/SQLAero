@@ -1,0 +1,53 @@
+setupAgentStartupPolicy: wait-for-setup
+
+defaultTabs:
+  - title: Agent
+  - title: Git status
+    command: git status --short --branch
+
+scripts:
+  setup: |
+    set -eu
+    mkdir -p .local
+
+    if [ -n "${ORCA_ROOT_PATH:-}" ] && [ "$ORCA_ROOT_PATH" != "$PWD" ]; then
+      if [ -d "$ORCA_ROOT_PATH/.runtime" ] && [ ! -e .runtime ]; then
+        ln -s "$ORCA_ROOT_PATH/.runtime" .runtime
+      fi
+      if [ -d "$ORCA_ROOT_PATH/dist" ] && [ ! -e dist ]; then
+        ln -s "$ORCA_ROOT_PATH/dist" dist
+      fi
+
+      if [ ! -e .venv ] && [ -d "$ORCA_ROOT_PATH/.venv" ]; then
+        if [ "$(uname -s)" = "Darwin" ] && cp -cR "$ORCA_ROOT_PATH/.venv" .venv 2>/dev/null; then
+          python3 - "$ORCA_ROOT_PATH/.venv" "$PWD/.venv" <<'PY'
+    import pathlib, sys
+
+    old_prefix, new_prefix = sys.argv[1].encode("utf-8"), sys.argv[2].encode("utf-8")
+    venv = pathlib.Path(sys.argv[2])
+    candidates = [venv / "pyvenv.cfg"]
+    candidates.extend((venv / "bin").iterdir())
+    candidates.extend(venv.glob("lib/python*/site-packages/*.pth"))
+
+    for path in candidates:
+        if path.is_symlink() or not path.is_file():
+            continue
+        data = path.read_bytes()
+        if b"\x00" in data or old_prefix not in data:
+            continue
+        path.write_bytes(data.replace(old_prefix, new_prefix))
+    PY
+        else
+          echo "[orca setup] Notice: skipped cloning .venv; create one per README.md#build-from-source."
+        fi
+      fi
+    fi
+
+    if [ -f .runtime/env.sh ]; then
+      # shellcheck disable=SC1091
+      . ./.runtime/env.sh
+      rustc --version
+      if [ -x .venv/bin/python ]; then
+        .venv/bin/python --version
+      fi
+    fi
