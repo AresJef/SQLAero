@@ -62,6 +62,28 @@ def test_json_list_uses_live_slots_after_writing_compact_integers() -> None:
     assert "while serializing JSON at data[2]" in "\n".join(caught.value.__notes__)
 
 
+@pytest.mark.parametrize("view", [False, True])
+def test_dictionary_length_change_during_the_final_value_is_detected(view: bool) -> None:
+    from datetime import datetime, timedelta, tzinfo
+
+    source: dict[str, object] = {}
+
+    class AddingZone(tzinfo):
+        def utcoffset(self, dt: datetime | None) -> timedelta:
+            source["added"] = 7
+            return timedelta(0)
+
+    source["stamp"] = datetime(2024, 1, 1, tzinfo=AddingZone())
+    value = source.items() if view else source
+    with pytest.raises(RuntimeError, match="input container changed length during escape"):
+        json_dumps(value)
+
+    del source["added"]
+    with pytest.raises(RuntimeError, match="input container changed length during escape") as caught:
+        _sqlaero._bind_sql("SELECT %s", (value,))
+    assert "while binding args[0][1]; current request was not sent" in caught.value.__notes__
+
+
 @pytest.mark.parametrize("digits", [21, 65, 66, 1000, 6000])
 @pytest.mark.parametrize("negative", [False, True])
 def test_json_integer_precision_has_no_sql_or_python_string_limit(digits: int, negative: bool) -> None:

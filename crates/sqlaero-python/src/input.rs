@@ -20,6 +20,7 @@ pub(crate) mod control;
 pub(crate) mod custom_escape;
 mod decimal;
 mod diagnostic;
+pub(crate) mod dict;
 mod identifier;
 pub(crate) mod integer;
 pub(crate) mod json;
@@ -31,6 +32,7 @@ pub(crate) mod polars;
 pub(crate) mod primitive;
 pub(crate) mod probe;
 mod record;
+pub(crate) mod rollover;
 mod scalar_source;
 pub(crate) mod sequence;
 pub(crate) mod source;
@@ -107,7 +109,8 @@ pub(crate) struct ScalarTypes {
     time_offset: Py<PyAny>,
     struct_time: Py<PyType>,
     struct_time_offset_name: Py<PyString>,
-    sequences: sequence::Types,
+    pub(crate) sequences: sequence::Types,
+    pub(crate) dicts: dict::DictTypes,
     uuid: std::sync::OnceLock<identifier::UuidType>,
     enum_type: std::sync::OnceLock<Py<PyType>>,
     numpy: std::sync::OnceLock<numpy::NumpyTypes>,
@@ -196,6 +199,7 @@ impl ScalarTypes {
         Ok(Self {
             decimal: decimal_api,
             sequences: sequence::Types::new(py)?,
+            dicts: dict::DictTypes::new(py)?,
             uuid: std::sync::OnceLock::new(),
             enum_type: std::sync::OnceLock::new(),
             utc: utc.unbind(),

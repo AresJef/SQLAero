@@ -3,19 +3,19 @@
 use crate::errors;
 use crate::input::control::Checkpoint;
 use crate::input::custom_escape::{self, Conversions};
+use crate::input::dict;
 #[cfg(any(Py_3_14, all(Py_3_13, not(Py_GIL_DISABLED))))]
 use crate::input::integer;
 #[cfg(not(Py_GIL_DISABLED))]
 use crate::input::numpy::half_to_f64;
 use crate::input::numpy::{Masked64Reader, NativeTextVector, VectorReader};
-use crate::input::sequence::{IterSequence, NativeIntegers, RangeSource, Sequence};
+use crate::input::rollover::RolloverSequence;
+use crate::input::sequence::{self, Forward, Kind, NativeIntegers, RangeSource, Sequence};
 use crate::input::sink::ParameterSink;
 use crate::input::source::{self, CellWriter, FragmentRole, PreparedSource, Shape};
 use crate::input::{ScalarTypes, check, is_sql_structure};
 use pyo3::prelude::*;
-#[cfg(any(Py_3_14, all(Py_3_13, not(Py_GIL_DISABLED))))]
-use pyo3::types::PyList;
-use pyo3::types::{PyString, PyTuple};
+use pyo3::types::{PyList, PyString, PyTuple};
 use smallvec::{SmallVec, smallvec};
 use sqlaero_core::bind::{
     Context,
@@ -740,7 +740,9 @@ fn project_range<'py>(
         }
         RangeSource::Iterated(sequence) => Row {
             value: source.clone(),
-            input: RowInput::Sequence(SequenceRef::Owned(sequence)),
+            input: RowInput::Sequence(SequenceRef::Owned(RolloverSequence::from_forward(
+                sequence, false,
+            )?)),
             outer: None,
             path: SmallVec::new(),
             itemize: true,
@@ -783,8 +785,8 @@ impl ProjectionScratch {
 /// providers retain their own current chunk; neither path materializes a batch.
 pub(crate) struct Rows<'py> {
     root: Bound<'py, PyAny>,
-    outer: Option<Sequence<'py>>,
-    single: Option<Sequence<'py>>,
+    outer: Option<RolloverSequence<'py>>,
+    single: Option<RolloverSequence<'py>>,
     native: Option<Box<dyn PreparedSource<'py> + 'py>>,
     dictionary: Option<Box<dictionary::Cache>>,
     structured_root: bool,
@@ -836,7 +838,7 @@ impl<'py> Rows<'py> {
         types: &ScalarTypes,
         budget: &dyn Checkpoint,
     ) -> PyResult<Self> {
-        let sequence = Sequence::from(root, types, &[], Some(budget))?;
+        let sequence = RolloverSequence::from(root, types, &[], Some(budget))?;
         // A single SQL structure is already a scalar binding. Its original
         // owner still goes to the visitor for role checks and conversion.
         let structured_root = !many && sequence.is_none() && is_sql_structure(root);
@@ -964,7 +966,7 @@ impl<'py> Rows<'py> {
             if self.outer.is_none() {
                 self.single.as_ref().map(SequenceRef::Borrowed)
             } else {
-                Sequence::from(&value, types, &[], Some(budget))?.map(SequenceRef::Owned)
+                RolloverSequence::from(&value, types, &[], Some(budget))?.map(SequenceRef::Owned)
             }
         } else {
             None
@@ -1021,11 +1023,11 @@ enum SourceRef<'r, 'py> {
 /// A single root strategy stays in Rows; a batch child owns its independently
 /// prepared strategy. Re-encoding never clones an iterator or normalized Box.
 enum SequenceRef<'r, 'py> {
-    Borrowed(&'r Sequence<'py>),
-    Owned(Sequence<'py>),
+    Borrowed(&'r RolloverSequence<'py>),
+    Owned(RolloverSequence<'py>),
 }
 impl<'py> SequenceRef<'_, 'py> {
-    fn sequence(&self) -> &Sequence<'py> {
+    fn sequence(&self) -> &RolloverSequence<'py> {
         match self {
             Self::Borrowed(value) => value,
             Self::Owned(value) => value,
@@ -1085,15 +1087,16 @@ impl<'r, 'py> Row<'r, 'py> {
         budget: &dyn Checkpoint,
         dictionary: &'r mut Option<Box<dictionary::Cache>>,
     ) -> PyResult<Self> {
-        let input = if let Some(sequence) = Sequence::from(&value, types, &[], Some(budget))? {
-            RowInput::Sequence(SequenceRef::Owned(sequence))
-        } else if let Some(source) = mysql_source(&value, types, budget)? {
-            RowInput::Native(NativeRow {
-                source: SourceRef::Owned(source),
-            })
-        } else {
-            RowInput::Scalar
-        };
+        let input =
+            if let Some(sequence) = RolloverSequence::from(&value, types, &[], Some(budget))? {
+                RowInput::Sequence(SequenceRef::Owned(sequence))
+            } else if let Some(source) = mysql_source(&value, types, budget)? {
+                RowInput::Native(NativeRow {
+                    source: SourceRef::Owned(source),
+                })
+            } else {
+                RowInput::Scalar
+            };
         Ok(Self {
             value,
             input,
@@ -1640,7 +1643,7 @@ impl<'r, 'py> Row<'r, 'py> {
             if self.itemize
                 && !self.zero_positions
                 && matches!(&self.input, RowInput::Sequence(row)
-                    if matches!(row.sequence(), Sequence::List(_)))
+                    if matches!(row.sequence(), RolloverSequence::List(_)))
             {
                 width = self.width();
             }
@@ -1813,7 +1816,7 @@ impl<'r, 'py> Row<'r, 'py> {
                 }
             } else if let Some(sequence) = sequence.as_ref().filter(|_| !self.itemize) {
                 visit
-                    .sequence::<{ cfg!(any(Py_3_14, all(Py_3_13, not(Py_GIL_DISABLED)))) }>(
+                    .row_sequence::<{ cfg!(any(Py_3_14, all(Py_3_13, not(Py_GIL_DISABLED)))) }>(
                         sequence.sequence(),
                         output,
                         None,
@@ -2163,23 +2166,42 @@ impl Visit<'_> {
                     .range_source(value, output, child)
                     .map(|()| project(FragmentRole::Row));
             }
-            match Sequence::from(value, self.types, &self.active, Some(self.budget)) {
-                Ok(Some(Sequence::Iterator(mut items))) if items.supports_owned_iteration() => {
-                    self.allow_row(py, operand)?;
-                    return self
-                        .write_owned_sequence(py, &mut items, output, child)
-                        .map(|()| project(FragmentRole::Row));
-                }
-                Ok(sequence) => sequence,
+            let Some(kind) = sequence::kind(value, self.types) else {
+                return self
+                    .native_or_unsupported(value, output, child, operand)
+                    .map(project);
+            };
+            let prepared =
+                sequence::check_cycle(value, &self.active, Some(self.budget)).and_then(|()| {
+                    if kind == Kind::Dict {
+                        self.types
+                            .dicts
+                            .values(value, Some(self.budget))
+                            .map(Sequence::Iterator)
+                    } else {
+                        self.types.sequences.prepare(value, kind, Some(self.budget))
+                    }
+                });
+            let prepared = match prepared {
+                Ok(prepared) => prepared,
                 Err(error) => {
                     self.failed_value(value, child, &error);
                     return Err(error);
                 }
+            };
+            if matches!(kind, Kind::Dict | Kind::Keys | Kind::Values | Kind::Items)
+                && let Sequence::Iterator(items) = prepared
+            {
+                self.allow_row(py, operand)?;
+                return self
+                    .write_dict_values(value, items, kind, output, child)
+                    .map(|()| project(FragmentRole::Row));
             }
+            Some(prepared)
         };
-        if let Some(sequence) = sequence {
+        if let Some(mut sequence) = sequence {
             self.allow_row(py, operand)?;
-            self.sequence::<false>(&sequence, output, child)
+            self.sequence::<false>(&mut sequence, output, child)
                 .map(|()| project(FragmentRole::Row))
         } else {
             self.native_or_unsupported(value, output, child, operand)
@@ -2198,7 +2220,9 @@ impl Visit<'_> {
             Ok(RangeSource::Native(integers)) => {
                 self.native_integer_sequence(source, &integers, output, child)
             }
-            Ok(RangeSource::Iterated(sequence)) => self.sequence::<false>(&sequence, output, child),
+            Ok(RangeSource::Iterated(items)) => {
+                self.sequence::<false>(&mut Sequence::Iterator(items), output, child)
+            }
             Err(error) => {
                 self.failed_value(source, child, &error);
                 Err(error)
@@ -2254,29 +2278,119 @@ impl Visit<'_> {
         result
     }
 
-    /// This owned value has one forward consumer. Root row sources may be
-    /// needed again during rollover and keep the general acquisition path.
     #[inline(never)]
-    fn write_owned_sequence(
+    fn write_dict_values(
         &mut self,
-        py: Python<'_>,
-        items: &mut IterSequence<'_>,
+        owner: &Bound<'_, PyAny>,
+        mut items: Forward<'_>,
+        kind: Kind,
         output: &mut Vec<u8>,
         child: Option<usize>,
+    ) -> PyResult<()> {
+        let py = owner.py();
+        let length = items.length;
+        self.write_sequence(
+            py,
+            owner.as_ptr() as usize,
+            output,
+            child,
+            |visit, output| {
+                dict::visit_values(&mut items, kind, Some(visit.budget), |index, value| {
+                    let value = value.inspect_err(|_| visit.path.push(index))?;
+                    visit.value(value, output, Some(index))?;
+                    if index + 1 < length {
+                        writer::append(output, b",", visit.context.limit)
+                            .map_err(|error| errors::wire(py, error))?;
+                    }
+                    Ok(())
+                })?;
+                writer::append(output, b")", visit.context.limit)
+                    .map_err(|error| errors::wire(py, error))
+            },
+        )
+    }
+
+    // Keep the existing specialized list and tuple paths for both consumers.
+    #[inline(always)]
+    fn sequence<const WHOLE_PARAMETER: bool>(
+        &mut self,
+        sequence: &mut Sequence<'_>,
+        output: &mut Vec<u8>,
+        child: Option<usize>,
+    ) -> PyResult<()> {
+        let owner = sequence.owner();
+        let py = owner.py();
+        self.write_sequence(
+            py,
+            owner.as_ptr() as usize,
+            output,
+            child,
+            |visit, output| match sequence {
+                Sequence::List(list) => visit.list_items::<WHOLE_PARAMETER>(list, output),
+                Sequence::Tuple(tuple) => visit.tuple_items(tuple, output),
+                Sequence::Iterator(items) => {
+                    visit.sequence_items(py, items.length, output, |visit, index, output| {
+                        let value = items.next(Some(visit.budget)).inspect_err(|_| {
+                            visit.path.push(index);
+                        })?;
+                        visit.value(value, output, Some(index))?;
+                        if index + 1 == items.length {
+                            items
+                                .check_length()
+                                .inspect_err(|_| visit.path.push(index + 1))?;
+                        }
+                        Ok(())
+                    })
+                }
+            },
+        )
+    }
+
+    fn row_sequence<const WHOLE_PARAMETER: bool>(
+        &mut self,
+        row: &RolloverSequence<'_>,
+        output: &mut Vec<u8>,
+        child: Option<usize>,
+    ) -> PyResult<()> {
+        let owner = row.owner();
+        let py = owner.py();
+        self.write_sequence(
+            py,
+            owner.as_ptr() as usize,
+            output,
+            child,
+            |visit, output| match row {
+                RolloverSequence::List(list) => visit.list_items::<WHOLE_PARAMETER>(list, output),
+                RolloverSequence::Tuple(tuple) => visit.tuple_items(tuple, output),
+                RolloverSequence::Iterator(_) => {
+                    visit.sequence_items(py, row.len(), output, |visit, index, output| {
+                        let value = row.row_item(index, Some(visit.budget)).inspect_err(|_| {
+                            visit.path.push(index);
+                        })?;
+                        visit.value(&value, output, Some(index))
+                    })
+                }
+            },
+        )
+    }
+
+    #[inline(always)]
+    fn write_sequence(
+        &mut self,
+        py: Python<'_>,
+        identity: usize,
+        output: &mut Vec<u8>,
+        child: Option<usize>,
+        write_items: impl FnOnce(&mut Self, &mut Vec<u8>) -> PyResult<()>,
     ) -> PyResult<()> {
         if let Some(index) = child {
             self.path.push(index);
         }
-        self.enter(py, items.identity())?;
+        self.enter(py, identity)?;
         let result = (|| {
             writer::append(output, b"(", self.context.limit)
                 .map_err(|error| errors::wire(py, error))?;
-            self.sequence_items(py, items.len(), output, |visit, index, output| {
-                let value = items.next_owned_value(visit.budget).inspect_err(|_| {
-                    visit.path.push(index);
-                })?;
-                visit.value(value, output, Some(index))
-            })
+            write_items(self, output)
         })();
         self.active.pop();
         self.active_depth -= 1;
@@ -2286,63 +2400,28 @@ impl Visit<'_> {
         result
     }
 
-    // Keep canonical entry/exit on its existing inlined traversal path.
-    // Ownership and entry/exit stay here; the item loop remains shared below.
-    #[inline(always)]
-    fn sequence<const WHOLE_PARAMETER: bool>(
+    fn list_items<const WHOLE_PARAMETER: bool>(
         &mut self,
-        sequence: &Sequence<'_>,
+        value: &Bound<'_, PyList>,
         output: &mut Vec<u8>,
-        child: Option<usize>,
     ) -> PyResult<()> {
-        let py = sequence.py();
-        if let Some(index) = child {
-            self.path.push(index);
+        #[cfg(any(Py_3_14, all(Py_3_13, not(Py_GIL_DISABLED))))]
+        if WHOLE_PARAMETER {
+            return self.whole_list_items::<false>(value, output);
         }
-        self.enter(py, sequence.identity())?;
-        let result = (|| {
-            writer::append(output, b"(", self.context.limit)
-                .map_err(|error| errors::wire(py, error))?;
-            // Select one static getter for this container, while preserving
-            // the original length observation after the opening write.
-            match sequence {
-                // Other interpreter builds retain the shared loop.
-                #[cfg(any(Py_3_14, all(Py_3_13, not(Py_GIL_DISABLED))))]
-                Sequence::List(value) if WHOLE_PARAMETER => {
-                    self.whole_list_items::<false>(value, output)
-                }
-                #[cfg(any(
-                    all(Py_3_13, not(Py_3_14), not(Py_GIL_DISABLED)),
-                    all(Py_3_14, not(Py_3_15), Py_GIL_DISABLED)
-                ))]
-                Sequence::List(value) if !value.is_exact_instance_of::<PyList>() => {
-                    self.whole_list_items::<true>(value, output)
-                }
-                Sequence::List(value) => {
-                    self.sequence_items(py, value.len(), output, |visit, index, output| {
-                        let item = value.get_item(index).inspect_err(|_| {
-                            visit.path.push(index);
-                        })?;
-                        visit.value(&item, output, Some(index))
-                    })
-                }
-                Sequence::Tuple(value) => self.tuple_items(value, output),
-                _ => self.sequence_items(py, sequence.len(), output, |visit, index, output| {
-                    sequence.with_item(index, Some(visit.budget), |value| {
-                        let value = value.inspect_err(|_| {
-                            visit.path.push(index);
-                        })?;
-                        visit.value(value, output, Some(index))
-                    })
-                }),
-            }
-        })();
-        self.active.pop();
-        self.active_depth -= 1;
-        if result.is_ok() && child.is_some() {
-            self.path.pop();
+        #[cfg(any(
+            all(Py_3_13, not(Py_3_14), not(Py_GIL_DISABLED)),
+            all(Py_3_14, not(Py_3_15), Py_GIL_DISABLED)
+        ))]
+        if !value.is_exact_instance_of::<PyList>() {
+            return self.whole_list_items::<true>(value, output);
         }
-        result
+        self.sequence_items(value.py(), value.len(), output, |visit, index, output| {
+            let item = value.get_item(index).inspect_err(|_| {
+                visit.path.push(index);
+            })?;
+            visit.value(&item, output, Some(index))
+        })
     }
 
     /// Read each live list slot with an owning reference. A shared subclass
@@ -2879,9 +2958,22 @@ impl CellWriter for Visit<'_> {
                 self.active.truncate(previous);
                 return result;
             }
-            if Sequence::from(value, self.types, &self.active, Some(self.budget))?.is_some()
-                || mysql_source(value, self.types, self.budget)?.is_some()
-            {
+            if let Some(kind) = sequence::kind(value, self.types) {
+                if !value.is_exact_instance_of::<PyList>()
+                    && !value.is_exact_instance_of::<PyTuple>()
+                {
+                    sequence::check_cycle(value, &self.active, Some(self.budget))?;
+                    if kind == Kind::Dict {
+                        self.types.dicts.values(value, Some(self.budget))?;
+                    } else {
+                        self.types
+                            .sequences
+                            .prepare(value, kind, Some(self.budget))?;
+                    }
+                }
+                return Err(crate::input::sink::fragment_error(py));
+            }
+            if mysql_source(value, self.types, self.budget)?.is_some() {
                 return Err(crate::input::sink::fragment_error(py));
             }
             Err(crate::input::unsupported(value))

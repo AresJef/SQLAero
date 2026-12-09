@@ -4,6 +4,7 @@
 
 
 from collections import namedtuple
+from datetime import datetime, timedelta, tzinfo
 from typing import NamedTuple
 
 import pytest
@@ -70,3 +71,17 @@ def test_duplicate_record_names_share_the_object_collision_rule() -> None:
     Point._fields = ("x", "x")
     with pytest.raises(ValueError, match="collid"):
         json_dumps(Point(7, 8))
+
+
+def test_record_cache_observes_schema_replaced_by_a_field_callback() -> None:
+    class Point(NamedTuple):
+        stamp: int | datetime
+
+    class Rename(tzinfo):
+        def utcoffset(self, dt: datetime | None) -> timedelta:
+            setattr(Point, "_fields", ("renamed",))
+            return timedelta(0)
+
+    assert json_dumps([Point(1), Point(datetime(2026, 1, 1, tzinfo=Rename())), Point(3)]) == (
+        b'[{"stamp":1},{"stamp":"2026-01-01T00:00:00+00:00"},{"renamed":3}]'
+    )

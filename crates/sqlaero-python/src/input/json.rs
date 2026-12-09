@@ -1,7 +1,9 @@
 //! JSON wrapper and native serialization at the single input boundary.
 
+use super::dict::{DictEntry, DictFacts};
 use super::primitive::{self, Source};
-use super::sequence::{Kind, Projection};
+use super::record::RecordCache;
+use super::sequence::{Kind, Sequence};
 use std::collections::hash_map::RandomState;
 
 mod keys;
@@ -19,7 +21,7 @@ use pyo3::prelude::*;
 #[cfg(all(Py_3_15, not(Py_GIL_DISABLED)))]
 use pyo3::types::PyList;
 #[cfg(not(Py_GIL_DISABLED))]
-use pyo3::types::{PyBool, PyBoolMethods, PyDict};
+use pyo3::types::{PyBool, PyBoolMethods};
 use pyo3::types::{PyBytes, PyFloat, PyFloatMethods};
 use sqlaero_core::bind::Context;
 use sqlaero_core::json::{Error, Options};
@@ -116,6 +118,7 @@ struct Serialize<'a, D: Destination + ?Sized = Vec<u8>> {
     budget: Option<&'a dyn Checkpoint>,
     writer: Output<'a, D>,
     active: Vec<usize>,
+    records: RecordCache<'a>,
     failure_located: bool,
     nodes: usize,
 }
@@ -285,7 +288,7 @@ impl<D: Destination + ?Sized> Serialize<'_, D> {
             .map_err(|_| errors::memory_error(py))?;
         self.active.push(identity);
         let record = if kind == Kind::Tuple {
-            super::record::names(value, self.budget)?
+            super::record::names(value, self.budget, &mut self.records)?
         } else {
             None
         };
@@ -296,98 +299,77 @@ impl<D: Destination + ?Sized> Serialize<'_, D> {
             self.writer.array_start()
         }
         .map_err(|error| failure(py, error))?;
-        #[cfg(not(Py_GIL_DISABLED))]
-        if kind == Kind::Dict
-            && let Ok(dict) = value.cast_exact::<PyDict>()
-            && dict.is_empty()
-            // A pre-check can run a Python signal handler. Read the size at
-            // the original acquisition boundary before committing to empty.
-            && super::control::callback(py, self.budget, || Ok(dict.is_empty()))?
-        {
-            self.writer
-                .object_end()
-                .map_err(|error| failure(py, error))?;
-            self.active.pop();
-            return Ok(());
-        }
-        let projection = if object || kind == Kind::Items {
-            Projection::Entries
-        } else {
-            Projection::Values
-        };
-        let sequence = self
-            .types
-            .sequences
-            .prepare(value, kind, projection, self.budget)?;
-        let length = sequence.len();
-        #[cfg(all(Py_3_15, not(Py_GIL_DISABLED)))]
-        let start = if COMPACT_ROOT
-            && length >= 32
-            && let super::sequence::Sequence::List(list) = &sequence
-        {
-            self.compact_list_prefix(list, length, path)?
-        } else {
-            0
-        };
-        #[cfg(not(all(Py_3_15, not(Py_GIL_DISABLED))))]
-        let start = 0;
-        let mut object_keys = object.then(|| (keys::Names::new(length), RandomState::new()));
-        for index in start..length {
-            let entry = path.child(if object {
-                Coordinate::Key(index)
-            } else {
-                Coordinate::Index(index)
-            });
-            let result = (|| {
-                if index.is_multiple_of(256) {
-                    super::checkpoint(py, self.budget)?;
-                }
-                let current = sequence.row_item(index, self.budget)?;
-                if let Some((names, seed)) = &mut object_keys {
-                    let (source_key, source_value) = if let Some(record) = &record {
-                        (record.get(index)?, current)
-                    } else {
-                        let pair = current.cast::<pyo3::types::PyTuple>()?;
-                        (pair.get_item(0)?, pair.get_item(1)?)
-                    };
-                    let key = keys::read(&source_key, self.types, self.budget, seed)?;
-                    let key_slot = names.slot(py, key.hash)?;
-                    if key_slot.contains(py, &key, self.budget)? {
-                        return Err(errors::builtin_format::<PyValueError>(
-                            py,
-                            format_args!(
-                                "JSON object keys collide after normalization at entry {index}"
-                            ),
-                        ));
+        let (dict_items, sequence) = if kind == Kind::Dict {
+            let items = self.types.dicts.visit_entries(
+                value,
+                self.budget,
+                |DictFacts {
+                     len,
+                     exact_dict: _exact_dict,
+                 }| { (keys::Names::new(len), RandomState::new()) },
+                |(names, seed), index, entry| {
+                    let result = entry.and_then(
+                        |DictEntry {
+                             key,
+                             value,
+                             exact_str_key: _exact_str_key,
+                         }| {
+                            self.object_entry(names, seed, index, (&key, &value), path)
+                        },
+                    );
+                    if let Err(error) = &result {
+                        self.locate(py, error, &path.child(Coordinate::Key(index)));
                     }
-                    self.writer
-                        .key_start(key.value.len())
-                        .map_err(|error| failure(py, error))?;
-                    super::unicode::native_fragments(py, &key.value, self.budget, |_, text| {
-                        self.writer
-                            .text_fragment(text, &self.options)
-                            .map_err(|error| failure(py, error))
-                    })?;
-                    self.writer
-                        .text_end(&self.options)
-                        .map_err(|error| failure(py, error))?;
-                    let child = path.child(Coordinate::Field {
-                        name: &key.value,
-                        ordinal: index,
-                    });
-                    self.value_at::<false>(&source_value, &child)?;
-                    // Children retain their own names during recursive writes.
-                    key_slot.keep(py, key)?;
+                    result
+                },
+            )?;
+            (items, None)
+        } else {
+            let mut sequence = self.types.sequences.prepare(value, kind, self.budget)?;
+            let length = sequence.len();
+            #[cfg(all(Py_3_15, not(Py_GIL_DISABLED)))]
+            let start = if COMPACT_ROOT
+                && length >= 32
+                && let Sequence::List(list) = &sequence
+            {
+                self.compact_list_prefix(list, length, path)?
+            } else {
+                0
+            };
+            #[cfg(not(all(Py_3_15, not(Py_GIL_DISABLED))))]
+            let start = 0;
+            let mut object_keys = record
+                .as_ref()
+                .map(|_| (keys::Names::new(length), RandomState::new()));
+            for index in start..length {
+                let entry = path.child(if object {
+                    Coordinate::Key(index)
                 } else {
-                    self.value_at::<false>(&current, &entry)?;
+                    Coordinate::Index(index)
+                });
+                let result = (|| {
+                    if index.is_multiple_of(256) {
+                        super::checkpoint(py, self.budget)?;
+                    }
+                    let current = sequence.item(index, self.budget)?;
+                    if let (Some(record), Some((names, seed))) = (&record, &mut object_keys) {
+                        self.object_entry(names, seed, index, (&record.get(index)?, &current), path)
+                    } else {
+                        self.value_at::<false>(&current, &entry)
+                    }
+                })();
+                if let Err(error) = result {
+                    self.locate(py, &error, &entry);
+                    return Err(error);
                 }
-                Ok(())
-            })();
-            if let Err(error) = result {
-                self.locate(py, &error, &entry);
-                return Err(error);
             }
-        }
+            if let Sequence::Iterator(items) = &sequence {
+                items.check_length().inspect_err(|error| {
+                    self.locate(py, error, &path.child(Coordinate::Index(length)));
+                })?;
+            }
+            (None, Some(sequence))
+        };
         if object {
             self.writer.object_end()
         } else {
@@ -395,7 +377,46 @@ impl<D: Destination + ?Sized> Serialize<'_, D> {
         }
         .map_err(|error| failure(py, error))?;
         self.active.pop();
+        // Release the final acquired value only after finishing its container.
+        drop(sequence);
+        drop(dict_items);
         Ok(())
+    }
+
+    fn object_entry(
+        &mut self,
+        names: &mut keys::Names,
+        seed: &RandomState,
+        index: usize,
+        (source_key, source_value): (&Bound<'_, PyAny>, &Bound<'_, PyAny>),
+        path: &Path<'_>,
+    ) -> PyResult<()> {
+        let py = source_key.py();
+        let key = keys::read(source_key, self.types, self.budget, seed)?;
+        let key_slot = names.slot(py, key.hash)?;
+        if key_slot.contains(py, &key, self.budget)? {
+            return Err(errors::builtin_format::<PyValueError>(
+                py,
+                format_args!("JSON object keys collide after normalization at entry {index}"),
+            ));
+        }
+        self.writer
+            .key_start(key.value.len())
+            .map_err(|error| failure(py, error))?;
+        super::unicode::native_fragments(py, &key.value, self.budget, |_, text| {
+            self.writer
+                .text_fragment(text, &self.options)
+                .map_err(|error| failure(py, error))
+        })?;
+        self.writer
+            .text_end(&self.options)
+            .map_err(|error| failure(py, error))?;
+        let child = path.child(Coordinate::Field {
+            name: &key.value,
+            ordinal: index,
+        });
+        self.value_at::<false>(source_value, &child)?;
+        key_slot.keep(py, key)
     }
 
     /// Write compact integers from live, owned list slots. The first other
@@ -501,7 +522,7 @@ pub(crate) fn serialize(
 }
 
 fn serialize_into<'a, D: Destination + ?Sized>(
-    value: &Bound<'_, PyAny>,
+    value: &Bound<'a, PyAny>,
     types: &'a ScalarTypes,
     allow_nan: bool,
     budget: &'a dyn Checkpoint,
@@ -516,6 +537,7 @@ fn serialize_into<'a, D: Destination + ?Sized>(
         budget,
         writer,
         active: Vec::new(),
+        records: RecordCache::new(py),
         failure_located: false,
         nodes: 0,
     };

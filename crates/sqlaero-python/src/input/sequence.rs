@@ -3,16 +3,15 @@
 use super::ScalarTypes;
 use super::control::{Checkpoint, callback};
 use crate::errors;
-use pyo3::exceptions::{PyIndexError, PyOverflowError, PyRuntimeError};
+use pyo3::exceptions::{PyOverflowError, PyRuntimeError};
 use pyo3::prelude::*;
 use pyo3::types::{
     PyDict, PyFrozenSet, PyInt, PyIterator, PyList, PyModule, PySet, PyString, PyTuple,
 };
-use std::cell::RefCell;
 
-/// Recognition is shared; a target selects the source projection it needs.
+/// Canonical storage families, independent of the consumer.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Kind {
+pub(crate) enum Kind {
     List,
     Tuple,
     Dict,
@@ -24,7 +23,8 @@ pub(super) enum Kind {
     Items,
 }
 
-pub(super) fn kind(value: &Bound<'_, PyAny>, types: &ScalarTypes) -> Option<Kind> {
+/// Recognize canonical container storage without invoking user protocols.
+pub(crate) fn kind(value: &Bound<'_, PyAny>, types: &ScalarTypes) -> Option<Kind> {
     match container_kind(value) {
         Some(Kind::Tuple) if is_struct_time(value, types) => None,
         other => other,
@@ -114,9 +114,10 @@ pub(crate) struct NativeIntegers {
     step: i64,
 }
 
+/// A qualified native range or an iterator over its original Python values.
 pub(crate) enum RangeSource<'py> {
     Native(NativeIntegers),
-    Iterated(Sequence<'py>),
+    Iterated(Forward<'py>),
 }
 
 impl<'py> RangeSource<'py> {
@@ -139,8 +140,11 @@ impl<'py> RangeSource<'py> {
             if let Some(integers) = NativeIntegers::from_range(source, length)? {
                 return Ok(Self::Native(integers));
             }
-            Sequence::forward(source, length, source.try_iter()?, IteratorMode::General)
-                .map(Self::Iterated)
+            Ok(Self::Iterated(Forward::new(
+                source,
+                length,
+                source.try_iter()?,
+            )))
         })
     }
 }
@@ -212,7 +216,8 @@ impl NativeIntegers {
     }
 }
 
-fn check_cycle(
+/// Reject an active source before preparing a nested traversal.
+pub(crate) fn check_cycle(
     value: &Bound<'_, PyAny>,
     active: &[usize],
     budget: Option<&dyn Checkpoint>,
@@ -227,197 +232,65 @@ fn check_cycle(
     Ok(())
 }
 
-/// Do not acquire keys for a positional consumer which needs only values.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Projection {
-    Values,
-    Entries,
-}
-
+/// Interpreter-owned descriptors for canonical set iteration.
 pub(crate) struct Types {
-    dict_values: Py<PyAny>,
-    dict_items: Py<PyAny>,
     set_iter: Py<PyAny>,
     frozen_iter: Py<PyAny>,
 }
 
 impl Types {
+    /// Resolve the built-in descriptors once for this interpreter.
     pub(super) fn new(py: Python<'_>) -> PyResult<Self> {
         Ok(Self {
-            dict_values: py.get_type::<PyDict>().getattr(c"values")?.unbind(),
-            dict_items: py.get_type::<PyDict>().getattr(c"items")?.unbind(),
             set_iter: py.get_type::<PySet>().getattr(c"__iter__")?.unbind(),
             frozen_iter: py.get_type::<PyFrozenSet>().getattr(c"__iter__")?.unbind(),
         })
     }
 
-    pub(super) fn prepare<'py>(
+    /// Prepare a forward container. Dictionary storage uses its own access tools.
+    pub(crate) fn prepare<'py>(
         &self,
         value: &Bound<'py, PyAny>,
         kind: Kind,
-        projection: Projection,
         budget: Option<&dyn Checkpoint>,
     ) -> PyResult<Sequence<'py>> {
         let py = value.py();
-        if kind == Kind::List {
-            return Ok(Sequence::List(value.cast::<PyList>()?.clone()));
+        match kind {
+            Kind::List => Ok(Sequence::List(value.cast::<PyList>()?.clone())),
+            Kind::Tuple => Ok(Sequence::Tuple(value.cast::<PyTuple>()?.clone())),
+            _ => callback(py, budget, || {
+                let (length, iterator) = match kind {
+                    Kind::Set => (
+                        value.cast::<PySet>()?.len(),
+                        self.set_iter
+                            .bind(py)
+                            .call1((value,))?
+                            .cast_into::<PyIterator>()?,
+                    ),
+                    Kind::FrozenSet => (
+                        value.cast::<PyFrozenSet>()?.len(),
+                        self.frozen_iter
+                            .bind(py)
+                            .call1((value,))?
+                            .cast_into::<PyIterator>()?,
+                    ),
+                    _ => (value.len()?, value.try_iter()?),
+                };
+                Ok(Sequence::Iterator(Forward::new(value, length, iterator)))
+            }),
         }
-        if kind == Kind::Tuple {
-            return Ok(Sequence::Tuple(value.cast::<PyTuple>()?.clone()));
-        }
-        callback(py, budget, || {
-            let (length, iterator) = match kind {
-                Kind::Set => (
-                    value.cast::<PySet>()?.len(),
-                    self.set_iter
-                        .bind(py)
-                        .call1((value,))?
-                        .cast_into::<PyIterator>()?,
-                ),
-                Kind::FrozenSet => (
-                    value.cast::<PyFrozenSet>()?.len(),
-                    self.frozen_iter
-                        .bind(py)
-                        .call1((value,))?
-                        .cast_into::<PyIterator>()?,
-                ),
-                _ => {
-                    let projected = match kind {
-                        Kind::Dict => {
-                            let descriptor = if projection == Projection::Entries {
-                                &self.dict_items
-                            } else {
-                                &self.dict_values
-                            };
-                            descriptor.bind(py).call1((value,))?
-                        }
-                        _ => value.clone(),
-                    };
-                    (projected.len()?, projected.try_iter()?)
-                }
-            };
-            let mode = match (kind, projection) {
-                (Kind::Items, Projection::Values) => IteratorMode::ItemValue,
-                (
-                    Kind::Dict | Kind::Keys | Kind::Values | Kind::Set | Kind::FrozenSet,
-                    Projection::Values,
-                ) => IteratorMode::OwnedValue,
-                _ => IteratorMode::General,
-            };
-            Sequence::forward(value, length, iterator, mode)
-        })
     }
 }
 
+/// A container with either direct slot access or one forward iterator.
 pub(crate) enum Sequence<'py> {
     List(Bound<'py, PyList>),
     Tuple(Bound<'py, PyTuple>),
-    Iterator(Box<IterSequence<'py>>),
-}
-
-enum Acquire<'py> {
-    Current(Option<Bound<'py, PyAny>>),
-    Next(Option<Bound<'py, PyIterator>>),
-    Outside,
-}
-
-enum IteratorMode {
-    General,
-    OwnedValue,
-    ItemValue,
-}
-
-struct IterState<'py> {
-    // Taken out before advancing: no RefCell guard survives a Python API call.
-    iterator: Option<Bound<'py, PyIterator>>,
-    consumed: usize,
-    current: Option<Bound<'py, PyAny>>,
-}
-
-pub(crate) struct IterSequence<'py> {
-    owner: Bound<'py, PyAny>,
-    length: usize,
-    mode: IteratorMode,
-    state: RefCell<IterState<'py>>,
-}
-
-impl<'py> IterSequence<'py> {
-    pub(crate) fn supports_owned_iteration(&self) -> bool {
-        matches!(
-            self.mode,
-            IteratorMode::OwnedValue | IteratorMode::ItemValue
-        )
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.length
-    }
-
-    pub(crate) fn identity(&self) -> usize {
-        self.owner.as_ptr() as usize
-    }
-
-    /// Read one value from an exclusively owned forward traversal.
-    /// Batch sources keep the general path for a retained rollover value.
-    pub(crate) fn next_owned_value(
-        &mut self,
-        budget: &dyn Checkpoint,
-    ) -> PyResult<&Bound<'py, PyAny>> {
-        let py = self.owner.py();
-        let state = self.state.get_mut();
-        callback(py, Some(budget), || {
-            let iterator = state.iterator.as_mut().ok_or_else(|| {
-                errors::builtin_message::<PyRuntimeError>(
-                    py,
-                    "container acquisition was re-entered",
-                )
-            })?;
-            let observed = iterator.next().transpose()?.ok_or_else(|| {
-                errors::builtin_message::<PyRuntimeError>(
-                    py,
-                    "input container changed length during escape",
-                )
-            })?;
-            let next = if matches!(self.mode, IteratorMode::ItemValue) {
-                observed.cast::<PyTuple>()?.get_item(1)?
-            } else {
-                observed
-            };
-            state.consumed += 1;
-            // The old value can run a finalizer. Retain the newly acquired
-            // value and its source until after this state transition.
-            drop(state.current.replace(next));
-            Ok(())
-        })?;
-        state.current.as_ref().ok_or_else(|| {
-            errors::builtin_message::<PyIndexError>(py, "current container item is unavailable")
-        })
-    }
+    Iterator(Forward<'py>),
 }
 
 impl<'py> Sequence<'py> {
-    #[inline]
-    fn forward(
-        owner: &Bound<'py, PyAny>,
-        length: usize,
-        iterator: Bound<'py, PyIterator>,
-        mode: IteratorMode,
-    ) -> PyResult<Self> {
-        Ok(Self::Iterator(super::boxed(
-            owner.py(),
-            IterSequence {
-                owner: owner.clone(),
-                length,
-                mode,
-                state: RefCell::new(IterState {
-                    iterator: Some(iterator),
-                    consumed: 0,
-                    current: None,
-                }),
-            },
-        )?))
-    }
-
+    /// Recognize exact list and tuple storage without extended classification.
     pub(crate) fn plain(value: &Bound<'py, PyAny>) -> PyResult<Option<Self>> {
         if value.is_exact_instance_of::<PyList>() {
             Ok(Some(Self::List(value.cast::<PyList>()?.clone())))
@@ -428,25 +301,7 @@ impl<'py> Sequence<'py> {
         }
     }
 
-    pub(crate) fn from(
-        value: &Bound<'py, PyAny>,
-        types: &ScalarTypes,
-        active: &[usize],
-        budget: Option<&dyn Checkpoint>,
-    ) -> PyResult<Option<Self>> {
-        if let Some(value) = Self::plain(value)? {
-            return Ok(Some(value));
-        }
-        let Some(kind) = kind(value, types) else {
-            return Ok(None);
-        };
-        check_cycle(value, active, budget)?;
-        types
-            .sequences
-            .prepare(value, kind, Projection::Values, budget)
-            .map(Some)
-    }
-
+    /// Read the current extent, or the extent captured for a forward iterator.
     pub(crate) fn len(&self) -> usize {
         match self {
             Self::List(value) => value.len(),
@@ -455,183 +310,100 @@ impl<'py> Sequence<'py> {
         }
     }
 
-    #[inline]
-    pub(crate) fn row_item(
-        &self,
+    /// Read the selected direct slot or advance the iterator once.
+    pub(crate) fn item(
+        &mut self,
         index: usize,
         budget: Option<&dyn Checkpoint>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        self.map_row_item(index, budget, |value| value, |_| None)
+        match self {
+            Self::List(value) => value.get_item(index),
+            Self::Tuple(value) => value.get_item(index),
+            Self::Iterator(value) => value.next(budget).cloned(),
+        }
     }
 
-    #[cfg(Py_GIL_DISABLED)]
-    #[inline]
-    pub(crate) fn row_item_borrowing_tuple<'row>(
-        &'row self,
-        index: usize,
-        budget: Option<&dyn Checkpoint>,
-        allow_tuple_borrow: bool,
-        owned: &'row mut Option<Bound<'py, PyAny>>,
-    ) -> PyResult<&'row Bound<'py, PyAny>> {
-        self.map_row_item(
-            index,
-            budget,
-            move |value| &*owned.insert(value),
-            // The retained tuple owns these immutable slots throughout binding.
-            |tuple| {
-                if allow_tuple_borrow {
-                    tuple.as_slice().get(index)
-                } else {
-                    None
-                }
-            },
-        )
+    /// Identify the live owner for cycle detection and budget checks.
+    pub(crate) fn owner(&self) -> &Bound<'py, PyAny> {
+        match self {
+            Self::List(value) => value.as_any(),
+            Self::Tuple(value) => value.as_any(),
+            Self::Iterator(value) => &value.owner,
+        }
+    }
+}
+
+/// An exclusively owned Python iterator. The previous value stays alive until
+/// the next value is acquired, because its finalizer can mutate the source.
+pub(crate) struct Forward<'py> {
+    pub(super) owner: Bound<'py, PyAny>,
+    pub(crate) length: usize,
+    pub(super) iterator: Bound<'py, PyIterator>,
+    current: Option<Bound<'py, PyAny>>,
+}
+
+impl<'py> Forward<'py> {
+    /// Keep the source alive across the lifetime of its canonical iterator.
+    pub(super) fn new(
+        owner: &Bound<'py, PyAny>,
+        length: usize,
+        iterator: Bound<'py, PyIterator>,
+    ) -> Self {
+        Self {
+            owner: owner.clone(),
+            length,
+            iterator,
+            current: None,
+        }
     }
 
-    #[inline]
-    fn map_row_item<'row, T>(
-        &'row self,
-        index: usize,
-        budget: Option<&dyn Checkpoint>,
-        own: impl FnOnce(Bound<'py, PyAny>) -> T,
-        borrow_tuple: impl FnOnce(&'row Bound<'py, PyTuple>) -> Option<T>,
-    ) -> PyResult<T> {
-        let item = match self {
-            Self::List(value) => value.get_item(index)?,
-            Self::Tuple(value) => {
-                if let Some(item) = borrow_tuple(value) {
-                    return Ok(item);
-                }
-                value.get_item(index)?
-            }
-            Self::Iterator(_) => self.get(index, budget)?,
+    /// Advance once, preserving the previous owner through acquisition.
+    pub(crate) fn next(&mut self, budget: Option<&dyn Checkpoint>) -> PyResult<&Bound<'py, PyAny>> {
+        self.next_mapped(budget, |item| Ok((item, None)))
+    }
+
+    /// Detect a size change after the final item, where no further next call
+    /// would observe it. Native iteration still supplies its own earlier errors.
+    pub(crate) fn check_length(&self) -> PyResult<()> {
+        let value = &self.owner;
+        let len = if let Ok(dict) = value.cast::<PyDict>() {
+            dict.len()
+        } else if let Ok(set) = value.cast::<PySet>() {
+            set.len()
+        } else if is_range(value) || value.is_instance_of::<PyFrozenSet>() {
+            return Ok(());
+        } else {
+            value.len()?
         };
-        Ok(own(item))
+        if len == self.length {
+            Ok(())
+        } else {
+            Err(changed_length(value.py()))
+        }
     }
 
-    pub(crate) fn get(
-        &self,
-        index: usize,
+    /// Select part of an item, retaining its owner through the previous release.
+    pub(super) fn next_mapped(
+        &mut self,
         budget: Option<&dyn Checkpoint>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let Self::Iterator(value) = self else {
-            return self.row_item(index, budget);
-        };
-        let py = value.owner.py();
+        map: impl FnOnce(Bound<'py, PyAny>) -> PyResult<(Bound<'py, PyAny>, Option<Bound<'py, PyAny>>)>,
+    ) -> PyResult<&Bound<'py, PyAny>> {
+        let py = self.owner.py();
         callback(py, budget, || {
-            let prepared = {
-                let mut state = value.state.try_borrow_mut().map_err(|_| {
-                    errors::builtin_message::<PyRuntimeError>(
-                        py,
-                        "container acquisition was re-entered",
-                    )
-                })?;
-                if state.consumed != 0 && index == state.consumed - 1 {
-                    Acquire::Current(state.current.clone())
-                } else if index != state.consumed || index >= value.length {
-                    Acquire::Outside
-                } else {
-                    Acquire::Next(state.iterator.take())
-                }
-            };
-            // Exception construction also happens after the state borrow ends.
-            let mut iterator = match prepared {
-                Acquire::Current(value) => {
-                    return value.ok_or_else(|| {
-                        errors::builtin_message::<PyIndexError>(
-                            py,
-                            "current container item is unavailable",
-                        )
-                    });
-                }
-                Acquire::Outside => {
-                    return Err(errors::builtin_message::<PyIndexError>(
-                        py,
-                        "container access is outside its forward or retained rollover row",
-                    ));
-                }
-                Acquire::Next(iterator) => iterator.ok_or_else(|| {
-                    errors::builtin_message::<PyRuntimeError>(
-                        py,
-                        "container acquisition was re-entered",
-                    )
-                })?,
-            };
-            let acquired = iterator.next().transpose();
-            // Restore the iterator before propagating an error or dropping an
-            // old Python owner. No state guard spans either operation.
-            {
-                let mut state = value.state.try_borrow_mut().map_err(|_| {
-                    errors::builtin_message::<PyRuntimeError>(
-                        py,
-                        "container state could not be restored",
-                    )
-                })?;
-                state.iterator = Some(iterator);
-            }
-            let next = acquired?.ok_or_else(|| {
-                errors::builtin_message::<PyRuntimeError>(
-                    py,
-                    "input container changed length during escape",
-                )
-            })?;
-            // A dict_items mapping proxy may forward values() to an overridden
-            // dict-subclass method. Read its actual item tuple instead; no
-            // whole mapping snapshot or user projection method is involved.
-            let next = if matches!(value.mode, IteratorMode::ItemValue) {
-                next.cast::<PyTuple>()?.get_item(1)?
-            } else {
-                next
-            };
-            let previous = {
-                let mut state = value.state.try_borrow_mut().map_err(|_| {
-                    errors::builtin_message::<PyRuntimeError>(
-                        py,
-                        "container acquisition was re-entered",
-                    )
-                })?;
-                state.consumed += 1;
-                state.current.replace(next.clone())
-            };
-            drop(previous);
-            Ok(next)
+            let item = self
+                .iterator
+                .next()
+                .transpose()?
+                .ok_or_else(|| changed_length(py))?;
+            let (next, owner) = map(item)?;
+            drop(self.current.replace(next));
+            drop(owner);
+            self.current.as_ref().ok_or_else(|| changed_length(py))
         })
     }
+}
 
-    pub(crate) fn with_item(
-        &self,
-        index: usize,
-        budget: Option<&dyn Checkpoint>,
-        visit: impl FnOnce(PyResult<&Bound<'py, PyAny>>) -> PyResult<()>,
-    ) -> PyResult<()> {
-        match self {
-            Self::List(value) => match value.get_item(index) {
-                Ok(item) => visit(Ok(&item)),
-                Err(error) => visit(Err(error)),
-            },
-            Self::Tuple(value) => match value.get_borrowed_item(index) {
-                Ok(item) => visit(Ok(&item)),
-                Err(error) => visit(Err(error)),
-            },
-            Self::Iterator(_) => match self.get(index, budget) {
-                Ok(item) => visit(Ok(&item)),
-                Err(error) => visit(Err(error)),
-            },
-        }
-    }
-
-    pub(crate) fn identity(&self) -> usize {
-        match self {
-            Self::List(value) => value.as_ptr() as usize,
-            Self::Tuple(value) => value.as_ptr() as usize,
-            Self::Iterator(value) => value.owner.as_ptr() as usize,
-        }
-    }
-    pub(crate) fn py(&self) -> Python<'py> {
-        match self {
-            Self::List(value) => value.py(),
-            Self::Tuple(value) => value.py(),
-            Self::Iterator(value) => value.owner.py(),
-        }
-    }
+/// Report a length change found outside the native iterator's own error path.
+pub(super) fn changed_length(py: Python<'_>) -> PyErr {
+    errors::builtin_message::<PyRuntimeError>(py, "input container changed length during escape")
 }
