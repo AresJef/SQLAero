@@ -175,7 +175,7 @@ pub(super) fn validated_identifier(
     budget: &dyn Checkpoint,
 ) -> PyResult<()> {
     super::check(source.py(), budget)?;
-    let text = super::unicode(source, context)?;
+    let text = super::unicode::borrow_utf8(source, context.codec.name())?;
     identifier_write(source, text, output, context, budget)
 }
 
@@ -188,7 +188,7 @@ fn identifier_text<'a, 'py>(
     let source = name.cast::<PyString>().map_err(|_| {
         errors::builtin_format::<PyTypeError>(py, format_args!("{name_label} must be str"))
     })?;
-    let text = super::unicode(source, context)?;
+    let text = super::unicode::borrow_utf8(source, context.codec.name())?;
     if text.is_empty() || text.contains('\0') {
         return Err(errors::builtin_format::<PyValueError>(
             py,
@@ -225,7 +225,7 @@ fn identifier_write(
                     },
                     error => error,
                 };
-                super::codec_error(source, text, context.codec.name(), error, Some(budget))
+                super::unicode::codec_error(source, text, context.codec.name(), error, Some(budget))
             })?;
         start = end;
     }
@@ -408,6 +408,6 @@ pub(crate) fn _sql_utf8<'py>(
         None,
         None,
     );
-    super::sql_utf8(py, source, &mut request, &context, &budget)?;
+    super::unicode::sql_utf8(py, source, &mut request, &context, &budget)?;
     Ok(PyBytes::new(py, &request))
 }

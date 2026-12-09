@@ -243,7 +243,7 @@ impl<D: Destination + ?Sized> Target for Mysql<'_, D> {
         self.output.text(value, self.context, Some(budget))
     }
     fn text_utf8(&mut self, py: Python<'_>, value: &str, budget: &dyn Checkpoint) -> PyResult<()> {
-        super::text_utf8(py, value, self.output, self.context, Some(budget))
+        super::unicode::text_utf8(py, value, self.output, self.context, Some(budget))
     }
     fn text_minimum(&self, py: Python<'_>, characters: usize) -> PyResult<()> {
         self.output

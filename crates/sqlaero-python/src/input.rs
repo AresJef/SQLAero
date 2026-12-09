@@ -2,19 +2,13 @@
 
 use crate::errors;
 use crate::input::control::Checkpoint;
-use pyo3::exceptions::{PyTypeError, PyUnicodeEncodeError};
+use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
-use pyo3::types::{
-    PyDate, PyDateAccess, PyDateTime, PyDelta, PyDeltaAccess, PyInt, PyString, PyTime,
-    PyTimeAccess, PyType, PyTzInfoAccess,
-};
+use pyo3::types::{PyDate, PyDateTime, PyString, PyTime, PyType};
 use sink::{Destination, emit};
-use sqlaero_core::bind::scalar::{Clock, Date, ScalarError};
-use sqlaero_core::bind::value::ValueError;
+use sqlaero_core::bind::scalar::ScalarError;
 use sqlaero_core::bind::{Context, writer};
-use sqlaero_core::charset::codec::CodecError;
 use sqlaero_core::error::ClientErrorCode;
-use sqlaero_transcode::temporal;
 use sqlaero_transcode::value::ScalarRef;
 
 pub(crate) mod arrow;
@@ -43,9 +37,13 @@ pub(crate) mod source;
 pub(crate) mod sql_func;
 pub(crate) mod sql_intv;
 pub(crate) mod sql_type;
-pub(crate) mod standard;
+mod standard;
+mod temporal;
+pub(crate) use temporal::delta;
 pub(crate) mod transparent;
 pub(crate) mod unicode;
+pub(crate) use unicode::sql_utf8;
+use unicode::{codec_error, sql_fragment as text};
 
 /// Recognize the library's explicit SQL inputs before probing external types.
 pub(crate) fn is_sql_structure(value: &Bound<'_, PyAny>) -> bool {
@@ -277,7 +275,7 @@ impl ScalarTypes {
                 primitive::Source::Native(value) => emit(output, py, value, context)?,
                 primitive::Source::Text(value) => output.text(value, context, budget)?,
                 primitive::Source::WideInteger { value, overflow } => {
-                    integer_wide(value.as_any(), output, context, overflow, budget)?;
+                    output.integer(value, overflow, context, budget)?;
                 }
             }
             return Ok(true);
@@ -295,17 +293,11 @@ impl ScalarTypes {
         budget: Option<&dyn Checkpoint>,
     ) -> PyResult<bool> {
         let py = value.py();
-        let Some(source) = scalar_source::read(self, value, budget)? else {
+        let Some(source) = scalar_source::read(self, value, false, budget)? else {
             return Ok(false);
         };
         match source {
             scalar_source::Source::Native(value) => emit(output, py, value, context)?,
-            scalar_source::Source::Datetime(value) => {
-                emit(output, py, self.read_datetime(value, budget)?, context)?;
-            }
-            scalar_source::Source::Clock(value) => {
-                emit(output, py, scalar_source::clock_fact(value), context)?
-            }
             scalar_source::Source::Decimal(value) => {
                 self.decimal.read(value, budget, |source| {
                     let (header, digits) = (source.header, source.digits);
@@ -335,82 +327,8 @@ impl ScalarTypes {
             scalar_source::Source::Json(value) => {
                 json::mysql(value, self, output, context, budget)?
             }
-            scalar_source::Source::Pandas { facts, .. } => {
-                self.write_pandas(py, facts, output, context)?
-            }
-            scalar_source::Source::Numpy(facts) => self.write_numpy(py, facts, output, context)?,
         }
         Ok(true)
-    }
-
-    /// Acquire original local fields and the actual base datetime offset.
-    /// UTC admission and normalization are policies of the MySQL target.
-    pub(super) fn read_datetime(
-        &self,
-        datetime: &Bound<'_, PyDateTime>,
-        budget: Option<&dyn Checkpoint>,
-    ) -> PyResult<ScalarRef<'static>> {
-        let offset_micros = self.read_datetime_offset(datetime, budget)?;
-        Ok(ScalarRef::Datetime {
-            date: date(datetime),
-            clock: clock(datetime),
-            offset_micros,
-        })
-    }
-
-    /// Acquire only the required original offset, without narrowing provider
-    /// calendar fields or discarding its higher-resolution UTC epoch ticks.
-    pub(super) fn read_datetime_offset(
-        &self,
-        datetime: &Bound<'_, PyDateTime>,
-        budget: Option<&dyn Checkpoint>,
-    ) -> PyResult<Option<i128>> {
-        let py = datetime.py();
-        Ok(match datetime.get_tzinfo() {
-            None => None,
-            Some(zone) if zone.is(self.utc.bind(py)) => Some(0),
-            Some(zone) => {
-                let offset = control::callback(py, budget, || {
-                    if zone.get_type_ptr() == self.fixed_timezone.bind(py).as_type_ptr() {
-                        // The exact built-in stores a validated, immutable offset.
-                        self.fixed_timezone_offset.bind(py).call1((&zone, datetime))
-                    } else {
-                        self.datetime_offset.bind(py).call1((datetime,))
-                    }
-                })?;
-                if offset.is_none() {
-                    None
-                } else {
-                    Some(delta(offset.cast::<PyDelta>()?))
-                }
-            }
-        })
-    }
-
-    /// Only a target requiring a clock offset calls this source protocol.
-    pub(super) fn read_time(
-        &self,
-        time: &Bound<'_, PyTime>,
-        budget: Option<&dyn Checkpoint>,
-    ) -> PyResult<ScalarRef<'static>> {
-        let py = time.py();
-        let offset_micros = match time.get_tzinfo() {
-            None => None,
-            Some(zone) if zone.is(self.utc.bind(py)) => Some(0),
-            Some(_) => {
-                let offset =
-                    control::callback(py, budget, || self.time_offset.bind(py).call1((time,)))?;
-                if offset.is_none() {
-                    None
-                } else {
-                    Some(delta(offset.cast::<PyDelta>()?))
-                }
-            }
-        };
-        Ok(ScalarRef::Time {
-            clock: clock(time),
-            offset_micros,
-        })
     }
 
     /// Discover an already-used optional provider, outside every primitive path.
@@ -472,93 +390,6 @@ impl ScalarTypes {
         checkpoint(py, Some(budget))?;
         Ok(self.polars.get())
     }
-
-    fn write_pandas<D: Destination + ?Sized>(
-        &self,
-        py: Python<'_>,
-        scalar: pandas::PandasTemporal,
-        output: &mut D,
-        context: &Context,
-    ) -> PyResult<()> {
-        let pandas::PandasTemporal {
-            ticks,
-            unit,
-            multiplier,
-            kind,
-            aware,
-        } = scalar;
-        let value = if ticks == i64::MIN {
-            ScalarRef::Null
-        } else if aware {
-            ScalarRef::UtcTicks {
-                value: ticks,
-                unit,
-                multiplier,
-                offset_micros: None,
-            }
-        } else {
-            ScalarRef::Ticks {
-                value: ticks,
-                unit,
-                multiplier,
-                kind,
-            }
-        };
-        emit(output, py, value, context)
-    }
-
-    fn write_numpy<D: Destination + ?Sized>(
-        &self,
-        py: Python<'_>,
-        scalar: numpy::NumpyScalar,
-        output: &mut D,
-        context: &Context,
-    ) -> PyResult<()> {
-        use numpy::NumpyScalar;
-        match scalar {
-            NumpyScalar::Signed(value) => emit(output, py, ScalarRef::Signed(value), context),
-            NumpyScalar::Unsigned(value) => emit(output, py, ScalarRef::Unsigned(value), context),
-            NumpyScalar::Float(value) => emit(output, py, ScalarRef::Float(value), context),
-            NumpyScalar::Bool(value) => emit(output, py, ScalarRef::Boolean(value), context),
-            NumpyScalar::Temporal {
-                ticks,
-                unit,
-                multiplier,
-                kind,
-            } => temporal_to(output, py, ticks, unit, multiplier, kind, context),
-        }
-    }
-}
-
-fn temporal_to(
-    output: &mut (impl Destination + ?Sized),
-    py: Python<'_>,
-    ticks: i64,
-    unit: temporal::TimeUnit,
-    multiplier: u64,
-    kind: temporal::TimeKind,
-    context: &Context,
-) -> PyResult<()> {
-    if ticks == i64::MIN {
-        return emit(output, py, ScalarRef::Null, context);
-    }
-    if multiplier == 0 {
-        return Err(errors::builtin_message::<PyTypeError>(
-            py,
-            "NumPy datetime unit multiplier must be positive",
-        ));
-    }
-    emit(
-        output,
-        py,
-        ScalarRef::Ticks {
-            value: ticks,
-            unit,
-            multiplier,
-            kind,
-        },
-        context,
-    )
 }
 
 fn provider_loaded(py: Python<'_>, name: &[u8]) -> PyResult<bool> {
@@ -583,121 +414,12 @@ pub(crate) fn unsupported(value: &Bound<'_, PyAny>) -> PyErr {
     }
 }
 
-/// Preserve the native unsigned lane before starting a fragmented integer.
-#[inline(never)]
-fn integer_wide(
-    value: &Bound<'_, PyAny>,
-    output: &mut (impl Destination + ?Sized),
-    context: &Context,
-    overflow: i32,
-    budget: Option<&dyn Checkpoint>,
-) -> PyResult<()> {
-    let py = value.py();
-    if overflow > 0 {
-        match value.extract::<u64>() {
-            Ok(unsigned) => {
-                return emit(output, py, ScalarRef::Unsigned(unsigned), context);
-            }
-            Err(error) if error.is_instance_of::<pyo3::exceptions::PyOverflowError>(py) => {}
-            Err(error) => return Err(error),
-        }
-    }
-    output.integer(value.cast::<PyInt>()?, context, budget)
-}
-
 fn scalar_error(py: Python<'_>, error: ScalarError) -> PyErr {
     match error {
         ScalarError::Wire(error) => errors::wire(py, error),
         ScalarError::Range(message) => errors::client(py, ClientErrorCode::NumericRange, message),
     }
 }
-fn date(value: &impl PyDateAccess) -> Date {
-    Date {
-        year: value.get_year(),
-        month: value.get_month(),
-        day: value.get_day(),
-    }
-}
-fn clock(value: &impl PyTimeAccess) -> Clock {
-    Clock {
-        hour: value.get_hour(),
-        minute: value.get_minute(),
-        second: value.get_second(),
-        microsecond: value.get_microsecond(),
-    }
-}
-fn delta(value: &impl PyDeltaAccess) -> i128 {
-    (i128::from(value.get_days()) * 86_400 + i128::from(value.get_seconds())) * 1_000_000
-        + i128::from(value.get_microseconds())
-}
-
-fn encode_error(
-    source: &Bound<'_, PyString>,
-    encoding: &str,
-    start: usize,
-    end: usize,
-    reason: &str,
-) -> PyErr {
-    let py = source.py();
-    let make = || -> PyResult<Bound<'_, PyAny>> {
-        let arguments = crate::output::tuple_from_ready(
-            py,
-            [
-                PyString::from_bytes(py, encoding.as_bytes())?.into_any(),
-                source.as_any().clone(),
-                python_index(py, start)?,
-                python_index(py, end)?,
-                PyString::from_bytes(py, reason.as_bytes())?.into_any(),
-            ],
-        )?;
-        py.get_type::<PyUnicodeEncodeError>().call1(arguments)
-    };
-    match make() {
-        Ok(value) => PyErr::from_value(value),
-        Err(error) => error,
-    }
-}
-fn codec_error(
-    source: &Bound<'_, PyString>,
-    text: &str,
-    encoding: &str,
-    error: CodecError,
-    budget: Option<&dyn Checkpoint>,
-) -> PyErr {
-    let py = source.py();
-    match error {
-        CodecError::Encode { offset, point } => {
-            let Some(prefix) = text.get(..offset) else {
-                return errors::client(
-                    py,
-                    ClientErrorCode::InternalState,
-                    "text codec returned an invalid source byte position",
-                );
-            };
-            let mut start = 0usize;
-            if let Err(error) = unicode::native_fragments(py, prefix, budget, |_, fragment| {
-                start += fragment.chars().count();
-                Ok(())
-            }) {
-                return error;
-            }
-            match errors::message(
-                py,
-                format_args!("character U+{point:04X} is not representable in MySQL {encoding}"),
-            ) {
-                Ok(reason) => encode_error(source, encoding, start, start + 1, &reason),
-                Err(error) => error,
-            }
-        }
-        CodecError::Wire(error) => errors::wire(py, error),
-        error => errors::client_format(
-            py,
-            ClientErrorCode::UnsupportedCharset,
-            format_args!("{error}"),
-        ),
-    }
-}
-
 const WORK_BYTES: usize = 256 * 1024;
 
 #[inline(never)]
@@ -744,199 +466,4 @@ pub(crate) fn checkpoint(py: Python<'_>, budget: Option<&dyn Checkpoint>) -> PyR
         Some(budget) => check(py, budget),
         None => py.check_signals(),
     }
-}
-
-/// Encode unquoted native SQL source into the existing request, without a
-/// command byte or a Python string on the successful path. The caller owns
-/// execution and supplies one unchanged deadline for all initialization units.
-pub(crate) fn sql_utf8(
-    py: Python<'_>,
-    source: &str,
-    request: &mut Vec<u8>,
-    context: &Context,
-    budget: &dyn Checkpoint,
-) -> PyResult<()> {
-    check(py, budget)?;
-    let mut start = 0;
-    while start < source.len() {
-        let mut end = start.saturating_add(WORK_BYTES).min(source.len());
-        while !source.is_char_boundary(end) {
-            end -= 1;
-        }
-        context
-            .codec
-            .encode(&source[start..end], request, context.limit)
-            .map_err(|error| native_codec_error(py, source, context, error, start, Some(budget)))?;
-        check(py, budget)?;
-        start = end;
-    }
-    Ok(())
-}
-
-/// Retain full original character coordinates for native UTF-8 sources. The
-/// exception's source object is allocated only when encoding actually fails.
-fn native_codec_error(
-    py: Python<'_>,
-    source: &str,
-    context: &Context,
-    error: CodecError,
-    base: usize,
-    budget: Option<&dyn Checkpoint>,
-) -> PyErr {
-    let unlimited = control::Control::unlimited();
-    let source_control = budget.unwrap_or(&unlimited);
-    match error {
-        CodecError::Encode { offset, point } => {
-            match unicode::from_utf8(py, source, source_control) {
-                Ok(original) => codec_error(
-                    &original,
-                    source,
-                    context.codec.name(),
-                    CodecError::Encode {
-                        offset: base + offset,
-                        point,
-                    },
-                    Some(source_control),
-                ),
-                Err(error) => error,
-            }
-        }
-        CodecError::Wire(error) => errors::wire(py, error),
-        error => errors::client_format(
-            py,
-            ClientErrorCode::UnsupportedCharset,
-            format_args!("{error}"),
-        ),
-    }
-}
-
-/// Encode native UTF-8 content through the same codec and checked work windows.
-/// A Python string is constructed only if the codec needs its error payload.
-pub(crate) fn text_utf8(
-    py: Python<'_>,
-    source: &str,
-    output: &mut (impl Destination + ?Sized),
-    context: &Context,
-    budget: Option<&dyn Checkpoint>,
-) -> PyResult<()> {
-    let convert_error = |error: ValueError, start: usize| -> PyErr {
-        match error {
-            ValueError::Encoding(error) => {
-                native_codec_error(py, source, context, error, start, budget)
-            }
-            error => sink::failure(py, error),
-        }
-    };
-    if source.len() <= WORK_BYTES {
-        control::bytes(py, budget, source.len())?;
-        return output
-            .write(ScalarRef::Text(source), context)
-            .map_err(|error| convert_error(error, 0));
-    }
-    checkpoint(py, budget)?;
-    output
-        .text_start(Some(source.len()), context)
-        .map_err(|error| convert_error(error, 0))?;
-    unicode::native_fragments(py, source, budget, |start, text| {
-        output
-            .text_fragment(text, context)
-            .map_err(|error| convert_error(error, start))
-    })?;
-    output
-        .text_end(context)
-        .map_err(|error| convert_error(error, 0))
-}
-
-/// The same strict text conversion serves SQL source and quoted value content.
-/// Only the boundary performs signal checks; the codec never calls Python.
-pub(crate) fn text(
-    source: &Bound<'_, PyString>,
-    output: &mut Vec<u8>,
-    context: &Context,
-    quoted: bool,
-    budget: Option<&dyn Checkpoint>,
-) -> PyResult<()> {
-    let py = source.py();
-    let text = unicode(source, context)?;
-    if quoted && text.len() <= WORK_BYTES {
-        return context
-            .codec
-            .literal(text, output, context.no_backslash_escapes, context.limit)
-            .map_err(|error| codec_error(source, text, context.codec.name(), error, budget));
-    }
-    if quoted {
-        writer::append(output, b"'", context.limit).map_err(|error| errors::wire(py, error))?;
-    }
-    let mut start = 0;
-    while start < text.len() {
-        if text.len() > WORK_BYTES {
-            checkpoint(py, budget)?;
-        }
-        let mut end = (start + WORK_BYTES).min(text.len());
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        let result = if quoted {
-            context.codec.literal_fragment(
-                &text[start..end],
-                output,
-                context.no_backslash_escapes,
-                context.limit,
-            )
-        } else {
-            context
-                .codec
-                .encode(&text[start..end], output, context.limit)
-        };
-        result.map_err(|error| {
-            let error = match error {
-                CodecError::Encode { offset, point } => CodecError::Encode {
-                    offset: start + offset,
-                    point,
-                },
-                error => error,
-            };
-            codec_error(source, text, context.codec.name(), error, budget)
-        })?;
-        start = end;
-    }
-    if quoted {
-        writer::append(output, b"'", context.limit).map_err(|error| errors::wire(py, error))?;
-    }
-    Ok(())
-}
-
-/// Borrow immutable UTF-8 directly; translate exceptional input off this path.
-#[inline]
-fn unicode<'a>(source: &'a Bound<'_, PyString>, context: &Context) -> PyResult<&'a str> {
-    source
-        .to_str()
-        .map_err(|error| unicode_error(source, context, error))
-}
-
-#[cold]
-fn unicode_error(source: &Bound<'_, PyString>, context: &Context, error: PyErr) -> PyErr {
-    let py = source.py();
-    if error.is_instance_of::<PyUnicodeEncodeError>(py) {
-        let native = error.value(py);
-        let positions = native
-            .getattr("start")
-            .and_then(|start| start.extract::<usize>())
-            .and_then(|start| {
-                native
-                    .getattr("end")?
-                    .extract::<usize>()
-                    .map(|end| (start, end))
-            });
-        if let Ok((start, end)) = positions {
-            return encode_error(
-                source,
-                context.codec.name(),
-                start,
-                end,
-                "surrogates are not valid input characters",
-            );
-        }
-    }
-    error
 }

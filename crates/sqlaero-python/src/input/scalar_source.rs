@@ -4,30 +4,28 @@
 //! source owners at the attached boundary; targets receive the acquired native
 //! facts and never repeat Python/provider type selection.
 
-use super::{ScalarTypes, clock, date, delta, numpy, pandas};
+use super::temporal::{date, delta};
+use super::{ScalarTypes, numpy::NumpyScalar, pandas::PandasTemporal};
 use crate::errors;
+use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDate, PyDateTime, PyDelta, PyTime, PyTuple};
 use sqlaero_core::error::ClientErrorCode;
 use sqlaero_transcode::value::ScalarRef;
 
+/// Native scalar facts and the three source-owned values with separate readers.
 pub(super) enum Source<'a, 'py> {
     Native(ScalarRef<'a>),
-    Datetime(&'a Bound<'py, PyDateTime>),
-    Clock(&'a Bound<'py, PyTime>),
     Decimal(&'a Bound<'py, PyAny>),
     StructTime(&'a Bound<'py, PyTuple>),
     Json(&'a Bound<'py, super::json::Json>),
-    Pandas {
-        owner: &'a Bound<'py, PyAny>,
-        facts: pandas::PandasTemporal,
-    },
-    Numpy(numpy::NumpyScalar),
 }
 
+/// Read extended scalars, acquiring optional local offsets only on request.
 pub(super) fn read<'a, 'py>(
     types: &ScalarTypes,
     value: &'a Bound<'py, PyAny>,
+    need_local_offset: bool,
     budget: Option<&dyn super::control::Checkpoint>,
 ) -> PyResult<Option<Source<'a, 'py>>> {
     let py = value.py();
@@ -46,7 +44,9 @@ pub(super) fn read<'a, 'py>(
     })?;
     let type_ptr = value.get_type_ptr();
     if type_ptr == api.DateTimeType {
-        return Ok(Some(Source::Datetime(value.cast_exact()?)));
+        return Ok(Some(Source::Native(
+            types.read_datetime(value.cast_exact()?, budget)?,
+        )));
     }
     if type_ptr == api.DateType {
         return Ok(Some(Source::Native(ScalarRef::Date(date(
@@ -54,7 +54,11 @@ pub(super) fn read<'a, 'py>(
         )))));
     }
     if type_ptr == api.TimeType {
-        return Ok(Some(Source::Clock(value.cast()?)));
+        return Ok(Some(Source::Native(types.read_time(
+            value.cast()?,
+            need_local_offset,
+            budget,
+        )?)));
     }
     if type_ptr == api.DeltaType {
         return Ok(Some(Source::Native(ScalarRef::Duration(delta(
@@ -81,7 +85,7 @@ pub(super) fn read<'a, 'py>(
             return Ok(Some(Source::Native(ScalarRef::Null)));
         }
         if let Some(facts) = numpy.read(value, budget)? {
-            return Ok(Some(Source::Numpy(facts)));
+            return Ok(Some(Source::Native(numpy_fact(py, facts)?)));
         }
         if pandas.is_none() {
             pandas = types.pandas_types(py, budget)?;
@@ -94,20 +98,29 @@ pub(super) fn read<'a, 'py>(
         if let Some(pandas) = pandas
             && let Some(facts) = pandas.read_temporal(value, numpy, budget)?
         {
-            return Ok(Some(Source::Pandas {
-                owner: value,
+            return Ok(Some(Source::Native(pandas_fact(
+                types,
+                value,
                 facts,
-            }));
+                need_local_offset,
+                budget,
+            )?)));
         }
     }
     if value.is_instance_of::<PyDateTime>() {
-        Ok(Some(Source::Datetime(value.cast()?)))
+        Ok(Some(Source::Native(
+            types.read_datetime(value.cast()?, budget)?,
+        )))
     } else if value.is_instance_of::<PyDate>() {
         Ok(Some(Source::Native(ScalarRef::Date(date(
             value.cast::<PyDate>()?,
         )))))
     } else if value.is_instance_of::<PyTime>() {
-        Ok(Some(Source::Clock(value.cast()?)))
+        Ok(Some(Source::Native(types.read_time(
+            value.cast()?,
+            need_local_offset,
+            budget,
+        )?)))
     } else if value.is_instance_of::<PyDelta>() {
         Ok(Some(Source::Native(ScalarRef::Duration(delta(
             value.cast::<PyDelta>()?,
@@ -121,10 +134,73 @@ pub(super) fn read<'a, 'py>(
     }
 }
 
-pub(super) fn clock_fact(value: &Bound<'_, PyTime>) -> ScalarRef<'static> {
-    // MySQL does not request the time-only tzinfo protocol.
-    ScalarRef::Time {
-        clock: clock(value),
-        offset_micros: None,
-    }
+fn pandas_fact(
+    types: &ScalarTypes,
+    owner: &Bound<'_, PyAny>,
+    facts: PandasTemporal,
+    need_local_offset: bool,
+    budget: Option<&dyn super::control::Checkpoint>,
+) -> PyResult<ScalarRef<'static>> {
+    let PandasTemporal {
+        ticks,
+        unit,
+        multiplier,
+        kind,
+        aware,
+    } = facts;
+    Ok(if ticks == i64::MIN {
+        ScalarRef::Null
+    } else if aware {
+        // UTC ticks retain source awareness for target admission, even when
+        // the target has no use for the original local offset.
+        let offset_micros = if need_local_offset {
+            types.read_datetime_offset(owner.cast()?, budget)?
+        } else {
+            None
+        };
+        ScalarRef::UtcTicks {
+            value: ticks,
+            unit,
+            multiplier,
+            offset_micros,
+        }
+    } else {
+        ScalarRef::Ticks {
+            value: ticks,
+            unit,
+            multiplier,
+            kind,
+        }
+    })
+}
+
+fn numpy_fact(py: Python<'_>, facts: NumpyScalar) -> PyResult<ScalarRef<'static>> {
+    Ok(match facts {
+        NumpyScalar::Signed(value) => ScalarRef::Signed(value),
+        NumpyScalar::Unsigned(value) => ScalarRef::Unsigned(value),
+        NumpyScalar::Float(value) => ScalarRef::Float(value),
+        NumpyScalar::Bool(value) => ScalarRef::Boolean(value),
+        NumpyScalar::Temporal {
+            ticks,
+            unit,
+            multiplier,
+            kind,
+        } => {
+            if ticks == i64::MIN {
+                ScalarRef::Null
+            } else if multiplier == 0 {
+                return Err(errors::builtin_message::<PyTypeError>(
+                    py,
+                    "NumPy datetime unit multiplier must be positive",
+                ));
+            } else {
+                ScalarRef::Ticks {
+                    value: ticks,
+                    unit,
+                    multiplier,
+                    kind,
+                }
+            }
+        }
+    })
 }

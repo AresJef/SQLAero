@@ -2,13 +2,14 @@
 
 use super::control::Checkpoint;
 use crate::errors;
+use pyo3::exceptions::PyOverflowError;
 use pyo3::prelude::*;
 use pyo3::types::PyInt;
 #[cfg(any(Py_3_14, all(Py_3_13, not(Py_GIL_DISABLED))))]
 use pyo3::types::PyList;
 use sqlaero_core::error::ClientErrorCode;
 use sqlaero_transcode::integer::{DecimalDigits, Digits, Error};
-use sqlaero_transcode::value::Consumer;
+use sqlaero_transcode::value::{Consumer, ScalarRef};
 use std::ffi::c_void;
 
 #[repr(C)]
@@ -119,6 +120,32 @@ pub(crate) enum Value<'a> {
 enum Coefficient {
     Compact(u64),
     Blocks(Vec<u32>),
+}
+
+/// Preserve the unsigned scalar lane before falling back to exact digit streaming.
+/// Returns true when the streaming lane was used.
+#[inline(never)]
+pub(super) fn write_wide<C: Consumer + ?Sized>(
+    source: &Bound<'_, PyInt>,
+    overflow: i32,
+    sink: &mut C,
+    context: &C::Context,
+    budget: Option<&dyn Checkpoint>,
+    failure: impl Fn(C::Error) -> PyErr,
+) -> PyResult<bool> {
+    if overflow > 0 {
+        match source.extract::<u64>() {
+            Ok(value) => {
+                sink.write(ScalarRef::Unsigned(value), context)
+                    .map_err(failure)?;
+                return Ok(false);
+            }
+            Err(error) if error.is_instance_of::<PyOverflowError>(source.py()) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    write(source, sink, context, budget, failure)?;
+    Ok(true)
 }
 
 /// Feed the same integer stream to SQL, JSON or a normalized JSON key.

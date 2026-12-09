@@ -14,18 +14,20 @@ use crate::input::control::Checkpoint;
 use crate::{config, errors};
 use output::Output;
 use pyo3::class::{PyTraverseError, PyVisit};
-use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 #[cfg(all(Py_3_15, not(Py_GIL_DISABLED)))]
 use pyo3::types::PyList;
 #[cfg(not(Py_GIL_DISABLED))]
 use pyo3::types::{PyBool, PyBoolMethods, PyDict};
-use pyo3::types::{PyBytes, PyFloat, PyFloatMethods, PyInt};
+use pyo3::types::{PyBytes, PyFloat, PyFloatMethods};
 use sqlaero_core::bind::Context;
 use sqlaero_core::json::{Error, Options};
 use sqlaero_transcode::diagnostic::{Coordinate, Path};
 use sqlaero_transcode::number::FloatBuffer;
-use sqlaero_transcode::value::{Consumer, ScalarRef};
+use sqlaero_transcode::value::Consumer;
+#[cfg(all(Py_3_15, not(Py_GIL_DISABLED)))]
+use sqlaero_transcode::value::ScalarRef;
 
 /// Wrap data as one lazy JSON text parameter.
 ///
@@ -158,19 +160,20 @@ impl<D: Destination + ?Sized> Serialize<'_, D> {
                     "utf-8",
                     |error, _, _| failure(py, error),
                 ),
-                Source::WideInteger { value, overflow } if overflow > 0 => {
-                    match value.extract::<u64>() {
-                        Ok(value) => self
-                            .writer
-                            .write(ScalarRef::Unsigned(value), &self.options)
-                            .map_err(|error| failure(py, error)),
-                        Err(error) if error.is_instance_of::<PyOverflowError>(py) => {
-                            self.integer(value)
-                        }
-                        Err(error) => Err(error),
+                Source::WideInteger { value, overflow } => {
+                    let streamed = integer::write_wide(
+                        value,
+                        overflow,
+                        &mut self.writer,
+                        &self.options,
+                        self.budget,
+                        |error| failure(py, error),
+                    )?;
+                    if streamed {
+                        super::checkpoint(py, self.budget)?;
                     }
+                    Ok(())
                 }
-                Source::WideInteger { value, .. } => self.integer(value),
             };
         }
         // A wrapper cannot be a primitive. Reject it before provider probes
@@ -206,67 +209,10 @@ impl<D: Destination + ?Sized> Serialize<'_, D> {
         if self.typed(value, path)? {
             return Ok(());
         }
-        if let Some(source) = super::scalar_source::read(self.types, value, self.budget)? {
+        if let Some(source) = super::scalar_source::read(self.types, value, true, self.budget)? {
             use super::scalar_source::Source;
             let native = match source {
                 Source::Native(value) => value,
-                Source::Datetime(value) => self.types.read_datetime(value, self.budget)?,
-                Source::Clock(value) => self.types.read_time(value, self.budget)?,
-                Source::Pandas {
-                    owner,
-                    facts:
-                        super::pandas::PandasTemporal {
-                            ticks,
-                            unit,
-                            multiplier,
-                            kind,
-                            aware,
-                        },
-                } => {
-                    if ticks == i64::MIN {
-                        ScalarRef::Null
-                    } else if aware {
-                        let offset_micros = self
-                            .types
-                            .read_datetime_offset(owner.cast()?, self.budget)?;
-                        ScalarRef::UtcTicks {
-                            value: ticks,
-                            unit,
-                            multiplier,
-                            offset_micros,
-                        }
-                    } else {
-                        ScalarRef::Ticks {
-                            value: ticks,
-                            unit,
-                            multiplier,
-                            kind,
-                        }
-                    }
-                }
-                Source::Numpy(super::numpy::NumpyScalar::Signed(value)) => ScalarRef::Signed(value),
-                Source::Numpy(super::numpy::NumpyScalar::Unsigned(value)) => {
-                    ScalarRef::Unsigned(value)
-                }
-                Source::Numpy(super::numpy::NumpyScalar::Float(value)) => ScalarRef::Float(value),
-                Source::Numpy(super::numpy::NumpyScalar::Bool(value)) => ScalarRef::Boolean(value),
-                Source::Numpy(super::numpy::NumpyScalar::Temporal {
-                    ticks,
-                    unit,
-                    multiplier,
-                    kind,
-                }) => {
-                    if ticks == i64::MIN {
-                        ScalarRef::Null
-                    } else {
-                        ScalarRef::Ticks {
-                            value: ticks,
-                            unit,
-                            multiplier,
-                            kind,
-                        }
-                    }
-                }
                 Source::Decimal(value) => {
                     return self.types.decimal.read(value, self.budget, |source| {
                         super::decimal::consume(
@@ -492,18 +438,6 @@ impl<D: Destination + ?Sized> Serialize<'_, D> {
         Ok(length)
     }
 
-    fn integer(&mut self, source: &Bound<'_, PyInt>) -> PyResult<()> {
-        let py = source.py();
-        integer::write(
-            source,
-            &mut self.writer,
-            &self.options,
-            self.budget,
-            |error| failure(py, error),
-        )?;
-        super::checkpoint(py, self.budget)
-    }
-
     fn struct_time(
         &mut self,
         source: &Bound<'_, pyo3::types::PyTuple>,
@@ -700,7 +634,7 @@ pub(crate) fn mysql<D: Destination + ?Sized>(
     let text = serialize(data.bind(py), types, allow_nan, budget)?;
     // A native String is valid UTF-8 by construction. No whole-document scan
     // or Python JSON str/bytes is introduced before the target encodes it.
-    super::text_utf8(py, &text, output, context, budget)
+    super::unicode::text_utf8(py, &text, output, context, budget)
 }
 
 /// Return one complete compact UTF-8 JSON document as built-in bytes.

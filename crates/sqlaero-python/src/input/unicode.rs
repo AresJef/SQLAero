@@ -1,11 +1,19 @@
 //! Bounded, base-storage Unicode reading shared by native output targets.
 
+use super::control::{self, Checkpoint};
+use super::{WORK_BYTES, check, checkpoint, python_index, sink};
 use crate::errors;
-use crate::input::control::Checkpoint;
+use pyo3::exceptions::PyUnicodeEncodeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyString, PyStringData, PyStringMethods};
+use sqlaero_core::bind::Context;
+use sqlaero_core::bind::value::ValueError;
+use sqlaero_core::charset::codec::CodecError;
+use sqlaero_core::error::ClientErrorCode;
 use sqlaero_transcode::utf8::{self, EncodeError};
 use sqlaero_transcode::value::{Consumer, ScalarRef};
+
+const CHARACTERS: usize = WORK_BYTES / 4;
 
 pub(crate) const SHORT_UCS4_BYTES: usize = 64;
 
@@ -343,6 +351,36 @@ pub(crate) fn write<C: Consumer + ?Sized>(
     encoding_label: &str,
     mut failure: impl FnMut(C::Error, usize, &str) -> PyErr,
 ) -> PyResult<()> {
+    read_text(source, budget, encoding_label, false, |part| match part {
+        TextPart::Whole(text) => target
+            .write(ScalarRef::Text(text), context)
+            .map_err(|error| failure(error, 0, text)),
+        TextPart::Start => target
+            .text_start(None, context)
+            .map_err(|error| failure(error, 0, "")),
+        TextPart::Fragment(position, text) => target
+            .text_fragment(text, context)
+            .map_err(|error| failure(error, position, text)),
+        TextPart::End(position) => target
+            .text_end(context)
+            .map_err(|error| failure(error, position, "")),
+    })
+}
+
+enum TextPart<'a> {
+    Whole(&'a str),
+    Start,
+    Fragment(usize, &'a str),
+    End(usize),
+}
+
+fn read_text(
+    source: &Bound<'_, PyString>,
+    budget: Option<&dyn Checkpoint>,
+    encoding_label: &str,
+    report_surrogate_run: bool,
+    mut consume: impl FnMut(TextPart<'_>) -> PyResult<()>,
+) -> PyResult<()> {
     let py = source.py();
     // SAFETY: this is an owned true str or subclass; its canonical codepoint
     // storage is immutable and remains owned for every borrowed slice and
@@ -355,7 +393,6 @@ pub(crate) fn write<C: Consumer + ?Sized>(
     // The caller checks aggregate work at its traversal/root boundary; adding
     // two signal/deadline calls to every tiny leaf would duplicate that work.
     // Long *first* conversions never pass through to_str before checkpointing.
-    const CHARACTERS: usize = super::WORK_BYTES / 4;
     let length = match data {
         PyStringData::Ucs1(values) => values.len(),
         PyStringData::Ucs2(values) => values.len(),
@@ -369,8 +406,9 @@ pub(crate) fn write<C: Consumer + ?Sized>(
                 // byte already retained by the immutable str owner.
                 unsafe { std::str::from_utf8_unchecked(values) }
             }
+            _ if report_surrogate_run => borrow_utf8(source, encoding_label)?,
             _ => source.to_str().map_err(|original| {
-                if !original.is_instance_of::<pyo3::exceptions::PyUnicodeEncodeError>(py) {
+                if !original.is_instance_of::<PyUnicodeEncodeError>(py) {
                     return original;
                 }
                 let invalid = match data {
@@ -383,7 +421,7 @@ pub(crate) fn write<C: Consumer + ?Sized>(
                         .position(|value| (0xD800..=0xDFFF).contains(value)),
                 };
                 invalid.map_or(original, |index| {
-                    super::encode_error(
+                    encode_error(
                         source,
                         encoding_label,
                         index,
@@ -393,24 +431,36 @@ pub(crate) fn write<C: Consumer + ?Sized>(
                 })
             })?,
         };
-        return target
-            .write(ScalarRef::Text(text), context)
-            .map_err(|error| failure(error, 0, text));
+        return consume(TextPart::Whole(text));
     }
 
     super::checkpoint(py, budget)?;
-    target
-        .text_start(None, context)
-        .map_err(|error| failure(error, 0, ""))?;
+    consume(TextPart::Start)?;
     let mut buffer = String::new();
     let mut position = 0;
     // Four UTF-8 bytes per source codepoint prove the bounded scratch size.
     macro_rules! chunks {
-        ($values:expr) => {
-            for values in $values.chunks(CHARACTERS) {
-                super::checkpoint(py, budget)?;
+        ($values:expr) => {{
+            let points = $values;
+            for values in points.chunks(CHARACTERS) {
+                checkpoint(py, budget)?;
                 utf8::codepoints(values, &mut buffer).map_err(|error| match error {
-                    EncodeError::CodePoint { index, .. } => super::encode_error(
+                    EncodeError::CodePoint { index, .. } if report_surrogate_run => {
+                        let start = position + index;
+                        contiguous_surrogates(py, &points[start..], budget).map_or_else(
+                            |error| error,
+                            |length| {
+                                encode_error(
+                                    source,
+                                    encoding_label,
+                                    start,
+                                    start + length,
+                                    "surrogates are not valid input characters",
+                                )
+                            },
+                        )
+                    }
+                    EncodeError::CodePoint { index, .. } => encode_error(
                         source,
                         encoding_label,
                         position + index,
@@ -419,12 +469,10 @@ pub(crate) fn write<C: Consumer + ?Sized>(
                     ),
                     EncodeError::Capacity(_) => errors::memory_error(py),
                 })?;
-                target
-                    .text_fragment(&buffer, context)
-                    .map_err(|error| failure(error, position, &buffer))?;
+                consume(TextPart::Fragment(position, &buffer))?;
                 position += values.len();
             }
-        };
+        }};
     }
     match data {
         PyStringData::Ucs1(values) => {
@@ -434,14 +482,10 @@ pub(crate) fn write<C: Consumer + ?Sized>(
                     // SAFETY: this bounded immutable source chunk passed
                     // is_ascii; its owned string remains live across the call.
                     let value = unsafe { std::str::from_utf8_unchecked(values) };
-                    target
-                        .text_fragment(value, context)
-                        .map_err(|error| failure(error, position, value))?;
+                    consume(TextPart::Fragment(position, value))?;
                 } else {
                     utf8::latin1(values, &mut buffer).map_err(|_| errors::memory_error(py))?;
-                    target
-                        .text_fragment(&buffer, context)
-                        .map_err(|error| failure(error, position, &buffer))?;
+                    consume(TextPart::Fragment(position, &buffer))?;
                 }
                 position += values.len();
             }
@@ -450,8 +494,344 @@ pub(crate) fn write<C: Consumer + ?Sized>(
         PyStringData::Ucs4(values) => chunks!(values),
     }
     super::checkpoint(py, budget)?;
-    target
-        .text_end(context)
-        .map_err(|error| failure(error, position, ""))?;
+    consume(TextPart::End(position))?;
     super::checkpoint(py, budget)
+}
+
+// CPython reports the entire first contiguous surrogate run. Keep that span
+// for SQL source even when the run crosses a bounded conversion window.
+fn contiguous_surrogates<T: Copy + Into<u32>>(
+    py: Python<'_>,
+    points: &[T],
+    budget: Option<&dyn Checkpoint>,
+) -> PyResult<usize> {
+    let mut length = 0;
+    for chunk in points.chunks(CHARACTERS) {
+        checkpoint(py, budget)?;
+        if let Some(end) = chunk
+            .iter()
+            .position(|&value| !(0xD800..=0xDFFF).contains(&value.into()))
+        {
+            return Ok(length + end);
+        }
+        length += chunk.len();
+    }
+    Ok(length)
+}
+
+/// Encode Python SQL source without quoting, using the same bounded reader as
+/// ordinary values. The request belongs to the caller until encoding succeeds.
+pub(crate) fn sql(
+    source: &Bound<'_, PyString>,
+    output: &mut Vec<u8>,
+    context: &Context,
+    budget: &dyn Checkpoint,
+) -> PyResult<()> {
+    let py = source.py();
+    let encoding = context.codec.name();
+    let mut window = String::new();
+    let mut position = 0;
+    let mut failure = None;
+    let mut codec_failed = false;
+    let mut encode = |text: &str, position: usize| {
+        if !text.is_empty() {
+            failure = context
+                .codec
+                .encode(text, output, context.limit)
+                .err()
+                .map(|error| (position + encode_position(text, &error), error));
+        }
+        failure.is_some()
+    };
+    read_text(source, Some(budget), encoding, true, |part| {
+        // Strict source validation takes precedence over any codec error.
+        // Continue checking source fragments after the first codec failure.
+        match part {
+            TextPart::Whole(text) => {
+                encode(text, 0);
+            }
+            TextPart::Fragment(_, mut text) if !codec_failed => {
+                // Restore the existing codec byte windows so packet-limit
+                // errors retain the same required byte count.
+                while text.len() > WORK_BYTES - window.len() {
+                    let end = text.floor_char_boundary(WORK_BYTES - window.len());
+                    sqlaero_transcode::buffer::append_text(&mut window, &text[..end], WORK_BYTES)
+                        .map_err(|_| errors::memory_error(py))?;
+                    if encode(&window, position) {
+                        codec_failed = true;
+                        return Ok(());
+                    }
+                    position += window.chars().count();
+                    window.clear();
+                    text = &text[end..];
+                }
+                sqlaero_transcode::buffer::append_text(&mut window, text, WORK_BYTES)
+                    .map_err(|_| errors::memory_error(py))?;
+            }
+            TextPart::End(_) if !codec_failed => {
+                encode(&window, position);
+            }
+            _ => {}
+        }
+        Ok(())
+    })?;
+    match failure {
+        Some((position, error)) => Err(codec_failure(source, encoding, error, position)),
+        None => Ok(()),
+    }
+}
+
+/// Keep the existing CustomEscape call shape while using shared text readers.
+pub(super) fn sql_fragment(
+    source: &Bound<'_, PyString>,
+    output: &mut Vec<u8>,
+    context: &Context,
+    quoted: bool,
+    budget: Option<&dyn Checkpoint>,
+) -> PyResult<()> {
+    if quoted {
+        return sink::Destination::text(output, source, context, budget);
+    }
+    let unlimited = control::Control::unlimited();
+    sql(source, output, context, budget.unwrap_or(&unlimited))
+}
+
+fn encode_position(text: &str, error: &CodecError) -> usize {
+    match error {
+        CodecError::Encode { offset, .. } => text[..*offset].chars().count(),
+        _ => 0,
+    }
+}
+
+/// Encode unquoted native SQL source into the existing request, without a
+/// command byte or a Python string on the successful path. The caller owns
+/// execution and supplies one unchanged deadline for all initialization units.
+pub(crate) fn sql_utf8(
+    py: Python<'_>,
+    source: &str,
+    request: &mut Vec<u8>,
+    context: &Context,
+    budget: &dyn Checkpoint,
+) -> PyResult<()> {
+    check(py, budget)?;
+    let mut start = 0;
+    while start < source.len() {
+        let mut end = start.saturating_add(WORK_BYTES).min(source.len());
+        while !source.is_char_boundary(end) {
+            end -= 1;
+        }
+        context
+            .codec
+            .encode(&source[start..end], request, context.limit)
+            .map_err(|error| native_codec_error(py, source, context, error, start, Some(budget)))?;
+        check(py, budget)?;
+        start = end;
+    }
+    Ok(())
+}
+
+/// Retain full original character coordinates for native UTF-8 sources. The
+/// exception's source object is allocated only when encoding actually fails.
+fn native_codec_error(
+    py: Python<'_>,
+    source: &str,
+    context: &Context,
+    error: CodecError,
+    base: usize,
+    budget: Option<&dyn Checkpoint>,
+) -> PyErr {
+    let unlimited = control::Control::unlimited();
+    let source_control = budget.unwrap_or(&unlimited);
+    match error {
+        CodecError::Encode { offset, point } => match from_utf8(py, source, source_control) {
+            Ok(original) => codec_error(
+                &original,
+                source,
+                context.codec.name(),
+                CodecError::Encode {
+                    offset: base + offset,
+                    point,
+                },
+                Some(source_control),
+            ),
+            Err(error) => error,
+        },
+        CodecError::Wire(error) => errors::wire(py, error),
+        error => errors::client_format(
+            py,
+            ClientErrorCode::UnsupportedCharset,
+            format_args!("{error}"),
+        ),
+    }
+}
+
+/// Encode native UTF-8 content through the same codec and checked work windows.
+/// A Python string is constructed only if the codec needs its error payload.
+pub(crate) fn text_utf8(
+    py: Python<'_>,
+    source: &str,
+    output: &mut (impl sink::Destination + ?Sized),
+    context: &Context,
+    budget: Option<&dyn Checkpoint>,
+) -> PyResult<()> {
+    let convert_error = |error: ValueError, start: usize| -> PyErr {
+        match error {
+            ValueError::Encoding(error) => {
+                native_codec_error(py, source, context, error, start, budget)
+            }
+            error => sink::failure(py, error),
+        }
+    };
+    if source.len() <= WORK_BYTES {
+        control::bytes(py, budget, source.len())?;
+        return output
+            .write(ScalarRef::Text(source), context)
+            .map_err(|error| convert_error(error, 0));
+    }
+    checkpoint(py, budget)?;
+    output
+        .text_start(Some(source.len()), context)
+        .map_err(|error| convert_error(error, 0))?;
+    native_fragments(py, source, budget, |start, text| {
+        output
+            .text_fragment(text, context)
+            .map_err(|error| convert_error(error, start))
+    })?;
+    output
+        .text_end(context)
+        .map_err(|error| convert_error(error, 0))
+}
+
+/// Borrow immutable UTF-8 directly; translate exceptional input off this path.
+#[inline]
+pub(super) fn borrow_utf8<'a>(
+    source: &'a Bound<'_, PyString>,
+    encoding: &str,
+) -> PyResult<&'a str> {
+    source
+        .to_str()
+        .map_err(|error| unicode_error(source, encoding, error))
+}
+
+#[cold]
+fn unicode_error(source: &Bound<'_, PyString>, encoding: &str, error: PyErr) -> PyErr {
+    let py = source.py();
+    if error.is_instance_of::<PyUnicodeEncodeError>(py) {
+        let native = error.value(py);
+        let positions = native
+            .getattr("start")
+            .and_then(|start| start.extract::<usize>())
+            .and_then(|start| {
+                native
+                    .getattr("end")?
+                    .extract::<usize>()
+                    .map(|end| (start, end))
+            });
+        if let Ok((start, end)) = positions {
+            return encode_error(
+                source,
+                encoding,
+                start,
+                end,
+                "surrogates are not valid input characters",
+            );
+        }
+    }
+    error
+}
+
+fn encode_error(
+    source: &Bound<'_, PyString>,
+    encoding: &str,
+    start: usize,
+    end: usize,
+    reason: &str,
+) -> PyErr {
+    let py = source.py();
+    let make = || -> PyResult<Bound<'_, PyAny>> {
+        let arguments = crate::output::tuple_from_ready(
+            py,
+            [
+                PyString::from_bytes(py, encoding.as_bytes())?.into_any(),
+                source.as_any().clone(),
+                python_index(py, start)?,
+                python_index(py, end)?,
+                PyString::from_bytes(py, reason.as_bytes())?.into_any(),
+            ],
+        )?;
+        py.get_type::<PyUnicodeEncodeError>().call1(arguments)
+    };
+    match make() {
+        Ok(value) => PyErr::from_value(value),
+        Err(error) => error,
+    }
+}
+pub(super) fn codec_error(
+    source: &Bound<'_, PyString>,
+    text: &str,
+    encoding: &str,
+    error: CodecError,
+    budget: Option<&dyn Checkpoint>,
+) -> PyErr {
+    let py = source.py();
+    let mut position = 0;
+    if let CodecError::Encode { offset, .. } = error {
+        let Some(prefix) = text.get(..offset) else {
+            return errors::client(
+                py,
+                ClientErrorCode::InternalState,
+                "text codec returned an invalid source byte position",
+            );
+        };
+        if let Err(error) = native_fragments(py, prefix, budget, |_, fragment| {
+            position += fragment.chars().count();
+            Ok(())
+        }) {
+            return error;
+        }
+    }
+    codec_failure(source, encoding, error, position)
+}
+
+/// Preserve scalar-value error policy while translating a fragment offset.
+pub(super) fn value_error(
+    source: &Bound<'_, PyString>,
+    context: &Context,
+    error: ValueError,
+    start: usize,
+    fragment: &str,
+) -> PyErr {
+    match error {
+        ValueError::Encoding(error @ CodecError::Encode { .. }) => {
+            let position = start + encode_position(fragment, &error);
+            codec_failure(source, context.codec.name(), error, position)
+        }
+        error => sink::failure(source.py(), error),
+    }
+}
+
+fn codec_failure(
+    source: &Bound<'_, PyString>,
+    encoding: &str,
+    error: CodecError,
+    position: usize,
+) -> PyErr {
+    let py = source.py();
+    match error {
+        CodecError::Encode { point, .. } => {
+            match errors::message(
+                py,
+                format_args!("character U+{point:04X} is not representable in MySQL {encoding}"),
+            ) {
+                Ok(reason) => encode_error(source, encoding, position, position + 1, &reason),
+                Err(error) => error,
+            }
+        }
+        CodecError::Wire(error) => errors::wire(py, error),
+        error => errors::client_format(
+            py,
+            ClientErrorCode::UnsupportedCharset,
+            format_args!("{error}"),
+        ),
+    }
 }

@@ -1,6 +1,5 @@
-//! Approved standard scalar subclasses and the canonical struct_time boundary.
+//! The standard struct_time source and its two field projections.
 
-use super::integer_wide;
 use super::sink::{Destination, emit};
 use crate::errors;
 use crate::input::control::Checkpoint;
@@ -80,6 +79,7 @@ fn compact_integer(value: &Bound<'_, PyAny>) -> PyResult<(i64, i32)> {
     Ok((number, overflow))
 }
 
+/// Read six calendar components and the optional offset for SQL binding.
 #[inline(never)]
 pub(super) fn struct_time<D: Destination + ?Sized>(
     value: &Bound<'_, PyTuple>,
@@ -157,7 +157,7 @@ pub(super) fn struct_time<D: Destination + ?Sized>(
             ));
         }
         *part = if overflow > 0 {
-            integer_wide(&converted, wide, context, overflow, budget)?;
+            wide.integer(converted.cast()?, overflow, context, budget)?;
             wide.as_slice()
         } else {
             compact_digits!(compact, number)

@@ -70,6 +70,31 @@ def test_multibyte_trail_backslash_does_not_escape_the_quote_boundary() -> None:
     assert _sqlaero._bind_sql("SELECT 'ソ',%s", [7], charset="sjis") == [b"\x03SELECT '\x83\x5c',7"]
 
 
+def test_sql_source_late_surrogate_precedes_earlier_charset_failure() -> None:
+    prefix = "SELECT 'é" + "a" * 270000
+    sql = f"{prefix}\ud800\udc00'"
+    with pytest.raises(UnicodeEncodeError) as caught:
+        _sqlaero._bind_sql(sql, [], charset="ascii")
+    error = caught.value
+    assert error.object is sql
+    assert (error.start, error.end, error.encoding, error.reason) == (
+        len(prefix), len(prefix) + 2, "ascii", "surrogates are not valid input characters",
+    )
+
+
+def test_sql_source_reports_character_position_after_multibyte_windows() -> None:
+    prefix = "SELECT '" + "é" * 150001
+    sql = f"{prefix}😀'"
+    with pytest.raises(UnicodeEncodeError) as caught:
+        _sqlaero._bind_sql(sql, [], charset="latin1")
+    error = caught.value
+    assert error.object is sql
+    assert (error.start, error.end, error.encoding, error.reason) == (
+        len(prefix), len(prefix) + 1, "latin1",
+        "character U+1F600 is not representable in MySQL latin1",
+    )
+
+
 def test_shared_container_references_are_not_cycles() -> None:
     shared = [1, 2]
     assert _sqlaero._bind_sql("SELECT %s,%s", [shared, shared]) == [b"\x03SELECT (1,2),(1,2)"]

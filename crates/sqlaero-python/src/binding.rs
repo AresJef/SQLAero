@@ -145,15 +145,14 @@ impl Prepared {
     ) -> PyResult<Self> {
         let py = sql.py();
         let mut encoded = Vec::new();
-        crate::input::text(
+        crate::input::unicode::sql(
             sql,
             &mut encoded,
             &Context {
                 limit: usize::MAX,
                 ..*context
             },
-            false,
-            Some(budget),
+            budget,
         )?;
         // Avoid a thread-state round trip for small, already-owned text templates.
         const ATTACHED_TEXT_LIMIT: usize = 128;
@@ -293,15 +292,14 @@ impl<'types, 'py> Planner<'types, 'py> {
         let Some(rows) = self.rows.as_mut() else {
             let (bytes, prepared) = if self.mode != PlanMode::Text {
                 let mut encoded = Vec::new();
-                crate::input::text(
+                crate::input::unicode::sql(
                     &self.sql,
                     &mut encoded,
                     &Context {
                         limit: usize::MAX,
                         ..*context
                     },
-                    false,
-                    Some(budget),
+                    budget,
                 )?;
                 let mut compiler = Compiler::for_unbound_prepared(
                     encoded,
@@ -340,7 +338,7 @@ impl<'types, 'py> Planner<'types, 'py> {
                 }
             } else {
                 let mut bytes = vec![3];
-                crate::input::text(&self.sql, &mut bytes, context, false, Some(budget))?;
+                crate::input::unicode::sql(&self.sql, &mut bytes, context, budget)?;
                 (bytes, None)
             };
             self.finished = true;

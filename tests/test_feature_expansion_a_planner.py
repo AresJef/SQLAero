@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 from sqlaero import _sqlaero
-from sqlaero.errors import ProgrammingError
+from sqlaero.errors import OperationalError, ProgrammingError
 
 
 def plan(sql: str, *args: object, **options: Any) -> list[tuple[bytes, int, int, bool]]:
@@ -19,6 +19,32 @@ def test_omitted_arguments_keep_original_template_and_empty_source_range() -> No
     assert plan("SELECT %s", None) == [(b"\x03SELECT NULL", 0, 1, True)]
     with pytest.raises(TypeError):
         plan("SELECT %s", ...)
+
+
+@pytest.mark.parametrize("prepared", [False, True])
+@pytest.mark.parametrize("bound", [False, True])
+@pytest.mark.parametrize("prefix", ["a" * 65527, "😀" + "a" * 285000])
+def test_sql_source_preserves_surrogate_runs_across_read_windows(
+    prepared: bool, bound: bool, prefix: str,
+) -> None:
+    start = len("SELECT '") + len(prefix)
+    sql = f"SELECT '{prefix}\ud800\udc00'"
+    with pytest.raises(UnicodeEncodeError) as caught:
+        if bound:
+            plan(sql, [], prepared=prepared)
+        else:
+            plan(sql, prepared=prepared)
+    error = caught.value
+    assert error.object is sql
+    assert (error.start, error.end, error.encoding, error.reason) == (
+        start, start + 2, "utf8mb4", "surrogates are not valid input characters",
+    )
+
+
+def test_unbound_sql_source_preserves_packet_error_byte_window() -> None:
+    with pytest.raises(OperationalError, match="requires 262145 bytes") as caught:
+        plan("SELECT '" + "a" * 300000 + "'", limit=125000)
+    assert caught.value.code == 65538
 
 
 def test_empty_source_ranges_are_not_invented_rows() -> None:

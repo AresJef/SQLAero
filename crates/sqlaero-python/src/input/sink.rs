@@ -27,6 +27,7 @@ pub(crate) trait Destination {
     fn integer(
         &mut self,
         source: &Bound<'_, PyInt>,
+        overflow: i32,
         context: &Context,
         budget: Option<&dyn Checkpoint>,
     ) -> PyResult<()>;
@@ -100,12 +101,19 @@ impl Destination for Vec<u8> {
     fn integer(
         &mut self,
         source: &Bound<'_, PyInt>,
+        overflow: i32,
         context: &Context,
         budget: Option<&dyn Checkpoint>,
     ) -> PyResult<()> {
-        super::integer::write(source, &mut TextSink::new(self), context, budget, |error| {
-            failure(source.py(), error)
-        })
+        super::integer::write_wide(
+            source,
+            overflow,
+            &mut TextSink::new(self),
+            context,
+            budget,
+            |error| failure(source.py(), error),
+        )
+        .map(|_| ())
     }
     fn decimal_start(
         &mut self,
@@ -133,7 +141,9 @@ impl Destination for Vec<u8> {
             context,
             budget,
             context.codec.name(),
-            |error, start, fragment| unicode_failure(source, context, error, start, fragment),
+            |error, start, fragment| {
+                super::unicode::value_error(source, context, error, start, fragment)
+            },
         )
     }
 
@@ -283,12 +293,14 @@ impl Destination for Native<'_> {
     fn integer(
         &mut self,
         source: &Bound<'_, PyInt>,
+        overflow: i32,
         context: &Context,
         budget: Option<&dyn Checkpoint>,
     ) -> PyResult<()> {
-        super::integer::write(source, self.0, context, budget, |error| {
+        super::integer::write_wide(source, overflow, self.0, context, budget, |error| {
             failure(source.py(), error)
         })
+        .map(|_| ())
     }
     fn decimal_start(
         &mut self,
@@ -316,7 +328,9 @@ impl Destination for Native<'_> {
             context,
             budget,
             context.codec.name(),
-            |error, start, fragment| unicode_failure(source, context, error, start, fragment),
+            |error, start, fragment| {
+                super::unicode::value_error(source, context, error, start, fragment)
+            },
         )
     }
 
@@ -417,37 +431,6 @@ pub(crate) fn emit(
         .map_err(|error| failure(py, error))
 }
 
-fn unicode_failure(
-    source: &Bound<'_, PyString>,
-    context: &Context,
-    error: ValueError,
-    start: usize,
-    fragment: &str,
-) -> PyErr {
-    match error {
-        ValueError::Encoding(CodecError::Encode { offset, point }) => {
-            let position = start + fragment[..offset].chars().count();
-            match errors::message(
-                source.py(),
-                format_args!(
-                    "character U+{point:04X} is not representable in MySQL {}",
-                    context.codec.name()
-                ),
-            ) {
-                Ok(reason) => super::encode_error(
-                    source,
-                    context.codec.name(),
-                    position,
-                    position + 1,
-                    &reason,
-                ),
-                Err(error) => error,
-            }
-        }
-        error => failure(source.py(), error),
-    }
-}
-
 pub(crate) fn failure(py: Python<'_>, error: ValueError) -> PyErr {
     match error {
         ValueError::UtcRequired => errors::client(
@@ -512,11 +495,12 @@ impl Destination for RoleSink<'_> {
     fn integer(
         &mut self,
         source: &Bound<'_, PyInt>,
+        overflow: i32,
         context: &Context,
         budget: Option<&dyn Checkpoint>,
     ) -> PyResult<()> {
         self.scalar();
-        self.output.integer(source, context, budget)
+        self.output.integer(source, overflow, context, budget)
     }
     fn decimal_start(
         &mut self,
