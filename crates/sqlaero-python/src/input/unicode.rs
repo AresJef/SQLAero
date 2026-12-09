@@ -351,19 +351,22 @@ pub(crate) fn write<C: Consumer + ?Sized>(
     encoding_label: &str,
     mut failure: impl FnMut(C::Error, usize, &str) -> PyErr,
 ) -> PyResult<()> {
-    read_text(source, budget, encoding_label, false, |part| match part {
-        TextPart::Whole(text) => target
-            .write(ScalarRef::Text(text), context)
-            .map_err(|error| failure(error, 0, text)),
-        TextPart::Start => target
-            .text_start(None, context)
-            .map_err(|error| failure(error, 0, "")),
-        TextPart::Fragment(position, text) => target
-            .text_fragment(text, context)
-            .map_err(|error| failure(error, position, text)),
-        TextPart::End(position) => target
-            .text_end(context)
-            .map_err(|error| failure(error, position, "")),
+    read_text(source, budget, encoding_label, false, |part| {
+        let result = match part {
+            TextPart::Whole(text) => target
+                .write(ScalarRef::Text(text), context)
+                .map_err(|error| failure(error, 0, text)),
+            TextPart::Start => target
+                .text_start(None, context)
+                .map_err(|error| failure(error, 0, "")),
+            TextPart::Fragment(position, text) => target
+                .text_fragment(text, context)
+                .map_err(|error| failure(error, position, text)),
+            TextPart::End(position) => target
+                .text_end(context)
+                .map_err(|error| failure(error, position, "")),
+        };
+        result.map_err(TextFailure::Python)
     })
 }
 
@@ -374,14 +377,27 @@ enum TextPart<'a> {
     End(usize),
 }
 
+enum TextFailure {
+    Python(PyErr),
+    // Only SQL source validation can supersede a codec failure with a real
+    // surrogate from unchecked wide storage.
+    Codec { position: usize, error: CodecError },
+}
+
 fn read_text(
     source: &Bound<'_, PyString>,
     budget: Option<&dyn Checkpoint>,
     encoding_label: &str,
     report_surrogate_run: bool,
-    mut consume: impl FnMut(TextPart<'_>) -> PyResult<()>,
+    mut consume: impl FnMut(TextPart<'_>) -> Result<(), TextFailure>,
 ) -> PyResult<()> {
     let py = source.py();
+    let python_error = |failure| match failure {
+        TextFailure::Python(error) => error,
+        TextFailure::Codec { position, error } => {
+            codec_failure(source, encoding_label, error, position)
+        }
+    };
     // SAFETY: this is an owned true str or subclass; its canonical codepoint
     // storage is immutable and remains owned for every borrowed slice and
     // signal checkpoint. Supported CPython >=3.12 needs no legacy readiness
@@ -431,11 +447,11 @@ fn read_text(
                 })
             })?,
         };
-        return consume(TextPart::Whole(text));
+        return consume(TextPart::Whole(text)).map_err(python_error);
     }
 
     super::checkpoint(py, budget)?;
-    consume(TextPart::Start)?;
+    consume(TextPart::Start).map_err(python_error)?;
     let mut buffer = String::new();
     let mut position = 0;
     // Four UTF-8 bytes per source codepoint prove the bounded scratch size.
@@ -447,18 +463,7 @@ fn read_text(
                 utf8::codepoints(values, &mut buffer).map_err(|error| match error {
                     EncodeError::CodePoint { index, .. } if report_surrogate_run => {
                         let start = position + index;
-                        contiguous_surrogates(py, &points[start..], budget).map_or_else(
-                            |error| error,
-                            |length| {
-                                encode_error(
-                                    source,
-                                    encoding_label,
-                                    start,
-                                    start + length,
-                                    "surrogates are not valid input characters",
-                                )
-                            },
-                        )
+                        surrogate_error(source, encoding_label, start, &points[start..], budget)
                     }
                     EncodeError::CodePoint { index, .. } => encode_error(
                         source,
@@ -469,8 +474,20 @@ fn read_text(
                     ),
                     EncodeError::Capacity(_) => errors::memory_error(py),
                 })?;
-                consume(TextPart::Fragment(position, &buffer))?;
+                let result = consume(TextPart::Fragment(position, &buffer));
                 position += values.len();
+                if let Err(failure) = result {
+                    if matches!(failure, TextFailure::Codec { .. }) {
+                        check_surrogate_suffix(
+                            source,
+                            encoding_label,
+                            position,
+                            &points[position..],
+                            budget,
+                        )?;
+                    }
+                    return Err(python_error(failure));
+                }
             }
         }};
     }
@@ -478,15 +495,15 @@ fn read_text(
         PyStringData::Ucs1(values) => {
             for values in values.chunks(CHARACTERS) {
                 super::checkpoint(py, budget)?;
-                if values.is_ascii() {
+                let text = if values.is_ascii() {
                     // SAFETY: this bounded immutable source chunk passed
                     // is_ascii; its owned string remains live across the call.
-                    let value = unsafe { std::str::from_utf8_unchecked(values) };
-                    consume(TextPart::Fragment(position, value))?;
+                    unsafe { std::str::from_utf8_unchecked(values) }
                 } else {
                     utf8::latin1(values, &mut buffer).map_err(|_| errors::memory_error(py))?;
-                    consume(TextPart::Fragment(position, &buffer))?;
-                }
+                    &buffer
+                };
+                consume(TextPart::Fragment(position, text)).map_err(python_error)?;
                 position += values.len();
             }
         }
@@ -494,29 +511,69 @@ fn read_text(
         PyStringData::Ucs4(values) => chunks!(values),
     }
     super::checkpoint(py, budget)?;
-    consume(TextPart::End(position))?;
+    consume(TextPart::End(position)).map_err(python_error)?;
     super::checkpoint(py, budget)
 }
 
-// CPython reports the entire first contiguous surrogate run. Keep that span
-// for SQL source even when the run crosses a bounded conversion window.
-fn contiguous_surrogates<T: Copy + Into<u32>>(
-    py: Python<'_>,
+// With a failed codec, only source validity can affect the error. Scan the
+// unread codepoints without allocating UTF-8 or entering the consumer again.
+fn check_surrogate_suffix<T: Copy + Into<u32>>(
+    source: &Bound<'_, PyString>,
+    encoding: &str,
+    position: usize,
     points: &[T],
     budget: Option<&dyn Checkpoint>,
-) -> PyResult<usize> {
-    let mut length = 0;
+) -> PyResult<()> {
+    let mut scanned = 0;
     for chunk in points.chunks(CHARACTERS) {
-        checkpoint(py, budget)?;
-        if let Some(end) = chunk
-            .iter()
-            .position(|&value| !(0xD800..=0xDFFF).contains(&value.into()))
-        {
-            return Ok(length + end);
+        checkpoint(source.py(), budget)?;
+        if let Some(index) = chunk.iter().position(|&point| is_surrogate(point)) {
+            return Err(surrogate_error(
+                source,
+                encoding,
+                position + scanned + index,
+                &points[scanned + index..],
+                budget,
+            ));
         }
-        length += chunk.len();
+        scanned += chunk.len();
     }
-    Ok(length)
+    Ok(())
+}
+
+fn is_surrogate(point: impl Into<u32>) -> bool {
+    (0xD800..=0xDFFF).contains(&point.into())
+}
+
+// CPython reports the entire first contiguous surrogate run, even across
+// conversion windows. The first codepoint has already been located.
+fn surrogate_error<T: Copy + Into<u32>>(
+    source: &Bound<'_, PyString>,
+    encoding: &str,
+    start: usize,
+    points: &[T],
+    budget: Option<&dyn Checkpoint>,
+) -> PyErr {
+    let mut end = start;
+    for (index, chunk) in points.chunks(CHARACTERS).enumerate() {
+        if index != 0
+            && let Err(error) = checkpoint(source.py(), budget)
+        {
+            return error;
+        }
+        if let Some(length) = chunk.iter().position(|&point| !is_surrogate(point)) {
+            end += length;
+            break;
+        }
+        end += chunk.len();
+    }
+    encode_error(
+        source,
+        encoding,
+        start,
+        end,
+        "surrogates are not valid input characters",
+    )
 }
 
 /// Encode Python SQL source without quoting, using the same bounded reader as
@@ -531,54 +588,40 @@ pub(crate) fn sql(
     let encoding = context.codec.name();
     let mut window = String::new();
     let mut position = 0;
-    let mut failure = None;
-    let mut codec_failed = false;
     let mut encode = |text: &str, position: usize| {
-        if !text.is_empty() {
-            failure = context
-                .codec
-                .encode(text, output, context.limit)
-                .err()
-                .map(|error| (position + encode_position(text, &error), error));
+        if text.is_empty() {
+            return Ok(());
         }
-        failure.is_some()
+        context
+            .codec
+            .encode(text, output, context.limit)
+            .map_err(|error| TextFailure::Codec {
+                position: position + encode_position(text, &error),
+                error,
+            })
     };
     read_text(source, Some(budget), encoding, true, |part| {
-        // Strict source validation takes precedence over any codec error.
-        // Continue checking source fragments after the first codec failure.
         match part {
-            TextPart::Whole(text) => {
-                encode(text, 0);
-            }
-            TextPart::Fragment(_, mut text) if !codec_failed => {
+            TextPart::Whole(text) => encode(text, 0),
+            TextPart::Fragment(_, mut text) => {
                 // Restore the existing codec byte windows so packet-limit
                 // errors retain the same required byte count.
-                while text.len() > WORK_BYTES - window.len() {
+                while text.len() >= WORK_BYTES - window.len() {
                     let end = text.floor_char_boundary(WORK_BYTES - window.len());
                     sqlaero_transcode::buffer::append_text(&mut window, &text[..end], WORK_BYTES)
-                        .map_err(|_| errors::memory_error(py))?;
-                    if encode(&window, position) {
-                        codec_failed = true;
-                        return Ok(());
-                    }
+                        .map_err(|_| TextFailure::Python(errors::memory_error(py)))?;
+                    encode(&window, position)?;
                     position += window.chars().count();
                     window.clear();
                     text = &text[end..];
                 }
                 sqlaero_transcode::buffer::append_text(&mut window, text, WORK_BYTES)
-                    .map_err(|_| errors::memory_error(py))?;
+                    .map_err(|_| TextFailure::Python(errors::memory_error(py)))
             }
-            TextPart::End(_) if !codec_failed => {
-                encode(&window, position);
-            }
-            _ => {}
+            TextPart::End(_) => encode(&window, position),
+            TextPart::Start => Ok(()),
         }
-        Ok(())
-    })?;
-    match failure {
-        Some((position, error)) => Err(codec_failure(source, encoding, error, position)),
-        None => Ok(()),
-    }
+    })
 }
 
 /// Keep the existing CustomEscape call shape while using shared text readers.
