@@ -4,7 +4,6 @@ use input::dict::{DictEntry, DictFacts};
 use input::primitive::{self, Source};
 use input::record::RecordCache;
 use input::sequence::{Kind, Sequence};
-use std::collections::hash_map::RandomState;
 
 mod keys;
 mod output;
@@ -20,12 +19,16 @@ use pyo3::prelude::*;
 #[cfg(not(Py_GIL_DISABLED))]
 use pyo3::types::{PyBool, PyBoolMethods};
 use pyo3::types::{PyBytes, PyFloat, PyFloatMethods};
+#[cfg(not(Py_GIL_DISABLED))]
+use pyo3::types::{PyInt, PyList};
 use sqlaero_core::bind::Context;
 use sqlaero_core::bind::value::{TextSink, ValueError};
 use sqlaero_core::json::{Error, Options};
 use sqlaero_transcode::diagnostic::{Coordinate, Path};
 use sqlaero_transcode::number::FloatBuffer;
 use sqlaero_transcode::value::Consumer;
+#[cfg(not(Py_GIL_DISABLED))]
+use sqlaero_transcode::value::ScalarRef;
 
 fn failure(py: Python<'_>, error: impl Into<NativeFailure>) -> PyErr {
     error.into().python(py)
@@ -198,18 +201,23 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Serialize<'_, 
             let items = input::dict::visit_entries(
                 value,
                 self.budget,
-                |DictFacts {
-                     len,
-                     exact_dict: _exact_dict,
-                 }| { (keys::Names::new(len), RandomState::new()) },
-                |(names, seed), index, entry| {
+                |DictFacts { len, exact_dict }| keys::DictNames::new(value, len, exact_dict),
+                |names, index, entry| {
                     let result = entry.and_then(
                         |DictEntry {
                              key,
                              value,
-                             exact_str_key: _exact_str_key,
+                             exact_str_key,
                          }| {
-                            self.object_entry(names, seed, index, (&key, &value), path)
+                            let names = names.as_mut().map_err(|error| error.clone_ref(py))?;
+                            let name = keys::read(&key, self.types, self.budget)?;
+                            if exact_str_key && let Some(slot) = names.remember_exact(index, &key) {
+                                self.object_value(index, &name, &value, path)?;
+                                *slot = Some(name);
+                                return Ok(());
+                            }
+                            let names = names.normalized(py, self.budget)?;
+                            self.object_entry(names, index, name, &value, path)
                         },
                     );
                     if let Err(error) = &result {
@@ -222,10 +230,16 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Serialize<'_, 
         } else {
             let mut sequence = self.types.sequences.prepare(value, kind, self.budget)?;
             let length = sequence.len();
-            let mut object_keys = record
-                .as_ref()
-                .map(|_| (keys::Names::new(length), RandomState::new()));
-            for index in 0..length {
+            let mut object_keys = record.as_ref().map(|_| keys::Names::new(length));
+            #[cfg(Py_GIL_DISABLED)]
+            let start = 0;
+            #[cfg(not(Py_GIL_DISABLED))]
+            let start = if let Sequence::List(list) = &sequence {
+                self.compact_list_prefix(list, length, path)?
+            } else {
+                0
+            };
+            for index in start..length {
                 let entry = path.child(if object {
                     Coordinate::Key(index)
                 } else {
@@ -236,8 +250,9 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Serialize<'_, 
                         input::checkpoint(py, self.budget)?;
                     }
                     let current = sequence.item(index, self.budget)?;
-                    if let (Some(record), Some((names, seed))) = (&record, &mut object_keys) {
-                        self.object_entry(names, seed, index, (&record.get(index)?, &current), path)
+                    if let (Some(record), Some(names)) = (&record, &mut object_keys) {
+                        let key = keys::read(&record.get(index)?, self.types, self.budget)?;
+                        self.object_entry(names, index, key, &current, path)
                     } else {
                         self.value_at(&current, &entry)
                     }
@@ -267,40 +282,101 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Serialize<'_, 
         Ok(())
     }
 
+    #[cfg(not(Py_GIL_DISABLED))]
+    fn compact_list_prefix(
+        &mut self,
+        list: &Bound<'_, PyList>,
+        length: usize,
+        path: &Path<'_>,
+    ) -> PyResult<usize> {
+        let py = list.py();
+        for index in 0..length {
+            let result = (|| {
+                if index.is_multiple_of(256) {
+                    input::checkpoint(py, self.budget)?;
+                }
+                // SAFETY: the attached GIL build protects the checked live
+                // list slot. Only callback-free work happens before we finish
+                // reading an exact int or promote the item to an owned Bound.
+                let item = unsafe {
+                    let ptr = pyo3::ffi::PyList_GetItem(list.as_ptr(), index as isize);
+                    if ptr.is_null() {
+                        return Err(PyErr::fetch(py));
+                    }
+                    pyo3::Borrowed::from_ptr(py, ptr)
+                };
+                if item.is_exact_instance_of::<PyInt>()
+                    && let Some(Source::Native(ScalarRef::Signed(value))) = primitive::read(&item)?
+                {
+                    self.writer
+                        .signed(value)
+                        .map_err(|error| failure(py, error))?;
+                    return Ok(true);
+                }
+                self.value_at(&item.to_owned(), &path.child(Coordinate::Index(index)))?;
+                Ok(false)
+            })();
+            match result {
+                Ok(true) => (),
+                Ok(false) => return Ok(index + 1),
+                Err(error) => {
+                    self.locate(py, &error, &path.child(Coordinate::Index(index)));
+                    return Err(error);
+                }
+            }
+        }
+        Ok(length)
+    }
+
     fn object_entry(
         &mut self,
         names: &mut keys::Names,
-        seed: &RandomState,
         index: usize,
-        (source_key, source_value): (&Bound<'_, PyAny>, &Bound<'_, PyAny>),
+        name: String,
+        source_value: &Bound<'_, PyAny>,
         path: &Path<'_>,
     ) -> PyResult<()> {
-        let py = source_key.py();
-        let key = keys::read(source_key, self.types, self.budget, seed)?;
-        let key_slot = names.slot(py, key.hash)?;
-        if key_slot.contains(py, &key, self.budget)? {
+        let py = source_value.py();
+        let key_slot = names.slot(py, &name, self.budget)?;
+        if key_slot.contains(py, &name, self.budget)? {
             return Err(errors::builtin_format::<PyValueError>(
                 py,
                 format_args!("JSON object keys collide after normalization at entry {index}"),
             ));
         }
-        self.writer
-            .key_start(key.value.len())
-            .map_err(|error| failure(py, error))?;
-        input::unicode::native_fragments(py, &key.value, self.budget, |_, text| {
+        self.object_value(index, &name, source_value, path)?;
+        key_slot.keep(py, name)
+    }
+
+    fn object_value(
+        &mut self,
+        index: usize,
+        name: &str,
+        source_value: &Bound<'_, PyAny>,
+        path: &Path<'_>,
+    ) -> PyResult<()> {
+        let py = source_value.py();
+        if name.len() <= input::WORK_BYTES {
+            input::control::bytes(py, self.budget, name.len())?;
+            self.writer.key(name).map_err(|error| failure(py, error))?;
+        } else {
             self.writer
-                .text_fragment(text, &self.options)
-                .map_err(|error| failure(py, error))
-        })?;
-        self.writer
-            .text_end(&self.options)
-            .map_err(|error| failure(py, error))?;
+                .key_start(name.len())
+                .map_err(|error| failure(py, error))?;
+            input::unicode::native_fragments(py, name, self.budget, |_, text| {
+                self.writer
+                    .text_fragment(text, &self.options)
+                    .map_err(|error| failure(py, error))
+            })?;
+            self.writer
+                .text_end(&self.options)
+                .map_err(|error| failure(py, error))?;
+        }
         let child = path.child(Coordinate::Field {
-            name: &key.value,
+            name,
             ordinal: index,
         });
-        self.value_at(source_value, &child)?;
-        key_slot.keep(py, key)
+        self.value_at(source_value, &child)
     }
 
     fn struct_time(
@@ -529,7 +605,7 @@ pub(crate) fn json_dumps<'py>(
     allow_nan: config::Argument<'py>,
 ) -> PyResult<Bound<'py, PyBytes>> {
     let py = module.py();
-    let owner = module.getattr(c"_scalar_types")?;
+    let owner = errors::attribute(module.as_any(), c"_scalar_types")?;
     let types = owner.extract::<PyRef<'_, ScalarTypes>>()?;
     let text = serialize(data, &types, option(allow_nan)?, None)?;
     Ok(crate::output::bytes_bounded(py, text.as_bytes(), None)?.cast_into::<PyBytes>()?)

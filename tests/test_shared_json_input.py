@@ -26,6 +26,86 @@ from sqlaero import _sqlaero
 from test_public_connection import live, requires_mysql
 
 
+def test_json_dumps_reports_registry_allocation_failure_as_memory_error() -> None:
+    child = subprocess.run(
+        [sys.executable, "-I", "-B", "-"],
+        input=textwrap.dedent("""
+            try:
+                from _testcapi import remove_mem_hooks, set_nomemory
+            except ImportError:
+                raise SystemExit(77)
+            from sqlaero import json_dumps
+
+            set_nomemory(0)
+            try:
+                json_dumps(123)
+            except MemoryError:
+                pass
+            else:
+                raise AssertionError("expected MemoryError")
+            finally:
+                remove_mem_hooks()
+            assert json_dumps(123) == b"123"
+        """),
+        text=True, capture_output=True, timeout=15, check=False,
+    )
+    if child.returncode == 77:
+        pytest.skip("_testcapi allocator hooks unavailable")
+    assert child.returncode == 0, child.stdout + child.stderr
+
+
+@pytest.mark.parametrize("replacement", ["1", 1], ids=["exact-str", "integer"])
+def test_json_live_dictionary_compares_previously_emitted_keys(
+    replacement: str | int,
+) -> None:
+    from datetime import datetime, timedelta, tzinfo
+
+    source: dict[str | int, object] = {"1": 0}
+
+    class ReplacingZone(tzinfo):
+        def utcoffset(self, dt: datetime | None) -> timedelta:
+            del source["1"]
+            del source[2]
+            source[replacement] = 9
+            source["tail"] = 10
+            return timedelta(0)
+
+    source["stamp"] = datetime(2024, 1, 1, tzinfo=ReplacingZone())
+    source[2] = 8
+    with pytest.raises(ValueError, match="collide after normalization at entry 2") as caught:
+        json_dumps(source)
+    assert "while serializing JSON at data[key#2]" in "\n".join(caught.value.__notes__)
+
+
+def test_json_object_uses_normalized_names_after_a_long_exact_prefix() -> None:
+    source: dict[str | int, object] = {str(index): index for index in range(8)}
+    source[5] = "different value"
+    with pytest.raises(ValueError, match="collide after normalization at entry 8") as caught:
+        json_dumps(source)
+    assert "while serializing JSON at data[key#8]" in "\n".join(caught.value.__notes__)
+
+
+def test_json_chunk_keeps_nonfinite_error_at_the_provider_index() -> None:
+    np = pytest.importorskip("numpy")
+    values = np.ones(300, dtype="float64")
+    values[257] = math.inf
+    with pytest.raises(ValueError, match="allow_nan=False") as caught:
+        json_dumps(values, allow_nan=False)
+    assert "while serializing JSON at data[257]" in "\n".join(caught.value.__notes__)
+    expected: list[float | None] = [1.0] * 300
+    expected[257] = None
+    assert json.loads(json_dumps(values)) == expected
+
+
+def test_json_arrow_dictionary_tokens_follow_each_chunk_labels() -> None:
+    pa = pytest.importorskip("pyarrow")
+    first = pa.DictionaryArray.from_arrays([0, 1, 0, None], ["中\n", "first"])
+    second = pa.DictionaryArray.from_arrays([0, 0, 1], ["second", "first"])
+    assert json_dumps(pa.chunked_array([first, second])) == (
+        '["中\\n","first","中\\n",null,"second","second","first"]'.encode()
+    )
+
+
 @pytest.mark.parametrize(("value", "expected"), [
     (None, b"null"), (True, b"true"), (False, b"false"),
     (7, b"7"), (-(2**63), b"-9223372036854775808"),

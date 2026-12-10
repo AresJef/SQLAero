@@ -1,8 +1,8 @@
 //! JSON consumes the same checked provider cells as both MySQL destinations.
 
 use super::{Serialize, failure};
-use crate::input::arrow::SignedSlice;
-use crate::input::cell::{NativeFailure, ProviderSink, Schema};
+use crate::input::arrow::{SignedSlice, consume_text_reference};
+use crate::input::cell::{NativeFailure, ProviderSink, Schema, TextReference};
 use crate::input::control::Checkpoint;
 use crate::input::source::{PreparedSource, Shape};
 use crate::{errors, input};
@@ -45,6 +45,39 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> ProviderSink
         chunk: ChunkRef<'_>,
         work: usize,
     ) -> PyResult<()> {
+        if work != 0 && self.state.writer.is_buffered() {
+            let mut start = 0;
+            while start < chunk.len() {
+                let index = start_index + start;
+                let child = self.path.child(Coordinate::Index(index));
+                for _ in 0..work {
+                    self.checkpoint(py, 1)
+                        .inspect_err(|error| self.state.locate(py, error, &child))?;
+                }
+
+                // Write up to (and excluding) the next original checkpoint.
+                // When a check resets the count, the next item also checks.
+                let nodes = self.state.nodes;
+                let span = if nodes == 0 {
+                    1
+                } else {
+                    1 + (255 - nodes) / work
+                };
+                let end = chunk.len().min(start.saturating_add(span));
+                self.state
+                    .writer
+                    .buffered_chunk(chunk, start..end, &self.state.options)
+                    .map_err(|(offset, error)| {
+                        let error = failure(py, error);
+                        let child = self.path.child(Coordinate::Index(start_index + offset));
+                        self.state.locate(py, &error, &child);
+                        error
+                    })?;
+                self.state.nodes += (end - start - 1) * work;
+                start = end;
+            }
+            return Ok(());
+        }
         for (offset, value) in chunk.iter().enumerate() {
             self.with_vector_item(py, start_index + offset, &mut |sink| {
                 for _ in 0..work {
@@ -54,6 +87,35 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> ProviderSink
             })?;
         }
         Ok(())
+    }
+
+    fn referenced_text(
+        &mut self,
+        py: Python<'_>,
+        reference: TextReference<'_>,
+        budget: &dyn Checkpoint,
+    ) -> PyResult<bool> {
+        let Some(id) = reference
+            .identity
+            .and_then(|identity| self.state.writer.dictionary(identity))
+        else {
+            return Ok(false);
+        };
+        if self
+            .state
+            .writer
+            .write_dict_cached(id, reference.index, &self.state.options)
+            .map_err(|error| failure(py, error))?
+        {
+            return Ok(true);
+        }
+
+        // Only an immediate native text fact can populate the cache. Long
+        // fragments, nulls and source failures continue through the same reader.
+        self.state.writer.label = Some((id, reference.index));
+        let result = consume_text_reference(py, reference, self, budget);
+        self.state.writer.label = None;
+        result.map(|()| true)
     }
 
     fn with_vector_item(
@@ -338,15 +400,16 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Serialize<'_, 
             let name = source.field_name(column)?.ok_or_else(|| {
                 errors::builtin_message::<PyValueError>(py, "native field name is missing")
             })?;
-            let key = super::keys::read(&name, self.types, self.budget, &seed)?;
+            let key = super::keys::read(&name, self.types, self.budget)?;
+            let hash = super::keys::hash(py, &key, self.budget, &seed)?;
             positions
                 .try_reserve(1)
                 .map_err(|_| errors::memory_error(py))?;
             // The first index for a hash needs no separate allocation. Full
             // key bytes still decide equality, including when hashes collide.
-            let previous = positions.entry(key.hash).or_default();
+            let previous = positions.entry(hash).or_default();
             for &index in previous.iter() {
-                if super::keys::same(py, names[index].name(), &key.value, self.budget)? {
+                if super::keys::same(py, names[index].name(), &key, self.budget)? {
                     return Err(errors::builtin_format::<PyValueError>(
                         py,
                         format_args!(
@@ -359,7 +422,7 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Serialize<'_, 
                 .try_reserve(1)
                 .map_err(|_| errors::memory_error(py))?;
             previous.push(column);
-            let name = match DirectKey::from_name(key.value) {
+            let name = match DirectKey::from_name(key) {
                 Ok(key) => SourceKey::Direct(key),
                 Err(name) => SourceKey::Fragmented(name),
             };
