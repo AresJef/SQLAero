@@ -160,7 +160,7 @@ fn write_extended<D: sink::ParameterSink + ?Sized>(
 ) -> PyResult<bool> {
     let py = value.py();
     if value.is_exact_instance_of::<json::Json>() {
-        json::mysql(
+        super::json::write(
             value.cast_exact()?,
             types,
             output,

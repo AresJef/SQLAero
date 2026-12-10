@@ -11,6 +11,7 @@ mod cell;
 pub(crate) mod column;
 pub(crate) mod command;
 pub(crate) mod custom_escape;
+mod json;
 pub(crate) mod probe;
 mod rollover;
 pub(crate) mod scalar;

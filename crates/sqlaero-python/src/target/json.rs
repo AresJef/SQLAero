@@ -1,6 +1,6 @@
-//! Serialize Python input as a UTF-8 JSON document or one MySQL text value.
+//! Serialize Python input as a UTF-8 JSON document.
 
-use input::dict::{DictEntry, DictFacts};
+use input::dict::DictEntry;
 use input::primitive::{self, Source};
 use input::record::RecordCache;
 use input::sequence::{Kind, Sequence};
@@ -12,38 +12,37 @@ pub(crate) mod wrapper;
 use crate::control::Checkpoint;
 use crate::{config, errors, input};
 use input::{ScalarTypes, integer};
+pub(crate) use output::Utf8Sink;
 use output::{Output, OutputError};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-#[cfg(Py_GIL_DISABLED)]
-use pyo3::types::PyListMethods;
-#[cfg(not(Py_GIL_DISABLED))]
-use pyo3::types::{PyBool, PyBoolMethods};
-use pyo3::types::{PyBytes, PyFloat, PyFloatMethods, PyInt, PyList};
-use sqlaero_core::bind::Context;
-use sqlaero_core::bind::value::{TextSink, ValueError};
-use sqlaero_core::json::{Error, Options};
+use pyo3::types::PyBytes;
+use sqlaero_core::json::{Error, Options, scalar_token};
 use sqlaero_transcode::diagnostic::{Coordinate, Path};
-use sqlaero_transcode::number::FloatBuffer;
+use sqlaero_transcode::number::{FloatBuffer, IntegerBuffer};
 use sqlaero_transcode::value::{Consumer, ScalarRef};
 pub(crate) use wrapper::{Json, option};
 
-fn failure(py: Python<'_>, error: impl Into<OutputError>) -> PyErr {
-    error.into().python(py)
+fn failure(py: Python<'_>, error: Error) -> PyErr {
+    output::json_error(py, error)
 }
 
-struct Serialize<'a, D: Consumer<Context = Context, Error = ValueError> + ?Sized = TextSink<'a>> {
+fn output_failure<S: Utf8Sink>(py: Python<'_>, error: impl Into<OutputError<S::Error>>) -> PyErr {
+    error.into().python::<S>(py)
+}
+
+struct Serialize<'a, S: Utf8Sink> {
     types: &'a ScalarTypes,
     options: Options,
     budget: Option<&'a dyn Checkpoint>,
-    writer: Output<'a, D>,
+    writer: Output<'a, S>,
     active: Vec<usize>,
     records: RecordCache<'a>,
     failure_located: bool,
     nodes: usize,
 }
 
-impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Serialize<'_, D> {
+impl<S: Utf8Sink> Serialize<'_, S> {
     fn locate(&mut self, py: Python<'_>, error: &PyErr, path: &Path<'_>) {
         if !self.failure_located {
             errors::note_format(py, error, format_args!("while serializing JSON at {path}"));
@@ -66,14 +65,14 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Serialize<'_, 
                 Source::Native(value) => self
                     .writer
                     .write(value, &self.options)
-                    .map_err(|error| failure(py, error)),
+                    .map_err(|error| output_failure::<S>(py, error)),
                 Source::Text(source) => input::unicode::write(
                     source,
                     &mut self.writer,
                     &self.options,
                     self.budget,
                     "utf-8",
-                    |error, _, _| failure(py, error),
+                    |error, _, _| output_failure::<S>(py, error),
                 ),
                 Source::WideInteger { value, overflow } => {
                     let streamed = integer::write_wide(
@@ -82,7 +81,7 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Serialize<'_, 
                         &mut self.writer,
                         &self.options,
                         self.budget,
-                        |error| failure(py, error),
+                        |error| output_failure::<S>(py, error),
                     )?;
                     if streamed {
                         crate::control::checkpoint(py, self.budget)?;
@@ -103,7 +102,7 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Serialize<'_, 
             return self.container(value, kind, path);
         }
         // Reject active source identity before any provider preparation or
-        // required protocol, just as on the common MySQL input boundary.
+        // required protocol.
         if input::transparent::contains(py, &self.active, value.as_ptr() as usize, self.budget)? {
             return Err(errors::builtin_message::<PyValueError>(
                 py,
@@ -125,7 +124,7 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Serialize<'_, 
                             &mut self.writer,
                             &self.options,
                             self.budget,
-                            |error| failure(py, error),
+                            |error| output_failure::<S>(py, error),
                         )
                     });
                 }
@@ -134,7 +133,7 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Serialize<'_, 
             return self
                 .writer
                 .write(native, &self.options)
-                .map_err(|error| failure(py, error));
+                .map_err(|error| output_failure::<S>(py, error));
         }
         if let Some(source) = self.types.transparent(value, self.budget)? {
             if source.intersects(&self.active, self.budget)? {
@@ -188,31 +187,45 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Serialize<'_, 
         } else {
             self.writer.array_start()
         }
-        .map_err(|error| failure(py, error))?;
+        .map_err(|error| output_failure::<S>(py, error))?;
         let (dict_items, sequence) = if kind == Kind::Dict {
             let items = input::dict::visit_entries(
                 value,
                 self.budget,
-                |DictFacts { len, exact_dict }| keys::DictNames::new(value, len, exact_dict),
+                keys::DictNames::new,
                 |names, index, entry| {
                     let result = entry.and_then(
                         |DictEntry {
                              key,
-                             value,
+                             value: current,
                              exact_str_key,
+                             position,
                          }| {
-                            let names = names.as_mut().map_err(|error| error.clone_ref(py))?;
-                            let name = keys::read(&key, self.types, self.budget)?;
-                            if names.has_unique_key() {
-                                return self.object_value(index, &name, &value, path);
+                            if index == 0 && exact_str_key.is_some() {
+                                names.probe_prefix(value, position, key)?;
                             }
-                            if exact_str_key && let Some(slot) = names.remember_exact(index, &key) {
-                                self.object_value(index, &name, &value, path)?;
-                                *slot = Some(name);
+                            if let Some(text) = exact_str_key
+                                && let Some(emitted) = names.remember_exact(index, key)
+                            {
+                                if let Some(name) = input::dict::short_ascii_key(text)? {
+                                    self.object_value(index, name, current, path)?;
+                                    emitted.push(None);
+                                } else {
+                                    let name = keys::read_text(text, self.budget)?;
+                                    self.object_value(index, &name, current, path)?;
+                                    emitted.push(Some(name));
+                                }
                                 return Ok(());
                             }
+                            let name = match exact_str_key {
+                                Some(text) => keys::read_text(text, self.budget)?,
+                                None => keys::read(key, self.types, self.budget)?,
+                            };
+                            if names.has_unique_key() {
+                                return self.object_value(index, &name, current, path);
+                            }
                             let names = names.normalized(py, self.budget)?;
-                            self.object_entry(names, index, name, &value, path)
+                            self.object_entry(names, index, name, current, path)
                         },
                     );
                     if let Err(error) = &result {
@@ -229,7 +242,26 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Serialize<'_, 
             let start = if length > 1
                 && let Sequence::List(list) = &sequence
             {
-                self.compact_list_prefix(list, length, path)?
+                let mut other = None;
+                let start = input::sequence::visit_compact_list_prefix(
+                    list,
+                    length,
+                    self.budget,
+                    |value| {
+                        self.writer
+                            .signed(value)
+                            .map_err(|error| output_failure::<S>(py, error))
+                    },
+                    |value| other = Some(value),
+                )
+                .map_err(|(index, error)| {
+                    self.locate(py, &error, &path.child(Coordinate::Index(index)));
+                    error
+                })?;
+                if let Some(value) = other {
+                    self.value_at(&value, &path.child(Coordinate::Index(start - 1)))?;
+                }
+                start
             } else {
                 0
             };
@@ -268,66 +300,12 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Serialize<'_, 
         } else {
             self.writer.array_end()
         }
-        .map_err(|error| failure(py, error))?;
+        .map_err(|error| output_failure::<S>(py, error))?;
         self.active.pop();
         // Release the final acquired value only after finishing its container.
         drop(sequence);
         drop(dict_items);
         Ok(())
-    }
-
-    fn compact_list_prefix(
-        &mut self,
-        list: &Bound<'_, PyList>,
-        length: usize,
-        path: &Path<'_>,
-    ) -> PyResult<usize> {
-        let py = list.py();
-        for index in 0..length {
-            let result = (|| {
-                if index.is_multiple_of(256) {
-                    crate::control::checkpoint(py, self.budget)?;
-                }
-                // SAFETY: the attached GIL build protects the checked live
-                // list slot. Only callback-free work happens before we finish
-                // reading an exact int or promote the item to an owned Bound.
-                #[cfg(not(Py_GIL_DISABLED))]
-                let item = unsafe {
-                    let ptr = pyo3::ffi::PyList_GetItem(list.as_ptr(), index as isize);
-                    if ptr.is_null() {
-                        return Err(PyErr::fetch(py));
-                    }
-                    pyo3::Borrowed::from_ptr(py, ptr)
-                };
-                // The checked owning read keeps the live slot safe even if
-                // another thread replaces it after acquisition.
-                #[cfg(Py_GIL_DISABLED)]
-                let held = list.get_item(index)?;
-                #[cfg(Py_GIL_DISABLED)]
-                let item = held.as_borrowed();
-                if item.is_exact_instance_of::<PyInt>()
-                    && let Some(Source::Native(ScalarRef::Signed(value))) = primitive::read(&item)?
-                {
-                    self.writer
-                        .signed(value)
-                        .map_err(|error| failure(py, error))?;
-                    return Ok(true);
-                }
-                #[cfg(not(Py_GIL_DISABLED))]
-                let held = item.to_owned();
-                self.value_at(&held, &path.child(Coordinate::Index(index)))?;
-                Ok(false)
-            })();
-            match result {
-                Ok(true) => (),
-                Ok(false) => return Ok(index + 1),
-                Err(error) => {
-                    self.locate(py, &error, &path.child(Coordinate::Index(index)));
-                    return Err(error);
-                }
-            }
-        }
-        Ok(length)
     }
 
     fn object_entry(
@@ -360,19 +338,21 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Serialize<'_, 
         let py = source_value.py();
         if name.len() <= crate::control::WORK_BYTES {
             crate::control::bytes(py, self.budget, name.len())?;
-            self.writer.key(name).map_err(|error| failure(py, error))?;
+            self.writer
+                .key(name)
+                .map_err(|error| output_failure::<S>(py, error))?;
         } else {
             self.writer
                 .key_start(name.len())
-                .map_err(|error| failure(py, error))?;
+                .map_err(|error| output_failure::<S>(py, error))?;
             input::unicode::native_fragments(py, name, self.budget, |_, text| {
                 self.writer
                     .text_fragment(text, &self.options)
-                    .map_err(|error| failure(py, error))
+                    .map_err(|error| output_failure::<S>(py, error))
             })?;
             self.writer
                 .text_end(&self.options)
-                .map_err(|error| failure(py, error))?;
+                .map_err(|error| output_failure::<S>(py, error))?;
         }
         let child = path.child(Coordinate::Field {
             name,
@@ -400,17 +380,17 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Serialize<'_, 
         self.active.push(identity);
         self.writer
             .object_start()
-            .map_err(|error| failure(py, error))?;
+            .map_err(|error| output_failure::<S>(py, error))?;
         for (index, name) in input::standard::STRUCT_FIELDS.iter().enumerate() {
             self.writer
                 .key_start(name.len())
-                .map_err(|error| failure(py, error))?;
+                .map_err(|error| output_failure::<S>(py, error))?;
             self.writer
                 .text_fragment(name, &self.options)
-                .map_err(|error| failure(py, error))?;
+                .map_err(|error| output_failure::<S>(py, error))?;
             self.writer
                 .text_end(&self.options)
-                .map_err(|error| failure(py, error))?;
+                .map_err(|error| output_failure::<S>(py, error))?;
             let child = path.child(Coordinate::Field {
                 name,
                 ordinal: index,
@@ -420,7 +400,7 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Serialize<'_, 
         }
         self.writer
             .object_end()
-            .map_err(|error| failure(py, error))?;
+            .map_err(|error| output_failure::<S>(py, error))?;
         self.active.pop();
         Ok(())
     }
@@ -434,28 +414,29 @@ pub(crate) fn serialize(
 ) -> PyResult<String> {
     let local = crate::control::Control::unlimited();
     let budget = budget.unwrap_or(&local as &dyn Checkpoint);
-    serialize_into(
+    crate::control::checkpoint(value.py(), Some(budget))?;
+    serialize_checked(
         value,
         types,
-        allow_nan,
+        Options { allow_nan },
         budget,
-        Output::<TextSink<'_>>::buffered(),
+        Output::buffered(),
     )
 }
 
-fn serialize_into<'a, D: Consumer<Context = Context, Error = ValueError> + ?Sized>(
+#[inline(never)]
+fn serialize_checked<'a, S: Utf8Sink>(
     value: &Bound<'a, PyAny>,
     types: &'a ScalarTypes,
-    allow_nan: bool,
+    options: Options,
     budget: &'a dyn Checkpoint,
-    writer: Output<'a, D>,
+    writer: Output<'a, S>,
 ) -> PyResult<String> {
     let py = value.py();
     let budget = Some(budget);
-    crate::control::checkpoint(py, budget)?;
     let mut state = Serialize {
         types,
-        options: Options { allow_nan },
+        options,
         budget,
         writer,
         active: Vec::new(),
@@ -469,117 +450,61 @@ fn serialize_into<'a, D: Consumer<Context = Context, Error = ValueError> + ?Size
         state.locate(py, &error, &root);
         return Err(error);
     }
-    state.writer.finish().map_err(|error| {
-        let error = failure(py, error);
-        errors::note_format(py, &error, format_args!("while serializing JSON at {root}"));
-        error
-    })
+    state
+        .writer
+        .finish()
+        .map_err(|error| at_root(py, output_failure::<S>(py, error)))
 }
 
-enum ScalarFragment {
-    #[cfg(not(Py_GIL_DISABLED))]
-    Literal(&'static str),
-    FiniteFloat(f64),
-}
-
-#[inline(never)]
-fn stream_scalar_fragment<D: Consumer<Context = Context, Error = ValueError> + ?Sized>(
-    py: Python<'_>,
-    fragment: ScalarFragment,
-    output: &mut D,
-    context: &Context,
-    budget: &dyn Checkpoint,
-) -> PyResult<()> {
-    crate::control::check(py, budget)?;
+#[cold]
+fn at_root(py: Python<'_>, error: PyErr) -> PyErr {
     let root = Path::root("data");
-    let at_root = |error: PyErr| {
-        errors::note_format(py, &error, format_args!("while serializing JSON at {root}"));
-        error
-    };
-    let mut buffer;
-    let text = match fragment {
-        #[cfg(not(Py_GIL_DISABLED))]
-        ScalarFragment::Literal(text) => text,
-        ScalarFragment::FiniteFloat(value) => {
-            buffer = FloatBuffer::new();
-            buffer
-                .format(value)
-                .ok_or_else(|| at_root(failure(py, Error::NonFinite)))?
-        }
-    };
-    crate::control::check(py, budget).map_err(at_root)?;
-    output
-        .text_fragment(text, context)
-        .map_err(|error| at_root(failure(py, OutputError::Mysql(error))))
+    errors::note_format(py, &error, format_args!("while serializing JSON at {root}"));
+    error
 }
 
-/// Serialize one lazy wrapper as text, never as source SQL or binary input.
-#[inline(never)]
-pub(crate) fn mysql<D: Consumer<Context = Context, Error = ValueError> + ?Sized>(
-    value: &Bound<'_, Json>,
+/// Stream a complete document as bounded UTF-8 fragments.
+#[inline]
+pub(crate) fn serialize_stream<S: Utf8Sink>(
+    value: &Bound<'_, PyAny>,
     types: &ScalarTypes,
-    output: &mut D,
-    context: &Context,
-    budget: Option<&dyn Checkpoint>,
-    text_output: bool,
+    allow_nan: bool,
+    budget: &dyn Checkpoint,
+    sink: &mut S,
 ) -> PyResult<()> {
     let py = value.py();
-    let (data, allow_nan) = {
-        let value = value.try_borrow()?;
-        (value.data(py), value.allow_nan())
+    crate::control::checkpoint(py, Some(budget))?;
+    let options = Options { allow_nan };
+    let Some(Source::Native(scalar)) =
+        primitive::read(value).map_err(|error| at_root(py, error))?
+    else {
+        return serialize_stream_checked(value, types, options, budget, sink);
     };
-    if context.codec.name() == "utf8mb4" && text_output {
-        let local = crate::control::Control::unlimited();
-        let budget = budget.unwrap_or(&local as &dyn Checkpoint);
-        output
-            .text_start(None, context)
-            .map_err(|error| failure(py, OutputError::Mysql(error)))?;
-        let data = data.bind(py);
-        let exact_float = || data.cast_exact::<PyFloat>().ok().map(PyFloatMethods::value);
-        #[cfg(Py_GIL_DISABLED)]
-        let fragment = exact_float()
-            .filter(|value| value.is_finite())
-            .map(ScalarFragment::FiniteFloat);
-        #[cfg(not(Py_GIL_DISABLED))]
-        let fragment = if data.is_none() {
-            Some(ScalarFragment::Literal("null"))
-        } else if let Ok(value) = data.cast_exact::<PyBool>() {
-            Some(ScalarFragment::Literal(if value.is_true() {
-                "true"
-            } else {
-                "false"
-            }))
-        } else {
-            exact_float().and_then(|value| {
-                if value.is_finite() {
-                    Some(ScalarFragment::FiniteFloat(value))
-                } else {
-                    allow_nan.then_some(ScalarFragment::Literal("null"))
-                }
-            })
-        };
-        if let Some(fragment) = fragment {
-            // Emit a complete token with the same root checks and SQL writer.
-            // The configured strict error still comes from the JSON writer.
-            stream_scalar_fragment(py, fragment, output, context, budget)?;
-        } else {
-            serialize_into(
-                data,
-                types,
-                allow_nan,
-                budget,
-                Output::streaming(output, context),
-            )?;
-        }
-        crate::control::checkpoint(py, Some(budget))?;
-        return output
-            .text_end(context)
-            .map_err(|error| failure(py, OutputError::Mysql(error)));
+    if matches!(scalar, ScalarRef::Bytes(_)) {
+        return serialize_stream_checked(value, types, options, budget, sink);
     }
-    let text = serialize(data.bind(py), types, allow_nan, budget)?;
-    // A native String is valid UTF-8 by construction. No whole-document scan
-    // or Python JSON str/bytes is introduced before the target encodes it.
-    crate::target::mysql::text::text_utf8(py, &text, output, context, budget)
+
+    let mut integers = IntegerBuffer::new();
+    let mut floats = FloatBuffer::new();
+    let Some(token) = scalar_token(scalar, options, &mut integers, &mut floats)
+        .map_err(|error| at_root(py, failure(py, error)))?
+    else {
+        return serialize_stream_checked(value, types, options, budget, sink);
+    };
+    crate::control::checkpoint(py, Some(budget)).map_err(|error| at_root(py, error))?;
+    sink.write_fragment(token)
+        .map_err(|error| at_root(py, S::into_python_error(py, error)))
+}
+
+#[inline(never)]
+fn serialize_stream_checked<S: Utf8Sink>(
+    value: &Bound<'_, PyAny>,
+    types: &ScalarTypes,
+    options: Options,
+    budget: &dyn Checkpoint,
+    sink: &mut S,
+) -> PyResult<()> {
+    serialize_checked(value, types, options, budget, Output::streaming(sink)).map(|_| ())
 }
 
 /// Return one complete compact UTF-8 JSON document as built-in bytes.

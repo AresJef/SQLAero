@@ -332,6 +332,71 @@ impl<'py> Sequence<'py> {
     }
 }
 
+/// Visit consecutive exact compact integers and the first other live item.
+#[inline(always)]
+pub(crate) fn visit_compact_list_prefix<'py, FInt, FOther>(
+    list: &Bound<'py, PyList>,
+    length: usize,
+    budget: Option<&dyn Checkpoint>,
+    mut on_int: FInt,
+    mut on_other: FOther,
+) -> Result<usize, (usize, PyErr)>
+where
+    FInt: FnMut(i64) -> PyResult<()>,
+    FOther: FnMut(Bound<'py, PyAny>),
+{
+    let py = list.py();
+    for index in 0..length {
+        let result = (|| {
+            if index.is_multiple_of(256) {
+                crate::control::checkpoint(py, budget)?;
+            }
+            #[cfg(not(Py_GIL_DISABLED))]
+            // SAFETY: the attached GIL build protects the checked live list slot.
+            // Only exact integer acquisition uses a borrowed slot, and the slot
+            // is no longer used when the integer visitor runs.
+            let item = unsafe {
+                let ptr = pyo3::ffi::PyList_GetItem(list.as_ptr(), index as isize);
+                if ptr.is_null() {
+                    return Err(PyErr::fetch(py));
+                }
+                pyo3::Borrowed::from_ptr(py, ptr)
+            };
+            // The checked owning read retains the item across concurrent changes.
+            #[cfg(Py_GIL_DISABLED)]
+            let held = list.get_item(index)?;
+            #[cfg(Py_GIL_DISABLED)]
+            let item = held.as_borrowed();
+
+            if item.is_exact_instance_of::<PyInt>() {
+                // SAFETY: the exact type check above proves integer storage.
+                let integer = unsafe { item.cast_unchecked::<PyInt>() };
+                let mut overflow = 0;
+                let value = super::integer::as_i64_with_overflow(&integer, &mut overflow);
+                if overflow == 0 {
+                    if value == -1
+                        && let Some(error) = PyErr::take(py)
+                    {
+                        return Err(error);
+                    }
+                    on_int(value)?;
+                    return Ok(true);
+                }
+            }
+            #[cfg(not(Py_GIL_DISABLED))]
+            let held = item.to_owned();
+            on_other(held);
+            Ok(false)
+        })();
+        match result {
+            Ok(true) => (),
+            Ok(false) => return Ok(index + 1),
+            Err(error) => return Err((index, error)),
+        }
+    }
+    Ok(length)
+}
+
 /// An exclusively owned Python iterator. The previous value stays alive until
 /// the next value is acquired, because its finalizer can mutate the source.
 pub(crate) struct Forward<'py> {

@@ -1,7 +1,5 @@
 //! Incremental input-row adaptation and native positional request assembly.
 
-pub(crate) use super::sink::failure as value_failure;
-
 use super::cell::{CellWriter, FragmentRole, Mysql};
 use super::custom_escape::{self, Conversions};
 use super::rollover::RolloverSequence;

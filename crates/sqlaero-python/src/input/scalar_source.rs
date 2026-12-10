@@ -5,11 +5,11 @@
 //! facts and never repeat Python/provider type selection.
 
 use super::temporal::{date, delta};
-use super::{ScalarTypes, numpy::NumpyScalar, pandas::PandasTemporal};
+use super::{ScalarTypes, numpy::NumpyScalar, pandas::PandasTemporal, primitive};
 use crate::errors;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDate, PyDateTime, PyDelta, PyTime, PyTuple};
+use pyo3::types::{PyDate, PyDateTime, PyDelta, PyInt, PyString, PyTime, PyTuple};
 use sqlaero_transcode::value::ScalarRef;
 
 /// Native scalar facts and borrowed standard values with separate readers.
@@ -17,6 +17,45 @@ pub(crate) enum Source<'a, 'py> {
     Native(ScalarRef<'a>),
     Decimal(&'a Bound<'py, PyAny>),
     StructTime(&'a Bound<'py, PyTuple>),
+}
+
+/// Recognized text, integer, or UUID facts for object keys.
+pub(crate) enum KeySource<'a, 'py> {
+    Text(&'a Bound<'py, PyString>),
+    Signed(i64),
+    Unsigned(u64),
+    WideInteger(&'a Bound<'py, PyInt>),
+    Uuid(u128),
+}
+
+/// Inspect only primitive storage, NumPy integers, and UUID sources.
+#[inline(always)]
+pub(crate) fn read_key<'a, 'py>(
+    types: &ScalarTypes,
+    value: &'a Bound<'py, PyAny>,
+    budget: Option<&dyn crate::control::Checkpoint>,
+) -> PyResult<Option<KeySource<'a, 'py>>> {
+    match primitive::read(value)? {
+        Some(primitive::Source::Text(value)) => return Ok(Some(KeySource::Text(value))),
+        Some(primitive::Source::Native(ScalarRef::Signed(value))) => {
+            return Ok(Some(KeySource::Signed(value)));
+        }
+        Some(primitive::Source::WideInteger { value, .. }) => {
+            return Ok(Some(KeySource::WideInteger(value)));
+        }
+        Some(_) => return Ok(None),
+        None => {}
+    }
+    if let Some(numpy) = types.numpy_types(value.py(), budget)?
+        && let Some(integer) = numpy.read_integer(value)?
+    {
+        return Ok(match integer {
+            NumpyScalar::Signed(value) => Some(KeySource::Signed(value)),
+            NumpyScalar::Unsigned(value) => Some(KeySource::Unsigned(value)),
+            _ => None,
+        });
+    }
+    Ok(types.uuid_value(value, budget)?.map(KeySource::Uuid))
 }
 
 /// Read extended scalars, acquiring optional local offsets only on request.

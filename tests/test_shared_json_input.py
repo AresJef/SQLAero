@@ -670,3 +670,57 @@ def test_wrapper_is_a_text_value_through_both_protocols_and_four_cursors(
         expected_nulls = (({"n": 1, "j": "NULL", "s": "STRING"},)
                           if kind in (DictCursor, SSDictCursor) else ((1, "NULL", "STRING"),))
         assert cursor.fetchall() == expected_nulls
+
+
+@pytest.mark.parametrize("first_before_gap", [False, True])
+def test_sparse_dictionary_checks_collisions_against_emitted_keys(
+    first_before_gap: bool,
+) -> None:
+    from datetime import datetime, timedelta, tzinfo
+
+    source: dict[str | int, object] = {}
+    calls: list[str] = []
+
+    class ReplacingZone(tzinfo):
+        def utcoffset(self, dt: datetime | None) -> timedelta:
+            calls.append("offset")
+            del source["later"]
+            source[7] = 1
+            return timedelta(0)
+
+    stamp = datetime(2024, 1, 1, tzinfo=ReplacingZone())
+    if first_before_gap:
+        source["7"] = stamp
+    for key in range(100_000):
+        source[key] = None
+    if not first_before_gap:
+        source["7"] = stamp
+    source["later"] = 2
+    for key in range(100_000):
+        del source[key]
+
+    assert len(source) == 2
+    with pytest.raises(ValueError, match="keys collide after normalization at entry 1") as caught:
+        json_dumps(source)
+    assert "while serializing JSON at data[key#1]" in caught.value.__notes__
+    assert calls == ["offset"]
+
+
+@pytest.mark.parametrize(("payload", "expected"), [
+    (None, b"null"),
+    (True, b"true"),
+    (0.1, b"0.1"),
+    (math.inf, b"null"),
+    (7, b"7"),
+])
+def test_streaming_json_scalar_matches_buffered_json(payload: object, expected: bytes) -> None:
+    assert json_dumps(payload) == expected
+    sql = _sqlaero._prepare_encoder()
+    assert sql.encode(JSON(payload)).to_bytes() == b"'" + expected + b"'"
+
+
+def test_streaming_json_strict_float_keeps_root_diagnostic() -> None:
+    sql = _sqlaero._prepare_encoder()
+    with pytest.raises(ValueError, match="nonfinite") as caught:
+        sql.encode(JSON(math.inf, allow_nan=False))
+    assert "while serializing JSON at data" in caught.value.__notes__

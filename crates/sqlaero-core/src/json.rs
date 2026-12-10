@@ -80,6 +80,33 @@ pub enum Error {
     Capacity(#[from] CapacityError),
 }
 
+/// Format one complete JSON token for an unquoted primitive scalar.
+///
+/// # Errors
+/// Rejects nonfinite floats when the configured policy forbids them.
+#[inline(always)]
+pub fn scalar_token<'a>(
+    value: ScalarRef<'_>,
+    options: Options,
+    int_buf: &'a mut number::IntegerBuffer,
+    float_buf: &'a mut number::FloatBuffer,
+) -> Result<Option<&'a str>, Error> {
+    Ok(Some(match value {
+        ScalarRef::Null => "null",
+        ScalarRef::Boolean(value) => {
+            if value {
+                "true"
+            } else {
+                "false"
+            }
+        }
+        ScalarRef::Signed(value) => int_buf.format(value),
+        ScalarRef::Unsigned(value) => int_buf.format(value),
+        ScalarRef::Float(value) => Writer::float_text(float_buf, value, &options)?,
+        _ => return Ok(None),
+    }))
+}
+
 enum Frame {
     Array { populated: bool },
     Object { populated: bool, waiting: bool },
@@ -284,11 +311,16 @@ impl Writer {
     }
 
     fn signed_value(&mut self, value: i64) -> Result<(), Error> {
-        self.token(number::IntegerBuffer::new().format(value))
+        self.raw_scalar(ScalarRef::Signed(value), Options::default())
     }
 
-    fn token(&mut self, text: &str) -> Result<(), Error> {
+    #[inline(always)]
+    fn raw_scalar(&mut self, value: ScalarRef<'_>, options: Options) -> Result<(), Error> {
         let comma = self.value_delimiter()?;
+        let mut integers = number::IntegerBuffer::new();
+        let mut floats = number::FloatBuffer::new();
+        let text = scalar_token(value, options, &mut integers, &mut floats)?
+            .ok_or(Error::State("expected an unquoted scalar"))?;
         Self::append_token(&mut self.output, text, comma)
     }
 
@@ -633,7 +665,6 @@ impl Consumer for Writer {
     fn write(&mut self, value: ScalarRef<'_>, options: &Options) -> Result<(), Error> {
         self.perform(|writer| match value {
             ScalarRef::Signed(value) => writer.signed_value(value),
-            ScalarRef::Unsigned(value) => writer.token(number::IntegerBuffer::new().format(value)),
             ScalarRef::Text(value) => writer.string_value(value),
             ScalarRef::Bytes(_) => Err(Error::Unsupported("binary")),
             ScalarRef::Decimal {
@@ -714,17 +745,10 @@ impl Consumer for Writer {
                     .map_err(temporal::source_error)?;
                 writer.temporal(temporal::Formatter::native(value)?)
             }
-            ScalarRef::Null => writer.token("null"),
-            ScalarRef::Boolean(value) => writer.token(if value { "true" } else { "false" }),
-            ScalarRef::Float(value) => {
-                let comma = writer.value_delimiter()?;
-                let mut buffer = number::FloatBuffer::new();
-                Self::append_token(
-                    &mut writer.output,
-                    Self::float_text(&mut buffer, value, options)?,
-                    comma,
-                )
-            }
+            ScalarRef::Null => writer.raw_scalar(ScalarRef::Null, *options),
+            ScalarRef::Boolean(value) => writer.raw_scalar(ScalarRef::Boolean(value), *options),
+            ScalarRef::Unsigned(value) => writer.raw_scalar(ScalarRef::Unsigned(value), *options),
+            ScalarRef::Float(value) => writer.raw_scalar(ScalarRef::Float(value), *options),
         })
     }
 
@@ -909,5 +933,55 @@ mod integer_stream_tests {
         Consumer::integer_start(&mut writer, true, None, &options).unwrap();
         assert!(Consumer::integer_end(&mut writer, &options).is_err());
         assert!(writer.finish().is_err());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scalar_tokens_match_json_writer() {
+        let cases = [
+            (ScalarRef::Null, "null"),
+            (ScalarRef::Boolean(true), "true"),
+            (ScalarRef::Boolean(false), "false"),
+            (ScalarRef::Signed(i64::MIN), "-9223372036854775808"),
+            (ScalarRef::Unsigned(u64::MAX), "18446744073709551615"),
+            (ScalarRef::Float(0.1), "0.1"),
+            (ScalarRef::Float(-0.0), "-0.0"),
+            (ScalarRef::Float(f64::INFINITY), "null"),
+            (ScalarRef::Float(f64::NEG_INFINITY), "null"),
+            (ScalarRef::Float(f64::NAN), "null"),
+        ];
+        let options = Options::default();
+        let mut integers = number::IntegerBuffer::new();
+        let mut floats = number::FloatBuffer::new();
+        for (value, expected) in cases {
+            assert_eq!(
+                scalar_token(value, options, &mut integers, &mut floats).unwrap(),
+                Some(expected)
+            );
+            let mut writer = Writer::new();
+            writer.write(value, &options).unwrap();
+            assert_eq!(writer.finish().unwrap(), expected);
+        }
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(matches!(
+                scalar_token(
+                    ScalarRef::Float(value),
+                    Options { allow_nan: false },
+                    &mut integers,
+                    &mut floats,
+                ),
+                Err(Error::NonFinite)
+            ));
+        }
+        for value in [ScalarRef::Text("text"), ScalarRef::Bytes(b"bytes")] {
+            assert_eq!(
+                scalar_token(value, options, &mut integers, &mut floats).unwrap(),
+                None
+            );
+        }
     }
 }

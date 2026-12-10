@@ -1,6 +1,6 @@
 //! JSON consumes the same checked provider cells as both MySQL destinations.
 
-use super::{Serialize, failure, output::OutputError};
+use super::{Serialize, Utf8Sink, failure, output::OutputError, output_failure};
 use crate::control::Checkpoint;
 use crate::input::cell::{
     ChunkWork, NativeError, ProviderSink, Schema, SignedSlice, TextReference,
@@ -11,21 +11,19 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyString;
 use smallvec::SmallVec;
-use sqlaero_core::bind::Context;
-use sqlaero_core::bind::value::ValueError;
 use sqlaero_core::json::{DirectKey, Error};
 use sqlaero_transcode::diagnostic::{Coordinate, Path};
 use sqlaero_transcode::value::{ChunkRef, Consumer, ScalarRef};
 
-struct Cell<'a, 'b, 'c, D: Consumer<Context = Context, Error = ValueError> + ?Sized> {
-    state: &'a mut Serialize<'b, D>,
+struct Cell<'a, 'b, 'c, S: Utf8Sink> {
+    state: &'a mut Serialize<'b, S>,
     path: &'a Path<'c>,
     index: Option<usize>,
-    pending_error: Option<OutputError>,
+    pending_error: Option<OutputError<S::Error>>,
 }
 
-impl<'a, 'b, 'c, D: Consumer<Context = Context, Error = ValueError> + ?Sized> Cell<'a, 'b, 'c, D> {
-    fn new(state: &'a mut Serialize<'b, D>, path: &'a Path<'c>) -> Self {
+impl<'a, 'b, 'c, S: Utf8Sink> Cell<'a, 'b, 'c, S> {
+    fn new(state: &'a mut Serialize<'b, S>, path: &'a Path<'c>) -> Self {
         Self {
             state,
             path,
@@ -36,7 +34,7 @@ impl<'a, 'b, 'c, D: Consumer<Context = Context, Error = ValueError> + ?Sized> Ce
 
     // A vector reuses one sink. Construct its row path only when a child
     // needs to traverse it or when an error must be located.
-    fn with_path<R>(&mut self, action: impl FnOnce(&mut Serialize<'b, D>, &Path<'_>) -> R) -> R {
+    fn with_path<R>(&mut self, action: impl FnOnce(&mut Serialize<'b, S>, &Path<'_>) -> R) -> R {
         match self.index {
             Some(index) => action(self.state, &self.path.child(Coordinate::Index(index))),
             None => action(self.state, self.path),
@@ -51,13 +49,13 @@ impl<'a, 'b, 'c, D: Consumer<Context = Context, Error = ValueError> + ?Sized> Ce
     }
 
     #[cold]
-    fn defer(&mut self, error: OutputError) -> NativeError {
+    fn defer(&mut self, error: OutputError<S::Error>) -> NativeError {
         self.pending_error = Some(error);
         NativeError::Deferred
     }
 
     #[inline]
-    fn write_scalar(&mut self, value: ScalarRef<'_>) -> Result<(), OutputError> {
+    fn write_scalar(&mut self, value: ScalarRef<'_>) -> Result<(), OutputError<S::Error>> {
         if let ScalarRef::Text(text) = value
             && let Some((dict, index)) = self.state.writer.label.take()
         {
@@ -79,12 +77,12 @@ impl<'a, 'b, 'c, D: Consumer<Context = Context, Error = ValueError> + ?Sized> Ce
                     .state
                     .writer
                     .buffered_signed(value)
-                    .map_err(|error| failure(py, error)),
+                    .map_err(|error| output_failure::<S>(py, error)),
                 Some(None) if BUFFERED => self
                     .state
                     .writer
                     .buffered_scalar(ScalarRef::Null, &self.state.options)
-                    .map_err(|error| failure(py, error)),
+                    .map_err(|error| output_failure::<S>(py, error)),
                 Some(Some(value)) => self.signed(py, value),
                 Some(None) => self.scalar(py, ScalarRef::Null),
                 None => Err(errors::internal_state(
@@ -115,9 +113,7 @@ impl SourceKey {
     }
 }
 
-impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> ProviderSink
-    for Cell<'_, '_, '_, D>
-{
+impl<S: Utf8Sink> ProviderSink for Cell<'_, '_, '_, S> {
     fn write_chunk(
         &mut self,
         py: Python<'_>,
@@ -146,7 +142,7 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> ProviderSink
                     .writer
                     .buffered_chunk(chunk, start..end, &self.state.options)
                     .map_err(|(offset, error)| {
-                        let error = failure(py, error);
+                        let error = output_failure::<S>(py, error);
                         self.locate_index(py, &error, start_index + offset);
                         error
                     })?;
@@ -179,7 +175,7 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> ProviderSink
             .state
             .writer
             .write_dict_cached(id, reference.index, &self.state.options)
-            .map_err(|error| failure(py, error))?
+            .map_err(|error| output_failure::<S>(py, error))?
         {
             return Ok(true);
         }
@@ -212,7 +208,7 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> ProviderSink
         self.state
             .writer
             .array_start()
-            .map_err(|error| failure(py, error))?;
+            .map_err(|error| output_failure::<S>(py, error))?;
         if self.state.writer.is_buffered() {
             self.write_signed_slice::<true>(py, slice)?;
         } else {
@@ -221,7 +217,7 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> ProviderSink
         self.state
             .writer
             .array_end()
-            .map_err(|error| failure(py, error))?;
+            .map_err(|error| output_failure::<S>(py, error))?;
         Ok(true)
     }
     fn needs_field_names(&self) -> bool {
@@ -259,14 +255,15 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> ProviderSink
     }
 
     fn scalar(&mut self, py: Python<'_>, value: ScalarRef<'_>) -> PyResult<()> {
-        self.write_scalar(value).map_err(|error| failure(py, error))
+        self.write_scalar(value)
+            .map_err(|error| output_failure::<S>(py, error))
     }
 
     fn signed(&mut self, py: Python<'_>, value: i64) -> PyResult<()> {
         self.state
             .writer
             .signed(value)
-            .map_err(|error| failure(py, error))
+            .map_err(|error| output_failure::<S>(py, error))
     }
     fn native_text_start(&mut self, length: usize) -> Result<(), NativeError> {
         self.state
@@ -289,7 +286,7 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> ProviderSink
     #[cold]
     fn finish_native_error(&mut self, py: Python<'_>) -> PyErr {
         match self.pending_error.take() {
-            Some(error) => failure(py, error),
+            Some(error) => output_failure::<S>(py, error),
             None => errors::internal_state(
                 py,
                 "native JSON sink reported a failure without storing an error",
@@ -309,7 +306,7 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> ProviderSink
             &self.state.options,
             Some(budget),
             "utf-8",
-            |error, _, _| failure(value.py(), error),
+            |error, _, _| output_failure::<S>(value.py(), error),
         )
     }
     fn text_utf8(&mut self, py: Python<'_>, value: &str, budget: &dyn Checkpoint) -> PyResult<()> {
@@ -320,17 +317,17 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> ProviderSink
         self.state
             .writer
             .text_start(Some(value.len()), &self.state.options)
-            .map_err(|error| failure(py, error))?;
+            .map_err(|error| output_failure::<S>(py, error))?;
         input::unicode::native_fragments(py, value, Some(budget), |_, text| {
             self.state
                 .writer
                 .text_fragment(text, &self.state.options)
-                .map_err(|error| failure(py, error))
+                .map_err(|error| output_failure::<S>(py, error))
         })?;
         self.state
             .writer
             .text_end(&self.state.options)
-            .map_err(|error| failure(py, error))
+            .map_err(|error| output_failure::<S>(py, error))
     }
     fn text_minimum(&self, _py: Python<'_>, _characters: usize) -> PyResult<()> {
         // Standalone JSON has no connection packet quota. Actual reservations
@@ -351,15 +348,11 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> ProviderSink
     }
 }
 
-impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Serialize<'_, D> {
+impl<S: Utf8Sink> Serialize<'_, S> {
     pub(super) fn typed(&mut self, value: &Bound<'_, PyAny>, path: &Path<'_>) -> PyResult<bool> {
         let py = value.py();
         let budget = self.budget.ok_or_else(|| {
-            errors::client(
-                py,
-                sqlaero_core::error::ClientErrorCode::InternalState,
-                "JSON provider traversal has no original work control",
-            )
+            errors::internal_state(py, "JSON provider traversal has no original work control")
         })?;
         let Some(mut source) = input::source::prepare(value, self.types, budget)? else {
             return Ok(false);
@@ -390,7 +383,7 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Serialize<'_, 
             Shape::Vector { length } => {
                 self.writer
                     .array_start()
-                    .map_err(|error| failure(py, error))?;
+                    .map_err(|error| output_failure::<S>(py, error))?;
                 let mut cell = Cell::new(self, path);
                 if !source.drain_chunks(&mut cell, budget)? {
                     for row in 0..length {
@@ -403,7 +396,7 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Serialize<'_, 
                 }
                 self.writer
                     .array_end()
-                    .map_err(|error| failure(py, error))?;
+                    .map_err(|error| output_failure::<S>(py, error))?;
             }
             Shape::Table { rows, columns } => {
                 let keys = if rows != 0 && source.prepare_field_names(budget)? {
@@ -413,7 +406,7 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Serialize<'_, 
                 };
                 self.writer
                     .array_start()
-                    .map_err(|error| failure(py, error))?;
+                    .map_err(|error| output_failure::<S>(py, error))?;
                 if let Some(keys) = &keys {
                     for row in 0..rows {
                         crate::control::checkpoint(py, Some(budget))?;
@@ -425,7 +418,7 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Serialize<'_, 
                 }
                 self.writer
                     .array_end()
-                    .map_err(|error| failure(py, error))?;
+                    .map_err(|error| output_failure::<S>(py, error))?;
             }
             Shape::Tensor {
                 dimensions,
@@ -458,14 +451,14 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Serialize<'_, 
             let current = path.child(Coordinate::Index(row));
             self.writer
                 .array_start()
-                .map_err(|error| failure(py, error))?;
+                .map_err(|error| output_failure::<S>(py, error))?;
             for column in 0..columns {
                 let child = current.child(Coordinate::Index(column));
                 self.typed_cell(source, row, column, &child, budget)?;
             }
             self.writer
                 .array_end()
-                .map_err(|error| failure(py, error))?;
+                .map_err(|error| output_failure::<S>(py, error))?;
         }
         Ok(())
     }
@@ -543,7 +536,7 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Serialize<'_, 
         let py = source.owner().py();
         self.writer
             .object_start()
-            .map_err(|error| failure(py, error))?;
+            .map_err(|error| output_failure::<S>(py, error))?;
         for (column, key) in names.iter().enumerate() {
             Cell::new(self, path).checkpoint(py, 1)?;
             let name = key.name();
@@ -554,20 +547,20 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Serialize<'_, 
                     crate::control::bytes(py, self.budget, name.len())?;
                     self.writer
                         .direct_key(key)
-                        .map_err(|error| failure(py, error))?;
+                        .map_err(|error| output_failure::<S>(py, error))?;
                 }
                 SourceKey::Fragmented(_) => {
                     self.writer
                         .key_start(name.len())
-                        .map_err(|error| failure(py, error))?;
+                        .map_err(|error| output_failure::<S>(py, error))?;
                     input::unicode::native_fragments(py, name, self.budget, |_, text| {
                         self.writer
                             .text_fragment(text, &self.options)
-                            .map_err(|error| failure(py, error))
+                            .map_err(|error| output_failure::<S>(py, error))
                     })?;
                     self.writer
                         .text_end(&self.options)
-                        .map_err(|error| failure(py, error))?;
+                        .map_err(|error| output_failure::<S>(py, error))?;
                 }
             }
             let child = path.child(Coordinate::Field {
@@ -576,7 +569,9 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Serialize<'_, 
             });
             self.typed_cell(source, row, column, &child, budget)?;
         }
-        self.writer.object_end().map_err(|error| failure(py, error))
+        self.writer
+            .object_end()
+            .map_err(|error| output_failure::<S>(py, error))
     }
 
     fn typed_cell(
@@ -612,7 +607,7 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Serialize<'_, 
         Cell::new(self, path).checkpoint(py, 1)?;
         self.writer
             .array_start()
-            .map_err(|error| failure(py, error))?;
+            .map_err(|error| output_failure::<S>(py, error))?;
         for index in 0..length {
             let child = path.child(Coordinate::Index(index));
             if axis + 1 == axes.end {
@@ -624,6 +619,8 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Serialize<'_, 
                 self.tensor(source, axis + 1..axes.end, position, &child, budget)?;
             }
         }
-        self.writer.array_end().map_err(|error| failure(py, error))
+        self.writer
+            .array_end()
+            .map_err(|error| output_failure::<S>(py, error))
     }
 }

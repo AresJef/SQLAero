@@ -4,20 +4,16 @@ use super::sequence::{Forward, Kind};
 use crate::control::{Checkpoint, callback};
 use pyo3::ffi;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyString, PyTuple};
+use pyo3::types::{PyDict, PyString, PyStringData, PyStringMethods, PyTuple};
+use smallvec::SmallVec;
 use std::ptr;
 
-/// Storage facts observed before any entry is read.
-pub(crate) struct DictFacts {
-    pub len: usize,
-    pub exact_dict: bool,
-}
-
-/// Owned references from one canonical dictionary entry.
-pub(crate) struct DictEntry<'py> {
-    pub key: Bound<'py, PyAny>,
-    pub value: Bound<'py, PyAny>,
-    pub exact_str_key: bool,
+/// Entry borrowed from the cursor's owned references for one synchronous visit.
+pub(crate) struct DictEntry<'a, 'py> {
+    pub key: &'a Bound<'py, PyAny>,
+    pub value: &'a Bound<'py, PyAny>,
+    pub exact_str_key: Option<&'a Bound<'py, PyString>>,
+    pub position: isize,
 }
 
 /// Interpreter-owned descriptors bypass dictionary subclass overrides.
@@ -145,32 +141,33 @@ impl<'py> Direct<'py> {
 pub(crate) fn visit_entries<'py, T>(
     source: &Bound<'py, PyAny>,
     budget: Option<&dyn Checkpoint>,
-    begin: impl FnOnce(DictFacts) -> T,
-    mut visit: impl FnMut(&mut T, usize, PyResult<DictEntry<'py>>) -> PyResult<()>,
+    begin: impl FnOnce(usize) -> T,
+    mut visit: impl FnMut(&mut T, usize, PyResult<DictEntry<'_, 'py>>) -> PyResult<()>,
 ) -> PyResult<Direct<'py>> {
     let mut direct = Direct::prepare(source, budget)?;
     let length = direct.length;
-    let mut state = begin(DictFacts {
-        len: length,
-        exact_dict: source.is_exact_instance_of::<PyDict>(),
-    });
+    let mut state = begin(length);
     let py = source.py();
     for index in 0..length {
-        let entry = (|| {
-            if index.is_multiple_of(256) {
-                crate::control::checkpoint(py, budget)?;
-            }
-            direct.next(budget)?;
-            let (key, value) = direct
-                .current
-                .as_ref()
-                .ok_or_else(|| super::sequence::changed_length(py))?;
-            Ok(DictEntry {
-                exact_str_key: key.is_exact_instance_of::<PyString>(),
-                key: key.clone(),
-                value: value.clone(),
-            })
-        })();
+        let checkpoint = if index.is_multiple_of(256) {
+            crate::control::checkpoint(py, budget)
+        } else {
+            Ok(())
+        };
+        let entry = checkpoint
+            .and_then(|()| direct.next(budget))
+            .and_then(|()| {
+                let (key, value) = direct
+                    .current
+                    .as_ref()
+                    .ok_or_else(|| super::sequence::changed_length(py))?;
+                Ok(DictEntry {
+                    exact_str_key: key.cast_exact::<PyString>().ok(),
+                    position: direct.position,
+                    key,
+                    value,
+                })
+            });
         visit(&mut state, index, entry)?;
     }
     if length != 0
@@ -179,6 +176,70 @@ pub(crate) fn visit_entries<'py, T>(
         visit(&mut state, length, Err(error))?;
     }
     Ok(direct)
+}
+
+/// Collect an identity-checked prefix of exact strings before visiting values.
+pub(crate) fn exact_str_prefix<'py>(
+    source: &Bound<'py, PyAny>,
+    length: usize,
+    limit: usize,
+    first_position: isize,
+    first_key: &Bound<'py, PyAny>,
+) -> PyResult<Option<SmallVec<[Bound<'py, PyAny>; 4]>>> {
+    if length <= 1 || length > limit || first_position as usize > limit {
+        return Ok(None);
+    }
+    let Ok(dict) = source.cast_exact::<PyDict>() else {
+        return Ok(None);
+    };
+    let py = source.py();
+    let max_position = limit.saturating_mul(4);
+    let mut prefix = SmallVec::<[Bound<'py, PyAny>; 4]>::new();
+    let within_span = pyo3::sync::critical_section::with_critical_section(dict, || {
+        if dict.len() != length {
+            return Ok(false);
+        }
+        let mut position = 0;
+        let mut key = ptr::null_mut();
+        for _ in 0..length {
+            // SAFETY: the live dictionary is protected by its critical section.
+            // Exact strings are immutable. No callback or exception construction
+            // occurs in this loop, and retained keys become owned under the lock.
+            let key = unsafe {
+                if ffi::PyDict_Next(dict.as_ptr(), &mut position, &mut key, ptr::null_mut()) == 0 {
+                    break;
+                }
+                pyo3::Borrowed::from_ptr(py, key)
+            };
+            if position as usize > max_position {
+                return Ok(false);
+            }
+            if !key.is_exact_instance_of::<PyString>() {
+                break;
+            }
+            prefix.try_reserve(1).map_err(|_| ())?;
+            prefix.push(key.to_owned());
+        }
+        Ok(true)
+    })
+    .map_err(|()| crate::errors::memory_error(py))?;
+    Ok((within_span && prefix.first().is_some_and(|key| key.is(first_key))).then_some(prefix))
+}
+
+/// Borrow a small ASCII key from its immutable, cursor-owned string storage.
+#[inline]
+pub(crate) fn short_ascii_key<'a>(key: &'a Bound<'_, PyString>) -> PyResult<Option<&'a str>> {
+    // SAFETY: the bound string retains the immutable canonical data throughout
+    // the returned borrow, including across later changes to the dictionary.
+    let PyStringData::Ucs1(bytes) = (unsafe { key.data()? }) else {
+        return Ok(None);
+    };
+    // Below 64 code points the common Unicode reader has no byte checkpoint.
+    if bytes.len() >= 64 || !bytes.is_ascii() {
+        return Ok(None);
+    }
+    // SAFETY: all examined bytes are ASCII and therefore complete UTF-8.
+    Ok(Some(unsafe { std::str::from_utf8_unchecked(bytes) }))
 }
 
 /// Visit only positional values of a prepared dictionary or canonical view.

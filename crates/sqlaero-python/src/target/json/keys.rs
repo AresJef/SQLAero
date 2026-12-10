@@ -3,10 +3,11 @@
 use super::{Error, failure};
 use crate::control::Checkpoint;
 use crate::errors;
-use crate::input::{integer, primitive};
+use crate::input::scalar_source::{KeySource, read_key};
+use crate::input::{dict, integer};
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyString};
+use pyo3::types::PyString;
 use smallvec::SmallVec;
 use sqlaero_transcode::{
     buffer,
@@ -22,6 +23,7 @@ struct Text(String);
 const INLINE_NAMES: usize = 4;
 const EXACT_PREFIX_LIMIT: usize = 64;
 type InlineNames = SmallVec<[String; INLINE_NAMES]>;
+type EmittedNames = SmallVec<[Option<String>; INLINE_NAMES]>;
 type EqualHash = SmallVec<[String; 1]>;
 
 /// Small objects keep normalized names in place. The indexed path retains
@@ -108,67 +110,39 @@ impl Slot<'_> {
     }
 }
 
-type ExactPrefix<'py> = SmallVec<[(Bound<'py, PyAny>, Option<String>); INLINE_NAMES]>;
-
-/// Identity proof for the exact-str prefix, which can change independently
-/// of the dictionary's size while values or signal handlers run.
+/// Retain actual emitted names in case the live dictionary changes its keys.
 pub(super) struct DictNames<'py> {
     length: usize,
-    prefix: Option<ExactPrefix<'py>>,
+    prefix: Option<SmallVec<[Bound<'py, PyAny>; INLINE_NAMES]>>,
+    emitted: EmittedNames,
     names: Option<Names>,
 }
 
 impl<'py> DictNames<'py> {
-    pub(super) fn new(
-        source: &Bound<'py, PyAny>,
-        length: usize,
-        exact_dict: bool,
-    ) -> PyResult<Self> {
-        if length <= 1 || !exact_dict || length > EXACT_PREFIX_LIMIT {
-            return Ok(Self {
-                length,
-                prefix: None,
-                names: None,
-            });
-        }
-        let py = source.py();
-        let dict = source.cast::<PyDict>()?;
-        let mut prefix = SmallVec::new();
-        // At most EXACT_PREFIX_LIMIT keys are retained under the dictionary
-        // lock. Values are still acquired live by the existing source cursor.
-        pyo3::sync::critical_section::with_critical_section(dict, || {
-            let mut position = 0;
-            let mut key = std::ptr::null_mut();
-            for _ in 0..length {
-                // SAFETY: the attached dict is live and its critical section
-                // prevents concurrent mutation. Only exact immutable str
-                // objects are retained and no Python code runs in this loop.
-                let key = unsafe {
-                    if pyo3::ffi::PyDict_Next(
-                        dict.as_ptr(),
-                        &mut position,
-                        &mut key,
-                        std::ptr::null_mut(),
-                    ) == 0
-                    {
-                        break;
-                    }
-                    pyo3::Borrowed::from_ptr(py, key)
-                };
-                if !key.is_exact_instance_of::<PyString>() {
-                    break;
-                }
-                prefix.try_reserve(1).map_err(|_| ())?;
-                prefix.push((key.to_owned(), None));
-            }
-            Ok(())
-        })
-        .map_err(|()| errors::memory_error(py))?;
-        Ok(Self {
+    pub(super) fn new(length: usize) -> Self {
+        Self {
             length,
-            prefix: Some(prefix),
+            prefix: None,
+            emitted: SmallVec::new(),
             names: None,
-        })
+        }
+    }
+
+    pub(super) fn probe_prefix(
+        &mut self,
+        source: &Bound<'py, PyAny>,
+        position: isize,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<()> {
+        let prefix =
+            dict::exact_str_prefix(source, self.length, EXACT_PREFIX_LIMIT, position, key)?;
+        if let Some(keys) = &prefix {
+            self.emitted
+                .try_reserve(keys.len())
+                .map_err(|_| errors::memory_error(key.py()))?;
+        }
+        self.prefix = prefix;
+        Ok(())
     }
 
     pub(super) fn has_unique_key(&self) -> bool {
@@ -179,9 +153,10 @@ impl<'py> DictNames<'py> {
         &mut self,
         index: usize,
         key: &Bound<'_, PyAny>,
-    ) -> Option<&mut Option<String>> {
-        let (expected, name) = self.prefix.as_mut()?.get_mut(index)?;
-        expected.is(key).then_some(name)
+    ) -> Option<&mut EmittedNames> {
+        let expected = self.prefix.as_ref()?.get(index)?;
+        // Probe reserved one name per verified position. Each is emitted at most once.
+        expected.is(key).then_some(&mut self.emitted)
     }
 
     pub(super) fn normalized(
@@ -196,10 +171,13 @@ impl<'py> DictNames<'py> {
             // lock and bounded even for empty names. Hashing checks long names
             // in chunks.
             crate::control::checkpoint(py, budget)?;
-            for (_, name) in prefix {
-                if let Some(name) = name {
-                    names.slot(py, &name, budget)?.keep(py, name)?;
-                }
+            for (key, name) in prefix.into_iter().zip(std::mem::take(&mut self.emitted)) {
+                let name = match name {
+                    Some(name) => name,
+                    // The original exact short string is immutable and still owned.
+                    None => read_text(key.cast::<PyString>()?, budget)?,
+                };
+                names.slot(py, &name, budget)?.keep(py, name)?;
             }
         }
         Ok(names)
@@ -263,6 +241,19 @@ impl Consumer for Text {
     }
 }
 
+#[inline]
+pub(super) fn read_text(
+    source: &Bound<'_, PyString>,
+    budget: Option<&dyn Checkpoint>,
+) -> PyResult<String> {
+    let py = source.py();
+    let mut output = Text::default();
+    crate::input::unicode::write(source, &mut output, &(), budget, "utf-8", |error, _, _| {
+        failure(py, error)
+    })?;
+    Ok(output.0)
+}
+
 pub(super) fn read(
     value: &Bound<'_, PyAny>,
     types: &crate::input::ScalarTypes,
@@ -270,51 +261,24 @@ pub(super) fn read(
 ) -> PyResult<String> {
     let py = value.py();
     let mut output = Text::default();
-    match primitive::read(value)? {
-        Some(primitive::Source::Text(source)) => crate::input::unicode::write(
-            source,
-            &mut output,
-            &(),
-            budget,
-            "utf-8",
-            |error, _, _| failure(py, error),
-        )?,
-        Some(primitive::Source::Native(ScalarRef::Signed(value))) => {
-            output
-                .text_fragment(itoa::Buffer::new().format(value), &())
-                .map_err(|error| failure(py, error))?;
-        }
-        Some(primitive::Source::WideInteger { value, .. }) => {
+    match read_key(types, value, budget)? {
+        Some(KeySource::Text(source)) => return read_text(source, budget),
+        Some(KeySource::Signed(value)) => output
+            .text_fragment(itoa::Buffer::new().format(value), &())
+            .map_err(|error| failure(py, error))?,
+        Some(KeySource::Unsigned(value)) => output
+            .text_fragment(itoa::Buffer::new().format(value), &())
+            .map_err(|error| failure(py, error))?,
+        Some(KeySource::WideInteger(value)) => {
             integer::write(value, &mut output, &(), budget, |error| failure(py, error))?;
         }
-        None => {
-            let numeric = if let Some(numpy) = types.numpy_types(py, budget)? {
-                numpy.read_integer(value)?
-            } else {
-                None
-            };
-            if let Some(numeric) = numeric {
-                let mut buffer = itoa::Buffer::new();
-                let text = match numeric {
-                    crate::input::numpy::NumpyScalar::Signed(value) => buffer.format(value),
-                    crate::input::numpy::NumpyScalar::Unsigned(value) => buffer.format(value),
-                    _ => return Err(unsupported(py)),
-                };
-                output
-                    .text_fragment(text, &())
-                    .map_err(|error| failure(py, error))?;
-            } else if let Some(value) = types.uuid_value(value, budget)? {
-                output
-                    .text_fragment(
-                        sqlaero_transcode::identifier::UuidText::new(value).as_str(),
-                        &(),
-                    )
-                    .map_err(|error| failure(py, error))?;
-            } else {
-                return Err(unsupported(py));
-            }
-        }
-        _ => return Err(unsupported(py)),
+        Some(KeySource::Uuid(value)) => output
+            .text_fragment(
+                sqlaero_transcode::identifier::UuidText::new(value).as_str(),
+                &(),
+            )
+            .map_err(|error| failure(py, error))?,
+        None => return Err(unsupported(py)),
     }
     Ok(output.0)
 }
