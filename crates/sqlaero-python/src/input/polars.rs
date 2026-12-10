@@ -478,11 +478,7 @@ impl<'py> ObjectColumn<'py> {
     fn value(&mut self, row: usize, budget: &dyn Checkpoint) -> PyResult<Bound<'py, PyAny>> {
         let py = self.series.py();
         super::check(py, budget)?;
-        // SAFETY: the attached constructor returns an owned exact int or its
-        // original error. PyO3 passes this object without an argument tuple.
-        let index = unsafe {
-            Bound::<PyAny>::from_owned_ptr_or_err(py, pyo3::ffi::PyLong_FromSize_t(row))?
-        };
+        let index = super::python_index(py, row)?;
         control::callback(py, Some(budget), || {
             // Reuse only the immutable name. Each value still resolves item
             // on its actual Series, so method changes remain observable.

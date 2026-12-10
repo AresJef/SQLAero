@@ -31,10 +31,7 @@ def test_json_dumps_reports_registry_allocation_failure_as_memory_error() -> Non
     child = subprocess.run(
         [sys.executable, "-I", "-B", "-"],
         input=textwrap.dedent("""
-            try:
-                from _testcapi import remove_mem_hooks, set_nomemory
-            except ImportError:
-                raise SystemExit(77)
+            from _testcapi import remove_mem_hooks, set_nomemory
             from sqlaero import json_dumps
 
             set_nomemory(0)
@@ -50,8 +47,6 @@ def test_json_dumps_reports_registry_allocation_failure_as_memory_error() -> Non
         """),
         text=True, capture_output=True, timeout=15, check=False,
     )
-    if child.returncode == 77:
-        pytest.skip("_testcapi allocator hooks unavailable")
     assert child.returncode == 0, child.stdout + child.stderr
 
 

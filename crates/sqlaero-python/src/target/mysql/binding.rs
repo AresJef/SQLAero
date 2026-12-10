@@ -2168,10 +2168,8 @@ impl Visit<'_> {
         self.work += 1;
         if self.work >= 16384 {
             if let Err(error) = check(py, self.budget) {
-                if let Some(index) = child
-                    && self.path.try_reserve(1).is_ok()
-                {
-                    self.path.push(index);
+                if let Some(index) = child {
+                    self.try_push_error_index(index);
                 }
                 return Err(error);
             }
@@ -2311,7 +2309,7 @@ impl Visit<'_> {
     ) -> PyResult<()> {
         let py = source.py();
         if let Some(index) = child {
-            self.path.push(index);
+            self.push_index(py, index)?;
         }
         self.enter(py, source.as_ptr() as usize)?;
         let (mut number, step) = integers.first_and_step();
@@ -2320,9 +2318,7 @@ impl Visit<'_> {
                 .map_err(|error| errors::wire(py, error))?;
             self.sequence_items(py, integers.length, output, |visit, index, output| {
                 if let Err(error) = visit.checkpoint(py, 1) {
-                    if visit.path.try_reserve(1).is_ok() {
-                        visit.path.push(index);
-                    }
+                    visit.try_push_error_index(index);
                     return Err(error);
                 }
                 if let Err(wire) =
@@ -2331,8 +2327,8 @@ impl Visit<'_> {
                     let error = errors::wire(py, wire);
                     if let Ok(value) = NativeIntegers::diagnostic_value(py, number) {
                         visit.failed_value(&value, Some(index), &error);
-                    } else if visit.path.try_reserve(1).is_ok() {
-                        visit.path.push(index);
+                    } else {
+                        visit.try_push_error_index(index);
                     }
                     return Err(error);
                 }
@@ -2368,7 +2364,9 @@ impl Visit<'_> {
             child,
             |visit, output| {
                 dict::visit_values(&mut items, kind, Some(visit.budget), |index, value| {
-                    let value = value.inspect_err(|_| visit.path.push(index))?;
+                    let value = value.inspect_err(|_| {
+                        visit.try_push_error_index(index);
+                    })?;
                     visit.value(value, output, Some(index))?;
                     if index + 1 < length {
                         writer::byte(output, b',', visit.context.limit)
@@ -2403,13 +2401,13 @@ impl Visit<'_> {
                 Sequence::Iterator(items) => {
                     visit.sequence_items(py, items.length, output, |visit, index, output| {
                         let value = items.next(Some(visit.budget)).inspect_err(|_| {
-                            visit.path.push(index);
+                            visit.try_push_error_index(index);
                         })?;
                         visit.value(value, output, Some(index))?;
                         if index + 1 == items.length {
-                            items
-                                .check_length()
-                                .inspect_err(|_| visit.path.push(index + 1))?;
+                            items.check_length().inspect_err(|_| {
+                                visit.try_push_error_index(index + 1);
+                            })?;
                         }
                         Ok(())
                     })
@@ -2437,7 +2435,7 @@ impl Visit<'_> {
                 RolloverSequence::Iterator(_) => {
                     visit.sequence_items(py, row.len(), output, |visit, index, output| {
                         let value = row.row_item(index, Some(visit.budget)).inspect_err(|_| {
-                            visit.path.push(index);
+                            visit.try_push_error_index(index);
                         })?;
                         visit.value(&value, output, Some(index))
                     })
@@ -2456,7 +2454,7 @@ impl Visit<'_> {
         write_items: impl FnOnce(&mut Self, &mut Vec<u8>) -> PyResult<()>,
     ) -> PyResult<()> {
         if let Some(index) = child {
-            self.path.push(index);
+            self.push_index(py, index)?;
         }
         self.enter(py, identity)?;
         let result = (|| {
@@ -2475,7 +2473,7 @@ impl Visit<'_> {
     fn list_items(&mut self, value: &Bound<'_, PyList>, output: &mut Vec<u8>) -> PyResult<()> {
         self.sequence_items(value.py(), value.len(), output, |visit, index, output| {
             let item = value.get_item(index).inspect_err(|_| {
-                visit.path.push(index);
+                visit.try_push_error_index(index);
             })?;
             visit.value(&item, output, Some(index))
         })
@@ -2724,11 +2722,10 @@ impl Visit<'_> {
     #[cold]
     #[inline(never)]
     fn failed_value(&mut self, value: &Bound<'_, PyAny>, child: Option<usize>, error: &PyErr) {
-        if let Some(index) = child {
-            if self.path.try_reserve(1).is_err() {
-                return;
-            }
-            self.path.push(index);
+        if let Some(index) = child
+            && !self.try_push_error_index(index)
+        {
+            return;
         }
         if let Ok(summary) = self.types.diagnostic(value) {
             errors::note_format(
@@ -2737,6 +2734,15 @@ impl Visit<'_> {
                 format_args!("failed escape input: {summary}"),
             );
         }
+    }
+
+    #[cold]
+    fn try_push_error_index(&mut self, index: usize) -> bool {
+        if self.path.try_reserve(1).is_err() {
+            return false;
+        }
+        self.path.push(index);
+        true
     }
 }
 
@@ -2897,6 +2903,7 @@ impl CellWriter for Visit<'_> {
     fn leave_native(&mut self) {
         self.native_depth -= 1;
     }
+    #[inline(always)]
     fn push_index(&mut self, py: Python<'_>, index: usize) -> PyResult<()> {
         self.path
             .try_reserve(1)

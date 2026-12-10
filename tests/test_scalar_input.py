@@ -95,6 +95,44 @@ def test_nested_exact_containers_and_subclasses_share_the_depth_limit() -> None:
     )
 
 
+@pytest.mark.parametrize("depth", [7, 10])
+def test_deep_mixed_containers_bind_across_batch_rollover(depth: int) -> None:
+    value: object = {"range": range(7, 2, -2), "last": 9}
+    expected = b"((7,5,3),9)"
+    for level in range(depth):
+        if level % 2:
+            value = [0, value]
+            expected = b"(0," + expected + b")"
+        else:
+            value = (value,)
+            expected = b"(" + expected + b")"
+
+    assert _sqlaero._bind_sql("SELECT %s", (value,)) == [b"\x03SELECT " + expected]
+    request = b"\x03INSERT t VALUES (" + expected + b")"
+    assert _sqlaero._bind_sql(
+        "INSERT t VALUES (%s)", [(value,), (value,), (value,)], many=True, limit=len(request),
+    ) == [request] * 3
+
+
+def test_deep_dictionary_acquisition_failure_keeps_its_coordinate() -> None:
+    source: dict[str, object] = {}
+
+    class AddingZone(tzinfo):
+        def utcoffset(self, dt: datetime | None) -> timedelta:
+            source["added"] = 7
+            return timedelta(0)
+
+    source["stamp"] = datetime(2026, 1, 1, tzinfo=AddingZone())
+    value = ([(source,)],)
+    value_at_depth_seven = [0, ([(value,)],)]
+    with pytest.raises(RuntimeError, match="input container changed length during escape") as caught:
+        _sqlaero._bind_sql("SELECT %s", (value_at_depth_seven,))
+    assert (
+        "while binding args[0][1][0][0][0][0][0][0][1]; current request was not sent"
+        in caught.value.__notes__
+    )
+
+
 @pytest.mark.parametrize(("value", "expected"), [
     (None, b"NULL"), (True, b"1"), (False, b"0"),
     (-(2**31) - 1, b"-2147483649"), (-(2**31), b"-2147483648"),

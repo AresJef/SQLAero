@@ -4,12 +4,84 @@
 
 
 from collections import namedtuple
+import ctypes
 from datetime import datetime, timedelta, tzinfo
+import gc
+import sys
 from typing import NamedTuple
+import weakref
 
 import pytest
 
-from sqlaero import _sqlaero, json_dumps
+from sqlaero import JSON, _sqlaero, json_dumps
+
+
+def _type_namespace(cls: type[object]) -> object:
+    get_dict = ctypes.pythonapi.PyType_GetDict
+    get_dict.argtypes = [ctypes.py_object]
+    get_dict.restype = ctypes.c_void_p
+    decref = ctypes.pythonapi.Py_DecRef
+    decref.argtypes = [ctypes.c_void_p]
+    decref.restype = None
+    pointer = get_dict(cls)
+    assert pointer is not None
+    try:
+        return ctypes.cast(pointer, ctypes.py_object).value
+    finally:
+        # Balance PyType_GetDict's new reference. ctypes.value retains its own.
+        decref(pointer)
+
+
+def test_named_records_and_plain_tuple_subclasses_balance_type_namespace_references() -> None:
+    class Point(NamedTuple):
+        x: int
+        y: int
+
+    class Plain(tuple[int, ...]):
+        pass
+
+    point = Point(1, 2)
+    point_namespace = _type_namespace(Point)
+    plain_namespace = _type_namespace(Plain)
+    tuple_namespace = _type_namespace(tuple)
+    point_refs = sys.getrefcount(point_namespace)
+    plain_refs = sys.getrefcount(plain_namespace)
+    tuple_refs = sys.getrefcount(tuple_namespace)
+
+    for _ in range(3):
+        assert json_dumps([Point(1, 2)] * 100) == b"[" + b",".join([b'{"x":1,"y":2}'] * 100) + b"]"
+        assert _sqlaero._encode_native_scalar(JSON(point)) == br"""'{\"x\":1,\"y\":2}'"""
+        assert json_dumps(Plain((1, 2))) == b"[1,2]"
+
+    assert sys.getrefcount(point_namespace) == point_refs
+    assert sys.getrefcount(plain_namespace) == plain_refs
+    assert sys.getrefcount(tuple_namespace) == tuple_refs
+
+
+def test_serialized_dynamic_named_record_classes_and_namespaces_are_collected() -> None:
+    classes: list[weakref.ReferenceType[type[object]]] = []
+    namespace_ids: set[int] = set()
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        for _ in range(12):
+            class Temporary(NamedTuple):
+                value: int
+
+            namespace = _type_namespace(Temporary)
+            assert gc.is_tracked(namespace)
+            namespace_ids.add(id(namespace))
+            assert json_dumps(Temporary(7)) == b'{"value":7}'
+            classes.append(weakref.ref(Temporary))
+            del namespace, Temporary
+
+        gc.collect()
+        assert all(ref() is None for ref in classes)
+        # CPython can clear a leaked dictionary while collecting its class.
+        assert not any(type(obj) is dict and id(obj) in namespace_ids for obj in gc.get_objects())
+    finally:
+        if gc_was_enabled:
+            gc.enable()
 
 
 @pytest.mark.parametrize(("value", "expected"), [

@@ -165,7 +165,7 @@ enum Phase {
 
 const DECIMAL_RADIX: u64 = 1_000_000_000;
 // Through 256 bits, accumulating directly into decimal groups avoids a
-// second allocation and fits the full MySQL exact integer digit domain.
+// second allocation.
 const SMALL_MAGNITUDE_BITS: usize = 256;
 
 /// One private integer conversion, never a tree or a collection of source rows.

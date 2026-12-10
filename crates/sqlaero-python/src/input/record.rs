@@ -126,18 +126,20 @@ pub(crate) fn names<'py>(
 
 fn declared_fields<'py>(typ: &Bound<'py, PyType>) -> PyResult<Option<Bound<'py, PyAny>>> {
     let py = typ.py();
-    // SAFETY: this live type is protected while acquiring an owned reference
-    // through the public namespace API. No metaclass attributes are invoked.
+    // SAFETY: typ is live and protected while PyType_GetDict acquires a new
+    // strong reference. A non-null result transfers that reference to Bound.
     let namespace = pyo3::sync::critical_section::with_critical_section(typ.as_any(), || unsafe {
         let raw = pyo3::ffi::PyType_GetDict(typ.as_type_ptr());
-        (!raw.is_null()).then(|| Bound::<PyAny>::from_borrowed_ptr(py, raw))
+        (!raw.is_null()).then(|| Bound::<PyAny>::from_owned_ptr(py, raw))
     })
     .ok_or_else(|| {
-        errors::client(
-            py,
-            sqlaero_core::error::ClientErrorCode::InternalState,
-            "a live tuple base has no class namespace",
-        )
+        PyErr::take(py).unwrap_or_else(|| {
+            errors::client(
+                py,
+                sqlaero_core::error::ClientErrorCode::InternalState,
+                "a live tuple base has no class namespace",
+            )
+        })
     })?
     .cast_into::<PyDict>()?;
     let Some(fields) = namespace.get_item("_fields")? else {
