@@ -493,6 +493,7 @@ fn read_long_text(
                     EncodeError::CodePoint { index, .. } if report_surrogate_run => {
                         let start = position + index;
                         surrogate_error(source, encoding_label, start, &points[start..], budget)
+                            .unwrap_or_else(std::convert::identity)
                     }
                     EncodeError::CodePoint { index, .. } => encode_error(
                         source,
@@ -584,8 +585,9 @@ fn invalid_scalar(
     })
 }
 
-// With a failed codec, only source validity can affect the error. Scan the
-// unread codepoints without allocating UTF-8 or entering the consumer again.
+// After a codec failure, a complete surrogate diagnostic may take precedence.
+// An interruption ends the scan and leaves the established error in place.
+#[cold]
 fn check_surrogate_suffix<T: Copy + Into<u32>>(
     source: &Bound<'_, PyString>,
     encoding: &str,
@@ -595,15 +597,18 @@ fn check_surrogate_suffix<T: Copy + Into<u32>>(
 ) -> PyResult<()> {
     let mut scanned = 0;
     for chunk in points.chunks(CHARACTERS) {
-        checkpoint(source.py(), budget)?;
+        if checkpoint(source.py(), budget).is_err() {
+            return Ok(());
+        }
         if let Some(index) = chunk.iter().position(|&point| is_surrogate(point)) {
-            return Err(surrogate_error(
+            return surrogate_error(
                 source,
                 encoding,
                 position + scanned + index,
                 &points[scanned + index..],
                 budget,
-            ));
+            )
+            .map_or(Ok(()), Err);
         }
         scanned += chunk.len();
     }
@@ -622,13 +627,11 @@ fn surrogate_error<T: Copy + Into<u32>>(
     start: usize,
     points: &[T],
     budget: Option<&dyn Checkpoint>,
-) -> PyErr {
+) -> PyResult<PyErr> {
     let mut end = start;
     for (index, chunk) in points.chunks(CHARACTERS).enumerate() {
-        if index != 0
-            && let Err(error) = checkpoint(source.py(), budget)
-        {
-            return error;
+        if index != 0 {
+            checkpoint(source.py(), budget)?;
         }
         if let Some(length) = chunk.iter().position(|&point| !is_surrogate(point)) {
             end += length;
@@ -636,13 +639,13 @@ fn surrogate_error<T: Copy + Into<u32>>(
         }
         end += chunk.len();
     }
-    encode_error(
+    Ok(encode_error(
         source,
         encoding,
         start,
         end,
         "surrogates are not valid input characters",
-    )
+    ))
 }
 
 /// Encode Python SQL source without quoting, using the same bounded reader as

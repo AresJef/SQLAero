@@ -115,6 +115,54 @@ def test_dictionary_reads_replacements_after_callback(target: str, concurrent: b
     assert calls == ["offset"]
 
 
+@pytest.mark.parametrize(("stamp", "length"), [
+    ("first", 1), ("first", 2), ("first", 3), ("first", 4),
+    ("middle", 2), ("middle", 3), ("middle", 4),
+])
+@pytest.mark.parametrize("grow", [False, True], ids=["replace", "grow"])
+def test_dictionary_item_finalizers_follow_items_iterator_timing(
+    stamp: str, length: int, grow: bool,
+) -> None:
+    from datetime import datetime, timedelta, tzinfo
+
+    source: dict[str, object] = {}
+    keys = ("first", "middle", "last", "tail")[:length]
+    destination = "extra" if grow else keys[-1]
+    calls: list[str] = []
+
+    class Zone(tzinfo):
+        def utcoffset(self, dt: datetime | None) -> timedelta:
+            calls.append("offset")
+            source[stamp] = None
+            return timedelta(0)
+
+        def __del__(self) -> None:
+            calls.append("finalize")
+            source[destination] = 99
+
+    source.update(dict.fromkeys(keys, 7))
+    if length > 1:
+        source["middle"] = 0
+    expected = source.copy()
+    expected[stamp] = "2025-01-01T00:00:00+00:00"
+    source[stamp] = datetime(2025, 1, 1, tzinfo=Zone())
+    if grow and length >= 3:
+        message = (
+            "input container changed length during escape" if length == 3
+            else "dictionary changed size during iteration"
+        )
+        with pytest.raises(RuntimeError) as caught:
+            json_dumps(source)
+        assert str(caught.value) == message
+        assert "while serializing JSON at data[key#3]" in "\n".join(caught.value.__notes__)
+    else:
+        if length == 4:
+            expected["tail"] = 99
+        assert json.loads(json_dumps(source)) == expected
+    assert source[destination] == 99
+    assert calls == ["offset", "finalize"]
+
+
 @pytest.mark.parametrize("digits", [21, 65, 66, 1000, 6000])
 @pytest.mark.parametrize("negative", [False, True])
 def test_json_integer_precision_has_no_sql_or_python_string_limit(digits: int, negative: bool) -> None:

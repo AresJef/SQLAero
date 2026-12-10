@@ -18,38 +18,44 @@ def plan(sql: str, *, limit: int) -> object:
     return getattr(native, "_plan_sql")(sql, limit=limit)
 
 
-@pytest.fixture(scope="module")
-def latin1_sql() -> str:
-    return "SELECT '" + "é" * (32 * 1024 * 1024) + "'"
+@pytest.fixture(scope="module", params=["é", "中", "😀"], ids=["ucs1", "ucs2", "ucs4"])
+def long_sql(request: pytest.FixtureRequest) -> str:
+    character = request.param
+    assert isinstance(character, str)
+    return "SELECT '" + character * (32 * 1024 * 1024) + "'"
 
 
 @requires_mysql
 @pytest.mark.parametrize("label", ["84", "97"])
 def test_unbound_first_packet_error_survives_tight_operation_timeout(
-    label: str, latin1_sql: str,
+    label: str, long_sql: str,
 ) -> None:
+    required = 262143 if long_sql[8] == "中" else 262145
     with live(label, max_allowed_packet="128KB", operation_timeout=None) as connection:
         with connection.cursor(prepared=False) as cursor:
-            for timeout, attempts in ((None, 1), (0.003, 5), (0.005, 5)):
+            for timeout, attempts in ((None, 1), (0.003, 5), (0.005, 5), (0.006, 5)):
                 connection.operation_timeout = timeout
                 for attempt in range(attempts):
                     with pytest.raises(OperationalError) as caught:
-                        cursor.execute(latin1_sql)
+                        cursor.execute(long_sql)
                     assert type(caught.value) is OperationalError, (timeout, attempt, caught.value)
                     assert caught.value.code == 65538 and not caught.value.is_server_error
-                    assert "requires 262145 bytes, exceeding the 131072-byte limit" in str(caught.value)
-            connection.operation_timeout = None
-            cursor.execute("SELECT 17")
-            assert cursor.fetchone() == (17,)
+                    assert f"requires {required} bytes, exceeding the 131072-byte limit" in str(caught.value)
+                    connection.operation_timeout = None
+                    cursor.execute("SELECT 17")
+                    assert cursor.fetchone() == (17,)
+                    connection.operation_timeout = timeout
 
 
-def test_unbound_first_packet_error_survives_native_signal(latin1_sql: str) -> None:
+@pytest.mark.parametrize("delay", [0.003, 0.006, 0.012], ids=["3ms", "6ms", "12ms"])
+def test_unbound_first_packet_error_survives_native_signal(long_sql: str, delay: float) -> None:
     original = RuntimeError("signal after the first packet window")
+    required = 262143 if long_sql[8] == "中" else 262145
 
     planner = partial(getattr(native, "_plan_sql"), limit=125000)
 
     def encode() -> object:
-        return planner(latin1_sql)
+        return planner(long_sql)
 
     offsets = native_call_offsets(encode.__code__)
 
@@ -62,13 +68,13 @@ def test_unbound_first_packet_error_survives_native_signal(latin1_sql: str) -> N
             encode()
         assert type(caught.value) is OperationalError
         assert caught.value.code == 65538 and not caught.value.is_server_error
-        assert "requires 262145 bytes, exceeding the 125000-byte limit" in str(caught.value)
+        assert f"requires {required} bytes, exceeding the 125000-byte limit" in str(caught.value)
 
     check_error()
     alarm = NativeAlarm(interrupt)
     try:
         for _ in range(5):
-            alarm.start(0.003, wait_ready=True)
+            alarm.start(delay, wait_ready=True)
             try:
                 check_error()
             finally:

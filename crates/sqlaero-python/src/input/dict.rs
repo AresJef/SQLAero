@@ -59,14 +59,14 @@ unsafe extern "C" {
     ) -> std::ffi::c_int;
 }
 
-/// Live canonical storage cursor. The previous entry stays owned across the
-/// next acquisition and the last entry stays owned through container closure.
+/// Live canonical storage cursor retaining the current entry and the reusable
+/// item slot when it holds a different entry.
 pub(crate) struct Direct<'py> {
     source: Bound<'py, PyDict>,
     pub(crate) length: usize,
     position: isize,
-    key: Option<Bound<'py, PyAny>>,
-    value: Option<Bound<'py, PyAny>>,
+    previous: Option<(Bound<'py, PyAny>, Bound<'py, PyAny>)>,
+    current: Option<(Bound<'py, PyAny>, Bound<'py, PyAny>)>,
 }
 
 impl<'py> Direct<'py> {
@@ -80,8 +80,8 @@ impl<'py> Direct<'py> {
                 length: source.len(),
                 source,
                 position: 0,
-                key: None,
-                value: None,
+                previous: None,
+                current: None,
             })
         })
     }
@@ -113,11 +113,21 @@ impl<'py> Direct<'py> {
             if status == 0 {
                 return Err(super::sequence::changed_length(py));
             }
-            // SAFETY: success transfers both new references. Old refs drop
-            // only after both have been acquired and the lock is released.
-            unsafe {
-                self.key = Some(Bound::from_owned_ptr(py, key));
-                self.value = Some(Bound::from_owned_ptr(py, value));
+            // SAFETY: success transfers both new references after the shim
+            // releases the dictionary lock.
+            let entry = unsafe {
+                (
+                    Bound::from_owned_ptr(py, key),
+                    Bound::from_owned_ptr(py, value),
+                )
+            };
+            let dropped = std::mem::replace(&mut self.previous, self.current.replace(entry));
+            if dropped.is_some() {
+                // Reusing the cached item retires its old contents before
+                // releasing the intervening item. Both releases occur after
+                // acquisition and before the callback's tail checkpoint.
+                drop(dropped);
+                drop(self.previous.take());
             }
             Ok(())
         })
@@ -151,12 +161,8 @@ pub(crate) fn visit_entries<'py, T>(
                 super::checkpoint(py, budget)?;
             }
             direct.next(budget)?;
-            let key = direct
-                .key
-                .as_ref()
-                .ok_or_else(|| super::sequence::changed_length(py))?;
-            let value = direct
-                .value
+            let (key, value) = direct
+                .current
                 .as_ref()
                 .ok_or_else(|| super::sequence::changed_length(py))?;
             Ok(DictEntry {
