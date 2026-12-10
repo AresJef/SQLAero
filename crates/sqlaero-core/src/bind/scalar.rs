@@ -96,17 +96,28 @@ impl ExactInteger {
 /// Returns a request-buffer error.
 pub fn float(output: &mut Vec<u8>, value: f64, limit: usize) -> Result<(), WireError> {
     let mut buffer = number::FloatBuffer::new();
+    let (text, suffix) = float_parts(&mut buffer, value);
+    reserve(output, text.len() + suffix.len(), limit)?;
+    output.extend_from_slice(text);
+    output.extend_from_slice(suffix);
+    Ok(())
+}
+
+// The binary64 formatter uses at most 24 bytes; MySQL may append e0.
+pub(crate) const FLOAT_SQL_MAX: usize = 26;
+
+#[inline]
+pub(crate) fn float_parts(buffer: &mut number::FloatBuffer, value: f64) -> (&[u8], &[u8]) {
     let Some(text) = buffer.format(value) else {
-        return append(output, b"NULL", limit);
+        return (b"NULL", b"");
     };
     let text = text.as_bytes();
-    let suffix = memchr::memchr2(b'e', b'E', text).is_none();
-    reserve(output, text.len() + if suffix { 2 } else { 0 }, limit)?;
-    output.extend_from_slice(text);
-    if suffix {
-        output.extend_from_slice(b"e0");
-    }
-    Ok(())
+    let suffix: &[u8] = if memchr::memchr2(b'e', b'E', text).is_none() {
+        b"e0"
+    } else {
+        b""
+    };
+    (text, suffix)
 }
 
 /// Render an exact Decimal coefficient and exponent, preserving source scale.
@@ -331,10 +342,9 @@ pub fn date_time(
 ) -> Result<(), WireError> {
     if let Some(clock) = clock {
         let length = if clock.microsecond == 0 { 21 } else { 28 };
-        // A whole literal can reuse space already reserved by the surrounding
-        // SQL writer. Otherwise keep the component writer's allocation and
-        // first-failure behavior.
-        if limit.min(output.capacity()).saturating_sub(output.len()) >= length {
+        // Reserve the complete fixed literal once. At the limit, keep the
+        // component writer's original first-failure boundary.
+        if limit.saturating_sub(output.len()) >= length {
             let mut literal = [0; FIXED_DATE_TIME_WIDTH];
             if let Some(written) = fixed_date_time(
                 &mut literal,
@@ -344,8 +354,7 @@ pub fn date_time(
                 Some(clock),
                 true,
             ) {
-                output.extend_from_slice(&literal[..written]);
-                return Ok(());
+                return append(output, &literal[..written], limit);
             }
         }
     }

@@ -21,6 +21,19 @@ def test_omitted_arguments_keep_original_template_and_empty_source_range() -> No
         plan("SELECT %s", ...)
 
 
+def test_insert_and_positional_bind_keep_complete_rows_and_scalar_bytes() -> None:
+    rows = [(7, "中'", True), (-3, "x", None)]
+    prefix = b"\x03INSERT INTO t(a,b,c) VALUES "
+    first = "(7,'中\\\'',1)".encode()
+    second = b"(-3,'x',NULL)"
+    assert plan("INSERT INTO t(a,b,c) VALUES (%s,%s,%s)", rows, many=True) == [
+        (prefix + first + b"," + second, 0, 2, True),
+    ]
+    assert plan("SELECT %s,%s,%s", [7, "中'", True]) == [
+        ("\x03SELECT 7,'中\\\'',1".encode(), 0, 1, True),
+    ]
+
+
 @pytest.mark.parametrize("prepared", [False, True])
 @pytest.mark.parametrize("bound", [False, True])
 @pytest.mark.parametrize(

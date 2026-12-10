@@ -388,9 +388,11 @@ impl Blocks {
     pub fn single(&self, fragment: &[u8]) -> Result<Vec<u8>, WireError> {
         self.check_single(fragment)?;
         let mut output = Vec::new();
-        writer::append(&mut output, &self.prefix, self.limit)?;
-        writer::append(&mut output, fragment, self.limit)?;
-        writer::append(&mut output, &self.suffix, self.limit)?;
+        let length = self.prefix.len() + fragment.len() + self.suffix.len();
+        writer::reserve(&mut output, length, self.limit)?;
+        output.extend_from_slice(&self.prefix);
+        output.extend_from_slice(fragment);
+        output.extend_from_slice(&self.suffix);
         Ok(output)
     }
 
@@ -410,13 +412,15 @@ impl Blocks {
         if self.rows != 0 && required > self.target {
             return Ok(false);
         }
-        if self.rows == 0 {
-            writer::append(&mut self.current, &self.prefix, self.limit)?;
-        }
-        if self.rows != 0 {
-            writer::append(&mut self.current, b",", self.limit)?;
-        }
-        writer::append(&mut self.current, row, self.limit - self.suffix.len())?;
+        let prefix = if self.rows == 0 {
+            self.prefix.as_slice()
+        } else {
+            b","
+        };
+        let length = prefix.len() + row.len();
+        writer::reserve(&mut self.current, length, self.limit - self.suffix.len())?;
+        self.current.extend_from_slice(prefix);
+        self.current.extend_from_slice(row);
         self.rows += 1;
         Ok(true)
     }

@@ -39,7 +39,49 @@ pub(crate) fn try_write(
     context: &Context,
     budget: Option<&dyn Checkpoint>,
 ) -> PyResult<bool> {
-    try_write_to(
+    if try_write_primitive(value, output, context, budget)? {
+        return Ok(true);
+    }
+    try_write_extended(types, value, output, context, budget)
+}
+
+/// Probe the shared primitive registry before testing structural types.
+#[inline(always)]
+pub(super) fn try_write_primitive(
+    value: &Bound<'_, PyAny>,
+    output: &mut Vec<u8>,
+    context: &Context,
+    budget: Option<&dyn Checkpoint>,
+) -> PyResult<bool> {
+    let Some(source) = primitive::read(value)? else {
+        return Ok(false);
+    };
+    let py = value.py();
+    match source {
+        primitive::Source::Native(value) if !matches!(value, ScalarRef::Bytes(_)) => {
+            TextSink::write_value(output, value, context)
+                .map_err(|error| sink::failure(py, error))?;
+        }
+        source => write_primitive(
+            source,
+            py,
+            &mut TextSink::new(output),
+            context,
+            budget,
+            true,
+        )?,
+    }
+    Ok(true)
+}
+
+pub(super) fn try_write_extended(
+    types: &ScalarTypes,
+    value: &Bound<'_, PyAny>,
+    output: &mut Vec<u8>,
+    context: &Context,
+    budget: Option<&dyn Checkpoint>,
+) -> PyResult<bool> {
+    write_extended(
         types,
         value,
         &mut TextSink::new(output),
@@ -71,35 +113,35 @@ pub(crate) fn try_write_native(
     context: &Context,
     budget: Option<&dyn Checkpoint>,
 ) -> PyResult<bool> {
-    try_write_to(types, value, output, context, budget, false)
+    if let Some(source) = primitive::read(value)? {
+        write_primitive(source, value.py(), output, context, budget, false)?;
+        return Ok(true);
+    }
+    write_extended(types, value, output, context, budget, false)
 }
 
 #[inline(always)]
-fn try_write_to<D: Consumer<Context = Context, Error = ValueError> + ?Sized>(
-    types: &ScalarTypes,
-    value: &Bound<'_, PyAny>,
+fn write_primitive<D: Consumer<Context = Context, Error = ValueError> + ?Sized>(
+    source: primitive::Source<'_, '_>,
+    py: Python<'_>,
     output: &mut D,
     context: &Context,
     budget: Option<&dyn Checkpoint>,
     text_output: bool,
-) -> PyResult<bool> {
-    let py = value.py();
-    if let Some(source) = primitive::read(value)? {
-        match source {
-            primitive::Source::Native(ScalarRef::Bytes(bytes)) => {
-                binary(py, bytes, output, context, budget, text_output)?;
-            }
-            primitive::Source::Native(value) => emit(output, py, value, context)?,
-            primitive::Source::Text(value) => unicode::mysql(value, output, context, budget)?,
-            primitive::Source::WideInteger { value, overflow } => {
-                integer::write_wide(value, overflow, output, context, budget, |error| {
-                    sink::failure(py, error)
-                })?;
-            }
+) -> PyResult<()> {
+    match source {
+        primitive::Source::Native(ScalarRef::Bytes(bytes)) => {
+            binary(py, bytes, output, context, budget, text_output)
         }
-        return Ok(true);
+        primitive::Source::Native(value) => emit(output, py, value, context),
+        primitive::Source::Text(value) => unicode::mysql(value, output, context, budget),
+        primitive::Source::WideInteger { value, overflow } => {
+            integer::write_wide(value, overflow, output, context, budget, |error| {
+                sink::failure(py, error)
+            })
+            .map(|_| ())
+        }
     }
-    write_extended(types, value, output, context, budget, text_output)
 }
 
 /// Read through the single extended registry, then consume source facts.

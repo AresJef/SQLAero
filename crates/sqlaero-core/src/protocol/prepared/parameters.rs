@@ -1,6 +1,5 @@
 //! Native COM_STMT request encoding and prepare-response validation.
 
-use crate::bind::temporal::MysqlTemporal;
 use crate::bind::temporal::Temporal;
 use crate::bind::value::ValueError;
 use crate::bind::{Context, scalar, temporal, writer};
@@ -21,6 +20,7 @@ pub struct Parameters {
 enum Fragment {
     Text {
         prefix: usize,
+        header_width: usize,
         expected: Option<usize>,
         written: usize,
     },
@@ -101,15 +101,26 @@ impl Parameters {
         Ok(())
     }
 
-    fn begin_text(&mut self, utf8_length: Option<usize>) -> Result<(), ValueError> {
+    fn begin_text(
+        &mut self,
+        utf8_length: Option<usize>,
+        context: &Context,
+    ) -> Result<(), ValueError> {
         self.ready()?;
         let prefix = self.output.len();
         // The marker carries the actual encoded byte count, filled at end.
         // MySQL net_field_length_ll accepts this fixed length-integer form;
         // it avoids an unbounded whole-value move after chunked conversion.
-        self.append(&[254, 0, 0, 0, 0, 0, 0, 0, 0])?;
+        let header_width = if context.codec.is_utf8() && utf8_length.is_some_and(|len| len < 251) {
+            self.append(&[0])?;
+            1
+        } else {
+            self.append(&[254, 0, 0, 0, 0, 0, 0, 0, 0])?;
+            9
+        };
         self.fragment = Some(Fragment::Text {
             prefix,
+            header_width,
             expected: utf8_length,
             written: 0,
         });
@@ -137,6 +148,7 @@ impl Parameters {
     fn finish_text(&mut self) -> Result<(), ValueError> {
         let Some(Fragment::Text {
             prefix,
+            header_width,
             expected,
             written,
         }) = self.fragment
@@ -146,21 +158,28 @@ impl Parameters {
         if expected.is_some_and(|expected| written != expected) {
             return Err(WireError::Malformed("incomplete prepared text parameter").into());
         }
-        let length = (self.output.len() - prefix - 9) as u64;
-        self.output[prefix + 1..prefix + 9].copy_from_slice(&length.to_le_bytes());
+        let length = self.output.len() - prefix - header_width;
+        if header_width == 9 {
+            self.output[prefix + 1..prefix + 9].copy_from_slice(&(length as u64).to_le_bytes());
+        } else if length < 251 {
+            self.output[prefix] = length as u8;
+        } else {
+            // The compact path has a bounded source. If callers supply a
+            // different codec for fragments, use the actual encoded length.
+            let (header, width) = length_prefix(length);
+            writer::reserve(&mut self.output, width - 1, self.limit)?;
+            let end = self.output.len();
+            self.output.resize(end + width - 1, 0);
+            self.output.copy_within(prefix + 1..end, prefix + width);
+            self.output[prefix..prefix + width].copy_from_slice(&header[..width]);
+        }
         self.fragment = None;
         Ok(())
     }
 
     fn begin_bytes(&mut self, length: usize) -> Result<(), ValueError> {
         self.ready()?;
-        let (prefix, width) = length_prefix(length);
-        let total = width.checked_add(length).ok_or(WireError::Limit {
-            required: usize::MAX,
-            limit: self.limit,
-        })?;
-        writer::reserve(&mut self.output, total, self.limit)?;
-        self.output.extend_from_slice(&prefix[..width]);
+        self.bytes_prefix(length)?;
         self.fragment = Some(Fragment::Bytes { remaining: length });
         Ok(())
     }
@@ -174,7 +193,7 @@ impl Parameters {
             .ok_or(WireError::Malformed(
                 "binary parameter source length changed",
             ))?;
-        self.append(value)?;
+        self.output.extend_from_slice(value);
         self.fragment = Some(Fragment::Bytes { remaining });
         Ok(())
     }
@@ -187,14 +206,24 @@ impl Parameters {
         Ok(())
     }
 
-    fn bytes(&mut self, bytes: &[u8]) -> Result<(), ValueError> {
-        let (prefix, width) = length_prefix(bytes.len());
-        let total = width.checked_add(bytes.len()).ok_or(WireError::Limit {
+    fn bytes_prefix(&mut self, length: usize) -> Result<(), ValueError> {
+        if length < 251 {
+            writer::reserve(&mut self.output, length + 1, self.limit)?;
+            self.output.push(length as u8);
+            return Ok(());
+        }
+        let (prefix, width) = length_prefix(length);
+        let total = width.checked_add(length).ok_or(WireError::Limit {
             required: usize::MAX,
             limit: self.limit,
         })?;
         writer::reserve(&mut self.output, total, self.limit)?;
         self.output.extend_from_slice(&prefix[..width]);
+        Ok(())
+    }
+
+    fn bytes(&mut self, bytes: &[u8]) -> Result<(), ValueError> {
+        self.bytes_prefix(bytes.len())?;
         self.output.extend_from_slice(bytes);
         Ok(())
     }
@@ -248,9 +277,15 @@ impl Parameters {
             }
             _ => (),
         }
-        let mut text = Vec::new();
-        value.write_text(&mut text, self.limit)?;
-        self.bytes(&text)?;
+        let text = temporal::stamp(value, false)?;
+        if text.len() > self.limit {
+            return Err(WireError::Limit {
+                required: text.len(),
+                limit: self.limit,
+            }
+            .into());
+        }
+        self.bytes(text.as_bytes())?;
         Ok(253)
     }
 
@@ -264,17 +299,23 @@ impl Parameters {
             return self.append(&[0]);
         }
         let days = (seconds / 86_400) as u32;
-        self.append(&[if micros == 0 { 8 } else { 12 }, u8::from(negative)])?;
-        self.append(&days.to_le_bytes())?;
-        self.append(&[
-            (seconds / 3600 % 24) as u8,
-            (seconds / 60 % 60) as u8,
-            (seconds % 60) as u8,
-        ])?;
-        if micros != 0 {
-            self.append(&micros.to_le_bytes())?;
+        let mut wire = [0; 13];
+        wire[0] = if micros == 0 { 8 } else { 12 };
+        wire[1] = u8::from(negative);
+        wire[2..6].copy_from_slice(&days.to_le_bytes());
+        wire[6] = (seconds / 3600 % 24) as u8;
+        wire[7] = (seconds / 60 % 60) as u8;
+        wire[8] = (seconds % 60) as u8;
+        wire[9..].copy_from_slice(&micros.to_le_bytes());
+        let width = usize::from(wire[0]) + 1;
+        // Near the limit, preserve the previous first failing component.
+        if self.limit.saturating_sub(self.output.len()) < width {
+            self.append(&wire[..2])?;
+            self.append(&wire[2..6])?;
+            self.append(&wire[6..9])?;
+            return self.append(&wire[9..width]);
         }
-        Ok(())
+        self.append(&wire[..width])
     }
 
     fn encode(
@@ -329,14 +370,14 @@ impl Parameters {
                 252
             }
             ScalarRef::Text(value) => {
-                self.begin_text(Some(value.len()))?;
+                self.begin_text(Some(value.len()), context)?;
                 self.append_text(value, context)?;
                 self.finish_text()?;
                 253
             }
             ScalarRef::Uuid(value) => {
                 let text = sqlaero_transcode::identifier::UuidText::new(value);
-                self.begin_text(Some(36))?;
+                self.begin_text(Some(36), context)?;
                 self.append_text(text.as_str(), context)?;
                 self.finish_text()?;
                 253
@@ -591,7 +632,7 @@ impl Consumer for Parameters {
             let remaining = remaining
                 .checked_sub(ascii.len())
                 .ok_or(WireError::Malformed("decimal source length changed"))?;
-            self.append(ascii.as_bytes())?;
+            self.output.extend_from_slice(ascii.as_bytes());
             self.fragment = Some(Fragment::Decimal { remaining });
             Ok(())
         })();
@@ -610,8 +651,12 @@ impl Consumer for Parameters {
         Ok(())
     }
 
-    fn text_start(&mut self, utf8_length: Option<usize>, _: &Context) -> Result<(), ValueError> {
-        let result = self.begin_text(utf8_length);
+    fn text_start(
+        &mut self,
+        utf8_length: Option<usize>,
+        context: &Context,
+    ) -> Result<(), ValueError> {
+        let result = self.begin_text(utf8_length, context);
         if result.is_err() {
             self.failed = true;
         }

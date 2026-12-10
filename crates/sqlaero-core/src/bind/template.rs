@@ -288,8 +288,7 @@ impl Template {
 #[inline]
 fn append_fixed(output: &mut Vec<u8>, fixed: &[u8], limit: usize) -> Result<(), WireError> {
     if let [byte] = fixed {
-        writer::reserve(output, 1, limit)?;
-        output.push(*byte);
+        writer::byte(output, *byte, limit)?;
     } else {
         writer::append(output, fixed, limit)?;
     }

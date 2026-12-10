@@ -11,7 +11,20 @@ use super::{temporal, writer};
 use crate::charset::codec::CodecError;
 use crate::protocol::framing::WireError;
 
-use sqlaero_transcode::value::{Consumer, ScalarRef};
+use sqlaero_transcode::number::{FloatBuffer, Integer, IntegerBuffer};
+use sqlaero_transcode::structure::DictionaryId;
+use sqlaero_transcode::value::{ChunkRef, Consumer, ScalarRef};
+use std::ops::Range;
+
+const DICTIONARY_ENTRIES: usize = 64;
+
+struct DictionaryEntry {
+    id: DictionaryId,
+    index: usize,
+    charset: &'static str,
+    no_backslash: bool,
+    bytes: Range<usize>,
+}
 
 /// Native text writing failure, retaining the original typed source.
 #[derive(Debug, thiserror::Error)]
@@ -40,6 +53,7 @@ pub enum ValueError {
 pub struct TextSink<'a> {
     output: &'a mut Vec<u8>,
     integer: Option<scalar::ExactInteger>,
+    dictionary: Vec<DictionaryEntry>,
 }
 
 impl<'a> TextSink<'a> {
@@ -48,6 +62,7 @@ impl<'a> TextSink<'a> {
         Self {
             output,
             integer: None,
+            dictionary: Vec::new(),
         }
     }
 
@@ -57,18 +72,16 @@ impl<'a> TextSink<'a> {
         }
         Ok(())
     }
-}
-
-impl Consumer for TextSink<'_> {
-    type Context = Context;
-    type Error = ValueError;
-
-    // Let direct callers fold an already known native value kind in this
-    // shared implementation instead of materializing a generic dispatch.
+    /// Write a complete scalar directly, with no active fragmented value.
+    ///
+    /// # Errors
+    /// Returns the same encoding, value-policy or buffer failure as the text sink.
     #[inline(always)]
-    fn write(&mut self, value: ScalarRef<'_>, context: &Context) -> Result<(), ValueError> {
-        self.ready()?;
-        let output = &mut *self.output;
+    pub fn write_value(
+        output: &mut Vec<u8>,
+        value: ScalarRef<'_>,
+        context: &Context,
+    ) -> Result<(), ValueError> {
         let limit = context.limit;
         match value {
             ScalarRef::Null => writer::append(output, b"NULL", limit)?,
@@ -145,6 +158,215 @@ impl Consumer for TextSink<'_> {
                 } else {
                     temporal::write_components(output, *parts, limit)?;
                 }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl TextSink<'_> {
+    /// Append a bounded native vector block with its caller-selected separator.
+    /// The caller owns row delimiters and may retry scalar writes if the
+    /// conservative bound does not fit. A false result leaves bytes unchanged.
+    pub fn try_write_vector_chunk(
+        output: &mut Vec<u8>,
+        chunk: ChunkRef<'_>,
+        leading_comma: bool,
+        limit: usize,
+    ) -> bool {
+        Self::try_chunk::<true>(output, chunk, leading_comma, limit)
+    }
+
+    fn try_chunk<const SEPARATE: bool>(
+        output: &mut Vec<u8>,
+        chunk: ChunkRef<'_>,
+        mut comma: bool,
+        limit: usize,
+    ) -> bool {
+        let width = match chunk {
+            ChunkRef::Bool(_) => 1,
+            ChunkRef::F64(_) | ChunkRef::MaskedF64(_) => scalar::FLOAT_SQL_MAX,
+            _ => 20, // i64 with sign, u64, and NULL all fit.
+        };
+        let Some(size) = chunk.len().checked_mul(width + usize::from(SEPARATE)) else {
+            return false;
+        };
+        if writer::reserve(output, size, limit).is_err() {
+            return false;
+        }
+        let mut separator = |output: &mut Vec<u8>| {
+            if SEPARATE {
+                if comma {
+                    output.push(b',');
+                }
+                comma = true;
+            }
+        };
+        match chunk {
+            ChunkRef::I64(values) => {
+                chunk_integers(output, values.iter().copied().map(Some), separator)
+            }
+            ChunkRef::U64(values) => {
+                chunk_integers(output, values.iter().copied().map(Some), separator)
+            }
+            ChunkRef::Bool(values) => {
+                for &value in values {
+                    separator(output);
+                    output.push(b'0' + u8::from(value));
+                }
+            }
+            ChunkRef::F64(values) => {
+                chunk_floats(output, values.iter().copied().map(Some), separator)
+            }
+            ChunkRef::Range(range) => {
+                let (mut value, step, len) = range.parts();
+                chunk_integers(
+                    output,
+                    (0..len).map(|_| {
+                        let current = value;
+                        value = value.wrapping_add(step);
+                        Some(current)
+                    }),
+                    separator,
+                );
+            }
+            ChunkRef::MaskedI64(slice) => chunk_integers(output, valid_values(slice), separator),
+            ChunkRef::MaskedU64(slice) => chunk_integers(output, valid_values(slice), separator),
+            ChunkRef::MaskedF64(slice) => chunk_floats(output, valid_values(slice), separator),
+        }
+        true
+    }
+}
+
+fn valid_values<T: Copy>(
+    slice: sqlaero_transcode::value::MaskedSlice<'_, T>,
+) -> impl Iterator<Item = Option<T>> {
+    let (values, validity) = slice.parts();
+    values.iter().enumerate().map(move |(index, value)| {
+        if validity.is_valid(index) {
+            Some(*value)
+        } else {
+            None
+        }
+    })
+}
+
+fn chunk_integers<T: Integer>(
+    output: &mut Vec<u8>,
+    values: impl Iterator<Item = Option<T>>,
+    mut separator: impl FnMut(&mut Vec<u8>),
+) {
+    let mut integer = IntegerBuffer::new();
+    for value in values {
+        separator(output);
+        let text = match value {
+            Some(value) => integer.format(value).as_bytes(),
+            None => b"NULL",
+        };
+        output.extend_from_slice(text);
+    }
+}
+
+fn chunk_floats(
+    output: &mut Vec<u8>,
+    values: impl Iterator<Item = Option<f64>>,
+    mut separator: impl FnMut(&mut Vec<u8>),
+) {
+    let mut float = FloatBuffer::new();
+    for value in values {
+        separator(output);
+        let (text, suffix) = scalar::float_parts(&mut float, value.unwrap_or(f64::NAN));
+        output.extend_from_slice(text);
+        output.extend_from_slice(suffix);
+    }
+}
+
+impl Consumer for TextSink<'_> {
+    type Context = Context;
+    type Error = ValueError;
+
+    #[inline(always)]
+    fn write(&mut self, value: ScalarRef<'_>, context: &Context) -> Result<(), ValueError> {
+        self.ready()?;
+        Self::write_value(self.output, value, context)
+    }
+
+    fn write_chunk(&mut self, chunk: ChunkRef<'_>, context: &Context) -> Result<(), ValueError> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        self.ready()?;
+        if !Self::try_chunk::<false>(self.output, chunk, false, context.limit) {
+            // At the packet boundary use exact scalar widths, retaining the
+            // first failing value and prefix.
+            for value in chunk.iter() {
+                Self::write_value(self.output, value, context)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn write_dict_cached(
+        &mut self,
+        id: DictionaryId,
+        index: usize,
+        context: &Context,
+    ) -> Result<bool, ValueError> {
+        let key = (
+            id,
+            index,
+            context.codec.name(),
+            context.no_backslash_escapes,
+        );
+        let Ok(entry) = self.dictionary.binary_search_by_key(&key, |entry| {
+            (entry.id, entry.index, entry.charset, entry.no_backslash)
+        }) else {
+            return Ok(false);
+        };
+        self.ready()?;
+        let bytes = self.dictionary[entry].bytes.clone();
+        // Close to the limit, let the codec reproduce its original first
+        // failing write using the source text.
+        if bytes.len() > context.limit.saturating_sub(self.output.len()) {
+            return Ok(false);
+        }
+        writer::reserve(self.output, bytes.len(), context.limit)?;
+        self.output.extend_from_within(bytes);
+        Ok(true)
+    }
+
+    fn write_dict_text(
+        &mut self,
+        id: DictionaryId,
+        index: usize,
+        text: &str,
+        context: &Context,
+    ) -> Result<(), ValueError> {
+        self.ready()?;
+        let start = self.output.len();
+        Self::write_value(self.output, ScalarRef::Text(text), context)?;
+        if self.dictionary.len() < DICTIONARY_ENTRIES && self.dictionary.try_reserve(1).is_ok() {
+            let key = (
+                id,
+                index,
+                context.codec.name(),
+                context.no_backslash_escapes,
+            );
+            if let Err(position) = self.dictionary.binary_search_by_key(&key, |entry| {
+                (entry.id, entry.index, entry.charset, entry.no_backslash)
+            }) {
+                // The sink exclusively borrows this request. Appended bytes
+                // may move on reallocation, but offsets remain valid.
+                self.dictionary.insert(
+                    position,
+                    DictionaryEntry {
+                        id,
+                        index,
+                        charset: key.2,
+                        no_backslash: key.3,
+                        bytes: start..self.output.len(),
+                    },
+                );
             }
         }
         Ok(())

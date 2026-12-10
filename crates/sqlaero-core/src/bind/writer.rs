@@ -22,6 +22,19 @@ pub fn append(output: &mut Vec<u8>, bytes: &[u8], limit: usize) -> Result<(), Wi
     sqlaero_transcode::buffer::append(output, bytes, limit).map_err(Into::into)
 }
 
+/// Append one SQL delimiter under the current request limit.
+///
+/// # Errors
+/// Returns a request limit or native reservation failure.
+#[inline]
+pub fn byte(output: &mut Vec<u8>, byte: u8, limit: usize) -> Result<(), WireError> {
+    if output.len() >= limit.min(output.capacity()) {
+        reserve(output, 1, limit)?;
+    }
+    output.push(byte);
+    Ok(())
+}
+
 /// Append an ordinary binary SQL string using CAST(X'...' AS BINARY).
 /// This representation has stable string semantics in numeric expressions and
 /// does not depend on NO_BACKSLASH_ESCAPES or a connection text codec.

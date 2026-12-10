@@ -40,6 +40,31 @@ def test_exact_scalar_values(value: object, expected: bytes) -> None:
     assert _sqlaero._encode_scalar(value) == expected
 
 
+@pytest.mark.parametrize(("charset", "point", "encoded"), [
+    pytest.param("utf8mb4", "😀", b"\xf0\x9f\x98\x80", id="utf8"),
+    pytest.param("utf8mb3", "中", b"\xe4\xb8\xad", id="utf8mb3"),
+    pytest.param("gbk", "乗", b"\x81\x5c", id="gbk"),
+    pytest.param("sjis", "表", b"\x95\x5c", id="sjis"),
+    pytest.param("ascii", "A", b"A", id="ascii"),
+    pytest.param("latin1", "é", b"\xe9", id="latin1"),
+])
+@pytest.mark.parametrize("no_backslash", [False, True], ids=["escape", "double-quote"])
+def test_dense_literal_preserves_encoded_character_boundaries(
+    charset: str, point: str, encoded: bytes, no_backslash: bool,
+) -> None:
+    value = "a" * 17 + (point + "'\x00\n") * 32
+    markers = b"''\x00\n" if no_backslash else b"\\'\\0\\n"
+    expected = b"'" + b"a" * 17 + (encoded + markers) * 32 + b"'"
+    assert _sqlaero._encode_scalar(
+        value, charset=charset, no_backslash=no_backslash, limit=len(expected),
+    ) == expected
+    with pytest.raises(OperationalError) as caught:
+        _sqlaero._encode_scalar(
+            value, charset=charset, no_backslash=no_backslash, limit=len(expected) - 1,
+        )
+    assert caught.value.code == 65538
+
+
 @pytest.mark.parametrize("value", [2**64 + 17, -(2**64 + 17), 2**215 - 1, -(2**215 - 1)])
 def test_bounded_native_integer_transfer_preserves_the_full_signed_value(value: int) -> None:
     expected = str(value).encode("ascii")
