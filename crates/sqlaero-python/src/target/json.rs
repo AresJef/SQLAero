@@ -11,9 +11,8 @@ mod source;
 pub(crate) mod wrapper;
 use crate::control::Checkpoint;
 use crate::{config, errors, input};
-use input::cell::NativeFailure;
 use input::{ScalarTypes, integer};
-use output::Output;
+use output::{Output, OutputError};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 #[cfg(Py_GIL_DISABLED)]
@@ -29,7 +28,7 @@ use sqlaero_transcode::number::FloatBuffer;
 use sqlaero_transcode::value::{Consumer, ScalarRef};
 pub(crate) use wrapper::{Json, option};
 
-fn failure(py: Python<'_>, error: impl Into<NativeFailure>) -> PyErr {
+fn failure(py: Python<'_>, error: impl Into<OutputError>) -> PyErr {
     error.into().python(py)
 }
 
@@ -511,7 +510,7 @@ fn stream_scalar_fragment<D: Consumer<Context = Context, Error = ValueError> + ?
     crate::control::check(py, budget).map_err(at_root)?;
     output
         .text_fragment(text, context)
-        .map_err(|error| at_root(failure(py, NativeFailure::Mysql(error))))
+        .map_err(|error| at_root(failure(py, OutputError::Mysql(error))))
 }
 
 /// Serialize one lazy wrapper as text, never as source SQL or binary input.
@@ -534,7 +533,7 @@ pub(crate) fn mysql<D: Consumer<Context = Context, Error = ValueError> + ?Sized>
         let budget = budget.unwrap_or(&local as &dyn Checkpoint);
         output
             .text_start(None, context)
-            .map_err(|error| failure(py, NativeFailure::Mysql(error)))?;
+            .map_err(|error| failure(py, OutputError::Mysql(error)))?;
         let data = data.bind(py);
         let exact_float = || data.cast_exact::<PyFloat>().ok().map(PyFloatMethods::value);
         #[cfg(Py_GIL_DISABLED)]
@@ -575,7 +574,7 @@ pub(crate) fn mysql<D: Consumer<Context = Context, Error = ValueError> + ?Sized>
         crate::control::checkpoint(py, Some(budget))?;
         return output
             .text_end(context)
-            .map_err(|error| failure(py, NativeFailure::Mysql(error)));
+            .map_err(|error| failure(py, OutputError::Mysql(error)));
     }
     let text = serialize(data.bind(py), types, allow_nan, budget)?;
     // A native String is valid UTF-8 by construction. No whole-document scan

@@ -3,13 +3,14 @@
 
 use super::schema::View as TypeView;
 use super::{
-    ArrayRef, Int64Array, Int64Views, Read, StructArray, consume_scalar, dictionary_label, invalid,
-    names,
+    ArrayRef, Int64Array, Read, StructArray, consume_scalar, dictionary_label, invalid, names,
 };
 use crate::control::Checkpoint;
-use crate::input::cell::ProviderSink;
+use crate::input::cell::{ProviderSink, SignedSlice};
 use crate::input::source::{PreparedSource, Shape};
+use arrow_array::Array;
 use pyo3::prelude::*;
+use sqlaero_transcode::value::{ScalarRef, Validity};
 
 enum Kind<'a> {
     Scalar,
@@ -20,35 +21,6 @@ enum Kind<'a> {
         length: usize,
     },
     Int64Slice(SignedSlice<'a>),
-}
-
-/// A checked logical window into an Arrow owner's signed child array.
-pub(crate) struct SignedSlice<'a> {
-    values: &'a Int64Array,
-    start: usize,
-    length: usize,
-}
-
-impl SignedSlice<'_> {
-    pub(crate) fn len(&self) -> usize {
-        self.length
-    }
-
-    pub(crate) fn write(
-        &self,
-        py: Python<'_>,
-        row: usize,
-        target: &mut (impl ProviderSink + ?Sized),
-    ) -> PyResult<()> {
-        if row >= self.length {
-            return Err(invalid(
-                py,
-                "Arrow selected cell is outside its actual row shape",
-            ));
-        }
-        target.checkpoint(py, 1)?;
-        Int64Views::write_value(py, self.values, self.start + row, target)
-    }
 }
 
 impl<'a> Kind<'a> {
@@ -72,23 +44,23 @@ impl<'a> Kind<'a> {
                 start,
                 length,
             } => {
-                // The parent already validated its range. Borrow one typed
-                // child from the same owned array for the complete list.
                 if length > 1
-                    && let ArrayRef::Leaf(values) = values
-                    && let Some(values) = values.as_any().downcast_ref::<Int64Array>()
+                    && let ArrayRef::Leaf(leaf) = values
+                    && let Some(array) = leaf.as_any().downcast_ref::<Int64Array>()
+                    && let Some(end) = start.checked_add(length)
+                    && let Some(window) = array.values().get(start..end)
                 {
-                    Self::Int64Slice(SignedSlice {
-                        values,
-                        start,
-                        length,
-                    })
-                } else {
-                    Self::Slice {
-                        values,
-                        start,
-                        length,
+                    let validity = array.nulls().map(|nulls| {
+                        Validity::Bitmap(nulls.inner().values(), nulls.offset() + start)
+                    });
+                    if let Some(slice) = SignedSlice::new(window, validity) {
+                        return Self::Int64Slice(slice);
                     }
+                }
+                Self::Slice {
+                    values,
+                    start,
+                    length,
                 }
             }
             other => other,
@@ -252,7 +224,24 @@ fn consume_selected_child<'py>(
     budget: &dyn Checkpoint,
 ) -> PyResult<()> {
     match selected {
-        Kind::Int64Slice(slice) if column == 0 => slice.write(read.owner.py(), row, target),
+        Kind::Int64Slice(slice) if column == 0 => {
+            let py = read.owner.py();
+            if row >= slice.len() {
+                return Err(invalid(
+                    py,
+                    "Arrow selected cell is outside its actual row shape",
+                ));
+            }
+            target.checkpoint(py, 1)?;
+            match slice.get(row) {
+                Some(Some(value)) => target.signed(py, value),
+                Some(None) => target.scalar(py, ScalarRef::Null),
+                None => Err(invalid(
+                    py,
+                    "Arrow selected cell is outside its actual row shape",
+                )),
+            }
+        }
         Kind::Record(record) if row == 0 && column < record.num_columns() => {
             let value = record.column(column);
             // Imported fields share the parent's row window. Physical scalar

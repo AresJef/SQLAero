@@ -3,14 +3,16 @@
 use super::sink::{self, MysqlSink, ParameterSink};
 use super::text;
 use crate::control::Checkpoint;
+use crate::errors;
 use crate::input::{
-    arrow,
-    cell::{ChunkWork, NativeFailure, ProviderSink, Schema, TextReference, VectorDiagnostic},
+    cell::{ChunkWork, NativeError, ProviderSink, Schema, SignedSlice, TextReference},
     source::PreparedSource,
 };
 use pyo3::prelude::*;
 use pyo3::types::PyString;
-use sqlaero_core::bind::Context;
+use sqlaero_core::bind::{Context, value::ValueError};
+use sqlaero_core::charset::codec::CodecError;
+use sqlaero_core::error::ClientErrorCode;
 use sqlaero_transcode::value::{ChunkRef, ScalarRef};
 
 /// The writer's structural role, independent of literal bytes or Python type.
@@ -29,7 +31,7 @@ pub(crate) trait CellWriter {
     fn referenced_text(
         &mut self,
         _py: Python<'_>,
-        _reference: TextReference<'_>,
+        _reference: &TextReference<'_>,
         _output: &mut Vec<u8>,
         _budget: &dyn Checkpoint,
     ) -> PyResult<bool> {
@@ -93,24 +95,41 @@ pub(crate) trait CellWriter {
 
     /// Charge actual work to the existing signal and operation deadline checks.
     fn checkpoint(&mut self, py: Python<'_>, work: usize) -> PyResult<()>;
-
-    /// Reuse a scalar label while keeping the scalar codec's error boundary.
-    fn referenced_label(
-        &mut self,
-        _py: Python<'_>,
-        _reference: TextReference<'_>,
-        _output: &mut Vec<u8>,
-        _budget: &dyn Checkpoint,
-    ) -> PyResult<bool> {
-        Ok(false)
-    }
 }
 
 /// Statically specialized adapter for existing text/role/prepared destinations.
 pub(crate) struct Mysql<'a, D: MysqlSink + ?Sized> {
-    pub(crate) output: &'a mut D,
-    pub(crate) context: &'a Context,
-    pub(crate) visitor: &'a mut dyn CellWriter,
+    output: &'a mut D,
+    context: &'a Context,
+    visitor: &'a mut dyn CellWriter,
+    pending_error: Option<ValueError>,
+}
+
+impl<'a, D: MysqlSink + ?Sized> Mysql<'a, D> {
+    pub(crate) fn new(
+        output: &'a mut D,
+        context: &'a Context,
+        visitor: &'a mut dyn CellWriter,
+    ) -> Self {
+        Self {
+            output,
+            context,
+            visitor,
+            pending_error: None,
+        }
+    }
+
+    #[cold]
+    fn defer(&mut self, error: ValueError) -> NativeError {
+        let token = match &error {
+            ValueError::Encoding(CodecError::Encode { offset, .. }) => {
+                NativeError::TextEncoding { offset: *offset }
+            }
+            _ => NativeError::Deferred,
+        };
+        self.pending_error = Some(error);
+        token
+    }
 }
 
 impl<D: MysqlSink + ?Sized> ProviderSink for Mysql<'_, D> {
@@ -120,7 +139,6 @@ impl<D: MysqlSink + ?Sized> ProviderSink for Mysql<'_, D> {
         start_index: usize,
         chunk: ChunkRef<'_>,
         work: ChunkWork<'_>,
-        diagnostic: VectorDiagnostic,
     ) -> PyResult<()> {
         if let Some(output) = self.output.text_buffer()
             && let Some(total_work) = work.total(chunk.len())
@@ -135,7 +153,7 @@ impl<D: MysqlSink + ?Sized> ProviderSink for Mysql<'_, D> {
                 for _ in 0..work.at(offset) {
                     sink.checkpoint(py, 1)?;
                 }
-                diagnostic.write(sink, py, value)
+                sink.scalar(py, value)
             })?;
         }
         Ok(())
@@ -164,26 +182,12 @@ impl<D: MysqlSink + ?Sized> ProviderSink for Mysql<'_, D> {
         Ok(())
     }
 
-    fn vector_value(&mut self, py: Python<'_>, value: ScalarRef<'_>) -> PyResult<()> {
-        self.scalar(py, value).inspect_err(|error| {
-            crate::errors::note_format(
-                py,
-                error,
-                format_args!("failed native vector value: {value:?}"),
-            );
-        })
-    }
-
-    fn signed_slice(&mut self, py: Python<'_>, slice: &arrow::SignedSlice<'_>) -> PyResult<bool> {
+    fn signed_slice(&mut self, py: Python<'_>, slice: &SignedSlice<'_>) -> PyResult<bool> {
         // Destinations that track a role or bind a parameter classify the row.
         let Some(output) = self.output.text_buffer() else {
             return Ok(false);
         };
-        let mut target = Mysql {
-            output,
-            context: self.context,
-            visitor: &mut *self.visitor,
-        };
+        let mut target = Mysql::new(output, self.context, &mut *self.visitor);
         let limit = target.context.limit;
         let append = |output: &mut Vec<u8>, bytes: &[u8]| {
             sqlaero_core::bind::writer::append(output, bytes, limit)
@@ -197,7 +201,17 @@ impl<D: MysqlSink + ?Sized> ProviderSink for Mysql<'_, D> {
                 if index != 0 {
                     append(target.output, b",")?;
                 }
-                slice.write(py, index, &mut target)?;
+                target.checkpoint(py, 1)?;
+                match slice.get(index) {
+                    Some(Some(value)) => target.signed(py, value)?,
+                    Some(None) => target.scalar(py, ScalarRef::Null)?,
+                    None => {
+                        return Err(errors::internal_state(
+                            py,
+                            "signed slice position exceeds its window",
+                        ));
+                    }
+                }
                 target.visitor.pop_index();
             }
             append(target.output, b")")
@@ -209,7 +223,7 @@ impl<D: MysqlSink + ?Sized> ProviderSink for Mysql<'_, D> {
     fn referenced_text(
         &mut self,
         py: Python<'_>,
-        reference: TextReference<'_>,
+        reference: &TextReference<'_>,
         budget: &dyn Checkpoint,
     ) -> PyResult<bool> {
         if let Some(output) = self.output.text_buffer() {
@@ -218,17 +232,6 @@ impl<D: MysqlSink + ?Sized> ProviderSink for Mysql<'_, D> {
         Ok(false)
     }
 
-    fn referenced_label(
-        &mut self,
-        py: Python<'_>,
-        reference: TextReference<'_>,
-        budget: &dyn Checkpoint,
-    ) -> PyResult<bool> {
-        if let Some(output) = self.output.text_buffer() {
-            return self.visitor.referenced_label(py, reference, output, budget);
-        }
-        Ok(false)
-    }
     fn source(
         &mut self,
         source: &mut dyn PreparedSource<'_>,
@@ -244,10 +247,10 @@ impl<D: MysqlSink + ?Sized> ProviderSink for Mysql<'_, D> {
         self.visitor.checkpoint(py, work)
     }
     #[inline(always)]
-    fn native_scalar(&mut self, value: ScalarRef<'_>) -> Result<(), NativeFailure> {
+    fn native_scalar(&mut self, value: ScalarRef<'_>) -> Result<(), NativeError> {
         self.output
             .consume(|output| output.write(value, self.context))
-            .map_err(NativeFailure::Mysql)
+            .map_err(|error| self.defer(error))
     }
     fn signed(&mut self, py: Python<'_>, value: i64) -> PyResult<()> {
         if let Some(output) = self.output.text_buffer() {
@@ -267,23 +270,63 @@ impl<D: MysqlSink + ?Sized> ProviderSink for Mysql<'_, D> {
             self.scalar(py, ScalarRef::Float(value))
         }
     }
-    fn native_text_start(&mut self, length: usize) -> Result<(), NativeFailure> {
+    fn native_text_start(&mut self, length: usize) -> Result<(), NativeError> {
         self.output
             .consume(|output| output.text_start(Some(length), self.context))
-            .map_err(NativeFailure::Mysql)
+            .map_err(|error| self.defer(error))
     }
-    fn native_text_fragment(&mut self, value: &str) -> Result<(), NativeFailure> {
+    fn native_text_fragment(&mut self, value: &str) -> Result<(), NativeError> {
         self.output
             .consume(|output| output.text_fragment(value, self.context))
-            .map_err(NativeFailure::Mysql)
+            .map_err(|error| self.defer(error))
     }
-    fn native_text_end(&mut self) -> Result<(), NativeFailure> {
+    fn native_text_end(&mut self) -> Result<(), NativeError> {
         self.output
             .consume(|output| output.text_end(self.context))
-            .map_err(NativeFailure::Mysql)
+            .map_err(|error| self.defer(error))
     }
-    fn text_encoding(&self) -> &'static str {
-        self.context.codec.name()
+    #[cold]
+    fn finish_native_error(&mut self, py: Python<'_>) -> PyErr {
+        match self.pending_error.take() {
+            Some(ValueError::Encoding(CodecError::Wire(error))) => errors::wire(py, error),
+            Some(ValueError::Encoding(error)) if !matches!(error, CodecError::Encode { .. }) => {
+                errors::client_format(
+                    py,
+                    ClientErrorCode::UnsupportedCharset,
+                    format_args!("{error}"),
+                )
+            }
+            Some(error) => sink::failure(py, error),
+            None => errors::internal_state(
+                py,
+                "native MySQL sink reported a failure without storing an error",
+            ),
+        }
+    }
+    #[cold]
+    fn finish_encoding_error(
+        &mut self,
+        py: Python<'_>,
+        source: &Bound<'_, PyString>,
+        text: &str,
+        byte_offset: usize,
+        budget: &dyn Checkpoint,
+    ) -> PyErr {
+        if let Some(ValueError::Encoding(CodecError::Encode { point, .. })) = self.pending_error {
+            self.pending_error = None;
+            text::codec_error(
+                source,
+                text,
+                self.context.codec.name(),
+                CodecError::Encode {
+                    offset: byte_offset,
+                    point,
+                },
+                Some(budget),
+            )
+        } else {
+            self.finish_native_error(py)
+        }
     }
     fn python(&mut self, value: &Bound<'_, PyAny>, child: Option<usize>) -> PyResult<()> {
         self.output.python(self.visitor, value, child)

@@ -3,7 +3,9 @@
 //! No Python protocol or signal handler runs while borrowed native facts are
 //! being written. The existing source driver retains all original work checks.
 
-use crate::input::cell::NativeFailure;
+use crate::errors;
+use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::prelude::*;
 use sqlaero_core::bind::Context;
 use sqlaero_core::bind::value::{TextSink, ValueError};
 use sqlaero_core::json::{DirectKey, Error, Options, Writer};
@@ -12,7 +14,33 @@ use sqlaero_transcode::structure::DictionaryId;
 use sqlaero_transcode::value::{ChunkRef, Consumer, ScalarRef};
 use std::ops::Range;
 
-impl From<Error> for NativeFailure {
+pub(super) enum OutputError {
+    Json(Error),
+    Mysql(ValueError),
+}
+
+impl OutputError {
+    pub(super) fn python(self, py: Python<'_>) -> PyErr {
+        let error = match self {
+            Self::Json(error) => error,
+            Self::Mysql(error) => return crate::target::mysql::binding::value_failure(py, error),
+        };
+        match error {
+            Error::Unsupported(name) => errors::builtin_format::<PyTypeError>(
+                py,
+                format_args!("JSON serialization does not support {name}"),
+            ),
+            Error::NonFinite | Error::Depth | Error::Range(_) => {
+                errors::builtin_format::<PyValueError>(py, format_args!("{error}"))
+            }
+            Error::Capacity(_) => errors::memory_error(py),
+            Error::State(_) => errors::message(py, format_args!("{error}"))
+                .map_or_else(|error| error, |message| errors::internal_state(py, message)),
+        }
+    }
+}
+
+impl From<Error> for OutputError {
     fn from(error: Error) -> Self {
         Self::Json(error)
     }
@@ -36,7 +64,7 @@ pub(super) struct Output<
 
 macro_rules! structural {
     ($name:ident $(, $argument:ident: $kind:ty)*) => {
-        pub(super) fn $name(&mut self, $($argument: $kind),*) -> Result<(), NativeFailure> {
+        pub(super) fn $name(&mut self, $($argument: $kind),*) -> Result<(), OutputError> {
             self.apply(|writer| writer.$name($($argument),*))
         }
     };
@@ -62,7 +90,7 @@ impl<'a, D: Consumer<Context = Context, Error = ValueError> + ?Sized> Output<'a,
     fn apply<T>(
         &mut self,
         action: impl FnOnce(&mut Writer) -> Result<T, Error>,
-    ) -> Result<T, NativeFailure> {
+    ) -> Result<T, OutputError> {
         let result = action(&mut self.writer)?;
         if let Some(stream) = &mut self.stream {
             let fragment = self.writer.pending_output()?;
@@ -70,21 +98,21 @@ impl<'a, D: Consumer<Context = Context, Error = ValueError> + ?Sized> Output<'a,
                 stream
                     .output
                     .text_fragment(fragment, stream.context)
-                    .map_err(NativeFailure::Mysql)?;
+                    .map_err(OutputError::Mysql)?;
                 self.writer.consume_output()?;
             }
         }
         Ok(result)
     }
 
-    pub(super) fn finish(self) -> Result<String, NativeFailure> {
+    pub(super) fn finish(self) -> Result<String, OutputError> {
         let Self { writer, stream, .. } = self;
         if let Some(stream) = stream {
             let tail = writer.finish_tail()?;
             stream
                 .output
                 .text_fragment(&tail, stream.context)
-                .map_err(NativeFailure::Mysql)?;
+                .map_err(OutputError::Mysql)?;
             Ok(String::new())
         } else {
             writer.finish().map_err(Into::into)
@@ -104,6 +132,22 @@ impl<'a, D: Consumer<Context = Context, Error = ValueError> + ?Sized> Output<'a,
         self.stream.is_none()
     }
 
+    #[inline]
+    pub(super) fn buffered_signed(&mut self, value: i64) -> Result<(), Error> {
+        debug_assert!(self.is_buffered());
+        self.writer.signed(value)
+    }
+
+    #[inline]
+    pub(super) fn buffered_scalar(
+        &mut self,
+        value: ScalarRef<'_>,
+        options: &Options,
+    ) -> Result<(), Error> {
+        debug_assert!(self.is_buffered());
+        self.writer.write(value, options)
+    }
+
     pub(super) fn buffered_chunk(
         &mut self,
         chunk: ChunkRef<'_>,
@@ -117,9 +161,9 @@ impl<'a, D: Consumer<Context = Context, Error = ValueError> + ?Sized> Output<'a,
 
 impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Consumer for Output<'_, D> {
     type Context = Options;
-    type Error = NativeFailure;
+    type Error = OutputError;
 
-    fn write(&mut self, value: ScalarRef<'_>, context: &Options) -> Result<(), NativeFailure> {
+    fn write(&mut self, value: ScalarRef<'_>, context: &Options) -> Result<(), OutputError> {
         self.apply(|writer| writer.write(value, context))
     }
     fn write_dict_cached(
@@ -127,7 +171,7 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Consumer for O
         dict: DictionaryId,
         index: usize,
         context: &Options,
-    ) -> Result<bool, NativeFailure> {
+    ) -> Result<bool, OutputError> {
         self.apply(|writer| writer.write_dict_cached(dict, index, context))
     }
     fn write_dict_text(
@@ -136,7 +180,7 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Consumer for O
         index: usize,
         text: &str,
         context: &Options,
-    ) -> Result<(), NativeFailure> {
+    ) -> Result<(), OutputError> {
         self.apply(|writer| writer.write_dict_text(dict, index, text, context))
     }
     fn integer_start(
@@ -144,48 +188,44 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Consumer for O
         negative: bool,
         bit_len: Option<usize>,
         context: &Options,
-    ) -> Result<(), NativeFailure> {
+    ) -> Result<(), OutputError> {
         self.apply(|writer| Consumer::integer_start(writer, negative, bit_len, context))
     }
-    fn integer_fragment(&mut self, ascii: &str, context: &Options) -> Result<(), NativeFailure> {
+    fn integer_fragment(&mut self, ascii: &str, context: &Options) -> Result<(), OutputError> {
         self.apply(|writer| Consumer::integer_fragment(writer, ascii, context))
     }
-    fn integer_end(&mut self, context: &Options) -> Result<(), NativeFailure> {
+    fn integer_end(&mut self, context: &Options) -> Result<(), OutputError> {
         self.apply(|writer| Consumer::integer_end(writer, context))
     }
     fn decimal_start(
         &mut self,
         header: Header,
         context: &Options,
-    ) -> Result<Option<Layout>, NativeFailure> {
+    ) -> Result<Option<Layout>, OutputError> {
         self.apply(|writer| writer.decimal_start(header, context))
     }
-    fn decimal_fragment(&mut self, ascii: &str, context: &Options) -> Result<(), NativeFailure> {
+    fn decimal_fragment(&mut self, ascii: &str, context: &Options) -> Result<(), OutputError> {
         self.apply(|writer| writer.decimal_fragment(ascii, context))
     }
-    fn decimal_end(&mut self, context: &Options) -> Result<(), NativeFailure> {
+    fn decimal_end(&mut self, context: &Options) -> Result<(), OutputError> {
         self.apply(|writer| writer.decimal_end(context))
     }
-    fn text_start(
-        &mut self,
-        length: Option<usize>,
-        context: &Options,
-    ) -> Result<(), NativeFailure> {
+    fn text_start(&mut self, length: Option<usize>, context: &Options) -> Result<(), OutputError> {
         self.apply(|writer| writer.text_start(length, context))
     }
-    fn text_fragment(&mut self, text: &str, context: &Options) -> Result<(), NativeFailure> {
+    fn text_fragment(&mut self, text: &str, context: &Options) -> Result<(), OutputError> {
         self.apply(|writer| writer.text_fragment(text, context))
     }
-    fn text_end(&mut self, context: &Options) -> Result<(), NativeFailure> {
+    fn text_end(&mut self, context: &Options) -> Result<(), OutputError> {
         self.apply(|writer| writer.text_end(context))
     }
-    fn bytes_start(&mut self, length: usize, context: &Options) -> Result<(), NativeFailure> {
+    fn bytes_start(&mut self, length: usize, context: &Options) -> Result<(), OutputError> {
         self.apply(|writer| writer.bytes_start(length, context))
     }
-    fn bytes_fragment(&mut self, bytes: &[u8], context: &Options) -> Result<(), NativeFailure> {
+    fn bytes_fragment(&mut self, bytes: &[u8], context: &Options) -> Result<(), OutputError> {
         self.apply(|writer| writer.bytes_fragment(bytes, context))
     }
-    fn bytes_end(&mut self, context: &Options) -> Result<(), NativeFailure> {
+    fn bytes_end(&mut self, context: &Options) -> Result<(), OutputError> {
         self.apply(|writer| writer.bytes_end(context))
     }
 }

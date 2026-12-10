@@ -1,7 +1,7 @@
 //! Copy bounded primitive facts out of an owned C Data array before writing.
 
 use super::{ArrayRef, TypeView, invalid};
-use crate::input::cell::{ChunkWork, ProviderSink, VectorDiagnostic};
+use crate::input::cell::{ChunkWork, ProviderSink};
 use arrow_array::{
     Array, BooleanArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
     UInt8Array, UInt16Array, UInt32Array, UInt64Array,
@@ -10,6 +10,7 @@ use arrow_buffer::NullBuffer;
 use arrow_schema::DataType;
 use pyo3::prelude::*;
 use sqlaero_transcode::value::{ChunkRef, Validity};
+use std::num::NonZeroUsize;
 
 const WINDOW: usize = 256;
 
@@ -44,6 +45,8 @@ pub(in crate::input::arrow) fn write_chunks(
     if length == 0 {
         return Ok(());
     }
+    let work = NonZeroUsize::new(work)
+        .ok_or_else(|| crate::errors::internal_state(py, "Arrow chunk has zero work per item"))?;
     let work = ChunkWork::Uniform(work);
     macro_rules! primitive {
         ($type:ty, $plain:ident, $masked:ident, $convert:expr) => {{
@@ -78,7 +81,7 @@ pub(in crate::input::arrow) fn write_chunks(
                     })?,
                     None => ChunkRef::$plain(payload),
                 };
-                sink.write_chunk(py, index + offset, chunk, work, VectorDiagnostic::Omit)?;
+                sink.write_chunk(py, index + offset, chunk, work)?;
             }
         }};
     }
@@ -121,7 +124,7 @@ pub(in crate::input::arrow) fn write_chunks(
                     }
                     ChunkRef::Bool(&payload[..count])
                 };
-                sink.write_chunk(py, index + offset, chunk, work, VectorDiagnostic::Omit)?;
+                sink.write_chunk(py, index + offset, chunk, work)?;
                 offset += count;
             }
         }

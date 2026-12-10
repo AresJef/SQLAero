@@ -9,7 +9,7 @@ use arrow_array::PrimitiveArray;
 use arrow_array::types::{
     Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
-use arrow_buffer::ScalarBuffer;
+use arrow_buffer::{NullBuffer, ScalarBuffer};
 use arrow_schema::DataType;
 use pyo3::prelude::*;
 use sqlaero_transcode::structure::DictionaryId;
@@ -17,10 +17,65 @@ use sqlaero_transcode::structure::DictionaryId;
 const COLUMNS: usize = 8;
 struct Labels {
     source: ArrayRef,
-    keys: KeyReader,
     values: ArrayRef,
+    keys: KeyReader,
+    length: usize,
+    nulls: Option<NullBuffer>,
+    domain_len: usize,
     identity: Option<DictionaryId>,
 }
+
+impl Labels {
+    #[cold]
+    fn prepare(
+        py: Python<'_>,
+        array: &ArrayRef,
+        source: &native::Dictionary,
+        index: usize,
+    ) -> PyResult<Option<Self>> {
+        let length = source.keys().len();
+        if index >= length {
+            return Err(invalid(py, "Arrow child index is outside its array"));
+        }
+        let nulls = source.keys().nulls();
+        if nulls.is_some_and(|mask| mask.is_null(index)) {
+            return Ok(None);
+        }
+        let (values, _) = dictionary_label(py, array, index)?;
+        Ok(Some(Self {
+            source: array.clone(),
+            values: values.clone(),
+            keys: KeyReader::prepare(py, array)?,
+            length,
+            nulls: nulls.cloned(),
+            domain_len: values.len(),
+            identity: DictionaryId::new(),
+        }))
+    }
+
+    fn reference(
+        &self,
+        py: Python<'_>,
+        index: usize,
+        channel: u8,
+    ) -> PyResult<Option<TextReference<'_>>> {
+        if index >= self.length {
+            return Err(invalid(py, "Arrow child index is outside its array"));
+        }
+        if self.nulls.as_ref().is_some_and(|mask| mask.is_null(index)) {
+            return Ok(None);
+        }
+        let label = self.keys.label(py, index, self.domain_len)?;
+        Ok(Some(TextReference {
+            identity: self.identity,
+            values: &self.values,
+            index: label,
+            channel,
+            scalar_label: false,
+        }))
+    }
+}
+
 enum KeyReader {
     Int8(ScalarBuffer<i8>),
     Int16(ScalarBuffer<i16>),
@@ -153,43 +208,39 @@ impl Reader {
         index: usize,
         column: usize,
     ) -> PyResult<Option<TextReference<'a>>> {
-        if index >= array.len() {
-            return Err(invalid(py, "Arrow child index is outside its array"));
+        let ArrayRef::Dictionary(source) = array else {
+            return Err(invalid(py, "Arrow Dictionary physical key type differs"));
+        };
+        let channel =
+            u8::try_from(column).map_err(|_| invalid(py, "Arrow dictionary channel exceeds u8"))?;
+        if self.columns.is_empty() {
+            let Some(labels) = Labels::prepare(py, array, source, index)? else {
+                return Ok(None);
+            };
+            self.columns
+                .try_reserve_exact(COLUMNS)
+                .map_err(|_| errors::memory_error(py))?;
+            self.columns.resize_with(COLUMNS, || None);
+            self.columns[column] = Some(labels);
         }
-        // Parent validity is authoritative before any actual key or label.
-        if array.is_null(index) {
-            return Ok(None);
-        }
-        if !self
-            .columns
-            .get(column)
-            .and_then(Option::as_ref)
+        let slot = self.columns.get_mut(column).ok_or_else(|| {
+            invalid(
+                py,
+                "Arrow dictionary channel is outside its prepared columns",
+            )
+        })?;
+        if !slot
+            .as_ref()
             .is_some_and(|labels| labels.source.ptr_eq(array))
         {
-            let (values, _) = dictionary_label(py, array, index)?;
-            let keys = KeyReader::prepare(py, array)?;
-            if self.columns.is_empty() {
-                self.columns
-                    .try_reserve_exact(COLUMNS)
-                    .map_err(|_| errors::memory_error(py))?;
-                self.columns.resize_with(COLUMNS, || None);
-            }
-            self.columns[column] = Some(Labels {
-                source: array.clone(),
-                keys,
-                values: values.clone(),
-                identity: DictionaryId::new(),
-            });
+            let Some(labels) = Labels::prepare(py, array, source, index)? else {
+                return Ok(None);
+            };
+            *slot = Some(labels);
         }
-        let labels = self.columns[column]
+        let labels = slot
             .as_ref()
             .ok_or_else(|| invalid(py, "Arrow dictionary facts were not prepared"))?;
-        let label = labels.keys.label(py, index, labels.values.len())?;
-        Ok(Some(TextReference {
-            identity: labels.identity,
-            values: &labels.values,
-            index: label,
-            channel: column,
-        }))
+        labels.reference(py, index, channel)
     }
 }

@@ -691,6 +691,16 @@ def test_arrow_encoding_error_retains_full_source_and_character_position(prefix:
     assert (caught.value.start, caught.value.end) == (len(source) - 1, len(source))
 
 
+def test_arrow_text_limit_preserves_wire_error_before_invalid_utf8_in_later_fragment() -> None:
+    data = b"'" * (256 * 1024 + 4) + b"\xff"
+    value = pa.Array.from_buffers(
+        pa.string(), 1, [None, pa.py_buffer(struct.pack("=ii", 0, len(data))), pa.py_buffer(data)]
+    )
+    with pytest.raises(_sqlaero.OperationalError) as caught:
+        _sqlaero._bind_sql("SELECT %s", value, limit=300_000)
+    assert caught.value.code == 65538
+
+
 @pytest.mark.parametrize("binary", [False, True], ids=["utf8", "binary"])
 def test_arrow_long_value_keeps_the_original_operation_deadline(binary: bool) -> None:
     source = pa.array([b"x" * (16 * 1024 * 1024)]) if binary else pa.array(["'" * (16 * 1024 * 1024)])

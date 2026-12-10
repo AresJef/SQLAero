@@ -206,9 +206,10 @@ def test_native_vector_packet_limit_locates_the_actual_position(limit: int) -> N
         error = caught.value
         assert error.code == SQLAeroErrorCode.RESOURCE_LIMIT
         assert error.is_server_error is False
-        assert "args[0][1024]" in " ".join(error.__notes__)
-        if source is values and limit == 2057:
-            assert "1234567890" in " ".join(error.__notes__)
+        assert error.__notes__ == [
+            f"failed escape input: {type(source).__name__} (value preview omitted)",
+            "while binding args[0][1024]; current request was not sent",
+        ]
 
 
 @pytest.mark.parametrize(("dtype", "expected"), [

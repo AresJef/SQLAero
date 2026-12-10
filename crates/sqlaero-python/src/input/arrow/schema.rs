@@ -9,7 +9,6 @@ use crate::errors;
 use arrow_schema::{DataType, TimeUnit, ffi::FFI_ArrowSchema};
 use pyo3::prelude::*;
 use smallvec::SmallVec;
-use sqlaero_core::error::ClientErrorCode;
 use std::ffi::{c_char, c_void};
 use std::ptr;
 use std::sync::Arc;
@@ -133,9 +132,8 @@ fn build(
 ) -> PyResult<Field> {
     budget.bytes(py, 8)?;
     if path.len() >= 64 {
-        return Err(errors::client(
+        return Err(errors::container_nesting(
             py,
-            ClientErrorCode::ContainerNesting,
             "Arrow schema exceeds 64 nested container levels",
         ));
     }

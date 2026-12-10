@@ -8,7 +8,6 @@ use std::sync::OnceLock;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString, PyType};
-use sqlaero_core::error::ClientErrorCode;
 
 use super::arrow;
 use super::source::{Child, PreparedSource, Selected, Shape};
@@ -129,9 +128,8 @@ impl Dtypes {
         let py = dtype.py();
         crate::control::check(py, budget)?;
         if depth >= 64 {
-            return Err(errors::client(
+            return Err(errors::container_nesting(
                 py,
-                ClientErrorCode::ContainerNesting,
                 "Polars dtype exceeds 64 nested container levels",
             ));
         }

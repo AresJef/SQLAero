@@ -13,13 +13,14 @@ use crate::control::Checkpoint;
 use crate::errors;
 use crate::input::attribute::GetSet;
 use crate::input::buffer::Canonical;
-use crate::input::cell::{ChunkWork, ProviderSink, Schema, VectorDiagnostic};
+use crate::input::cell::{ChunkWork, ProviderSink, Schema};
 use crate::input::source::{PreparedSource, Shape};
 use pyo3::exceptions::{PyBufferError, PyIndexError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyString;
 use sqlaero_transcode::temporal::{TimeKind, TimeUnit};
 use sqlaero_transcode::value::{ChunkRef, ScalarRef, Validity};
+use std::num::NonZeroUsize;
 
 const RAW_BLOCK_ITEMS: usize = 1024;
 const RAW_BLOCK_BYTES: usize = 8192;
@@ -1643,7 +1644,7 @@ impl NumpySource<'_> {
                 }
                 let bytes = self.cell_bytes(index, 0, budget)?;
                 let value = self.scalar_fact(kind, bytes, budget)?;
-                sink.vector_value(py, value)
+                sink.scalar(py, value)
             })?;
             index += 1;
 
@@ -1712,12 +1713,6 @@ impl NumpySource<'_> {
         }
         let py = self.owner.py();
         const WINDOW: usize = 128;
-        // These three types already used the native vector writer before
-        // chunking. Newly admitted types retain their scalar diagnostics.
-        let diagnostic = match kind {
-            Kind::I64 | Kind::U64 | Kind::F64 => VectorDiagnostic::Preview,
-            _ => VectorDiagnostic::Omit,
-        };
         let mut index = 0;
         while index < length {
             sink.with_vector_item(py, index, &mut |sink| {
@@ -1730,7 +1725,7 @@ impl NumpySource<'_> {
                     let bytes = self.cell_bytes(index, 0, budget)?;
                     self.scalar_fact(kind, bytes, budget)?
                 };
-                diagnostic.write(sink, py, value)
+                sink.scalar(py, value)
             })?;
             index += 1;
             let Some(block) = &self.raw else {
@@ -1774,13 +1769,7 @@ impl NumpySource<'_> {
                     }
                     let chunk = ChunkRef::$chunk(&values[..count], valid)
                         .ok_or_else(|| self.changed_layout())?;
-                    sink.write_chunk(
-                        py,
-                        index,
-                        chunk,
-                        ChunkWork::Nullable(&validity[..count]),
-                        diagnostic,
-                    )?;
+                    sink.write_chunk(py, index, chunk, ChunkWork::Nullable(&validity[..count]))?;
                 }};
             }
             match kind {
@@ -1797,15 +1786,14 @@ impl NumpySource<'_> {
                         py,
                         index,
                         ChunkRef::Bool(&values[..count]),
-                        ChunkWork::Uniform(2),
-                        diagnostic,
+                        ChunkWork::Uniform(const { NonZeroUsize::new(2).unwrap() }),
                     )?;
                 }
                 Kind::Bool => {
                     let values = [0; WINDOW];
                     let chunk = ChunkRef::masked_i64(&values[..count], valid)
                         .ok_or_else(|| self.changed_layout())?;
-                    sink.write_chunk(py, index, chunk, ChunkWork::Uniform(1), diagnostic)?;
+                    sink.write_chunk(py, index, chunk, ChunkWork::Uniform(NonZeroUsize::MIN))?;
                 }
                 _ => return Err(self.changed_layout()),
             }
@@ -1840,6 +1828,8 @@ fn write_owned_chunk<T: Copy + Default, const WIDTH: usize>(
     decode: impl Fn([u8; WIDTH]) -> T,
     chunk: impl for<'a> Fn(&'a [T]) -> ChunkRef<'a>,
 ) -> PyResult<()> {
+    let work = NonZeroUsize::new(work)
+        .ok_or_else(|| crate::errors::internal_state(py, "NumPy chunk has zero work per item"))?;
     let (words, _) = bytes.as_chunks::<WIDTH>();
     let mut values = [T::default(); RAW_BLOCK_ITEMS];
     for (value, word) in values.iter_mut().zip(words) {
@@ -1850,6 +1840,5 @@ fn write_owned_chunk<T: Copy + Default, const WIDTH: usize>(
         index,
         chunk(&values[..words.len()]),
         ChunkWork::Uniform(work),
-        VectorDiagnostic::Preview,
     )
 }

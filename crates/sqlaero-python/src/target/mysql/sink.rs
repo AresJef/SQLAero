@@ -4,10 +4,13 @@ use super::cell::{CellWriter, FragmentRole, Mysql};
 use crate::control::Checkpoint;
 use crate::errors;
 use crate::input::source::{PreparedSource, Shape};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use sqlaero_core::bind::Context;
 use sqlaero_core::bind::template::SpliceBoundary;
 use sqlaero_core::bind::value::{CalendarComponents, TextSink, ValueError};
+use sqlaero_core::bind::{Context, scalar::ScalarError};
+use sqlaero_core::charset::codec::CodecError;
+use sqlaero_core::error::ClientErrorCode;
 use sqlaero_core::protocol::framing::WireError;
 use sqlaero_transcode::value::{Consumer, ScalarRef};
 
@@ -143,16 +146,7 @@ impl MysqlSink for dyn ParameterSink + '_ {
             visitor.leave_native();
             return Err(fragment_error(source.owner().py()));
         }
-        source.read_cell(
-            0,
-            0,
-            &mut Mysql {
-                output: self,
-                context,
-                visitor,
-            },
-            budget,
-        )
+        source.read_cell(0, 0, &mut Mysql::new(self, context, visitor), budget)
     }
 
     fn python(
@@ -197,7 +191,27 @@ pub(crate) fn emit(
         .map_err(|error| failure(py, error))
 }
 
-pub(super) use crate::input::cell::mysql_failure as failure;
+pub(crate) fn failure(py: Python<'_>, error: ValueError) -> PyErr {
+    match error {
+        ValueError::UtcRequired => {
+            errors::client(py, ClientErrorCode::SessionState, error.to_string())
+        }
+        ValueError::Scalar(ScalarError::Wire(error)) => errors::wire(py, error),
+        ValueError::Scalar(ScalarError::Range(message)) => {
+            errors::client(py, ClientErrorCode::NumericRange, message)
+        }
+        ValueError::Calendar(error) => errors::builtin_format::<PyValueError>(
+            py,
+            format_args!("invalid calendar components with UTC offset: {error}"),
+        ),
+        ValueError::Wire(error) | ValueError::Encoding(CodecError::Wire(error)) => {
+            errors::wire(py, error)
+        }
+        ValueError::Encoding(error) => {
+            errors::builtin_message::<PyValueError>(py, error.to_string())
+        }
+    }
+}
 
 /// Observe only explicit writer operations, never parse escaped SQL bytes.
 /// This destination is instantiated solely for a whole-row layout proof;

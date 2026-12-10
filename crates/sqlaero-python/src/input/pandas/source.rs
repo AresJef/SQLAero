@@ -3,7 +3,7 @@
 use crate::control::{self, Checkpoint};
 use crate::errors;
 use crate::input::attribute::{GetSet, receiver_view};
-use crate::input::cell::{ChunkWork, ProviderSink, Schema, VectorDiagnostic};
+use crate::input::cell::{ChunkWork, ProviderSink, Schema};
 use crate::input::sequence::NativeIntegers;
 use crate::input::source::{Child, PreparedSource, Selected, Shape};
 use crate::input::{
@@ -17,6 +17,7 @@ use sqlaero_transcode::structure::DictionaryId;
 use sqlaero_transcode::temporal::TimeUnit;
 use sqlaero_transcode::value::{ChunkRef, ScalarRef};
 use std::ffi::CStr;
+use std::num::NonZeroUsize;
 
 mod multi;
 use std::fmt::Write;
@@ -832,13 +833,7 @@ impl<'py> PreparedSource<'py> for PandasSource<'py> {
                         .ok_or_else(|| {
                             invalid(py, "Pandas range left its prepared integer bounds")
                         })?;
-                    sink.write_chunk(
-                        py,
-                        index,
-                        chunk,
-                        ChunkWork::Uniform(1),
-                        VectorDiagnostic::Preview,
-                    )?;
+                    sink.write_chunk(py, index, chunk, ChunkWork::Uniform(NonZeroUsize::MIN))?;
                 }
             }
             [Column::Numpy(source)] => return source.drain_vector(sink, budget, 2),

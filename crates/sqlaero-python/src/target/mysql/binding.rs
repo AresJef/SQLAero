@@ -1,5 +1,7 @@
 //! Incremental input-row adaptation and native positional request assembly.
 
+pub(crate) use super::sink::failure as value_failure;
+
 use super::cell::{CellWriter, FragmentRole, Mysql};
 use super::custom_escape::{self, Conversions};
 use super::rollover::RolloverSequence;
@@ -1289,11 +1291,7 @@ impl<'r, 'py> Row<'r, 'py> {
                             native.source.source().read_cell(
                                 row,
                                 column,
-                                &mut Mysql {
-                                    output: sink as &mut dyn ParameterSink,
-                                    context: &effective,
-                                    visitor: writer,
-                                },
+                                &mut Mysql::new(sink as &mut dyn ParameterSink, &effective, writer),
                                 budget,
                             )
                         })
@@ -1301,11 +1299,7 @@ impl<'r, 'py> Row<'r, 'py> {
                         native.source.source().read_cell(
                             row,
                             column,
-                            &mut Mysql {
-                                output: sink as &mut dyn ParameterSink,
-                                context: &effective,
-                                visitor: &mut visit,
-                            },
+                            &mut Mysql::new(sink as &mut dyn ParameterSink, &effective, &mut visit),
                             budget,
                         )
                     };
@@ -1765,11 +1759,11 @@ impl<'r, 'py> Row<'r, 'py> {
                         native.source.source().read_cell(
                             source_row,
                             column,
-                            &mut Mysql {
-                                output: &mut sink as &mut dyn ParameterSink,
-                                context: &effective,
-                                visitor: writer,
-                            },
+                            &mut Mysql::new(
+                                &mut sink as &mut dyn ParameterSink,
+                                &effective,
+                                writer,
+                            ),
                             budget,
                         )
                     })?;
@@ -2006,7 +2000,7 @@ impl Visit<'_> {
     fn reuse_text<const SCALAR_LABEL: bool>(
         &mut self,
         py: Python<'_>,
-        reference: crate::input::cell::TextReference<'_>,
+        reference: &crate::input::cell::TextReference<'_>,
         output: &mut Vec<u8>,
         budget: &dyn Checkpoint,
     ) -> PyResult<bool> {
@@ -2014,7 +2008,7 @@ impl Visit<'_> {
         if let Some(encoded) = self
             .dictionary
             .as_ref()
-            .and_then(|cache| cache.cached(&reference, &context))
+            .and_then(|cache| cache.cached(reference, &context))
             && (!SCALAR_LABEL || encoded.len() <= context.limit.saturating_sub(output.len()))
         {
             checkpoint_work(py, self.budget, &mut self.work, encoded.len())?;
@@ -2022,7 +2016,7 @@ impl Visit<'_> {
                 .map_err(|error| errors::wire(py, error))?;
             return Ok(true);
         }
-        if !dictionary::Cache::eligible(&reference) {
+        if !dictionary::Cache::eligible(reference) {
             return Ok(false);
         }
         let mut cache = match self.dictionary.take() {
@@ -2060,26 +2054,13 @@ impl Visit<'_> {
             source.read_cell(
                 row,
                 column,
-                &mut Mysql {
-                    output: &mut output,
-                    context: &context,
-                    visitor: self,
-                },
+                &mut Mysql::new(&mut output, &context, self),
                 budget,
             )?;
             Ok(output.role())
         } else {
             source
-                .read_cell(
-                    row,
-                    column,
-                    &mut Mysql {
-                        output,
-                        context: &context,
-                        visitor: self,
-                    },
-                    budget,
-                )
+                .read_cell(row, column, &mut Mysql::new(output, &context, self), budget)
                 .map(|()| FragmentRole::Scalar)
         }
     }
@@ -2581,26 +2562,12 @@ impl Visit<'_> {
         let context = self.context;
         let budget = self.budget;
         match source.shape() {
-            Shape::Scalar => source.read_cell(
-                0,
-                0,
-                &mut Mysql {
-                    output,
-                    context: &context,
-                    visitor: self,
-                },
-                budget,
-            ),
+            Shape::Scalar => {
+                source.read_cell(0, 0, &mut Mysql::new(output, &context, self), budget)
+            }
             Shape::Vector { length } => {
                 writer::byte(output, b'(', self.context.limit).map_err(|e| errors::wire(py, e))?;
-                if source.drain_chunks(
-                    &mut Mysql {
-                        output,
-                        context: &context,
-                        visitor: self,
-                    },
-                    budget,
-                )? {
+                if source.drain_chunks(&mut Mysql::new(output, &context, self), budget)? {
                     return writer::byte(output, b')', context.limit)
                         .map_err(|error| errors::wire(py, error));
                 }
@@ -2644,16 +2611,7 @@ impl Visit<'_> {
             if index != 0 {
                 writer::byte(output, b',', limit).map_err(|error| errors::wire(py, error))?;
             }
-            source.read_cell(
-                index,
-                0,
-                &mut Mysql {
-                    output,
-                    context: &context,
-                    visitor: self,
-                },
-                budget,
-            )?;
+            source.read_cell(index, 0, &mut Mysql::new(output, &context, self), budget)?;
             self.pop_index();
         }
         writer::byte(output, b')', limit).map_err(|error| errors::wire(py, error))
@@ -2701,16 +2659,7 @@ impl Visit<'_> {
                 writer::byte(output, b',', self.context.limit).map_err(|e| errors::wire(py, e))?;
             }
             self.push_index(py, column)?;
-            source.read_cell(
-                row,
-                column,
-                &mut Mysql {
-                    output,
-                    context: &context,
-                    visitor: self,
-                },
-                budget,
-            )?;
+            source.read_cell(row, column, &mut Mysql::new(output, &context, self), budget)?;
             self.pop_index();
         }
         writer::byte(output, b')', self.context.limit).map_err(|e| errors::wire(py, e))
@@ -2771,21 +2720,15 @@ impl CellWriter for Visit<'_> {
     fn referenced_text(
         &mut self,
         py: Python<'_>,
-        reference: crate::input::cell::TextReference<'_>,
+        reference: &crate::input::cell::TextReference<'_>,
         output: &mut Vec<u8>,
         budget: &dyn Checkpoint,
     ) -> PyResult<bool> {
-        self.reuse_text::<false>(py, reference, output, budget)
-    }
-
-    fn referenced_label(
-        &mut self,
-        py: Python<'_>,
-        reference: crate::input::cell::TextReference<'_>,
-        output: &mut Vec<u8>,
-        budget: &dyn Checkpoint,
-    ) -> PyResult<bool> {
-        self.reuse_text::<true>(py, reference, output, budget)
+        if reference.scalar_label {
+            self.reuse_text::<true>(py, reference, output, budget)
+        } else {
+            self.reuse_text::<false>(py, reference, output, budget)
+        }
     }
 
     fn source(

@@ -405,6 +405,14 @@ pub(crate) fn internal_state(py: Python<'_>, message: impl AsRef<str>) -> PyErr 
     client(py, ClientErrorCode::InternalState, message)
 }
 
+pub(crate) fn container_nesting(py: Python<'_>, message: impl AsRef<str>) -> PyErr {
+    client(py, ClientErrorCode::ContainerNesting, message)
+}
+
+pub(crate) fn numeric_range(py: Python<'_>, message: impl AsRef<str>) -> PyErr {
+    client(py, ClientErrorCode::NumericRange, message)
+}
+
 /// Format a required driver message with the shared fallible native writer.
 #[cold]
 pub(crate) fn client_format(

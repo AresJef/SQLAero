@@ -4,7 +4,7 @@ use crate::control::Checkpoint;
 use std::ffi::{c_char, c_int, c_void};
 use std::ptr;
 
-use super::cell::{NativeFailure, ProviderSink, Schema, TextReference};
+use super::cell::{NativeError, ProviderSink, Schema};
 use arrow_array::ffi::FFI_ArrowArray;
 use arrow_array::types::{
     Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
@@ -23,9 +23,6 @@ use arrow_schema::{DataType, TimeUnit as ArrowTimeUnit, ffi::FFI_ArrowSchema};
 use pyo3::exceptions::{PyBufferError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString, PyTuple, PyType};
-use sqlaero_core::bind::value::ValueError;
-use sqlaero_core::charset::codec::CodecError;
-use sqlaero_core::error::ClientErrorCode;
 use sqlaero_transcode::decimal::Coefficient;
 use sqlaero_transcode::structure::DictionaryId;
 use sqlaero_transcode::value::ScalarRef;
@@ -41,7 +38,6 @@ pub(super) use native::ArrayRef;
 use native::Record as StructArray;
 mod offset;
 mod projection;
-pub(crate) use projection::SignedSlice;
 mod schema;
 use projection::consume as consume_value;
 use schema::{Field, View as TypeView};
@@ -719,9 +715,8 @@ fn validate_field(
 ) -> PyResult<()> {
     budget.bytes(py, 8)?;
     if depth >= 64 {
-        return Err(errors::client(
+        return Err(errors::container_nesting(
             py,
-            ClientErrorCode::ContainerNesting,
             "Arrow schema exceeds 64 nested container levels",
         ));
     }
@@ -820,13 +815,14 @@ impl Prepared<'_> {
         // A chunk's local index is not unique across the full label column.
         // Only single arrays use the prepared column's stable identity.
         if matches!(self.shape, Shape::Vector { length } if length == array.len())
-            && target.referenced_label(
+            && target.referenced_text(
                 py,
-                TextReference {
+                &TextReference {
                     identity: Some(identity),
                     values: array,
                     index: local,
                     channel: 0,
+                    scalar_label: true,
                 },
                 budget,
             )?
@@ -1124,7 +1120,7 @@ impl<'py> PreparedSource<'py> for Prepared<'py> {
                     let Some(reference) = reader.reference(py, value, index, column)? else {
                         return target.scalar(py, ScalarRef::Null);
                     };
-                    if target.referenced_text(py, reference, budget)? {
+                    if target.referenced_text(py, &reference, budget)? {
                         return Ok(());
                     }
                     return consume_scalar(
@@ -1357,9 +1353,8 @@ fn consume_scalar<'py>(
         DataType::Date64 => {
             let value = native!(Date64Array);
             if value % 86_400_000 != 0 {
-                return Err(errors::client(
+                return Err(errors::numeric_range(
                     py,
-                    ClientErrorCode::NumericRange,
                     "Arrow date64 is not an integral day",
                 ));
             }
@@ -1464,7 +1459,7 @@ fn consume_scalar<'py>(
         ),
         DataType::Decimal256(_, scale) => {
             let value = Coefficient::from_signed_le(&native!(Decimal256Array).to_le_bytes())
-                .map_err(|message| errors::client(py, ClientErrorCode::NumericRange, message))?;
+                .map_err(|message| errors::numeric_range(py, message))?;
             target.scalar(py, value.scalar(*scale))
         }
         _ => Err(invalid(
@@ -1491,22 +1486,30 @@ fn cell_array<'a>(
     }
 }
 
-/// Consume one already resolved native text label through the common reader.
-/// The target owns formatting and any successful encoded-byte reuse.
-pub(crate) fn consume_text_reference(
-    py: Python<'_>,
-    reference: super::cell::TextReference<'_>,
-    target: &mut dyn ProviderSink,
-    budget: &dyn Checkpoint,
-) -> PyResult<()> {
-    consume_scalar(
-        py,
-        reference.values,
-        reference.index,
-        target,
-        budget,
-        &mut None,
-    )
+/// An already resolved stable native text label. The Arrow owner remains
+/// attached while the target formats the label or reuses its encoded bytes.
+#[derive(Clone, Copy)]
+pub(crate) struct TextReference<'a> {
+    pub(crate) identity: Option<DictionaryId>,
+    values: &'a ArrayRef,
+    pub(crate) index: usize,
+    pub(crate) channel: u8,
+    pub(crate) scalar_label: bool,
+}
+
+impl TextReference<'_> {
+    pub(crate) fn domain_len(&self) -> usize {
+        self.values.len()
+    }
+
+    pub(crate) fn consume(
+        &self,
+        py: Python<'_>,
+        target: &mut dyn ProviderSink,
+        budget: &dyn Checkpoint,
+    ) -> PyResult<()> {
+        consume_scalar(py, self.values, self.index, target, budget, &mut None)
+    }
 }
 
 /// Borrow only during native reading. No returned slice is retained across a
@@ -1586,22 +1589,10 @@ fn consume_bytes(
         };
         (length, short)
     };
-    let failure = |error: NativeFailure, start| match error {
-        NativeFailure::Mysql(ValueError::Encoding(error)) => byte_codec_error(
-            py,
-            array,
-            index,
-            start,
-            error,
-            target.text_encoding(),
-            budget,
-        ),
-        error => error.python(py),
-    };
     if let Some(result) = short {
         return result
             .map_err(|error| utf8_error(py, error, 0))?
-            .map_err(|error| failure(error, 0));
+            .map_err(|error| finish_byte_error(py, target, array, index, 0, error, budget));
     }
     if !text {
         target.binary_minimum(py, length)?;
@@ -1616,7 +1607,7 @@ fn consume_bytes(
     if text {
         target
             .native_text_start(length)
-            .map_err(|error| error.python(py))?;
+            .map_err(|_| target.finish_native_error(py))?;
     } else {
         target.bytes_start(py, length)?;
     }
@@ -1647,18 +1638,9 @@ fn consume_bytes(
         };
         if text {
             if let Err(error) = target.native_text_fragment(utf8(py, &scratch, start)?) {
-                return Err(match error {
-                    NativeFailure::Mysql(ValueError::Encoding(error)) => byte_codec_error(
-                        py,
-                        array,
-                        index,
-                        start,
-                        error,
-                        target.text_encoding(),
-                        budget,
-                    ),
-                    error => error.python(py),
-                });
+                return Err(finish_byte_error(
+                    py, target, array, index, start, error, budget,
+                ));
             }
         } else {
             target.bytes_fragment(py, &scratch)?;
@@ -1666,87 +1648,83 @@ fn consume_bytes(
         start = end;
     }
     if text {
-        target.native_text_end().map_err(|error| error.python(py))
+        target
+            .native_text_end()
+            .map_err(|_| target.finish_native_error(py))
     } else {
         target.bytes_end(py)
     }
 }
 
-/// Reconstruct the source only after an actual connection-encoding failure.
-/// The successful path neither materializes a whole value nor creates str.
-fn byte_codec_error(
+#[cold]
+fn finish_byte_error(
     py: Python<'_>,
+    target: &mut (impl ProviderSink + ?Sized),
     array: &ArrayRef,
     index: usize,
     start: usize,
-    error: CodecError,
-    encoding: &str,
+    error: NativeError,
     budget: &dyn Checkpoint,
 ) -> PyErr {
-    let (offset, point) = match error {
-        CodecError::Encode { offset, point } => (start + offset, point),
-        CodecError::Wire(error) => return errors::wire(py, error),
-        error => {
-            return errors::client_format(
-                py,
-                ClientErrorCode::UnsupportedCharset,
-                format_args!("{error}"),
-            );
-        }
-    };
-    let original = (|| {
-        let length = byte_slice(py, array, index)?.len();
-        let mut owned = Vec::new();
-        owned
-            .try_reserve(length)
-            .map_err(|_| errors::memory_error(py))?;
-        let mut position = 0;
-        while position < length {
-            crate::control::check(py, budget)?;
-            let end = {
-                let source = byte_slice(py, array, index)?;
-                if source.len() != length {
-                    None
-                } else {
-                    let mut end = (position + crate::control::WORK_BYTES).min(length);
-                    for _ in 0..3 {
-                        if end < length && source[end] & 0xc0 == 0x80 {
-                            end += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    owned.extend_from_slice(&source[position..end]);
-                    Some(end)
+    match error {
+        NativeError::Deferred => target.finish_native_error(py),
+        NativeError::TextEncoding { offset } => {
+            let owned = match reconstruct_utf8_source(py, array, index, budget) {
+                Ok(owned) => owned,
+                Err(error) => return error,
+            };
+            // SAFETY: Reconstruction validates disjoint, complete-character
+            // fragments that cover the entire owned buffer.
+            let text = unsafe { std::str::from_utf8_unchecked(&owned) };
+            match super::unicode::from_utf8(py, text, budget) {
+                Ok(source) => {
+                    target.finish_encoding_error(py, &source, text, start + offset, budget)
                 }
+                Err(error) => error,
             }
-            .ok_or_else(|| invalid(py, "Arrow value changed during encoding-error diagnosis"))?;
-            // Validate each complete owned fragment after the external borrow
-            // ends. Error creation/checkpoints never borrow producer bytes.
-            utf8(py, &owned[position..end], position)?;
-            position = end;
         }
-        // SAFETY: the disjoint complete-character fragments above cover all
-        // owned bytes and each passed UTF-8 validation. No second unbounded
-        // validation or Python UTF-8-cache conversion is needed.
-        let text = unsafe { std::str::from_utf8_unchecked(&owned) };
-        let original = super::unicode::from_utf8(py, text, budget)?;
-        let position = super::unicode::char_position_at_byte(py, text, offset, Some(budget))?;
-        let reason = errors::message(
-            py,
-            format_args!("character U+{point:04X} is not representable in MySQL {encoding}"),
-        )?;
-        Ok(super::unicode::encode_error(
-            &original,
-            encoding,
-            position,
-            position + 1,
-            &reason,
-        ))
-    })();
-    match original {
-        Ok(error) | Err(error) => error,
     }
+}
+
+/// Copy and validate the source in bounded fragments for encoding diagnostics.
+fn reconstruct_utf8_source(
+    py: Python<'_>,
+    array: &ArrayRef,
+    index: usize,
+    budget: &dyn Checkpoint,
+) -> PyResult<Vec<u8>> {
+    let length = byte_slice(py, array, index)?.len();
+    let mut owned = Vec::new();
+    owned
+        .try_reserve(length)
+        .map_err(|_| errors::memory_error(py))?;
+    let mut position = 0;
+    while position < length {
+        crate::control::check(py, budget)?;
+        let end = {
+            let source = byte_slice(py, array, index)?;
+            if source.len() != length {
+                None
+            } else {
+                let mut end = (position + crate::control::WORK_BYTES).min(length);
+                for _ in 0..3 {
+                    if end < length && source[end] & 0xc0 == 0x80 {
+                        end += 1;
+                    } else {
+                        break;
+                    }
+                }
+                owned.extend_from_slice(&source[position..end]);
+                Some(end)
+            }
+        }
+        .ok_or_else(|| invalid(py, "Arrow value changed during encoding-error diagnosis"))?;
+        // Validate each complete owned fragment after the external borrow
+        // ends. Error creation/checkpoints never borrow producer bytes.
+        utf8(py, &owned[position..end], position)?;
+        position = end;
+    }
+    Ok(owned)
 }
 
 /// Resolve one actual key against its own dictionary, for both the ordinary
