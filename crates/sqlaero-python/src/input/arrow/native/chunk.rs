@@ -1,7 +1,7 @@
 //! Copy bounded primitive facts out of an owned C Data array before writing.
 
 use super::{ArrayRef, TypeView, invalid};
-use crate::input::cell::ProviderSink;
+use crate::input::cell::{ChunkWork, ProviderSink, VectorDiagnostic};
 use arrow_array::{
     Array, BooleanArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
     UInt8Array, UInt16Array, UInt32Array, UInt64Array,
@@ -44,6 +44,7 @@ pub(in crate::input::arrow) fn write_chunks(
     if length == 0 {
         return Ok(());
     }
+    let work = ChunkWork::Uniform(work);
     macro_rules! primitive {
         ($type:ty, $plain:ident, $masked:ident, $convert:expr) => {{
             let values = array
@@ -77,7 +78,7 @@ pub(in crate::input::arrow) fn write_chunks(
                     })?,
                     None => ChunkRef::$plain(payload),
                 };
-                sink.write_chunk(py, index + offset, chunk, work)?;
+                sink.write_chunk(py, index + offset, chunk, work, VectorDiagnostic::Omit)?;
             }
         }};
     }
@@ -120,7 +121,7 @@ pub(in crate::input::arrow) fn write_chunks(
                     }
                     ChunkRef::Bool(&payload[..count])
                 };
-                sink.write_chunk(py, index + offset, chunk, work)?;
+                sink.write_chunk(py, index + offset, chunk, work, VectorDiagnostic::Omit)?;
                 offset += count;
             }
         }

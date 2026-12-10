@@ -38,7 +38,18 @@ impl Cache {
             && reference.channel < DOMAINS
             && reference.values.len() <= LABELS
     }
-    pub(super) fn write(
+
+    /// The preferred domain can serve a hit without changing cache ownership.
+    pub(super) fn cached(&self, reference: &TextReference<'_>, context: &Context) -> Option<&[u8]> {
+        let labels = self.domains.get(reference.channel)?.as_ref()?;
+        if Some(labels.identity) != reference.identity
+            || self.context != Some((context.codec.name(), context.no_backslash_escapes))
+        {
+            return None;
+        }
+        labels.encoded.get(reference.index)?.as_deref()
+    }
+    pub(super) fn write<const SCALAR_LABEL: bool>(
         &mut self,
         py: Python<'_>,
         reference: TextReference<'_>,
@@ -111,6 +122,20 @@ impl Cache {
             )
         })?;
         if let Some(encoded) = &labels.encoded[reference.index] {
+            // Native dictionary hits have always appended a whole token.
+            // A scalar label keeps the original codec's failure boundary.
+            if SCALAR_LABEL && encoded.len() > context.limit.saturating_sub(output.len()) {
+                return consume_text_reference(
+                    py,
+                    reference,
+                    &mut Mysql {
+                        output,
+                        context,
+                        visitor,
+                    },
+                    budget,
+                );
+            }
             visitor.checkpoint(py, encoded.len())?;
             return writer::append(output, encoded, context.limit)
                 .map_err(|error| errors::wire(py, error));

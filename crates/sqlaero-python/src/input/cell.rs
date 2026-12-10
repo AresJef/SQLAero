@@ -104,6 +104,80 @@ pub(crate) struct TextReference<'a> {
     pub(crate) channel: usize,
 }
 
+/// Work charged by the original scalar path, in order of consumption.
+#[derive(Clone, Copy)]
+pub(crate) enum ChunkWork<'a> {
+    /// A positive, fixed charge per position.
+    Uniform(usize),
+    /// One unit for the mask, and one more when reading a present value.
+    Nullable(&'a [bool]),
+}
+
+impl ChunkWork<'_> {
+    pub(crate) fn at(self, index: usize) -> usize {
+        match self {
+            Self::Uniform(work) => work,
+            Self::Nullable(present) => 1 + usize::from(present[index]),
+        }
+    }
+
+    pub(crate) fn total(self, len: usize) -> Option<usize> {
+        match self {
+            Self::Uniform(work) => work.checked_mul(len),
+            Self::Nullable(present) => len.checked_add(present.iter().filter(|&&bit| bit).count()),
+        }
+    }
+
+    /// Return the end and charge for a suffix that can fit before a checkpoint.
+    pub(crate) fn before_checkpoint(
+        self,
+        start: usize,
+        end: usize,
+        capacity: usize,
+    ) -> (usize, usize) {
+        match self {
+            Self::Uniform(work) => {
+                let count = (end - start).min(capacity / work);
+                (start + count, count * work)
+            }
+            Self::Nullable(present) => {
+                let mut next = start;
+                let mut charge = 0;
+                for &bit in &present[start..end] {
+                    let work = 1 + usize::from(bit);
+                    if charge + work > capacity {
+                        break;
+                    }
+                    charge += work;
+                    next += 1;
+                }
+                (next, charge)
+            }
+        }
+    }
+}
+
+/// Preserve the scalar source's existing permission to preview a vector value.
+#[derive(Clone, Copy)]
+pub(crate) enum VectorDiagnostic {
+    Omit,
+    Preview,
+}
+
+impl VectorDiagnostic {
+    pub(crate) fn write(
+        self,
+        sink: &mut dyn ProviderSink,
+        py: Python<'_>,
+        value: ScalarRef<'_>,
+    ) -> PyResult<()> {
+        match self {
+            Self::Omit => sink.scalar(py, value),
+            Self::Preview => sink.vector_value(py, value),
+        }
+    }
+}
+
 /// Consume borrowed facts before returning. Python references never leave this
 /// attached boundary, and sources retain no target-formatted answers.
 pub(crate) trait ProviderSink {
@@ -115,7 +189,8 @@ pub(crate) trait ProviderSink {
         py: Python<'_>,
         start_index: usize,
         chunk: ChunkRef<'_>,
-        work: usize,
+        work: ChunkWork<'_>,
+        diagnostic: VectorDiagnostic,
     ) -> PyResult<()>;
 
     /// Frame a vector position before acquiring a value that needs live
@@ -189,4 +264,14 @@ pub(crate) trait ProviderSink {
     fn bytes_start(&mut self, py: Python<'_>, length: usize) -> PyResult<()>;
     fn bytes_fragment(&mut self, py: Python<'_>, value: &[u8]) -> PyResult<()>;
     fn bytes_end(&mut self, py: Python<'_>) -> PyResult<()>;
+
+    /// Reuse a label selected from an otherwise ordinary scalar column.
+    fn referenced_label(
+        &mut self,
+        py: Python<'_>,
+        reference: TextReference<'_>,
+        budget: &dyn Checkpoint,
+    ) -> PyResult<bool> {
+        self.referenced_text(py, reference, budget)
+    }
 }

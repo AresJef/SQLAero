@@ -12,7 +12,7 @@ use super::{Kind, NumpyArrayApi, NumpyScalar, half_to_f64};
 use crate::errors;
 use crate::input::attribute::GetSet;
 use crate::input::buffer::Canonical;
-use crate::input::cell::{ProviderSink, Schema};
+use crate::input::cell::{ChunkWork, ProviderSink, Schema, VectorDiagnostic};
 use crate::input::control::Checkpoint;
 use crate::input::source::{PreparedSource, Shape};
 use pyo3::exceptions::{PyBufferError, PyIndexError, PyTypeError, PyValueError};
@@ -1713,6 +1713,12 @@ impl NumpySource<'_> {
         }
         let py = self.owner.py();
         const WINDOW: usize = 128;
+        // These three types already used the native vector writer before
+        // chunking. Newly admitted types retain their scalar diagnostics.
+        let diagnostic = match kind {
+            Kind::I64 | Kind::U64 | Kind::F64 => VectorDiagnostic::Preview,
+            _ => VectorDiagnostic::Omit,
+        };
         let mut index = 0;
         while index < length {
             sink.with_vector_item(py, index, &mut |sink| {
@@ -1725,7 +1731,7 @@ impl NumpySource<'_> {
                     let bytes = self.cell_bytes(index, 0, budget)?;
                     self.scalar_fact(kind, bytes, budget)?
                 };
-                sink.vector_value(py, value)
+                diagnostic.write(sink, py, value)
             })?;
             index += 1;
             let Some(block) = &self.raw else {
@@ -1769,7 +1775,13 @@ impl NumpySource<'_> {
                     }
                     let chunk = ChunkRef::$chunk(&values[..count], valid)
                         .ok_or_else(|| self.changed_layout())?;
-                    sink.write_chunk(py, index, chunk, 2)?;
+                    sink.write_chunk(
+                        py,
+                        index,
+                        chunk,
+                        ChunkWork::Nullable(&validity[..count]),
+                        diagnostic,
+                    )?;
                 }};
             }
             match kind {
@@ -1782,13 +1794,19 @@ impl NumpySource<'_> {
                     for (value, &byte) in values.iter_mut().zip(bytes) {
                         *value = byte != 0;
                     }
-                    sink.write_chunk(py, index, ChunkRef::Bool(&values[..count]), 2)?;
+                    sink.write_chunk(
+                        py,
+                        index,
+                        ChunkRef::Bool(&values[..count]),
+                        ChunkWork::Uniform(2),
+                        diagnostic,
+                    )?;
                 }
                 Kind::Bool => {
                     let values = [0; WINDOW];
                     let chunk = ChunkRef::masked_i64(&values[..count], valid)
                         .ok_or_else(|| self.changed_layout())?;
-                    sink.write_chunk(py, index, chunk, 1)?;
+                    sink.write_chunk(py, index, chunk, ChunkWork::Uniform(1), diagnostic)?;
                 }
                 _ => return Err(self.changed_layout()),
             }
@@ -1828,5 +1846,11 @@ fn write_owned_chunk<T: Copy + Default, const WIDTH: usize>(
     for (value, word) in values.iter_mut().zip(words) {
         *value = decode(*word);
     }
-    sink.write_chunk(py, index, chunk(&values[..words.len()]), work)
+    sink.write_chunk(
+        py,
+        index,
+        chunk(&values[..words.len()]),
+        ChunkWork::Uniform(work),
+        VectorDiagnostic::Preview,
+    )
 }

@@ -2,7 +2,9 @@
 
 use super::{Serialize, failure};
 use crate::input::arrow::{SignedSlice, consume_text_reference};
-use crate::input::cell::{NativeFailure, ProviderSink, Schema, TextReference};
+use crate::input::cell::{
+    ChunkWork, NativeFailure, ProviderSink, Schema, TextReference, VectorDiagnostic,
+};
 use crate::input::control::Checkpoint;
 use crate::input::source::{PreparedSource, Shape};
 use crate::{errors, input};
@@ -43,14 +45,15 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> ProviderSink
         py: Python<'_>,
         start_index: usize,
         chunk: ChunkRef<'_>,
-        work: usize,
+        work: ChunkWork<'_>,
+        _diagnostic: VectorDiagnostic,
     ) -> PyResult<()> {
-        if work != 0 && self.state.writer.is_buffered() {
+        if self.state.writer.is_buffered() {
             let mut start = 0;
             while start < chunk.len() {
                 let index = start_index + start;
                 let child = self.path.child(Coordinate::Index(index));
-                for _ in 0..work {
+                for _ in 0..work.at(start) {
                     self.checkpoint(py, 1)
                         .inspect_err(|error| self.state.locate(py, error, &child))?;
                 }
@@ -58,12 +61,11 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> ProviderSink
                 // Write up to (and excluding) the next original checkpoint.
                 // When a check resets the count, the next item also checks.
                 let nodes = self.state.nodes;
-                let span = if nodes == 0 {
-                    1
+                let (end, charge) = if nodes == 0 {
+                    (start + 1, 0)
                 } else {
-                    1 + (255 - nodes) / work
+                    work.before_checkpoint(start + 1, chunk.len(), 255 - nodes)
                 };
-                let end = chunk.len().min(start.saturating_add(span));
                 self.state
                     .writer
                     .buffered_chunk(chunk, start..end, &self.state.options)
@@ -73,14 +75,14 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> ProviderSink
                         self.state.locate(py, &error, &child);
                         error
                     })?;
-                self.state.nodes += (end - start - 1) * work;
+                self.state.nodes += charge;
                 start = end;
             }
             return Ok(());
         }
         for (offset, value) in chunk.iter().enumerate() {
             self.with_vector_item(py, start_index + offset, &mut |sink| {
-                for _ in 0..work {
+                for _ in 0..work.at(offset) {
                     sink.checkpoint(py, 1)?;
                 }
                 sink.scalar(py, value)

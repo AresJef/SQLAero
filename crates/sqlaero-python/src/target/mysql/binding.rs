@@ -2003,6 +2003,37 @@ pub(crate) fn encode_value(
 }
 
 impl Visit<'_> {
+    fn reuse_text<const SCALAR_LABEL: bool>(
+        &mut self,
+        py: Python<'_>,
+        reference: crate::input::cell::TextReference<'_>,
+        output: &mut Vec<u8>,
+        budget: &dyn Checkpoint,
+    ) -> PyResult<bool> {
+        let context = self.context;
+        if let Some(encoded) = self
+            .dictionary
+            .as_ref()
+            .and_then(|cache| cache.cached(&reference, &context))
+            && (!SCALAR_LABEL || encoded.len() <= context.limit.saturating_sub(output.len()))
+        {
+            checkpoint_work(py, self.budget, &mut self.work, encoded.len())?;
+            sqlaero_core::bind::writer::append(output, encoded, context.limit)
+                .map_err(|error| errors::wire(py, error))?;
+            return Ok(true);
+        }
+        if !dictionary::Cache::eligible(&reference) {
+            return Ok(false);
+        }
+        let mut cache = match self.dictionary.take() {
+            Some(cache) => cache,
+            None => crate::input::boxed(py, dictionary::Cache::new())?,
+        };
+        let result = cache.write::<SCALAR_LABEL>(py, reference, output, &context, budget, self);
+        *self.dictionary = Some(cache);
+        result.map(|()| true)
+    }
+
     /// Check source identity only for an explicit OUT cell.
     fn with_literal_none(
         &mut self,
@@ -2717,11 +2748,7 @@ impl CellWriter for Visit<'_> {
         chunk: sqlaero_transcode::value::ChunkRef<'_>,
         work: usize,
     ) -> bool {
-        let Some(next) = work
-            .checked_mul(chunk.len())
-            .and_then(|work| self.work.checked_add(work))
-            .filter(|&next| next < 16384)
-        else {
+        let Some(next) = self.work.checked_add(work).filter(|&next| next < 16384) else {
             return false;
         };
         if !sqlaero_core::bind::value::TextSink::try_write_vector_chunk(
@@ -2743,22 +2770,17 @@ impl CellWriter for Visit<'_> {
         output: &mut Vec<u8>,
         budget: &dyn Checkpoint,
     ) -> PyResult<bool> {
-        // The existing operation cache bounds each cached token by its
-        // total 16 KiB cap. Near the packet boundary, let the original
-        // codec determine the first failing write and its diagnostic.
-        if self.context.limit.saturating_sub(output.len()) < 16 * 1024
-            || !dictionary::Cache::eligible(&reference)
-        {
-            return Ok(false);
-        }
-        let mut cache = match self.dictionary.take() {
-            Some(cache) => cache,
-            None => crate::input::boxed(py, dictionary::Cache::new())?,
-        };
-        let context = self.context;
-        let result = cache.write(py, reference, output, &context, budget, self);
-        *self.dictionary = Some(cache);
-        result.map(|()| true)
+        self.reuse_text::<false>(py, reference, output, budget)
+    }
+
+    fn referenced_label(
+        &mut self,
+        py: Python<'_>,
+        reference: crate::input::cell::TextReference<'_>,
+        output: &mut Vec<u8>,
+        budget: &dyn Checkpoint,
+    ) -> PyResult<bool> {
+        self.reuse_text::<true>(py, reference, output, budget)
     }
 
     fn source(
@@ -2886,13 +2908,22 @@ impl CellWriter for Visit<'_> {
         self.path.pop();
     }
     fn checkpoint(&mut self, py: Python<'_>, work: usize) -> PyResult<()> {
-        self.work = self.work.saturating_add(work);
-        if self.work >= 16384 {
-            self.work = 0;
-            check(py, self.budget)?;
-        }
-        Ok(())
+        checkpoint_work(py, self.budget, &mut self.work, work)
     }
+}
+
+fn checkpoint_work(
+    py: Python<'_>,
+    budget: &dyn Checkpoint,
+    count: &mut usize,
+    work: usize,
+) -> PyResult<()> {
+    *count = count.saturating_add(work);
+    if *count >= 16384 {
+        *count = 0;
+        check(py, budget)?;
+    }
+    Ok(())
 }
 
 fn path_text(path: &[usize]) -> sqlaero_transcode::diagnostic::Indices<'_> {

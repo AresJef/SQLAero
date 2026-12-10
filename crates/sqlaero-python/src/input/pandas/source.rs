@@ -2,7 +2,7 @@
 
 use crate::errors;
 use crate::input::attribute::{GetSet, receiver_view};
-use crate::input::cell::{ProviderSink, Schema, TextIdentity};
+use crate::input::cell::{ChunkWork, ProviderSink, Schema, TextIdentity, VectorDiagnostic};
 use crate::input::control::{self, Checkpoint};
 use crate::input::sequence::NativeIntegers;
 use crate::input::source::{Child, PreparedSource, Selected, Shape};
@@ -831,7 +831,13 @@ impl<'py> PreparedSource<'py> for PandasSource<'py> {
                         .ok_or_else(|| {
                             invalid(py, "Pandas range left its prepared integer bounds")
                         })?;
-                    sink.write_chunk(py, index, chunk, 1)?;
+                    sink.write_chunk(
+                        py,
+                        index,
+                        chunk,
+                        ChunkWork::Uniform(1),
+                        VectorDiagnostic::Preview,
+                    )?;
                 }
             }
             [Column::Numpy(source)] => return source.drain_vector(sink, budget, 2),

@@ -284,10 +284,11 @@ impl Int64Views {
         target: &mut (impl ProviderSink + ?Sized),
     ) -> PyResult<()> {
         let values = match self {
-            Self::Vector(values) => values,
+            Self::Vector(values) if column == 0 => values,
+            Self::Vector(_) => return Err(invalid(py, "Arrow cell is outside its prepared shape")),
             Self::Table(columns) => columns
                 .get(column)
-                .ok_or_else(|| invalid(py, "Arrow source column is outside its prepared schema"))?,
+                .ok_or_else(|| invalid(py, "Arrow cell is outside its prepared shape"))?,
         };
         Self::write_value(py, values, row, target)
     }
@@ -818,7 +819,7 @@ impl Prepared<'_> {
         // A chunk's local index is not unique across the full label column.
         // Only single arrays use the prepared column's stable identity.
         if matches!(self.shape, Shape::Vector { length } if length == array.len())
-            && target.referenced_text(
+            && target.referenced_label(
                 py,
                 TextReference {
                     identity: Some(identity),
@@ -1102,12 +1103,17 @@ impl<'py> PreparedSource<'py> for Prepared<'py> {
             &mut self.fast_path,
             budget,
         )?;
+        // The typed view validates its own column and row before writing.
+        let reader = match self.fast_path.as_deref_mut() {
+            Some(FastPath::Int64(reader)) => return reader.write(py, index, column, target),
+            reader => reader,
+        };
         let table = match self.shape {
             Shape::Table { columns, .. } if column < columns => true,
             Shape::Vector { .. } if column == 0 => false,
             _ => return Err(invalid(py, "Arrow cell is outside its prepared shape")),
         };
-        if let Some(reader) = self.fast_path.as_deref_mut() {
+        if let Some(reader) = reader {
             let value = match reader {
                 FastPath::Dictionary(reader) if reader.has_column(column) => {
                     let value = cell_array(py, array, table, column)?;
@@ -1126,8 +1132,7 @@ impl<'py> PreparedSource<'py> for Prepared<'py> {
                         &mut self.offsets,
                     );
                 }
-                FastPath::Dictionary(_) => None,
-                FastPath::Int64(reader) => return reader.write(py, index, column, target),
+                FastPath::Dictionary(_) | FastPath::Int64(_) => None,
                 FastPath::Float32(reader) => return reader.write(py, index, target),
                 FastPath::Float64(reader) => return reader.write(py, index, target),
                 FastPath::Boolean(reader) => Some(reader.read(py, index)?),
@@ -1198,7 +1203,10 @@ impl Prepared<'_> {
             };
             index += 1;
             let remaining = (length - index).min(array.len() - local - 1);
-            native::write_chunks(py, array, local + 1, index, remaining, sink, work)?;
+            // Generic reads enter both read_cell and consume_scalar. The
+            // decision belongs to this physical chunk, including short chunks.
+            let chunk_work = work + usize::from(self.fast_path.is_none());
+            native::write_chunks(py, array, local + 1, index, remaining, sink, chunk_work)?;
             index += remaining;
         }
         Ok(true)

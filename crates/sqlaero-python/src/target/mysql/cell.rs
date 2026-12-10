@@ -3,7 +3,7 @@
 use super::sink::{self, MysqlSink, ParameterSink};
 use crate::input::{
     arrow,
-    cell::{NativeFailure, ProviderSink, Schema, TextReference},
+    cell::{ChunkWork, NativeFailure, ProviderSink, Schema, TextReference, VectorDiagnostic},
     control::Checkpoint,
     source::PreparedSource,
     unicode,
@@ -93,6 +93,17 @@ pub(crate) trait CellWriter {
 
     /// Charge actual work to the existing signal and operation deadline checks.
     fn checkpoint(&mut self, py: Python<'_>, work: usize) -> PyResult<()>;
+
+    /// Reuse a scalar label while keeping the scalar codec's error boundary.
+    fn referenced_label(
+        &mut self,
+        _py: Python<'_>,
+        _reference: TextReference<'_>,
+        _output: &mut Vec<u8>,
+        _budget: &dyn Checkpoint,
+    ) -> PyResult<bool> {
+        Ok(false)
+    }
 }
 
 /// Statically specialized adapter for existing text/role/prepared destinations.
@@ -108,21 +119,23 @@ impl<D: MysqlSink + ?Sized> ProviderSink for Mysql<'_, D> {
         py: Python<'_>,
         start_index: usize,
         chunk: ChunkRef<'_>,
-        work: usize,
+        work: ChunkWork<'_>,
+        diagnostic: VectorDiagnostic,
     ) -> PyResult<()> {
         if let Some(output) = self.output.text_buffer()
+            && let Some(total_work) = work.total(chunk.len())
             && self
                 .visitor
-                .try_vector_chunk(output, start_index, chunk, work)
+                .try_vector_chunk(output, start_index, chunk, total_work)
         {
             return Ok(());
         }
         for (offset, value) in chunk.iter().enumerate() {
             self.with_vector_item(py, start_index + offset, &mut |sink| {
-                for _ in 0..work {
+                for _ in 0..work.at(offset) {
                     sink.checkpoint(py, 1)?;
                 }
-                sink.vector_value(py, value)
+                diagnostic.write(sink, py, value)
             })?;
         }
         Ok(())
@@ -201,6 +214,18 @@ impl<D: MysqlSink + ?Sized> ProviderSink for Mysql<'_, D> {
     ) -> PyResult<bool> {
         if let Some(output) = self.output.text_buffer() {
             return self.visitor.referenced_text(py, reference, output, budget);
+        }
+        Ok(false)
+    }
+
+    fn referenced_label(
+        &mut self,
+        py: Python<'_>,
+        reference: TextReference<'_>,
+        budget: &dyn Checkpoint,
+    ) -> PyResult<bool> {
+        if let Some(output) = self.output.text_buffer() {
+            return self.visitor.referenced_label(py, reference, output, budget);
         }
         Ok(false)
     }
