@@ -101,7 +101,7 @@ impl ScalarTypes {
         &self.decimal
     }
 
-    pub(crate) fn struct_time_offset_name<'py>(&self, py: Python<'py>) -> &Bound<'py, PyString> {
+    pub(super) fn struct_time_offset_name<'py>(&self, py: Python<'py>) -> &Bound<'py, PyString> {
         self.struct_time_offset_name.bind(py)
     }
 

@@ -1,14 +1,11 @@
 //! The standard struct_time source and its two field projections.
 
+use super::ScalarTypes;
 use crate::control::Checkpoint;
 use crate::errors;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyInt, PyString, PyTuple};
-use sqlaero_core::bind::Context;
-use sqlaero_core::bind::value::{CalendarComponents, TextSink};
-use sqlaero_core::protocol::framing::WireError;
-use sqlaero_transcode::number::IntegerBuffer;
+use pyo3::types::{PyInt, PyTuple};
 use std::borrow::Cow;
 
 pub(crate) const STRUCT_FIELDS: [&str; 11] = [
@@ -77,19 +74,16 @@ fn compact_integer(value: &Bound<'_, PyAny>) -> PyResult<(i64, i32)> {
     Ok((number, overflow))
 }
 
-/// Read six calendar components and the optional offset for SQL binding.
-#[inline(never)]
-pub(crate) fn struct_time(
+/// Read and validate the optional offset before visiting any calendar slots.
+pub(crate) fn read_struct_time_offset(
+    types: &ScalarTypes,
     value: &Bound<'_, PyTuple>,
-    offset_name: &Bound<'_, PyString>,
-    context: &Context,
     budget: Option<&dyn Checkpoint>,
-    consume: impl FnOnce(CalendarComponents<'_>) -> PyResult<()>,
-) -> PyResult<()> {
+) -> PyResult<Option<i32>> {
     let py = value.py();
-    let offset = value.as_any().getattr(offset_name)?;
-    let offset_seconds = if offset.is_none() {
-        None
+    let offset = value.as_any().getattr(types.struct_time_offset_name(py))?;
+    if offset.is_none() {
+        Ok(None)
     } else {
         let offset = integer(&offset, 10, budget)?;
         let (seconds, overflow) = compact_integer(&offset)?;
@@ -99,38 +93,28 @@ pub(crate) fn struct_time(
                 "struct_time tm_gmtoff must be integer seconds strictly within 24 hours",
             ));
         }
-        Some(seconds as i32)
-    };
-    // Only a component outside the compact int range needs heap storage.
-    // Keep its checked formatting and numeric-range policy on the wide path.
-    let mut compact = std::array::from_fn::<_, 6, _>(|_| IntegerBuffer::new());
-    let mut wide: [Vec<u8>; 6] = std::array::from_fn(|_| Vec::new());
-    let mut parts = [&[][..]; 6];
-    // Keep the actual immutable tuple owner across all component reads.
-    let slots = value.as_slice();
-    macro_rules! compact_digits {
-        ($buffer:expr, $number:expr) => {{
-            let digits = $buffer.format($number).as_bytes();
-            // Fail on the current component before reading another slot
-            // whose integer protocol may call back into Python.
-            if digits.len() > context.limit {
-                return Err(errors::wire(
-                    py,
-                    WireError::Limit {
-                        required: digits.len(),
-                        limit: context.limit,
-                    },
-                ));
-            }
-            digits
-        }};
+        Ok(Some(seconds as i32))
     }
-    for (index, ((part, compact), wide)) in parts
-        .iter_mut()
-        .zip(&mut compact)
-        .zip(&mut wide)
-        .enumerate()
-    {
+}
+
+/// The integer fact for one calendar slot, borrowing a wide value during the visit.
+pub(crate) enum CalendarSlot<'a, 'py> {
+    NonNegative(i64),
+    WidePositive {
+        value: &'a Bound<'py, PyInt>,
+        overflow: i32,
+    },
+}
+
+/// Visit the six calendar slots in order, stopping before reading another slot on failure.
+pub(crate) fn for_each_calendar_component(
+    value: &Bound<'_, PyTuple>,
+    budget: Option<&dyn Checkpoint>,
+    mut visit: impl FnMut(usize, CalendarSlot<'_, '_>) -> PyResult<()>,
+) -> PyResult<()> {
+    let py = value.py();
+    let slots = value.as_slice();
+    for index in 0..6 {
         let source = slots.get(index).ok_or_else(|| {
             errors::builtin_message::<pyo3::exceptions::PyIndexError>(
                 py,
@@ -147,22 +131,15 @@ pub(crate) fn struct_time(
                 ),
             ));
         }
-        *part = if overflow > 0 {
-            super::integer::write_wide(
-                converted.cast()?,
+        let slot = if overflow > 0 {
+            CalendarSlot::WidePositive {
+                value: converted.cast()?,
                 overflow,
-                &mut TextSink::new(wide),
-                context,
-                budget,
-                |error| super::cell::mysql_failure(py, error),
-            )?;
-            wide.as_slice()
+            }
         } else {
-            compact_digits!(compact, number)
+            CalendarSlot::NonNegative(number)
         };
+        visit(index, slot)?;
     }
-    consume(CalendarComponents {
-        parts: &parts,
-        offset_seconds,
-    })
+    Ok(())
 }

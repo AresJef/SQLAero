@@ -3,7 +3,7 @@
 use super::cell::{CellWriter, FragmentRole, Mysql};
 use super::custom_escape::{self, Conversions};
 use super::rollover::RolloverSequence;
-use super::{check_cycle, cycle_error, is_sql_structure, scalar, sink, unsupported};
+use super::{check_cycle, cycle_error, is_sql_structure, scalar, sink, text, unsupported};
 use crate::control::Checkpoint;
 use crate::control::check;
 use crate::errors;
@@ -140,7 +140,7 @@ impl Prepared {
     ) -> PyResult<Self> {
         let py = sql.py();
         let mut encoded = Vec::new();
-        crate::input::unicode::sql(
+        text::sql(
             sql,
             &mut encoded,
             &Context {
@@ -287,7 +287,7 @@ impl<'types, 'py> Planner<'types, 'py> {
         let Some(rows) = self.rows.as_mut() else {
             let (bytes, prepared) = if self.mode != PlanMode::Text {
                 let mut encoded = Vec::new();
-                crate::input::unicode::sql(
+                text::sql(
                     &self.sql,
                     &mut encoded,
                     &Context {
@@ -333,7 +333,7 @@ impl<'types, 'py> Planner<'types, 'py> {
                 }
             } else {
                 let mut bytes = vec![3];
-                crate::input::unicode::sql(&self.sql, &mut bytes, context, budget)?;
+                text::sql(&self.sql, &mut bytes, context, budget)?;
                 (bytes, None)
             };
             self.finished = true;

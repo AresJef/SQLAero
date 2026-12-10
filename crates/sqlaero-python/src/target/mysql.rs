@@ -18,6 +18,7 @@ mod sink;
 pub(crate) mod sql_func;
 pub(crate) mod sql_intv;
 pub(crate) mod sql_type;
+pub(crate) mod text;
 
 /// Recognize the library's explicit SQL inputs before probing external types.
 pub(crate) fn is_sql_structure(value: &Bound<'_, PyAny>) -> bool {

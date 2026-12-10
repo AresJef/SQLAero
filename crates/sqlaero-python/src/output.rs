@@ -1,8 +1,6 @@
 //! Final Python values from prepared native fields; no Python decoder loops.
 
-use crate::py_util::{bytes, codepoints};
-// Used by the existing error diagnostics module.
-use crate::py_util::tuple_from_ready_vec;
+use crate::py_util::{bytes, codepoints, tuple_from_ready_vec};
 use crate::{errors, json, types::OutputTypes};
 use pyo3::exceptions::PyUnicodeDecodeError;
 use pyo3::prelude::*;

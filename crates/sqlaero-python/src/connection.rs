@@ -4,8 +4,8 @@ use crate::{
     config::{self, Argument, Ssl, Timeouts},
     cursor::Cursor,
     errors,
-    input::{ScalarTypes, unicode},
-    target::mysql::command,
+    input::ScalarTypes,
+    target::mysql::{command, text},
 };
 use num_bigint::BigUint;
 use pyo3::exceptions::{PyTypeError, PyValueError};
@@ -1024,7 +1024,7 @@ impl Connection {
                 let mut request = Vec::new();
                 writer::append(&mut request, b"\x03", context.limit)
                     .map_err(|error| errors::wire(py, error))?;
-                unicode::sql_utf8(py, sql, &mut request, &context, budget)?;
+                text::sql_utf8(py, sql, &mut request, &context, budget)?;
                 let job = self.query_job(py, &mut lease, request, true)?;
                 self.drive(py, &mut lease, job, budget, CommandRole::UserSql)?;
                 executed = true;

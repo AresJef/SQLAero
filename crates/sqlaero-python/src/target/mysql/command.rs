@@ -1,6 +1,7 @@
 //! Strict MySQL command inputs.
 //! Execution, deadlines and session facts retain their existing authority.
 
+use super::text;
 use crate::control::{Checkpoint, WORK_BYTES, check};
 use crate::{errors, input::unicode};
 use pyo3::exceptions::{PyTypeError, PyValueError};
@@ -113,7 +114,7 @@ fn identifier_write(
                     },
                     error => error,
                 };
-                unicode::codec_error(source, text, context.codec.name(), error, Some(budget))
+                text::codec_error(source, text, context.codec.name(), error, Some(budget))
             })?;
         start = end;
     }
@@ -295,6 +296,6 @@ pub(crate) fn _sql_utf8<'py>(
         None,
         None,
     );
-    unicode::sql_utf8(py, source, &mut request, &context, &budget)?;
+    text::sql_utf8(py, source, &mut request, &context, &budget)?;
     Ok(PyBytes::new(py, &request))
 }

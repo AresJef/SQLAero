@@ -1,12 +1,12 @@
 //! Adapt prepared Python provider facts to MySQL destinations.
 
 use super::sink::{self, MysqlSink, ParameterSink};
+use super::text;
 use crate::control::Checkpoint;
 use crate::input::{
     arrow,
     cell::{ChunkWork, NativeFailure, ProviderSink, Schema, TextReference, VectorDiagnostic},
     source::PreparedSource,
-    unicode,
 };
 use pyo3::prelude::*;
 use pyo3::types::PyString;
@@ -290,11 +290,11 @@ impl<D: MysqlSink + ?Sized> ProviderSink for Mysql<'_, D> {
     }
     fn text(&mut self, value: &Bound<'_, PyString>, budget: &dyn Checkpoint) -> PyResult<()> {
         self.output
-            .consume(|output| unicode::mysql(value, output, self.context, Some(budget)))
+            .consume(|output| text::mysql(value, output, self.context, Some(budget)))
     }
     fn text_utf8(&mut self, py: Python<'_>, value: &str, budget: &dyn Checkpoint) -> PyResult<()> {
         self.output
-            .consume(|output| unicode::text_utf8(py, value, output, self.context, Some(budget)))
+            .consume(|output| text::text_utf8(py, value, output, self.context, Some(budget)))
     }
     fn text_minimum(&self, py: Python<'_>, characters: usize) -> PyResult<()> {
         let required = match self.output.text_len() {

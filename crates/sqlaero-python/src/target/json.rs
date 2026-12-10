@@ -580,7 +580,7 @@ pub(crate) fn mysql<D: Consumer<Context = Context, Error = ValueError> + ?Sized>
     let text = serialize(data.bind(py), types, allow_nan, budget)?;
     // A native String is valid UTF-8 by construction. No whole-document scan
     // or Python JSON str/bytes is introduced before the target encodes it.
-    input::unicode::text_utf8(py, &text, output, context, budget)
+    crate::target::mysql::text::text_utf8(py, &text, output, context, budget)
 }
 
 /// Return one complete compact UTF-8 JSON document as built-in bytes.

@@ -1,17 +1,21 @@
 //! Read one scalar through the shared input registry and emit it to MySQL.
 
 use super::sink::{self, emit};
-use super::unsupported;
+use super::{text, unsupported};
 use crate::control::WORK_BYTES;
 use crate::control::checkpoint;
 use crate::control::{self, Checkpoint};
-use crate::input::{ScalarTypes, decimal, integer, primitive, scalar_source, standard, unicode};
+use crate::errors;
+use crate::input::{ScalarTypes, decimal, integer, primitive, scalar_source, standard};
 use crate::target::json;
 use pyo3::prelude::*;
+use pyo3::types::PyTuple;
 use sqlaero_core::bind::{
     Context,
-    value::{TextSink, ValueError},
+    value::{CalendarComponents, TextSink, ValueError},
 };
+use sqlaero_core::protocol::framing::WireError;
+use sqlaero_transcode::number::IntegerBuffer;
 use sqlaero_transcode::value::{Consumer, ScalarRef};
 
 /// Retain the scalar-only probe contract without treating a recognized
@@ -134,7 +138,7 @@ fn write_primitive<D: Consumer<Context = Context, Error = ValueError> + ?Sized>(
             binary(py, bytes, output, context, budget, text_output)
         }
         primitive::Source::Native(value) => emit(output, py, value, context),
-        primitive::Source::Text(value) => unicode::mysql(value, output, context, budget),
+        primitive::Source::Text(value) => text::mysql(value, output, context, budget),
         primitive::Source::WideInteger { value, overflow } => {
             integer::write_wide(value, overflow, output, context, budget, |error| {
                 sink::failure(py, error)
@@ -185,26 +189,76 @@ fn write_extended<D: sink::ParameterSink + ?Sized>(
                 let (header, digits) = (source.header, source.digits);
                 decimal::consume(py, source, output, context, budget, |error| {
                     let error = sink::failure(py, error);
-                    decimal::note(py, &error, header, digits);
+                    if error.is_instance_of::<errors::DataError>(py) {
+                        decimal::attach_preview_note(py, &error, header, digits);
+                    }
                     error
                 })
             })?;
         }
         scalar_source::Source::StructTime(value) => {
-            standard::struct_time(
-                value,
-                types.struct_time_offset_name(py),
-                context,
-                budget,
-                |parts| {
-                    output
-                        .write_calendar_components(parts, context)
-                        .map_err(|error| sink::failure(py, error))
-                },
-            )?;
+            write_struct_time(types, value, output, context, budget)?;
         }
     }
     Ok(true)
+}
+
+#[inline(never)]
+fn write_struct_time(
+    types: &ScalarTypes,
+    value: &Bound<'_, PyTuple>,
+    output: &mut (impl sink::ParameterSink + ?Sized),
+    context: &Context,
+    budget: Option<&dyn Checkpoint>,
+) -> PyResult<()> {
+    let py = value.py();
+    let offset_seconds = standard::read_struct_time_offset(types, value, budget)?;
+    let mut compact: [IntegerBuffer; 6] = std::array::from_fn(|_| IntegerBuffer::new());
+    let mut wide: [Vec<u8>; 6] = std::array::from_fn(|_| Vec::new());
+    let mut parts = [&[][..]; 6];
+    let mut buffers = compact.iter_mut().zip(&mut wide);
+    standard::for_each_calendar_component(value, budget, |index, slot| {
+        let (compact, wide) = buffers.next().ok_or_else(|| {
+            errors::internal_state(py, "struct_time has more than six calendar components")
+        })?;
+        parts[index] = match slot {
+            standard::CalendarSlot::NonNegative(number) => {
+                let digits = compact.format(number).as_bytes();
+                // Stop here before another slot can invoke its integer protocol.
+                if digits.len() > context.limit {
+                    return Err(errors::wire(
+                        py,
+                        WireError::Limit {
+                            required: digits.len(),
+                            limit: context.limit,
+                        },
+                    ));
+                }
+                digits
+            }
+            standard::CalendarSlot::WidePositive { value, overflow } => {
+                integer::write_wide(
+                    value,
+                    overflow,
+                    &mut TextSink::new(wide),
+                    context,
+                    budget,
+                    |error| sink::failure(py, error),
+                )?;
+                wide.as_slice()
+            }
+        };
+        Ok(())
+    })?;
+    output
+        .write_calendar_components(
+            CalendarComponents {
+                parts: &parts,
+                offset_seconds,
+            },
+            context,
+        )
+        .map_err(|error| sink::failure(py, error))
 }
 
 #[inline(never)]

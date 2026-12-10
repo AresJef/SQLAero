@@ -1,7 +1,8 @@
 //! Explicit caller-owned SQL conversion, confined to the Python boundary.
 
+use super::text;
 use crate::control::{self, Checkpoint};
-use crate::{errors, input::unicode};
+use crate::errors;
 use pyo3::class::gc::{PyTraverseError, PyVisit};
 use pyo3::exceptions::{PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
@@ -211,7 +212,7 @@ pub(crate) fn write(
 ) -> PyResult<bool> {
     let py = source.py();
     let mut fragment = Vec::new();
-    unicode::sql(
+    text::sql(
         source,
         &mut fragment,
         &Context {

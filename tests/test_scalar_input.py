@@ -7,6 +7,7 @@ from decimal import Decimal, localcontext
 import re
 import subprocess
 import sys
+from time import struct_time
 from types import FrameType
 from typing import Never
 from zoneinfo import ZoneInfo
@@ -474,3 +475,29 @@ def test_inherited_integer_subclass_uses_the_approved_integer_protocol() -> None
 def test_unsupported_types_are_not_implicitly_converted(value: object) -> None:
     with pytest.raises(TypeError, match="unsupported exact escape type"):
         _sqlaero._encode_scalar(value)
+
+
+@pytest.mark.parametrize("year", [2024, 10**20], ids=["compact", "wide"])
+def test_struct_time_packet_limit_precedes_the_next_index_callback(year: int) -> None:
+    calls: list[str] = []
+
+    class Offset:
+        def __index__(self) -> int:
+            calls.append("offset")
+            return 0
+
+    class Year:
+        def __index__(self) -> int:
+            calls.append("year")
+            return year
+
+    class Month:
+        def __index__(self) -> Never:
+            calls.append("month")
+            raise AssertionError("the limit must stop calendar reads at the year")
+
+    stamp = struct_time((Year(), Month(), 1, 0, 0, 0, 0, 1, 0), {"tm_gmtoff": Offset()})
+    with pytest.raises(OperationalError) as caught:
+        _sqlaero._encode_scalar(stamp, limit=3)
+    assert caught.value.code == 65538
+    assert calls == ["offset", "year"]

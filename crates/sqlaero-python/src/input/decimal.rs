@@ -379,27 +379,30 @@ fn fragments<C: Consumer + ?Sized, const N: usize>(
     }
 }
 
-/// Add bounded original component facts only for an actual target range error.
-pub(crate) fn note(py: Python<'_>, error: &PyErr, header: Header, digits: Digits<'_>) {
-    if error.is_instance_of::<errors::DataError>(py) {
-        let mut preview = [0; 16];
-        if let Ok(n) = digits.preview(header, &mut preview) {
-            errors::note_format(
-                py,
-                error,
-                format_args!(
-                    "failed Decimal components: sign={}, digits={:?}{} ({} digits), exponent={}",
-                    u8::from(header.negative()),
-                    &preview[..n],
-                    if header.digits() > 16 {
-                        " [truncated]"
-                    } else {
-                        ""
-                    },
-                    header.digits(),
-                    header.exponent(),
-                ),
-            );
-        }
+/// Attach a bounded preview of the original components to the error.
+pub(crate) fn attach_preview_note(
+    py: Python<'_>,
+    error: &PyErr,
+    header: Header,
+    digits: Digits<'_>,
+) {
+    let mut preview = [0; 16];
+    if let Ok(n) = digits.preview(header, &mut preview) {
+        errors::note_format(
+            py,
+            error,
+            format_args!(
+                "failed Decimal components: sign={}, digits={:?}{} ({} digits), exponent={}",
+                u8::from(header.negative()),
+                &preview[..n],
+                if header.digits() > 16 {
+                    " [truncated]"
+                } else {
+                    ""
+                },
+                header.digits(),
+                header.exponent(),
+            ),
+        );
     }
 }

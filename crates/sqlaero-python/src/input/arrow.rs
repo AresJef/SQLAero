@@ -1683,11 +1683,8 @@ fn byte_codec_error(
     encoding: &str,
     budget: &dyn Checkpoint,
 ) -> PyErr {
-    let error = match error {
-        CodecError::Encode { offset, point } => CodecError::Encode {
-            offset: start + offset,
-            point,
-        },
+    let (offset, point) = match error {
+        CodecError::Encode { offset, point } => (start + offset, point),
         CodecError::Wire(error) => return errors::wire(py, error),
         error => {
             return errors::client_format(
@@ -1734,12 +1731,17 @@ fn byte_codec_error(
         // validation or Python UTF-8-cache conversion is needed.
         let text = unsafe { std::str::from_utf8_unchecked(&owned) };
         let original = super::unicode::from_utf8(py, text, budget)?;
-        Ok(super::unicode::codec_error(
+        let position = super::unicode::char_position_at_byte(py, text, offset, Some(budget))?;
+        let reason = errors::message(
+            py,
+            format_args!("character U+{point:04X} is not representable in MySQL {encoding}"),
+        )?;
+        Ok(super::unicode::encode_error(
             &original,
-            text,
             encoding,
-            error,
-            Some(budget),
+            position,
+            position + 1,
+            &reason,
         ))
     })();
     match original {

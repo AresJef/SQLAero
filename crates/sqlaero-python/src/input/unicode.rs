@@ -1,19 +1,13 @@
 //! Bounded, base-storage Unicode reading shared by native output targets.
 
-use super::cell::mysql_failure;
+use crate::control::Checkpoint;
 use crate::control::WORK_BYTES;
-use crate::control::check;
 use crate::control::checkpoint;
-use crate::control::{self, Checkpoint};
 use crate::errors;
 use crate::py_util::python_index;
 use pyo3::exceptions::PyUnicodeEncodeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyString, PyStringData, PyStringMethods};
-use sqlaero_core::bind::Context;
-use sqlaero_core::bind::value::ValueError;
-use sqlaero_core::charset::codec::CodecError;
-use sqlaero_core::error::ClientErrorCode;
 use sqlaero_transcode::utf8::{self, EncodeError};
 use sqlaero_transcode::value::{Consumer, ScalarRef};
 
@@ -436,29 +430,61 @@ pub(crate) fn write<C: Consumer + ?Sized>(
             };
             result.map_err(TextFailure::Python)
         },
+        std::convert::identity,
     )
 }
 
-enum TextPart<'a> {
+/// A bounded stream of complete UTF-8 fragments and their source positions.
+pub(crate) enum TextPart<'a> {
     Start,
     Fragment(usize, &'a str),
     End(usize),
 }
 
-enum TextFailure {
+/// A consumer can request validation of the remaining wide source before reporting its error.
+pub(crate) enum TextFailure<E> {
     Python(PyErr),
-    // Only SQL source validation can supersede a codec failure with a real
-    // surrogate from unchecked wide storage.
-    Codec { position: usize, error: CodecError },
+    CheckSurrogateFirst(E),
 }
 
-impl TextFailure {
-    fn into_python(self, source: &Bound<'_, PyString>, encoding: &str) -> PyErr {
-        match self {
-            Self::Python(error) => error,
-            Self::Codec { position, error } => codec_failure(source, encoding, error, position),
-        }
+/// Borrow short text directly or stream long text with complete surrogate-run diagnostics.
+pub(crate) fn read_text<E, S>(
+    source: &Bound<'_, PyString>,
+    state: &mut S,
+    budget: &dyn Checkpoint,
+    encoding_label: &str,
+    on_short: impl FnOnce(&mut S, &str) -> Result<(), E>,
+    mut on_long_part: impl FnMut(&mut S, TextPart<'_>) -> Result<(), TextFailure<E>>,
+    on_error: impl FnMut(E) -> PyErr,
+) -> PyResult<()> {
+    let data = base_storage(source)?;
+    let length = match data {
+        PyStringData::Ucs1(values) => values.len(),
+        PyStringData::Ucs2(values) => values.len(),
+        PyStringData::Ucs4(values) => values.len(),
+    };
+    if length <= CHARACTERS {
+        crate::control::bytes(source.py(), Some(budget), length.saturating_mul(4))?;
+        let text = match data {
+            PyStringData::Ucs1(values) if is_ascii(source) => {
+                // SAFETY: the ASCII flag proves these immutable codepoints
+                // are already the exact UTF-8 byte sequence.
+                unsafe { std::str::from_utf8_unchecked(values) }
+            }
+            _ => borrow_utf8(source, encoding_label)?,
+        };
+        return on_short(state, text).map_err(on_error);
     }
+
+    read_long_text(
+        source,
+        data,
+        Some(budget),
+        encoding_label,
+        true,
+        |part| on_long_part(state, part),
+        on_error,
+    )
 }
 
 fn base_storage<'a>(source: &'a Bound<'_, PyString>) -> PyResult<PyStringData<'a>> {
@@ -477,18 +503,22 @@ fn is_ascii(source: &Bound<'_, PyString>) -> bool {
 }
 
 #[inline(never)]
-fn read_long_text(
+fn read_long_text<E>(
     source: &Bound<'_, PyString>,
     data: PyStringData<'_>,
     budget: Option<&dyn Checkpoint>,
     encoding_label: &str,
     report_surrogate_run: bool,
-    mut consume: impl FnMut(TextPart<'_>) -> Result<(), TextFailure>,
+    mut consume: impl FnMut(TextPart<'_>) -> Result<(), TextFailure<E>>,
+    mut on_error: impl FnMut(E) -> PyErr,
 ) -> PyResult<()> {
     let py = source.py();
-    let python_error = |failure: TextFailure| failure.into_python(source, encoding_label);
+    let mut python_error = |failure| match failure {
+        TextFailure::Python(error) => error,
+        TextFailure::CheckSurrogateFirst(error) => on_error(error),
+    };
     crate::control::checkpoint(py, budget)?;
-    consume(TextPart::Start).map_err(python_error)?;
+    consume(TextPart::Start).map_err(&mut python_error)?;
     let mut buffer = String::new();
     let mut position = 0;
     // Four UTF-8 bytes per source codepoint prove the bounded scratch size.
@@ -515,7 +545,7 @@ fn read_long_text(
                 let result = consume(TextPart::Fragment(position, &buffer));
                 position += values.len();
                 if let Err(failure) = result {
-                    if matches!(failure, TextFailure::Codec { .. }) {
+                    if matches!(failure, TextFailure::CheckSurrogateFirst(_)) {
                         check_surrogate_suffix(
                             source,
                             encoding_label,
@@ -542,7 +572,7 @@ fn read_long_text(
                     utf8::latin1(values, &mut buffer).map_err(|_| errors::memory_error(py))?;
                     &buffer
                 };
-                consume(TextPart::Fragment(position, text)).map_err(python_error)?;
+                consume(TextPart::Fragment(position, text)).map_err(&mut python_error)?;
                 position += values.len();
             }
         }
@@ -550,7 +580,7 @@ fn read_long_text(
         PyStringData::Ucs4(values) => chunks!(values),
     }
     crate::control::checkpoint(py, budget)?;
-    consume(TextPart::End(position)).map_err(python_error)?;
+    consume(TextPart::End(position)).map_err(&mut python_error)?;
     crate::control::checkpoint(py, budget)
 }
 
@@ -593,7 +623,7 @@ fn invalid_scalar(
     })
 }
 
-// After a codec failure, a complete surrogate diagnostic may take precedence.
+// A complete surrogate diagnostic may take precedence over a consumer failure.
 // An interruption ends the scan and leaves the established error in place.
 #[cold]
 fn check_surrogate_suffix<T: Copy + Into<u32>>(
@@ -656,195 +686,6 @@ fn surrogate_error<T: Copy + Into<u32>>(
     ))
 }
 
-/// Encode Python SQL source without quoting, using the same bounded reader as
-/// ordinary values. The request belongs to the caller until encoding succeeds.
-pub(crate) fn sql(
-    source: &Bound<'_, PyString>,
-    output: &mut Vec<u8>,
-    context: &Context,
-    budget: &dyn Checkpoint,
-) -> PyResult<()> {
-    let py = source.py();
-    let encoding = context.codec.name();
-    let mut window = String::new();
-    let mut position = 0;
-    let mut encode = |text: &str, position: usize| {
-        if text.is_empty() {
-            return Ok(());
-        }
-        context
-            .codec
-            .encode(text, output, context.limit)
-            .map_err(|error| TextFailure::Codec {
-                position: position + encode_position(text, &error),
-                error,
-            })
-    };
-    let data = base_storage(source)?;
-    let length = match data {
-        PyStringData::Ucs1(values) => values.len(),
-        PyStringData::Ucs2(values) => values.len(),
-        PyStringData::Ucs4(values) => values.len(),
-    };
-    if length <= CHARACTERS {
-        crate::control::bytes(py, Some(budget), length.saturating_mul(4))?;
-        let text = match data {
-            PyStringData::Ucs1(values) if is_ascii(source) => {
-                // SAFETY: the ASCII flag proves these immutable codepoints
-                // are already the exact UTF-8 byte sequence.
-                unsafe { std::str::from_utf8_unchecked(values) }
-            }
-            _ => borrow_utf8(source, encoding)?,
-        };
-        return encode(text, 0).map_err(|failure| failure.into_python(source, encoding));
-    }
-    read_long_text(source, data, Some(budget), encoding, true, |part| {
-        match part {
-            TextPart::Fragment(_, mut text) => {
-                // Restore the existing codec byte windows so packet-limit
-                // errors retain the same required byte count.
-                while text.len() >= WORK_BYTES - window.len() {
-                    let end = text.floor_char_boundary(WORK_BYTES - window.len());
-                    sqlaero_transcode::buffer::append_text(&mut window, &text[..end], WORK_BYTES)
-                        .map_err(|_| TextFailure::Python(errors::memory_error(py)))?;
-                    encode(&window, position)?;
-                    position += window.chars().count();
-                    window.clear();
-                    text = &text[end..];
-                }
-                sqlaero_transcode::buffer::append_text(&mut window, text, WORK_BYTES)
-                    .map_err(|_| TextFailure::Python(errors::memory_error(py)))
-            }
-            TextPart::End(_) => encode(&window, position),
-            TextPart::Start => Ok(()),
-        }
-    })
-}
-
-/// Encode Python text through the selected MySQL consumer.
-#[inline(never)]
-pub(crate) fn mysql(
-    source: &Bound<'_, PyString>,
-    output: &mut (impl Consumer<Context = Context, Error = ValueError> + ?Sized),
-    context: &Context,
-    budget: Option<&dyn Checkpoint>,
-) -> PyResult<()> {
-    write(
-        source,
-        output,
-        context,
-        budget,
-        context.codec.name(),
-        |error, start, fragment| value_error(source, context, error, start, fragment),
-    )
-}
-
-fn encode_position(text: &str, error: &CodecError) -> usize {
-    match error {
-        CodecError::Encode { offset, .. } => text[..*offset].chars().count(),
-        _ => 0,
-    }
-}
-
-/// Encode unquoted native SQL source into the existing request, without a
-/// command byte or a Python string on the successful path. The caller owns
-/// execution and supplies one unchanged deadline for all initialization units.
-pub(crate) fn sql_utf8(
-    py: Python<'_>,
-    source: &str,
-    request: &mut Vec<u8>,
-    context: &Context,
-    budget: &dyn Checkpoint,
-) -> PyResult<()> {
-    check(py, budget)?;
-    let mut start = 0;
-    while start < source.len() {
-        let mut end = start.saturating_add(WORK_BYTES).min(source.len());
-        while !source.is_char_boundary(end) {
-            end -= 1;
-        }
-        context
-            .codec
-            .encode(&source[start..end], request, context.limit)
-            .map_err(|error| native_codec_error(py, source, context, error, start, Some(budget)))?;
-        check(py, budget)?;
-        start = end;
-    }
-    Ok(())
-}
-
-/// Retain full original character coordinates for native UTF-8 sources. The
-/// exception's source object is allocated only when encoding actually fails.
-fn native_codec_error(
-    py: Python<'_>,
-    source: &str,
-    context: &Context,
-    error: CodecError,
-    base: usize,
-    budget: Option<&dyn Checkpoint>,
-) -> PyErr {
-    let unlimited = control::Control::unlimited();
-    let source_control = budget.unwrap_or(&unlimited);
-    match error {
-        CodecError::Encode { offset, point } => match from_utf8(py, source, source_control) {
-            Ok(original) => codec_error(
-                &original,
-                source,
-                context.codec.name(),
-                CodecError::Encode {
-                    offset: base + offset,
-                    point,
-                },
-                Some(source_control),
-            ),
-            Err(error) => error,
-        },
-        CodecError::Wire(error) => errors::wire(py, error),
-        error => errors::client_format(
-            py,
-            ClientErrorCode::UnsupportedCharset,
-            format_args!("{error}"),
-        ),
-    }
-}
-
-/// Encode native UTF-8 content through the same codec and checked work windows.
-/// A Python string is constructed only if the codec needs its error payload.
-pub(crate) fn text_utf8(
-    py: Python<'_>,
-    source: &str,
-    output: &mut (impl Consumer<Context = Context, Error = ValueError> + ?Sized),
-    context: &Context,
-    budget: Option<&dyn Checkpoint>,
-) -> PyResult<()> {
-    let convert_error = |error: ValueError, start: usize| -> PyErr {
-        match error {
-            ValueError::Encoding(error) => {
-                native_codec_error(py, source, context, error, start, budget)
-            }
-            error => mysql_failure(py, error),
-        }
-    };
-    if source.len() <= WORK_BYTES {
-        control::bytes(py, budget, source.len())?;
-        return output
-            .write(ScalarRef::Text(source), context)
-            .map_err(|error| convert_error(error, 0));
-    }
-    checkpoint(py, budget)?;
-    output
-        .text_start(Some(source.len()), context)
-        .map_err(|error| convert_error(error, 0))?;
-    native_fragments(py, source, budget, |start, text| {
-        output
-            .text_fragment(text, context)
-            .map_err(|error| convert_error(error, start))
-    })?;
-    output
-        .text_end(context)
-        .map_err(|error| convert_error(error, 0))
-}
-
 /// Borrow immutable UTF-8 directly; translate exceptional input off this path.
 #[inline]
 pub(crate) fn borrow_utf8<'a>(
@@ -883,7 +724,8 @@ fn unicode_error(source: &Bound<'_, PyString>, encoding: &str, error: PyErr) -> 
     error
 }
 
-fn encode_error(
+/// Build a Unicode encoding error with positions in the original Python string.
+pub(crate) fn encode_error(
     source: &Bound<'_, PyString>,
     encoding: &str,
     start: usize,
@@ -909,71 +751,21 @@ fn encode_error(
         Err(error) => error,
     }
 }
-pub(crate) fn codec_error(
-    source: &Bound<'_, PyString>,
+
+/// Convert a UTF-8 byte offset to its source character position in bounded work units.
+pub(crate) fn char_position_at_byte(
+    py: Python<'_>,
     text: &str,
-    encoding: &str,
-    error: CodecError,
+    byte_offset: usize,
     budget: Option<&dyn Checkpoint>,
-) -> PyErr {
-    let py = source.py();
+) -> PyResult<usize> {
+    let prefix = text.get(..byte_offset).ok_or_else(|| {
+        errors::internal_state(py, "text codec returned an invalid source byte position")
+    })?;
     let mut position = 0;
-    if let CodecError::Encode { offset, .. } = error {
-        let Some(prefix) = text.get(..offset) else {
-            return errors::internal_state(
-                py,
-                "text codec returned an invalid source byte position",
-            );
-        };
-        if let Err(error) = native_fragments(py, prefix, budget, |_, fragment| {
-            position += fragment.chars().count();
-            Ok(())
-        }) {
-            return error;
-        }
-    }
-    codec_failure(source, encoding, error, position)
-}
-
-/// Preserve scalar-value error policy while translating a fragment offset.
-pub(super) fn value_error(
-    source: &Bound<'_, PyString>,
-    context: &Context,
-    error: ValueError,
-    start: usize,
-    fragment: &str,
-) -> PyErr {
-    match error {
-        ValueError::Encoding(error @ CodecError::Encode { .. }) => {
-            let position = start + encode_position(fragment, &error);
-            codec_failure(source, context.codec.name(), error, position)
-        }
-        error => mysql_failure(source.py(), error),
-    }
-}
-
-fn codec_failure(
-    source: &Bound<'_, PyString>,
-    encoding: &str,
-    error: CodecError,
-    position: usize,
-) -> PyErr {
-    let py = source.py();
-    match error {
-        CodecError::Encode { point, .. } => {
-            match errors::message(
-                py,
-                format_args!("character U+{point:04X} is not representable in MySQL {encoding}"),
-            ) {
-                Ok(reason) => encode_error(source, encoding, position, position + 1, &reason),
-                Err(error) => error,
-            }
-        }
-        CodecError::Wire(error) => errors::wire(py, error),
-        error => errors::client_format(
-            py,
-            ClientErrorCode::UnsupportedCharset,
-            format_args!("{error}"),
-        ),
-    }
+    native_fragments(py, prefix, budget, |_, fragment| {
+        position += fragment.chars().count();
+        Ok(())
+    })?;
+    Ok(position)
 }

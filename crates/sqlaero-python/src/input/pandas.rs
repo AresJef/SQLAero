@@ -1,4 +1,4 @@
-//! Pandas public storage adapters; native values reuse the common SQL writers.
+//! Pandas public storage adapters for native input values.
 
 use crate::control::Checkpoint;
 use crate::errors;
