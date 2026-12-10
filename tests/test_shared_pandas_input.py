@@ -42,6 +42,21 @@ def test_pandas_actual_values_reach_json_without_sql_or_row_materialization(
     assert json.loads(json_dumps(factory())) == expected
 
 
+@pytest.mark.parametrize(("dtype", "present", "sql"), [
+    ("Int64", -9, "-9"),
+    ("UInt64", 2**64 - 1, str(2**64 - 1)),
+    ("Float32", 0.5, "0.5e0"),
+    ("boolean", True, "1"),
+])
+def test_nullable_vector_windows_preserve_missing_values(dtype: str, present: object, sql: str) -> None:
+    values = [present if index % 7 > 1 else None for index in range(1107)]
+    source = pd.Series(values, dtype=dtype).iloc[3:1104]
+    expected = values[3:1104]
+    literal = "(" + ",".join("NULL" if value is None else sql for value in expected) + ")"
+    assert _sqlaero._encode_value(source).to_bytes() == literal.encode()
+    assert json.loads(json_dumps(source, allow_nan=False)) == expected
+
+
 @pytest.mark.parametrize("kind", ["series", "frame", "index", "range", "integer", "string", "numpy", "datetime", "timedelta", "categorical"])
 def test_real_pandas_subclasses_ignore_all_replacement_attribute_access(kind: str) -> None:
     factories: dict[str, Callable[[], Any]] = {

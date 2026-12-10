@@ -19,6 +19,8 @@ use std::ffi::c_void;
 mod data;
 use data::Offsets;
 pub(crate) use data::{ArrayRef, Bytes, Dictionary, Record, Sequence, View};
+mod chunk;
+pub(super) use chunk::{chunk_dtype, write_chunks};
 use std::ptr::{self, NonNull};
 use std::sync::Arc;
 

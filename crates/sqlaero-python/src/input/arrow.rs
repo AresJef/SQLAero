@@ -4,7 +4,7 @@ use crate::input::control::Checkpoint;
 use std::ffi::{c_char, c_int, c_void};
 use std::ptr;
 
-use super::cell::{NativeFailure, ProviderSink, Schema};
+use super::cell::{NativeFailure, ProviderSink, Schema, TextIdentity, TextReference};
 use arrow_array::ffi::FFI_ArrowArray;
 use arrow_array::types::{
     Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
@@ -792,6 +792,49 @@ fn validate_field(
 }
 
 impl Prepared<'_> {
+    pub(crate) fn read_text_label(
+        &mut self,
+        index: usize,
+        identity: TextIdentity,
+        target: &mut dyn ProviderSink,
+        budget: &dyn Checkpoint,
+    ) -> PyResult<bool> {
+        if !matches!(
+            self.field.data_type().scalar(),
+            Some(DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View)
+        ) {
+            return Ok(false);
+        }
+        let py = self.owner.py();
+        target.checkpoint(py, 1)?;
+        let (array, local) = self.storage.current_array(
+            py,
+            index,
+            &self.field,
+            self.shape,
+            &mut self.fast_path,
+            budget,
+        )?;
+        // A chunk's local index is not unique across the full label column.
+        // Only single arrays use the prepared column's stable identity.
+        if matches!(self.shape, Shape::Vector { length } if length == array.len())
+            && target.referenced_text(
+                py,
+                TextReference {
+                    identity: Some(identity),
+                    values: array,
+                    index: local,
+                    channel: 0,
+                },
+                budget,
+            )?
+        {
+            return Ok(true);
+        }
+        consume_scalar(py, array, local, target, budget, &mut self.offsets)?;
+        Ok(true)
+    }
+
     /// Qualified categorical labels need native random access. Retain only
     /// already visited chunk owners, never values, Python rows or SQL bytes.
     /// Ordinary streaming inputs keep their one-current-chunk release policy.
@@ -952,6 +995,14 @@ impl<'py> PreparedSource<'py> for Prepared<'py> {
         consume_schema(self.owner.py(), self.field.data_type(), target)
     }
 
+    fn drain_chunks(
+        &mut self,
+        sink: &mut dyn ProviderSink,
+        budget: &dyn Checkpoint,
+    ) -> PyResult<bool> {
+        self.drain_vector(sink, budget, 1)
+    }
+
     fn child<'a>(
         &'a mut self,
         index: usize,
@@ -1108,6 +1159,49 @@ impl<'py> PreparedSource<'py> for Prepared<'py> {
 
     fn as_source(&mut self) -> &mut dyn PreparedSource<'py> {
         self
+    }
+}
+
+impl Prepared<'_> {
+    pub(crate) fn drain_vector(
+        &mut self,
+        sink: &mut dyn ProviderSink,
+        budget: &dyn Checkpoint,
+        work: usize,
+    ) -> PyResult<bool> {
+        let Shape::Vector { length } = self.shape else {
+            return Ok(false);
+        };
+        if length < 32 || !native::chunk_dtype(self.field.data_type()) {
+            return Ok(false);
+        }
+        let py = self.owner.py();
+        let mut index = 0;
+        while index < length {
+            // Pulling a stream can invoke producer code. Frame that read at
+            // its original position before consuming the captured chunk.
+            sink.with_vector_item(py, index, &mut |sink| {
+                for _ in 1..work {
+                    sink.checkpoint(py, 1)?;
+                }
+                self.read_cell(index, 0, sink, budget)
+            })?;
+            let (array, local) = match &self.storage {
+                Storage::Single(array) => (array, index),
+                Storage::Stream(stream) => {
+                    let array = stream
+                        .current
+                        .as_ref()
+                        .ok_or_else(|| invalid(py, "Arrow stream has no current chunk"))?;
+                    (array, index - stream.start)
+                }
+            };
+            index += 1;
+            let remaining = (length - index).min(array.len() - local - 1);
+            native::write_chunks(py, array, local + 1, index, remaining, sink, work)?;
+            index += remaining;
+        }
+        Ok(true)
     }
 }
 

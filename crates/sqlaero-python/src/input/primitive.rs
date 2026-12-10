@@ -45,7 +45,7 @@ pub(crate) fn read<'a, 'py>(value: &'a Bound<'py, PyAny>) -> PyResult<Option<Sou
         return Ok(Some(Source::Text(value)));
     } else if let Some(value) = borrow_if::<PyFloat>(value) {
         ScalarRef::Float(value.value())
-    } else if let Ok(value) = value.cast::<PyBytes>() {
+    } else if let Some(value) = borrow_if::<PyBytes>(value) {
         ScalarRef::Bytes(value.as_bytes())
     } else {
         return Ok(None);

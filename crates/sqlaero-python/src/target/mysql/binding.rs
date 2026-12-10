@@ -2743,7 +2743,12 @@ impl CellWriter for Visit<'_> {
         output: &mut Vec<u8>,
         budget: &dyn Checkpoint,
     ) -> PyResult<bool> {
-        if !dictionary::Cache::eligible(&reference) {
+        // The existing operation cache bounds each cached token by its
+        // total 16 KiB cap. Near the packet boundary, let the original
+        // codec determine the first failing write and its diagnostic.
+        if self.context.limit.saturating_sub(output.len()) < 16 * 1024
+            || !dictionary::Cache::eligible(&reference)
+        {
             return Ok(false);
         }
         let mut cache = match self.dictionary.take() {

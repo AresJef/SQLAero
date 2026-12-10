@@ -35,9 +35,18 @@ impl ScalarTypes {
         budget: Option<&dyn Checkpoint>,
     ) -> PyResult<Option<i128>> {
         let py = datetime.py();
+        // SAFETY: the attached live datetime owns its immutable tzinfo slot.
+        // Only compare borrowed pointers here, before any Python callback.
+        let zone = unsafe { pyo3::ffi::PyDateTime_DATE_GET_TZINFO(datetime.as_ptr()) };
+        // SAFETY: Py_None returns the interpreter's live singleton.
+        if zone == unsafe { pyo3::ffi::Py_None() } {
+            return Ok(None);
+        }
+        if zone == self.utc.bind(py).as_ptr() {
+            return Ok(Some(0));
+        }
         Ok(match datetime.get_tzinfo() {
             None => None,
-            Some(zone) if zone.is(self.utc.bind(py)) => Some(0),
             Some(zone) => {
                 let offset = control::callback(py, budget, || {
                     if zone.get_type_ptr() == self.fixed_timezone.bind(py).as_type_ptr() {

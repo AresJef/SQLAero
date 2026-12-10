@@ -2,7 +2,7 @@
 
 use crate::errors;
 use crate::input::attribute::{GetSet, receiver_view};
-use crate::input::cell::{ProviderSink, Schema};
+use crate::input::cell::{ProviderSink, Schema, TextIdentity};
 use crate::input::control::{self, Checkpoint};
 use crate::input::sequence::NativeIntegers;
 use crate::input::source::{Child, PreparedSource, Selected, Shape};
@@ -567,6 +567,7 @@ impl SourceTypes {
                             catalog: catalog.clone_ref(py),
                             declared,
                             native: None,
+                            text_identity: None,
                         },
                     )?))
                 }
@@ -683,6 +684,7 @@ impl SourceTypes {
                         catalog: catalog.clone_ref(py),
                         declared,
                         native: None,
+                        text_identity: None,
                     },
                 )?))
             }
@@ -833,6 +835,7 @@ impl<'py> PreparedSource<'py> for PandasSource<'py> {
                 }
             }
             [Column::Numpy(source)] => return source.drain_vector(sink, budget, 2),
+            [Column::Arrow(source)] => return source.drain_vector(sink, budget, 2),
             [Column::Masked(source)] => return source.drain_chunks(sink, budget),
             _ => return Ok(false),
         }
@@ -1213,6 +1216,7 @@ struct Category<'py> {
     catalog: Py<SourceTypes>,
     declared: Option<Schema>,
     native: Option<Box<Column<'py>>>,
+    text_identity: Option<TextIdentity>,
 }
 
 impl<'py> Category<'py> {
@@ -1276,6 +1280,7 @@ impl<'py> Category<'py> {
         }
         if let Column::Arrow(source) = &mut source {
             source.enable_random(budget)?;
+            self.text_identity = TextIdentity::new();
         }
         self.native = Some(crate::input::boxed(py, source)?);
         Ok(())
@@ -1293,10 +1298,17 @@ impl<'py> Category<'py> {
             return target.scalar(py, ScalarRef::Null);
         };
         self.prepare_labels(api, budget)?;
-        self.native
+        let source = self
+            .native
             .as_mut()
-            .ok_or_else(|| invalid(py, "Pandas categorical labels were not prepared"))?
-            .consume(code, target, budget, api)
+            .ok_or_else(|| invalid(py, "Pandas categorical labels were not prepared"))?;
+        if let Some(identity) = self.text_identity
+            && let Column::Arrow(source) = source.as_mut()
+            && source.read_text_label(code, identity, target, budget)?
+        {
+            return Ok(());
+        }
+        source.consume(code, target, budget, api)
     }
 }
 

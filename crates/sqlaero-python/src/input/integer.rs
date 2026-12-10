@@ -2,13 +2,16 @@
 
 use super::control::Checkpoint;
 use crate::errors;
-use pyo3::exceptions::PyOverflowError;
 use pyo3::prelude::*;
 use pyo3::types::PyInt;
 use sqlaero_core::error::ClientErrorCode;
 use sqlaero_transcode::integer::{DecimalDigits, Digits, Error};
 use sqlaero_transcode::value::{Consumer, ScalarRef};
 use std::ffi::c_void;
+use std::mem::MaybeUninit;
+
+#[repr(C, align(8))]
+struct ExportStorage([MaybeUninit<u8>; 48]);
 
 #[repr(C)]
 struct RawView {
@@ -25,8 +28,12 @@ struct RawView {
 
 unsafe extern "C" {
     fn sqlaero_long_as_i64(source: *mut pyo3::ffi::PyObject, overflow: *mut i32) -> i64;
-    fn sqlaero_long_open(value: *mut pyo3::ffi::PyObject, view: *mut RawView) -> i32;
-    fn sqlaero_long_close(handle: *mut c_void);
+    fn sqlaero_long_open(
+        value: *mut pyo3::ffi::PyObject,
+        view: *mut RawView,
+        storage: *mut c_void,
+    ) -> i32;
+    fn sqlaero_long_close(handle: *mut c_void, heap: i32);
 }
 
 #[inline]
@@ -42,6 +49,7 @@ pub(super) fn as_i64_with_overflow(source: &Bound<'_, PyInt>, overflow: &mut i32
 pub(crate) struct Export<'a, 'py> {
     source: &'a Bound<'py, PyInt>,
     raw: RawView,
+    stack: Option<&'a mut ExportStorage>,
 }
 
 pub(crate) enum Value<'a> {
@@ -50,7 +58,7 @@ pub(crate) enum Value<'a> {
 }
 
 enum Coefficient {
-    Compact(u64),
+    Compact(u128),
     Blocks(Vec<u32>),
 }
 
@@ -65,19 +73,7 @@ pub(crate) fn write_wide<C: Consumer + ?Sized>(
     budget: Option<&dyn Checkpoint>,
     failure: impl Fn(C::Error) -> PyErr,
 ) -> PyResult<bool> {
-    if overflow > 0 {
-        match source.extract::<u64>() {
-            Ok(value) => {
-                sink.write(ScalarRef::Unsigned(value), context)
-                    .map_err(failure)?;
-                return Ok(false);
-            }
-            Err(error) if error.is_instance_of::<PyOverflowError>(source.py()) => {}
-            Err(error) => return Err(error),
-        }
-    }
-    write(source, sink, context, budget, failure)?;
-    Ok(true)
+    write_inner(source, overflow > 0, sink, context, budget, failure)
 }
 
 /// Feed the same integer stream to SQL, JSON or a normalized JSON key.
@@ -88,9 +84,21 @@ pub(crate) fn write<C: Consumer + ?Sized>(
     budget: Option<&dyn Checkpoint>,
     failure: impl Fn(C::Error) -> PyErr,
 ) -> PyResult<()> {
+    write_inner(source, false, sink, context, budget, failure).map(|_| ())
+}
+
+fn write_inner<C: Consumer + ?Sized>(
+    source: &Bound<'_, PyInt>,
+    allow_unsigned: bool,
+    sink: &mut C,
+    context: &C::Context,
+    budget: Option<&dyn Checkpoint>,
+    failure: impl Fn(C::Error) -> PyErr,
+) -> PyResult<bool> {
     let py = source.py();
     super::checkpoint(py, budget)?;
-    let owner = Export::new(source)?;
+    let mut storage = ExportStorage([MaybeUninit::uninit(); 48]);
+    let owner = Export::open(source, Some(&mut storage))?;
     let value = owner.value()?;
     let (negative, bit_len) = match value {
         Value::Compact(value) => (
@@ -102,11 +110,28 @@ pub(crate) fn write<C: Consumer + ?Sized>(
             source.bit_len().map_err(|error| self::failure(py, error))?,
         ),
     };
+    let native = match value {
+        Value::Compact(value) => Some(u128::from(value.unsigned_abs())),
+        Value::Digits { source, .. } if bit_len <= 128 => source
+            .unsigned128()
+            .map_err(|error| self::failure(py, error))?,
+        Value::Digits { .. } => None,
+    };
+    if allow_unsigned && let Some(value) = native.and_then(|value| u64::try_from(value).ok()) {
+        sink.write(ScalarRef::Unsigned(value), context)
+            .map_err(failure)?;
+        return Ok(false);
+    }
     sink.integer_start(negative, Some(bit_len), context)
         .map_err(&failure)?;
-    let coefficient = match value {
-        Value::Compact(value) => Coefficient::Compact(value.unsigned_abs()),
-        Value::Digits { source, .. } => {
+    let coefficient = match (value, native) {
+        (Value::Digits { .. }, Some(value)) => {
+            super::checkpoint(py, budget)?;
+            super::checkpoint(py, budget)?;
+            Coefficient::Compact(value)
+        }
+        (Value::Compact(value), _) => Coefficient::Compact(u128::from(value.unsigned_abs())),
+        (Value::Digits { source, .. }, None) => {
             let mut digits =
                 DecimalDigits::new(source).map_err(|error| self::failure(py, error))?;
             while !digits
@@ -128,7 +153,8 @@ pub(crate) fn write<C: Consumer + ?Sized>(
     coefficient.fragments(py, budget, |text| {
         sink.integer_fragment(text, context).map_err(&failure)
     })?;
-    sink.integer_end(context).map_err(failure)
+    sink.integer_end(context).map_err(failure)?;
+    Ok(true)
 }
 
 impl Coefficient {
@@ -160,18 +186,30 @@ impl Coefficient {
 
 impl<'a, 'py> Export<'a, 'py> {
     pub(crate) fn new(source: &'a Bound<'py, PyInt>) -> PyResult<Self> {
-        let mut raw = std::mem::MaybeUninit::uninit();
+        Self::open(source, None)
+    }
+
+    fn open(
+        source: &'a Bound<'py, PyInt>,
+        mut stack: Option<&'a mut ExportStorage>,
+    ) -> PyResult<Self> {
+        let mut raw = MaybeUninit::uninit();
+        let storage = stack
+            .as_deref_mut()
+            .map_or(std::ptr::null_mut(), |storage| {
+                storage.0.as_mut_ptr().cast()
+            });
         // SAFETY: source is an owned actual int or subclass and Python stays
-        // attached. The C shim initializes every RawView field on success and
-        // preserves the actual Python allocation/export exception on failure.
-        let result = unsafe { sqlaero_long_open(source.as_ptr(), raw.as_mut_ptr()) };
+        // attached. The shim checks the storage contract at compile time. Its
+        // borrow keeps that address available until the export is released.
+        let result = unsafe { sqlaero_long_open(source.as_ptr(), raw.as_mut_ptr(), storage) };
         if result < 0 {
             return Err(PyErr::fetch(source.py()));
         }
         // SAFETY: the successful C function initialized exactly our repr(C)
         // metadata; ownership of its export token now belongs to this guard.
         let raw = unsafe { raw.assume_init() };
-        Ok(Self { source, raw })
+        Ok(Self { source, raw, stack })
     }
 
     pub(crate) fn value(&self) -> PyResult<Value<'_>> {
@@ -215,7 +253,7 @@ impl Drop for Export<'_, '_> {
     fn drop(&mut self) {
         // SAFETY: only this attached guard owns handle. The retained source
         // prevents a last-owner destructor while the export token is released.
-        unsafe { sqlaero_long_close(self.raw.handle) };
+        unsafe { sqlaero_long_close(self.raw.handle, i32::from(self.stack.is_none())) };
     }
 }
 

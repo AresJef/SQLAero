@@ -16,6 +16,12 @@ typedef struct {
     uint8_t negative;
 } SqlaeroLongView;
 
+/* Matches Rust's ExportStorage. The stack caller keeps it at a fixed
+ * address from PyLong_Export through PyLong_FreeExport.
+ */
+_Static_assert(sizeof(PyLongExport) <= 48, "integer export storage too small");
+_Static_assert(_Alignof(PyLongExport) <= 8, "integer export storage underaligned");
+
 int64_t sqlaero_long_as_i64(PyObject *source, int *overflow)
 {
 #if defined(PyUnstable_Long_IsCompact) && defined(PyUnstable_Long_CompactValue)
@@ -29,15 +35,9 @@ int64_t sqlaero_long_as_i64(PyObject *source, int *overflow)
     return (int64_t)PyLong_AsLongLongAndOverflow(source, overflow);
 }
 
-int sqlaero_long_open(PyObject *source, SqlaeroLongView *view)
+static int long_export(PyObject *source, SqlaeroLongView *view, PyLongExport *exported)
 {
-    PyLongExport *exported = PyMem_Malloc(sizeof(*exported));
-    if (exported == NULL) {
-        PyErr_NoMemory();
-        return -1;
-    }
     if (PyLong_Export(source, exported) < 0) {
-        PyMem_Free(exported);
         return -1;
     }
     const PyLongLayout *layout = PyLong_GetNativeLayout();
@@ -61,11 +61,30 @@ int sqlaero_long_open(PyObject *source, SqlaeroLongView *view)
     return 0;
 }
 
-void sqlaero_long_close(void *handle)
+int sqlaero_long_open(PyObject *source, SqlaeroLongView *view, void *storage)
+{
+    if (storage != NULL) {
+        return long_export(source, view, storage);
+    }
+    PyLongExport *exported = PyMem_Malloc(sizeof(*exported));
+    if (exported == NULL) {
+        PyErr_NoMemory();
+        return -1;
+    }
+    int result = long_export(source, view, exported);
+    if (result < 0) {
+        PyMem_Free(exported);
+    }
+    return result;
+}
+
+void sqlaero_long_close(void *handle, int heap)
 {
     PyLongExport *exported = handle;
     PyLong_FreeExport(exported);
-    PyMem_Free(exported);
+    if (heap) {
+        PyMem_Free(exported);
+    }
 }
 
 /* Acquire the next live entry before the caller releases its previous entry.

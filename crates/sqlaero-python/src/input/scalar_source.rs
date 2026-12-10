@@ -44,26 +44,28 @@ pub(crate) fn read<'a, 'py>(
     })?;
     let type_ptr = value.get_type_ptr();
     if type_ptr == api.DateTimeType {
-        return Ok(Some(Source::Native(
-            types.read_datetime(value.cast_exact()?, budget)?,
-        )));
+        // SAFETY: the canonical datetime type pointer proves the exact type.
+        let datetime = unsafe { value.cast_unchecked::<PyDateTime>() };
+        return Ok(Some(Source::Native(types.read_datetime(datetime, budget)?)));
     }
     if type_ptr == api.DateType {
-        return Ok(Some(Source::Native(ScalarRef::Date(date(
-            value.cast::<PyDate>()?,
-        )))));
+        // SAFETY: the canonical date type pointer proves the exact type.
+        let date_value = unsafe { value.cast_unchecked::<PyDate>() };
+        return Ok(Some(Source::Native(ScalarRef::Date(date(date_value)))));
     }
     if type_ptr == api.TimeType {
+        // SAFETY: the canonical time type pointer proves the exact type.
+        let time = unsafe { value.cast_unchecked::<PyTime>() };
         return Ok(Some(Source::Native(types.read_time(
-            value.cast()?,
+            time,
             need_local_offset,
             budget,
         )?)));
     }
     if type_ptr == api.DeltaType {
-        return Ok(Some(Source::Native(ScalarRef::Duration(delta(
-            value.cast::<PyDelta>()?,
-        )))));
+        // SAFETY: the canonical timedelta type pointer proves the exact type.
+        let duration = unsafe { value.cast_unchecked::<PyDelta>() };
+        return Ok(Some(Source::Native(ScalarRef::Duration(delta(duration)))));
     }
     if type_ptr == types.decimal_type(py).as_type_ptr() {
         return Ok(Some(Source::Decimal(value)));

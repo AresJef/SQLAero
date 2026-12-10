@@ -19,7 +19,7 @@ use pyo3::exceptions::{PyBufferError, PyIndexError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyString;
 use sqlaero_transcode::temporal::{TimeKind, TimeUnit};
-use sqlaero_transcode::value::{ChunkRef, ScalarRef};
+use sqlaero_transcode::value::{ChunkRef, ScalarRef, Validity};
 
 const RAW_BLOCK_ITEMS: usize = 1024;
 const RAW_BLOCK_BYTES: usize = 8192;
@@ -1691,8 +1691,8 @@ impl NumpySource<'_> {
         Ok(true)
     }
 
-    /// Read mask and payload in order, retaining only copied scalar facts
-    /// across checkpoints and writing each item before acquiring the next.
+    /// Validate mask identity and storage as each bounded window begins,
+    /// then write only facts from the owned mask and payload windows.
     pub(crate) fn drain_masked_vector<'py>(
         &mut self,
         mask: &mut super::MaskReader<'py>,
@@ -1703,14 +1703,18 @@ impl NumpySource<'_> {
         let Shape::Vector { length } = self.shape else {
             return Ok(false);
         };
-        let ArrayKind::Scalar(kind @ (Kind::I64 | Kind::U64 | Kind::F64)) = self.kind else {
+        let ArrayKind::Scalar(kind @ (Kind::I64 | Kind::U64 | Kind::F32 | Kind::F64 | Kind::Bool)) =
+            self.kind
+        else {
             return Ok(false);
         };
         if self.swap || length < RAW_BLOCK_MINIMUM {
             return Ok(false);
         }
         let py = self.owner.py();
-        for index in 0..length {
+        const WINDOW: usize = 128;
+        let mut index = 0;
+        while index < length {
             sink.with_vector_item(py, index, &mut |sink| {
                 sink.checkpoint(py, 1)?;
                 let value = if mask.checked_vector_missing(state, index, budget)? {
@@ -1723,6 +1727,71 @@ impl NumpySource<'_> {
                 };
                 sink.vector_value(py, value)
             })?;
+            index += 1;
+            let Some(block) = &self.raw else {
+                continue;
+            };
+            let mut validity = [false; WINDOW];
+            let mut count = 0;
+            let mut first_missing = None;
+            for (offset, present) in validity.iter_mut().take(length - index).enumerate() {
+                let Some(missing) = mask.copied_missing::<true>(index + offset, 0) else {
+                    break;
+                };
+                if block.item_range(index + offset, self.width).is_none() {
+                    break;
+                }
+                // The core has no nullable bool variant. Native bool and null
+                // runs retain their original type through the two lanes.
+                if matches!(kind, Kind::Bool) && *first_missing.get_or_insert(missing) != missing {
+                    break;
+                }
+                *present = !missing;
+                count += 1;
+            }
+            if count == 0 {
+                continue;
+            }
+            let Some(start) = block.item_range(index, self.width).map(|range| range.start) else {
+                continue;
+            };
+            let bytes = &block.bytes[start..start + count * self.width];
+            let valid = Validity::Bools(&validity[..count]);
+            macro_rules! masked {
+                ($decode:expr, $chunk:ident) => {{
+                    let (words, _) = bytes.as_chunks();
+                    let mut values = [Default::default(); WINDOW];
+                    for ((value, word), present) in values.iter_mut().zip(words).zip(validity) {
+                        if present {
+                            *value = $decode(*word);
+                        }
+                    }
+                    let chunk = ChunkRef::$chunk(&values[..count], valid)
+                        .ok_or_else(|| self.changed_layout())?;
+                    sink.write_chunk(py, index, chunk, 2)?;
+                }};
+            }
+            match kind {
+                Kind::I64 => masked!(i64::from_ne_bytes, masked_i64),
+                Kind::U64 => masked!(u64::from_ne_bytes, masked_u64),
+                Kind::F32 => masked!(|word| f64::from(f32::from_ne_bytes(word)), masked_f64),
+                Kind::F64 => masked!(f64::from_ne_bytes, masked_f64),
+                Kind::Bool if validity[0] => {
+                    let mut values = [false; WINDOW];
+                    for (value, &byte) in values.iter_mut().zip(bytes) {
+                        *value = byte != 0;
+                    }
+                    sink.write_chunk(py, index, ChunkRef::Bool(&values[..count]), 2)?;
+                }
+                Kind::Bool => {
+                    let values = [0; WINDOW];
+                    let chunk = ChunkRef::masked_i64(&values[..count], valid)
+                        .ok_or_else(|| self.changed_layout())?;
+                    sink.write_chunk(py, index, chunk, 1)?;
+                }
+                _ => return Err(self.changed_layout()),
+            }
+            index += count;
         }
         Ok(true)
     }

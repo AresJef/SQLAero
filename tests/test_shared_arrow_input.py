@@ -59,6 +59,20 @@ def test_boolean_native_offsets_and_null_data_bits() -> None:
     assert json_dumps(value) == b"[true,null,false]"
 
 
+@pytest.mark.parametrize("kind", [pa.int64, pa.uint64, pa.float32, pa.bool_])
+def test_native_chunks_keep_sliced_validity_and_chunk_order(kind: Callable[[], Any]) -> None:
+    dtype = kind()
+    present = True if pa.types.is_boolean(dtype) else 7
+    values = [None if index % 7 in (1, 3) else present for index in range(630)]
+    array = pa.array(values, type=dtype)
+    source = pa.chunked_array([array[3:268], array[:0], array[273:603]])
+    expected = values[3:268] + values[273:603]
+    sql = "1" if present is True else "7.0e0" if pa.types.is_floating(dtype) else "7"
+    literal = "(" + ",".join("NULL" if value is None else sql for value in expected) + ")"
+    assert _sqlaero._encode_value(source).to_bytes() == literal.encode()
+    assert json.loads(json_dumps(source, allow_nan=False)) == expected
+
+
 def test_default_arrow_string_pandas_column_uses_shared_reader() -> None:
     pd = pytest.importorskip("pandas")
     value = pd.DataFrame({"id": [7, 8], "name": ["ab", "cd"]})

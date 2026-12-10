@@ -408,6 +408,17 @@ impl<'py> PreparedSource<'py> for Prepared<'py> {
         }
     }
 
+    fn drain_chunks(
+        &mut self,
+        sink: &mut dyn ProviderSink,
+        budget: &dyn Checkpoint,
+    ) -> PyResult<bool> {
+        match &mut self.storage {
+            Storage::Native(source) => source.drain_vector(sink, budget, 2),
+            _ => Ok(false),
+        }
+    }
+
     fn child<'a>(&'a mut self, index: usize, budget: &dyn Checkpoint) -> PyResult<Child<'a, 'py>> {
         if matches!(self.storage, Storage::Columns(_)) {
             let shape = self.child_shape(index)?;
