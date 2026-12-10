@@ -3,7 +3,6 @@
 use sqlaero_core::bind::{Context, value::TextSink};
 use sqlaero_core::charset::{codec::Codec, resolve};
 use sqlaero_core::protocol::prepared::Parameters;
-use sqlaero_transcode::structure::DictionaryId;
 use sqlaero_transcode::value::{ChunkRef, Consumer, ScalarRef, Validity};
 
 fn context(limit: usize) -> Context {
@@ -70,26 +69,6 @@ fn vector_chunks_keep_chunk_separators_and_refuse_an_insufficient_bound() {
     ));
     output.push(b')');
     assert_eq!(output, b"(2,-1,NULL,-0.0e0)");
-}
-
-#[test]
-fn dictionary_reuses_only_matching_context_and_checks_current_limit() {
-    let mut output = Vec::new();
-    let mut sink = TextSink::new(&mut output);
-    let dict = DictionaryId::new().unwrap();
-    let ctx = context(256);
-    assert!(!sink.write_dict_cached(dict, 3, &ctx).unwrap());
-    sink.write_dict_text(dict, 3, "a'b", &ctx).unwrap();
-    assert!(sink.write_dict_cached(dict, 3, &ctx).unwrap());
-    assert!(!sink.write_dict_cached(dict, 3, &context(10)).unwrap());
-    let quote = Context {
-        no_backslash_escapes: true,
-        ..ctx
-    };
-    assert!(!sink.write_dict_cached(dict, 3, &quote).unwrap());
-    sink.write_dict_text(dict, 3, "a'b", &quote).unwrap();
-    assert!(sink.write_dict_cached(dict, 3, &quote).unwrap());
-    assert_eq!(output, b"'a\\'b''a\\'b''a''b''a''b'");
 }
 
 #[test]

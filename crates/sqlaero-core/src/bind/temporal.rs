@@ -5,25 +5,12 @@ use super::{
     writer,
 };
 use sqlaero_transcode::stack::{StackBuf, StackError};
-pub use sqlaero_transcode::temporal::{TimeKind, TimeUnit};
-use sqlaero_transcode::temporal::{fixed_calendar, fixed_clock};
+use sqlaero_transcode::temporal::{
+    TimeKind, TimeUnit, Value as Temporal, fixed_clock, month_days, wide_date,
+};
 
 fn range() -> ScalarError {
     ScalarError::Range("temporal ticks or unit multiplier exceed the native exact range")
-}
-
-fn date(stamp: &mut StackBuf<128>, year: i128, month: u8, day: u8) -> Result<(), StackError> {
-    if let Some(text) = fixed_calendar(year, month, day) {
-        return stamp.push_bytes(&text);
-    }
-    if year < 0 {
-        stamp.push_bytes(b"-")?;
-    }
-    stamp.push_padded_uint(year.unsigned_abs(), 4)?;
-    stamp.push_bytes(b"-")?;
-    stamp.push_padded_uint(month, 2)?;
-    stamp.push_bytes(b"-")?;
-    stamp.push_padded_uint(day, 2)
 }
 
 /// Callers supply a nonnegative, already decomposed second count.
@@ -46,8 +33,6 @@ fn clock(stamp: &mut StackBuf<128>, second: u128, micros: u32) -> Result<(), Sta
     }
     Ok(())
 }
-
-pub use sqlaero_transcode::temporal::Value as Temporal;
 
 /// The MySQL target's exact rendering operations on neutral temporal facts.
 pub trait MysqlTemporal {
@@ -280,7 +265,9 @@ pub(crate) fn stamp(value: Temporal, quoted: bool) -> Result<StackBuf<128>, Scal
         stamp.push_bytes(b"'").map_err(bound)?;
     }
     match value {
-        Temporal::Date { year, month, day } => date(&mut stamp, year, month, day).map_err(bound)?,
+        Temporal::Date { year, month, day } => {
+            wide_date(&mut stamp, year, month, day).map_err(bound)?
+        }
         Temporal::Datetime {
             year,
             month,
@@ -288,7 +275,7 @@ pub(crate) fn stamp(value: Temporal, quoted: bool) -> Result<StackBuf<128>, Scal
             second,
             nanosecond,
         } => {
-            date(&mut stamp, year, month, day).map_err(bound)?;
+            wide_date(&mut stamp, year, month, day).map_err(bound)?;
             stamp.push_bytes(b" ").map_err(bound)?;
             clock(&mut stamp, u128::from(second), nanosecond / 1000).map_err(bound)?;
         }
@@ -465,13 +452,14 @@ pub fn components_utc(parts: [&[u8]; 6], offset: i32) -> Result<Temporal, Scalar
     })
 }
 
-fn month_days(year: i128, month: u8) -> u8 {
-    match month {
-        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        _ => 31,
-    }
+/// Checked byte width of the ASCII components before any buffer write.
+pub(crate) fn components_width(parts: [&[u8]; 6], quoted: bool) -> Option<usize> {
+    parts
+        .iter()
+        .enumerate()
+        .try_fold(5 + 2 * usize::from(quoted), |size, (index, value)| {
+            size.checked_add(value.len().max(if index == 0 { 4 } else { 2 }))
+        })
 }
 
 fn components(
@@ -488,13 +476,7 @@ fn components(
             "calendar components must contain nonnegative integer digits",
         ));
     }
-    let size = parts.iter().enumerate().try_fold(
-        5 + 2 * usize::from(quoted),
-        |size, (index, value)| {
-            size.checked_add(value.len().max(if index == 0 { 4 } else { 2 }))
-                .ok_or_else(range)
-        },
-    )?;
+    let size = components_width(parts, quoted).ok_or_else(range)?;
     writer::reserve(output, size, limit)?;
     if quoted {
         output.push(b'\'');

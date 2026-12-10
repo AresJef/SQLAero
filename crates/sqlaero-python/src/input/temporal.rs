@@ -6,7 +6,7 @@ use pyo3::prelude::*;
 use pyo3::types::{
     PyDateAccess, PyDateTime, PyDelta, PyDeltaAccess, PyTime, PyTimeAccess, PyTzInfoAccess,
 };
-use sqlaero_core::bind::scalar::{Clock, Date};
+use sqlaero_transcode::temporal::{Clock, Date};
 use sqlaero_transcode::value::ScalarRef;
 
 impl ScalarTypes {

@@ -1,9 +1,9 @@
 //! Native COM_STMT request encoding and prepare-response validation.
 
-use crate::bind::temporal::Temporal;
-use crate::bind::value::ValueError;
+use crate::bind::value::{CalendarComponents, ValueError, mysql_components};
 use crate::bind::{Context, scalar, temporal, writer};
 use crate::protocol::framing::{MAX_MESSAGE_PAYLOAD, WireError};
+use sqlaero_transcode::temporal::{Value as Temporal, month_days};
 use sqlaero_transcode::value::{Consumer, ScalarRef};
 
 /// One current EXECUTE payload, written directly from native adapted values.
@@ -447,85 +447,90 @@ impl Parameters {
                 multiplier,
             } => self.temporal(temporal::decompose_clock(value, unit, multiplier)?)?,
             ScalarRef::DateDays(value) => self.temporal(temporal::decompose_date(value)?)?,
-            ScalarRef::CalendarComponents {
-                parts,
-                offset_seconds,
-            } => {
-                if let Some(value) =
-                    crate::bind::value::mysql_components(*parts, offset_seconds, context)?
-                {
-                    self.temporal(value)?
-                } else {
-                    let mut values = [0_u32; 6];
-                    let native = parts.iter().zip(&mut values).all(|(part, target)| {
-                        if part.is_empty() {
-                            return false;
-                        }
-                        let Some(value) = part.iter().try_fold(0_u32, |value, digit| {
-                            if !digit.is_ascii_digit() {
-                                return None;
-                            }
-                            value.checked_mul(10)?.checked_add(u32::from(digit - b'0'))
-                        }) else {
-                            return false;
-                        };
-                        *target = value;
-                        true
-                    });
-                    if native
-                        && normal_date(
-                            i128::from(values[0]),
-                            values[1].min(255) as u8,
-                            values[2].min(255) as u8,
-                        )
-                        && values[1] <= 12
-                        && values[2] <= 31
-                        && values[3] < 24
-                        && values[4] < 60
-                        && values[5] < 60
-                    {
-                        self.temporal(Temporal::Datetime {
-                            year: i128::from(values[0]),
-                            month: values[1] as u8,
-                            day: values[2] as u8,
-                            second: values[3] * 3600 + values[4] * 60 + values[5],
-                            nanosecond: 0,
-                        })?
-                    } else {
-                        let length = parts.iter().enumerate().try_fold(
-                            5_usize,
-                            |length, (index, part)| {
-                                length
-                                    .checked_add(part.len().max(if index == 0 { 4 } else { 2 }))
-                                    .ok_or(WireError::Limit {
-                                        required: usize::MAX,
-                                        limit: self.limit,
-                                    })
-                            },
-                        )?;
-                        let (prefix, width) = length_prefix(length);
-                        self.append(&prefix[..width])?;
-                        temporal::write_components_text(&mut self.output, *parts, self.limit)?;
-                        253
-                    }
+        };
+        Ok((kind, false))
+    }
+    /// Encode one MySQL calendar parameter, preserving the character fallback.
+    ///
+    /// # Errors
+    /// Returns the current parameter state, calendar policy or buffer failure.
+    pub fn write_calendar_components(
+        &mut self,
+        components: CalendarComponents<'_>,
+        context: &Context,
+    ) -> Result<(), ValueError> {
+        self.write_encoded(|parameters| parameters.encode_calendar_components(components, context))
+    }
+
+    fn encode_calendar_components(
+        &mut self,
+        components: CalendarComponents<'_>,
+        context: &Context,
+    ) -> Result<(u8, bool), ValueError> {
+        let parts = components.parts;
+        let kind = if let Some(value) = mysql_components(components, context)? {
+            self.temporal(value)?
+        } else {
+            let mut values = [0_u32; 6];
+            let native = parts.iter().zip(&mut values).all(|(part, target)| {
+                if part.is_empty() {
+                    return false;
                 }
+                let Some(value) = part.iter().try_fold(0_u32, |value, digit| {
+                    if !digit.is_ascii_digit() {
+                        return None;
+                    }
+                    value.checked_mul(10)?.checked_add(u32::from(digit - b'0'))
+                }) else {
+                    return false;
+                };
+                *target = value;
+                true
+            });
+            if native
+                && normal_date(
+                    i128::from(values[0]),
+                    values[1].min(255) as u8,
+                    values[2].min(255) as u8,
+                )
+                && values[1] <= 12
+                && values[2] <= 31
+                && values[3] < 24
+                && values[4] < 60
+                && values[5] < 60
+            {
+                self.temporal(Temporal::Datetime {
+                    year: i128::from(values[0]),
+                    month: values[1] as u8,
+                    day: values[2] as u8,
+                    second: values[3] * 3600 + values[4] * 60 + values[5],
+                    nanosecond: 0,
+                })?
+            } else {
+                let length = temporal::components_width(*parts, false).ok_or(WireError::Limit {
+                    required: usize::MAX,
+                    limit: self.limit,
+                })?;
+                let (prefix, width) = length_prefix(length);
+                self.append(&prefix[..width])?;
+                temporal::write_components_text(&mut self.output, *parts, self.limit)?;
+                253
             }
         };
         Ok((kind, false))
     }
-}
 
-impl Consumer for Parameters {
-    type Context = Context;
-    type Error = ValueError;
-
-    fn write(&mut self, value: ScalarRef<'_>, context: &Context) -> Result<(), ValueError> {
+    #[inline]
+    fn write_encoded(
+        &mut self,
+        encode: impl FnOnce(&mut Self) -> Result<(u8, bool), ValueError>,
+    ) -> Result<(), ValueError> {
         if let Err(error) = self.ready() {
             self.failed = true;
             return Err(error);
         }
         let start = self.output.len();
-        match self.encode(value, context) {
+        match encode(self) {
             Ok((kind, unsigned)) => {
                 self.complete(kind, unsigned);
                 Ok(())
@@ -537,6 +542,15 @@ impl Consumer for Parameters {
                 Err(error)
             }
         }
+    }
+}
+
+impl Consumer for Parameters {
+    type Context = Context;
+    type Error = ValueError;
+
+    fn write(&mut self, value: ScalarRef<'_>, context: &Context) -> Result<(), ValueError> {
+        self.write_encoded(|parameters| parameters.encode(value, context))
     }
 
     fn integer_start(
@@ -736,7 +750,7 @@ fn normal_date(year: i128, month: u8, day: u8) -> bool {
     (1000..=9999).contains(&year)
         && (1..=12).contains(&month)
         && day != 0
-        && day <= scalar::month_days(year as i32, month)
+        && day <= month_days(year, month)
 }
 
 fn length_prefix(length: usize) -> ([u8; 9], usize) {
@@ -763,8 +777,8 @@ fn length_prefix(length: usize) -> ([u8; 9], usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bind::scalar::{Clock, Date};
     use crate::charset::codec::Codec;
+    use sqlaero_transcode::temporal::{Clock, Date, TimeKind, TimeUnit};
 
     fn context() -> Context {
         Context {
@@ -1061,16 +1075,16 @@ mod tests {
             .write(
                 ScalarRef::Ticks {
                     value: 1,
-                    unit: temporal::TimeUnit::Nanosecond,
+                    unit: TimeUnit::Nanosecond,
                     multiplier: 1,
-                    kind: temporal::TimeKind::DateTime,
+                    kind: TimeKind::DateTime,
                 },
                 &context(),
             )
             .unwrap();
         writer
-            .write(
-                ScalarRef::CalendarComponents {
+            .write_calendar_components(
+                CalendarComponents {
                     parts: &[b"2026", b"13", b"32", b"24", b"60", b"61"],
                     offset_seconds: None,
                 },

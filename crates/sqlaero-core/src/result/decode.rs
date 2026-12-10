@@ -1,7 +1,7 @@
 //! Native field parsing; final Python objects belong to the output boundary.
 
-use crate::bind::scalar::{Clock, Date, month_days};
 use crate::charset::output::OutputCodec;
+use sqlaero_transcode::temporal::{Clock, Date, month_days};
 
 /// One prepared native action for a non-NULL field.
 #[derive(Debug, Clone, Copy)]
@@ -417,7 +417,7 @@ pub fn date_components(year: i32, month: u8, day: u8) -> Result<Date, ContentErr
     if !(1..=9999).contains(&year)
         || !(1..=12).contains(&month)
         || day == 0
-        || day > month_days(year, month)
+        || day > month_days(i128::from(year), month)
     {
         return Err(error);
     }

@@ -5,7 +5,7 @@ use crate::protocol::framing::WireError;
 use sqlaero_transcode::decimal::{Digits, Render};
 use sqlaero_transcode::number;
 use sqlaero_transcode::stack::StackBuf;
-use sqlaero_transcode::temporal::{fixed_calendar, fixed_clock};
+use sqlaero_transcode::temporal::{Clock, Date, fixed_calendar, fixed_clock, month_days};
 
 /// Necessary bit bound before formatting a signed value with at most 65 digits.
 /// Values at this bit width still undergo the exact decimal-length check.
@@ -171,23 +171,11 @@ pub fn decimal_layout(
     Layout::new(header, Notation::Plain).map_err(ScalarError::Range)
 }
 
-/// Format-neutral calendar and native-resolution clock facts.
-pub use sqlaero_transcode::temporal::{Clock, Date};
-
 const DAY_MICROS: i128 = 86_400_000_000;
-
-pub(crate) fn month_days(year: i32, month: u8) -> u8 {
-    match month {
-        4 | 6 | 9 | 11 => 30,
-        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
-        2 => 28,
-        _ => 31,
-    }
-}
 
 fn shift_one(date: &mut Date, forward: bool) {
     if forward {
-        if date.day < month_days(date.year, date.month) {
+        if date.day < month_days(i128::from(date.year), date.month) {
             date.day += 1;
         } else {
             date.day = 1;
@@ -207,7 +195,7 @@ fn shift_one(date: &mut Date, forward: bool) {
         } else {
             date.month -= 1;
         }
-        date.day = month_days(date.year, date.month);
+        date.day = month_days(i128::from(date.year), date.month);
     }
 }
 

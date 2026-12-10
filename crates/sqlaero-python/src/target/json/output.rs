@@ -3,7 +3,7 @@
 //! No Python protocol or signal handler runs while borrowed native facts are
 //! being written. The existing source driver retains all original work checks.
 
-use crate::input::cell::{NativeFailure, TextIdentity};
+use crate::input::cell::NativeFailure;
 use sqlaero_core::bind::Context;
 use sqlaero_core::bind::value::{TextSink, ValueError};
 use sqlaero_core::json::{DirectKey, Error, Options, Writer};
@@ -31,7 +31,6 @@ pub(super) struct Output<
 > {
     writer: Writer,
     stream: Option<Stream<'a, D>>,
-    dictionaries: Vec<(TextIdentity, DictionaryId)>,
     pub(super) label: Option<(DictionaryId, usize)>,
 }
 
@@ -48,7 +47,6 @@ impl<'a, D: Consumer<Context = Context, Error = ValueError> + ?Sized> Output<'a,
         Self {
             writer: Writer::new(),
             stream: None,
-            dictionaries: Vec::new(),
             label: None,
         }
     }
@@ -57,7 +55,6 @@ impl<'a, D: Consumer<Context = Context, Error = ValueError> + ?Sized> Output<'a,
         Self {
             writer: Writer::new(),
             stream: Some(Stream { output, context }),
-            dictionaries: Vec::new(),
             label: None,
         }
     }
@@ -115,22 +112,6 @@ impl<'a, D: Consumer<Context = Context, Error = ValueError> + ?Sized> Output<'a,
     ) -> Result<(), (usize, Error)> {
         debug_assert!(self.is_buffered());
         self.writer.write_chunk_window(chunk, window, options)
-    }
-
-    pub(super) fn dictionary(&mut self, identity: TextIdentity) -> Option<DictionaryId> {
-        if let Some((_, id)) = self
-            .dictionaries
-            .iter()
-            .find(|(source, _)| *source == identity)
-        {
-            return Some(*id);
-        }
-        if self.dictionaries.len() == 8 || self.dictionaries.try_reserve(1).is_err() {
-            return None;
-        }
-        let id = DictionaryId::new()?;
-        self.dictionaries.push((identity, id));
-        Some(id)
     }
 }
 

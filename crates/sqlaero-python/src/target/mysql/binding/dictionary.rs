@@ -6,15 +6,16 @@ use super::super::cell::{CellWriter, Mysql};
 use crate::control::Checkpoint;
 use crate::errors;
 use crate::input::arrow::consume_text_reference;
-use crate::input::cell::{TextIdentity, TextReference};
+use crate::input::cell::TextReference;
 use pyo3::prelude::*;
 use sqlaero_core::bind::{Context, writer};
+use sqlaero_transcode::structure::DictionaryId;
 
 const DOMAINS: usize = 8;
 const LABELS: usize = 64;
 const BYTES: usize = 16 * 1024;
 struct Labels {
-    identity: TextIdentity,
+    identity: DictionaryId,
     encoded: Vec<Option<Vec<u8>>>,
     bytes: usize,
 }

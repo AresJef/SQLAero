@@ -1,7 +1,6 @@
 //! Real prepared commands on the task's isolated MySQL fixtures.
 
 use sqlaero_core::bind::Context;
-use sqlaero_core::bind::scalar::{Clock, Date};
 use sqlaero_core::charset::{self, codec::Codec};
 use sqlaero_core::memory::Pool;
 use sqlaero_core::protocol::prepared::{Close, Parameters, Prepare, Statement};
@@ -16,6 +15,7 @@ use sqlaero_core::session::query::{Query, QueryError};
 use sqlaero_core::transport::channel::Step;
 use sqlaero_core::transport::deadline::{IoBudget, TimeoutKind};
 use sqlaero_core::transport::{compression, tls};
+use sqlaero_transcode::temporal::{Clock, Date};
 use sqlaero_transcode::value::{Consumer, ScalarRef};
 use std::path::PathBuf;
 use std::time::Duration;

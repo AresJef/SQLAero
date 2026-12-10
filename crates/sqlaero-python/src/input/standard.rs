@@ -6,10 +6,9 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyInt, PyString, PyTuple};
 use sqlaero_core::bind::Context;
-use sqlaero_core::bind::value::TextSink;
+use sqlaero_core::bind::value::{CalendarComponents, TextSink};
 use sqlaero_core::protocol::framing::WireError;
 use sqlaero_transcode::number::IntegerBuffer;
-use sqlaero_transcode::value::ScalarRef;
 use std::borrow::Cow;
 
 pub(crate) const STRUCT_FIELDS: [&str; 11] = [
@@ -85,7 +84,7 @@ pub(crate) fn struct_time(
     offset_name: &Bound<'_, PyString>,
     context: &Context,
     budget: Option<&dyn Checkpoint>,
-    consume: impl FnOnce(ScalarRef<'_>) -> PyResult<()>,
+    consume: impl FnOnce(CalendarComponents<'_>) -> PyResult<()>,
 ) -> PyResult<()> {
     let py = value.py();
     let offset = value.as_any().getattr(offset_name)?;
@@ -162,7 +161,7 @@ pub(crate) fn struct_time(
             compact_digits!(compact, number)
         };
     }
-    consume(ScalarRef::CalendarComponents {
+    consume(CalendarComponents {
         parts: &parts,
         offset_seconds,
     })

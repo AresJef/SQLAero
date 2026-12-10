@@ -3,7 +3,7 @@
 use crate::control::{self, Checkpoint};
 use crate::errors;
 use crate::input::attribute::{GetSet, receiver_view};
-use crate::input::cell::{ChunkWork, ProviderSink, Schema, TextIdentity, VectorDiagnostic};
+use crate::input::cell::{ChunkWork, ProviderSink, Schema, VectorDiagnostic};
 use crate::input::sequence::NativeIntegers;
 use crate::input::source::{Child, PreparedSource, Selected, Shape};
 use crate::input::{
@@ -13,6 +13,7 @@ use crate::input::{
 use pyo3::exceptions::{PyIndexError, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyIterator, PyModule, PyTuple, PyType};
+use sqlaero_transcode::structure::DictionaryId;
 use sqlaero_transcode::temporal::TimeUnit;
 use sqlaero_transcode::value::{ChunkRef, ScalarRef};
 use std::ffi::CStr;
@@ -1222,7 +1223,7 @@ struct Category<'py> {
     catalog: Py<SourceTypes>,
     declared: Option<Schema>,
     native: Option<Box<Column<'py>>>,
-    text_identity: Option<TextIdentity>,
+    text_identity: Option<DictionaryId>,
 }
 
 impl<'py> Category<'py> {
@@ -1286,7 +1287,7 @@ impl<'py> Category<'py> {
         }
         if let Column::Arrow(source) = &mut source {
             source.enable_random(budget)?;
-            self.text_identity = TextIdentity::new();
+            self.text_identity = DictionaryId::new();
         }
         self.native = Some(crate::py_util::boxed(py, source)?);
         Ok(())

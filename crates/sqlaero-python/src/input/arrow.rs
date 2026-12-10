@@ -4,7 +4,7 @@ use crate::control::Checkpoint;
 use std::ffi::{c_char, c_int, c_void};
 use std::ptr;
 
-use super::cell::{NativeFailure, ProviderSink, Schema, TextIdentity, TextReference};
+use super::cell::{NativeFailure, ProviderSink, Schema, TextReference};
 use arrow_array::ffi::FFI_ArrowArray;
 use arrow_array::types::{
     Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
@@ -27,6 +27,7 @@ use sqlaero_core::bind::value::ValueError;
 use sqlaero_core::charset::codec::CodecError;
 use sqlaero_core::error::ClientErrorCode;
 use sqlaero_transcode::decimal::Coefficient;
+use sqlaero_transcode::structure::DictionaryId;
 use sqlaero_transcode::value::ScalarRef;
 
 use super::source::{PreparedSource, Shape};
@@ -796,7 +797,7 @@ impl Prepared<'_> {
     pub(crate) fn read_text_label(
         &mut self,
         index: usize,
-        identity: TextIdentity,
+        identity: DictionaryId,
         target: &mut dyn ProviderSink,
         budget: &dyn Checkpoint,
     ) -> PyResult<bool> {

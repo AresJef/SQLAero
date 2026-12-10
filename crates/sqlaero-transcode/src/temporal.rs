@@ -1,5 +1,7 @@
 //! Original temporal metadata, without format-specific precision or timezone policy.
 
+use crate::stack::{StackBuf, StackError};
+
 /// Native calendar fields from a microsecond-resolution source.
 /// This fact does not impose a target's permitted calendar range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -343,6 +345,44 @@ pub fn decompose_clock(ticks: i64, unit: TimeUnit, multiplier: u64) -> Result<Va
 pub fn decompose_date(days: i64) -> Result<Value, Error> {
     let (year, month, day) = civil(i128::from(days))?;
     Ok(Value::Date { year, month, day })
+}
+
+/// Return the nominal day count for a proleptic Gregorian month.
+/// Unrecognized month numbers keep the default count of 31 days. Callers
+/// enforce the month and day ranges, including any special handling of zero.
+#[inline]
+pub fn month_days(year: i128, month: u8) -> u8 {
+    match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// Append a Gregorian date with at least four year digits and two digits
+/// each for the month and day. A negative year has a leading minus sign.
+///
+/// # Errors
+/// Returns a stack capacity failure if the spelling does not fit.
+#[inline]
+pub fn wide_date<const N: usize>(
+    stamp: &mut StackBuf<N>,
+    year: i128,
+    month: u8,
+    day: u8,
+) -> Result<(), StackError> {
+    if let Some(text) = fixed_calendar(year, month, day) {
+        return stamp.push_bytes(&text);
+    }
+    if year < 0 {
+        stamp.push_bytes(b"-")?;
+    }
+    stamp.push_padded_uint(year.unsigned_abs(), 4)?;
+    stamp.push_bytes(b"-")?;
+    stamp.push_padded_uint(month, 2)?;
+    stamp.push_bytes(b"-")?;
+    stamp.push_padded_uint(day, 2)
 }
 
 /// The caller has established that the value fits in two decimal digits.

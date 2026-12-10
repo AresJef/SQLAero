@@ -92,14 +92,6 @@ pub enum ScalarRef<'a> {
     },
     /// Signed Gregorian day count relative to the Unix epoch.
     DateDays(i64),
-    /// Six nonnegative calendar components as exact base-ten ASCII digits.
-    /// These are numeric facts, not SQL literals or prevalidated calendar fields.
-    CalendarComponents {
-        /// Original calendar components, not a normalized target timestamp.
-        parts: &'a [&'a [u8]; 6],
-        /// Actual explicit UTC offset in seconds; None is not equivalent to 0.
-        offset_seconds: Option<i32>,
-    },
 }
 
 /// Borrowed source validity, where a true value or set bit marks a present value.

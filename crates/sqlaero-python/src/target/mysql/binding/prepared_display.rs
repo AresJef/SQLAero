@@ -4,7 +4,7 @@ use super::super::sink::ParameterSink;
 use sqlaero_core::bind::{
     Context,
     template::{SpliceBoundary, Template},
-    value::{TextSink, ValueError},
+    value::{CalendarComponents, TextSink, ValueError},
     writer,
 };
 use sqlaero_core::protocol::{framing::WireError, prepared::Parameters};
@@ -21,6 +21,16 @@ pub(super) struct DisplaySink<'template> {
 }
 
 impl ParameterSink for DisplaySink<'_> {
+    fn write_calendar_components(
+        &mut self,
+        components: CalendarComponents<'_>,
+        context: &Context,
+    ) -> Result<(), ValueError> {
+        self.native.write_calendar_components(components, context)?;
+        self.before()?;
+        TextSink::new(&mut self.output).write_calendar_components(components, context)
+    }
+
     fn expression_output(&mut self, context: &Context) -> Result<Option<&mut Vec<u8>>, ValueError> {
         // Keep ordinary neighbors subject to their native capacity checks.
         // An expression itself has no native parameter representation, so

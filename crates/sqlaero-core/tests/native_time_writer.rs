@@ -1,7 +1,8 @@
 //! Independent literals and original temporal-component limit boundaries.
 
-use sqlaero_core::bind::scalar::{self, Clock, Date};
+use sqlaero_core::bind::scalar;
 use sqlaero_core::protocol::framing::WireError;
+use sqlaero_transcode::temporal::{Clock, Date};
 
 #[derive(Clone, Copy)]
 enum Value {

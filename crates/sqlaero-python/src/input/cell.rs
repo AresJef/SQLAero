@@ -13,6 +13,7 @@ use sqlaero_core::bind::{scalar::ScalarError, value::ValueError};
 use sqlaero_core::charset::codec::CodecError;
 use sqlaero_core::error::ClientErrorCode;
 use sqlaero_core::json::Error as JsonError;
+use sqlaero_transcode::structure::DictionaryId;
 use sqlaero_transcode::value::{ChunkRef, ScalarRef};
 
 /// A target failure produced without invoking Python while an external native
@@ -74,30 +75,12 @@ pub(crate) enum Schema {
     Binary,
 }
 
-/// Nonreused identity for one native text domain. A target can retain bytes
-/// after its source advances without retaining foreign buffers or trusting a
-/// recycled address. Exhaustion simply disables this optional reuse path.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct TextIdentity(std::num::NonZeroU64);
-impl TextIdentity {
-    pub(crate) fn new() -> Option<Self> {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-            value.checked_add(1)
-        })
-        .ok()
-        .and_then(std::num::NonZeroU64::new)
-        .map(Self)
-    }
-}
-
 /// An already resolved stable native text label. The public native owner
 /// remains at the attached boundary; pure writers never retain it.
 /// The channel is a positional hint, never a type or formatting policy.
 #[derive(Clone, Copy)]
 pub(crate) struct TextReference<'a> {
-    pub(crate) identity: Option<TextIdentity>,
+    pub(crate) identity: Option<DictionaryId>,
     pub(crate) values: &'a super::arrow::ArrayRef,
     pub(crate) index: usize,
     pub(crate) channel: usize,

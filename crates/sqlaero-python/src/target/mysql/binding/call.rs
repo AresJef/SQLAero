@@ -10,7 +10,7 @@ use crate::{errors, input};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyString, PyTuple};
-use sqlaero_core::bind::value::ValueError;
+use sqlaero_core::bind::value::{CalendarComponents, ValueError};
 use sqlaero_core::bind::{Context, scalar, writer};
 use sqlaero_core::error::ClientErrorCode;
 use sqlaero_core::protocol::prepared::Parameters;
@@ -533,7 +533,15 @@ impl CellWriter for LiteralNoneWriter<'_> {
 /// Text CALL substitutes its own NULL after the source check. Consume the
 /// existing cell read without formatting or treating an adapted NULL as proof.
 pub(super) struct DiscardValue;
-impl ParameterSink for DiscardValue {}
+impl ParameterSink for DiscardValue {
+    fn write_calendar_components(
+        &mut self,
+        _: CalendarComponents<'_>,
+        _: &Context,
+    ) -> Result<(), ValueError> {
+        Ok(())
+    }
+}
 
 impl Consumer for DiscardValue {
     type Context = Context;

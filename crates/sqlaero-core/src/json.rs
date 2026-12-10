@@ -5,7 +5,7 @@
 
 use sqlaero_transcode::buffer::{self, CapacityError};
 use sqlaero_transcode::number;
-use sqlaero_transcode::scan::{TextScan, scan_json_text};
+use sqlaero_transcode::scan::{TextScan, below, equal, scan};
 use sqlaero_transcode::structure::DictionaryId;
 use sqlaero_transcode::value::{ChunkRef, Consumer, ScalarRef};
 use std::ops::Range;
@@ -24,6 +24,16 @@ impl Default for Options {
     fn default() -> Self {
         Self { allow_nan: true }
     }
+}
+
+/// Find the first byte that needs escaping in a JSON string.
+/// The caller owns UTF-8 validation.
+pub fn scan_json_text(bytes: &[u8]) -> TextScan {
+    scan(
+        bytes,
+        |word| below(word, 0x20) | equal(word, b'"') | equal(word, b'\\'),
+        |byte| matches!(byte, 0x00..=0x1F | b'"' | b'\\'),
+    )
 }
 
 /// A complete normalized field name which fits in one unescaped write.
@@ -621,117 +631,99 @@ impl Consumer for Writer {
     type Error = Error;
 
     fn write(&mut self, value: ScalarRef<'_>, options: &Options) -> Result<(), Error> {
-        self.perform(|writer| {
-            match value {
-                ScalarRef::Signed(value) => return writer.signed_value(value),
-                ScalarRef::Unsigned(value) => {
-                    return writer.token(number::IntegerBuffer::new().format(value));
-                }
-                ScalarRef::Text(value) => return writer.string_value(value),
-                ScalarRef::Bytes(_) => return Err(Error::Unsupported("binary")),
-                ScalarRef::Decimal {
-                    negative,
-                    digits,
-                    exponent,
-                } => {
-                    use sqlaero_transcode::decimal::Render;
-                    let header = digits.inspect(negative, exponent).map_err(Error::Range)?;
-                    if let Some(layout) = writer.decimal_start(header, options)? {
-                        let mut render = Render::new(digits, layout).map_err(Error::Range)?;
-                        let mut chunk = [0; 4096];
-                        loop {
-                            let n = render.read(&mut chunk);
-                            if n == 0 {
-                                break;
-                            }
-                            let text = std::str::from_utf8(&chunk[..n])
-                                .map_err(|_| Error::State("decimal renderer emitted non-ASCII"))?;
-                            writer.decimal_fragment(text, options)?;
+        self.perform(|writer| match value {
+            ScalarRef::Signed(value) => writer.signed_value(value),
+            ScalarRef::Unsigned(value) => writer.token(number::IntegerBuffer::new().format(value)),
+            ScalarRef::Text(value) => writer.string_value(value),
+            ScalarRef::Bytes(_) => Err(Error::Unsupported("binary")),
+            ScalarRef::Decimal {
+                negative,
+                digits,
+                exponent,
+            } => {
+                use sqlaero_transcode::decimal::Render;
+                let header = digits.inspect(negative, exponent).map_err(Error::Range)?;
+                if let Some(layout) = writer.decimal_start(header, options)? {
+                    let mut render = Render::new(digits, layout).map_err(Error::Range)?;
+                    let mut chunk = [0; 4096];
+                    loop {
+                        let n = render.read(&mut chunk);
+                        if n == 0 {
+                            break;
                         }
-                        writer.decimal_end(options)?;
+                        let text = std::str::from_utf8(&chunk[..n])
+                            .map_err(|_| Error::State("decimal renderer emitted non-ASCII"))?;
+                        writer.decimal_fragment(text, options)?;
                     }
-                    return Ok(());
+                    writer.decimal_end(options)?;
                 }
-                ScalarRef::Uuid(value) => {
-                    return writer.uuid(value);
-                }
-                ScalarRef::Date(date) => {
-                    return writer.temporal(temporal::Formatter::calendar(date, None, None)?);
-                }
-                ScalarRef::Datetime {
-                    date,
-                    clock,
-                    offset_micros,
-                } => {
-                    return writer.temporal(temporal::Formatter::calendar(
-                        date,
-                        Some(clock),
-                        offset_micros,
-                    )?);
-                }
-                ScalarRef::Time {
-                    clock,
-                    offset_micros,
-                } => return writer.temporal(temporal::Formatter::time(clock, offset_micros)?),
-                ScalarRef::Duration(micros) => {
-                    return writer.temporal(temporal::Formatter::duration(micros)?);
-                }
-                ScalarRef::Ticks {
-                    value,
-                    unit,
-                    multiplier,
-                    kind,
-                } => {
-                    let value =
-                        sqlaero_transcode::temporal::decompose(value, unit, multiplier, kind)
-                            .map_err(temporal::source_error)?;
-                    return writer.temporal(temporal::Formatter::native(value)?);
-                }
-                ScalarRef::UtcTicks {
-                    value,
-                    unit,
-                    multiplier,
-                    offset_micros,
-                } => {
-                    let offset = offset_micros.ok_or(Error::State(
-                        "aware datetime source did not acquire its requested local offset",
-                    ))?;
-                    return writer.temporal(temporal::Formatter::utc_ticks(
-                        value, unit, multiplier, offset,
-                    )?);
-                }
-                ScalarRef::ClockTicks {
-                    value,
-                    unit,
-                    multiplier,
-                } => {
-                    let value =
-                        sqlaero_transcode::temporal::decompose_clock(value, unit, multiplier)
-                            .map_err(temporal::source_error)?;
-                    return writer.temporal(temporal::Formatter::native(value)?);
-                }
-                ScalarRef::DateDays(value) => {
-                    let value = sqlaero_transcode::temporal::decompose_date(value)
-                        .map_err(temporal::source_error)?;
-                    return writer.temporal(temporal::Formatter::native(value)?);
-                }
-                _ => (),
+                Ok(())
             }
-            match value {
-                ScalarRef::Null => writer.token("null"),
-                ScalarRef::Boolean(value) => writer.token(if value { "true" } else { "false" }),
-                ScalarRef::Float(value) => {
-                    let comma = writer.value_delimiter()?;
-                    let mut buffer = number::FloatBuffer::new();
-                    Self::append_token(
-                        &mut writer.output,
-                        Self::float_text(&mut buffer, value, options)?,
-                        comma,
-                    )
-                }
-                _ => Err(Error::Unsupported(
-                    "a scalar family not connected to the JSON target yet",
-                )),
+            ScalarRef::Uuid(value) => writer.uuid(value),
+            ScalarRef::Date(date) => {
+                writer.temporal(temporal::Formatter::calendar(date, None, None)?)
+            }
+            ScalarRef::Datetime {
+                date,
+                clock,
+                offset_micros,
+            } => writer.temporal(temporal::Formatter::calendar(
+                date,
+                Some(clock),
+                offset_micros,
+            )?),
+            ScalarRef::Time {
+                clock,
+                offset_micros,
+            } => writer.temporal(temporal::Formatter::time(clock, offset_micros)?),
+            ScalarRef::Duration(micros) => writer.temporal(temporal::Formatter::duration(micros)?),
+            ScalarRef::Ticks {
+                value,
+                unit,
+                multiplier,
+                kind,
+            } => {
+                let value = sqlaero_transcode::temporal::decompose(value, unit, multiplier, kind)
+                    .map_err(temporal::source_error)?;
+                writer.temporal(temporal::Formatter::native(value)?)
+            }
+            ScalarRef::UtcTicks {
+                value,
+                unit,
+                multiplier,
+                offset_micros,
+            } => {
+                let offset = offset_micros.ok_or(Error::State(
+                    "aware datetime source did not acquire its requested local offset",
+                ))?;
+                writer.temporal(temporal::Formatter::utc_ticks(
+                    value, unit, multiplier, offset,
+                )?)
+            }
+            ScalarRef::ClockTicks {
+                value,
+                unit,
+                multiplier,
+            } => {
+                let value = sqlaero_transcode::temporal::decompose_clock(value, unit, multiplier)
+                    .map_err(temporal::source_error)?;
+                writer.temporal(temporal::Formatter::native(value)?)
+            }
+            ScalarRef::DateDays(value) => {
+                let value = sqlaero_transcode::temporal::decompose_date(value)
+                    .map_err(temporal::source_error)?;
+                writer.temporal(temporal::Formatter::native(value)?)
+            }
+            ScalarRef::Null => writer.token("null"),
+            ScalarRef::Boolean(value) => writer.token(if value { "true" } else { "false" }),
+            ScalarRef::Float(value) => {
+                let comma = writer.value_delimiter()?;
+                let mut buffer = number::FloatBuffer::new();
+                Self::append_token(
+                    &mut writer.output,
+                    Self::float_text(&mut buffer, value, options)?,
+                    comma,
+                )
             }
         })
     }

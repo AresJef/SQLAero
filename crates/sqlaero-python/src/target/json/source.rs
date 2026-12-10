@@ -97,10 +97,7 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> ProviderSink
         reference: TextReference<'_>,
         budget: &dyn Checkpoint,
     ) -> PyResult<bool> {
-        let Some(id) = reference
-            .identity
-            .and_then(|identity| self.state.writer.dictionary(identity))
-        else {
+        let Some(id) = reference.identity else {
             return Ok(false);
         };
         if self

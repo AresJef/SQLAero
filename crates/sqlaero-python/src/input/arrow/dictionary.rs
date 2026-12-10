@@ -3,7 +3,7 @@ use super::schema::View as TypeView;
 use super::{ArrayRef, native};
 use super::{dictionary_label, invalid};
 use crate::errors;
-use crate::input::cell::{TextIdentity, TextReference};
+use crate::input::cell::TextReference;
 use crate::input::source::Shape;
 use arrow_array::PrimitiveArray;
 use arrow_array::types::{
@@ -12,13 +12,14 @@ use arrow_array::types::{
 use arrow_buffer::ScalarBuffer;
 use arrow_schema::DataType;
 use pyo3::prelude::*;
+use sqlaero_transcode::structure::DictionaryId;
 
 const COLUMNS: usize = 8;
 struct Labels {
     source: ArrayRef,
     keys: KeyReader,
     values: ArrayRef,
-    identity: Option<TextIdentity>,
+    identity: Option<DictionaryId>,
 }
 enum KeyReader {
     Int8(ScalarBuffer<i8>),
@@ -177,7 +178,7 @@ impl Reader {
                 source: array.clone(),
                 keys,
                 values: values.clone(),
-                identity: TextIdentity::new(),
+                identity: DictionaryId::new(),
             });
         }
         let labels = self.columns[column]

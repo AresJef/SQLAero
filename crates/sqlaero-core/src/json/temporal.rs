@@ -3,7 +3,7 @@
 use super::Error;
 use sqlaero_transcode::number::Integer;
 use sqlaero_transcode::stack::{StackBuf, StackError};
-use sqlaero_transcode::temporal::{Clock, Date, TimeUnit, Value, fixed_calendar, fixed_clock};
+use sqlaero_transcode::temporal::{Clock, Date, TimeUnit, Value, fixed_clock, wide_date};
 
 pub(super) fn source_error(error: sqlaero_transcode::temporal::Error) -> Error {
     match error {
@@ -41,17 +41,7 @@ impl Formatter {
     }
 
     fn wide_date(&mut self, year: i128, month: u8, day: u8) -> Result<(), Error> {
-        if let Some(date) = fixed_calendar(year, month, day) {
-            return self.put(&date);
-        }
-        if year < 0 {
-            self.put(b"-")?;
-        }
-        self.number(year.unsigned_abs(), 4)?;
-        self.put(b"-")?;
-        self.number(month, 2)?;
-        self.put(b"-")?;
-        self.number(day, 2)
+        wide_date(&mut self.0, year, month, day).map_err(formatting_error)
     }
 
     fn clock(&mut self, clock: Clock) -> Result<(), Error> {

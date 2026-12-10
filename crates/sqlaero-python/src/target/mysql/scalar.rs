@@ -147,7 +147,7 @@ fn write_primitive<D: Consumer<Context = Context, Error = ValueError> + ?Sized>(
 
 /// Read through the single extended registry, then consume source facts.
 #[inline(never)]
-fn write_extended<D: Consumer<Context = Context, Error = ValueError> + ?Sized>(
+fn write_extended<D: sink::ParameterSink + ?Sized>(
     types: &ScalarTypes,
     value: &Bound<'_, PyAny>,
     output: &mut D,
@@ -177,7 +177,11 @@ fn write_extended<D: Consumer<Context = Context, Error = ValueError> + ?Sized>(
                 types.struct_time_offset_name(py),
                 context,
                 budget,
-                |parts| emit(output, py, parts, context),
+                |parts| {
+                    output
+                        .write_calendar_components(parts, context)
+                        .map_err(|error| sink::failure(py, error))
+                },
             )?;
         }
         scalar_source::Source::Json(value) => {

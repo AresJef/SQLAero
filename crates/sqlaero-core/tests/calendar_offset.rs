@@ -3,10 +3,9 @@
 use sqlaero_core::bind::temporal::{MysqlTemporal, components_utc};
 use sqlaero_core::bind::{
     Context,
-    value::{TextSink, ValueError},
+    value::{CalendarComponents, TextSink, ValueError},
 };
 use sqlaero_core::charset::{self, codec::Codec};
-use sqlaero_transcode::value::{Consumer, ScalarRef};
 
 #[test]
 fn explicit_offset_moves_at_most_one_valid_calendar_day_without_narrowing_years() {
@@ -101,8 +100,8 @@ fn no_offset_keeps_server_validation_but_explicit_offset_requires_confirmed_utc(
     let parts: [&[u8]; 6] = [b"2024", b"13", b"32", b"25", b"60", b"61"];
     let mut output = Vec::new();
     TextSink::new(&mut output)
-        .write(
-            ScalarRef::CalendarComponents {
+        .write_calendar_components(
+            CalendarComponents {
                 parts: &parts,
                 offset_seconds: None,
             },
@@ -112,8 +111,8 @@ fn no_offset_keeps_server_validation_but_explicit_offset_requires_confirmed_utc(
     assert_eq!(output, b"'2024-13-32 25:60:61'");
     let previous = output.clone();
     assert!(matches!(
-        TextSink::new(&mut output).write(
-            ScalarRef::CalendarComponents {
+        TextSink::new(&mut output).write_calendar_components(
+            CalendarComponents {
                 parts: &parts,
                 offset_seconds: Some(0),
             },

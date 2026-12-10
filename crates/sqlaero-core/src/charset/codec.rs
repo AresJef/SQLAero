@@ -1,10 +1,20 @@
 //! Strict conversion and SQL quoting under one prepared MySQL charset route.
 
 use super::{Charset, CodecRoute, multibyte, single_byte};
-use crate::bind::writer::{append, reserve};
 use crate::protocol::framing::WireError;
-use sqlaero_transcode::scan::{TextScan, scan_mysql_text};
+use sqlaero_transcode::buffer;
+use sqlaero_transcode::scan::{TextScan, equal, scan, splat};
 use std::borrow::Cow;
+
+#[inline]
+fn append(output: &mut Vec<u8>, bytes: &[u8], limit: usize) -> Result<(), WireError> {
+    buffer::append(output, bytes, limit).map_err(Into::into)
+}
+
+#[inline]
+fn reserve(output: &mut Vec<u8>, additional: usize, limit: usize) -> Result<(), WireError> {
+    buffer::reserve(output, additional, limit).map_err(Into::into)
+}
 
 /// A precise content error or an actual native request-buffer failure.
 #[derive(Debug, thiserror::Error)]
@@ -530,6 +540,31 @@ fn escaped<const MODE: u8>(
         return Ok(());
     }
     escaped_mysql::<MODE>(bytes, scan_literal(bytes, MODE == 2), output, limit)
+}
+
+/// Find the first byte that needs escaping in a MySQL string literal.
+/// With backslash escapes disabled, only the single quote needs escaping.
+/// This scans raw bytes. The caller must use an encoding where each matched
+/// byte represents a standalone character, such as UTF-8. Do not scan Shift_JIS
+/// or GBK directly because a matching byte can be a multibyte trail byte.
+pub fn scan_mysql_text(bytes: &[u8], no_backslash: bool) -> TextScan {
+    if no_backslash {
+        scan(bytes, |word| equal(word, b'\''), |byte| byte == b'\'')
+    } else {
+        scan(
+            bytes,
+            |word| {
+                // Newline and SUB differ only in bit 4.
+                equal(word & !splat(0x10), b'\n')
+                    | equal(word, 0)
+                    | equal(word, b'\r')
+                    | equal(word, b'\\')
+                    | equal(word, b'\'')
+                    | equal(word, b'"')
+            },
+            |byte| matches!(byte, 0 | b'\n' | b'\r' | 0x1A | b'\\' | b'\'' | b'"'),
+        )
+    }
 }
 
 fn scan_literal(bytes: &[u8], no_backslash: bool) -> TextScan {

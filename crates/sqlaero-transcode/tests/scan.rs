@@ -1,117 +1,63 @@
-//! Escape scans over individual bytes and complete text.
+//! Format-independent differential tests for the portable word scanner.
 
-use sqlaero_transcode::scan::{TextScan, scan_json_text, scan_mysql_text};
-
-fn assert_matches_scalar(bytes: &[u8]) {
-    let scalar = |special: fn(&u8) -> bool| {
-        bytes
-            .iter()
-            .position(special)
-            .map_or(TextScan::Clean, TextScan::FirstEscape)
-    };
-    assert_eq!(
-        scan_json_text(bytes),
-        scalar(|byte| *byte < 32 || [34, 92].contains(byte))
-    );
-    assert_eq!(
-        scan_mysql_text(bytes, false),
-        scalar(|byte| [0, 10, 13, 26, 34, 39, 92].contains(byte))
-    );
-    assert_eq!(scan_mysql_text(bytes, true), scalar(|byte| *byte == 39));
-}
+use sqlaero_transcode::scan::{TextScan, below, equal, scan};
 
 #[test]
-fn every_byte_at_every_lane_and_tail_boundary_matches_the_scalar_scan() {
-    let mut storage = [b'A'; 15 + 65];
-    for offset in 0..16 {
-        for length in (0..=25).chain([31, 32, 33, 63, 64, 65]) {
-            let bytes = &mut storage[offset..offset + length];
-            assert_matches_scalar(bytes);
-            for index in 0..length {
-                for byte in 0..=u8::MAX {
-                    bytes[index] = byte;
-                    assert_matches_scalar(bytes);
+fn first_matching_lane_agrees_with_scalar_comparison() {
+    for limit in 0..=128 {
+        for byte in 0..=u8::MAX {
+            for lane in 0..8 {
+                let mut bytes = [0x80; 8];
+                bytes[lane] = byte;
+                if lane < 7 {
+                    bytes[lane + 1] = limit;
                 }
-                bytes[index] = b'A';
+                let expected = bytes
+                    .iter()
+                    .position(|&value| value < limit)
+                    .map_or(TextScan::Clean, TextScan::FirstEscape);
+                assert_eq!(
+                    scan(&bytes, |word| below(word, limit), |value| value < limit),
+                    expected
+                );
             }
         }
     }
-}
 
-#[test]
-fn long_clean_sparse_and_dense_slices_keep_the_exact_first_match() {
-    for length in [1000, 65_536, 262_144] {
-        let mut bytes = vec![0xff; length];
-        assert_matches_scalar(&bytes);
-        for index in [0, length / 2, length - 1] {
-            for marker in [0, 10, 13, 26, 31, 34, 39, 92] {
-                bytes[index] = marker;
-                assert_matches_scalar(&bytes);
-            }
-            bytes[index] = 0xff;
-        }
-        // Adjacent bytes exercise subtraction borrows between lanes.
-        for (byte, value) in bytes
-            .iter_mut()
-            .zip([0, 1, 31, 32, 34, 35, 39, 38].into_iter().cycle())
-        {
-            *byte = value;
-        }
-        for offset in 0..16 {
-            assert_matches_scalar(&bytes[offset..]);
-        }
-    }
-}
-
-#[test]
-fn all_single_bytes_match_the_escape_sets() {
-    for byte in 0..=255_u8 {
-        let json = byte <= 31 || [34, 92].contains(&byte);
-        let mysql = [0, 10, 13, 26, 34, 39, 92].contains(&byte);
-        for (scan, escapes) in [
-            (scan_json_text(&[byte]), json),
-            (scan_mysql_text(&[byte], false), mysql),
-            (scan_mysql_text(&[byte], true), byte == 39),
-        ] {
-            assert_eq!(
-                scan,
-                if escapes {
-                    TextScan::FirstEscape(0)
+    for target in 0..=u8::MAX {
+        for byte in 0..=u8::MAX {
+            for lane in 0..8 {
+                let mut bytes = [target ^ 1; 8];
+                bytes[lane] = byte;
+                let expected = if byte == target {
+                    TextScan::FirstEscape(lane)
                 } else {
                     TextScan::Clean
-                },
-                "byte {byte}"
-            );
+                };
+                assert_eq!(
+                    scan(&bytes, |word| equal(word, target), |value| value == target),
+                    expected
+                );
+            }
         }
     }
 }
 
 #[test]
-fn scans_report_the_first_escape_at_its_byte_offset() {
-    type Scanner = fn(&[u8]) -> TextScan;
-    let scanners: [(Scanner, &str); 3] = [
-        (scan_json_text, "\""),
-        (|bytes| scan_mysql_text(bytes, false), "\\"),
-        (|bytes| scan_mysql_text(bytes, true), "'"),
-    ];
-    for (scan, escape) in scanners {
-        assert_eq!(scan(b""), TextScan::Clean);
-        assert_eq!(scan("水😀é".as_bytes()), TextScan::Clean);
-        assert_eq!(
-            scan(format!("{escape}水é{escape}").as_bytes()),
-            TextScan::FirstEscape(0)
-        );
-        assert_eq!(
-            scan(format!("水{escape}😀{escape}").as_bytes()),
-            TextScan::FirstEscape(3)
-        );
-        assert_eq!(
-            scan(format!("😀é{escape}").as_bytes()),
-            TextScan::FirstEscape(6)
-        );
-    }
+fn empty_and_tail_windows_use_only_the_scalar_predicate() {
+    let mut seen = Vec::new();
+    let result = scan(
+        &[4, 2, 6, 3, 7, 8, 4, 9, 2, 5, 1],
+        |word| equal(word, 5),
+        |byte| {
+            seen.push(byte);
+            byte == 5
+        },
+    );
+    assert_eq!(result, TextScan::FirstEscape(9));
+    assert_eq!(seen, [2, 5]);
     assert_eq!(
-        scan_mysql_text(b"\0\n\x1a\\\"'", true),
-        TextScan::FirstEscape(5)
+        scan(&[], |_| panic!("empty word"), |_| panic!("empty tail")),
+        TextScan::Clean
     );
 }

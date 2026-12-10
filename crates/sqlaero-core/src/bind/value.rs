@@ -12,19 +12,8 @@ use crate::charset::codec::CodecError;
 use crate::protocol::framing::WireError;
 
 use sqlaero_transcode::number::{FloatBuffer, Integer, IntegerBuffer};
-use sqlaero_transcode::structure::DictionaryId;
+use sqlaero_transcode::temporal::{Clock, Date, Value as Temporal};
 use sqlaero_transcode::value::{ChunkRef, Consumer, ScalarRef};
-use std::ops::Range;
-
-const DICTIONARY_ENTRIES: usize = 64;
-
-struct DictionaryEntry {
-    id: DictionaryId,
-    index: usize,
-    charset: &'static str,
-    no_backslash: bool,
-    bytes: Range<usize>,
-}
 
 /// Native text writing failure, retaining the original typed source.
 #[derive(Debug, thiserror::Error)]
@@ -48,12 +37,20 @@ pub enum ValueError {
     Wire(#[from] WireError),
 }
 
+/// Six decimal components in year, month, day, hour, minute, second order.
+#[derive(Clone, Copy)]
+pub struct CalendarComponents<'a> {
+    /// Nonnegative base-ten ASCII digits, in their original widths.
+    pub parts: &'a [&'a [u8]; 6],
+    /// Explicit offset in seconds. Zero still requires confirmed UTC.
+    pub offset_seconds: Option<i32>,
+}
+
 /// Direct text destination. It reuses the established scalar/codec writers and
 /// never creates a Python SQL object or retains a borrowed source value.
 pub struct TextSink<'a> {
     output: &'a mut Vec<u8>,
     integer: Option<scalar::ExactInteger>,
-    dictionary: Vec<DictionaryEntry>,
 }
 
 impl<'a> TextSink<'a> {
@@ -62,7 +59,6 @@ impl<'a> TextSink<'a> {
         Self {
             output,
             integer: None,
-            dictionary: Vec::new(),
         }
     }
 
@@ -149,22 +145,30 @@ impl<'a> TextSink<'a> {
                 multiplier,
             } => temporal::write_clock(output, value, unit, multiplier, limit)?,
             ScalarRef::DateDays(value) => temporal::write_date(output, value, limit)?,
-            ScalarRef::CalendarComponents {
-                parts,
-                offset_seconds,
-            } => {
-                if let Some(value) = mysql_components(*parts, offset_seconds, context)? {
-                    value.write_literal(output, limit)?;
-                } else {
-                    temporal::write_components(output, *parts, limit)?;
-                }
-            }
         }
         Ok(())
     }
 }
 
 impl TextSink<'_> {
+    /// Write the MySQL calendar projection into the current text request.
+    ///
+    /// # Errors
+    /// Returns the current sink state, calendar policy or buffer failure.
+    pub fn write_calendar_components(
+        &mut self,
+        components: CalendarComponents<'_>,
+        context: &Context,
+    ) -> Result<(), ValueError> {
+        self.ready()?;
+        if let Some(value) = mysql_components(components, context)? {
+            value.write_literal(self.output, context.limit)?;
+        } else {
+            temporal::write_components(self.output, *components.parts, context.limit)?;
+        }
+        Ok(())
+    }
+
     /// Append a bounded native vector block with its caller-selected separator.
     /// The caller owns row delimiters and may retry scalar writes if the
     /// conservative bound does not fit. A false result leaves bytes unchanged.
@@ -306,72 +310,6 @@ impl Consumer for TextSink<'_> {
         Ok(())
     }
 
-    fn write_dict_cached(
-        &mut self,
-        id: DictionaryId,
-        index: usize,
-        context: &Context,
-    ) -> Result<bool, ValueError> {
-        let key = (
-            id,
-            index,
-            context.codec.name(),
-            context.no_backslash_escapes,
-        );
-        let Ok(entry) = self.dictionary.binary_search_by_key(&key, |entry| {
-            (entry.id, entry.index, entry.charset, entry.no_backslash)
-        }) else {
-            return Ok(false);
-        };
-        self.ready()?;
-        let bytes = self.dictionary[entry].bytes.clone();
-        // Close to the limit, let the codec reproduce its original first
-        // failing write using the source text.
-        if bytes.len() > context.limit.saturating_sub(self.output.len()) {
-            return Ok(false);
-        }
-        writer::reserve(self.output, bytes.len(), context.limit)?;
-        self.output.extend_from_within(bytes);
-        Ok(true)
-    }
-
-    fn write_dict_text(
-        &mut self,
-        id: DictionaryId,
-        index: usize,
-        text: &str,
-        context: &Context,
-    ) -> Result<(), ValueError> {
-        self.ready()?;
-        let start = self.output.len();
-        Self::write_value(self.output, ScalarRef::Text(text), context)?;
-        if self.dictionary.len() < DICTIONARY_ENTRIES && self.dictionary.try_reserve(1).is_ok() {
-            let key = (
-                id,
-                index,
-                context.codec.name(),
-                context.no_backslash_escapes,
-            );
-            if let Err(position) = self.dictionary.binary_search_by_key(&key, |entry| {
-                (entry.id, entry.index, entry.charset, entry.no_backslash)
-            }) {
-                // The sink exclusively borrows this request. Appended bytes
-                // may move on reallocation, but offsets remain valid.
-                self.dictionary.insert(
-                    position,
-                    DictionaryEntry {
-                        id,
-                        index,
-                        charset: key.2,
-                        no_backslash: key.3,
-                        bytes: start..self.output.len(),
-                    },
-                );
-            }
-        }
-        Ok(())
-    }
-
     fn integer_start(
         &mut self,
         negative: bool,
@@ -473,11 +411,11 @@ impl Consumer for TextSink<'_> {
 /// # Errors
 /// Rejects an unknown/non-UTC session or an invalid actual offset.
 pub(crate) fn mysql_datetime(
-    date: scalar::Date,
-    clock: scalar::Clock,
+    date: Date,
+    clock: Clock,
     offset_micros: Option<i128>,
     context: &Context,
-) -> Result<(scalar::Date, scalar::Clock), ValueError> {
+) -> Result<(Date, Clock), ValueError> {
     match offset_micros {
         Some(_) if !context.utc_confirmed => Err(ValueError::UtcRequired),
         Some(offset) => Ok(scalar::utc(date, clock, offset)?),
@@ -488,14 +426,16 @@ pub(crate) fn mysql_datetime(
 /// A missing offset preserves server-owned calendar validation. An explicit
 /// offset, including zero, requires an accurate calendar and the UTC session.
 pub(crate) fn mysql_components(
-    parts: [&[u8]; 6],
-    offset_seconds: Option<i32>,
+    CalendarComponents {
+        parts,
+        offset_seconds,
+    }: CalendarComponents<'_>,
     context: &Context,
-) -> Result<Option<temporal::Temporal>, ValueError> {
+) -> Result<Option<Temporal>, ValueError> {
     match offset_seconds {
         None => Ok(None),
         Some(_) if !context.utc_confirmed => Err(ValueError::UtcRequired),
-        Some(offset) => temporal::components_utc(parts, offset)
+        Some(offset) => temporal::components_utc(*parts, offset)
             .map(Some)
             .map_err(ValueError::Calendar),
     }

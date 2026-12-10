@@ -7,13 +7,19 @@ use crate::input::source::{PreparedSource, Shape};
 use pyo3::prelude::*;
 use sqlaero_core::bind::Context;
 use sqlaero_core::bind::template::SpliceBoundary;
-use sqlaero_core::bind::value::{TextSink, ValueError};
+use sqlaero_core::bind::value::{CalendarComponents, TextSink, ValueError};
 use sqlaero_core::protocol::framing::WireError;
 use sqlaero_transcode::value::{Consumer, ScalarRef};
 
 /// A native scalar destination can optionally be a local SQL preview.
 /// Protocol parameters never expose a SQL buffer.
 pub(crate) trait ParameterSink: Consumer<Context = Context, Error = ValueError> {
+    fn write_calendar_components(
+        &mut self,
+        components: CalendarComponents<'_>,
+        context: &Context,
+    ) -> Result<(), ValueError>;
+
     fn expression_output(
         &mut self,
         _context: &Context,
@@ -26,8 +32,25 @@ pub(crate) trait ParameterSink: Consumer<Context = Context, Error = ValueError> 
     }
 }
 
-impl ParameterSink for sqlaero_core::protocol::prepared::Parameters {}
-impl ParameterSink for TextSink<'_> {}
+impl ParameterSink for sqlaero_core::protocol::prepared::Parameters {
+    fn write_calendar_components(
+        &mut self,
+        components: CalendarComponents<'_>,
+        context: &Context,
+    ) -> Result<(), ValueError> {
+        Self::write_calendar_components(self, components, context)
+    }
+}
+
+impl ParameterSink for TextSink<'_> {
+    fn write_calendar_components(
+        &mut self,
+        components: CalendarComponents<'_>,
+        context: &Context,
+    ) -> Result<(), ValueError> {
+        Self::write_calendar_components(self, components, context)
+    }
+}
 
 /// Connect a native consumer to the attached visitor. Text layout and role
 /// detection need the current request buffer; prepared values own theirs.
