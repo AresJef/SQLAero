@@ -43,7 +43,7 @@ impl<'py> State<'py> {
         {
             return Err(errors::builtin_message::<PyBufferError>(
                 self.owner.py(),
-                "MaskedArray mask changed during escape; keep data and mask storage stable",
+                "MaskedArray mask changed during serialization; keep data and mask storage stable",
             ));
         }
         Ok(())

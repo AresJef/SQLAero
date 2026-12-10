@@ -3,7 +3,6 @@
 use crate::control::{Checkpoint, callback, check, checkpoint};
 use crate::errors;
 use crate::types::OutputTypes;
-use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDate, PyDateTime, PyString, PyTime, PyType};
 
@@ -11,39 +10,24 @@ pub(crate) mod arrow;
 mod attribute;
 mod buffer;
 pub(crate) mod cell;
-pub(crate) mod column;
-pub(crate) mod control;
-pub(crate) mod custom_escape;
 pub(crate) mod decimal;
 mod diagnostic;
 pub(crate) mod dict;
 mod identifier;
 pub(crate) mod integer;
-pub(crate) mod json_wrapper;
 pub(crate) mod numpy;
 pub(crate) mod pandas;
 pub(crate) mod polars;
 pub(crate) mod primitive;
 pub(crate) mod record;
-pub(crate) mod rollover;
 pub(crate) mod scalar_source;
 pub(crate) mod sequence;
 pub(crate) mod source;
-pub(crate) mod sql_func;
-pub(crate) mod sql_intv;
-pub(crate) mod sql_type;
 pub(crate) mod standard;
 mod temporal;
 pub(crate) use temporal::delta;
 pub(crate) mod transparent;
 pub(crate) mod unicode;
-pub(crate) use unicode::sql_utf8;
-
-/// Recognize the library's explicit SQL inputs before probing external types.
-pub(crate) fn is_sql_structure(value: &Bound<'_, PyAny>) -> bool {
-    value.is_exact_instance_of::<custom_escape::CustomEscape>()
-        || value.is_instance_of::<sql_func::SqlFunction>()
-}
 
 /// Test the actual type hierarchy without invoking an object's __class__ hook.
 pub(crate) fn actual_instance(value: &Bound<'_, PyAny>, base: &Bound<'_, PyType>) -> bool {
@@ -263,17 +247,4 @@ fn provider_loaded(py: Python<'_>, name: &[u8]) -> PyResult<bool> {
         unsafe { Bound::<PyAny>::from_borrowed_ptr(py, pyo3::ffi::PyImport_GetModuleDict()) }
             .cast_into::<pyo3::types::PyDict>()?;
     Ok(modules.get_item(PyString::from_bytes(py, name)?)?.is_some())
-}
-
-/// Keep fallible error formatting outside the common scalar visitor's frame.
-#[cold]
-#[inline(never)]
-pub(crate) fn unsupported(value: &Bound<'_, PyAny>) -> PyErr {
-    match value.get_type().name() {
-        Ok(name) => errors::builtin_format::<PyTypeError>(
-            value.py(),
-            format_args!("unsupported exact escape type: {name}"),
-        ),
-        Err(error) => error,
-    }
 }

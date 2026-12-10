@@ -1,12 +1,11 @@
 //! Read one scalar through the shared input registry and emit it to MySQL.
 
 use super::sink::{self, emit};
+use super::unsupported;
 use crate::control::WORK_BYTES;
 use crate::control::checkpoint;
 use crate::control::{self, Checkpoint};
-use crate::input::{
-    ScalarTypes, decimal, integer, primitive, scalar_source, standard, unicode, unsupported,
-};
+use crate::input::{ScalarTypes, decimal, integer, primitive, scalar_source, standard, unicode};
 use crate::target::json;
 use pyo3::prelude::*;
 use sqlaero_core::bind::{
@@ -156,8 +155,28 @@ fn write_extended<D: sink::ParameterSink + ?Sized>(
     text_output: bool,
 ) -> PyResult<bool> {
     let py = value.py();
-    let Some(source) = scalar_source::read(types, value, false, budget)? else {
-        return Ok(false);
+    if value.is_exact_instance_of::<json::Json>() {
+        json::mysql(
+            value.cast_exact()?,
+            types,
+            output,
+            context,
+            budget,
+            text_output,
+        )?;
+        return Ok(true);
+    }
+    let source = match scalar_source::read_standard(types, value, false, budget)? {
+        Some(source) => source,
+        None if super::is_sql_structure(value) => return Ok(false),
+        None => {
+            let Some(source) =
+                scalar_source::read_provider_or_subclass(types, value, false, budget)?
+            else {
+                return Ok(false);
+            };
+            source
+        }
     };
     match source {
         scalar_source::Source::Native(value) => emit(output, py, value, context)?,
@@ -183,9 +202,6 @@ fn write_extended<D: sink::ParameterSink + ?Sized>(
                         .map_err(|error| sink::failure(py, error))
                 },
             )?;
-        }
-        scalar_source::Source::Json(value) => {
-            json::mysql(value, types, output, context, budget, text_output)?
         }
     }
     Ok(true)

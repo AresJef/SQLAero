@@ -1,8 +1,8 @@
 //! Checked input descriptors for MySQL conversion targets.
 
-use super::json_wrapper::Json;
 use crate::config::{self, Argument};
 use crate::errors;
+use crate::target::json::Json;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyInt, PyString};

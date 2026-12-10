@@ -5,8 +5,7 @@ use crate::errors;
 use pyo3::class::gc::{PyTraverseError, PyVisit};
 use pyo3::exceptions::{PyIndexError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyBytes, PyFloat, PyInt, PyString, PyTuple};
-use pyo3::{PyTypeCheck, PyTypeInfo};
+use pyo3::types::{PyString, PyTuple};
 use sqlaero_core::bind::sql_func::{self, Form, Keyword, Part, Role};
 use sqlaero_core::bind::sql_intv::EXTRACT_UNITS;
 
@@ -23,23 +22,8 @@ mod strings;
 mod temporal;
 mod window;
 
-/// Match the native literal families without invoking conversion hooks.
 fn is_literal<const EXACT: bool>(value: &Bound<'_, PyAny>, allow_bytes: bool) -> bool {
-    value.is_none()
-        || literal_type::<PyString, EXACT>(value)
-        || literal_type::<PyInt, EXACT>(value)
-        || literal_type::<PyFloat, EXACT>(value)
-        || (allow_bytes && literal_type::<PyBytes, EXACT>(value))
-        || (EXACT && value.is_exact_instance_of::<PyBool>())
-}
-
-#[inline]
-fn literal_type<T: PyTypeCheck + PyTypeInfo, const EXACT: bool>(value: &Bound<'_, PyAny>) -> bool {
-    if EXACT {
-        value.is_exact_instance_of::<T>()
-    } else {
-        value.is_instance_of::<T>()
-    }
+    crate::input::primitive::is_primitive_literal(value, EXACT, allow_bytes)
 }
 
 /// The base has no Python constructor or public module export. Concrete
@@ -221,7 +205,8 @@ fn validate_role(name: &str, index: usize, role: Role, value: &Bound<'_, PyAny>)
         }
         Role::Interval if !value.is_instance_of::<SqlInterval>() => "an SQL interval",
         Role::Scalar | Role::Value
-            if super::sequence::is_known_row(value)? || value.is_instance_of::<SqlInterval>() =>
+            if crate::input::sequence::is_known_container(value)?
+                || value.is_instance_of::<SqlInterval>() =>
         {
             "one scalar value or expression"
         }

@@ -1,9 +1,9 @@
 //! CAST and CONVERT use native target descriptors and canonical options.
 
+use super::super::sql_type;
 use super::{Kind, SqlFunction};
 use crate::config::{self, Argument};
 use crate::errors;
-use crate::input::sql_type;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyString, PyTuple};

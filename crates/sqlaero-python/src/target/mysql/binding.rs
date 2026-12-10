@@ -1,16 +1,16 @@
 //! Incremental input-row adaptation and native positional request assembly.
 
 use super::cell::{CellWriter, FragmentRole, Mysql};
-use super::{scalar, sink};
+use super::custom_escape::{self, Conversions};
+use super::rollover::RolloverSequence;
+use super::{check_cycle, cycle_error, is_sql_structure, scalar, sink, unsupported};
 use crate::control::Checkpoint;
 use crate::control::check;
 use crate::errors;
-use crate::input::custom_escape::{self, Conversions};
+use crate::input::ScalarTypes;
 use crate::input::dict;
-use crate::input::rollover::RolloverSequence;
 use crate::input::sequence::{self, Forward, Kind, NativeIntegers, RangeSource, Sequence};
 use crate::input::source::{self, PreparedSource, Shape};
-use crate::input::{ScalarTypes, is_sql_structure};
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyString, PyTuple};
 use sink::ParameterSink;
@@ -690,7 +690,7 @@ fn project_range<'py>(
     budget: &dyn Checkpoint,
 ) -> PyResult<Bound<'py, PyAny>> {
     let py = source.py();
-    let prepared = RangeSource::prepare(source, &[], Some(budget))
+    let prepared = RangeSource::prepare(source, &[], Some(budget), cycle_error)
         .inspect_err(|error| note_preparation(py, error, None))?;
     let projected = match prepared {
         RangeSource::Native(integers) => {
@@ -2225,17 +2225,16 @@ impl Visit<'_> {
                     .native_or_unsupported(value, output, child, operand)
                     .map(project);
             };
-            let prepared =
-                sequence::check_cycle(value, &self.active, Some(self.budget)).and_then(|()| {
-                    if kind == Kind::Dict {
-                        self.types
-                            .dicts
-                            .values(value, Some(self.budget))
-                            .map(Sequence::Iterator)
-                    } else {
-                        self.types.sequences.prepare(value, kind, Some(self.budget))
-                    }
-                });
+            let prepared = check_cycle(value, &self.active, Some(self.budget)).and_then(|()| {
+                if kind == Kind::Dict {
+                    self.types
+                        .dicts
+                        .values(value, Some(self.budget))
+                        .map(Sequence::Iterator)
+                } else {
+                    self.types.sequences.prepare(value, kind, Some(self.budget))
+                }
+            });
             let prepared = match prepared {
                 Ok(prepared) => prepared,
                 Err(error) => {
@@ -2286,7 +2285,7 @@ impl Visit<'_> {
         output: &mut Vec<u8>,
         child: Option<usize>,
     ) -> PyResult<()> {
-        match RangeSource::prepare(source, &self.active, Some(self.budget)) {
+        match RangeSource::prepare(source, &self.active, Some(self.budget), cycle_error) {
             Ok(RangeSource::Native(integers)) => {
                 self.native_integer_sequence(source, &integers, output, child)
             }
@@ -2542,7 +2541,7 @@ impl Visit<'_> {
                 return result;
             }
             let Some(mut source) = mysql_source(value, self.types, self.budget)? else {
-                return Err(crate::input::unsupported(value));
+                return Err(unsupported(value));
             };
             let container = source.shape() != Shape::Scalar;
             if container {
@@ -2855,7 +2854,7 @@ impl CellWriter for Visit<'_> {
                 if !value.is_exact_instance_of::<PyList>()
                     && !value.is_exact_instance_of::<PyTuple>()
                 {
-                    sequence::check_cycle(value, &self.active, Some(self.budget))?;
+                    check_cycle(value, &self.active, Some(self.budget))?;
                     if kind == Kind::Dict {
                         self.types.dicts.values(value, Some(self.budget))?;
                     } else {
@@ -2869,7 +2868,7 @@ impl CellWriter for Visit<'_> {
             if mysql_source(value, self.types, self.budget)?.is_some() {
                 return Err(sink::fragment_error(py));
             }
-            Err(crate::input::unsupported(value))
+            Err(unsupported(value))
         })();
         if let Err(error) = &result {
             self.failed_value(value, child, error);

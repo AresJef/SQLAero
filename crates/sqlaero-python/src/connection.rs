@@ -4,7 +4,8 @@ use crate::{
     config::{self, Argument, Ssl, Timeouts},
     cursor::Cursor,
     errors,
-    input::{self, ScalarTypes},
+    input::{ScalarTypes, unicode},
+    target::mysql::command,
 };
 use num_bigint::BigUint;
 use pyo3::exceptions::{PyTypeError, PyValueError};
@@ -953,13 +954,13 @@ impl Connection {
         &self,
         py: Python<'_>,
         name: &Bound<'_, PyAny>,
-        action: input::control::SavepointAction,
+        action: command::SavepointAction,
     ) -> PyResult<()> {
         let mut budget = self.runtime(py)?.timeouts.operation();
         let mut lease = self.acquire(py, &mut budget)?;
         self.ensure_context(py, &mut lease, &mut budget)?;
         let context = self.context(py)?.0;
-        let request = input::control::savepoint(name, action, &context, &budget)?;
+        let request = command::savepoint(name, action, &context, &budget)?;
         let job = self.query_job(py, &mut lease, request, true)?;
         self.drive(
             py,
@@ -1023,7 +1024,7 @@ impl Connection {
                 let mut request = Vec::new();
                 writer::append(&mut request, b"\x03", context.limit)
                     .map_err(|error| errors::wire(py, error))?;
-                input::sql_utf8(py, sql, &mut request, &context, budget)?;
+                unicode::sql_utf8(py, sql, &mut request, &context, budget)?;
                 let job = self.query_job(py, &mut lease, request, true)?;
                 self.drive(py, &mut lease, job, budget, CommandRole::UserSql)?;
                 executed = true;
@@ -1090,16 +1091,16 @@ macro_rules! connection_api {
             /// Success alone does not guarantee a retained savepoint: MySQL
             /// may end transactions through autocommit or implicit DDL commits.
             fn create_savepoint(&self,py:Python<'_>,name:&Bound<'_,PyAny>)->PyResult<()> {
-                self.savepoint(py,name,input::control::SavepointAction::Create).map_err(|error|errors::at(py,error,"connection.create_savepoint"))
+                self.savepoint(py,name,command::SavepointAction::Create).map_err(|error|errors::at(py,error,"connection.create_savepoint"))
             }
             /// Roll back the current transaction to one quoted savepoint.
             /// MySQL decides whether the name exists; its error is preserved.
             fn rollback_to_savepoint(&self,py:Python<'_>,name:&Bound<'_,PyAny>)->PyResult<()> {
-                self.savepoint(py,name,input::control::SavepointAction::Rollback).map_err(|error|errors::at(py,error,"connection.rollback_to_savepoint"))
+                self.savepoint(py,name,command::SavepointAction::Rollback).map_err(|error|errors::at(py,error,"connection.rollback_to_savepoint"))
             }
             /// Release one quoted savepoint without committing the transaction.
             fn release_savepoint(&self,py:Python<'_>,name:&Bound<'_,PyAny>)->PyResult<()> {
-                self.savepoint(py,name,input::control::SavepointAction::Release).map_err(|error|errors::at(py,error,"connection.release_savepoint"))
+                self.savepoint(py,name,command::SavepointAction::Release).map_err(|error|errors::at(py,error,"connection.release_savepoint"))
             }
             /// Encode supported values locally as SQL str fragments, parameter
             /// tuples or row lists. many and itemize are exact bool. This uses
@@ -1565,8 +1566,8 @@ pub(crate) fn connect(
         timeout_config.read,
         timeout_config.write,
     );
-    let user_initialization = input::control::init_sql(init_sql, &budget)
-        .map_err(|error| errors::at(py, error, "connect"))?;
+    let user_initialization =
+        command::init_sql(init_sql, &budget).map_err(|error| errors::at(py, error, "connect"))?;
     let compression = crate::compression::parse(compression, Some(&budget))
         .map_err(|error| errors::at(py, error, "connect"))?;
     let user = config::text(user, "user", false)?;

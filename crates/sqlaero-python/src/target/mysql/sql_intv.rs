@@ -1,10 +1,10 @@
 //! Native interval constructors using the same expression identity as functions.
 
 use super::sql_func::{Kind, SqlFunction};
-use super::{integer, primitive};
 use crate::control::Checkpoint;
 use crate::control::check;
 use crate::errors;
+use crate::input::{integer, primitive};
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyInt, PyTuple};

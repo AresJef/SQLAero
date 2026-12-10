@@ -32,7 +32,7 @@ pub(crate) fn kind(value: &Bound<'_, PyAny>, types: &ScalarTypes) -> Option<Kind
 }
 
 /// Recognize statically known rows without reading their values or calling Python code.
-pub(super) fn is_known_row(value: &Bound<'_, PyAny>) -> PyResult<bool> {
+pub(crate) fn is_known_container(value: &Bound<'_, PyAny>) -> PyResult<bool> {
     match container_kind(value) {
         None => Ok(false),
         Some(Kind::Tuple) if !value.is_exact_instance_of::<PyTuple>() => {
@@ -133,8 +133,9 @@ impl<'py> RangeSource<'py> {
         source: &Bound<'py, PyAny>,
         active: &[usize],
         budget: Option<&dyn Checkpoint>,
+        on_cycle: impl FnOnce(Python<'_>) -> PyErr,
     ) -> PyResult<Self> {
-        check_cycle(source, active, budget)?;
+        check_cycle(source, active, budget, on_cycle)?;
         callback(source.py(), budget, || {
             let length = source.len()?;
             if let Some(integers) = NativeIntegers::from_range(source, length)? {
@@ -221,13 +222,11 @@ pub(crate) fn check_cycle(
     value: &Bound<'_, PyAny>,
     active: &[usize],
     budget: Option<&dyn Checkpoint>,
+    on_cycle: impl FnOnce(Python<'_>) -> PyErr,
 ) -> PyResult<()> {
-    if super::transparent::contains(value.py(), active, value.as_ptr() as usize, budget)? {
-        return Err(errors::client(
-            value.py(),
-            sqlaero_core::error::ClientErrorCode::ContainerNesting,
-            "input contains a true cycle; current request was not sent",
-        ));
+    let py = value.py();
+    if super::transparent::contains(py, active, value.as_ptr() as usize, budget)? {
+        return Err(on_cycle(py));
     }
     Ok(())
 }
@@ -336,9 +335,9 @@ impl<'py> Sequence<'py> {
 /// An exclusively owned Python iterator. The previous value stays alive until
 /// the next value is acquired, because its finalizer can mutate the source.
 pub(crate) struct Forward<'py> {
-    pub(super) owner: Bound<'py, PyAny>,
+    pub(crate) owner: Bound<'py, PyAny>,
     pub(crate) length: usize,
-    pub(super) iterator: Bound<'py, PyIterator>,
+    pub(crate) iterator: Bound<'py, PyIterator>,
     current: Option<Bound<'py, PyAny>>,
 }
 
@@ -404,6 +403,26 @@ impl<'py> Forward<'py> {
 }
 
 /// Report a length change found outside the native iterator's own error path.
-pub(super) fn changed_length(py: Python<'_>) -> PyErr {
-    errors::builtin_message::<PyRuntimeError>(py, "input container changed length during escape")
+pub(crate) fn changed_length(py: Python<'_>) -> PyErr {
+    errors::builtin_message::<PyRuntimeError>(
+        py,
+        "input container changed length during serialization",
+    )
+}
+
+/// Retain tuple storage or take an owned snapshot of the current list slots.
+pub(crate) fn snapshot_tuple_or_list<'py>(
+    value: &Bound<'py, PyAny>,
+    invalid: impl FnOnce() -> PyErr,
+) -> PyResult<Bound<'py, PyTuple>> {
+    if let Ok(tuple) = value.cast::<PyTuple>() {
+        return Ok(tuple.clone());
+    }
+    let list = value.cast::<PyList>().map_err(|_| invalid())?;
+    // SAFETY: The caller is attached and holds the list. CPython takes an
+    // owned snapshot, synchronizing list access on free-threaded builds.
+    let tuple = unsafe {
+        Bound::<PyAny>::from_owned_ptr_or_err(list.py(), pyo3::ffi::PyList_AsTuple(list.as_ptr()))?
+    };
+    Ok(tuple.cast_into::<PyTuple>()?)
 }

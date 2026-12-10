@@ -1,12 +1,13 @@
 //! One CALL's attached input preparation and owned native target requests.
 
+use super::super::command;
 use super::super::{
     cell::{CellWriter, FragmentRole},
     sink::{self, ParameterSink},
 };
 use super::{PlanMode, PreparedKey, PreparedTemplate, Request, Rows, ScalarTypes};
 use crate::control::Checkpoint;
-use crate::{errors, input};
+use crate::errors;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyString, PyTuple};
@@ -68,10 +69,10 @@ impl NativeCall {
         let mut target = Vec::new();
         append(py, &mut target, b"CALL ", context.limit)?;
         if let Some(database) = database.filter(|value| !value.is_none()) {
-            input::control::identifier(database, "database", &mut target, context, budget)?;
+            command::identifier(database, "database", &mut target, context, budget)?;
             append(py, &mut target, b".", context.limit)?;
         }
-        input::control::identifier(
+        command::identifier(
             proc_name.as_any(),
             "proc_name",
             &mut target,

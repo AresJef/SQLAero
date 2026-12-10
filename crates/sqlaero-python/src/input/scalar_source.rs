@@ -12,12 +12,11 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDate, PyDateTime, PyDelta, PyTime, PyTuple};
 use sqlaero_transcode::value::ScalarRef;
 
-/// Native scalar facts and the three source-owned values with separate readers.
+/// Native scalar facts and borrowed standard values with separate readers.
 pub(crate) enum Source<'a, 'py> {
     Native(ScalarRef<'a>),
     Decimal(&'a Bound<'py, PyAny>),
     StructTime(&'a Bound<'py, PyTuple>),
-    Json(&'a Bound<'py, super::json_wrapper::Json>),
 }
 
 /// Read extended scalars, acquiring optional local offsets only on request.
@@ -27,11 +26,21 @@ pub(crate) fn read<'a, 'py>(
     need_local_offset: bool,
     budget: Option<&dyn crate::control::Checkpoint>,
 ) -> PyResult<Option<Source<'a, 'py>>> {
-    let py = value.py();
-    // JSON is final. Probe its exact type without creating errors for other scalars.
-    if value.is_exact_instance_of::<super::json_wrapper::Json>() {
-        return Ok(Some(Source::Json(value.cast_exact()?)));
+    if let Some(source) = read_standard(types, value, need_local_offset, budget)? {
+        return Ok(Some(source));
     }
+    read_provider_or_subclass(types, value, need_local_offset, budget)
+}
+
+/// Read exact standard scalars before probing any external providers.
+#[inline(always)]
+pub(crate) fn read_standard<'a, 'py>(
+    types: &ScalarTypes,
+    value: &'a Bound<'py, PyAny>,
+    need_local_offset: bool,
+    budget: Option<&dyn crate::control::Checkpoint>,
+) -> PyResult<Option<Source<'a, 'py>>> {
+    let py = value.py();
     // SAFETY: ScalarTypes::new initializes the C API while attached. The
     // imported table retains its canonical type pointers for these reads.
     let api = unsafe { pyo3::ffi::PyDateTimeAPI().as_ref() }.ok_or_else(|| {
@@ -68,9 +77,19 @@ pub(crate) fn read<'a, 'py>(
     if type_ptr == types.struct_time.bind(py).as_type_ptr() {
         return Ok(Some(Source::StructTime(value.cast()?)));
     }
+    Ok(None)
+}
+
+/// Discover loaded providers before trying standard scalar subclasses.
+pub(crate) fn read_provider_or_subclass<'a, 'py>(
+    types: &ScalarTypes,
+    value: &'a Bound<'py, PyAny>,
+    need_local_offset: bool,
+    budget: Option<&dyn crate::control::Checkpoint>,
+) -> PyResult<Option<Source<'a, 'py>>> {
+    let py = value.py();
     let numpy = match types.numpy.get() {
         Some(numpy) => Some(numpy),
-        None if super::is_sql_structure(value) => return Ok(None),
         None => types.numpy_types(py, budget)?,
     };
     if let Some(numpy) = numpy {

@@ -828,7 +828,7 @@ impl<'py> NumpySource<'py> {
         if !self.dtype_get.get(&self.owner)?.is(&self.dtype) {
             return Err(errors::builtin_message::<PyBufferError>(
                 py,
-                "NumPy input dtype changed during escape; keep input storage stable",
+                "NumPy input dtype changed during serialization; keep input storage stable",
             ));
         }
         let (dimensions, lengths) = match self.shape {

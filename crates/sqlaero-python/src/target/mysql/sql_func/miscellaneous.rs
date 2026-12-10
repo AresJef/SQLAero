@@ -1,9 +1,9 @@
 //! Context-dependent syntax, compatibility functions, and session operations.
 
+use super::super::sql_type;
 use super::calls::{fixed_calls, sequence_snapshot, variadic_calls};
 use super::{Kind, SqlFunction, is_literal, keyword};
 use crate::errors;
-use crate::input::sql_type;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyString, PyTuple};

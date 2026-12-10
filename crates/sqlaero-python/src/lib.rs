@@ -143,7 +143,7 @@ impl _ValueEncoder {
         target::json::serialize(
             data,
             &self.types.borrow(data.py()),
-            input::json_wrapper::option(allow_nan)?,
+            target::json::option(allow_nan)?,
             None,
         )
         .map(|text| _EncodedValue {
@@ -535,12 +535,12 @@ fn _sqlaero(module: &Bound<'_, PyModule>) -> PyResult<()> {
     )?;
     module.add_function(wrap_pyfunction!(_parse_size, module)?)?;
     module.add_function(wrap_pyfunction!(_decode_json, module)?)?;
-    module.add_class::<input::json_wrapper::Json>()?;
-    module.add_class::<input::column::Column>()?;
-    module.add_class::<input::custom_escape::CustomEscape>()?;
-    input::sql_func::register(module)?;
-    input::sql_intv::register(module)?;
-    input::sql_type::register(module)?;
+    module.add_class::<target::json::Json>()?;
+    module.add_class::<target::mysql::column::Column>()?;
+    module.add_class::<target::mysql::custom_escape::CustomEscape>()?;
+    target::mysql::sql_func::register(module)?;
+    target::mysql::sql_intv::register(module)?;
+    target::mysql::sql_type::register(module)?;
     module.add_function(wrap_pyfunction!(target::json::json_dumps, module)?)?;
     module.add_function(wrap_pyfunction!(_encode_scalar, module)?)?;
     module.add_function(wrap_pyfunction!(
@@ -557,11 +557,14 @@ fn _sqlaero(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module
     )?)?;
     module.add_function(wrap_pyfunction!(
-        input::control::_savepoint_request,
+        target::mysql::command::_savepoint_request,
         module
     )?)?;
-    module.add_function(wrap_pyfunction!(input::control::_prepare_init_sql, module)?)?;
-    module.add_function(wrap_pyfunction!(input::control::_sql_utf8, module)?)?;
+    module.add_function(wrap_pyfunction!(
+        target::mysql::command::_prepare_init_sql,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(target::mysql::command::_sql_utf8, module)?)?;
     module.add_function(wrap_pyfunction!(_warnings_from_packets, module)?)?;
     module.add_class::<_EncodedValue>()?;
     module.add_class::<_ValueEncoder>()?;

@@ -1,9 +1,10 @@
 //! Retain the current MySQL row for packet rollover and session re-encoding.
 
-use super::sequence::{self, Forward, Kind, Sequence};
-use super::{ScalarTypes, dict};
+use super::check_cycle;
 use crate::control::{Checkpoint, callback};
 use crate::errors;
+use crate::input::sequence::{self, Forward, Kind, Sequence};
+use crate::input::{ScalarTypes, dict};
 use pyo3::exceptions::{PyIndexError, PyRuntimeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyIterator, PyList, PyTuple};
@@ -54,7 +55,7 @@ impl<'py> RolloverSequence<'py> {
         let Some(kind) = sequence::kind(value, types) else {
             return Ok(None);
         };
-        sequence::check_cycle(value, active, budget)?;
+        check_cycle(value, active, budget)?;
         if kind == Kind::Dict {
             return Self::from_forward(types.dicts.values(value, budget)?, false).map(Some);
         }
@@ -229,12 +230,7 @@ impl<'py> Retained<'py> {
                 })?;
                 state.iterator = Some(iterator);
             }
-            let next = acquired?.ok_or_else(|| {
-                errors::builtin_message::<PyRuntimeError>(
-                    py,
-                    "input container changed length during escape",
-                )
-            })?;
+            let next = acquired?.ok_or_else(|| sequence::changed_length(py))?;
             // A dict_items mapping proxy may forward values() to an overridden
             // dict-subclass method. Read its actual item tuple instead; no
             // whole mapping snapshot or user projection method is involved.

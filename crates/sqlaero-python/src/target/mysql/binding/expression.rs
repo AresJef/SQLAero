@@ -1,15 +1,15 @@
 //! Consume native grammar in the existing text visitor.
 
 use super::super::sink;
-use super::Visit;
-use crate::control::check;
-use crate::errors;
-use crate::input::{
+use super::super::{
     column::Column,
     custom_escape::{self, CustomEscape},
     sql_func::{Kind, Operands, SqlFunction},
     sql_intv,
 };
+use super::Visit;
+use crate::control::check;
+use crate::errors;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use sqlaero_core::bind::{

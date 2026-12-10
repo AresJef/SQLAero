@@ -2,7 +2,7 @@
 //! Execution, deadlines and session facts retain their existing authority.
 
 use crate::control::{Checkpoint, WORK_BYTES, check};
-use crate::errors;
+use crate::{errors, input::unicode};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyList, PyString, PyTuple};
@@ -63,7 +63,7 @@ pub(super) fn validated_identifier(
     budget: &dyn Checkpoint,
 ) -> PyResult<()> {
     check(source.py(), budget)?;
-    let text = super::unicode::borrow_utf8(source, context.codec.name())?;
+    let text = unicode::borrow_utf8(source, context.codec.name())?;
     identifier_write(source, text, output, context, budget)
 }
 
@@ -76,7 +76,7 @@ fn identifier_text<'a, 'py>(
     let source = name.cast::<PyString>().map_err(|_| {
         errors::builtin_format::<PyTypeError>(py, format_args!("{name_label} must be str"))
     })?;
-    let text = super::unicode::borrow_utf8(source, context.codec.name())?;
+    let text = unicode::borrow_utf8(source, context.codec.name())?;
     if text.is_empty() || text.contains('\0') {
         return Err(errors::builtin_format::<PyValueError>(
             py,
@@ -113,7 +113,7 @@ fn identifier_write(
                     },
                     error => error,
                 };
-                super::unicode::codec_error(source, text, context.codec.name(), error, Some(budget))
+                unicode::codec_error(source, text, context.codec.name(), error, Some(budget))
             })?;
         start = end;
     }
@@ -295,6 +295,6 @@ pub(crate) fn _sql_utf8<'py>(
         None,
         None,
     );
-    super::unicode::sql_utf8(py, source, &mut request, &context, &budget)?;
+    unicode::sql_utf8(py, source, &mut request, &context, &budget)?;
     Ok(PyBytes::new(py, &request))
 }

@@ -847,7 +847,7 @@ pub(crate) fn text_utf8(
 
 /// Borrow immutable UTF-8 directly; translate exceptional input off this path.
 #[inline]
-pub(super) fn borrow_utf8<'a>(
+pub(crate) fn borrow_utf8<'a>(
     source: &'a Bound<'_, PyString>,
     encoding: &str,
 ) -> PyResult<&'a str> {
@@ -909,7 +909,7 @@ fn encode_error(
         Err(error) => error,
     }
 }
-pub(super) fn codec_error(
+pub(crate) fn codec_error(
     source: &Bound<'_, PyString>,
     text: &str,
     encoding: &str,

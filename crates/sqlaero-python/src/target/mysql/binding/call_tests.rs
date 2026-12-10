@@ -204,9 +204,9 @@ fn names_are_separate_quoted_identifiers_and_share_savepoint_validation() {
             "\x03CALL `db``x`.`select.a``; DROP TABLE t; --🙂`()".as_bytes()
         );
         let name = PyString::from_bytes(py, b"sp`name").unwrap().into_any();
-        let savepoint = input::control::savepoint(
+        let savepoint = command::savepoint(
             &name,
-            input::control::SavepointAction::Create,
+            command::SavepointAction::Create,
             &context(4096),
             &budget(),
         )
@@ -214,9 +214,9 @@ fn names_are_separate_quoted_identifiers_and_share_savepoint_validation() {
         assert_eq!(savepoint, b"\x03SAVEPOINT `sp``name`");
         for source in [c"''", c"'a'+chr(0)+'b'"] {
             let name = py.eval(source, None, None).unwrap();
-            let error = input::control::savepoint(
+            let error = command::savepoint(
                 &name,
-                input::control::SavepointAction::Create,
+                command::SavepointAction::Create,
                 &context(0),
                 &budget(),
             )

@@ -5,7 +5,7 @@
 //! identity during capture; it is not a persistent registry or public node ID.
 
 use super::{SQLAeroError, attribute, code_object};
-use crate::output;
+use crate::py_util::tuple_from_ready_vec;
 use num_bigint::BigInt;
 use pyo3::class::{PyTraverseError, PyVisit};
 use pyo3::exceptions::{PyAttributeError, PyRuntimeError};
@@ -230,7 +230,7 @@ fn notes<'py>(value: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyTuple>> {
             frozen.push(copied_text(&note)?.into_any().unbind());
         }
     }
-    output::tuple_from_ready_vec(py, frozen)
+    tuple_from_ready_vec(py, frozen)
 }
 /// Copy bounded note text for one retained boundary, preferring the latest
 /// actual execution facts added by the binding. No live exception is retained.
@@ -269,7 +269,7 @@ pub(super) fn retained_notes<'py>(
         }
     }
     copied.reverse();
-    Ok((output::tuple_from_ready_vec(py, copied)?, complete))
+    Ok((tuple_from_ready_vec(py, copied)?, complete))
 }
 fn stack(py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<Option<Py<PyAny>>> {
     let traceback = attribute(value, c"__traceback__")?;
@@ -571,7 +571,7 @@ fn format_traceback(py: Python<'_>, root: &Bound<'_, ErrorInfo>) -> PyResult<Opt
         PyString::from_bytes(py, b"")?
             .call_method1(
                 PyString::from_bytes(py, b"join")?,
-                (output::tuple_from_ready_vec(py, lines)?,),
+                (tuple_from_ready_vec(py, lines)?,),
             )?
             .cast_into::<PyString>()?
             .unbind(),
@@ -653,7 +653,7 @@ impl ErrorInfo {
             .iter()
             .map(|value| value.clone_ref(py).into_any())
             .collect();
-        let value = output::tuple_from_ready_vec(py, values)?.unbind();
+        let value = tuple_from_ready_vec(py, values)?.unbind();
         // Construction can call Python. Only the finished reference enters the
         // publication slot, so concurrent readers can reuse the first winner.
         let _ = info.additional_tuple.set(value);

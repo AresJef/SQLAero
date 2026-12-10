@@ -1,10 +1,10 @@
 //! JSON document expressions, paired arguments, and literal-only clauses.
 
+use super::super::sql_type;
 use super::calls::{fixed_calls, optional_calls, prefix_arguments, variadic_calls};
 use super::{Kind, SqlFunction, is_literal};
 use crate::config::Argument;
 use crate::errors;
-use crate::input::sql_type;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyString, PyTuple};

@@ -8,10 +8,10 @@ use input::sequence::{Kind, Sequence};
 mod keys;
 mod output;
 mod source;
+pub(crate) mod wrapper;
 use crate::control::Checkpoint;
 use crate::{config, errors, input};
 use input::cell::NativeFailure;
-use input::json_wrapper::{Json, option};
 use input::{ScalarTypes, integer};
 use output::Output;
 use pyo3::exceptions::{PyTypeError, PyValueError};
@@ -27,6 +27,7 @@ use sqlaero_core::json::{Error, Options};
 use sqlaero_transcode::diagnostic::{Coordinate, Path};
 use sqlaero_transcode::number::FloatBuffer;
 use sqlaero_transcode::value::{Consumer, ScalarRef};
+pub(crate) use wrapper::{Json, option};
 
 fn failure(py: Python<'_>, error: impl Into<NativeFailure>) -> PyErr {
     error.into().python(py)
@@ -130,12 +131,6 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Serialize<'_, 
                     });
                 }
                 Source::StructTime(value) => return self.struct_time(value, path),
-                Source::Json(_) => {
-                    return Err(errors::builtin_message::<PyTypeError>(
-                        py,
-                        "nested JSON wrappers are not supported",
-                    ));
-                }
             };
             return self
                 .writer

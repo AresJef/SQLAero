@@ -125,7 +125,7 @@ def test_deep_dictionary_acquisition_failure_keeps_its_coordinate() -> None:
     source["stamp"] = datetime(2026, 1, 1, tzinfo=AddingZone())
     value = ([(source,)],)
     value_at_depth_seven = [0, ([(value,)],)]
-    with pytest.raises(RuntimeError, match="input container changed length during escape") as caught:
+    with pytest.raises(RuntimeError, match="input container changed length during serialization") as caught:
         _sqlaero._bind_sql("SELECT %s", (value_at_depth_seven,))
     assert (
         "while binding args[0][1][0][0][0][0][0][0][1]; current request was not sent"
@@ -389,6 +389,37 @@ assert calls == ["tuple", "failure"], calls
 '''
     completed = subprocess.run(
         [sys.executable, "-c", script, provider],
+        capture_output=True, text=True, timeout=20, check=False,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+
+
+def test_sql_structures_skip_cold_numpy_discovery() -> None:
+    script = r'''
+import sys
+from types import ModuleType
+
+from sqlaero import CustomEscape, _sqlaero, sqlfunc
+
+def reject_probe(name):
+    raise AssertionError(f"unexpected NumPy probe: {name}")
+
+numpy = ModuleType("numpy")
+numpy.__getattr__ = reject_probe
+sys.modules["numpy"] = numpy
+
+calls = []
+def convert(value):
+    calls.append(value)
+    return str(value)
+
+wrapped = CustomEscape(-7, convert)
+requests = _sqlaero._bind_sql("SELECT %s,%s", (wrapped, sqlfunc.ABS(wrapped)))
+assert requests == [b"\x03SELECT -7,ABS(-7)"], requests
+assert calls == [-7, -7], calls
+'''
+    completed = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", script],
         capture_output=True, text=True, timeout=20, check=False,
     )
     assert completed.returncode == 0, completed.stdout + completed.stderr

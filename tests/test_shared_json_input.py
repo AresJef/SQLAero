@@ -200,11 +200,11 @@ def test_dictionary_length_change_during_the_final_value_is_detected(view: bool)
 
     source["stamp"] = datetime(2024, 1, 1, tzinfo=AddingZone())
     value = source.items() if view else source
-    with pytest.raises(RuntimeError, match="input container changed length during escape"):
+    with pytest.raises(RuntimeError, match="input container changed length during serialization"):
         json_dumps(value)
 
     del source["added"]
-    with pytest.raises(RuntimeError, match="input container changed length during escape") as caught:
+    with pytest.raises(RuntimeError, match="input container changed length during serialization") as caught:
         _sqlaero._bind_sql("SELECT %s", (value,))
     assert "while binding args[0][1]; current request was not sent" in caught.value.__notes__
 
@@ -273,7 +273,7 @@ def test_dictionary_item_finalizers_follow_items_iterator_timing(
     source[stamp] = datetime(2025, 1, 1, tzinfo=Zone())
     if grow and length >= 3:
         message = (
-            "input container changed length during escape" if length == 3
+            "input container changed length during serialization" if length == 3
             else "dictionary changed size during iteration"
         )
         with pytest.raises(RuntimeError) as caught:

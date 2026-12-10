@@ -206,6 +206,6 @@ pub(crate) fn visit_values<'py>(
 }
 
 /// Read the value directly from a canonical items-view tuple.
-pub(super) fn item_value<'py>(item: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+pub(crate) fn item_value<'py>(item: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     item.cast::<PyTuple>()?.get_item(1)
 }
