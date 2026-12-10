@@ -16,6 +16,7 @@ import weakref
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
+from uuid import UUID
 
 import pytest
 
@@ -24,6 +25,145 @@ from _native_signal import private_console_options
 from sqlaero import JSON, Cursor, DictCursor, SSCursor, SSDictCursor, json_dumps
 from sqlaero import _sqlaero
 from test_public_connection import live, requires_mysql
+
+
+def test_json_dumps_reports_registry_allocation_failure_as_memory_error() -> None:
+    child = subprocess.run(
+        [sys.executable, "-I", "-B", "-"],
+        input=textwrap.dedent("""
+            try:
+                from _testcapi import remove_mem_hooks, set_nomemory
+            except ImportError:
+                raise SystemExit(77)
+            from sqlaero import json_dumps
+
+            set_nomemory(0)
+            try:
+                json_dumps(123)
+            except MemoryError:
+                pass
+            else:
+                raise AssertionError("expected MemoryError")
+            finally:
+                remove_mem_hooks()
+            assert json_dumps(123) == b"123"
+        """),
+        text=True, capture_output=True, timeout=15, check=False,
+    )
+    if child.returncode == 77:
+        pytest.skip("_testcapi allocator hooks unavailable")
+    assert child.returncode == 0, child.stdout + child.stderr
+
+
+class _KeyText(str):
+    pass
+
+
+@pytest.mark.parametrize(
+    "replacement_type", [str, int, _KeyText], ids=["exact-str", "integer", "str-subclass"],
+)
+@pytest.mark.parametrize("length", [3, 65])
+def test_json_live_dictionary_compares_previously_emitted_keys(
+    replacement_type: type[str] | type[int],
+    length: int,
+) -> None:
+    from datetime import datetime, timedelta, tzinfo
+
+    original = str(10101)
+    replacement = replacement_type(str(10101))
+    source: dict[str | int, object] = {original: 0}
+
+    class ReplacingZone(tzinfo):
+        def utcoffset(self, dt: datetime | None) -> timedelta:
+            del source[original]
+            del source[2]
+            source[replacement] = 9
+            source["tail"] = 10
+            return timedelta(0)
+
+    source["stamp"] = datetime(2024, 1, 1, tzinfo=ReplacingZone())
+    source[2] = 8
+    source.update({f"k{index}": index for index in range(length - 3)})
+    original_refs = sys.getrefcount(original)
+    replacement_refs = sys.getrefcount(replacement)
+    index = length - 1
+    with pytest.raises(ValueError, match=rf"collide after normalization at entry {index}\b") as caught:
+        json_dumps(source)
+    assert f"while serializing JSON at data[key#{index}]" in "\n".join(caught.value.__notes__)
+    assert sys.getrefcount(original) == original_refs - 1
+    assert sys.getrefcount(replacement) == replacement_refs + 1
+
+
+@pytest.mark.parametrize("length", [4, 63, 64, 65])
+def test_json_object_uses_normalized_names_after_an_exact_prefix(length: int) -> None:
+    source: dict[str | int, object] = {str(index): index for index in range(length - 1)}
+    source[1] = "different value"
+    index = length - 1
+    with pytest.raises(ValueError, match=rf"collide after normalization at entry {index}\b") as caught:
+        json_dumps(source)
+    assert f"while serializing JSON at data[key#{index}]" in "\n".join(caught.value.__notes__)
+
+
+@pytest.mark.parametrize("length", [0, 1, 4, 63, 64, 65])
+@pytest.mark.parametrize("mixed", [False, True], ids=["exact", "mixed"])
+def test_json_dictionary_prefix_boundaries(length: int, mixed: bool) -> None:
+    key_types = (17, _KeyText("subclass"), UUID(int=42)) if mixed else ()
+    keys = [*key_types, *(f"k{index}" for index in range(length))][:length]
+    source = {key: index for index, key in enumerate(keys)}
+    expected = json.dumps({str(key): index for index, key in enumerate(keys)}, separators=(",", ":"))
+    counts = [sys.getrefcount(key) for key in keys]
+    assert json_dumps(source) == expected.encode()
+    assert [sys.getrefcount(key) for key in keys] == counts
+
+
+def test_json_dictionary_does_not_retain_a_large_tail_before_first_value() -> None:
+    from datetime import datetime, timedelta, tzinfo
+
+    tail = "-".join(("last", "key"))
+    source: dict[str, object] = {}
+
+    class InspectingZone(tzinfo):
+        def utcoffset(self, dt: datetime | None) -> timedelta:
+            assert sys.getrefcount(tail) == references
+            return timedelta(0)
+
+    source["first"] = datetime(2024, 1, 1, tzinfo=InspectingZone())
+    source.update({f"k{index}": index for index in range(512)})
+    source[tail] = 0
+    references = sys.getrefcount(tail)
+    json_dumps(source)
+    assert sys.getrefcount(tail) == references
+
+
+def test_json_object_backfills_a_long_exact_key() -> None:
+    long_key = "long key" * 100_000
+    source = {long_key: 0, _KeyText("subclass"): 1, "": 2, 4: 3}
+    expected = json.dumps({str(key): value for key, value in source.items()}, separators=(",", ":"))
+    references = sys.getrefcount(long_key)
+    assert json_dumps(source) == expected.encode()
+    assert sys.getrefcount(long_key) == references
+
+
+def test_json_chunk_keeps_nonfinite_error_at_the_provider_index() -> None:
+    np = pytest.importorskip("numpy")
+    values = np.ones(300, dtype="float64")
+    values[257] = math.inf
+    with pytest.raises(ValueError, match="allow_nan=False") as caught:
+        json_dumps(values, allow_nan=False)
+    assert "while serializing JSON at data[257]" in "\n".join(caught.value.__notes__)
+    expected: list[float | None] = [1.0] * 300
+    expected[257] = None
+    assert json.loads(json_dumps(values)) == expected
+
+
+def test_json_arrow_dictionary_tokens_follow_each_chunk_labels() -> None:
+    pa = pytest.importorskip("pyarrow")
+    first = pa.DictionaryArray.from_arrays([0, 1, 0, None] * 8, ["中\n", "first"])
+    second = pa.DictionaryArray.from_arrays([0, 0, 1] * 8, ["second", "first"])
+    expected = ["中\n", "first", "中\n", None] * 8 + ["second", "second", "first"] * 8
+    assert json_dumps(pa.chunked_array([first, second])) == json.dumps(
+        expected, ensure_ascii=False, separators=(",", ":"),
+    ).encode()
 
 
 @pytest.mark.parametrize(("value", "expected"), [

@@ -5,7 +5,11 @@
 
 use sqlaero_transcode::buffer::{self, CapacityError};
 use sqlaero_transcode::number;
-use sqlaero_transcode::value::{Consumer, ScalarRef};
+use sqlaero_transcode::scan::{TextScan, scan_json_text};
+use sqlaero_transcode::structure::DictionaryId;
+use sqlaero_transcode::value::{ChunkRef, Consumer, ScalarRef};
+use std::ops::Range;
+mod chunk;
 
 mod temporal;
 
@@ -31,11 +35,7 @@ impl DirectKey {
     /// # Errors
     /// Returns the original name if it needs escaping or bounded fragments.
     pub fn from_name(name: String) -> Result<Self, String> {
-        if name.len() >= 256
-            || name
-                .bytes()
-                .any(|byte| byte < b' ' || matches!(byte, b'"' | b'\\'))
-        {
+        if name.len() >= 256 || scan_json_text(name.as_bytes()) != TextScan::Clean {
             return Err(name);
         }
         Ok(Self(name))
@@ -96,6 +96,61 @@ pub struct Writer {
     root: bool,
     failed: bool,
     drained: bool,
+    dictionary: Dictionary,
+}
+
+#[derive(Default)]
+struct Dictionary {
+    domains: Vec<(DictionaryId, Vec<Option<String>>)>,
+    bytes: usize,
+}
+
+impl Dictionary {
+    fn get(&self, id: DictionaryId, index: usize) -> Option<&str> {
+        self.domains
+            .iter()
+            .find(|(domain, _)| *domain == id)?
+            .1
+            .get(index)?
+            .as_deref()
+    }
+
+    fn remember(&mut self, id: DictionaryId, index: usize, token: &str) {
+        const MAX_LABEL: usize = 256;
+        const MAX_INDEX: usize = 64;
+        const MAX_DOMAINS: usize = 8;
+        const MAX_BYTES: usize = 16 * 1024;
+        if index >= MAX_INDEX || token.len() > MAX_LABEL || token.len() > MAX_BYTES - self.bytes {
+            return;
+        }
+        let entries = match self.domains.iter().position(|(domain, _)| *domain == id) {
+            Some(position) => &mut self.domains[position].1,
+            None => {
+                if self.domains.len() == MAX_DOMAINS || self.domains.try_reserve(1).is_err() {
+                    return;
+                }
+                self.domains.push((id, Vec::new()));
+                let Some((_, entries)) = self.domains.last_mut() else {
+                    return;
+                };
+                entries
+            }
+        };
+        if index >= entries.len() {
+            if entries.try_reserve(index + 1 - entries.len()).is_err() {
+                return;
+            }
+            entries.resize_with(index + 1, || None);
+        }
+        if entries[index].is_none() {
+            let mut encoded = String::new();
+            if encoded.try_reserve_exact(token.len()).is_ok() {
+                encoded.push_str(token);
+                self.bytes += token.len();
+                entries[index] = Some(encoded);
+            }
+        }
+    }
 }
 
 impl Writer {
@@ -178,17 +233,26 @@ impl Writer {
     }
 
     fn value_delimiter(&mut self) -> Result<bool, Error> {
-        if self.fragment_open() {
+        let fragment_open = self.fragment_open();
+        Self::slot_delimiter(&mut self.frames, &mut self.root, fragment_open)
+    }
+
+    fn slot_delimiter(
+        frames: &mut [Frame],
+        root: &mut bool,
+        fragment_open: bool,
+    ) -> Result<bool, Error> {
+        if fragment_open {
             return Err(Error::State("a scalar fragment is still open"));
         }
-        match self.frames.last_mut() {
+        match frames.last_mut() {
             Some(Frame::Array { populated }) => {
                 return Ok(std::mem::replace(populated, true));
             }
             Some(Frame::Object { waiting, .. }) if *waiting => *waiting = false,
             Some(Frame::Object { .. }) => return Err(Error::State("object value has no key")),
-            None if self.root => return Err(Error::State("document already has a root")),
-            None => self.root = true,
+            None if *root => return Err(Error::State("document already has a root")),
+            None => *root = true,
         }
         Ok(false)
     }
@@ -204,25 +268,30 @@ impl Writer {
     /// integer formatting contract.
     /// # Errors
     /// Propagates the original writer state or reservation error.
+    #[inline]
     pub fn signed(&mut self, value: i64) -> Result<(), Error> {
         self.perform(|writer| writer.signed_value(value))
     }
 
     fn signed_value(&mut self, value: i64) -> Result<(), Error> {
-        self.integer_value(number::IntegerBuffer::new().format(value))
+        self.token(number::IntegerBuffer::new().format(value))
     }
 
-    fn integer_value(&mut self, text: &str) -> Result<(), Error> {
-        if !self.value_delimiter()? {
-            return self.append(text);
+    fn token(&mut self, text: &str) -> Result<(), Error> {
+        let comma = self.value_delimiter()?;
+        Self::append_token(&mut self.output, text, comma)
+    }
+
+    fn append_token(output: &mut String, text: &str, comma: bool) -> Result<(), Error> {
+        if !comma {
+            return Ok(buffer::append_text(output, text, usize::MAX)?);
         }
-        // The native formatter supplies at most twenty ASCII bytes. Reserve
-        // the comma and the complete number together for populated arrays.
-        self.output
+        // Reserve the comma and complete token together for populated arrays.
+        output
             .try_reserve(text.len() + 1)
             .map_err(CapacityError::Allocation)?;
-        self.output.push(',');
-        self.output.push_str(text);
+        output.push(',');
+        output.push_str(text);
         Ok(())
     }
 
@@ -343,42 +412,35 @@ impl Writer {
             ),
             None => None,
         };
-        let bytes = value.as_bytes();
-        // Scan only large, already bounded fragments. Escape bytes are ASCII,
-        // so a fragment without them can be appended as its original UTF-8.
-        const LONG_FRAGMENT_BYTES: usize = 4096;
-        if bytes.len() >= LONG_FRAGMENT_BYTES
-            && memchr::memchr2(b'"', b'\\', bytes).is_none()
-            && bytes.iter().copied().min().is_some_and(|byte| byte >= b' ')
-        {
-            self.append(value)?;
-        } else {
-            let mut text = value;
-            while let Some((index, escape)) = text
-                .bytes()
-                .enumerate()
-                .find_map(|(index, byte)| Self::ascii_escape(byte).map(|escape| (index, escape)))
-            {
-                // Every split is at an ASCII escape and therefore at a UTF-8
-                // boundary. Leave isolated escapes on their simple path.
-                if index != 0 {
-                    self.append(&text[..index])?;
-                }
-                let rest = &text.as_bytes()[index + 1..];
-                let consumed =
-                    if let Some(second) = rest.first().copied().and_then(Self::ascii_escape) {
-                        self.append_escape_run(escape, second, &rest[1..])?
-                    } else {
-                        self.append(escape)?;
-                        1
-                    };
-                text = &text[index + consumed..];
-            }
-            self.append(text)?;
-        }
+        self.escaped(value, scan_json_text(value.as_bytes()))?;
         // No callback or borrow of external mutable storage occurs above.
         if let Some(text) = &mut self.text {
             text.remaining = remaining;
+        }
+        Ok(())
+    }
+
+    fn escaped(&mut self, mut text: &str, mut scan: TextScan) -> Result<(), Error> {
+        while let TextScan::FirstEscape(index) = scan {
+            // The scanner only stops at ASCII, which is a UTF-8 boundary.
+            if index != 0 {
+                self.append(&text[..index])?;
+            }
+            let bytes = &text.as_bytes()[index..];
+            let escape =
+                Self::ascii_escape(bytes[0]).ok_or(Error::State("invalid escape position"))?;
+            let consumed = if let Some(second) = bytes.get(1).copied().and_then(Self::ascii_escape)
+            {
+                self.append_escape_run(escape, second, &bytes[2..])?
+            } else {
+                self.append(escape)?;
+                1
+            };
+            text = &text[index + consumed..];
+            scan = scan_json_text(text.as_bytes());
+        }
+        if !text.is_empty() {
+            self.append(text)?;
         }
         Ok(())
     }
@@ -458,32 +520,14 @@ impl Writer {
     /// # Errors
     /// Returns a structural or allocation failure.
     pub fn key(&mut self, value: &str) -> Result<(), Error> {
-        self.perform(|writer| {
-            writer.string_start(Some(value.len()), true)?;
-            writer.string_fragment(value)?;
-            writer.string_end()
-        })
+        self.perform(|writer| writer.quoted(value, true, scan_json_text(value.as_bytes())))
     }
 
     /// Write a prequalified name, reusing the same object state as other keys.
     /// # Errors
     /// Returns a structural or allocation failure.
     pub fn direct_key(&mut self, key: &DirectKey) -> Result<(), Error> {
-        self.perform(|writer| {
-            let comma = writer.begin_key()?;
-            let name = key.name();
-            writer
-                .output
-                .try_reserve(name.len() + 3 + usize::from(comma))
-                .map_err(CapacityError::Allocation)?;
-            if comma {
-                writer.output.push(',');
-            }
-            writer.output.push('"');
-            writer.output.push_str(name);
-            writer.output.push_str("\":");
-            Ok(())
-        })
+        self.perform(|writer| writer.quoted(key.name(), true, TextScan::Clean))
     }
 
     fn temporal(&mut self, text: temporal::Formatter) -> Result<(), Error> {
@@ -508,36 +552,43 @@ impl Writer {
     }
 
     fn unescaped_string(&mut self, text: &str) -> Result<(), Error> {
-        let comma = self.value_delimiter()?;
-        self.output
-            .try_reserve(text.len() + 2 + usize::from(comma))
-            .map_err(CapacityError::Allocation)?;
-        if comma {
-            self.output.push(',');
+        self.quoted(text, false, TextScan::Clean)
+    }
+
+    fn quoted(&mut self, text: &str, key: bool, scan: TextScan) -> Result<(), Error> {
+        let comma = if key {
+            self.begin_key()?
+        } else {
+            self.value_delimiter()?
+        };
+        let suffix = if key { "\":" } else { "\"" };
+        if scan == TextScan::Clean {
+            self.reserve(text.len() + 1 + suffix.len() + usize::from(comma))?;
+            if comma {
+                self.output.push(',');
+            }
+            self.output.push('"');
+            self.output.push_str(text);
+            self.output.push_str(suffix);
+        } else {
+            self.append(if comma { ",\"" } else { "\"" })?;
+            self.escaped(text, scan)?;
+            self.append(suffix)?;
         }
-        self.output.push('"');
-        self.output.push_str(text);
-        self.output.push('"');
+        Ok(())
+    }
+
+    fn reserve(&mut self, length: usize) -> Result<(), Error> {
+        self.output
+            .try_reserve(length)
+            .map_err(CapacityError::Allocation)?;
         Ok(())
     }
 
     // Keep text qualification out of the shared scalar dispatch body.
     #[inline(never)]
     fn string_value(&mut self, value: &str) -> Result<(), Error> {
-        // A complete short root can reserve its whole document in one step.
-        // Keep the repeated container-value loop on the fragment writer.
-        const SHORT_BYTES: usize = 64;
-        if self.frames.is_empty()
-            && value.len() <= SHORT_BYTES
-            && !value
-                .bytes()
-                .any(|byte| byte < b' ' || matches!(byte, b'"' | b'\\'))
-        {
-            return self.unescaped_string(value);
-        }
-        self.string_start(Some(value.len()), false)?;
-        self.string_fragment(value)?;
-        self.string_end()
+        self.quoted(value, false, scan_json_text(value.as_bytes()))
     }
 
     /// Start an exact integer with no bit-length hint.
@@ -574,7 +625,7 @@ impl Consumer for Writer {
             match value {
                 ScalarRef::Signed(value) => return writer.signed_value(value),
                 ScalarRef::Unsigned(value) => {
-                    return writer.integer_value(number::IntegerBuffer::new().format(value));
+                    return writer.token(number::IntegerBuffer::new().format(value));
                 }
                 ScalarRef::Text(value) => return writer.string_value(value),
                 ScalarRef::Bytes(_) => return Err(Error::Unsupported("binary")),
@@ -666,22 +717,62 @@ impl Consumer for Writer {
                 }
                 _ => (),
             }
-            writer.value()?;
             match value {
-                ScalarRef::Null => writer.append("null"),
-                ScalarRef::Boolean(value) => writer.append(if value { "true" } else { "false" }),
+                ScalarRef::Null => writer.token("null"),
+                ScalarRef::Boolean(value) => writer.token(if value { "true" } else { "false" }),
                 ScalarRef::Float(value) => {
+                    let comma = writer.value_delimiter()?;
                     let mut buffer = number::FloatBuffer::new();
-                    match buffer.format(value) {
-                        Some(text) => writer.append(text),
-                        None if options.allow_nan => writer.append("null"),
-                        None => Err(Error::NonFinite),
-                    }
+                    Self::append_token(
+                        &mut writer.output,
+                        Self::float_text(&mut buffer, value, options)?,
+                        comma,
+                    )
                 }
                 _ => Err(Error::Unsupported(
                     "a scalar family not connected to the JSON target yet",
                 )),
             }
+        })
+    }
+
+    fn write_chunk(&mut self, chunk: ChunkRef<'_>, options: &Options) -> Result<(), Error> {
+        self.write_chunk_window(chunk, 0..chunk.len(), options)
+            .map_err(|(_, error)| error)
+    }
+
+    fn write_dict_cached(
+        &mut self,
+        dict: DictionaryId,
+        index: usize,
+        _: &Options,
+    ) -> Result<bool, Error> {
+        self.perform(|writer| {
+            let Some(token) = writer.dictionary.get(dict, index) else {
+                return Ok(false);
+            };
+            let fragment_open = writer.text.is_some() || writer.integer.is_some();
+            let comma = Self::slot_delimiter(&mut writer.frames, &mut writer.root, fragment_open)?;
+            Self::append_token(&mut writer.output, token, comma)?;
+            Ok(true)
+        })
+    }
+
+    fn write_dict_text(
+        &mut self,
+        dict: DictionaryId,
+        index: usize,
+        text: &str,
+        _: &Options,
+    ) -> Result<(), Error> {
+        self.perform(|writer| {
+            let start = writer.output.len();
+            writer.string_value(text)?;
+            let token = &writer.output[start..];
+            writer
+                .dictionary
+                .remember(dict, index, token.strip_prefix(',').unwrap_or(token));
+            Ok(())
         })
     }
 

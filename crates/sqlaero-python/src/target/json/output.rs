@@ -3,12 +3,14 @@
 //! No Python protocol or signal handler runs while borrowed native facts are
 //! being written. The existing source driver retains all original work checks.
 
-use crate::input::cell::NativeFailure;
+use crate::input::cell::{NativeFailure, TextIdentity};
 use sqlaero_core::bind::Context;
 use sqlaero_core::bind::value::{TextSink, ValueError};
 use sqlaero_core::json::{DirectKey, Error, Options, Writer};
 use sqlaero_transcode::decimal::{Header, Layout};
-use sqlaero_transcode::value::{Consumer, ScalarRef};
+use sqlaero_transcode::structure::DictionaryId;
+use sqlaero_transcode::value::{ChunkRef, Consumer, ScalarRef};
+use std::ops::Range;
 
 impl From<Error> for NativeFailure {
     fn from(error: Error) -> Self {
@@ -29,6 +31,8 @@ pub(super) struct Output<
 > {
     writer: Writer,
     stream: Option<Stream<'a, D>>,
+    dictionaries: Vec<(TextIdentity, DictionaryId)>,
+    pub(super) label: Option<(DictionaryId, usize)>,
 }
 
 macro_rules! structural {
@@ -44,6 +48,8 @@ impl<'a, D: Consumer<Context = Context, Error = ValueError> + ?Sized> Output<'a,
         Self {
             writer: Writer::new(),
             stream: None,
+            dictionaries: Vec::new(),
+            label: None,
         }
     }
 
@@ -51,6 +57,8 @@ impl<'a, D: Consumer<Context = Context, Error = ValueError> + ?Sized> Output<'a,
         Self {
             writer: Writer::new(),
             stream: Some(Stream { output, context }),
+            dictionaries: Vec::new(),
+            label: None,
         }
     }
 
@@ -73,7 +81,7 @@ impl<'a, D: Consumer<Context = Context, Error = ValueError> + ?Sized> Output<'a,
     }
 
     pub(super) fn finish(self) -> Result<String, NativeFailure> {
-        let Self { writer, stream } = self;
+        let Self { writer, stream, .. } = self;
         if let Some(stream) = stream {
             let tail = writer.finish_tail()?;
             stream
@@ -91,8 +99,39 @@ impl<'a, D: Consumer<Context = Context, Error = ValueError> + ?Sized> Output<'a,
     structural!(object_start);
     structural!(object_end);
     structural!(key_start, length: usize);
+    structural!(key, name: &str);
     structural!(direct_key, key: &DirectKey);
     structural!(signed, value: i64);
+
+    pub(super) fn is_buffered(&self) -> bool {
+        self.stream.is_none()
+    }
+
+    pub(super) fn buffered_chunk(
+        &mut self,
+        chunk: ChunkRef<'_>,
+        window: Range<usize>,
+        options: &Options,
+    ) -> Result<(), (usize, Error)> {
+        debug_assert!(self.is_buffered());
+        self.writer.write_chunk_window(chunk, window, options)
+    }
+
+    pub(super) fn dictionary(&mut self, identity: TextIdentity) -> Option<DictionaryId> {
+        if let Some((_, id)) = self
+            .dictionaries
+            .iter()
+            .find(|(source, _)| *source == identity)
+        {
+            return Some(*id);
+        }
+        if self.dictionaries.len() == 8 || self.dictionaries.try_reserve(1).is_err() {
+            return None;
+        }
+        let id = DictionaryId::new()?;
+        self.dictionaries.push((identity, id));
+        Some(id)
+    }
 }
 
 impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Consumer for Output<'_, D> {
@@ -101,6 +140,23 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Consumer for O
 
     fn write(&mut self, value: ScalarRef<'_>, context: &Options) -> Result<(), NativeFailure> {
         self.apply(|writer| writer.write(value, context))
+    }
+    fn write_dict_cached(
+        &mut self,
+        dict: DictionaryId,
+        index: usize,
+        context: &Options,
+    ) -> Result<bool, NativeFailure> {
+        self.apply(|writer| writer.write_dict_cached(dict, index, context))
+    }
+    fn write_dict_text(
+        &mut self,
+        dict: DictionaryId,
+        index: usize,
+        text: &str,
+        context: &Options,
+    ) -> Result<(), NativeFailure> {
+        self.apply(|writer| writer.write_dict_text(dict, index, text, context))
     }
     fn integer_start(
         &mut self,
