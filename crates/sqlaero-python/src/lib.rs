@@ -5,6 +5,7 @@ mod call_output;
 mod compression;
 mod config;
 mod connection;
+mod control;
 mod cursor;
 mod diagnostics;
 mod errors;
@@ -13,6 +14,7 @@ mod json;
 mod local;
 mod metadata;
 mod output;
+mod py_util;
 mod reader;
 mod retry;
 mod statement;
@@ -20,11 +22,16 @@ mod stream;
 mod target;
 mod tls_info;
 mod transaction;
+mod types;
 
 use pyo3::exceptions::{PyUnicodeDecodeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyString};
-use target::mysql::binding;
+
+fn output_types_from_owner(owner: &Bound<'_, PyAny>) -> PyResult<Py<types::OutputTypes>> {
+    let scalar = owner.extract::<PyRef<'_, input::ScalarTypes>>()?;
+    Ok(scalar.output_types().clone_ref(owner.py()))
+}
 
 /// Exercise the shared native size parser through the installed extension.
 ///
@@ -86,7 +93,7 @@ impl _EncodedValue {
     fn to_bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
         // JSON owners have no SQL packet quota. Even this untimed diagnostic
         // copy therefore uses the same bounded final-output boundary.
-        Ok(output::bytes_bounded(py, &self.bytes, None)?.cast_into::<PyBytes>()?)
+        Ok(crate::py_util::bytes_bounded(py, &self.bytes, None)?.cast_into::<PyBytes>()?)
     }
 }
 
@@ -115,8 +122,13 @@ impl _ValueEncoder {
     fn encode(&self, data: &Bound<'_, PyAny>) -> PyResult<_EncodedValue> {
         use sqlaero_core::transport::deadline::{IoBudget, TimeoutKind};
         let budget = IoBudget::new(TimeoutKind::Operation, None, None, None);
-        binding::encode_value(data, &self.types.borrow(data.py()), &self.context, &budget)
-            .map(|bytes| _EncodedValue { bytes })
+        target::mysql::binding::encode_value(
+            data,
+            &self.types.borrow(data.py()),
+            &self.context,
+            &budget,
+        )
+        .map(|bytes| _EncodedValue { bytes })
     }
 
     /// Run the production JSON serializer with prepared types and retain its
@@ -231,8 +243,8 @@ fn _bind_sql<'py>(
         None,
         None,
     );
-    let budget = input::control::Control::local(&origin);
-    input::check(py, &budget)?;
+    let budget = crate::control::Control::local(&origin);
+    crate::control::check(py, &budget)?;
     let owner = module.getattr(PyString::from_bytes(module.py(), b"_scalar_types")?)?;
     let types = owner.extract::<PyRef<'_, input::ScalarTypes>>()?;
     let context = Context {
@@ -248,12 +260,12 @@ fn _bind_sql<'py>(
         utc_confirmed: true,
         limit,
     };
-    let mut planner = binding::Planner::new(
+    let mut planner = target::mysql::binding::Planner::new(
         sql,
         Some(args),
         many,
         itemize,
-        binding::PlanMode::Text,
+        target::mysql::binding::PlanMode::Text,
         &types,
         &budget,
     )?;
@@ -292,7 +304,7 @@ fn _decode_field<'py>(
         return Ok(py.None().into_bound(py));
     };
     let owner = module.getattr(PyString::from_bytes(module.py(), b"_scalar_types")?)?;
-    let types = owner.extract::<PyRef<'_, input::ScalarTypes>>()?;
+    let types = output_types_from_owner(&owner)?;
     let options = sqlaero_core::result::decode::Options {
         decode_json,
         decode_set,
@@ -304,7 +316,141 @@ fn _decode_field<'py>(
     };
     let plan =
         sqlaero_core::result::decode::Plan::new(type_code, flags, collation_id, length, options);
-    output::field(py, data.as_bytes(), plan, &types, None)
+    output::field(py, data.as_bytes(), plan, types.get(), None)
+}
+
+/// Exercise the same binary interpreter and final output boundary used by rows.
+/// The synthetic column is parsed by the production metadata receiver; this
+/// private probe adds neither a public row API nor another protocol decoder.
+#[pyfunction]
+#[pyo3(pass_module, signature = (type_code, data, *, collation_id=255, flags=0, length=0, decimals=0, decode_json=false, decode_set=false, decode_bit=false, use_decimal=true, use_timedelta=true, decode_text_strict=true, decode_date_strict=true))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "private probe mirrors actual binary metadata and the seven frozen policies"
+)]
+fn _decode_binary_field<'py>(
+    module: &Bound<'py, PyModule>,
+    type_code: u8,
+    data: Option<&Bound<'py, pyo3::types::PyBytes>>,
+    collation_id: u16,
+    flags: u16,
+    length: u32,
+    decimals: u8,
+    decode_json: bool,
+    decode_set: bool,
+    decode_bit: bool,
+    use_decimal: bool,
+    use_timedelta: bool,
+    decode_text_strict: bool,
+    decode_date_strict: bool,
+) -> PyResult<Bound<'py, PyAny>> {
+    use sqlaero_core::{
+        error::ClientErrorCode,
+        protocol::CapabilityFlags,
+        result::decode::{self, Plan},
+        result::text::{Receiver, Response},
+        session::query::QueryError,
+    };
+    let py = module.py();
+    let Some(data) = data else {
+        return Ok(py.None().into_bound(py));
+    };
+    // Six labels (catalog def and five empty labels), then the ordinary
+    // twelve-byte fixed ColumnDefinition payload. All storage is initialized.
+    let mut metadata = [
+        3, b'd', b'e', b'f', 0, 0, 0, 0, 0, 12, 0, 0, 0, 0, 0, 0, type_code, 0, 0, decimals, 0, 0,
+    ];
+    metadata[10..12].copy_from_slice(&collation_id.to_le_bytes());
+    metadata[12..16].copy_from_slice(&length.to_le_bytes());
+    metadata[17..19].copy_from_slice(&flags.to_le_bytes());
+    let failure = |error| errors::query(py, QueryError::Result(error));
+    let capabilities = CapabilityFlags::CLIENT_PROTOCOL_41 | CapabilityFlags::CLIENT_DEPRECATE_EOF;
+    let mut receiver = Receiver::isolated(capabilities, 1_000_000).map_err(failure)?;
+    receiver.push(&[1]).map_err(failure)?;
+    receiver.push(&metadata).map_err(failure)?;
+    let Some(Response::Rows(rows)) = receiver.push(&[0xfe, 0, 0, 2, 0, 0, 0]).map_err(failure)?
+    else {
+        return Err(errors::client(
+            py,
+            ClientErrorCode::InternalState,
+            "private binary metadata fixture did not produce a column",
+        ));
+    };
+    let native = sqlaero_core::protocol::binary::value(&rows.columns[0], data.as_bytes())
+        .map_err(|error| errors::wire(py, error))?;
+    let owner = errors::attribute(module.as_any(), c"_scalar_types")?;
+    let types = output_types_from_owner(&owner)?;
+    let plan = Plan::new(
+        type_code,
+        flags,
+        collation_id,
+        length,
+        decode::Options {
+            decode_json,
+            decode_set,
+            decode_bit,
+            use_decimal,
+            use_timedelta,
+            decode_text_strict,
+            decode_date_strict,
+        },
+    )
+    .with_decimals(decimals);
+    output::value(py, native, plan, types.get(), None)
+}
+
+/// Exercise the real diagnostic decoder with complete real-format responses.
+/// The shared Receiver owns protocol validation; no metadata-name snapshots,
+/// transport, Cursor or alternate protocol parser are constructed here.
+#[pyfunction]
+#[pyo3(pass_module, signature = (packets, *, strict=true))]
+fn _warnings_from_packets<'py>(
+    module: &Bound<'py, PyModule>,
+    packets: &Bound<'py, pyo3::types::PyList>,
+    strict: bool,
+) -> PyResult<Bound<'py, pyo3::types::PyTuple>> {
+    use sqlaero_core::protocol::CapabilityFlags;
+    use sqlaero_core::result::decode::Options;
+    use sqlaero_core::result::text::{Receiver, Response};
+    use sqlaero_core::session::query::QueryError;
+    use sqlaero_core::transport::deadline::IoBudget;
+    let py = module.py();
+    let caps = CapabilityFlags::CLIENT_PROTOCOL_41 | CapabilityFlags::CLIENT_DEPRECATE_EOF;
+    let mut receiver = Receiver::isolated(caps, 256 * 1024 * 1024)
+        .map_err(|error| errors::query(py, QueryError::Result(error)))?;
+    let mut complete = None;
+    for index in 0..packets.len() {
+        if complete.is_some() {
+            return Err(errors::builtin_message::<PyValueError>(
+                py,
+                "packet fixture contains a second response",
+            ));
+        }
+        let packet = packets.get_item(index)?.cast_into::<PyBytes>()?;
+        complete = receiver
+            .push(packet.as_bytes())
+            .map_err(|error| errors::query(py, QueryError::Result(error)))?;
+        py.check_signals()?;
+    }
+    let Some(Response::Rows(rows)) = complete else {
+        return Err(errors::builtin_message::<PyValueError>(
+            py,
+            "packet fixture has no complete diagnostic row response",
+        ));
+    };
+    let owner = module.getattr(PyString::from_bytes(py, b"_scalar_types")?)?;
+    let types = output_types_from_owner(&owner)?;
+    let options = Options {
+        decode_text_strict: strict,
+        ..Options::default()
+    };
+    let budget = IoBudget::new(
+        sqlaero_core::transport::deadline::TimeoutKind::Operation,
+        None,
+        None,
+        None,
+    );
+    diagnostics::warnings(py, rows, types.get(), options, &budget)
 }
 
 /// Exercise the production buffered Reader using complete real-format packets.
@@ -357,9 +503,8 @@ fn _rows_from_packets(
     })?;
     let types = module
         .getattr(PyString::from_bytes(module.py(), b"_scalar_types")?)?
-        .cast_into::<input::ScalarTypes>()?
-        .unbind();
-    let result = reader::Reader::empty(types);
+        .cast_into::<input::ScalarTypes>()?;
+    let result = reader::Reader::empty(types.get().output_types().clone_ref(py));
     let options = sqlaero_core::result::decode::Options {
         decode_json,
         decode_set,
@@ -417,10 +562,7 @@ fn _sqlaero(module: &Bound<'_, PyModule>) -> PyResult<()> {
     )?)?;
     module.add_function(wrap_pyfunction!(input::control::_prepare_init_sql, module)?)?;
     module.add_function(wrap_pyfunction!(input::control::_sql_utf8, module)?)?;
-    module.add_function(wrap_pyfunction!(
-        diagnostics::_warnings_from_packets,
-        module
-    )?)?;
+    module.add_function(wrap_pyfunction!(_warnings_from_packets, module)?)?;
     module.add_class::<_EncodedValue>()?;
     module.add_class::<_ValueEncoder>()?;
     module.add_function(wrap_pyfunction!(_encode_value, module)?)?;
@@ -428,7 +570,7 @@ fn _sqlaero(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(_decode_text, module)?)?;
     module.add_function(wrap_pyfunction!(_bind_sql, module)?)?;
     module.add_function(wrap_pyfunction!(_decode_field, module)?)?;
-    module.add_function(wrap_pyfunction!(output::_decode_binary_field, module)?)?;
+    module.add_function(wrap_pyfunction!(_decode_binary_field, module)?)?;
     module.add_class::<reader::Reader>()?;
     module.add_class::<metadata::Columns>()?;
     module.add_class::<metadata::ColumnInfo>()?;

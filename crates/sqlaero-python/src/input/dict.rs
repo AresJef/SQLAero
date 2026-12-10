@@ -1,7 +1,7 @@
 //! Canonical dictionary and view access without target policy.
 
-use super::control::{Checkpoint, callback};
 use super::sequence::{Forward, Kind};
+use crate::control::{Checkpoint, callback};
 use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString, PyTuple};
@@ -158,7 +158,7 @@ pub(crate) fn visit_entries<'py, T>(
     for index in 0..length {
         let entry = (|| {
             if index.is_multiple_of(256) {
-                super::checkpoint(py, budget)?;
+                crate::control::checkpoint(py, budget)?;
             }
             direct.next(budget)?;
             let (key, value) = direct

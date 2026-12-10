@@ -1,11 +1,9 @@
 //! MySQL scalar diagnostics and Python-only routing around native consumers.
 
 use super::cell::{CellWriter, FragmentRole, Mysql};
+use crate::control::Checkpoint;
 use crate::errors;
-use crate::input::{
-    control::Checkpoint,
-    source::{PreparedSource, Shape},
-};
+use crate::input::source::{PreparedSource, Shape};
 use pyo3::prelude::*;
 use sqlaero_core::bind::Context;
 use sqlaero_core::bind::template::SpliceBoundary;

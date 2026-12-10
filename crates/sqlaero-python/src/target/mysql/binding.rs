@@ -2,15 +2,15 @@
 
 use super::cell::{CellWriter, FragmentRole, Mysql};
 use super::{scalar, sink};
+use crate::control::Checkpoint;
+use crate::control::check;
 use crate::errors;
-pub(crate) use crate::errors::template_error;
-use crate::input::control::Checkpoint;
 use crate::input::custom_escape::{self, Conversions};
 use crate::input::dict;
 use crate::input::rollover::RolloverSequence;
 use crate::input::sequence::{self, Forward, Kind, NativeIntegers, RangeSource, Sequence};
 use crate::input::source::{self, PreparedSource, Shape};
-use crate::input::{ScalarTypes, check, is_sql_structure};
+use crate::input::{ScalarTypes, is_sql_structure};
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyString, PyTuple};
 use sink::ParameterSink;
@@ -174,7 +174,7 @@ impl Prepared {
             } else {
                 py.detach(|| compiler.advance())
             }
-            .map_err(|error| template_error(py, error))?;
+            .map_err(|error| errors::template_error(py, error))?;
             check(py, budget)?;
             if let Some(template) = step {
                 break template;
@@ -305,7 +305,7 @@ impl<'types, 'py> Planner<'types, 'py> {
                 let template = loop {
                     let step = py
                         .detach(|| compiler.advance())
-                        .map_err(|error| template_error(py, error))?;
+                        .map_err(|error| errors::template_error(py, error))?;
                     check(py, budget)?;
                     if let Some(template) = step {
                         break template;
@@ -627,7 +627,7 @@ pub(crate) fn display<'py>(
     if consumed != bytes.len() {
         return Err(display_error(py, codec.name()));
     }
-    crate::output::codepoints(py, &points)
+    crate::py_util::codepoints(py, &points)
 }
 
 fn display_error(py: Python<'_>, charset: &str) -> PyErr {
@@ -654,14 +654,14 @@ pub(crate) fn escape<'py>(
         limit: usize::MAX,
         ..*context
     };
-    let budget = crate::input::control::Control::unlimited();
+    let budget = crate::control::Control::unlimited();
     if !many && itemize && RangeSource::recognizes(data) {
         return project_range(data, types, &context, &budget);
     }
     let mut rows = Rows::new(data, many, itemize, types, &budget)?;
     let mut scratch = ProjectionScratch::default();
     if rows.public_batch() {
-        let output = crate::output::list(py, [])?;
+        let output = crate::py_util::list(py, [])?;
         while let Some(row) = rows.next(types, &budget)? {
             output.append(row.project(py, types, &context, &budget, &mut scratch)?)?;
             scratch.release_large_buffers();
@@ -701,7 +701,7 @@ fn project_range<'py>(
             for index in 0..integers.length {
                 // Exact range has no user iterator. Keep the original
                 // per-position interruption checks and diagnostic coordinate.
-                let value = crate::input::control::callback(py, Some(budget), || {
+                let value = crate::control::callback(py, Some(budget), || {
                     let value = number;
                     // Only the unused post-final term can wrap.
                     number = number.wrapping_add(step);
@@ -721,7 +721,7 @@ fn project_range<'py>(
                 values.push(value.into_any().unbind());
             }
             check(py, budget)?;
-            crate::output::tuple_from_ready_vec(py, values)?.into_any()
+            crate::py_util::tuple_from_ready_vec(py, values)?.into_any()
         }
         RangeSource::Iterated(sequence) => Row {
             value: source.clone(),
@@ -1157,7 +1157,7 @@ impl<'r, 'py> Row<'r, 'py> {
         )?;
         check(py, budget)?;
         if ROW {
-            crate::output::tuple_from_values(
+            crate::py_util::tuple_from_values(
                 py,
                 values.drain(..).map(|value| Ok(value.into_bound(py))),
             )
@@ -1216,7 +1216,7 @@ impl<'r, 'py> Row<'r, 'py> {
         let py = self.value.py();
         check(py, budget)?;
         let width = self.width();
-        let progress = crate::input::control::Control::local(budget);
+        let progress = crate::control::Control::local(budget);
         let mut visit = Visit {
             dictionary: self.dictionary,
             types,
@@ -1643,7 +1643,7 @@ impl<'r, 'py> Row<'r, 'py> {
                 width = self.width();
             }
         }
-        let progress = crate::input::control::Control::local(budget);
+        let progress = crate::control::Control::local(budget);
         let mut visit = Visit {
             dictionary: self.dictionary,
             types,
@@ -1978,7 +1978,7 @@ pub(crate) fn encode_value(
 ) -> PyResult<Vec<u8>> {
     check(value.py(), budget)?;
     let mut output = Vec::new();
-    let progress = crate::input::control::Control::local(budget);
+    let progress = crate::control::Control::local(budget);
     let mut dictionary = None;
     Visit {
         dictionary: &mut dictionary,
@@ -2027,7 +2027,7 @@ impl Visit<'_> {
         }
         let mut cache = match self.dictionary.take() {
             Some(cache) => cache,
-            None => crate::input::boxed(py, dictionary::Cache::new())?,
+            None => crate::py_util::boxed(py, dictionary::Cache::new())?,
         };
         let result = cache.write::<SCALAR_LABEL>(py, reference, output, &context, budget, self);
         *self.dictionary = Some(cache);

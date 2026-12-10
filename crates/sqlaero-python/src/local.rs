@@ -1,6 +1,6 @@
 //! One-operation LOCAL path attachment and read-only statement preparation.
 
-use crate::{binding, config, errors, input};
+use crate::{config, errors};
 use pyo3::prelude::*;
 use sqlaero_core::bind::{Context, template::Compiler};
 use sqlaero_core::protocol::local_infile::Source;
@@ -34,9 +34,9 @@ pub(crate) fn path(
     value: Option<&Bound<'_, PyAny>>,
     budget: &IoBudget,
 ) -> PyResult<Option<PathBuf>> {
-    input::check(py, budget)?;
+    crate::control::check(py, budget)?;
     let path = config::optional_path(value, "local_file")?;
-    input::check(py, budget)?;
+    crate::control::check(py, budget)?;
     Ok(path)
 }
 
@@ -45,7 +45,7 @@ pub(crate) fn path(
 /// or send SQL. The same handle and opening length pass into the native upload.
 /// Blocking filesystem calls are cooperative and cannot promise hard timeout.
 pub(crate) fn open(py: Python<'_>, path: &Path, budget: &IoBudget) -> PyResult<Source> {
-    input::check(py, budget)?;
+    crate::control::check(py, budget)?;
     let source = py.detach(|| Source::open(path)).map_err(|source| {
         let primary = errors::io_error(py, &source);
         errors::note_format(
@@ -55,7 +55,7 @@ pub(crate) fn open(py: Python<'_>, path: &Path, budget: &IoBudget) -> PyResult<S
         );
         errors::at(py, primary, "local_file preparation")
     })?;
-    input::check(py, budget)?;
+    crate::control::check(py, budget)?;
     Ok(source)
 }
 
@@ -69,7 +69,7 @@ pub(crate) fn statement(
     ansi_quotes: bool,
     budget: &IoBudget,
 ) -> PyResult<(Vec<u8>, bool)> {
-    input::check(py, budget)?;
+    crate::control::check(py, budget)?;
     let mut compiler = Compiler::for_local_query(
         request,
         context.codec,
@@ -79,11 +79,11 @@ pub(crate) fn statement(
     loop {
         let template = compiler
             .advance()
-            .map_err(|error| binding::template_error(py, error))?;
-        input::check(py, budget)?;
+            .map_err(|error| errors::template_error(py, error))?;
+        crate::control::check(py, budget)?;
         if let Some(template) = template {
             let local = template.is_single_local_infile();
-            input::check(py, budget)?;
+            crate::control::check(py, budget)?;
             return Ok((template.into_source(), local));
         }
     }

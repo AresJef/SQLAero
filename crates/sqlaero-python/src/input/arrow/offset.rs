@@ -2,7 +2,7 @@
 //! needs the original local representation. MySQL never prepares these APIs.
 
 use super::{invalid, time_unit};
-use crate::input::control::{self, Checkpoint};
+use crate::control::{self, Checkpoint};
 use crate::{errors, input};
 use arrow_schema::TimeUnit;
 use pyo3::prelude::*;
@@ -34,7 +34,7 @@ impl<'py> Offsets<'py> {
         let mut found = None;
         for (index, (key, _)) in self.zones.iter().enumerate() {
             if index != 0 && index.is_multiple_of(64) {
-                input::check(py, budget)?;
+                crate::control::check(py, budget)?;
             }
             if Arc::ptr_eq(key, name) {
                 found = Some(index);

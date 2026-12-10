@@ -3,7 +3,7 @@
 use crate::{
     connection::{Connection, ControlAttempt},
     cursor::{CursorCore, CursorHandle},
-    errors, input,
+    errors,
 };
 use pyo3::prelude::*;
 use sqlaero_core::{
@@ -216,13 +216,13 @@ impl Transaction {
                 let cursor = CursorCore::create(
                     py,
                     self.connection.clone_ref(py),
-                    connection.types.clone_ref(py),
+                    connection.output_types().clone_ref(py),
                     options,
                     self.dictionary,
                     self.streaming,
                     self.prepared,
                 )?;
-                input::check(py, &budget)?;
+                crate::control::check(py, &budget)?;
                 *self.cursor.lock().map_err(|_| {
                     errors::client(
                         py,

@@ -1,6 +1,7 @@
-//! Shared attached input checks and strict thin command inputs.
+//! Strict MySQL command inputs.
 //! Execution, deadlines and session facts retain their existing authority.
 
+use crate::control::{Checkpoint, WORK_BYTES, check};
 use crate::errors;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -8,119 +9,6 @@ use pyo3::types::{PyBytes, PyList, PyString, PyTuple};
 use sqlaero_core::bind::{Context, writer};
 use sqlaero_core::charset::codec::{Codec, CodecError};
 use sqlaero_core::transport::deadline::{IoBudget, TimeoutKind};
-use std::cell::Cell;
-
-/// A borrowed input-control boundary, never another clock or state registry.
-/// It stays at the attached Python boundary and is not sent to a native worker.
-pub(crate) trait Checkpoint {
-    fn checkpoint(&self, py: Python<'_>) -> PyResult<()>;
-
-    /// Legacy single-value callers remain safe without an aggregate view.
-    fn bytes(&self, py: Python<'_>, _amount: usize) -> PyResult<()> {
-        self.checkpoint(py)
-    }
-}
-
-impl Checkpoint for IoBudget {
-    fn checkpoint(&self, py: Python<'_>) -> PyResult<()> {
-        py.check_signals()?;
-        self.check().map_err(|error| errors::timeout(py, error))
-    }
-}
-
-/// A view of the original budget and the calling operation's actual owners.
-/// The validator only reads existing authority; no cached open-state is kept.
-pub(crate) struct Control<'a> {
-    parent: Option<&'a dyn Checkpoint>,
-    validate: Option<&'a dyn Fn() -> PyResult<()>>,
-    bytes: Cell<usize>,
-}
-
-impl<'a> Control<'a> {
-    pub(crate) fn new(budget: &'a IoBudget, validate: &'a dyn Fn() -> PyResult<()>) -> Self {
-        Self {
-            parent: Some(budget),
-            validate: Some(validate),
-            bytes: Cell::new(0),
-        }
-    }
-
-    /// Local traversal accounting borrows the same authority and never starts
-    /// another deadline, including when the parent already validates owners.
-    pub(crate) fn local(parent: &'a dyn Checkpoint) -> Self {
-        Self {
-            parent: Some(parent),
-            validate: None,
-            bytes: Cell::new(0),
-        }
-    }
-
-    /// Standalone JSON has signal/work control without a connection or clock.
-    pub(crate) fn unlimited() -> Self {
-        Self {
-            parent: None,
-            validate: None,
-            bytes: Cell::new(0),
-        }
-    }
-}
-
-impl Checkpoint for Control<'_> {
-    fn checkpoint(&self, py: Python<'_>) -> PyResult<()> {
-        self.bytes.set(0);
-        match self.parent {
-            Some(parent) => parent.checkpoint(py)?,
-            None => py.check_signals()?,
-        }
-        if let Some(validate) = self.validate {
-            validate()?;
-        }
-        Ok(())
-    }
-
-    fn bytes(&self, py: Python<'_>, amount: usize) -> PyResult<()> {
-        let used = self.bytes.get().saturating_add(amount);
-        self.bytes.set(used);
-        if used >= 16 * 1024 {
-            self.checkpoint(py)?;
-        }
-        Ok(())
-    }
-}
-
-/// Tiny leaves retain the caller's existing node-work bound. Medium leaves
-/// additionally charge bytes, preventing many sub-window values from hiding a
-/// large scan/copy interval. Long leaves retain their own fragment checkpoints.
-pub(crate) fn bytes(
-    py: Python<'_>,
-    control: Option<&dyn Checkpoint>,
-    amount: usize,
-) -> PyResult<()> {
-    if amount < 256 {
-        return Ok(());
-    }
-    match control {
-        Some(control) => control.bytes(py, amount),
-        None => py.check_signals(),
-    }
-}
-
-/// Check entry, run one approved protocol, then recheck before consuming it.
-/// The actual callback exception wins and is propagated unchanged; a success
-/// cannot hide a retired owner or an expired original operation deadline.
-pub(crate) fn callback<T>(
-    py: Python<'_>,
-    control: Option<&dyn Checkpoint>,
-    invoke: impl FnOnce() -> PyResult<T>,
-) -> PyResult<T> {
-    // An earlier owner's release can itself run Python finalizers after its
-    // last explicit protocol returned. Never enter a later protocol relying on
-    // that older success check. Ordinary scalar reads do not use this helper.
-    super::checkpoint(py, control)?;
-    let value = invoke()?;
-    super::checkpoint(py, control)?;
-    Ok(value)
-}
 
 /// The three explicitly selected native savepoint operations.
 #[derive(Clone, Copy)]
@@ -139,7 +27,7 @@ pub(crate) fn savepoint(
     budget: &dyn Checkpoint,
 ) -> PyResult<Vec<u8>> {
     let py = name.py();
-    super::check(py, budget)?;
+    check(py, budget)?;
     let (source, text) = identifier_text(name, "name", context)?;
     let command = match action {
         SavepointAction::Create => b"\x03SAVEPOINT ".as_slice(),
@@ -162,7 +50,7 @@ pub(crate) fn identifier(
     context: &Context,
     budget: &dyn Checkpoint,
 ) -> PyResult<()> {
-    super::check(name.py(), budget)?;
+    check(name.py(), budget)?;
     let (source, text) = identifier_text(name, name_label, context)?;
     identifier_write(source, text, output, context, budget)
 }
@@ -174,7 +62,7 @@ pub(super) fn validated_identifier(
     context: &Context,
     budget: &dyn Checkpoint,
 ) -> PyResult<()> {
-    super::check(source.py(), budget)?;
+    check(source.py(), budget)?;
     let text = super::unicode::borrow_utf8(source, context.codec.name())?;
     identifier_write(source, text, output, context, budget)
 }
@@ -209,8 +97,8 @@ fn identifier_write(
     writer::append(output, b"`", context.limit).map_err(|error| errors::wire(py, error))?;
     let mut start = 0;
     while start < text.len() {
-        super::check(py, budget)?;
-        let mut end = start.saturating_add(super::WORK_BYTES).min(text.len());
+        check(py, budget)?;
+        let mut end = start.saturating_add(WORK_BYTES).min(text.len());
         while !text.is_char_boundary(end) {
             end -= 1;
         }
@@ -230,7 +118,7 @@ fn identifier_write(
         start = end;
     }
     writer::append(output, b"`", context.limit).map_err(|error| errors::wire(py, error))?;
-    super::check(py, budget)?;
+    check(py, budget)?;
     Ok(())
 }
 
@@ -245,7 +133,7 @@ pub(crate) fn init_sql(
         return Ok(Vec::new());
     };
     let py = value.py();
-    super::check(py, budget)?;
+    check(py, budget)?;
     if let Ok(source) = value.cast::<PyString>() {
         let mut result = Vec::new();
         result
@@ -271,15 +159,14 @@ pub(crate) fn init_sql(
         .try_reserve(length)
         .map_err(|_| errors::memory_error(py))?;
     for index in 0..length {
-        super::check(py, budget)?;
+        check(py, budget)?;
         let item = if let Some(list) = list {
             list.get_item(index)?
         } else if let Some(tuple) = tuple {
             tuple.get_item(index)?
         } else {
-            return Err(errors::client(
+            return Err(errors::internal_state(
                 py,
-                sqlaero_core::error::ClientErrorCode::InternalState,
                 "init_sql sequence was not retained",
             ));
         };
@@ -288,7 +175,7 @@ pub(crate) fn init_sql(
         })?;
         result.push(copy_sql(source, Some(index), budget)?);
     }
-    super::check(py, budget)?;
+    check(py, budget)?;
     Ok(result)
 }
 
@@ -315,15 +202,15 @@ fn copy_sql(
         .map_err(|_| errors::memory_error(py))?;
     let mut start = 0;
     while start < text.len() {
-        super::check(py, budget)?;
-        let mut end = start.saturating_add(super::WORK_BYTES).min(text.len());
+        check(py, budget)?;
+        let mut end = start.saturating_add(WORK_BYTES).min(text.len());
         while !text.is_char_boundary(end) {
             end -= 1;
         }
         result.push_str(&text[start..end]);
         start = end;
     }
-    super::check(py, budget)?;
+    check(py, budget)?;
     Ok(result)
 }
 

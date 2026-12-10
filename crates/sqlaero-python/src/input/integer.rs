@@ -1,10 +1,9 @@
 //! Attached ownership for CPython's immutable, zero-copy integer export.
 
-use super::control::Checkpoint;
+use crate::control::Checkpoint;
 use crate::errors;
 use pyo3::prelude::*;
 use pyo3::types::PyInt;
-use sqlaero_core::error::ClientErrorCode;
 use sqlaero_transcode::integer::{DecimalDigits, Digits, Error};
 use sqlaero_transcode::value::{Consumer, ScalarRef};
 use std::ffi::c_void;
@@ -96,7 +95,7 @@ fn write_inner<C: Consumer + ?Sized>(
     failure: impl Fn(C::Error) -> PyErr,
 ) -> PyResult<bool> {
     let py = source.py();
-    super::checkpoint(py, budget)?;
+    crate::control::checkpoint(py, budget)?;
     let mut storage = ExportStorage([MaybeUninit::uninit(); 48]);
     let owner = Export::open(source, Some(&mut storage))?;
     let value = owner.value()?;
@@ -124,32 +123,29 @@ fn write_inner<C: Consumer + ?Sized>(
     }
     sink.integer_start(negative, Some(bit_len), context)
         .map_err(&failure)?;
-    let coefficient = match (value, native) {
-        (Value::Digits { .. }, Some(value)) => {
-            super::checkpoint(py, budget)?;
-            super::checkpoint(py, budget)?;
-            Coefficient::Compact(value)
-        }
-        (Value::Compact(value), _) => Coefficient::Compact(u128::from(value.unsigned_abs())),
-        (Value::Digits { source, .. }, None) => {
-            let mut digits =
-                DecimalDigits::new(source).map_err(|error| self::failure(py, error))?;
-            while !digits
-                .step(4096)
-                .map_err(|error| self::failure(py, error))?
-            {
-                super::checkpoint(py, budget)?;
+    let coefficient =
+        match (value, native) {
+            (Value::Digits { .. }, Some(value)) => {
+                crate::control::checkpoint(py, budget)?;
+                crate::control::checkpoint(py, budget)?;
+                Coefficient::Compact(value)
             }
-            super::checkpoint(py, budget)?;
-            Coefficient::Blocks(digits.into_groups().ok_or_else(|| {
-                errors::client(
-                    py,
-                    ClientErrorCode::InternalState,
-                    "integer conversion did not finish",
-                )
-            })?)
-        }
-    };
+            (Value::Compact(value), _) => Coefficient::Compact(u128::from(value.unsigned_abs())),
+            (Value::Digits { source, .. }, None) => {
+                let mut digits =
+                    DecimalDigits::new(source).map_err(|error| self::failure(py, error))?;
+                while !digits
+                    .step(4096)
+                    .map_err(|error| self::failure(py, error))?
+                {
+                    crate::control::checkpoint(py, budget)?;
+                }
+                crate::control::checkpoint(py, budget)?;
+                Coefficient::Blocks(digits.into_groups().ok_or_else(|| {
+                    errors::internal_state(py, "integer conversion did not finish")
+                })?)
+            }
+        };
     coefficient.fragments(py, budget, |text| {
         sink.integer_fragment(text, context).map_err(&failure)
     })?;
@@ -169,7 +165,7 @@ impl Coefficient {
             Self::Blocks(groups) => {
                 for (index, group) in groups.iter().rev().enumerate() {
                     if index.is_multiple_of(1024) {
-                        super::checkpoint(py, budget)?;
+                        crate::control::checkpoint(py, budget)?;
                     }
                     let mut buffer = itoa::Buffer::new();
                     let text = buffer.format(*group);
@@ -180,7 +176,7 @@ impl Coefficient {
                 }
             }
         }
-        super::checkpoint(py, budget)
+        crate::control::checkpoint(py, budget)
     }
 }
 
@@ -260,9 +256,8 @@ impl Drop for Export<'_, '_> {
 pub(crate) fn failure(py: Python<'_>, error: Error) -> PyErr {
     match error {
         Error::Allocation(_) => errors::memory_error(py),
-        Error::Representation => errors::client(
+        Error::Representation => errors::internal_state(
             py,
-            ClientErrorCode::InternalState,
             "CPython integer export has an invalid native digit layout",
         ),
     }

@@ -1,9 +1,9 @@
 //! Public column preparation and row-wise writes, without Python row objects.
 
+use crate::control::{self, Checkpoint};
 use crate::errors;
 use crate::input::attribute::{GetSet, receiver_view};
 use crate::input::cell::{ChunkWork, ProviderSink, Schema, TextIdentity, VectorDiagnostic};
-use crate::input::control::{self, Checkpoint};
 use crate::input::sequence::NativeIntegers;
 use crate::input::source::{Child, PreparedSource, Selected, Shape};
 use crate::input::{
@@ -135,9 +135,9 @@ impl SourceTypes {
         for base in native_indices.iter().rev() {
             name_api.push(base.clone_ref(py).into_any());
         }
-        let name_api = crate::output::tuple_from_ready_vec(py, name_api)?.unbind();
+        let name_api = crate::py_util::tuple_from_ready_vec(py, name_api)?.unbind();
         let datetime = errors::module(py, c"datetime")?;
-        let offset_api = crate::output::tuple_from_ready(
+        let offset_api = crate::py_util::tuple_from_ready(
             py,
             [
                 super::exact_type(module, c"Timestamp")?
@@ -201,7 +201,7 @@ impl SourceTypes {
         &self,
         value: &Bound<'py, PyAny>,
         numpy: &NumpyTypes,
-        budget: &dyn crate::input::control::Checkpoint,
+        budget: &dyn crate::control::Checkpoint,
         catalog: &Py<Self>,
     ) -> PyResult<Option<Box<dyn PreparedSource<'py> + 'py>>> {
         let py = value.py();
@@ -216,7 +216,7 @@ impl SourceTypes {
         if !is_frame && !is_series && !is_index && !is_array {
             return Ok(None);
         }
-        crate::input::check(py, budget)?;
+        crate::control::check(py, budget)?;
         let api = numpy.array_api(py);
         if is_array {
             let column = self.column(value, &api, budget, catalog)?;
@@ -226,7 +226,7 @@ impl SourceTypes {
                 .try_reserve_exact(1)
                 .map_err(|_| errors::memory_error(py))?;
             columns.push(column);
-            return Ok(Some(crate::input::boxed(
+            return Ok(Some(crate::py_util::boxed(
                 py,
                 PandasSource {
                     owner: original,
@@ -267,7 +267,7 @@ impl SourceTypes {
             let column = if typ.is(self.range.bind(py)) {
                 self.index_column(value, &api, budget, catalog)?
             } else if typ.is(self.multi.bind(py)) {
-                return Ok(Some(crate::input::boxed(
+                return Ok(Some(crate::py_util::boxed(
                     py,
                     multi::prepare(catalog, original, value.clone(), length, api, budget)?,
                 )?));
@@ -290,8 +290,8 @@ impl SourceTypes {
             columns.push(column);
             (Shape::Vector { length }, columns)
         };
-        crate::input::check(py, budget)?;
-        Ok(Some(crate::input::boxed(
+        crate::control::check(py, budget)?;
+        Ok(Some(crate::py_util::boxed(
             py,
             PandasSource {
                 owner: original,
@@ -309,7 +309,7 @@ impl SourceTypes {
         &self,
         value: &Bound<'py, PyAny>,
         api: &NumpyArrayApi,
-        budget: &dyn crate::input::control::Checkpoint,
+        budget: &dyn crate::control::Checkpoint,
         catalog: &Py<Self>,
     ) -> PyResult<(Shape, Vec<Column<'py>>)> {
         enum FrameColumns<'py> {
@@ -368,9 +368,9 @@ impl SourceTypes {
                     pair.cast_into::<PyTuple>()?.get_item(1)?
                 }
                 FrameColumns::Positions(iloc, all) => {
-                    crate::input::check(py, budget)?;
-                    let position = crate::input::python_index(py, index)?;
-                    let key = crate::output::tuple_from_ready(py, [all.clone(), position])?;
+                    crate::control::check(py, budget)?;
+                    let position = crate::py_util::python_index(py, index)?;
+                    let key = crate::py_util::tuple_from_ready(py, [all.clone(), position])?;
                     iloc.get_item(key)?
                 }
             };
@@ -467,7 +467,7 @@ impl SourceTypes {
         let mut retained = Vec::new();
         let mut seen = std::collections::HashSet::new();
         loop {
-            crate::input::check(py, budget)?;
+            crate::control::check(py, budget)?;
             seen.try_reserve(1).map_err(|_| errors::memory_error(py))?;
             if !seen.insert(current.as_ptr() as usize) {
                 return Err(invalid(
@@ -524,11 +524,11 @@ impl SourceTypes {
         &self,
         storage: &Bound<'py, PyAny>,
         api: &NumpyArrayApi,
-        budget: &dyn crate::input::control::Checkpoint,
+        budget: &dyn crate::control::Checkpoint,
         catalog: &Py<Self>,
     ) -> PyResult<Column<'py>> {
         let py = storage.py();
-        crate::input::check(py, budget)?;
+        crate::control::check(py, budget)?;
         if let Some(native) = self
             .native_arrays
             .iter()
@@ -557,7 +557,7 @@ impl SourceTypes {
                     })?;
                     let declared = self.declared_schema(&label_dtype, api, budget)?;
                     let labels = categories.len()?;
-                    Ok(Column::Categorical(crate::input::boxed(
+                    Ok(Column::Categorical(crate::py_util::boxed(
                         py,
                         Category {
                             codes: source,
@@ -582,7 +582,7 @@ impl SourceTypes {
                     Ok(Column::Time {
                         ticks: source,
                         length,
-                        offset: crate::input::boxed(
+                        offset: crate::py_util::boxed(
                             py,
                             OffsetSource {
                                 dtype,
@@ -655,7 +655,7 @@ impl SourceTypes {
             )),
             Family::Arrow => {
                 let exported = errors::attribute(storage, c"__arrow_array__")?.call0()?;
-                crate::input::check(py, budget)?;
+                crate::control::check(py, budget)?;
                 let source = arrow::prepare_exported(
                     storage,
                     &exported,
@@ -674,7 +674,7 @@ impl SourceTypes {
                 let codes = numpy_source(api, &codes, budget, length)?;
                 // Labels retain the same qualified base-storage contract.
                 // Only actual cell values run their admitted protocols.
-                Ok(Column::Categorical(crate::input::boxed(
+                Ok(Column::Categorical(crate::py_util::boxed(
                     py,
                     Category {
                         codes,
@@ -754,7 +754,7 @@ impl<'py> PreparedSource<'py> for PandasSource<'py> {
             }
             for column in 0..columns {
                 names.push(control::callback(py, Some(budget), || {
-                    index.get_item(crate::input::python_index(py, column)?)
+                    index.get_item(crate::py_util::python_index(py, column)?)
                 })?);
             }
         }
@@ -1006,7 +1006,7 @@ impl Column<'_> {
                     }
                 }
                 let value = control::callback(owner.py(), Some(budget), || {
-                    owner.get_item(crate::input::python_index(owner.py(), row)?)
+                    owner.get_item(crate::py_util::python_index(owner.py(), row)?)
                 })?;
                 target.python(&value, None)
             }
@@ -1185,7 +1185,7 @@ impl OffsetSource<'_> {
             let factory = self.api.get_item(0)?;
             let value = control::callback(py, Some(budget), || {
                 factory.call(
-                    crate::output::tuple_from_ready(py, [ticks])?,
+                    crate::py_util::tuple_from_ready(py, [ticks])?,
                     Some(&keywords),
                 )
             })?;
@@ -1288,7 +1288,7 @@ impl<'py> Category<'py> {
             source.enable_random(budget)?;
             self.text_identity = TextIdentity::new();
         }
-        self.native = Some(crate::input::boxed(py, source)?);
+        self.native = Some(crate::py_util::boxed(py, source)?);
         Ok(())
     }
 
@@ -1296,7 +1296,7 @@ impl<'py> Category<'py> {
         &mut self,
         row: usize,
         target: &mut dyn ProviderSink,
-        budget: &dyn crate::input::control::Checkpoint,
+        budget: &dyn crate::control::Checkpoint,
         api: &NumpyArrayApi,
     ) -> PyResult<()> {
         let py = self.categories.py();
@@ -1363,7 +1363,7 @@ fn require_vector(source: &NumpySource<'_>) -> PyResult<usize> {
 fn numpy_source<'py>(
     api: &NumpyArrayApi,
     value: &Bound<'py, PyAny>,
-    budget: &dyn crate::input::control::Checkpoint,
+    budget: &dyn crate::control::Checkpoint,
     expected: usize,
 ) -> PyResult<NumpySource<'py>> {
     let source = api.prepare(value, budget)?.ok_or_else(|| {

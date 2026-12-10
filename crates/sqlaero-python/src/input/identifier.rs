@@ -1,9 +1,7 @@
 //! Canonical UUID base-slot acquisition, independent of display and target.
 
-use super::{
-    control::{Checkpoint, callback},
-    integer,
-};
+use super::integer;
+use crate::control::{Checkpoint, callback};
 use crate::errors;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -58,14 +56,10 @@ impl UuidType {
         if self.getter.get().is_none() {
             let candidate = callback(py, budget, || self.prepare_getter(py))?;
             let _ = self.getter.set(candidate);
-            super::checkpoint(py, budget)?;
+            crate::control::checkpoint(py, budget)?;
         }
         let getter = self.getter.get().ok_or_else(|| {
-            errors::client(
-                py,
-                sqlaero_core::error::ClientErrorCode::InternalState,
-                "UUID slot preparation did not publish a getter",
-            )
+            errors::internal_state(py, "UUID slot preparation did not publish a getter")
         })?;
         let number = callback(py, budget, || {
             getter.bind(py).call1((value, self.typ.bind(py)))

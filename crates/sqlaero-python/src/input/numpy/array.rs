@@ -9,11 +9,11 @@
 
 use super::allocation::{Allocation, Export};
 use super::{Kind, NumpyArrayApi, NumpyScalar, half_to_f64};
+use crate::control::Checkpoint;
 use crate::errors;
 use crate::input::attribute::GetSet;
 use crate::input::buffer::Canonical;
 use crate::input::cell::{ChunkWork, ProviderSink, Schema, VectorDiagnostic};
-use crate::input::control::Checkpoint;
 use crate::input::source::{PreparedSource, Shape};
 use pyo3::exceptions::{PyBufferError, PyIndexError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -305,11 +305,10 @@ pub(super) fn dtype_schema(
     budget: &dyn Checkpoint,
 ) -> PyResult<Option<Schema>> {
     let py = dtype.py();
-    let width = super::super::control::callback(py, Some(budget), || {
+    let width = crate::control::callback(py, Some(budget), || {
         errors::attribute(dtype, c"itemsize")?.extract::<usize>()
     })?;
-    let tag =
-        super::super::control::callback(py, Some(budget), || errors::attribute(dtype, c"kind"))?;
+    let tag = crate::control::callback(py, Some(budget), || errors::attribute(dtype, c"kind"))?;
     Ok(matches!(
         dtype_kind(py, tag.extract::<&str>()?, width, false)?,
         ArrayKind::Bytes
@@ -416,7 +415,7 @@ impl<'py> NumpySource<'py> {
         let contiguous_vector =
             valid && dimensions == Some(1) && unsafe { *raw.strides == raw.itemsize };
         drop(export);
-        crate::input::check(py, budget)?;
+        crate::control::check(py, budget)?;
         if !valid {
             return Err(errors::builtin_message::<PyValueError>(
                 py,
@@ -999,7 +998,7 @@ impl<'py> NumpySource<'py> {
         budget: &dyn Checkpoint,
     ) -> PyResult<()> {
         let py = self.owner.py();
-        crate::input::check(py, budget)?;
+        crate::control::check(py, budget)?;
         // Both callers prove 0 < width <= RAW_BLOCK_BYTES. Primitive widths
         // remain at most eight, retaining their existing 1024-item strategy.
         let count = (total - start)
@@ -1154,12 +1153,12 @@ impl<'py> NumpySource<'py> {
     ) -> PyResult<Bound<'py, PyAny>> {
         let py = self.owner.py();
         let key = match self.shape {
-            Shape::Scalar => crate::output::tuple_from_ready(py, [])?.into_any(),
-            Shape::Vector { .. } => crate::input::python_index(py, row)?,
+            Shape::Scalar => crate::py_util::tuple_from_ready(py, [])?.into_any(),
+            Shape::Vector { .. } => crate::py_util::python_index(py, row)?,
             Shape::Table { .. } => {
-                let row = crate::input::python_index(py, row)?;
-                let column = crate::input::python_index(py, column)?;
-                crate::output::tuple_from_ready(py, [row, column])?.into_any()
+                let row = crate::py_util::python_index(py, row)?;
+                let column = crate::py_util::python_index(py, column)?;
+                crate::py_util::tuple_from_ready(py, [row, column])?.into_any()
             }
             Shape::Tensor {
                 dimensions,
@@ -1181,9 +1180,9 @@ impl<'py> NumpySource<'py> {
                     divisor /= length;
                     let coordinate = remainder / divisor;
                     remainder %= divisor;
-                    coordinates.push(crate::input::python_index(py, coordinate)?.unbind());
+                    coordinates.push(crate::py_util::python_index(py, coordinate)?.unbind());
                 }
-                crate::output::tuple_from_ready_vec(py, coordinates)?.into_any()
+                crate::py_util::tuple_from_ready_vec(py, coordinates)?.into_any()
             }
             Shape::Record { .. } => {
                 return Err(errors::builtin_message::<PyTypeError>(
@@ -1246,7 +1245,7 @@ impl<'py> NumpySource<'py> {
         let mut end = self.width;
         let mut chunk = [0u8; 4096];
         while end > 0 {
-            crate::input::check(py, budget)?;
+            crate::control::check(py, budget)?;
             let start = end.saturating_sub(chunk.len());
             let length = end - start;
             self.copy_cell_range(row, column, start, &mut chunk[..length], budget)?;
@@ -1275,7 +1274,7 @@ impl<'py> NumpySource<'py> {
             // Preserve the original reverse padding windows and write checks,
             // but borrow the already owned cell rather than copying it twice.
             let length = if let Ok(bytes) = <[u8; 16]>::try_from(cell) {
-                crate::input::check(py, budget)?;
+                crate::control::check(py, budget)?;
                 // Little-endian assembly puts the last nonzero byte in
                 // the highest occupied position, regardless of host order.
                 (u128::BITS - u128::from_le_bytes(bytes).leading_zeros()).div_ceil(8) as usize
@@ -1285,7 +1284,7 @@ impl<'py> NumpySource<'py> {
                     if end == 0 {
                         break 0;
                     }
-                    crate::input::check(py, budget)?;
+                    crate::control::check(py, budget)?;
                     let start = end.saturating_sub(4096);
                     if let Some(last) = cell[start..end].iter().rposition(|byte| *byte != 0) {
                         break start + last + 1;
@@ -1295,7 +1294,7 @@ impl<'py> NumpySource<'py> {
             };
             output.bytes_start(py, length)?;
             for fragment in cell[..length].chunks(4096) {
-                crate::input::check(py, budget)?;
+                crate::control::check(py, budget)?;
                 output.bytes_fragment(py, fragment)?;
             }
             return output.bytes_end(py);
@@ -1305,7 +1304,7 @@ impl<'py> NumpySource<'py> {
         let mut chunk = [0u8; 4096];
         let mut start = 0;
         while start < length {
-            crate::input::check(py, budget)?;
+            crate::control::check(py, budget)?;
             let take = (length - start).min(chunk.len());
             self.copy_cell_range(row, column, start, &mut chunk[..take], budget)?;
             output.bytes_fragment(py, &chunk[..take])?;
@@ -1328,11 +1327,11 @@ impl<'py> NumpySource<'py> {
             use crate::input::unicode::{SHORT_UCS4_BYTES, short_ucs4_count, short_ucs4_text};
             let mut utf8 = [0; SHORT_UCS4_BYTES];
             let text = if !swap && cell.len() <= SHORT_UCS4_BYTES {
-                crate::input::check(py, budget)?;
+                crate::control::check(py, budget)?;
                 let count = short_ucs4_count(cell);
                 output.text_minimum(py, count)?;
                 if count != 0 {
-                    crate::input::check(py, budget)?;
+                    crate::control::check(py, budget)?;
                 }
                 short_ucs4_text(&cell[..count * 4], &mut utf8)
             } else if Self::owned_unicode_text(py, cell, swap, output, budget, &mut scratch)? {
@@ -1363,7 +1362,7 @@ impl<'py> NumpySource<'py> {
         let mut chunk = [0u8; 4096];
         let mut start = 0;
         while start < length {
-            crate::input::check(py, budget)?;
+            crate::control::check(py, budget)?;
             let take = (length - start).min(chunk.len());
             self.copy_cell_range(row, column, start, &mut chunk[..take], budget)?;
             // A UCS4 point requires at most four UTF-8 bytes; this one bounded
@@ -1403,7 +1402,7 @@ impl<'py> NumpySource<'py> {
         let mut length = 0;
         let mut end = cell.len();
         while end > 0 {
-            crate::input::check(py, budget)?;
+            crate::control::check(py, budget)?;
             let start = end.saturating_sub(4096);
             if let Some(last) = cell[start..end].iter().rposition(|byte| *byte != 0) {
                 length = (start + last + 1).div_ceil(4) * 4;
@@ -1421,9 +1420,9 @@ impl<'py> NumpySource<'py> {
             return Ok(true);
         }
         // Preserve the first decode checkpoint before either allocation.
-        crate::input::check(py, budget)?;
+        crate::control::check(py, budget)?;
         if scratch.is_none() {
-            *scratch = Some(crate::input::boxed(
+            *scratch = Some(crate::py_util::boxed(
                 py,
                 UnicodeScratch {
                     text: String::new(),
@@ -1435,7 +1434,7 @@ impl<'py> NumpySource<'py> {
             text.clear();
             for (index, fragment) in cell[..length].chunks(4096).enumerate() {
                 if index != 0 {
-                    crate::input::check(py, budget)?;
+                    crate::control::check(py, budget)?;
                 }
                 // Exact growth avoids amortized doubling past the original
                 // 8KiB cell cap; UTF-8 length cannot exceed these UCS4 bytes.
@@ -1531,7 +1530,7 @@ impl<'py> PreparedSource<'py> for NumpySource<'py> {
                 // Retain the public getter's owning reference. Never hold a raw
                 // mutable Object slot across recursive target consumption.
                 let value = self.element(row, column, budget)?;
-                crate::input::check(py, budget)?;
+                crate::control::check(py, budget)?;
                 return target.python(&value, None);
             }
         };

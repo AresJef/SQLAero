@@ -1,8 +1,9 @@
 //! Exact normalized JSON key acquisition, with no repr or JSON-text roundtrip.
 
 use super::{Error, failure};
+use crate::control::Checkpoint;
 use crate::errors;
-use crate::input::{control::Checkpoint, integer, primitive};
+use crate::input::{integer, primitive};
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString};
@@ -194,7 +195,7 @@ impl<'py> DictNames<'py> {
             // disappeared from the live dictionary. This loop is outside the
             // lock and bounded even for empty names. Hashing checks long names
             // in chunks.
-            crate::input::checkpoint(py, budget)?;
+            crate::control::checkpoint(py, budget)?;
             for (_, name) in prefix {
                 if let Some(name) = name {
                     names.slot(py, &name, budget)?.keep(py, name)?;
@@ -328,8 +329,8 @@ pub(super) fn hash(
     // fragments; neither a wide integer nor a long Unicode key is hashed in one
     // uninterruptible call. Random per-object keys resist chosen collisions.
     let mut hasher = seed.build_hasher();
-    for fragment in name.as_bytes().chunks(crate::input::WORK_BYTES) {
-        crate::input::control::bytes(py, budget, fragment.len())?;
+    for fragment in name.as_bytes().chunks(crate::control::WORK_BYTES) {
+        crate::control::bytes(py, budget, fragment.len())?;
         hasher.write(fragment);
     }
     Ok(hasher.finish())
@@ -347,10 +348,10 @@ pub(super) fn same(
     }
     for (left, right) in left
         .as_bytes()
-        .chunks(crate::input::WORK_BYTES)
-        .zip(right.as_bytes().chunks(crate::input::WORK_BYTES))
+        .chunks(crate::control::WORK_BYTES)
+        .zip(right.as_bytes().chunks(crate::control::WORK_BYTES))
     {
-        crate::input::control::bytes(py, budget, left.len())?;
+        crate::control::bytes(py, budget, left.len())?;
         if left != right {
             return Ok(false);
         }

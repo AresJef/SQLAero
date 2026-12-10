@@ -60,7 +60,19 @@ fn budget() -> IoBudget {
 }
 fn reader(py: Python<'_>, dictionary: bool) -> Reader {
     Reader::with_format(
-        Py::new(py, ScalarTypes::new(py).unwrap()).unwrap(),
+        Py::new(
+            py,
+            OutputTypes::new(
+                py.import("decimal")
+                    .unwrap()
+                    .getattr("Decimal")
+                    .unwrap()
+                    .cast_into()
+                    .unwrap()
+                    .unbind(),
+            ),
+        )
+        .unwrap(),
         dictionary,
     )
 }
@@ -297,15 +309,9 @@ fn final_deadline_check_after_a_real_output_callback_keeps_native_rows() {
         let namespace = PyDict::new(py);
         namespace.set_item("original", &original).unwrap();
         py.run(c"import time\nclass SlowDecimal:\n def __new__(cls, value):\n  time.sleep(0.02)\n  return original(value)", Some(&namespace), None).unwrap();
-        decimal
-            .setattr(
-                "Decimal",
-                namespace.get_item("SlowDecimal").unwrap().unwrap(),
-            )
-            .unwrap();
-        let types = ScalarTypes::new(py);
-        decimal.setattr("Decimal", original).unwrap();
-        let reader = Reader::empty(Py::new(py, types.unwrap()).unwrap());
+        let slow = namespace.get_item("SlowDecimal").unwrap().unwrap();
+        let types = OutputTypes::new(slow.cast_into().unwrap().unbind());
+        let reader = Reader::empty(Py::new(py, types).unwrap());
         let scope = scope();
         let rows = batch(&scope, &[("v", 246)], &[vec![3, b'1', b'.', b'2']], false);
         let _operation = reader.operation(py).unwrap();

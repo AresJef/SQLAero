@@ -5,8 +5,8 @@
 //! is bounded. Targets select their own policy without normalizing the source
 //! coefficient, scale, signed zero or nonfinite category in this reader.
 
+use crate::control::Checkpoint;
 use crate::errors;
-use crate::input::control::Checkpoint;
 use pyo3::exceptions::{PyAttributeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyInt, PyString, PyStringData, PyTuple, PyType};
@@ -108,7 +108,7 @@ impl Api {
     ) -> PyResult<()> {
         let py = value.py();
         if let Some(string) = self.string {
-            let source = super::control::callback(py, budget, || {
+            let source = crate::control::callback(py, budget, || {
                 // SAFETY: the source is a qualified actual Decimal subtype,
                 // retained across its canonical base slot. This skips every
                 // subclass replacement without inspecting private layouts.
@@ -137,9 +137,9 @@ impl Api {
                 },
             })
         } else {
-            let parts = super::control::callback(py, budget, || {
+            let parts = crate::control::callback(py, budget, || {
                 let method = errors::attribute(self.typ(py).as_any(), c"as_tuple")?;
-                method.call1(crate::output::tuple_from_ready(py, [value.clone()])?)
+                method.call1(crate::py_util::tuple_from_ready(py, [value.clone()])?)
             })?;
             let parts = parts.cast::<PyTuple>()?;
             let sign = parts.get_item(0)?.cast::<PyInt>()?.extract::<u8>()? != 0;
@@ -186,7 +186,7 @@ impl Api {
             let mut inspected = Inspect::default();
             for index in 0..source.len() {
                 if index != 0 && index.is_multiple_of(4096) {
-                    super::checkpoint(py, budget)?;
+                    crate::control::checkpoint(py, budget)?;
                 }
                 let digit = source.get_item(index)?.cast::<PyInt>()?.extract::<u8>()?;
                 inspected
@@ -194,7 +194,7 @@ impl Api {
                     .map_err(|error| malformed(py, error))?;
                 digits.push(digit);
             }
-            super::control::bytes(py, budget, source.len().min(4096))?;
+            crate::control::bytes(py, budget, source.len().min(4096))?;
             let header = if let Some(category) = category {
                 Header::special(sign, category)
             } else {
@@ -239,13 +239,13 @@ fn parse<'a>(
     if let Some((category, payload)) = special {
         for (index, byte) in payload.iter().enumerate() {
             if index != 0 && index.is_multiple_of(4096) {
-                super::checkpoint(py, budget)?;
+                crate::control::checkpoint(py, budget)?;
             }
             if !byte.is_ascii_digit() {
                 return Err(malformed(py, "invalid nonfinite payload"));
             }
         }
-        super::control::bytes(py, budget, text.len().min(4096))?;
+        crate::control::bytes(py, budget, text.len().min(4096))?;
         return Ok((
             Header::special(negative, category),
             Digits::Ascii(payload, &[]),
@@ -258,7 +258,7 @@ fn parse<'a>(
     let mut inspected = Inspect::default();
     while let Some(&byte) = text.get(at) {
         if at != start && at.is_multiple_of(4096) {
-            super::checkpoint(py, budget)?;
+            crate::control::checkpoint(py, budget)?;
         }
         if byte == b'E' || byte == b'e' {
             break;
@@ -284,7 +284,7 @@ fn parse<'a>(
         let digits_start = at;
         while let Some(&byte) = text.get(at) {
             if at.is_multiple_of(4096) {
-                super::checkpoint(py, budget)?;
+                crate::control::checkpoint(py, budget)?;
             }
             if !byte.is_ascii_digit() {
                 return Err(malformed(py, "invalid exponent character"));
@@ -313,7 +313,7 @@ fn parse<'a>(
         None => Digits::Ascii(&text[start..end], &[]),
         Some(point) => Digits::Ascii(&text[start..point], &text[point + 1..end]),
     };
-    super::control::bytes(py, budget, text.len().min(4096))?;
+    crate::control::bytes(py, budget, text.len().min(4096))?;
     let whole_end = point.unwrap_or(end);
     // This validated spelling has the same sign, scale and digits as a plain
     // layout. Extra leading zeros or an incomplete point stay on the renderer.
@@ -372,7 +372,7 @@ fn fragments<C: Consumer + ?Sized, const N: usize>(
         if n == 0 {
             return Ok(());
         }
-        super::control::bytes(py, budget, n)?;
+        crate::control::bytes(py, budget, n)?;
         let text = std::str::from_utf8(&chunk[..n])
             .map_err(|_| malformed(py, "native decimal renderer emitted non-ASCII"))?;
         target.decimal_fragment(text, context).map_err(failure)?;

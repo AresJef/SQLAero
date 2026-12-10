@@ -1,8 +1,8 @@
 //! Pandas public storage adapters; native values reuse the common SQL writers.
 
+use crate::control::Checkpoint;
 use crate::errors;
 use crate::input::attribute::GetSet;
-use crate::input::control::Checkpoint;
 use crate::input::numpy::{NumpyScalar, NumpyTypes};
 use crate::input::source::PreparedSource;
 use pyo3::exceptions::PyTypeError;
@@ -88,7 +88,7 @@ impl PandasTypes {
         } else {
             return Ok(None);
         };
-        let scalar = super::control::callback(py, budget, || storage.get(value))?;
+        let scalar = crate::control::callback(py, budget, || storage.get(value))?;
         let Some(NumpyScalar::Temporal {
             ticks,
             unit,

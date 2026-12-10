@@ -1,8 +1,12 @@
 //! Bounded, base-storage Unicode reading shared by native output targets.
 
-use super::control::{self, Checkpoint};
-use super::{WORK_BYTES, cell::mysql_failure, check, checkpoint, python_index};
+use super::cell::mysql_failure;
+use crate::control::WORK_BYTES;
+use crate::control::check;
+use crate::control::checkpoint;
+use crate::control::{self, Checkpoint};
 use crate::errors;
+use crate::py_util::python_index;
 use pyo3::exceptions::PyUnicodeEncodeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyString, PyStringData, PyStringMethods};
@@ -144,8 +148,8 @@ pub(crate) fn contains_nul(
     let data = unsafe { source.data()? };
     macro_rules! scan {
         ($values:expr) => {{
-            for chunk in $values.chunks(super::WORK_BYTES / 4) {
-                super::check(py, budget)?;
+            for chunk in $values.chunks(crate::control::WORK_BYTES / 4) {
+                crate::control::check(py, budget)?;
                 if chunk.contains(&0) {
                     return Ok(true);
                 }
@@ -188,9 +192,9 @@ pub(crate) fn same(
         PyStringData::Ucs2(values) => u32::from(values[index]),
         PyStringData::Ucs4(values) => values[index],
     };
-    for start in (0..length(&left)).step_by(super::WORK_BYTES / 4) {
-        super::check(py, budget)?;
-        let end = (start + super::WORK_BYTES / 4).min(length(&left));
+    for start in (0..length(&left)).step_by(crate::control::WORK_BYTES / 4) {
+        crate::control::check(py, budget)?;
+        let end = (start + crate::control::WORK_BYTES / 4).min(length(&left));
         let equal = match (&left, &right) {
             (PyStringData::Ucs1(a), PyStringData::Ucs1(b)) => a[start..end] == b[start..end],
             (PyStringData::Ucs2(a), PyStringData::Ucs2(b)) => a[start..end] == b[start..end],
@@ -212,10 +216,10 @@ pub(crate) fn from_ucs4<'py>(
     py: Python<'py>,
     count: usize,
     swap: bool,
-    budget: &dyn super::control::Checkpoint,
+    budget: &dyn crate::control::Checkpoint,
     mut read: impl FnMut(usize, &mut [u8]) -> PyResult<()>,
 ) -> PyResult<Bound<'py, pyo3::types::PyString>> {
-    super::check(py, budget)?;
+    crate::control::check(py, budget)?;
     let size = isize::try_from(count).map_err(|_| crate::errors::memory_error(py))?;
     // PyUnicode_New needs the real storage class. An overstated maxchar can
     // make equal ordinary strings compare unequal. Only this exceptional path
@@ -224,7 +228,7 @@ pub(crate) fn from_ucs4<'py>(
     let mut start = 0;
     let mut maximum = 0;
     while start < count {
-        super::check(py, budget)?;
+        crate::control::check(py, budget)?;
         let length = (count - start).min(chunk.len() / 4);
         read(start, &mut chunk[..length * 4])?;
         for bytes in chunk[..length * 4].as_chunks::<4>().0 {
@@ -252,7 +256,7 @@ pub(crate) fn from_ucs4<'py>(
         unsafe { Bound::from_owned_ptr_or_err(py, pyo3::ffi::PyUnicode_New(size, maxchar)) }?;
     start = 0;
     while start < count {
-        super::check(py, budget)?;
+        crate::control::check(py, budget)?;
         let length = (count - start).min(chunk.len() / 4);
         read(start, &mut chunk[..length * 4])?;
         for (index, bytes) in chunk[..length * 4].as_chunks::<4>().0.iter().enumerate() {
@@ -270,7 +274,7 @@ pub(crate) fn from_ucs4<'py>(
         }
         start += length;
     }
-    super::check(py, budget)?;
+    crate::control::check(py, budget)?;
     output
         .cast_into::<pyo3::types::PyString>()
         .map_err(Into::into)
@@ -282,10 +286,10 @@ pub(crate) fn from_ucs4<'py>(
 pub(crate) fn from_utf8<'py>(
     py: Python<'py>,
     value: &str,
-    budget: &dyn super::control::Checkpoint,
+    budget: &dyn crate::control::Checkpoint,
 ) -> PyResult<Bound<'py, pyo3::types::PyString>> {
-    super::check(py, budget)?;
-    if value.len() <= super::WORK_BYTES {
+    crate::control::check(py, budget)?;
+    if value.len() <= crate::control::WORK_BYTES {
         return pyo3::types::PyString::from_bytes(py, value.as_bytes());
     }
     let mut count = 0usize;
@@ -312,7 +316,7 @@ pub(crate) fn from_utf8<'py>(
         unsafe { Bound::from_owned_ptr_or_err(py, pyo3::ffi::PyUnicode_New(count, maximum)) }?;
     for (index, point) in value.chars().enumerate() {
         if index.is_multiple_of(1024) {
-            super::check(py, budget)?;
+            crate::control::check(py, budget)?;
         }
         // SAFETY: every index is within the private, uniquely owned string and
         // every scalar belongs to its original valid UTF-8 source.
@@ -323,7 +327,7 @@ pub(crate) fn from_utf8<'py>(
             return Err(PyErr::fetch(py));
         }
     }
-    super::check(py, budget)?;
+    crate::control::check(py, budget)?;
     output
         .cast_into::<pyo3::types::PyString>()
         .map_err(Into::into)
@@ -337,18 +341,22 @@ pub(crate) fn native_fragments(
     budget: Option<&dyn Checkpoint>,
     mut consume: impl FnMut(usize, &str) -> PyResult<()>,
 ) -> PyResult<()> {
-    if text.len() <= super::WORK_BYTES {
-        super::control::bytes(py, budget, text.len())?;
+    if text.len() <= crate::control::WORK_BYTES {
+        crate::control::bytes(py, budget, text.len())?;
         return consume(0, text);
     }
     let mut start = 0;
     while start < text.len() {
-        super::checkpoint(py, budget)?;
-        let end = text.floor_char_boundary(start.saturating_add(super::WORK_BYTES).min(text.len()));
+        crate::control::checkpoint(py, budget)?;
+        let end = text.floor_char_boundary(
+            start
+                .saturating_add(crate::control::WORK_BYTES)
+                .min(text.len()),
+        );
         consume(start, &text[start..end])?;
         start = end;
     }
-    super::checkpoint(py, budget)
+    crate::control::checkpoint(py, budget)
 }
 
 /// Read immutable base storage, reusing bounded cached UTF-8 when suitable.
@@ -377,7 +385,7 @@ pub(crate) fn write<C: Consumer + ?Sized>(
     };
     if length >= 0 {
         if checkpoint_length != 0 {
-            super::control::bytes(
+            crate::control::bytes(
                 source.py(),
                 budget,
                 (checkpoint_length as usize).saturating_mul(4),
@@ -479,7 +487,7 @@ fn read_long_text(
 ) -> PyResult<()> {
     let py = source.py();
     let python_error = |failure: TextFailure| failure.into_python(source, encoding_label);
-    super::checkpoint(py, budget)?;
+    crate::control::checkpoint(py, budget)?;
     consume(TextPart::Start).map_err(python_error)?;
     let mut buffer = String::new();
     let mut position = 0;
@@ -525,7 +533,7 @@ fn read_long_text(
         PyStringData::Ucs1(values) => {
             let ascii = is_ascii(source);
             for values in values.chunks(CHARACTERS) {
-                super::checkpoint(py, budget)?;
+                crate::control::checkpoint(py, budget)?;
                 let text = if ascii || values.is_ascii() {
                     // SAFETY: this bounded immutable source chunk passed
                     // the header flag or is_ascii. Its owner stays live.
@@ -541,9 +549,9 @@ fn read_long_text(
         PyStringData::Ucs2(values) => chunks!(values),
         PyStringData::Ucs4(values) => chunks!(values),
     }
-    super::checkpoint(py, budget)?;
+    crate::control::checkpoint(py, budget)?;
     consume(TextPart::End(position)).map_err(python_error)?;
-    super::checkpoint(py, budget)
+    crate::control::checkpoint(py, budget)
 }
 
 #[cold]
@@ -679,7 +687,7 @@ pub(crate) fn sql(
         PyStringData::Ucs4(values) => values.len(),
     };
     if length <= CHARACTERS {
-        super::control::bytes(py, Some(budget), length.saturating_mul(4))?;
+        crate::control::bytes(py, Some(budget), length.saturating_mul(4))?;
         let text = match data {
             PyStringData::Ucs1(values) if is_ascii(source) => {
                 // SAFETY: the ASCII flag proves these immutable codepoints
@@ -884,7 +892,7 @@ fn encode_error(
 ) -> PyErr {
     let py = source.py();
     let make = || -> PyResult<Bound<'_, PyAny>> {
-        let arguments = crate::output::tuple_from_ready(
+        let arguments = crate::py_util::tuple_from_ready(
             py,
             [
                 PyString::from_bytes(py, encoding.as_bytes())?.into_any(),
@@ -912,9 +920,8 @@ pub(super) fn codec_error(
     let mut position = 0;
     if let CodecError::Encode { offset, .. } = error {
         let Some(prefix) = text.get(..offset) else {
-            return errors::client(
+            return errors::internal_state(
                 py,
-                ClientErrorCode::InternalState,
                 "text codec returned an invalid source byte position",
             );
         };

@@ -1,6 +1,6 @@
 //! Buffered fetch ownership and one atomic position commit per output call.
 
-use crate::{errors, input, input::ScalarTypes, metadata, output};
+use crate::{errors, metadata, output, types::OutputTypes};
 use pyo3::exceptions::{
     PyOverflowError, PyStopIteration, PyTypeError, PyUnicodeDecodeError, PyValueError,
 };
@@ -213,7 +213,7 @@ impl Drop for Operation<'_> {
 pub(crate) struct Reader {
     state: Mutex<State>,
     lifecycle: Lifecycle,
-    types: Py<ScalarTypes>,
+    types: Py<OutputTypes>,
     dictionary: bool,
 }
 impl Reader {
@@ -226,7 +226,7 @@ impl Reader {
         py: Python<'py>,
         rows: &RowBatch,
         plans: &[Plan],
-        types: &Py<ScalarTypes>,
+        types: &Py<OutputTypes>,
         metadata: &Arc<metadata::Snapshot>,
         keys: &Bound<'py, PyTuple>,
     ) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
@@ -310,10 +310,10 @@ impl Reader {
     pub(crate) fn is_closed(&self) -> bool {
         self.lifecycle.is_retired()
     }
-    pub(crate) fn empty(types: Py<ScalarTypes>) -> Self {
+    pub(crate) fn empty(types: Py<OutputTypes>) -> Self {
         Self::with_format(types, false)
     }
-    pub(crate) fn with_format(types: Py<ScalarTypes>, dictionary: bool) -> Self {
+    pub(crate) fn with_format(types: Py<OutputTypes>, dictionary: bool) -> Self {
         Self {
             state: Mutex::new(State {
                 data: None,
@@ -510,7 +510,7 @@ impl Reader {
         cache: &StreamRows,
         count: usize,
         one: bool,
-        types: &ScalarTypes,
+        types: &OutputTypes,
         keys: Option<&Bound<'py, PyTuple>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let start = cache.position;
@@ -559,7 +559,7 @@ impl Reader {
         if one {
             next()
         } else {
-            output::tuple_from_values(py, (0..count).map(|_| next())).map(Bound::into_any)
+            crate::py_util::tuple_from_values(py, (0..count).map(|_| next())).map(Bound::into_any)
         }
     }
 
@@ -576,7 +576,7 @@ impl Reader {
         validate: impl FnOnce() -> PyResult<()>,
     ) -> PyResult<Bound<'py, PyAny>> {
         self.open(py)?;
-        input::check(py, budget)?;
+        crate::control::check(py, budget)?;
         let count = count.unwrap_or(rows.available).min(rows.available);
         let count = if one { count.min(1) } else { count };
         let output = if count == 0 {
@@ -630,7 +630,7 @@ impl Reader {
                     .stream_materialize::<false, false, true>(py, rows, count, one, &types, None)?,
             }
         };
-        input::check(py, budget)?;
+        crate::control::check(py, budget)?;
         validate()?;
         let mut state = self.lock(py)?;
         rows.skip(count);
@@ -757,7 +757,7 @@ impl Reader {
         &self,
         py: Python<'py>,
         data: &RowSource<'_>,
-        types: &ScalarTypes,
+        types: &OutputTypes,
         row_index: usize,
         start: usize,
         progress: &mut FetchProgress,
@@ -816,7 +816,10 @@ impl Reader {
                             let preview = if error.is_instance_of::<PyUnicodeDecodeError>(py) {
                                 String::new()
                             } else {
-                                format!("; {}", input::binary_diagnostic("field", value, 24))
+                                format!(
+                                    "; {}",
+                                    crate::py_util::binary_diagnostic("field", value, 24)
+                                )
                             };
                             errors::note(
                                 py,
@@ -866,11 +869,11 @@ impl Reader {
             // those final values before allocating the row tuple; stack arrays
             // need neither a heap buffer nor GC registration transitions.
             match length {
-                0 => output::tuple_from_ready(py, []),
-                1 => output::tuple_from_ready(py, [next()?]),
-                2 => output::tuple_from_ready(py, [next()?, next()?]),
-                3 => output::tuple_from_ready(py, [next()?, next()?, next()?]),
-                4 => output::tuple_from_ready(py, [next()?, next()?, next()?, next()?]),
+                0 => crate::py_util::tuple_from_ready(py, []),
+                1 => crate::py_util::tuple_from_ready(py, [next()?]),
+                2 => crate::py_util::tuple_from_ready(py, [next()?, next()?]),
+                3 => crate::py_util::tuple_from_ready(py, [next()?, next()?, next()?]),
+                4 => crate::py_util::tuple_from_ready(py, [next()?, next()?, next()?, next()?]),
                 _ => Err(errors::client(
                     py,
                     ClientErrorCode::InternalState,
@@ -886,7 +889,7 @@ impl Reader {
             for (index, (cell, plan)) in fields.iter().zip(data.plans.iter()).enumerate() {
                 values.push(decode(index, cell, *plan)?.unbind());
             }
-            output::tuple_from_ready_vec(py, values)?.into_any()
+            crate::py_util::tuple_from_ready_vec(py, values)?.into_any()
         };
         if row_index.is_multiple_of(64) {
             py.check_signals()?;
@@ -901,7 +904,7 @@ impl Reader {
         &self,
         py: Python<'py>,
         data: &ReadData,
-        types: &ScalarTypes,
+        types: &OutputTypes,
         range: std::ops::Range<usize>,
         one: bool,
         keys: Option<&Bound<'py, PyTuple>>,
@@ -934,9 +937,9 @@ impl Reader {
                     &mut progress,
                     keys,
                 )?;
-                output::tuple_from_ready(py, [row]).map(Bound::into_any)
+                crate::py_util::tuple_from_ready(py, [row]).map(Bound::into_any)
             } else {
-                output::tuple_from_values(
+                crate::py_util::tuple_from_values(
                     py,
                     range.map(|index| {
                         self.row_tuple::<true, DICT, BINARY>(
@@ -983,7 +986,7 @@ impl Reader {
                         )
                     })
             } else {
-                output::tuple_from_ready_vec(py, result).map(Bound::into_any)
+                crate::py_util::tuple_from_ready_vec(py, result).map(Bound::into_any)
             }
         }
     }

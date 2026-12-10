@@ -5,8 +5,8 @@
 //! not accepted by the fixed-width reader.
 
 use super::buffer::{Canonical, Export};
+use crate::control::Checkpoint;
 use crate::errors;
-use crate::input::control::Checkpoint;
 use pyo3::exceptions::{PyBufferError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyInt, PyModule, PyString, PyTuple, PyType};
@@ -109,11 +109,11 @@ impl NumpyArrayApi {
         let record = exact_type(module, c"void", budget)?;
         let record_dtype = super::attribute::GetSet::new(record.bind(py), c"dtype", budget)?;
         let record_base = super::attribute::GetSet::new(record.bind(py), c"base", budget)?;
-        let record_array = super::control::callback(py, budget, || {
+        let record_array = crate::control::callback(py, budget, || {
             errors::attribute(record.bind(py).as_any(), c"__array__")
         })?
         .unbind();
-        let array_view = super::control::callback(py, budget, || {
+        let array_view = crate::control::callback(py, budget, || {
             errors::attribute(array.bind(py).as_any(), c"view")
         })?
         .unbind();
@@ -126,26 +126,27 @@ impl NumpyArrayApi {
                 errors::builtin_message::<PyTypeError>(py, "NumPy bool base is missing")
             })?;
         let ma =
-            super::control::callback(py, budget, || errors::attribute(module.as_any(), c"ma"))?;
+            crate::control::callback(py, budget, || errors::attribute(module.as_any(), c"ma"))?;
         let masked =
-            super::control::callback(py, budget, || errors::attribute(&ma, c"MaskedArray"))?
+            crate::control::callback(py, budget, || errors::attribute(&ma, c"MaskedArray"))?
                 .cast_into::<PyType>()?
                 .unbind();
         let constructor =
-            super::control::callback(py, budget, || errors::attribute(module.as_any(), c"dtype"))?;
+            crate::control::callback(py, budget, || errors::attribute(module.as_any(), c"dtype"))?;
         let mut schemas = Vec::new();
         schemas
             .try_reserve_exact(numeric.len() + 4)
             .map_err(|_| errors::memory_error(py))?;
         for (canonical, _) in numeric {
-            let args = crate::output::tuple_from_ready(py, [canonical.typ(py).clone().into_any()])?;
-            let value = super::control::callback(py, budget, || constructor.call1(args))?;
+            let args =
+                crate::py_util::tuple_from_ready(py, [canonical.typ(py).clone().into_any()])?;
+            let value = crate::control::callback(py, budget, || constructor.call1(args))?;
             schemas.push(value.get_type().into_any().unbind());
         }
         for name in [c"str_", c"bytes_", c"object_", c"void"] {
             let typ = exact_type(module, name, budget)?;
-            let args = crate::output::tuple_from_ready(py, [typ.into_bound(py).into_any()])?;
-            let value = super::control::callback(py, budget, || constructor.call1(args))?;
+            let args = crate::py_util::tuple_from_ready(py, [typ.into_bound(py).into_any()])?;
+            let value = crate::control::callback(py, budget, || constructor.call1(args))?;
             schemas.push(value.get_type().into_any().unbind());
         }
         // SAFETY: this retained immutable native ndarray type owns the public
@@ -167,7 +168,7 @@ impl NumpyArrayApi {
             dtype,
             base,
             flags,
-            schemas: crate::output::tuple_from_ready_vec(py, schemas)?.unbind(),
+            schemas: crate::py_util::tuple_from_ready_vec(py, schemas)?.unbind(),
             masked,
             datetime_data: datetime_data.clone().unbind(),
             item,
@@ -235,7 +236,7 @@ impl NumpyArrayApi {
                 "MaskedArray requires the dedicated mask-aware source path",
             ));
         }
-        super::control::callback(value.py(), Some(budget), || {
+        crate::control::callback(value.py(), Some(budget), || {
             NumpySource::new(value, self, budget)
         })
         .map(Some)
@@ -259,7 +260,7 @@ impl NumpyTypes {
         if !super::actual_instance(value, self.arrays.masked.bind(value.py())) {
             return Ok(None);
         }
-        super::control::callback(value.py(), Some(budget), || {
+        crate::control::callback(value.py(), Some(budget), || {
             MaskedSource::new(value, &self.arrays, budget)
         })
         .map(Some)
@@ -267,7 +268,7 @@ impl NumpyTypes {
 
     /// Prepare NumPy only on the actual optional-input path.
     pub(crate) fn new(py: Python<'_>, budget: Option<&dyn Checkpoint>) -> PyResult<Self> {
-        let module = super::control::callback(py, budget, || errors::module(py, c"numpy"))?;
+        let module = crate::control::callback(py, budget, || errors::module(py, c"numpy"))?;
         let definitions: &[(&CStr, Kind)] = &[
             (c"int8", Kind::I8),
             (c"int16", Kind::I16),
@@ -304,7 +305,7 @@ impl NumpyTypes {
             // class reassignment between module subtypes despite that flag.
             !super::actual_type_is_subtype(registered.typ(py), &module_type)
         });
-        let numeric_base = super::control::callback(py, budget, || {
+        let numeric_base = crate::control::callback(py, budget, || {
             module
                 .dict()
                 .get_item(PyString::from_bytes(py, b"generic")?)
@@ -323,7 +324,7 @@ impl NumpyTypes {
             })
         })
         .map(Bound::unbind);
-        let datetime_data = super::control::callback(py, budget, || {
+        let datetime_data = crate::control::callback(py, budget, || {
             errors::attribute(module.as_any(), c"datetime_data")
         })?;
         if !datetime_data.is_callable() {
@@ -370,9 +371,9 @@ impl NumpyTypes {
         if !is_void && !is_array {
             return Ok(None);
         }
-        super::check(value.py(), budget)?;
+        crate::control::check(value.py(), budget)?;
         let source = RecordSource::new(value, &self.arrays, budget, is_void)?;
-        super::check(value.py(), budget)?;
+        crate::control::check(value.py(), budget)?;
         Ok(source)
     }
 
@@ -518,9 +519,9 @@ impl NumpyTypes {
             TimeKind::DateTime => &self.datetime_dtype_get,
             TimeKind::Duration => &self.duration_dtype_get,
         };
-        let args = crate::output::tuple_from_ready(value.py(), [value.clone()])?;
+        let args = crate::py_util::tuple_from_ready(value.py(), [value.clone()])?;
         let dtype =
-            super::control::callback(value.py(), budget, || get.bind(value.py()).call1(args))?;
+            crate::control::callback(value.py(), budget, || get.bind(value.py()).call1(args))?;
         temporal_dtype_metadata(&dtype, &self.datetime_data, budget)
     }
 }
@@ -531,8 +532,8 @@ fn temporal_dtype_metadata(
     budget: Option<&dyn Checkpoint>,
 ) -> PyResult<(TimeUnit, u64)> {
     let py = dtype.py();
-    let args = crate::output::tuple_from_ready(py, [dtype.clone()])?;
-    let metadata = super::control::callback(py, budget, || datetime_data.bind(py).call1(args))?;
+    let args = crate::py_util::tuple_from_ready(py, [dtype.clone()])?;
+    let metadata = crate::control::callback(py, budget, || datetime_data.bind(py).call1(args))?;
     let metadata = metadata.cast::<PyTuple>()?;
     if metadata.len() != 2 {
         return Err(errors::builtin_message::<PyTypeError>(
@@ -599,7 +600,7 @@ fn exact_type(
     name: &CStr,
     budget: Option<&dyn Checkpoint>,
 ) -> PyResult<Py<PyType>> {
-    Ok(super::control::callback(module.py(), budget, || {
+    Ok(crate::control::callback(module.py(), budget, || {
         errors::attribute(module.as_any(), name)
     })?
     .cast_into::<PyType>()?

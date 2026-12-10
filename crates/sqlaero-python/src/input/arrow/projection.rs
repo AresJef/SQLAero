@@ -6,8 +6,8 @@ use super::{
     ArrayRef, Int64Array, Int64Views, Read, StructArray, consume_scalar, dictionary_label, invalid,
     names,
 };
+use crate::control::Checkpoint;
 use crate::input::cell::ProviderSink;
-use crate::input::control::Checkpoint;
 use crate::input::source::{PreparedSource, Shape};
 use pyo3::prelude::*;
 

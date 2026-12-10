@@ -346,7 +346,7 @@ impl Snapshot {
                 let value = match attr {
                     Attr::Names => self.value(py, index, Attr::Name)?,
                     Attr::Keys => self.value(py, index, Attr::Key)?,
-                    _ => output::tuple_from_ready(
+                    _ => crate::py_util::tuple_from_ready(
                         py,
                         [
                             self.value(py, index, Attr::Name)?,
@@ -362,7 +362,7 @@ impl Snapshot {
                 };
                 values.push(value.unbind());
             }
-            return Ok(output::tuple_from_ready_vec(py, values)?.into_any());
+            return Ok(crate::py_util::tuple_from_ready_vec(py, values)?.into_any());
         }
         let column = self
             .raw
@@ -541,7 +541,7 @@ impl Columns {
                     index += slice.step;
                 }
             }
-            return Ok(output::tuple_from_ready_vec(py, values)?.into_any());
+            return Ok(crate::py_util::tuple_from_ready_vec(py, values)?.into_any());
         }
         if let Ok(key) = key.cast::<PyString>() {
             let keys = self.snapshot.prepared_keys(py)?;

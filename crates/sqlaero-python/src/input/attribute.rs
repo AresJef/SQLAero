@@ -1,6 +1,6 @@
 //! Retained public native descriptors, without tuple calls or private layouts.
 
-use super::control::{self, Checkpoint};
+use crate::control::{self, Checkpoint};
 use crate::errors;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;

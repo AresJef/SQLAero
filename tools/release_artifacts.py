@@ -222,7 +222,7 @@ def source_notices(targets: list[str], output: Path, *, quiet: bool = False) -> 
     """
     materials = license_materials()
     vendored_headers: dict[str, object] = {}
-    if (ROOT / 'crates/sqlaero-python/src/input/long_export.c').is_file():
+    if (ROOT / 'crates/sqlaero-python/src/input/cpython_shim.c').is_file():
         vendor = ROOT / 'third-party/pythoncapi-compat'
         source = json.loads((vendor / 'SOURCE.json').read_text(encoding='utf-8'))
         assert source['repository'] == 'https://github.com/python/pythoncapi-compat', source

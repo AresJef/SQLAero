@@ -7,8 +7,8 @@
 
 use super::invalid;
 use super::schema::{Field, View as TypeView};
+use crate::control::Checkpoint;
 use crate::errors;
-use crate::input::control::Checkpoint;
 use arrow_array::ffi::FFI_ArrowArray;
 use arrow_array::{NullArray, make_array};
 use arrow_buffer::{BooleanBuffer, Buffer, MutableBuffer, NullBuffer, ScalarBuffer};
@@ -117,8 +117,8 @@ impl Read<'_> {
         }
         let mut output =
             MutableBuffer::try_with_capacity(length).map_err(|_| errors::memory_error(py))?;
-        for start in (0..length).step_by(crate::input::WORK_BYTES) {
-            let count = (length - start).min(crate::input::WORK_BYTES);
+        for start in (0..length).step_by(crate::control::WORK_BYTES) {
+            let count = (length - start).min(crate::control::WORK_BYTES);
             // SAFETY: the private allocation has checked capacity. The stable
             // source span is live; no check/callback occurs inside this bounded
             // copy. An error later drops only initialized byte storage.
@@ -167,8 +167,8 @@ impl Read<'_> {
             node.null_count as usize
         } else {
             let mut count = 0;
-            for start in (0..len).step_by(crate::input::WORK_BYTES * 8) {
-                let n = (len - start).min(crate::input::WORK_BYTES * 8);
+            for start in (0..len).step_by(crate::control::WORK_BYTES * 8) {
+                let n = (len - start).min(crate::control::WORK_BYTES * 8);
                 count += n - bits.slice(start, n).count_set_bits();
                 self.budget.bytes(py, n.div_ceil(8))?;
             }

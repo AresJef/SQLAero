@@ -332,6 +332,10 @@ pub(crate) struct Connection {
     pub(crate) transaction_scope: Arc<AtomicBool>,
 }
 impl Connection {
+    pub(crate) fn output_types(&self) -> &Py<crate::types::OutputTypes> {
+        self.types.get().output_types()
+    }
+
     /// Acquire a safe physical command boundary and release only previously
     /// registered native statement IDs within this same operation's budget.
     pub(crate) fn acquire<'a>(
@@ -402,7 +406,7 @@ impl Connection {
         if !needed {
             return Ok(());
         }
-        input::check(py, budget)?;
+        crate::control::check(py, budget)?;
         // This fixed, unquoted ASCII command is valid independently of SQL
         // mode under MySQL's admitted ASCII-compatible client charsets. Its
         // fields use their returned collation IDs, never a guessed old codec.
@@ -432,7 +436,7 @@ impl Connection {
         self.native
             .remember_context(self.execution_context(py)?)
             .map_err(|error| errors::access(py, error))?;
-        input::check(py, budget)
+        crate::control::check(py, budget)
     }
     fn execution_context(
         &self,
@@ -599,7 +603,7 @@ impl Connection {
             if job.is_finished() {
                 return Ok(response);
             }
-            input::check(py, budget)
+            crate::control::check(py, budget)
                 .map_err(|error| self.query_failure(py, lease, &mut job, error, false, false))?;
         }
     }
@@ -707,7 +711,7 @@ impl Connection {
                     return Ok(response);
                 }
                 Ok(Step::Control) => {
-                    if let Err(error) = input::check(py, budget) {
+                    if let Err(error) = crate::control::check(py, budget) {
                         return Err(self.query_failure(py, lease, job, error, false, true));
                     }
                 }
@@ -826,12 +830,12 @@ impl Connection {
         budget: &mut IoBudget,
         attempt: &mut ControlAttempt,
     ) -> PyResult<()> {
-        input::check(py, budget)?;
+        crate::control::check(py, budget)?;
         let mut request = vec![3];
         writer::append(&mut request, sql, self.max_send)
             .map_err(|error| errors::wire(py, error))?;
         let job = self.query_job(py, lease, request, true)?;
-        input::check(py, budget)?;
+        crate::control::check(py, budget)?;
         if let Err(failure) = self.drive(py, lease, job, budget, CommandRole::InternalControl) {
             attempt.started = !matches!(failure.outcome, FailureOutcome::NotSent);
             attempt.confirmed = failure.confirmation().is_some();
@@ -858,7 +862,7 @@ impl Connection {
         }
         attempt.started = true;
         attempt.confirmed = true;
-        input::check(py, budget)?;
+        crate::control::check(py, budget)?;
         Ok(())
     }
     fn server_timeout(&self, py: Python<'_>, index: usize, name: &str) -> PyResult<u64> {
@@ -964,7 +968,7 @@ impl Connection {
             &mut budget,
             CommandRole::InternalControl,
         )?;
-        input::check(py, &budget)
+        crate::control::check(py, &budget)
     }
     pub(crate) fn confirm_session_state(
         &self,
@@ -1000,7 +1004,7 @@ impl Connection {
         self.native
             .remember_context(self.execution_context(py)?)
             .map_err(|error| errors::access(py, error))?;
-        input::check(py, budget)?;
+        crate::control::check(py, budget)?;
         Ok(tracking_ready)
     }
     fn initialize_sql(
@@ -1024,7 +1028,7 @@ impl Connection {
                 self.drive(py, &mut lease, job, budget, CommandRole::UserSql)?;
                 executed = true;
                 tracking_ready = self.confirm_session_state(py, &mut lease, budget)?;
-                input::check(py, budget)
+                crate::control::check(py, budget)
             })();
             if let Err(primary) = result {
                 errors::note_format(
@@ -1052,13 +1056,14 @@ impl Connection {
                 "init_sql did not leave a reliably confirmed UTC time_zone '+00:00'; the Connection was not returned and the setting was not changed back",
             ));
         }
-        input::check(py, budget)
+        crate::control::check(py, budget)
     }
 }
 macro_rules! connection_api {
     ($(($name:ident,$set:ident,$doc:literal)),* $(,)?) => {
         #[pymethods]
         impl Connection {
+
             /// Read the current MySQL warning area explicitly as ordered
             /// (Level: str, Code: int, Message: str) tuples. This sends exactly
             /// SHOW WARNINGS, preserves existing Cursor results and never tries
@@ -1071,13 +1076,13 @@ macro_rules! connection_api {
                     let options=snapshot.options;
                     drop(snapshot);
                     let mut lease = self.acquire(py, &mut budget)?;
-                    input::check(py,&budget)?;
+                    crate::control::check(py,&budget)?;
                     let mut request=Vec::new();
                     writer::append(&mut request,b"\x03SHOW WARNINGS",self.max_send).map_err(|error|errors::wire(py,error))?;
                     let job=self.query_job(py,&mut lease,request,false)?;
                     let response=self.drive(py,&mut lease,job,&mut budget,CommandRole::InternalControl)?;
                     let Response::Rows(rows)=response else {return Err(errors::wire(py,sqlaero_core::protocol::framing::WireError::Malformed("SHOW WARNINGS returned no row result")));};
-                    crate::diagnostics::warnings(py,rows,&self.types.borrow(py),options,&budget)
+                    crate::diagnostics::warnings(py,rows,self.output_types().get(),options,&budget)
                 })().map_err(|error|errors::at(py,error,"connection.show_warnings"))
             }
             /// Create or replace one backtick-quoted MySQL savepoint. No local
@@ -1127,7 +1132,7 @@ macro_rules! connection_api {
                 slf.open(py)?; let (dictionary,streaming)=Self::selector(py,cursor,streaming)?;
                 let prepared=prepared.0.as_ref().map_or(Ok(false),|value|config::boolean(value,"prepared"))?;
                 let options=slf.runtime(py)?.options;
-                let types=slf.types.clone_ref(py);
+                let types=slf.output_types().clone_ref(py);
                 crate::cursor::CursorCore::create(py,slf.into(),types,options,dictionary,streaming,prepared).map(|value|value.object(py))
             }
             /// Enter a managed transaction using a new Cursor of the selected
@@ -1168,7 +1173,7 @@ macro_rules! connection_api {
                         };
                         match step {
                             Step::Ready(())=>return Ok(()),
-                            _=>input::check(py,&budget)?,
+                            _=>crate::control::check(py,&budget)?,
                         }
                     }
                 })();
@@ -1296,7 +1301,7 @@ macro_rules! connection_api {
                     let mut budget=self.runtime(py)?.timeouts.operation();
                     let enabled=config::boolean(enabled,"enabled")?;
                     let mut lease = self.acquire(py, &mut budget)?;
-                    input::check(py,&budget)?;
+                    crate::control::check(py,&budget)?;
                     if self.multi_statements(py).ok()==Some(enabled) {return Ok(());}
                     let bytes=if enabled {vec![0x1b,0,0]} else {vec![0x1b,1,0]};
                     let job=self.query_job(py,&mut lease,bytes,false)?;
@@ -1307,7 +1312,7 @@ macro_rules! connection_api {
                         self.native.facts.lock().map_err(|error|{drop(error.into_inner());errors::client(py,ClientErrorCode::InternalState,"confirmed multi-statement facts are unavailable")})?.multi_statements=confirmed.then_some(enabled);
                     }
                     result?;
-                    input::check(py,&budget)
+                    crate::control::check(py,&budget)
                 })().map_err(|error|errors::at(py,error,"connection.set_multi_statements"))
             }
             /// Change server SESSION autocommit after acquiring command ownership.
@@ -1687,7 +1692,7 @@ pub(crate) fn connect(
         .as_ref()
         .filter(|_| !unix || selected.has_explicit_server_name())
         .map(|tls| tls.name.clone());
-    input::check(py, &budget).map_err(|error| errors::at(py, error, "connect"))?;
+    crate::control::check(py, &budget).map_err(|error| errors::at(py, error, "connect"))?;
     let multi_statements = multi_statements
         .0
         .as_ref()

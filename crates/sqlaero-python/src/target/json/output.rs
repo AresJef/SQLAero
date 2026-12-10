@@ -69,7 +69,7 @@ impl<'a, D: Consumer<Context = Context, Error = ValueError> + ?Sized> Output<'a,
         let result = action(&mut self.writer)?;
         if let Some(stream) = &mut self.stream {
             let fragment = self.writer.pending_output()?;
-            if fragment.len() >= crate::input::WORK_BYTES {
+            if fragment.len() >= crate::control::WORK_BYTES {
                 stream
                     .output
                     .text_fragment(fragment, stream.context)

@@ -3,10 +3,10 @@
 use super::array::{fixed_kind, fixed_number};
 use super::mask::{Reader, State};
 use super::{Kind, NumpyArrayApi, NumpySource};
+use crate::control::Checkpoint;
 use crate::errors;
 use crate::input::attribute::GetSet;
 use crate::input::cell::ProviderSink;
-use crate::input::control::Checkpoint;
 use crate::input::source::{PreparedSource, Shape};
 use pyo3::exceptions::{PyIndexError, PyTypeError};
 use pyo3::prelude::*;
@@ -53,7 +53,7 @@ fn prepare_inline(
     budget: &dyn Checkpoint,
 ) -> PyResult<Option<Field>> {
     let py = description.py();
-    let entry = crate::input::control::callback(py, Some(budget), || description.get_item(name))?
+    let entry = crate::control::callback(py, Some(budget), || description.get_item(name))?
         .cast_into::<PyTuple>()?;
     let dtype = entry.get_item(0)?;
     if !api.supports_dtype(&dtype) {
@@ -140,7 +140,7 @@ impl<'py> Record<'py> {
             Ok(fields) => fields,
             Err(_) => return Ok(None),
         };
-        let view = crate::input::control::callback(py, Some(budget), || {
+        let view = crate::control::callback(py, Some(budget), || {
             if is_void {
                 api.record_array.bind(py).call1((value,))
             } else {
@@ -207,7 +207,7 @@ impl<'py> Record<'py> {
                         ));
                     }
                 }
-                Some(crate::input::control::callback(py, Some(budget), || {
+                Some(crate::control::callback(py, Some(budget), || {
                     api.array_view.bind(py).call1((mask, api.array.typ(py)))
                 })?)
             }
@@ -339,10 +339,10 @@ impl<'py> RecordSource<'py> {
         };
         let mut nodes = Vec::new();
         nodes.try_reserve(1).map_err(|_| errors::memory_error(py))?;
-        nodes.push(Node::Record(crate::input::boxed(py, root)?));
+        nodes.push(Node::Record(crate::py_util::boxed(py, root)?));
         let mut index = 0;
         while index < nodes.len() {
-            crate::input::check(py, budget)?;
+            crate::control::check(py, budget)?;
             let (view, fields, mask_view, scalar_mask, fixed_fields) = match &mut nodes[index] {
                 Node::Value(_) => {
                     index += 1;
@@ -365,7 +365,7 @@ impl<'py> RecordSource<'py> {
                 }
             };
             for field in fields.iter() {
-                crate::input::check(py, budget)?;
+                crate::control::check(py, budget)?;
                 if !field.is_exact_instance_of::<PyString>() {
                     return Err(errors::builtin_message::<PyTypeError>(
                         py,
@@ -379,7 +379,7 @@ impl<'py> RecordSource<'py> {
                     record.values.push(value);
                     continue;
                 }
-                let current = crate::input::control::callback(py, Some(budget), || unsafe {
+                let current = crate::control::callback(py, Some(budget), || unsafe {
                     // SAFETY: retained view is an exact qualified ndarray.
                     // The public mapping slot returns an owning field view.
                     Bound::from_owned_ptr_or_err(py, (api.item)(view.as_ptr(), field.as_ptr()))
@@ -388,18 +388,14 @@ impl<'py> RecordSource<'py> {
                     if scalar_mask {
                         Some(mask_view.clone())
                     } else {
-                        Some(crate::input::control::callback(
-                            py,
-                            Some(budget),
-                            || unsafe {
-                                // SAFETY: qualified immutable ndarray slot owns its
-                                // returned field view, including complete names.
-                                Bound::from_owned_ptr_or_err(
-                                    py,
-                                    (api.item)(mask_view.as_ptr(), field.as_ptr()),
-                                )
-                            },
-                        )?)
+                        Some(crate::control::callback(py, Some(budget), || unsafe {
+                            // SAFETY: qualified immutable ndarray slot owns its
+                            // returned field view, including complete names.
+                            Bound::from_owned_ptr_or_err(
+                                py,
+                                (api.item)(mask_view.as_ptr(), field.as_ptr()),
+                            )
+                        })?)
                     }
                 } else {
                     None
@@ -407,14 +403,14 @@ impl<'py> RecordSource<'py> {
                 let child = if let Some(record) =
                     Record::prepare(&current, api, budget, false, field_mask.as_ref())?
                 {
-                    Node::Record(crate::input::boxed(py, record)?)
+                    Node::Record(crate::py_util::boxed(py, record)?)
                 } else {
                     let data = NumpySource::new(&current, api, budget)?;
                     let mask = field_mask
                         .as_ref()
                         .map(|mask| Reader::new(mask, &data, api, budget))
                         .transpose()?;
-                    Node::Value(crate::input::boxed(py, Leaf { data, mask })?)
+                    Node::Value(crate::py_util::boxed(py, Leaf { data, mask })?)
                 };
                 nodes.try_reserve(1).map_err(|_| errors::memory_error(py))?;
                 let child_index = nodes.len();

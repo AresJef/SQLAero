@@ -1,11 +1,11 @@
 //! Resolve and retain the physical buffer owner independently of logical shape.
 
 use super::NumpyArrayApi;
+use crate::control::Checkpoint;
 use crate::errors;
 use crate::input::attribute::GetSet;
 use crate::input::buffer::Canonical;
 pub(super) use crate::input::buffer::Export;
-use crate::input::control::Checkpoint;
 use pyo3::exceptions::{PyAttributeError, PyBufferError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyByteArray, PyBytes, PyCapsule, PyMemoryView};
@@ -37,7 +37,7 @@ impl<'py> Allocation<'py> {
         let mut guards = Vec::new();
         let mut dtype = None;
         loop {
-            crate::input::check(py, budget)?;
+            crate::control::check(py, budget)?;
             if chain
                 .iter()
                 .any(|owner: &Bound<'_, PyAny>| owner.is(&current))
@@ -79,16 +79,16 @@ impl<'py> Allocation<'py> {
             } else if is_record {
                 Some(api.record_base.get(&current)?)
             } else if current.is_exact_instance_of::<PyMemoryView>() {
-                Some(crate::input::control::callback(py, Some(budget), || {
+                Some(crate::control::callback(py, Some(budget), || {
                     errors::attribute(&current, c"obj")
                 })?)
             } else {
-                match crate::input::control::callback(py, Some(budget), || {
+                match crate::control::callback(py, Some(budget), || {
                     errors::attribute(&current, c"base")
                 }) {
                     Ok(base) => Some(base),
                     Err(error) if error.is_instance_of::<PyAttributeError>(py) => {
-                        crate::input::check(py, budget)?;
+                        crate::control::check(py, budget)?;
                         None
                     }
                     Err(error) => return Err(error),
@@ -134,7 +134,7 @@ impl<'py> Allocation<'py> {
         let origin = match contiguous_origin(&current, api, budget) {
             Ok(origin) => origin,
             Err(original) if original.is_instance_of::<PyTypeError>(py) => {
-                crate::input::check(py, budget)?;
+                crate::control::check(py, budget)?;
                 // Take only native address/length facts, then release the
                 // source export before a producer's Python protocol is called.
                 let source = if crate::input::actual_instance(value, api.array.typ(py)) {
@@ -221,7 +221,7 @@ fn contiguous_origin(
     api: &NumpyArrayApi,
     budget: &dyn Checkpoint,
 ) -> PyResult<usize> {
-    crate::input::control::callback(value.py(), Some(budget), || {
+    crate::control::callback(value.py(), Some(budget), || {
         let export = if crate::input::actual_instance(value, api.array.typ(value.py())) {
             api.array.acquire(value, pyo3::ffi::PyBUF_ANY_CONTIGUOUS)?
         } else if crate::input::actual_instance(value, api.record.typ(value.py())) {

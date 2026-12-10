@@ -1,6 +1,7 @@
 //! A minimal column reference for SQL expression operands.
 
-use super::control::{Checkpoint, validated_identifier};
+use super::control::validated_identifier;
+use crate::control::Checkpoint;
 use crate::errors;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;

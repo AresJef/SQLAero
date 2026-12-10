@@ -1,9 +1,9 @@
 //! MaskedArray base data and actual instance masks, without filled() or hooks.
 
 use super::{NumpyArrayApi, NumpySource, RecordSource, ScalarExport};
+use crate::control::Checkpoint;
 use crate::errors;
 use crate::input::cell::ProviderSink;
-use crate::input::control::Checkpoint;
 use crate::input::source::{PreparedSource, Shape};
 use pyo3::exceptions::{PyBufferError, PyTypeError};
 use pyo3::prelude::*;
@@ -27,7 +27,7 @@ pub(crate) struct State<'py> {
 
 impl<'py> State<'py> {
     pub(crate) fn new(value: &Bound<'py, PyAny>, budget: &dyn Checkpoint) -> PyResult<Self> {
-        crate::input::check(value.py(), budget)?;
+        crate::control::check(value.py(), budget)?;
         let key = PyString::from_bytes(value.py(), b"_mask")?;
         let original = crate::input::attribute::instance_key(value, &key, "_mask", budget)?;
         Ok(Self {
@@ -90,7 +90,7 @@ impl<'py> Reader<'py> {
                     "MaskedArray mask must have actual bool dtype and the same axes as its data",
                 ));
             }
-            Self::Array(crate::input::boxed(py, source)?)
+            Self::Array(crate::py_util::boxed(py, source)?)
         } else {
             return Err(errors::builtin_message::<PyTypeError>(
                 py,
@@ -177,7 +177,7 @@ impl<'py> MaskedSource<'py> {
             let source = NumpySource::new(value, api, budget)?;
             let mask = Reader::new(&state.original, &source, api, budget)?;
             Data::Value {
-                source: crate::input::boxed(py, source)?,
+                source: crate::py_util::boxed(py, source)?,
                 mask,
             }
         } else {

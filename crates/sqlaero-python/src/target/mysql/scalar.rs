@@ -1,10 +1,11 @@
 //! Read one scalar through the shared input registry and emit it to MySQL.
 
 use super::sink::{self, emit};
+use crate::control::WORK_BYTES;
+use crate::control::checkpoint;
+use crate::control::{self, Checkpoint};
 use crate::input::{
-    ScalarTypes, WORK_BYTES, checkpoint,
-    control::{self, Checkpoint},
-    decimal, integer, primitive, scalar_source, standard, unicode, unsupported,
+    ScalarTypes, decimal, integer, primitive, scalar_source, standard, unicode, unsupported,
 };
 use crate::target::json;
 use pyo3::prelude::*;

@@ -3,8 +3,8 @@
 //! A source acquires values once. Targets own encoding, layout and policy; no
 //! SQL context is passed to a source reader or fabricated for JSON.
 
-use super::control::Checkpoint;
 use super::source::PreparedSource;
+use crate::control::Checkpoint;
 use crate::errors;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -63,9 +63,8 @@ fn json_failure(py: Python<'_>, error: JsonError) -> PyErr {
             errors::builtin_format::<PyValueError>(py, format_args!("{error}"))
         }
         JsonError::Capacity(_) => errors::memory_error(py),
-        JsonError::State(_) => {
-            errors::client_format(py, ClientErrorCode::InternalState, format_args!("{error}"))
-        }
+        JsonError::State(_) => errors::message(py, format_args!("{error}"))
+            .map_or_else(|error| error, |message| errors::internal_state(py, message)),
     }
 }
 

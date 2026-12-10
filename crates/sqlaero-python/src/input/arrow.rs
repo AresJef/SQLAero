@@ -1,6 +1,6 @@
 //! Canonical CPU Arrow sources, imported through the public C Data interface.
 
-use crate::input::control::Checkpoint;
+use crate::control::Checkpoint;
 use std::ffi::{c_char, c_int, c_void};
 use std::ptr;
 
@@ -242,7 +242,7 @@ impl Int64Views {
                 }
                 for (index, field) in fields.iter().enumerate() {
                     if index != 0 && index.is_multiple_of(64) {
-                        super::check(py, budget)?;
+                        crate::control::check(py, budget)?;
                     }
                     if !field.data_type().is_scalar(&DataType::Int64) {
                         return Ok(None);
@@ -258,7 +258,7 @@ impl Int64Views {
                     .map_err(|_| errors::memory_error(py))?;
                 for column in 0..columns {
                     if column != 0 && column.is_multiple_of(64) {
-                        super::check(py, budget)?;
+                        crate::control::check(py, budget)?;
                     }
                     let value = data
                         .column(column)
@@ -474,7 +474,7 @@ pub(crate) fn allocation_buffer<'py>(
     budget: &dyn Checkpoint,
 ) -> PyResult<Option<Bound<'py, PyAny>>> {
     let py = owner.py();
-    super::check(py, budget)?;
+    crate::control::check(py, budget)?;
     let Some(module) = loaded_module(py)? else {
         return Ok(None);
     };
@@ -483,9 +483,9 @@ pub(crate) fn allocation_buffer<'py>(
     }
     let buffer_type = errors::attribute(&module, c"Buffer")?.cast_into::<PyType>()?;
     let buffers = owner.call_method0(c"buffers")?.cast_into::<PyList>()?;
-    super::check(py, budget)?;
+    crate::control::check(py, budget)?;
     for index in 0..buffers.len() {
-        super::check(py, budget)?;
+        crate::control::check(py, budget)?;
         let buffer = buffers.get_item(index)?;
         if buffer.is_none() {
             continue;
@@ -527,7 +527,7 @@ pub(crate) fn prepare<'py>(
     budget: &dyn Checkpoint,
 ) -> PyResult<Option<Prepared<'py>>> {
     let py = value.py();
-    super::check(py, budget)?;
+    crate::control::check(py, budget)?;
     let Some(module) = loaded_module(py)? else {
         return Ok(None);
     };
@@ -568,10 +568,10 @@ pub(crate) fn prepare_exported<'py>(
     budget: &dyn Checkpoint,
 ) -> PyResult<Prepared<'py>> {
     let py = owner.py();
-    super::check(py, budget)?;
+    crate::control::check(py, budget)?;
     if exported.hasattr(c"__arrow_c_array__")? {
         let capsules = exported.call_method0(c"__arrow_c_array__")?;
-        super::check(py, budget)?;
+        crate::control::check(py, budget)?;
         let pair = capsules.cast::<PyTuple>()?;
         if pair.len() != 2 {
             return Err(invalid(
@@ -609,11 +609,11 @@ pub(crate) fn prepare_exported<'py>(
         };
         let field = schema::import(py, &schema, &mut names, budget)?;
         validate_field(py, &field, 0, budget)?;
-        super::check(py, budget)?;
+        crate::control::check(py, budget)?;
         let array = native::import(py, array, &field, budget)?;
         validate_root_shape(py, &array, shape)?;
         let fast_path = native_fast_path(py, &array, shape, budget)?
-            .map(|views| super::boxed(py, views))
+            .map(|views| crate::py_util::boxed(py, views))
             .transpose()?;
         return Ok(Prepared {
             storage: Storage::Single(array),
@@ -626,7 +626,7 @@ pub(crate) fn prepare_exported<'py>(
         });
     }
     let capsule = exported.call_method0(c"__arrow_c_stream__")?;
-    super::check(py, budget)?;
+    crate::control::check(py, budget)?;
     // SAFETY: CPython checks the standard CPU capsule name. The C ABI is
     // specified by Arrow, not inferred from a private Python object layout.
     let mut stream = unsafe {
@@ -654,14 +654,14 @@ pub(crate) fn prepare_exported<'py>(
     if status != 0 {
         return Err(stream.failure(py, "get_schema", status));
     }
-    super::check(py, budget)?;
+    crate::control::check(py, budget)?;
     if schema.release().is_none() {
         return Err(invalid(py, "Arrow stream returned a released schema"));
     }
     let field = schema::import(py, &schema, &mut names, budget)?;
     validate_field(py, &field, 0, budget)?;
     validate_table_schema(py, &field, shape)?;
-    super::check(py, budget)?;
+    crate::control::check(py, budget)?;
     Ok(Prepared {
         storage: Storage::Stream(StreamStorage {
             stream,
@@ -841,11 +841,14 @@ impl Prepared<'_> {
     /// Ordinary streaming inputs keep their one-current-chunk release policy.
     pub(crate) fn enable_random(&mut self, budget: &dyn Checkpoint) -> PyResult<()> {
         let py = self.owner.py();
-        super::check(py, budget)?;
+        crate::control::check(py, budget)?;
         if let Storage::Stream(stream) = &mut self.storage
             && stream.retained.is_none()
         {
-            stream.retained = Some(super::boxed(py, RetainedChunks { chunks: Vec::new() })?);
+            stream.retained = Some(crate::py_util::boxed(
+                py,
+                RetainedChunks { chunks: Vec::new() },
+            )?);
         }
         Ok(())
     }
@@ -915,7 +918,7 @@ impl StreamStorage {
             return Err(invalid(py, "Arrow stream cannot replay an earlier chunk"));
         }
         while current.is_none() || row >= *end {
-            super::check(py, budget)?;
+            crate::control::check(py, budget)?;
             let Some(next) = stream.get_next else {
                 return Err(invalid(
                     py,
@@ -930,7 +933,7 @@ impl StreamStorage {
             if status != 0 {
                 return Err(stream.failure(py, "get_next", status));
             }
-            super::check(py, budget)?;
+            crate::control::check(py, budget)?;
             if raw.is_released() {
                 return Err(invalid(
                     py,
@@ -945,7 +948,7 @@ impl StreamStorage {
                 None
             } else {
                 native_fast_path(py, &array, shape, budget)?
-                    .map(|views| super::boxed(py, views))
+                    .map(|views| crate::py_util::boxed(py, views))
                     .transpose()?
             };
             if let Some(retained) = retained
@@ -1258,10 +1261,9 @@ pub(crate) fn declared_schema(
     let py = dtype.py();
     let module = loaded_module(py)?
         .ok_or_else(|| invalid(py, "declared Arrow dtype has no loaded provider"))?;
-    let base = crate::input::control::callback(py, Some(budget), || {
-        errors::attribute(&module, c"DataType")
-    })?
-    .cast_into::<PyType>()?;
+    let base =
+        crate::control::callback(py, Some(budget), || errors::attribute(&module, c"DataType"))?
+            .cast_into::<PyType>()?;
     if !super::actual_instance(dtype, &base) {
         return Err(invalid(
             py,
@@ -1271,16 +1273,15 @@ pub(crate) fn declared_schema(
     let actual = dtype.get_type();
     let name = actual.name()?;
     let library =
-        crate::input::control::callback(py, Some(budget), || errors::attribute(&module, c"lib"))?;
-    let canonical =
-        crate::input::control::callback(py, Some(budget), || library.getattr_opt(&name))?;
+        crate::control::callback(py, Some(budget), || errors::attribute(&module, c"lib"))?;
+    let canonical = crate::control::callback(py, Some(budget), || library.getattr_opt(&name))?;
     if !canonical.is_some_and(|canonical| actual.is(&canonical)) {
         return Err(invalid(
             py,
             "unsupported declared Arrow dtype subclass or extension schema",
         ));
     }
-    let capsule = crate::input::control::callback(py, Some(budget), || {
+    let capsule = crate::control::callback(py, Some(budget), || {
         dtype.call_method0(c"__arrow_c_schema__")
     })?;
     // SAFETY: CPython checks the standard capsule name; the canonical provider
@@ -1299,7 +1300,7 @@ pub(crate) fn declared_schema(
     let mut logical = names::Source::ArrowType(dtype.clone());
     let field = schema::import(py, &schema, &mut logical, budget)?;
     validate_field(py, &field, 0, budget)?;
-    let binary = binary_schema(field.data_type(), &mut || super::check(py, budget))?;
+    let binary = binary_schema(field.data_type(), &mut || crate::control::check(py, budget))?;
     Ok(binary.then_some(Schema::Binary))
 }
 
@@ -1377,7 +1378,7 @@ fn consume_scalar<'py>(
                     multiplier: 1,
                     offset_micros: if target.needs_local_offsets() {
                         if offsets.is_none() {
-                            *offsets = Some(super::boxed(py, offset::Offsets::default())?);
+                            *offsets = Some(crate::py_util::boxed(py, offset::Offsets::default())?);
                         }
                         Some(
                             offsets
@@ -1572,7 +1573,7 @@ fn consume_bytes(
     let (length, short) = {
         let source = byte_slice(py, array, index)?;
         let length = source.len();
-        let short = if length <= super::WORK_BYTES {
+        let short = if length <= crate::control::WORK_BYTES {
             Some(if text {
                 std::str::from_utf8(source)
                     .map(|value| target.native_scalar(ScalarRef::Text(value)))
@@ -1608,9 +1609,9 @@ fn consume_bytes(
     // reaches Python diagnostics; successful small values were never copied.
     let mut scratch = Vec::new();
     scratch
-        .try_reserve(super::WORK_BYTES + 3)
+        .try_reserve(crate::control::WORK_BYTES + 3)
         .map_err(|_| errors::memory_error(py))?;
-    super::check(py, budget)?;
+    crate::control::check(py, budget)?;
     if text {
         target
             .native_text_start(length)
@@ -1620,7 +1621,7 @@ fn consume_bytes(
     }
     let mut start = 0;
     while start < length {
-        super::check(py, budget)?;
+        crate::control::check(py, budget)?;
         let end = {
             let source = byte_slice(py, array, index)?;
             if source.len() != length {
@@ -1629,7 +1630,7 @@ fn consume_bytes(
                     "Arrow byte value changed length during encoding",
                 ));
             }
-            let mut end = (start + super::WORK_BYTES).min(length);
+            let mut end = (start + crate::control::WORK_BYTES).min(length);
             if text {
                 for _ in 0..3 {
                     if end < length && source[end] & 0xc0 == 0x80 {
@@ -1703,13 +1704,13 @@ fn byte_codec_error(
             .map_err(|_| errors::memory_error(py))?;
         let mut position = 0;
         while position < length {
-            super::check(py, budget)?;
+            crate::control::check(py, budget)?;
             let end = {
                 let source = byte_slice(py, array, index)?;
                 if source.len() != length {
                     None
                 } else {
-                    let mut end = (position + super::WORK_BYTES).min(length);
+                    let mut end = (position + crate::control::WORK_BYTES).min(length);
                     for _ in 0..3 {
                         if end < length && source[end] & 0xc0 == 0x80 {
                             end += 1;

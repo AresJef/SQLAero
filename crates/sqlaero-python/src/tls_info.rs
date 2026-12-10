@@ -1,6 +1,6 @@
 //! Immutable TLS diagnostics, converted lazily at the Python boundary.
 
-use crate::{errors, output};
+use crate::errors;
 use pyo3::prelude::*;
 use pyo3::types::{PyDateTime, PyString, PyTzInfo};
 use sqlaero_core::error::ClientErrorCode;
@@ -134,7 +134,7 @@ impl TlsInfo {
                     );
                     py.check_signals()?;
                 }
-                output::tuple_from_ready_vec(py, items).map(Bound::into_any)
+                crate::py_util::tuple_from_ready_vec(py, items).map(Bound::into_any)
             }
             _ => Err(errors::client(
                 py,
@@ -313,7 +313,7 @@ impl TlsCertificate {
             values.push(text(py, name)?.unbind());
             py.check_signals()?;
         }
-        output::tuple_from_ready_vec(py, values).map(Bound::into_any)
+        crate::py_util::tuple_from_ready_vec(py, values).map(Bound::into_any)
     }
     fn fingerprint(&self) -> [u8; 64] {
         const HEX: &[u8; 16] = b"0123456789abcdef";

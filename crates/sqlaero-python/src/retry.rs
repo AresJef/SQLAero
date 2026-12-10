@@ -1,6 +1,6 @@
 //! Retry configuration and attempt boundaries; no implicit database replay.
 
-use crate::{config::Argument, errors, output};
+use crate::{config::Argument, errors};
 use num_bigint::BigInt;
 use pyo3::class::{PyTraverseError, PyVisit};
 use pyo3::exceptions::{
@@ -78,7 +78,7 @@ impl RetryRule {
                     return Err(crate::errors::builtin_message::<PyTypeError>(py, format!("error_types[{index}] must be an Exception subclass, excluding control-flow BaseException classes")));
                 }
             }
-            output::tuple_from_ready_vec(py,values).map(Bound::unbind)
+            crate::py_util::tuple_from_ready_vec(py,values).map(Bound::unbind)
         }).transpose()?;
         let numbers = error_codes
             .map(|value| {
@@ -107,7 +107,7 @@ impl RetryRule {
         let codes = numbers
             .as_ref()
             .map(|values| {
-                output::tuple_from_values(
+                crate::py_util::tuple_from_values(
                     py,
                     values
                         .iter()

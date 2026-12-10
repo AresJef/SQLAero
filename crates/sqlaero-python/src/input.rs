@@ -1,7 +1,8 @@
 //! Exact Python scalar readers; no Python objects cross into the native core.
 
+use crate::control::{Checkpoint, callback, check, checkpoint};
 use crate::errors;
-use crate::input::control::Checkpoint;
+use crate::types::OutputTypes;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDate, PyDateTime, PyString, PyTime, PyType};
@@ -19,7 +20,6 @@ pub(crate) mod dict;
 mod identifier;
 pub(crate) mod integer;
 pub(crate) mod json_wrapper;
-pub(crate) use diagnostic::binary_diagnostic;
 pub(crate) mod numpy;
 pub(crate) mod pandas;
 pub(crate) mod polars;
@@ -43,35 +43,6 @@ pub(crate) use unicode::sql_utf8;
 pub(crate) fn is_sql_structure(value: &Bound<'_, PyAny>) -> bool {
     value.is_exact_instance_of::<custom_escape::CustomEscape>()
         || value.is_instance_of::<sql_func::SqlFunction>()
-}
-
-/// Allocate one boundary-owned strategy fallibly, using the same global
-/// allocation/layout that Box will later release. No upstream storage is read.
-pub(crate) fn boxed<T>(py: Python<'_>, value: T) -> PyResult<Box<T>> {
-    let layout = std::alloc::Layout::new::<T>();
-    let pointer = if layout.size() == 0 {
-        std::ptr::NonNull::<T>::dangling()
-    } else {
-        // SAFETY: Layout::new is valid for T; alloc returns suitably aligned
-        // storage or NULL. NULL is checked before any write or ownership move.
-        let raw = unsafe { std::alloc::alloc(layout) }.cast::<T>();
-        std::ptr::NonNull::new(raw).ok_or_else(|| errors::memory_error(py))?
-    };
-    // SAFETY: this is the unique suitably aligned allocation for exactly T
-    // (or its valid ZST dangling pointer). Initialize before giving Box the
-    // matching global-allocator ownership; no fallible work follows the write.
-    unsafe {
-        pointer.as_ptr().write(value);
-        Ok(Box::from_raw(pointer.as_ptr()))
-    }
-}
-
-/// Build a public Python index fallibly, shared by provider boundary adapters.
-/// No intermediate Python value or implicit infallible tuple conversion is used.
-pub(crate) fn python_index<'py>(py: Python<'py>, index: usize) -> PyResult<Bound<'py, PyAny>> {
-    // SAFETY: CPython returns a new integer reference or its actual allocation
-    // exception. `usize` is exactly the argument domain of PyLong_FromSize_t.
-    unsafe { Bound::from_owned_ptr_or_err(py, pyo3::ffi::PyLong_FromSize_t(index)) }
 }
 
 /// Test the actual type hierarchy without invoking an object's __class__ hook.
@@ -108,6 +79,7 @@ pub(crate) struct ScalarTypes {
     numpy: std::sync::OnceLock<numpy::NumpyTypes>,
     pandas: std::sync::OnceLock<pandas::PandasTypes>,
     polars: std::sync::OnceLock<polars::PolarsTypes>,
+    output_types: Py<OutputTypes>,
 }
 
 impl ScalarTypes {
@@ -120,7 +92,7 @@ impl ScalarTypes {
             if !provider_loaded(py, b"enum")? {
                 return Ok(None);
             }
-            let candidate = control::callback(py, budget, || transparent::prepare_type(py))?;
+            let candidate = callback(py, budget, || transparent::prepare_type(py))?;
             let _ = self.enum_type.set(candidate);
             checkpoint(py, budget)?;
         }
@@ -135,7 +107,7 @@ impl ScalarTypes {
         transparent::read(value, self, budget)
     }
 
-    /// Describe only the failed input, with bounded text and no arbitrary repr
+    /// Describe only the failed with bounded text and no arbitrary repr
     /// or tzinfo callback. Failure to obtain this optional detail is ignored by
     /// callers so it cannot replace the real conversion exception.
     pub(crate) fn diagnostic(&self, value: &Bound<'_, PyAny>) -> PyResult<String> {
@@ -147,6 +119,10 @@ impl ScalarTypes {
 
     pub(crate) fn struct_time_offset_name<'py>(&self, py: Python<'py>) -> &Bound<'py, PyString> {
         self.struct_time_offset_name.bind(py)
+    }
+
+    pub(crate) fn output_types(&self) -> &Py<OutputTypes> {
+        &self.output_types
     }
 
     pub(crate) fn decimal_type<'py>(&self, py: Python<'py>) -> &Bound<'py, PyType> {
@@ -163,7 +139,7 @@ impl ScalarTypes {
             if !provider_loaded(py, b"uuid")? {
                 return Ok(None);
             }
-            let candidate = control::callback(py, budget, || identifier::UuidType::new(py))?;
+            let candidate = callback(py, budget, || identifier::UuidType::new(py))?;
             let _ = self.uuid.set(candidate);
             // A losing candidate is dropped after OnceLock has released its
             // publish lock, before actual source facts are consumed.
@@ -216,6 +192,7 @@ impl ScalarTypes {
             numpy: std::sync::OnceLock::new(),
             pandas: std::sync::OnceLock::new(),
             polars: std::sync::OnceLock::new(),
+            output_types: Py::new(py, OutputTypes::new(decimal_type.unbind()))?,
         })
     }
 
@@ -233,7 +210,7 @@ impl ScalarTypes {
         if !provider_loaded(py, b"numpy")? {
             return Ok(None);
         }
-        let candidate = control::callback(py, budget, || numpy::NumpyTypes::new(py, budget))?;
+        let candidate = callback(py, budget, || numpy::NumpyTypes::new(py, budget))?;
         let _ = self.numpy.set(candidate);
         checkpoint(py, budget)?;
         Ok(self.numpy.get())
@@ -252,7 +229,7 @@ impl ScalarTypes {
         if !provider_loaded(py, b"pandas")? {
             return Ok(None);
         }
-        let candidate = control::callback(py, budget, || pandas::PandasTypes::new(py))?;
+        let candidate = callback(py, budget, || pandas::PandasTypes::new(py))?;
         let _ = self.pandas.set(candidate);
         checkpoint(py, budget)?;
         Ok(self.pandas.get())
@@ -269,8 +246,7 @@ impl ScalarTypes {
             return Ok(Some(types));
         }
         check(py, budget)?;
-        let Some(candidate) =
-            control::callback(py, Some(budget), || polars::PolarsTypes::loaded(py))?
+        let Some(candidate) = callback(py, Some(budget), || polars::PolarsTypes::loaded(py))?
         else {
             return Ok(None);
         };
@@ -299,21 +275,5 @@ pub(crate) fn unsupported(value: &Bound<'_, PyAny>) -> PyErr {
             format_args!("unsupported exact escape type: {name}"),
         ),
         Err(error) => error,
-    }
-}
-
-pub(crate) const WORK_BYTES: usize = 256 * 1024;
-
-/// Check the original whole-operation budget and actual pending Python signal.
-// Keep the Python-error path out of the recursive value visitor's stack frame.
-// This boundary remains checked at every existing signal/deadline checkpoint.
-#[inline(never)]
-pub(crate) fn check(py: Python<'_>, budget: &dyn Checkpoint) -> PyResult<()> {
-    budget.checkpoint(py)
-}
-pub(crate) fn checkpoint(py: Python<'_>, budget: Option<&dyn Checkpoint>) -> PyResult<()> {
-    match budget {
-        Some(budget) => check(py, budget),
-        None => py.check_signals(),
     }
 }

@@ -1,11 +1,11 @@
 //! JSON consumes the same checked provider cells as both MySQL destinations.
 
 use super::{Serialize, failure};
+use crate::control::Checkpoint;
 use crate::input::arrow::{SignedSlice, consume_text_reference};
 use crate::input::cell::{
     ChunkWork, NativeFailure, ProviderSink, Schema, TextReference, VectorDiagnostic,
 };
-use crate::input::control::Checkpoint;
 use crate::input::source::{PreparedSource, Shape};
 use crate::{errors, input};
 use pyo3::exceptions::PyValueError;
@@ -181,7 +181,7 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> ProviderSink
         let previous = self.state.nodes;
         self.state.nodes = previous.saturating_add(work);
         if previous == 0 || self.state.nodes >= 256 {
-            input::checkpoint(py, self.state.budget)?;
+            crate::control::checkpoint(py, self.state.budget)?;
             if self.state.nodes >= 256 {
                 self.state.nodes = 0;
             }
@@ -238,8 +238,8 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> ProviderSink
         )
     }
     fn text_utf8(&mut self, py: Python<'_>, value: &str, budget: &dyn Checkpoint) -> PyResult<()> {
-        if value.len() <= input::WORK_BYTES {
-            input::control::bytes(py, Some(budget), value.len())?;
+        if value.len() <= crate::control::WORK_BYTES {
+            crate::control::bytes(py, Some(budget), value.len())?;
             return self.scalar(py, ScalarRef::Text(value));
         }
         self.state
@@ -337,7 +337,7 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Serialize<'_, 
                     .map_err(|error| failure(py, error))?;
                 if let Some(keys) = &keys {
                     for row in 0..rows {
-                        input::checkpoint(py, Some(budget))?;
+                        crate::control::checkpoint(py, Some(budget))?;
                         let current = path.child(Coordinate::Index(row));
                         self.record_cells(source, row, keys, &current, budget)?;
                     }
@@ -375,7 +375,7 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Serialize<'_, 
     ) -> PyResult<()> {
         let py = source.owner().py();
         for row in 0..rows {
-            input::checkpoint(py, Some(budget))?;
+            crate::control::checkpoint(py, Some(budget))?;
             let current = path.child(Coordinate::Index(row));
             self.writer
                 .array_start()
@@ -472,7 +472,7 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Serialize<'_, 
                 SourceKey::Direct(key) => {
                     // Keep the existing short-name work accounting. Longer
                     // names continue to yield control between fragments.
-                    input::control::bytes(py, self.budget, name.len())?;
+                    crate::control::bytes(py, self.budget, name.len())?;
                     self.writer
                         .direct_key(key)
                         .map_err(|error| failure(py, error))?;

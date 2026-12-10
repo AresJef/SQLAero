@@ -2,8 +2,8 @@
 
 use super::Output;
 use crate::connection::{CommandRole, Connection, DriveFailure, ResourcePause};
+use crate::errors;
 use crate::target::mysql::binding::call::{Direction, NativeCall};
-use crate::{errors, input};
 use pyo3::prelude::*;
 use sqlaero_core::charset::output::OutputCodec;
 use sqlaero_core::error::ClientErrorCode;
@@ -55,7 +55,7 @@ impl Phase {
     }
 }
 
-/// Only CALL pays for this fixed, checked allocation. No Python input, live
+/// Only CALL pays for this fixed, checked allocation. No Python live
 /// exception, Connection, lease or IoBudget is retained across public returns.
 pub(crate) struct Flow {
     state: Vec<State>,
@@ -151,7 +151,7 @@ impl Flow {
         scope: &Arc<Scope>,
         budget: &IoBudget,
     ) -> PyResult<Self> {
-        input::check(py, budget)?;
+        crate::control::check(py, budget)?;
         let prepared = native.call.bytes.first() == Some(&0x17);
         if !matches!(native.call.bytes.first(), Some(3 | 0x17)) {
             return Err(internal(py, "CALL request has an unexpected command byte"));
@@ -857,7 +857,7 @@ impl State {
         lease: &mut CommandLease<'_>,
         budget: &mut IoBudget,
     ) -> PyResult<()> {
-        input::check(py, budget)?;
+        crate::control::check(py, budget)?;
         if self.cleanup_attempted {
             return Err(internal(
                 py,
@@ -1600,7 +1600,7 @@ mod tests {
                     assert!(!output.is_ready());
                     assert!(flow.inner().output_received && flow.inner().pending_native.is_some());
                     assert!(
-                        output.get(py, &connection.types).unwrap().is_none(),
+                        output.get(py, connection.output_types()).unwrap().is_none(),
                         "getter before CALL tail"
                     );
                     if expired {
@@ -1667,7 +1667,7 @@ mod tests {
                     assert!(!flow.call_completed() && flow.call_confirmation().is_none());
                     assert!(!output.is_ready() && output.rows.get().is_none());
                     assert!(
-                        output.get(py, &connection.types).unwrap().is_none(),
+                        output.get(py, connection.output_types()).unwrap().is_none(),
                         "getter after failed/unconfirmed CALL"
                     );
                     server.join().unwrap();
@@ -2015,7 +2015,7 @@ mod tests {
                                         && flow.synchronized()
                                         && output.is_ready()
                                 );
-                                let result = output.get(py, &connection.types).unwrap();
+                                let result = output.get(py, connection.output_types()).unwrap();
                                 assert_eq!(result.len().unwrap(), 0);
                             }
                             assert!(connection.call_slots.get().is_none());
@@ -2466,11 +2466,11 @@ mod tests {
                     assert_eq!(output.is_ready(), !zero_row_business && !combined);
                     if zero_row_business || combined {
                         assert!(output.rows.get().is_none());
-                        assert!(output.get(py, &connection.types).unwrap().is_none());
+                        assert!(output.get(py, connection.output_types()).unwrap().is_none());
                     } else {
                         assert!(!flow.call_confirmation().unwrap().has_rows());
                         assert_eq!(numbers(output.rows.get().unwrap()), [vec![99, 11]]);
-                        let values = output.get(py, &connection.types).unwrap();
+                        let values = output.get(py, connection.output_types()).unwrap();
                         assert_eq!(values.get_item(1).unwrap().extract::<i64>().unwrap(), 99);
                         assert_eq!(values.get_item(2).unwrap().extract::<i64>().unwrap(), 11);
                     }

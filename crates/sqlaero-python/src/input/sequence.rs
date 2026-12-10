@@ -1,7 +1,7 @@
 //! Canonical container facts and bounded forward acquisition at one boundary.
 
 use super::ScalarTypes;
-use super::control::{Checkpoint, callback};
+use crate::control::{Checkpoint, callback};
 use crate::errors;
 use pyo3::exceptions::{PyOverflowError, PyRuntimeError};
 use pyo3::prelude::*;

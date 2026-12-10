@@ -1,37 +1,17 @@
 //! Final Python values from prepared native fields; no Python decoder loops.
 
-use crate::input::control::Checkpoint;
-use crate::{errors, input::ScalarTypes, json};
-use pyo3::exceptions::{PyOverflowError, PyUnicodeDecodeError};
+use crate::py_util::{bytes, codepoints};
+// Used by the existing error diagnostics module.
+pub(crate) use crate::py_util::tuple_from_ready_vec;
+use crate::{errors, json, types::OutputTypes};
+use pyo3::exceptions::PyUnicodeDecodeError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDate, PyDateTime, PyDelta, PyList, PyString, PyTime, PyTuple};
+use pyo3::types::{PyDate, PyDateTime, PyDelta, PyString, PyTime, PyTuple};
 use sqlaero_core::charset::{codec::CodecError, output::OutputCodec};
 use sqlaero_core::error::ClientErrorCode;
 use sqlaero_core::memory::{Buffer, MemoryError, Scope};
 use sqlaero_core::result::decode::{self, ContentError, Integer, Kind, Plan};
 use std::sync::Arc;
-
-/// Publish a small final list while preserving the original allocation error.
-/// The private list cannot escape before all owned items have been installed.
-pub(crate) fn list<'py, const N: usize>(
-    py: Python<'py>,
-    items: [Bound<'py, PyAny>; N],
-) -> PyResult<Bound<'py, PyList>> {
-    let length = isize::try_from(N).map_err(|_| errors::memory_error(py))?;
-    // SAFETY: PyList_New returns a new exact list or NULL with an exception.
-    // Each SetItem steals its one owned reference, including on failure. The
-    // attached caller exclusively owns the list until every slot is filled.
-    unsafe {
-        let result = Bound::<PyAny>::from_owned_ptr_or_err(py, pyo3::ffi::PyList_New(length))?
-            .cast_into_unchecked::<PyList>();
-        for (index, item) in items.into_iter().enumerate() {
-            if pyo3::ffi::PyList_SetItem(result.as_ptr(), index as isize, item.into_ptr()) < 0 {
-                return Err(PyErr::fetch(py));
-            }
-        }
-        Ok(result)
-    }
-}
 
 /// Publish an exact native count without an infallible host conversion. The
 /// common range uses one scalar constructor; larger sums use a stack buffer.
@@ -74,7 +54,7 @@ pub(crate) fn value<'py>(
     py: Python<'py>,
     value: sqlaero_core::result::value::FieldValue<'_>,
     plan: Plan,
-    types: &ScalarTypes,
+    types: &OutputTypes,
     scope: Option<&Arc<Scope>>,
 ) -> PyResult<Bound<'py, PyAny>> {
     use sqlaero_core::result::value::FieldValue;
@@ -333,190 +313,6 @@ fn time_value<'py>(py: Python<'py>, value: i128, duration: bool) -> PyResult<Bou
     }
 }
 
-/// Exercise the same binary interpreter and final output boundary used by rows.
-/// The synthetic column is parsed by the production metadata receiver; this
-/// private probe adds neither a public row API nor another protocol decoder.
-#[pyfunction]
-#[pyo3(pass_module, signature = (type_code, data, *, collation_id=255, flags=0, length=0, decimals=0, decode_json=false, decode_set=false, decode_bit=false, use_decimal=true, use_timedelta=true, decode_text_strict=true, decode_date_strict=true))]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "private probe mirrors actual binary metadata and the seven frozen policies"
-)]
-pub(crate) fn _decode_binary_field<'py>(
-    module: &Bound<'py, PyModule>,
-    type_code: u8,
-    data: Option<&Bound<'py, pyo3::types::PyBytes>>,
-    collation_id: u16,
-    flags: u16,
-    length: u32,
-    decimals: u8,
-    decode_json: bool,
-    decode_set: bool,
-    decode_bit: bool,
-    use_decimal: bool,
-    use_timedelta: bool,
-    decode_text_strict: bool,
-    decode_date_strict: bool,
-) -> PyResult<Bound<'py, PyAny>> {
-    use sqlaero_core::{
-        protocol::CapabilityFlags,
-        result::text::{Receiver, Response},
-        session::query::QueryError,
-    };
-    let py = module.py();
-    let Some(data) = data else {
-        return Ok(py.None().into_bound(py));
-    };
-    // Six labels (catalog def and five empty labels), then the ordinary
-    // twelve-byte fixed ColumnDefinition payload. All storage is initialized.
-    let mut metadata = [
-        3, b'd', b'e', b'f', 0, 0, 0, 0, 0, 12, 0, 0, 0, 0, 0, 0, type_code, 0, 0, decimals, 0, 0,
-    ];
-    metadata[10..12].copy_from_slice(&collation_id.to_le_bytes());
-    metadata[12..16].copy_from_slice(&length.to_le_bytes());
-    metadata[17..19].copy_from_slice(&flags.to_le_bytes());
-    let failure = |error| errors::query(py, QueryError::Result(error));
-    let capabilities = CapabilityFlags::CLIENT_PROTOCOL_41 | CapabilityFlags::CLIENT_DEPRECATE_EOF;
-    let mut receiver = Receiver::isolated(capabilities, 1_000_000).map_err(failure)?;
-    receiver.push(&[1]).map_err(failure)?;
-    receiver.push(&metadata).map_err(failure)?;
-    let Some(Response::Rows(rows)) = receiver.push(&[0xfe, 0, 0, 2, 0, 0, 0]).map_err(failure)?
-    else {
-        return Err(errors::client(
-            py,
-            ClientErrorCode::InternalState,
-            "private binary metadata fixture did not produce a column",
-        ));
-    };
-    let native = sqlaero_core::protocol::binary::value(&rows.columns[0], data.as_bytes())
-        .map_err(|error| errors::wire(py, error))?;
-    let owner = errors::attribute(module.as_any(), c"_scalar_types")?;
-    let types = owner.extract::<PyRef<'_, ScalarTypes>>()?;
-    let plan = Plan::new(
-        type_code,
-        flags,
-        collation_id,
-        length,
-        decode::Options {
-            decode_json,
-            decode_set,
-            decode_bit,
-            use_decimal,
-            use_timedelta,
-            decode_text_strict,
-            decode_date_strict,
-        },
-    )
-    .with_decimals(decimals);
-    value(py, native, plan, &types, None)
-}
-
-/// Construct a final tuple from already decoded stack values. Array iteration
-/// only transfers owned references, so no callback can see unfinished slots.
-pub(crate) fn tuple_from_ready<'py, const N: usize>(
-    py: Python<'py>,
-    values: [Bound<'py, PyAny>; N],
-) -> PyResult<Bound<'py, PyTuple>> {
-    let length = isize::try_from(N).map_err(|_| {
-        crate::errors::builtin_message::<PyOverflowError>(py, "tuple length exceeds Py_ssize_t")
-    })?;
-    // SAFETY: the attached constructor returns a new exact tuple or its original
-    // error. The array already owns every final value; filling only moves those
-    // references into distinct in-bounds slots. There is no callback, allocation,
-    // detach or blocking operation after allocation and before all slots are
-    // valid. In free-threaded CPython, GC heap inspection stops attached threads
-    // at safepoints; it cannot discover this private tuple inside that interval.
-    unsafe {
-        let tuple = Bound::<PyAny>::from_owned_ptr_or_err(py, pyo3::ffi::PyTuple_New(length))?
-            .cast_into_unchecked::<PyTuple>();
-        for (index, value) in values.into_iter().enumerate() {
-            pyo3::ffi::PyTuple_SET_ITEM(tuple.as_ptr(), index as isize, value.into_ptr());
-        }
-        Ok(tuple)
-    }
-}
-
-/// Transfer an existing buffer of final owned values into a fallible tuple.
-/// No element conversion or reference cloning runs while its slots are empty.
-pub(crate) fn tuple_from_ready_vec<'py>(
-    py: Python<'py>,
-    values: Vec<Py<PyAny>>,
-) -> PyResult<Bound<'py, PyTuple>> {
-    let length = isize::try_from(values.len()).map_err(|_| {
-        crate::errors::builtin_message::<PyOverflowError>(py, "tuple length exceeds Py_ssize_t")
-    })?;
-    // SAFETY: the attached constructor returns an owned exact tuple or its
-    // original error. Vec iteration and into_ptr only transfer existing owned
-    // references into distinct in-bounds slots. No callback, allocation, detach
-    // or blocking operation can expose unfinished slots to another thread or GC.
-    unsafe {
-        let tuple = Bound::<PyAny>::from_owned_ptr_or_err(py, pyo3::ffi::PyTuple_New(length))?
-            .cast_into_unchecked::<PyTuple>();
-        for (index, value) in values.into_iter().enumerate() {
-            pyo3::ffi::PyTuple_SET_ITEM(tuple.as_ptr(), index as isize, value.into_ptr());
-        }
-        Ok(tuple)
-    }
-}
-
-/// Fill one final tuple without exposing its unfinished slots to Python GC.
-/// The iterator may decode values or check signals. Keep the tuple untracked
-/// until all slots are valid; already completed children remain normal values.
-/// The sole owned reference also cleans up initialized slots on any exception.
-/// Allocation through immediate untracking stays attached without callbacks,
-/// detach or blocking operations. Free-threaded GC cannot inspect an attached
-/// thread's private heap until it reaches a safepoint. Once untracked, this
-/// private tuple stays invisible to GC while decoding or signal handlers run.
-pub(crate) fn tuple_from_values<'py>(
-    py: Python<'py>,
-    mut values: impl ExactSizeIterator<Item = PyResult<Bound<'py, PyAny>>>,
-) -> PyResult<Bound<'py, PyTuple>> {
-    let length = isize::try_from(values.len()).map_err(|_| {
-        crate::errors::builtin_message::<PyOverflowError>(py, "tuple length exceeds Py_ssize_t")
-    })?;
-    // SAFETY: attached CPython returns an owned exact tuple or NULL with its
-    // original allocation error. The only owner is local, and no callback,
-    // detach, blocking operation or safepoint intervenes before untracking.
-    // CPython's free-threaded GC inspections stop the world, and object
-    // enumeration excludes untracked values. The empty tuple is shared and
-    // must not be re-tracked.
-    let tuple = unsafe {
-        let tuple = Bound::<PyAny>::from_owned_ptr_or_err(py, pyo3::ffi::PyTuple_New(length))?
-            .cast_into_unchecked::<PyTuple>();
-        if length != 0 {
-            pyo3::ffi::PyObject_GC_UnTrack(tuple.as_ptr().cast());
-        }
-        tuple
-    };
-    for index in 0..length {
-        let value = values.next().ok_or_else(|| {
-            errors::client(
-                py,
-                ClientErrorCode::InternalState,
-                "native tuple iterator ended early",
-            )
-        })??;
-        // SAFETY: this private tuple has one owner, is hidden from GC, and
-        // index is within its allocated length. Each new slot steals exactly
-        // one owned final value; no initialized slot is overwritten.
-        unsafe { pyo3::ffi::PyTuple_SET_ITEM(tuple.as_ptr(), index, value.into_ptr()) };
-    }
-    if let Some(extra) = values.next() {
-        extra?;
-        return Err(errors::client(
-            py,
-            ClientErrorCode::InternalState,
-            "native tuple iterator exceeded its declared length",
-        ));
-    }
-    if length != 0 {
-        // SAFETY: every slot is initialized and the tuple is still untracked.
-        // It may now safely become visible to ordinary GC and user callbacks.
-        unsafe { pyo3::ffi::PyObject_GC_Track(tuple.as_ptr().cast()) };
-    }
-    Ok(tuple)
-}
-
 pub(crate) fn memory(py: Python<'_>, error: impl std::borrow::Borrow<MemoryError>) -> PyErr {
     match error.borrow() {
         MemoryError::Allocation(_) => errors::memory_error(py),
@@ -540,83 +336,6 @@ fn unicode(py: Python<'_>, data: &[u8], codec: OutputCodec, start: usize, end: u
     )) {
         Ok(error) => PyErr::from_value(error),
         Err(error) => error,
-    }
-}
-
-/// Copy a final independent bytes value with normal Python MemoryError behavior.
-pub(crate) fn bytes<'py>(py: Python<'py>, data: &[u8]) -> PyResult<Bound<'py, PyAny>> {
-    // SAFETY: this initialized Rust slice remains alive for the copying C call;
-    // its object-backed length fits Py_ssize_t, and Python is attached.
-    unsafe {
-        Bound::from_owned_ptr_or_err(
-            py,
-            pyo3::ffi::PyBytes_FromStringAndSize(data.as_ptr().cast(), data.len() as isize),
-        )
-    }
-}
-
-/// Publish final bytes with bounded copies and the current call's control view.
-/// The new Python object remains private until every byte is initialized.
-pub(crate) fn bytes_bounded<'py>(
-    py: Python<'py>,
-    data: &[u8],
-    budget: Option<&dyn Checkpoint>,
-) -> PyResult<Bound<'py, PyAny>> {
-    const WINDOW: usize = 256 * 1024;
-    crate::input::checkpoint(py, budget)?;
-    if data.len() <= WINDOW {
-        let value = bytes(py, data)?;
-        crate::input::checkpoint(py, budget)?;
-        return Ok(value);
-    }
-    let length = isize::try_from(data.len()).map_err(|_| errors::memory_error(py))?;
-    // SAFETY: the public constructor accepts NULL data to allocate a fresh,
-    // unique bytes object of this checked length. The owner never escapes
-    // before initialization, and deallocation does not inspect payload bytes.
-    let value = unsafe {
-        Bound::<PyAny>::from_owned_ptr_or_err(
-            py,
-            pyo3::ffi::PyBytes_FromStringAndSize(std::ptr::null(), length),
-        )?
-    };
-    // SAFETY: this exact, freshly allocated bytes object has no other owner.
-    // The public API exposes its buffer for initialization in precisely this
-    // constructor case. No Rust shared reference to that buffer exists yet.
-    let target = unsafe { pyo3::ffi::PyBytes_AsString(value.as_ptr()).cast::<u8>() };
-    if target.is_null() {
-        return Err(PyErr::fetch(py));
-    }
-    for (index, source) in data.chunks(WINDOW).enumerate() {
-        crate::input::checkpoint(py, budget)?;
-        // SAFETY: every range lies inside the measured bytes allocation;
-        // source is a disjoint live Rust slice. Its immutable owner and the
-        // private Python bytes owner remain live across signal checkpoints.
-        // No partially initialized bytes object is published to Python code.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                source.as_ptr(),
-                target.add(index * WINDOW),
-                source.len(),
-            );
-        }
-    }
-    crate::input::checkpoint(py, budget)?;
-    Ok(value)
-}
-pub(crate) fn codepoints<'py>(py: Python<'py>, data: &[u32]) -> PyResult<Bound<'py, PyString>> {
-    // SAFETY: every u32 is a Unicode code point (surrogates are intentional
-    // only under surrogateescape); CPython copies the initialized slice.
-    unsafe {
-        Bound::<PyAny>::from_owned_ptr_or_err(
-            py,
-            pyo3::ffi::PyUnicode_FromKindAndData(
-                pyo3::ffi::PyUnicode_4BYTE_KIND as i32,
-                data.as_ptr().cast(),
-                data.len() as isize,
-            ),
-        )?
-        .cast_into::<PyString>()
-        .map_err(Into::into)
     }
 }
 
@@ -771,7 +490,7 @@ pub(crate) fn field<'py>(
     py: Python<'py>,
     data: &[u8],
     plan: Plan,
-    types: &ScalarTypes,
+    types: &OutputTypes,
     scope: Option<&Arc<Scope>>,
 ) -> PyResult<Bound<'py, PyAny>> {
     if matches!(plan.kind, Kind::Text | Kind::Set | Kind::Json)

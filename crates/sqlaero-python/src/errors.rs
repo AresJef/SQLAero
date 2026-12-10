@@ -1,6 +1,5 @@
 //! Native exception identity and immutable public constructor values.
 
-use crate::output;
 use num_bigint::BigInt;
 use pyo3::exceptions::{PyException, PyRuntimeError, PyTypeError, PyWarning};
 use pyo3::prelude::*;
@@ -402,6 +401,10 @@ pub(crate) fn client(py: Python<'_>, code: ClientErrorCode, message: impl AsRef<
     }
 }
 
+pub(crate) fn internal_state(py: Python<'_>, message: impl AsRef<str>) -> PyErr {
+    client(py, ClientErrorCode::InternalState, message)
+}
+
 /// Format a required driver message with the shared fallible native writer.
 #[cold]
 pub(crate) fn client_format(
@@ -566,7 +569,7 @@ impl SQLAeroError {
         // Normalize a str subclass to plain text: no user-owned objects are
         // retained in this immutable tuple, so it cannot introduce a GC cycle.
         let args = if provided {
-            output::tuple_from_ready(py, [message.clone().into_any()])?
+            crate::py_util::tuple_from_ready(py, [message.clone().into_any()])?
         } else {
             PyTuple::empty(py)
         }
@@ -1325,7 +1328,7 @@ impl SavedFailure {
                 }
             }
             if result.unavailable.is_none() {
-                result.args = output::tuple_from_ready_vec(py, arguments)?.unbind();
+                result.args = crate::py_util::tuple_from_ready_vec(py, arguments)?.unbind();
             }
         }
         let (notes, complete) = diagnostics::retained_notes(value, &mut remaining)?;

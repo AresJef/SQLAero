@@ -1,6 +1,6 @@
 //! Local, independently owned managed-CALL outputs and atomic Python caching.
 
-use crate::{errors, input, input::ScalarTypes, metadata, output, reader};
+use crate::{errors, metadata, output, reader, types::OutputTypes};
 use pyo3::class::{PyTraverseError, PyVisit};
 use pyo3::prelude::*;
 use sqlaero_core::charset::output::OutputCodec;
@@ -25,13 +25,13 @@ struct Native {
 /// The owner can survive Cursor changes/close and retains no input parameters.
 pub(crate) struct Snapshot {
     native: Option<Native>,
-    types: Py<ScalarTypes>,
+    types: Py<OutputTypes>,
     cache: OnceLock<Py<PyAny>>,
 }
 
 impl Snapshot {
     /// Confirmed absence of OUT/INOUT differs from an unready outer Option.
-    pub(crate) fn empty(types: Py<ScalarTypes>) -> Self {
+    pub(crate) fn empty(types: Py<OutputTypes>) -> Self {
         Self {
             native: None,
             types,
@@ -47,7 +47,7 @@ impl Snapshot {
         indices: Buffer<usize>,
         options: Options,
         codec: OutputCodec,
-        types: Py<ScalarTypes>,
+        types: Py<OutputTypes>,
     ) -> PyResult<Self> {
         if rows.row_count != 1
             || rows.columns.len() != indices.len()
@@ -114,13 +114,13 @@ impl Snapshot {
         }
         py.check_signals()?;
         let dictionary = if let Some(native) = &self.native {
-            let keys = output::tuple_from_values(
+            let keys = crate::py_util::tuple_from_values(
                 py,
                 native.indices.iter().enumerate().map(|(column, position)| {
                     if column.is_multiple_of(64) {
                         py.check_signals()?;
                     }
-                    input::python_index(py, *position)
+                    crate::py_util::python_index(py, *position)
                 }),
             )?;
             reader::Reader::snapshot_dict(
@@ -208,9 +208,10 @@ mod tests {
         assert_eq!(enabled, !cfg!(Py_GIL_DISABLED));
     }
 
-    fn types(py: Python<'_>) -> Py<ScalarTypes> {
+    fn types(py: Python<'_>) -> Py<OutputTypes> {
         assert_gil_mode(py);
-        Py::new(py, ScalarTypes::new(py).unwrap()).unwrap()
+        let decimal = py.import("decimal").unwrap().getattr("Decimal").unwrap();
+        Py::new(py, OutputTypes::new(decimal.cast_into().unwrap().unbind())).unwrap()
     }
 
     fn rows(encoding: RowEncoding, columns: &[(u8, u16)], data: &[&[u8]]) -> Arc<RowBatch> {

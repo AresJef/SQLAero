@@ -3,9 +3,9 @@
 
 use super::invalid;
 use super::schema::View;
-use crate::input::control::{self, Checkpoint};
+use crate::control::{self, Checkpoint};
+use crate::errors;
 use crate::input::source::Shape;
-use crate::{errors, input};
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyString};
 
@@ -111,7 +111,7 @@ impl<'py> Source<'py> {
                 fields: None,
                 value: None,
             });
-            *self = Self::Ready(input::boxed(
+            *self = Self::Ready(crate::py_util::boxed(
                 py,
                 Schema {
                     _owner: owner,
@@ -280,7 +280,7 @@ impl<'py> Schema<'py> {
             .map_err(|_| errors::memory_error(py))?;
         for index in 0..count {
             if index.is_multiple_of(64) {
-                input::check(py, budget)?;
+                crate::control::check(py, budget)?;
             }
             slots.push(Field {
                 source: polars_fields
@@ -317,8 +317,8 @@ impl<'py> Schema<'py> {
         if let Some(value) = &field.source {
             return Ok(value.clone());
         }
-        let index = input::python_index(py, index)?;
-        let arguments = crate::output::tuple_from_ready(py, [index])?;
+        let index = crate::py_util::python_index(py, index)?;
+        let arguments = crate::py_util::tuple_from_ready(py, [index])?;
         let getter = fields
             .getter
             .as_ref()

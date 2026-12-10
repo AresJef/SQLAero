@@ -4,8 +4,8 @@
 //! is copied into positional native value types. Only a constant-size scalar
 //! format is delegated to Arrow; structural traversal stays under Control.
 
+use crate::control::Checkpoint;
 use crate::errors;
-use crate::input::control::Checkpoint;
 use arrow_schema::{DataType, TimeUnit, ffi::FFI_ArrowSchema};
 use pyo3::prelude::*;
 use smallvec::SmallVec;
@@ -317,11 +317,7 @@ fn arc_text(py: Python<'_>, text: &str, budget: &dyn Checkpoint) -> PyResult<Arc
     }
     let mut output = Arc::<[u8]>::new_uninit_slice(text.len());
     let target = Arc::get_mut(&mut output).ok_or_else(|| {
-        errors::client(
-            py,
-            ClientErrorCode::InternalState,
-            "new native timezone allocation is not unique",
-        )
+        errors::internal_state(py, "new native timezone allocation is not unique")
     })?;
     for (destination, source) in target.chunks_mut(8192).zip(text.as_bytes().chunks(8192)) {
         for (destination, source) in destination.iter_mut().zip(source) {
@@ -398,7 +394,7 @@ fn validate_metadata(
     let count = metadata_length(py, &mut address)?;
     for index in 0..count {
         if index % 1024 == 0 {
-            super::super::check(py, budget)?;
+            crate::control::check(py, budget)?;
         }
         let key_length = metadata_length(py, &mut address)?;
         let key_address = address;

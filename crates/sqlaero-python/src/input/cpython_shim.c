@@ -36,7 +36,7 @@ int64_t sqlaero_long_as_i64(PyObject *source, int *overflow)
     return (int64_t)PyLong_AsLongLongAndOverflow(source, overflow);
 }
 
-static int long_export(PyObject *source, SqlaeroLongView *view, PyLongExport *exported)
+static int export_long(PyObject *source, SqlaeroLongView *view, PyLongExport *exported)
 {
     if (PyLong_Export(source, exported) < 0) {
         return -1;
@@ -69,14 +69,14 @@ int sqlaero_long_open(PyObject *source, SqlaeroLongView *view, void *storage)
     Py_BUILD_ASSERT(sizeof(PyLongExport) <= 48);
     Py_BUILD_ASSERT(offsetof(SqlaeroLongExportAlignment, token) <= 8);
     if (storage != NULL) {
-        return long_export(source, view, storage);
+        return export_long(source, view, storage);
     }
     PyLongExport *exported = PyMem_Malloc(sizeof(*exported));
     if (exported == NULL) {
         PyErr_NoMemory();
         return -1;
     }
-    int result = long_export(source, view, exported);
+    int result = export_long(source, view, exported);
     if (result < 0) {
         PyMem_Free(exported);
     }

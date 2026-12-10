@@ -2,7 +2,7 @@
 
 pub(crate) mod flow;
 
-use crate::{call_output::Snapshot, errors, input::ScalarTypes, output};
+use crate::{call_output::Snapshot, errors, output, types::OutputTypes};
 use pyo3::prelude::*;
 use sqlaero_core::{
     charset::output::OutputCodec,
@@ -153,7 +153,7 @@ impl Output {
     pub(crate) fn get<'py>(
         &self,
         py: Python<'py>,
-        types: &Py<ScalarTypes>,
+        types: &Py<OutputTypes>,
     ) -> PyResult<Bound<'py, PyAny>> {
         if !self.is_ready() {
             return Ok(py.None().into_bound(py));

@@ -12,14 +12,14 @@ use std::mem::MaybeUninit;
 /// after the complete ownership window, never while an export is being read.
 pub(crate) fn read<T>(
     py: Python<'_>,
-    budget: &dyn super::control::Checkpoint,
+    budget: &dyn crate::control::Checkpoint,
     callback_free: bool,
     invoke: impl FnOnce() -> PyResult<T>,
 ) -> PyResult<T> {
     if callback_free {
         invoke()
     } else {
-        super::control::callback(py, Some(budget), invoke)
+        crate::control::callback(py, Some(budget), invoke)
     }
 }
 

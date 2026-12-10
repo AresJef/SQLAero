@@ -1,8 +1,8 @@
 //! Retain the current MySQL row for packet rollover and session re-encoding.
 
-use super::control::{Checkpoint, callback};
 use super::sequence::{self, Forward, Kind, Sequence};
 use super::{ScalarTypes, dict};
+use crate::control::{Checkpoint, callback};
 use crate::errors;
 use pyo3::exceptions::{PyIndexError, PyRuntimeError};
 use pyo3::prelude::*;
@@ -75,7 +75,7 @@ impl<'py> RolloverSequence<'py> {
             iterator,
             ..
         } = forward;
-        Ok(Self::Iterator(super::boxed(
+        Ok(Self::Iterator(crate::py_util::boxed(
             owner.py(),
             Retained {
                 owner,

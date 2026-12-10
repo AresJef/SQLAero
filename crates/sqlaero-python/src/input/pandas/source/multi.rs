@@ -2,11 +2,11 @@
 //! either target emits that row. No Python tuple or formatted row is built.
 
 use super::{Column, SourceTypes, inherits, invalid, numpy_source};
+use crate::control::{self, Checkpoint};
+use crate::errors;
 use crate::input::cell::{ProviderSink, Schema};
-use crate::input::control::{self, Checkpoint};
 use crate::input::numpy::{NumpyArrayApi, NumpySource, RowValue};
 use crate::input::source::{Child, PreparedSource, Selected, Shape};
-use crate::{errors, input};
 use pyo3::exceptions::PyIndexError;
 use pyo3::prelude::*;
 use smallvec::SmallVec;
@@ -62,8 +62,8 @@ pub(super) fn prepare<'py>(
         .try_reserve_exact(count)
         .map_err(|_| errors::memory_error(py))?;
     for index in 0..count {
-        input::check(py, budget)?;
-        let key = input::python_index(py, index)?;
+        crate::control::check(py, budget)?;
+        let key = crate::py_util::python_index(py, index)?;
         let level = control::callback(py, Some(budget), || raw_levels.get_item(&key))?;
         let base = registry
             .native_indices
@@ -121,7 +121,7 @@ impl<'py> Multi<'py> {
         self.positions.clear();
         // Old owned Python leaves may run finalizers when released. Recheck
         // the original authority before any later source acquisition.
-        input::check(py, budget)?;
+        crate::control::check(py, budget)?;
         self.values
             .try_reserve(self.levels.len())
             .map_err(|_| errors::memory_error(py))?;
@@ -155,7 +155,7 @@ impl<'py> Multi<'py> {
             self.positions.push(position);
         }
         for (level, position) in self.levels.iter_mut().zip(&self.positions) {
-            input::check(py, budget)?;
+            crate::control::check(py, budget)?;
             let Some(position) = *position else {
                 self.values.push(Leaf::Native(RowValue::MISSING));
                 continue;
@@ -176,7 +176,7 @@ impl<'py> Multi<'py> {
                 if let Column::Arrow(source) = &mut column {
                     source.enable_random(budget)?;
                 }
-                level.column = Some(input::boxed(py, column)?);
+                level.column = Some(crate::py_util::boxed(py, column)?);
             }
             let source = level
                 .column
@@ -184,7 +184,7 @@ impl<'py> Multi<'py> {
                 .ok_or_else(|| invalid(py, "MultiIndex label source was not prepared"))?;
             self.values.push(source.capture(position, budget)?);
         }
-        input::check(py, budget)?;
+        crate::control::check(py, budget)?;
         self.current = Some(row);
         Ok(())
     }

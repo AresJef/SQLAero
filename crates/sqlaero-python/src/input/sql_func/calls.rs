@@ -165,7 +165,7 @@ pub(super) fn prefix_arguments<'py, const N: usize>(
     tail: &Bound<'py, PyTuple>,
 ) -> PyResult<Bound<'py, PyTuple>> {
     let mut prefix = prefix.into_iter();
-    crate::output::tuple_from_values(
+    crate::py_util::tuple_from_values(
         py,
         (0..N + tail.len()).map(|index| {
             if let Some(argument) = prefix.next() {

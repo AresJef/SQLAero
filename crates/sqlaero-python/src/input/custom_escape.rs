@@ -1,6 +1,6 @@
 //! Explicit caller-owned SQL conversion, confined to the Python boundary.
 
-use super::control::{self, Checkpoint};
+use crate::control::{self, Checkpoint};
 use crate::errors;
 use pyo3::class::gc::{PyTraverseError, PyVisit};
 use pyo3::exceptions::{PyRuntimeError, PyTypeError};
@@ -225,14 +225,14 @@ pub(crate) fn write(
         let step = py
             .detach(|| compiler.advance())
             .map_err(|error| errors::template_error(py, error))?;
-        super::check(py, budget)?;
+        crate::control::check(py, budget)?;
         if let Some(verified) = step {
             break verified;
         }
     };
     let scalar = verified.fragment_is_scalar();
-    for chunk in verified.into_source().chunks(super::WORK_BYTES) {
-        super::check(py, budget)?;
+    for chunk in verified.into_source().chunks(crate::control::WORK_BYTES) {
+        crate::control::check(py, budget)?;
         writer::append(output, chunk, context.limit).map_err(|error| errors::wire(py, error))?;
     }
     Ok(scalar)
@@ -274,7 +274,7 @@ pub(crate) fn verify_splices(
         let step = py
             .detach(|| compiler.advance())
             .map_err(|error| errors::template_error(py, error))?;
-        super::check(py, budget)?;
+        crate::control::check(py, budget)?;
         if let Some(verified) = step {
             return Ok(verified.into_source());
         }

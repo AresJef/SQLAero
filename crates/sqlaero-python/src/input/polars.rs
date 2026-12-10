@@ -1,7 +1,7 @@
 //! Public Polars C exports, with Object values separated before any export.
 
+use crate::control::{self, Checkpoint};
 use crate::input::cell::ProviderSink;
-use crate::input::control::{self, Checkpoint};
 use std::ffi::CStr;
 use std::sync::OnceLock;
 
@@ -127,7 +127,7 @@ impl Dtypes {
         budget: &dyn Checkpoint,
     ) -> PyResult<bool> {
         let py = dtype.py();
-        super::check(py, budget)?;
+        crate::control::check(py, budget)?;
         if depth >= 64 {
             return Err(errors::client(
                 py,
@@ -208,11 +208,11 @@ impl PolarsTypes {
         if let Some(types) = self.dtypes.get() {
             return Ok(types);
         }
-        super::check(py, budget)?;
+        crate::control::check(py, budget)?;
         // All Python work and candidate cleanup happen outside OnceLock's
         // short publication. In a race only a complete candidate is visible.
         let candidate = Dtypes::new(self.module.bind(py))?;
-        super::check(py, budget)?;
+        crate::control::check(py, budget)?;
         let _ = self.dtypes.set(candidate);
         self.dtypes
             .get()
@@ -227,7 +227,7 @@ impl PolarsTypes {
         budget: &dyn Checkpoint,
     ) -> PyResult<Option<Prepared<'py>>> {
         let py = value.py();
-        super::check(py, budget)?;
+        crate::control::check(py, budget)?;
         let series_type = self.series.bind(py);
         let frame_type = self.frame.bind(py);
         let dtype = value.get_type();
@@ -351,7 +351,7 @@ impl PolarsTypes {
                 (shape, Storage::Native(source))
             }
         };
-        super::check(py, budget)?;
+        crate::control::check(py, budget)?;
         Ok(Some(Prepared {
             storage,
             shape,
@@ -477,8 +477,8 @@ impl<'py> ObjectColumn<'py> {
 
     fn value(&mut self, row: usize, budget: &dyn Checkpoint) -> PyResult<Bound<'py, PyAny>> {
         let py = self.series.py();
-        super::check(py, budget)?;
-        let index = super::python_index(py, row)?;
+        crate::control::check(py, budget)?;
+        let index = crate::py_util::python_index(py, row)?;
         control::callback(py, Some(budget), || {
             // Reuse only the immutable name. Each value still resolves item
             // on its actual Series, so method changes remain observable.

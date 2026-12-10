@@ -8,7 +8,7 @@ use pyo3::types::{
     PyTimeAccess, PyTzInfoAccess,
 };
 
-use crate::errors;
+use crate::{errors, py_util::binary_diagnostic};
 
 struct Prefix<'a>(&'a str, usize);
 
@@ -18,47 +18,6 @@ impl fmt::Display for Prefix<'_> {
             formatter.write_char(character)?;
         }
         Ok(())
-    }
-}
-
-/// Borrow the bounded raw preview; formatting itself creates no intermediate
-/// String and never calls Python or scans the complete field.
-pub(crate) struct BinaryPreview<'a> {
-    name: &'a str,
-    value: &'a [u8],
-    maximum: usize,
-}
-
-impl fmt::Display for BinaryPreview<'_> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{} b'", self.name)?;
-        for byte in self.value.iter().take(self.maximum) {
-            for ascii in std::ascii::escape_default(*byte) {
-                formatter.write_char(char::from(ascii))?;
-            }
-        }
-        write!(
-            formatter,
-            "'{} (original length {})",
-            if self.value.len() > self.maximum {
-                " [truncated]"
-            } else {
-                ""
-            },
-            self.value.len()
-        )
-    }
-}
-
-pub(crate) fn binary_diagnostic<'a>(
-    name: &'a str,
-    value: &'a [u8],
-    maximum: usize,
-) -> BinaryPreview<'a> {
-    BinaryPreview {
-        name,
-        value,
-        maximum,
     }
 }
 

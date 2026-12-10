@@ -1,9 +1,7 @@
 //! Owned, iterative source transparency; targets never inspect Enum classes.
 
-use super::{
-    ScalarTypes,
-    control::{Checkpoint, callback},
-};
+use super::ScalarTypes;
+use crate::control::{Checkpoint, callback};
 use crate::errors;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyType};
@@ -38,7 +36,7 @@ impl<'py> Value<'py> {
     ) -> PyResult<()> {
         let py = self.payload.py();
         for owners in self.owners.chunks(256) {
-            super::control::bytes(py, budget, owners.len() * size_of::<usize>())?;
+            crate::control::bytes(py, budget, owners.len() * size_of::<usize>())?;
             for owner in owners {
                 consume(owner.as_ptr() as usize);
             }
@@ -55,7 +53,7 @@ impl<'py> Value<'py> {
             return Ok(true);
         }
         for chunk in active.chunks(256) {
-            super::checkpoint(self.payload.py(), budget)?;
+            crate::control::checkpoint(self.payload.py(), budget)?;
             if chunk
                 .iter()
                 .any(|identity| self.identities.contains(identity))
@@ -79,7 +77,7 @@ pub(crate) fn contains(
         return Ok(active.contains(&identity));
     }
     for chunk in active.chunks(256) {
-        super::checkpoint(py, budget)?;
+        crate::control::checkpoint(py, budget)?;
         if chunk.contains(&identity) {
             return Ok(true);
         }
@@ -114,7 +112,7 @@ pub(super) fn read<'py>(
             break;
         }
         if value.owners.len().is_multiple_of(256) {
-            super::checkpoint(py, budget)?;
+            crate::control::checkpoint(py, budget)?;
         }
         let identity = value.payload.as_ptr() as usize;
         value

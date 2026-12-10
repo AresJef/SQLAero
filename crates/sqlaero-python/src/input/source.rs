@@ -1,7 +1,7 @@
 //! Prepared input shapes and the shared, boundary-only native column contract.
 
 use super::cell::ProviderSink;
-use super::control::Checkpoint;
+use crate::control::Checkpoint;
 use pyo3::prelude::*;
 pub(crate) use sqlaero_transcode::structure::Shape;
 
@@ -11,7 +11,7 @@ pub(crate) use sqlaero_transcode::structure::Shape;
 pub(crate) fn prepare<'py>(
     value: &Bound<'py, PyAny>,
     types: &super::ScalarTypes,
-    budget: &dyn crate::input::control::Checkpoint,
+    budget: &dyn crate::control::Checkpoint,
 ) -> PyResult<Option<Box<dyn PreparedSource<'py> + 'py>>> {
     use pyo3::types::{PyBytes, PyDate, PyDelta, PyFloat, PyInt, PyString, PyTime};
     // Scalar shape discovery cannot import or prepare a foreign provider. This
@@ -31,13 +31,13 @@ pub(crate) fn prepare<'py>(
     }
     if let Some(numpy) = types.numpy_types(value.py(), Some(budget))? {
         if let Some(source) = numpy.prepare_masked(value, budget)? {
-            return Ok(Some(super::boxed(value.py(), source)?));
+            return Ok(Some(crate::py_util::boxed(value.py(), source)?));
         }
         if let Some(source) = numpy.prepare_record(value, budget)? {
-            return Ok(Some(super::boxed(value.py(), source)?));
+            return Ok(Some(crate::py_util::boxed(value.py(), source)?));
         }
         if let Some(source) = numpy.prepare_array(value, budget)? {
-            return Ok(Some(super::boxed(value.py(), source)?));
+            return Ok(Some(crate::py_util::boxed(value.py(), source)?));
         }
         if let Some(pandas) = types.pandas_types(value.py(), Some(budget))?
             && let Some(source) = pandas.prepare(value, numpy, budget)?
@@ -48,10 +48,10 @@ pub(crate) fn prepare<'py>(
     if let Some(polars) = types.polars_types(value.py(), budget)?
         && let Some(source) = polars.prepare(value, budget)?
     {
-        return Ok(Some(super::boxed(value.py(), source)?));
+        return Ok(Some(crate::py_util::boxed(value.py(), source)?));
     }
     if let Some(source) = super::arrow::prepare(value, budget)? {
-        return Ok(Some(super::boxed(value.py(), source)?));
+        return Ok(Some(crate::py_util::boxed(value.py(), source)?));
     }
     Ok(None)
 }
@@ -116,7 +116,7 @@ impl<'py> PreparedSource<'py> for Selected<'_, 'py> {
         row: usize,
         column: usize,
         target: &mut dyn ProviderSink,
-        budget: &dyn crate::input::control::Checkpoint,
+        budget: &dyn crate::control::Checkpoint,
     ) -> PyResult<()> {
         if self.direct_table_row && column == 0 {
             return self.parent.read_cell(self.index, row, target, budget);
@@ -141,10 +141,7 @@ pub(crate) trait PreparedSource<'py> {
 
     /// Acquire complete name facts only when the caller needs them. Anonymous
     /// matrices return false; a named table can prepare its stable schema once.
-    fn prepare_field_names(
-        &mut self,
-        _budget: &dyn crate::input::control::Checkpoint,
-    ) -> PyResult<bool> {
+    fn prepare_field_names(&mut self, _budget: &dyn crate::control::Checkpoint) -> PyResult<bool> {
         Ok(false)
     }
 
@@ -152,7 +149,7 @@ pub(crate) trait PreparedSource<'py> {
     fn child<'a>(
         &'a mut self,
         index: usize,
-        budget: &dyn crate::input::control::Checkpoint,
+        budget: &dyn crate::control::Checkpoint,
     ) -> PyResult<Child<'a, 'py>> {
         if let Some(value) = self.python_child(index, budget)? {
             return Ok(Child::Python(value));
@@ -164,7 +161,7 @@ pub(crate) trait PreparedSource<'py> {
     fn python_child(
         &mut self,
         _index: usize,
-        _budget: &dyn crate::input::control::Checkpoint,
+        _budget: &dyn crate::control::Checkpoint,
     ) -> PyResult<Option<Bound<'py, PyAny>>> {
         Ok(None)
     }
@@ -188,7 +185,7 @@ pub(crate) trait PreparedSource<'py> {
         row: usize,
         _column: usize,
         target: &mut dyn ProviderSink,
-        budget: &dyn crate::input::control::Checkpoint,
+        budget: &dyn crate::control::Checkpoint,
     ) -> PyResult<()> {
         match self.shape() {
             Shape::Vector { .. } => self.read_cell(index, 0, target, budget),

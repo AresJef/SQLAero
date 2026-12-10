@@ -1,9 +1,7 @@
 //! Calendar, clock and offset facts from the standard Python time types.
 
-use super::{
-    ScalarTypes,
-    control::{self, Checkpoint},
-};
+use super::ScalarTypes;
+use crate::control::{self, Checkpoint};
 use pyo3::prelude::*;
 use pyo3::types::{
     PyDateAccess, PyDateTime, PyDelta, PyDeltaAccess, PyTime, PyTimeAccess, PyTzInfoAccess,

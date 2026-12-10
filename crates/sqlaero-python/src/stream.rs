@@ -1,6 +1,6 @@
 //! Persistent native response ownership between public streaming calls.
 //!
-//! The shared Query parses every packet. This owner holds no Python input,
+//! The shared Query parses every packet. This owner holds no Python
 //! callback or lock guard, and releases its wire token only at real command end.
 
 use crate::{

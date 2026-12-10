@@ -1,8 +1,9 @@
 //! Native interval constructors using the same expression identity as functions.
 
-use super::control::Checkpoint;
 use super::sql_func::{Kind, SqlFunction};
-use super::{check, integer, primitive};
+use super::{integer, primitive};
+use crate::control::Checkpoint;
+use crate::control::check;
 use crate::errors;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
@@ -177,11 +178,8 @@ fn compound_error(py: Python<'_>, unit: Compound, error: CompoundError) -> PyErr
             ClientErrorCode::NumericRange,
             format_args!("{} {error}", unit.name()),
         ),
-        CompoundError::Layout => errors::client_format(
-            py,
-            ClientErrorCode::InternalState,
-            format_args!("{} {error}", unit.name()),
-        ),
+        CompoundError::Layout => errors::message(py, format_args!("{} {error}", unit.name()))
+            .map_or_else(|error| error, |message| errors::internal_state(py, message)),
         CompoundError::Integer(error) => integer::failure(py, error),
     }
 }

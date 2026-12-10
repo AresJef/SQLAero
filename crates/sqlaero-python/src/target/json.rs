@@ -8,7 +8,7 @@ use input::sequence::{Kind, Sequence};
 mod keys;
 mod output;
 mod source;
-use crate::input::control::Checkpoint;
+use crate::control::Checkpoint;
 use crate::{config, errors, input};
 use input::cell::NativeFailure;
 use input::json_wrapper::{Json, option};
@@ -85,7 +85,7 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Serialize<'_, 
                         |error| failure(py, error),
                     )?;
                     if streamed {
-                        input::checkpoint(py, self.budget)?;
+                        crate::control::checkpoint(py, self.budget)?;
                     }
                     Ok(())
                 }
@@ -247,7 +247,7 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Serialize<'_, 
                 });
                 let result = (|| {
                     if index.is_multiple_of(256) {
-                        input::checkpoint(py, self.budget)?;
+                        crate::control::checkpoint(py, self.budget)?;
                     }
                     let current = sequence.item(index, self.budget)?;
                     if let (Some(record), Some(names)) = (&record, &mut object_keys) {
@@ -292,7 +292,7 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Serialize<'_, 
         for index in 0..length {
             let result = (|| {
                 if index.is_multiple_of(256) {
-                    input::checkpoint(py, self.budget)?;
+                    crate::control::checkpoint(py, self.budget)?;
                 }
                 // SAFETY: the attached GIL build protects the checked live
                 // list slot. Only callback-free work happens before we finish
@@ -364,8 +364,8 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Serialize<'_, 
         path: &Path<'_>,
     ) -> PyResult<()> {
         let py = source_value.py();
-        if name.len() <= input::WORK_BYTES {
-            input::control::bytes(py, self.budget, name.len())?;
+        if name.len() <= crate::control::WORK_BYTES {
+            crate::control::bytes(py, self.budget, name.len())?;
             self.writer.key(name).map_err(|error| failure(py, error))?;
         } else {
             self.writer
@@ -438,7 +438,7 @@ pub(crate) fn serialize(
     allow_nan: bool,
     budget: Option<&dyn Checkpoint>,
 ) -> PyResult<String> {
-    let local = input::control::Control::unlimited();
+    let local = crate::control::Control::unlimited();
     let budget = budget.unwrap_or(&local as &dyn Checkpoint);
     serialize_into(
         value,
@@ -458,7 +458,7 @@ fn serialize_into<'a, D: Consumer<Context = Context, Error = ValueError> + ?Size
 ) -> PyResult<String> {
     let py = value.py();
     let budget = Some(budget);
-    input::checkpoint(py, budget)?;
+    crate::control::checkpoint(py, budget)?;
     let mut state = Serialize {
         types,
         options: Options { allow_nan },
@@ -471,7 +471,7 @@ fn serialize_into<'a, D: Consumer<Context = Context, Error = ValueError> + ?Size
     };
     let root = Path::root("data");
     state.value_at(value, &root)?;
-    if let Err(error) = input::checkpoint(py, budget) {
+    if let Err(error) = crate::control::checkpoint(py, budget) {
         state.locate(py, &error, &root);
         return Err(error);
     }
@@ -496,7 +496,7 @@ fn stream_scalar_fragment<D: Consumer<Context = Context, Error = ValueError> + ?
     context: &Context,
     budget: &dyn Checkpoint,
 ) -> PyResult<()> {
-    input::check(py, budget)?;
+    crate::control::check(py, budget)?;
     let root = Path::root("data");
     let at_root = |error: PyErr| {
         errors::note_format(py, &error, format_args!("while serializing JSON at {root}"));
@@ -513,7 +513,7 @@ fn stream_scalar_fragment<D: Consumer<Context = Context, Error = ValueError> + ?
                 .ok_or_else(|| at_root(failure(py, Error::NonFinite)))?
         }
     };
-    input::check(py, budget).map_err(at_root)?;
+    crate::control::check(py, budget).map_err(at_root)?;
     output
         .text_fragment(text, context)
         .map_err(|error| at_root(failure(py, NativeFailure::Mysql(error))))
@@ -535,7 +535,7 @@ pub(crate) fn mysql<D: Consumer<Context = Context, Error = ValueError> + ?Sized>
         (value.data(py), value.allow_nan())
     };
     if context.codec.name() == "utf8mb4" && text_output {
-        let local = input::control::Control::unlimited();
+        let local = crate::control::Control::unlimited();
         let budget = budget.unwrap_or(&local as &dyn Checkpoint);
         output
             .text_start(None, context)
@@ -577,7 +577,7 @@ pub(crate) fn mysql<D: Consumer<Context = Context, Error = ValueError> + ?Sized>
                 Output::streaming(output, context),
             )?;
         }
-        input::checkpoint(py, Some(budget))?;
+        crate::control::checkpoint(py, Some(budget))?;
         return output
             .text_end(context)
             .map_err(|error| failure(py, NativeFailure::Mysql(error)));
@@ -616,5 +616,5 @@ pub(crate) fn json_dumps<'py>(
     let owner = errors::attribute(module.as_any(), c"_scalar_types")?;
     let types = owner.extract::<PyRef<'_, ScalarTypes>>()?;
     let text = serialize(data, &types, option(allow_nan)?, None)?;
-    Ok(crate::output::bytes_bounded(py, text.as_bytes(), None)?.cast_into::<PyBytes>()?)
+    Ok(crate::py_util::bytes_bounded(py, text.as_bytes(), None)?.cast_into::<PyBytes>()?)
 }

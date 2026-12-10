@@ -1,6 +1,6 @@
 //! Immutable Python compression permissions backed by the shared native options.
 
-use crate::{config::Argument, errors, input, output};
+use crate::{config::Argument, errors};
 use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyInt, PyList, PyString, PyTuple};
@@ -143,7 +143,7 @@ fn names_object(py: Python<'_>, algorithms: Algorithms) -> PyResult<Py<PyTuple>>
                 .unbind(),
         );
     }
-    output::tuple_from_ready_vec(py, values).map(Bound::unbind)
+    crate::py_util::tuple_from_ready_vec(py, values).map(Bound::unbind)
 }
 
 fn parse_algorithms(
@@ -259,7 +259,10 @@ fn add_name(
 }
 
 fn check(py: Python<'_>, budget: Option<&IoBudget>) -> PyResult<()> {
-    budget.map_or_else(|| py.check_signals(), |budget| input::check(py, budget))
+    budget.map_or_else(
+        || py.check_signals(),
+        |budget| crate::control::check(py, budget),
+    )
 }
 
 /// Observe shared native preparation; this does not negotiate a connection.

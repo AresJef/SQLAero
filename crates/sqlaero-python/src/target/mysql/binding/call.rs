@@ -5,7 +5,7 @@ use super::super::{
     sink::{self, ParameterSink},
 };
 use super::{PlanMode, PreparedKey, PreparedTemplate, Request, Rows, ScalarTypes};
-use crate::input::control::Checkpoint;
+use crate::control::Checkpoint;
 use crate::{errors, input};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -57,7 +57,7 @@ impl NativeCall {
         budget: &dyn Checkpoint,
     ) -> PyResult<Self> {
         let py = proc_name.py();
-        input::check(py, budget)?;
+        crate::control::check(py, budget)?;
         if mode == PlanMode::PreparedDisplay {
             return Err(errors::client(
                 py,
@@ -97,7 +97,7 @@ impl NativeCall {
         let mut output_positions = Vec::new();
         for (position, direction) in directions.iter().enumerate() {
             if position.is_multiple_of(4096) {
-                input::check(py, budget)?;
+                crate::control::check(py, budget)?;
             }
             if *direction != Direction::In {
                 output_positions
@@ -133,10 +133,10 @@ impl NativeCall {
                     append(py, &mut request, b",", context.limit)?;
                 }
                 append(py, &mut request, b"?", context.limit)?;
-                input::check(py, budget)?;
+                crate::control::check(py, budget)?;
             }
             append(py, &mut request, b")", context.limit)?;
-            input::check(py, budget)?;
+            crate::control::check(py, budget)?;
             return Ok(Self {
                 directions,
                 output_positions,
@@ -165,7 +165,7 @@ impl NativeCall {
             // This single native buffer stores stable text fragments, never
             // per-value Python SQL strings. IN and INOUT occupy different
             // final requests, so their combined capture may exceed one packet.
-            input::check(py, budget)?;
+            crate::control::check(py, budget)?;
             row.walk::<false>(
                 types,
                 &Context {
@@ -192,7 +192,7 @@ impl NativeCall {
                     Ok(())
                 },
             )?;
-            input::check(py, budget)?;
+            crate::control::check(py, budget)?;
         }
         if ranges.len() != width {
             return Err(errors::client(
@@ -225,7 +225,7 @@ impl NativeCall {
                 append_slot(py, &mut call, slot_prefix, slot, context.limit)?;
                 slot += 1;
             }
-            input::check(py, budget)?;
+            crate::control::check(py, budget)?;
         }
         append(py, &mut call, b")", context.limit)?;
         let (initialize, select, cleanup) = if output_positions.is_empty() {
@@ -256,7 +256,7 @@ impl NativeCall {
             }
             (Some(initialize), Some(select), Some(cleanup))
         };
-        input::check(py, budget)?;
+        crate::control::check(py, budget)?;
         Ok(Self {
             directions,
             output_positions,
@@ -281,7 +281,7 @@ impl NativeCall {
         limit: usize,
         budget: &dyn Checkpoint,
     ) -> PyResult<Option<Vec<u8>>> {
-        input::check(py, budget)?;
+        crate::control::check(py, budget)?;
         let (Some(initialize), Some(select), Some(cleanup)) =
             (&self.initialize, &self.select, &self.cleanup)
         else {
@@ -306,7 +306,7 @@ impl NativeCall {
             )?;
             append_chunks(py, &mut output, &stage[1..], limit, budget)?;
         }
-        input::check(py, budget)?;
+        crate::control::check(py, budget)?;
         Ok(Some(output))
     }
 }
@@ -324,7 +324,7 @@ fn modes(
     let Some(value) = value.filter(|value| !value.is_none()) else {
         for index in 0..width {
             if index.is_multiple_of(4096) {
-                input::check(py, budget)?;
+                crate::control::check(py, budget)?;
             }
             modes.push(Direction::In);
         }
@@ -343,7 +343,7 @@ fn modes(
         ));
     }
     for index in 0..width {
-        input::check(py, budget)?;
+        crate::control::check(py, budget)?;
         let item = if let Ok(list) = value.cast::<PyList>() {
             list.get_item(index)?
         } else {
@@ -432,7 +432,7 @@ fn append_chunks(
     budget: &dyn Checkpoint,
 ) -> PyResult<()> {
     for bytes in bytes.chunks(256 * 1024) {
-        input::check(py, budget)?;
+        crate::control::check(py, budget)?;
         append(py, output, bytes, limit)?;
     }
     Ok(())

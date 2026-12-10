@@ -4,7 +4,7 @@
 //! Dropping a synchronized handle records only its native ID for a later safe
 //! command boundary; dropping an unread response still retires its connection.
 
-use crate::{connection::Connection, errors, input};
+use crate::{connection::Connection, errors};
 use pyo3::prelude::*;
 use sqlaero_core::{
     error::ClientErrorCode,
@@ -199,7 +199,7 @@ pub(crate) fn prepare(
     budget: &mut IoBudget,
 ) -> PyResult<Handle> {
     let result = (|| {
-        input::check(py, budget)?;
+        crate::control::check(py, budget)?;
         let limit = connection.result_limit;
         let session = lease.session().map_err(|error| errors::access(py, error))?;
         let mut job = Prepare::new(
@@ -223,10 +223,10 @@ pub(crate) fn prepare(
                     };
                     // The native handle exists before a fallible host checkpoint.
                     // If it fails, Drop records safe deferred release, not replay.
-                    input::check(py, budget)?;
+                    crate::control::check(py, budget)?;
                     return Ok(handle);
                 }
-                Ok(Step::Control) => match input::check(py, budget) {
+                Ok(Step::Control) => match crate::control::check(py, budget) {
                     Ok(()) => continue,
                     Err(error) => error,
                 },
@@ -278,7 +278,7 @@ fn release_id(
     budget: &mut IoBudget,
 ) -> PyResult<()> {
     let result = (|| {
-        input::check(py, budget)?;
+        crate::control::check(py, budget)?;
         let session = lease.session().map_err(|error| errors::access(py, error))?;
         let scope = if session.channel.compression_options().is_some() {
             Some(
@@ -297,7 +297,7 @@ fn release_id(
             let session = lease.session().map_err(|error| errors::access(py, error))?;
             match py.detach(|| job.advance(&mut session.channel, budget)) {
                 Ok(Step::Ready(())) => return Ok(()),
-                Ok(Step::Control) => input::check(py, budget)?,
+                Ok(Step::Control) => crate::control::check(py, budget)?,
                 Ok(Step::Wait(_)) => {
                     return Err(errors::client(
                         py,

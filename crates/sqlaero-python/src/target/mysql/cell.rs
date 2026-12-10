@@ -1,10 +1,10 @@
 //! Adapt prepared Python provider facts to MySQL destinations.
 
 use super::sink::{self, MysqlSink, ParameterSink};
+use crate::control::Checkpoint;
 use crate::input::{
     arrow,
     cell::{ChunkWork, NativeFailure, ProviderSink, Schema, TextReference, VectorDiagnostic},
-    control::Checkpoint,
     source::PreparedSource,
     unicode,
 };

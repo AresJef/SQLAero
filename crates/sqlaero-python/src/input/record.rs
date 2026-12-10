@@ -1,6 +1,6 @@
 //! Optional named-record facts from actual tuple storage, without field getters.
 
-use super::control::{Checkpoint, callback};
+use crate::control::{Checkpoint, callback};
 use crate::errors;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
@@ -49,7 +49,7 @@ pub(crate) fn names<'py>(
         // namespace at each visit: callbacks may replace _fields or remove a
         // family marker. The cache never keeps the class or its namespace alive.
         let fields = if exact_type {
-            super::checkpoint(py, budget)?;
+            crate::control::checkpoint(py, budget)?;
             declared_fields(&typ)?
         } else {
             None
@@ -65,7 +65,7 @@ pub(crate) fn names<'py>(
             // An exact type's own namespace has already been inspected.
             for (index, base) in mro.iter().enumerate().skip(usize::from(exact_type)) {
                 if index.is_multiple_of(256) {
-                    super::checkpoint(py, budget)?;
+                    crate::control::checkpoint(py, budget)?;
                 }
                 fields = declared_fields(&base.cast_into::<PyType>()?)?;
                 if fields.is_some() {
@@ -97,13 +97,13 @@ pub(crate) fn names<'py>(
                 .is_some_and(|cached| cached.bind(cache.py).is(&fields))
         {
             for _ in (0..fields.len()).step_by(256) {
-                super::checkpoint(py, budget)?;
+                crate::control::checkpoint(py, budget)?;
             }
         } else {
             let mut cacheable = eligible;
             for field in 0..fields.len() {
                 if field.is_multiple_of(256) {
-                    super::checkpoint(py, budget)?;
+                    crate::control::checkpoint(py, budget)?;
                 }
                 let name = fields.get_borrowed_item(field)?;
                 if !name.is_instance_of::<PyString>() {
@@ -134,11 +134,7 @@ fn declared_fields<'py>(typ: &Bound<'py, PyType>) -> PyResult<Option<Bound<'py, 
     })
     .ok_or_else(|| {
         PyErr::take(py).unwrap_or_else(|| {
-            errors::client(
-                py,
-                sqlaero_core::error::ClientErrorCode::InternalState,
-                "a live tuple base has no class namespace",
-            )
+            errors::internal_state(py, "a live tuple base has no class namespace")
         })
     })?
     .cast_into::<PyDict>()?;

@@ -3,11 +3,10 @@
 use crate::{
     config::{self, Argument},
     connection::{CommandRole, Connection},
-    errors,
-    input::{self, ScalarTypes},
-    metadata, output,
+    errors, metadata, output,
     reader::Reader,
     target::mysql::binding,
+    types::OutputTypes,
 };
 use num_bigint::BigUint;
 use pyo3::exceptions::PyStopIteration;
@@ -719,7 +718,7 @@ impl CursorCore {
         }
         let connection = self.connection.borrow(py);
         if stream.rows.as_ref().is_some_and(|rows| !rows.is_complete())
-            && let Err(error) = input::check(py, &stream.budget)
+            && let Err(error) = crate::control::check(py, &stream.budget)
         {
             stream.abort(&connection);
             self.save_stream_failure(py, &error, stream)?;
@@ -893,7 +892,7 @@ impl CursorCore {
 
     fn with_format(
         connection: Py<Connection>,
-        types: Py<ScalarTypes>,
+        types: Py<OutputTypes>,
         options: Options,
         dictionary: bool,
         streaming: bool,
@@ -916,7 +915,7 @@ impl CursorCore {
     pub(crate) fn create(
         py: Python<'_>,
         connection: Py<Connection>,
-        types: Py<ScalarTypes>,
+        types: Py<OutputTypes>,
         options: Options,
         dictionary: bool,
         streaming: bool,
@@ -1145,7 +1144,7 @@ impl CursorCore {
                 return Ok(());
             }
             set_index += 1;
-            if let Err(error) = input::check(py, budget) {
+            if let Err(error) = crate::control::check(py, budget) {
                 lease.invalidate();
                 collected.total_unknown |= !final_request;
                 return Err(error);
@@ -1274,7 +1273,7 @@ impl CursorCore {
                     "CALL result index overflow",
                 )
             })?;
-            if let Err(error) = input::check(py, budget) {
+            if let Err(error) = crate::control::check(py, budget) {
                 if !flow.synchronized() {
                     lease.invalidate();
                 }
@@ -1363,7 +1362,7 @@ impl CursorCore {
                     binding::PlanMode::Text
                 },
                 &types,
-                &input::control::Control::new(&budget, &validate),
+                &crate::control::Control::new(&budget, &validate),
             )?;
             if local_path.is_some() && planner.is_batch() {
                 return Err(errors::client(
@@ -1373,13 +1372,13 @@ impl CursorCore {
                 ));
             }
             loop {
-                input::check(py, &budget)?;
+                crate::control::check(py, &budget)?;
                 connection.ensure_context(py, &mut lease, &mut budget)?;
                 let (context, ansi, names_codec) = connection.context(py)?;
                 let Some(mut request) = planner.next(
                     py,
                     &context,
-                    &input::control::Control::new(&budget, &validate),
+                    &crate::control::Control::new(&budget, &validate),
                 )?
                 else {
                     break;
@@ -1446,7 +1445,7 @@ impl CursorCore {
                         .map_err(|error| errors::query(py, error))?,
                     None => job,
                 };
-                input::check(py, &budget)?;
+                crate::control::check(py, &budget)?;
                 let job = if self.streaming && request.final_request {
                     job.with_streaming()
                         .map_err(|error| errors::query(py, error))?
@@ -1571,7 +1570,7 @@ impl CursorCore {
             &types,
             &context,
             ansi,
-            &input::control::Control::new(&budget, &validate),
+            &crate::control::Control::new(&budget, &validate),
         )?;
         drop(types);
         let multi_statements = if !self.prepared && !plan.output_positions.is_empty() {
@@ -1644,7 +1643,7 @@ impl CursorCore {
             &scope,
             &budget,
         )?;
-        input::check(py, &budget)?;
+        crate::control::check(py, &budget)?;
         let mut begun = false;
         self.handoff(py, &mut begun)?;
         let mut collected = Collected::default();
@@ -1842,7 +1841,7 @@ macro_rules! cursor_api {
                     let many=many.0.as_ref().map_or(Ok(false),|value|config::boolean(value,"many"))?;
                     let itemize=itemize.0.as_ref().map_or(Ok(true),|value|config::boolean(value,"itemize"))?;
                     let sql=sql.cast::<PyString>().map_err(|_|errors::builtin_message::<pyo3::exceptions::PyTypeError>(py,"sql must be str; already encoded bytes are not accepted"))?;
-                    let budget=crate::input::control::Control::unlimited();
+                    let budget=crate::control::Control::unlimited();
                     let types=connection.types.borrow(py);
                     let mode=if self.prepared {binding::PlanMode::PreparedDisplay} else {binding::PlanMode::Text};
                     let mut planner=binding::Planner::new(sql,args.0.as_ref(),many,itemize,mode,&types,&budget)?;
@@ -1853,10 +1852,10 @@ macro_rules! cursor_api {
                         let value=binding::display(py,text,reference.binding.codec)?;
                         if let Some(output)=&output { output.append(value)?; }
                         else if let Some(previous)=first.take() {
-                            let list=output::list(py,[previous.into_any(),value.into_any()])?;
+                            let list=crate::py_util::list(py,[previous.into_any(),value.into_any()])?;
                             output=Some(list);
                         } else { first=Some(value); }
-                        input::check(py,&budget)?;
+                        crate::control::check(py,&budget)?;
                     }
                     match (output,first) {
                         (Some(output),_)=>Ok(output.into_any()),
@@ -2061,7 +2060,7 @@ macro_rules! cursor_api {
                 if let Some(cached)=output.cached(py){return Ok(cached);}
                 let _operation=self.reader.operation(py)?;
                 let connection=self.connection.borrow(py);
-                output.get(py,&connection.types).map_err(|error|errors::at(py,error,"cursor.call_output_params"))
+                output.get(py,connection.output_types()).map_err(|error|errors::at(py,error,"cursor.call_output_params"))
             }
             /// Move within the current set; success returns None. value uses
             /// __index__ (bool excluded); mode is relative by default or absolute.

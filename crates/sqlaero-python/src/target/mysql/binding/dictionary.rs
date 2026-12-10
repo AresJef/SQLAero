@@ -3,10 +3,10 @@
 //! Readers supply validated native coordinates. This target interprets no
 //! Python types, dictionary keys or source conversion protocols.
 use super::super::cell::{CellWriter, Mysql};
+use crate::control::Checkpoint;
 use crate::errors;
 use crate::input::arrow::consume_text_reference;
 use crate::input::cell::{TextIdentity, TextReference};
-use crate::input::control::Checkpoint;
 use pyo3::prelude::*;
 use sqlaero_core::bind::{Context, writer};
 

@@ -1,7 +1,7 @@
 //! The standard struct_time source and its two field projections.
 
+use crate::control::Checkpoint;
 use crate::errors;
-use crate::input::control::Checkpoint;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyInt, PyString, PyTuple};
@@ -36,9 +36,8 @@ pub(crate) fn struct_field<'py>(
         0..9 => value.get_item(index),
         9 => errors::attribute(value.as_any(), c"tm_zone"),
         10 => errors::attribute(value.as_any(), c"tm_gmtoff"),
-        _ => Err(errors::client(
+        _ => Err(errors::internal_state(
             value.py(),
-            sqlaero_core::error::ClientErrorCode::InternalState,
             "struct_time field index is outside its fixed source schema",
         )),
     }
@@ -53,7 +52,7 @@ fn integer<'a, 'py>(
         return Ok(Cow::Borrowed(value));
     }
     let py = value.py();
-    super::control::callback(py, budget, || {
+    crate::control::callback(py, budget, || {
         // SAFETY: attached and owned input; the approved integer protocol
         // returns a new exact integer or preserves its actual exception.
         unsafe { Bound::from_owned_ptr_or_err(py, pyo3::ffi::PyNumber_Index(value.as_ptr())) }

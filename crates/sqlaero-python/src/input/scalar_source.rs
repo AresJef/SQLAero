@@ -10,7 +10,6 @@ use crate::errors;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDate, PyDateTime, PyDelta, PyTime, PyTuple};
-use sqlaero_core::error::ClientErrorCode;
 use sqlaero_transcode::value::ScalarRef;
 
 /// Native scalar facts and the three source-owned values with separate readers.
@@ -26,7 +25,7 @@ pub(crate) fn read<'a, 'py>(
     types: &ScalarTypes,
     value: &'a Bound<'py, PyAny>,
     need_local_offset: bool,
-    budget: Option<&dyn super::control::Checkpoint>,
+    budget: Option<&dyn crate::control::Checkpoint>,
 ) -> PyResult<Option<Source<'a, 'py>>> {
     let py = value.py();
     // JSON is final. Probe its exact type without creating errors for other scalars.
@@ -36,11 +35,7 @@ pub(crate) fn read<'a, 'py>(
     // SAFETY: ScalarTypes::new initializes the C API while attached. The
     // imported table retains its canonical type pointers for these reads.
     let api = unsafe { pyo3::ffi::PyDateTimeAPI().as_ref() }.ok_or_else(|| {
-        errors::client(
-            py,
-            ClientErrorCode::InternalState,
-            "the datetime C API is unavailable after initialization",
-        )
+        errors::internal_state(py, "the datetime C API is unavailable after initialization")
     })?;
     let type_ptr = value.get_type_ptr();
     if type_ptr == api.DateTimeType {
@@ -141,7 +136,7 @@ fn pandas_fact(
     owner: &Bound<'_, PyAny>,
     facts: PandasTemporal,
     need_local_offset: bool,
-    budget: Option<&dyn super::control::Checkpoint>,
+    budget: Option<&dyn crate::control::Checkpoint>,
 ) -> PyResult<ScalarRef<'static>> {
     let PandasTemporal {
         ticks,

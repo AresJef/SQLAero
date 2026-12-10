@@ -2,9 +2,9 @@
 
 use super::super::sink;
 use super::Visit;
+use crate::control::check;
 use crate::errors;
 use crate::input::{
-    check,
     column::Column,
     custom_escape::{self, CustomEscape},
     sql_func::{Kind, Operands, SqlFunction},
