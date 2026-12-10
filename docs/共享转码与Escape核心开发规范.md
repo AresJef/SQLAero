@@ -1,6 +1,6 @@
 # SQLAero 共享转码与 Escape 核心开发规范
 
-创建于 2026-11-14，最近维护于 2026-11-21（Asia/Shanghai）。本文是**本板块的核心开发规范与扩展契约**。源码、安装包与运行验收状态见项目台账和对应产物的报告。
+创建于 2026-11-14，最近维护于 2026-12-10（Asia/Shanghai）。本文是**本板块的核心开发规范与扩展契约**。源码、安装包与运行验收状态见项目台账和对应产物的报告。
 
 <a id="paired-specs"></a>
 ## 1. 本文件与全类型表必须成对使用
@@ -66,6 +66,12 @@ flowchart TD
 ```
 
 图中的两目标是选择关系：普通 MySQL 输入不额外运行 JSON；公共 JSON 不运行 SQL。`JSON(...)` 才需要 JSON 序列化及 SQL 参数编码两种不同工作，不能为追求“只写一次”省略其中一层。
+
+**当前物理模块落位与硬边界（三板块单向依赖）**
+
+- **左翼只读工具箱**位于 `crates/sqlaero-python/src/input/`，负责标量读取、宽整数的栈上导出（`long_export.c`、`integer.rs`）、Unicode／文本单窗读取（`unicode.rs`）、日期时间、字典视图（`dict.rs`）、序列读取（`sequence.rs`）和供换包时重读的当前行值保留（`rollover.rs`）。NumPy、Pandas、Arrow、Polars 通过共同的 `ProviderSink` 交付适用的同构块（`ChunkRef`）及来源提供的字典文本引用（`TextReference`）。输入层严禁反向依赖 `target::` 或 `crate::binding`，严禁增加针对单个 CPython 小版本的 `#[cfg(Py_3_1x)]` 或 `PY_VERSION_HEX` 补丁。
+- **中枢格式无关转码核心**位于 `crates/sqlaero-transcode/`，提供 `ScalarRef`、`ChunkRef`、`Validity`、`DecimalDigits` 及 `Consumer` 事件契约，以及 `scan_mysql_text`、`scan_json_text` 的便携 `u64` SWAR 扫描、`StackBuf` 栈缓冲和共享数字／日期原语。输入层与写端均可使用这些契约和原语，核心零 Python／PyO3 依赖，也不反向依赖输入层或写端。
+- **右翼独立写端**分置于 `crates/sqlaero-python/src/target/mysql/` 和 `crates/sqlaero-python/src/target/json/`，分别落实 MySQL text／prepared 与 JSON 的准入、缓冲写入、适用同构块直写及各自的字典文本缓存。原生写出配合 `crates/sqlaero-core/src/` 下的 `bind/`、`charset/`、`json.rs`／`json/` 和 `protocol/`。连接字符集和 `NO_BACKSLASH_ESCAPES` 仅由 MySQL 写端使用，写端各自持有目标策略和缓存。`JSON(...)` 经显式接合取得原生 UTF-8 文本，再交给 MySQL 参数编码。
 
 ### 3.2 共同核心交付事实，目标决定含义
 
@@ -339,6 +345,12 @@ wrapper 不把任意 SQL 位置变成 MySQL 原生 JSON 表达式：JSON 列／�
 复用现有测量工具、冻结计时／采样／校准规则和适用 Budget／Noise 规则；不因新文档／Skill 重置次数、预算或协议。覆盖、组质量、统计可靠性、性能方向分开判断，完整配对组循环补缺，保留全部合格快慢值及原 FAIL／INCONCLUSIVE。历史批准采用只绑定其明确场景、源码／产物与条件，不改写统计结论，不变成未来代价豁免。
 
 **正式性能在本机 macOS，GitHub Actions 用于跨平台构建、真实安装、功能／并发验收。** 可选 provider 的平台／Python／NoGIL 可用性另核实，不用核心支持声明代替其真实可安装性。
+
+**双锚点与三级漏斗验收口径**
+
+日常性能配对以 CPython 3.15（GIL）和 3.15t（NoGIL）为双锚点，优先维护跨版本共用实现，避免为单个小版本堆叠条件编译补丁。兼容与功能回归继续覆盖 CPython 3.12–3.15 GIL 和 3.14t／3.15t NoGIL 的完整支持矩阵。
+
+性能验证依次进行单板块局部定向配对、集成协同验证、全家族双锚点终考。每场景初测后最多额外补测 2 次，仍未决的场景保留 `U`。本轮双锚点验收要求保护场景中经两轮确认的 >1% 退步为零。仅在有简洁且无需增加维护负担的候选方案时，对剩余差距做定点诊断和单因素隔离筛优。
 
 ### 10.3 迁移与局部问题处理
 
