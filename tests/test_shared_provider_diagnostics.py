@@ -57,7 +57,7 @@ def test_original_signal_is_preserved_while_reconstructing_the_error_payload() -
         alarm.close()
 
 
-@pytest.mark.parametrize("provider", ["arrow", "pandas", "polars"])
+@pytest.mark.parametrize("provider", ["arrow", "pandas"])
 @pytest.mark.parametrize("layout", ["generic", "short-first", "fast"])
 def test_primitive_provider_blocks_preserve_control(provider: str, layout: str) -> None:
     np = pytest.importorskip("numpy")
@@ -68,11 +68,8 @@ def test_primitive_provider_blocks_preserve_control(provider: str, layout: str) 
         chunks = [value[:17], value[17:]] if layout == "short-first" else [value]
         if provider == "arrow":
             return pa.chunked_array(chunks) if len(chunks) > 1 else value
-        if provider == "pandas":
-            pd = pytest.importorskip("pandas")
-            return pd.Series(pa.chunked_array(chunks), dtype=pd.ArrowDtype(dtype))
-        pl = pytest.importorskip("polars")
-        return pl.concat([pl.from_arrow(chunk) for chunk in chunks], rechunk=False)
+        pd = pytest.importorskip("pandas")
+        return pd.Series(pa.chunked_array(chunks), dtype=pd.ArrowDtype(dtype))
 
     short, value = wrap(array[:768]), wrap(array)
     sql = "SELECT %s"

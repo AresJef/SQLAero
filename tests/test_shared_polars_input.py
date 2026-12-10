@@ -1,6 +1,7 @@
 """Polars uses shared native facts, complete names, and actual base storage."""
 
 # pyright: reportPrivateUsage=false
+from types import FrameType
 from typing import Any
 from collections.abc import Callable
 from datetime import date
@@ -8,10 +9,12 @@ from datetime import date
 
 from decimal import Decimal
 import json
+import os
 import subprocess
 import sys
 import pytest
 from sqlaero import _sqlaero, json_dumps
+from sqlaero.errors import OperationalError, SQLAeroErrorCode
 
 pl = pytest.importorskip("polars")
 
@@ -217,3 +220,82 @@ def test_unapproved_declared_schema_is_not_admitted_by_empty_or_null_values(size
         json_dumps(source)
     with pytest.raises(TypeError, match="unsupported.*dtype"):
         _sqlaero._encode_value(source)
+
+
+@pytest.mark.parametrize("entry", ["thin", "84", "97"])
+def test_primitive_block_resource_diagnostics(entry: str) -> None:
+    if entry != "thin" and "SQLAERO_TEST_MYSQL_ROOT" not in os.environ:
+        pytest.skip("requires explicitly selected owned MySQL fixtures")
+    values = [7] * 1100 + [None, 8]
+    vector = pl.concat([pl.Series(values[:17]), pl.Series(values[17:])], rechunk=False)
+    width = 1
+    sql = "SELECT 1 WHERE 7 IN %s"
+    assert json_dumps(vector) == json_dumps(values)
+    assert _sqlaero._bind_sql(sql, (vector,)) == _sqlaero._bind_sql(sql, (values,))
+
+    prefix = sql.index("%s") + 2  # COM_QUERY byte and opening row parenthesis.
+    index = (2048 - prefix) // (width + 1)
+
+    def verify(bind: Callable[[Any], object]) -> None:
+        with pytest.raises(OperationalError) as reference:
+            bind(values)
+        with pytest.raises(OperationalError) as caught:
+            bind(vector)
+        expected, actual = reference.value, caught.value
+        assert actual.code == expected.code == SQLAeroErrorCode.RESOURCE_LIMIT
+        assert str(actual) == str(expected)
+        assert actual.__notes__ == [
+            f"failed escape input: {type(vector).__name__} (value preview omitted)",
+            f"while binding args[0][{index}]; current request was not sent",
+        ]
+
+    if entry == "thin":
+        verify(lambda value: _sqlaero._bind_sql(sql, (value,), limit=2048))
+    else:
+        from test_public_connection import live
+
+        with live(entry, max_allowed_packet="2KB") as connection, connection.cursor() as cursor:
+            verify(lambda value: cursor.mogrify(sql, (value,)))
+
+
+@pytest.mark.parametrize("layout", ["generic", "short-first", "fast"])
+def test_primitive_provider_blocks_preserve_control(layout: str) -> None:
+    from _native_signal import NativeAlarm
+
+    np = pytest.importorskip("numpy")
+    dtype = np.int8 if layout == "generic" else np.int64
+    series = pl.Series(np.full(4 * 1024 * 1024, 7, dtype=dtype))
+    short, value = series[:768], series
+    if layout == "short-first":
+        short = pl.concat([short[:17], short[17:]], rechunk=False)
+        value = pl.concat([series[:17], series[17:]], rechunk=False)
+    sql = "SELECT %s"
+    expected = [7] * 768
+    assert _sqlaero._bind_sql(sql, (short,)) == _sqlaero._bind_sql(sql, (expected,))
+    assert json_dumps(short) == b"[" + b"7," * 767 + b"7]"
+
+    original = RuntimeError("original signal during primitive provider consumption")
+
+    def bind(source: Any) -> Any:
+        return _sqlaero._bind_sql(sql, (source,))
+
+    def interrupt(signum: int, frame: FrameType | None) -> None:
+        if frame is not None and frame.f_code in (
+            bind.__code__, test_primitive_provider_blocks_preserve_control.__code__,
+        ):
+            alarm.cancel()
+            raise original
+
+    alarm = NativeAlarm(interrupt)
+    try:
+        for encode in (bind, json_dumps):
+            with pytest.raises(RuntimeError) as caught:
+                alarm.start(0.002, 0.002, wait_ready=True)
+                encode(value)
+            assert caught.value is original
+            assert encode(short) == encode(expected)
+    finally:
+        alarm.close()
+    with pytest.raises(_sqlaero.OperationalTimeoutError):
+        _sqlaero._bind_sql(sql, (value,), timeout_ns=2_000_000)
+    assert _sqlaero._bind_sql(sql, (short,)) == _sqlaero._bind_sql(sql, (expected,))
