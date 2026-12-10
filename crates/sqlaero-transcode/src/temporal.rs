@@ -1,7 +1,5 @@
 //! Original temporal metadata, without format-specific precision or timezone policy.
 
-use crate::number::decimal_pair;
-
 /// Native calendar fields from a microsecond-resolution source.
 /// This fact does not impose a target's permitted calendar range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -347,6 +345,11 @@ pub fn decompose_date(days: i64) -> Result<Value, Error> {
     Ok(Value::Date { year, month, day })
 }
 
+/// The caller has established that the value fits in two decimal digits.
+fn digit_pair(value: u8) -> [u8; 2] {
+    [b'0' + value / 10, b'0' + value % 10]
+}
+
 /// Format the common four-digit nonnegative date without target delimiters.
 #[inline]
 pub fn fixed_calendar(year: i128, month: u8, day: u8) -> Option<[u8; 10]> {
@@ -354,10 +357,10 @@ pub fn fixed_calendar(year: i128, month: u8, day: u8) -> Option<[u8; 10]> {
     if year >= 10_000 || month >= 100 || day >= 100 {
         return None;
     }
-    let [year_thousands, year_hundreds] = decimal_pair((year / 100) as u8);
-    let [year_tens, year_ones] = decimal_pair((year % 100) as u8);
-    let [month_tens, month_ones] = decimal_pair(month);
-    let [day_tens, day_ones] = decimal_pair(day);
+    let [year_thousands, year_hundreds] = digit_pair((year / 100) as u8);
+    let [year_tens, year_ones] = digit_pair((year % 100) as u8);
+    let [month_tens, month_ones] = digit_pair(month);
+    let [day_tens, day_ones] = digit_pair(day);
     Some([
         year_thousands,
         year_hundreds,
@@ -384,35 +387,18 @@ pub fn fixed_clock(
     if hours >= 100 || minutes >= 100 || seconds >= 100 || micros >= 1_000_000 {
         return None;
     }
-    let [hour_tens, hour_ones] = decimal_pair(hours as u8);
-    let [minute_tens, minute_ones] = decimal_pair(minutes);
-    let [second_tens, second_ones] = decimal_pair(seconds);
-    let (fraction, width) = if micros == 0 {
-        (*b"000000", 8)
+    *text = *b"00:00:00.000000";
+    text[..2].copy_from_slice(&digit_pair(hours as u8));
+    text[3..5].copy_from_slice(&digit_pair(minutes));
+    text[6..8].copy_from_slice(&digit_pair(seconds));
+    let width = if micros == 0 {
+        8
     } else {
-        let [a, b] = decimal_pair((micros / 10_000) as u8);
-        let [c, d] = decimal_pair((micros / 100 % 100) as u8);
-        let [e, f] = decimal_pair((micros % 100) as u8);
-        ([a, b, c, d, e, f], 15)
+        text[9..11].copy_from_slice(&digit_pair((micros / 10_000) as u8));
+        text[11..13].copy_from_slice(&digit_pair((micros / 100 % 100) as u8));
+        text[13..15].copy_from_slice(&digit_pair((micros % 100) as u8));
+        15
     };
-    let [a, b, c, d, e, f] = fraction;
-    *text = [
-        hour_tens,
-        hour_ones,
-        b':',
-        minute_tens,
-        minute_ones,
-        b':',
-        second_tens,
-        second_ones,
-        b'.',
-        a,
-        b,
-        c,
-        d,
-        e,
-        f,
-    ];
     Some(width)
 }
 
