@@ -3,6 +3,7 @@
 use super::{Charset, CodecRoute, multibyte, single_byte};
 use crate::bind::writer::{append, reserve};
 use crate::protocol::framing::WireError;
+use sqlaero_transcode::scan::{TextScan, scan_mysql_text};
 use std::borrow::Cow;
 
 /// A precise content error or an actual native request-buffer failure.
@@ -44,6 +45,12 @@ impl Codec {
     #[must_use]
     pub const fn new(charset: &'static Charset) -> Self {
         Self { charset }
+    }
+
+    /// Whether UTF-8 source bytes are exactly the encoded character bytes.
+    #[must_use]
+    pub(crate) fn is_utf8(&self) -> bool {
+        matches!(self.charset.route, CodecRoute::Utf8)
     }
 
     /// Return the canonical MySQL family used in content-error diagnostics.
@@ -140,28 +147,43 @@ impl Codec {
         limit: usize,
     ) -> Result<(), CodecError> {
         let bytes = text.as_bytes();
-        // The portable memchr implementation owns CPU-specific dispatch.
-        // Below one ordinary SIMD block, keep the small existing writer.
-        // Rejecting any control byte is conservative: tabs and other harmless
-        // controls simply use the general path, with identical SQL output.
         if bytes.len() >= 16
-            && matches!(self.charset.route, CodecRoute::Utf8)
-            && if no_backslash {
-                memchr::memchr(b'\'', bytes).is_none()
-            } else {
-                memchr::memchr3(b'\'', b'"', b'\\', bytes).is_none()
-                    && bytes.iter().copied().min().unwrap_or(u8::MAX) >= 0x20
-            }
+            && self.identity_literal(text, limit.saturating_sub(output.len()).saturating_sub(2))
         {
-            let length = bytes.len().checked_add(2).ok_or(WireError::Limit {
-                required: usize::MAX,
-                limit,
-            })?;
-            reserve(output, length, limit)?;
-            output.push(b'\'');
-            output.extend_from_slice(bytes);
-            output.push(b'\'');
-            return Ok(());
+            let scan = scan_mysql_text(bytes, no_backslash);
+            if matches!(scan, TextScan::Clean) {
+                let length = bytes.len() + 2;
+                // A tight packet falls back to the original split writes
+                // for routes and control bytes that never used the UTF-8
+                // clean-literal shortcut.
+                if limit.saturating_sub(output.len()) >= length
+                    || (matches!(self.charset.route, CodecRoute::Utf8)
+                        && (no_backslash || bytes.iter().all(|&byte| byte >= 0x20)))
+                {
+                    reserve(output, length, limit)?;
+                    output.push(b'\'');
+                    output.extend_from_slice(bytes);
+                    output.push(b'\'');
+                    return Ok(());
+                }
+            }
+            if bytes.len() == 16 {
+                let written = if no_backslash {
+                    short_utf8_literal::<2>(bytes, output, limit)?
+                } else {
+                    short_utf8_literal::<1>(bytes, output, limit)?
+                };
+                if written {
+                    return Ok(());
+                }
+            }
+            append(output, b"'", limit)?;
+            if no_backslash {
+                escaped_mysql::<2>(bytes, scan, output, limit)?;
+            } else {
+                escaped_mysql::<1>(bytes, scan, output, limit)?;
+            }
+            return append(output, b"'", limit).map_err(Into::into);
         }
         if bytes.len() <= 16 && matches!(self.charset.route, CodecRoute::Utf8) {
             let written = if no_backslash {
@@ -179,6 +201,18 @@ impl Codec {
         Ok(())
     }
 
+    fn identity_literal(&self, text: &str, available: usize) -> bool {
+        let fits = text.len() <= available / 2;
+        match self.charset.route {
+            CodecRoute::Utf8 => true,
+            CodecRoute::Ascii => fits && text.is_ascii(),
+            CodecRoute::SingleByte(index) => {
+                fits && single_byte::ASCII_IDENTITY[usize::from(index)] && text.is_ascii()
+            }
+            _ => false,
+        }
+    }
+
     /// Write complete Unicode characters inside an already opened SQL literal.
     /// Binding uses bounded fragments to check deadlines/signals between work
     /// units; fragments never split a source scalar or an encoded character.
@@ -192,7 +226,15 @@ impl Codec {
         no_backslash: bool,
         limit: usize,
     ) -> Result<(), CodecError> {
-        if no_backslash {
+        if text.len() >= 16 && self.identity_literal(text, limit.saturating_sub(output.len())) {
+            let bytes = text.as_bytes();
+            let scan = scan_mysql_text(bytes, no_backslash);
+            if no_backslash {
+                escaped_mysql::<2>(bytes, scan, output, limit)?;
+            } else {
+                escaped_mysql::<1>(bytes, scan, output, limit)?;
+            }
+        } else if no_backslash {
             self.write::<2>(text, output, limit)?;
         } else {
             self.write::<1>(text, output, limit)?;
@@ -473,64 +515,57 @@ fn escaped<const MODE: u8>(
     if bytes.len() < 16 {
         return escaped_scalar::<MODE>(bytes, output, limit);
     }
-    escaped_fast::<MODE>(bytes, output, limit)
-}
-
-/// Keep the large native search frame out of ordinary small fragments.
-/// Its isolation is deliberate: repeated scalar text uses the original loop.
-#[inline(never)]
-fn escaped_fast<const MODE: u8>(
-    mut bytes: &[u8],
-    output: &mut Vec<u8>,
-    limit: usize,
-) -> Result<(), WireError> {
-    // A JSON document's opening quote is an actual marker, not evidence that
-    // the remaining text is dense. Emit it with the original failure boundary.
-    if let Some(encoded) = escape::<MODE>(bytes[0]) {
-        if output.len() > limit {
-            append(output, b"", limit)?;
-        }
-        append(output, encoded, limit)?;
-        bytes = &bytes[1..];
-    }
-    if bytes.len() < 16
-        || bytes[..16]
-            .iter()
-            .copied()
-            .any(|byte| escape::<MODE>(byte).is_some())
-        || (MODE == 1 && bytes.iter().copied().min().unwrap_or(u8::MAX) < 0x20)
-    {
-        return escaped_scalar::<MODE>(bytes, output, limit);
-    }
-    let needles = match MODE {
-        1 => (b'\'', b'"', b'\\'),
-        2 => (b'\'', b'\'', b'\''),
-        3 => (b'\x60', b'\x60', b'\x60'),
-        _ => return escaped_scalar::<MODE>(bytes, output, limit),
-    };
-    let mut start = 0;
-    for index in memchr::memchr3_iter(needles.0, needles.1, needles.2, bytes) {
-        if let Some(encoded) = escape::<MODE>(bytes[index]) {
+    if MODE == 3 {
+        let mut start = 0;
+        for index in memchr::memchr_iter(b'`', bytes) {
             if start < index || output.len() > limit {
                 append(output, &bytes[start..index], limit)?;
             }
-            append(output, encoded, limit)?;
+            append(output, b"``", limit)?;
             start = index + 1;
-            let tail = &bytes[start..];
-            if tail.len() < 16
-                || tail[..16]
-                    .iter()
-                    .copied()
-                    .any(|byte| escape::<MODE>(byte).is_some())
-            {
-                return escaped_scalar::<MODE>(tail, output, limit);
+        }
+        if start < bytes.len() || output.len() > limit {
+            append(output, &bytes[start..], limit)?;
+        }
+        return Ok(());
+    }
+    escaped_mysql::<MODE>(bytes, scan_mysql_text(bytes, MODE == 2), output, limit)
+}
+
+fn escaped_mysql<const MODE: u8>(
+    bytes: &[u8],
+    scan: TextScan,
+    output: &mut Vec<u8>,
+    limit: usize,
+) -> Result<(), WireError> {
+    let TextScan::FirstEscape(first) = scan else {
+        return append(output, bytes, limit);
+    };
+    if first != 0 || output.len() > limit {
+        append(output, &bytes[..first], limit)?;
+    }
+    let tail = &bytes[first..];
+    let spare = limit.min(output.capacity()).saturating_sub(output.len());
+    if tail
+        .len()
+        .checked_mul(2)
+        .is_some_and(|size| size <= spare || (size <= 4096 && reserve(output, size, limit).is_ok()))
+    {
+        // Every replacement is at most two bytes. Entire clean spans and
+        // replacements can now be copied without another fallible reserve.
+        let mut start = 0;
+        for (index, &byte) in tail.iter().enumerate() {
+            if let Some(replacement) = escape::<MODE>(byte) {
+                output.extend_from_slice(&tail[start..index]);
+                output.extend_from_slice(replacement);
+                start = index + 1;
             }
         }
+        output.extend_from_slice(&tail[start..]);
+        Ok(())
+    } else {
+        escaped_scalar::<MODE>(tail, output, limit)
     }
-    if start < bytes.len() || output.len() > limit {
-        append(output, &bytes[start..], limit)?;
-    }
-    Ok(())
 }
 
 /// Preserve the original small/control-rich loop rather than probing a native

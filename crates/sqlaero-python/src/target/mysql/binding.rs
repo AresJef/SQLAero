@@ -2146,8 +2146,16 @@ impl Visit<'_> {
             }
             self.work = 0;
         }
-        // Preserve the two exact-container checks in front of primitive
-        // writes. Extended families are resolved only after scalar rejection.
+        // The shared primitive registry reads exact native facts. A scalar
+        // leaf can finish before container recognition or extended dispatch.
+        match scalar::try_write_primitive(value, output, &self.context, Some(self.budget)) {
+            Ok(true) => return self.scalar_role(value, child, operand, project),
+            Err(error) => {
+                self.failed_value(value, child, &error);
+                return Err(error);
+            }
+            Ok(false) => (),
+        }
         let sequence = if value.is_exact_instance_of::<pyo3::types::PyList>() {
             Some(Sequence::List(value.cast::<pyo3::types::PyList>()?.clone()))
         } else if value.is_exact_instance_of::<pyo3::types::PyTuple>() {
@@ -2155,13 +2163,14 @@ impl Visit<'_> {
                 value.cast::<pyo3::types::PyTuple>()?.clone(),
             ))
         } else {
-            match scalar::try_write(self.types, value, output, &self.context, Some(self.budget)) {
-                Ok(true) if operand == Some(Role::Row) => {
-                    let error = expression::requires_row(py);
-                    self.failed_value(value, child, &error);
-                    return Err(error);
-                }
-                Ok(true) => return Ok(project(FragmentRole::Scalar)),
+            match scalar::try_write_extended(
+                self.types,
+                value,
+                output,
+                &self.context,
+                Some(self.budget),
+            ) {
+                Ok(true) => return self.scalar_role(value, child, operand, project),
                 Err(error) => {
                     self.failed_value(value, child, &error);
                     return Err(error);
@@ -2225,6 +2234,22 @@ impl Visit<'_> {
         }
     }
 
+    #[inline(always)]
+    fn scalar_role<T>(
+        &mut self,
+        value: &Bound<'_, PyAny>,
+        child: Option<usize>,
+        operand: Option<Role>,
+        project: impl FnOnce(FragmentRole) -> T,
+    ) -> PyResult<T> {
+        if operand == Some(Role::Row) {
+            let error = expression::requires_row(value.py());
+            self.failed_value(value, child, &error);
+            return Err(error);
+        }
+        Ok(project(FragmentRole::Scalar))
+    }
+
     #[inline(never)]
     fn range_source(
         &mut self,
@@ -2260,7 +2285,7 @@ impl Visit<'_> {
         self.enter(py, source.as_ptr() as usize)?;
         let (mut number, step) = integers.first_and_step();
         let result = (|| {
-            writer::append(output, b"(", self.context.limit)
+            writer::byte(output, b'(', self.context.limit)
                 .map_err(|error| errors::wire(py, error))?;
             self.sequence_items(py, integers.length, output, |visit, index, output| {
                 if let Err(error) = visit.checkpoint(py, 1) {
@@ -2315,12 +2340,12 @@ impl Visit<'_> {
                     let value = value.inspect_err(|_| visit.path.push(index))?;
                     visit.value(value, output, Some(index))?;
                     if index + 1 < length {
-                        writer::append(output, b",", visit.context.limit)
+                        writer::byte(output, b',', visit.context.limit)
                             .map_err(|error| errors::wire(py, error))?;
                     }
                     Ok(())
                 })?;
-                writer::append(output, b")", visit.context.limit)
+                writer::byte(output, b')', visit.context.limit)
                     .map_err(|error| errors::wire(py, error))
             },
         )
@@ -2404,7 +2429,7 @@ impl Visit<'_> {
         }
         self.enter(py, identity)?;
         let result = (|| {
-            writer::append(output, b"(", self.context.limit)
+            writer::byte(output, b'(', self.context.limit)
                 .map_err(|error| errors::wire(py, error))?;
             write_items(self, output)
         })();
@@ -2442,12 +2467,12 @@ impl Visit<'_> {
     ) -> PyResult<()> {
         for index in 0..width {
             if index != 0 {
-                writer::append(output, b",", self.context.limit)
+                writer::byte(output, b',', self.context.limit)
                     .map_err(|error| errors::wire(py, error))?;
             }
             value(self, index, output)?;
         }
-        writer::append(output, b")", self.context.limit).map_err(|error| errors::wire(py, error))
+        writer::byte(output, b')', self.context.limit).map_err(|error| errors::wire(py, error))
     }
 
     #[cold]
@@ -2539,8 +2564,7 @@ impl Visit<'_> {
                 budget,
             ),
             Shape::Vector { length } => {
-                writer::append(output, b"(", self.context.limit)
-                    .map_err(|e| errors::wire(py, e))?;
+                writer::byte(output, b'(', self.context.limit).map_err(|e| errors::wire(py, e))?;
                 if source.drain_chunks(
                     &mut Mysql {
                         output,
@@ -2549,7 +2573,7 @@ impl Visit<'_> {
                     },
                     budget,
                 )? {
-                    return writer::append(output, b")", context.limit)
+                    return writer::byte(output, b')', context.limit)
                         .map_err(|error| errors::wire(py, error));
                 }
                 self.native_vector_cells(py, source, length, output)
@@ -2557,8 +2581,7 @@ impl Visit<'_> {
             Shape::Record { fields } => self.native_row(source, 0, fields, output),
             Shape::Tensor { .. } => Err(tensor_error(py)),
             Shape::Table { rows, columns } => {
-                writer::append(output, b"(", self.context.limit)
-                    .map_err(|e| errors::wire(py, e))?;
+                writer::byte(output, b'(', self.context.limit).map_err(|e| errors::wire(py, e))?;
                 if columns == 1 && rows != 0 {
                     // Sibling rows have the same depth and operand role.
                     // Keep the first row's path for a failed depth check.
@@ -2571,7 +2594,7 @@ impl Visit<'_> {
                 } else {
                     self.native_table_rows::<false>(py, source, rows, columns, output)?;
                 }
-                writer::append(output, b")", self.context.limit).map_err(|e| errors::wire(py, e))
+                writer::byte(output, b')', self.context.limit).map_err(|e| errors::wire(py, e))
             }
         }
     }
@@ -2591,7 +2614,7 @@ impl Visit<'_> {
         for index in 0..length {
             self.push_index(py, index)?;
             if index != 0 {
-                writer::append(output, b",", limit).map_err(|error| errors::wire(py, error))?;
+                writer::byte(output, b',', limit).map_err(|error| errors::wire(py, error))?;
             }
             source.read_cell(
                 index,
@@ -2605,7 +2628,7 @@ impl Visit<'_> {
             )?;
             self.pop_index();
         }
-        writer::append(output, b")", limit).map_err(|error| errors::wire(py, error))
+        writer::byte(output, b')', limit).map_err(|error| errors::wire(py, error))
     }
 
     fn native_table_rows<'py, const SHARED_DEPTH: bool>(
@@ -2618,8 +2641,7 @@ impl Visit<'_> {
     ) -> PyResult<()> {
         for row in 0..rows {
             if row != 0 {
-                writer::append(output, b",", self.context.limit)
-                    .map_err(|e| errors::wire(py, e))?;
+                writer::byte(output, b',', self.context.limit).map_err(|e| errors::wire(py, e))?;
             }
             self.push_index(py, row)?;
             if !SHARED_DEPTH {
@@ -2645,11 +2667,10 @@ impl Visit<'_> {
         let py = source.owner().py();
         let context = self.context;
         let budget = self.budget;
-        writer::append(output, b"(", self.context.limit).map_err(|e| errors::wire(py, e))?;
+        writer::byte(output, b'(', self.context.limit).map_err(|e| errors::wire(py, e))?;
         for column in 0..columns {
             if column != 0 {
-                writer::append(output, b",", self.context.limit)
-                    .map_err(|e| errors::wire(py, e))?;
+                writer::byte(output, b',', self.context.limit).map_err(|e| errors::wire(py, e))?;
             }
             self.push_index(py, column)?;
             source.read_cell(
@@ -2664,7 +2685,7 @@ impl Visit<'_> {
             )?;
             self.pop_index();
         }
-        writer::append(output, b")", self.context.limit).map_err(|e| errors::wire(py, e))
+        writer::byte(output, b')', self.context.limit).map_err(|e| errors::wire(py, e))
     }
 
     /// Keep Python diagnostic construction off the successful traversal frame.
@@ -2689,6 +2710,32 @@ impl Visit<'_> {
 }
 
 impl CellWriter for Visit<'_> {
+    fn try_vector_chunk(
+        &mut self,
+        output: &mut Vec<u8>,
+        start_index: usize,
+        chunk: sqlaero_transcode::value::ChunkRef<'_>,
+        work: usize,
+    ) -> bool {
+        let Some(next) = work
+            .checked_mul(chunk.len())
+            .and_then(|work| self.work.checked_add(work))
+            .filter(|&next| next < 16384)
+        else {
+            return false;
+        };
+        if !sqlaero_core::bind::value::TextSink::try_write_vector_chunk(
+            output,
+            chunk,
+            start_index != 0,
+            self.context.limit,
+        ) {
+            return false;
+        }
+        self.work = next;
+        true
+    }
+
     fn referenced_text(
         &mut self,
         py: Python<'_>,

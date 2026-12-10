@@ -36,6 +36,17 @@ pub(crate) trait CellWriter {
         Ok(false)
     }
 
+    /// Try a bounded native block that can finish before the next checkpoint.
+    fn try_vector_chunk(
+        &mut self,
+        _output: &mut Vec<u8>,
+        _start_index: usize,
+        _chunk: ChunkRef<'_>,
+        _work: usize,
+    ) -> bool {
+        false
+    }
+
     /// Consume an already prepared native projection, without recognizing a
     /// Python class again or treating its retained owner as a new input cycle.
     fn source(
@@ -99,6 +110,13 @@ impl<D: MysqlSink + ?Sized> ProviderSink for Mysql<'_, D> {
         chunk: ChunkRef<'_>,
         work: usize,
     ) -> PyResult<()> {
+        if let Some(output) = self.output.text_buffer()
+            && self
+                .visitor
+                .try_vector_chunk(output, start_index, chunk, work)
+        {
+            return Ok(());
+        }
         for (offset, value) in chunk.iter().enumerate() {
             self.with_vector_item(py, start_index + offset, &mut |sink| {
                 for _ in 0..work {
@@ -125,7 +143,7 @@ impl<D: MysqlSink + ?Sized> ProviderSink for Mysql<'_, D> {
                     format_args!("native vector chunks require a MySQL text destination"),
                 )
             })?;
-            sqlaero_core::bind::writer::append(output, b",", self.context.limit)
+            sqlaero_core::bind::writer::byte(output, b',', self.context.limit)
                 .map_err(|error| crate::errors::wire(py, error))?;
         }
         consume(self)?;

@@ -271,7 +271,7 @@ fn fixed_clock_literal(
     Some(end)
 }
 
-fn stamp(value: Temporal, quoted: bool) -> Result<StackBuf<128>, ScalarError> {
+pub(crate) fn stamp(value: Temporal, quoted: bool) -> Result<StackBuf<128>, ScalarError> {
     fn bound(_: StackError) -> ScalarError {
         ScalarError::Range("temporal text exceeds its native formatting bound")
     }
