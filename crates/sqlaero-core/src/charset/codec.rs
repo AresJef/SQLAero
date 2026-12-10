@@ -150,7 +150,7 @@ impl Codec {
         if bytes.len() >= 16
             && self.identity_literal(text, limit.saturating_sub(output.len()).saturating_sub(2))
         {
-            let scan = scan_mysql_text(bytes, no_backslash);
+            let scan = scan_literal(bytes, no_backslash);
             if matches!(scan, TextScan::Clean) {
                 let length = bytes.len() + 2;
                 // A tight packet falls back to the original split writes
@@ -228,7 +228,7 @@ impl Codec {
     ) -> Result<(), CodecError> {
         if text.len() >= 16 && self.identity_literal(text, limit.saturating_sub(output.len())) {
             let bytes = text.as_bytes();
-            let scan = scan_mysql_text(bytes, no_backslash);
+            let scan = scan_literal(bytes, no_backslash);
             if no_backslash {
                 escaped_mysql::<2>(bytes, scan, output, limit)?;
             } else {
@@ -529,7 +529,36 @@ fn escaped<const MODE: u8>(
         }
         return Ok(());
     }
-    escaped_mysql::<MODE>(bytes, scan_mysql_text(bytes, MODE == 2), output, limit)
+    escaped_mysql::<MODE>(bytes, scan_literal(bytes, MODE == 2), output, limit)
+}
+
+fn scan_literal(bytes: &[u8], no_backslash: bool) -> TextScan {
+    if bytes.len() < 64 {
+        return scan_mysql_text(bytes, no_backslash);
+    }
+    if no_backslash {
+        return memchr::memchr(b'\'', bytes).map_or(TextScan::Clean, TextScan::FirstEscape);
+    }
+
+    // A short scalar scan finds dense escaping early. Longer clean runs use
+    // the native marker search and a vectorizable control-byte reduction.
+    let (prefix, tail) = bytes.split_at(16);
+    let scan = scan_mysql_text(prefix, false);
+    if let TextScan::FirstEscape(_) = scan {
+        return scan;
+    }
+    let marker = memchr::memchr3(b'\'', b'"', b'\\', tail);
+    let clean = &tail[..marker.unwrap_or(tail.len())];
+    if clean.iter().copied().min().is_none_or(|byte| byte >= 0x20) {
+        return marker.map_or(TextScan::Clean, |offset| {
+            TextScan::FirstEscape(prefix.len() + offset)
+        });
+    }
+
+    match scan_mysql_text(tail, false) {
+        TextScan::Clean => TextScan::Clean,
+        TextScan::FirstEscape(offset) => TextScan::FirstEscape(prefix.len() + offset),
+    }
 }
 
 fn escaped_mysql<const MODE: u8>(
