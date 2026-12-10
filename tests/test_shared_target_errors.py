@@ -13,6 +13,30 @@ from sqlaero.errors import OperationalError, SQLAeroErrorCode
 from test_public_connection import live, requires_mysql
 
 
+@pytest.mark.parametrize(("missing", "coordinates", "diagnostic"), [
+    pytest.param(3, "args[0]", [], id="comma"),
+    pytest.param(2, "args[0][50]", ["failed escape input: int 2"], id="integer"),
+    pytest.param(1, "args[0]", [], id="close"),
+])
+def test_native_range_packet_failure_keeps_exact_position(
+    missing: int, coordinates: str, diagnostic: list[str],
+) -> None:
+    sql = "SELECT %s"
+    source = range(102, 0, -2)
+    expected = b"\x03SELECT (" + b",".join(str(value).encode() for value in source) + b")"
+    limit = len(expected) - missing
+    with pytest.raises(OperationalError) as caught:
+        _sqlaero._bind_sql(sql, (source,), limit=limit)
+    assert caught.value.code == SQLAeroErrorCode.RESOURCE_LIMIT
+    assert caught.value.args == (
+        f"MySQL logical message requires {limit + 1} bytes, exceeding the {limit}-byte limit",
+    )
+    assert getattr(caught.value, "__notes__", []) == [
+        *diagnostic, f"while binding {coordinates}; current request was not sent",
+    ]
+    assert _sqlaero._bind_sql(sql, (source,), limit=len(expected)) == [expected]
+
+
 @pytest.mark.parametrize("source", ["oversized", "中文", type("ActualText", (str,), {})("oversized")])
 def test_scalar_text_capacity_preserves_the_resource_error_class_and_code(source: Any) -> None:
     with pytest.raises(OperationalError) as caught:

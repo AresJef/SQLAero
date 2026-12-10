@@ -4,14 +4,95 @@
 
 from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from decimal import Decimal, localcontext
+import re
 import subprocess
 import sys
+from types import FrameType
+from typing import Never
 from zoneinfo import ZoneInfo
 
 import pytest
 
-from sqlaero._sqlaero import DataError, InterfaceError, OperationalError, SQLAeroError
+from sqlaero._sqlaero import DataError, InterfaceError, OperationalError, OperationalTimeoutError, SQLAeroError
 from sqlaero import _sqlaero
+from _native_signal import NativeAlarm, native_call_offsets
+
+
+@pytest.mark.parametrize("length", [16381, 16382, 16383])
+def test_nested_descending_range_at_work_checkpoint(length: int) -> None:
+    # The outer tuple and range each charge one unit before the native terms.
+    source = range(length, 0, -1)
+    expected = b"((" + b",".join(str(value).encode() for value in source) + b"),7)"
+    assert _sqlaero._encode_value((source, 7)).to_bytes() == expected
+
+
+def test_native_range_signal_preserves_error_and_binding_reuse() -> None:
+    source = range(4_000_000, 0, -1)
+    original = KeyboardInterrupt("native range interrupted")
+    deliveries = 0
+
+    def bind() -> list[bytes]:
+        return _sqlaero._bind_sql("SELECT %s", (source,))
+
+    offsets = native_call_offsets(bind.__code__)
+
+    def interrupt(_number: int, frame: FrameType | None) -> None:
+        nonlocal deliveries
+        if frame is None or frame.f_code is not bind.__code__ or frame.f_lasti not in offsets:
+            return
+        deliveries += 1
+        if deliveries == 3:
+            alarm.cancel()
+            raise original
+
+    alarm = NativeAlarm(interrupt)
+    try:
+        alarm.start(0.002, 0.002, wait_ready=True)
+        with pytest.raises(KeyboardInterrupt) as caught:
+            bind()
+        assert caught.value is original
+        notes = "\n".join(getattr(original, "__notes__", ()))
+        position = re.search(r"while binding args\[0\]\[(\d+)\]; current request was not sent", notes)
+        assert position is not None and 0 <= int(position[1]) < len(source), notes
+    finally:
+        alarm.close()
+    assert _sqlaero._bind_sql("SELECT %s", (7,)) == [b"\x03SELECT 7"]
+
+
+def test_native_range_deadline_preserves_error_and_binding_reuse() -> None:
+    sql = "SELECT %s"
+    with pytest.raises(OperationalTimeoutError) as caught:
+        _sqlaero._bind_sql(sql, (range(8_000_000),), timeout_ns=5_000_000)
+    assert caught.value.code == 65544
+    assert _sqlaero._bind_sql(sql, (range(7, 2, -2),)) == [b"\x03SELECT (7,5,3)"]
+
+
+def test_nested_exact_containers_and_subclasses_share_the_depth_limit() -> None:
+    class ListChild(list[object]):
+        def __iter__(self) -> Never:
+            raise AssertionError("list subclass iterator executed")
+
+    class TupleChild(tuple[object, ...]):
+        def __iter__(self) -> Never:
+            raise AssertionError("tuple subclass iterator executed")
+
+    leaf = TupleChild((ListChild([7]),))
+    assert _sqlaero._encode_value([leaf, leaf]).to_bytes() == b"(((7)),((7)))"
+
+    value: object = leaf
+    for level in range(62):
+        value = [value] if level % 2 else (value,)
+    assert _sqlaero._encode_value(value).to_bytes() == b"(" * 64 + b"7" + b")" * 64
+    with pytest.raises(DataError, match="exceeds 64 active container levels"):
+        _sqlaero._encode_value([value])
+
+    cycle: list[object] = []
+    cycle.append((cycle,))
+    with pytest.raises(DataError) as caught:
+        _sqlaero._encode_value(cycle)
+    assert caught.value.args == (
+        "args[0][0] contains a true cycle or exceeds 64 active container levels; current request was not sent",
+    )
 
 
 @pytest.mark.parametrize(("value", "expected"), [

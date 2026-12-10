@@ -11,12 +11,45 @@ import math
 import struct
 from datetime import date
 from decimal import Decimal
+from uuid import uuid4
 
 import pytest
 
 from sqlaero import _sqlaero, json_dumps
+from test_public_connection import live, requires_mysql
 
 pa = pytest.importorskip("pyarrow")
+
+
+def test_sliced_arrow_integer_rows_bind_offsets_and_nulls() -> None:
+    source = pa.table({
+        "a": pa.array([99, 7, None, 8, 99], type=pa.int64()).slice(1, 3),
+        "b": pa.array([88, 88, None, 5, 6, 88], type=pa.int64()).slice(2, 3),
+    }).slice(0, 2)
+    assert _sqlaero._bind_sql("INSERT INTO t VALUES (%s,%s)", source, many=True) == [
+        b"\x03INSERT INTO t VALUES (7,NULL),(NULL,5)",
+    ]
+
+
+@requires_mysql
+@pytest.mark.parametrize("label", ["84", "97"])
+def test_callproc_keeps_arrow_null_distinct_from_literal_none(label: str) -> None:
+    procedure = "p5_arrow_" + uuid4().hex[:12]
+    source = pa.table({
+        "n": pa.array([99, 7], type=pa.int64()),
+        "out": pa.array([99, None], type=pa.int64()),
+    }).slice(1, 1)
+    with live(label) as connection, connection.cursor() as cursor:
+        cursor.execute(f"CREATE PROCEDURE {procedure}(IN n BIGINT, OUT result BIGINT) SET result=n+1")
+        try:
+            with pytest.raises(ValueError, match=r"args\[1\].*must be None"):
+                cursor.callproc(procedure, source, parameter_modes=("IN", "OUT"))
+            cursor.callproc(procedure, (7, None), parameter_modes=("IN", "OUT"))
+            while cursor.nextset():
+                pass
+            assert cursor.call_output_params == {1: 8}
+        finally:
+            cursor.execute(f"DROP PROCEDURE {procedure}")
 
 
 @pytest.mark.parametrize("kind", [pa.int8, pa.int16, pa.int32, pa.int64, pa.uint8, pa.uint16, pa.uint32, pa.uint64])

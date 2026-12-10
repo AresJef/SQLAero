@@ -7,9 +7,25 @@ import os
 import subprocess
 
 import pytest
-from sqlaero import _sqlaero
+from sqlaero import CustomEscape, _sqlaero
 from sqlaero._sqlaero import OperationalError, ProgrammingError
 from tools.mysql_fixture import mysql_command
+
+
+def test_scalar_batch_custom_escape_preserves_callback_identity_and_reentry() -> None:
+    first, second = object(), object()
+    calls: list[object] = []
+
+    def convert(value: object) -> str:
+        calls.append(value)
+        result = _sqlaero._bind_sql("SELECT %s", (11 if value is first else 29,))
+        return result[0].removeprefix(b"\x03SELECT ").decode("ascii")
+
+    rows = [CustomEscape(first, convert), CustomEscape(second, convert)]
+    assert _sqlaero._bind_sql("INSERT INTO t VALUES (%s)", rows, many=True) == [
+        b"\x03INSERT INTO t VALUES (11),(29)",
+    ]
+    assert calls == [first, second]
 
 
 @pytest.mark.parametrize("sql", [
