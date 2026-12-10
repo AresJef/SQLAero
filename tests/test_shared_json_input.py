@@ -672,13 +672,60 @@ def test_wrapper_is_a_text_value_through_both_protocols_and_four_cursors(
         assert cursor.fetchall() == expected_nulls
 
 
+def _sparse_two_key_dictionary(
+    first_before_gap: bool, first_value: object, last_key: str, last_value: object,
+) -> dict[str | int, object]:
+    import ctypes
+
+    source: dict[str | int, object] = {}
+    if first_before_gap:
+        source["7"] = first_value
+    for key in range(100_000):
+        source[key] = None
+    if not first_before_gap:
+        source["7"] = first_value
+    source[last_key] = last_value
+    for key in range(100_000):
+        del source[key]
+
+    # No other thread can mutate this unpublished dictionary during inspection.
+    next_key = ctypes.pythonapi.PyDict_Next
+    next_key.argtypes = [ctypes.py_object, ctypes.POINTER(ctypes.c_ssize_t),
+                         ctypes.c_void_p, ctypes.c_void_p]
+    next_key.restype = ctypes.c_int
+    positions: list[int] = []
+    position = ctypes.c_ssize_t()
+    while next_key(source, ctypes.byref(position), None, None):
+        positions.append(position.value)
+    assert positions == ([1, 100_002] if first_before_gap else [100_001, 100_002])
+    return source
+
+
+@pytest.mark.parametrize("first_before_gap", [False, True])
+def test_sparse_dictionary_first_value_fails_before_second_value(first_before_gap: bool) -> None:
+    from datetime import datetime, timedelta, tzinfo
+
+    calls: list[str] = []
+
+    class MustNotVisit(tzinfo):
+        def utcoffset(self, dt: datetime | None) -> timedelta:
+            calls.append("offset")
+            return timedelta(0)
+
+    tail = datetime(2024, 1, 1, tzinfo=MustNotVisit())
+    source = _sparse_two_key_dictionary(first_before_gap, object(), "tail", tail)
+    with pytest.raises(TypeError, match="unsupported JSON input") as caught:
+        json_dumps(source)
+    assert caught.value.__notes__ == ['while serializing JSON at data["7"]']
+    assert not calls
+
+
 @pytest.mark.parametrize("first_before_gap", [False, True])
 def test_sparse_dictionary_checks_collisions_against_emitted_keys(
     first_before_gap: bool,
 ) -> None:
     from datetime import datetime, timedelta, tzinfo
 
-    source: dict[str | int, object] = {}
     calls: list[str] = []
 
     class ReplacingZone(tzinfo):
@@ -689,15 +736,7 @@ def test_sparse_dictionary_checks_collisions_against_emitted_keys(
             return timedelta(0)
 
     stamp = datetime(2024, 1, 1, tzinfo=ReplacingZone())
-    if first_before_gap:
-        source["7"] = stamp
-    for key in range(100_000):
-        source[key] = None
-    if not first_before_gap:
-        source["7"] = stamp
-    source["later"] = 2
-    for key in range(100_000):
-        del source[key]
+    source = _sparse_two_key_dictionary(first_before_gap, stamp, "later", 2)
 
     assert len(source) == 2
     with pytest.raises(ValueError, match="keys collide after normalization at entry 1") as caught:

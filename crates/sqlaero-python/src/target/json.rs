@@ -192,39 +192,20 @@ impl<S: Utf8Sink> Serialize<'_, S> {
             let items = input::dict::visit_entries(
                 value,
                 self.budget,
-                keys::DictNames::new,
+                keys::Names::new,
                 |names, index, entry| {
                     let result = entry.and_then(
                         |DictEntry {
                              key,
                              value: current,
                              exact_str_key,
-                             position,
                          }| {
-                            if index == 0 && exact_str_key.is_some() {
-                                names.probe_prefix(value, position, key)?;
-                            }
-                            if let Some(text) = exact_str_key
-                                && let Some(emitted) = names.remember_exact(index, key)
-                            {
-                                if let Some(name) = input::dict::short_ascii_key(text)? {
-                                    self.object_value(index, name, current, path)?;
-                                    emitted.push(None);
-                                } else {
-                                    let name = keys::read_text(text, self.budget)?;
-                                    self.object_value(index, &name, current, path)?;
-                                    emitted.push(Some(name));
-                                }
-                                return Ok(());
-                            }
-                            let name = match exact_str_key {
-                                Some(text) => keys::read_text(text, self.budget)?,
-                                None => keys::read(key, self.types, self.budget)?,
-                            };
-                            if names.has_unique_key() {
-                                return self.object_value(index, &name, current, path);
-                            }
-                            let names = names.normalized(py, self.budget)?;
+                            let name = keys::EmittedKey::read(
+                                key,
+                                exact_str_key,
+                                self.types,
+                                self.budget,
+                            )?;
                             self.object_entry(names, index, name, current, path)
                         },
                     );
@@ -278,7 +259,13 @@ impl<S: Utf8Sink> Serialize<'_, S> {
                     let current = sequence.item(index, self.budget)?;
                     if let (Some(record), Some(names)) = (&record, &mut object_keys) {
                         let key = keys::read(&record.get(index)?, self.types, self.budget)?;
-                        self.object_entry(names, index, key, &current, path)
+                        self.object_entry(
+                            names,
+                            index,
+                            keys::EmittedKey::Owned(key),
+                            &current,
+                            path,
+                        )
                     } else {
                         self.value_at(&current, &entry)
                     }
@@ -308,24 +295,28 @@ impl<S: Utf8Sink> Serialize<'_, S> {
         Ok(())
     }
 
-    fn object_entry(
+    #[inline]
+    fn object_entry<'py>(
         &mut self,
-        names: &mut keys::Names,
+        names: &mut keys::Names<'py>,
         index: usize,
-        name: String,
+        key: keys::EmittedKey<'py>,
         source_value: &Bound<'_, PyAny>,
         path: &Path<'_>,
     ) -> PyResult<()> {
         let py = source_value.py();
-        let key_slot = names.slot(py, &name, self.budget)?;
-        if key_slot.contains(py, &name, self.budget)? {
+        let name = key.as_str()?;
+        let Some(key_slot) = names.slot(py, name, self.budget)? else {
+            return self.object_value(index, name, source_value, path);
+        };
+        if key_slot.contains(py, name, self.budget)? {
             return Err(errors::builtin_format::<PyValueError>(
                 py,
                 format_args!("JSON object keys collide after normalization at entry {index}"),
             ));
         }
-        self.object_value(index, &name, source_value, path)?;
-        key_slot.keep(py, name)
+        self.object_value(index, name, source_value, path)?;
+        key_slot.keep(py, key)
     }
 
     fn object_value(

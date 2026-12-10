@@ -21,25 +21,61 @@ use std::hash::{BuildHasher, Hasher};
 struct Text(String);
 
 const INLINE_NAMES: usize = 4;
-const EXACT_PREFIX_LIMIT: usize = 64;
-type InlineNames = SmallVec<[String; INLINE_NAMES]>;
-type EmittedNames = SmallVec<[Option<String>; INLINE_NAMES]>;
-type EqualHash = SmallVec<[String; 1]>;
+type InlineNames<'py> = SmallVec<[EmittedKey<'py>; INLINE_NAMES]>;
+type EqualHash<'py> = SmallVec<[EmittedKey<'py>; 1]>;
 
-/// Small objects keep normalized names in place. The indexed path retains
-/// one lookup per key for larger objects.
-pub(super) enum Names {
-    Inline(InlineNames),
-    Indexed(HashMap<u64, EqualHash>, RandomState),
+/// Hold the normalized spelling already emitted, even if a callback removes its key.
+pub(super) enum EmittedKey<'py> {
+    ShortAscii(Bound<'py, PyString>),
+    Owned(String),
 }
 
-pub(super) enum Slot<'a> {
-    Inline(&'a mut InlineNames),
-    Indexed(Entry<'a, u64, EqualHash>),
+impl<'py> EmittedKey<'py> {
+    #[inline]
+    pub(super) fn read(
+        key: &Bound<'py, PyAny>,
+        exact_str: Option<&Bound<'py, PyString>>,
+        types: &crate::input::ScalarTypes,
+        budget: Option<&dyn Checkpoint>,
+    ) -> PyResult<Self> {
+        if let Some(text) = exact_str {
+            if dict::short_ascii_key(text)?.is_some() {
+                return Ok(Self::ShortAscii(text.clone()));
+            }
+            return read_text(text, budget).map(Self::Owned);
+        }
+        read(key, types, budget).map(Self::Owned)
+    }
+
+    #[inline]
+    pub(super) fn as_str(&self) -> PyResult<&str> {
+        match self {
+            Self::ShortAscii(key) => dict::short_ascii_key(key)?.ok_or_else(|| {
+                errors::internal_state(key.py(), "retained ASCII key no longer qualifies")
+            }),
+            Self::Owned(name) => Ok(name),
+        }
+    }
 }
 
-impl Names {
+/// Check only the names already emitted in this traversal.
+pub(super) enum Names<'py> {
+    Unique,
+    Inline(InlineNames<'py>),
+    Indexed(HashMap<u64, EqualHash<'py>>, RandomState),
+}
+
+pub(super) enum Slot<'a, 'py> {
+    Inline(&'a mut InlineNames<'py>),
+    Indexed(Entry<'a, u64, EqualHash<'py>>),
+}
+
+impl<'py> Names<'py> {
+    #[inline]
     pub(super) fn new(length: usize) -> Self {
+        if length <= 1 {
+            return Self::Unique;
+        }
         if length <= INLINE_NAMES {
             return Self::Inline(SmallVec::new());
         }
@@ -48,56 +84,51 @@ impl Names {
         Self::Indexed(HashMap::with_hasher(seed.clone()), seed)
     }
 
+    #[inline]
     pub(super) fn slot(
         &mut self,
         py: Python<'_>,
         name: &str,
         budget: Option<&dyn Checkpoint>,
-    ) -> PyResult<Slot<'_>> {
+    ) -> PyResult<Option<Slot<'_, 'py>>> {
         match self {
-            Self::Inline(names) => Ok(Slot::Inline(names)),
+            Self::Unique => Ok(None),
+            Self::Inline(names) => Ok(Some(Slot::Inline(names))),
             Self::Indexed(names, seed) => {
                 let hash = hash(py, name, budget, seed)?;
                 names.try_reserve(1).map_err(|_| errors::memory_error(py))?;
-                Ok(Slot::Indexed(names.entry(hash)))
+                Ok(Some(Slot::Indexed(names.entry(hash))))
             }
         }
     }
 }
 
-impl Slot<'_> {
+impl<'py> Slot<'_, 'py> {
+    #[inline]
     pub(super) fn contains(
         &self,
         py: Python<'_>,
         key: &str,
         budget: Option<&dyn Checkpoint>,
     ) -> PyResult<bool> {
-        match self {
-            Self::Inline(names) => {
-                for name in names.iter() {
-                    if same(py, name, key, budget)? {
-                        return Ok(true);
-                    }
-                }
+        let candidates = match self {
+            Self::Inline(names) => names.as_slice(),
+            Self::Indexed(Entry::Occupied(bucket)) => bucket.get().as_slice(),
+            Self::Indexed(Entry::Vacant(_)) => return Ok(false),
+        };
+        for name in candidates {
+            if same(py, name.as_str()?, key, budget)? {
+                return Ok(true);
             }
-            Self::Indexed(Entry::Occupied(bucket)) => {
-                for name in bucket.get() {
-                    if same(py, name, key, budget)? {
-                        return Ok(true);
-                    }
-                }
-            }
-            Self::Indexed(Entry::Vacant(_)) => {}
         }
         Ok(false)
     }
 
-    pub(super) fn keep(self, py: Python<'_>, key: String) -> PyResult<()> {
+    #[inline]
+    pub(super) fn keep(self, py: Python<'_>, key: EmittedKey<'py>) -> PyResult<()> {
         match self {
             Self::Inline(names) => {
-                // The object traversal retains the selected length. Every
-                // earlier key occupies at most one inline slot.
-                debug_assert!(names.len() < INLINE_NAMES);
+                names.try_reserve(1).map_err(|_| errors::memory_error(py))?;
                 names.push(key);
             }
             Self::Indexed(bucket) => {
@@ -107,80 +138,6 @@ impl Slot<'_> {
             }
         }
         Ok(())
-    }
-}
-
-/// Retain actual emitted names in case the live dictionary changes its keys.
-pub(super) struct DictNames<'py> {
-    length: usize,
-    prefix: Option<SmallVec<[Bound<'py, PyAny>; INLINE_NAMES]>>,
-    emitted: EmittedNames,
-    names: Option<Names>,
-}
-
-impl<'py> DictNames<'py> {
-    pub(super) fn new(length: usize) -> Self {
-        Self {
-            length,
-            prefix: None,
-            emitted: SmallVec::new(),
-            names: None,
-        }
-    }
-
-    pub(super) fn probe_prefix(
-        &mut self,
-        source: &Bound<'py, PyAny>,
-        position: isize,
-        key: &Bound<'py, PyAny>,
-    ) -> PyResult<()> {
-        let prefix =
-            dict::exact_str_prefix(source, self.length, EXACT_PREFIX_LIMIT, position, key)?;
-        if let Some(keys) = &prefix {
-            self.emitted
-                .try_reserve(keys.len())
-                .map_err(|_| errors::memory_error(key.py()))?;
-        }
-        self.prefix = prefix;
-        Ok(())
-    }
-
-    pub(super) fn has_unique_key(&self) -> bool {
-        self.length == 1
-    }
-
-    pub(super) fn remember_exact(
-        &mut self,
-        index: usize,
-        key: &Bound<'_, PyAny>,
-    ) -> Option<&mut EmittedNames> {
-        let expected = self.prefix.as_ref()?.get(index)?;
-        // Probe reserved one name per verified position. Each is emitted at most once.
-        expected.is(key).then_some(&mut self.emitted)
-    }
-
-    pub(super) fn normalized(
-        &mut self,
-        py: Python<'_>,
-        budget: Option<&dyn Checkpoint>,
-    ) -> PyResult<&mut Names> {
-        let names = self.names.get_or_insert_with(|| Names::new(self.length));
-        if let Some(prefix) = self.prefix.take() {
-            // Backfill the names actually emitted, even if their keys have
-            // disappeared from the live dictionary. This loop is outside the
-            // lock and bounded even for empty names. Hashing checks long names
-            // in chunks.
-            crate::control::checkpoint(py, budget)?;
-            for (key, name) in prefix.into_iter().zip(std::mem::take(&mut self.emitted)) {
-                let name = match name {
-                    Some(name) => name,
-                    // The original exact short string is immutable and still owned.
-                    None => read_text(key.cast::<PyString>()?, budget)?,
-                };
-                names.slot(py, &name, budget)?.keep(py, name)?;
-            }
-        }
-        Ok(names)
     }
 }
 
@@ -242,10 +199,7 @@ impl Consumer for Text {
 }
 
 #[inline]
-pub(super) fn read_text(
-    source: &Bound<'_, PyString>,
-    budget: Option<&dyn Checkpoint>,
-) -> PyResult<String> {
+fn read_text(source: &Bound<'_, PyString>, budget: Option<&dyn Checkpoint>) -> PyResult<String> {
     let py = source.py();
     let mut output = Text::default();
     crate::input::unicode::write(source, &mut output, &(), budget, "utf-8", |error, _, _| {
