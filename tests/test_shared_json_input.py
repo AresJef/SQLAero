@@ -99,11 +99,12 @@ def test_json_chunk_keeps_nonfinite_error_at_the_provider_index() -> None:
 
 def test_json_arrow_dictionary_tokens_follow_each_chunk_labels() -> None:
     pa = pytest.importorskip("pyarrow")
-    first = pa.DictionaryArray.from_arrays([0, 1, 0, None], ["中\n", "first"])
-    second = pa.DictionaryArray.from_arrays([0, 0, 1], ["second", "first"])
-    assert json_dumps(pa.chunked_array([first, second])) == (
-        '["中\\n","first","中\\n",null,"second","second","first"]'.encode()
-    )
+    first = pa.DictionaryArray.from_arrays([0, 1, 0, None] * 8, ["中\n", "first"])
+    second = pa.DictionaryArray.from_arrays([0, 0, 1] * 8, ["second", "first"])
+    expected = ["中\n", "first", "中\n", None] * 8 + ["second", "second", "first"] * 8
+    assert json_dumps(pa.chunked_array([first, second])) == json.dumps(
+        expected, ensure_ascii=False, separators=(",", ":"),
+    ).encode()
 
 
 @pytest.mark.parametrize(("value", "expected"), [

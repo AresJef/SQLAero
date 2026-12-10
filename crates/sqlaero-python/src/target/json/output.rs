@@ -4,7 +4,6 @@
 //! being written. The existing source driver retains all original work checks.
 
 use crate::input::cell::{NativeFailure, TextIdentity};
-use smallvec::SmallVec;
 use sqlaero_core::bind::Context;
 use sqlaero_core::bind::value::{TextSink, ValueError};
 use sqlaero_core::json::{DirectKey, Error, Options, Writer};
@@ -32,7 +31,7 @@ pub(super) struct Output<
 > {
     writer: Writer,
     stream: Option<Stream<'a, D>>,
-    dictionaries: SmallVec<[(TextIdentity, DictionaryId); 2]>,
+    dictionaries: Vec<(TextIdentity, DictionaryId)>,
     pub(super) label: Option<(DictionaryId, usize)>,
 }
 
@@ -49,7 +48,7 @@ impl<'a, D: Consumer<Context = Context, Error = ValueError> + ?Sized> Output<'a,
         Self {
             writer: Writer::new(),
             stream: None,
-            dictionaries: SmallVec::new(),
+            dictionaries: Vec::new(),
             label: None,
         }
     }
@@ -58,7 +57,7 @@ impl<'a, D: Consumer<Context = Context, Error = ValueError> + ?Sized> Output<'a,
         Self {
             writer: Writer::new(),
             stream: Some(Stream { output, context }),
-            dictionaries: SmallVec::new(),
+            dictionaries: Vec::new(),
             label: None,
         }
     }
@@ -140,9 +139,6 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Consumer for O
     type Error = NativeFailure;
 
     fn write(&mut self, value: ScalarRef<'_>, context: &Options) -> Result<(), NativeFailure> {
-        if let (Some((dict, index)), ScalarRef::Text(text)) = (self.label.take(), value) {
-            return self.apply(|writer| writer.write_dict_text(dict, index, text, context));
-        }
         self.apply(|writer| writer.write(value, context))
     }
     fn write_dict_cached(
@@ -152,6 +148,15 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Consumer for O
         context: &Options,
     ) -> Result<bool, NativeFailure> {
         self.apply(|writer| writer.write_dict_cached(dict, index, context))
+    }
+    fn write_dict_text(
+        &mut self,
+        dict: DictionaryId,
+        index: usize,
+        text: &str,
+        context: &Options,
+    ) -> Result<(), NativeFailure> {
+        self.apply(|writer| writer.write_dict_text(dict, index, text, context))
     }
     fn integer_start(
         &mut self,
@@ -185,7 +190,6 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Consumer for O
         length: Option<usize>,
         context: &Options,
     ) -> Result<(), NativeFailure> {
-        self.label = None;
         self.apply(|writer| writer.text_start(length, context))
     }
     fn text_fragment(&mut self, text: &str, context: &Options) -> Result<(), NativeFailure> {

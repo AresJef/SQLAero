@@ -16,19 +16,17 @@ use input::{ScalarTypes, integer};
 use output::Output;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
+#[cfg(Py_GIL_DISABLED)]
+use pyo3::types::PyListMethods;
 #[cfg(not(Py_GIL_DISABLED))]
 use pyo3::types::{PyBool, PyBoolMethods};
-use pyo3::types::{PyBytes, PyFloat, PyFloatMethods};
-#[cfg(not(Py_GIL_DISABLED))]
-use pyo3::types::{PyInt, PyList};
+use pyo3::types::{PyBytes, PyFloat, PyFloatMethods, PyInt, PyList};
 use sqlaero_core::bind::Context;
 use sqlaero_core::bind::value::{TextSink, ValueError};
 use sqlaero_core::json::{Error, Options};
 use sqlaero_transcode::diagnostic::{Coordinate, Path};
 use sqlaero_transcode::number::FloatBuffer;
-use sqlaero_transcode::value::Consumer;
-#[cfg(not(Py_GIL_DISABLED))]
-use sqlaero_transcode::value::ScalarRef;
+use sqlaero_transcode::value::{Consumer, ScalarRef};
 
 fn failure(py: Python<'_>, error: impl Into<NativeFailure>) -> PyErr {
     error.into().python(py)
@@ -231,10 +229,9 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Serialize<'_, 
             let mut sequence = self.types.sequences.prepare(value, kind, self.budget)?;
             let length = sequence.len();
             let mut object_keys = record.as_ref().map(|_| keys::Names::new(length));
-            #[cfg(Py_GIL_DISABLED)]
-            let start = 0;
-            #[cfg(not(Py_GIL_DISABLED))]
-            let start = if let Sequence::List(list) = &sequence {
+            let start = if length > 1
+                && let Sequence::List(list) = &sequence
+            {
                 self.compact_list_prefix(list, length, path)?
             } else {
                 0
@@ -282,7 +279,6 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Serialize<'_, 
         Ok(())
     }
 
-    #[cfg(not(Py_GIL_DISABLED))]
     fn compact_list_prefix(
         &mut self,
         list: &Bound<'_, PyList>,
@@ -298,6 +294,7 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Serialize<'_, 
                 // SAFETY: the attached GIL build protects the checked live
                 // list slot. Only callback-free work happens before we finish
                 // reading an exact int or promote the item to an owned Bound.
+                #[cfg(not(Py_GIL_DISABLED))]
                 let item = unsafe {
                     let ptr = pyo3::ffi::PyList_GetItem(list.as_ptr(), index as isize);
                     if ptr.is_null() {
@@ -305,6 +302,12 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Serialize<'_, 
                     }
                     pyo3::Borrowed::from_ptr(py, ptr)
                 };
+                // The checked owning read keeps the live slot safe even if
+                // another thread replaces it after acquisition.
+                #[cfg(Py_GIL_DISABLED)]
+                let held = list.get_item(index)?;
+                #[cfg(Py_GIL_DISABLED)]
+                let item = held.as_borrowed();
                 if item.is_exact_instance_of::<PyInt>()
                     && let Some(Source::Native(ScalarRef::Signed(value))) = primitive::read(&item)?
                 {
@@ -313,7 +316,9 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Serialize<'_, 
                         .map_err(|error| failure(py, error))?;
                     return Ok(true);
                 }
-                self.value_at(&item.to_owned(), &path.child(Coordinate::Index(index)))?;
+                #[cfg(not(Py_GIL_DISABLED))]
+                let held = item.to_owned();
+                self.value_at(&held, &path.child(Coordinate::Index(index)))?;
                 Ok(false)
             })();
             match result {

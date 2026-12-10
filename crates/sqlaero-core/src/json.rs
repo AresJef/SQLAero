@@ -8,7 +8,6 @@ use sqlaero_transcode::number;
 use sqlaero_transcode::scan::{TextScan, scan_json_text};
 use sqlaero_transcode::structure::DictionaryId;
 use sqlaero_transcode::value::{ChunkRef, Consumer, ScalarRef};
-use std::collections::HashMap;
 use std::ops::Range;
 mod chunk;
 
@@ -97,13 +96,61 @@ pub struct Writer {
     root: bool,
     failed: bool,
     drained: bool,
-    dictionary: Option<Dictionary>,
+    dictionary: Dictionary,
 }
 
 #[derive(Default)]
 struct Dictionary {
-    entries: HashMap<(DictionaryId, usize), String>,
+    domains: Vec<(DictionaryId, Vec<Option<String>>)>,
     bytes: usize,
+}
+
+impl Dictionary {
+    fn get(&self, id: DictionaryId, index: usize) -> Option<&str> {
+        self.domains
+            .iter()
+            .find(|(domain, _)| *domain == id)?
+            .1
+            .get(index)?
+            .as_deref()
+    }
+
+    fn remember(&mut self, id: DictionaryId, index: usize, token: &str) {
+        const MAX_LABEL: usize = 256;
+        const MAX_INDEX: usize = 64;
+        const MAX_DOMAINS: usize = 8;
+        const MAX_BYTES: usize = 16 * 1024;
+        if index >= MAX_INDEX || token.len() > MAX_LABEL || token.len() > MAX_BYTES - self.bytes {
+            return;
+        }
+        let entries = match self.domains.iter().position(|(domain, _)| *domain == id) {
+            Some(position) => &mut self.domains[position].1,
+            None => {
+                if self.domains.len() == MAX_DOMAINS || self.domains.try_reserve(1).is_err() {
+                    return;
+                }
+                self.domains.push((id, Vec::new()));
+                let Some((_, entries)) = self.domains.last_mut() else {
+                    return;
+                };
+                entries
+            }
+        };
+        if index >= entries.len() {
+            if entries.try_reserve(index + 1 - entries.len()).is_err() {
+                return;
+            }
+            entries.resize_with(index + 1, || None);
+        }
+        if entries[index].is_none() {
+            let mut encoded = String::new();
+            if encoded.try_reserve_exact(token.len()).is_ok() {
+                encoded.push_str(token);
+                self.bytes += token.len();
+                entries[index] = Some(encoded);
+            }
+        }
+    }
 }
 
 impl Writer {
@@ -186,17 +233,26 @@ impl Writer {
     }
 
     fn value_delimiter(&mut self) -> Result<bool, Error> {
-        if self.fragment_open() {
+        let fragment_open = self.fragment_open();
+        Self::slot_delimiter(&mut self.frames, &mut self.root, fragment_open)
+    }
+
+    fn slot_delimiter(
+        frames: &mut [Frame],
+        root: &mut bool,
+        fragment_open: bool,
+    ) -> Result<bool, Error> {
+        if fragment_open {
             return Err(Error::State("a scalar fragment is still open"));
         }
-        match self.frames.last_mut() {
+        match frames.last_mut() {
             Some(Frame::Array { populated }) => {
                 return Ok(std::mem::replace(populated, true));
             }
             Some(Frame::Object { waiting, .. }) if *waiting => *waiting = false,
             Some(Frame::Object { .. }) => return Err(Error::State("object value has no key")),
-            None if self.root => return Err(Error::State("document already has a root")),
-            None => self.root = true,
+            None if *root => return Err(Error::State("document already has a root")),
+            None => *root = true,
         }
         Ok(false)
     }
@@ -212,6 +268,7 @@ impl Writer {
     /// integer formatting contract.
     /// # Errors
     /// Propagates the original writer state or reservation error.
+    #[inline]
     pub fn signed(&mut self, value: i64) -> Result<(), Error> {
         self.perform(|writer| writer.signed_value(value))
     }
@@ -222,19 +279,19 @@ impl Writer {
 
     fn token(&mut self, text: &str) -> Result<(), Error> {
         let comma = self.value_delimiter()?;
-        self.append_token(text, comma)
+        Self::append_token(&mut self.output, text, comma)
     }
 
-    fn append_token(&mut self, text: &str, comma: bool) -> Result<(), Error> {
+    fn append_token(output: &mut String, text: &str, comma: bool) -> Result<(), Error> {
         if !comma {
-            return self.append(text);
+            return Ok(buffer::append_text(output, text, usize::MAX)?);
         }
         // Reserve the comma and complete token together for populated arrays.
-        self.output
+        output
             .try_reserve(text.len() + 1)
             .map_err(CapacityError::Allocation)?;
-        self.output.push(',');
-        self.output.push_str(text);
+        output.push(',');
+        output.push_str(text);
         Ok(())
     }
 
@@ -666,7 +723,11 @@ impl Consumer for Writer {
                 ScalarRef::Float(value) => {
                     let comma = writer.value_delimiter()?;
                     let mut buffer = number::FloatBuffer::new();
-                    writer.append_token(Self::float_text(&mut buffer, value, options)?, comma)
+                    Self::append_token(
+                        &mut writer.output,
+                        Self::float_text(&mut buffer, value, options)?,
+                        comma,
+                    )
                 }
                 _ => Err(Error::Unsupported(
                     "a scalar family not connected to the JSON target yet",
@@ -687,15 +748,13 @@ impl Consumer for Writer {
         _: &Options,
     ) -> Result<bool, Error> {
         self.perform(|writer| {
-            let Some(cache) = writer.dictionary.take() else {
+            let Some(token) = writer.dictionary.get(dict, index) else {
                 return Ok(false);
             };
-            let result = cache
-                .entries
-                .get(&(dict, index))
-                .map_or(Ok(false), |token| writer.token(token).map(|()| true));
-            writer.dictionary = Some(cache);
-            result
+            let fragment_open = writer.text.is_some() || writer.integer.is_some();
+            let comma = Self::slot_delimiter(&mut writer.frames, &mut writer.root, fragment_open)?;
+            Self::append_token(&mut writer.output, token, comma)?;
+            Ok(true)
         })
     }
 
@@ -709,32 +768,10 @@ impl Consumer for Writer {
         self.perform(|writer| {
             let start = writer.output.len();
             writer.string_value(text)?;
-            // Cache small labels only. A fragmented/large text value is
-            // always handled by the original streaming text path.
-            const MAX_LABEL: usize = 256;
-            const MAX_ENTRIES: usize = 128;
-            const MAX_BYTES: usize = 16 * 1024;
             let token = &writer.output[start..];
-            let token = token.strip_prefix(',').unwrap_or(token);
-            if token.len() > MAX_LABEL {
-                return Ok(());
-            }
-            let cache = writer.dictionary.get_or_insert_with(Dictionary::default);
-            if cache.entries.len() < MAX_ENTRIES
-                && token.len() <= MAX_BYTES - cache.bytes
-                && !cache.entries.contains_key(&(dict, index))
-            {
-                // Optional reuse never introduces an allocation failure for
-                // a value that already fit in the output.
-                let mut encoded = String::new();
-                if encoded.try_reserve_exact(token.len()).is_ok()
-                    && cache.entries.try_reserve(1).is_ok()
-                {
-                    encoded.push_str(token);
-                    cache.entries.insert((dict, index), encoded);
-                    cache.bytes += token.len();
-                }
-            }
+            writer
+                .dictionary
+                .remember(dict, index, token.strip_prefix(',').unwrap_or(token));
             Ok(())
         })
     }

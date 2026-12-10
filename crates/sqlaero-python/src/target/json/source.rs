@@ -187,6 +187,14 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> ProviderSink
         Ok(())
     }
     fn native_scalar(&mut self, value: ScalarRef<'_>) -> Result<(), NativeFailure> {
+        if let ScalarRef::Text(text) = value
+            && let Some((dict, index)) = self.state.writer.label.take()
+        {
+            return self
+                .state
+                .writer
+                .write_dict_text(dict, index, text, &self.state.options);
+        }
         self.state.writer.write(value, &self.state.options)
     }
     fn signed(&mut self, py: Python<'_>, value: i64) -> PyResult<()> {
