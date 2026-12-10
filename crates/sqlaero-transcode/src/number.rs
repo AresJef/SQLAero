@@ -5,6 +5,22 @@ pub use itoa::Buffer as IntegerBuffer;
 /// Integer types admitted by the existing native formatter.
 pub use itoa::Integer;
 
+const DECIMAL_PAIRS: [[u8; 2]; 100] = {
+    let mut pairs = [[0; 2]; 100];
+    let mut value = 0;
+    while value < pairs.len() {
+        pairs[value] = [b'0' + (value / 10) as u8, b'0' + (value % 10) as u8];
+        value += 1;
+    }
+    pairs
+};
+
+/// The caller has established that the value fits in two decimal digits.
+#[inline]
+pub(crate) fn decimal_pair(value: u8) -> [u8; 2] {
+    DECIMAL_PAIRS[usize::from(value)]
+}
+
 /// One stack-owned shortest-roundtrip binary64 formatter.
 pub struct FloatBuffer(zmij::Buffer);
 

@@ -69,3 +69,59 @@ fn rejects_invalid_utf8_and_accepts_complete_utf8() {
     assert!(empty.push_padded_uint(0_u8, 0).is_err());
     assert_eq!(empty.as_str(), "");
 }
+
+#[test]
+fn every_single_byte_preserves_capacity_and_utf8_error_order() {
+    for byte in 0..=u8::MAX {
+        let mut full = StackBuf::<1>::new();
+        full.push_byte(b'x').unwrap();
+        assert!(matches!(full.push_byte(byte), Err(StackError::Capacity(_))));
+        assert_eq!(full.as_bytes(), b"x");
+
+        let mut empty = StackBuf::<1>::new();
+        match std::str::from_utf8(&[byte]) {
+            Ok(_) => {
+                empty.push_byte(byte).unwrap();
+                assert_eq!(empty.as_bytes(), &[byte]);
+            }
+            Err(expected) => {
+                assert!(
+                    matches!(empty.push_byte(byte), Err(StackError::InvalidUtf8(error)) if error == expected)
+                );
+                assert!(empty.as_bytes().is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn mixed_width_appends_initialize_only_the_published_prefix() {
+    for width in [0, 1, 2, 4, 6, 7, 9, 24] {
+        for value in [
+            0_u128,
+            9,
+            10,
+            99,
+            100,
+            9999,
+            10_000,
+            999_999,
+            1_000_000,
+            u128::MAX,
+        ] {
+            let mut buf = StackBuf::<42>::new();
+            buf.push_str("水").unwrap();
+            buf.push_padded_uint(value, width).unwrap();
+            buf.push_str("").unwrap();
+            assert!(matches!(
+                buf.push_padded_uint(-1_i128, usize::MAX),
+                Err(StackError::NegativeInteger)
+            ));
+            assert!(matches!(
+                buf.push_padded_uint(0_u128, usize::MAX),
+                Err(StackError::Capacity(_))
+            ));
+            assert_eq!(buf.as_str(), format!("水{value:0width$}"));
+        }
+    }
+}

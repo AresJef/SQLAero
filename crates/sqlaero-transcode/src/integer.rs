@@ -129,13 +129,22 @@ impl<'a> Digits<'a> {
         };
         let width = usize::from(self.width);
         let bytes = &self.bytes[index * width..(index + 1) * width];
-        let mut word = [0; 8];
-        let value = if self.little_endian {
-            word[..width].copy_from_slice(bytes);
-            u64::from_le_bytes(word)
+        let value = if let Ok(word) = <[u8; 4]>::try_from(bytes) {
+            // The usual 30-bit source uses four bytes per digit.
+            u64::from(if self.little_endian {
+                u32::from_le_bytes(word)
+            } else {
+                u32::from_be_bytes(word)
+            })
         } else {
-            word[8 - width..].copy_from_slice(bytes);
-            u64::from_be_bytes(word)
+            let mut word = [0; 8];
+            if self.little_endian {
+                word[..width].copy_from_slice(bytes);
+                u64::from_le_bytes(word)
+            } else {
+                word[8 - width..].copy_from_slice(bytes);
+                u64::from_be_bytes(word)
+            }
         };
         if value >> self.bits != 0 {
             return Err(Error::Representation);
@@ -146,11 +155,18 @@ impl<'a> Digits<'a> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
+    ReadSmall,
+    MultiplySmall,
     Copy,
     Divide,
     Trim,
     Done,
 }
+
+const DECIMAL_RADIX: u64 = 1_000_000_000;
+// Through 256 bits, accumulating directly into decimal groups avoids a
+// second allocation and fits the full MySQL exact integer digit domain.
+const SMALL_MAGNITUDE_BITS: usize = 256;
 
 /// One private integer conversion, never a tree or a collection of source rows.
 /// Decimal groups are exact, least-significant-first, in base 1,000,000,000.
@@ -169,8 +185,6 @@ impl<'a> DecimalDigits<'a> {
     /// # Errors
     /// Propagates the actual working-storage allocation failure.
     pub fn new(source: Digits<'a>) -> Result<Self, Error> {
-        let mut words = Vec::new();
-        words.try_reserve_exact(source.len())?;
         // Each decimal group holds more than 29 binary bits. Reserve a
         // checked upper bound once, without scanning the source or growing
         // this buffer during the bounded division steps. Zero needs one group.
@@ -178,6 +192,11 @@ impl<'a> DecimalDigits<'a> {
             .len()
             .checked_mul(usize::from(source.bits))
             .ok_or(Error::Representation)?;
+        let small = bits <= SMALL_MAGNITUDE_BITS;
+        let mut words = Vec::new();
+        if !small {
+            words.try_reserve_exact(source.len())?;
+        }
         let mut groups = Vec::new();
         groups.try_reserve_exact(bits.div_ceil(29).max(1))?;
         Ok(Self {
@@ -185,9 +204,9 @@ impl<'a> DecimalDigits<'a> {
             words,
             groups,
             active: 0,
-            cursor: 0,
+            cursor: if small { source.len() } else { 0 },
             carry: 0,
-            phase: Phase::Copy,
+            phase: if small { Phase::ReadSmall } else { Phase::Copy },
         })
     }
 
@@ -199,6 +218,47 @@ impl<'a> DecimalDigits<'a> {
     pub fn step(&mut self, mut work: usize) -> Result<bool, Error> {
         while work != 0 && self.phase != Phase::Done {
             match self.phase {
+                Phase::ReadSmall => {
+                    if self.cursor == 0 {
+                        if self.groups.is_empty() {
+                            self.groups.push(0);
+                        }
+                        self.phase = Phase::Done;
+                    } else {
+                        self.carry = u64::from(self.source.word(self.cursor - 1)?);
+                        self.cursor -= 1;
+                        self.active = 0;
+                        self.phase = Phase::MultiplySmall;
+                        work -= 1;
+                    }
+                }
+                Phase::MultiplySmall => {
+                    // Horner accumulation: multiply the existing decimal
+                    // magnitude by the source radix and add the new digit.
+                    // Pause between groups if this call exhausts its work.
+                    let groups = &mut self.groups[self.active..];
+                    let count = work.min(groups.len());
+                    for group in &mut groups[..count] {
+                        // group < 1e9 and carry < 2^bits with bits <= 32.
+                        let value = (u64::from(*group) << self.source.bits) + self.carry;
+                        *group = (value % DECIMAL_RADIX) as u32;
+                        self.carry = value / DECIMAL_RADIX;
+                    }
+                    self.active += count;
+                    work -= count;
+                    if self.active == self.groups.len() {
+                        // A radix up to 2^32 can leave up to two groups.
+                        // Charge each appended group to the work allowance.
+                        if self.carry == 0 {
+                            self.phase = Phase::ReadSmall;
+                        } else if work != 0 {
+                            self.groups.push((self.carry % DECIMAL_RADIX) as u32);
+                            self.active += 1;
+                            self.carry /= DECIMAL_RADIX;
+                            work -= 1;
+                        }
+                    }
+                }
                 Phase::Copy => {
                     if self.words.len() == self.source.len() {
                         self.active = self.words.len();
@@ -218,8 +278,8 @@ impl<'a> DecimalDigits<'a> {
                         // carry < 1e9 and bits <= 32, so this fits in u64.
                         let value =
                             (self.carry << self.source.bits) | u64::from(self.words[self.cursor]);
-                        self.words[self.cursor] = (value / 1_000_000_000) as u32;
-                        self.carry = value % 1_000_000_000;
+                        self.words[self.cursor] = (value / DECIMAL_RADIX) as u32;
+                        self.carry = value % DECIMAL_RADIX;
                         work -= 1;
                     }
                 }
@@ -384,7 +444,8 @@ mod tests {
             (31, 4),
             (32, 4),
         ] {
-            for count in [0, 1, 8, 29, 30, 31, 100] {
+            let threshold = SMALL_MAGNITUDE_BITS / usize::from(bits);
+            for count in [0, 1, 8, 29, 30, 31, 100, threshold, threshold + 1] {
                 let expected = if count == 0 {
                     "0".to_owned()
                 } else {
@@ -407,6 +468,63 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn sixty_four_digit_value_and_group_carries_need_no_word_workspace() {
+        use num_bigint::BigUint;
+
+        let magnitude = BigUint::from(10_u8).pow(64) - 1_u8;
+        let mask = (BigUint::from(1_u8) << 30_usize) - 1_u8;
+        let mut bytes = Vec::new();
+        let mut remaining = magnitude.clone();
+        while remaining != BigUint::ZERO {
+            let word = (&remaining & &mask).to_u32_digits()[0];
+            bytes.extend_from_slice(&word.to_le_bytes());
+            remaining >>= 30_usize;
+        }
+        let source = Digits::new(&bytes, 30, 4, true, true).unwrap();
+        for budget in [1, 2, 3, 7, 4096] {
+            let mut digits = DecimalDigits::new(source).unwrap();
+            while !digits.step(budget).unwrap() {
+                assert!(digits.groups().is_none());
+            }
+            assert_eq!(digits.words.capacity(), 0);
+            assert_eq!(
+                digits.into_groups().unwrap(),
+                [
+                    999_999_999,
+                    999_999_999,
+                    999_999_999,
+                    999_999_999,
+                    999_999_999,
+                    999_999_999,
+                    999_999_999,
+                    9
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn million_decimal_digit_source_returns_during_copy_and_reduction() {
+        // The high set bit gives 1,000,001 decimal digits. Inspect the
+        // budget boundaries without running a complete quadratic conversion.
+        let mut bytes = vec![0; 415_242];
+        bytes[415_241] = 0x80;
+        let source = Digits::new(&bytes, 8, 1, true, true).unwrap();
+        let mut digits = DecimalDigits::new(source).unwrap();
+        assert!(!digits.step(0).unwrap());
+        assert!(!digits.step(1).unwrap());
+        assert_eq!(digits.words.len(), 1);
+        assert!(!digits.step(source.len() - 1).unwrap());
+        assert_eq!(digits.words.len(), source.len());
+        assert!(!digits.step(17).unwrap());
+        assert_eq!(digits.cursor, source.len() - 17);
+        assert!(!digits.step(source.len() - 17).unwrap());
+        assert_eq!(digits.cursor, 0);
+        assert!(digits.groups().is_none());
+        assert!(digits.into_groups().is_none());
     }
 
     #[test]

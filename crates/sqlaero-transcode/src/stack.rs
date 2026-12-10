@@ -2,6 +2,7 @@
 
 use crate::buffer::CapacityError;
 use crate::number::{Integer, IntegerBuffer};
+use std::mem::MaybeUninit;
 use std::str::{self, Utf8Error};
 
 /// Failure to append a complete piece of text to a fixed-capacity buffer.
@@ -21,7 +22,7 @@ pub enum StackError {
 /// An allocation-free UTF-8 formatting buffer with capacity `N` bytes.
 /// Every failed append preserves the written prefix.
 pub struct StackBuf<const N: usize> {
-    bytes: [u8; N],
+    bytes: [MaybeUninit<u8>; N],
     len: usize,
 }
 
@@ -35,7 +36,7 @@ impl<const N: usize> StackBuf<N> {
     /// Create an empty buffer with a fixed byte capacity.
     pub const fn new() -> Self {
         Self {
-            bytes: [0; N],
+            bytes: [MaybeUninit::uninit(); N],
             len: 0,
         }
     }
@@ -52,7 +53,10 @@ impl<const N: usize> StackBuf<N> {
 
     /// Borrow only the written prefix as bytes.
     pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes[..self.len]
+        // SAFETY: Each append initializes its full destination before
+        // increasing len. Failed appends leave len intact, and the backing
+        // array remains borrowed for the lifetime of the returned slice.
+        unsafe { self.bytes[..self.len].assume_init_ref() }
     }
 
     /// Borrow the written prefix as UTF-8 text.
@@ -67,7 +71,13 @@ impl<const N: usize> StackBuf<N> {
     /// # Errors
     /// Returns an error if the byte is not ASCII or there is no room.
     pub fn push_byte(&mut self, byte: u8) -> Result<(), StackError> {
-        self.push_bytes(&[byte])
+        let end = self.end(1)?;
+        if !byte.is_ascii() {
+            return self.push_bytes(&[byte]);
+        }
+        self.bytes[self.len].write(byte);
+        self.len = end;
+        Ok(())
     }
 
     /// Append bytes that form a complete UTF-8 string.
@@ -107,8 +117,14 @@ impl<const N: usize> StackBuf<N> {
         }
         let end = self.end(min_width.max(digits.len()))?;
         let digit_start = end - digits.len();
-        self.bytes[self.len..digit_start].fill(b'0');
-        self.bytes[digit_start..end].copy_from_slice(digits);
+        let padding = &mut self.bytes[self.len..digit_start];
+        // Small zero prefixes need only a copy from constant storage.
+        if let Some(zeros) = b"000000".get(..padding.len()) {
+            padding.write_copy_of_slice(zeros);
+        } else {
+            padding.fill(MaybeUninit::new(b'0'));
+        }
+        self.bytes[digit_start..end].write_copy_of_slice(digits);
         self.len = end;
         Ok(())
     }
@@ -124,7 +140,7 @@ impl<const N: usize> StackBuf<N> {
     }
 
     fn append(&mut self, text: &str, end: usize) {
-        self.bytes[self.len..end].copy_from_slice(text.as_bytes());
+        self.bytes[self.len..end].write_copy_of_slice(text.as_bytes());
         self.len = end;
     }
 }
