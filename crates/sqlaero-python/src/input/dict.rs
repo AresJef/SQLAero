@@ -2,8 +2,10 @@
 
 use super::control::{Checkpoint, callback};
 use super::sequence::{Forward, Kind};
+use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString, PyTuple};
+use std::ptr;
 
 /// Storage facts observed before any entry is read.
 pub(crate) struct DictFacts {
@@ -21,7 +23,6 @@ pub(crate) struct DictEntry<'py> {
 /// Interpreter-owned descriptors bypass dictionary subclass overrides.
 pub(crate) struct DictTypes {
     values: Py<PyAny>,
-    items: Py<PyAny>,
 }
 
 impl DictTypes {
@@ -30,7 +31,6 @@ impl DictTypes {
         let dict = py.get_type::<PyDict>();
         Ok(Self {
             values: dict.getattr(c"values")?.unbind(),
-            items: dict.getattr(c"items")?.unbind(),
         })
     }
 
@@ -47,56 +47,132 @@ impl DictTypes {
             Ok(Forward::new(source, length, view.try_iter()?))
         })
     }
+}
 
-    /// Visit dictionary entries with their original keys and values.
-    pub(crate) fn visit_entries<'py, T>(
-        &self,
+unsafe extern "C" {
+    fn sqlaero_dict_next(
+        dict: *mut ffi::PyObject,
+        length: isize,
+        position: *mut isize,
+        key: *mut *mut ffi::PyObject,
+        value: *mut *mut ffi::PyObject,
+    ) -> std::ffi::c_int;
+}
+
+/// Live canonical storage cursor. The previous entry stays owned across the
+/// next acquisition and the last entry stays owned through container closure.
+pub(crate) struct Direct<'py> {
+    source: Bound<'py, PyDict>,
+    pub(crate) length: usize,
+    position: isize,
+    key: Option<Bound<'py, PyAny>>,
+    value: Option<Bound<'py, PyAny>>,
+}
+
+impl<'py> Direct<'py> {
+    pub(crate) fn prepare(
         source: &Bound<'py, PyAny>,
         budget: Option<&dyn Checkpoint>,
-        begin: impl FnOnce(DictFacts) -> T,
-        mut visit: impl FnMut(&mut T, usize, PyResult<DictEntry<'py>>) -> PyResult<()>,
-    ) -> PyResult<Option<Forward<'py>>> {
-        let py = source.py();
-        let dict = source.cast::<PyDict>()?;
-        let (facts, iterator) = callback(py, budget, || {
-            let facts = DictFacts {
-                len: dict.len(),
-                exact_dict: source.is_exact_instance_of::<PyDict>(),
-            };
-            let iterator = if facts.len == 0 {
-                None
-            } else {
-                let items = self.items.bind(py).call1((source,))?;
-                Some(items.try_iter()?)
-            };
-            Ok((facts, iterator))
-        })?;
-        let length = facts.len;
-        let mut state = begin(facts);
-        let Some(iterator) = iterator else {
-            return Ok(None);
-        };
-        let mut forward = Forward::new(source, length, iterator);
-        for index in 0..length {
-            let entry = (|| {
-                if index.is_multiple_of(256) {
-                    super::checkpoint(py, budget)?;
-                }
-                let pair = forward.next(budget)?.cast::<PyTuple>()?;
-                let key = pair.get_item(0)?;
-                Ok(DictEntry {
-                    exact_str_key: key.is_exact_instance_of::<PyString>(),
-                    key,
-                    value: pair.get_item(1)?,
-                })
-            })();
-            visit(&mut state, index, entry)?;
-        }
-        if let Err(error) = forward.check_length() {
-            visit(&mut state, length, Err(error))?;
-        }
-        Ok(Some(forward))
+    ) -> PyResult<Self> {
+        callback(source.py(), budget, || {
+            let source = source.cast::<PyDict>()?.clone();
+            Ok(Self {
+                length: source.len(),
+                source,
+                position: 0,
+                key: None,
+                value: None,
+            })
+        })
     }
+
+    #[inline]
+    fn next(&mut self, budget: Option<&dyn Checkpoint>) -> PyResult<()> {
+        let py = self.source.py();
+        callback(py, budget, || {
+            let mut key = ptr::null_mut();
+            let mut value = ptr::null_mut();
+            // SAFETY: the actual dict stays owned. The shim verifies the size
+            // and returns new references before leaving its critical section.
+            let status = unsafe {
+                sqlaero_dict_next(
+                    self.source.as_ptr(),
+                    self.length as isize,
+                    &mut self.position,
+                    &mut key,
+                    &mut value,
+                )
+            };
+            if status < 0 {
+                return Err(crate::errors::builtin_message::<
+                    pyo3::exceptions::PyRuntimeError,
+                >(
+                    py, "dictionary changed size during iteration"
+                ));
+            }
+            if status == 0 {
+                return Err(super::sequence::changed_length(py));
+            }
+            // SAFETY: success transfers both new references. Old refs drop
+            // only after both have been acquired and the lock is released.
+            unsafe {
+                self.key = Some(Bound::from_owned_ptr(py, key));
+                self.value = Some(Bound::from_owned_ptr(py, value));
+            }
+            Ok(())
+        })
+    }
+
+    fn check_length(&self) -> PyResult<()> {
+        if self.source.len() != self.length {
+            return Err(super::sequence::changed_length(self.source.py()));
+        }
+        Ok(())
+    }
+}
+
+/// Visit entries in insertion order, with no view or item tuple.
+pub(crate) fn visit_entries<'py, T>(
+    source: &Bound<'py, PyAny>,
+    budget: Option<&dyn Checkpoint>,
+    begin: impl FnOnce(DictFacts) -> T,
+    mut visit: impl FnMut(&mut T, usize, PyResult<DictEntry<'py>>) -> PyResult<()>,
+) -> PyResult<Direct<'py>> {
+    let mut direct = Direct::prepare(source, budget)?;
+    let length = direct.length;
+    let mut state = begin(DictFacts {
+        len: length,
+        exact_dict: source.is_exact_instance_of::<PyDict>(),
+    });
+    let py = source.py();
+    for index in 0..length {
+        let entry = (|| {
+            if index.is_multiple_of(256) {
+                super::checkpoint(py, budget)?;
+            }
+            direct.next(budget)?;
+            let key = direct
+                .key
+                .as_ref()
+                .ok_or_else(|| super::sequence::changed_length(py))?;
+            let value = direct
+                .value
+                .as_ref()
+                .ok_or_else(|| super::sequence::changed_length(py))?;
+            Ok(DictEntry {
+                exact_str_key: key.is_exact_instance_of::<PyString>(),
+                key: key.clone(),
+                value: value.clone(),
+            })
+        })();
+        visit(&mut state, index, entry)?;
+    }
+    if length != 0
+        && let Err(error) = direct.check_length()
+    {
+        visit(&mut state, length, Err(error))?;
+    }
+    Ok(direct)
 }
 
 /// Visit only positional values of a prepared dictionary or canonical view.

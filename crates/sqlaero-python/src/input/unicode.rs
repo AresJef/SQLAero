@@ -15,6 +15,16 @@ use sqlaero_transcode::value::{Consumer, ScalarRef};
 
 const CHARACTERS: usize = WORK_BYTES / 4;
 
+unsafe extern "C" {
+    fn sqlaero_unicode_window(
+        source: *mut pyo3::ffi::PyObject,
+        limit: isize,
+        data: *mut *const std::ffi::c_char,
+        checkpoint_length: *mut isize,
+    ) -> isize;
+    fn sqlaero_unicode_is_ascii(source: *mut pyo3::ffi::PyObject) -> std::ffi::c_int;
+}
+
 pub(crate) const SHORT_UCS4_BYTES: usize = 64;
 
 /// Locate the last occupied code point in a short, fixed-width source while
@@ -351,27 +361,77 @@ pub(crate) fn write<C: Consumer + ?Sized>(
     encoding_label: &str,
     mut failure: impl FnMut(C::Error, usize, &str) -> PyErr,
 ) -> PyResult<()> {
-    read_text(source, budget, encoding_label, false, |part| {
-        let result = match part {
-            TextPart::Whole(text) => target
-                .write(ScalarRef::Text(text), context)
-                .map_err(|error| failure(error, 0, text)),
-            TextPart::Start => target
-                .text_start(None, context)
-                .map_err(|error| failure(error, 0, "")),
-            TextPart::Fragment(position, text) => target
-                .text_fragment(text, context)
-                .map_err(|error| failure(error, position, text)),
-            TextPart::End(position) => target
-                .text_end(context)
-                .map_err(|error| failure(error, position, "")),
+    let mut data = std::ptr::null();
+    let mut checkpoint_length = 0;
+    // SAFETY: source owns an immutable canonical str. The shim borrows
+    // canonical ASCII bytes or CPython's UTF-8 representation for this
+    // owner's lifetime. Non-ASCII input requiring a checkpoint defers
+    // conversion to the caller.
+    let length = unsafe {
+        sqlaero_unicode_window(
+            source.as_ptr(),
+            CHARACTERS as isize,
+            &mut data,
+            &mut checkpoint_length,
+        )
+    };
+    if length >= 0 {
+        if checkpoint_length != 0 {
+            super::control::bytes(
+                source.py(),
+                budget,
+                (checkpoint_length as usize).saturating_mul(4),
+            )?;
+        }
+        let text = if data.is_null() {
+            source
+                .to_str()
+                .map_err(|error| window_error(source, encoding_label, error))?
+        } else {
+            // SAFETY: a nonnull data pointer identifies valid UTF-8 bytes
+            // borrowed from source, with the exact initialized byte length.
+            unsafe {
+                std::str::from_utf8_unchecked(std::slice::from_raw_parts(
+                    data.cast(),
+                    length as usize,
+                ))
+            }
         };
-        result.map_err(TextFailure::Python)
-    })
+        return target
+            .write(ScalarRef::Text(text), context)
+            .map_err(|error| failure(error, 0, text));
+    }
+    if length == -2 {
+        return Err(window_error(
+            source,
+            encoding_label,
+            PyErr::fetch(source.py()),
+        ));
+    }
+    read_long_text(
+        source,
+        base_storage(source)?,
+        budget,
+        encoding_label,
+        false,
+        |part| {
+            let result = match part {
+                TextPart::Start => target
+                    .text_start(None, context)
+                    .map_err(|error| failure(error, 0, "")),
+                TextPart::Fragment(position, text) => target
+                    .text_fragment(text, context)
+                    .map_err(|error| failure(error, position, text)),
+                TextPart::End(position) => target
+                    .text_end(context)
+                    .map_err(|error| failure(error, position, "")),
+            };
+            result.map_err(TextFailure::Python)
+        },
+    )
 }
 
 enum TextPart<'a> {
-    Whole(&'a str),
     Start,
     Fragment(usize, &'a str),
     End(usize),
@@ -384,72 +444,41 @@ enum TextFailure {
     Codec { position: usize, error: CodecError },
 }
 
-fn read_text(
-    source: &Bound<'_, PyString>,
-    budget: Option<&dyn Checkpoint>,
-    encoding_label: &str,
-    report_surrogate_run: bool,
-    mut consume: impl FnMut(TextPart<'_>) -> Result<(), TextFailure>,
-) -> PyResult<()> {
-    let py = source.py();
-    let python_error = |failure| match failure {
-        TextFailure::Python(error) => error,
-        TextFailure::Codec { position, error } => {
-            codec_failure(source, encoding_label, error, position)
+impl TextFailure {
+    fn into_python(self, source: &Bound<'_, PyString>, encoding: &str) -> PyErr {
+        match self {
+            Self::Python(error) => error,
+            Self::Codec { position, error } => codec_failure(source, encoding, error, position),
         }
-    };
+    }
+}
+
+fn base_storage<'a>(source: &'a Bound<'_, PyString>) -> PyResult<PyStringData<'a>> {
     // SAFETY: this is an owned true str or subclass; its canonical codepoint
     // storage is immutable and remains owned for every borrowed slice and
     // signal checkpoint. Supported CPython >=3.12 needs no legacy readiness
     // conversion. PyO3 handles each pinned ABI's layout; all eight supported
     // targets are little-endian x86_64/aarch64 and must be covered by CI. No raw
     // view is detached, stored globally or retained by the native consumer.
-    let data = unsafe { source.data()? };
-    // A bounded short conversion may reuse CPython's immutable UTF-8 cache.
-    // The caller checks aggregate work at its traversal/root boundary; adding
-    // two signal/deadline calls to every tiny leaf would duplicate that work.
-    // Long *first* conversions never pass through to_str before checkpointing.
-    let length = match data {
-        PyStringData::Ucs1(values) => values.len(),
-        PyStringData::Ucs2(values) => values.len(),
-        PyStringData::Ucs4(values) => values.len(),
-    };
-    if length <= CHARACTERS {
-        super::control::bytes(py, budget, length.saturating_mul(4))?;
-        let text = match &data {
-            PyStringData::Ucs1(values) if length <= 16 && values.is_ascii() => {
-                // SAFETY: each codepoint is ASCII, hence exactly the UTF-8
-                // byte already retained by the immutable str owner.
-                unsafe { std::str::from_utf8_unchecked(values) }
-            }
-            _ if report_surrogate_run => borrow_utf8(source, encoding_label)?,
-            _ => source.to_str().map_err(|original| {
-                if !original.is_instance_of::<PyUnicodeEncodeError>(py) {
-                    return original;
-                }
-                let invalid = match data {
-                    PyStringData::Ucs1(_) => None,
-                    PyStringData::Ucs2(values) => values
-                        .iter()
-                        .position(|value| (0xD800..=0xDFFF).contains(value)),
-                    PyStringData::Ucs4(values) => values
-                        .iter()
-                        .position(|value| (0xD800..=0xDFFF).contains(value)),
-                };
-                invalid.map_or(original, |index| {
-                    encode_error(
-                        source,
-                        encoding_label,
-                        index,
-                        index + 1,
-                        "surrogates are not valid input characters",
-                    )
-                })
-            })?,
-        };
-        return consume(TextPart::Whole(text)).map_err(python_error);
-    }
+    unsafe { source.data() }
+}
 
+fn is_ascii(source: &Bound<'_, PyString>) -> bool {
+    // SAFETY: source is a live str and its canonical ASCII flag is immutable.
+    unsafe { sqlaero_unicode_is_ascii(source.as_ptr()) != 0 }
+}
+
+#[inline(never)]
+fn read_long_text(
+    source: &Bound<'_, PyString>,
+    data: PyStringData<'_>,
+    budget: Option<&dyn Checkpoint>,
+    encoding_label: &str,
+    report_surrogate_run: bool,
+    mut consume: impl FnMut(TextPart<'_>) -> Result<(), TextFailure>,
+) -> PyResult<()> {
+    let py = source.py();
+    let python_error = |failure: TextFailure| failure.into_python(source, encoding_label);
     super::checkpoint(py, budget)?;
     consume(TextPart::Start).map_err(python_error)?;
     let mut buffer = String::new();
@@ -493,11 +522,12 @@ fn read_text(
     }
     match data {
         PyStringData::Ucs1(values) => {
+            let ascii = is_ascii(source);
             for values in values.chunks(CHARACTERS) {
                 super::checkpoint(py, budget)?;
-                let text = if values.is_ascii() {
+                let text = if ascii || values.is_ascii() {
                     // SAFETY: this bounded immutable source chunk passed
-                    // is_ascii; its owned string remains live across the call.
+                    // the header flag or is_ascii. Its owner stays live.
                     unsafe { std::str::from_utf8_unchecked(values) }
                 } else {
                     utf8::latin1(values, &mut buffer).map_err(|_| errors::memory_error(py))?;
@@ -513,6 +543,45 @@ fn read_text(
     super::checkpoint(py, budget)?;
     consume(TextPart::End(position)).map_err(python_error)?;
     super::checkpoint(py, budget)
+}
+
+#[cold]
+fn window_error(source: &Bound<'_, PyString>, encoding_label: &str, error: PyErr) -> PyErr {
+    if !error.is_instance_of::<PyUnicodeEncodeError>(source.py()) {
+        return error;
+    }
+    // SAFETY: source still owns the immutable canonical storage used to
+    // locate the first surrogate in codepoint coordinates.
+    match unsafe { source.data() } {
+        Ok(storage) => invalid_scalar(source, &storage, encoding_label, error),
+        Err(_) => error,
+    }
+}
+
+#[cold]
+fn invalid_scalar(
+    source: &Bound<'_, PyString>,
+    data: &PyStringData<'_>,
+    encoding_label: &str,
+    original: PyErr,
+) -> PyErr {
+    if !original.is_instance_of::<PyUnicodeEncodeError>(source.py()) {
+        return original;
+    }
+    let invalid = match data {
+        PyStringData::Ucs1(_) => None,
+        PyStringData::Ucs2(values) => values.iter().position(|&value| is_surrogate(value)),
+        PyStringData::Ucs4(values) => values.iter().position(|&value| is_surrogate(value)),
+    };
+    invalid.map_or(original, |index| {
+        encode_error(
+            source,
+            encoding_label,
+            index,
+            index + 1,
+            "surrogates are not valid input characters",
+        )
+    })
 }
 
 // With a failed codec, only source validity can affect the error. Scan the
@@ -600,9 +669,26 @@ pub(crate) fn sql(
                 error,
             })
     };
-    read_text(source, Some(budget), encoding, true, |part| {
+    let data = base_storage(source)?;
+    let length = match data {
+        PyStringData::Ucs1(values) => values.len(),
+        PyStringData::Ucs2(values) => values.len(),
+        PyStringData::Ucs4(values) => values.len(),
+    };
+    if length <= CHARACTERS {
+        super::control::bytes(py, Some(budget), length.saturating_mul(4))?;
+        let text = match data {
+            PyStringData::Ucs1(values) if is_ascii(source) => {
+                // SAFETY: the ASCII flag proves these immutable codepoints
+                // are already the exact UTF-8 byte sequence.
+                unsafe { std::str::from_utf8_unchecked(values) }
+            }
+            _ => borrow_utf8(source, encoding)?,
+        };
+        return encode(text, 0).map_err(|failure| failure.into_python(source, encoding));
+    }
+    read_long_text(source, data, Some(budget), encoding, true, |part| {
         match part {
-            TextPart::Whole(text) => encode(text, 0),
             TextPart::Fragment(_, mut text) => {
                 // Restore the existing codec byte windows so packet-limit
                 // errors retain the same required byte count.
@@ -625,6 +711,7 @@ pub(crate) fn sql(
 }
 
 /// Encode Python text through the selected MySQL consumer.
+#[inline(never)]
 pub(crate) fn mysql(
     source: &Bound<'_, PyString>,
     output: &mut (impl Consumer<Context = Context, Error = ValueError> + ?Sized),

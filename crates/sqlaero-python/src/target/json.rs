@@ -195,7 +195,7 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Serialize<'_, 
         }
         .map_err(|error| failure(py, error))?;
         let (dict_items, sequence) = if kind == Kind::Dict {
-            let items = self.types.dicts.visit_entries(
+            let items = input::dict::visit_entries(
                 value,
                 self.budget,
                 |DictFacts {
@@ -218,7 +218,7 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Serialize<'_, 
                     result
                 },
             )?;
-            (items, None)
+            (Some(items), None)
         } else {
             let mut sequence = self.types.sequences.prepare(value, kind, self.budget)?;
             let length = sequence.len();

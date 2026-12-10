@@ -67,3 +67,68 @@ void sqlaero_long_close(void *handle)
     PyLong_FreeExport(exported);
     PyMem_Free(exported);
 }
+
+/* Acquire the next live entry before the caller releases its previous entry.
+ * In a free-threaded build the borrowed pointers never leave the lock scope.
+ */
+int sqlaero_dict_next(
+    PyObject *dict, Py_ssize_t length, Py_ssize_t *position,
+    PyObject **key, PyObject **value)
+{
+    int result;
+    PyObject *borrowed_key;
+    PyObject *borrowed_value;
+#ifdef Py_GIL_DISABLED
+    Py_BEGIN_CRITICAL_SECTION(dict);
+#endif
+    if (PyDict_GET_SIZE(dict) != length) {
+        result = -1;
+    }
+    else {
+        result = PyDict_Next(dict, position, &borrowed_key, &borrowed_value);
+        if (result != 0) {
+            *key = Py_NewRef(borrowed_key);
+            *value = Py_NewRef(borrowed_value);
+        }
+    }
+#ifdef Py_GIL_DISABLED
+    Py_END_CRITICAL_SECTION();
+#endif
+    return result;
+}
+
+/* The caller holds an actual, immutable Python str. */
+int sqlaero_unicode_is_ascii(PyObject *source)
+{
+    return PyUnicode_IS_ASCII(source);
+}
+
+/* The caller initializes both outputs to zero. A nonnegative return gives
+ * the UTF-8 byte length when data is set. Otherwise conversion is deferred
+ * until after the caller charges checkpoint_length source codepoints.
+ * At most 63 codepoints lie below control::bytes' 256-byte checkpoint.
+ * Return -1 for multi-window input or -2 with a pending CPython exception.
+ */
+Py_ssize_t sqlaero_unicode_window(
+    PyObject *source, Py_ssize_t limit, const char **data,
+    Py_ssize_t *checkpoint_length)
+{
+    Py_ssize_t length = PyUnicode_GET_LENGTH(source);
+    if (length >= 64) {
+        if (length > limit) {
+            return -1;
+        }
+        *checkpoint_length = length;
+        if (!PyUnicode_IS_ASCII(source)) {
+            return length;
+        }
+        *data = (const char *)PyUnicode_1BYTE_DATA(source);
+        return length;
+    }
+    if (PyUnicode_IS_ASCII(source)) {
+        *data = (const char *)PyUnicode_1BYTE_DATA(source);
+        return length;
+    }
+    *data = PyUnicode_AsUTF8AndSize(source, &length);
+    return *data != NULL ? length : -2;
+}

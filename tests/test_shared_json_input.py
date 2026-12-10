@@ -84,6 +84,37 @@ def test_dictionary_length_change_during_the_final_value_is_detected(view: bool)
     assert "while binding args[0][1]; current request was not sent" in caught.value.__notes__
 
 
+@pytest.mark.parametrize("target", ["json", "mysql"])
+@pytest.mark.parametrize("concurrent", [False, True])
+def test_dictionary_reads_replacements_after_callback(target: str, concurrent: bool) -> None:
+    from datetime import datetime, timedelta, tzinfo
+
+    source: dict[str, object] = {}
+    calls: list[str] = []
+
+    def replace() -> None:
+        source["later"] = 9
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        class ReplacingZone(tzinfo):
+            def utcoffset(self, dt: datetime | None) -> timedelta:
+                calls.append("offset")
+                if concurrent:
+                    executor.submit(replace).result(timeout=5)
+                else:
+                    replace()
+                return timedelta(0)
+
+        source["first"] = datetime(2024, 1, 1, tzinfo=ReplacingZone())
+        source["later"] = 7
+        if target == "json":
+            assert json.loads(json_dumps(source))["later"] == 9
+        else:
+            actual = _sqlaero._bind_sql("SELECT %s", (source,))
+            assert len(actual) == 1 and actual[0].endswith(b",9)")
+    assert calls == ["offset"]
+
+
 @pytest.mark.parametrize("digits", [21, 65, 66, 1000, 6000])
 @pytest.mark.parametrize("negative", [False, True])
 def test_json_integer_precision_has_no_sql_or_python_string_limit(digits: int, negative: bool) -> None:
@@ -342,8 +373,13 @@ def test_json_string_marker_boundaries_match_independent_standard_output(width: 
                 assert json_dumps(value) == expected
 
 
-@pytest.mark.parametrize("prefix", ["é" * 65536, "中" * 65535, "😀" * 65537],
-                         ids=["latin1-65536", "ucs2-65535", "ucs4-65537"])
+@pytest.mark.parametrize("prefix", [
+    pytest.param("中" * 59, id="ucs2-at-checkpoint"),
+    pytest.param("😀" * 16_379, id="ucs4-at-window-limit"),
+    pytest.param("é" * 65536, id="latin1-65536"),
+    pytest.param("中" * 65535, id="ucs2-65535"),
+    pytest.param("😀" * 65537, id="ucs4-65537"),
+])
 def test_unicode_storage_windows_keep_original_source_positions(prefix: str) -> None:
     # Pytest includes the parameter ID in PYTEST_CURRENT_TEST; raw long values
     # exceed Windows' environment-variable limit before this test can run.
@@ -355,7 +391,7 @@ def test_unicode_storage_windows_keep_original_source_positions(prefix: str) -> 
         assert (caught.value.start, caught.value.end) == (len(prefix), len(prefix) + 1)
 
 
-@pytest.mark.parametrize("width", [0, 1, 255, 256, 257, 65535, 65536, 65537])
+@pytest.mark.parametrize("width", [0, 1, 63, 64, 255, 256, 257, 16_384, 16_385, 65535, 65536, 65537])
 def test_bounded_base_text_storage_uses_exact_characters(width: int) -> None:
     class Text(str):
         def __str__(self) -> str:
