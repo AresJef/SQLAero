@@ -16,6 +16,7 @@ import weakref
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
+from uuid import UUID
 
 import pytest
 
@@ -54,17 +55,27 @@ def test_json_dumps_reports_registry_allocation_failure_as_memory_error() -> Non
     assert child.returncode == 0, child.stdout + child.stderr
 
 
-@pytest.mark.parametrize("replacement", ["1", 1], ids=["exact-str", "integer"])
+class _KeyText(str):
+    pass
+
+
+@pytest.mark.parametrize(
+    "replacement_type", [str, int, _KeyText], ids=["exact-str", "integer", "str-subclass"],
+)
+@pytest.mark.parametrize("length", [3, 65])
 def test_json_live_dictionary_compares_previously_emitted_keys(
-    replacement: str | int,
+    replacement_type: type[str] | type[int],
+    length: int,
 ) -> None:
     from datetime import datetime, timedelta, tzinfo
 
-    source: dict[str | int, object] = {"1": 0}
+    original = str(10101)
+    replacement = replacement_type(str(10101))
+    source: dict[str | int, object] = {original: 0}
 
     class ReplacingZone(tzinfo):
         def utcoffset(self, dt: datetime | None) -> timedelta:
-            del source["1"]
+            del source[original]
             del source[2]
             source[replacement] = 9
             source["tail"] = 10
@@ -72,17 +83,65 @@ def test_json_live_dictionary_compares_previously_emitted_keys(
 
     source["stamp"] = datetime(2024, 1, 1, tzinfo=ReplacingZone())
     source[2] = 8
-    with pytest.raises(ValueError, match="collide after normalization at entry 2") as caught:
+    source.update({f"k{index}": index for index in range(length - 3)})
+    original_refs = sys.getrefcount(original)
+    replacement_refs = sys.getrefcount(replacement)
+    index = length - 1
+    with pytest.raises(ValueError, match=rf"collide after normalization at entry {index}\b") as caught:
         json_dumps(source)
-    assert "while serializing JSON at data[key#2]" in "\n".join(caught.value.__notes__)
+    assert f"while serializing JSON at data[key#{index}]" in "\n".join(caught.value.__notes__)
+    assert sys.getrefcount(original) == original_refs - 1
+    assert sys.getrefcount(replacement) == replacement_refs + 1
 
 
-def test_json_object_uses_normalized_names_after_a_long_exact_prefix() -> None:
-    source: dict[str | int, object] = {str(index): index for index in range(8)}
-    source[5] = "different value"
-    with pytest.raises(ValueError, match="collide after normalization at entry 8") as caught:
+@pytest.mark.parametrize("length", [4, 63, 64, 65])
+def test_json_object_uses_normalized_names_after_an_exact_prefix(length: int) -> None:
+    source: dict[str | int, object] = {str(index): index for index in range(length - 1)}
+    source[1] = "different value"
+    index = length - 1
+    with pytest.raises(ValueError, match=rf"collide after normalization at entry {index}\b") as caught:
         json_dumps(source)
-    assert "while serializing JSON at data[key#8]" in "\n".join(caught.value.__notes__)
+    assert f"while serializing JSON at data[key#{index}]" in "\n".join(caught.value.__notes__)
+
+
+@pytest.mark.parametrize("length", [0, 1, 4, 63, 64, 65])
+@pytest.mark.parametrize("mixed", [False, True], ids=["exact", "mixed"])
+def test_json_dictionary_prefix_boundaries(length: int, mixed: bool) -> None:
+    key_types = (17, _KeyText("subclass"), UUID(int=42)) if mixed else ()
+    keys = [*key_types, *(f"k{index}" for index in range(length))][:length]
+    source = {key: index for index, key in enumerate(keys)}
+    expected = json.dumps({str(key): index for index, key in enumerate(keys)}, separators=(",", ":"))
+    counts = [sys.getrefcount(key) for key in keys]
+    assert json_dumps(source) == expected.encode()
+    assert [sys.getrefcount(key) for key in keys] == counts
+
+
+def test_json_dictionary_does_not_retain_a_large_tail_before_first_value() -> None:
+    from datetime import datetime, timedelta, tzinfo
+
+    tail = "-".join(("last", "key"))
+    source: dict[str, object] = {}
+
+    class InspectingZone(tzinfo):
+        def utcoffset(self, dt: datetime | None) -> timedelta:
+            assert sys.getrefcount(tail) == references
+            return timedelta(0)
+
+    source["first"] = datetime(2024, 1, 1, tzinfo=InspectingZone())
+    source.update({f"k{index}": index for index in range(512)})
+    source[tail] = 0
+    references = sys.getrefcount(tail)
+    json_dumps(source)
+    assert sys.getrefcount(tail) == references
+
+
+def test_json_object_backfills_a_long_exact_key() -> None:
+    long_key = "long key" * 100_000
+    source = {long_key: 0, _KeyText("subclass"): 1, "": 2, 4: 3}
+    expected = json.dumps({str(key): value for key, value in source.items()}, separators=(",", ":"))
+    references = sys.getrefcount(long_key)
+    assert json_dumps(source) == expected.encode()
+    assert sys.getrefcount(long_key) == references
 
 
 def test_json_chunk_keeps_nonfinite_error_at_the_provider_index() -> None:

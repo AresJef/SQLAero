@@ -19,6 +19,7 @@ use std::hash::{BuildHasher, Hasher};
 struct Text(String);
 
 const INLINE_NAMES: usize = 4;
+const EXACT_PREFIX_LIMIT: usize = 64;
 type InlineNames = SmallVec<[String; INLINE_NAMES]>;
 type EqualHash = SmallVec<[String; 1]>;
 
@@ -122,18 +123,18 @@ impl<'py> DictNames<'py> {
         length: usize,
         exact_dict: bool,
     ) -> PyResult<Self> {
-        if !exact_dict {
+        if length <= 1 || !exact_dict || length > EXACT_PREFIX_LIMIT {
             return Ok(Self {
                 length,
                 prefix: None,
-                names: Some(Names::new(length)),
+                names: None,
             });
         }
         let py = source.py();
         let dict = source.cast::<PyDict>()?;
         let mut prefix = SmallVec::new();
-        // Read only the exact-str prefix under the dictionary lock. Values
-        // are still acquired live, in order, by the existing source cursor.
+        // At most EXACT_PREFIX_LIMIT keys are retained under the dictionary
+        // lock. Values are still acquired live by the existing source cursor.
         pyo3::sync::critical_section::with_critical_section(dict, || {
             let mut position = 0;
             let mut key = std::ptr::null_mut();
@@ -169,6 +170,10 @@ impl<'py> DictNames<'py> {
         })
     }
 
+    pub(super) fn has_unique_key(&self) -> bool {
+        self.length == 1
+    }
+
     pub(super) fn remember_exact(
         &mut self,
         index: usize,
@@ -186,7 +191,10 @@ impl<'py> DictNames<'py> {
         let names = self.names.get_or_insert_with(|| Names::new(self.length));
         if let Some(prefix) = self.prefix.take() {
             // Backfill the names actually emitted, even if their keys have
-            // disappeared from the live dictionary.
+            // disappeared from the live dictionary. This loop is outside the
+            // lock and bounded even for empty names. Hashing checks long names
+            // in chunks.
+            crate::input::checkpoint(py, budget)?;
             for (_, name) in prefix {
                 if let Some(name) = name {
                     names.slot(py, &name, budget)?.keep(py, name)?;

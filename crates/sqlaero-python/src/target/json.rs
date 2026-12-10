@@ -209,6 +209,9 @@ impl<D: Consumer<Context = Context, Error = ValueError> + ?Sized> Serialize<'_, 
                          }| {
                             let names = names.as_mut().map_err(|error| error.clone_ref(py))?;
                             let name = keys::read(&key, self.types, self.budget)?;
+                            if names.has_unique_key() {
+                                return self.object_value(index, &name, &value, path);
+                            }
                             if exact_str_key && let Some(slot) = names.remember_exact(index, &key) {
                                 self.object_value(index, &name, &value, path)?;
                                 *slot = Some(name);
