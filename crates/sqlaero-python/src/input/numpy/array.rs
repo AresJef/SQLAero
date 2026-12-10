@@ -1731,16 +1731,20 @@ impl NumpySource<'_> {
             let Some(block) = &self.raw else {
                 continue;
             };
+            let Some(bytes) = block
+                .item_range(index, self.width)
+                .and_then(|range| block.bytes.get(range.start..))
+            else {
+                continue;
+            };
             let mut validity = [false; WINDOW];
             let mut count = 0;
             let mut first_missing = None;
-            for (offset, present) in validity.iter_mut().take(length - index).enumerate() {
+            let available = (length - index).min(bytes.len() / self.width);
+            for (offset, present) in validity.iter_mut().take(available).enumerate() {
                 let Some(missing) = mask.copied_missing::<true>(index + offset, 0) else {
                     break;
                 };
-                if block.item_range(index + offset, self.width).is_none() {
-                    break;
-                }
                 // The core has no nullable bool variant. Native bool and null
                 // runs retain their original type through the two lanes.
                 if matches!(kind, Kind::Bool) && *first_missing.get_or_insert(missing) != missing {
@@ -1752,10 +1756,7 @@ impl NumpySource<'_> {
             if count == 0 {
                 continue;
             }
-            let Some(start) = block.item_range(index, self.width).map(|range| range.start) else {
-                continue;
-            };
-            let bytes = &block.bytes[start..start + count * self.width];
+            let bytes = &bytes[..count * self.width];
             let valid = Validity::Bools(&validity[..count]);
             macro_rules! masked {
                 ($decode:expr, $chunk:ident) => {{

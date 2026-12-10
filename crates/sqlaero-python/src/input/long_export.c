@@ -16,11 +16,12 @@ typedef struct {
     uint8_t negative;
 } SqlaeroLongView;
 
-/* Matches Rust's ExportStorage. The stack caller keeps it at a fixed
- * address from PyLong_Export through PyLong_FreeExport.
- */
-_Static_assert(sizeof(PyLongExport) <= 48, "integer export storage too small");
-_Static_assert(_Alignof(PyLongExport) <= 8, "integer export storage underaligned");
+/* Measure the export token's required alignment even when the compiler
+ * defaults to pre-C11 mode. */
+typedef struct {
+    unsigned char leading;
+    PyLongExport token;
+} SqlaeroLongExportAlignment;
 
 int64_t sqlaero_long_as_i64(PyObject *source, int *overflow)
 {
@@ -63,6 +64,10 @@ static int long_export(PyObject *source, SqlaeroLongView *view, PyLongExport *ex
 
 int sqlaero_long_open(PyObject *source, SqlaeroLongView *view, void *storage)
 {
+    /* Matches Rust's ExportStorage. The stack caller keeps its token at a
+     * fixed address from PyLong_Export through PyLong_FreeExport. */
+    Py_BUILD_ASSERT(sizeof(PyLongExport) <= 48);
+    Py_BUILD_ASSERT(offsetof(SqlaeroLongExportAlignment, token) <= 8);
     if (storage != NULL) {
         return long_export(source, view, storage);
     }
