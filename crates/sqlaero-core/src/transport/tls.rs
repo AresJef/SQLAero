@@ -22,7 +22,7 @@ type TrustAnchor = security_framework::certificate::SecCertificate;
 #[cfg(target_vendor = "apple")]
 type PreparedRoots = Vec<TrustAnchor>;
 #[cfg(windows)]
-type PreparedRoots = Vec<CertificateDer<'static>>;
+type PreparedRoots = windows::ExplicitRoots;
 #[cfg(not(any(target_vendor = "apple", windows)))]
 type PreparedRoots = rustls::RootCertStore;
 
@@ -70,23 +70,33 @@ fn validate_anchors(
 fn prepare_anchors(
     certificates: Vec<CertificateDer<'static>>,
 ) -> Result<PreparedRoots, ConfigError> {
-    let roots = validate_anchors(&certificates)?;
     #[cfg(windows)]
     {
-        let _ = roots;
-        Ok(certificates)
+        let mut roots = PreparedRoots::new()?;
+        add_windows_roots(&mut roots, &certificates)?;
+        Ok(roots)
     }
     #[cfg(not(windows))]
     {
-        Ok(roots)
+        validate_anchors(&certificates)
     }
 }
 
+#[cfg(windows)]
+fn add_windows_roots(
+    roots: &mut PreparedRoots,
+    certificates: &[CertificateDer<'static>],
+) -> Result<(), ConfigError> {
+    validate_anchors(certificates)?;
+    roots.add(certificates).map_err(ConfigError::InvalidAnchor)
+}
+
+#[cfg(not(windows))]
 fn append_prepared_roots(
     target: &mut PreparedRoots,
     source: PreparedRoots,
 ) -> Result<(), TryReserveError> {
-    #[cfg(not(any(target_vendor = "apple", windows)))]
+    #[cfg(not(target_vendor = "apple"))]
     let (target, source) = (&mut target.roots, source.roots);
     target.try_reserve(source.len())?;
     target.extend(source);
@@ -584,12 +594,7 @@ fn explicit_policy(
     #[cfg(not(any(target_vendor = "apple", windows)))]
     let roots = if ca_mode == CaMode::Append {
         let system = load_system_roots(ca_mode)?;
-        let mut merged = match Arc::try_unwrap(roots) {
-            Ok(roots) => roots,
-            Err(roots) => copy_parsed_roots(&roots)?,
-        };
-        append_prepared_roots(&mut merged, system)?;
-        Arc::new(merged)
+        Arc::new(merge_parsed_roots(roots, system)?)
     } else {
         roots
     };
@@ -601,11 +606,23 @@ fn explicit_policy(
 }
 
 #[cfg(not(any(target_vendor = "apple", windows)))]
-fn copy_parsed_roots(roots: &PreparedRoots) -> Result<PreparedRoots, TryReserveError> {
+fn merge_parsed_roots(
+    roots: Arc<PreparedRoots>,
+    system: PreparedRoots,
+) -> Result<PreparedRoots, TryReserveError> {
     // rustls takes a contiguous anchor slice. Preserve the existing single
     // chain evaluation and anchor order while using freshly loaded system roots.
+    let roots = match Arc::try_unwrap(roots) {
+        Ok(mut owned) => {
+            append_prepared_roots(&mut owned, system)?;
+            return Ok(owned);
+        }
+        Err(shared) => shared,
+    };
     let mut merged = rustls::RootCertStore::empty();
-    merged.roots.try_reserve_exact(roots.roots.len())?;
+    merged
+        .roots
+        .try_reserve_exact(roots.roots.len() + system.roots.len())?;
     for anchor in &roots.roots {
         merged.roots.push(rustls_pki_types::TrustAnchor {
             subject: owned_bytes(anchor.subject.as_ref())?.into(),
@@ -617,6 +634,7 @@ fn copy_parsed_roots(roots: &PreparedRoots) -> Result<PreparedRoots, TryReserveE
                 .transpose()?,
         });
     }
+    merged.roots.extend(system.roots);
     Ok(merged)
 }
 
@@ -795,15 +813,7 @@ fn verify_platform_trust(
     ocsp: &[u8],
     now: rustls_pki_types::UnixTime,
 ) -> Result<(), rustls::Error> {
-    windows::verify(
-        end,
-        intermediates,
-        name,
-        anchors.map(Vec::as_slice),
-        include_system,
-        ocsp,
-        now,
-    )
+    windows::verify(end, intermediates, name, anchors, include_system, ocsp, now)
 }
 
 #[cfg(test)]
@@ -923,6 +933,31 @@ mod tests {
                 .unwrap()
                 .is_some()
             );
+        }
+    }
+
+    #[cfg(not(any(target_vendor = "apple", windows)))]
+    #[test]
+    fn appending_roots_preserves_order_and_moves_uniquely_owned_anchors() {
+        let pem = include_bytes!("../../tests/fixtures/tls-diagnostics/anchors.pem");
+        for shared in [false, true] {
+            let explicit = prepare_roots(ca_certificates(pem).unwrap()).unwrap().0;
+            let retained = shared.then(|| Arc::clone(&explicit));
+            let explicit_subject = explicit.roots[0].subject.as_ref().as_ptr();
+            let system = validate_anchors(&ca_certificates(pem).unwrap()).unwrap();
+            let system_subject = system.roots[0].subject.as_ref().as_ptr();
+            let merged = merge_parsed_roots(explicit, system).unwrap();
+            assert_eq!(merged.roots.len(), 2);
+            assert_eq!(merged.roots[0], merged.roots[1]);
+            assert_eq!(
+                merged.roots[0].subject.as_ref().as_ptr() == explicit_subject,
+                !shared
+            );
+            assert_eq!(merged.roots[1].subject.as_ref().as_ptr(), system_subject);
+            if let Some(retained) = retained {
+                assert_eq!(retained.roots.len(), 1);
+                assert_eq!(retained.roots[0], merged.roots[0]);
+            }
         }
     }
 

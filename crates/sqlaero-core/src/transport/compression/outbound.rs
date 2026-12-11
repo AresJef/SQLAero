@@ -2,13 +2,20 @@
 
 use super::Algorithm;
 use super::engine::Encoder;
-use crate::memory::{Buffer, Scope};
+use crate::memory::{Buffer, Scope, control_frame_buffer};
 use crate::protocol::framing::{Progress, WireError};
 use std::io::{self, Write};
 use std::sync::Arc;
 
 pub(super) const BLOCK: usize = 64 * 1024;
 pub(super) const STEP: usize = 256 * 1024;
+const COMPRESSION_THRESHOLD: usize = 50;
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FAIL_NEXT_COMPRESSED_BODY_WRITE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
 
 pub(super) struct Outbound {
     encoder: Encoder,
@@ -67,6 +74,19 @@ impl Outbound {
         self.encoded = Buffer::new();
     }
 
+    pub(super) fn stage_control_frame(&mut self, payload_length: usize) -> Result<(), WireError> {
+        let length = payload_length.saturating_add(4);
+        // Control commands fit one classic packet and never need encoded
+        // output. Reserve its full header and payload before accepting bytes.
+        if length >= COMPRESSION_THRESHOLD {
+            return Err(WireError::Malformed("oversized compressed control frame"));
+        }
+        if self.plain.capacity() == 0 {
+            self.plain = control_frame_buffer(length)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn write<W: Write>(
         &mut self,
         target: &mut W,
@@ -105,7 +125,7 @@ impl Outbound {
         self.encoded_body = false;
         let mut length = self.plain.len();
         let mut expanded = 0;
-        if length >= 50 {
+        if length >= COMPRESSION_THRESHOLD {
             self.encoded.resize(Encoder::bound(length), 0)?;
             #[cfg(test)]
             if let Some(error) = self.encoding_error.take() {
@@ -172,6 +192,10 @@ impl Outbound {
                 return Ok(Progress::Ready(()));
             }
             let bytes = &bytes[..bytes.len().min(STEP - *work)];
+            #[cfg(test)]
+            if self.header_sent == 7 && FAIL_NEXT_COMPRESSED_BODY_WRITE.replace(false) {
+                return Err(io::Error::from(io::ErrorKind::BrokenPipe).into());
+            }
             self.write_attempted = true;
             match target.write(bytes) {
                 Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero).into()),

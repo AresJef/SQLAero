@@ -1,6 +1,6 @@
 //! The classic compression layer, independent of socket and TLS ownership.
 
-use crate::memory::{Buffer, Scope};
+use crate::memory::{Buffer, Scope, control_frame_scope, initialize_control_frame_scope};
 use crate::protocol::CapabilityFlags;
 use crate::protocol::framing::{MessageReader, MessageWriter, Progress, Sequence, WireError};
 use std::io::{self, Read, Write};
@@ -11,6 +11,8 @@ mod inbound;
 mod outbound;
 
 use inbound::Inbound;
+#[cfg(test)]
+pub(crate) use outbound::FAIL_NEXT_COMPRESSED_BODY_WRITE;
 use outbound::Outbound;
 
 /// One connection's compression state, above plain/TLS I/O and below normal
@@ -43,6 +45,7 @@ impl Codec {
         if !(1..=22).contains(&zstd_level) {
             return Err(WireError::Malformed("invalid Zstandard compression level"));
         }
+        initialize_control_frame_scope()?;
         Ok(Self {
             algorithm,
             zstd_level,
@@ -275,6 +278,9 @@ impl Codec {
     ) -> Result<Progress<()>, WireError> {
         let mut work = 0;
         if !message.is_complete() {
+            if control_frame_scope().is_some_and(|marker| Arc::ptr_eq(scope, marker)) {
+                self.outbound.stage_control_frame(bytes.len())?;
+            }
             let mut adapter = Writer {
                 state: &mut self.outbound,
                 target,

@@ -3,8 +3,8 @@
 use std::collections::TryReserveError;
 use std::mem::size_of;
 use std::ops::Deref;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 /// A real allocation or configured capacity failure, never an RSS estimate.
 #[derive(Debug, thiserror::Error)]
@@ -63,10 +63,51 @@ impl Pool {
     }
 }
 
-// Fixed-size control packets use a separate budget for compression staging.
-pub(crate) fn control_frame_scope() -> Result<Arc<Scope>, MemoryError> {
-    const LIMIT: usize = 4096;
-    Scope::new(Pool::new(LIMIT), LIMIT)
+const CONTROL_FRAME_LIMIT: usize = 4096;
+static CONTROL_FRAME_SCOPE: OnceLock<Arc<Scope>> = OnceLock::new();
+
+// The existing channel API carries an Arc<Scope>. Initialize a process-wide
+// marker when enabling compression; each control frame owns its own budget.
+pub(crate) fn initialize_control_frame_scope() -> Result<(), MemoryError> {
+    if CONTROL_FRAME_SCOPE.get().is_none() {
+        let marker = Scope::new(Pool::new(CONTROL_FRAME_LIMIT), CONTROL_FRAME_LIMIT)?;
+        CONTROL_FRAME_SCOPE.get_or_init(|| marker);
+    }
+    Ok(())
+}
+
+pub(crate) fn control_frame_scope() -> Option<&'static Arc<Scope>> {
+    CONTROL_FRAME_SCOPE.get()
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static NEXT_CONTROL_FRAME_LIMIT: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn control_frame_buffer(length: usize) -> Result<Buffer<u8>, MemoryError> {
+    #[cfg(not(test))]
+    let limit = CONTROL_FRAME_LIMIT;
+    #[cfg(test)]
+    let limit = NEXT_CONTROL_FRAME_LIMIT
+        .take()
+        .unwrap_or(CONTROL_FRAME_LIMIT);
+    let mut buffer = Buffer::new();
+    if length > limit {
+        return Err(MemoryError::Result {
+            required: length,
+            limit,
+        });
+    }
+    buffer.values.try_reserve_exact(length)?;
+    if buffer.capacity() > limit {
+        return Err(MemoryError::Result {
+            required: buffer.capacity(),
+            limit,
+        });
+    }
+    Ok(buffer)
 }
 
 /// A result's quota identity. Metadata and row storage share it, so exported

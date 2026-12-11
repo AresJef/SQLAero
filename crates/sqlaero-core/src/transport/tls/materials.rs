@@ -1,9 +1,12 @@
 //! Filesystem material loading for one immutable TLS configuration snapshot.
 
-use super::{
-    ConfigError, MaterialError, PreparedRoots, append_prepared_roots, ca_certificates,
-    prepare_anchors, validate_anchors,
-};
+#[cfg(windows)]
+use super::add_windows_roots;
+#[cfg(not(windows))]
+use super::append_prepared_roots;
+#[cfg(not(windows))]
+use super::validate_anchors;
+use super::{ConfigError, MaterialError, PreparedRoots, ca_certificates, prepare_anchors};
 use crate::transport::open_regular_file;
 use rustls_pki_types::CertificateDer;
 use std::borrow::Cow;
@@ -129,7 +132,14 @@ pub fn prepare_roots(
 /// Returns the backend's original configuration failure; no partial bundle is
 /// accepted and no system roots are loaded.
 pub fn validate_roots(certificates: &[CertificateDer<'static>]) -> Result<(), ConfigError> {
-    validate_anchors(certificates).map(|_| ())
+    #[cfg(windows)]
+    {
+        add_windows_roots(&mut PreparedRoots::new()?, certificates)
+    }
+    #[cfg(not(windows))]
+    {
+        validate_anchors(certificates).map(|_| ())
+    }
 }
 
 /// Copy an explicit root snapshot through checked native storage reservations.
@@ -177,13 +187,20 @@ pub fn directory_certificates(
 /// # Errors
 /// Returns path-specific IO, PEM or trust errors, or Empty for no candidates.
 pub fn prepare_directory_roots(path: &Path) -> Result<PreparedCaRoots, DirectoryError<'_>> {
-    #[cfg(any(target_vendor = "apple", windows))]
+    #[cfg(windows)]
+    let mut roots = PreparedRoots::new().map_err(|source| DirectoryError::Trust {
+        path: Cow::Borrowed(path),
+        source: source.into(),
+    })?;
+    #[cfg(target_vendor = "apple")]
     let mut roots = PreparedRoots::new();
     #[cfg(not(any(target_vendor = "apple", windows)))]
     let mut roots = PreparedRoots::empty();
+    #[cfg(windows)]
+    directory_roots(path, |chain| add_windows_roots(&mut roots, &chain))?;
+    #[cfg(not(windows))]
     directory_roots(path, |chain| {
-        append_prepared_roots(&mut roots, prepare_anchors(chain)?)?;
-        Ok(())
+        append_prepared_roots(&mut roots, prepare_anchors(chain)?).map_err(Into::into)
     })?;
     Ok(PreparedCaRoots(Arc::new(roots)))
 }

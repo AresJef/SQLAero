@@ -178,7 +178,6 @@ pub struct Close {
     sender: MessageWriter,
     started: bool,
     finished: bool,
-    scope: Option<Arc<Scope>>,
     discarded_unsent: bool,
 }
 
@@ -195,7 +194,6 @@ impl Close {
             sender: MessageWriter::new(5, max_send)?,
             started: false,
             finished: false,
-            scope: None,
             discarded_unsent: false,
         })
     }
@@ -204,6 +202,13 @@ impl Close {
     #[must_use]
     pub fn has_started(&self) -> bool {
         !self.discarded_unsent && self.sender.has_started()
+    }
+
+    /// Whether a local staging failure discarded this synchronized command
+    /// before any downstream write attempt.
+    #[must_use]
+    pub fn discarded_unsent_command(&self) -> bool {
+        self.discarded_unsent
     }
 
     /// Advance one no-response command at an already safe command boundary.
@@ -231,15 +236,17 @@ impl Close {
             return Err(WireError::Malformed("close exchange already ended").into());
         }
         if !self.started {
-            if channel.is_compressed() {
-                self.scope = Some(control_frame_scope().map_err(WireError::from)?);
-            }
             channel.new_command()?;
             self.started = true;
         }
         loop {
             match channel
-                .send_step(&mut self.sender, &self.request, budget, self.scope.as_ref())
+                .send_step(
+                    &mut self.sender,
+                    &self.request,
+                    budget,
+                    control_frame_scope(),
+                )
                 .inspect_err(|_| {
                     self.discarded_unsent = channel.discarded_unsent_command();
                 })? {
