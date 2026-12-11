@@ -622,7 +622,8 @@ fn native_queries_keep_empty_null_unicode_large_rows_and_recover_after_server_er
 #[ignore = "requires both isolated MySQL servers; run this binary with one test thread"]
 fn initialization_confirms_utc_encoding_timeouts_and_server_limit() {
     use sqlaero_core::charset;
-    use sqlaero_core::session::initialize::{Initialize, Options};
+    use sqlaero_core::session::initialize::{Initialize, Options, ServerTimeout};
+    use std::num::NonZeroU128;
     let root = root();
     for label in ["84", "97"] {
         for charset in ["utf8mb4", "latin1", "big5", "sjis", "swe7", "binary"] {
@@ -631,12 +632,8 @@ fn initialization_confirms_utc_encoding_timeouts_and_server_limit() {
                 encoding: charset::resolve(Some(charset), None).unwrap(),
                 autocommit: false,
                 sql_mode: Some("NO_BACKSLASH_ESCAPES".to_owned()),
-                server_timeouts: [
-                    Some(11u32.into()),
-                    Some(12u32.into()),
-                    Some(13u32.into()),
-                    Some(14u32.into()),
-                ],
+                server_timeouts: [11, 12, 13, 14]
+                    .map(|seconds| Some(ServerTimeout::new(NonZeroU128::new(seconds).unwrap()))),
                 result_memory_limit: 16 * 1024 * 1024,
             };
             let mut initialize = Initialize::new(Establish::new(parameters).unwrap(), options);

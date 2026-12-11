@@ -122,3 +122,17 @@ def test_retry_rule_matches_wide_integer_by_signed_value(matches: bool) -> None:
                 raise original
     assert raised.value is original
     assert calls == (2 if matches else 1)
+
+
+@pytest.mark.parametrize(
+    ('port', 'message'),
+    [(1 << 1_000_000, 'port must be an integer in 1..=65535'),
+     (-(1 << 1_000_000), 'port must be greater than zero')],
+    ids=['overflow', 'negative'],
+)
+def test_port_rejects_unbounded_integers_before_opening_a_socket(port: int, message: str) -> None:
+    from sqlaero import connect
+
+    with pytest.raises(ValueError) as caught:
+        connect(user='fixture', port=port)
+    assert str(caught.value) == message

@@ -7,7 +7,6 @@ use crate::{
     input::ScalarTypes,
     target::mysql::{command, text},
 };
-use num_bigint::BigUint;
 use pyo3::exceptions::{PyMemoryError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
@@ -22,7 +21,7 @@ use sqlaero_core::{
     },
     session::{
         connect::{ConnectParams, Endpoint, Establish},
-        initialize::{Initialize, Options as InitOptions},
+        initialize::{Initialize, Options as InitOptions, ServerTimeout, TimeoutWriter},
         query::{CommandConfirmation, Managed, Query, QueryError, RequestProgress},
         shared::{Close as NativeClose, CloseError, CommandLease, Connection as NativeConnection},
     },
@@ -32,10 +31,31 @@ use sqlaero_core::{
     },
 };
 use std::{
+    num::NonZeroU128,
     sync::{Arc, Mutex, MutexGuard, OnceLock, atomic::AtomicBool},
     time::{Duration, Instant},
 };
 use zeroize::Zeroizing;
+
+fn server_timeout_magnitude(
+    py: Python<'_>,
+    value: errors::SignedInteger,
+) -> PyResult<ServerTimeout> {
+    match value {
+        errors::SignedInteger::Small(value) => u128::try_from(value)
+            .ok()
+            .and_then(NonZeroU128::new)
+            .map(ServerTimeout::new),
+        errors::SignedInteger::Large {
+            negative: false,
+            digits,
+        } => {
+            return ServerTimeout::from_words(digits).map_err(|error| errors::wire(py, error));
+        }
+        errors::SignedInteger::Large { negative: true, .. } => None,
+    }
+    .ok_or_else(|| errors::internal_state(py, "server timeout magnitude must be positive"))
+}
 
 fn close_error(py: Python<'_>, error: CloseError) -> PyErr {
     match error {
@@ -914,27 +934,52 @@ impl Connection {
     ) -> PyResult<()> {
         (|| {
             let mut budget = self.runtime(py)?.timeouts.operation();
-            let value = config::positive(value, name)?;
+            let value = config::positive_int(value, name)?.as_any();
             let mut lease = self.acquire(py, &mut budget)?;
-            if self
-                .server_timeout(py, index, name)
-                .ok()
-                .map(BigUint::from)
-                .as_ref()
-                == Some(&value)
+            let limit = lease
+                .session()
+                .map_err(|error| errors::access(py, error))?
+                .max_send;
+            let width = errors::integer_bit_length(value)?.extract::<usize>()?;
+            let prefix = b"SET SESSION ".len() + name.len() + 2; // '=' and COM_QUERY
+            ServerTimeout::check_width(width, prefix, limit)
+                .map_err(|error| errors::wire(py, error))?;
+            let number = errors::SignedInteger::from_python(value)?;
+            if let errors::SignedInteger::Small(requested) = &number
+                && self
+                    .server_timeout(py, index, name)
+                    .is_ok_and(|current| i128::from(current) == *requested)
             {
                 return Ok(());
             }
+            let value = server_timeout_magnitude(py, number)?;
             let mut sql = Vec::new();
-            writer::append(&mut sql, b"SET SESSION ", self.max_send)
+            writer::append(&mut sql, b"SET SESSION ", limit)
                 .map_err(|error| errors::wire(py, error))?;
-            writer::append(&mut sql, name.as_bytes(), self.max_send)
+            writer::append(&mut sql, name.as_bytes(), limit)
                 .map_err(|error| errors::wire(py, error))?;
-            writer::append(&mut sql, b"=", self.max_send)
-                .map_err(|error| errors::wire(py, error))?;
-            writer::append(&mut sql, value.to_str_radix(10).as_bytes(), self.max_send)
-                .map_err(|error| errors::wire(py, error))?;
-            self.control_with(py, &mut lease, &sql, &mut budget)
+            writer::append(&mut sql, b"=", limit).map_err(|error| errors::wire(py, error))?;
+            let mut writer =
+                TimeoutWriter::new(sql, value, limit).map_err(|error| errors::wire(py, error))?;
+            crate::control::check(py, &budget)?;
+            loop {
+                let step = py
+                    .detach(|| writer.step())
+                    .map_err(|error| errors::wire(py, error))?;
+                crate::control::check(py, &budget)?;
+                match step {
+                    Step::Ready(sql) => {
+                        return self.control_with(py, &mut lease, &sql, &mut budget);
+                    }
+                    Step::Control => (),
+                    Step::Wait(_) => {
+                        return Err(errors::internal_state(
+                            py,
+                            "server timeout writer requested I/O",
+                        ));
+                    }
+                }
+            }
         })()
         .map_err(|error| errors::at(py, error, stage))
     }
@@ -1626,15 +1671,9 @@ pub(crate) fn connect(
     }
     let port = match &port.0 {
         None => 3306,
-        Some(value) => u16::try_from(config::positive(value, "port")?)
-            .ok()
-            .filter(|value| *value != 0)
-            .ok_or_else(|| {
-                crate::errors::builtin_message::<PyValueError>(
-                    py,
-                    "port must be an integer in 1..=65535",
-                )
-            })?,
+        Some(value) => config::bounded_positive(value, "port", || {
+            errors::builtin_message::<PyValueError>(py, "port must be an integer in 1..=65535")
+        })?,
     };
     let socket = config::optional_path(unix_socket, "unix_socket")?;
     if socket.is_some() && (host_provided || port_provided) {
@@ -1689,7 +1728,10 @@ pub(crate) fn connect(
     let server_timeout = |value: Option<&Bound<'_, PyAny>>, name| {
         value
             .filter(|value| !value.is_none())
-            .map(|value| config::positive(value, name))
+            .map(|value| {
+                let value = config::positive_int(value, name)?.as_any();
+                server_timeout_magnitude(py, errors::SignedInteger::from_python(value)?)
+            })
             .transpose()
     };
     let server_timeouts = [
@@ -1833,4 +1875,79 @@ pub(crate) fn connect(
         return Err(errors::at(py, primary, "connect"));
     }
     Ok(connection)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use sqlaero_core::{
+        protocol::{CapabilityFlags, StatusFlags, auth::AuthPath},
+        session::{
+            connect::{Authenticated, ServerMetadata},
+            initialize::{Confirmed, Ready},
+        },
+        transport::{channel::Channel, socket::Transport},
+    };
+    use std::net::{TcpListener, TcpStream};
+
+    pub(crate) fn connected_pair(py: Python<'_>) -> (Py<Connection>, TcpStream) {
+        let timeout = Some(Duration::from_secs(2));
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let transport = Transport::tcp(listener.local_addr().unwrap()).unwrap();
+        let peer = listener.accept().unwrap().0;
+        peer.set_read_timeout(timeout).unwrap();
+        let max_send = 1024;
+        let max_receive = 1024;
+        let result_limit = 4096;
+        let ready = Ready {
+            transport: Authenticated {
+                channel: Channel::new(transport, false),
+                capabilities: CapabilityFlags::empty(),
+                metadata: ServerMetadata {
+                    version: "8.4.0".into(),
+                    version_tuple: (8, 4, 0),
+                    connection_id: 1,
+                    status: StatusFlags::empty(),
+                    auth_path: AuthPath::Direct,
+                },
+                budget: IoBudget::new(TimeoutKind::Operation, timeout, timeout, timeout),
+                max_send,
+                max_receive,
+            },
+            confirmed: Confirmed {
+                status: StatusFlags::empty(),
+                database: None,
+                time_zone: "+00:00".into(),
+                sql_mode: String::new(),
+                encoding: charset::resolve(None, None).unwrap(),
+                server_timeouts: [1; 4],
+                server_packet_limit: max_send,
+            },
+        };
+        let connection = Connection {
+            native: Arc::new(NativeConnection::with_result_limit(ready, result_limit)),
+            runtime: Mutex::new(Runtime {
+                timeouts: Timeouts {
+                    connect: timeout,
+                    read: timeout,
+                    write: timeout,
+                    operation: timeout,
+                },
+                options: Options::default(),
+            }),
+            types: Py::new(py, ScalarTypes::new(py).unwrap()).unwrap(),
+            result_limit,
+            max_send,
+            max_receive,
+            total_result_limit: result_limit,
+            tls_snapshot: None,
+            tls_info_value: OnceLock::new(),
+            compression_snapshot: None,
+            compression_value: OnceLock::new(),
+            local_infile: false,
+            call_slots: OnceLock::new(),
+            transaction_scope: Arc::new(AtomicBool::new(false)),
+        };
+        (Py::new(py, connection).unwrap(), peer)
+    }
 }

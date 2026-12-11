@@ -1,7 +1,6 @@
 //! Strict boundary configuration, shared path parsing and reusable TLS material.
 
 use crate::py_util::{self, SignedInteger};
-use num_bigint::BigUint;
 use pyo3::exceptions::{PyTypeError, PyUnicodeEncodeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyFloat, PyInt, PyString};
@@ -33,9 +32,9 @@ impl<'py> FromPyObject<'_, 'py> for Argument<'py> {
 pub(crate) fn boolean(value: &Bound<'_, PyAny>, name: &str) -> PyResult<bool> {
     let py = value.py();
     if !value.is_exact_instance_of::<PyBool>() {
-        return Err(crate::errors::builtin_message::<PyTypeError>(
+        return Err(crate::errors::builtin_format::<PyTypeError>(
             py,
-            format!("{name} must be bool"),
+            format_args!("{name} must be bool"),
         ));
     }
     value.extract()
@@ -45,13 +44,13 @@ pub(crate) fn text(value: &Bound<'_, PyAny>, name: &str, empty: bool) -> PyResul
     let value = value
         .cast::<PyString>()
         .map_err(|_| {
-            crate::errors::builtin_message::<PyTypeError>(py, format!("{name} must be str"))
+            crate::errors::builtin_format::<PyTypeError>(py, format_args!("{name} must be str"))
         })?
         .to_str()?;
     if (!empty && value.is_empty()) || value.contains('\0') {
-        return Err(crate::errors::builtin_message::<PyValueError>(
+        return Err(crate::errors::builtin_format::<PyValueError>(
             py,
-            format!(
+            format_args!(
                 "{name} must {}contain no NUL",
                 if empty { "" } else { "be nonempty and " }
             ),
@@ -72,9 +71,9 @@ pub(crate) fn optional_text(
 pub(crate) fn path(value: &Bound<'_, PyAny>, name: &str) -> PyResult<PathBuf> {
     let py = value.py();
     if value.is_instance_of::<PyBytes>() {
-        return Err(crate::errors::builtin_message::<PyTypeError>(
+        return Err(crate::errors::builtin_format::<PyTypeError>(
             py,
-            format!("{name} must be str or os.PathLike; bare bytes are not accepted"),
+            format_args!("{name} must be str or os.PathLike; bare bytes are not accepted"),
         ));
     }
     // Invoke the path protocol exactly once. CPython's filesystem decoder
@@ -102,9 +101,9 @@ pub(crate) fn path(value: &Bound<'_, PyAny>, name: &str) -> PyResult<PathBuf> {
     };
     let path: PathBuf = normalized.extract::<std::ffi::OsString>()?.into();
     if path.as_os_str().is_empty() || path.as_os_str().as_encoded_bytes().contains(&0) {
-        return Err(crate::errors::builtin_message::<PyValueError>(
+        return Err(crate::errors::builtin_format::<PyValueError>(
             py,
-            format!("{name} must be a nonempty filesystem path without NUL"),
+            format_args!("{name} must be a nonempty filesystem path without NUL"),
         ));
     }
     Ok(path)
@@ -118,54 +117,40 @@ pub(crate) fn optional_path(
         .map(|value| path(value, name))
         .transpose()
 }
-pub(crate) fn positive(value: &Bound<'_, PyAny>, name: &str) -> PyResult<BigUint> {
+pub(crate) fn positive_int<'a, 'py>(
+    value: &'a Bound<'py, PyAny>,
+    name: &str,
+) -> PyResult<&'a Bound<'py, PyInt>> {
     let py = value.py();
-    if !value.is_exact_instance_of::<PyInt>() {
-        return Err(crate::errors::builtin_message::<PyTypeError>(
+    let value = value.cast_exact::<PyInt>().map_err(|_| {
+        crate::errors::builtin_format::<PyTypeError>(
             py,
-            format!("{name} must be a positive int; bool is not accepted"),
+            format_args!("{name} must be a positive int; bool is not accepted"),
+        )
+    })?;
+    if value.le(py_util::int_i64(py, 0)?)? {
+        return Err(crate::errors::builtin_format::<PyValueError>(
+            py,
+            format_args!("{name} must be greater than zero"),
         ));
     }
-    let value = crate::errors::integer_value(value)?;
-    let value = value
-        .to_biguint()
-        .filter(|value| value != &BigUint::from(0u8))
-        .ok_or_else(|| {
-            crate::errors::builtin_message::<PyValueError>(
-                py,
-                format!("{name} must be greater than zero"),
-            )
-        })?;
     Ok(value)
 }
 
-fn positive_integer(value: &Bound<'_, PyAny>, name: &str) -> PyResult<SignedInteger> {
-    let py = value.py();
-    if !value.is_exact_instance_of::<PyInt>() {
-        return Err(crate::errors::builtin_message::<PyTypeError>(
-            py,
-            format!("{name} must be a positive int; bool is not accepted"),
-        ));
-    }
-    let number = SignedInteger::from_python(value)?;
-    if matches!(
-        number,
-        SignedInteger::Small(..=0) | SignedInteger::Large { negative: true, .. }
-    ) {
-        return Err(crate::errors::builtin_message::<PyValueError>(
-            py,
-            format!("{name} must be greater than zero"),
-        ));
-    }
-    Ok(number)
+pub(crate) fn positive_integer(value: &Bound<'_, PyAny>, name: &str) -> PyResult<SignedInteger> {
+    SignedInteger::from_python(positive_int(value, name)?.as_any())
 }
 
-fn bounded_positive<T: TryFrom<i128>>(
+pub(crate) fn bounded_positive<T: TryFrom<i128>>(
     value: &Bound<'_, PyAny>,
     name: &str,
     overflow: impl FnOnce() -> PyErr,
 ) -> PyResult<T> {
-    match positive_integer(value, name)? {
+    let value = positive_int(value, name)?.as_any();
+    if py_util::integer_bit_length(value)?.extract::<usize>()? >= i128::BITS as usize {
+        return Err(overflow());
+    }
+    match SignedInteger::from_python(value)? {
         SignedInteger::Small(number) => T::try_from(number).map_err(|_| overflow()),
         SignedInteger::Large { .. } => Err(overflow()),
     }
@@ -176,24 +161,24 @@ pub(crate) fn timeout(value: Option<&Bound<'_, PyAny>>, name: &str) -> PyResult<
         let py = value.py();
         let duration = if value.is_exact_instance_of::<PyInt>() {
             let seconds = bounded_positive(value, name, || {
-                crate::errors::builtin_message::<PyValueError>(py, format!("{name} cannot be represented safely as a client duration"))
+                crate::errors::builtin_format::<PyValueError>(py, format_args!("{name} cannot be represented safely as a client duration"))
             })?;
             Duration::from_secs(seconds)
         } else if value.is_exact_instance_of::<PyFloat>() {
             let seconds = value.cast::<PyFloat>()?.value();
             if !seconds.is_finite() || seconds < 1e-9 {
-                return Err(crate::errors::builtin_message::<PyValueError>(py,
-                    format!("{name} must be finite and at least 1 nanosecond")));
+                return Err(crate::errors::builtin_format::<PyValueError>(py,
+                    format_args!("{name} must be finite and at least 1 nanosecond")));
             }
             Duration::try_from_secs_f64(seconds).map_err(|_| {
-                crate::errors::builtin_message::<PyValueError>(py, format!("{name} cannot be represented safely as a client duration"))
+                crate::errors::builtin_format::<PyValueError>(py, format_args!("{name} cannot be represented safely as a client duration"))
             })?
         } else {
-            return Err(crate::errors::builtin_message::<PyTypeError>(py,
-                format!("{name} must be an exact built-in int or float, or None; bool and numeric subclasses are not accepted")));
+            return Err(crate::errors::builtin_format::<PyTypeError>(py,
+                format_args!("{name} must be an exact built-in int or float, or None; bool and numeric subclasses are not accepted")));
         };
         Instant::now().checked_add(duration).ok_or_else(|| {
-            crate::errors::builtin_message::<PyValueError>(py, format!("{name} exceeds the platform's safe monotonic deadline range"))
+            crate::errors::builtin_format::<PyValueError>(py, format_args!("{name} exceeds the platform's safe monotonic deadline range"))
         })?;
         Ok(duration)
     }).transpose()
@@ -219,17 +204,17 @@ pub(crate) fn bytes_limit(value: &Bound<'_, PyAny>, name: &str, maximum: usize) 
     let py = value.py();
     let count = if let Ok(text) = value.cast::<PyString>() {
         size::parse_size(text.to_str()?).map_err(|error| {
-            crate::errors::builtin_message::<PyValueError>(py, format!("{name}: {error}"))
+            crate::errors::builtin_format::<PyValueError>(py, format_args!("{name}: {error}"))
         })?
     } else {
         bounded_positive(value, name, || {
-            crate::errors::builtin_message::<PyValueError>(py, format!("{name} is too large"))
+            crate::errors::builtin_format::<PyValueError>(py, format_args!("{name} is too large"))
         })?
     };
     if count == 0 || count > maximum {
-        return Err(crate::errors::builtin_message::<PyValueError>(
+        return Err(crate::errors::builtin_format::<PyValueError>(
             py,
-            format!("{name} must represent 1..={maximum} bytes"),
+            format_args!("{name} must represent 1..={maximum} bytes"),
         ));
     }
     Ok(count)
@@ -597,7 +582,7 @@ impl Ssl {
             .map(|value| value.parse::<Mode>())
             .transpose()
             .map_err(|error| {
-                crate::errors::builtin_message::<PyValueError>(py, error.to_string())
+                crate::errors::builtin_format::<PyValueError>(py, format_args!("{error}"))
             })?;
         let parse_version =
             |value: Option<&Bound<'_, PyAny>>, name: &str| -> PyResult<Option<Version>> {
@@ -793,17 +778,15 @@ impl Ssl {
     fn max_tls_version<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         self.version_value(py, true)
     }
-    fn __repr__(&self) -> String {
-        format!(
-            "SSL(mode={})",
-            match self.mode {
-                None => "AUTO",
-                Some(Mode::Disabled) => "DISABLED",
-                Some(Mode::Required) => "REQUIRED",
-                Some(Mode::VerifyCa) => "VERIFY_CA",
-                Some(Mode::VerifyIdentity) => "VERIFY_IDENTITY",
-            }
-        )
+    fn __repr__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyString>> {
+        let text: &[u8] = match self.mode {
+            None => b"SSL(mode=AUTO)",
+            Some(Mode::Disabled) => b"SSL(mode=DISABLED)",
+            Some(Mode::Required) => b"SSL(mode=REQUIRED)",
+            Some(Mode::VerifyCa) => b"SSL(mode=VERIFY_CA)",
+            Some(Mode::VerifyIdentity) => b"SSL(mode=VERIFY_IDENTITY)",
+        };
+        PyString::from_bytes(py, text)
     }
 }
 

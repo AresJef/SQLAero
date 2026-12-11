@@ -4,14 +4,14 @@ use crate::{
     config::{self, Argument},
     connection::{CommandRole, Connection},
     errors, metadata, output,
+    py_util::SignedInteger,
     reader::Reader,
     target::mysql::binding,
     types::OutputTypes,
 };
-use num_bigint::BigUint;
 use pyo3::exceptions::PyStopIteration;
 use pyo3::prelude::*;
-use pyo3::types::PyString;
+use pyo3::types::{PyInt, PyString};
 use sqlaero_core::{
     charset::output::OutputCodec,
     error::ClientErrorCode,
@@ -39,6 +39,14 @@ struct Results {
     stream: Option<crate::stream::Stream>,
     call_output: Option<std::sync::Arc<crate::call::Output>>,
 }
+type ReplacedResults = (
+    Results,
+    (
+        Chain,
+        Option<crate::stream::Stream>,
+        Option<std::sync::Arc<errors::SavedFailure>>,
+    ),
+);
 #[derive(Default)]
 struct Collected {
     chain: Chain,
@@ -162,7 +170,7 @@ impl Drop for HeldStream<'_> {
 
 struct Settings {
     options: Options,
-    arraysize: BigUint,
+    arraysize: SignedInteger,
 }
 #[derive(Clone, Copy)]
 struct Counts {
@@ -406,6 +414,9 @@ impl CursorCore {
             .map(std::sync::Arc::new);
         let previous = {
             let mut state = self.results(py)?;
+            if self.reader.is_closed() {
+                return Ok(());
+            }
             state.failed = true;
             // All stream consumers share this failure boundary, including
             // nextset's discard path, not only fetch's row-publication path.
@@ -425,6 +436,9 @@ impl CursorCore {
             .map(std::sync::Arc::new);
         let previous = {
             let mut state = self.results(py)?;
+            if self.reader.is_closed() {
+                return Ok(());
+            }
             state.failed = true;
             (
                 std::mem::take(&mut state.pending),
@@ -921,7 +935,7 @@ impl CursorCore {
             reader: Reader::with_format(types, dictionary),
             settings: Mutex::new(Settings {
                 options,
-                arraysize: BigUint::from(1u8),
+                arraysize: SignedInteger::Small(1),
             }),
             counts: Mutex::new(None),
             results: Mutex::new(Results::default()),
@@ -1794,27 +1808,38 @@ impl CursorCore {
                 .ok()
                 .map(std::sync::Arc::new)
         });
-        *self.results(py)? = Results {
-            pending: if self.reader.is_closed() {
-                Chain::default()
-            } else {
-                collected.chain
-            },
+        let published = Results {
+            pending: collected.chain,
             batch,
             failed: result.is_err(),
             started: true,
             failure_note,
             call_output,
-            stream: if self.reader.is_closed() {
-                None
-            } else {
-                live.map(|mut value| {
-                    value.returned();
-                    value
-                })
-            },
+            stream: live,
         };
+        drop(self.replace_results(py, published)?);
         result
+    }
+
+    // Return displaced owners only after the results guard has been released.
+    fn replace_results(&self, py: Python<'_>, mut published: Results) -> PyResult<ReplacedResults> {
+        let mut state = self.results(py)?;
+        let closed = self.reader.is_closed();
+        let rejected = if closed {
+            (
+                std::mem::take(&mut published.pending),
+                published.stream.take(),
+                published.failure_note.take(),
+            )
+        } else {
+            if let Some(stream) = &mut published.stream {
+                stream.returned();
+            }
+            (Chain::default(), None, None)
+        };
+        let previous = std::mem::replace(&mut *state, published);
+        drop(state);
+        Ok((previous, rejected))
     }
 }
 impl CursorCore {
@@ -2085,13 +2110,17 @@ impl CursorCore {
         self.prepared
     }
 
-    fn arraysize(&self, py: Python<'_>) -> PyResult<BigUint> {
-        Ok(self.settings(py)?.arraysize.clone())
+    fn arraysize(&self, py: Python<'_>) -> PyResult<Py<PyInt>> {
+        let value = self.settings(py)?.arraysize.try_clone(py)?;
+        Ok(value.to_python(py)?.unbind())
     }
 
     fn set_arraysize(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<()> {
-        let value = config::positive(value, "arraysize")?;
-        let count = usize::try_from(value.clone()).unwrap_or(usize::MAX);
+        let value = config::positive_integer(value, "arraysize")?;
+        let count = match &value {
+            SignedInteger::Small(number) => usize::try_from(*number).unwrap_or(usize::MAX),
+            SignedInteger::Large { .. } => usize::MAX,
+        };
         let _operation = self.reader.operation(py)?;
         self.modifying(py, "arraysize")?;
         self.reader.set_arraysize(py, count)?;
@@ -2423,7 +2452,7 @@ macro_rules! cursor_api {
             /// Positive default row count for fetchmany(None); initial value 1.
             /// Local assignment sends no SQL, never changes existing decode
             /// policy, and fails after this Cursor is closed. Readable after close.
-            #[getter] fn arraysize(&self,py:Python<'_>)->PyResult<BigUint>{ self.core.arraysize(py) }
+            #[getter] fn arraysize(&self,py:Python<'_>)->PyResult<Py<PyInt>>{ self.core.arraysize(py) }
             #[setter] fn set_arraysize(&self,py:Python<'_>,value:&Bound<'_,PyAny>)->PyResult<()> { self.core.set_arraysize(py, value) }
             /// PEP 249 row count, or -1 if not known. Readable after close.
             #[getter] fn rowcount<'py>(&self,py:Python<'py>)->PyResult<Bound<'py,PyAny>> { self.core.rowcount(py) }
@@ -2459,4 +2488,184 @@ cursor_api! {
     (use_timedelta,set_use_timedelta,"Default True. True returns datetime.timedelta for MySQL TIME, including negative and multi-day durations. False returns datetime.time and raises DataError for negative values or durations at least 24 hours. SQL NULL remains None.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
     (decode_text_strict,set_decode_text_strict,"Default True. True raises UnicodeDecodeError for invalid text bytes. False preserves undecodable bytes through surrogateescape, without replacement characters. Binary fields remain bytes and input encoding is unaffected. SQL NULL remains None.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
     (decode_date_strict,set_decode_date_strict,"Default True. True raises DataError for zero or otherwise unrepresentable DATE/DATETIME values. False returns str for unrepresentable calendars: text protocol preserves the received calendar spelling using the result codec; binary protocol has no original text and formats the received components with trustworthy fractional-second precision. For example, a zero binary DATETIME with fsp=6 becomes '0000-00-00 00:00:00.000000'. Malformed wire values still raise protocol errors; components outside the canonical display format or an untrustworthy/inconsistent precision raise DataError. Valid values retain date/datetime output in both modes. SQL NULL remains None; TIME follows use_timedelta.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        connection::tests::connected_pair,
+        stream::{Job, Stream},
+    };
+    use pyo3::exceptions::PyValueError;
+
+    #[test]
+    fn retired_cursor_rejects_stream_owner_and_failure_publication() {
+        Python::initialize();
+        Python::attach(|py| {
+            let (owner, _peer) = connected_pair(py);
+            let connection = owner.borrow(py);
+            let cursor = CursorCore::with_format(
+                owner.clone_ref(py),
+                connection.output_types().clone_ref(py),
+                Options::default(),
+                false,
+                true,
+                false,
+            );
+            let mut lease = connection.native.try_command().unwrap();
+            let job = connection
+                .query_job(py, &mut lease, b"\x03SELECT 1".to_vec(), false)
+                .unwrap();
+            let stream = Stream::start(
+                py,
+                &connection,
+                &mut lease,
+                Job::Query(job),
+                connection.runtime(py).unwrap().timeouts.operation(),
+                Options::default(),
+                0..1,
+                ConfirmedPrefix::default(),
+                0,
+            )
+            .unwrap();
+            drop(lease);
+            std::thread::scope(|scope| scope.spawn(|| cursor.retire()).join().unwrap());
+            assert!(!connection.native.is_closed());
+            let failure = errors::builtin_message::<PyValueError>(py, "execution failure");
+            let error = cursor
+                .publish_execution(
+                    py,
+                    &connection,
+                    None,
+                    Publication {
+                        collected: Collected::default(),
+                        live: Some(stream),
+                        result: Err(failure.clone_ref(py)),
+                        call_output: None,
+                    },
+                )
+                .unwrap_err();
+            assert!(error.value(py).is(failure.value(py)));
+            assert!(connection.native.is_closed());
+            cursor.save_set_failure(py, &failure).unwrap();
+            let state = cursor.results(py).unwrap();
+            assert!(state.stream.is_none());
+            assert!(state.failure_note.is_none());
+        });
+    }
+
+    #[test]
+    fn retirement_wins_while_publication_waits_for_results_lock() {
+        use sqlaero_core::{
+            memory::{Pool, Scope},
+            protocol::{
+                CapabilityFlags,
+                packets::{OkKind, ok},
+            },
+            result::text::Completion,
+        };
+        use std::{
+            sync::{Arc, mpsc},
+            time::{Duration, Instant},
+        };
+
+        Python::initialize();
+        Python::attach(|py| {
+            let (owner, _peer) = connected_pair(py);
+            let connection = owner.borrow(py);
+            let cursor = CursorCore::with_format(
+                owner.clone_ref(py),
+                connection.output_types().clone_ref(py),
+                Options::default(),
+                false,
+                true,
+                false,
+            );
+            let mut lease = connection.native.try_command().unwrap();
+            let job = connection
+                .query_job(py, &mut lease, b"\x03SELECT 1".to_vec(), false)
+                .unwrap();
+            let stream = Stream::start(
+                py,
+                &connection,
+                &mut lease,
+                Job::Query(job),
+                connection.runtime(py).unwrap().timeouts.operation(),
+                Options::default(),
+                0..1,
+                ConfirmedPrefix::default(),
+                0,
+            )
+            .unwrap();
+            drop(lease);
+            let native = Arc::clone(&connection.native);
+            let pool = Pool::new(4096);
+            let scope = Scope::new(Arc::clone(&pool), 4096).unwrap();
+            let packet = ok(
+                &[0, 0, 0, 2, 0, 0, 0],
+                CapabilityFlags::CLIENT_PROTOCOL_41,
+                OkKind::Command,
+            )
+            .unwrap();
+            let mut pending = Chain::default();
+            let baseline = pool.used();
+            pending
+                .push(NativeSet {
+                    response: Response::Command(Completion::new(packet, &scope).unwrap()),
+                    options: Options::default(),
+                    names_codec: OutputCodec::utf8(),
+                    request_index: 0,
+                    set_index: 1,
+                })
+                .unwrap();
+            let failure = errors::builtin_message::<PyValueError>(py, "publication failed");
+            let snapshot = Arc::new(errors::SavedFailure::capture(py, &failure).unwrap());
+            let weak_snapshot = Arc::downgrade(&snapshot);
+            let publication = Results {
+                pending,
+                stream: Some(stream),
+                failure_note: Some(snapshot),
+                ..Results::default()
+            };
+            py.detach(|| {
+                std::thread::scope(|threads| {
+                    let guard = cursor.results.lock().unwrap();
+                    let (publishing, announced) = mpsc::sync_channel(0);
+                    let cursor = &cursor;
+                    let publish = threads.spawn(move || {
+                        Python::attach(|py| {
+                            publishing.send(()).unwrap();
+                            cursor.replace_results(py, publication).unwrap()
+                        })
+                    });
+                    announced.recv_timeout(Duration::from_secs(5)).unwrap();
+                    let retire = threads.spawn(move || cursor.retire());
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !cursor.reader.is_closed() {
+                        assert!(
+                            Instant::now() < deadline,
+                            "reader retirement did not reach results lock"
+                        );
+                        std::thread::yield_now();
+                    }
+                    drop(guard);
+                    let displaced = publish.join().unwrap();
+                    retire.join().unwrap();
+                    {
+                        let mut state = cursor.results.try_lock().unwrap();
+                        assert!(state.pending.take_next().is_none());
+                        assert!(state.stream.is_none() && state.failure_note.is_none());
+                        assert!(pool.used() > baseline);
+                        assert!(!native.is_closed());
+                        assert!(weak_snapshot.upgrade().is_some());
+                    }
+                    drop(displaced);
+                    assert_eq!(pool.used(), baseline);
+                    assert!(native.is_closed());
+                    assert!(weak_snapshot.upgrade().is_none());
+                });
+            });
+        });
+    }
 }

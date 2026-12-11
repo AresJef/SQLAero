@@ -8,7 +8,11 @@ use crate::protocol::framing::WireError;
 use crate::result::text::{Buffered, Response};
 use crate::transport::channel::Step;
 use mysql_common::constants::StatusFlags;
-use num_bigint::BigUint;
+use sqlaero_transcode::{
+    integer::{DecimalDigits, Digits, Error as IntegerError},
+    number::IntegerBuffer,
+};
+use std::num::NonZeroU128;
 
 macro_rules! timeout_columns {
     ($($name:literal),+ $(,)?) => {
@@ -45,6 +49,47 @@ pub(crate) fn read_timeouts<E>(
     Ok(values)
 }
 
+/// Exact positive seconds supplied for a server-side timeout.
+pub struct ServerTimeout(TimeoutMagnitude);
+
+enum TimeoutMagnitude {
+    Small(NonZeroU128),
+    Large(Vec<u32>),
+}
+
+impl ServerTimeout {
+    /// Store a positive native-width timeout without allocating.
+    #[must_use]
+    pub fn new(value: NonZeroU128) -> Self {
+        Self(TimeoutMagnitude::Small(value))
+    }
+
+    /// Take ownership of a previously allocated little-endian magnitude.
+    ///
+    /// # Errors
+    /// Rejects zero and noncanonical magnitudes with leading zero words.
+    pub fn from_words(words: Vec<u32>) -> Result<Self, WireError> {
+        if words.last().is_none_or(|word| *word == 0) {
+            return Err(WireError::Malformed(
+                "invalid positive server timeout magnitude",
+            ));
+        }
+        Ok(Self(TimeoutMagnitude::Large(words)))
+    }
+
+    /// Minimum decimal width plus the command prefix, including COM_QUERY.
+    ///
+    /// # Errors
+    /// Returns a logical request limit error if the value cannot fit.
+    pub fn check_width(bits: usize, prefix: usize, limit: usize) -> Result<(), WireError> {
+        // 2^(b - 1) is a lower bound. Round log2(10) upward so a
+        // boundary value is never rejected by the estimate alone.
+        let digits =
+            bits.saturating_sub(1) as u128 * 1_000_000_000_000_000 / 3_321_928_094_887_363 + 1;
+        check_timeout_length(prefix, usize::try_from(digits).unwrap_or(usize::MAX), limit)
+    }
+}
+
 /// Already validated session configuration. Server timeout integers are not
 /// narrowed to a platform-specific server range; MySQL decides their validity.
 pub struct Options {
@@ -55,7 +100,7 @@ pub struct Options {
     /// None preserves the actual server default; an empty string clears it.
     pub sql_mode: Option<String>,
     /// Optional positive server-side whole-second values in TIMEOUT_NAMES order.
-    pub server_timeouts: [Option<BigUint>; 4],
+    pub server_timeouts: [Option<ServerTimeout>; 4],
     /// Native result assembly limit, also applied to internal confirmation rows.
     pub result_memory_limit: usize,
 }
@@ -110,6 +155,7 @@ pub enum InitializeError {
 enum Phase {
     Authenticate,
     Probe,
+    BuildSettings,
     Apply,
     Confirm,
     Finished,
@@ -124,6 +170,7 @@ pub struct Initialize {
     options: Options,
     phase: Phase,
     query: Option<Query>,
+    settings: Option<SettingsBuilder>,
     maximum: usize,
     database: Option<String>,
 }
@@ -138,6 +185,7 @@ impl Initialize {
             options,
             phase: Phase::Authenticate,
             query: None,
+            settings: None,
             maximum: 0,
             database: None,
         }
@@ -153,6 +201,7 @@ impl Initialize {
         if result.is_err() {
             self.phase = Phase::Finished;
             self.query = None;
+            self.settings = None;
             self.authenticated = None;
             self.establish = None;
         }
@@ -188,6 +237,24 @@ impl Initialize {
                 .authenticated
                 .as_mut()
                 .ok_or(InitializeError::Confirmation("authenticated transport"))?;
+            if matches!(self.phase, Phase::BuildSettings) {
+                connection.budget.check().map_err(ConnectError::from)?;
+                let limit = connection.max_send.min(self.maximum);
+                let settings = self
+                    .settings
+                    .as_mut()
+                    .ok_or(InitializeError::Confirmation("settings builder"))?;
+                let step = settings.step(&mut self.options.server_timeouts, limit)?;
+                connection.budget.check().map_err(ConnectError::from)?;
+                if let Step::Ready(sql) = step {
+                    self.settings = None;
+                    self.phase = Phase::Apply;
+                    self.prepare_query(&sql)?;
+                }
+                // Return to the host before advancing the new query, even
+                // when the final batch completed the complete SET request.
+                return Ok(Step::Control);
+            }
             let query = self
                 .query
                 .as_mut()
@@ -214,9 +281,13 @@ impl Initialize {
                             InitializeError::Confirmation("database text in the handshake charset")
                         })?;
                     let limit = connection.max_send.min(self.maximum);
-                    let settings = settings(&self.options, limit)?;
-                    self.phase = Phase::Apply;
-                    self.prepare_query(&settings)?;
+                    self.settings = Some(SettingsBuilder {
+                        sql: settings_prefix(&self.options, limit)?,
+                        next: 0,
+                        timeout: None,
+                    });
+                    self.phase = Phase::BuildSettings;
+                    return Ok(Step::Control);
                 }
                 Phase::Apply => {
                     if !matches!(response, Response::Command(_)) {
@@ -305,7 +376,7 @@ impl Initialize {
     }
 }
 
-fn settings(options: &Options, limit: usize) -> Result<Vec<u8>, WireError> {
+fn settings_prefix(options: &Options, limit: usize) -> Result<Vec<u8>, WireError> {
     let mut sql = Vec::new();
     writer::append(
         &mut sql,
@@ -344,36 +415,183 @@ fn settings(options: &Options, limit: usize) -> Result<Vec<u8>, WireError> {
         writer::append(&mut sql, b",sql_mode=", limit)?;
         writer::binary(&mut sql, mode.as_bytes(), limit)?;
     }
-    for (name, value) in TIMEOUT_NAMES.into_iter().zip(&options.server_timeouts) {
-        if let Some(value) = value {
-            writer::append(&mut sql, b",", limit)?;
-            writer::append(&mut sql, name.as_bytes(), limit)?;
-            writer::append(&mut sql, b"=", limit)?;
-            append_timeout(&mut sql, value, limit)?;
-        }
-    }
     Ok(sql)
 }
 
-fn append_timeout(sql: &mut Vec<u8>, value: &BigUint, limit: usize) -> Result<(), WireError> {
-    // A b-bit integer is at least 2^(b - 1). Round log2(10) upward
-    // to compute a conservative minimum without floating-point rounding.
-    let min_digits = u128::from(value.bits().saturating_sub(1)) * 1_000_000_000_000_000
-        / 3_321_928_094_887_363
-        + 1;
-    let prefix = sql.len().saturating_add(1); // COM_QUERY byte
-    if min_digits > limit.saturating_sub(prefix) as u128 {
-        return Err(WireError::Limit {
-            required: prefix.saturating_add(usize::try_from(min_digits).unwrap_or(usize::MAX)),
-            limit,
-        });
+struct SettingsBuilder {
+    sql: Vec<u8>,
+    next: usize,
+    timeout: Option<TimeoutWriter>,
+}
+
+impl SettingsBuilder {
+    fn step(
+        &mut self,
+        timeouts: &mut [Option<ServerTimeout>; 4],
+        limit: usize,
+    ) -> Result<Step<Vec<u8>>, WireError> {
+        if self.timeout.is_none() {
+            while let Some(&name) = TIMEOUT_NAMES.get(self.next) {
+                let value = timeouts[self.next].take();
+                self.next += 1;
+                if let Some(value) = value {
+                    writer::append(&mut self.sql, b",", limit)?;
+                    writer::append(&mut self.sql, name.as_bytes(), limit)?;
+                    writer::append(&mut self.sql, b"=", limit)?;
+                    self.timeout = Some(TimeoutWriter::new(
+                        std::mem::take(&mut self.sql),
+                        value,
+                        limit,
+                    )?);
+                    break;
+                }
+            }
+        }
+        let Some(timeout) = &mut self.timeout else {
+            return Ok(Step::Ready(std::mem::take(&mut self.sql)));
+        };
+        if let Step::Ready(sql) = timeout.step()? {
+            self.sql = sql;
+            self.timeout = None;
+        }
+        Ok(Step::Control)
     }
-    let digits = value.to_str_radix(10);
-    let required = prefix.saturating_add(digits.len());
+}
+
+// Work is measured in source/reduction digit operations or rendered groups.
+// Conversion of a packet-sized integer yields even during its first copy.
+const TIMEOUT_WORK: usize = 16_384;
+
+struct WideTimeout {
+    // The conversion's byte view borrows the stable allocation of _words.
+    // It is destroyed first and never exposed outside this owner.
+    conversion: DecimalDigits<'static>,
+    _words: Vec<u32>,
+    rendered: usize,
+}
+
+impl WideTimeout {
+    fn new(words: Vec<u32>, prefix: usize, limit: usize) -> Result<Self, WireError> {
+        // SAFETY: the immutable allocation remains live in _words until
+        // after conversion is dropped. Moving the Vec does not move its
+        // allocation. No mutable access to its elements or view escapes.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                words.as_ptr().cast::<u8>(),
+                std::mem::size_of_val(words.as_slice()),
+            )
+        };
+        let source = Digits::new(bytes, 32, 4, true, cfg!(target_endian = "little"))
+            .map_err(integer_error)?;
+        ServerTimeout::check_width(source.bit_len().map_err(integer_error)?, prefix, limit)?;
+        let conversion = DecimalDigits::new(source).map_err(integer_error)?;
+        Ok(Self {
+            conversion,
+            _words: words,
+            rendered: 0,
+        })
+    }
+
+    fn step(&mut self, sql: &mut Vec<u8>, limit: usize) -> Result<bool, WireError> {
+        let Some(groups) = self.conversion.groups() else {
+            self.conversion.step(TIMEOUT_WORK).map_err(integer_error)?;
+            return Ok(false);
+        };
+        let mut buffer = IntegerBuffer::new();
+        if self.rendered == 0 {
+            let (first, rest) = groups
+                .split_last()
+                .ok_or(WireError::Malformed("missing server timeout digits"))?;
+            let head = buffer.format(*first).as_bytes();
+            let length = head.len().saturating_add(rest.len().saturating_mul(9));
+            check_timeout_length(sql.len().saturating_add(1), length, limit)?;
+            writer::reserve(sql, length, limit)?;
+            sql.extend_from_slice(head);
+            self.rendered = 1;
+        }
+        let count = (groups.len() - self.rendered).min(TIMEOUT_WORK);
+        for group in groups.iter().rev().skip(self.rendered).take(count) {
+            let text = buffer.format(*group).as_bytes();
+            sql.extend_from_slice(&b"000000000"[text.len()..]);
+            sql.extend_from_slice(text);
+        }
+        self.rendered += count;
+        Ok(self.rendered == groups.len())
+    }
+}
+
+enum TimeoutWriterState {
+    Small(NonZeroU128),
+    Wide(WideTimeout),
+    Finished,
+}
+
+/// Private SQL assembly for a single positive timeout assignment. Callers
+/// receive the request bytes only once the whole assignment fits.
+pub struct TimeoutWriter {
+    sql: Vec<u8>,
+    limit: usize,
+    state: TimeoutWriterState,
+}
+
+impl TimeoutWriter {
+    /// Start from the SET prefix, excluding the COM_QUERY opcode.
+    ///
+    /// # Errors
+    /// Returns a wire limit or allocation error if wide conversion cannot start.
+    pub fn new(sql: Vec<u8>, value: ServerTimeout, limit: usize) -> Result<Self, WireError> {
+        let state = match value.0 {
+            TimeoutMagnitude::Small(value) => TimeoutWriterState::Small(value),
+            TimeoutMagnitude::Large(words) => TimeoutWriterState::Wide(WideTimeout::new(
+                words,
+                sql.len().saturating_add(1),
+                limit,
+            )?),
+        };
+        Ok(Self { sql, limit, state })
+    }
+
+    /// Do one bounded batch, returning a control checkpoint or complete SQL.
+    ///
+    /// # Errors
+    /// Returns an exact request limit, conversion or allocation failure.
+    pub fn step(&mut self) -> Result<Step<Vec<u8>>, WireError> {
+        match &mut self.state {
+            TimeoutWriterState::Small(value) => {
+                let mut buffer = IntegerBuffer::new();
+                let text = buffer.format(value.get()).as_bytes();
+                check_timeout_length(self.sql.len().saturating_add(1), text.len(), self.limit)?;
+                writer::append(&mut self.sql, text, self.limit)?;
+            }
+            TimeoutWriterState::Wide(value) => {
+                if !value.step(&mut self.sql, self.limit)? {
+                    return Ok(Step::Control);
+                }
+            }
+            TimeoutWriterState::Finished => {
+                return Err(WireError::Malformed(
+                    "server timeout writer already consumed",
+                ));
+            }
+        }
+        self.state = TimeoutWriterState::Finished;
+        Ok(Step::Ready(std::mem::take(&mut self.sql)))
+    }
+}
+
+fn check_timeout_length(prefix: usize, digits: usize, limit: usize) -> Result<(), WireError> {
+    let required = prefix.saturating_add(digits);
     if required > limit {
         return Err(WireError::Limit { required, limit });
     }
-    writer::append(sql, digits.as_bytes(), limit)
+    Ok(())
+}
+
+fn integer_error(error: IntegerError) -> WireError {
+    match error {
+        IntegerError::Allocation(error) => error.into(),
+        IntegerError::Representation => WireError::Malformed("invalid server timeout digits"),
+    }
 }
 
 fn packet_limit(rows: &Buffered, column: usize) -> Result<usize, InitializeError> {
@@ -426,15 +644,62 @@ mod tests {
 
     #[test]
     fn timeout_width_is_checked_before_decimal_conversion() {
-        let mut sql = b"x=".to_vec();
-        let huge = BigUint::from(1_u8) << 1_000_000_usize;
+        let mut words = vec![0; 31_251];
+        words[31_250] = 1;
         assert!(matches!(
-            append_timeout(&mut sql, &huge, 32),
+            TimeoutWriter::new(b"x=".to_vec(), ServerTimeout::from_words(words).unwrap(), 32),
             Err(WireError::Limit { required, limit: 32 }) if required > 300_000
         ));
-        assert_eq!(sql, b"x=");
-        append_timeout(&mut sql, &BigUint::from(9_u8), 4).unwrap();
-        assert_eq!(sql, b"x=9"); // The fourth byte is the command opcode.
+        let mut small = TimeoutWriter::new(
+            b"x=".to_vec(),
+            ServerTimeout::new(NonZeroU128::new(9).unwrap()),
+            4,
+        )
+        .unwrap();
+        assert!(matches!(small.step().unwrap(), Step::Ready(sql) if sql == b"x=9"));
+    }
+
+    #[test]
+    fn wide_timeout_yields_before_publishing_exact_sql_or_a_size_error() {
+        let expected = b"x=10000000000000000000000000000000000000009";
+        for limit in [expected.len(), expected.len() + 1] {
+            let mut writer = TimeoutWriter::new(
+                b"x=".to_vec(),
+                ServerTimeout::from_words(vec![9, 3119866112, 1554300843, 1663693251, 29]).unwrap(),
+                limit,
+            )
+            .unwrap();
+            assert!(matches!(writer.step().unwrap(), Step::Control));
+            match writer.step() {
+                Ok(Step::Ready(sql)) => {
+                    assert_eq!(limit, expected.len() + 1);
+                    assert_eq!(sql, expected);
+                }
+                Err(WireError::Limit { required, .. }) => {
+                    assert_eq!(limit, expected.len());
+                    assert_eq!(required, expected.len() + 1);
+                }
+                _ => panic!("expected complete SQL or precise packet-limit error"),
+            }
+        }
+    }
+
+    #[test]
+    fn huge_in_packet_timeout_can_be_dropped_after_one_batch() {
+        let mut words = vec![0; 31_251];
+        words[31_250] = 1;
+        let mut writer = TimeoutWriter::new(
+            b"x=".to_vec(),
+            ServerTimeout::from_words(words).unwrap(),
+            1 << 20,
+        )
+        .unwrap();
+        assert!(matches!(writer.step().unwrap(), Step::Control));
+        assert_eq!(writer.sql, b"x=");
+        let TimeoutWriterState::Wide(wide) = writer.state else {
+            panic!("expected resumable wide conversion");
+        };
+        assert!(wide.conversion.groups().is_none());
     }
 
     #[test]

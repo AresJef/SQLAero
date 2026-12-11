@@ -7,13 +7,19 @@ from datetime import datetime, timedelta, tzinfo
 import gc
 import socket
 from threading import Event
+from time import perf_counter
+from types import FrameType
 from typing import Literal, cast
 import weakref
 
 import pytest
 from sqlaero import Connection, CustomEscape, SSL, connect
-from sqlaero.errors import InterfaceBusyError, InterfaceError, OperationalError, SQLAeroError, SQLAeroErrorCode
+from sqlaero.errors import (
+    InterfaceBusyError, InterfaceError, OperationalError, OperationalTimeoutError,
+    SQLAeroError, SQLAeroErrorCode,
+)
 
+from _native_signal import NativeAlarm
 from test_buffered_reader import column, packets
 
 
@@ -58,7 +64,9 @@ def _rows(
     return result
 
 
-def _initialize(peer: socket.socket, multi: bool) -> None:
+def _initialize(
+    peer: socket.socket, multi: bool, *, expect_no_settings: bool = False,
+) -> None:
     # Protocol 4.1, secure connection, plugin auth, session tracking, and
     # deprecated EOF. Requests are asserted before any scripted response.
     capabilities = 0x019EA200
@@ -76,6 +84,9 @@ def _initialize(peer: socket.socket, multi: bool) -> None:
     _send(peer, [_ok()], first=2)
     assert _request(peer) == b'\x03SELECT @@SESSION.max_allowed_packet,DATABASE()'
     _send(peer, _rows([column('packet'), column('database')], [(b'1048576', None)]))
+    if expect_no_settings:
+        assert peer.recv(1) == b''
+        return
     assert _request(peer).startswith(b'\x03SET SESSION ')
     _send(peer, [_ok()])
     assert _request(peer).startswith(b'\x03SELECT @@SESSION.autocommit,')
@@ -89,6 +100,7 @@ def _initialize(peer: socket.socket, multi: bool) -> None:
 @contextmanager
 def _connection(
     script: Callable[[socket.socket], None], *, multi: bool = True, limit: int = 32 * 1024,
+    send_limit: int = 64 * 1024 * 1024,
 ) -> Generator[Connection]:
     with socket.socket() as listener, ThreadPoolExecutor(max_workers=1) as executor:
         listener.bind(('127.0.0.1', 0))
@@ -106,7 +118,7 @@ def _connection(
             with connect(
                 user='fixture', host='127.0.0.1', port=listener.getsockname()[1],
                 ssl=SSL(mode='DISABLED'), multi_statements=multi, autocommit=True,
-                operation_timeout=3, connect_timeout=3, result_memory_limit=limit,
+                operation_timeout=3, connect_timeout=3, result_memory_limit=limit, max_allowed_packet=send_limit,
             ) as connection:
                 yield connection
         finally:
@@ -490,3 +502,107 @@ def test_scroll_parameter_validation_preserves_order_messages_and_position(strea
         with pytest.raises(IndexError, match=f'^{overflow_message}$'):
             cursor.scroll(1 << 140)
         assert cursor.fetchone() == (7,)
+
+
+def test_timeout_width_preflight_and_arraysize_preserve_large_integer_contracts() -> None:
+    wide = 10**100
+    enormous = 1 << 1_000_000
+
+    def script(peer: socket.socket) -> None:
+        assert _request(peer) == b'\x03SET SESSION wait_timeout=17'
+        _send(peer, [_ok()])
+        assert _request(peer) == b'\x03SET SESSION wait_timeout=1' + b'0' * 100
+        _send(peer, [b'\xff\x6c\x06#45000wide wait_timeout rejected by scripted peer'])
+        assert _request(peer) == b'\x0e'
+        _send(peer, [_ok()])
+        assert _request(peer) == b'\x01'
+
+    with _connection(script, send_limit=8192) as connection:
+        connection.set_wait_timeout(17)
+        with pytest.raises(SQLAeroError, match='wide wait_timeout rejected') as rejected:
+            connection.set_wait_timeout(wide)
+        assert rejected.value.is_server_error is True
+        assert rejected.value.error_info.stage == 'connection.set_wait_timeout'
+        with pytest.raises(OperationalError, match='exceeding the 8192-byte limit') as oversized:
+            connection.set_wait_timeout(enormous)
+        assert oversized.value.code == SQLAeroErrorCode.RESOURCE_LIMIT
+        assert oversized.value.error_info.stage == 'connection.set_wait_timeout'
+        with connection.cursor() as cursor:
+            cursor.arraysize = enormous
+            assert type(cursor.arraysize) is int
+            assert cursor.arraysize == enormous
+        assert cursor.arraysize == enormous
+        assert connection.ping()
+
+
+@pytest.mark.parametrize('interrupt', [True, False], ids=['signal', 'deadline'])
+def test_wide_timeout_setter_observes_control_before_sending(interrupt: bool) -> None:
+    enormous = 1 << 1_000_000
+
+    def script(peer: socket.socket) -> None:
+        assert _request(peer) == b'\x0e'
+        _send(peer, [_ok()])
+        assert _request(peer) == b'\x01'
+
+    with _connection(script) as connection:
+        if interrupt:
+            original = KeyboardInterrupt('timeout serialization interrupted')
+
+            def setter() -> None:
+                connection.set_wait_timeout(enormous)
+
+            def on_signal(_signum: int, frame: FrameType | None) -> None:
+                if frame is not None and frame.f_code is setter.__code__:
+                    alarm.cancel()
+                    raise original
+
+            alarm = NativeAlarm(on_signal)
+            try:
+                alarm.start(0.02, 0.002, wait_ready=True)
+                start = perf_counter()
+                with pytest.raises(KeyboardInterrupt) as caught:
+                    setter()
+                elapsed = perf_counter() - start
+                assert caught.value is original
+            finally:
+                alarm.close()
+        else:
+            connection.operation_timeout = 0.02
+            start = perf_counter()
+            with pytest.raises(OperationalTimeoutError) as timeout:
+                connection.set_wait_timeout(enormous)
+            elapsed = perf_counter() - start
+            assert timeout.value.error_info.stage == 'connection.set_wait_timeout'
+
+        print(f'wide timeout setter (signal={interrupt}): {elapsed:.6f} s, original connection reusable')
+        assert elapsed < 0.25
+        connection.operation_timeout = 3
+        assert connection.ping()
+
+
+def test_wide_timeout_initialization_observes_original_connect_deadline() -> None:
+    enormous = 1 << 1_000_000
+    with socket.socket() as listener, ThreadPoolExecutor(max_workers=1) as executor:
+        listener.bind(('127.0.0.1', 0))
+        listener.listen(1)
+        listener.settimeout(5)
+
+        def run() -> None:
+            with listener.accept()[0] as peer:
+                peer.settimeout(5)
+                _initialize(peer, True, expect_no_settings=True)
+
+        future = executor.submit(run)
+        start = perf_counter()
+        try:
+            with pytest.raises(OperationalTimeoutError) as timeout:
+                connect(
+                    user='fixture', host='127.0.0.1', port=listener.getsockname()[1],
+                    ssl=SSL(mode='DISABLED'), wait_timeout=enormous, connect_timeout=0.10,
+                )
+            elapsed = perf_counter() - start
+            print(f'wide timeout initialization: {elapsed:.6f} s, zero SET bytes')
+            assert elapsed < 0.25
+            assert timeout.value.error_info.stage == 'connect'
+        finally:
+            future.result(timeout=6)
