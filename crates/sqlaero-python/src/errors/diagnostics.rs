@@ -154,8 +154,8 @@ pub(crate) struct ErrorInfo {
     stage: Option<String>,
     exception_type: Option<Py<PyType>>,
     native_type: Option<String>,
-    message: Py<PyString>,
-    pub(super) display: Py<PyString>,
+    pub(super) message: Py<PyString>,
+    native_display: bool,
     code: Option<Py<PyInt>>,
     os_errno: Option<i32>,
     is_server_error: Option<bool>,
@@ -342,8 +342,7 @@ fn fresh(
     include_additional: bool,
     construction: &mut Construction<'_>,
 ) -> PyResult<Py<ErrorInfo>> {
-    let display = py_util::unicode_from_object(value.str()?.as_any())?.unbind();
-    let (message, code, is_server_error, native, additional, actual_stage) =
+    let (message, native_display, code, is_server_error, native, additional, actual_stage) =
         if let Ok(error) = value.extract::<PyRef<'_, SQLAeroError>>() {
             let code = error
                 .code()
@@ -364,6 +363,7 @@ fn fresh(
             }
             (
                 error.message.clone_ref(py),
+                true,
                 code,
                 error.is_server_error,
                 state
@@ -379,7 +379,8 @@ fn fresh(
             )
         } else {
             (
-                display.clone_ref(py),
+                py_util::unicode_from_object(value.str()?.as_any())?.unbind(),
+                false,
                 None,
                 None,
                 None,
@@ -401,7 +402,7 @@ fn fresh(
             .map(|name| copy_text(py, name))
             .transpose()?,
         message,
-        display,
+        native_display,
         code,
         os_errno,
         is_server_error,
@@ -443,7 +444,7 @@ fn from_native(
         stage: None,
         exception_type: None,
         native_type: native.name.map(|name| copy_text(py, name)).transpose()?,
-        display: message.clone_ref(py),
+        native_display: false,
         message,
         code: None,
         os_errno: native.os_errno,
@@ -701,10 +702,22 @@ fn format_traceback(py: Python<'_>, root: &Bound<'_, ErrorInfo>) -> PyResult<Opt
         first = false;
         let value = info.borrow(py);
         let stack = value.stack.as_ref().map(|stack| stack.clone_ref(py));
-        let display = value.display.clone_ref(py);
+        let body = value.message.clone_ref(py);
+        let native_display = value.native_display;
+        let code = value.code.as_ref().map(|code| code.clone_ref(py));
+        let server = value.is_server_error;
         let notes = value.notes.clone_ref(py);
         let name = PyString::from_bytes(py, label(py, &value, true)?.as_bytes())?;
         drop(value);
+        let display = if native_display {
+            let code = code
+                .as_ref()
+                .map(|code| py_util::SignedInteger::from_python(code.bind(py).as_any()))
+                .transpose()?;
+            super::native_display(body.bind(py), code.as_ref(), server)?
+        } else {
+            body.into_bound(py)
+        };
         if let Some(stack) = stack {
             push_line(
                 PyString::from_bytes(py, b"Traceback (most recent call last):\n")?
@@ -920,7 +933,6 @@ impl ErrorInfo {
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
         visit.call(&self.exception_type)?;
         visit.call(&self.message)?;
-        visit.call(&self.display)?;
         visit.call(&self.cause)?;
         visit.call(&self.context)?;
         visit.call(&self.stack)?;

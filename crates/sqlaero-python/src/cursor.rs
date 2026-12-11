@@ -39,6 +39,14 @@ struct Results {
     stream: Option<crate::stream::Stream>,
     call_output: Option<std::sync::Arc<crate::call::Output>>,
 }
+type ReplacedResults = (
+    Results,
+    (
+        Chain,
+        Option<crate::stream::Stream>,
+        Option<std::sync::Arc<errors::SavedFailure>>,
+    ),
+);
 #[derive(Default)]
 struct Collected {
     chain: Chain,
@@ -1809,11 +1817,12 @@ impl CursorCore {
             call_output,
             stream: live,
         };
-        self.replace_results(py, published)?;
+        drop(self.replace_results(py, published)?);
         result
     }
 
-    fn replace_results(&self, py: Python<'_>, mut published: Results) -> PyResult<()> {
+    // Return displaced owners only after the results guard has been released.
+    fn replace_results(&self, py: Python<'_>, mut published: Results) -> PyResult<ReplacedResults> {
         let mut state = self.results(py)?;
         let closed = self.reader.is_closed();
         let rejected = if closed {
@@ -1830,8 +1839,7 @@ impl CursorCore {
         };
         let previous = std::mem::replace(&mut *state, published);
         drop(state);
-        drop((previous, rejected));
-        Ok(())
+        Ok((previous, rejected))
     }
 }
 impl CursorCore {
@@ -2544,6 +2552,120 @@ mod tests {
             let state = cursor.results(py).unwrap();
             assert!(state.stream.is_none());
             assert!(state.failure_note.is_none());
+        });
+    }
+
+    #[test]
+    fn retirement_wins_while_publication_waits_for_results_lock() {
+        use sqlaero_core::{
+            memory::{Pool, Scope},
+            protocol::{
+                CapabilityFlags,
+                packets::{OkKind, ok},
+            },
+            result::text::Completion,
+        };
+        use std::{
+            sync::{Arc, mpsc},
+            time::{Duration, Instant},
+        };
+
+        Python::initialize();
+        Python::attach(|py| {
+            let (owner, _peer) = connected_pair(py);
+            let connection = owner.borrow(py);
+            let cursor = CursorCore::with_format(
+                owner.clone_ref(py),
+                connection.output_types().clone_ref(py),
+                Options::default(),
+                false,
+                true,
+                false,
+            );
+            let mut lease = connection.native.try_command().unwrap();
+            let job = connection
+                .query_job(py, &mut lease, b"\x03SELECT 1".to_vec(), false)
+                .unwrap();
+            let stream = Stream::start(
+                py,
+                &connection,
+                &mut lease,
+                Job::Query(job),
+                connection.runtime(py).unwrap().timeouts.operation(),
+                Options::default(),
+                0..1,
+                ConfirmedPrefix::default(),
+                0,
+            )
+            .unwrap();
+            drop(lease);
+            let native = Arc::clone(&connection.native);
+            let pool = Pool::new(4096);
+            let scope = Scope::new(Arc::clone(&pool), 4096).unwrap();
+            let packet = ok(
+                &[0, 0, 0, 2, 0, 0, 0],
+                CapabilityFlags::CLIENT_PROTOCOL_41,
+                OkKind::Command,
+            )
+            .unwrap();
+            let mut pending = Chain::default();
+            let baseline = pool.used();
+            pending
+                .push(NativeSet {
+                    response: Response::Command(Completion::new(packet, &scope).unwrap()),
+                    options: Options::default(),
+                    names_codec: OutputCodec::utf8(),
+                    request_index: 0,
+                    set_index: 1,
+                })
+                .unwrap();
+            let failure = errors::builtin_message::<PyValueError>(py, "publication failed");
+            let snapshot = Arc::new(errors::SavedFailure::capture(py, &failure).unwrap());
+            let weak_snapshot = Arc::downgrade(&snapshot);
+            let publication = Results {
+                pending,
+                stream: Some(stream),
+                failure_note: Some(snapshot),
+                ..Results::default()
+            };
+            py.detach(|| {
+                std::thread::scope(|threads| {
+                    let guard = cursor.results.lock().unwrap();
+                    let (publishing, announced) = mpsc::sync_channel(0);
+                    let cursor = &cursor;
+                    let publish = threads.spawn(move || {
+                        Python::attach(|py| {
+                            publishing.send(()).unwrap();
+                            cursor.replace_results(py, publication).unwrap()
+                        })
+                    });
+                    announced.recv_timeout(Duration::from_secs(5)).unwrap();
+                    let retire = threads.spawn(move || cursor.retire());
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !cursor.reader.is_closed() {
+                        assert!(
+                            Instant::now() < deadline,
+                            "reader retirement did not reach results lock"
+                        );
+                        std::thread::yield_now();
+                    }
+                    drop(guard);
+                    let displaced = publish.join().unwrap();
+                    retire.join().unwrap();
+                    {
+                        let mut state = cursor.results.try_lock().unwrap();
+                        assert!(state.pending.take_next().is_none());
+                        assert!(state.stream.is_none() && state.failure_note.is_none());
+                        assert!(pool.used() > baseline);
+                        assert!(!native.is_closed());
+                        assert!(weak_snapshot.upgrade().is_some());
+                    }
+                    drop(displaced);
+                    assert_eq!(pool.used(), baseline);
+                    assert!(native.is_closed());
+                    assert!(weak_snapshot.upgrade().is_none());
+                });
+            });
         });
     }
 }

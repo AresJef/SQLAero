@@ -21,7 +21,7 @@ use sqlaero_core::{
     },
     session::{
         connect::{ConnectParams, Endpoint, Establish},
-        initialize::{Initialize, Options as InitOptions, ServerTimeout, append_timeout},
+        initialize::{Initialize, Options as InitOptions, ServerTimeout, TimeoutWriter},
         query::{CommandConfirmation, Managed, Query, QueryError, RequestProgress},
         shared::{Close as NativeClose, CloseError, CommandLease, Connection as NativeConnection},
     },
@@ -959,8 +959,27 @@ impl Connection {
             writer::append(&mut sql, name.as_bytes(), limit)
                 .map_err(|error| errors::wire(py, error))?;
             writer::append(&mut sql, b"=", limit).map_err(|error| errors::wire(py, error))?;
-            append_timeout(&mut sql, &value, limit).map_err(|error| errors::wire(py, error))?;
-            self.control_with(py, &mut lease, &sql, &mut budget)
+            let mut writer =
+                TimeoutWriter::new(sql, value, limit).map_err(|error| errors::wire(py, error))?;
+            crate::control::check(py, &budget)?;
+            loop {
+                let step = py
+                    .detach(|| writer.step())
+                    .map_err(|error| errors::wire(py, error))?;
+                crate::control::check(py, &budget)?;
+                match step {
+                    Step::Ready(sql) => {
+                        return self.control_with(py, &mut lease, &sql, &mut budget);
+                    }
+                    Step::Control => (),
+                    Step::Wait(_) => {
+                        return Err(errors::internal_state(
+                            py,
+                            "server timeout writer requested I/O",
+                        ));
+                    }
+                }
+            }
         })()
         .map_err(|error| errors::at(py, error, stage))
     }

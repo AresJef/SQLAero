@@ -3,6 +3,7 @@
 import errno
 import gc
 from types import FrameType
+import tracemalloc
 import weakref
 
 import pytest
@@ -54,11 +55,9 @@ def test_native_secondary_keeps_its_details_on_a_builtin_primary(subclass: bool)
         assert display_calls == 0
 
 
-@pytest.mark.parametrize('wide_code', [False, True], ids=['wide-message', 'wide-code'])
-def test_native_secondary_note_bounds_large_intrinsic_fields(wide_code: bool) -> None:
-    primary = RuntimeError('business failure')
-    code = 1 << 1_000_000 if wide_code else 1644
-    secondary = SQLAeroError('é' * 200_000 + 'omitted tail', code=code, is_server_error=True)
+def _interrupt_rollback_with(
+    primary: Exception, secondary: SQLAeroError, *, measure_memory: bool = False,
+) -> int:
     with rollback_failure_peer(None) as (connection, rollback_received):
         context = connection.transaction()
 
@@ -67,23 +66,82 @@ def test_native_secondary_note_bounds_large_intrinsic_fields(wide_code: bool) ->
 
         def interrupt(_signum: int, frame: FrameType | None) -> None:
             if rollback_received.is_set() and frame is not None and frame.f_code is exit_scope.__code__:
+                alarm.cancel()
                 raise secondary
 
         context.__enter__()
         alarm = NativeAlarm(interrupt)
         try:
             alarm.start(0.002, 0.002, wait_ready=True)
+            if measure_memory:
+                tracemalloc.start()
+                try:
+                    assert exit_scope() is False
+                    return tracemalloc.get_traced_memory()[1]
+                finally:
+                    tracemalloc.stop()
             assert exit_scope() is False
+            return 0
         finally:
             alarm.close()
 
+
+def test_native_secondary_is_captured_without_entering_overridden_display() -> None:
+    display_calls = 0
+
+    class Secondary(SQLAeroError):
+        def __str__(self) -> str:
+            nonlocal display_calls
+            display_calls += 1
+            raise AssertionError('overridden display must not run')
+
+    primary = SQLAeroError('business failure')
+    builtin = RuntimeError('business failure')
+    with_cause = Secondary('rollback failure', code=1644, is_server_error=True)
+    with_cause.__cause__ = ValueError('original rollback cause')
+    _interrupt_rollback_with(primary, with_cause)
+    _interrupt_rollback_with(builtin, Secondary('rollback failure', code=1644, is_server_error=True))
+
+    additional, = primary.error_info.additional_errors
+    assert additional.stage == 'transaction.rollback'
+    assert additional.exception_type is Secondary and additional.code == 1644
+    assert additional.is_server_error is True and additional.message == 'rollback failure'
+    assert additional.cause is not None and additional.cause.message == 'original rollback cause'
+    assert additional.traceback is not None and 'Server Error [1644]: rollback failure' in additional.traceback
+    assert primary.__notes__ == builtin.__notes__ == [
+        "Additional failure at transaction.rollback: 'Server Error [1644]: rollback failure'",
+    ]
+    assert display_calls == 0
+    print('native secondary: display calls=0, additional errors=1, stage/fields/chain verified')
+
+
+@pytest.mark.parametrize('wide_code', [False, True], ids=['wide-message', 'wide-code'])
+def test_native_secondary_note_and_snapshot_bound_capture_allocation(wide_code: bool) -> None:
+    code = 1 << 1_000_000 if wide_code else 1644
+    message = '🙂' * 1_000_000 + 'omitted tail'
+    primary = SQLAeroError('business failure')
+    builtin = RuntimeError('business failure')
+    builtin_peak = _interrupt_rollback_with(
+        builtin, SQLAeroError(message, code=code, is_server_error=True), measure_memory=True,
+    )
+    native_peak = _interrupt_rollback_with(
+        primary, SQLAeroError(message, code=code, is_server_error=True), measure_memory=True,
+    )
+    print(f'capture peak (wide_code={wide_code}): builtin={builtin_peak} B, native={native_peak} B')
+
     prefix = 'Server Error [code too large to summarize]: ' if wide_code else 'Server Error [1644]: '
-    preview = prefix + 'é' * (160 - len(prefix))
-    assert primary.__notes__ == [
+    preview = prefix + '🙂' * (160 - len(prefix))
+    assert primary.__notes__ == builtin.__notes__ == [
         f"Additional failure at transaction.rollback: {preview!r} [truncated original text]",
     ]
-    assert secondary.code == code
-    assert secondary.message.endswith('omitted tail')
+    additional, = primary.error_info.additional_errors
+    assert additional.stage == 'transaction.rollback'
+    assert additional.code == code and additional.message == message
+    # The wide code snapshot owns its exact binary Python int. Neither case
+    # may create a four-megabyte Unicode display during capture.
+    assert max(builtin_peak, native_peak) < 500_000
+    if not wide_code:
+        assert native_peak < 10 * max(builtin_peak, 4096)
 
 
 def test_manual_snapshot_fields_are_immutable_and_message_stays_lossless() -> None:
@@ -227,14 +285,15 @@ def test_concurrent_cold_snapshot_reads_return_the_same_published_object() -> No
 
     capturing = Barrier(2)
 
-    class SharedFailure(SQLAeroError):
+    class SharedFailure(Exception):
         """Make both readers enter capture before either can publish."""
 
         def __str__(self) -> str:
             capturing.wait(timeout=5)
             return super().__str__()
 
-    error = SharedFailure('shared capture')
+    error = SQLAeroError('shared capture')
+    error.__cause__ = SharedFailure('concurrent cause')
     with ThreadPoolExecutor(max_workers=2) as executor:
         first = executor.submit(lambda: error.error_info)
         second = executor.submit(lambda: error.error_info)
@@ -955,7 +1014,7 @@ def _stored_cause_chain(size: int) -> tuple[SQLAeroError, list[ValueError]]:
 def test_display_created_causes_count_toward_the_dynamic_limit() -> None:
     remaining = 5_000
 
-    class DisplayCause(SQLAeroError):
+    class DisplayCause(Exception):
         def __str__(self) -> str:
             nonlocal remaining
             if remaining:
@@ -965,7 +1024,8 @@ def test_display_created_causes_count_toward_the_dynamic_limit() -> None:
                 self.__cause__ = None
             return 'display'
 
-    primary = DisplayCause('root')
+    primary = SQLAeroError('root')
+    primary.__cause__ = DisplayCause('display root')
     with pytest.raises(RuntimeError, match='dynamic relationship limit'):
         _ = primary.error_info
     assert remaining == 5_000 - 4_097
@@ -973,8 +1033,9 @@ def test_display_created_causes_count_toward_the_dynamic_limit() -> None:
     remaining = 2
     complete = primary.error_info
     assert complete is primary.error_info
-    assert complete.cause is not None and complete.cause.cause is not None
-    assert complete.cause.cause.cause is None
+    display_root = complete.cause
+    assert display_root is not None and display_root.cause is not None
+    assert display_root.cause.cause is not None and display_root.cause.cause.cause is None
 
 
 def test_five_thousand_preexisting_causes_survive_the_dynamic_limit() -> None:
@@ -1042,7 +1103,7 @@ def test_parent_callback_cannot_exempt_new_child_causes(case: str) -> None:
     dynamic_reads = 0
     enabled = True
 
-    class Lookahead(SQLAeroError):
+    class Lookahead(Exception):
         def _extend(self, child: BaseException | None) -> None:
             nonlocal remaining
             if child is not None and remaining:
@@ -1052,7 +1113,7 @@ def test_parent_callback_cannot_exempt_new_child_causes(case: str) -> None:
         def __str__(self) -> str:
             if enabled and case != 'B3-attribute':
                 child: BaseException | None = super().__getattribute__('__cause__')
-                if self is primary and case == 'B2-display-from-leaf':
+                if self is root and case == 'B2-display-from-leaf':
                     child = Lookahead('new first cause')
                     self.__cause__ = child
                 self._extend(child)
@@ -1064,15 +1125,17 @@ def test_parent_callback_cannot_exempt_new_child_causes(case: str) -> None:
                 return super().__getattribute__(name)
             child: BaseException | None = super().__getattribute__(name)
             if enabled:
-                if child is not None and (self is not primary or case == 'B2-display-from-leaf'):
+                if child is not None and (self is not root or case == 'B2-display-from-leaf'):
                     dynamic_reads += 1
                 if case == 'B3-attribute':
                     self._extend(child)
             return child
 
-    primary = Lookahead('root')
+    primary = SQLAeroError('root')
+    root = Lookahead('display root')
+    primary.__cause__ = root
     if case != 'B2-display-from-leaf':
-        primary.__cause__ = Lookahead('preexisting cause')
+        root.__cause__ = Lookahead('preexisting cause')
 
     with pytest.raises(RuntimeError, match='dynamic relationship limit'):
         _ = primary.error_info
@@ -1097,7 +1160,7 @@ def test_display_cannot_exempt_a_whole_new_cause_chain() -> None:
                 dynamic_reads += 1
             return value
 
-    class AttachChain(SQLAeroError):
+    class AttachChain(Exception):
         def __str__(self) -> str:
             if enabled:
                 cause: BaseException | None = None
@@ -1115,7 +1178,8 @@ def test_display_cannot_exempt_a_whole_new_cause_chain() -> None:
                 dynamic_reads += 1
             return value
 
-    primary = AttachChain('root')
+    primary = SQLAeroError('root')
+    primary.__cause__ = AttachChain('display root')
     with pytest.raises(RuntimeError, match='dynamic relationship limit'):
         _ = primary.error_info
     assert dynamic_reads == 4_097

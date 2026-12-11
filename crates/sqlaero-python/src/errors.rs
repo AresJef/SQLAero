@@ -605,32 +605,44 @@ impl SQLAeroError {
     }
 
     fn __str__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyString>> {
-        let label = match self.is_server_error {
-            Some(true) => "Server Error",
-            Some(false) => "Client Error",
-            None if self.code.is_some() => "Error",
-            None => return Ok(self.message.clone_ref(py).into_bound(py)),
-        };
-        let body = self.message.bind(py);
-        let separator = if body.is_empty()? { "" } else { ": " };
-        let prefix = match &self.code {
-            Some(code) => {
-                let code = code_text(py, code)?;
-                message(py, format_args!("{label} [{code}]{separator}"))?
-            }
-            None => message(py, format_args!("{label}{separator}"))?,
-        };
-        let prefix = PyString::from_bytes(py, prefix.as_bytes())?;
-        // SAFETY: both attached operands are owned exact Unicode values. The
-        // concatenation returns exact Unicode or NULL with the actual error.
-        Ok(unsafe {
-            Bound::<PyAny>::from_owned_ptr_or_err(
-                py,
-                pyo3::ffi::PyUnicode_Concat(prefix.as_ptr(), body.as_ptr()),
-            )?
-            .cast_into_unchecked()
-        })
+        native_display(
+            self.message.bind(py),
+            self.code.as_ref(),
+            self.is_server_error,
+        )
     }
+}
+
+fn native_display<'py>(
+    body: &Bound<'py, PyString>,
+    code: Option<&SignedInteger>,
+    is_server_error: Option<bool>,
+) -> PyResult<Bound<'py, PyString>> {
+    let py = body.py();
+    let label = match is_server_error {
+        Some(true) => "Server Error",
+        Some(false) => "Client Error",
+        None if code.is_some() => "Error",
+        None => return Ok(body.clone()),
+    };
+    let separator = if body.is_empty()? { "" } else { ": " };
+    let prefix = match code {
+        Some(code) => {
+            let code = code_text(py, code)?;
+            message(py, format_args!("{label} [{code}]{separator}"))?
+        }
+        None => message(py, format_args!("{label}{separator}"))?,
+    };
+    let prefix = PyString::from_bytes(py, prefix.as_bytes())?;
+    // SAFETY: both attached operands are owned exact Unicode values. The
+    // concatenation returns exact Unicode or NULL with the actual error.
+    Ok(unsafe {
+        Bound::<PyAny>::from_owned_ptr_or_err(
+            py,
+            pyo3::ffi::PyUnicode_Concat(prefix.as_ptr(), body.as_ptr()),
+        )?
+        .cast_into_unchecked()
+    })
 }
 
 /// Register all public native exceptions, immutable diagnostics and code enums.
@@ -1684,7 +1696,7 @@ fn additional_note(
             return native_summary(py, &error).map(Some);
         }
         if let Some(info) = captured {
-            return saved_summary(info.borrow(py).display.bind(py).as_any());
+            return saved_summary(info.borrow(py).message.bind(py).as_any());
         }
         intrinsic_argument_summary(value)
     };
