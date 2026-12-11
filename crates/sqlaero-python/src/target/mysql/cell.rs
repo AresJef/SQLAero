@@ -118,6 +118,8 @@ pub(crate) struct Mysql<'a, D: MysqlSink + ?Sized> {
     context: &'a Context,
     visitor: &'a mut dyn CellWriter,
     pending_error: Option<ValueError>,
+    object_child: Option<usize>,
+    delegated_object: bool,
 }
 
 impl<'a, D: MysqlSink + ?Sized> Mysql<'a, D> {
@@ -131,7 +133,18 @@ impl<'a, D: MysqlSink + ?Sized> Mysql<'a, D> {
             context,
             visitor,
             pending_error: None,
+            object_child: None,
+            delegated_object: false,
         }
+    }
+
+    pub(crate) fn with_object_child(mut self, child: Option<usize>) -> Self {
+        self.object_child = child;
+        self
+    }
+
+    pub(crate) fn delegated_object(&self) -> bool {
+        self.delegated_object
     }
 
     #[cold]
@@ -312,12 +325,17 @@ impl<D: MysqlSink + ?Sized> ProviderSink for Mysql<'_, D> {
         _budget: &dyn Checkpoint,
     ) -> PyResult<()> {
         let output = &mut self.output;
+        let child = self.object_child;
+        let delegated = &mut self.delegated_object;
         let sequences_first = output.text_len().is_some();
         if self.visitor.with_object_scalar(
             owner,
             value,
             sequences_first,
-            &mut |visitor, payload| output.python(visitor, payload, None),
+            &mut |visitor, payload| {
+                *delegated = true;
+                output.python(visitor, payload, child)
+            },
         )? {
             Ok(())
         } else {

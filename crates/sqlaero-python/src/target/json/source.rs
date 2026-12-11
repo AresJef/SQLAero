@@ -3,7 +3,7 @@
 use super::{Serialize, Utf8Sink, failure, output::OutputError, output_failure};
 use crate::control::Checkpoint;
 use crate::input::cell::{
-    ChunkWork, NativeError, ObjectChain, ProviderSink, Schema, TextReference,
+    ChunkWork, NativeError, ObjectChain, ObjectDispatch, ProviderSink, Schema, TextReference,
 };
 use crate::input::source::{PreparedSource, Shape};
 use crate::{errors, input};
@@ -258,7 +258,7 @@ impl<S: Utf8Sink> ProviderSink for Cell<'_, '_, '_, S> {
                 state.types,
                 &state.active,
                 budget,
-                true,
+                ObjectDispatch::Json,
                 |py, is_enum| {
                     if is_enum {
                         errors::builtin_message::<PyValueError>(

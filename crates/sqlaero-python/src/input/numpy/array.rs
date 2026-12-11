@@ -288,22 +288,37 @@ impl super::NumpyTypes {
         if !crate::input::actual_instance(value, api.array.typ(py)) {
             return Ok(None);
         }
-        // Leave record, numeric and masked payloads to the regular dispatcher.
+        // Leave record and numeric payloads to the regular dispatcher.
         let dtype = api.dtype.get(value)?;
         if !api.supports_dtype(&dtype)
             || errors::attribute(&dtype, c"kind")?.extract::<&str>()? != "O"
-            || api.is_masked(value, budget)?
         {
             return Ok(None);
         }
-        let source =
-            crate::control::callback(py, Some(budget), || NumpySource::new(value, api, budget))?;
-        if source.shape != Shape::Scalar {
-            return Ok(None);
-        }
-        let value = source.object_child(0, 0, budget)?;
+        let value = if api.is_masked(value, budget)? {
+            let mut source = crate::control::callback(py, Some(budget), || {
+                super::MaskedSource::new(value, api, budget)
+            })?;
+            source.object_scalar(budget)?
+        } else {
+            let source = crate::control::callback(py, Some(budget), || {
+                NumpySource::new(value, api, budget)
+            })?;
+            if source.shape != Shape::Scalar {
+                return Ok(None);
+            }
+            source.object_child(0, 0, budget)?
+        };
         crate::control::check(py, budget)?;
         Ok(value)
+    }
+
+    pub(in crate::input) fn recognizes_scalar(&self, value: &Bound<'_, PyAny>) -> bool {
+        self.recognize(value).is_some()
+    }
+
+    pub(in crate::input) fn recognizes_array(&self, value: &Bound<'_, PyAny>) -> bool {
+        self.arrays.accepts(value)
     }
 }
 

@@ -186,6 +186,49 @@ impl<'py> MaskedSource<'py> {
         state.validate(budget)?;
         Ok(Self { data, state })
     }
+
+    /// Resolve the mask before touching any object storage.
+    pub(super) fn object_scalar(
+        &mut self,
+        budget: &dyn Checkpoint,
+    ) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let Data::Value { source, mask } = &mut self.data else {
+            return Ok(None);
+        };
+        if source.shape() != Shape::Scalar || !source.is_object() {
+            return Ok(None);
+        }
+        if Self::missing(&self.state, mask, 0, 0, budget)? {
+            source.validate_layout(budget)?;
+            Ok(Some(
+                self.state
+                    .owner
+                    .py()
+                    .None()
+                    .into_bound(self.state.owner.py()),
+            ))
+        } else {
+            source.object_child(0, 0, budget)
+        }
+    }
+
+    fn missing(
+        state: &State<'py>,
+        mask: &mut Reader<'py>,
+        row: usize,
+        column: usize,
+        budget: &dyn Checkpoint,
+    ) -> PyResult<bool> {
+        // Retain the copied fact across a validation that may dispatch Python.
+        let copied = mask.copied_missing::<false>(row, column);
+        state.validate(budget)?;
+        if let Some(missing) = copied {
+            return Ok(missing);
+        }
+        let missing = mask.missing(row, column, budget)?;
+        state.validate(budget)?;
+        Ok(missing)
+    }
 }
 
 impl<'py> PreparedSource<'py> for MaskedSource<'py> {
@@ -274,24 +317,13 @@ impl<'py> PreparedSource<'py> for MaskedSource<'py> {
         budget: &dyn Checkpoint,
     ) -> PyResult<()> {
         target.checkpoint(self.owner().py(), 1)?;
-        // Acquire the owned fact before the final validation: that validation
-        // can itself dispatch a signal handler after its dictionary lookup.
-        let copied = match &self.data {
-            Data::Value { mask, .. } => mask.copied_missing::<false>(row, column),
-            Data::Record(_) => None,
-        };
-        self.state.validate(budget)?;
         match &mut self.data {
-            Data::Record(source) => source.read_cell(row, column, target, budget),
+            Data::Record(source) => {
+                self.state.validate(budget)?;
+                source.read_cell(row, column, target, budget)
+            }
             Data::Value { source, mask } => {
-                let missing = if let Some(missing) = copied {
-                    missing
-                } else {
-                    let missing = mask.missing(row, column, budget)?;
-                    self.state.validate(budget)?;
-                    missing
-                };
-                if missing {
+                if Self::missing(&self.state, mask, row, column, budget)? {
                     source.validate_layout(budget)?;
                     target.scalar(self.state.owner.py(), ScalarRef::Null)
                 } else {

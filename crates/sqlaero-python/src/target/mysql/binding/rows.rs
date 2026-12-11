@@ -1297,11 +1297,15 @@ fn note_slot_context(
     else {
         return;
     };
-    let position = loop {
+    let (position, secondary) = loop {
         match cursor.advance() {
-            Ok(Some(position)) => break Some(position),
-            Ok(None) if check(py, budget).is_ok() => (),
-            _ => break None,
+            Ok(Some(position)) => break (Some(position), None),
+            Ok(None) => {
+                if let Err(secondary) = check(py, budget) {
+                    break (None, Some(secondary));
+                }
+            }
+            Err(_) => break (None, None),
         }
     };
     match position {
@@ -1320,6 +1324,9 @@ fn note_slot_context(
             ),
         ),
     }
+    if let Some(secondary) = secondary {
+        errors::additional(py, error, secondary, "binding.hint_position");
+    }
 }
 
 #[cfg(test)]
@@ -1328,13 +1335,14 @@ mod tests {
     use pyo3::exceptions::{PyKeyboardInterrupt, PyValueError};
     use sqlaero_core::bind::template::Compiler;
     use sqlaero_core::charset::{codec::Codec, resolve};
+    use sqlaero_core::transport::deadline::TimeoutKind;
 
     #[test]
     fn interrupted_hint_note_preserves_the_primary_error() {
-        struct Interrupt;
+        struct Interrupt(PyErr);
         impl Checkpoint for Interrupt {
-            fn checkpoint(&self, _py: Python<'_>) -> PyResult<()> {
-                Err(PyKeyboardInterrupt::new_err("hint position interrupted"))
+            fn checkpoint(&self, py: Python<'_>) -> PyResult<()> {
+                Err(self.0.clone_ref(py))
             }
         }
 
@@ -1358,7 +1366,10 @@ mod tests {
                 }
             };
             let primary = PyValueError::new_err("original binding failure");
-            note_slot_context(py, &primary, Some(&template), 0, &context, &Interrupt);
+            let original = primary.value(py).clone();
+            let interrupt = Interrupt(PyKeyboardInterrupt::new_err("hint position interrupted"));
+            note_slot_context(py, &primary, Some(&template), 0, &context, &interrupt);
+            assert!(primary.value(py).is(&original));
             assert!(primary.is_instance_of::<PyValueError>(py));
             assert_eq!(
                 primary.value(py).str().unwrap().to_str().unwrap(),
@@ -1371,7 +1382,43 @@ mod tests {
                 .extract()
                 .unwrap();
             assert!(notes[0].contains("The hint's Unicode position could not be reconstructed."));
+            assert!(notes[1].starts_with("Additional failure at binding.hint_position:"));
+            assert!(notes[1].contains("hint position interrupted"));
             assert!(!PyErr::occurred(py));
+
+            for secondary in [interrupt.0, errors::timeout(py, TimeoutKind::Operation)] {
+                let expected_type = secondary.value(py).get_type();
+                let primary = errors::client(
+                    py,
+                    ClientErrorCode::SessionState,
+                    "original binding failure",
+                );
+                let original = primary.value(py).clone();
+                note_slot_context(
+                    py,
+                    &primary,
+                    Some(&template),
+                    0,
+                    &context,
+                    &Interrupt(secondary),
+                );
+                let result = primary.value(py);
+                assert!(result.is(&original));
+                let notes: Vec<String> = result.getattr("__notes__").unwrap().extract().unwrap();
+                assert!(
+                    notes[0].contains("The hint's Unicode position could not be reconstructed.")
+                );
+                assert!(notes[1].starts_with("Additional failure at binding.hint_position:"));
+                let details = result.getattr("error_info").unwrap();
+                let additional = details.getattr("additional_errors").unwrap();
+                let additional = additional.cast::<pyo3::types::PyTuple>().unwrap();
+                assert_eq!(additional.len(), 1);
+                let detail = additional.get_item(0).unwrap();
+                let stage: String = detail.getattr("stage").unwrap().extract().unwrap();
+                assert_eq!(stage, "binding.hint_position");
+                assert!(detail.getattr("exception_type").unwrap().is(&expected_type));
+                assert!(!PyErr::occurred(py));
+            }
         });
     }
 }

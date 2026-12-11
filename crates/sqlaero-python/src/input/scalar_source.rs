@@ -71,6 +71,97 @@ pub(crate) fn read<'a, 'py>(
     read_provider_or_subclass(types, value, need_local_offset, budget)
 }
 
+/// The native scalar cases that finish before any optional provider lookup.
+pub(super) fn precedes_providers(types: &ScalarTypes, value: &Bound<'_, PyAny>) -> PyResult<bool> {
+    Ok(primitive::is_primitive_literal(value, false, true)
+        || Standard::exact(types, value)?.is_some())
+}
+
+/// Test the remaining scalar admission order without executing value readers.
+pub(super) fn provider_or_subclass_precedes_enum(
+    types: &ScalarTypes,
+    value: &Bound<'_, PyAny>,
+    budget: &dyn crate::control::Checkpoint,
+) -> PyResult<bool> {
+    Ok(provider_or_subclass::<true>(types, value, false, Some(budget))?.is_some())
+}
+
+enum Standard {
+    DateTime,
+    Date,
+    Time,
+    Delta,
+    Decimal,
+    StructTime,
+}
+
+impl Standard {
+    #[inline(always)]
+    fn exact(types: &ScalarTypes, value: &Bound<'_, PyAny>) -> PyResult<Option<Self>> {
+        let py = value.py();
+        // SAFETY: ScalarTypes::new initializes the C API while attached.
+        // The imported table retains its canonical type pointers.
+        let api = unsafe { pyo3::ffi::PyDateTimeAPI().as_ref() }.ok_or_else(|| {
+            errors::internal_state(py, "the datetime C API is unavailable after initialization")
+        })?;
+        let typ = value.get_type_ptr();
+        Ok(Some(if typ == api.DateTimeType {
+            Self::DateTime
+        } else if typ == api.DateType {
+            Self::Date
+        } else if typ == api.TimeType {
+            Self::Time
+        } else if typ == api.DeltaType {
+            Self::Delta
+        } else if typ == types.decimal_type(py).as_type_ptr() {
+            Self::Decimal
+        } else if typ == types.struct_time.bind(py).as_type_ptr() {
+            Self::StructTime
+        } else {
+            return Ok(None);
+        }))
+    }
+
+    fn subclass(types: &ScalarTypes, value: &Bound<'_, PyAny>) -> Option<Self> {
+        Some(if value.is_instance_of::<PyDateTime>() {
+            Self::DateTime
+        } else if value.is_instance_of::<PyDate>() {
+            Self::Date
+        } else if value.is_instance_of::<PyTime>() {
+            Self::Time
+        } else if value.is_instance_of::<PyDelta>() {
+            Self::Delta
+        } else if super::actual_instance(value, types.decimal_type(value.py())) {
+            Self::Decimal
+        } else {
+            return None;
+        })
+    }
+
+    #[inline(always)]
+    fn read<'a, 'py>(
+        self,
+        types: &ScalarTypes,
+        value: &'a Bound<'py, PyAny>,
+        need_local_offset: bool,
+        budget: Option<&dyn crate::control::Checkpoint>,
+    ) -> PyResult<Source<'a, 'py>> {
+        // SAFETY: Both constructors establish the corresponding CPython
+        // type or real subtype, and the live owner retains its base storage.
+        let native = unsafe {
+            match self {
+                Self::DateTime => types.read_datetime(value.cast_unchecked(), budget)?,
+                Self::Date => ScalarRef::Date(date(value.cast_unchecked::<PyDate>())),
+                Self::Time => types.read_time(value.cast_unchecked(), need_local_offset, budget)?,
+                Self::Delta => ScalarRef::Duration(delta(value.cast_unchecked())),
+                Self::Decimal => return Ok(Source::Decimal(value)),
+                Self::StructTime => return Ok(Source::StructTime(value.cast()?)),
+            }
+        };
+        Ok(Source::Native(native))
+    }
+}
+
 /// Read exact standard scalars before probing any external providers.
 #[inline(always)]
 pub(crate) fn read_standard<'a, 'py>(
@@ -79,44 +170,9 @@ pub(crate) fn read_standard<'a, 'py>(
     need_local_offset: bool,
     budget: Option<&dyn crate::control::Checkpoint>,
 ) -> PyResult<Option<Source<'a, 'py>>> {
-    let py = value.py();
-    // SAFETY: ScalarTypes::new initializes the C API while attached. The
-    // imported table retains its canonical type pointers for these reads.
-    let api = unsafe { pyo3::ffi::PyDateTimeAPI().as_ref() }.ok_or_else(|| {
-        errors::internal_state(py, "the datetime C API is unavailable after initialization")
-    })?;
-    let type_ptr = value.get_type_ptr();
-    if type_ptr == api.DateTimeType {
-        // SAFETY: the canonical datetime type pointer proves the exact type.
-        let datetime = unsafe { value.cast_unchecked::<PyDateTime>() };
-        return Ok(Some(Source::Native(types.read_datetime(datetime, budget)?)));
-    }
-    if type_ptr == api.DateType {
-        // SAFETY: the canonical date type pointer proves the exact type.
-        let date_value = unsafe { value.cast_unchecked::<PyDate>() };
-        return Ok(Some(Source::Native(ScalarRef::Date(date(date_value)))));
-    }
-    if type_ptr == api.TimeType {
-        // SAFETY: the canonical time type pointer proves the exact type.
-        let time = unsafe { value.cast_unchecked::<PyTime>() };
-        return Ok(Some(Source::Native(types.read_time(
-            time,
-            need_local_offset,
-            budget,
-        )?)));
-    }
-    if type_ptr == api.DeltaType {
-        // SAFETY: the canonical timedelta type pointer proves the exact type.
-        let duration = unsafe { value.cast_unchecked::<PyDelta>() };
-        return Ok(Some(Source::Native(ScalarRef::Duration(delta(duration)))));
-    }
-    if type_ptr == types.decimal_type(py).as_type_ptr() {
-        return Ok(Some(Source::Decimal(value)));
-    }
-    if type_ptr == types.struct_time.bind(py).as_type_ptr() {
-        return Ok(Some(Source::StructTime(value.cast()?)));
-    }
-    Ok(None)
+    Standard::exact(types, value)?
+        .map(|kind| kind.read(types, value, need_local_offset, budget))
+        .transpose()
 }
 
 /// Discover loaded providers before trying standard scalar subclasses.
@@ -126,9 +182,24 @@ pub(crate) fn read_provider_or_subclass<'a, 'py>(
     need_local_offset: bool,
     budget: Option<&dyn crate::control::Checkpoint>,
 ) -> PyResult<Option<Source<'a, 'py>>> {
+    provider_or_subclass::<false>(types, value, need_local_offset, budget)
+}
+
+fn provider_or_subclass<'a, 'py, const PROBE: bool>(
+    types: &ScalarTypes,
+    value: &'a Bound<'py, PyAny>,
+    need_local_offset: bool,
+    budget: Option<&dyn crate::control::Checkpoint>,
+) -> PyResult<Option<Source<'a, 'py>>> {
+    // Probe callers only use presence. The marker never reaches a consumer.
+    const QUALIFIED: Option<Source<'_, '_>> = Some(Source::Native(ScalarRef::Null));
     let py = value.py();
     if let Some(numpy) = types.numpy_types(py, budget)? {
-        if let Some(facts) = numpy.read(value, budget)? {
+        if PROBE {
+            if numpy.recognizes_scalar(value) {
+                return Ok(QUALIFIED);
+            }
+        } else if let Some(facts) = numpy.read(value, budget)? {
             return Ok(Some(Source::Native(numpy_fact(py, facts)?)));
         }
         let current = types.pandas_types(py, &numpy, budget)?;
@@ -149,7 +220,11 @@ pub(crate) fn read_provider_or_subclass<'a, 'py>(
                 return Ok(Some(Source::Native(ScalarRef::Null)));
             }
             // Pandas temporal facts win over standard datetime/timedelta ancestry.
-            if let Some(facts) = pandas.read_temporal(value, &numpy, budget)? {
+            if PROBE {
+                if pandas.recognizes_temporal(value) {
+                    return Ok(QUALIFIED);
+                }
+            } else if let Some(facts) = pandas.read_temporal(value, &numpy, budget)? {
                 return Ok(Some(Source::Native(pandas_fact(
                     types,
                     value,
@@ -160,26 +235,16 @@ pub(crate) fn read_provider_or_subclass<'a, 'py>(
             }
         }
     }
-    if value.is_instance_of::<PyDateTime>() {
-        Ok(Some(Source::Native(
-            types.read_datetime(value.cast()?, budget)?,
-        )))
-    } else if value.is_instance_of::<PyDate>() {
-        Ok(Some(Source::Native(ScalarRef::Date(date(
-            value.cast::<PyDate>()?,
-        )))))
-    } else if value.is_instance_of::<PyTime>() {
-        Ok(Some(Source::Native(types.read_time(
-            value.cast()?,
-            need_local_offset,
-            budget,
-        )?)))
-    } else if value.is_instance_of::<PyDelta>() {
-        Ok(Some(Source::Native(ScalarRef::Duration(delta(
-            value.cast::<PyDelta>()?,
-        )))))
-    } else if super::actual_instance(value, types.decimal_type(py)) {
-        Ok(Some(Source::Decimal(value)))
+    if let Some(kind) = Standard::subclass(types, value) {
+        if PROBE {
+            Ok(QUALIFIED)
+        } else {
+            kind.read(types, value, need_local_offset, budget).map(Some)
+        }
+    } else if PROBE {
+        Ok(types
+            .is_uuid(value, budget)?
+            .then_some(Source::Native(ScalarRef::Null)))
     } else {
         Ok(types
             .uuid_value(value, budget)?

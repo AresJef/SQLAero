@@ -35,43 +35,62 @@ OBJECT_CHAIN_PROBE = """
     import numpy as np
     from sqlaero import _sqlaero, json_dumps
 
+    prepared = lambda value: _sqlaero._encode_native_rows((value,))
+    text = lambda value: _sqlaero._encode_value(value).to_bytes()
+    paths = (prepared, text, json_dumps)
+
     def run():
-        for mixed in (False, True):
+        for shape in ("ndarray", "masked", "mixed"):
             value = 7
             owners = []
-            for _ in range(4096):
-                if mixed:
+            for depth in range(4096):
+                if shape == "mixed":
                     value = Enum("Layer", {"VALUE": value}).VALUE
-                array = np.empty((), dtype=object)
-                array[()] = value
+                api = np.ma if shape == "masked" or (shape == "mixed" and depth % 2) else np
+                array = api.empty((), dtype=object)
+                np.ndarray.__setitem__(array, (), value)
                 owners.append(array)
                 value = array
-            prepared = _sqlaero._encode_native_rows((value,))
-            text = _sqlaero._encode_value(value).to_bytes()
-            document = json_dumps(value)
-            assert (prepared, text, document) == ([b"7"], b"7", b"7")
-            print(f"4096 object layers, alternating Enum={mixed}: {prepared!r} {text!r} {document!r}")
-            # End each layer's reference while all children still have owners.
-            for array in reversed(owners):
-                array[()] = None
-
-        cycle = np.empty((), dtype=object)
-        cycle[()] = cycle
-        for encode in (
-            lambda: _sqlaero._encode_native_rows((cycle,)),
-            lambda: _sqlaero._encode_value(cycle),
-            lambda: json_dumps(cycle),
-        ):
             try:
-                encode()
-            except (ValueError, _sqlaero.DataError) as error:
-                assert "true cycle" in str(error)
-                if isinstance(error, _sqlaero.DataError):
-                    assert error.code == 65543
-                print(type(error).__name__, str(error))
-            else:
-                raise AssertionError("a true 0D Object cycle was accepted")
-        cycle[()] = None
+                result = tuple(encode(value) for encode in paths)
+                assert result == ([b"7"], b"7", b"7")
+                print(f"4096 {shape} Object layers: {result!r}")
+            finally:
+                for array in reversed(owners):
+                    np.ndarray.__setitem__(array, (), None)
+
+        for api in (np, np.ma):
+            cycle = api.empty((), dtype=object)
+            np.ndarray.__setitem__(cycle, (), cycle)
+            try:
+                for encode in paths:
+                    try:
+                        encode(cycle)
+                    except (ValueError, _sqlaero.DataError) as error:
+                        assert "true cycle" in str(error)
+                        if isinstance(error, _sqlaero.DataError):
+                            assert error.code == 65543 and not error.is_server_error
+                        print(api.__name__, type(error).__name__, str(error))
+                    else:
+                        raise AssertionError("a true 0D Object cycle was accepted")
+                if api is np.ma:
+                    outer = np.empty((), dtype=object)
+                    outer[()] = cycle
+                    # A masked self-cycle must never reach the object getter.
+                    cycle._mask = np.array(True)
+                    result = tuple(encode(outer) for encode in paths)
+                    assert result == ([b"NULL"], b"NULL", b"null")
+                    print(f"masked self-cycle under an ndarray: {result!r}")
+                    cycle._mask = np.array([False])
+                    for encode in paths:
+                        try:
+                            encode(outer)
+                        except TypeError as error:
+                            assert "same axes" in str(error)
+                        else:
+                            raise AssertionError("an invalid 0D mask layout was accepted")
+            finally:
+                np.ndarray.__setitem__(cycle, (), None)
 
     threading.stack_size(512 * 1024)
     with ThreadPoolExecutor(max_workers=1) as pool:
@@ -79,10 +98,116 @@ OBJECT_CHAIN_PROBE = """
 """
 
 
+SCALAR_ENUM_PROBE = """
+    from datetime import datetime, timedelta, tzinfo
+    from decimal import Decimal
+    from enum import Enum
+    from uuid import UUID
+
+    import numpy as np
+    from sqlaero import _sqlaero, json_dumps
+
+    class Amount(Decimal, Enum):
+        def __new__(cls, text, member_value):
+            member = Decimal.__new__(cls, text)
+            member._value_ = member_value
+            return member
+
+        X = ("1.25", 7)
+
+    class Zone(tzinfo):
+        calls = 0
+
+        def utcoffset(self, dt):
+            self.calls += 1
+            return timedelta(0)
+
+    zone = Zone()
+
+    class Stamp(datetime, Enum):
+        def __new__(cls, member_value, zone):
+            member = datetime.__new__(cls, 2024, 1, 2, 3, 4, 5, tzinfo=zone)
+            member._value_ = member_value
+            return member
+
+        X = (7, zone)
+
+    class Identifier(UUID, Enum):
+        __setattr__ = object.__setattr__
+
+        def __new__(cls, number, member_value):
+            member = object.__new__(cls)
+            UUID.__init__(member, int=number)
+            member._value_ = member_value
+            return member
+
+        def __init__(self, number, member_value):
+            pass
+
+        X = (42, 7)
+
+    class Text(str, Enum):
+        def __new__(cls, text, member_value):
+            member = str.__new__(cls, text)
+            member._value_ = member_value
+            return member
+
+        X = ("original", 7)
+
+    class FlagInt(int, Enum):
+        def __new__(cls, number, member_value):
+            member = int.__new__(cls, number)
+            member._value_ = member_value
+            return member
+
+        X = (42, 7)
+
+    def box(value, api):
+        array = api.empty((), dtype=object)
+        np.ndarray.__setitem__(array, (), value)
+        return array
+
+    paths = (
+        lambda value: _sqlaero._encode_native_rows((value,)),
+        lambda value: _sqlaero._encode_value(value).to_bytes(),
+        json_dumps,
+    )
+    expected = (
+        (Amount.X, ([b"1.25"], b"1.25", b'"1.25"')),
+        (Stamp.X, ([b"'2024-01-02 03:04:05'"], b"'2024-01-02 03:04:05'", b'"2024-01-02T03:04:05+00:00"')),
+        (Identifier.X, ([b"'00000000-0000-0000-0000-00000000002a'"], b"'00000000-0000-0000-0000-00000000002a'", b'"00000000-0000-0000-0000-00000000002a"')),
+        (Text.X, ([b"'original'"], b"'original'", b'"original"')),
+        (FlagInt.X, ([b"42"], b"42", b"42")),
+    )
+    for value, expected_outputs in expected:
+        for label, wrapped in (
+            ("bare", value),
+            ("ndarray", box(value, np)),
+            ("MaskedArray", box(value, np.ma)),
+            ("nested", box(box(box(value, np), np.ma), np)),
+            ("Enum inside Object", box(Enum("Outer", {"VALUE": value}).VALUE, np.ma)),
+        ):
+            zone.calls = 0
+            result = tuple(encode(wrapped) for encode in paths)
+            assert result == expected_outputs, (type(value).__name__, label, result)
+            assert zone.calls == (3 if value is Stamp.X else 0), (label, zone.calls)
+            print(type(value).__name__, label, result)
+"""
+
+
 def test_deep_numpy_object_chains_share_stack_safe_encoding() -> None:
     pytest.importorskip("numpy")
     child = subprocess.run(
         [sys.executable, "-I", "-B", "-c", textwrap.dedent(OBJECT_CHAIN_PROBE)],
+        capture_output=True, text=True, timeout=45, **private_console_options(),
+    )
+    assert child.returncode == 0, f"exit={child.returncode}\n{child.stdout}{child.stderr}"
+
+
+def test_wrapped_scalar_enum_preserves_native_value_and_callback_count() -> None:
+    pytest.importorskip("numpy")
+    child = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", textwrap.dedent(SCALAR_ENUM_PROBE)],
         capture_output=True, text=True, timeout=45, **private_console_options(),
     )
     assert child.returncode == 0, f"exit={child.returncode}\n{child.stdout}{child.stderr}"

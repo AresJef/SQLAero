@@ -5,26 +5,29 @@
 
 use super::source::PreparedSource;
 use crate::control::Checkpoint;
+use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDate, PyDelta, PyString, PyTime};
+use pyo3::types::PyString;
 use sqlaero_transcode::value::{ChunkRef, ScalarRef};
 use std::collections::HashSet;
 use std::num::NonZeroUsize;
 
-use super::{ScalarTypes, primitive, transparent};
+use super::{ScalarTypes, scalar_source, transparent};
 use crate::{control, errors};
 
 /// A flat stack of owning references for transparent Object and Enum layers.
 /// Identities stay live until the final value has finished traversing.
 pub(crate) struct ObjectChain<'py> {
     payload: Bound<'py, PyAny>,
-    owners: Vec<ObjectOwner<'py>>,
+    owners: Vec<Bound<'py, PyAny>>,
     identities: HashSet<usize>,
 }
 
-enum ObjectOwner<'py> {
-    Array { _owner: Bound<'py, PyAny> },
-    Enum { _owner: transparent::Value<'py> },
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ObjectDispatch {
+    MysqlText,
+    MysqlPrepared,
+    Json,
 }
 
 impl<'py> ObjectChain<'py> {
@@ -34,7 +37,7 @@ impl<'py> ObjectChain<'py> {
         types: &ScalarTypes,
         active: &[usize],
         budget: &dyn Checkpoint,
-        sequences_first: bool,
+        dispatch: ObjectDispatch,
         cycle: impl Fn(Python<'_>, bool) -> PyErr,
     ) -> PyResult<Self> {
         let py = value.py();
@@ -48,51 +51,62 @@ impl<'py> ObjectChain<'py> {
             chain.reserve_identities(1)?;
             chain.identities.insert(root);
         }
+        let mut enum_payload = false;
         loop {
             let value = &chain.payload;
             let id = value.as_ptr() as usize;
             if chain.identities.contains(&id)
                 || transparent::contains(py, active, id, Some(budget))?
             {
-                return Err(cycle(py, false));
+                return Err(cycle(
+                    py,
+                    enum_payload && types.enum_type(value, Some(budget))?.is_some(),
+                ));
             }
-            // These scalar bases take precedence over Enum payloads.
-            if primitive::is_primitive_literal(value, false, true)
-                || value.is_instance_of::<PyDate>()
-                || value.is_instance_of::<PyTime>()
-                || value.is_instance_of::<PyDelta>()
-                || (sequences_first && super::sequence::kind(value, types).is_some())
+            if scalar_source::precedes_providers(types, value)?
+                || (dispatch != ObjectDispatch::MysqlPrepared
+                    && super::sequence::kind(value, types).is_some())
             {
                 return Ok(chain);
             }
             control::check(py, budget)?;
-            if let Some(source) = types.transparent(value, Some(budget))? {
-                if source.intersects(active, Some(budget))? {
-                    return Err(cycle(py, true));
+            let numpy = types.numpy_types(py, Some(budget))?;
+            let json_array = dispatch == ObjectDispatch::Json
+                && numpy
+                    .as_deref()
+                    .is_some_and(|numpy| numpy.recognizes_array(value));
+            let next = if !json_array && types.enum_type(value, Some(budget))?.is_some() {
+                if scalar_source::provider_or_subclass_precedes_enum(types, value, budget)? {
+                    return Ok(chain);
                 }
-                let next = source.payload().clone();
-                chain.reserve_identities(source.len())?;
-                let mut repeated = false;
-                source.for_each_identity(Some(budget), |identity| {
-                    repeated |= !chain.identities.insert(identity);
-                })?;
-                if repeated {
-                    return Err(cycle(py, true));
-                }
-                chain.push(ObjectOwner::Enum { _owner: source })?;
-                chain.payload = next;
-                continue;
-            }
-            let Some(numpy) = types.numpy_types(py, Some(budget))? else {
-                return Ok(chain);
-            };
-            let Some(next) = numpy.object_scalar(value, budget)? else {
-                return Ok(chain);
+                enum_payload = true;
+                control::callback(py, Some(budget), || {
+                    super::attribute::instance_item(value, "_value_")?.ok_or_else(|| {
+                        errors::builtin_message::<PyTypeError>(
+                            py,
+                            "Enum's actual member dictionary has no _value_ storage",
+                        )
+                    })
+                })?
+            } else {
+                let Some(numpy) = numpy else {
+                    return Ok(chain);
+                };
+                let Some(next) = numpy.object_scalar(value, budget)? else {
+                    return Ok(chain);
+                };
+                enum_payload = false;
+                next
             };
             chain.reserve_identities(1)?;
+            chain
+                .owners
+                .try_reserve(1)
+                .map_err(|_| errors::memory_error(py))?;
             chain.identities.insert(id);
-            let owner = std::mem::replace(&mut chain.payload, next);
-            chain.push(ObjectOwner::Array { _owner: owner })?;
+            chain
+                .owners
+                .push(std::mem::replace(&mut chain.payload, next));
         }
     }
 
@@ -100,14 +114,6 @@ impl<'py> ObjectChain<'py> {
         self.identities
             .try_reserve(count)
             .map_err(|_| errors::memory_error(self.payload.py()))
-    }
-
-    fn push(&mut self, owner: ObjectOwner<'py>) -> PyResult<()> {
-        self.owners
-            .try_reserve(1)
-            .map_err(|_| errors::memory_error(self.payload.py()))?;
-        self.owners.push(owner);
-        Ok(())
     }
 
     pub(crate) fn payload(&self) -> &Bound<'py, PyAny> {

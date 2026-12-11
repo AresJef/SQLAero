@@ -84,6 +84,21 @@ impl PandasTypes {
         value.is(self.missing.bind(py)) || value.is(self.nat.bind(py))
     }
 
+    pub(super) fn recognizes_temporal(&self, value: &Bound<'_, PyAny>) -> bool {
+        self.temporal_storage(value).is_some()
+    }
+
+    fn temporal_storage(&self, value: &Bound<'_, PyAny>) -> Option<(&GetSet, bool)> {
+        let py = value.py();
+        if super::actual_instance(value, self.timestamp.bind(py)) {
+            Some((&self.timestamp_storage, true))
+        } else if super::actual_instance(value, self.timedelta.bind(py)) {
+            Some((&self.timedelta_storage, false))
+        } else {
+            None
+        }
+    }
+
     /// asm8 retains the canonical scalar's unit and nanoseconds. Aware
     /// Timestamp exposes UTC epoch ticks without converting through Python.
     pub(crate) fn read_temporal(
@@ -93,16 +108,10 @@ impl PandasTypes {
         budget: Option<&dyn Checkpoint>,
     ) -> PyResult<Option<PandasTemporal>> {
         let py = value.py();
-        let (storage, aware) = if super::actual_instance(value, self.timestamp.bind(py)) {
-            (
-                &self.timestamp_storage,
-                value.cast::<PyDateTime>()?.get_tzinfo().is_some(),
-            )
-        } else if super::actual_instance(value, self.timedelta.bind(py)) {
-            (&self.timedelta_storage, false)
-        } else {
+        let Some((storage, timestamp)) = self.temporal_storage(value) else {
             return Ok(None);
         };
+        let aware = timestamp && value.cast::<PyDateTime>()?.get_tzinfo().is_some();
         let scalar = crate::control::callback(py, budget, || storage.get(value))?;
         let Some(NumpyScalar::Temporal {
             ticks,

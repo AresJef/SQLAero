@@ -63,7 +63,7 @@ pub(crate) struct ScalarTypes {
     pub(crate) sequences: sequence::Types,
     pub(crate) dicts: dict::DictTypes,
     module_keys: ModuleKeys,
-    uuid: OptionalProvider<identifier::UuidType>,
+    uuid: OptionalProvider<UuidBinding>,
     enum_type: OptionalProvider<Py<PyType>>,
     numpy: OptionalProvider<numpy::NumpyTypes>,
     pandas: OptionalProvider<pandas::PandasTypes>,
@@ -112,6 +112,11 @@ impl ArrowProvider {
             },
         )
     }
+}
+
+struct UuidBinding {
+    typ: Py<PyType>,
+    reader: identifier::UuidType,
 }
 
 impl ScalarTypes {
@@ -179,22 +184,40 @@ impl ScalarTypes {
         value: &Bound<'_, PyAny>,
         budget: Option<&dyn Checkpoint>,
     ) -> PyResult<Option<u128>> {
-        let py = value.py();
+        self.with_uuid(value.py(), budget, |types| types.reader.read(value, budget))
+    }
+
+    fn is_uuid(&self, value: &Bound<'_, PyAny>, budget: Option<&dyn Checkpoint>) -> PyResult<bool> {
+        self.with_uuid(value.py(), budget, |types| {
+            Ok(actual_instance(value, types.typ.bind(value.py())).then_some(()))
+        })
+        .map(|source| source.is_some())
+    }
+
+    fn with_uuid<T>(
+        &self,
+        py: Python<'_>,
+        budget: Option<&dyn Checkpoint>,
+        read: impl Fn(&UuidBinding) -> PyResult<Option<T>>,
+    ) -> PyResult<Option<T>> {
         let current =
             load_optional_provider(py, &self.module_keys, &self.uuid, budget, |_, typ, _| {
-                Ok(Some(identifier::UuidType::new(typ.clone().unbind())))
+                Ok(Some(UuidBinding {
+                    typ: typ.clone().unbind(),
+                    reader: identifier::UuidType::new(typ.clone().unbind()),
+                }))
             })?;
         if let Some(types) = &current
-            && let Some(number) = types.read(value, budget)?
+            && let Some(value) = read(types)?
         {
-            return Ok(Some(number));
+            return Ok(Some(value));
         }
         if let Some(entry) = self.uuid.entry.get()
             && current
                 .as_deref()
                 .is_none_or(|types| !std::ptr::eq(types, &entry.types))
         {
-            return entry.types.read(value, budget);
+            return read(&entry.types);
         }
         Ok(None)
     }
