@@ -4,6 +4,7 @@ use super::sql_func::{Part, Role};
 use super::writer;
 use crate::protocol::framing::WireError;
 use sqlaero_transcode::integer::{Digits, Error as IntegerError};
+use sqlaero_transcode::number::IntegerBuffer;
 
 /// Units admitted by MySQL EXTRACT.
 pub const EXTRACT_UNITS: &[&str] = &[
@@ -308,7 +309,7 @@ impl Normalized {
             let scale = u128::from(field.scale);
             let value = magnitude / scale;
             magnitude %= scale;
-            let mut buffer = itoa::Buffer::new();
+            let mut buffer = IntegerBuffer::new();
             let digits = buffer.format(value);
             if index != 0 {
                 writer::append(output, field.separator, limit)?;

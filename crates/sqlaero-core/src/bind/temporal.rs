@@ -6,7 +6,8 @@ use super::{
 };
 use sqlaero_transcode::stack::{StackBuf, StackError};
 use sqlaero_transcode::temporal::{
-    TimeKind, TimeUnit, Value as Temporal, fixed_clock, month_days, wide_date,
+    TimeKind, TimeUnit, Value as Temporal, fixed_clock, month_days, shift_day, wide_clock,
+    wide_date,
 };
 
 fn range() -> ScalarError {
@@ -18,20 +19,7 @@ fn clock(stamp: &mut StackBuf<128>, second: u128, micros: u32) -> Result<(), Sta
     let hours = second / 3_600;
     let minutes = (second / 60 % 60) as u8;
     let seconds = (second % 60) as u8;
-    let mut text = [0; 15];
-    if let Some(width) = fixed_clock(hours, minutes, seconds, micros, &mut text) {
-        return stamp.push_bytes(&text[..width]);
-    }
-    stamp.push_padded_uint(hours, 2)?;
-    stamp.push_bytes(b":")?;
-    stamp.push_padded_uint(minutes, 2)?;
-    stamp.push_bytes(b":")?;
-    stamp.push_padded_uint(seconds, 2)?;
-    if micros != 0 {
-        stamp.push_bytes(b".")?;
-        stamp.push_padded_uint(micros, 6)?;
-    }
-    Ok(())
+    wide_clock(stamp, hours, minutes, seconds, micros)
 }
 
 /// The MySQL target's exact rendering operations on neutral temporal facts.
@@ -399,7 +387,7 @@ pub fn components_utc(parts: [&[u8]; 6], offset: i32) -> Result<Temporal, Scalar
                 "calendar component exceeds its exact native range",
             ))?;
     }
-    let [mut year, month, day, hour, minute, second] = values;
+    let [year, month, day, hour, minute, second] = values;
     if !(1..=12).contains(&month)
         || !(0..24).contains(&hour)
         || !(0..60).contains(&minute)
@@ -409,8 +397,8 @@ pub fn components_utc(parts: [&[u8]; 6], offset: i32) -> Result<Temporal, Scalar
             "calendar month or clock component is invalid",
         ));
     }
-    let mut month = month as u8;
-    let mut day = u8::try_from(day)
+    let month = month as u8;
+    let day = u8::try_from(day)
         .ok()
         .filter(|day| *day != 0 && *day <= month_days(year, month))
         .ok_or(ScalarError::Range(
@@ -418,31 +406,11 @@ pub fn components_utc(parts: [&[u8]; 6], offset: i32) -> Result<Temporal, Scalar
         ))?;
     let local_second = (hour * 3600 + minute * 60 + second) as i32;
     let second = local_second - offset;
-    if second < 0 {
-        if day > 1 {
-            day -= 1;
-        } else {
-            if month == 1 {
-                year = year.checked_sub(1).ok_or_else(range)?;
-                month = 12;
-            } else {
-                month -= 1;
-            }
-            day = month_days(year, month);
-        }
-    } else if second >= 86_400 {
-        if day < month_days(year, month) {
-            day += 1;
-        } else {
-            day = 1;
-            if month == 12 {
-                year = year.checked_add(1).ok_or_else(range)?;
-                month = 1;
-            } else {
-                month += 1;
-            }
-        }
-    }
+    let (year, month, day) = if !(0..86_400).contains(&second) {
+        shift_day(year, month, day, second >= 86_400).map_err(source_error)?
+    } else {
+        (year, month, day)
+    };
     Ok(Temporal::Datetime {
         year,
         month,
@@ -478,6 +446,12 @@ fn components(
     }
     let size = components_width(parts, quoted).ok_or_else(range)?;
     writer::reserve(output, size, limit)?;
+    append_components(output, parts, quoted);
+    Ok(())
+}
+
+/// Append validated ASCII components after the caller reserves their full width.
+pub(crate) fn append_components(output: &mut Vec<u8>, parts: [&[u8]; 6], quoted: bool) {
     if quoted {
         output.push(b'\'');
     }
@@ -496,7 +470,6 @@ fn components(
     if quoted {
         output.push(b'\'');
     }
-    Ok(())
 }
 
 #[cfg(test)]

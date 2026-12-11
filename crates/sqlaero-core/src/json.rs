@@ -4,6 +4,7 @@
 //! target consumes shared native facts and writes only the final UTF-8 buffer.
 
 use sqlaero_transcode::buffer::{self, CapacityError};
+use sqlaero_transcode::integer::validate_canonical_digits;
 use sqlaero_transcode::number;
 use sqlaero_transcode::scan::{TextScan, below, equal, scan};
 use sqlaero_transcode::structure::DictionaryId;
@@ -573,17 +574,7 @@ impl Writer {
     }
 
     fn temporal(&mut self, text: temporal::Formatter) -> Result<(), Error> {
-        let text = text.as_str();
-        self.value()?;
-        // The temporal formatter supplies only digits and fixed JSON-safe
-        // punctuation or unit letters. Its bounded output needs no quoting scan.
-        self.output
-            .try_reserve(text.len() + 2)
-            .map_err(CapacityError::Allocation)?;
-        self.output.push('"');
-        self.output.push_str(text);
-        self.output.push('"');
-        Ok(())
+        self.unescaped_string(text.as_str())
     }
 
     /// Reserve and append a canonical UUID with its full JSON delimiter.
@@ -676,16 +667,11 @@ impl Consumer for Writer {
                 let header = digits.inspect(negative, exponent).map_err(Error::Range)?;
                 if let Some(layout) = writer.decimal_start(header, options)? {
                     let mut render = Render::new(digits, layout).map_err(Error::Range)?;
-                    let mut chunk = [0; 4096];
-                    loop {
-                        let n = render.read(&mut chunk);
-                        if n == 0 {
-                            break;
-                        }
-                        let text = std::str::from_utf8(&chunk[..n])
+                    render.write_all::<4096, Error>(|chunk| {
+                        let text = std::str::from_utf8(chunk)
                             .map_err(|_| Error::State("decimal renderer emitted non-ASCII"))?;
-                        writer.decimal_fragment(text, options)?;
-                    }
+                        writer.decimal_fragment(text, options)
+                    })?;
                     writer.decimal_end(options)?;
                 }
                 Ok(())
@@ -812,19 +798,12 @@ impl Consumer for Writer {
     }
 
     fn integer_fragment(&mut self, ascii: &str, _: &Options) -> Result<(), Error> {
-        let digits = ascii.as_bytes();
         self.perform(|writer| {
             let Some(integer) = writer.integer.as_ref() else {
                 return Err(Error::State("integer fragment has no active integer"));
             };
-            if digits.is_empty()
-                || !digits.iter().all(u8::is_ascii_digit)
-                || (integer.populated && integer.zero)
-                || (!integer.populated && digits[0] == b'0' && digits.len() != 1)
-            {
-                return Err(Error::State("invalid integer digit fragment"));
-            }
-            let zero = !integer.populated && digits == b"0";
+            let zero = validate_canonical_digits(integer.populated, integer.zero, ascii)
+                .map_err(Error::State)?;
             writer.append(ascii)?;
             writer.integer = Some(Integer {
                 populated: true,
