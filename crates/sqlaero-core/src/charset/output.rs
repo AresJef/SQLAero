@@ -1,7 +1,7 @@
 //! Prepared output encodings, including server-only Unicode metadata families.
 
 use super::{
-    CodecRoute, by_id,
+    ASCII, Charset, CodecRoute, UTF8MB3, UTF8MB4, by_id,
     codec::{Codec, CodecError},
 };
 
@@ -34,26 +34,46 @@ impl OutputCodec {
     /// Resolve metadata once. This does not relax connection input selection.
     #[must_use]
     pub fn for_collation(id: u16) -> Self {
-        let Some((_, charset)) = by_id(id) else {
-            return Self::Unknown(id);
-        };
-        match charset.route {
-            CodecRoute::Utf8 => return Self::Utf8(Codec::new(charset)),
-            CodecRoute::Utf8mb3 => return Self::Utf8mb3,
-            CodecRoute::Ascii => return Self::Ascii(Codec::new(charset)),
-            CodecRoute::Binary => return Self::ByteValues(Codec::new(charset)),
-            CodecRoute::Unavailable => (),
-            _ => return Self::Mysql(Codec::new(charset)),
-        }
-        match charset.name {
-            "utf8mb3" => Self::Utf8mb3,
-            "utf16" => Self::Utf16,
-            "utf16le" => Self::Utf16le,
-            "ucs2" => Self::Ucs2,
-            "utf32" => Self::Utf32,
-            _ => Self::Unknown(id),
+        match by_id(id).map(|(_, charset)| Self::for_charset(charset)) {
+            None | Some(Self::Unknown(_)) => Self::Unknown(id),
+            Some(codec) => codec,
         }
     }
+
+    /// Prepare an output route directly from a known charset. An unsupported
+    /// family uses collation ID 0 because no collation was supplied.
+    #[must_use]
+    pub fn for_charset(charset: &'static Charset) -> Self {
+        match charset.route {
+            CodecRoute::Utf8 => Self::Utf8(Codec::new(charset)),
+            CodecRoute::Utf8mb3 => Self::Utf8mb3,
+            CodecRoute::Ascii => Self::Ascii(Codec::new(charset)),
+            CodecRoute::Binary => Self::ByteValues(Codec::new(charset)),
+            CodecRoute::SingleByte(_) | CodecRoute::Multibyte(_) => {
+                Self::Mysql(Codec::new(charset))
+            }
+            CodecRoute::Unavailable => match charset.name {
+                "utf16" => Self::Utf16,
+                "utf16le" => Self::Utf16le,
+                "ucs2" => Self::Ucs2,
+                "utf32" => Self::Utf32,
+                _ => Self::Unknown(0),
+            },
+        }
+    }
+
+    /// Prepare the canonical utf8mb4 output route without a catalog lookup.
+    #[must_use]
+    pub const fn utf8() -> Self {
+        Self::Utf8(Codec::new(UTF8MB4))
+    }
+
+    /// Prepare the canonical ASCII output route without a catalog lookup.
+    #[must_use]
+    pub const fn ascii() -> Self {
+        Self::Ascii(Codec::new(ASCII))
+    }
+
     /// Canonical MySQL name used by precise Unicode content diagnostics.
     #[must_use]
     pub fn name(self) -> &'static str {
@@ -82,28 +102,15 @@ impl OutputCodec {
         {
             return codec.decode_point(data, start);
         }
-        if let Self::Unknown(_) = self {
-            return Err(CodecError::Unavailable);
+        match self {
+            Self::Utf8mb3 => return Codec::new(UTF8MB3).decode_point(data, start),
+            Self::Unknown(_) => return Err(CodecError::Unavailable),
+            _ => (),
         }
         let fail = |width: usize| CodecError::Decode {
             start,
             end: start.saturating_add(width).min(data.len()),
         };
-        if matches!(self, Self::Utf8mb3) {
-            let byte = *data.get(start).ok_or_else(|| fail(0))?;
-            let width = if byte < 128 {
-                1
-            } else {
-                byte.leading_ones() as usize
-            };
-            if !(1..=3).contains(&width) {
-                return Err(fail(1));
-            }
-            let end = start.saturating_add(width).min(data.len());
-            let text = std::str::from_utf8(&data[start..end])
-                .map_err(|error| fail(error.error_len().unwrap_or(end - start)))?;
-            return Ok((text.chars().next().ok_or_else(|| fail(0))?, end));
-        }
         if matches!(self, Self::Utf32) {
             let raw: [u8; 4] = data
                 .get(start..start.saturating_add(4))
@@ -162,8 +169,65 @@ mod tests {
             ('😀', 4)
         );
         assert!(OutputCodec::Ucs2.point(&[0xd8, 0x3d], 0).is_err());
-        assert!(OutputCodec::Utf8mb3.point("😀".as_bytes(), 0).is_err());
         assert!(OutputCodec::Utf16.point(&[0xd8, 0, 0x41], 0).is_err());
         assert!(super::super::resolve(Some("utf16"), None).is_err());
+    }
+
+    #[test]
+    fn utf8mb3_decode_routes_report_the_same_first_invalid_byte_interval() {
+        let output = OutputCodec::for_collation(33);
+        let codec = Codec::new(by_id(33).unwrap().1);
+        for (bytes, start, end) in [
+            ("😀".as_bytes(), 0, 1),
+            ("中😀".as_bytes(), 3, 4),
+            (b"\xf0\x9f".as_slice(), 0, 1),
+            (b"\xf0\x9f\x98\x80\xff".as_slice(), 0, 1),
+            (b"a\xe4\xb8".as_slice(), 1, 3),
+            (b"\xff\xf0\x9f\x98\x80".as_slice(), 0, 1),
+        ] {
+            for error in [
+                output.point(bytes, start).unwrap_err(),
+                codec.decode_point(bytes, start).unwrap_err(),
+                codec.decode(bytes).unwrap_err(),
+            ] {
+                assert!(matches!(error, CodecError::Decode { start: s, end: e }
+                    if (s, e) == (start, end)));
+            }
+        }
+        assert_eq!(output.point("中".as_bytes(), 0).unwrap(), ('中', 3));
+        assert!(matches!(
+            codec.decode("中".as_bytes()).unwrap(),
+            std::borrow::Cow::Borrowed("中")
+        ));
+    }
+
+    #[test]
+    fn constant_output_routes_match_the_catalog() {
+        const UTF8: OutputCodec = OutputCodec::utf8();
+        const ASCII: OutputCodec = OutputCodec::ascii();
+        let data = "A😀".as_bytes();
+        for (id, constant, name) in [(255, UTF8, "utf8mb4"), (11, ASCII, "ascii")] {
+            let direct = OutputCodec::for_charset(by_id(id).unwrap().1);
+            let lookup = OutputCodec::for_collation(id);
+            for codec in [direct, constant, lookup] {
+                assert_eq!(codec.name(), name);
+                assert_eq!(codec.point(data, 0).unwrap(), ('A', 1));
+                if id == 255 {
+                    assert!(matches!(codec, OutputCodec::Utf8(_)));
+                    assert_eq!(codec.point(data, 1).unwrap(), ('😀', 5));
+                } else {
+                    assert!(matches!(codec, OutputCodec::Ascii(_)));
+                    assert!(matches!(
+                        codec.point(data, 1),
+                        Err(CodecError::Decode { start: 1, end: 2 })
+                    ));
+                }
+            }
+        }
+        assert!(matches!(OutputCodec::for_collation(54), OutputCodec::Utf16));
+        assert!(matches!(
+            OutputCodec::for_collation(u16::MAX),
+            OutputCodec::Unknown(u16::MAX)
+        ));
     }
 }

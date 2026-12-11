@@ -157,35 +157,18 @@ impl Codec {
         limit: usize,
     ) -> Result<(), CodecError> {
         let bytes = text.as_bytes();
-        if bytes.len() >= 16
-            && self.identity_literal(text, limit.saturating_sub(output.len()).saturating_sub(2))
-        {
+        if bytes.len() <= 16 && self.is_utf8() {
+            return if no_backslash {
+                short_utf8_literal::<2>(bytes, output, limit)
+            } else {
+                short_utf8_literal::<1>(bytes, output, limit)
+            }
+            .map_err(Into::into);
+        }
+        if self.is_utf8() || self.ascii_literal_identity(text) {
             let scan = scan_literal(bytes, no_backslash);
             if matches!(scan, TextScan::Clean) {
-                let length = bytes.len() + 2;
-                // A tight packet falls back to the original split writes
-                // for routes and control bytes that never used the UTF-8
-                // clean-literal shortcut.
-                if limit.saturating_sub(output.len()) >= length
-                    || (matches!(self.charset.route, CodecRoute::Utf8)
-                        && (no_backslash || bytes.iter().all(|&byte| byte >= 0x20)))
-                {
-                    reserve(output, length, limit)?;
-                    output.push(b'\'');
-                    output.extend_from_slice(bytes);
-                    output.push(b'\'');
-                    return Ok(());
-                }
-            }
-            if bytes.len() == 16 {
-                let written = if no_backslash {
-                    short_utf8_literal::<2>(bytes, output, limit)?
-                } else {
-                    short_utf8_literal::<1>(bytes, output, limit)?
-                };
-                if written {
-                    return Ok(());
-                }
+                return append_clean_literal(bytes, output, limit).map_err(Into::into);
             }
             append(output, b"'", limit)?;
             if no_backslash {
@@ -195,29 +178,17 @@ impl Codec {
             }
             return append(output, b"'", limit).map_err(Into::into);
         }
-        if bytes.len() <= 16 && matches!(self.charset.route, CodecRoute::Utf8) {
-            let written = if no_backslash {
-                short_utf8_literal::<2>(bytes, output, limit)?
-            } else {
-                short_utf8_literal::<1>(bytes, output, limit)?
-            };
-            if written {
-                return Ok(());
-            }
-        }
         append(output, b"'", limit)?;
         self.literal_fragment(text, output, no_backslash, limit)?;
         append(output, b"'", limit)?;
         Ok(())
     }
 
-    fn identity_literal(&self, text: &str, available: usize) -> bool {
-        let fits = text.len() <= available / 2;
+    fn ascii_literal_identity(&self, text: &str) -> bool {
         match self.charset.route {
-            CodecRoute::Utf8 => true,
-            CodecRoute::Ascii => fits && text.is_ascii(),
+            CodecRoute::Ascii => text.is_ascii(),
             CodecRoute::SingleByte(index) => {
-                fits && single_byte::ASCII_IDENTITY[usize::from(index)] && text.is_ascii()
+                single_byte::ASCII_IDENTITY[usize::from(index)] && text.is_ascii()
             }
             _ => false,
         }
@@ -236,7 +207,10 @@ impl Codec {
         no_backslash: bool,
         limit: usize,
     ) -> Result<(), CodecError> {
-        if text.len() >= 16 && self.identity_literal(text, limit.saturating_sub(output.len())) {
+        let fits_escaped = text.len() <= limit.saturating_sub(output.len()) / 2;
+        if text.len() >= 16
+            && (self.is_utf8() || (fits_escaped && self.ascii_literal_identity(text)))
+        {
             let bytes = text.as_bytes();
             let scan = scan_literal(bytes, no_backslash);
             if no_backslash {
@@ -320,27 +294,22 @@ impl Codec {
     /// # Errors
     /// Returns a precise invalid byte range or actual native allocation failure.
     pub fn decode<'a>(&self, bytes: &'a [u8]) -> Result<Cow<'a, str>, CodecError> {
-        if matches!(self.charset.route, CodecRoute::Utf8mb3) {
-            let text = std::str::from_utf8(bytes).map_err(|error| CodecError::Decode {
-                start: error.valid_up_to(),
-                end: error.valid_up_to()
-                    + error
-                        .error_len()
-                        .unwrap_or(bytes.len() - error.valid_up_to()),
-            })?;
-            if let Some((start, point)) = text
-                .char_indices()
-                .find(|(_, point)| u32::from(*point) > 0xffff)
-            {
-                return Err(CodecError::Decode {
-                    start,
-                    end: start + point.len_utf8(),
-                });
+        if matches!(self.charset.route, CodecRoute::Utf8 | CodecRoute::Utf8mb3) {
+            let decoded = std::str::from_utf8(bytes);
+            if matches!(self.charset.route, CodecRoute::Utf8mb3) {
+                // Include the invalid sequence's lead so that even a truncated
+                // four-byte sequence is reported at its lead, as in decode_point.
+                let end = decoded
+                    .as_ref()
+                    .map_or_else(|error| error.valid_up_to() + 1, |_| bytes.len());
+                if let Some(start) = bytes[..end].iter().position(|&byte| byte >= 0xf0) {
+                    return Err(CodecError::Decode {
+                        start,
+                        end: start + 1,
+                    });
+                }
             }
-            return Ok(Cow::Borrowed(text));
-        }
-        if matches!(self.charset.route, CodecRoute::Utf8) {
-            return std::str::from_utf8(bytes)
+            return decoded
                 .map(Cow::Borrowed)
                 .map_err(|error| CodecError::Decode {
                     start: error.valid_up_to(),
@@ -390,7 +359,12 @@ impl Codec {
             } else {
                 byte.leading_ones() as usize
             };
-            if !(1..=4).contains(&width) {
+            let max_width = if matches!(self.charset.route, CodecRoute::Utf8mb3) {
+                3
+            } else {
+                4
+            };
+            if !(1..=max_width).contains(&width) {
                 return Err(CodecError::Decode {
                     start,
                     end: start + 1,
@@ -405,9 +379,6 @@ impl Codec {
                 .chars()
                 .next()
                 .ok_or(CodecError::Decode { start, end })?;
-            if matches!(self.charset.route, CodecRoute::Utf8mb3) && u32::from(point) > 0xffff {
-                return Err(CodecError::Decode { start, end });
-            }
             return Ok((point, end));
         }
         let point = match self.charset.route {
@@ -481,12 +452,15 @@ fn escape<const MODE: u8>(byte: u8) -> Option<&'static [u8]> {
 }
 
 /// Assemble one bounded, complete UTF-8 literal with the common escape map.
-/// A width rejection leaves the original incremental diagnostic path in use.
 fn short_utf8_literal<const MODE: u8>(
     bytes: &[u8],
     output: &mut Vec<u8>,
     limit: usize,
-) -> Result<bool, WireError> {
+) -> Result<(), WireError> {
+    // Keep the two-word clean scan and direct copy at the short-path boundary.
+    if bytes.len() == 16 && matches!(scan_mysql_text(bytes, MODE == 2), TextScan::Clean) {
+        return append_clean_literal(bytes, output, limit);
+    }
     // At most sixteen UTF-8 bytes, two output bytes per input byte plus
     // two quotes. Delimiters and escapes are ASCII, never UTF-8 trail bytes.
     let mut literal = [0; 34];
@@ -504,14 +478,16 @@ fn short_utf8_literal<const MODE: u8>(
     }
     literal[end] = b'\'';
     end += 1;
-    match reserve(output, end, limit) {
-        Ok(()) => {
-            output.extend_from_slice(&literal[..end]);
-            Ok(true)
-        }
-        Err(WireError::Limit { .. }) => Ok(false),
-        Err(error) => Err(error),
-    }
+    append(output, &literal[..end], limit)
+}
+
+#[inline]
+fn append_clean_literal(bytes: &[u8], output: &mut Vec<u8>, limit: usize) -> Result<(), WireError> {
+    reserve(output, bytes.len() + 2, limit)?;
+    output.push(b'\'');
+    output.extend_from_slice(bytes);
+    output.push(b'\'');
+    Ok(())
 }
 
 fn escaped<const MODE: u8>(
@@ -683,30 +659,45 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_utf8_complete_reservation_keeps_exact_limit_and_original_prefix() {
-        let codec = Codec::new(resolve(None, None).unwrap().charset);
-        let value = "abcdefghijklmnop";
-        let mut actual = b"prefix".to_vec();
-        let limit = actual.len() + value.len() + 2;
-        assert!(codec.literal(value, &mut actual, false, limit - 1).is_err());
-        assert_eq!(actual, b"prefix");
-        codec.literal(value, &mut actual, false, limit).unwrap();
-        assert_eq!(actual, b"prefix'abcdefghijklmnop'");
+    fn clean_identity_literals_reserve_the_complete_size_before_writing() {
+        for charset in ["utf8mb4", "ascii", "latin1"] {
+            let codec = Codec::new(resolve(Some(charset), None).unwrap().charset);
+            for len in [0, 15, 16, 17, 63, 64, 65] {
+                // A tab is below 0x20 but does not require backslash escaping.
+                let value = "\t".repeat(len);
+                let expected = format!("prefix'{value}'");
+                let required = expected.len();
+                for no_backslash in [false, true] {
+                    for limit in [5, required - 1] {
+                        let mut actual = b"prefix".to_vec();
+                        assert!(matches!(
+                            codec.literal(&value, &mut actual, no_backslash, limit),
+                            Err(CodecError::Wire(WireError::Limit { required: n, limit: l }))
+                                if n == required && l == limit
+                        ));
+                        assert_eq!(actual, b"prefix");
+                        codec
+                            .literal(&value, &mut actual, no_backslash, required)
+                            .unwrap();
+                        assert_eq!(actual, expected.as_bytes());
+                    }
+                }
+            }
+        }
     }
 
     #[test]
-    fn short_utf8_literal_preserves_the_limit_of_its_last_quote() {
+    fn short_utf8_literal_reserves_all_escapes_and_quotes_before_writing() {
         let codec = Codec::new(resolve(None, None).unwrap().charset);
         let source = "\0".repeat(16);
         let expected = format!("prefix'{}'", "\\0".repeat(16));
         let limit = expected.len();
         let mut actual = b"prefix".to_vec();
         assert!(matches!(
-            codec.literal(&source, &mut actual, false, limit - 1),
+            codec.literal(&source, &mut actual, false, 8),
             Err(CodecError::Wire(WireError::Limit { required, .. })) if required == limit
         ));
-        assert_eq!(actual, expected.as_bytes()[..limit - 1]);
-        let mut actual = b"prefix".to_vec();
+        assert_eq!(actual, b"prefix");
         codec.literal(&source, &mut actual, false, limit).unwrap();
         assert_eq!(actual, expected.as_bytes());
     }

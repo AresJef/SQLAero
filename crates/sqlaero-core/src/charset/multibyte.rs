@@ -127,6 +127,7 @@ pub fn width(kind: Multibyte, input: &[u8]) -> usize {
     // GB18030's four-byte grammar covers entire ranges, including lead values
     // absent from a boundary sample. Width is a protocol rule, not a sample
     // coverage property; the decoder still rejects unassigned range values.
+    // Every four-byte role in the catalog falls within this GB18030 range.
     if kind == Multibyte::Gb18030
         && (0x81..=0xFE).contains(first)
         && input.get(1).is_some_and(u8::is_ascii_digit)
@@ -137,9 +138,6 @@ pub fn width(kind: Multibyte, input: &[u8]) -> usize {
     if mask & 2 != 0 {
         return 1;
     }
-    if mask & 16 != 0 && input.get(1).is_some_and(u8::is_ascii_digit) {
-        return 4;
-    }
     if mask & 8 != 0 {
         return 3;
     }
@@ -147,4 +145,51 @@ pub fn width(kind: Multibyte, input: &[u8]) -> usize {
         return 2;
     }
     1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn widths_cover_every_lead_and_second_byte_in_all_nine_encodings() {
+        for kind in [
+            Multibyte::Big5,
+            Multibyte::Cp932,
+            Multibyte::Eucjpms,
+            Multibyte::Euckr,
+            Multibyte::Gb18030,
+            Multibyte::Gb2312,
+            Multibyte::Gbk,
+            Multibyte::Sjis,
+            Multibyte::Ujis,
+        ] {
+            assert_eq!(width(kind, &[]), 0);
+            for first in 0..=u8::MAX {
+                let mask = multibyte_delta::WIDTHS[kind as usize][usize::from(first)];
+                let four_byte_lead = kind == Multibyte::Gb18030 && (0x81..=0xfe).contains(&first);
+                assert!(mask & 16 == 0 || four_byte_lead, "{kind:?} {first:02x}");
+
+                // Use catalog precedence for widths that do not depend on byte two.
+                let fallback = [1, 3, 2]
+                    .into_iter()
+                    .zip([2, 8, 4])
+                    .find(|&(_, bit)| mask & bit != 0)
+                    .map_or(1, |(width, _)| width);
+                assert_eq!(width(kind, &[first]), fallback, "{kind:?} {first:02x}");
+                for second in 0..=u8::MAX {
+                    let expected = if four_byte_lead && second.is_ascii_digit() {
+                        4
+                    } else {
+                        fallback
+                    };
+                    assert_eq!(
+                        width(kind, &[first, second]),
+                        expected,
+                        "{kind:?} {first:02x} {second:02x}"
+                    );
+                }
+            }
+        }
+    }
 }
