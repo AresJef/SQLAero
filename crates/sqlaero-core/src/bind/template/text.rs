@@ -153,10 +153,19 @@ impl TextCursor<'_> {
     /// Returns a request-bound or allocation failure. Discard the unsent output
     /// on error. A fixed piece is checked as a whole before its first copy.
     pub fn advance(&mut self, output: &mut Vec<u8>, limit: usize) -> Result<TextStep, WireError> {
+        self.advance_with_budget(output, limit, WORK_BYTES)
+    }
+
+    /// Continue with the unused byte budget from a previous fixed fragment.
+    pub(in crate::bind) fn advance_with_budget(
+        &mut self,
+        output: &mut Vec<u8>,
+        limit: usize,
+        mut remaining: usize,
+    ) -> Result<TextStep, WireError> {
         if self.range.is_empty() {
             return Ok(TextStep::Done);
         }
-        let mut remaining = WORK_BYTES;
         while let Some(piece) = self.template.pieces.get(self.piece) {
             match piece {
                 Piece::Value(offset) => {

@@ -1,7 +1,7 @@
 //! One-time VALUES recognition and complete-row, byte-bounded request assembly.
 
 use super::{
-    template::{Template, TextCursor, TextStep},
+    template::{Template, TextCursor, TextStep, WORK_BYTES},
     writer,
 };
 use crate::protocol::framing::WireError;
@@ -424,14 +424,27 @@ impl Blocks {
     /// # Errors
     /// Returns the same hard-limit and allocation failures as normal assembly.
     pub fn single(&self, fragment: &[u8]) -> Result<Vec<u8>, WireError> {
+        self.prepare_single(fragment)?.finish()
+    }
+
+    /// Prepare a bounded ordinary request from a fragment without a row role.
+    /// The writer borrows the bytes and leaves buffered merged rows untouched.
+    ///
+    /// # Errors
+    /// Returns a hard-limit or allocation failure before copying any bytes.
+    pub fn prepare_single<'source>(
+        &'source self,
+        fragment: &'source [u8],
+    ) -> Result<RequestWriter<'source>, WireError> {
         self.check_single(fragment)?;
         let mut output = Vec::new();
         let length = self.prefix.len() + fragment.len() + self.suffix.len();
         writer::reserve(&mut output, length, self.limit)?;
-        output.extend_from_slice(&self.prefix);
-        output.extend_from_slice(fragment);
-        output.extend_from_slice(&self.suffix);
-        Ok(output)
+        Ok(RequestWriter {
+            output: Some(output),
+            remaining: [&self.prefix, fragment, &self.suffix],
+            unsent: None,
+        })
     }
 
     /// Append an indivisible fragment, or return false for normal rollover.
@@ -472,14 +485,94 @@ impl Blocks {
     /// Seal the current complete request, or return None for an empty builder.
     ///
     /// # Errors
-    /// Returns allocation failure while appending the already-budgeted suffix.
+    /// Returns a request-bound or allocation failure before changing the block.
     pub fn take(&mut self) -> Result<Option<Vec<u8>>, WireError> {
+        self.prepare_take()?.map(RequestWriter::finish).transpose()
+    }
+
+    /// Prepare bounded final assembly of the buffered merged rows.
+    /// An empty builder returns `None`. The writer owns the request until
+    /// completion, and dropping it early restores the original unsent rows.
+    ///
+    /// # Errors
+    /// Returns a request-bound or allocation failure before transferring the
+    /// buffered rows or appending any suffix bytes.
+    pub fn prepare_take(&mut self) -> Result<Option<RequestWriter<'_>>, WireError> {
         if self.rows == 0 {
             return Ok(None);
         }
-        writer::append(&mut self.current, &self.suffix, self.limit)?;
-        self.rows = 0;
-        Ok(Some(std::mem::take(&mut self.current)))
+        writer::reserve(&mut self.current, self.suffix.len(), self.limit)?;
+        let original_len = self.current.len();
+        let original_rows = std::mem::take(&mut self.rows);
+        Ok(Some(RequestWriter {
+            output: Some(std::mem::take(&mut self.current)),
+            remaining: [&self.suffix, &[], &[]],
+            unsent: Some(UnsentBlock {
+                current: &mut self.current,
+                rows: &mut self.rows,
+                original_len,
+                original_rows,
+            }),
+        }))
+    }
+}
+
+struct UnsentBlock<'builder> {
+    current: &'builder mut Vec<u8>,
+    rows: &'builder mut usize,
+    original_len: usize,
+    original_rows: usize,
+}
+
+/// Bounded assembly of a complete merged or ordinary COM_QUERY request.
+pub struct RequestWriter<'source> {
+    output: Option<Vec<u8>>,
+    remaining: [&'source [u8]; 3],
+    unsent: Option<UnsentBlock<'source>>,
+}
+
+impl RequestWriter<'_> {
+    /// Copy at most 256 KiB into the reserved request, returning `None` if
+    /// more bytes remain. Only a complete request is handed to the caller.
+    ///
+    /// # Errors
+    /// Returns a consumed-job error if the request was already returned.
+    pub fn advance(&mut self) -> Result<Option<Vec<u8>>, WireError> {
+        let output = self.output.as_mut().ok_or(WireError::Malformed(
+            "VALUES request writer already consumed",
+        ))?;
+        let mut budget = WORK_BYTES;
+        for bytes in &mut self.remaining {
+            let copied = bytes.len().min(budget);
+            let (part, rest) = bytes.split_at(copied);
+            output.extend_from_slice(part);
+            *bytes = rest;
+            if !rest.is_empty() {
+                return Ok(None);
+            }
+            budget -= copied;
+        }
+        Ok(self.output.take())
+    }
+
+    fn finish(mut self) -> Result<Vec<u8>, WireError> {
+        loop {
+            if let Some(output) = self.advance()? {
+                return Ok(output);
+            }
+        }
+    }
+}
+
+impl Drop for RequestWriter<'_> {
+    fn drop(&mut self) {
+        if let Some(unsent) = &mut self.unsent
+            && let Some(mut output) = self.output.take()
+        {
+            output.truncate(unsent.original_len);
+            *unsent.current = output;
+            *unsent.rows = unsent.original_rows;
+        }
     }
 }
 
@@ -491,7 +584,8 @@ pub struct BlocksWriter<'template> {
 }
 
 impl BlocksWriter<'_> {
-    /// Copy one bounded prefix or suffix span and return the builder when ready.
+    /// Copy at most 256 KiB across the prefix and suffix and return the builder
+    /// when ready.
     ///
     /// # Errors
     /// Returns a consumed-job, unexpected slot, request-bound or allocation
@@ -509,19 +603,24 @@ impl BlocksWriter<'_> {
             .blocks
             .as_mut()
             .ok_or(WireError::Malformed("VALUES writer already consumed"))?;
+        let mut remaining = WORK_BYTES;
         if let Some(cursor) = &mut self.prefix_cursor {
+            let start = blocks.prefix.len();
             match cursor.advance(&mut blocks.prefix, blocks.limit)? {
-                TextStep::Pending => (),
+                TextStep::Pending => return Ok(None),
                 TextStep::Slot(_) => {
                     return Err(WireError::Malformed("VALUES prefix contains a binding"));
                 }
                 TextStep::Done => self.prefix_cursor = None,
             }
-            return Ok(None);
+            remaining -= blocks.prefix.len() - start;
+            if remaining == 0 {
+                return Ok(None);
+            }
         }
         match self
             .suffix_cursor
-            .advance(&mut blocks.suffix, blocks.limit)?
+            .advance_with_budget(&mut blocks.suffix, blocks.limit, remaining)?
         {
             TextStep::Pending => Ok(None),
             TextStep::Slot(_) => Err(WireError::Malformed("VALUES suffix contains a binding")),
@@ -595,9 +694,139 @@ mod tests {
     }
 
     #[test]
-    fn long_merge_suffix_is_certified_during_lexing_and_written_in_steps() {
-        use crate::bind::template::WORK_BYTES;
+    fn short_fixed_fragments_and_requests_finish_in_one_step() {
+        let mut template = prepared("INSERT t VALUES (%s) ON DUPLICATE KEY UPDATE a=10%%3;");
+        let layout = template.prepare_merge().unwrap();
+        let expected = b"\x03INSERT t VALUES (7) ON DUPLICATE KEY UPDATE a=10%3;";
+        let mut writer =
+            Blocks::prepare(&template, &layout, expected.len(), expected.len()).unwrap();
+        let mut blocks = writer.advance().unwrap().unwrap();
 
+        assert!(blocks.prepare_take().unwrap().is_none());
+        assert!(blocks.take().unwrap().is_none());
+        let mut single = blocks.prepare_single(b"(7)").unwrap();
+        assert_eq!(single.advance().unwrap().unwrap(), expected);
+        assert!(matches!(single.advance(), Err(WireError::Malformed(_))));
+        drop(single);
+        assert!(blocks.push(b"(7)").unwrap());
+        let mut merged = blocks.prepare_take().unwrap().unwrap();
+        assert_eq!(merged.advance().unwrap().unwrap(), expected);
+        assert!(matches!(merged.advance(), Err(WireError::Malformed(_))));
+        drop(merged);
+        assert_eq!(blocks.rows(), 0);
+        assert!(blocks.take().unwrap().is_none());
+    }
+
+    fn assert_bounded_request(mut writer: RequestWriter<'_>, expected: &[u8]) {
+        let mut yields = 0;
+        loop {
+            let before = writer.output.as_ref().unwrap().len();
+            match writer.advance().unwrap() {
+                Some(output) => {
+                    assert!(output.len() - before <= WORK_BYTES);
+                    assert_eq!(output, expected);
+                    assert!(yields > 0);
+                    return;
+                }
+                None => {
+                    let output = writer.output.as_ref().unwrap();
+                    assert_eq!(output.len() - before, WORK_BYTES);
+                    yields += 1;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn final_requests_bound_long_comment_and_percent_suffix_copies() {
+        let comment = "x".repeat(WORK_BYTES + 1024);
+        let operators = "+10%%3".repeat(WORK_BYTES / 4);
+        for (raw_suffix, normalized_suffix) in [
+            (
+                format!(" ON DUPLICATE KEY UPDATE a=1 /* {comment} */;"),
+                format!(" ON DUPLICATE KEY UPDATE a=1 /* {comment} */;"),
+            ),
+            (
+                format!(" ON DUPLICATE KEY UPDATE a=1{operators};"),
+                format!(
+                    " ON DUPLICATE KEY UPDATE a=1{};",
+                    "+10%3".repeat(WORK_BYTES / 4)
+                ),
+            ),
+        ] {
+            let mut template = prepared(&format!("INSERT t VALUES (%s){raw_suffix}"));
+            let layout = template.prepare_merge().unwrap();
+            let merged = format!("\x03INSERT t VALUES (7),(8){normalized_suffix}");
+            let single = format!("\x03INSERT t VALUES (9){normalized_suffix}");
+            let mut blocks = Blocks::new(&template, &layout, merged.len(), merged.len()).unwrap();
+            assert!(blocks.push(b"(7)").unwrap());
+            assert!(blocks.push(b"(8)").unwrap());
+
+            assert_bounded_request(blocks.prepare_single(b"(9)").unwrap(), single.as_bytes());
+            assert_eq!(blocks.single(b"(9)").unwrap(), single.as_bytes());
+            assert_eq!(blocks.rows(), 2);
+
+            let buffered = blocks.current.clone();
+            let mut interrupted = blocks.prepare_take().unwrap().unwrap();
+            assert!(interrupted.advance().unwrap().is_none());
+            drop(interrupted);
+            assert_eq!(blocks.rows(), 2);
+            assert_eq!(blocks.current, buffered);
+
+            assert_bounded_request(blocks.prepare_take().unwrap().unwrap(), merged.as_bytes());
+            assert_eq!(blocks.rows(), 0);
+            assert!(blocks.take().unwrap().is_none());
+            assert!(blocks.push(b"(7)").unwrap());
+            assert!(blocks.push(b"(8)").unwrap());
+            assert_eq!(blocks.take().unwrap().unwrap(), merged.as_bytes());
+        }
+    }
+
+    #[test]
+    fn ordinary_request_shares_one_budget_across_prefix_fragment_and_suffix() {
+        let prefix = format!("INSERT /* {} */ t VALUES ", "x".repeat(WORK_BYTES + 10));
+        let fragment = format!("('{}')", "y".repeat(WORK_BYTES + 20));
+        let suffix = " ON DUPLICATE KEY UPDATE a=1;";
+        let mut template = prepared(&format!("{prefix}(%s){suffix}"));
+        let layout = template.prepare_merge().unwrap();
+        let expected = format!("\x03{prefix}{fragment}{suffix}");
+        let blocks = Blocks::new(&template, &layout, expected.len(), expected.len()).unwrap();
+        assert_bounded_request(
+            blocks.prepare_single(fragment.as_bytes()).unwrap(),
+            expected.as_bytes(),
+        );
+    }
+
+    #[test]
+    fn request_preflight_keeps_limit_diagnostics_and_unsent_rows() {
+        let mut template = prepared("INSERT t VALUES (%s) ON DUPLICATE KEY UPDATE a=10%%3;");
+        let layout = template.prepare_merge().unwrap();
+        let expected = b"\x03INSERT t VALUES (7) ON DUPLICATE KEY UPDATE a=10%3;";
+        let mut blocks = Blocks::new(&template, &layout, expected.len(), expected.len()).unwrap();
+        assert!(blocks.push(b"(7)").unwrap());
+        let buffered = blocks.current.clone();
+        assert!(matches!(
+            blocks.prepare_single(b"(99)"),
+            Err(WireError::Limit { required, limit })
+                if required == expected.len() + 1 && limit == expected.len()
+        ));
+
+        // Public push reserves the suffix budget. Fault-inject a tighter
+        // limit to exercise the defensive final preflight before handoff.
+        blocks.limit -= 1;
+        assert!(matches!(
+            blocks.prepare_take(),
+            Err(WireError::Limit { required, limit })
+                if required == expected.len() && limit == expected.len() - 1
+        ));
+        assert_eq!(blocks.current, buffered);
+        assert_eq!(blocks.rows(), 1);
+        blocks.limit += 1;
+        assert_eq!(blocks.take().unwrap().unwrap(), expected);
+    }
+
+    #[test]
+    fn long_merge_suffix_is_certified_during_lexing_and_written_in_steps() {
         let prefix = format!("INSERT /* {} */ t VALUES ", "x".repeat(WORK_BYTES * 2));
         let suffix = format!(
             " ON DUPLICATE KEY UPDATE a=1{}",
@@ -624,11 +853,11 @@ mod tests {
             assert!(after.prefix.len() + after.suffix.len() - before <= WORK_BYTES);
             yields += 1;
         };
-        assert!(yields >= 5);
-        let expected = format!(
-            "\x03{prefix}(7),(8){}; /* protected ; ? */",
-            suffix.replace("%%", "%"),
-        );
+        let normalized_suffix = suffix.replace("%%", "%");
+        let tail = "; /* protected ; ? */";
+        let fixed_bytes = prefix.len() + normalized_suffix.len() + tail.len();
+        assert_eq!(yields, fixed_bytes.div_ceil(WORK_BYTES) - 1);
+        let expected = format!("\x03{prefix}(7),(8){normalized_suffix}{tail}");
         let mut legacy = Blocks::new(&template, &layout, limit, limit).unwrap();
         for builder in [&mut blocks, &mut legacy] {
             assert!(builder.push(b"(7)").unwrap());
