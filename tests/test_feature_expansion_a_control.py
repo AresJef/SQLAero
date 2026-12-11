@@ -9,7 +9,7 @@ import re
 
 import pytest
 from _native_signal import NativeAlarm, native_call_offsets
-from sqlaero import _sqlaero, connect
+from sqlaero import CustomEscape, _sqlaero, connect
 
 
 def request(name: object, **options: Any) -> bytes:
@@ -203,3 +203,41 @@ def test_init_sql_preserves_unicode_error_raised_by_signal_handler(public: bool)
     assert (error.encoding, error.start, error.end, error.reason) == (
         "handler", 0, 1, "callback sentinel",
     )
+
+
+@pytest.mark.parametrize("mode", ["text", "prepared", "batch"])
+def test_long_fixed_template_propagates_the_binding_signal(mode: str) -> None:
+    column = "/*" + "x" * (1024 * 1024) + "*/ %s"
+    sql = f"INSERT INTO t VALUES (%s, {column})" if mode == "batch" else f"SELECT %s, {column}"
+    planned = getattr(_sqlaero, "_plan_sql")
+    original = KeyboardInterrupt("binding interrupted")
+    callbacks = 0
+
+    def escape(value: int) -> str:
+        nonlocal callbacks
+        callbacks += 1
+        if callbacks == 1:
+            alarm.start(0.0001, 0.0001, wait_ready=True)
+        return str(value)
+
+    rows = [(CustomEscape(7, escape), 8)] * 32
+    plan = partial(planned, sql, rows, many=True, prepared=mode == "prepared")
+
+    def bind() -> object:
+        return plan()
+
+    offsets = native_call_offsets(bind.__code__)
+
+    def interrupt(_number: int, frame: FrameType | None) -> None:
+        if frame is not None and frame.f_code is bind.__code__ and frame.f_lasti in offsets:
+            alarm.cancel()
+            raise original
+
+    alarm = NativeAlarm(interrupt)
+    try:
+        with pytest.raises(KeyboardInterrupt) as caught:
+            bind()
+    finally:
+        alarm.close()
+    assert caught.value is original
+    assert 1 <= callbacks < len(rows)

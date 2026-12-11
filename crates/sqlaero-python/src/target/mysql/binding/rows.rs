@@ -18,7 +18,7 @@ use smallvec::{SmallVec, smallvec};
 use sqlaero_core::bind::{
     Context,
     batch::Layout,
-    template::{SpliceBoundary, Template},
+    template::{SpliceBoundary, Template, TextCursor, TextStep},
     writer,
 };
 use sqlaero_core::error::ClientErrorCode;
@@ -723,7 +723,8 @@ impl<'r, 'py> Row<'r, 'py> {
                 }
             };
             if let Err(error) = result {
-                note_slot_context(py, &error, template, index, context);
+                let error = sink.take_display_error().unwrap_or(error);
+                note_slot_context(py, &error, template, index, context, budget);
                 errors::note_format(
                     py,
                     &error,
@@ -791,8 +792,9 @@ impl<'r, 'py> Row<'r, 'py> {
             width: usize::from(count),
             template: Some(template),
         };
-        let mut sink = prepared_display::DisplaySink::new(template, count, context.limit)
-            .map_err(|error| sink::failure(py, error))?;
+        let mut sink =
+            prepared_display::DisplaySink::new(template, count, context.limit, py, budget)
+                .map_err(|error| sink::failure(py, error))?;
         check(py, budget)?;
         self.write_parameters_checked(
             types,
@@ -805,7 +807,7 @@ impl<'r, 'py> Row<'r, 'py> {
             positions,
             |_| Ok(false),
         )?;
-        let (output, splices) = sink.finish().map_err(|error| sink::failure(py, error))?;
+        let (output, splices) = sink.finish()?;
         custom_escape::verify_splices(py, output, splices, context, budget)
     }
 
@@ -894,13 +896,10 @@ impl<'r, 'py> Row<'r, 'py> {
         } = output;
         let py = self.value.py();
         check(py, budget)?;
-        let mut cursor = 0;
-        let append = |cursor: &mut usize, output: &mut Vec<u8>| {
-            if FULL_TEMPLATE {
-                template.append_until_slot(cursor, output, context.limit)
-            } else {
-                template.append_range_until_slot(&range, cursor, output, context.limit)
-            }
+        let mut cursor = if FULL_TEMPLATE {
+            template.text_cursor()
+        } else {
+            template.range_cursor(range.clone())
         };
         let width = self.width();
         self.validate_width(width, template.slots())?;
@@ -915,10 +914,7 @@ impl<'r, 'py> Row<'r, 'py> {
             },
             conversions,
             |_, output| {
-                if append(&mut cursor, output)
-                    .map_err(|error| errors::wire(py, error))?
-                    .is_none()
-                {
+                if append_text_step(py, budget, &mut cursor, output, context.limit)?.is_none() {
                     return Err(errors::client(
                         py,
                         ClientErrorCode::ParameterCount,
@@ -929,10 +925,7 @@ impl<'r, 'py> Row<'r, 'py> {
             },
             |_, _, _| Ok(()),
         )?;
-        if append(&mut cursor, output)
-            .map_err(|error| errors::wire(py, error))?
-            .is_some()
-        {
+        if append_text_step(py, budget, &mut cursor, output, context.limit)?.is_some() {
             return Err(errors::client(
                 py,
                 ClientErrorCode::ParameterCount,
@@ -1187,7 +1180,7 @@ impl<'r, 'py> Row<'r, 'py> {
                     role
                 }
                 Err(error) => {
-                    note_slot_context(py, &error, template, index, context);
+                    note_slot_context(py, &error, template, index, context, budget);
                     errors::note_format(
                         py,
                         &error,
@@ -1216,6 +1209,27 @@ pub(super) struct Walked {
     splices: Option<Vec<SpliceBoundary>>,
 }
 
+/// Append at most one bounded window before checking the original operation.
+#[inline]
+pub(super) fn append_text_step(
+    py: Python<'_>,
+    budget: &dyn Checkpoint,
+    cursor: &mut TextCursor<'_>,
+    output: &mut Vec<u8>,
+    limit: usize,
+) -> PyResult<Option<usize>> {
+    loop {
+        match cursor
+            .advance(output, limit)
+            .map_err(|error| errors::wire(py, error))?
+        {
+            TextStep::Pending => check(py, budget)?,
+            TextStep::Slot(offset) => return Ok(Some(offset)),
+            TextStep::Done => return Ok(None),
+        }
+    }
+}
+
 fn verify_repeated_splices(
     py: Python<'_>,
     template: &Template,
@@ -1231,10 +1245,13 @@ fn verify_repeated_splices(
     let prefix = 0..range.start;
     let suffix = range.end..template.len();
     let fixed = |range, request: &mut Vec<u8>| {
-        let mut cursor = 0;
-        let next = template
-            .append_range_until_slot(&range, &mut cursor, request, context.limit)
-            .map_err(|error| errors::wire(py, error))?;
+        let next = append_text_step(
+            py,
+            budget,
+            &mut template.range_cursor(range),
+            request,
+            context.limit,
+        )?;
         if next.is_some() {
             return Err(errors::client(
                 py,
@@ -1273,12 +1290,22 @@ fn note_slot_context(
     template: Option<&Template>,
     slot: usize,
     context: &Context,
+    budget: &dyn Checkpoint,
 ) {
-    let Some(template) = template.filter(|template| template.utc_override(slot).is_some()) else {
+    let Some(mut cursor) =
+        template.and_then(|template| template.utc_override_cursor(slot, context.codec))
+    else {
         return;
     };
-    match template.utc_override_character(slot, context.codec) {
-        Ok(Some(position)) => errors::note_format(
+    let position = loop {
+        match cursor.advance() {
+            Ok(Some(position)) => break Some(position),
+            Ok(None) if check(py, budget).is_ok() => (),
+            _ => break None,
+        }
+    };
+    match position {
+        Some(position) => errors::note_format(
             py,
             error,
             format_args!(
@@ -1292,5 +1319,59 @@ fn note_slot_context(
                 "SQL parameter {slot} belongs to a statement with a SET_VAR hint; its effective time_zone cannot be certified as UTC. The hint's Unicode position could not be reconstructed. The original failure is preserved; the current request was not sent."
             ),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pyo3::exceptions::{PyKeyboardInterrupt, PyValueError};
+    use sqlaero_core::bind::template::Compiler;
+    use sqlaero_core::charset::{codec::Codec, resolve};
+
+    #[test]
+    fn interrupted_hint_note_preserves_the_primary_error() {
+        struct Interrupt;
+        impl Checkpoint for Interrupt {
+            fn checkpoint(&self, _py: Python<'_>) -> PyResult<()> {
+                Err(PyKeyboardInterrupt::new_err("hint position interrupted"))
+            }
+        }
+
+        Python::initialize();
+        Python::attach(|py| {
+            let context = Context {
+                codec: Codec::new(resolve(None, None).unwrap().charset),
+                no_backslash_escapes: false,
+                ansi_quotes: false,
+                utc_confirmed: true,
+                limit: usize::MAX,
+            };
+            let sql = format!(
+                "SELECT '{}', %s /*+ SET_VAR(time_zone=SYSTEM) */",
+                "界".repeat(crate::control::WORK_BYTES)
+            );
+            let mut compiler = Compiler::new(sql.into_bytes(), context.codec, false, false);
+            let template = loop {
+                if let Some(template) = compiler.advance().unwrap() {
+                    break template;
+                }
+            };
+            let primary = PyValueError::new_err("original binding failure");
+            note_slot_context(py, &primary, Some(&template), 0, &context, &Interrupt);
+            assert!(primary.is_instance_of::<PyValueError>(py));
+            assert_eq!(
+                primary.value(py).str().unwrap().to_str().unwrap(),
+                "original binding failure"
+            );
+            let notes: Vec<String> = primary
+                .value(py)
+                .getattr("__notes__")
+                .unwrap()
+                .extract()
+                .unwrap();
+            assert!(notes[0].contains("The hint's Unicode position could not be reconstructed."));
+            assert!(!PyErr::occurred(py));
+        });
     }
 }

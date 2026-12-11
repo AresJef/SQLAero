@@ -30,6 +30,11 @@ pub(crate) trait ParameterSink: Consumer<Context = Context, Error = ValueError> 
         Ok(None)
     }
 
+    /// Recover the original Python failure from bounded preview assembly.
+    fn take_display_error(&mut self) -> Option<PyErr> {
+        None
+    }
+
     fn add_splices(&mut self, _splices: Vec<SpliceBoundary>) -> Result<(), ValueError> {
         Err(WireError::Malformed("SQL splices require a local preview").into())
     }

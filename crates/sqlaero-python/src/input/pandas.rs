@@ -11,7 +11,7 @@ use pyo3::types::{PyDateTime, PyModule, PyType, PyTzInfoAccess};
 use sqlaero_transcode::temporal::{TimeKind, TimeUnit};
 use std::ffi::CStr;
 
-use super::ProviderBindings;
+use super::{ModuleKeys, ProviderBindings};
 
 mod source;
 
@@ -41,23 +41,28 @@ impl PandasTypes {
         module: &Bound<'_, PyModule>,
         series: &Bound<'_, PyType>,
         numpy: &Bound<'_, PyModule>,
+        keys: &ModuleKeys,
         bindings: &mut ProviderBindings,
-    ) -> PyResult<Self> {
+    ) -> PyResult<Option<Self>> {
         let py = module.py();
         let timestamp = exact_type(bindings, module, c"Timestamp")?;
         let timedelta = exact_type(bindings, module, c"Timedelta")?;
-        Ok(Self {
-            missing: bindings.attribute(module, c"NA")?.unbind(),
-            nat: bindings.attribute(module, c"NaT")?.unbind(),
-            timestamp_storage: GetSet::new(timestamp.bind(py), c"asm8", None)?,
-            timedelta_storage: GetSet::new(timedelta.bind(py), c"asm8", None)?,
+        let missing = bindings.attribute(module, c"NA")?.unbind();
+        let nat = bindings.attribute(module, c"NaT")?.unbind();
+        let timestamp_storage = GetSet::new(timestamp.bind(py), c"asm8", None)?;
+        let timedelta_storage = GetSet::new(timedelta.bind(py), c"asm8", None)?;
+        let Some(sources) = source::SourceTypes::new(module, series, numpy, keys, bindings)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            missing,
+            nat,
+            timestamp_storage,
+            timedelta_storage,
             timestamp,
             timedelta,
-            sources: Py::new(
-                py,
-                source::SourceTypes::new(module, series, numpy, bindings)?,
-            )?,
-        })
+            sources: Py::new(py, sources)?,
+        }))
     }
 
     /// Normalize only supported public sources into the shared typed contract.

@@ -6,9 +6,132 @@
 use super::source::PreparedSource;
 use crate::control::Checkpoint;
 use pyo3::prelude::*;
-use pyo3::types::PyString;
+use pyo3::types::{PyDate, PyDelta, PyString, PyTime};
 use sqlaero_transcode::value::{ChunkRef, ScalarRef};
+use std::collections::HashSet;
 use std::num::NonZeroUsize;
+
+use super::{ScalarTypes, primitive, transparent};
+use crate::{control, errors};
+
+/// A flat stack of owning references for transparent Object and Enum layers.
+/// Identities stay live until the final value has finished traversing.
+pub(crate) struct ObjectChain<'py> {
+    payload: Bound<'py, PyAny>,
+    owners: Vec<ObjectOwner<'py>>,
+    identities: HashSet<usize>,
+}
+
+enum ObjectOwner<'py> {
+    Array { _owner: Bound<'py, PyAny> },
+    Enum { _owner: transparent::Value<'py> },
+}
+
+impl<'py> ObjectChain<'py> {
+    pub(crate) fn read(
+        owner: &Bound<'py, PyAny>,
+        value: &Bound<'py, PyAny>,
+        types: &ScalarTypes,
+        active: &[usize],
+        budget: &dyn Checkpoint,
+        sequences_first: bool,
+        cycle: impl Fn(Python<'_>, bool) -> PyErr,
+    ) -> PyResult<Self> {
+        let py = value.py();
+        let mut chain = Self {
+            payload: value.clone(),
+            owners: Vec::new(),
+            identities: HashSet::new(),
+        };
+        let root = owner.as_ptr() as usize;
+        if !transparent::contains(py, active, root, Some(budget))? {
+            chain.reserve_identities(1)?;
+            chain.identities.insert(root);
+        }
+        loop {
+            let value = &chain.payload;
+            let id = value.as_ptr() as usize;
+            if chain.identities.contains(&id)
+                || transparent::contains(py, active, id, Some(budget))?
+            {
+                return Err(cycle(py, false));
+            }
+            // These scalar bases take precedence over Enum payloads.
+            if primitive::is_primitive_literal(value, false, true)
+                || value.is_instance_of::<PyDate>()
+                || value.is_instance_of::<PyTime>()
+                || value.is_instance_of::<PyDelta>()
+                || (sequences_first && super::sequence::kind(value, types).is_some())
+            {
+                return Ok(chain);
+            }
+            control::check(py, budget)?;
+            if let Some(source) = types.transparent(value, Some(budget))? {
+                if source.intersects(active, Some(budget))? {
+                    return Err(cycle(py, true));
+                }
+                let next = source.payload().clone();
+                chain.reserve_identities(source.len())?;
+                let mut repeated = false;
+                source.for_each_identity(Some(budget), |identity| {
+                    repeated |= !chain.identities.insert(identity);
+                })?;
+                if repeated {
+                    return Err(cycle(py, true));
+                }
+                chain.push(ObjectOwner::Enum { _owner: source })?;
+                chain.payload = next;
+                continue;
+            }
+            let Some(numpy) = types.numpy_types(py, Some(budget))? else {
+                return Ok(chain);
+            };
+            let Some(next) = numpy.object_scalar(value, budget)? else {
+                return Ok(chain);
+            };
+            chain.reserve_identities(1)?;
+            chain.identities.insert(id);
+            let owner = std::mem::replace(&mut chain.payload, next);
+            chain.push(ObjectOwner::Array { _owner: owner })?;
+        }
+    }
+
+    fn reserve_identities(&mut self, count: usize) -> PyResult<()> {
+        self.identities
+            .try_reserve(count)
+            .map_err(|_| errors::memory_error(self.payload.py()))
+    }
+
+    fn push(&mut self, owner: ObjectOwner<'py>) -> PyResult<()> {
+        self.owners
+            .try_reserve(1)
+            .map_err(|_| errors::memory_error(self.payload.py()))?;
+        self.owners.push(owner);
+        Ok(())
+    }
+
+    pub(crate) fn payload(&self) -> &Bound<'py, PyAny> {
+        &self.payload
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.identities.len()
+    }
+
+    pub(crate) fn for_each_identity(
+        &self,
+        budget: &dyn Checkpoint,
+        mut consume: impl FnMut(usize),
+    ) -> PyResult<()> {
+        for (index, &identity) in self.identities.iter().enumerate() {
+            if index.is_multiple_of(256) {
+                control::check(self.payload.py(), budget)?;
+            }
+            consume(identity);
+        }
+        Ok(())
+    }
+}
 
 pub(crate) use super::arrow::TextReference;
 
@@ -155,6 +278,13 @@ pub(crate) trait ProviderSink {
     ) -> PyErr {
         self.finish_native_error(py)
     }
+    /// Consume a transparent 0D Object layer from an already prepared source.
+    fn object_scalar(
+        &mut self,
+        owner: &Bound<'_, PyAny>,
+        value: &Bound<'_, PyAny>,
+        budget: &dyn Checkpoint,
+    ) -> PyResult<()>;
     fn python(&mut self, value: &Bound<'_, PyAny>, child: Option<usize>) -> PyResult<()>;
     fn text(&mut self, value: &Bound<'_, PyString>, budget: &dyn Checkpoint) -> PyResult<()>;
     fn text_utf8(&mut self, py: Python<'_>, value: &str, budget: &dyn Checkpoint) -> PyResult<()>;

@@ -397,10 +397,7 @@ impl<'types, 'py> Planner<'types, 'py> {
                         }
                         break;
                     }
-                    if !blocks
-                        .push(&fragment)
-                        .map_err(|error| errors::wire(py, error))?
-                    {
+                    if !push_row(py, budget, blocks, &fragment)? {
                         self.pending = Some(Pending {
                             index,
                             fragment,
@@ -530,6 +527,25 @@ fn finish_steps<T>(
     }
 }
 
+#[inline]
+fn push_row(
+    py: Python<'_>,
+    budget: &dyn Checkpoint,
+    blocks: &mut Blocks,
+    row: &[u8],
+) -> PyResult<bool> {
+    let Some(mut writer) = blocks
+        .prepare_push(row)
+        .map_err(|error| errors::wire(py, error))?
+    else {
+        return Ok(false);
+    };
+    finish_steps(py, budget, || {
+        writer.advance().map(|done| done.then_some(()))
+    })?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -537,6 +553,115 @@ mod tests {
     use pyo3::exceptions::PyKeyboardInterrupt;
     use sqlaero_core::charset::{codec::Codec, resolve};
     use std::cell::Cell;
+
+    struct InterruptDuringCopy<'a> {
+        available: Cell<usize>,
+        error: &'a PyErr,
+    }
+
+    impl Checkpoint for InterruptDuringCopy<'_> {
+        fn checkpoint(&self, py: Python<'_>) -> PyResult<()> {
+            match self.available.get().checked_sub(1) {
+                Some(available) => {
+                    self.available.set(available);
+                    Ok(())
+                }
+                None => Err(self.error.clone_ref(py)),
+            }
+        }
+    }
+
+    #[test]
+    fn long_fixed_template_checks_python_during_text_and_prepared_display() {
+        Python::initialize();
+        Python::attach(|py| {
+            let original = PyKeyboardInterrupt::new_err("interrupted during fixed SQL copy");
+            let budget = InterruptDuringCopy {
+                available: Cell::new(1),
+                error: &original,
+            };
+            let unlimited = Control::unlimited();
+            let types = ScalarTypes::new(py).unwrap();
+            let context = Context {
+                codec: Codec::new(resolve(None, None).unwrap().charset),
+                no_backslash_escapes: false,
+                ansi_quotes: false,
+                utc_confirmed: true,
+                limit: usize::MAX,
+            };
+            let sql = format!("INSERT t VALUES (/* {} */ %s)", "x".repeat(4 * WORK_BYTES));
+            let mut compiler = Compiler::for_batch(sql.into_bytes(), context.codec, false, false);
+            let mut template = loop {
+                if let Some(template) = compiler.advance().unwrap() {
+                    break template;
+                }
+            };
+            let layout = template.prepare_merge().unwrap();
+            let args = py.eval(c"(7,)", None, None).unwrap();
+            let mut rows = Rows::new(&args, false, true, &types, &unlimited).unwrap();
+            let row = rows.next(&types, &unlimited).unwrap().unwrap();
+            let mut output = Vec::new();
+            let error = row
+                .bind_repeated(
+                    &template,
+                    &types,
+                    &context,
+                    &budget,
+                    &layout,
+                    TextOutput {
+                        bytes: &mut output,
+                        conversions: None,
+                    },
+                )
+                .unwrap_err();
+            assert!(error.value(py).is(original.value(py)));
+            assert_eq!(output.len(), WORK_BYTES);
+
+            let row = rows.at(0, &types, &unlimited).unwrap();
+            budget.available.set(1);
+            let error = row
+                .display_parameters(&template, &types, &context, &budget)
+                .unwrap_err();
+            assert!(error.value(py).is(original.value(py)));
+            let notes: Vec<String> = error
+                .value(py)
+                .getattr("__notes__")
+                .unwrap()
+                .extract()
+                .unwrap();
+            assert!(
+                notes
+                    .iter()
+                    .any(|note| note.starts_with("while binding args[0]"))
+            );
+        });
+    }
+
+    #[test]
+    fn long_batch_row_interrupt_rolls_back_the_incomplete_push() {
+        Python::initialize();
+        Python::attach(|py| {
+            let original = PyKeyboardInterrupt::new_err("interrupted during row copy");
+            let budget = InterruptDuringCopy {
+                available: Cell::new(1),
+                error: &original,
+            };
+            let codec = Codec::new(resolve(None, None).unwrap().charset);
+            let mut compiler =
+                Compiler::for_batch(b"INSERT t VALUES (%s)".to_vec(), codec, false, false);
+            let mut template = compiler.advance().unwrap().unwrap();
+            let layout = template.prepare_merge().unwrap();
+            let mut prepare = Blocks::prepare(&template, &layout, usize::MAX, usize::MAX).unwrap();
+            let unlimited = Control::unlimited();
+            let mut blocks = finish_steps(py, &unlimited, || prepare.advance()).unwrap();
+            assert!(push_row(py, &unlimited, &mut blocks, b"(7)").unwrap());
+            let row = format!("('{}')", "x".repeat(4 * WORK_BYTES));
+            let error = push_row(py, &budget, &mut blocks, row.as_bytes()).unwrap_err();
+            assert!(error.value(py).is(original.value(py)));
+            assert_eq!(blocks.rows(), 1);
+            assert_eq!(blocks.take().unwrap().unwrap(), b"\x03INSERT t VALUES (7)");
+        });
+    }
 
     #[test]
     fn prepared_native_reads_nested_numpy_scalars_and_rejects_scalar_cycles() {

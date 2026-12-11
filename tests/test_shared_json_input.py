@@ -27,6 +27,67 @@ from sqlaero import _sqlaero
 from test_public_connection import live, requires_mysql
 
 
+OBJECT_CHAIN_PROBE = """
+    from concurrent.futures import ThreadPoolExecutor
+    from enum import Enum
+    import threading
+
+    import numpy as np
+    from sqlaero import _sqlaero, json_dumps
+
+    def run():
+        for mixed in (False, True):
+            value = 7
+            owners = []
+            for _ in range(4096):
+                if mixed:
+                    value = Enum("Layer", {"VALUE": value}).VALUE
+                array = np.empty((), dtype=object)
+                array[()] = value
+                owners.append(array)
+                value = array
+            prepared = _sqlaero._encode_native_rows((value,))
+            text = _sqlaero._encode_value(value).to_bytes()
+            document = json_dumps(value)
+            assert (prepared, text, document) == ([b"7"], b"7", b"7")
+            print(f"4096 object layers, alternating Enum={mixed}: {prepared!r} {text!r} {document!r}")
+            # End each layer's reference while all children still have owners.
+            for array in reversed(owners):
+                array[()] = None
+
+        cycle = np.empty((), dtype=object)
+        cycle[()] = cycle
+        for encode in (
+            lambda: _sqlaero._encode_native_rows((cycle,)),
+            lambda: _sqlaero._encode_value(cycle),
+            lambda: json_dumps(cycle),
+        ):
+            try:
+                encode()
+            except (ValueError, _sqlaero.DataError) as error:
+                assert "true cycle" in str(error)
+                if isinstance(error, _sqlaero.DataError):
+                    assert error.code == 65543
+                print(type(error).__name__, str(error))
+            else:
+                raise AssertionError("a true 0D Object cycle was accepted")
+        cycle[()] = None
+
+    threading.stack_size(512 * 1024)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(run).result()
+"""
+
+
+def test_deep_numpy_object_chains_share_stack_safe_encoding() -> None:
+    pytest.importorskip("numpy")
+    child = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", textwrap.dedent(OBJECT_CHAIN_PROBE)],
+        capture_output=True, text=True, timeout=45, **private_console_options(),
+    )
+    assert child.returncode == 0, f"exit={child.returncode}\n{child.stdout}{child.stderr}"
+
+
 def test_json_dumps_reports_registry_allocation_failure_as_memory_error() -> None:
     child = subprocess.run(
         [sys.executable, "-I", "-B", "-"],

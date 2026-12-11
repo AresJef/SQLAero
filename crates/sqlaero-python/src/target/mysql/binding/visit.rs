@@ -1,7 +1,7 @@
 //! Visit nested scalar and container values for MySQL binding.
 
 use super::super::{
-    cell::{CellWriter, FragmentRole, Mysql},
+    cell::{CellWriter, FragmentRole, Mysql, ObjectConsumer},
     check_cycle,
     custom_escape::Conversions,
     cycle_error,
@@ -12,6 +12,7 @@ use super::super::{
 };
 use super::{dictionary, out::LiteralNoneWriter};
 use crate::control::{Checkpoint, check};
+use crate::input::cell::ObjectChain;
 use crate::input::sequence::{self, Forward, Kind, NativeIntegers, RangeSource, Sequence};
 use crate::input::source::{self, PreparedSource, Shape};
 use crate::{
@@ -642,6 +643,7 @@ impl<'a> Visit<'a> {
         if let Some(index) = child {
             self.push_index(py, index)?;
         }
+        let mut delegated = false;
         let result = (|| {
             if crate::input::transparent::contains(
                 py,
@@ -657,6 +659,7 @@ impl<'a> Visit<'a> {
             }
             if let Some(source) = self.types.transparent(value, Some(self.budget))? {
                 let previous = self.enter_transparent(&source)?;
+                delegated = true;
                 let result = self.value_with(
                     source.payload(),
                     output,
@@ -690,7 +693,9 @@ impl<'a> Visit<'a> {
             self.active_depth -= usize::from(container);
             result
         })();
-        if let Err(error) = &result {
+        if let Err(error) = &result
+            && !delegated
+        {
             self.failed_value(value, None, error);
         }
         if result.is_ok() && child.is_some() {
@@ -926,25 +931,23 @@ impl CellWriter for Visit<'_> {
         child: Option<usize>,
     ) -> PyResult<()> {
         let py = value.py();
-        let result = (|| {
+        let source = (|| {
             self.checkpoint(py, 1)?;
             if scalar::try_write_native(self.types, value, sink, &self.context, Some(self.budget))?
             {
-                return Ok(());
+                return Ok(None);
             }
             if self.structured(value, expression::Output::Parameter(sink), None)? {
                 if let Some(splices) = self.splices.take() {
                     sink.add_splices(splices)
                         .map_err(|error| sink::failure(py, error))?;
                 }
-                return Ok(());
+                return Ok(None);
             }
             check_cycle(value, &self.active, Some(self.budget))?;
             if let Some(source) = self.types.transparent(value, Some(self.budget))? {
                 let previous = self.enter_transparent(&source)?;
-                let result = self.native_python(source.payload(), sink, child);
-                self.active.truncate(previous);
-                return result;
+                return Ok(Some((source, previous)));
             }
             if let Some(kind) = sequence::kind(value, self.types) {
                 if !sequence::is_plain(value) {
@@ -967,14 +970,58 @@ impl CellWriter for Visit<'_> {
                 let budget = self.budget;
                 let result = source.read_cell(0, 0, &mut Mysql::new(sink, &context, self), budget);
                 self.active.pop();
-                return result;
+                return result.map(|()| None);
             }
             Err(unsupported(value))
-        })();
-        if let Err(error) = &result {
-            self.failed_value(value, child, error);
-        }
+        })()
+        .map_err(|error| {
+            let error = sink.take_display_error().unwrap_or(error);
+            self.failed_value(value, child, &error);
+            error
+        })?;
+        let Some((source, previous)) = source else {
+            return Ok(());
+        };
+        let result = self.native_python(source.payload(), sink, child);
+        self.active.truncate(previous);
         result
+    }
+
+    fn with_object_scalar<'py>(
+        &mut self,
+        owner: &Bound<'py, PyAny>,
+        value: &Bound<'py, PyAny>,
+        sequences_first: bool,
+        consume: &mut ObjectConsumer<'_, 'py>,
+    ) -> PyResult<bool> {
+        let chain = ObjectChain::read(
+            owner,
+            value,
+            self.types,
+            &self.active,
+            self.budget,
+            sequences_first,
+            |py, is_enum| {
+                if is_enum {
+                    errors::client(
+                        py,
+                        ClientErrorCode::ContainerNesting,
+                        "transparent source input contains a true cycle; current request was not sent",
+                    )
+                } else {
+                    cycle_error(py)
+                }
+            },
+        )?;
+        let previous = self.active.len();
+        self.active
+            .try_reserve(chain.len())
+            .map_err(|_| errors::memory_error(value.py()))?;
+        let result = chain
+            .for_each_identity(self.budget, |id| self.active.push(id))
+            .and_then(|()| consume(self, chain.payload()));
+        self.active.truncate(previous);
+        result.map(|()| true)
     }
 
     fn python(

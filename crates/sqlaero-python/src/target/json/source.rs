@@ -2,7 +2,9 @@
 
 use super::{Serialize, Utf8Sink, failure, output::OutputError, output_failure};
 use crate::control::Checkpoint;
-use crate::input::cell::{ChunkWork, NativeError, ProviderSink, Schema, TextReference};
+use crate::input::cell::{
+    ChunkWork, NativeError, ObjectChain, ProviderSink, Schema, TextReference,
+};
 use crate::input::source::{PreparedSource, Shape};
 use crate::{errors, input};
 use pyo3::exceptions::PyValueError;
@@ -243,6 +245,44 @@ impl<S: Utf8Sink> ProviderSink for Cell<'_, '_, '_, S> {
             ),
         }
     }
+    fn object_scalar(
+        &mut self,
+        owner: &Bound<'_, PyAny>,
+        value: &Bound<'_, PyAny>,
+        budget: &dyn Checkpoint,
+    ) -> PyResult<()> {
+        self.with_path(|state, path| {
+            let chain = ObjectChain::read(
+                owner,
+                value,
+                state.types,
+                &state.active,
+                budget,
+                true,
+                |py, is_enum| {
+                    if is_enum {
+                        errors::builtin_message::<PyValueError>(
+                            py,
+                            "transparent JSON source contains a true cycle",
+                        )
+                    } else {
+                        super::cycle_error(py)
+                    }
+                },
+            )?;
+            let previous = state.active.len();
+            state
+                .active
+                .try_reserve(chain.len())
+                .map_err(|_| errors::memory_error(value.py()))?;
+            let result = chain
+                .for_each_identity(budget, |id| state.active.push(id))
+                .and_then(|()| state.value_at(chain.payload(), path));
+            state.active.truncate(previous);
+            result
+        })
+    }
+
     fn python(&mut self, value: &Bound<'_, PyAny>, child: Option<usize>) -> PyResult<()> {
         self.with_path(|state, path| match child {
             Some(index) => state.value_at(value, &path.child(Coordinate::Index(index))),

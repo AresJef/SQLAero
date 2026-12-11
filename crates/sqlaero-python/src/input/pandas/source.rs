@@ -70,8 +70,9 @@ impl SourceTypes {
         module: &Bound<'_, PyModule>,
         series: &Bound<'_, PyType>,
         numpy: &Bound<'_, PyModule>,
+        keys: &crate::input::ModuleKeys,
         bindings: &mut ProviderBindings,
-    ) -> PyResult<Self> {
+    ) -> PyResult<Option<Self>> {
         let py = module.py();
         let mut native_indices = Vec::new();
         native_indices
@@ -89,6 +90,9 @@ impl SourceTypes {
         let array_module = bindings
             .attribute(module, c"arrays")?
             .cast_into::<PyModule>()?;
+        if !bindings.ready(keys, &array_module)? {
+            return Ok(None);
+        }
         let mut arrays = Vec::new();
         arrays
             .try_reserve_exact(10)
@@ -176,7 +180,7 @@ impl SourceTypes {
                 family,
             });
         }
-        Ok(Self {
+        Ok(Some(Self {
             series: series.clone().unbind(),
             index: native_indices[0].clone_ref(py),
             frame: super::exact_type(bindings, module, c"DataFrame")?,
@@ -191,7 +195,7 @@ impl SourceTypes {
             native_arrays,
             name_api,
             offset_api,
-        })
+        }))
     }
 
     fn receiver<'py>(

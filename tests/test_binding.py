@@ -3,11 +3,28 @@
 # pyright: reportPrivateUsage=false
 
 from datetime import datetime, timedelta, tzinfo
+from enum import Enum
 from types import FrameType
 import pytest
 from _native_signal import NativeAlarm
 from sqlaero import _sqlaero
 from sqlaero._sqlaero import DataError, OperationalError, ProgrammingError, OperationalTimeoutError
+
+
+def test_bad_enum_has_one_escape_note_and_one_position_in_both_binding_paths() -> None:
+    class BadEnum(Enum):
+        X = object()
+
+    with pytest.raises(TypeError) as prepared:
+        _sqlaero._encode_native_rows((BadEnum.X,))
+    with pytest.raises(TypeError) as text:
+        _sqlaero._bind_sql("SELECT %s", (BadEnum.X,))
+    for caught in (prepared, text):
+        notes = getattr(caught.value, "__notes__")
+        assert sum(note.startswith("failed escape input:") for note in notes) == 1
+        assert [note for note in notes if note.startswith("while binding")] == [
+            "while binding args[0]; current request was not sent"
+        ]
 
 
 @pytest.mark.parametrize(("args", "many", "itemize", "sql", "expected"), [
