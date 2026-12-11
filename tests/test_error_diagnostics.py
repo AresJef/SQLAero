@@ -1062,3 +1062,94 @@ def test_intrinsic_prescan_preserves_diamond_sharing_and_self_loop() -> None:
     shared_info = snapshot.cause.cause
     assert shared_info is not None and shared_info is snapshot.context.context
     assert shared_info.cause is shared_info
+
+
+@pytest.mark.parametrize(('access', 'relationship'), [
+    ('property', '__cause__'),
+    ('attribute', '__cause__'),
+    ('property', '__context__'),
+    ('attribute', '__context__'),
+])
+def test_invalid_dynamic_relationship_preserves_type_error_under_oom(access: str, relationship: str) -> None:
+    import subprocess
+    import sys
+
+    source = r'''
+import _testcapi
+from functools import partial
+import sys
+from sqlaero.errors import SQLAeroError
+
+access, relationship, offset_text = sys.argv[1:]
+offset = int(offset_text)
+invalid = True
+replacement = ValueError('recovered relationship')
+message = 'exception cause or context must be None or a BaseException instance'
+
+if access == 'property':
+    def relation(self):
+        return 42 if invalid else replacement
+
+    InvalidRelationship = type(
+        'InvalidRelationship', (SQLAeroError,), {relationship: property(relation)},
+    )
+else:
+    class InvalidRelationship(SQLAeroError):
+        # Keep the fixture's delegation path free of missing-attribute errors
+        # and super() allocations while testing the native relationship lookup.
+        __notes__ = ()
+
+        def __getattribute__(self, name):
+            if name == relationship:
+                return 42 if invalid else replacement
+            return BaseException.__getattribute__(self, name)
+
+primary = InvalidRelationship('invalid diagnostic relationship')
+# Enter the native getter directly so the fault does not unwind through a
+# second Python __getattribute__ frame. Relationship lookups still use the
+# property or __getattribute__ hook under test.
+operation = partial(SQLAeroError.error_info.__get__, primary)
+enable = _testcapi.set_nomemory
+disable = _testcapi.remove_mem_hooks
+try:
+    try:
+        enable(offset, offset + 1)
+        operation()
+    finally:
+        disable()
+except (TypeError, MemoryError) as error:
+    assert type(error) in (TypeError, MemoryError)
+    failure = type(error).__name__
+    if type(error) is TypeError:
+        assert str(error) == message
+else:
+    raise AssertionError('invalid relationship accepted during allocation test')
+
+for _ in range(2):
+    try:
+        primary.error_info
+    except TypeError as error:
+        assert type(error) is TypeError and str(error) == message
+    else:
+        raise AssertionError('invalid relationship accepted or partial diagnostic cached')
+
+invalid = False
+snapshot = primary.error_info
+related = snapshot.cause if relationship == '__cause__' else snapshot.context
+assert related is not None and related.message == 'recovered relationship'
+assert related.exception_type is ValueError and primary.error_info is snapshot
+print(failure)
+'''
+    outcomes = {'TypeError': 0, 'MemoryError': 0}
+    for offset in range(35):
+        result = subprocess.run(
+            [sys.executable, '-I', '-B', '-', access, relationship, str(offset)],
+            input=source, text=True, capture_output=True, timeout=20, check=False,
+        )
+        outcome = result.stdout.strip()
+        context = (access, relationship, offset, result.returncode, result.stdout, result.stderr)
+        assert result.returncode == 0, context
+        assert outcome in outcomes and 'PanicException' not in result.stderr, context
+        outcomes[outcome] += 1
+    assert all(outcomes.values()), outcomes
+    print(f'{access} {relationship} offsets 0..34: {outcomes}')

@@ -7,9 +7,9 @@
 use super::{SQLAeroError, attribute, memory_error, message};
 use crate::py_util::{self, tuple_from_ready_vec};
 use pyo3::class::{PyTraverseError, PyVisit};
-use pyo3::exceptions::{PyAttributeError, PyBaseException, PyRuntimeError};
+use pyo3::exceptions::{PyAttributeError, PyBaseException, PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyInt, PyList, PyString, PyTuple, PyType};
+use pyo3::types::{PyBool, PyBoolMethods, PyDict, PyInt, PyList, PyString, PyTuple, PyType};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::OnceLock;
 
@@ -267,7 +267,10 @@ pub(super) fn retained_notes<'py>(
             pyo3::ffi::PyObject_GenericGetDict(value.as_ptr(), std::ptr::null_mut()),
         )?
     }
-    .cast_into::<PyDict>()?;
+    .cast_into::<PyDict>()
+    .map_err(|_| {
+        super::builtin_message::<PyTypeError>(py, "exception dictionary must be a dict")
+    })?;
     let Some(notes) = dictionary.get_item(PyString::from_bytes(py, b"__notes__")?)? else {
         return Ok((PyTuple::empty(py), true));
     };
@@ -296,8 +299,21 @@ fn stack(py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<Option<Py<PyAny>>
     if traceback.is_none() {
         return Ok(None);
     }
-    let module = super::module(py, c"traceback")?;
-    let frames = attribute(module.as_any(), c"walk_tb")?.call1((traceback,))?;
+    // SAFETY: Python is attached and the module name is NUL-terminated.
+    // Import returns an owned reference or the original Python error.
+    let module = unsafe {
+        Bound::<PyAny>::from_owned_ptr_or_err(
+            py,
+            pyo3::ffi::PyImport_ImportModule(c"traceback".as_ptr()),
+        )?
+    };
+    if !module.is_instance_of::<PyModule>() {
+        return Err(super::builtin_message::<PyTypeError>(
+            py,
+            "traceback import must return a module",
+        ));
+    }
+    let frames = attribute(&module, c"walk_tb")?.call1((traceback,))?;
     let keywords = py_util::dict_new(py)?;
     keywords.set_item(
         PyString::from_bytes(py, b"capture_locals")?,
@@ -310,7 +326,7 @@ fn stack(py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<Option<Py<PyAny>>
     // StackSummary consumes walk_tb now. It stores source locations, not the
     // traceback, live frames or their locals; line formatting remains lazy.
     Ok(Some(
-        attribute(module.as_any(), c"StackSummary")?
+        attribute(&module, c"StackSummary")?
             .call_method(
                 PyString::from_bytes(py, b"extract")?,
                 (frames,),
@@ -391,7 +407,15 @@ fn fresh(
         is_server_error,
         cause: None,
         context: None,
-        suppress_context: attribute(value, c"__suppress_context__")?.extract()?,
+        suppress_context: attribute(value, c"__suppress_context__")?
+            .cast::<PyBool>()
+            .map_err(|_| {
+                super::builtin_message::<PyTypeError>(
+                    py,
+                    "exception suppress-context flag must be bool",
+                )
+            })?
+            .is_true(),
         stack: stack(py, value)?,
         notes: notes(value)?.unbind(),
         additional,
@@ -529,6 +553,12 @@ pub(super) fn capture(
                     ));
                 }
             }
+            if !target.is_instance_of::<PyBaseException>() {
+                return Err(super::builtin_message::<PyTypeError>(
+                    py,
+                    "exception cause or context must be None or a BaseException instance",
+                ));
+            }
             // Keep every identity key alive until capture ends, including
             // temporary exceptions returned by dynamic relationship getters.
             if seen.is_empty() {
@@ -544,7 +574,6 @@ pub(super) fn capture(
             } else {
                 seen.try_reserve(1).map_err(|_| memory_error(py))?;
                 pending.try_reserve(1).map_err(|_| memory_error(py))?;
-                target.cast::<PyBaseException>()?;
                 let node = fresh(py, &target, None, false, &mut construction)?;
                 seen.insert(address, (target.clone().unbind(), node.clone_ref(py)));
                 pending.push_back((target, node.clone_ref(py)));
@@ -574,8 +603,18 @@ fn label(py: Python<'_>, info: &ErrorInfo, qualified: bool) -> PyResult<String> 
         let typ = typ.bind(py);
         let name = attribute(typ.as_any(), c"__qualname__")?;
         let module = attribute(typ.as_any(), c"__module__")?;
-        let name = name.extract::<&str>()?;
-        let module = module.extract::<&str>()?;
+        let name = name
+            .cast::<PyString>()
+            .map_err(|_| {
+                super::builtin_message::<PyTypeError>(py, "exception qualified name must be str")
+            })?
+            .to_str()?;
+        let module = module
+            .cast::<PyString>()
+            .map_err(|_| {
+                super::builtin_message::<PyTypeError>(py, "exception module name must be str")
+            })?
+            .to_str()?;
         return if qualified && module != "builtins" {
             message(py, format_args!("{module}.{name}"))
         } else {
@@ -584,6 +623,10 @@ fn label(py: Python<'_>, info: &ErrorInfo, qualified: bool) -> PyResult<String> 
     }
     copy_text(py, info.native_type.as_deref().unwrap_or("NativeError"))
 }
+fn formatted_text_error(py: Python<'_>) -> PyErr {
+    super::builtin_message::<PyTypeError>(py, "diagnostic formatting must return str")
+}
+
 fn format_traceback(py: Python<'_>, root: &Bound<'_, ErrorInfo>) -> PyResult<Option<Py<PyString>>> {
     let mut chain = Vec::new();
     let mut seen = HashSet::new();
@@ -671,7 +714,8 @@ fn format_traceback(py: Python<'_>, root: &Bound<'_, ErrorInfo>) -> PyResult<Opt
         push_line(
             PyString::from_bytes(py, b"{}: {}\n")?
                 .call_method1(PyString::from_bytes(py, b"format")?, (name, display))?
-                .cast_into::<PyString>()?
+                .cast_into::<PyString>()
+                .map_err(|_| formatted_text_error(py))?
                 .into_any()
                 .unbind(),
         )?;
@@ -679,7 +723,8 @@ fn format_traceback(py: Python<'_>, root: &Bound<'_, ErrorInfo>) -> PyResult<Opt
             push_line(
                 PyString::from_bytes(py, b"{}\n")?
                     .call_method1(PyString::from_bytes(py, b"format")?, (note,))?
-                    .cast_into::<PyString>()?
+                    .cast_into::<PyString>()
+                    .map_err(|_| formatted_text_error(py))?
                     .into_any()
                     .unbind(),
             )?;
@@ -691,7 +736,8 @@ fn format_traceback(py: Python<'_>, root: &Bound<'_, ErrorInfo>) -> PyResult<Opt
                 PyString::from_bytes(py, b"join")?,
                 (tuple_from_ready_vec(py, lines)?,),
             )?
-            .cast_into::<PyString>()?
+            .cast_into::<PyString>()
+            .map_err(|_| formatted_text_error(py))?
             .unbind(),
     ))
 }
@@ -833,7 +879,8 @@ impl ErrorInfo {
                     PyString::from_bytes(py, b"format")?,
                     (name, stage, self.code(py), self.is_server_error, content),
                 )?
-                .cast_into::<PyString>()?
+                .cast_into::<PyString>()
+                .map_err(|_| formatted_text_error(py))?
                 .unbind(),
         )
     }
@@ -860,7 +907,7 @@ impl ErrorInfo {
             .transpose()?;
         Ok(PyString::from_bytes(py, b"ErrorInfo(stage={!r}, exception_type={}, native_type={!r}, code={}, os_errno={}, is_server_error={}, message={!r})")?
             .call_method1(PyString::from_bytes(py, b"format")?, (stage, exception_type, native_type, self.code(py), os_errno, self.is_server_error, self.message.bind(py)))?
-            .cast_into::<PyString>()?.unbind())
+            .cast_into::<PyString>().map_err(|_| formatted_text_error(py))?.unbind())
     }
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
         visit.call(&self.exception_type)?;

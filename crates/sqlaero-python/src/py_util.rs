@@ -2,7 +2,7 @@
 
 use crate::control::{Checkpoint, checkpoint};
 use crate::errors;
-use pyo3::exceptions::PyOverflowError;
+use pyo3::exceptions::{PyOverflowError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 use std::fmt::{self, Write};
@@ -192,9 +192,10 @@ pub(crate) fn bytes_bounded<'py>(
 }
 pub(crate) fn codepoints<'py>(py: Python<'py>, data: &[u32]) -> PyResult<Bound<'py, PyString>> {
     // SAFETY: every u32 is a Unicode code point (surrogates are intentional
-    // only under surrogateescape); CPython copies the initialized slice.
+    // only under surrogateescape). CPython copies the initialized slice and
+    // returns a new exact str or NULL with its original error.
     unsafe {
-        Bound::<PyAny>::from_owned_ptr_or_err(
+        Ok(Bound::<PyAny>::from_owned_ptr_or_err(
             py,
             pyo3::ffi::PyUnicode_FromKindAndData(
                 pyo3::ffi::PyUnicode_4BYTE_KIND as i32,
@@ -202,8 +203,7 @@ pub(crate) fn codepoints<'py>(py: Python<'py>, data: &[u32]) -> PyResult<Bound<'
                 data.len() as isize,
             ),
         )?
-        .cast_into::<PyString>()
-        .map_err(Into::into)
+        .cast_into_unchecked())
     }
 }
 
@@ -302,7 +302,10 @@ pub(crate) enum SignedInteger {
 
 impl SignedInteger {
     pub(crate) fn from_python(value: &Bound<'_, PyAny>) -> PyResult<Self> {
-        read_signed_integer(value.cast::<PyInt>()?)
+        let integer = value.cast::<PyInt>().map_err(|_| {
+            errors::builtin_message::<PyTypeError>(value.py(), "integer value must be an int")
+        })?;
+        read_signed_integer(integer)
     }
 
     pub(crate) fn to_python<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyInt>> {
