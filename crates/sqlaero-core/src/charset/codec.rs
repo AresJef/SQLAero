@@ -207,10 +207,7 @@ impl Codec {
         no_backslash: bool,
         limit: usize,
     ) -> Result<(), CodecError> {
-        let fits_escaped = text.len() <= limit.saturating_sub(output.len()) / 2;
-        if text.len() >= 16
-            && (self.is_utf8() || (fits_escaped && self.ascii_literal_identity(text)))
-        {
+        if text.len() >= 16 && (self.is_utf8() || self.ascii_literal_identity(text)) {
             let bytes = text.as_bytes();
             let scan = scan_literal(bytes, no_backslash);
             if no_backslash {
@@ -682,6 +679,29 @@ mod tests {
                         assert_eq!(actual, expected.as_bytes());
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn ascii_identity_fragments_reserve_the_exact_size_under_a_tight_limit() {
+        let text = "abcdefghijklmnop";
+        for charset in ["ascii", "latin1"] {
+            let codec = Codec::new(resolve(Some(charset), None).unwrap().charset);
+            for no_backslash in [false, true] {
+                let mut output = b"prefix".to_vec();
+                let required = output.len() + text.len();
+                let limit = required - 1;
+                assert!(matches!(
+                    codec.literal_fragment(text, &mut output, no_backslash, limit),
+                    Err(CodecError::Wire(WireError::Limit { required: n, limit: l }))
+                        if n == required && l == limit
+                ));
+                assert_eq!(output, b"prefix");
+                codec
+                    .literal_fragment(text, &mut output, no_backslash, required)
+                    .unwrap();
+                assert_eq!(output, b"prefixabcdefghijklmnop");
             }
         }
     }

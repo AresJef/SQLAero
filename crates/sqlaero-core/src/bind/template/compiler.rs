@@ -1,7 +1,8 @@
-use super::context_guard::{ContextGuard, ContextStatement};
-use super::splice::{SpliceBoundary, Splices, word_byte};
+use super::context_guard::{ContextChange, ContextGuard, ContextStatement};
+use super::position::PositionCursor;
+use super::splice::{SpliceBoundary, SpliceError, Splices, word_byte};
 use super::utc_hints::UtcHints;
-use super::{Piece, Template, TemplateError, WORK_BYTES, source_position};
+use super::{Piece, Template, TemplateError, WORK_BYTES};
 use crate::bind::{
     Context,
     batch::{self, Tokens},
@@ -23,6 +24,7 @@ pub struct Compiler {
     state: Lex,
     special: bool,
     finished: bool,
+    diagnostic: Option<(PositionCursor, Diagnostic)>,
     tokens: Option<Tokens>,
     merge_safe: bool,
     context: ContextGuard,
@@ -48,6 +50,35 @@ enum Mode {
     Fragment(Fragment),
     Spliced(Splices),
     Local(LocalGate),
+}
+
+enum ScanError {
+    Immediate(TemplateError),
+    Located(usize, Diagnostic),
+}
+
+impl From<TemplateError> for ScanError {
+    fn from(error: TemplateError) -> Self {
+        Self::Immediate(error)
+    }
+}
+
+impl From<WireError> for ScanError {
+    fn from(error: WireError) -> Self {
+        Self::Immediate(error.into())
+    }
+}
+
+enum Diagnostic {
+    Named,
+    CommentBinding,
+    RawQuestion,
+    Context(ContextChange),
+    ContextTarget {
+        offset: usize,
+        setting: &'static str,
+    },
+    Fragment(&'static str),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -104,6 +135,7 @@ impl Compiler {
             state: Lex::Code,
             special: false,
             finished: false,
+            diagnostic: None,
             tokens,
             merge_safe: true,
             context: ContextGuard::new(context_enabled),
@@ -240,7 +272,8 @@ impl Compiler {
     }
 
     /// Scan at most 256 KiB of source plus one complete encoded character.
-    /// None yields to the host; Some commits the finished immutable template.
+    /// None yields to the host, including while resolving a diagnostic
+    /// position. Some commits the finished immutable template.
     /// Unterminated quotes/comments do not create an extra SQL grammar check.
     ///
     /// # Errors
@@ -253,18 +286,66 @@ impl Compiler {
         result
     }
     fn advance_inner(&mut self) -> Result<Option<Template>, TemplateError> {
+        if self.diagnostic.is_some() {
+            return self.advance_diagnostic(WORK_BYTES);
+        }
+        let start = self.position;
         // The mode is fixed for ordinary text and spliced requests. Select
         // their lexical policy before entering the bounded scanner.
-        match self.mode {
+        let result = match self.mode {
             Mode::Text => self.scan::<false, true>(),
             Mode::Spliced(_) => self.scan::<true, false>(),
             _ => self.scan::<false, false>(),
+        };
+        match result {
+            Ok(template) => Ok(template),
+            Err(ScanError::Immediate(error)) => Err(error),
+            Err(ScanError::Located(byte, diagnostic)) => {
+                self.diagnostic = Some((PositionCursor::new(byte), diagnostic));
+                self.advance_diagnostic(WORK_BYTES.saturating_sub(self.position - start))
+            }
         }
+    }
+
+    #[cold]
+    fn advance_diagnostic(&mut self, mut budget: usize) -> Result<Option<Template>, TemplateError> {
+        while let Some((mut cursor, diagnostic)) = self.diagnostic.take() {
+            let Some(offset) = cursor.advance(&self.source, self.codec, &mut budget)? else {
+                self.diagnostic = Some((cursor, diagnostic));
+                return Ok(None);
+            };
+            let error = match diagnostic {
+                Diagnostic::Named => TemplateError::Named { offset },
+                Diagnostic::CommentBinding => TemplateError::CommentBinding { offset },
+                Diagnostic::RawQuestion => TemplateError::RawQuestion { offset },
+                Diagnostic::Fragment(reason) => TemplateError::Fragment { offset, reason },
+                Diagnostic::ContextTarget {
+                    offset: directive,
+                    setting,
+                } => TemplateError::ContextChange {
+                    offset: directive,
+                    change_offset: offset,
+                    setting,
+                },
+                Diagnostic::Context(change) => {
+                    self.diagnostic = Some((
+                        PositionCursor::new(change.start),
+                        Diagnostic::ContextTarget {
+                            offset,
+                            setting: change.setting,
+                        },
+                    ));
+                    continue;
+                }
+            };
+            return Err(error);
+        }
+        Ok(None)
     }
 
     fn scan<const CHECK_SPLICES: bool, const TEXT_ONLY: bool>(
         &mut self,
-    ) -> Result<Option<Template>, TemplateError> {
+    ) -> Result<Option<Template>, ScanError> {
         if self.finished {
             return Err(WireError::Malformed("template compiler already consumed").into());
         }
@@ -297,11 +378,7 @@ impl Compiler {
                             .get(position + 1)
                             .is_some_and(|next| matches!(next, b's' | b'%' | b'(')))
                 {
-                    return Err(TemplateError::ContextChange {
-                        offset: self.source_position(position)?,
-                        change_offset: self.source_position(change.start)?,
-                        setting: change.setting,
-                    });
+                    return Err(ScanError::Located(position, Diagnostic::Context(change)));
                 }
                 self.position += 1;
                 continue;
@@ -386,12 +463,12 @@ impl Compiler {
                     } else if position > start + 2
                         && self.source.get(position..position + 2) == Some(b")s")
                     {
-                        let offset = self.source_position(start)?;
-                        return Err(if self.special {
-                            TemplateError::CommentBinding { offset }
+                        let diagnostic = if self.special {
+                            Diagnostic::CommentBinding
                         } else {
-                            TemplateError::Named { offset }
-                        });
+                            Diagnostic::Named
+                        };
+                        return Err(ScanError::Located(start, diagnostic));
                     } else {
                         self.state = Lex::Code;
                     }
@@ -413,7 +490,7 @@ impl Compiler {
         position: usize,
         byte: u8,
         raw_markers: bool,
-    ) -> Result<(), TemplateError> {
+    ) -> Result<(), ScanError> {
         if (CHECK_SPLICES
             || (!TEXT_ONLY
                 && (self.tokens.is_some() || matches!(self.mode, Mode::Local(LocalGate::Prefix))))
@@ -486,12 +563,12 @@ impl Compiler {
                 }
             }
             b'?' if raw_markers => {
-                let offset = self.source_position(position)?;
-                return Err(if self.special {
-                    TemplateError::CommentBinding { offset }
+                let diagnostic = if self.special {
+                    Diagnostic::CommentBinding
                 } else {
-                    TemplateError::RawQuestion { offset }
-                });
+                    Diagnostic::RawQuestion
+                };
+                return Err(ScanError::Located(position, diagnostic));
             }
             b'%' => {
                 if !TEXT_ONLY && matches!(self.mode, Mode::Local(LocalGate::Prefix)) {
@@ -509,9 +586,7 @@ impl Compiler {
                 }
                 if self.source.get(position + 1) == Some(&b's') {
                     if self.special {
-                        return Err(TemplateError::CommentBinding {
-                            offset: self.source_position(position)?,
-                        });
+                        return Err(ScanError::Located(position, Diagnostic::CommentBinding));
                     }
                     self.edit(position, true)?;
                     self.token(b'?', position, position + 2)?;
@@ -558,7 +633,7 @@ impl Compiler {
         Ok(())
     }
 
-    fn finish(&mut self) -> Result<Option<Template>, TemplateError> {
+    fn finish(&mut self) -> Result<Option<Template>, ScanError> {
         self.check_splice()?;
         if let Mode::Spliced(splices) = &self.mode {
             splices.finish()?;
@@ -579,7 +654,7 @@ impl Compiler {
         if self.copied < self.source.len()
             && !matches!(
                 self.mode,
-                Mode::Local(_) | Mode::Fragment(_) | Mode::Spliced(_)
+                Mode::Local(_) | Mode::Fragment(_) | Mode::Spliced(_) | Mode::UnboundPrepared
             )
         {
             self.pieces.try_reserve(1).map_err(WireError::from)?;
@@ -607,26 +682,32 @@ impl Compiler {
         }))
     }
 
-    fn fragment_error<T>(&self, position: usize, reason: &'static str) -> Result<T, TemplateError> {
-        Err(TemplateError::Fragment {
-            offset: self.source_position(position)?,
-            reason,
-        })
+    fn fragment_error<T>(&self, position: usize, reason: &'static str) -> Result<T, ScanError> {
+        Err(ScanError::Located(position, Diagnostic::Fragment(reason)))
     }
 
     #[inline]
-    fn check_splice(&mut self) -> Result<bool, TemplateError> {
+    fn check_splice(&mut self) -> Result<bool, ScanError> {
         let Mode::Spliced(splices) = &mut self.mode else {
             return Ok(false);
         };
-        let finished = splices.check(
-            &self.source,
-            self.codec,
-            self.position,
-            self.state,
-            self.special,
-            self.context.barrier,
-        )?;
+        let finished = splices
+            .check(
+                &self.source,
+                self.position,
+                self.state,
+                self.special,
+                self.context.barrier,
+            )
+            .map_err(|error| match error {
+                SpliceError::Fragment { byte } => ScanError::Located(
+                    byte,
+                    Diagnostic::Fragment("SQL token crosses a dynamic fragment boundary"),
+                ),
+                SpliceError::Context { byte, change } => {
+                    ScanError::Located(byte, Diagnostic::Context(change))
+                }
+            })?;
         if finished {
             self.position = self.source.len();
         }
@@ -720,9 +801,6 @@ impl Compiler {
             .encoded_width(&self.source[position..])
             .max(1)
             .min(self.source.len() - position)
-    }
-    fn source_position(&self, byte: usize) -> Result<usize, WireError> {
-        source_position(&self.source, self.codec, byte)
     }
     fn edit(&mut self, position: usize, value: bool) -> Result<(), WireError> {
         self.pieces.try_reserve(2)?;

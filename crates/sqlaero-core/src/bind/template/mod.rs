@@ -13,11 +13,11 @@ mod text;
 mod utc_hints;
 
 pub use compiler::Compiler;
+pub use position::HintPositionCursor;
 pub use splice::SpliceBoundary;
 pub use text::{PrepareWriter, TextCursor, TextStep};
 
 use super::batch::{Layout, Tokens};
-use position::source_position;
 use utc_hints::UtcOverride;
 
 pub(super) const WORK_BYTES: usize = 256 * 1024;
@@ -153,9 +153,23 @@ impl Template {
         slot: usize,
         codec: Codec,
     ) -> Result<Option<usize>, WireError> {
+        let Some(mut cursor) = self.utc_override_cursor(slot, codec) else {
+            return Ok(None);
+        };
+        loop {
+            if let Some(offset) = cursor.advance()? {
+                return Ok(Some(offset));
+            }
+        }
+    }
+
+    /// Start bounded resolution of the time-zone hint for a parameter slot.
+    /// Returns `None` for a slot without a hint or outside the template.
+    /// The codec must match the one used to encode the template.
+    #[must_use]
+    pub fn utc_override_cursor(&self, slot: usize, codec: Codec) -> Option<HintPositionCursor<'_>> {
         self.utc_override(slot)
-            .map(|offset| source_position(&self.source, codec, offset))
-            .transpose()
+            .map(|offset| HintPositionCursor::new(&self.source, codec, offset))
     }
 
     /// Recognize one ordinary `LOAD DATA ... LOCAL INFILE` request using the
