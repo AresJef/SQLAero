@@ -89,7 +89,24 @@ pub(in crate::input::arrow) fn write_chunks(
         Some(DataType::Int8) => primitive!(Int8Array, I64, masked_i64, i64::from),
         Some(DataType::Int16) => primitive!(Int16Array, I64, masked_i64, i64::from),
         Some(DataType::Int32) => primitive!(Int32Array, I64, masked_i64, i64::from),
-        Some(DataType::Int64) => primitive!(Int64Array, I64, masked_i64, std::convert::identity),
+        Some(DataType::Int64) => {
+            let values = array
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .ok_or_else(|| invalid(py, "Arrow primitive chunk physical type differs"))?;
+            if values.nulls().is_none() {
+                // The imported array owns its immutable value buffer for the
+                // duration of the drain. Keep the existing per-block work bound.
+                for (offset, window) in values.values()[local..local + length]
+                    .chunks(WINDOW)
+                    .enumerate()
+                {
+                    sink.write_chunk(py, index + offset * WINDOW, ChunkRef::I64(window), work)?;
+                }
+            } else {
+                primitive!(Int64Array, I64, masked_i64, std::convert::identity);
+            }
+        }
         Some(DataType::UInt8) => primitive!(UInt8Array, U64, masked_u64, u64::from),
         Some(DataType::UInt16) => primitive!(UInt16Array, U64, masked_u64, u64::from),
         Some(DataType::UInt32) => primitive!(UInt32Array, U64, masked_u64, u64::from),

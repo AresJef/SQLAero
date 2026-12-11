@@ -253,6 +253,18 @@ impl Compiler {
         result
     }
     fn advance_inner(&mut self) -> Result<Option<Template>, TemplateError> {
+        // The mode is fixed for ordinary text and spliced requests. Select
+        // their lexical policy before entering the bounded scanner.
+        match self.mode {
+            Mode::Text => self.scan::<false, true>(),
+            Mode::Spliced(_) => self.scan::<true, false>(),
+            _ => self.scan::<false, false>(),
+        }
+    }
+
+    fn scan<const CHECK_SPLICES: bool, const TEXT_ONLY: bool>(
+        &mut self,
+    ) -> Result<Option<Template>, TemplateError> {
         if self.finished {
             return Err(WireError::Malformed("template compiler already consumed").into());
         }
@@ -260,17 +272,18 @@ impl Compiler {
             .position
             .saturating_add(WORK_BYTES)
             .min(self.source.len());
-        let raw_markers = matches!(
-            self.mode,
-            Mode::Prepared | Mode::PreparedDisplay | Mode::UnboundPrepared
-        );
+        let raw_markers = !TEXT_ONLY
+            && matches!(
+                self.mode,
+                Mode::Prepared | Mode::PreparedDisplay | Mode::UnboundPrepared
+            );
         while self.position < boundary {
-            if self.check_splice()? {
+            if CHECK_SPLICES && self.check_splice()? {
                 break;
             }
             let position = self.position;
             let byte = self.source[position];
-            if byte == 0 && matches!(self.mode, Mode::Fragment(_)) {
+            if !TEXT_ONLY && byte == 0 && matches!(self.mode, Mode::Fragment(_)) {
                 return self.fragment_error(position, "NUL in SQL source");
             }
             if let Some(change) = self.context.barrier {
@@ -328,7 +341,8 @@ impl Compiler {
                             && !(self.special
                                 && self.source.get(self.position..self.position + 2) == Some(b"*/"))
                         {
-                            if matches!(self.mode, Mode::Fragment(_))
+                            if !TEXT_ONLY
+                                && matches!(self.mode, Mode::Fragment(_))
                                 && self.source[self.position] == 0
                             {
                                 return self.fragment_error(self.position, "NUL in SQL source");
@@ -340,7 +354,7 @@ impl Compiler {
                     }
                 }
                 Lex::Word { start } => {
-                    if let Mode::Spliced(splices) = &mut self.mode {
+                    if CHECK_SPLICES && let Mode::Spliced(splices) = &mut self.mode {
                         splices.observe_word_byte(byte, position);
                     }
                     if byte >= 128 {
@@ -382,7 +396,9 @@ impl Compiler {
                         self.state = Lex::Code;
                     }
                 }
-                Lex::Code => self.scan_code(position, byte, raw_markers)?,
+                Lex::Code => {
+                    self.scan_code::<CHECK_SPLICES, TEXT_ONLY>(position, byte, raw_markers)?
+                }
             }
         }
         if self.position < self.source.len() {
@@ -391,20 +407,21 @@ impl Compiler {
         self.finish()
     }
 
-    fn scan_code(
+    #[inline]
+    fn scan_code<const CHECK_SPLICES: bool, const TEXT_ONLY: bool>(
         &mut self,
         position: usize,
         byte: u8,
         raw_markers: bool,
     ) -> Result<(), TemplateError> {
-        if (matches!(self.mode, Mode::Spliced(_))
-            || self.tokens.is_some()
-            || matches!(self.mode, Mode::Local(LocalGate::Prefix))
+        if (CHECK_SPLICES
+            || (!TEXT_ONLY
+                && (self.tokens.is_some() || matches!(self.mode, Mode::Local(LocalGate::Prefix))))
             || self.context.needs_words()
             || self.hint)
             && word_byte(byte)
         {
-            if let Mode::Spliced(splices) = &mut self.mode {
+            if CHECK_SPLICES && let Mode::Spliced(splices) = &mut self.mode {
                 splices.start_word(byte);
             }
             self.state = Lex::Word { start: position };
@@ -417,7 +434,7 @@ impl Compiler {
         }
         match byte {
             b'\'' | b'"' | b'`' => {
-                if matches!(self.mode, Mode::Local(LocalGate::Prefix)) {
+                if !TEXT_ONLY && matches!(self.mode, Mode::Local(LocalGate::Prefix)) {
                     self.reject_local();
                     return Ok(());
                 }
@@ -448,13 +465,13 @@ impl Compiler {
                         .get(position + 2)
                         .is_some_and(|byte| matches!(byte, b'!' | b'+'))
                 {
-                    if matches!(self.mode, Mode::Fragment(_)) {
+                    if !TEXT_ONLY && matches!(self.mode, Mode::Fragment(_)) {
                         return self.fragment_error(
                             position,
                             "executable comments and hints require a fixed template",
                         );
                     }
-                    if matches!(self.mode, Mode::Local(_)) {
+                    if !TEXT_ONLY && matches!(self.mode, Mode::Local(_)) {
                         self.reject_local();
                         return Ok(());
                     }
@@ -477,14 +494,16 @@ impl Compiler {
                 });
             }
             b'%' => {
-                if matches!(self.mode, Mode::Local(LocalGate::Prefix)) {
+                if !TEXT_ONLY && matches!(self.mode, Mode::Local(LocalGate::Prefix)) {
                     self.reject_local();
                     return Ok(());
                 }
-                if !matches!(
-                    self.mode,
-                    Mode::Text | Mode::Batch | Mode::Prepared | Mode::PreparedDisplay
-                ) {
+                if !TEXT_ONLY
+                    && !matches!(
+                        self.mode,
+                        Mode::Text | Mode::Batch | Mode::Prepared | Mode::PreparedDisplay
+                    )
+                {
                     self.position += 1;
                     return Ok(());
                 }
@@ -512,7 +531,7 @@ impl Compiler {
                 }
             }
             _ => {
-                if let Mode::Fragment(fragment) = &mut self.mode {
+                if !TEXT_ONLY && let Mode::Fragment(fragment) = &mut self.mode {
                     match byte {
                         b';' => {
                             return self.fragment_error(position, "statement delimiter");
@@ -527,7 +546,7 @@ impl Compiler {
                     }
                 }
                 if !byte.is_ascii_whitespace() {
-                    if matches!(self.mode, Mode::Local(LocalGate::Prefix)) {
+                    if !TEXT_ONLY && matches!(self.mode, Mode::Local(LocalGate::Prefix)) {
                         self.reject_local();
                         return Ok(());
                     }

@@ -1,6 +1,8 @@
 //! Original temporal metadata, without format-specific precision or timezone policy.
 
+use crate::number::IntegerBuffer;
 use crate::stack::{StackBuf, StackError};
+use std::num::NonZeroU32;
 
 /// Native calendar fields from a microsecond-resolution source.
 /// This fact does not impose a target's permitted calendar range.
@@ -195,6 +197,18 @@ fn split_euclid(value: i128, divisor: i64) -> (i128, u32) {
     (value.div_euclid(divisor), value.rem_euclid(divisor) as u32)
 }
 
+/// Split a nonnegative count into whole units and its remainder.
+#[inline]
+pub fn split_unsigned(value: u128, divisor: NonZeroU32) -> (u128, u32) {
+    if let Ok(value) = u64::try_from(value) {
+        let divisor = u64::from(divisor.get());
+        (u128::from(value / divisor), (value % divisor) as u32)
+    } else {
+        let divisor = u128::from(divisor.get());
+        (value / divisor, (value % divisor) as u32)
+    }
+}
+
 fn civil(days: i128) -> Result<(i128, u8, u8), Error> {
     // Gregorian eras use Euclidean division, including dates before year zero.
     let z = days.checked_add(719_468).ok_or_else(range)?;
@@ -229,7 +243,31 @@ pub fn decompose(
     multiplier: u64,
     kind: TimeKind,
 ) -> Result<Value, Error> {
+    if kind == TimeKind::Duration && multiplier == 1 {
+        let magnitude = ticks.unsigned_abs();
+        let (second, nanosecond) = match unit {
+            TimeUnit::Millisecond => (magnitude / 1_000, (magnitude % 1_000) as u32 * 1_000_000),
+            TimeUnit::Microsecond => (
+                magnitude / 1_000_000,
+                (magnitude % 1_000_000) as u32 * 1_000,
+            ),
+            TimeUnit::Nanosecond => (
+                magnitude / 1_000_000_000,
+                (magnitude % 1_000_000_000) as u32,
+            ),
+            _ => return decompose_scaled(i128::from(ticks), unit, kind),
+        };
+        return Ok(Value::Duration {
+            negative: ticks < 0,
+            second: u128::from(second),
+            nanosecond,
+        });
+    }
     let value = scaled(ticks, multiplier)?;
+    decompose_scaled(value, unit, kind)
+}
+
+fn decompose_scaled(value: i128, unit: TimeUnit, kind: TimeKind) -> Result<Value, Error> {
     match kind {
         TimeKind::DateTime => {
             let (year, month, day, second, part, precision) = match unit {
@@ -482,7 +520,21 @@ pub fn wide_clock<const N: usize>(
     if let Some(width) = fixed_clock(hours, minutes, seconds, micros, &mut text) {
         return stamp.push_bytes(&text[..width]);
     }
-    stamp.push_padded_uint(hours, 2)?;
+    if hours >= 100 {
+        let mut digits = IntegerBuffer::new();
+        let text = match u64::try_from(hours) {
+            Ok(hours) => digits.format(hours),
+            Err(_) => digits.format(hours),
+        };
+        stamp.push_str(text)?;
+    } else {
+        stamp.push_padded_uint(hours, 2)?;
+    }
+    if let Some(width) = fixed_clock(0, minutes, seconds, micros, &mut text)
+        && width - 2 <= N - stamp.len()
+    {
+        return stamp.push_bytes(&text[2..width]);
+    }
     stamp.push_byte(b':')?;
     stamp.push_padded_uint(minutes, 2)?;
     stamp.push_byte(b':')?;

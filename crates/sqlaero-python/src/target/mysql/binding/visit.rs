@@ -430,6 +430,17 @@ impl<'a> Visit<'a> {
         let result = (|| {
             writer::byte(output, b'(', self.context.limit)
                 .map_err(|error| errors::wire(py, error))?;
+            if let Some(range) = integers.chunk_range(0, integers.length)
+                && self.try_vector_chunk(
+                    output,
+                    0,
+                    sqlaero_transcode::value::ChunkRef::Range(range),
+                    integers.length,
+                )
+            {
+                return writer::byte(output, b')', self.context.limit)
+                    .map_err(|error| errors::wire(py, error));
+            }
             self.sequence_items(py, integers.length, output, |visit, index, output| {
                 if let Err(error) = visit.checkpoint(py, 1) {
                     visit.try_push_error_index(index);

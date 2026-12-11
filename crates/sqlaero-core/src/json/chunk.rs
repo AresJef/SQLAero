@@ -107,6 +107,7 @@ struct ChunkTokens<'a> {
 }
 
 impl ChunkTokens<'_> {
+    #[inline]
     fn integers<T: Integer>(
         &mut self,
         values: impl Iterator<Item = Option<T>>,
@@ -132,6 +133,7 @@ impl ChunkTokens<'_> {
         })
     }
 
+    #[inline]
     fn write<T, B>(
         &mut self,
         values: impl Iterator<Item = Option<T>>,

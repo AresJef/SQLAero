@@ -194,7 +194,8 @@ impl NativeIntegers {
     }
 
     pub(crate) fn get(&self, index: usize) -> Option<i64> {
-        Some(self.chunk_range(index, 1)?.parts().0)
+        let (start, step, length) = self.range.parts();
+        (index < length).then(|| start.wrapping_add(step.wrapping_mul(index as i64)))
     }
 
     /// Select a checked window within the progression. An empty window keeps

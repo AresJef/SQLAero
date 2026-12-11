@@ -1,9 +1,12 @@
 //! JSON spellings for original temporal facts. This target never normalizes UTC.
 
 use super::Error;
-use sqlaero_transcode::number::Integer;
+use sqlaero_transcode::number::{Integer, IntegerBuffer};
 use sqlaero_transcode::stack::{StackBuf, StackError};
-use sqlaero_transcode::temporal::{Clock, Date, TimeUnit, Value, wide_clock, wide_date};
+use sqlaero_transcode::temporal::{
+    Clock, Date, TimeUnit, Value, split_unsigned, wide_clock, wide_date,
+};
+use std::num::NonZeroU32;
 
 pub(super) fn source_error(error: sqlaero_transcode::temporal::Error) -> Error {
     match error {
@@ -34,6 +37,17 @@ impl Formatter {
         self.0
             .push_padded_uint(value, width)
             .map_err(formatting_error)
+    }
+
+    fn unsigned(&mut self, value: u128) -> Result<(), Error> {
+        let mut buffer = IntegerBuffer::new();
+        let text = match u64::try_from(value) {
+            Ok(value) => buffer.format(value),
+            Err(_) => buffer.format(value),
+        };
+        self.0
+            .push_str(text)
+            .map_err(|error| formatting_error(error.into()))
     }
 
     fn date(&mut self, date: Date) -> Result<(), Error> {
@@ -103,12 +117,37 @@ impl Formatter {
     }
 
     pub(super) fn duration(micros: i128) -> Result<Self, Error> {
-        let absolute = micros.unsigned_abs();
-        Self::native(Value::Duration {
-            negative: micros < 0,
-            second: absolute / 1_000_000,
-            nanosecond: (absolute % 1_000_000) as u32 * 1000,
-        })
+        let (second, fraction) = split_unsigned(
+            micros.unsigned_abs(),
+            const { NonZeroU32::new(1_000_000).unwrap() },
+        );
+        let mut text = Self::new();
+        text.duration_parts(micros < 0, second, fraction * 1000)?;
+        Ok(text)
+    }
+
+    fn duration_parts(
+        &mut self,
+        negative: bool,
+        second: u128,
+        nanosecond: u32,
+    ) -> Result<(), Error> {
+        if negative {
+            self.put(b"-")?;
+        }
+        self.put(b"P")?;
+        let (days, seconds) = split_unsigned(second, const { NonZeroU32::new(86_400).unwrap() });
+        if days != 0 || (second == 0 && nanosecond == 0) {
+            self.unsigned(days)?;
+            self.put(b"D")?;
+        }
+        if seconds != 0 || nanosecond != 0 {
+            self.put(b"T")?;
+            self.unsigned(u128::from(seconds))?;
+            self.fraction(nanosecond, true)?;
+            self.put(b"S")?;
+        }
+        Ok(())
     }
 
     pub(super) fn utc_ticks(
@@ -219,22 +258,7 @@ impl Formatter {
                 second,
                 nanosecond,
             } => {
-                if negative {
-                    text.put(b"-")?;
-                }
-                text.put(b"P")?;
-                let days = second / 86_400;
-                let seconds = second % 86_400;
-                if days != 0 || (second == 0 && nanosecond == 0) {
-                    text.number(days, 0)?;
-                    text.put(b"D")?;
-                }
-                if seconds != 0 || nanosecond != 0 {
-                    text.put(b"T")?;
-                    text.number(seconds, 0)?;
-                    text.fraction(nanosecond, true)?;
-                    text.put(b"S")?;
-                }
+                text.duration_parts(negative, second, nanosecond)?;
             }
         }
         Ok(text)

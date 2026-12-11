@@ -6,9 +6,10 @@ use super::{
 };
 use sqlaero_transcode::stack::{StackBuf, StackError};
 use sqlaero_transcode::temporal::{
-    TimeKind, TimeUnit, Value as Temporal, fixed_clock, month_days, shift_day, wide_clock,
-    wide_date,
+    TimeKind, TimeUnit, Value as Temporal, fixed_clock, month_days, shift_day, split_unsigned,
+    wide_clock, wide_date,
 };
+use std::num::NonZeroU32;
 
 fn range() -> ScalarError {
     ScalarError::Range("temporal ticks or unit multiplier exceed the native exact range")
@@ -16,9 +17,9 @@ fn range() -> ScalarError {
 
 /// Callers supply a nonnegative, already decomposed second count.
 fn clock(stamp: &mut StackBuf<128>, second: u128, micros: u32) -> Result<(), StackError> {
-    let hours = second / 3_600;
-    let minutes = (second / 60 % 60) as u8;
-    let seconds = (second % 60) as u8;
+    let (hours, within_hour) = split_unsigned(second, const { NonZeroU32::new(3_600).unwrap() });
+    let minutes = (within_hour / 60) as u8;
+    let seconds = (within_hour % 60) as u8;
     wide_clock(stamp, hours, minutes, seconds, micros)
 }
 

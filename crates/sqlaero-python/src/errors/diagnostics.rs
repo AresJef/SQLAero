@@ -8,8 +8,8 @@ use super::{SQLAeroError, attribute, memory_error, message};
 use crate::py_util::{self, tuple_from_ready_vec};
 use pyo3::class::{PyTraverseError, PyVisit};
 use pyo3::exceptions::{PyAttributeError, PyBaseException, PyRuntimeError, PyTypeError};
-use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBoolMethods, PyDict, PyInt, PyList, PyString, PyTuple, PyType};
+use pyo3::{ffi, prelude::*};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::OnceLock;
 
@@ -460,29 +460,30 @@ fn from_native(
 }
 
 const RELATIONSHIPS: [&std::ffi::CStr; 2] = [c"__cause__", c"__context__"];
-type StoredRelationships<'py> = [Bound<'py, PyAny>; 2];
+type StoredRelationships<'py> = [Option<Bound<'py, PyAny>>; 2];
 
-fn stored_relationships<'py>(
-    source: &Bound<'py, PyAny>,
-    base: &Bound<'py, PyType>,
-) -> PyResult<StoredRelationships<'py>> {
-    Ok([
-        super::saved_intrinsic(source, base, RELATIONSHIPS[0])?,
-        super::saved_intrinsic(source, base, RELATIONSHIPS[1])?,
-    ])
+fn stored_relationships<'py>(source: &Bound<'py, PyBaseException>) -> StoredRelationships<'py> {
+    // SAFETY: source is a live BaseException. Both getters return an owned
+    // reference when non-null.
+    unsafe {
+        [
+            ffi::PyException_GetCause(source.as_ptr()),
+            ffi::PyException_GetContext(source.as_ptr()),
+        ]
+        .map(|ptr| Bound::from_owned_ptr_or_opt(source.py(), ptr))
+    }
 }
 
 /// Record the entire intrinsic graph before invoking display or relationship
 /// callbacks. Every identity key is kept alive by its recorded inbound edge
 /// or the borrowed root, even if a later callback unlinks that source.
 fn relationship_baseline<'py>(
-    root: &Bound<'py, PyAny>,
+    root: &Bound<'py, PyBaseException>,
 ) -> PyResult<HashMap<usize, StoredRelationships<'py>>> {
     let py = root.py();
-    let base = py.get_type::<PyBaseException>();
-    let stored = stored_relationships(root, &base)?;
+    let stored = stored_relationships(root);
     let mut baseline = HashMap::new();
-    if stored.iter().all(Bound::is_none) {
+    if stored.iter().all(Option::is_none) {
         return Ok(baseline);
     }
 
@@ -496,14 +497,17 @@ fn relationship_baseline<'py>(
         if processed.is_multiple_of(64) {
             py.check_signals()?;
         }
-        for source in stored {
+        for source in stored.into_iter().flatten() {
+            let Ok(source) = source.cast_into::<PyBaseException>() else {
+                continue;
+            };
             let address = source.as_ptr() as usize;
-            if source.is_none() || baseline.contains_key(&address) {
+            if baseline.contains_key(&address) {
                 continue;
             }
             baseline.try_reserve(1).map_err(|_| memory_error(py))?;
             pending.try_reserve(1).map_err(|_| memory_error(py))?;
-            let stored = stored_relationships(&source, &base)?;
+            let stored = stored_relationships(&source);
             baseline.insert(address, stored.clone());
             pending.push(stored);
         }
@@ -519,8 +523,9 @@ pub(super) fn capture(
     error: &PyErr,
     stage: Option<&str>,
 ) -> PyResult<Py<ErrorInfo>> {
-    let root_source = error.value(py).as_any();
-    let baseline = relationship_baseline(root_source)?;
+    let root_value = error.value(py);
+    let baseline = relationship_baseline(root_value)?;
+    let root_source = root_value.as_any();
     let mut construction = Construction::new(py);
     let root = fresh(py, root_source, stage, true, &mut construction)?;
     let root_address = root_source.as_ptr() as usize;
@@ -544,7 +549,10 @@ pub(super) fn capture(
             if target.is_none() {
                 continue;
             }
-            if !stored.is_some_and(|stored| target.is(&stored[index])) {
+            if !stored
+                .and_then(|stored| stored[index].as_ref())
+                .is_some_and(|source| target.is(source))
+            {
                 dynamic_nodes += 1;
                 if dynamic_nodes > MAX_DYNAMIC_NODES {
                     return Err(super::builtin_message::<PyRuntimeError>(

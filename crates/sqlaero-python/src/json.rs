@@ -48,7 +48,7 @@ pub(crate) fn decode<'py>(
     py: Python<'py>,
     data: &[u8],
 ) -> Result<Bound<'py, PyAny>, DecodeFailure> {
-    decode_checked(py, data, None)
+    decode_with(py, data, || py.check_signals())
 }
 
 pub(crate) fn decode_checked<'py>(
@@ -56,19 +56,29 @@ pub(crate) fn decode_checked<'py>(
     data: &[u8],
     control: Option<&dyn Checkpoint>,
 ) -> Result<Bound<'py, PyAny>, DecodeFailure> {
-    if data.len() < WORK_WINDOW {
-        decode_document::<false>(py, data, control)
-    } else {
-        decode_document::<true>(py, data, control)
+    match control {
+        Some(control) => decode_with(py, data, || control::check(py, control)),
+        None => decode(py, data),
     }
 }
 
-fn decode_document<'py, const PREFLIGHT: bool>(
+fn decode_with<'py>(
     py: Python<'py>,
     data: &[u8],
-    control: Option<&dyn Checkpoint>,
+    check: impl Fn() -> PyResult<()>,
 ) -> Result<Bound<'py, PyAny>, DecodeFailure> {
-    let check = || control::checkpoint(py, control);
+    if data.len() < WORK_WINDOW {
+        decode_document::<false, _>(py, data, check)
+    } else {
+        decode_document::<true, _>(py, data, check)
+    }
+}
+
+fn decode_document<'py, const PREFLIGHT: bool, C: Fn() -> PyResult<()>>(
+    py: Python<'py>,
+    data: &[u8],
+    check: C,
+) -> Result<Bound<'py, PyAny>, DecodeFailure> {
     let input = if PREFLIGHT {
         root_whitespace(data, &check)?
     } else {
