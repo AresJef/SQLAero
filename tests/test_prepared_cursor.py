@@ -6,7 +6,7 @@ substitute a binder probe or a text-protocol fallback for prepared execution.
 
 from __future__ import annotations
 
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from decimal import Decimal
 from enum import IntEnum
 import math
@@ -482,6 +482,36 @@ def test_prepared_many_insert_is_per_row_and_later_error_keeps_the_real_prefix(
         with connection.cursor() as check:
             assert check.execute('SELECT id FROM prepared_prefix ORDER BY id') == 3
             assert check.fetchall() == ((1,), (2,), (3,))
+
+
+@requires_mysql
+def test_streaming_prepared_many_keeps_the_prefix_when_the_second_callback_fails(
+    connection: Connection,
+) -> None:
+    calls: list[int] = []
+    failure = ValueError('second row callback failed')
+
+    class FailingOffset(tzinfo):
+        def utcoffset(self, value: datetime | None) -> timedelta:
+            assert value is not None
+            calls.append(value.day)
+            raise failure
+
+    first = datetime(2026, 1, 1)
+    second = datetime(2026, 1, 2, tzinfo=FailingOffset())
+    with connection.cursor() as setup:
+        setup.execute('CREATE TEMPORARY TABLE prepared_callback_prefix (value DATETIME PRIMARY KEY)')
+    before = statement_counts(connection)
+    with connection.cursor(streaming=True, prepared=True) as cursor:
+        with pytest.raises(ValueError) as caught:
+            cursor.executemany('INSERT INTO prepared_callback_prefix VALUES (%s)',
+                               [(first,), (second,)])
+        assert caught.value is failure
+    assert calls == [2]
+    assert statement_counts(connection)['Com_stmt_execute'] == before['Com_stmt_execute'] + 1
+    with connection.cursor() as observer:
+        assert observer.execute('SELECT value FROM prepared_callback_prefix') == 1
+        assert observer.fetchall() == ((first,),)
 
 
 @requires_mysql

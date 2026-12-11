@@ -228,6 +228,8 @@ jobs:
           set -euo pipefail
           mkdir -p probe-evidence
           python tools/mysql_fixture.py prepare > probe-evidence/mysql-instances.json
+      # The host CPython uses glibc. Keep the Rust and installed-wheel suites
+      # in the target container and the embedded CPython suite in native CI above.
       - name: Build, install and run the complete suite in the real target libc
         env:
           LINUX_LIBC: ${{ contains(matrix.platform, '-musl-') && 'musl' || 'glibc' }}

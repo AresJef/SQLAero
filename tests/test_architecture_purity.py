@@ -154,6 +154,7 @@ def _reject(
     *,
     code_only: bool = False,
     forbidden_paths: ForbiddenPaths = (),
+    allowed_line: tuple[Path, str] | None = None,
 ) -> None:
     assert paths, _site(ROOT, b"", 0, "no files to scan")
     violations: list[str] = []
@@ -168,6 +169,11 @@ def _reject(
         if pattern is not None:
             for match in pattern.finditer(code if code_only else source):
                 start = match.start("token") if match.groupdict().get("token") else match.start()
+                if allowed_line is not None and path == allowed_line[0]:
+                    line_start = code.rfind("\n", 0, start) + 1
+                    line = code[line_start:].partition("\n")[0]
+                    if line.strip() == allowed_line[1]:
+                        continue
                 offset = len(source[:start].encode("utf-8"))
                 hits.add((offset, " ".join(match.group().split())))
         violations.extend(_site(path, raw, offset, hit) for offset, hit in sorted(hits))
@@ -385,10 +391,17 @@ def test_mysql_writer_leaves_ffi_and_container_access_to_input() -> None:
     files = [PYTHON / "target/mysql.rs", *(PYTHON / "target/mysql").rglob("*.rs")]
     _reject(files, WRITER_FFI, code_only=True, forbidden_paths=FFI_PATHS)
     binding = PYTHON / "target/mysql/binding"
+    # Scan every production binding file, including prepared_display.rs and
+    # any new submodules. These three files are cfg(test) unit-test modules.
+    unit_tests = {binding / name for name in ("width_tests.rs", "prepared_native_tests.rs", "call_tests.rs")}
     _reject(
-        [binding.with_suffix(".rs"), *(binding / name for name in ("planner.rs", "rows.rs", "visit.rs"))],
+        [binding.with_suffix(".rs"), *(path for path in binding.rglob("*.rs") if path not in unit_tests)],
         BINDING_ACCESS,
         code_only=True,
+        # CALL validates the separate parameter_modes option as an exact
+        # list or tuple. Its parameter values still go through shared input.
+        allowed_line=(binding / "call.rs",
+                      "if !value.is_exact_instance_of::<PyList>() && !value.is_exact_instance_of::<PyTuple>() {"),
     )
 
 

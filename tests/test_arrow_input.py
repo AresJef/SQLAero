@@ -19,6 +19,8 @@ import weakref
 
 import pytest
 from _native_signal import NativeAlarm
+from test_callproc_cursor import Routines, routines as routines, target_command_counts
+from test_public_connection import live, requires_mysql
 from test_shared_optional_provider_input import (
     check_optional_provider_reload,
     check_optional_provider_unready,
@@ -29,6 +31,26 @@ from test_shared_optional_provider_input import (
 from sqlaero import _sqlaero, json_dumps
 
 pa = pytest.importorskip("pyarrow")
+
+
+@requires_mysql
+def test_callproc_arrow_null_is_a_regular_in_value(routines: Routines) -> None:
+    args = pa.table({'value': pa.array([None], type=pa.int64())})
+    with live(routines.label) as connection, connection.cursor(prepared=True) as cursor:
+        cursor.callproc(routines.names['echo'], args)
+        assert cursor.fetchall() == ((None,),)
+
+
+@requires_mysql
+def test_callproc_rejects_arrow_multirow_input_before_prepare_or_call(routines: Routines) -> None:
+    args = pa.table({'value': pa.array([1, 2], type=pa.int64())})
+    with live(routines.label) as connection, connection.cursor(prepared=True) as cursor:
+        cursor.execute('SELECT 91 AS untouched')
+        before = target_command_counts(connection)
+        with pytest.raises(ValueError, match='callproc accepts one parameter row; a multirow source'):
+            cursor.callproc(routines.names['null'], args)
+        assert target_command_counts(connection) == before
+        assert cursor.fetchone() == (91,)
 
 
 @pytest.mark.parametrize("state", ["none", "placeholder", "initializing"])

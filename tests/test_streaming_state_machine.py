@@ -5,7 +5,10 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta, tzinfo
 import gc
+import signal
 import socket
+import struct
+import sys
 from threading import Event
 from time import perf_counter
 from types import FrameType
@@ -360,6 +363,78 @@ def test_ping_reports_availability_and_preserves_protocol_errors(disconnect: boo
                 connection.ping()
             assert caught.value.error_info.stage == 'connection.ping'
         assert connection.closed and not connection.ping()
+
+
+@contextmanager
+def _deferred_statement_closes(
+    script: Callable[[socket.socket], None], *, count: int = 1,
+) -> Generator[Connection]:
+    def prepared_peer(peer: socket.socket) -> None:
+        peer.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        for number in range(count):
+            statement = (17 + number).to_bytes(4, 'little')
+            assert _request(peer) == b'\x16DO ?'
+            _send(peer, [b'\x00' + statement + b'\x00\x00\x01\x00\x00\x00\x00', column('param')])
+            assert _request(peer).startswith(b'\x17' + statement)
+            _send(peer, [_ok()])
+        script(peer)
+
+    with _connection(prepared_peer) as connection:
+        cursors = [connection.cursor(prepared=True) for _ in range(count)]
+        for number in range(count):
+            cursors[number].execute('DO %s', (7,))
+        # Releasing the cursor object defers CLOSE. Explicit close would
+        # flush the queue before ping can acquire it.
+        cursors.clear()
+        assert not connection.closed
+        yield connection
+
+
+def test_ping_retires_when_flushing_a_deferred_close_hits_a_disconnect() -> None:
+    reset = Event()
+
+    def script(peer: socket.socket) -> None:
+        # Abortive close puts a TCP reset on the wire before ping can send.
+        # Winsock uses two ushorts for linger, POSIX uses two ints.
+        peer.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                        struct.pack('HH' if sys.platform == 'win32' else 'ii', 1, 0))
+        peer.close()
+        reset.set()
+
+    with _deferred_statement_closes(script) as connection:
+        assert reset.wait(5)
+        assert connection.ping() is False
+        assert connection.closed
+        assert connection.ping() is False
+
+
+def test_ping_preserves_the_signal_exception_from_deferred_close_flush() -> None:
+    count = 1024
+    original = KeyboardInterrupt('interrupted deferred statement CLOSE')
+
+    def script(peer: socket.socket) -> None:
+        # Signal only after a real CLOSE, while the remaining handles are
+        # queued for release. Any COM_PING on this wire fails the test.
+        expected = {b'\x19' + identifier.to_bytes(4, 'little') for identifier in range(17, 17 + count)}
+        expected.remove(_request(peer))
+        signal.raise_signal(signal.SIGINT)
+        while peer.recv(1, socket.MSG_PEEK):
+            expected.remove(_request(peer))
+
+    def interrupt(_signum: int, _frame: FrameType | None) -> None:
+        raise original
+
+    previous = signal.signal(signal.SIGINT, interrupt)
+    try:
+        with _deferred_statement_closes(script, count=count) as connection:
+            with pytest.raises(KeyboardInterrupt) as caught:
+                connection.ping()
+            assert caught.value is original
+            assert any('Releasing a prepared statement could not complete safely' in note
+                       for note in caught.value.__notes__)
+            assert connection.closed
+    finally:
+        signal.signal(signal.SIGINT, previous)
 
 
 def test_scroll_preserves_the_terminal_server_error_and_does_not_replay() -> None:

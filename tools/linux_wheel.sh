@@ -176,7 +176,11 @@ fi
 
 if [[ "$mode" != packaging ]]; then
   cargo fmt --all --check
-  cargo test -p sqlaero-core --locked
+  # PyPA builds CPython with --disable-shared, so there is no libpython.so
+  # for the embedded sqlaero-python Rust test executable to link against.
+  # macOS and Windows CI run those white-box tests. Each Linux target runs
+  # both Rust crates here and the complete installed-wheel Python suite below.
+  cargo test -p sqlaero-core -p sqlaero-transcode --locked
   cargo clippy --workspace --all-targets --locked -- -D warnings
   python tools/error_catalog.py --check
   pyright --pythonpath "$PYO3_PYTHON"
