@@ -3,7 +3,7 @@
 use input::dict::DictEntry;
 use input::primitive::{self, Source};
 use input::record::RecordCache;
-use input::sequence::{Kind, Sequence};
+use input::sequence::{Kind, RangeSource, Sequence};
 
 mod keys;
 mod output;
@@ -16,12 +16,16 @@ pub(crate) use output::Utf8Sink;
 use output::{Output, OutputError};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyBytes;
+use pyo3::types::{PyBytes, PyString};
 use sqlaero_core::json::{Error, Options, scalar_token};
 use sqlaero_transcode::diagnostic::{Coordinate, Path};
 use sqlaero_transcode::number::{FloatBuffer, IntegerBuffer};
 use sqlaero_transcode::value::{Consumer, ScalarRef};
 pub(crate) use wrapper::{Json, option};
+
+fn cycle_error(py: Python<'_>) -> PyErr {
+    errors::builtin_message::<PyValueError>(py, "JSON input contains a true cycle")
+}
 
 fn failure(py: Python<'_>, error: Error) -> PyErr {
     output::json_error(py, error)
@@ -104,10 +108,7 @@ impl<S: Utf8Sink> Serialize<'_, S> {
         // Reject active source identity before any provider preparation or
         // required protocol.
         if input::transparent::contains(py, &self.active, value.as_ptr() as usize, self.budget)? {
-            return Err(errors::builtin_message::<PyValueError>(
-                py,
-                "JSON input contains a true cycle",
-            ));
+            return Err(cycle_error(py));
         }
         if self.typed(value, path)? {
             return Ok(());
@@ -166,11 +167,10 @@ impl<S: Utf8Sink> Serialize<'_, S> {
     fn container(&mut self, value: &Bound<'_, PyAny>, kind: Kind, path: &Path<'_>) -> PyResult<()> {
         let py = value.py();
         let identity = value.as_ptr() as usize;
-        if input::transparent::contains(py, &self.active, identity, self.budget)? {
-            return Err(errors::builtin_message::<PyValueError>(
-                py,
-                "JSON input contains a true cycle",
-            ));
+        if kind != Kind::Range
+            && input::transparent::contains(py, &self.active, identity, self.budget)?
+        {
+            return Err(cycle_error(py));
         }
         self.active
             .try_reserve(1)
@@ -217,7 +217,26 @@ impl<S: Utf8Sink> Serialize<'_, S> {
             )?;
             (Some(items), None)
         } else {
-            let mut sequence = self.types.sequences.prepare(value, kind, self.budget)?;
+            let mut sequence = if kind == Kind::Range {
+                match RangeSource::prepare(
+                    value,
+                    &self.active[..self.active.len() - 1],
+                    self.budget,
+                    cycle_error,
+                )? {
+                    RangeSource::Native(integers) => {
+                        self.range_chunk(py, integers, path)?;
+                        self.writer
+                            .array_end()
+                            .map_err(|error| output_failure::<S>(py, error))?;
+                        self.active.pop();
+                        return Ok(());
+                    }
+                    RangeSource::Iterated(items) => Sequence::Iterator(items),
+                }
+            } else {
+                self.types.sequences.prepare(value, kind, self.budget)?
+            };
             let length = sequence.len();
             let mut object_keys = record.as_ref().map(|_| keys::Names::new(length));
             let start = if length > 1
@@ -258,14 +277,14 @@ impl<S: Utf8Sink> Serialize<'_, S> {
                     }
                     let current = sequence.item(index, self.budget)?;
                     if let (Some(record), Some(names)) = (&record, &mut object_keys) {
-                        let key = keys::read(&record.get(index)?, self.types, self.budget)?;
-                        self.object_entry(
-                            names,
-                            index,
-                            keys::EmittedKey::Owned(key),
-                            &current,
-                            path,
-                        )
+                        let key = record.get(index)?;
+                        let name = keys::EmittedKey::read(
+                            &key,
+                            key.cast_exact::<PyString>().ok(),
+                            self.types,
+                            self.budget,
+                        )?;
+                        self.object_entry(names, index, name, &current, path)
                     } else {
                         self.value_at(&current, &entry)
                     }
@@ -298,7 +317,7 @@ impl<S: Utf8Sink> Serialize<'_, S> {
     #[inline]
     fn object_entry<'py>(
         &mut self,
-        names: &mut keys::Names<'py>,
+        names: &mut keys::Names<keys::EmittedKey<'py>>,
         index: usize,
         key: keys::EmittedKey<'py>,
         source_value: &Bound<'_, PyAny>,
@@ -309,7 +328,7 @@ impl<S: Utf8Sink> Serialize<'_, S> {
         let Some(key_slot) = names.slot(py, name, self.budget)? else {
             return self.object_value(index, name, source_value, path);
         };
-        if key_slot.contains(py, name, self.budget)? {
+        if key_slot.contains(|previous| keys::same(py, previous.as_str()?, name, self.budget))? {
             return Err(errors::builtin_format::<PyValueError>(
                 py,
                 format_args!("JSON object keys collide after normalization at entry {index}"),
@@ -333,23 +352,27 @@ impl<S: Utf8Sink> Serialize<'_, S> {
                 .key(name)
                 .map_err(|error| output_failure::<S>(py, error))?;
         } else {
-            self.writer
-                .key_start(name.len())
-                .map_err(|error| output_failure::<S>(py, error))?;
-            input::unicode::native_fragments(py, name, self.budget, |_, text| {
-                self.writer
-                    .text_fragment(text, &self.options)
-                    .map_err(|error| output_failure::<S>(py, error))
-            })?;
-            self.writer
-                .text_end(&self.options)
-                .map_err(|error| output_failure::<S>(py, error))?;
+            self.write_key_fragments(py, name)?;
         }
         let child = path.child(Coordinate::Field {
             name,
             ordinal: index,
         });
         self.value_at(source_value, &child)
+    }
+
+    fn write_key_fragments(&mut self, py: Python<'_>, name: &str) -> PyResult<()> {
+        self.writer
+            .key_start(name.len())
+            .map_err(|error| output_failure::<S>(py, error))?;
+        input::unicode::native_fragments(py, name, self.budget, |_, text| {
+            self.writer
+                .text_fragment(text, &self.options)
+                .map_err(|error| output_failure::<S>(py, error))
+        })?;
+        self.writer
+            .text_end(&self.options)
+            .map_err(|error| output_failure::<S>(py, error))
     }
 
     fn struct_time(
@@ -360,10 +383,7 @@ impl<S: Utf8Sink> Serialize<'_, S> {
         let py = source.py();
         let identity = source.as_ptr() as usize;
         if input::transparent::contains(py, &self.active, identity, self.budget)? {
-            return Err(errors::builtin_message::<PyValueError>(
-                py,
-                "JSON input contains a true cycle",
-            ));
+            return Err(cycle_error(py));
         }
         self.active
             .try_reserve(1)
@@ -374,13 +394,7 @@ impl<S: Utf8Sink> Serialize<'_, S> {
             .map_err(|error| output_failure::<S>(py, error))?;
         for (index, name) in input::standard::STRUCT_FIELDS.iter().enumerate() {
             self.writer
-                .key_start(name.len())
-                .map_err(|error| output_failure::<S>(py, error))?;
-            self.writer
-                .text_fragment(name, &self.options)
-                .map_err(|error| output_failure::<S>(py, error))?;
-            self.writer
-                .text_end(&self.options)
+                .key(name)
                 .map_err(|error| output_failure::<S>(py, error))?;
             let child = path.child(Coordinate::Field {
                 name,

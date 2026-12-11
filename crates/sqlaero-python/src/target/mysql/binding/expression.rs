@@ -1,7 +1,7 @@
 //! Consume native grammar in the existing text visitor.
 
-use super::super::sink;
-use super::super::{
+use super::super::super::sink;
+use super::super::super::{
     column::Column,
     custom_escape::{self, CustomEscape},
     sql_func::{Kind, Operands, SqlFunction},

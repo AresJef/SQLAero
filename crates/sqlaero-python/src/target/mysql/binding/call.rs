@@ -5,9 +5,11 @@ use super::super::{
     cell::{CellWriter, FragmentRole},
     sink::{self, ParameterSink},
 };
-use super::{PlanMode, PreparedKey, PreparedTemplate, Request, Rows, ScalarTypes};
+use super::planner::prepared_count;
+use super::{PlanMode, PreparedKey, PreparedTemplate, Request, Rows};
 use crate::control::Checkpoint;
 use crate::errors;
+use crate::input::ScalarTypes;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyString, PyTuple};
@@ -94,7 +96,13 @@ impl NativeCall {
             .transpose()?
             .flatten();
         let width = row.as_ref().map_or(0, |row| row.width());
-        let directions = modes(py, parameter_modes, width, budget)?;
+        let oversized = mode == PlanMode::PreparedNative && width > usize::from(u16::MAX);
+        let directions = modes(py, parameter_modes, width, oversized, budget)?;
+        let parameters = if mode == PlanMode::PreparedNative {
+            Some(prepared_count(py, width)?)
+        } else {
+            None
+        };
         let mut output_positions = Vec::new();
         for (position, direction) in directions.iter().enumerate() {
             if position.is_multiple_of(4096) {
@@ -108,8 +116,7 @@ impl NativeCall {
             }
         }
         let source_rows = 0..usize::from(args.is_some());
-        if mode == PlanMode::PreparedNative {
-            let parameters = super::prepared_count(py, width)?;
+        if let Some(parameters) = parameters {
             let mut sink = Parameters::new(0, parameters, context.limit)
                 .map_err(|error| sink::failure(py, error))?;
             if let Some(row) = row {
@@ -316,13 +323,19 @@ fn modes(
     py: Python<'_>,
     value: Option<&Bound<'_, PyAny>>,
     width: usize,
+    oversized: bool,
     budget: &dyn Checkpoint,
 ) -> PyResult<Vec<Direction>> {
     let mut modes = Vec::new();
-    modes
-        .try_reserve_exact(width)
-        .map_err(|_| errors::memory_error(py))?;
+    if !oversized {
+        modes
+            .try_reserve_exact(width)
+            .map_err(|_| errors::memory_error(py))?;
+    }
     let Some(value) = value.filter(|value| !value.is_none()) else {
+        if oversized {
+            return Ok(modes);
+        }
         for index in 0..width {
             if index.is_multiple_of(4096) {
                 crate::control::check(py, budget)?;
@@ -372,7 +385,11 @@ fn modes(
                 format_args!("parameter_modes[{index}] must be IN, OUT, or INOUT"),
             ));
         };
-        modes.push(direction);
+        // Preserve explicit direction errors even for a row that cannot fit
+        // the prepared protocol, without allocating its direction table.
+        if !oversized {
+            modes.push(direction);
+        }
     }
     Ok(modes)
 }
@@ -599,3 +616,65 @@ impl Consumer for DiscardValue {
 #[cfg(test)]
 #[path = "call_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn oversized_prepared_call_validates_modes_without_storing_directions() {
+    use crate::control::Control;
+    use sqlaero_core::charset::{codec::Codec, resolve};
+
+    Python::initialize();
+    Python::attach(|py| {
+        let budget = Control::unlimited();
+        let width = 65_536;
+        let declared = py.eval(c"('IN',) * 65536", None, None).unwrap();
+        for value in [None, Some(&declared)] {
+            assert_eq!(
+                modes(py, value, width, true, &budget).unwrap().capacity(),
+                0
+            );
+        }
+        let proc_name = PyString::new(py, "example");
+        let args = py.eval(c"range(65536)", None, None).unwrap();
+        let types = ScalarTypes::new(py).unwrap();
+        let context = Context {
+            codec: Codec::new(resolve(None, None).unwrap().charset),
+            no_backslash_escapes: false,
+            ansi_quotes: false,
+            utc_confirmed: true,
+            limit: 4096,
+        };
+        let prepare = |declaration: Option<&Bound<'_, PyAny>>| {
+            NativeCall::new(
+                &proc_name,
+                Some(&args),
+                None,
+                declaration,
+                SLOT_NAMESPACE,
+                PlanMode::PreparedNative,
+                &types,
+                &context,
+                false,
+                &budget,
+            )
+            .err()
+            .unwrap()
+        };
+        for value in [None, Some(&declared)] {
+            let error = prepare(value);
+            assert!(error.to_string().contains("65542"), "{error}");
+        }
+        for (expression, expected) in [
+            (c"range(65536)", "must be an exact list or tuple"),
+            (c"('IN',)", "must contain exactly 65536 directions"),
+            (
+                c"('IN',) * 65535 + ('WRONG',)",
+                "parameter_modes[65535] must be IN",
+            ),
+        ] {
+            let declaration = py.eval(expression, None, None).unwrap();
+            let error = prepare(Some(&declaration));
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+    });
+}

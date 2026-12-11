@@ -452,3 +452,37 @@ def test_list_subclass_uses_live_slots_after_leaving_compact_integers() -> None:
     assert "while binding args[0][2]; current request was not sent" in "\n".join(
         getattr(caught.value, "__notes__", [])
     )
+
+
+def test_nested_zero_column_table_checks_signals_within_rows() -> None:
+    from _native_signal import native_call_offsets
+
+    np = pytest.importorskip("numpy")
+    assert _sqlaero._bind_sql("SELECT %s", (np.empty((2, 0)),)) == [b"\x03SELECT ((),())"]
+    args = (np.empty((16_000_000, 0)),)
+    original = InterruptedBinding("original zero-column signal")
+
+    def bind() -> list[bytes]:
+        return _sqlaero._bind_sql("SELECT %s", args)
+
+    offsets = native_call_offsets(bind.__code__)
+    deliveries = 0
+
+    def interrupt(number: int, frame: FrameType | None) -> None:
+        nonlocal deliveries
+        if frame is None or frame.f_code is not bind.__code__ or frame.f_lasti not in offsets:
+            return
+        deliveries += 1
+        if deliveries == 3:
+            alarm.cancel()
+            raise original
+
+    alarm = NativeAlarm(interrupt)
+    try:
+        alarm.start(0.001, 0.001, wait_ready=True)
+        with pytest.raises(InterruptedBinding) as caught:
+            bind()
+        assert caught.value is original
+        assert "while binding args[0][" in "\n".join(getattr(caught.value, "__notes__", []))
+    finally:
+        alarm.close()

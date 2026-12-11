@@ -1,0 +1,1281 @@
+//! Adapt input owners into logical rows and bind their positions.
+
+use super::super::{
+    cell::{CellWriter, FragmentRole, Mysql},
+    custom_escape::{self, Conversions},
+    cycle_error, is_sql_structure,
+    rollover::RolloverSequence,
+    sink::{self, ParameterSink},
+};
+use super::planner::{display, prepared_count};
+use super::visit::{Visit, mysql_source, path_text, tensor_error};
+use super::{call, dictionary, prepared_display};
+use crate::control::{Checkpoint, check};
+use crate::input::sequence::{self, RangeSource};
+use crate::input::source::{self, PreparedSource, Shape};
+use crate::{errors, input::ScalarTypes};
+use pyo3::prelude::*;
+use smallvec::{SmallVec, smallvec};
+use sqlaero_core::bind::{
+    Context,
+    batch::Layout,
+    template::{SpliceBoundary, Template},
+    writer,
+};
+use sqlaero_core::error::ClientErrorCode;
+use std::ops::Range;
+
+/// Project the existing native input roles only at the public auxiliary
+/// boundary. All final fragments are strings; no result-pool quota or SQL
+/// timeout is inherited, and no output feeds back into execution.
+pub(crate) fn escape<'py>(
+    data: &Bound<'py, PyAny>,
+    many: bool,
+    itemize: bool,
+    types: &ScalarTypes,
+    context: &Context,
+) -> PyResult<Bound<'py, PyAny>> {
+    let py = data.py();
+    let context = Context {
+        limit: usize::MAX,
+        ..*context
+    };
+    let budget = crate::control::Control::unlimited();
+    if !many && itemize && RangeSource::recognizes(data) {
+        return project_range(data, types, &context, &budget);
+    }
+    let mut rows = Rows::new(data, many, itemize, types, &budget)?;
+    let mut scratch = ProjectionScratch::default();
+    if rows.public_batch() {
+        let output = crate::py_util::list(py, [])?;
+        while let Some(row) = rows.next(types, &budget)? {
+            output.append(row.project(py, types, &context, &budget, &mut scratch)?)?;
+            scratch.release_large_buffers();
+        }
+        check(py, &budget)?;
+        Ok(output.into_any())
+    } else {
+        let row = rows.next(types, &budget)?.ok_or_else(|| {
+            errors::client(
+                py,
+                ClientErrorCode::InternalState,
+                "root projection did not produce its logical row",
+            )
+        })?;
+        let value = row.project(py, types, &context, &budget, &mut scratch)?;
+        check(py, &budget)?;
+        Ok(value)
+    }
+}
+
+#[inline(never)]
+fn project_range<'py>(
+    source: &Bound<'py, PyAny>,
+    types: &ScalarTypes,
+    context: &Context,
+    budget: &dyn Checkpoint,
+) -> PyResult<Bound<'py, PyAny>> {
+    let py = source.py();
+    let prepared = RangeSource::prepare(source, &[], Some(budget), cycle_error)
+        .inspect_err(|error| note_preparation(py, error, None))?;
+    let projected = match prepared {
+        RangeSource::Native(integers) => {
+            check(py, budget)?;
+            let mut formatted = sqlaero_transcode::number::IntegerBuffer::new();
+            let mut values = Vec::new();
+            let (mut number, step) = integers.first_and_step();
+            for index in 0..integers.length {
+                // Exact range has no user iterator. Keep the original
+                // per-position interruption checks and diagnostic coordinate.
+                let value = crate::control::callback(py, Some(budget), || {
+                    let value = number;
+                    // Only the unused post-final term can wrap.
+                    number = number.wrapping_add(step);
+                    Ok(value)
+                })
+                .inspect_err(|error| {
+                    errors::note_format(
+                        py,
+                        error,
+                        format_args!("while binding args[{index}]; current request was not sent"),
+                    );
+                })?;
+                let value = display(py, formatted.format(value).as_bytes(), context.codec)?;
+                values
+                    .try_reserve(1)
+                    .map_err(|_| errors::memory_error(py))?;
+                values.push(value.into_any().unbind());
+            }
+            check(py, budget)?;
+            crate::py_util::tuple_from_ready_vec(py, values)?.into_any()
+        }
+        RangeSource::Iterated(sequence) => Row {
+            value: source.clone(),
+            input: RowInput::Sequence(SequenceRef::Owned(RolloverSequence::from_forward(
+                sequence, false,
+            )?)),
+            outer: None,
+            path: SmallVec::new(),
+            itemize: true,
+            zero_positions: false,
+            dictionary: &mut None,
+        }
+        .project(
+            py,
+            types,
+            context,
+            budget,
+            &mut ProjectionScratch::default(),
+        )?,
+    };
+    check(py, budget)?;
+    Ok(projected)
+}
+
+#[derive(Default)]
+struct ProjectionScratch {
+    encoded: Vec<u8>,
+    values: Vec<Py<PyAny>>,
+}
+
+impl ProjectionScratch {
+    fn release_large_buffers(&mut self) {
+        // Keep ordinary row capacity only. A long field or wide row must
+        // not pin a correspondingly large scratch allocation for the batch.
+        const RETAIN_BYTES: usize = 4096;
+        if self.encoded.capacity() > RETAIN_BYTES {
+            self.encoded = Vec::new();
+        }
+        if self.values.capacity() > RETAIN_BYTES / std::mem::size_of::<Py<PyAny>>() {
+            self.values = Vec::new();
+        }
+    }
+}
+
+/// Retain an input owner and advance one logical row at a time. Native typed
+/// providers retain their own current chunk; neither path materializes a batch.
+pub(crate) struct Rows<'py> {
+    root: Bound<'py, PyAny>,
+    outer: Option<RolloverSequence<'py>>,
+    single: Option<RolloverSequence<'py>>,
+    native: Option<Box<dyn PreparedSource<'py> + 'py>>,
+    dictionary: Option<Box<dictionary::Cache>>,
+    structured_root: bool,
+    itemize: bool,
+    many: bool,
+    position: usize,
+    count: usize,
+    empty: bool,
+}
+impl<'py> Rows<'py> {
+    fn public_batch(&self) -> bool {
+        self.outer.is_some()
+            || self
+                .native
+                .as_ref()
+                .is_some_and(|source| match source.shape() {
+                    Shape::Table { .. } => true,
+                    Shape::Vector { .. } | Shape::Record { .. } => self.many,
+                    Shape::Scalar | Shape::Tensor { .. } => false,
+                })
+    }
+    pub(crate) fn remaining(&self) -> usize {
+        self.count.saturating_sub(self.position)
+    }
+    pub(crate) fn empty_root(&self) -> bool {
+        self.empty
+    }
+    pub(crate) fn is_batch(&self) -> bool {
+        self.many
+            || self
+                .native
+                .as_ref()
+                .is_some_and(|v| matches!(v.shape(), Shape::Table { .. }))
+    }
+    pub(crate) fn new(
+        root: &Bound<'py, PyAny>,
+        many: bool,
+        itemize: bool,
+        types: &ScalarTypes,
+        budget: &dyn Checkpoint,
+    ) -> PyResult<Self> {
+        Self::prepare(root, many, itemize, types, budget)
+            .inspect_err(|error| note_preparation(root.py(), error, None))
+    }
+    fn prepare(
+        root: &Bound<'py, PyAny>,
+        many: bool,
+        itemize: bool,
+        types: &ScalarTypes,
+        budget: &dyn Checkpoint,
+    ) -> PyResult<Self> {
+        let sequence = RolloverSequence::from(root, types, &[], Some(budget))?;
+        // A single SQL structure is already a scalar binding. Its original
+        // owner still goes to the visitor for role checks and conversion.
+        let structured_root = !many && sequence.is_none() && is_sql_structure(root);
+        let native = if sequence.is_none() && !structured_root {
+            mysql_source(root, types, budget)?
+        } else {
+            None
+        };
+        let (outer, single) = if many {
+            (sequence, None)
+        } else {
+            (None, sequence)
+        };
+        let (count, empty) = match native.as_ref().map(|v| v.shape()) {
+            Some(Shape::Vector { length }) => {
+                (if many { length.max(1) } else { 1 }, many && length == 0)
+            }
+            Some(Shape::Record { fields }) => {
+                (if many { fields.max(1) } else { 1 }, many && fields == 0)
+            }
+            Some(Shape::Scalar) => (1, false),
+            Some(Shape::Table { rows, .. }) => (rows.max(1), rows == 0),
+            Some(Shape::Tensor { .. }) => return Err(tensor_error(root.py())),
+            None => (
+                outer.as_ref().map_or(1, |v| v.len().max(1)),
+                outer.as_ref().is_some_and(|v| v.len() == 0),
+            ),
+        };
+        Ok(Self {
+            root: root.clone(),
+            outer,
+            single,
+            native,
+            dictionary: None,
+            structured_root,
+            itemize,
+            many,
+            position: 0,
+            count,
+            empty,
+        })
+    }
+    pub(crate) fn next<'r>(
+        &'r mut self,
+        types: &ScalarTypes,
+        budget: &dyn Checkpoint,
+    ) -> PyResult<Option<Row<'r, 'py>>> {
+        if self.position >= self.count {
+            return Ok(None);
+        }
+        let index = self.position;
+        self.position += 1;
+        self.at(index, types, budget).map(Some)
+    }
+    /// Re-encode only the retained rollover row after a real session change.
+    pub(crate) fn at<'r>(
+        &'r mut self,
+        index: usize,
+        types: &ScalarTypes,
+        budget: &dyn Checkpoint,
+    ) -> PyResult<Row<'r, 'py>> {
+        let py = self.root.py();
+        let path = (self.public_batch() && !self.empty).then_some(index);
+        self.prepare_at(index, types, budget)
+            .inspect_err(|error| note_preparation(py, error, path))
+    }
+    fn prepare_at<'r>(
+        &'r mut self,
+        index: usize,
+        types: &ScalarTypes,
+        budget: &dyn Checkpoint,
+    ) -> PyResult<Row<'r, 'py>> {
+        let dictionary = &mut self.dictionary;
+        if let Some(native) = self.native.as_mut() {
+            let select = !self.empty
+                && match native.shape() {
+                    Shape::Table { .. } => true,
+                    Shape::Vector { .. } | Shape::Record { .. } => self.many,
+                    Shape::Scalar | Shape::Tensor { .. } => false,
+                };
+            let path = if select {
+                smallvec![index]
+            } else {
+                SmallVec::new()
+            };
+            if select {
+                let outer = Some(self.root.as_ptr() as usize);
+                return match native.child(index, budget)? {
+                    source::Child::Python(value) => {
+                        Row::from_value(value, outer, path, self.itemize, types, budget, dictionary)
+                    }
+                    source::Child::Native(source) => Ok(Row {
+                        value: self.root.clone(),
+                        outer,
+                        path,
+                        itemize: self.itemize,
+                        zero_positions: false,
+                        dictionary,
+                        input: RowInput::Native(NativeRow {
+                            source: SourceRef::Selected(source),
+                        }),
+                    }),
+                };
+            }
+            return Ok(Row {
+                value: self.root.clone(),
+                outer: None,
+                path,
+                itemize: self.itemize,
+                zero_positions: self.empty,
+                dictionary,
+                input: RowInput::Native(NativeRow {
+                    source: SourceRef::Borrowed(native.as_mut()),
+                }),
+            });
+        }
+        let (value, outer, path) = match &self.outer {
+            Some(outer) if !self.empty => {
+                let value = outer.row_item(index, Some(budget))?;
+                (value, Some(outer.identity()), smallvec![index])
+            }
+            _ => (self.root.clone(), None, SmallVec::new()),
+        };
+        let sequence = if !self.empty {
+            if self.outer.is_none() {
+                self.single.as_ref().map(SequenceRef::Borrowed)
+            } else {
+                RolloverSequence::from(&value, types, &[], Some(budget))?.map(SequenceRef::Owned)
+            }
+        } else {
+            None
+        };
+        let input = if let Some(sequence) = sequence {
+            RowInput::Sequence(sequence)
+        } else if !self.empty && !self.structured_root {
+            match mysql_source(&value, types, budget)? {
+                Some(source) => RowInput::Native(NativeRow {
+                    source: SourceRef::Owned(source),
+                }),
+                None => RowInput::Scalar,
+            }
+        } else {
+            RowInput::Scalar
+        };
+        Ok(Row {
+            value,
+            input,
+            outer,
+            path,
+            itemize: self.itemize,
+            zero_positions: self.empty,
+            dictionary,
+        })
+    }
+    pub(crate) fn position(&self) -> usize {
+        self.position
+    }
+}
+
+fn note_preparation(py: Python<'_>, error: &PyErr, index: Option<usize>) {
+    if let Some(index) = index {
+        errors::note_format(
+            py,
+            error,
+            format_args!("while binding args[{index}]; current request was not sent"),
+        );
+    } else {
+        errors::note_format(
+            py,
+            error,
+            format_args!("while binding args; current request was not sent"),
+        );
+    }
+}
+
+enum SourceRef<'r, 'py> {
+    Borrowed(&'r mut (dyn PreparedSource<'py> + 'py)),
+    Owned(Box<dyn PreparedSource<'py> + 'py>),
+    Selected(source::Selected<'r, 'py>),
+}
+
+/// A single root strategy stays in Rows; a batch child owns its independently
+/// prepared strategy. Re-encoding never clones an iterator or normalized Box.
+enum SequenceRef<'r, 'py> {
+    Borrowed(&'r RolloverSequence<'py>),
+    Owned(RolloverSequence<'py>),
+}
+impl<'py> SequenceRef<'_, 'py> {
+    fn sequence(&self) -> &RolloverSequence<'py> {
+        match self {
+            Self::Borrowed(value) => value,
+            Self::Owned(value) => value,
+        }
+    }
+}
+impl<'py> SourceRef<'_, 'py> {
+    fn source(&mut self) -> &mut (dyn PreparedSource<'py> + '_) {
+        match self {
+            Self::Borrowed(v) => *v,
+            Self::Owned(v) => v.as_mut(),
+            Self::Selected(v) => v,
+        }
+    }
+    fn shape(&self) -> Shape {
+        match self {
+            Self::Borrowed(v) => v.shape(),
+            Self::Owned(v) => v.shape(),
+            Self::Selected(v) => v.shape(),
+        }
+    }
+}
+struct NativeRow<'r, 'py> {
+    source: SourceRef<'r, 'py>,
+}
+
+/// The output for one rendered text row and the optional results it can reuse
+/// if VALUES packet splitting requires the same position to be rebound.
+pub(super) struct TextOutput<'a> {
+    pub(super) bytes: &'a mut Vec<u8>,
+    pub(super) conversions: Option<&'a mut Conversions>,
+}
+
+/// A row has one prepared strategy; ordinary scalars need neither provider.
+enum RowInput<'r, 'py> {
+    Scalar,
+    Sequence(SequenceRef<'r, 'py>),
+    Native(NativeRow<'r, 'py>),
+}
+
+pub(crate) struct Row<'r, 'py> {
+    value: Bound<'py, PyAny>,
+    input: RowInput<'r, 'py>,
+    outer: Option<usize>,
+    path: SmallVec<[usize; 4]>,
+    itemize: bool,
+    zero_positions: bool,
+    dictionary: &'r mut Option<Box<dictionary::Cache>>,
+}
+impl<'r, 'py> Row<'r, 'py> {
+    fn from_value(
+        value: Bound<'py, PyAny>,
+        outer: Option<usize>,
+        path: SmallVec<[usize; 4]>,
+        itemize: bool,
+        types: &ScalarTypes,
+        budget: &dyn Checkpoint,
+        dictionary: &'r mut Option<Box<dictionary::Cache>>,
+    ) -> PyResult<Self> {
+        let input =
+            if let Some(sequence) = RolloverSequence::from(&value, types, &[], Some(budget))? {
+                RowInput::Sequence(SequenceRef::Owned(sequence))
+            } else if let Some(source) = mysql_source(&value, types, budget)? {
+                RowInput::Native(NativeRow {
+                    source: SourceRef::Owned(source),
+                })
+            } else {
+                RowInput::Scalar
+            };
+        Ok(Self {
+            value,
+            input,
+            outer,
+            path,
+            itemize,
+            zero_positions: false,
+            dictionary,
+        })
+    }
+
+    fn public_row(&self) -> bool {
+        self.zero_positions
+            || (self.itemize
+                && match &self.input {
+                    RowInput::Sequence(_) => true,
+                    RowInput::Native(native) => native.source.shape() != Shape::Scalar,
+                    RowInput::Scalar => false,
+                })
+    }
+
+    fn project<'out>(
+        self,
+        py: Python<'out>,
+        types: &ScalarTypes,
+        context: &Context,
+        budget: &dyn Checkpoint,
+        scratch: &mut ProjectionScratch,
+    ) -> PyResult<Bound<'out, PyAny>> {
+        // Select the output shape once. Each emitted position already
+        // belongs to that shape, so the sink has no per-value decision.
+        if self.public_row() {
+            self.project_values::<true>(py, types, context, budget, scratch)
+        } else {
+            self.project_values::<false>(py, types, context, budget, scratch)
+        }
+    }
+
+    fn project_values<'out, const ROW: bool>(
+        self,
+        py: Python<'out>,
+        types: &ScalarTypes,
+        context: &Context,
+        budget: &dyn Checkpoint,
+        scratch: &mut ProjectionScratch,
+    ) -> PyResult<Bound<'out, PyAny>> {
+        let ProjectionScratch { encoded, values } = scratch;
+        let mut single = None;
+        check(py, budget)?;
+        self.walk::<false>(
+            types,
+            context,
+            budget,
+            encoded,
+            None,
+            None,
+            |_, output| {
+                output.clear();
+                Ok(false)
+            },
+            |_, output, _| {
+                let value = display(py, output, context.codec)?.into_any().unbind();
+                if ROW {
+                    values
+                        .try_reserve(1)
+                        .map_err(|_| errors::memory_error(py))?;
+                    values.push(value);
+                } else {
+                    single = Some(value);
+                }
+                Ok(())
+            },
+        )?;
+        check(py, budget)?;
+        if ROW {
+            crate::py_util::tuple_from_values(
+                py,
+                values.drain(..).map(|value| Ok(value.into_bound(py))),
+            )
+            .map(Bound::into_any)
+        } else {
+            single.map(|value| value.into_bound(py)).ok_or_else(|| {
+                errors::client(
+                    py,
+                    ClientErrorCode::InternalState,
+                    "scalar projection did not produce a value",
+                )
+            })
+        }
+    }
+
+    pub(crate) fn width(&self) -> usize {
+        if self.zero_positions {
+            return 0;
+        }
+        if !self.itemize {
+            return 1;
+        }
+        match &self.input {
+            RowInput::Native(native) => match native.source.shape() {
+                Shape::Vector { length } => length,
+                Shape::Record { fields } => fields,
+                Shape::Table { rows, .. } => rows,
+                _ => 1,
+            },
+            RowInput::Sequence(value) => value.sequence().len(),
+            RowInput::Scalar => 1,
+        }
+    }
+
+    /// Adapt one logical row directly into native prepared parameters.
+    /// Container roles are the same roles used by positional text binding.
+    pub(crate) fn write_parameters<S: ParameterSink>(
+        self,
+        types: &ScalarTypes,
+        context: &Context,
+        budget: &dyn Checkpoint,
+        sink: &mut S,
+    ) -> PyResult<()> {
+        self.write_parameters_checked(types, context, budget, sink, None, |_| Ok(false))
+    }
+
+    pub(super) fn write_parameters_checked<S: ParameterSink>(
+        mut self,
+        types: &ScalarTypes,
+        context: &Context,
+        budget: &dyn Checkpoint,
+        sink: &mut S,
+        template: Option<&Template>,
+        mut out: impl FnMut(usize) -> PyResult<bool>,
+    ) -> PyResult<()> {
+        let py = self.value.py();
+        check(py, budget)?;
+        let width = self.width();
+        let progress = crate::control::Control::local(budget);
+        let mut visit = Visit::new(
+            self.dictionary,
+            types,
+            context,
+            &progress,
+            self.path,
+            template.is_some(),
+            None,
+        );
+        if let Some(identity) = self.outer {
+            visit.enter(py, identity)?;
+        }
+        let sequence = match std::mem::replace(&mut self.input, RowInput::Scalar) {
+            RowInput::Sequence(sequence) => Some(sequence),
+            input => {
+                self.input = input;
+                None
+            }
+        };
+        let sequence = sequence
+            .as_ref()
+            .filter(|_| self.itemize)
+            .map(SequenceRef::sequence);
+        if let Some(sequence) = sequence {
+            visit.enter(py, sequence.identity())?;
+        }
+        let mut native = match &mut self.input {
+            RowInput::Native(native) => Some(native),
+            _ => None,
+        };
+        if let Some(native) = native.as_ref() {
+            if matches!(native.source, SourceRef::Selected(_)) {
+                if native.source.shape() != Shape::Scalar {
+                    visit.enter_native(py)?;
+                }
+            } else {
+                visit.enter_source(
+                    py,
+                    self.value.as_ptr() as usize,
+                    native.source.shape() != Shape::Scalar,
+                )?;
+            }
+        }
+        for index in 0..width {
+            let effective = slot_context(template, index, context);
+            visit.context = effective;
+            let require_none = out(index)?;
+            let result = if let Some(native) = native.as_deref_mut() {
+                let shape = native.source.shape();
+                let coordinates = match (self.itemize, shape) {
+                    (_, Shape::Scalar) => Some((0, 0, false)),
+                    (true, Shape::Vector { .. }) => Some((index, 0, true)),
+                    (true, Shape::Record { .. }) => Some((0, index, true)),
+                    _ => None,
+                };
+                if let Some((row, column, positional)) = coordinates {
+                    if positional {
+                        visit.push_index(py, index)?;
+                    }
+                    let result = if require_none {
+                        visit.with_literal_none(py, index, |writer| {
+                            native.source.source().read_cell(
+                                row,
+                                column,
+                                &mut Mysql::new(sink as &mut dyn ParameterSink, &effective, writer),
+                                budget,
+                            )
+                        })
+                    } else {
+                        native.source.source().read_cell(
+                            row,
+                            column,
+                            &mut Mysql::new(sink as &mut dyn ParameterSink, &effective, &mut visit),
+                            budget,
+                        )
+                    };
+                    if result.is_ok() && positional {
+                        visit.pop_index();
+                    }
+                    result
+                } else {
+                    Err(sink::fragment_error(py))
+                }
+            } else {
+                let value =
+                    match sequence {
+                        Some(sequence) => sequence.row_item(index, Some(budget)).inspect_err(
+                            |error| {
+                                errors::note_format(
+                                    py,
+                                    error,
+                                    format_args!(
+                                        "while binding {}[{index}]; current request was not sent",
+                                        path_text(&visit.path),
+                                    ),
+                                );
+                            },
+                        )?,
+                        None => self.value.clone(),
+                    };
+                if require_none {
+                    call::require_none(&value, index)
+                        .and_then(|()| visit.native_python(&value, sink, sequence.map(|_| index)))
+                } else {
+                    visit.native_python(&value, sink, sequence.map(|_| index))
+                }
+            };
+            if let Err(error) = result {
+                note_slot_context(py, &error, template, index, context);
+                errors::note_format(
+                    py,
+                    &error,
+                    format_args!(
+                        "while binding {}; current request was not sent",
+                        path_text(&visit.path)
+                    ),
+                );
+                return Err(error);
+            }
+        }
+        check(py, budget)
+    }
+    fn parameter_count(&self, expected: usize) -> PyResult<u16> {
+        let py = self.value.py();
+        let width = self.width();
+        if width != expected {
+            return Err(errors::client_format(
+                py,
+                ClientErrorCode::ParameterCount,
+                format_args!(
+                    "SQL expects {expected} positions but {} provides {width}; current request was not sent",
+                    path_text(&self.path)
+                ),
+            ));
+        }
+        prepared_count(py, expected)
+    }
+
+    pub(super) fn native_parameters(
+        self,
+        template: &Template,
+        expected: u16,
+        types: &ScalarTypes,
+        context: &Context,
+        budget: &dyn Checkpoint,
+    ) -> PyResult<Vec<u8>> {
+        let py = self.value.py();
+        self.parameter_count(usize::from(expected))?;
+        let mut sink =
+            sqlaero_core::protocol::prepared::Parameters::new(0, expected, context.limit)
+                .map_err(|error| sink::failure(py, error))?;
+        self.write_parameters_checked(types, context, budget, &mut sink, Some(template), |_| {
+            Ok(false)
+        })?;
+        sink.finish().map_err(|error| sink::failure(py, error))
+    }
+
+    pub(super) fn display_parameters(
+        self,
+        template: &Template,
+        types: &ScalarTypes,
+        context: &Context,
+        budget: &dyn Checkpoint,
+    ) -> PyResult<Vec<u8>> {
+        let py = self.value.py();
+        let expected = self.parameter_count(template.slots())?;
+        let mut sink = prepared_display::DisplaySink::new(template, expected, context.limit)
+            .map_err(|error| sink::failure(py, error))?;
+        self.write_parameters_checked(
+            types,
+            &Context {
+                limit: usize::MAX,
+                ..*context
+            },
+            budget,
+            &mut sink,
+            Some(template),
+            |_| Ok(false),
+        )?;
+        let (output, splices) = sink.finish().map_err(|error| sink::failure(py, error))?;
+        custom_escape::verify_splices(py, output, splices, context, budget)
+    }
+
+    pub(crate) fn bind(
+        self,
+        template: &Template,
+        types: &ScalarTypes,
+        context: &Context,
+        budget: &dyn Checkpoint,
+    ) -> PyResult<Vec<u8>> {
+        self.bind_with_conversions(template, types, context, budget, None)
+    }
+
+    pub(super) fn bind_with_conversions(
+        self,
+        template: &Template,
+        types: &ScalarTypes,
+        context: &Context,
+        budget: &dyn Checkpoint,
+        conversions: Option<&mut Conversions>,
+    ) -> PyResult<Vec<u8>> {
+        let py = self.value.py();
+        let end = template.len();
+        let mut output = Vec::new();
+        const VALUE_GROWTH_ALLOWANCE: usize = 32;
+        const MAX_INITIAL_TEXT_CAPACITY: usize = 4 * 1024;
+        let initial_capacity = end.saturating_add(1 + VALUE_GROWTH_ALLOWANCE);
+        if initial_capacity <= MAX_INITIAL_TEXT_CAPACITY {
+            // Account for the command byte and modest expansion when values
+            // replace slots. Let normal writes report any real failure.
+            let _ = output.try_reserve(initial_capacity.min(context.limit));
+        }
+        writer::append(&mut output, &[3], context.limit)
+            .map_err(|error| errors::wire(py, error))?;
+        self.fill::<false, true>(
+            template,
+            types,
+            context,
+            budget,
+            0..end,
+            TextOutput {
+                bytes: &mut output,
+                conversions,
+            },
+        )?;
+        Ok(output)
+    }
+
+    /// Bind one repeated fragment and publish its writer-proven row role.
+    pub(super) fn bind_repeated(
+        self,
+        template: &Template,
+        types: &ScalarTypes,
+        context: &Context,
+        budget: &dyn Checkpoint,
+        layout: &Layout,
+        output: TextOutput<'_>,
+    ) -> PyResult<FragmentRole> {
+        output.bytes.clear();
+        if layout.whole_row {
+            self.fill::<true, false>(template, types, context, budget, layout.row.clone(), output)
+        } else {
+            self.fill::<false, false>(template, types, context, budget, layout.row.clone(), output)
+                .map(|role| {
+                    if role == FragmentRole::Standalone {
+                        role
+                    } else {
+                        FragmentRole::Row
+                    }
+                })
+        }
+    }
+
+    fn fill<const TRACK_ROLE: bool, const FULL_TEMPLATE: bool>(
+        self,
+        template: &Template,
+        types: &ScalarTypes,
+        context: &Context,
+        budget: &dyn Checkpoint,
+        range: Range<usize>,
+        output: TextOutput<'_>,
+    ) -> PyResult<FragmentRole> {
+        let TextOutput {
+            bytes: output,
+            conversions,
+        } = output;
+        let py = self.value.py();
+        check(py, budget)?;
+        let mut cursor = 0;
+        let append = |cursor: &mut usize, output: &mut Vec<u8>| {
+            if FULL_TEMPLATE {
+                template.append_until_slot(cursor, output, context.limit)
+            } else {
+                template.append_range_until_slot(&range, cursor, output, context.limit)
+            }
+        };
+        let walked = self.walk::<TRACK_ROLE>(
+            types,
+            context,
+            budget,
+            output,
+            Some(template),
+            conversions,
+            |_, output| {
+                if append(&mut cursor, output)
+                    .map_err(|error| errors::wire(py, error))?
+                    .is_none()
+                {
+                    return Err(errors::client(
+                        py,
+                        ClientErrorCode::ParameterCount,
+                        "binding position is unavailable",
+                    ));
+                }
+                Ok(false)
+            },
+            |_, _, _| Ok(()),
+        )?;
+        if append(&mut cursor, output)
+            .map_err(|error| errors::wire(py, error))?
+            .is_some()
+        {
+            return Err(errors::client(
+                py,
+                ClientErrorCode::ParameterCount,
+                "unconsumed binding position",
+            ));
+        }
+        if let Some(splices) = walked.splices {
+            if FULL_TEMPLATE || (range.start == 0 && range.end == template.len()) {
+                *output = custom_escape::verify_splices(
+                    py,
+                    std::mem::take(output),
+                    Some(splices),
+                    context,
+                    budget,
+                )?;
+            } else {
+                verify_repeated_splices(py, template, range, output, splices, context, budget)?;
+            }
+        }
+        check(py, budget)?;
+        Ok(walked.role)
+    }
+
+    /// Traverse each existing positional role exactly once. Binder framing and
+    /// final public projection are static consumers around the same writes.
+    /// Callers check the original budget and signals immediately before and
+    /// after successful traversal; Visit retains the dynamic work checkpoints.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "One traversal shares projection, text and CALL framing; the optional template supplies per-slot facts without another visitor or allocation."
+    )]
+    pub(super) fn walk<const TRACK_ROLE: bool>(
+        self,
+        types: &ScalarTypes,
+        context: &Context,
+        budget: &dyn Checkpoint,
+        output: &mut Vec<u8>,
+        template: Option<&Template>,
+        conversions: Option<&mut Conversions>,
+        before: impl FnMut(usize, &mut Vec<u8>) -> PyResult<bool>,
+        after: impl FnMut(usize, &mut Vec<u8>, FragmentRole) -> PyResult<()>,
+    ) -> PyResult<Walked> {
+        // Completed template facts are immutable during this traversal. Keep
+        // the common base context without refining it again for every value.
+        if context.utc_confirmed && template.is_some_and(Template::has_utc_overrides) {
+            self.walk_context::<TRACK_ROLE, true>(
+                types,
+                context,
+                budget,
+                output,
+                template,
+                conversions,
+                before,
+                after,
+            )
+        } else {
+            self.walk_context::<TRACK_ROLE, false>(
+                types,
+                context,
+                budget,
+                output,
+                template,
+                conversions,
+                before,
+                after,
+            )
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "One traversal retains framing and diagnostics while its immutable UTC policy is selected once."
+    )]
+    fn walk_context<const TRACK_ROLE: bool, const REFINE_UTC: bool>(
+        mut self,
+        types: &ScalarTypes,
+        context: &Context,
+        budget: &dyn Checkpoint,
+        output: &mut Vec<u8>,
+        template: Option<&Template>,
+        conversions: Option<&mut Conversions>,
+        mut before: impl FnMut(usize, &mut Vec<u8>) -> PyResult<bool>,
+        mut after: impl FnMut(usize, &mut Vec<u8>, FragmentRole) -> PyResult<()>,
+    ) -> PyResult<Walked> {
+        let py = self.value.py();
+        let width = self.width();
+        if let Some(template) = template {
+            let slots = template.slots();
+            if width != slots {
+                return Err(errors::client_format(
+                    py,
+                    ClientErrorCode::ParameterCount,
+                    format_args!(
+                        "SQL expects {slots} positions but {} provides {width}; current request was not sent",
+                        path_text(&self.path)
+                    ),
+                ));
+            }
+        }
+        let progress = crate::control::Control::local(budget);
+        let mut visit = Visit::new(
+            self.dictionary,
+            types,
+            context,
+            &progress,
+            self.path,
+            template.is_some(),
+            conversions,
+        );
+        if let Some(identity) = self.outer {
+            visit.enter(py, identity)?;
+        }
+        // Keep Sequence's original local-drop lifetime and NativeRow's
+        // original value-before-provider field-drop order.
+        let sequence = match std::mem::replace(&mut self.input, RowInput::Scalar) {
+            RowInput::Sequence(sequence) => Some(sequence),
+            input => {
+                self.input = input;
+                None
+            }
+        };
+        let row = if self.itemize {
+            sequence.as_ref().map(SequenceRef::sequence)
+        } else {
+            None
+        };
+        if let Some(row) = row {
+            visit.enter(py, row.identity())?;
+        }
+        let mut native = match &mut self.input {
+            RowInput::Native(native) => Some(native),
+            _ => None,
+        };
+        if let Some(native) = native.as_ref() {
+            if matches!(native.source, SourceRef::Selected(_)) {
+                if native.source.shape() != Shape::Scalar {
+                    visit.enter_native(py)?;
+                }
+            } else {
+                visit.enter_source(
+                    py,
+                    self.value.as_ptr() as usize,
+                    native.source.shape() != Shape::Scalar,
+                )?;
+            }
+        }
+        let mut role = FragmentRole::Scalar;
+        for index in 0..width {
+            visit.slot = index;
+            let effective = if REFINE_UTC {
+                slot_context(template, index, context)
+            } else {
+                *context
+            };
+            if REFINE_UTC {
+                visit.context = effective;
+            }
+            let owned_source;
+            let source = match row {
+                Some(RolloverSequence::Tuple(tuple))
+                    if let Some(item) = sequence::tuple_items(tuple).get(index) =>
+                {
+                    item
+                }
+                Some(row) => {
+                    owned_source = row.row_item(index, Some(budget)).inspect_err(|error| {
+                        errors::note_format(
+                            py,
+                            error,
+                            format_args!(
+                                "while binding {}[{index}]; current request was not sent",
+                                path_text(&visit.path)
+                            ),
+                        );
+                    })?;
+                    &owned_source
+                }
+                None => &self.value,
+            };
+            let out = before(index, output)?;
+            if let Some(splices) = &mut visit.splices {
+                custom_escape::boundary(py, splices, output.len(), false)?;
+            }
+            let result = if out {
+                let mut sink = call::DiscardValue;
+                if let Some(native) = native.as_deref_mut() {
+                    let (source_row, column) = match native.source.shape() {
+                        Shape::Scalar => (0, 0),
+                        Shape::Vector { .. } if self.itemize => (index, 0),
+                        Shape::Record { .. } if self.itemize => (0, index),
+                        _ => return Err(sink::fragment_error(py)),
+                    };
+                    visit.push_index(py, index)?;
+                    visit.with_literal_none(py, index, |writer| {
+                        native.source.source().read_cell(
+                            source_row,
+                            column,
+                            &mut Mysql::new(
+                                &mut sink as &mut dyn ParameterSink,
+                                &effective,
+                                writer,
+                            ),
+                            budget,
+                        )
+                    })?;
+                    visit.pop_index();
+                } else {
+                    call::require_none(source, index)?;
+                    visit.native_python(source, &mut sink, row.map(|_| index))?;
+                }
+                writer::append(output, b"NULL", context.limit)
+                    .map_err(|error| errors::wire(py, error))?;
+                Ok(FragmentRole::Scalar)
+            } else if let Some(native) = native.as_deref_mut() {
+                let shape = native.source.shape();
+                if shape == Shape::Scalar {
+                    visit.native_cell::<TRACK_ROLE>(native.source.source(), 0, 0, output)
+                } else if self.itemize {
+                    visit.push_index(py, index)?;
+                    let result = match shape {
+                        Shape::Vector { .. } => visit.native_cell::<TRACK_ROLE>(
+                            native.source.source(),
+                            index,
+                            0,
+                            output,
+                        ),
+                        Shape::Record { .. } => visit.native_cell::<TRACK_ROLE>(
+                            native.source.source(),
+                            0,
+                            index,
+                            output,
+                        ),
+                        Shape::Table { .. } => match native.source.source().child(index, budget)? {
+                            source::Child::Native(mut child) => visit.source(&mut child, output),
+                            source::Child::Python(value) => visit.value_role(&value, output, None),
+                        },
+                        Shape::Tensor { .. } => Err(tensor_error(py)),
+                        Shape::Scalar => unreachable!("scalar handled before itemization"),
+                    };
+                    if result.is_ok() {
+                        visit.pop_index();
+                    }
+                    result
+                } else {
+                    visit
+                        .native_value(native.source.source(), output)
+                        .map(|()| FragmentRole::Row)
+                }
+            } else if let Some(sequence) = sequence.as_ref().filter(|_| !self.itemize) {
+                visit
+                    .row_sequence(sequence.sequence(), output, None)
+                    .map(|()| FragmentRole::Row)
+            } else {
+                if TRACK_ROLE {
+                    visit.value_role(source, output, row.map(|_| index))
+                } else {
+                    visit
+                        .value(source, output, row.map(|_| index))
+                        .map(|()| FragmentRole::Scalar)
+                }
+            };
+            role = match result {
+                Ok(role) => {
+                    after(index, output, role)?;
+                    role
+                }
+                Err(error) => {
+                    note_slot_context(py, &error, template, index, context);
+                    errors::note_format(
+                        py,
+                        &error,
+                        format_args!(
+                            "while binding {}; current request was not sent",
+                            path_text(&visit.path)
+                        ),
+                    );
+                    return Err(error);
+                }
+            };
+        }
+        Ok(Walked {
+            role: if visit.standalone {
+                FragmentRole::Standalone
+            } else {
+                role
+            },
+            splices: visit.splices,
+        })
+    }
+}
+
+pub(super) struct Walked {
+    role: FragmentRole,
+    splices: Option<Vec<SpliceBoundary>>,
+}
+
+fn verify_repeated_splices(
+    py: Python<'_>,
+    template: &Template,
+    range: Range<usize>,
+    row: &[u8],
+    mut splices: Vec<SpliceBoundary>,
+    context: &Context,
+    budget: &dyn Checkpoint,
+) -> PyResult<()> {
+    // The batch framing already proved there are no binding positions
+    // outside the repeated row. Verify its seams with the actual fixed bytes.
+    let mut request = vec![3];
+    let prefix = 0..range.start;
+    let suffix = range.end..template.len();
+    let fixed = |range, request: &mut Vec<u8>| {
+        let mut cursor = 0;
+        let next = template
+            .append_range_until_slot(&range, &mut cursor, request, context.limit)
+            .map_err(|error| errors::wire(py, error))?;
+        if next.is_some() {
+            return Err(errors::client(
+                py,
+                ClientErrorCode::InternalState,
+                "batch framing contains a binding position",
+            ));
+        }
+        Ok(())
+    };
+    fixed(prefix, &mut request)?;
+    for boundary in &mut splices {
+        boundary.offset += request.len();
+    }
+    for chunk in row.chunks(256 * 1024) {
+        check(py, budget)?;
+        writer::append(&mut request, chunk, context.limit)
+            .map_err(|error| errors::wire(py, error))?;
+    }
+    fixed(suffix, &mut request)?;
+    custom_escape::verify_splices(py, request, Some(splices), context, budget)?;
+    Ok(())
+}
+
+fn slot_context(template: Option<&Template>, slot: usize, base: &Context) -> Context {
+    Context {
+        utc_confirmed: base.utc_confirmed
+            && template.is_none_or(|template| template.utc_override(slot).is_none()),
+        ..*base
+    }
+}
+
+#[cold]
+fn note_slot_context(
+    py: Python<'_>,
+    error: &PyErr,
+    template: Option<&Template>,
+    slot: usize,
+    context: &Context,
+) {
+    let Some(template) = template.filter(|template| template.utc_override(slot).is_some()) else {
+        return;
+    };
+    match template.utc_override_character(slot, context.codec) {
+        Ok(Some(position)) => errors::note_format(
+            py,
+            error,
+            format_args!(
+                "SQL parameter {slot} belongs to a statement with a SET_VAR hint at SQL character {position}; its effective time_zone cannot be certified as UTC. Aware inputs require reliably confirmed UTC. Session facts were not changed and the current request was not sent."
+            ),
+        ),
+        _ => errors::note_format(
+            py,
+            error,
+            format_args!(
+                "SQL parameter {slot} belongs to a statement with a SET_VAR hint; its effective time_zone cannot be certified as UTC. The hint's Unicode position could not be reconstructed. The original failure is preserved; the current request was not sent."
+            ),
+        ),
+    }
+}
