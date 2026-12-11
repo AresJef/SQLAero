@@ -410,4 +410,25 @@ impl<'a> Render<'a> {
         }
         written
     }
+
+    /// Write the remaining rendering in byte fragments of at most `CHUNK`
+    /// bytes. The chunk size must be positive at compile time.
+    ///
+    /// # Errors
+    /// Returns the first sink error. The renderer has already advanced past
+    /// the fragment passed to that call.
+    pub fn write_all<const CHUNK: usize, E>(
+        &mut self,
+        mut sink: impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        const { assert!(CHUNK > 0, "render chunk size must be positive") };
+        let mut chunk = [0; CHUNK];
+        loop {
+            let n = self.read(&mut chunk);
+            if n == 0 {
+                return Ok(());
+            }
+            sink(&chunk[..n])?;
+        }
+    }
 }

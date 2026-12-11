@@ -17,6 +17,29 @@ pub enum Error {
     Allocation(#[from] TryReserveError),
 }
 
+/// Validate a fragment of a canonical unsigned decimal magnitude.
+/// `populated` and `is_zero` describe the accepted prefix. The return value
+/// indicates whether the resulting magnitude is zero.
+///
+/// # Errors
+/// Rejects empty or non-ASCII-digit fragments, leading zeros, and any
+/// extension of a prefix consisting of the single digit zero.
+pub fn validate_canonical_digits(
+    populated: bool,
+    is_zero: bool,
+    ascii: &str,
+) -> Result<bool, &'static str> {
+    let digits = ascii.as_bytes();
+    if digits.is_empty()
+        || (populated && is_zero)
+        || (!populated && digits[0] == b'0' && digits.len() > 1)
+        || !digits.iter().all(u8::is_ascii_digit)
+    {
+        return Err("invalid integer digit fragment");
+    }
+    Ok(!populated && digits == b"0")
+}
+
 /// A live, immutable magnitude in the source's original base-two layout.
 #[derive(Clone, Copy)]
 pub struct Digits<'a> {

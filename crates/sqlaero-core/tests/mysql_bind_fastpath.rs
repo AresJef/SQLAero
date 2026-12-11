@@ -28,6 +28,7 @@ fn chunks_keep_scalar_order_validity_and_first_failure() {
         ChunkRef::masked_i64(&[i64::MIN, 8, 9], Validity::Bools(&masked)).unwrap(),
         ChunkRef::masked_u64(&[1, u64::MAX, 9], Validity::Bitmap(&[0b110], 0)).unwrap(),
         ChunkRef::masked_f64(&floats, Validity::Bools(&masked)).unwrap(),
+        ChunkRef::masked_bool(&[true, false, true], Validity::Bools(&masked)).unwrap(),
     ] {
         for limit in [7, 20, 1024] {
             let ctx = context(limit);
@@ -61,6 +62,22 @@ fn vector_chunks_keep_chunk_separators_and_refuse_an_insufficient_bound() {
         true,
         1024
     ));
+    let booleans =
+        ChunkRef::masked_bool(&[true, true, false], Validity::Bitmap(&[0x80, 0x02], 7)).unwrap();
+    let before_booleans = output.clone();
+    assert!(!TextSink::try_write_vector_chunk(
+        &mut output,
+        booleans,
+        true,
+        before_booleans.len() + 5
+    ));
+    assert_eq!(output, before_booleans);
+    assert!(TextSink::try_write_vector_chunk(
+        &mut output,
+        booleans,
+        true,
+        1024
+    ));
     assert!(!TextSink::try_write_vector_chunk(
         &mut output,
         ChunkRef::Bool(&[true]),
@@ -68,7 +85,7 @@ fn vector_chunks_keep_chunk_separators_and_refuse_an_insufficient_bound() {
         5
     ));
     output.push(b')');
-    assert_eq!(output, b"(2,-1,NULL,-0.0e0)");
+    assert_eq!(output, b"(2,-1,NULL,-0.0e0,1,NULL,0)");
 }
 
 #[test]

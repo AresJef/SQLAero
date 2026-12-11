@@ -1,7 +1,7 @@
 //! Bounded writes of already qualified native array elements.
 
-use super::{CapacityError, ChunkRef, Consumer, Error, Frame, Options, Range, ScalarRef, Writer};
-use sqlaero_transcode::number::{FloatBuffer, IntegerBuffer};
+use super::{CapacityError, ChunkRef, Error, Frame, Options, Range, Writer};
+use sqlaero_transcode::number::{FloatBuffer, Integer, IntegerBuffer};
 
 impl Writer {
     pub(super) fn float_text<'a>(
@@ -34,89 +34,130 @@ impl Writer {
         if window.is_empty() {
             return Ok(());
         }
-        let float = matches!(chunk, ChunkRef::F64(_) | ChunkRef::MaskedF64(_));
-        if self.fragment_open()
-            || !matches!(self.frames.last(), Some(Frame::Array { .. }))
-            || (float && !options.allow_nan)
-        {
-            for (index, value) in window.clone().zip(chunk.iter().skip(start)) {
-                self.write(value, options).map_err(|error| (index, error))?;
-            }
-            return Ok(());
-        }
 
-        // Integer spellings fit in twenty bytes and zmij uses a 24-byte
-        // buffer. Include a possible comma for every item.
-        let width = if float {
-            25
-        } else if matches!(chunk, ChunkRef::Bool(_)) {
-            6
-        } else {
-            21
-        };
+        let float = matches!(chunk, ChunkRef::F64(_) | ChunkRef::MaskedF64(_));
+        let bulk = !self.fragment_open()
+            && matches!(self.frames.last(), Some(Frame::Array { .. }))
+            && (!float || options.allow_nan);
+        let mut index = start;
         self.perform(|writer| {
-            let additional = window
-                .len()
-                .checked_mul(width)
-                .ok_or(CapacityError::Limit {
-                    required: usize::MAX,
-                    limit: usize::MAX,
-                })?;
-            writer.reserve(additional)?;
-            let comma = writer.value_delimiter()?;
-            let mut output = ArrayTokens {
-                output: &mut writer.output,
-                comma,
+            let comma = if bulk {
+                // Integer spellings fit in twenty bytes and zmij uses a
+                // 24-byte buffer. Allow a comma for every item.
+                let width = match chunk {
+                    ChunkRef::F64(_) | ChunkRef::MaskedF64(_) => 25,
+                    ChunkRef::Bool(_) | ChunkRef::MaskedBool(_) => 6,
+                    ChunkRef::I64(_)
+                    | ChunkRef::U64(_)
+                    | ChunkRef::Range(_)
+                    | ChunkRef::MaskedI64(_)
+                    | ChunkRef::MaskedU64(_) => 21,
+                };
+                let additional = window
+                    .len()
+                    .checked_mul(width)
+                    .ok_or(CapacityError::Limit {
+                        required: usize::MAX,
+                        limit: usize::MAX,
+                    })?;
+                writer.reserve(additional)?;
+                Some(writer.value_delimiter()?)
+            } else {
+                None
             };
-            let mut integer = IntegerBuffer::new();
+            let mut output = ChunkTokens {
+                writer,
+                comma,
+                index: &mut index,
+            };
+            let len = window.len();
             match chunk {
-                ChunkRef::I64(values) => {
-                    for &value in &values[window] {
-                        output.push(integer.format(value));
-                    }
+                ChunkRef::I64(values) => output.integers(values[window].iter().copied().map(Some)),
+                ChunkRef::U64(values) => output.integers(values[window].iter().copied().map(Some)),
+                ChunkRef::F64(values) => {
+                    output.floats(values[window].iter().copied().map(Some), options)
                 }
-                ChunkRef::U64(values) => {
-                    for &value in &values[window] {
-                        output.push(integer.format(value));
-                    }
+                ChunkRef::Bool(values) => output.booleans(values[window].iter().copied().map(Some)),
+                ChunkRef::Range(range) => {
+                    let (first, step, _) = range.parts();
+                    // The checked range guarantees that every selected value fits.
+                    let mut value = first.wrapping_add(step.wrapping_mul(start as i64));
+                    output.integers((0..len).map(|_| {
+                        let current = value;
+                        value = value.wrapping_add(step);
+                        Some(current)
+                    }))
                 }
-                ChunkRef::Bool(values) => {
-                    for &value in &values[window] {
-                        output.push(if value { "true" } else { "false" });
-                    }
+                ChunkRef::MaskedI64(slice) => output.integers(slice.iter().skip(start).take(len)),
+                ChunkRef::MaskedU64(slice) => output.integers(slice.iter().skip(start).take(len)),
+                ChunkRef::MaskedF64(slice) => {
+                    output.floats(slice.iter().skip(start).take(len), options)
                 }
-                _ => {
-                    let mut floats = FloatBuffer::new();
-                    for value in chunk.iter().skip(start).take(window.len()) {
-                        output.push(match value {
-                            ScalarRef::Signed(value) => integer.format(value),
-                            ScalarRef::Unsigned(value) => integer.format(value),
-                            ScalarRef::Float(value) => {
-                                Self::float_text(&mut floats, value, options)?
-                            }
-                            ScalarRef::Null => "null",
-                            _ => return Err(Error::State("unexpected native chunk value")),
-                        });
-                    }
-                }
+                ChunkRef::MaskedBool(slice) => output.booleans(slice.iter().skip(start).take(len)),
             }
-            Ok(())
         })
-        .map_err(|error| (start, error))
+        .map_err(|error| (index, error))
     }
 }
 
-struct ArrayTokens<'a> {
-    output: &'a mut String,
-    comma: bool,
+struct ChunkTokens<'a> {
+    writer: &'a mut Writer,
+    comma: Option<bool>,
+    index: &'a mut usize,
 }
 
-impl ArrayTokens<'_> {
-    fn push(&mut self, token: &str) {
-        if self.comma {
-            self.output.push(',');
+impl ChunkTokens<'_> {
+    fn integers<T: Integer>(
+        &mut self,
+        values: impl Iterator<Item = Option<T>>,
+    ) -> Result<(), Error> {
+        self.write(values, IntegerBuffer::new(), |buffer, value| {
+            Ok(buffer.format(value))
+        })
+    }
+
+    fn floats(
+        &mut self,
+        values: impl Iterator<Item = Option<f64>>,
+        options: &Options,
+    ) -> Result<(), Error> {
+        self.write(values, FloatBuffer::new(), |buffer, value| {
+            Writer::float_text(buffer, value, options)
+        })
+    }
+
+    fn booleans(&mut self, values: impl Iterator<Item = Option<bool>>) -> Result<(), Error> {
+        self.write(values, (), |_, value| {
+            Ok(if value { "true" } else { "false" })
+        })
+    }
+
+    fn write<T, B>(
+        &mut self,
+        values: impl Iterator<Item = Option<T>>,
+        mut buffer: B,
+        mut format: impl for<'a> FnMut(&'a mut B, T) -> Result<&'a str, Error>,
+    ) -> Result<(), Error> {
+        if let Some(mut comma) = self.comma {
+            let output = &mut self.writer.output;
+            for value in values {
+                let text = value.map_or(Ok("null"), |value| format(&mut buffer, value))?;
+                if comma {
+                    output.push(',');
+                }
+                comma = true;
+                output.push_str(text);
+            }
+        } else {
+            // Preserve scalar state checks and exact token reservations for
+            // strict floats and for chunks outside an open array.
+            for value in values {
+                let comma = self.writer.value_delimiter()?;
+                let text = value.map_or(Ok("null"), |value| format(&mut buffer, value))?;
+                Writer::append_token(&mut self.writer.output, text, comma)?;
+                *self.index += 1;
+            }
         }
-        self.comma = true;
-        self.output.push_str(token);
+        Ok(())
     }
 }

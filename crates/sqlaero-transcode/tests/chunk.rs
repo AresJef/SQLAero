@@ -90,7 +90,7 @@ impl Consumer for Recorder {
 }
 
 #[test]
-fn all_eight_chunks_write_native_values_and_keep_masked_positions() {
+fn all_nine_chunks_write_native_values_and_keep_masked_positions() {
     let floats = [-0.0_f64, f64::from_bits(0x7FF8_0000_0000_0001)];
     let mask = Validity::Bools(&[true, false]);
     let bitmap = Validity::Bitmap(&[0x80, 0x02], 7);
@@ -103,9 +103,10 @@ fn all_eight_chunks_write_native_values_and_keep_masked_positions() {
         ChunkRef::masked_i64(&[-2, 3], mask).unwrap(),
         ChunkRef::masked_u64(&[u64::MAX, 1, 2], bitmap).unwrap(),
         ChunkRef::masked_f64(&floats, mask).unwrap(),
+        ChunkRef::masked_bool(&[false, true], mask).unwrap(),
     ];
     let mut recorder = Recorder::default();
-    for (chunk, length) in chunks.into_iter().zip([2, 2, 2, 2, 2, 2, 3, 2]) {
+    for (chunk, length) in chunks.into_iter().zip([2, 2, 2, 2, 2, 2, 3, 2, 2]) {
         assert_eq!(chunk.len(), length);
         assert!(!chunk.is_empty());
         assert_eq!(chunk.iter().len(), length);
@@ -132,6 +133,8 @@ fn all_eight_chunks_write_native_values_and_keep_masked_positions() {
             Unsigned(2),
             FloatBits(floats[0].to_bits()),
             Null,
+            Bool(false),
+            Null,
         ]
     );
 }
@@ -148,6 +151,7 @@ fn empty_chunks_write_nothing() {
         ChunkRef::masked_i64(&[], empty).unwrap(),
         ChunkRef::masked_u64(&[], empty).unwrap(),
         ChunkRef::masked_f64(&[], empty).unwrap(),
+        ChunkRef::masked_bool(&[], empty).unwrap(),
     ];
     let mut recorder = Recorder::default();
     for chunk in chunks {
@@ -216,6 +220,30 @@ fn validity_checks_dense_and_offset_bitmap_boundaries() {
     let (borrowed, validity) = slice.parts();
     assert!(std::ptr::eq(borrowed, values.as_slice()));
     assert!(validity.is_valid(1));
+}
+
+#[test]
+fn masked_booleans_share_logical_positions_for_dense_and_offset_masks() {
+    let values = [false, true, true];
+    let dense = Validity::Bools(&[true, false, true]);
+    let bitmap = Validity::Bitmap(&[0x80, 0x02], 7);
+    for validity in [dense, bitmap] {
+        let Some(ChunkRef::MaskedBool(slice)) = ChunkRef::masked_bool(&values, validity) else {
+            panic!("expected masked boolean values");
+        };
+        assert_eq!(slice.iter().len(), values.len());
+        assert!(slice.iter().eq([Some(false), None, Some(true)]));
+        let mut recorder = Recorder::default();
+        recorder
+            .write_chunk(ChunkRef::MaskedBool(slice), &None)
+            .unwrap();
+        assert_eq!(
+            recorder.values,
+            [Value::Bool(false), Value::Null, Value::Bool(true)]
+        );
+    }
+    assert!(ChunkRef::masked_bool(&values, Validity::Bools(&[true, false])).is_none());
+    assert!(ChunkRef::masked_bool(&values, Validity::Bitmap(&[0x80], 7)).is_none());
 }
 
 #[test]

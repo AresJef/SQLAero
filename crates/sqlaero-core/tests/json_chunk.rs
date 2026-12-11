@@ -14,6 +14,7 @@ fn bounded_chunks_share_delimiters_and_respect_masked_payloads() {
         ChunkRef::I64(&[i64::MIN, 7]),
         ChunkRef::U64(&[u64::MAX]),
         ChunkRef::Bool(&[false, true]),
+        ChunkRef::F64(&[2.5, f64::NEG_INFINITY]),
         ChunkRef::range(1, -2, 3).unwrap(),
         ChunkRef::masked_i64(&[7, 10], Validity::Bools(&[false, true])).unwrap(),
         ChunkRef::masked_u64(&[5, 9], Validity::Bools(&[true, false])).unwrap(),
@@ -22,6 +23,7 @@ fn bounded_chunks_share_delimiters_and_respect_masked_payloads() {
             Validity::Bitmap(&[0b0110_0000], 4),
         )
         .unwrap(),
+        ChunkRef::masked_bool(&[true, true, false], Validity::Bools(&[true, false, true])).unwrap(),
     ];
     for chunk in chunks {
         writer.write_chunk(chunk, &options).unwrap();
@@ -30,7 +32,38 @@ fn bounded_chunks_share_delimiters_and_respect_masked_payloads() {
     writer.array_end().unwrap();
     assert_eq!(
         writer.finish().unwrap(),
-        "[-9223372036854775808,7,18446744073709551615,false,true,1,-1,-3,null,10,5,null,null,-0.0,null,null]"
+        concat!(
+            "[-9223372036854775808,7,18446744073709551615,false,true,2.5,null,1,-1,-3,",
+            "null,10,5,null,null,-0.0,null,true,null,false,null]"
+        )
+    );
+}
+
+#[test]
+fn chunk_windows_offset_ranges_slices_and_validity_in_source_order() {
+    let options = Options::default();
+    let mut writer = Writer::new();
+    writer.array_start().unwrap();
+    writer
+        .write_chunk_window(
+            ChunkRef::range(i64::MIN, i64::MAX, 3).unwrap(),
+            2..3,
+            &options,
+        )
+        .unwrap();
+    writer
+        .write_chunk_window(ChunkRef::F64(&[0.0, -0.0, 1.5]), 1..2, &options)
+        .unwrap();
+    let chunk = ChunkRef::masked_bool(
+        &[false, true, true, false],
+        Validity::Bitmap(&[0x80, 0x05], 7),
+    )
+    .unwrap();
+    writer.write_chunk_window(chunk, 1..4, &options).unwrap();
+    writer.array_end().unwrap();
+    assert_eq!(
+        writer.finish().unwrap(),
+        "[9223372036854775806,-0.0,true,null,false]"
     );
 }
 
@@ -50,6 +83,18 @@ fn strict_chunk_failure_preserves_index_and_poisons_document() {
     ));
     assert!(writer.pending_output().is_err());
     assert!(writer.array_end().is_err());
+    assert!(writer.finish().is_err());
+}
+
+#[test]
+fn state_error_precedes_float_rendering_outside_an_array() {
+    let options = Options { allow_nan: false };
+    let mut writer = Writer::new();
+    let chunk = ChunkRef::F64(&[f64::NAN, 1.5, f64::INFINITY]);
+    assert!(matches!(
+        writer.write_chunk_window(chunk, 1..3, &options),
+        Err((2, Error::State("document already has a root")))
+    ));
     assert!(writer.finish().is_err());
 }
 

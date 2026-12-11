@@ -160,6 +160,16 @@ impl<'a, T> MaskedSlice<'a, T> {
         (self.values, self.validity)
     }
 
+    /// Visit the logical values in source order, yielding `None` for each
+    /// invalid position without reading its payload.
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = Option<T>> + use<'a, T>
+    where
+        T: Copy,
+    {
+        let slice = *self;
+        (0..slice.values.len()).map(move |index| slice.value(index))
+    }
+
     fn new(values: &'a [T], validity: Validity<'a>) -> Option<Self> {
         validity
             .covers(values.len())
@@ -194,6 +204,8 @@ pub enum ChunkRef<'a> {
     MaskedU64(MaskedSlice<'a, u64>),
     /// Binary64 values paired with their source validity.
     MaskedF64(MaskedSlice<'a, f64>),
+    /// Boolean values paired with their source validity.
+    MaskedBool(MaskedSlice<'a, bool>),
 }
 
 impl<'a> ChunkRef<'a> {
@@ -220,6 +232,11 @@ impl<'a> ChunkRef<'a> {
         MaskedSlice::new(values, validity).map(Self::MaskedF64)
     }
 
+    /// Borrow boolean values, returning `None` if validity does not cover them.
+    pub fn masked_bool(values: &'a [bool], validity: Validity<'a>) -> Option<Self> {
+        MaskedSlice::new(values, validity).map(Self::MaskedBool)
+    }
+
     /// Return the number of logical values, including masked positions.
     pub fn len(self) -> usize {
         match self {
@@ -231,6 +248,7 @@ impl<'a> ChunkRef<'a> {
             Self::MaskedI64(slice) => slice.values.len(),
             Self::MaskedU64(slice) => slice.values.len(),
             Self::MaskedF64(slice) => slice.values.len(),
+            Self::MaskedBool(slice) => slice.values.len(),
         }
     }
 
@@ -257,6 +275,9 @@ impl<'a> ChunkRef<'a> {
                 .value(index)
                 .map_or(ScalarRef::Null, ScalarRef::Unsigned),
             Self::MaskedF64(slice) => slice.value(index).map_or(ScalarRef::Null, ScalarRef::Float),
+            Self::MaskedBool(slice) => slice
+                .value(index)
+                .map_or(ScalarRef::Null, ScalarRef::Boolean),
         })
     }
 }
