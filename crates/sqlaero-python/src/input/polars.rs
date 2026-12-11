@@ -178,12 +178,11 @@ impl Dtypes {
 }
 
 impl PolarsTypes {
-    pub(super) fn new(module: &Bound<'_, PyModule>) -> PyResult<Self> {
-        let series_type = errors::attribute(module.as_any(), c"Series")?;
+    pub(super) fn new(module: &Bound<'_, PyModule>, series: &Bound<'_, PyType>) -> PyResult<Self> {
         let frame_type = errors::attribute(module.as_any(), c"DataFrame")?;
         Ok(Self {
             module: module.clone().into_any().unbind(),
-            series: series_type.cast_into::<PyType>()?.unbind(),
+            series: series.clone().unbind(),
             frame: frame_type.cast_into::<PyType>()?.unbind(),
             object_new: errors::attribute(module.py().get_type::<PyAny>().as_any(), c"__new__")?
                 .unbind(),

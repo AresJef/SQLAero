@@ -127,11 +127,7 @@ pub(crate) fn read_provider_or_subclass<'a, 'py>(
     budget: Option<&dyn crate::control::Checkpoint>,
 ) -> PyResult<Option<Source<'a, 'py>>> {
     let py = value.py();
-    let numpy = match types.numpy.get() {
-        Some(numpy) => Some(numpy),
-        None => types.numpy_types(py, budget)?,
-    };
-    if let Some(numpy) = numpy {
+    if let Some(numpy) = types.numpy_types(py, budget)? {
         let mut pandas = types.pandas.get();
         let mut missing = pandas.is_some_and(|types| types.is_missing(value));
         // The proven NumPy base rules out every registered scalar type. Only
@@ -151,7 +147,7 @@ pub(crate) fn read_provider_or_subclass<'a, 'py>(
         }
         // Pandas temporal facts win over standard datetime/timedelta ancestry.
         if let Some(pandas) = pandas
-            && let Some(facts) = pandas.read_temporal(value, numpy, budget)?
+            && let Some(facts) = pandas.read_temporal(value, &numpy, budget)?
         {
             return Ok(Some(Source::Native(pandas_fact(
                 types,

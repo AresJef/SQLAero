@@ -4,7 +4,6 @@ use super::ScalarTypes;
 use crate::control::{Checkpoint, callback};
 use crate::errors;
 use pyo3::prelude::*;
-use pyo3::types::{PyModule, PyType};
 use std::collections::HashSet;
 
 /// One value position with retained transparent owners, not a parameter row.
@@ -91,12 +90,9 @@ pub(super) fn read<'py>(
     budget: Option<&dyn Checkpoint>,
 ) -> PyResult<Option<Value<'py>>> {
     let py = root.py();
-    let Some(base) = types.enum_type(py, budget)? else {
+    let Some(base) = types.enum_type(root, budget)? else {
         return Ok(None);
     };
-    if !super::actual_instance(root, base) {
-        return Ok(None);
-    }
     let mut value = Value {
         owners: Vec::new(),
         identities: HashSet::new(),
@@ -107,7 +103,7 @@ pub(super) fn read<'py>(
         // Integer/text/float mixins obey the already approved actual base
         // storage priority, even if their member metadata was replaced.
         if super::primitive::read(&value.payload)?.is_some()
-            || !super::actual_instance(&value.payload, base)
+            || !super::actual_instance(&value.payload, &base)
         {
             break;
         }
@@ -140,10 +136,4 @@ pub(super) fn read<'py>(
             .push(std::mem::replace(&mut value.payload, next));
     }
     Ok(Some(value))
-}
-
-pub(super) fn prepare_type(module: &Bound<'_, PyModule>) -> PyResult<Py<PyType>> {
-    Ok(errors::attribute(module.as_any(), c"Enum")?
-        .cast_into::<PyType>()?
-        .unbind())
 }

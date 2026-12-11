@@ -5,13 +5,14 @@
 //! not accepted by the fixed-width reader.
 
 use super::buffer::{Canonical, Export};
-use super::{OptionalProvider, load_optional_provider_from};
+use super::{ModuleKeys, loaded_module, module_dict};
 use crate::control::Checkpoint;
 use crate::errors;
 use pyo3::exceptions::{PyBufferError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyInt, PyModule, PyString, PyTuple, PyType};
 use std::ffi::CStr;
+use std::sync::OnceLock;
 
 use sqlaero_transcode::temporal::{TimeKind, TimeUnit};
 use sqlaero_transcode::value::ScalarRef;
@@ -152,27 +153,88 @@ pub(crate) struct NumpyArrayApi {
     boolean: Canonical,
 }
 
-// NumPy can import numpy.ma on first attribute access. Keep its independently
-// loaded identity in the same interpreter state across borrowed array APIs.
+// NumPy can import numpy.ma on first attribute access. These keys and the
+// first qualified mask base stay with this interpreter's array API.
 #[pyclass(frozen)]
 struct MaskedType {
     numpy: Py<PyModule>,
-    masked: OptionalProvider<Py<PyType>>,
+    keys: ModuleKeys,
+    parent_binding: Py<PyString>,
+    package: Py<PyString>,
+    core: Py<PyString>,
+    class: Py<PyString>,
+    known: OnceLock<Py<PyType>>,
+}
+
+impl MaskedType {
+    fn new(numpy: &Bound<'_, PyModule>) -> PyResult<Self> {
+        let py = numpy.py();
+        Ok(Self {
+            numpy: numpy.clone().unbind(),
+            keys: ModuleKeys::new(py)?,
+            parent_binding: PyString::from_bytes(py, b"ma")?.unbind(),
+            package: PyString::from_bytes(py, b"numpy.ma")?.unbind(),
+            core: PyString::from_bytes(py, b"numpy.ma.core")?.unbind(),
+            class: PyString::from_bytes(py, b"MaskedArray")?.unbind(),
+            known: OnceLock::new(),
+        })
+    }
+
+    fn recognizes(&self, value: &Bound<'_, PyAny>) -> PyResult<bool> {
+        let py = value.py();
+        if self
+            .known
+            .get()
+            .is_some_and(|typ| super::actual_instance(value, typ.bind(py)))
+        {
+            return Ok(true);
+        }
+        let modules = module_dict(py);
+        let packages = [
+            loaded_module(&self.numpy.bind(py).dict(), self.parent_binding.bind(py))?,
+            loaded_module(&modules, self.package.bind(py))?,
+            loaded_module(&modules, self.core.bind(py))?,
+        ];
+        let mut initializing = false;
+        for module in packages.into_iter().flatten() {
+            if self.keys.initializing(&module)? {
+                initializing = true;
+                continue;
+            }
+            let Some(typ) = module.dict().get_item(self.class.bind(py))? else {
+                continue;
+            };
+            let typ = typ.cast_into::<PyType>()?;
+            if super::actual_instance(value, &typ) {
+                let _ = self.known.set(typ.unbind());
+                return Ok(true);
+            }
+        }
+        // A source might belong to the initializing module's new class even
+        // when an older class has already been published elsewhere.
+        if initializing {
+            return Err(errors::builtin_message::<PyTypeError>(
+                py,
+                "NumPy mask types are still initializing; cannot qualify this ndarray subclass",
+            ));
+        }
+        Ok(false)
+    }
 }
 
 impl NumpyArrayApi {
     fn new(
         module: &Bound<'_, PyModule>,
+        array: &Bound<'_, PyType>,
         numeric: &[(Canonical, Kind)],
         datetime_data: &Bound<'_, PyAny>,
         budget: Option<&dyn Checkpoint>,
     ) -> PyResult<Self> {
         let py = module.py();
-        let array = exact_type(module, c"ndarray", budget)?;
-        let buffer = Canonical::new(array.clone_ref(py), py)?;
-        let dtype = super::attribute::GetSet::new(array.bind(py), c"dtype", budget)?;
-        let base = super::attribute::GetSet::new(array.bind(py), c"base", budget)?;
-        let flags = super::attribute::GetSet::new(array.bind(py), c"flags", budget)?;
+        let buffer = Canonical::new(array.clone().unbind(), py)?;
+        let dtype = super::attribute::GetSet::new(array, c"dtype", budget)?;
+        let base = super::attribute::GetSet::new(array, c"base", budget)?;
+        let flags = super::attribute::GetSet::new(array, c"flags", budget)?;
         let record = exact_type(module, c"void", budget)?;
         let record_dtype = super::attribute::GetSet::new(record.bind(py), c"dtype", budget)?;
         let record_base = super::attribute::GetSet::new(record.bind(py), c"base", budget)?;
@@ -180,10 +242,9 @@ impl NumpyArrayApi {
             errors::attribute(record.bind(py).as_any(), c"__array__")
         })?
         .unbind();
-        let array_view = crate::control::callback(py, budget, || {
-            errors::attribute(array.bind(py).as_any(), c"view")
-        })?
-        .unbind();
+        let array_view =
+            crate::control::callback(py, budget, || errors::attribute(array.as_any(), c"view"))?
+                .unbind();
         let record = Canonical::new(record, py)?;
         let boolean = numeric
             .iter()
@@ -212,9 +273,8 @@ impl NumpyArrayApi {
         }
         // SAFETY: this retained immutable native ndarray type owns the public
         // mapping subscript slot. Its exact signature is binaryfunc.
-        let item = unsafe {
-            pyo3::ffi::PyType_GetSlot(array.bind(py).as_ptr().cast(), pyo3::ffi::Py_mp_subscript)
-        };
+        let item =
+            unsafe { pyo3::ffi::PyType_GetSlot(array.as_ptr().cast(), pyo3::ffi::Py_mp_subscript) };
         if item.is_null() {
             return Err(errors::builtin_message::<PyTypeError>(
                 py,
@@ -230,13 +290,7 @@ impl NumpyArrayApi {
             base,
             flags,
             schemas: crate::py_util::tuple_from_ready_vec(py, schemas)?.unbind(),
-            masked: Py::new(
-                py,
-                MaskedType {
-                    numpy: module.clone().unbind(),
-                    masked: OptionalProvider::new(py, b"ma")?,
-                },
-            )?,
+            masked: Py::new(py, MaskedType::new(module)?)?,
             datetime_data: datetime_data.clone().unbind(),
             item,
             record,
@@ -269,33 +323,24 @@ impl NumpyArrayApi {
 
     /// Recognize qualified base storage without invoking replacement methods.
     pub(crate) fn accepts(&self, value: &Bound<'_, PyAny>) -> bool {
-        let py = value.py();
-        super::actual_instance(value, self.array.typ(py))
-            && !self
-                .masked
-                .get()
-                .masked
-                .get()
-                .is_some_and(|base| super::actual_instance(value, base.bind(py)))
+        let base = self.array.typ(value.py());
+        value.get_type().is(base)
+            || (super::actual_instance(value, base)
+                && self
+                    .masked
+                    .get()
+                    .recognizes(value)
+                    .is_ok_and(|masked| !masked))
     }
 
     fn is_masked(&self, value: &Bound<'_, PyAny>, budget: &dyn Checkpoint) -> PyResult<bool> {
-        let py = value.py();
-        let base = self.array.typ(py);
+        let base = self.array.typ(value.py());
         if value.get_type().is(base) || !super::actual_instance(value, base) {
             return Ok(false);
         }
-        let identities = self.masked.get();
-        // Importing numpy.ma publishes it on the parent module. Read the
-        // actual dictionary because NumPy's attribute hook can import it.
-        let masked = load_optional_provider_from(
-            py,
-            &identities.masked,
-            Some(budget),
-            || identities.numpy.bind(py).dict(),
-            |module| exact_type(module, c"MaskedArray", Some(budget)),
-        )?;
-        Ok(masked.is_some_and(|base| super::actual_instance(value, base.bind(py))))
+        crate::control::callback(value.py(), Some(budget), || {
+            self.masked.get().recognizes(value)
+        })
     }
 
     /// Reuse admitted physical dtype facts without acquiring a value array.
@@ -361,6 +406,7 @@ impl NumpyTypes {
     /// Prepare NumPy only on the actual optional-input path.
     pub(super) fn new(
         module: &Bound<'_, PyModule>,
+        array: &Bound<'_, PyType>,
         budget: Option<&dyn Checkpoint>,
     ) -> PyResult<Self> {
         let py = module.py();
@@ -425,7 +471,7 @@ impl NumpyTypes {
                 "NumPy datetime_data API must be callable before preparing input",
             ));
         }
-        let arrays = NumpyArrayApi::new(module, &numeric, &datetime_data, budget)?;
+        let arrays = NumpyArrayApi::new(module, array, &numeric, &datetime_data, budget)?;
         Ok(Self {
             numeric,
             exact_export,
