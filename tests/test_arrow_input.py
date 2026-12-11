@@ -883,8 +883,7 @@ def test_arrow_invalid_utf8_from_public_buffer_constructor_fails_before_native_t
 def test_arrow_real_stream_failure_keeps_status_bounded_detail_and_one_release(
     monkeypatch: pytest.MonkeyPatch, long_message: bool
 ) -> None:
-    """A qualified Polars source supplies the actual CStream capsule."""
-    pl = pytest.importorskip("polars", reason="CStream failure observation uses the public Polars Arrow export")
+    """An exact PyArrow ChunkedArray supplies the failing C Stream."""
 
     class Stream(ctypes.Structure):
         _fields_ = [(name, ctypes.c_void_p) for name in ("get_schema", "get_next", "get_last_error", "release", "private_data")]
@@ -931,16 +930,46 @@ def test_arrow_real_stream_failure_keeps_status_bounded_detail_and_one_release(
         ctypes.PYFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p)(last_error),
         release_type(release),
     )
-    for name, callback in zip(("get_next", "get_last_error", "release"), callbacks, strict=True):
-        setattr(stream.contents, name, ctypes.cast(callback, ctypes.c_void_p).value)
 
-    def export(_source: object) -> object:
+    def export(receiver: object) -> object:
+        assert receiver is source
         return capsule
 
-    value = pl.Series([7], dtype=pl.Int64)
-    monkeypatch.setattr(pl.Series, "__arrow_c_stream__", export)
-    with pytest.raises(TypeError) as caught:
-        _sqlaero._encode_value(value)
+    # PyArrow's extension class is immutable to setattr. Replace just this
+    # method for the synchronous test, retaining the exact source class.
+    cls = cast(type[object], type(source))
+    assert cls is pa.ChunkedArray
+    get_dict = ctypes.pythonapi.PyType_GetDict
+    get_dict.argtypes = [ctypes.py_object]
+    get_dict.restype = ctypes.c_void_p
+    modified = ctypes.pythonapi.PyType_Modified
+    modified.argtypes = [ctypes.py_object]
+    modified.restype = None
+    decref = ctypes.pythonapi.Py_DecRef
+    decref.argtypes = [ctypes.c_void_p]
+    decref.restype = None
+    namespace_pointer = get_dict(cls)
+    assert namespace_pointer is not None
+    try:
+        namespace = cast(dict[str, object], ctypes.cast(namespace_pointer, ctypes.py_object).value)
+    finally:
+        decref(namespace_pointer)
+    try:
+        with monkeypatch.context() as context:
+            context.setitem(namespace, "__arrow_c_stream__", export)
+            modified(cls)
+            for name, callback in zip(("get_next", "get_last_error", "release"), callbacks, strict=True):
+                setattr(stream.contents, name, ctypes.cast(callback, ctypes.c_void_p).value)
+            with pytest.raises(TypeError) as caught:
+                _sqlaero._encode_value(source)
+    finally:
+        modified(cls)
+        if stream.contents.release:
+            # If a regression leaves the capsule unconsumed, its destructor
+            # must still have the original producer callbacks to release it.
+            stream.contents.get_next = original_next
+            stream.contents.get_last_error = original_error
+            stream.contents.release = original_release
     message = str(caught.value)
     expected_detail = payload[:512].decode("ascii", "backslashreplace")
     assert "Arrow stream get_next failed with status 73:" in message
