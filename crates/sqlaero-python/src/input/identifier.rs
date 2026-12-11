@@ -13,8 +13,7 @@ pub(super) struct UuidType {
 }
 
 impl UuidType {
-    pub(super) fn new(py: Python<'_>) -> PyResult<Self> {
-        let module = errors::module(py, c"uuid")?;
+    pub(super) fn new(module: &Bound<'_, pyo3::types::PyModule>) -> PyResult<Self> {
         let typ = errors::attribute(module.as_any(), c"UUID")?.cast_into::<PyType>()?;
         Ok(Self {
             typ: typ.unbind(),

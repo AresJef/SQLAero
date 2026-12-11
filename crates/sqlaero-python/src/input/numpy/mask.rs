@@ -76,7 +76,7 @@ impl<'py> Reader<'py> {
         let py = value.py();
         let mask = if let Some(value) = Self::scalar(value, api)? {
             Self::Scalar(value)
-        } else if api.accepts(value) {
+        } else if api.accepts(value) && !api.is_masked(value, budget)? {
             let source = NumpySource::new(value, api, budget)?;
             let same_axes = source.shape() == data.shape()
                 && match data.shape() {

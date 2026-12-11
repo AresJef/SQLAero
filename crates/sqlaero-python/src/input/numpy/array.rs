@@ -8,7 +8,7 @@
 //! Weak references guard normal resize, not arbitrary external NumPy/C writers.
 
 use super::allocation::{Allocation, Export};
-use super::{Kind, NumpyArrayApi, NumpyScalar, half_to_f64};
+use super::{Kind, NumpyArrayApi, NumpyScalar};
 use crate::control::Checkpoint;
 use crate::errors;
 use crate::input::attribute::GetSet;
@@ -73,25 +73,6 @@ impl RawBlock {
         *destination = *item;
         true
     }
-
-    /// A checked, already owned native-endian signed 64-bit word.
-    fn signed64(&self, index: usize) -> Option<i64> {
-        Some(i64::from_ne_bytes(self.item(index, 8)?.try_into().ok()?))
-    }
-
-    /// A checked, already owned native-endian floating-point word.
-    fn float(&self, index: usize, kind: Kind) -> Option<f64> {
-        match kind {
-            Kind::F16 => Some(half_to_f64(u16::from_ne_bytes(
-                self.item(index, 2)?.try_into().ok()?,
-            ))),
-            Kind::F32 => Some(f64::from(f32::from_ne_bytes(
-                self.item(index, 4)?.try_into().ok()?,
-            ))),
-            Kind::F64 => Some(f64::from_ne_bytes(self.item(index, 8)?.try_into().ok()?)),
-            _ => None,
-        }
-    }
 }
 
 /// A fixed-width NumPy fact owned while the current Pandas row is acquired.
@@ -101,24 +82,7 @@ impl RowValue {
     pub(crate) const MISSING: Self = Self(None);
 
     pub(crate) fn fact(&self) -> ScalarRef<'static> {
-        match self.0.as_ref() {
-            None => ScalarRef::Null,
-            Some(NumpyScalar::Signed(value)) => ScalarRef::Signed(*value),
-            Some(NumpyScalar::Unsigned(value)) => ScalarRef::Unsigned(*value),
-            Some(NumpyScalar::Float(value)) => ScalarRef::Float(*value),
-            Some(NumpyScalar::Bool(value)) => ScalarRef::Boolean(*value),
-            Some(NumpyScalar::Temporal {
-                ticks,
-                unit,
-                multiplier,
-                kind,
-            }) => ScalarRef::Ticks {
-                value: *ticks,
-                unit: *unit,
-                multiplier: *multiplier,
-                kind: *kind,
-            },
-        }
+        self.0.as_ref().map_or(ScalarRef::Null, NumpyScalar::fact)
     }
 }
 
@@ -251,25 +215,6 @@ pub(super) fn fixed_kind(tag: &str, width: usize) -> Option<Kind> {
         ("b", 1) => Some(Kind::Bool),
         _ => None,
     }
-}
-
-/// Interpret one already owned canonical fixed-width number.
-pub(super) fn fixed_number(kind: Kind, b: [u8; 8]) -> Option<ScalarRef<'static>> {
-    Some(match kind {
-        Kind::I8 => ScalarRef::Signed(i64::from(i8::from_ne_bytes([b[0]]))),
-        Kind::I16 => ScalarRef::Signed(i64::from(i16::from_ne_bytes([b[0], b[1]]))),
-        Kind::I32 => ScalarRef::Signed(i64::from(i32::from_ne_bytes([b[0], b[1], b[2], b[3]]))),
-        Kind::I64 => ScalarRef::Signed(i64::from_ne_bytes(b)),
-        Kind::U8 => ScalarRef::Unsigned(u64::from(b[0])),
-        Kind::U16 => ScalarRef::Unsigned(u64::from(u16::from_ne_bytes([b[0], b[1]]))),
-        Kind::U32 => ScalarRef::Unsigned(u64::from(u32::from_ne_bytes([b[0], b[1], b[2], b[3]]))),
-        Kind::U64 => ScalarRef::Unsigned(u64::from_ne_bytes(b)),
-        Kind::F16 => ScalarRef::Float(half_to_f64(u16::from_ne_bytes([b[0], b[1]]))),
-        Kind::F32 => ScalarRef::Float(f64::from(f32::from_ne_bytes([b[0], b[1], b[2], b[3]]))),
-        Kind::F64 => ScalarRef::Float(f64::from_ne_bytes(b)),
-        Kind::Bool => ScalarRef::Boolean(b[0] != 0),
-        Kind::DateTime | Kind::Duration => return None,
-    })
 }
 
 fn dtype_kind(py: Python<'_>, tag: &str, width: usize, record: bool) -> PyResult<ArrayKind> {
@@ -737,8 +682,8 @@ impl<'py> NumpySource<'py> {
         b: [u8; 8],
         budget: &dyn Checkpoint,
     ) -> PyResult<ScalarRef<'static>> {
-        if let Some(value) = fixed_number(kind, b) {
-            return Ok(value);
+        if let Some(value) = kind.fixed_number(&b) {
+            return Ok(value.fact());
         }
         self.temporal_fact(i64::from_ne_bytes(b), budget)
     }
@@ -1528,66 +1473,16 @@ impl<'py> PreparedSource<'py> for NumpySource<'py> {
                 return target.python(&value, None);
             }
         };
-        // The copied block already proved these native vector positions.
-        // Keep short values, block misses, other layouts and byte orders on
-        // the existing checked read and preserve every target checkpoint.
-        if matches!(kind, Kind::F16 | Kind::F32 | Kind::F64)
-            && !self.swap
-            && column == 0
-            && matches!(self.shape, Shape::Vector { length } if row < length)
-            && let Some(value) = self.raw.as_ref().and_then(|block| block.float(row, kind))
+        // A copied block owns checked native-endian words. Reuse them without
+        // scratch copying, leaving byte swapping and misses to the checked reader.
+        if !self.swap
+            && let Some(value) = self.copied_number(row, column, kind)
         {
-            return target.float(py, value);
-        }
-        if matches!(kind, Kind::I64)
-            && !self.swap
-            && let Some(value) = self.copied_signed64(row, column)
-        {
-            return target.signed(py, value);
-        }
-        // A checked copy already owns complete native vector words. Reuse
-        // them directly without going through the generic eight-byte scratch.
-        if matches!(kind, Kind::I32 | Kind::U32)
-            && !self.swap
-            && column == 0
-            && matches!(self.shape, Shape::Vector { length } if row < length)
-            && let Some(word) = self
-                .raw
-                .as_ref()
-                .and_then(|block| block.item(row, 4)?.try_into().ok())
-        {
-            return if matches!(kind, Kind::I32) {
-                target.signed(py, i64::from(i32::from_ne_bytes(word)))
-            } else {
-                target.scalar(py, ScalarRef::Unsigned(u64::from(u32::from_ne_bytes(word))))
+            return match value {
+                NumpyScalar::Signed(value) => target.signed(py, value),
+                NumpyScalar::Float(value) => target.float(py, value),
+                _ => target.scalar(py, value.fact()),
             };
-        }
-        // A checked vector block already owns the complete one-byte value.
-        // The generic reader still acquires new blocks and handles misses.
-        if matches!(kind, Kind::I8 | Kind::U8 | Kind::Bool)
-            && column == 0
-            && matches!(self.shape, Shape::Vector { length } if row < length)
-            && let Some(value) = self
-                .raw
-                .as_ref()
-                .and_then(|block| block.item(row, 1)?.first().copied())
-        {
-            return match kind {
-                Kind::I8 => target.signed(py, i64::from(i8::from_ne_bytes([value]))),
-                Kind::U8 => target.scalar(py, ScalarRef::Unsigned(u64::from(value))),
-                _ => target.scalar(py, ScalarRef::Boolean(value != 0)),
-            };
-        }
-        if matches!(kind, Kind::U16)
-            && !self.swap
-            && column == 0
-            && matches!(self.shape, Shape::Vector { length } if row < length)
-            && let Some(word) = self
-                .raw
-                .as_ref()
-                .and_then(|block| block.item(row, 2)?.try_into().ok())
-        {
-            return target.scalar(py, ScalarRef::Unsigned(u64::from(u16::from_ne_bytes(word))));
         }
         let b = self.cell_bytes(row, column, budget)?;
         let value = self.scalar_fact(kind, b, budget)?;
@@ -1723,17 +1618,11 @@ impl NumpySource<'_> {
             };
             let mut validity = [false; WINDOW];
             let mut count = 0;
-            let mut first_missing = None;
             let available = (length - index).min(bytes.len() / self.width);
             for (offset, present) in validity.iter_mut().take(available).enumerate() {
                 let Some(missing) = mask.copied_missing::<true>(index + offset, 0) else {
                     break;
                 };
-                // The core has no nullable bool variant. Native bool and null
-                // runs retain their original type through the two lanes.
-                if matches!(kind, Kind::Bool) && *first_missing.get_or_insert(missing) != missing {
-                    break;
-                }
                 *present = !missing;
                 count += 1;
             }
@@ -1761,24 +1650,7 @@ impl NumpySource<'_> {
                 Kind::U64 => masked!(u64::from_ne_bytes, masked_u64),
                 Kind::F32 => masked!(|word| f64::from(f32::from_ne_bytes(word)), masked_f64),
                 Kind::F64 => masked!(f64::from_ne_bytes, masked_f64),
-                Kind::Bool if validity[0] => {
-                    let mut values = [false; WINDOW];
-                    for (value, &byte) in values.iter_mut().zip(bytes) {
-                        *value = byte != 0;
-                    }
-                    sink.write_chunk(
-                        py,
-                        index,
-                        ChunkRef::Bool(&values[..count]),
-                        ChunkWork::Uniform(const { NonZeroUsize::new(2).unwrap() }),
-                    )?;
-                }
-                Kind::Bool => {
-                    let values = [0; WINDOW];
-                    let chunk = ChunkRef::masked_i64(&values[..count], valid)
-                        .ok_or_else(|| self.changed_layout())?;
-                    sink.write_chunk(py, index, chunk, ChunkWork::Uniform(NonZeroUsize::MIN))?;
-                }
+                Kind::Bool => masked!(|[byte]: [u8; 1]| byte != 0, masked_bool),
                 _ => return Err(self.changed_layout()),
             }
             index += count;
@@ -1788,16 +1660,18 @@ impl NumpySource<'_> {
 
     /// The owned block is indexed in logical row-major order, including when
     /// its source used checked noncontiguous strides.
-    fn copied_signed64(&self, row: usize, column: usize) -> Option<i64> {
+    fn copied_number(&self, row: usize, column: usize, kind: Kind) -> Option<NumpyScalar> {
         let block = self.raw.as_ref()?;
         let index = match self.shape {
             Shape::Vector { length } if column == 0 && row < length => row,
-            Shape::Table { rows, columns } if row < rows && column < columns => {
+            Shape::Table { rows, columns }
+                if matches!(kind, Kind::I64) && row < rows && column < columns =>
+            {
                 row.checked_mul(columns)?.checked_add(column)?
             }
             _ => return None,
         };
-        block.signed64(index)
+        kind.fixed_number(block.item(index, self.width)?)
     }
 }
 

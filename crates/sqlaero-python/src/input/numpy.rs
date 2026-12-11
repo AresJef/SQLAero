@@ -5,6 +5,7 @@
 //! not accepted by the fixed-width reader.
 
 use super::buffer::{Canonical, Export};
+use super::{OptionalProvider, load_optional_provider_from};
 use crate::control::Checkpoint;
 use crate::errors;
 use pyo3::exceptions::{PyBufferError, PyTypeError};
@@ -13,6 +14,7 @@ use pyo3::types::{PyInt, PyModule, PyString, PyTuple, PyType};
 use std::ffi::CStr;
 
 use sqlaero_transcode::temporal::{TimeKind, TimeUnit};
+use sqlaero_transcode::value::ScalarRef;
 
 mod allocation;
 mod array;
@@ -38,6 +40,28 @@ pub(crate) enum NumpyScalar {
     },
 }
 
+impl NumpyScalar {
+    fn fact(&self) -> ScalarRef<'static> {
+        match *self {
+            Self::Signed(value) => ScalarRef::Signed(value),
+            Self::Unsigned(value) => ScalarRef::Unsigned(value),
+            Self::Float(value) => ScalarRef::Float(value),
+            Self::Bool(value) => ScalarRef::Boolean(value),
+            Self::Temporal {
+                ticks,
+                unit,
+                multiplier,
+                kind,
+            } => ScalarRef::Ticks {
+                value: ticks,
+                unit,
+                multiplier,
+                kind,
+            },
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Kind {
     I8,
@@ -54,6 +78,41 @@ enum Kind {
     Bool,
     DateTime,
     Duration,
+}
+
+impl Kind {
+    fn width(self) -> usize {
+        match self {
+            Self::I8 | Self::U8 | Self::Bool => 1,
+            Self::I16 | Self::U16 | Self::F16 => 2,
+            Self::I32 | Self::U32 | Self::F32 => 4,
+            Self::I64 | Self::U64 | Self::F64 | Self::DateTime | Self::Duration => 8,
+        }
+    }
+
+    /// Decode a complete native-endian word or leave temporal metadata to its owner.
+    #[inline]
+    fn fixed_number(self, bytes: &[u8]) -> Option<NumpyScalar> {
+        Some(match self {
+            Self::I8 => NumpyScalar::Signed(i64::from(i8::from_ne_bytes(*bytes.first_chunk()?))),
+            Self::I16 => NumpyScalar::Signed(i64::from(i16::from_ne_bytes(*bytes.first_chunk()?))),
+            Self::I32 => NumpyScalar::Signed(i64::from(i32::from_ne_bytes(*bytes.first_chunk()?))),
+            Self::I64 => NumpyScalar::Signed(i64::from_ne_bytes(*bytes.first_chunk()?)),
+            Self::U8 => NumpyScalar::Unsigned(u64::from(*bytes.first()?)),
+            Self::U16 => {
+                NumpyScalar::Unsigned(u64::from(u16::from_ne_bytes(*bytes.first_chunk()?)))
+            }
+            Self::U32 => {
+                NumpyScalar::Unsigned(u64::from(u32::from_ne_bytes(*bytes.first_chunk()?)))
+            }
+            Self::U64 => NumpyScalar::Unsigned(u64::from_ne_bytes(*bytes.first_chunk()?)),
+            Self::F16 => NumpyScalar::Float(half_to_f64(u16::from_ne_bytes(*bytes.first_chunk()?))),
+            Self::F32 => NumpyScalar::Float(f64::from(f32::from_ne_bytes(*bytes.first_chunk()?))),
+            Self::F64 => NumpyScalar::Float(f64::from_ne_bytes(*bytes.first_chunk()?)),
+            Self::Bool => NumpyScalar::Bool(*bytes.first()? != 0),
+            Self::DateTime | Self::Duration => return None,
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -82,7 +141,7 @@ pub(crate) struct NumpyArrayApi {
     base: super::attribute::GetSet,
     flags: super::attribute::GetSet,
     schemas: Py<PyTuple>,
-    masked: Py<PyType>,
+    masked: Py<MaskedType>,
     datetime_data: Py<PyAny>,
     item: pyo3::ffi::binaryfunc,
     record: Canonical,
@@ -91,6 +150,14 @@ pub(crate) struct NumpyArrayApi {
     record_array: Py<PyAny>,
     array_view: Py<PyAny>,
     boolean: Canonical,
+}
+
+// NumPy can import numpy.ma on first attribute access. Keep its independently
+// loaded identity in the same interpreter state across borrowed array APIs.
+#[pyclass(frozen)]
+struct MaskedType {
+    numpy: Py<PyModule>,
+    masked: OptionalProvider<Py<PyType>>,
 }
 
 impl NumpyArrayApi {
@@ -125,12 +192,6 @@ impl NumpyArrayApi {
             .ok_or_else(|| {
                 errors::builtin_message::<PyTypeError>(py, "NumPy bool base is missing")
             })?;
-        let ma =
-            crate::control::callback(py, budget, || errors::attribute(module.as_any(), c"ma"))?;
-        let masked =
-            crate::control::callback(py, budget, || errors::attribute(&ma, c"MaskedArray"))?
-                .cast_into::<PyType>()?
-                .unbind();
         let constructor =
             crate::control::callback(py, budget, || errors::attribute(module.as_any(), c"dtype"))?;
         let mut schemas = Vec::new();
@@ -169,7 +230,13 @@ impl NumpyArrayApi {
             base,
             flags,
             schemas: crate::py_util::tuple_from_ready_vec(py, schemas)?.unbind(),
-            masked,
+            masked: Py::new(
+                py,
+                MaskedType {
+                    numpy: module.clone().unbind(),
+                    masked: OptionalProvider::new(py, b"ma")?,
+                },
+            )?,
             datetime_data: datetime_data.clone().unbind(),
             item,
             record,
@@ -202,8 +269,33 @@ impl NumpyArrayApi {
 
     /// Recognize qualified base storage without invoking replacement methods.
     pub(crate) fn accepts(&self, value: &Bound<'_, PyAny>) -> bool {
-        super::actual_instance(value, self.array.typ(value.py()))
-            && !super::actual_instance(value, self.masked.bind(value.py()))
+        let py = value.py();
+        super::actual_instance(value, self.array.typ(py))
+            && !self
+                .masked
+                .get()
+                .masked
+                .get()
+                .is_some_and(|base| super::actual_instance(value, base.bind(py)))
+    }
+
+    fn is_masked(&self, value: &Bound<'_, PyAny>, budget: &dyn Checkpoint) -> PyResult<bool> {
+        let py = value.py();
+        let base = self.array.typ(py);
+        if value.get_type().is(base) || !super::actual_instance(value, base) {
+            return Ok(false);
+        }
+        let identities = self.masked.get();
+        // Importing numpy.ma publishes it on the parent module. Read the
+        // actual dictionary because NumPy's attribute hook can import it.
+        let masked = load_optional_provider_from(
+            py,
+            &identities.masked,
+            Some(budget),
+            || identities.numpy.bind(py).dict(),
+            |module| exact_type(module, c"MaskedArray", Some(budget)),
+        )?;
+        Ok(masked.is_some_and(|base| super::actual_instance(value, base.bind(py))))
     }
 
     /// Reuse admitted physical dtype facts without acquiring a value array.
@@ -230,7 +322,7 @@ impl NumpyArrayApi {
         if !super::actual_instance(value, self.array.typ(value.py())) {
             return Ok(None);
         }
-        if super::actual_instance(value, self.masked.bind(value.py())) {
+        if self.is_masked(value, budget)? {
             return Err(errors::builtin_message::<PyTypeError>(
                 value.py(),
                 "MaskedArray requires the dedicated mask-aware source path",
@@ -257,7 +349,7 @@ impl NumpyTypes {
         value: &Bound<'py, PyAny>,
         budget: &dyn Checkpoint,
     ) -> PyResult<Option<MaskedSource<'py>>> {
-        if !super::actual_instance(value, self.arrays.masked.bind(value.py())) {
+        if !self.arrays.is_masked(value, budget)? {
             return Ok(None);
         }
         crate::control::callback(value.py(), Some(budget), || {
@@ -267,8 +359,11 @@ impl NumpyTypes {
     }
 
     /// Prepare NumPy only on the actual optional-input path.
-    pub(crate) fn new(py: Python<'_>, budget: Option<&dyn Checkpoint>) -> PyResult<Self> {
-        let module = crate::control::callback(py, budget, || errors::module(py, c"numpy"))?;
+    pub(super) fn new(
+        module: &Bound<'_, PyModule>,
+        budget: Option<&dyn Checkpoint>,
+    ) -> PyResult<Self> {
+        let py = module.py();
         let definitions: &[(&CStr, Kind)] = &[
             (c"int8", Kind::I8),
             (c"int16", Kind::I16),
@@ -294,10 +389,7 @@ impl NumpyTypes {
             .try_reserve_exact(definitions.len())
             .map_err(|_| errors::memory_error(py))?;
         for &(name, kind) in definitions {
-            numeric.push((
-                Canonical::new(exact_type(&module, name, budget)?, py)?,
-                kind,
-            ));
+            numeric.push((Canonical::new(exact_type(module, name, budget)?, py)?, kind));
         }
         let module_type = py.get_type::<PyModule>();
         let exact_export = numeric.iter().all(|(registered, _)| {
@@ -333,16 +425,16 @@ impl NumpyTypes {
                 "NumPy datetime_data API must be callable before preparing input",
             ));
         }
-        let arrays = NumpyArrayApi::new(&module, &numeric, &datetime_data, budget)?;
+        let arrays = NumpyArrayApi::new(module, &numeric, &datetime_data, budget)?;
         Ok(Self {
             numeric,
             exact_export,
             numeric_base,
             datetime_data: datetime_data.unbind(),
-            datetime_dtype_get: dtype_get(&module, c"datetime64", budget)?,
-            duration_dtype_get: dtype_get(&module, c"timedelta64", budget)?,
+            datetime_dtype_get: dtype_get(module, c"datetime64", budget)?,
+            duration_dtype_get: dtype_get(module, c"timedelta64", budget)?,
             arrays,
-            void: exact_type(&module, c"void", budget)?,
+            void: exact_type(module, c"void", budget)?,
         })
     }
 
@@ -452,61 +544,29 @@ impl NumpyTypes {
         kind: Kind,
         budget: Option<&dyn Checkpoint>,
     ) -> PyResult<NumpyScalar> {
-        let scalar = match kind {
-            Kind::I8 => NumpyScalar::Signed(i64::from(i8::from_ne_bytes([fixed_bytes(
-                value, export, 1,
-            )?[0]]))),
-            Kind::I16 => {
-                let b = fixed_bytes(value, export, 2)?;
-                NumpyScalar::Signed(i64::from(i16::from_ne_bytes([b[0], b[1]])))
-            }
-            Kind::I32 => {
-                let b = fixed_bytes(value, export, 4)?;
-                NumpyScalar::Signed(i64::from(i32::from_ne_bytes([b[0], b[1], b[2], b[3]])))
-            }
-            Kind::I64 => NumpyScalar::Signed(i64::from_ne_bytes(fixed_bytes(value, export, 8)?)),
-            Kind::U8 => NumpyScalar::Unsigned(u64::from(fixed_bytes(value, export, 1)?[0])),
-            Kind::U16 => {
-                let b = fixed_bytes(value, export, 2)?;
-                NumpyScalar::Unsigned(u64::from(u16::from_ne_bytes([b[0], b[1]])))
-            }
-            Kind::U32 => {
-                let b = fixed_bytes(value, export, 4)?;
-                NumpyScalar::Unsigned(u64::from(u32::from_ne_bytes([b[0], b[1], b[2], b[3]])))
-            }
-            Kind::U64 => NumpyScalar::Unsigned(u64::from_ne_bytes(fixed_bytes(value, export, 8)?)),
-            Kind::F16 => {
-                let b = fixed_bytes(value, export, 2)?;
-                NumpyScalar::Float(half_to_f64(u16::from_ne_bytes([b[0], b[1]])))
-            }
-            Kind::F32 => {
-                let b = fixed_bytes(value, export, 4)?;
-                NumpyScalar::Float(f64::from(f32::from_ne_bytes([b[0], b[1], b[2], b[3]])))
-            }
-            Kind::F64 => NumpyScalar::Float(f64::from_ne_bytes(fixed_bytes(value, export, 8)?)),
-            Kind::Bool => NumpyScalar::Bool(fixed_bytes(value, export, 1)?[0] != 0),
-            Kind::DateTime | Kind::Duration => {
-                let ticks = i64::from_ne_bytes(fixed_bytes(value, export, 8)?);
-                let kind = match kind {
-                    Kind::DateTime => TimeKind::DateTime,
-                    _ => TimeKind::Duration,
-                };
-                // The source sentinel is sufficient for NaT. Do not ask a
-                // generic or unsupported unit to interpret a missing value.
-                let (unit, multiplier) = if ticks == i64::MIN {
-                    (TimeUnit::Generic, 1)
-                } else {
-                    self.temporal_metadata(value, kind, budget)?
-                };
-                NumpyScalar::Temporal {
-                    ticks,
-                    unit,
-                    multiplier,
-                    kind,
-                }
-            }
+        let bytes = fixed_bytes(value, export, kind.width())?;
+        if let Some(scalar) = kind.fixed_number(&bytes) {
+            return Ok(scalar);
+        }
+        let ticks = i64::from_ne_bytes(bytes);
+        let kind = if matches!(kind, Kind::DateTime) {
+            TimeKind::DateTime
+        } else {
+            TimeKind::Duration
         };
-        Ok(scalar)
+        // The source sentinel is sufficient for NaT. Do not ask a
+        // generic or unsupported unit to interpret a missing value.
+        let (unit, multiplier) = if ticks == i64::MIN {
+            (TimeUnit::Generic, 1)
+        } else {
+            self.temporal_metadata(value, kind, budget)?
+        };
+        Ok(NumpyScalar::Temporal {
+            ticks,
+            unit,
+            multiplier,
+            kind,
+        })
     }
 
     fn temporal_metadata(

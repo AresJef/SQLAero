@@ -4,7 +4,7 @@ use super::ScalarTypes;
 use crate::control::{Checkpoint, callback};
 use crate::errors;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyType};
+use pyo3::types::{PyModule, PyType};
 use std::collections::HashSet;
 
 /// One value position with retained transparent owners, not a parameter row.
@@ -128,21 +128,7 @@ pub(super) fn read<'py>(
             .try_reserve(1)
             .map_err(|_| errors::memory_error(py))?;
         let next = callback(py, budget, || {
-            // SAFETY: the public generic-dictionary getter reads actual base
-            // storage, bypassing __getattribute__ and replacement .value.
-            // Its new owned dictionary reference survives the owned lookup;
-            // public APIs supply the free-threaded dictionary protection.
-            let dictionary = unsafe {
-                Bound::<PyAny>::from_owned_ptr_or_err(
-                    py,
-                    pyo3::ffi::PyObject_GenericGetDict(
-                        value.payload.as_ptr(),
-                        std::ptr::null_mut(),
-                    ),
-                )
-            }?
-            .cast_into::<PyDict>()?;
-            dictionary.get_item("_value_")?.ok_or_else(|| {
+            super::attribute::instance_item(&value.payload, "_value_")?.ok_or_else(|| {
                 errors::builtin_message::<pyo3::exceptions::PyTypeError>(
                     py,
                     "Enum's actual member dictionary has no _value_ storage",
@@ -156,10 +142,8 @@ pub(super) fn read<'py>(
     Ok(Some(value))
 }
 
-pub(super) fn prepare_type(py: Python<'_>) -> PyResult<Py<PyType>> {
-    Ok(
-        errors::attribute(errors::module(py, c"enum")?.as_any(), c"Enum")?
-            .cast_into::<PyType>()?
-            .unbind(),
-    )
+pub(super) fn prepare_type(module: &Bound<'_, PyModule>) -> PyResult<Py<PyType>> {
+    Ok(errors::attribute(module.as_any(), c"Enum")?
+        .cast_into::<PyType>()?
+        .unbind())
 }

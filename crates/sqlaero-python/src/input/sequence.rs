@@ -9,6 +9,8 @@ use pyo3::types::{
     PyDict, PyFrozenSet, PyInt, PyIterator, PyList, PyModule, PySet, PyString, PyTuple,
 };
 
+use sqlaero_transcode::value::{ChunkRange, ChunkRef};
+
 /// Canonical storage families, independent of the consumer.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -37,11 +39,7 @@ pub(crate) fn is_known_container(value: &Bound<'_, PyAny>) -> PyResult<bool> {
         None => Ok(false),
         Some(Kind::Tuple) if !value.is_exact_instance_of::<PyTuple>() => {
             let py = value.py();
-            // SAFETY: the borrowed module dictionary belongs to this attached
-            // interpreter. Take owned references without invoking import hooks.
-            let modules =
-                unsafe { Bound::from_borrowed_ptr(py, pyo3::ffi::PyImport_GetModuleDict()) }
-                    .cast_into::<PyDict>()?;
+            let modules = super::module_dict(py);
             let Some(module) = modules.get_item(PyString::from_bytes(py, b"sqlaero._sqlaero")?)?
             else {
                 return Err(missing_scalar_registry(py));
@@ -110,8 +108,7 @@ fn is_range(value: &Bound<'_, PyAny>) -> bool {
 #[derive(Clone, Copy)]
 pub(crate) struct NativeIntegers {
     pub(crate) length: usize,
-    start: i64,
-    step: i64,
+    range: ChunkRange,
 }
 
 /// A qualified native range or an iterator over its original Python values.
@@ -153,15 +150,9 @@ impl<'py> RangeSource<'py> {
 impl NativeIntegers {
     /// Qualify both endpoints so every selected term fits in signed storage.
     pub(crate) fn new(start: i64, step: i64, length: usize) -> Option<Self> {
-        let offset = length.saturating_sub(1) as i128;
-        let end = offset
-            .checked_mul(i128::from(step))?
-            .checked_add(i128::from(start))?;
-        i64::try_from(end).ok()?;
         Some(Self {
             length,
-            start,
-            step,
+            range: checked_range(start, step, length)?,
         })
     }
 
@@ -198,22 +189,43 @@ impl NativeIntegers {
 
     /// Qualification proves that terms at indices below length fit in i64.
     pub(crate) fn first_and_step(&self) -> (i64, i64) {
-        (self.start, self.step)
+        let (start, step, _) = self.range.parts();
+        (start, step)
     }
 
     pub(crate) fn get(&self, index: usize) -> Option<i64> {
-        // Both endpoints fit i64, so modular arithmetic gives the exact
-        // value even when the product alone exceeds the signed range.
-        (index < self.length).then(|| {
-            self.start
-                .wrapping_add(self.step.wrapping_mul(index as i64))
-        })
+        Some(self.chunk_range(index, 1)?.parts().0)
+    }
+
+    /// Select a checked window within the progression. An empty window keeps
+    /// the original start as there is no selected term.
+    pub(crate) fn chunk_range(&self, start: usize, len: usize) -> Option<ChunkRange> {
+        let (first, step, length) = self.range.parts();
+        if start.checked_add(len)? > length {
+            return None;
+        }
+        if start == 0 && len == length {
+            return Some(self.range);
+        }
+        // For any selected term the endpoint check proves its exact value
+        // fits, even when the product alone exceeds the signed range.
+        let first = if len == 0 {
+            first
+        } else {
+            first.wrapping_add(step.wrapping_mul(start as i64))
+        };
+        checked_range(first, step, len)
     }
 
     pub(crate) fn diagnostic_value(py: Python<'_>, value: i64) -> PyResult<Bound<'_, PyAny>> {
-        // SAFETY: the attached public constructor returns a new exact int or
-        // NULL with its original exception. Only used for failure diagnostics.
-        unsafe { Bound::from_owned_ptr_or_err(py, pyo3::ffi::PyLong_FromLongLong(value)) }
+        crate::py_util::int_i64(py, value).map(Bound::into_any)
+    }
+}
+
+fn checked_range(start: i64, step: i64, len: usize) -> Option<ChunkRange> {
+    match ChunkRef::range(start, step, len)? {
+        ChunkRef::Range(range) => Some(range),
+        _ => None,
     }
 }
 
@@ -512,4 +524,27 @@ pub(crate) fn snapshot_tuple_or_list<'py>(
         Bound::<PyAny>::from_owned_ptr_or_err(list.py(), pyo3::ffi::PyList_AsTuple(list.as_ptr()))?
     };
     Ok(tuple.cast_into::<PyTuple>()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_integer_windows_check_subranges_and_exact_endpoints() {
+        for (start, step, second, last) in [
+            (i64::MIN, i64::MAX, -1, i64::MAX - 1),
+            (i64::MAX, -i64::MAX, 0, -i64::MAX),
+        ] {
+            let integers = NativeIntegers::new(start, step, 3).unwrap();
+            let window = integers.chunk_range(1, 2).unwrap();
+            assert_eq!(window.parts(), (second, step, 2));
+            assert_eq!(integers.get(2), Some(last));
+            assert_eq!(integers.get(3), None);
+            assert_eq!(integers.chunk_range(3, 0).unwrap().parts().2, 0);
+            assert!(integers.chunk_range(2, 2).is_none());
+            assert!(integers.chunk_range(1, usize::MAX).is_none());
+            assert!(NativeIntegers::new(start, step, 4).is_none());
+        }
+    }
 }

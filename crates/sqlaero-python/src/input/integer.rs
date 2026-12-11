@@ -127,7 +127,6 @@ fn write_inner<C: Consumer + ?Sized>(
         match (value, native) {
             (Value::Digits { .. }, Some(value)) => {
                 crate::control::checkpoint(py, budget)?;
-                crate::control::checkpoint(py, budget)?;
                 Coefficient::Compact(value)
             }
             (Value::Compact(value), _) => Coefficient::Compact(u128::from(value.unsigned_abs())),

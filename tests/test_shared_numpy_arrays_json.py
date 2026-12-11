@@ -300,3 +300,20 @@ finally:
                             capture_output=True, text=True, timeout=20, check=False)
     record_property('typed_array_subprocess_signal', result.stdout)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    ("dtype", "low", "high"),
+    [("i2", -(1 << 15), (1 << 15) - 1), ("u8", 0, (1 << 64) - 1)],
+)
+def test_fixed_width_scalar_and_projected_vector_agree_at_owned_block_edges(
+    dtype: str, low: int, high: int,
+) -> None:
+    expected = [low, high, 1] * 350
+    source = np.array(expected, dtype=dtype)[::-1]
+    expected.reverse()
+    assert _sqlaero._escape_projection(source) == tuple(map(str, expected))
+    assert json_dumps(source) == json.dumps(expected, separators=(",", ":")).encode("ascii")
+    scalar_type = source.dtype.type
+    for number in (low, high):
+        assert json_dumps(scalar_type(number)) == str(number).encode("ascii")

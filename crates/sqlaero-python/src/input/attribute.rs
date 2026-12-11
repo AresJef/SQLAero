@@ -4,7 +4,7 @@ use crate::control::{self, Checkpoint};
 use crate::errors;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
-use pyo3::types::{PyString, PyType};
+use pyo3::types::{PyDict, PyString, PyType};
 use std::ffi::CStr;
 
 /// Read one actual Python instance-state entry at the boundary, never through
@@ -36,23 +36,33 @@ fn instance_entry<'py, K: IntoPyObject<'py>>(
 ) -> PyResult<Bound<'py, PyAny>> {
     let py = value.py();
     control::callback(py, Some(budget), || {
-        // SAFETY: the documented API obtains an owning dictionary reference;
-        // NULL is the required context. A dict lookup may invoke equality, so
-        // the common callback boundary owns lifecycle checks and no raw view.
-        let dictionary = unsafe {
-            Bound::from_owned_ptr_or_err(
-                py,
-                pyo3::ffi::PyObject_GenericGetDict(value.as_ptr(), std::ptr::null_mut()),
-            )
-        }?
-        .cast_into::<pyo3::types::PyDict>()?;
-        dictionary.get_item(key)?.ok_or_else(|| {
+        instance_item(value, key)?.ok_or_else(|| {
             errors::builtin_format::<PyTypeError>(
                 py,
                 format_args!("supported source has no actual instance storage {label}"),
             )
         })
     })
+}
+
+/// Read a real instance entry with an owning lookup. The caller provides the
+/// callback boundary since dictionary key equality can invoke Python.
+pub(super) fn instance_item<'py, K: IntoPyObject<'py>>(
+    value: &Bound<'py, PyAny>,
+    key: K,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    instance_dict(value)?.cast_into::<PyDict>()?.get_item(key)
+}
+
+fn instance_dict<'py>(value: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    // SAFETY: the public getter returns an owning dictionary reference or its
+    // actual exception, bypassing source hooks. NULL is the required context.
+    unsafe {
+        Bound::from_owned_ptr_or_err(
+            value.py(),
+            pyo3::ffi::PyObject_GenericGetDict(value.as_ptr(), std::ptr::null_mut()),
+        )
+    }
 }
 
 /// One canonical native get/set descriptor and its qualified receiver base.
@@ -155,16 +165,8 @@ pub(crate) fn receiver_view<'py>(
         // state. This route is only used for qualified Python-state provider
         // bases; native-backed arrays use retained public getters below.
         let view = object_new.call1((base,))?;
-        // SAFETY: documented object dictionary APIs return/retain owning
-        // references and bypass child attribute hooks. The exact base
-        // receiver shares the original state, not a copied value array or
-        // alternative value. No provider-private memory layout is read.
-        let dictionary = unsafe {
-            Bound::from_owned_ptr_or_err(
-                py,
-                pyo3::ffi::PyObject_GenericGetDict(value.as_ptr(), std::ptr::null_mut()),
-            )
-        }?;
+        // The exact receiver shares the source's actual state.
+        let dictionary = instance_dict(value)?;
         let name = PyString::from_bytes(py, b"__dict__")?;
         // SAFETY: view is a fresh exact Python-state base receiver and
         // dictionary owns the original actual instance state. Use the public

@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyString, PyType};
+use pyo3::types::{PyList, PyModule, PyString, PyType};
 
 use super::arrow;
 use super::source::{Child, PreparedSource, Selected, Shape};
@@ -178,28 +178,17 @@ impl Dtypes {
 }
 
 impl PolarsTypes {
-    /// Discover only an already-loaded provider. Missing/None modules do not
-    /// become a negative cache, and real lookup exceptions remain unchanged.
-    pub(crate) fn loaded(py: Python<'_>) -> PyResult<Option<Self>> {
-        // SAFETY: this attached thread receives a borrowed live sys.modules dict;
-        // Bound obtains its own reference and uses safe owned dictionary lookups.
-        let modules = unsafe { Bound::from_borrowed_ptr(py, pyo3::ffi::PyImport_GetModuleDict()) }
-            .cast_into::<PyDict>()?;
-        let Some(module) = modules.get_item(PyString::from_bytes(py, b"polars")?)? else {
-            return Ok(None);
-        };
-        if module.is_none() {
-            return Ok(None);
-        }
-        let series_type = errors::attribute(&module, c"Series")?;
-        let frame_type = errors::attribute(&module, c"DataFrame")?;
-        Ok(Some(Self {
-            module: module.unbind(),
+    pub(super) fn new(module: &Bound<'_, PyModule>) -> PyResult<Self> {
+        let series_type = errors::attribute(module.as_any(), c"Series")?;
+        let frame_type = errors::attribute(module.as_any(), c"DataFrame")?;
+        Ok(Self {
+            module: module.clone().into_any().unbind(),
             series: series_type.cast_into::<PyType>()?.unbind(),
             frame: frame_type.cast_into::<PyType>()?.unbind(),
-            object_new: errors::attribute(py.get_type::<PyAny>().as_any(), c"__new__")?.unbind(),
+            object_new: errors::attribute(module.py().get_type::<PyAny>().as_any(), c"__new__")?
+                .unbind(),
             dtypes: OnceLock::new(),
-        }))
+        })
     }
 
     fn dtypes(&self, py: Python<'_>, budget: &dyn Checkpoint) -> PyResult<&Dtypes> {
