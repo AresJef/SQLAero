@@ -19,6 +19,7 @@ pub(super) struct Inbound {
     expected: usize,
     expanded: usize,
     input: Buffer<u8>,
+    input_scope: Option<Arc<Scope>>,
     position: usize,
 }
 
@@ -33,6 +34,7 @@ impl Inbound {
             expected: 0,
             expanded: 0,
             input: Buffer::new(),
+            input_scope: None,
             position: 0,
         })
     }
@@ -53,7 +55,6 @@ impl Inbound {
         &mut self,
         source: &mut R,
         sequence: &mut u8,
-        scope: &Arc<Scope>,
         work: &mut usize,
     ) -> Result<Progress<()>, WireError> {
         while self.header_read < 7 {
@@ -92,7 +93,6 @@ impl Inbound {
         }
         self.expanded = 0;
         self.position = 0;
-        self.input = Buffer::tracked(scope);
         self.active = true;
         if self.expected != 0 {
             self.decoder.reset()?;
@@ -103,9 +103,22 @@ impl Inbound {
     fn fill<R: Read>(
         &mut self,
         source: &mut R,
+        scope: &Arc<Scope>,
         work: &mut usize,
     ) -> Result<Progress<()>, WireError> {
-        if self.position != self.input.len() || self.remaining == 0 {
+        if self.position != self.input.len() {
+            return Ok(Progress::Ready(()));
+        }
+        if self
+            .input_scope
+            .as_ref()
+            .is_none_or(|current| !Arc::ptr_eq(current, scope))
+        {
+            self.input = Buffer::tracked(scope);
+            self.input_scope = Some(Arc::clone(scope));
+            self.position = 0;
+        }
+        if self.remaining == 0 {
             return Ok(Progress::Ready(()));
         }
         if *work >= STEP {
@@ -164,19 +177,21 @@ impl Inbound {
         self.active = false;
         self.header_read = 0;
         self.input = Buffer::new();
+        self.input_scope = None;
         self.position = 0;
     }
 
     pub(super) fn finish_footer<R: Read>(
         &mut self,
         source: &mut R,
+        scope: &Arc<Scope>,
         work: &mut usize,
     ) -> Result<Progress<()>, WireError> {
         while self.needs_footer() {
             if *work >= STEP {
                 return Ok(Progress::Yield);
             }
-            match self.fill(source, work)? {
+            match self.fill(source, scope, work)? {
                 Progress::Ready(()) => (),
                 Progress::Pending => return Ok(Progress::Pending),
                 Progress::Yield => return Ok(Progress::Yield),
@@ -209,7 +224,7 @@ impl Inbound {
                 return Ok(Progress::Yield);
             }
             if !self.active {
-                match self.header(source, sequence, scope, work)? {
+                match self.header(source, sequence, work)? {
                     Progress::Ready(()) => (),
                     Progress::Pending => return Ok(Progress::Pending),
                     Progress::Yield => return Ok(Progress::Yield),
@@ -244,13 +259,13 @@ impl Inbound {
                 }
             }
             if self.needs_footer() {
-                match self.finish_footer(source, work)? {
+                match self.finish_footer(source, scope, work)? {
                     Progress::Ready(()) => continue,
                     Progress::Pending => return Ok(Progress::Pending),
                     Progress::Yield => return Ok(Progress::Yield),
                 }
             }
-            match self.fill(source, work)? {
+            match self.fill(source, scope, work)? {
                 Progress::Ready(()) => (),
                 Progress::Pending => return Ok(Progress::Pending),
                 Progress::Yield => return Ok(Progress::Yield),
@@ -280,4 +295,103 @@ impl Inbound {
 
 fn size(bytes: &[u8]) -> usize {
     usize::from(bytes[0]) | usize::from(bytes[1]) << 8 | usize::from(bytes[2]) << 16
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::Pool;
+    use flate2::{Compress, Compression, FlushCompress, Status};
+
+    #[test]
+    fn shared_frame_refills_under_the_next_result_scope() {
+        let first = b"first result";
+        let second = [b'x'; 4096];
+        // Put two results in the same zlib frame, with a point at which the
+        // first result is readable before the rest of that frame is loaded.
+        let mut encoded = [0; 128];
+        let mut encoder = Compress::new(Compression::fast(), true);
+        encoder
+            .compress(first, &mut encoded, FlushCompress::Sync)
+            .unwrap();
+        let prefix = encoder.total_out() as usize;
+        assert_eq!(
+            encoder
+                .compress(&second, &mut encoded[prefix..], FlushCompress::Finish)
+                .unwrap(),
+            Status::StreamEnd
+        );
+        let length = encoder.total_out() as usize;
+        assert!(length - prefix > prefix);
+        let expanded = first.len() + second.len();
+        let header = [
+            length as u8,
+            0,
+            0,
+            0,
+            expanded as u8,
+            (expanded >> 8) as u8,
+            0,
+        ];
+        let mut source = header.as_slice().chain(&encoded[..length]);
+
+        let pool = Pool::new(16 * 1024);
+        let own = size_of::<Scope>() + 2 * size_of::<usize>();
+        let first_scope = Scope::new(Arc::clone(&pool), own + prefix).unwrap();
+        let second_scope = Scope::new(pool, own + 4096).unwrap();
+        let mut inbound = Inbound::new(Algorithm::Zlib).unwrap();
+        let mut sequence = 0;
+        let mut first_output = [0; 12];
+        let mut work = STEP - header.len() - prefix;
+        assert!(matches!(
+            inbound
+                .read(
+                    &mut source,
+                    &mut sequence,
+                    &mut first_output,
+                    &first_scope,
+                    &mut work
+                )
+                .unwrap(),
+            Progress::Yield
+        ));
+        let mut work = 0;
+        assert!(matches!(
+            inbound
+                .read(
+                    &mut source,
+                    &mut sequence,
+                    &mut first_output,
+                    &first_scope,
+                    &mut work
+                )
+                .unwrap(),
+            Progress::Ready(12)
+        ));
+        assert_eq!(&first_output, first);
+        assert_eq!(first_scope.used(), own + prefix);
+
+        let mut second_output = [0; 4096];
+        assert!(matches!(
+            inbound
+                .read(
+                    &mut source,
+                    &mut sequence,
+                    &mut second_output,
+                    &second_scope,
+                    &mut work
+                )
+                .unwrap(),
+            Progress::Ready(4096)
+        ));
+        assert_eq!(second_output, second);
+        assert_eq!(first_scope.used(), own);
+        assert!(matches!(
+            inbound
+                .finish_footer(&mut source, &second_scope, &mut work)
+                .unwrap(),
+            Progress::Ready(())
+        ));
+        assert!(inbound.is_idle());
+    }
 }

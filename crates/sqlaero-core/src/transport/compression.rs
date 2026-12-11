@@ -23,6 +23,14 @@ pub struct Codec {
     outbound: Outbound,
     ready: Option<Buffer<u8>>,
     failed: bool,
+    command_write: CommandWrite,
+}
+
+enum CommandWrite {
+    New,
+    Staging(Sequence),
+    Exchanged,
+    Discarded,
 }
 
 impl Codec {
@@ -43,6 +51,7 @@ impl Codec {
             outbound: Outbound::new(algorithm, zstd_level)?,
             ready: None,
             failed: false,
+            command_write: CommandWrite::New,
         })
     }
 
@@ -85,7 +94,19 @@ impl Codec {
     pub fn start_command(&mut self) -> Result<(), WireError> {
         self.finish_response()?;
         self.sequence = 0;
+        self.outbound.start_command();
+        self.command_write = CommandWrite::New;
         Ok(())
+    }
+
+    /// Whether a local staging failure discarded the command before any
+    /// downstream write attempt and left the protocol synchronized.
+    ///
+    /// Discard the failed message writer and start a new command before
+    /// sending again. This fact does not authorize replay of a request.
+    #[must_use]
+    pub const fn discarded_unsent_command(&self) -> bool {
+        matches!(self.command_write, CommandWrite::Discarded) && !self.failed
     }
 
     /// Validate an actual command terminator without reading another frame or
@@ -126,6 +147,12 @@ impl Codec {
         if self.failed {
             return Err(WireError::Malformed("compression exchange already failed"));
         }
+        if self.discarded_unsent_command() {
+            return Err(WireError::Malformed(
+                "start a new command after discarded output",
+            ));
+        }
+        self.command_write = CommandWrite::Exchanged;
         let result = self.read_inner(message, source, ordinary, scope);
         if result.is_err() {
             self.failed = true;
@@ -174,7 +201,7 @@ impl Codec {
             }
         }
         if self.inbound.needs_footer() {
-            match self.inbound.finish_footer(source, &mut work)? {
+            match self.inbound.finish_footer(source, scope, &mut work)? {
                 Progress::Ready(()) => (),
                 Progress::Pending => return Ok(Progress::Pending),
                 Progress::Yield => return Ok(Progress::Yield),
@@ -205,8 +232,28 @@ impl Codec {
         if self.failed {
             return Err(WireError::Malformed("compression exchange already failed"));
         }
+        if self.discarded_unsent_command() {
+            return Err(WireError::Malformed(
+                "start a new command after discarded output",
+            ));
+        }
+        if matches!(self.command_write, CommandWrite::New) {
+            self.command_write = CommandWrite::Staging(*ordinary);
+        }
         let result = self.write_inner(message, bytes, target, ordinary, scope);
-        if result.is_err() {
+        if self.outbound.write_attempted() {
+            self.command_write = CommandWrite::Exchanged;
+        }
+        if matches!(result, Err(WireError::Memory(_) | WireError::Allocation(_)))
+            && let CommandWrite::Staging(initial) = self.command_write
+        {
+            // No downstream write was attempted and no input was read, so
+            // the compressed sequence has not advanced. Only local staging
+            // accepted bytes and advanced the ordinary sequence.
+            self.outbound.release();
+            *ordinary = initial;
+            self.command_write = CommandWrite::Discarded;
+        } else if result.is_err() {
             self.failed = true;
         }
         result
@@ -338,6 +385,41 @@ impl Algorithms {
     /// Default permission: only an uncompressed connection is allowed.
     pub const UNCOMPRESSED: Self = Self(4);
 
+    /// An empty accumulator for incremental parsing.
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self(0)
+    }
+
+    /// Whether no algorithm is permitted.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Combine two permission sets without priority or duplicate entries.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Parse one name with ASCII case folding and surrounding whitespace.
+    ///
+    /// # Errors
+    /// Rejects empty items, unknown names and compound elements.
+    pub fn parse_name(name: &str) -> Result<Self, &'static str> {
+        let name = name.trim_matches(|character: char| character.is_ascii_whitespace());
+        if name.eq_ignore_ascii_case("zlib") {
+            Ok(Self(1))
+        } else if name.eq_ignore_ascii_case("zstd") {
+            Ok(Self(2))
+        } else if name.eq_ignore_ascii_case("uncompressed") {
+            Ok(Self::UNCOMPRESSED)
+        } else {
+            Err("compression algorithm must be zlib, zstd or uncompressed")
+        }
+    }
+
     /// Parse one root CSV string; every empty item is an actual input error.
     ///
     /// # Errors
@@ -351,23 +433,14 @@ impl Algorithms {
     /// # Errors
     /// Rejects empty input, empty items, unknown names and compound elements.
     pub fn from_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Result<Self, &'static str> {
-        let mut bits = 0;
+        let mut algorithms = Self::empty();
         for name in names {
-            let name = name.trim_matches(|character: char| character.is_ascii_whitespace());
-            bits |= if name.eq_ignore_ascii_case("zlib") {
-                1
-            } else if name.eq_ignore_ascii_case("zstd") {
-                2
-            } else if name.eq_ignore_ascii_case("uncompressed") {
-                4
-            } else {
-                return Err("compression algorithm must be zlib, zstd or uncompressed");
-            };
+            algorithms = algorithms.union(Self::parse_name(name)?);
         }
-        if bits == 0 {
+        if algorithms.is_empty() {
             return Err("compression algorithms must not be empty");
         }
-        Ok(Self(bits))
+        Ok(algorithms)
     }
 
     /// Canonical names in stable order, independent of source ordering.
@@ -429,6 +502,9 @@ impl Options {
     /// # Errors
     /// Returns an out-of-range level; Python exact-int validation stays upstream.
     pub fn new(algorithms: Algorithms, zstd_level: u8) -> Result<Self, &'static str> {
+        if algorithms.is_empty() {
+            return Err("compression algorithms must not be empty");
+        }
         if !(1..=22).contains(&zstd_level) {
             return Err("zstd_compression_level must be in 1..=22");
         }
@@ -576,6 +652,25 @@ mod tests {
         }
         assert!(Algorithms::from_names([]).is_err());
         assert!(Algorithms::from_names(["zlib,zstd"]).is_err());
+    }
+
+    #[test]
+    fn single_algorithm_parsing_supports_incremental_union() {
+        let empty = Algorithms::empty();
+        assert!(empty.is_empty());
+        assert_eq!(empty.names().count(), 0);
+        assert!(Options::new(empty, 3).is_err());
+        let zlib = Algorithms::parse_name(" zLiB\t").unwrap();
+        let zstd = Algorithms::parse_name("ZsTD").unwrap();
+        let raw = Algorithms::parse_name("UNCOMPRESSED").unwrap();
+        assert_eq!(zlib.union(empty).union(zlib), zlib);
+        assert_eq!(
+            zstd.union(raw).union(zlib).names().collect::<Vec<_>>(),
+            ["zlib", "zstd", "uncompressed"]
+        );
+        for name in ["", " ", "brotli", "zlib,zstd", "\u{a0}zstd"] {
+            assert!(Algorithms::parse_name(name).is_err());
+        }
     }
 
     #[test]
@@ -813,22 +908,92 @@ mod tests {
     }
 
     #[test]
-    fn compression_buffers_obey_actual_shared_scope_capacity() {
-        let scope = Scope::new(Pool::new(4096), 4096).unwrap();
-        let input = vec![b'a'; 100_000];
-        let mut codec = Codec::new(Algorithm::Zlib, 3).unwrap();
-        let mut message = MessageWriter::new(input.len(), input.len()).unwrap();
-        assert!(matches!(
-            codec.write_message_step(
-                &mut message,
-                &input,
-                &mut Vec::new(),
-                &mut Sequence::default(),
-                &scope
-            ),
-            Err(WireError::Memory(_))
-        ));
-        assert!(codec.start_command().is_err());
+    fn first_compressed_frame_quota_failure_leaves_command_unsent_and_synchronized() {
+        for algorithm in [Algorithm::Zlib, Algorithm::Zstd] {
+            let scope = tight_write_scope();
+            let initial_used = scope.used();
+            let input = [b'a'; 300];
+            let mut codec = Codec::new(algorithm, 3).unwrap();
+            codec.start_command().unwrap();
+            let mut sequence = Sequence::new(17);
+            let mut message = MessageWriter::new(input.len(), input.len()).unwrap();
+            let mut target = CountingWriter::default();
+            assert!(matches!(
+                codec.write_message_step(&mut message, &input, &mut target, &mut sequence, &scope),
+                Err(WireError::Memory(_))
+            ));
+            assert!(
+                message.is_complete(),
+                "the ordinary bytes fit in plain staging"
+            );
+            assert_eq!(target.calls, 0);
+            assert_eq!(sequence.next(), 17);
+            assert_eq!(scope.used(), initial_used);
+            assert!(codec.discarded_unsent_command());
+            codec.finish_response().unwrap();
+
+            codec.start_command().unwrap();
+            sequence = Sequence::default();
+            assert!(!codec.discarded_unsent_command());
+            let next = [b'b'; 64];
+            send(&mut codec, &next, &mut target, &mut sequence, &scope);
+            assert!(target.calls > 0);
+            let read_scope = self::scope();
+            let mut input = target.bytes.as_slice();
+            let mut peer = Codec::new(algorithm, 3).unwrap();
+            assert_eq!(
+                receive(&mut peer, &mut input, &mut Sequence::default(), &read_scope)
+                    .unwrap()
+                    .as_slice(),
+                next
+            );
+            assert!(input.is_empty());
+        }
+    }
+
+    #[test]
+    fn compression_staging_failure_after_a_downstream_write_invalidates_command() {
+        for algorithm in [Algorithm::Zlib, Algorithm::Zstd] {
+            let scope = tight_write_scope();
+            let mut codec = Codec::new(algorithm, 3).unwrap();
+            codec.start_command().unwrap();
+            let mut sequence = Sequence::default();
+            let mut target = CountingWriter::default();
+            send(&mut codec, &[b'a'; 64], &mut target, &mut sequence, &scope);
+            let first_writes = target.calls;
+            assert!(first_writes > 0);
+            let input = [b'b'; 300];
+            let mut message = MessageWriter::new(input.len(), input.len()).unwrap();
+            assert!(matches!(
+                codec.write_message_step(&mut message, &input, &mut target, &mut sequence, &scope),
+                Err(WireError::Memory(_))
+            ));
+            assert_eq!(target.calls, first_writes);
+            assert!(!codec.discarded_unsent_command());
+            assert!(codec.start_command().is_err());
+        }
+    }
+
+    fn tight_write_scope() -> Arc<Scope> {
+        let capacity = size_of::<Scope>() + 2 * size_of::<usize>() + 340;
+        Scope::new(Pool::new(capacity), capacity).unwrap()
+    }
+
+    #[derive(Default)]
+    struct CountingWriter {
+        calls: usize,
+        bytes: Vec<u8>,
+    }
+
+    impl Write for CountingWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.calls += 1;
+            self.bytes.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
     }
 
     struct Intermittent {

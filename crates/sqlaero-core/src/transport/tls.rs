@@ -4,12 +4,15 @@ use pkcs8::der::{Decode, SecretDocument};
 use rustls::crypto::{CryptoProvider, aws_lc_rs};
 use rustls::sign::CertifiedKey;
 use rustls_pki_types::pem::PemObject;
-use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls_pki_types::{
+    CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer,
+};
 use std::collections::TryReserveError;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 pub mod info;
 pub mod materials;
+use materials::{PreparedCaRoots, prepare_roots};
 
 // Keep native platform trust objects in this transport boundary. The supported
 // Apple wrapper owns its certificates and implements Send + Sync upstream.
@@ -78,6 +81,34 @@ fn prepare_anchors(
     }
 }
 
+fn append_prepared_roots(
+    target: &mut PreparedRoots,
+    source: PreparedRoots,
+) -> Result<(), TryReserveError> {
+    #[cfg(not(any(target_vendor = "apple", windows)))]
+    let (target, source) = (&mut target.roots, source.roots);
+    target.try_reserve(source.len())?;
+    target.extend(source);
+    Ok(())
+}
+
+#[cfg(not(any(target_vendor = "apple", windows)))]
+fn load_system_roots(ca_mode: CaMode) -> Result<rustls::RootCertStore, ConfigError> {
+    // Partial loader errors do not discard usable roots. An empty native
+    // store cannot satisfy a system trust policy.
+    let loaded = rustls_native_certs::load_native_certs();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.roots.try_reserve_exact(loaded.certs.len())?;
+    roots.add_parsable_certificates(loaded.certs);
+    if roots.is_empty() {
+        return Err(ConfigError::SystemTrustUnavailable {
+            ca_mode,
+            cause: loaded.errors.into_iter().next(),
+        });
+    }
+    Ok(roots)
+}
+
 fn system_ca_policy(_ca_mode: CaMode) -> Result<Policy, ConfigError> {
     #[cfg(any(target_vendor = "apple", windows))]
     {
@@ -85,21 +116,8 @@ fn system_ca_policy(_ca_mode: CaMode) -> Result<Policy, ConfigError> {
     }
     #[cfg(not(any(target_vendor = "apple", windows)))]
     {
-        // This is the same native-root loader used by the existing default
-        // rustls-platform-verifier on these targets. Partial loader errors do
-        // not discard other usable roots, but an empty store is never trusted.
-        let loaded = rustls_native_certs::load_native_certs();
-        let mut roots = rustls::RootCertStore::empty();
-        roots.roots.try_reserve_exact(loaded.certs.len())?;
-        roots.add_parsable_certificates(loaded.certs);
-        if roots.is_empty() {
-            return Err(ConfigError::SystemTrustUnavailable {
-                ca_mode: _ca_mode,
-                cause: loaded.errors.into_iter().next(),
-            });
-        }
         Ok(Policy::Explicit {
-            roots,
+            roots: Arc::new(load_system_roots(_ca_mode)?),
             check_name: false,
             include_system: false,
         })
@@ -135,7 +153,8 @@ pub enum MaterialError {
 /// Return this project's single explicitly selected cryptographic provider.
 #[must_use]
 pub fn provider() -> Arc<CryptoProvider> {
-    Arc::new(aws_lc_rs::default_provider())
+    static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
+    Arc::clone(PROVIDER.get_or_init(|| Arc::new(aws_lc_rs::default_provider())))
 }
 
 /// Parse a leaf-first certificate chain or a trust-anchor PEM bundle.
@@ -233,8 +252,15 @@ pub fn private_key(
             if password.is_some() {
                 return Err(MaterialError::UnexpectedPassword);
             }
-            PrivateKeyDer::try_from(owned_bytes(document.as_bytes())?)
-                .map_err(|_| MaterialError::PrivateKey)
+            let parsed = PrivateKeyDer::try_from(document.as_bytes())
+                .map_err(|_| MaterialError::PrivateKey)?;
+            let key = || owned_bytes(document.as_bytes());
+            match parsed {
+                PrivateKeyDer::Pkcs1(_) => Ok(PrivatePkcs1KeyDer::from(key()?).into()),
+                PrivateKeyDer::Pkcs8(_) => Ok(PrivatePkcs8KeyDer::from(key()?).into()),
+                PrivateKeyDer::Sec1(_) => Ok(PrivateSec1KeyDer::from(key()?).into()),
+                _ => Err(MaterialError::PrivateKey),
+            }
         }
         _ => Err(MaterialError::PrivateKey),
     }
@@ -446,23 +472,63 @@ pub fn client_config(
     roots: Option<Vec<CertificateDer<'static>>>,
     identity: Option<Arc<CertifiedKey>>,
 ) -> Result<Option<Arc<rustls::ClientConfig>>, ConfigError> {
+    build_client_config(
+        mode,
+        minimum,
+        maximum,
+        ca_mode,
+        roots.map(|roots| move || prepare_roots(roots)),
+        identity,
+    )
+}
+
+/// Build a client configuration reusing an already validated explicit CA
+/// snapshot. System roots and trust decisions are still evaluated per policy.
+///
+/// # Errors
+/// Returns invalid-combination, system-trust or provider failures. DISABLED
+/// accepts no roots or client signing identity and returns None.
+pub fn client_config_with_prepared_roots(
+    mode: Mode,
+    minimum: Version,
+    maximum: Option<Version>,
+    ca_mode: CaMode,
+    roots: Option<PreparedCaRoots>,
+    identity: Option<Arc<CertifiedKey>>,
+) -> Result<Option<Arc<rustls::ClientConfig>>, ConfigError> {
+    build_client_config(
+        mode,
+        minimum,
+        maximum,
+        ca_mode,
+        roots.map(|roots| move || Ok(roots)),
+        identity,
+    )
+}
+
+fn build_client_config(
+    mode: Mode,
+    minimum: Version,
+    maximum: Option<Version>,
+    ca_mode: CaMode,
+    roots: Option<impl FnOnce() -> Result<PreparedCaRoots, ConfigError>>,
+    identity: Option<Arc<CertifiedKey>>,
+) -> Result<Option<Arc<rustls::ClientConfig>>, ConfigError> {
     use rustls::client::danger::ServerCertVerifier;
     let versions = protocol_versions(minimum, maximum)?;
-    if mode == Mode::Disabled {
-        if roots.is_some() || identity.is_some() {
+    let provider = provider();
+    let verifier: Arc<dyn ServerCertVerifier> = match (mode, roots) {
+        (Mode::Disabled, None) if identity.is_none() => return Ok(None),
+        (Mode::Disabled, _) => {
             return Err(ConfigError::Invalid(
                 "DISABLED conflicts with CA or client certificate material",
             ));
         }
-        return Ok(None);
-    }
-    if mode == Mode::Required && roots.is_some() {
-        return Err(ConfigError::Invalid(
-            "REQUIRED does not accept custom CA material",
-        ));
-    }
-    let provider = provider();
-    let verifier: Arc<dyn ServerCertVerifier> = match (mode, roots) {
+        (Mode::Required, Some(_)) => {
+            return Err(ConfigError::Invalid(
+                "REQUIRED does not accept custom CA material",
+            ));
+        }
         (Mode::VerifyIdentity, None) => Arc::new(rustls_platform_verifier::Verifier::new(
             Arc::clone(&provider),
         )?),
@@ -474,15 +540,10 @@ pub fn client_config(
             provider: Arc::clone(&provider),
             policy: system_ca_policy(ca_mode)?,
         }),
-        (_, Some(certificates)) => Arc::new(PolicyVerifier {
+        (Mode::VerifyIdentity | Mode::VerifyCa, Some(prepare)) => Arc::new(PolicyVerifier {
             provider: Arc::clone(&provider),
-            policy: explicit_policy(certificates, mode == Mode::VerifyIdentity, ca_mode)?,
+            policy: explicit_policy(prepare()?, mode == Mode::VerifyIdentity, ca_mode)?,
         }),
-        _ => {
-            return Err(ConfigError::Invalid(
-                "invalid TLS mode/material combination",
-            ));
-        }
     };
     let builder = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(versions)?
@@ -497,27 +558,19 @@ pub fn client_config(
 }
 
 fn explicit_policy(
-    certificates: Vec<CertificateDer<'static>>,
+    PreparedCaRoots(roots): PreparedCaRoots,
     check_name: bool,
     ca_mode: CaMode,
 ) -> Result<Policy, ConfigError> {
-    let roots = prepare_anchors(certificates)?;
     #[cfg(not(any(target_vendor = "apple", windows)))]
     let roots = if ca_mode == CaMode::Append {
-        let loaded = rustls_native_certs::load_native_certs();
-        let mut system = rustls::RootCertStore::empty();
-        system.roots.try_reserve_exact(loaded.certs.len())?;
-        system.add_parsable_certificates(loaded.certs);
-        if system.is_empty() {
-            return Err(ConfigError::SystemTrustUnavailable {
-                ca_mode,
-                cause: loaded.errors.into_iter().next(),
-            });
-        }
-        let mut roots = roots;
-        roots.roots.try_reserve(system.roots.len())?;
-        roots.extend(system.roots);
-        roots
+        let system = load_system_roots(ca_mode)?;
+        let mut merged = match Arc::try_unwrap(roots) {
+            Ok(roots) => roots,
+            Err(roots) => copy_parsed_roots(&roots)?,
+        };
+        append_prepared_roots(&mut merged, system)?;
+        Arc::new(merged)
     } else {
         roots
     };
@@ -528,11 +581,31 @@ fn explicit_policy(
     })
 }
 
+#[cfg(not(any(target_vendor = "apple", windows)))]
+fn copy_parsed_roots(roots: &PreparedRoots) -> Result<PreparedRoots, TryReserveError> {
+    // rustls takes a contiguous anchor slice. Preserve the existing single
+    // chain evaluation and anchor order while using freshly loaded system roots.
+    let mut merged = rustls::RootCertStore::empty();
+    merged.roots.try_reserve_exact(roots.roots.len())?;
+    for anchor in &roots.roots {
+        merged.roots.push(rustls_pki_types::TrustAnchor {
+            subject: owned_bytes(anchor.subject.as_ref())?.into(),
+            subject_public_key_info: owned_bytes(anchor.subject_public_key_info.as_ref())?.into(),
+            name_constraints: anchor
+                .name_constraints
+                .as_ref()
+                .map(|constraints| owned_bytes(constraints.as_ref()).map(Into::into))
+                .transpose()?,
+        });
+    }
+    Ok(merged)
+}
+
 #[derive(Debug)]
 enum Policy {
     Required,
     Explicit {
-        roots: PreparedRoots,
+        roots: Arc<PreparedRoots>,
         check_name: bool,
         include_system: bool,
     },
@@ -566,7 +639,7 @@ impl rustls::client::danger::ServerCertVerifier for PolicyVerifier {
                     end,
                     intermediates,
                     check_name.then_some(name),
-                    Some(roots),
+                    Some(roots.as_ref()),
                     *include_system,
                     ocsp,
                     now,
@@ -719,6 +792,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn corrupt_plaintext_der_is_rejected_after_pem_decoding() {
+        // DER SEQUENCE containing only a NULL. PEM and the outer DER document
+        // decode successfully, but the borrowed key format check rejects it.
+        let pem = b"-----BEGIN PRIVATE KEY-----\nMAIFAA==\n-----END PRIVATE KEY-----\n";
+        assert!(SecretDocument::from_pem(std::str::from_utf8(pem).unwrap()).is_ok());
+        assert!(matches!(
+            private_key(pem, None),
+            Err(MaterialError::PrivateKey)
+        ));
+    }
+
+    #[test]
+    fn crypto_provider_is_shared() {
+        assert!(Arc::ptr_eq(&provider(), &provider()));
+    }
+
+    #[test]
+    fn prepared_explicit_roots_are_shared_across_replace_policies() {
+        let pem = include_bytes!("../../tests/fixtures/tls-diagnostics/anchors.pem");
+        let roots = prepare_roots(ca_certificates(pem).unwrap()).unwrap();
+        for (mode, expected_name_check) in [(Mode::VerifyCa, false), (Mode::VerifyIdentity, true)] {
+            let policy =
+                explicit_policy(roots.clone(), expected_name_check, CaMode::Replace).unwrap();
+            let Policy::Explicit {
+                roots: retained,
+                check_name,
+                include_system,
+            } = policy
+            else {
+                panic!("explicit roots require an explicit trust policy");
+            };
+            assert!(Arc::ptr_eq(&retained, &roots.0));
+            assert_eq!(check_name, expected_name_check);
+            assert!(!include_system);
+            assert!(
+                client_config_with_prepared_roots(
+                    mode,
+                    Version::Tls12,
+                    None,
+                    CaMode::Replace,
+                    Some(roots.clone()),
+                    None,
+                )
+                .unwrap()
+                .is_some()
+            );
+        }
+    }
+
+    #[test]
     fn version_bounds_validate_even_when_tls_is_disabled() {
         assert!(
             client_config(
@@ -800,7 +923,7 @@ mod tests {
         let identity = PolicyVerifier {
             provider: provider(),
             policy: Policy::Explicit {
-                roots: prepare_anchors(ca.clone()).unwrap(),
+                roots: prepare_roots(ca.clone()).unwrap().0,
                 check_name: true,
                 include_system: false,
             },
@@ -837,7 +960,7 @@ mod tests {
         let ca_only = PolicyVerifier {
             provider: provider(),
             policy: Policy::Explicit {
-                roots: prepare_anchors(ca).unwrap(),
+                roots: prepare_roots(ca).unwrap().0,
                 check_name: false,
                 include_system: false,
             },
@@ -850,7 +973,7 @@ mod tests {
         let wrong_root = PolicyVerifier {
             provider: provider(),
             policy: Policy::Explicit {
-                roots: prepare_anchors(client).unwrap(),
+                roots: prepare_roots(client).unwrap().0,
                 check_name: false,
                 include_system: false,
             },
@@ -879,7 +1002,12 @@ mod tests {
         for check_name in [false, true] {
             let verifier = PolicyVerifier {
                 provider: provider(),
-                policy: explicit_policy(ca.clone(), check_name, CaMode::Append).unwrap(),
+                policy: explicit_policy(
+                    prepare_roots(ca.clone()).unwrap(),
+                    check_name,
+                    CaMode::Append,
+                )
+                .unwrap(),
             };
             assert!(
                 verifier
@@ -904,7 +1032,12 @@ mod tests {
             );
             let wrong_root = PolicyVerifier {
                 provider: provider(),
-                policy: explicit_policy(client.clone(), check_name, CaMode::Append).unwrap(),
+                policy: explicit_policy(
+                    prepare_roots(client.clone()).unwrap(),
+                    check_name,
+                    CaMode::Append,
+                )
+                .unwrap(),
             };
             assert!(
                 wrong_root

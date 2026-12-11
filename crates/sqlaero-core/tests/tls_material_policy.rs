@@ -103,6 +103,7 @@ fn directory_members_consume_the_same_complete_ca_policy() {
             .len(),
         2
     );
+    let prepared = tls::materials::prepare_directory_roots(&directory.0).unwrap();
     for label in ["PUBLIC KEY", "PRIVATE KEY", "UNRECOGNIZED TEST MATERIAL"] {
         let suffix =
             format!("-----BEGIN {label}-----\nU0VDUkVUX01BUktFUg==\n-----END {label}-----\n");
@@ -116,7 +117,23 @@ fn directory_members_consume_the_same_complete_ca_policy() {
             _ => panic!("the complete member should fail its material policy"),
         }
         assert!(!error.to_string().contains("U0VDUkVUX01BUktFUg"));
+        assert!(matches!(
+            tls::materials::prepare_directory_roots(&directory.0),
+            Err(tls::materials::DirectoryError::Material { path, .. }) if path.as_ref() == member
+        ));
     }
+    assert!(
+        tls::client_config_with_prepared_roots(
+            tls::Mode::VerifyCa,
+            tls::Version::Tls12,
+            None,
+            tls::CaMode::Replace,
+            Some(prepared),
+            None,
+        )
+        .unwrap()
+        .is_some()
+    );
 }
 
 #[test]

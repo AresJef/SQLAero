@@ -1,12 +1,17 @@
 //! Filesystem material loading for one immutable TLS configuration snapshot.
 
-use super::{ConfigError, MaterialError, ca_certificates, validate_anchors};
+use super::{
+    ConfigError, MaterialError, PreparedRoots, append_prepared_roots, ca_certificates,
+    prepare_anchors, validate_anchors,
+};
+use crate::transport::open_regular_file;
 use rustls_pki_types::CertificateDer;
 use std::borrow::Cow;
 use std::collections::TryReserveError;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::Path;
+use std::sync::Arc;
 
 /// A failed CA directory operation, preserving its exact member and root cause.
 #[derive(Debug, thiserror::Error)]
@@ -73,28 +78,49 @@ fn candidate(path: &Path) -> bool {
 /// Returns the original IO error, or InvalidInput for nonregular objects.
 pub fn regular_file(path: &Path) -> io::Result<Vec<u8>> {
     if !fs::metadata(path)?.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "material source must be a regular file",
-        ));
+        return Err(nonregular_material());
     }
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK);
-    }
-    let mut file = options.open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "opened material source is not a regular file",
-        ));
-    }
+    let (file, _) = open_regular_file(path, "opened material source is not a regular file")?;
+    read_opened_file(file)
+}
+
+fn nonregular_material() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "material source must be a regular file",
+    )
+}
+
+fn read_opened_file(mut file: File) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    Ok(bytes)
+    let mut chunk = [0; 8192];
+    loop {
+        match file.read(&mut chunk) {
+            Ok(0) => return Ok(bytes),
+            Ok(length) => {
+                bytes
+                    .try_reserve(length)
+                    .map_err(|error| io::Error::new(io::ErrorKind::OutOfMemory, error))?;
+                bytes.extend_from_slice(&chunk[..length]);
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => (),
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Immutable, backend-validated explicit CA material shared across connections.
+#[derive(Debug, Clone)]
+pub struct PreparedCaRoots(pub(super) Arc<PreparedRoots>);
+
+/// Validate and retain explicit CA material for reuse across connections.
+///
+/// # Errors
+/// Rejects empty or invalid anchors and returns native preparation failures.
+pub fn prepare_roots(
+    certificates: Vec<CertificateDer<'static>>,
+) -> Result<PreparedCaRoots, ConfigError> {
+    Ok(PreparedCaRoots(Arc::new(prepare_anchors(certificates)?)))
 }
 
 /// Validate a complete explicit CA bundle using the selected native backend.
@@ -135,6 +161,37 @@ pub fn clone_roots(
 pub fn directory_certificates(
     path: &Path,
 ) -> Result<Vec<CertificateDer<'static>>, DirectoryError<'_>> {
+    let mut result = Vec::new();
+    directory_roots(path, |chain| {
+        validate_roots(&chain)?;
+        result.try_reserve(chain.len())?;
+        result.extend(chain);
+        Ok(())
+    })?;
+    Ok(result)
+}
+
+/// Prepare an immutable CA snapshot from the same candidates and native
+/// filename order as [`directory_certificates`].
+///
+/// # Errors
+/// Returns path-specific IO, PEM or trust errors, or Empty for no candidates.
+pub fn prepare_directory_roots(path: &Path) -> Result<PreparedCaRoots, DirectoryError<'_>> {
+    #[cfg(any(target_vendor = "apple", windows))]
+    let mut roots = PreparedRoots::new();
+    #[cfg(not(any(target_vendor = "apple", windows)))]
+    let mut roots = PreparedRoots::empty();
+    directory_roots(path, |chain| {
+        append_prepared_roots(&mut roots, prepare_anchors(chain)?)?;
+        Ok(())
+    })?;
+    Ok(PreparedCaRoots(Arc::new(roots)))
+}
+
+fn directory_roots(
+    path: &Path,
+    mut append: impl FnMut(Vec<CertificateDer<'static>>) -> Result<(), ConfigError>,
+) -> Result<(), DirectoryError<'_>> {
     let mut members = Vec::new();
     for entry in fs::read_dir(path).map_err(|error| io_error(path, error))? {
         let member = entry.map_err(|error| io_error(path, error))?.path();
@@ -142,7 +199,7 @@ pub fn directory_certificates(
         members.push(member);
     }
     members.sort_unstable_by(|a, b| a.file_name().cmp(&b.file_name()));
-    let mut result = Vec::new();
+    let mut found = false;
     for member in members {
         if !candidate(&member) {
             continue;
@@ -159,7 +216,12 @@ pub fn directory_certificates(
         if metadata.is_dir() {
             continue;
         }
-        let bytes = match regular_file(&member) {
+        let bytes = match if metadata.is_file() {
+            open_regular_file(&member, "opened material source is not a regular file")
+                .and_then(|(file, _)| read_opened_file(file))
+        } else {
+            Err(nonregular_material())
+        } {
             Ok(bytes) => bytes,
             Err(source) => {
                 return Err(DirectoryError::Io {
@@ -178,7 +240,7 @@ pub fn directory_certificates(
                 });
             }
         };
-        match validate_roots(&chain) {
+        match append(chain) {
             Ok(()) => (),
             Err(ConfigError::Allocation(error)) => return Err(DirectoryError::Allocation(error)),
             Err(source) => {
@@ -188,13 +250,12 @@ pub fn directory_certificates(
                 });
             }
         }
-        result.try_reserve(chain.len())?;
-        result.extend(chain);
+        found = true;
     }
-    if result.is_empty() {
+    if !found {
         return Err(DirectoryError::Empty(Cow::Borrowed(path)));
     }
-    Ok(result)
+    Ok(())
 }
 
 #[cfg(test)]

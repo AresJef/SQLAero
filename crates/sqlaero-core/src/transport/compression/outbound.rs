@@ -19,6 +19,7 @@ pub(super) struct Outbound {
     body_sent: usize,
     encoded_body: bool,
     pending: bool,
+    write_attempted: bool,
 }
 
 impl Outbound {
@@ -32,11 +33,20 @@ impl Outbound {
             body_sent: 0,
             encoded_body: false,
             pending: false,
+            write_attempted: false,
         })
     }
 
     pub(super) fn is_idle(&self) -> bool {
         !self.pending && self.plain.is_empty()
+    }
+
+    pub(super) fn start_command(&mut self) {
+        self.write_attempted = false;
+    }
+
+    pub(super) fn write_attempted(&self) -> bool {
+        self.write_attempted
     }
 
     pub(super) fn zstd_workspace_bytes(&self) -> Option<usize> {
@@ -149,6 +159,7 @@ impl Outbound {
                 return Ok(Progress::Ready(()));
             }
             let bytes = &bytes[..bytes.len().min(STEP - *work)];
+            self.write_attempted = true;
             match target.write(bytes) {
                 Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero).into()),
                 Ok(length) => {

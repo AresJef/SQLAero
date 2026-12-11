@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::collections::TryReserveError;
 use std::fmt;
 use std::fmt::Write;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
 use x509_parser::asn1_rs::{BmpString, Tag};
 use x509_parser::nom::Parser;
 use x509_parser::oid_registry::{OID_X509_EXT_BASIC_CONSTRAINTS, OID_X509_EXT_SUBJECT_ALT_NAME};
@@ -323,9 +323,16 @@ fn names(certificate: &X509Certificate<'_>) -> Prepared<(Names, Names)> {
             return Ok((Err(error.clone()), Err(error)));
         }
     };
+    collect_names(names.general_names, format_ip)
+}
+
+fn collect_names<'a>(
+    names: impl IntoIterator<Item = GeneralName<'a>>,
+    mut format_ip: impl FnMut(IpAddr) -> Prepared<String>,
+) -> Prepared<(Names, Names)> {
     let mut dns = Ok(Vec::new());
     let mut ips = Ok(Vec::new());
-    for name in names.general_names {
+    for name in names {
         match name {
             GeneralName::DNSName(name) => {
                 if let Ok(values) = &mut dns {
@@ -334,16 +341,15 @@ fn names(certificate: &X509Certificate<'_>) -> Prepared<(Names, Names)> {
                 }
             }
             GeneralName::IPAddress(bytes) => {
-                let mut address = String::new();
-                address.try_reserve_exact(45)?;
-                // Standard IP display is bounded by 45 ASCII bytes. The
-                // reserved output never grows while Display writes it.
-                let formatted = match bytes {
-                    [a, b, c, d] => write!(&mut address, "{}", Ipv4Addr::new(*a, *b, *c, *d)),
+                let Ok(values) = &mut ips else {
+                    continue;
+                };
+                let address = match bytes {
+                    [a, b, c, d] => IpAddr::from([*a, *b, *c, *d]),
                     bytes if bytes.len() == 16 => {
                         let mut value = [0; 16];
                         value.copy_from_slice(bytes);
-                        write!(&mut address, "{}", Ipv6Addr::from(value))
+                        IpAddr::from(value)
                     }
                     _ => {
                         ips = Err(ContentError::representation(
@@ -352,12 +358,8 @@ fn names(certificate: &X509Certificate<'_>) -> Prepared<(Names, Names)> {
                         continue;
                     }
                 };
-                formatted
-                    .map_err(|_| ContentError::representation("cannot format SAN IP address"))?;
-                if let Ok(values) = &mut ips {
-                    values.try_reserve(1)?;
-                    values.push(address);
-                }
+                values.try_reserve(1)?;
+                values.push(format_ip(address)?);
             }
             GeneralName::Invalid(tag, _) if tag.0 == 2 => {
                 dns = Err(ContentError::representation(
@@ -373,6 +375,15 @@ fn names(certificate: &X509Certificate<'_>) -> Prepared<(Names, Names)> {
         }
     }
     Ok((dns, ips))
+}
+
+fn format_ip(ip: IpAddr) -> Prepared<String> {
+    let mut address = String::new();
+    // Standard IP display fits within this reservation.
+    address.try_reserve_exact(45)?;
+    write!(&mut address, "{ip}")
+        .map_err(|_| ContentError::representation("cannot format SAN IP address"))?;
+    Ok(address)
 }
 
 fn ca_flag(certificate: &X509Certificate<'_>) -> Result<bool, ContentError> {
@@ -402,6 +413,23 @@ fn ca_flag(certificate: &X509Certificate<'_>) -> Result<bool, ContentError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_san_ip_skips_later_ip_formatting_and_keeps_dns_names() {
+        let names = [
+            GeneralName::IPAddress(&[127, 0, 1]),
+            GeneralName::IPAddress(&[127, 0, 0, 1]),
+            GeneralName::IPAddress(&[0; 16]),
+            GeneralName::DNSName("localhost"),
+        ];
+        let (dns, ips) =
+            collect_names(names, |_| panic!("invalid IP field must not allocate")).unwrap();
+        assert_eq!(dns.unwrap(), ["localhost"]);
+        assert_eq!(
+            ips.unwrap_err().reason,
+            "invalid subjectAltName IP address length"
+        );
+    }
 
     #[test]
     fn oid_projection_is_exact_and_strict_without_fixed_integer_arcs() {
