@@ -2,10 +2,56 @@
 
 import errno
 import gc
+from types import FrameType
 import weakref
 
 import pytest
 from sqlaero.errors import ErrorInfo, SQLAeroError
+
+from _native_signal import NativeAlarm
+from test_streaming_state_machine import rollback_failure_peer
+
+
+@pytest.mark.parametrize('subclass', [False, True], ids=['server-error', 'native-subclass'])
+def test_native_secondary_keeps_its_details_on_a_builtin_primary(subclass: bool) -> None:
+    display_calls = 0
+
+    class Secondary(SQLAeroError):
+        def __str__(self) -> str:
+            nonlocal display_calls
+            display_calls += 1
+            raise AssertionError('overridden display must not run')
+
+    detail = 'original rollback failure'
+    secondary = Secondary(detail, code=1644, is_server_error=True)
+    primary = RuntimeError('business failure') if subclass else ValueError('business failure')
+
+    response = None if subclass else b'\xff\x6c\x06#45000' + detail.encode()
+    with rollback_failure_peer(response) as (connection, rollback_received):
+        context = connection.transaction()
+
+        def interrupt(_signum: int, frame: FrameType | None) -> None:
+            if rollback_received.is_set() and frame is not None and frame.f_code is exit_scope.__code__:
+                raise secondary
+
+        def exit_scope() -> bool:
+            return context.__exit__(type(primary), primary, None)
+
+        context.__enter__()
+        if subclass:
+            alarm = NativeAlarm(interrupt)
+            try:
+                alarm.start(0.002, 0.002, wait_ready=True)
+                assert exit_scope() is False
+            finally:
+                alarm.close()
+        else:
+            assert exit_scope() is False
+
+        assert primary.__notes__ == [
+            f"Additional failure at transaction.rollback: 'Server Error [1644]: {detail}'",
+        ]
+        assert display_calls == 0
 
 
 def test_manual_snapshot_fields_are_immutable_and_message_stays_lossless() -> None:

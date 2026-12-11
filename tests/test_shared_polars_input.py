@@ -19,6 +19,108 @@ from sqlaero.errors import OperationalError, SQLAeroErrorCode
 pl = pytest.importorskip("polars")
 
 
+def test_none_provider_entry_does_not_import_or_seed_the_identity_cache() -> None:
+    from test_shared_optional_provider_input import check_none_provider_entry
+
+    check_none_provider_entry("polars", "provider.Series([1, 2])", b"[1,2]")
+
+
+@pytest.mark.parametrize("change", ["reload", "reimport"])
+def test_native_provider_reload_keeps_series_usable(change: str) -> None:
+    from test_shared_optional_provider_input import check_native_provider_reload
+
+    check_native_provider_reload("polars", change)
+
+
+def test_initializing_numpy_does_not_interfere_with_polars() -> None:
+    from test_shared_optional_provider_input import check_provider_script
+
+    pytest.importorskip("numpy")
+    check_provider_script("""
+        from concurrent.futures import ThreadPoolExecutor
+        from importlib import abc, import_module, machinery
+        import sys
+        from threading import Event
+
+        import polars as pl
+        from sqlaero import _sqlaero, json_dumps
+
+        source = pl.Series([1, 2])
+        assert "numpy" not in sys.modules
+        published, initialize = Event(), Event()
+
+        class PauseInitialization(abc.MetaPathFinder):
+            def find_spec(self, fullname, path, target=None):
+                if fullname != "numpy":
+                    return None
+                spec = machinery.PathFinder.find_spec(fullname, path, target)
+                loader = spec.loader
+                spec.loader = self
+
+                def exec_module(module):
+                    published.set()
+                    assert initialize.wait(10), "initialization was not released"
+                    loader.exec_module(module)
+
+                self.exec_module = exec_module
+                return spec
+
+            def create_module(self, spec):
+                return None
+
+        finder = PauseInitialization()
+        sys.meta_path.insert(0, finder)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            loader = pool.submit(import_module, "numpy")
+            try:
+                assert published.wait(10)
+                numpy = sys.modules["numpy"]
+                assert numpy.__spec__._initializing and "int8" not in vars(numpy)
+                result = pool.submit(json_dumps, source)
+                assert result.result(5) == b"[1,2]"
+                assert _sqlaero._encode_value(source).to_bytes() == b"(1,2)"
+            finally:
+                initialize.set()
+            numpy = loader.result(10)
+        sys.meta_path.remove(finder)
+        assert json_dumps(numpy.array([3, 4])) == b"[3,4]"
+        assert _sqlaero._encode_value(numpy.array([3, 4])).to_bytes() == b"(3,4)"
+    """)
+
+
+
+def test_cold_provider_export_change_during_catalog_preparation_is_rechecked() -> None:
+    from test_shared_optional_provider_input import check_provider_script
+
+    check_provider_script("""
+        import polars as pl
+        from sqlaero import _sqlaero, json_dumps
+
+        source = pl.Series([7, 8])
+        actual_series, actual_frame = pl.Series, pl.DataFrame
+        guesses = []
+
+        def get_export(name):
+            if name != "DataFrame":
+                raise AttributeError(name)
+            guesses.append(pl.Series)
+            pl.Series = actual_series
+            pl.DataFrame = actual_frame
+            return actual_frame
+
+        class Alternate:
+            pass
+
+        pl.Series = Alternate
+        del pl.DataFrame
+        pl.__getattr__ = get_export
+        assert json_dumps(source) == b"[7,8]"
+        assert guesses == [Alternate]
+        assert _sqlaero._encode_value(source).to_bytes() == b"(7,8)"
+    """)
+
+
+
 @pytest.mark.parametrize(("source","sql","document"),[
     (pl.Series("id",[7,8]),("7","8"),b"[7,8]"),
     (pl.Series("different name",[7,8]),("7","8"),b"[7,8]"),

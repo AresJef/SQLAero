@@ -301,6 +301,7 @@ def test_json_checks_signals_inside_whitespace_before_an_object_colon() -> None:
         (b" \t\r\n" * 16384 + b'"\xc3\xa9', "EOF while parsing a string at line 16385 column 3"),
         (b'["\xc3\xa9"]' + b" " * 65536 + b">", "trailing characters at line 1 column 65543"),
     ],
+    ids=["empty", "whitespace-only", "trailing-token", "trailing-comma", "open-string", "long-trailing-space"],
 )
 def test_root_whitespace_preserves_jiter_error_coordinates(document: bytes, message: str) -> None:
     with pytest.raises(ValueError) as caught:

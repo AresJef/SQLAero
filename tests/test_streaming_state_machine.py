@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, tzinfo
 import gc
 import socket
+from threading import Event
 from typing import Literal, cast
 import weakref
 
@@ -112,6 +113,23 @@ def _connection(
             future.result(timeout=6)
 
 
+@contextmanager
+def rollback_failure_peer(response: bytes | None) -> Generator[tuple[Connection, Event]]:
+    rollback_received = Event()
+
+    def script(peer: socket.socket) -> None:
+        assert _request(peer) == b'\x03START TRANSACTION'
+        _send(peer, [_ok(_IN_TRANSACTION)])
+        assert _request(peer) == b'\x03ROLLBACK AND NO CHAIN NO RELEASE'
+        rollback_received.set()
+        if response is not None:
+            _send(peer, [response])
+        assert peer.recv(1) == b''
+
+    with _connection(script) as connection:
+        yield connection, rollback_received
+
+
 @pytest.mark.parametrize('pause_first', [False, True])
 def test_large_scroll_keeps_only_the_unread_suffix(pause_first: bool) -> None:
     def script(peer: socket.socket) -> None:
@@ -157,7 +175,8 @@ def test_unfinished_scroll_rejects_a_single_oversized_row() -> None:
         assert connection.closed and not connection.ping()
 
 
-def test_transaction_drain_failure_describes_the_unattempted_rollback() -> None:
+@pytest.mark.parametrize('business_failure', [False, True], ids=['normal-exit', 'business-error'])
+def test_transaction_drain_failure_describes_the_unattempted_control(business_failure: bool) -> None:
     def script(peer: socket.socket) -> None:
         assert _request(peer) == b'\x03START TRANSACTION'
         _send(peer, [_ok(_IN_TRANSACTION)])
@@ -170,11 +189,18 @@ def test_transaction_drain_failure_describes_the_unattempted_rollback() -> None:
         context = connection.transaction(streaming=True)
         cursor = context.__enter__()
         cursor.execute('SELECT value')
-        with pytest.raises(OperationalError) as caught:
-            context.__exit__(None, None, None)
-        notes = '\n'.join(caught.value.__notes__)
-        assert 'ROLLBACK was not attempted' in notes
-        assert 'COMMIT was not attempted' not in notes
+        if business_failure:
+            primary = RuntimeError('business failure')
+            assert context.__exit__(RuntimeError, primary, None) is False
+            attempted, other = 'ROLLBACK', 'COMMIT'
+        else:
+            with pytest.raises(OperationalError) as caught:
+                context.__exit__(None, None, None)
+            primary = caught.value
+            attempted, other = 'COMMIT', 'ROLLBACK'
+        notes = '\n'.join(primary.__notes__)
+        assert f'{attempted} was not attempted' in notes
+        assert f'{other} was not attempted' not in notes
         assert connection.closed and cursor.closed
 
 

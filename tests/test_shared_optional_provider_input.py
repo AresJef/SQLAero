@@ -16,7 +16,6 @@ from _native_signal import private_console_options
         ("enum", "provider.Enum('Token', {'FIVE': 5}).FIVE", b"5"),
         ("uuid", "provider.UUID(int=0)", b'"00000000-0000-0000-0000-000000000000"'),
         ("numpy", "provider.array([1, 2], dtype='i2')", b"[1,2]"),
-        ("polars", "provider.Series([1, 2])", b"[1,2]"),
     ],
 )
 def test_none_provider_entry_does_not_import_or_seed_the_identity_cache(
@@ -24,6 +23,10 @@ def test_none_provider_entry_does_not_import_or_seed_the_identity_cache(
 ) -> None:
     if importlib.util.find_spec(provider) is None:
         pytest.skip(f"{provider} is unavailable")
+    check_none_provider_entry(provider, case, expected)
+
+
+def check_none_provider_entry(provider: str, case: str, expected: bytes) -> None:
     script = textwrap.dedent("""
         import builtins
         import importlib
@@ -97,7 +100,7 @@ def test_none_provider_entry_does_not_import_or_seed_the_identity_cache(
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def _check_provider_script(script: str, *args: str) -> None:
+def check_provider_script(script: str, *args: str) -> None:
     result = subprocess.run(
         [sys.executable, "-I", "-B", "-c", textwrap.dedent(script), *args],
         capture_output=True, text=True, timeout=30, **private_console_options(),
@@ -107,7 +110,7 @@ def _check_provider_script(script: str, *args: str) -> None:
 
 def test_mask_survives_before_import_publishes_the_numpy_parent_binding() -> None:
     pytest.importorskip("numpy")
-    _check_provider_script("""
+    check_provider_script("""
         import builtins
         from concurrent.futures import ThreadPoolExecutor
         from importlib import abc, import_module, machinery
@@ -175,65 +178,10 @@ def test_mask_survives_before_import_publishes_the_numpy_parent_binding() -> Non
     """)
 
 
-def test_initializing_numpy_does_not_interfere_with_polars() -> None:
-    pytest.importorskip("numpy")
-    pytest.importorskip("polars")
-    _check_provider_script("""
-        from concurrent.futures import ThreadPoolExecutor
-        from importlib import abc, import_module, machinery
-        import sys
-        from threading import Event
-
-        import polars as pl
-        from sqlaero import _sqlaero, json_dumps
-
-        source = pl.Series([1, 2])
-        assert "numpy" not in sys.modules
-        published, initialize = Event(), Event()
-
-        class PauseInitialization(abc.MetaPathFinder):
-            def find_spec(self, fullname, path, target=None):
-                if fullname != "numpy":
-                    return None
-                spec = machinery.PathFinder.find_spec(fullname, path, target)
-                loader = spec.loader
-                spec.loader = self
-
-                def exec_module(module):
-                    published.set()
-                    assert initialize.wait(10), "initialization was not released"
-                    loader.exec_module(module)
-
-                self.exec_module = exec_module
-                return spec
-
-            def create_module(self, spec):
-                return None
-
-        finder = PauseInitialization()
-        sys.meta_path.insert(0, finder)
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            loader = pool.submit(import_module, "numpy")
-            try:
-                assert published.wait(10)
-                numpy = sys.modules["numpy"]
-                assert numpy.__spec__._initializing and "int8" not in vars(numpy)
-                result = pool.submit(json_dumps, source)
-                assert result.result(5) == b"[1,2]"
-                assert _sqlaero._encode_value(source).to_bytes() == b"(1,2)"
-            finally:
-                initialize.set()
-            numpy = loader.result(10)
-        sys.meta_path.remove(finder)
-        assert json_dumps(numpy.array([3, 4])) == b"[3,4]"
-        assert _sqlaero._encode_value(numpy.array([3, 4])).to_bytes() == b"(3,4)"
-    """)
-
-
 @pytest.mark.parametrize("name", ["uuid", "enum"])
 @pytest.mark.parametrize("change", ["reload", "reimport"])
 def test_provider_reloads_keep_current_and_existing_objects_usable(name: str, change: str) -> None:
-    _check_provider_script("""
+    check_provider_script("""
         import builtins
         import importlib
         import sys
@@ -285,13 +233,13 @@ def test_provider_reloads_keep_current_and_existing_objects_usable(name: str, ch
     """, name, change)
 
 
-@pytest.mark.parametrize(("name", "change"), [
-    ("numpy", "reload"), ("polars", "reload"), ("polars", "reimport"),
-])
-def test_native_provider_reload_keeps_arrays_and_series_usable(name: str, change: str) -> None:
-    if importlib.util.find_spec(name) is None:
-        pytest.skip(f"{name} is unavailable")
-    _check_provider_script("""
+def test_native_provider_reload_keeps_arrays_usable() -> None:
+    pytest.importorskip("numpy")
+    check_native_provider_reload("numpy", "reload")
+
+
+def check_native_provider_reload(name: str, change: str) -> None:
+    check_provider_script("""
         import importlib
         import sys
         import warnings
@@ -323,10 +271,9 @@ def test_native_provider_reload_keeps_arrays_and_series_usable(name: str, change
     """, name, change)
 
 
-
 def test_numpy_ready_module_replacement_refreshes_the_array_catalog() -> None:
     pytest.importorskip("numpy")
-    _check_provider_script("""
+    check_provider_script("""
         import sys
         from types import ModuleType
 
@@ -358,7 +305,7 @@ def test_numpy_ready_module_replacement_refreshes_the_array_catalog() -> None:
 
 
 def test_cold_provider_replacement_during_export_lookup_is_not_published() -> None:
-    _check_provider_script("""
+    check_provider_script("""
         import importlib
         import sys
         from types import ModuleType
@@ -386,34 +333,4 @@ def test_cold_provider_replacement_during_export_lookup_is_not_published() -> No
         assert json_dumps(source) == b'"' + expected + b'"'
         assert reads == ["UUID"]
         assert _sqlaero._encode_value(source).to_bytes() == b"'" + expected + b"'"
-    """)
-
-
-def test_cold_provider_export_change_during_catalog_preparation_is_rechecked() -> None:
-    pytest.importorskip("polars")
-    _check_provider_script("""
-        import polars as pl
-        from sqlaero import _sqlaero, json_dumps
-
-        source = pl.Series([7, 8])
-        actual_series, actual_frame = pl.Series, pl.DataFrame
-        guesses = []
-
-        def get_export(name):
-            if name != "DataFrame":
-                raise AttributeError(name)
-            guesses.append(pl.Series)
-            pl.Series = actual_series
-            pl.DataFrame = actual_frame
-            return actual_frame
-
-        class Alternate:
-            pass
-
-        pl.Series = Alternate
-        del pl.DataFrame
-        pl.__getattr__ = get_export
-        assert json_dumps(source) == b"[7,8]"
-        assert guesses == [Alternate]
-        assert _sqlaero._encode_value(source).to_bytes() == b"(7,8)"
     """)

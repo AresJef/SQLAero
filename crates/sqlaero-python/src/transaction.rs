@@ -308,7 +308,7 @@ impl Transaction {
         let mut primary = business.as_ref().map(|error| error.clone_ref(py));
         let mut commit_confirmed = false;
         let mut acquired = false;
-        let mut action = if business.is_some() {
+        let action = if business.is_some() {
             "ROLLBACK"
         } else {
             "COMMIT"
@@ -325,9 +325,6 @@ impl Transaction {
                 } else {
                     primary = Some(errors::at(py, error, "transaction.drain"));
                 }
-            }
-            if primary.is_some() {
-                action = "ROLLBACK";
             }
             let mut lease = connection.acquire(py, &mut budget)?;
             acquired = true;

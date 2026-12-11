@@ -633,15 +633,14 @@ impl SQLAeroError {
         };
         let prefix = PyString::from_bytes(py, prefix.as_bytes())?;
         // SAFETY: both attached operands are owned exact Unicode values. The
-        // concatenation returns a new reference or the actual allocation error.
-        unsafe {
+        // concatenation returns exact Unicode or NULL with the actual error.
+        Ok(unsafe {
             Bound::<PyAny>::from_owned_ptr_or_err(
                 py,
                 pyo3::ffi::PyUnicode_Concat(prefix.as_ptr(), body.as_ptr()),
             )?
-        }
-        .cast_into()
-        .map_err(Into::into)
+            .cast_into_unchecked()
+        })
     }
 }
 
@@ -1606,11 +1605,14 @@ fn additional_note(
     captured: Option<&Py<ErrorInfo>>,
     stage: &str,
 ) {
-    // For ordinary primaries only inspect the secondary's intrinsic arguments.
-    // A user display method could perform arbitrary work to produce the note.
+    // Without a snapshot, use native display or intrinsic arguments so a
+    // user-defined display method cannot run while producing the note.
     let summary = || -> PyResult<Option<String>> {
         if let Some(info) = captured {
             return saved_summary(info.borrow(py).display.bind(py).as_any());
+        }
+        if let Ok(error) = secondary.value(py).extract::<PyRef<'_, SQLAeroError>>() {
+            return saved_summary(error.__str__(py)?.as_any());
         }
         let args = saved_intrinsic(
             secondary.value(py).as_any(),
