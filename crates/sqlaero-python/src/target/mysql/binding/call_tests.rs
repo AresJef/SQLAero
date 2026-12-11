@@ -1,7 +1,7 @@
 //! Expected CALL bytes come from the approved contract, not from the planner.
 
 use super::*;
-use pyo3::types::PyList;
+use pyo3::types::{PyDict, PyList, PyModule, PyTuple};
 use sqlaero_core::charset::{codec::Codec, resolve};
 use sqlaero_core::transport::deadline::{IoBudget, TimeoutKind};
 
@@ -38,6 +38,70 @@ fn call<'py>(
         false,
         &budget(),
     )
+}
+
+#[test]
+fn omitted_empty_and_explicit_null_use_distinct_call_positions() {
+    Python::initialize();
+    Python::attach(|py| {
+        let scope = PyDict::new(py);
+        scope
+            .set_item("np", PyModule::import(py, "numpy").unwrap())
+            .unwrap();
+        let tuple = PyTuple::empty(py).into_any();
+        let vector = py
+            .eval(c"np.array([],dtype='i8')", Some(&scope), None)
+            .unwrap();
+        let table = py
+            .eval(c"np.empty((0,2),dtype='i8')", Some(&scope), None)
+            .unwrap();
+        let record = py
+            .eval(c"np.array((),dtype=[])[()]", Some(&scope), None)
+            .unwrap();
+        let no_parameters = [23, 0, 0, 0, 0, 0, 1, 0, 0, 0];
+        for (label, args) in [
+            ("omitted", None),
+            ("empty tuple", Some(&tuple)),
+            ("empty NumPy vector", Some(&vector)),
+            ("zero-row NumPy table", Some(&table)),
+            ("zero-field NumPy record", Some(&record)),
+        ] {
+            let text = call(py, args, None, PlanMode::Text, 4096).unwrap();
+            assert_eq!(text.call.bytes, b"\x03CALL `adjust`()", "{label}");
+            let native = call(py, args, None, PlanMode::PreparedNative, 4096).unwrap();
+            let template = native.call.prepared.as_ref().unwrap();
+            assert_eq!(
+                template.request.as_slice(),
+                b"\x16CALL `adjust`()",
+                "{label}"
+            );
+            assert_eq!(template.parameters, 0, "{label}");
+            assert_eq!(native.call.bytes, no_parameters, "{label}");
+            for plan in [text, native] {
+                assert!(
+                    plan.directions.is_empty() && plan.output_positions.is_empty(),
+                    "{label}"
+                );
+                assert!(
+                    plan.initialize.is_none() && plan.select.is_none() && plan.cleanup.is_none(),
+                    "{label}"
+                );
+            }
+        }
+
+        let none = py.None().into_bound(py);
+        let args = Some(&none);
+        let text = call(py, args, None, PlanMode::Text, 4096).unwrap();
+        assert_eq!(text.call.bytes, b"\x03CALL `adjust`(NULL)");
+        assert_eq!(text.directions, [Direction::In]);
+        let native = call(py, args, None, PlanMode::PreparedNative, 4096).unwrap();
+        let template = native.call.prepared.as_ref().unwrap();
+        assert_eq!(template.request.as_slice(), b"\x16CALL `adjust`(?)");
+        assert_eq!(template.parameters, 1);
+        assert_eq!(native.directions, [Direction::In]);
+        assert_eq!(&native.call.bytes[..10], &no_parameters);
+        assert_eq!(&native.call.bytes[10..], &[1, 1, 6, 0]);
+    });
 }
 
 #[test]
