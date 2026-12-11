@@ -16,7 +16,7 @@ fn output_types_from_owner(owner: &Bound<'_, PyAny>) -> PyResult<Py<types::Outpu
 #[pyfunction]
 pub(crate) fn _parse_size(py: Python<'_>, value: &str) -> PyResult<usize> {
     sqlaero_core::config::size::parse_size(value)
-        .map_err(|error| crate::errors::builtin_message::<PyValueError>(py, error.to_string()))
+        .map_err(|error| errors::builtin_format::<PyValueError>(py, format_args!("{error}")))
 }
 
 /// Exercise the single-pass output decoder before result-set integration.
@@ -42,7 +42,7 @@ pub(crate) fn _encode_scalar<'py>(
     let types = owner.extract::<PyRef<'_, input::ScalarTypes>>()?;
     let mut request = Vec::new();
     let encoding = sqlaero_core::charset::resolve(charset, None)
-        .map_err(|error| crate::errors::builtin_message::<PyValueError>(py, error.to_string()))?;
+        .map_err(|error| errors::builtin_format::<PyValueError>(py, format_args!("{error}")))?;
     let context = sqlaero_core::bind::Context {
         codec: sqlaero_core::charset::codec::Codec::new(encoding.charset),
         no_backslash_escapes: no_backslash,
@@ -142,7 +142,7 @@ pub(crate) fn _prepare_encoder(
         .cast_into::<input::ScalarTypes>()?
         .unbind();
     let encoding = sqlaero_core::charset::resolve(None, None)
-        .map_err(|error| crate::errors::builtin_message::<PyValueError>(py, error.to_string()))?;
+        .map_err(|error| errors::builtin_format::<PyValueError>(py, format_args!("{error}")))?;
     let context = sqlaero_core::bind::Context {
         codec: sqlaero_core::charset::codec::Codec::new(encoding.charset),
         no_backslash_escapes: no_backslash,
@@ -167,7 +167,7 @@ pub(crate) fn _decode_text<'py>(
     let py = data.py();
     let codec = Codec::new(
         resolve(Some(charset), None)
-            .map_err(|error| crate::errors::builtin_message::<PyValueError>(py, error.to_string()))?
+            .map_err(|error| errors::builtin_format::<PyValueError>(py, format_args!("{error}")))?
             .charset,
     );
     match codec.decode(data.as_bytes()) {
@@ -185,10 +185,10 @@ pub(crate) fn _decode_text<'py>(
             }
         }
         Err(CodecError::Wire(error)) => Err(errors::wire(py, error)),
-        Err(error) => Err(errors::client(
+        Err(error) => Err(errors::client_format(
             py,
             sqlaero_core::error::ClientErrorCode::UnsupportedCharset,
-            error.to_string(),
+            format_args!("{error}"),
         )),
     }
 }
@@ -234,7 +234,7 @@ pub(crate) fn _bind_sql<'py>(
         codec: Codec::new(
             resolve(charset, None)
                 .map_err(|error| {
-                    crate::errors::builtin_message::<PyValueError>(py, error.to_string())
+                    errors::builtin_format::<PyValueError>(py, format_args!("{error}"))
                 })?
                 .charset,
         ),
@@ -330,7 +330,7 @@ pub(crate) fn _decode_binary_field<'py>(
     use sqlaero_core::{
         error::ClientErrorCode,
         protocol::CapabilityFlags,
-        result::decode::{self, Plan},
+        result::decode::Options,
         result::text::{Receiver, Response},
         session::query::QueryError,
     };
@@ -359,16 +359,14 @@ pub(crate) fn _decode_binary_field<'py>(
             "private binary metadata fixture did not produce a column",
         ));
     };
-    let native = sqlaero_core::protocol::binary::value(&rows.columns[0], data.as_bytes())
+    let column = &rows.columns[0];
+    let native = sqlaero_core::protocol::binary::value(column, data.as_bytes())
         .map_err(|error| errors::wire(py, error))?;
     let owner = errors::attribute(module.as_any(), c"_scalar_types")?;
     let types = output_types_from_owner(&owner)?;
-    let plan = Plan::new(
-        type_code,
-        flags,
-        collation_id,
-        length,
-        decode::Options {
+    let plan = reader::column_plan(
+        column,
+        Options {
             decode_json,
             decode_set,
             decode_bit,
@@ -377,8 +375,7 @@ pub(crate) fn _decode_binary_field<'py>(
             decode_text_strict,
             decode_date_strict,
         },
-    )
-    .with_decimals(decimals);
+    );
     output::value(py, native, plan, types.get(), None)
 }
 
@@ -463,7 +460,7 @@ pub(crate) fn _rows_from_packets(
     let py = module.py();
     let capabilities = CapabilityFlags::CLIENT_PROTOCOL_41 | CapabilityFlags::CLIENT_DEPRECATE_EOF;
     let mut collector = Receiver::isolated(capabilities, 256 * 1024 * 1024)
-        .map_err(|error| crate::errors::builtin_message::<PyValueError>(py, error.to_string()))?;
+        .map_err(|error| errors::builtin_format::<PyValueError>(py, format_args!("{error}")))?;
     let mut complete = None;
     for index in 0..packets.len() {
         if complete.is_some() {
@@ -473,9 +470,9 @@ pub(crate) fn _rows_from_packets(
             ));
         }
         let packet = packets.get_item(index)?.cast_into::<PyBytes>()?;
-        complete = collector.push(packet.as_bytes()).map_err(|error| {
-            crate::errors::builtin_message::<PyValueError>(py, error.to_string())
-        })?;
+        complete = collector
+            .push(packet.as_bytes())
+            .map_err(|error| errors::builtin_format::<PyValueError>(py, format_args!("{error}")))?;
         py.check_signals()?;
     }
     let response = complete.ok_or_else(|| {

@@ -3,7 +3,6 @@
 use crate::{errors, output, reader, types::OutputTypes};
 use pyo3::class::{PyTraverseError, PyVisit};
 use pyo3::prelude::*;
-use sqlaero_core::charset::output::OutputCodec;
 use sqlaero_core::error::ClientErrorCode;
 use sqlaero_core::memory::{Buffer, Reservation};
 use sqlaero_core::result::{
@@ -45,7 +44,6 @@ impl Snapshot {
         rows: Arc<RowBatch>,
         indices: Buffer<usize>,
         options: Options,
-        _codec: OutputCodec,
         types: Py<OutputTypes>,
     ) -> PyResult<Self> {
         if rows.row_count != 1
@@ -221,15 +219,7 @@ mod tests {
         for position in positions {
             indices.push(*position).unwrap();
         }
-        Snapshot::new(
-            py,
-            rows,
-            indices,
-            options,
-            OutputCodec::for_collation(255),
-            types(py),
-        )
-        .unwrap()
+        Snapshot::new(py, rows, indices, options, types(py)).unwrap()
     }
 
     #[test]
@@ -398,7 +388,6 @@ mod tests {
                         Arc::clone(&native),
                         indices,
                         Options::default(),
-                        OutputCodec::for_collation(255),
                         types(py)
                     )
                     .is_err()
@@ -424,7 +413,6 @@ mod tests {
                 Arc::clone(&native),
                 indices,
                 Options::default(),
-                OutputCodec::for_collation(255),
                 types(py),
             );
             let Err(error) = result else {
@@ -552,15 +540,8 @@ mod tests {
             let native = rows(RowEncoding::Text, &[(246, 63)], &[b"\x0512.50"]);
             let mut indices = Buffer::tracked(native.scope());
             indices.push(2).unwrap();
-            let snapshot = Snapshot::new(
-                py,
-                native,
-                indices,
-                Options::default(),
-                OutputCodec::for_collation(255),
-                captured_types,
-            )
-            .unwrap();
+            let snapshot =
+                Snapshot::new(py, native, indices, Options::default(), captured_types).unwrap();
             let originals = context.get_item("originals").unwrap().unwrap();
             for index in 0..2 {
                 let error = snapshot.get(py).unwrap_err();
