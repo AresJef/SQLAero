@@ -1,6 +1,6 @@
 # SQLAero 共享转码与 Escape 核心开发规范
 
-创建于 2026-11-14，最近维护于 2026-12-10（Asia/Shanghai）。本文是**本板块的核心开发规范与扩展契约**。源码、安装包与运行验收状态见项目台账和对应产物的报告。
+创建于 2026-11-14，最近维护于 2026-12-11（Asia/Shanghai）。本文是**本板块的核心开发规范与扩展契约**。源码、安装包与运行验收状态见项目台账和对应产物的报告。
 
 <a id="paired-specs"></a>
 ## 1. 本文件与全类型表必须成对使用
@@ -12,7 +12,7 @@
 | **本文：核心开发规范** | 说明架构、职责、读取／写出契约、统一性、安全、性能与扩展方法；归纳当前已确认的共同规则 | 判断一个实现是否遵守本板块的核心设计，以及新增能力应该修改哪一层 |
 | **[MySQL与JSON全类型输出对照表](共享转码MySQL与JSON全类型输出对照表-20261113.md)** | 保留每个具体输入类型的准入、真实子类、普通／特殊值、结构、错误和可复现验收示例 | 判断某个输入在 MySQL 与 JSON 下究竟应该输出什么，不能以本文的概括代替逐类型边界 |
 
-详细决定和批准修订仍追溯到[共享转码核心与JSON输入讨论稿](共享转码核心与JSON输入讨论稿-20261111.md)。本文提炼最终有效内容，不复制讨论过程和退出选项。整理时对照表包含 **114 个目录条目、985 条类型示例**；数字用于核对本次文档身份，不是永久限制，未来增补必须按真实内容更新。
+架构与共同规则沿用已批准的共享转码与 JSON 输入定稿，逐类型决定见配套的全类型表。整理时对照表包含 **114 个目录条目、985 条类型示例**；数字用于核对本次文档身份，不是永久限制，未来增补必须按真实内容更新。
 
 **共同权威规则：** 用户最新明确决定优先；随后核对最终讨论稿、已批准修订和有效项目契约。本文与对照表是相互补充的规格，不能机械规定“某份文件永远压过另一份”。发现冲突时追查决定来源，不能用现有代码、旧测试或历史“已通过”反向修改要求。新增真正的行为选择须先确认；能由既定规则明确推导的纠错直接原位同步。
 
@@ -69,9 +69,14 @@ flowchart TD
 
 **当前物理模块落位与硬边界（三板块单向依赖）**
 
-- **左翼只读工具箱**位于 `crates/sqlaero-python/src/input/`，负责标量读取、宽整数的栈上导出（`long_export.c`、`integer.rs`）、Unicode／文本单窗读取（`unicode.rs`）、日期时间、字典视图（`dict.rs`）、序列读取（`sequence.rs`）和供换包时重读的当前行值保留（`rollover.rs`）。NumPy、Pandas、Arrow、Polars 通过共同的 `ProviderSink` 交付适用的同构块（`ChunkRef`）及来源提供的字典文本引用（`TextReference`）。输入层严禁反向依赖 `target::` 或 `crate::binding`，严禁增加针对单个 CPython 小版本的 `#[cfg(Py_3_1x)]` 或 `PY_VERSION_HEX` 补丁。
-- **中枢格式无关转码核心**位于 `crates/sqlaero-transcode/`，提供 `ScalarRef`、`ChunkRef`、`Validity`、`DecimalDigits` 及 `Consumer` 事件契约，以及 `scan_mysql_text`、`scan_json_text` 的便携 `u64` SWAR 扫描、`StackBuf` 栈缓冲和共享数字／日期原语。输入层与写端均可使用这些契约和原语，核心零 Python／PyO3 依赖，也不反向依赖输入层或写端。
-- **右翼独立写端**分置于 `crates/sqlaero-python/src/target/mysql/` 和 `crates/sqlaero-python/src/target/json/`，分别落实 MySQL text／prepared 与 JSON 的准入、缓冲写入、适用同构块直写及各自的字典文本缓存。原生写出配合 `crates/sqlaero-core/src/` 下的 `bind/`、`charset/`、`json.rs`／`json/` 和 `protocol/`。连接字符集和 `NO_BACKSLASH_ESCAPES` 仅由 MySQL 写端使用，写端各自持有目标策略和缓存。`JSON(...)` 经显式接合取得原生 UTF-8 文本，再交给 MySQL 参数编码。
+- **顶层共享基础设施**位于 `crates/sqlaero-python/src/`，包括执行与回调控制 `control.rs`、Python 通用操作 `py_util.rs`、共享类型 `types.rs` 和集中构造内部状态错误（`internal_state`）的 `errors.rs`。结果与输出层的 `output.rs`、`reader.rs`／`reader/`、`call_output.rs`、`metadata.rs` 和 `errors/diagnostics.rs` 零依赖 `input/`。
+- **左翼只读工具箱**位于 `crates/sqlaero-python/src/input/`，通过 `cpython_shim.c` 和 `integer.rs`、`unicode.rs`、`temporal.rs`、`decimal.rs`、`dict.rs`、`sequence.rs` 读取 Python 值。通用来源、标量和记录读取由 `scalar_source.rs`、`primitive.rs`、`record.rs` 等承接。`numpy/`、`pandas/`、`arrow/`、`polars/` 的适配器通过 `cell.rs` 的 `ProviderSink` 与 `NativeError` 交付数据与错误，包括适用的 `ChunkRef` 和 `TextReference`。换包时的当前行保留已迁到 MySQL 写端的 `rollover.rs`。输入层零 `sqlaero_core`、零 `target::`、零 `crate::output`、零 `RefCell`、零目标包装器，零单小版本 `#[cfg(Py_3_1x)]`／`PY_VERSION_HEX`，`PyDict_Next` 只允许出现在 C shim 中。
+- **中枢格式无关转码核心**位于 `crates/sqlaero-transcode/`，提供 `ScalarRef`、`ChunkRef`、`Validity`、`DecimalDigits`、`Consumer`、`StackBuf`、`scan.rs` 的通用便携 `u64` SWAR 扫描原语，以及共享数字和日期原语。中枢零 Python／PyO3 依赖、零 MySQL／JSON 规则或目标专用投影。`scan_mysql_text` 和 `scan_json_text` 已分别迁回 `sqlaero-core` 的 `charset/codec.rs` 与 `json.rs`。
+- **右翼 MySQL 写端**以 `crates/sqlaero-python/src/target/mysql.rs` 为入口，按 `mysql/` 下的 `binding.rs`、`rollover.rs`、`command.rs`、`text.rs`、`json.rs`、`column.rs`、`sql_func/`、`sql_intv.rs`、`sql_type.rs`、`custom_escape.rs`、`scalar.rs`、`sink.rs`、`cell.rs`、`probe.rs` 等模块处理 MySQL text／prepared 准入、编码与换包。连接字符集与 `NO_BACKSLASH_ESCAPES` 属于 MySQL 写端。
+- **右翼 JSON 写端**以 `crates/sqlaero-python/src/target/json.rs` 为入口，与 `json/` 下的 `keys.rs`、`output.rs`、`source.rs` 和 `wrapper.rs` 共同负责 JSON 准入、键处理及 UTF-8 写出，零 MySQL 依赖。两个写端各自持有目标策略及缓存，均零 `unsafe`、零 `pyo3::ffi`、零 `Py_GIL_DISABLED`、零 `with_critical_section`。`JSON(...)` 显式取得原生 UTF-8 文本，再交给 MySQL 参数编码。
+- **纯 Rust 写出支撑**位于 `crates/sqlaero-core/src/`。`json.rs`／`json/` 零 `crate::` 引用，`charset/` 零 `crate::bind` 依赖。
+
+[架构纯洁门禁](../tests/test_architecture_purity.py)守卫中枢、左翼、结果与输出层、JSON 写端、MySQL 写端和纯 Rust 写出支撑六条边界，并检查文档路径和 C shim 同步。
 
 ### 3.2 共同核心交付事实，目标决定含义
 
@@ -117,7 +122,7 @@ slice／stride／endian／offset／view／mask／dictionary／chunk／Object 不
 2. 对已识别的 NumPy `datetime64／timedelta64` 安全存储，取得实际有效 ticks 后，**先识别源 NaT，再检查仅适用于有限值的单位和正倍率**。NaT 的 ps／fs／as／generic／零倍率元数据特例，标量和数组均按表保留；SQL NULL、JSON null，`allow_nan=False` 也不拒绝真正缺失。
 3. 有限 ps／fs／as／generic／零倍率值仍拒绝。混合数组不能因前项 NaT 掩盖后项不支持的有限值。例外不放开 complex、JSON binary、未知 schema 或未准来源；Arrow 有效最小整数不冒充 NumPy NaT。
 
-完整顺序与 fixture 见[NaT校验定稿](共享转码核心与JSON输入讨论稿-20261111.md#nat-validation-order)和[全类型表](共享转码MySQL与JSON全类型输出对照表-20261113.md)对应类型及补充五。空／全 null 不能把未支持 schema 变为支持；父 null 也不能令程序读取无效子值。
+完整校验顺序和 fixture 见[全类型表](共享转码MySQL与JSON全类型输出对照表-20261113.md)对应类型及补充五。空／全 null 不能把未支持 schema 变为支持；父 null 也不能令程序读取无效子值。
 
 ### 4.4 完整名称是值事实，不能用 C 字符串猜长度
 
@@ -125,7 +130,7 @@ JSON 实际需要对象 key 时取得**带长度的完整名称**，包含内嵌
 
 `"a\0x"` 与 `"a\0y"` 是不同名称，正确 JSON 是 `[{"a\u0000x":7,"a\u0000y":8}]`，不能截断、覆盖或错误判重。表格与嵌套 Struct 一致；真正重复名必须报错。只对实际输出对象的名称做 JSON key 校验：零行表、不输出子对象的父 null 不做无用转换；零字段有效记录为 `{}`，安全与 schema 检查不取消。
 
-来源是否允许这样的构造按真实 provider／版本确认；无法安全取得完整名字时保留证据并处理该具体边界，不能静默拒绝全部 NUL 名称或改读不稳定私有内存。详见[完整字段名定稿](共享转码核心与JSON输入讨论稿-20261111.md#complete-field-names)。
+来源是否允许这样的构造按真实 provider／版本确认；无法安全取得完整名字时保留证据并处理该具体边界，不能静默拒绝全部 NUL 名称或改读不稳定私有内存。来源边界和完整名称 fixture 见[全类型表](共享转码MySQL与JSON全类型输出对照表-20261113.md)的完整字段名条款和补充五。
 
 <a id="uniformity"></a>
 ## 5. “统一”必须有准确的比较单位
@@ -350,7 +355,7 @@ wrapper 不把任意 SQL 位置变成 MySQL 原生 JSON 表达式：JSON 列／�
 
 日常性能配对以 CPython 3.15（GIL）和 3.15t（NoGIL）为双锚点，优先维护跨版本共用实现，避免为单个小版本堆叠条件编译补丁。兼容与功能回归继续覆盖 CPython 3.12–3.15 GIL 和 3.14t／3.15t NoGIL 的完整支持矩阵。
 
-性能验证依次进行单板块局部定向配对、集成协同验证、全家族双锚点终考。每场景初测后最多额外补测 2 次，仍未决的场景保留 `U`。本轮双锚点验收要求保护场景中经两轮确认的 >1% 退步为零。仅在有简洁且无需增加维护负担的候选方案时，对剩余差距做定点诊断和单因素隔离筛优。
+性能验证依次进行单板块局部定向配对、集成协同验证、全家族双锚点终考。每场景初测后最多额外补测 2 次，仍未决的场景保留 `U`。双锚点的目标保护线是保护场景中经两轮确认的 `>1%` 退步为零。维护者可书面签收经证据确认属于非缺陷的跨层结构常数或代码布局权衡。每项例外须绑定具体提交、场景、ABI、比较基线和两轮证据，原始测量、统计判定和保护线结论照实保留。仅在有简洁且无需增加维护负担的候选方案时，对剩余差距做定点诊断和单因素隔离筛优。
 
 ### 10.3 迁移与局部问题处理
 
@@ -456,6 +461,6 @@ wrapper 不把任意 SQL 位置变成 MySQL 原生 JSON 表达式：JSON 列／�
 
 **维护时同步三件事：** 共同原则或目标政策变化，修改本文对应规则；输入输出或边界变化，原位更新唯一类型表及其fixture／交叉引用；新决定必要时更新讨论稿来源。既有审查报告、原服务器实测及冻结源码／产物身份保留原样，规格修正不把历史失败变成通过。
 
-本次提炼基于两份2026-11-14整改后的规格；[独立审查报告](共享转码与JSON规格独立审查-20261114.md)与[规格整改验证记录](../evidence/shared-transcode-spec-remediation/20261114-validation.json)保留各自历史身份。新文档及导航会改变当前文件全文哈希，不能据此声称旧记录核验了新增正文；本次交付单独核对配对引用、原类型示例不变和归纳覆盖，未执行产品实现、运行或性能验收。
+本节的历史提炼基于 2026-11-14 整改后的两份规格，依据为当日的共享转码与 JSON 规格独立审查报告及规格整改验证记录。旧记录对应当时的文件哈希和文档级验证，当前源码、安装包与运行验收以对应版本的报告为准。
 
 **本次文档校对口径：** 核对69主项／36附件项在本文的追溯落点和V01–V08，确认原114类型的985条示例逐格不变；复核类型示例JSON列中的703份完整JSON字面量、UTF8／重复key、Python示例静态语法、Markdown表格列数及本地链接／显式锚点。两份原规格仅增加导航，历史审查及整改证据未改。此为文档级验证，不是产品或未来所有输入的通过保证。

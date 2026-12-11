@@ -11,7 +11,7 @@ SQLAero 是 Python 同步 MySQL 客户端（Rust 原生核心 + PyO3 / C shim �
 | `python/sqlaero/` | 公开 Python API 与 `.pyi` 类型存根 |
 | `crates/sqlaero-core/` | 纯 Rust 协议、认证、TLS/压缩、词法、会话、内存池与结果解码 |
 | `crates/sqlaero-transcode/` | 纯 Rust 格式无关共享转码核心 |
-| `crates/sqlaero-python/` | PyO3 绑定、C shim（`build.rs` + `long_export.c`）、输入适配、游标控制与最终对象构建 |
+| `crates/sqlaero-python/` | PyO3 绑定、C shim（`build.rs` + `cpython_shim.c`）、输入适配、游标控制与最终对象构建 |
 | `tests/`、`tools/`、`data/` | 测试（含 `tests/typechecking/`）、隔离 MySQL 夹具、错误码/字符集校验、基准与验包工具 |
 | `third-party/` | `[patch.crates-io]` 本地补丁依赖（`pyo3`、`jiter`、`pythoncapi-compat`）；`Cargo.toml` 精确钉版本并带 `--locked`，非明确需求勿改 |
 
@@ -23,7 +23,7 @@ SQLAero 是 Python 同步 MySQL 客户端（Rust 原生核心 + PyO3 / C shim �
 |---|---|---|
 | Rust 核心（`core`/`transcode`） | 核对 `memory.rs` 限额与核心约束 #2/#6 | `cargo fmt --all --check`、`cargo clippy --workspace --locked -- -D warnings`、`cargo test -p sqlaero-core -p sqlaero-transcode --locked` |
 | Python 绑定 / 公开 API / C shim | 同步公开 API、`.pyi`、`__all__`、英文 docstring 与 Python↔Rust 命名对应（如 `sqlfunc`/`sqlintv` ↔ `sql_func`/`sql_intv`）；核对 `build.rs`（CPython 3.12–3.15、仅 3.14t/3.15t 自由线程、Windows `Py_GIL_DISABLED`）及多 ABI `#[cfg]`；读 [边界扩展契约](docs/python-boundary-extension-contracts.md) | 重编安装（见上）、`pyright`、`python -m pytest -q`（含 `tests/typechecking/`、`test_public_typing.py`） |
-| Escape / Decode 扩展（含 DataFrame、Arrow、几何/向量） | 落实 E01–E12 / D01–D12、GIL/NoGIL 所有权，兼顾平台轮缺口（PyArrow 无 Win-ARM64 轮、Polars 无 NoGIL 轮） | 正/边界/负例测试 + 隔离双库 MySQL 实测 |
+| Escape / Decode 扩展（含 DataFrame、Arrow、几何/向量） | 落实 E01–E12 / D01–D12、GIL/NoGIL 所有权，兼顾平台轮缺口（PyArrow 无 Win-ARM64 轮、Polars 无 NoGIL 轮） | 正/边界/负例测试 + 隔离双库 MySQL 实测 + `tests/test_architecture_purity.py` |
 | `sqlfunc` / `sqlintv` / `CustomEscape` | 守[七项硬条件](docs/后续功能扩展讨论稿-20261111.md#sqlfunction-escape-contract)与 [CustomEscape 契约](docs/后续功能扩展讨论稿-20261111.md#custom-escape-contract) | 对应表达式、区间、回调与 prepared 回归 |
 | 错误码 / 字符集 / 打包 | 同步 `data/error-catalog.json`、`tools/charset_tables.py`、`pyproject.toml`（`tool.maturin.include`）、`THIRD_PARTY_NOTICES.md`、`licenses/` | `python tools/error_catalog.py --check`、`pytest tests/test_error_catalog.py tests/test_release_artifacts.py` |
 | 性能优化 / 退步分析 | 不跳过必要工作、不特判基准或跨调用缓存答案；测量须遵循公平配对、统计稳定与独立复测口径 | `python tools/benchmark.py list` |
