@@ -27,6 +27,20 @@ mod types;
 
 use pyo3::prelude::*;
 
+/// Only register interpreter resources when shutdown can be checked through
+/// public APIs. Earlier runtimes retain the ordinary dictionary scan.
+fn watcher_interpreter() -> Option<usize> {
+    #[cfg(Py_3_13)]
+    // SAFETY: the unchecked getter also works when detached. The interpreter
+    // getter is used only after establishing a live, attached thread state.
+    unsafe {
+        if pyo3::ffi::Py_IsFinalizing() == 0 && !pyo3::ffi::PyThreadState_GetUnchecked().is_null() {
+            return Some(pyo3::ffi::PyInterpreterState_Get() as usize);
+        }
+    }
+    None
+}
+
 #[pymodule(gil_used = false)]
 fn _sqlaero(module: &Bound<'_, PyModule>) -> PyResult<()> {
     errors::register(module)?;

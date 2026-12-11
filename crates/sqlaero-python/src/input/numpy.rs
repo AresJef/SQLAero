@@ -128,8 +128,8 @@ pub(crate) struct NumpyTypes {
     exact_export: bool,
     numeric_base: Option<Py<PyType>>,
     datetime_data: Py<PyAny>,
-    datetime_dtype_get: Py<PyAny>,
-    duration_dtype_get: Py<PyAny>,
+    datetime_dtype_get: DtypeGetter,
+    duration_dtype_get: DtypeGetter,
     arrays: NumpyArrayApi,
     void: Py<PyType>,
 }
@@ -643,9 +643,7 @@ impl NumpyTypes {
             TimeKind::DateTime => &self.datetime_dtype_get,
             TimeKind::Duration => &self.duration_dtype_get,
         };
-        let args = crate::py_util::tuple_from_ready(value.py(), [value.clone()])?;
-        let dtype =
-            crate::control::callback(value.py(), budget, || get.bind(value.py()).call1(args))?;
+        let dtype = crate::control::callback(value.py(), budget, || get.read(value))?;
         temporal_dtype_metadata(&dtype, &self.datetime_data, budget)
     }
 }
@@ -656,8 +654,7 @@ fn temporal_dtype_metadata(
     budget: Option<&dyn Checkpoint>,
 ) -> PyResult<(TimeUnit, u64)> {
     let py = dtype.py();
-    let args = crate::py_util::tuple_from_ready(py, [dtype.clone()])?;
-    let metadata = crate::control::callback(py, budget, || datetime_data.bind(py).call1(args))?;
+    let metadata = crate::control::callback(py, budget, || datetime_data.bind(py).call1((dtype,)))?;
     let metadata = metadata.cast::<PyTuple>()?;
     if metadata.len() != 2 {
         return Err(errors::builtin_message::<PyTypeError>(
@@ -709,15 +706,35 @@ fn temporal_dtype_metadata(
     Ok((unit, multiplier))
 }
 
+enum DtypeGetter {
+    Native(super::attribute::GetSet),
+    Dynamic(Py<PyAny>),
+}
+
+impl DtypeGetter {
+    fn read<'py>(&self, value: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+        match self {
+            Self::Native(get) => get.get(value),
+            Self::Dynamic(get) => get.bind(value.py()).call1((value,)),
+        }
+    }
+}
+
 fn dtype_get(
     bindings: &mut ProviderBindings,
     module: &Bound<'_, PyModule>,
     name: &CStr,
     budget: Option<&dyn Checkpoint>,
-) -> PyResult<Py<PyAny>> {
+) -> PyResult<DtypeGetter> {
     let typ = exact_type(bindings, module, name, budget)?;
-    let descriptor = errors::attribute(typ.bind(module.py()).as_any(), c"dtype")?;
-    Ok(errors::attribute(&descriptor, c"__get__")?.unbind())
+    let typ = typ.bind(module.py());
+    let descriptor = errors::attribute(typ.as_any(), c"dtype")?;
+    if descriptor.get_type_ptr() == std::ptr::addr_of_mut!(pyo3::ffi::PyGetSetDescr_Type) {
+        return super::attribute::GetSet::new(typ, c"dtype", budget).map(DtypeGetter::Native);
+    }
+    Ok(DtypeGetter::Dynamic(
+        errors::attribute(&descriptor, c"__get__")?.unbind(),
+    ))
 }
 
 fn exact_type(

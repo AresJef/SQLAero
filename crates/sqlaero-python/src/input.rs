@@ -9,6 +9,7 @@ use pyo3::types::{PyBool, PyDate, PyDateTime, PyDict, PyModule, PyString, PyTime
 use std::ffi::CStr;
 use std::ops::Deref;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub(crate) mod arrow;
 mod attribute;
@@ -243,11 +244,14 @@ impl ScalarTypes {
         }?
         .cast_into::<PyString>()?
         .unbind();
-        let module_keys = ModuleKeys::new(py)?;
+        let mut module_keys = ModuleKeys::new(py)?;
+        module_keys.watch_exports = true;
         let arrow = Py::new(
             py,
             ArrowProvider {
                 keys: ModuleKeys {
+                    watch_exports: false,
+                    registration: OnceLock::new(),
                     spec: module_keys.spec.clone_ref(py),
                     initializing: module_keys.initializing.clone_ref(py),
                 },
@@ -357,8 +361,112 @@ impl ScalarTypes {
     }
 }
 
+// PyO3 exposes Watch, Unwatch and ClearWatcher but omits the registration
+// prototype. The public CPython enum is passed as a C int on supported ABIs.
+unsafe extern "C" {
+    fn PyDict_AddWatcher(
+        callback: unsafe extern "C" fn(
+            std::ffi::c_int,
+            *mut pyo3::ffi::PyObject,
+            *mut pyo3::ffi::PyObject,
+            *mut pyo3::ffi::PyObject,
+        ) -> std::ffi::c_int,
+    ) -> std::ffi::c_int;
+}
+
+// One active registration per extension image also bounds use to one per
+// interpreter. Other registries (including embedded tests) keep scanning.
+// No Python state or callback target is reachable through these atomics.
+static WATCH_CLAIMED: AtomicBool = AtomicBool::new(false);
+static EXPORT_REVISION: AtomicU64 = AtomicU64::new(0);
+
+unsafe extern "C" fn exports_changed(
+    _: std::ffi::c_int,
+    _: *mut pyo3::ffi::PyObject,
+    _: *mut pyo3::ffi::PyObject,
+    _: *mut pyo3::ffi::PyObject,
+) -> std::ffi::c_int {
+    EXPORT_REVISION.fetch_add(1, Ordering::Release);
+    0
+}
+
+struct Registration {
+    interpreter: usize,
+    slot: std::ffi::c_int,
+}
+
+impl ModuleKeys {
+    fn registration(&self) -> Option<&Registration> {
+        let interpreter = crate::watcher_interpreter()?;
+        if let Some(registration) = self.registration.get() {
+            return (registration.interpreter == interpreter).then_some(registration);
+        }
+        if !self.watch_exports || WATCH_CLAIMED.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        // SAFETY: the callback has static lifetime, the documented ABI and
+        // never touches Python state. No lock spans allocation or error cleanup.
+        let slot = unsafe { PyDict_AddWatcher(exports_changed) };
+        if slot < 0 {
+            // SAFETY: registration failed on this attached thread. The
+            // optional optimization must not leak its exception to callers.
+            unsafe { pyo3::ffi::PyErr_Clear() };
+            WATCH_CLAIMED.store(false, Ordering::Release);
+            return None;
+        }
+        let _ = self.registration.set(Registration { interpreter, slot });
+        self.registration.get()
+    }
+}
+
+impl Drop for ScalarTypes {
+    fn drop(&mut self) {
+        let Some(registration) = self.module_keys.registration.get() else {
+            return;
+        };
+        if crate::watcher_interpreter() != Some(registration.interpreter) {
+            return;
+        }
+        // Remove all marks before returning the ID for reuse. Only the
+        // published catalogs below can use the main registry's ModuleKeys.
+        for bindings in [
+            self.numpy.entry.get().map(|entry| &entry.bindings),
+            self.pandas.entry.get().map(|entry| &entry.bindings),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for dict in bindings.dictionaries() {
+                // SAFETY: the catalog still owns this dict and our watcher
+                // ID is live in this interpreter until the clear below.
+                unsafe { pyo3::ffi::PyDict_Unwatch(registration.slot, dict.as_ptr()) };
+            }
+        }
+        // SAFETY: the sole owner is dropping in its attached interpreter,
+        // outside finalization, after unmarking all live dictionaries.
+        unsafe { pyo3::ffi::PyDict_ClearWatcher(registration.slot) };
+        WATCH_CLAIMED.store(false, Ordering::Release);
+    }
+}
+
+/// Intern only fixed provider vocabulary. Module dictionaries commonly
+/// already own these names, so identity can discharge key comparison.
+fn provider_key(py: Python<'_>, name: &[u8]) -> PyResult<Py<PyString>> {
+    let mut key = PyString::from_bytes(py, name)?.into_ptr();
+    // SAFETY: the interpreter is attached and key owns one exact Unicode
+    // reference. InternInPlace replaces it with another owned reference.
+    unsafe {
+        pyo3::ffi::PyUnicode_InternInPlace(&mut key);
+        Ok(Bound::from_owned_ptr_or_err(py, key)?
+            .cast_into_unchecked::<PyString>()
+            .unbind())
+    }
+}
+
 /// Read import readiness without invoking a module's lazy attribute hook.
 struct ModuleKeys {
+    watch_exports: bool,
+    registration: OnceLock<Registration>,
     spec: Py<PyString>,
     initializing: Py<PyString>,
 }
@@ -366,22 +474,59 @@ struct ModuleKeys {
 impl ModuleKeys {
     fn new(py: Python<'_>) -> PyResult<Self> {
         Ok(Self {
-            spec: PyString::from_bytes(py, b"__spec__")?.unbind(),
-            initializing: PyString::from_bytes(py, b"_initializing")?.unbind(),
+            watch_exports: false,
+            registration: OnceLock::new(),
+            spec: provider_key(py, b"__spec__")?,
+            initializing: provider_key(py, b"_initializing")?,
         })
     }
 
+    #[inline]
     fn initializing(&self, module: &Bound<'_, PyModule>) -> PyResult<bool> {
         let py = module.py();
         let Some(spec) = module.dict().get_item(self.spec.bind(py))? else {
             return Ok(false);
         };
+        self.spec_initializing(&spec)
+    }
+
+    #[inline]
+    fn spec_initializing(&self, spec: &Bound<'_, PyAny>) -> PyResult<bool> {
+        let py = spec.py();
         if spec.is_none() {
             return Ok(false);
         }
-        match attribute::instance_item(&spec, self.initializing.bind(py)) {
+        match attribute::instance_item(spec, self.initializing.bind(py)) {
             Ok(flag) => Ok(flag.is_some_and(|flag| flag.is(PyBool::new(py, true)))),
             // Synthetic modules can have a spec without instance storage.
+            Err(error) if error.is_instance_of::<pyo3::exceptions::PyAttributeError>(py) => {
+                self.slot_initializing(spec)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    #[cold]
+    fn slot_initializing(&self, spec: &Bound<'_, PyAny>) -> PyResult<bool> {
+        let py = spec.py();
+        let typ = spec.get_type();
+        // SAFETY: the retained type owns the public type dictionary. Look
+        // up a strong descriptor reference before examining its identity.
+        let dict = unsafe {
+            Bound::from_borrowed_ptr_or_err(py, pyo3::ffi::PyType_GetDict(typ.as_type_ptr()))?
+        };
+        let Some(slot) = dict
+            .cast::<PyDict>()?
+            .get_item(self.initializing.bind(py))?
+        else {
+            return Ok(false);
+        };
+        if slot.get_type_ptr() != std::ptr::addr_of_mut!(pyo3::ffi::PyMemberDescr_Type) {
+            return Ok(false);
+        }
+        // Invoke only the retained built-in slot, never spec.__getattr__.
+        match slot.call_method1("__get__", (spec,)) {
+            Ok(flag) => Ok(flag.is(PyBool::new(py, true))),
             Err(error) if error.is_instance_of::<pyo3::exceptions::PyAttributeError>(py) => {
                 Ok(false)
             }
@@ -411,9 +556,18 @@ struct ProviderEntry<T> {
 #[derive(Default)]
 struct ProviderBindings {
     entries: Vec<ProviderBinding>,
+    observed: OnceLock<Observation>,
+    import_index: Option<usize>,
     ready_modules: Vec<Py<PyModule>>,
     used_lazy_attribute: bool,
     changed_during_preparation: bool,
+}
+
+struct Observation {
+    revision: u64,
+    // The watched module dictionaries protect the identities of these
+    // specs. Their instance dictionaries and flags are never cached.
+    specs: Vec<Py<PyAny>>,
 }
 
 struct ProviderBinding {
@@ -463,6 +617,9 @@ impl ProviderBindings {
         self.entries
             .try_reserve(1)
             .map_err(|_| errors::memory_error(key.py()))?;
+        if dict.is_none() {
+            self.import_index = Some(self.entries.len());
+        }
         self.entries.push(ProviderBinding {
             dict,
             key: key.clone().unbind(),
@@ -476,7 +633,7 @@ impl ProviderBindings {
         module: &Bound<'py, PyModule>,
         name: &CStr,
     ) -> PyResult<Option<Bound<'py, PyAny>>> {
-        let key = PyString::from_bytes(module.py(), name.to_bytes())?;
+        let key = provider_key(module.py(), name.to_bytes())?.into_bound(module.py());
         self.item(&module.dict(), &key)
     }
 
@@ -505,6 +662,112 @@ impl ProviderBindings {
         Ok(true)
     }
 
+    fn dictionaries(&self) -> impl Iterator<Item = &Py<PyDict>> {
+        self.entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                let dict = entry.dict.as_ref()?;
+                let seen = self.entries[..index].iter().any(|previous| {
+                    previous
+                        .dict
+                        .as_ref()
+                        .is_some_and(|old| old.as_ptr() == dict.as_ptr())
+                });
+                (!seen).then_some(dict)
+            })
+    }
+
+    fn observe(
+        &self,
+        primary: &Bound<'_, PyDict>,
+        modules: &Bound<'_, PyDict>,
+        keys: &ModuleKeys,
+        still_current: impl FnOnce(&Self) -> PyResult<bool>,
+    ) -> PyResult<()> {
+        let py = primary.py();
+        if !self.entries.iter().any(|entry| {
+            entry
+                .dict
+                .as_ref()
+                .is_some_and(|dict| primary.is(dict.bind(py)))
+        }) || self.entries.iter().filter(|e| e.dict.is_none()).count() > 1
+        {
+            return Ok(());
+        }
+        let Some(registration) = keys.registration() else {
+            return Ok(());
+        };
+        // Notify precedes the store. Take a snapshot BEFORE synchronizing
+        // with each writer, then validate outside all critical sections.
+        // Never rearm a dirty catalog, even if a scan still sees old values.
+        let revision = EXPORT_REVISION.load(Ordering::Acquire);
+        for dict in self.dictionaries() {
+            let dict = dict.bind(py);
+            let result = pyo3::sync::critical_section::with_critical_section(dict, || {
+                // SAFETY: the retained dictionary and registered slot belong
+                // to this interpreter. Watch only sets a bit on a valid dict.
+                unsafe { pyo3::ffi::PyDict_Watch(registration.slot, dict.as_ptr()) }
+            });
+            if result < 0 {
+                // SAFETY: clear only the optional watch failure after unlock.
+                unsafe { pyo3::ffi::PyErr_Clear() };
+                return Ok(());
+            }
+        }
+        let mut specs = Vec::new();
+        if specs
+            .try_reserve_exact(1 + self.ready_modules.len())
+            .is_err()
+        {
+            return Ok(());
+        }
+        let owners = std::iter::once(primary.clone()).chain(
+            self.ready_modules
+                .iter()
+                .map(|module| module.bind(py).dict()),
+        );
+        for owner in owners {
+            if !self.dictionaries().any(|dict| owner.is(dict.bind(py))) {
+                return Ok(());
+            }
+            if let Some(spec) = owner.get_item(keys.spec.bind(py))? {
+                if spec.is(modules) {
+                    return Ok(());
+                }
+                specs.push(spec.unbind());
+            }
+        }
+        if still_current(self)? && revision == EXPORT_REVISION.load(Ordering::Acquire) {
+            let _ = self.observed.set(Observation { revision, specs });
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn unchanged(&self, modules: &Bound<'_, PyDict>, keys: &ModuleKeys) -> PyResult<bool> {
+        let Some(observation) = self.observed.get() else {
+            return Ok(false);
+        };
+        if observation.revision != EXPORT_REVISION.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let py = modules.py();
+        if let Some(index) = self.import_index {
+            let entry = &self.entries[index];
+            let actual = modules.get_item(entry.key.bind(py))?;
+            if actual.as_ref().map(Bound::as_ptr) != entry.value.as_ref().map(Py::as_ptr) {
+                return Ok(false);
+            }
+        }
+        for spec in &observation.specs {
+            if keys.spec_initializing(spec.bind(py))? {
+                return Ok(false);
+            }
+        }
+        Ok(observation.revision == EXPORT_REVISION.load(Ordering::Acquire))
+    }
+
     fn matches(&self, modules: &Bound<'_, PyDict>, keys: &ModuleKeys) -> PyResult<bool> {
         if self.changed_during_preparation {
             return Ok(false);
@@ -513,10 +776,8 @@ impl ProviderBindings {
         for entry in &self.entries {
             let dictionary = entry.dict.as_ref().map_or(modules, |dict| dict.bind(py));
             let actual = dictionary.get_item(entry.key.bind(py))?;
-            match (&entry.value, actual) {
-                (Some(expected), Some(actual)) if actual.is(expected.bind(py)) => {}
-                (None, None) => {}
-                _ => return Ok(false),
+            if actual.as_ref().map(Bound::as_ptr) != entry.value.as_ref().map(Py::as_ptr) {
+                return Ok(false);
             }
         }
         for module in &self.ready_modules {
@@ -547,8 +808,8 @@ impl<T> Deref for ProviderTypes<'_, T> {
 impl<T> OptionalProvider<T> {
     fn new(py: Python<'_>, name: &[u8], export: &[u8]) -> PyResult<Self> {
         Ok(Self {
-            name: PyString::from_bytes(py, name)?.unbind(),
-            export: PyString::from_bytes(py, export)?.unbind(),
+            name: provider_key(py, name)?,
+            export: provider_key(py, export)?,
             lazy_export: true,
             entry: OnceLock::new(),
         })
@@ -608,6 +869,12 @@ fn load_optional_provider<'a, T>(
         let Some(module) = loaded_module(&modules, name)? else {
             return Ok(None);
         };
+        if let Some(entry) = provider.entry.get()
+            && module.is(entry.module.bind(py))
+            && entry.bindings.unchanged(&modules, keys)?
+        {
+            return Ok(Some(ProviderTypes::Cached(&entry.types)));
+        }
         if keys.initializing(&module)? {
             return Ok(None);
         }
@@ -661,11 +928,17 @@ fn load_optional_provider<'a, T>(
                     bindings,
                     types,
                 };
-                provider
-                    .entry
-                    .set(entry)
-                    .err()
-                    .map(|loser| (loser.types, loser.bindings))
+                match provider.entry.set(entry) {
+                    Ok(()) => {
+                        if let Some(winner) = provider.entry.get() {
+                            winner
+                                .bindings
+                                .observe(&dictionary, &modules, keys, still_current)?;
+                        }
+                        None
+                    }
+                    Err(loser) => Some((loser.types, loser.bindings)),
+                }
             } else {
                 Some((types, bindings))
             };

@@ -20,7 +20,7 @@ use arrow_data::{ByteView, validate_binary_view};
 use arrow_schema::{DataType, TimeUnit as ArrowTimeUnit, ffi::FFI_ArrowSchema};
 use pyo3::exceptions::{PyBufferError, PyTypeError};
 use pyo3::prelude::*;
-use pyo3::types::{PyList, PyModule, PyTuple, PyType};
+use pyo3::types::{PyList, PyModule, PyString, PyTuple, PyType};
 use sqlaero_transcode::decimal::Coefficient;
 use sqlaero_transcode::structure::DictionaryId;
 use sqlaero_transcode::value::ScalarRef;
@@ -432,6 +432,9 @@ pub(super) struct ArrowTypes {
     chunked: Py<PyType>,
     batch: Py<PyType>,
     table: Py<PyType>,
+    cpu_key: Py<PyString>,
+    rows_key: Py<PyString>,
+    columns_key: Py<PyString>,
 }
 
 impl ArrowTypes {
@@ -462,6 +465,9 @@ impl ArrowTypes {
             chunked,
             batch,
             table,
+            cpu_key: super::provider_key(module.py(), b"is_cpu")?,
+            rows_key: super::provider_key(module.py(), b"num_rows")?,
+            columns_key: super::provider_key(module.py(), b"num_columns")?,
         }))
     }
 
@@ -470,17 +476,26 @@ impl ArrowTypes {
         if !super::actual_instance(value, self.array.bind(py)) {
             return Ok(false);
         }
-        let dtype = value.get_type();
+        self.library_class(&value.get_type())
+    }
+
+    fn library_class(&self, dtype: &Bound<'_, PyType>) -> PyResult<bool> {
         let name = dtype.name()?;
         Ok(self
             .library
-            .bind(py)
-            .getattr_opt(&name)?
+            .bind(dtype.py())
+            .dict()
+            .get_item(&name)?
             .is_some_and(|canonical| dtype.is(&canonical)))
     }
 
     fn canonical_vector(&self, value: &Bound<'_, PyAny>) -> PyResult<bool> {
-        Ok(value.get_type().is(self.chunked.bind(value.py())) || self.canonical_array(value)?)
+        let dtype = value.get_type();
+        if dtype.is(self.chunked.bind(value.py())) {
+            self.library_class(&dtype)
+        } else {
+            self.canonical_array(value)
+        }
     }
 }
 
@@ -561,8 +576,13 @@ pub(crate) fn prepare<'py>(
     };
     let dtype = value.get_type();
     let vector = types.canonical_vector(value)?;
-    let table = dtype.is(types.batch.bind(py)) || dtype.is(types.table.bind(py));
-    if !(vector || table) || !is_cpu(value)? {
+    if !vector
+        && (!(dtype.is(types.batch.bind(py)) || dtype.is(types.table.bind(py)))
+            || !types.library_class(&dtype)?)
+    {
+        return Ok(None);
+    }
+    if !value.getattr(types.cpu_key.bind(py))?.extract::<bool>()? {
         return Ok(None);
     }
     let shape = if vector {
@@ -571,8 +591,8 @@ pub(crate) fn prepare<'py>(
         }
     } else {
         Shape::Table {
-            rows: errors::attribute(value, c"num_rows")?.extract()?,
-            columns: errors::attribute(value, c"num_columns")?.extract()?,
+            rows: value.getattr(types.rows_key.bind(py))?.extract()?,
+            columns: value.getattr(types.columns_key.bind(py))?.extract()?,
         }
     };
     prepare_exported(

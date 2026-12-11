@@ -1267,3 +1267,39 @@ def test_arrow_backed_numpy_keeps_and_then_releases_its_actual_array_owner() -> 
     del value
     gc.collect()
     assert reference() is None
+
+
+@pytest.mark.parametrize("export", ["Table", "RecordBatch", "ChunkedArray", "Int64Array"])
+def test_arrow_secondary_lookup_never_invokes_lazy_exports(export: str) -> None:
+    check_provider_script("""
+        import sys
+        import pyarrow as pa
+        from sqlaero import json_dumps
+
+        key = sys.argv[1]
+        value = {
+            "Table": pa.table({"n": [7]}),
+            "RecordBatch": pa.record_batch({"n": [7]}),
+            "ChunkedArray": pa.chunked_array([[7]]),
+            "Int64Array": pa.array([7]),
+        }[key]
+        expected = b'[{"n":7}]' if key in ("Table", "RecordBatch") else b"[7]"
+        assert json_dumps(value) == expected
+        original = vars(pa.lib)[key]
+        def unexpected(name):
+            raise AssertionError(name)
+        pa.lib.__getattr__ = unexpected
+        for remove in (True, False):
+            if remove:
+                delattr(pa.lib, key)
+            else:
+                setattr(pa.lib, key, type(key, (), {}))
+            try:
+                json_dumps(value)
+            except TypeError as error:
+                assert "unsupported JSON input" in str(error)
+            else:
+                raise AssertionError("stale secondary Arrow identity")
+            setattr(pa.lib, key, original)
+            assert json_dumps(value) == expected
+    """, export)

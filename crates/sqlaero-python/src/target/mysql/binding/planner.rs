@@ -156,7 +156,7 @@ impl Prepared {
         } else {
             None
         };
-        let layout = if mode == PlanMode::Text {
+        let layout = if merge && mode == PlanMode::Text {
             template.prepare_merge()
         } else {
             None
@@ -527,7 +527,7 @@ fn finish_steps<T>(
     }
 }
 
-#[inline]
+#[inline(always)]
 fn push_row(
     py: Python<'_>,
     budget: &dyn Checkpoint,
@@ -569,6 +569,39 @@ mod tests {
                 None => Err(self.error.clone_ref(py)),
             }
         }
+    }
+
+    #[test]
+    fn template_window_boundary_keeps_slot_and_fixed_bytes() {
+        Python::initialize();
+        Python::attach(|py| {
+            let types = ScalarTypes::new(py).unwrap();
+            let context = Context {
+                codec: Codec::new(resolve(None, None).unwrap().charset),
+                no_backslash_escapes: false,
+                ansi_quotes: false,
+                utc_confirmed: true,
+                limit: usize::MAX,
+            };
+            let args = py.eval(c"(7,)", None, None).unwrap();
+            let budget = Control::unlimited();
+            for length in [WORK_BYTES - 1, WORK_BYTES, WORK_BYTES + 1, WORK_BYTES + 3] {
+                let fixed = " ".repeat(length - 2);
+                let template = Template::compile(
+                    format!("{fixed}%s").into_bytes(),
+                    context.codec,
+                    false,
+                    false,
+                )
+                .unwrap();
+                let mut rows = Rows::new(&args, false, true, &types, &budget).unwrap();
+                let row = rows.next(&types, &budget).unwrap().unwrap();
+                assert_eq!(
+                    row.bind(&template, &types, &context, &budget).unwrap(),
+                    format!("\x03{fixed}7").into_bytes()
+                );
+            }
+        });
     }
 
     #[test]
@@ -655,6 +688,20 @@ mod tests {
             let unlimited = Control::unlimited();
             let mut blocks = finish_steps(py, &unlimited, || prepare.advance()).unwrap();
             assert!(push_row(py, &unlimited, &mut blocks, b"(7)").unwrap());
+            // The comma consumes one byte of the same copy window.
+            budget.available.set(0);
+            let boundary = vec![b'x'; WORK_BYTES - 1];
+            assert!(push_row(py, &budget, &mut blocks, &boundary).unwrap());
+            let error = push_row(py, &budget, &mut blocks, &vec![b'y'; WORK_BYTES]).unwrap_err();
+            assert!(error.value(py).is(original.value(py)));
+            assert_eq!(blocks.rows(), 2);
+            let request = blocks.take().unwrap().unwrap();
+            assert_eq!(
+                request.strip_prefix(b"\x03INSERT t VALUES (7),"),
+                Some(&boundary[..])
+            );
+            assert!(push_row(py, &unlimited, &mut blocks, b"(7)").unwrap());
+            budget.available.set(1);
             let row = format!("('{}')", "x".repeat(4 * WORK_BYTES));
             let error = push_row(py, &budget, &mut blocks, row.as_bytes()).unwrap_err();
             assert!(error.value(py).is(original.value(py)));

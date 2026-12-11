@@ -568,6 +568,7 @@ impl<'r, 'py> Row<'r, 'py> {
         }
     }
 
+    #[inline]
     pub(crate) fn width(&self) -> usize {
         if self.zero_positions {
             return 0;
@@ -623,10 +624,8 @@ impl<'r, 'py> Row<'r, 'py> {
             self.path,
             template.is_some(),
             None,
-        );
-        if let Some(identity) = self.outer {
-            visit.enter(py, identity)?;
-        }
+        )
+        .with_outer(self.outer);
         let sequence = match std::mem::replace(&mut self.input, RowInput::Scalar) {
             RowInput::Sequence(sequence) => Some(sequence),
             input => {
@@ -744,6 +743,7 @@ impl<'r, 'py> Row<'r, 'py> {
         prepared_count(self.value.py(), width)
     }
 
+    #[inline]
     fn validate_width(&self, width: usize, expected: usize) -> PyResult<()> {
         if width != expected {
             return Err(errors::client_format(
@@ -821,6 +821,7 @@ impl<'r, 'py> Row<'r, 'py> {
         self.bind_with_conversions(template, types, context, budget, None)
     }
 
+    #[inline]
     pub(super) fn bind_with_conversions(
         self,
         template: &Template,
@@ -840,8 +841,7 @@ impl<'r, 'py> Row<'r, 'py> {
             // replace slots. Let normal writes report any real failure.
             let _ = output.try_reserve(initial_capacity.min(context.limit));
         }
-        writer::append(&mut output, &[3], context.limit)
-            .map_err(|error| errors::wire(py, error))?;
+        writer::byte(&mut output, 3, context.limit).map_err(|error| errors::wire(py, error))?;
         self.fill::<false, true>(
             template,
             types,
@@ -857,6 +857,7 @@ impl<'r, 'py> Row<'r, 'py> {
     }
 
     /// Bind one repeated fragment and publish its writer-proven row role.
+    #[inline]
     pub(super) fn bind_repeated(
         self,
         template: &Template,
@@ -881,6 +882,7 @@ impl<'r, 'py> Row<'r, 'py> {
         }
     }
 
+    #[inline]
     fn fill<const TRACK_ROLE: bool, const FULL_TEMPLATE: bool>(
         self,
         template: &Template,
@@ -896,10 +898,26 @@ impl<'r, 'py> Row<'r, 'py> {
         } = output;
         let py = self.value.py();
         check(py, budget)?;
-        let mut cursor = if FULL_TEMPLATE {
-            template.text_cursor()
-        } else {
-            template.range_cursor(range.clone())
+        let mut piece = 0;
+        // Bound the entire source, including pieces outside a repeated
+        // range that the short range helper may still have to inspect.
+        let mut bounded = (template.len() > crate::control::WORK_BYTES).then(|| {
+            if FULL_TEMPLATE {
+                template.text_cursor()
+            } else {
+                template.range_cursor(range.clone())
+            }
+        });
+        let mut append = |output: &mut Vec<u8>| {
+            if let Some(cursor) = &mut bounded {
+                return append_text_step(py, budget, cursor, output, context.limit);
+            }
+            if FULL_TEMPLATE {
+                template.append_until_slot(&mut piece, output, context.limit)
+            } else {
+                template.append_range_until_slot(&range, &mut piece, output, context.limit)
+            }
+            .map_err(|error| errors::wire(py, error))
         };
         let width = self.width();
         self.validate_width(width, template.slots())?;
@@ -914,7 +932,7 @@ impl<'r, 'py> Row<'r, 'py> {
             },
             conversions,
             |_, output| {
-                if append_text_step(py, budget, &mut cursor, output, context.limit)?.is_none() {
+                if append(output)?.is_none() {
                     return Err(errors::client(
                         py,
                         ClientErrorCode::ParameterCount,
@@ -925,7 +943,7 @@ impl<'r, 'py> Row<'r, 'py> {
             },
             |_, _, _| Ok(()),
         )?;
-        if append_text_step(py, budget, &mut cursor, output, context.limit)?.is_some() {
+        if append(output)?.is_some() {
             return Err(errors::client(
                 py,
                 ClientErrorCode::ParameterCount,
@@ -1021,10 +1039,8 @@ impl<'r, 'py> Row<'r, 'py> {
             self.path,
             template.is_some(),
             conversions,
-        );
-        if let Some(identity) = self.outer {
-            visit.enter(py, identity)?;
-        }
+        )
+        .with_outer(self.outer);
         // Keep Sequence's original local-drop lifetime and NativeRow's
         // original value-before-provider field-drop order.
         let sequence = match std::mem::replace(&mut self.input, RowInput::Scalar) {
@@ -1059,6 +1075,12 @@ impl<'r, 'py> Row<'r, 'py> {
                 )?;
             }
         }
+        // A tuple owner is retained through this walk. Mutable sequences
+        // must still acquire each item when its position is reached.
+        let tuple_items = match row {
+            Some(RolloverSequence::Tuple(tuple)) => Some(sequence::tuple_items(tuple)),
+            _ => None,
+        };
         let mut role = FragmentRole::Scalar;
         for index in 0..width {
             visit.slot = index;
@@ -1072,11 +1094,7 @@ impl<'r, 'py> Row<'r, 'py> {
             }
             let owned_source;
             let source = match row {
-                Some(RolloverSequence::Tuple(tuple))
-                    if let Some(item) = sequence::tuple_items(tuple).get(index) =>
-                {
-                    item
-                }
+                Some(_) if let Some(item) = tuple_items.and_then(|items| items.get(index)) => item,
                 Some(row) => {
                     owned_source = row.row_item(index, Some(budget)).inspect_err(|error| {
                         errors::note_format(

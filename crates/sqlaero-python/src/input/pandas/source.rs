@@ -7,7 +7,7 @@ use crate::input::cell::{ChunkWork, ProviderSink, Schema};
 use crate::input::sequence::NativeIntegers;
 use crate::input::source::{Child, PreparedSource, Selected, Shape};
 use crate::input::{
-    ProviderBindings, actual_instance, arrow,
+    ProviderBindings, actual_instance, actual_type_is_subtype, arrow,
     numpy::{NumpyArrayApi, NumpySource, NumpyTypes, RowValue},
 };
 use pyo3::exceptions::{PyIndexError, PyOverflowError, PyTypeError, PyValueError};
@@ -215,17 +215,19 @@ impl SourceTypes {
         catalog: &Py<Self>,
     ) -> PyResult<Option<Box<dyn PreparedSource<'py> + 'py>>> {
         let py = value.py();
-        let original = value.clone();
-        let is_frame = actual_instance(value, self.frame.bind(py));
-        let is_series = actual_instance(value, self.series.bind(py));
-        let is_index = actual_instance(value, self.index.bind(py));
+        let typ = value.get_type();
+        let is_frame = actual_type_is_subtype(&typ, self.frame.bind(py));
+        let is_series = actual_type_is_subtype(&typ, self.series.bind(py));
+        let is_index = actual_type_is_subtype(&typ, self.index.bind(py));
         let is_array = self
             .arrays
             .iter()
-            .any(|array| actual_instance(value, array.bind(py)));
+            .any(|array| actual_type_is_subtype(&typ, array.bind(py)));
+        drop(typ);
         if !is_frame && !is_series && !is_index && !is_array {
             return Ok(None);
         }
+        let original = value.clone();
         crate::control::check(py, budget)?;
         let api = numpy.array_api(py);
         if is_array {

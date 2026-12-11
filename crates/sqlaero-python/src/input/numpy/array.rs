@@ -120,12 +120,15 @@ struct NativeView<'owner, 'py> {
 }
 
 impl NativeView<'_, '_> {
+    #[inline]
     fn offset(&self, row: usize, column: usize) -> Option<usize> {
         if row >= self.lengths[0] || column >= self.lengths[1] {
             return None;
         }
         let mut offset = 0isize;
-        if self.dimensions > 2 {
+        if self.dimensions == 1 {
+            offset = isize::try_from(row).ok()?.checked_mul(self.strides[0])?;
+        } else if self.dimensions > 2 {
             let mut remainder = row;
             for axis in (0..self.dimensions).rev() {
                 let length = self.tensor_axes[axis];
@@ -778,6 +781,7 @@ impl<'py> NumpySource<'py> {
 
     /// Validate the current original owners once for one bounded native read.
     /// The returned guard must be dropped before making any Python call.
+    #[inline(always)]
     fn native_view<const REUSE_LOGICAL_ROOT: bool>(&self) -> PyResult<NativeView<'_, 'py>> {
         let (root, dimensions, lengths) = self.checked_root()?;
         let source = if REUSE_LOGICAL_ROOT && self.allocation.is_source_root(&self.owner) {
@@ -807,6 +811,7 @@ impl<'py> NumpySource<'py> {
         })
     }
 
+    #[inline]
     fn checked_root(&self) -> PyResult<(Export<'_, 'py>, usize, [usize; 2])> {
         let py = self.owner.py();
         if !self.dtype_get.get(&self.owner)?.is(&self.dtype) {
@@ -840,6 +845,7 @@ impl<'py> NumpySource<'py> {
     }
 
     /// Check the live canonical buffer's axes without reading its payload.
+    #[inline]
     fn checked_strides(
         &self,
         source: &Export<'_, 'py>,
@@ -1129,6 +1135,7 @@ impl<'py> NumpySource<'py> {
         }
     }
 
+    #[inline(always)]
     fn element(
         &self,
         row: usize,

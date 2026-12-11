@@ -104,6 +104,7 @@ pub(crate) fn encode_value(
 }
 
 impl<'a> Visit<'a> {
+    #[inline]
     pub(super) fn new(
         dictionary: &'a mut Option<Box<dictionary::Cache>>,
         types: &'a ScalarTypes,
@@ -131,6 +132,19 @@ impl<'a> Visit<'a> {
             slot: 0,
             active_depth: 0,
         }
+    }
+
+    /// Install a batch parent on a fresh visitor. The first identity has
+    /// no ancestors and always fits the inline stack. Every child still
+    /// goes through the ordinary cycle and depth checks.
+    #[inline]
+    pub(super) fn with_outer(mut self, outer: Option<usize>) -> Self {
+        debug_assert!(self.active.is_empty() && self.active_depth == 0 && self.native_depth == 0);
+        if let Some(identity) = outer {
+            self.active.push(identity);
+            self.active_depth = 1;
+        }
+        self
     }
 
     fn reuse_text<const SCALAR_LABEL: bool>(
@@ -205,6 +219,7 @@ impl<'a> Visit<'a> {
         self.enter_source(py, identity, true)
     }
 
+    #[inline]
     pub(super) fn enter_source(
         &mut self,
         py: Python<'_>,
@@ -212,7 +227,13 @@ impl<'a> Visit<'a> {
         container: bool,
     ) -> PyResult<()> {
         if (container && self.active_depth + self.native_depth >= 64)
-            || crate::input::transparent::contains(py, &self.active, identity, Some(self.budget))?
+            || match &*self.active {
+                [] => false,
+                [outer] => *outer == identity,
+                active => {
+                    crate::input::transparent::contains(py, active, identity, Some(self.budget))?
+                }
+            }
         {
             return Err(errors::client_format(
                 py,
@@ -223,9 +244,11 @@ impl<'a> Visit<'a> {
                 ),
             ));
         }
-        self.active
-            .try_reserve(1)
-            .map_err(|_| errors::memory_error(py))?;
+        if self.active.len() == self.active.capacity() {
+            self.active
+                .try_reserve(1)
+                .map_err(|_| errors::memory_error(py))?;
+        }
         self.active.push(identity);
         self.active_depth += usize::from(container);
         Ok(())
@@ -1079,9 +1102,11 @@ impl CellWriter for Visit<'_> {
     }
     #[inline(always)]
     fn push_index(&mut self, py: Python<'_>, index: usize) -> PyResult<()> {
-        self.path
-            .try_reserve(1)
-            .map_err(|_| errors::memory_error(py))?;
+        if self.path.len() == self.path.capacity() {
+            self.path
+                .try_reserve(1)
+                .map_err(|_| errors::memory_error(py))?;
+        }
         self.path.push(index);
         Ok(())
     }

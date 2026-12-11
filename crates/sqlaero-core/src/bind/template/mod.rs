@@ -114,12 +114,14 @@ impl Template {
 
     /// Return the native adapter width required for each current row.
     #[must_use]
+    #[inline]
     pub fn slots(&self) -> usize {
         self.slots
     }
 
     /// Whether the completed lexical scan found slot-specific UTC restrictions.
     #[must_use]
+    #[inline]
     pub fn has_utc_overrides(&self) -> bool {
         !self.utc_overrides.is_empty()
     }
@@ -216,6 +218,7 @@ impl Template {
 
     /// Encoded source length used by range-based request assembly.
     #[must_use]
+    #[inline]
     pub fn len(&self) -> usize {
         self.source.len()
     }

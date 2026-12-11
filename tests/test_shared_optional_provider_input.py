@@ -702,3 +702,241 @@ def test_cold_provider_replacement_during_export_lookup_is_not_published() -> No
         assert reads == ["UUID"]
         assert _sqlaero._encode_value(source).to_bytes() == b"'" + expected + b"'"
     """)
+
+
+def test_provider_readers_follow_published_changes_across_threads() -> None:
+    pytest.importorskip("pandas")
+    check_provider_script("""
+        from concurrent.futures import ThreadPoolExecutor
+        import importlib
+        import sys
+        import pandas as pd
+        from sqlaero import json_dumps
+
+        class SlotSpec:
+            __slots__ = ("_initializing",)
+
+            def __getattr__(self, name):
+                raise AssertionError(name)
+
+        class EmptySpec:
+            __slots__ = ()
+
+            def __getattr__(self, name):
+                raise AssertionError(name)
+
+        source = pd.Series([7])
+        def read(ready):
+            for _ in range(16):
+                try:
+                    result = json_dumps(source)
+                except TypeError:
+                    assert not ready
+                else:
+                    assert ready and result == b"[7]"
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            def verify(ready):
+                list(pool.map(read, [ready] * 4))
+
+            verify(True)
+            for _ in range(3):
+                assert importlib.reload(pd) is pd
+                verify(True)
+                for module in (pd, pd.arrays):
+                    original = module.__spec__
+                    slot = SlotSpec()
+                    module.__spec__ = slot
+                    slot._initializing = True
+                    verify(False)
+                    slot._initializing = False
+                    verify(True)
+                    module.__spec__ = EmptySpec()
+                    verify(True)
+                    module.__spec__ = original
+                sys.modules["pandas"] = None
+                verify(False)
+                sys.modules["pandas"] = pd
+                verify(True)
+                original = pd.arrays.IntegerArray
+                del pd.arrays.IntegerArray
+                def missing():
+                    try:
+                        json_dumps(source)
+                    except AttributeError as error:
+                        assert "IntegerArray" in str(error)
+                    else:
+                        raise AssertionError("stale array catalog")
+                list(pool.map(lambda _: missing(), range(16)))
+                pd.arrays.IntegerArray = original
+                verify(True)
+    """)
+
+
+def test_provider_changes_during_active_reads() -> None:
+    pytest.importorskip("pyarrow")
+    check_provider_script("""
+        from concurrent.futures import ThreadPoolExecutor
+        import importlib
+        import sys
+        from threading import Barrier
+        import pyarrow as pa
+        from sqlaero import json_dumps
+
+        value = pa.table({"n": [1]})
+        expected = b'[{"n":1}]'
+        assert json_dumps(value) == expected
+        spec = pa.lib.__spec__
+        original = pa.Table
+        barrier = Barrier(4, timeout=10)
+
+        def read():
+            barrier.wait()
+            for _ in range(512):
+                try:
+                    encoded = json_dumps(value)
+                except TypeError as error:
+                    assert "unsupported JSON input" in str(error)
+                else:
+                    assert encoded == expected
+
+        def mutate():
+            barrier.wait()
+            for _ in range(32):
+                del pa.Table
+                pa.Table = original
+                spec._initializing = True
+                spec._initializing = False
+                sys.modules["pyarrow"] = None
+                sys.modules["pyarrow"] = pa
+            assert importlib.reload(pa) is pa
+
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            futures = [workers.submit(read) for _ in range(3)]
+            workers.submit(mutate).result()
+            for future in futures:
+                future.result()
+        assert json_dumps(value) == expected
+    """)
+
+
+@pytest.mark.parametrize("exhaust", ["full", "available"])
+def test_provider_watcher_is_optional_and_released(exhaust: str) -> None:
+    pytest.importorskip("numpy")
+    check_provider_script("""
+        import ctypes
+        import gc
+        import sys
+        from types import ModuleType
+        import numpy as np
+
+        # Reserve slots without watching any dictionary. The placeholder
+        # callback is never invoked, even if another library watches a dict.
+        callback = ctypes.CFUNCTYPE(
+            ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p
+        )(lambda *_: 0)
+        register = ctypes.pythonapi.PyDict_AddWatcher
+        register.argtypes = [type(callback)]
+        register.restype = ctypes.c_int
+        clear = ctypes.pythonapi.PyDict_ClearWatcher
+        clear.argtypes = [ctypes.c_int]
+        clear.restype = ctypes.c_int
+
+        def reserve_all():
+            slots = []
+            while True:
+                try:
+                    slots.append(register(callback))
+                except RuntimeError as error:
+                    assert "watcher" in str(error)
+                    return slots
+
+        def release(slots):
+            for slot in slots:
+                assert clear(slot) == 0
+
+        free = reserve_all()
+        release(free)
+        from sqlaero import _sqlaero, json_dumps
+        assert json_dumps(7) == b"7"
+        held = reserve_all()
+        assert len(held) == len(free)
+        if sys.argv[1] == "available":
+            release(held)
+            held = []
+        try:
+            assert json_dumps(np.int8(7)) == b"7"
+            slots = reserve_all()
+            used = int(not held and bool(free) and sys.version_info >= (3, 13))
+            assert len(slots) == len(free) - len(held) - used
+            release(slots)
+            sys.modules["unrelated_probe"] = ModuleType("unrelated_probe")
+            assert json_dumps(np.int8(7)) == b"7"
+            del sys.modules["unrelated_probe"]
+            original = np.bool_
+            del np.bool_
+            try:
+                json_dumps(np.int8(7))
+            except AttributeError as error:
+                assert "bool_" in str(error)
+            else:
+                raise AssertionError("deleted non-anchor remained cached")
+            np.bool_ = original
+            assert json_dumps(np.int8(7)) == b"7"
+        finally:
+            release(held)
+        del _sqlaero._scalar_types
+        gc.collect()
+        slots = reserve_all()
+        assert len(slots) == len(free)
+        release(slots)
+    """, exhaust)
+
+
+def test_numpy_watched_export_is_current_after_concurrent_writes() -> None:
+    pytest.importorskip("numpy")
+    check_provider_script("""
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        import numpy as np
+        from sqlaero import json_dumps
+
+        source = np.datetime64(1, "s")
+        original = np.datetime_data
+        second = b'"1970-01-01T00:00:01"'
+        minute = b'"1970-01-01T00:01:00"'
+        assert json_dumps(source) == second
+        start = Barrier(4, timeout=10)
+
+        def replacement(dtype):
+            return "m", 1
+
+        # Bound each race to one mutation. Repeated churn can legitimately
+        # exhaust the one retry, but a completed write must be visible to
+        # every reader before the next transition starts.
+        transitions = [(replacement, minute), (original, second)] * 64
+        transitions.append((replacement, minute))
+
+        def reader():
+            for _, expected in transitions:
+                start.wait()
+                assert json_dumps(source) in (second, minute)
+                start.wait()
+                assert json_dumps(source) == expected
+
+        def writer():
+            for metadata, expected in transitions:
+                start.wait()
+                np.datetime_data = metadata
+                assert json_dumps(source) == expected
+                start.wait()
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            readers = [pool.submit(reader) for _ in range(3)]
+            pool.submit(writer).result()
+            for future in readers:
+                future.result()
+            assert list(pool.map(json_dumps, [source] * 32)) == [minute] * 32
+        np.datetime_data = original
+        assert json_dumps(source) == second
+    """)

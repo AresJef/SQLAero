@@ -404,6 +404,7 @@ impl Blocks {
     ///
     /// # Errors
     /// Returns the same hard-limit error as push, before any source is sent.
+    #[inline]
     pub fn check_single(&self, row: &[u8]) -> Result<(), WireError> {
         let fixed = self.prefix.len().checked_add(self.suffix.len());
         let single = fixed
@@ -465,6 +466,7 @@ impl Blocks {
     ///
     /// # Errors
     /// Returns a hard-limit or allocation failure before copying any bytes.
+    #[inline(always)]
     pub fn prepare_push<'builder, 'row>(
         &'builder mut self,
         row: &'row [u8],
@@ -551,19 +553,34 @@ impl PushWriter<'_, '_> {
     ///
     /// # Errors
     /// Returns a consumed-job error if the row was already committed.
+    #[inline(always)]
     pub fn advance(&mut self) -> Result<bool, WireError> {
         if self.original_len.is_none() {
             return Err(WireError::Malformed("VALUES push writer already consumed"));
         }
-        let mut budget = WORK_BYTES;
-        if !copy_part(self.current, &mut self.prefix, &mut budget)
-            || !copy_part(self.current, &mut self.row, &mut budget)
-        {
+        // prepare_push already reserved both slices as one checked length.
+        if self.prefix.len() + self.row.len() <= WORK_BYTES {
+            if let [separator] = self.prefix {
+                self.current.push(*separator);
+            } else {
+                self.current.extend_from_slice(self.prefix);
+            }
+            self.current.extend_from_slice(self.row);
+        } else {
+            self.copy_window();
             return Ok(false);
         }
         *self.rows += 1;
         self.original_len = None;
         Ok(true)
+    }
+
+    #[cold]
+    fn copy_window(&mut self) {
+        let mut budget = WORK_BYTES;
+        if copy_part(self.current, &mut self.prefix, &mut budget) {
+            copy_part(self.current, &mut self.row, &mut budget);
+        }
     }
 }
 

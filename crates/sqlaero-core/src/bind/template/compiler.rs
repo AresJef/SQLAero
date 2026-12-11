@@ -107,10 +107,12 @@ pub(super) enum Lex {
 impl Compiler {
     /// Retain the one encoded source buffer; no copied template or value tree.
     #[must_use]
+    #[inline]
     pub fn new(source: Vec<u8>, codec: Codec, no_backslash: bool, ansi_quotes: bool) -> Self {
         Self::with_mode(source, codec, no_backslash, ansi_quotes, Mode::Text)
     }
 
+    #[inline]
     fn with_mode(
         source: Vec<u8>,
         codec: Codec,
@@ -186,6 +188,7 @@ impl Compiler {
     /// Enable compact token spans during the same bounded lexical pass.
     /// Ordinary single-row binding does not pay for this optional metadata.
     #[must_use]
+    #[inline]
     pub fn for_batch(source: Vec<u8>, codec: Codec, no_backslash: bool, ansi_quotes: bool) -> Self {
         Self::with_mode(source, codec, no_backslash, ansi_quotes, Mode::Batch)
     }
@@ -285,6 +288,7 @@ impl Compiler {
         }
         result
     }
+    #[inline]
     fn advance_inner(&mut self) -> Result<Option<Template>, TemplateError> {
         if self.diagnostic.is_some() {
             return self.advance_diagnostic(WORK_BYTES);
@@ -438,6 +442,17 @@ impl Compiler {
                         self.position += self.character(position);
                     } else if word_byte(byte) {
                         self.position += 1;
+                        // Splice checks need each byte. Other modes can stay
+                        // inside the ASCII word up to this step's boundary.
+                        if !CHECK_SPLICES {
+                            while self.position < boundary {
+                                let next = self.source[self.position];
+                                if !next.is_ascii() || !word_byte(next) {
+                                    break;
+                                }
+                                self.position += 1;
+                            }
+                        }
                     } else {
                         self.word(start, position)?;
                         self.state = Lex::Code;
@@ -502,7 +517,11 @@ impl Compiler {
                 splices.start_word(byte);
             }
             self.state = Lex::Word { start: position };
-            self.position += self.character(position);
+            self.position += if byte.is_ascii() {
+                1
+            } else {
+                self.character(position)
+            };
             return Ok(());
         }
         if byte >= 128 {
@@ -785,6 +804,15 @@ impl Compiler {
         if context_start < end && !self.hint {
             self.context
                 .word(&self.source[context_start..end], context_start);
+        }
+        // Ordinary words cannot be delimiters. After observing the
+        // context, only hints and token collectors need classification.
+        if self.tokens.is_none()
+            && !self.hint
+            && self.context.statement == ContextStatement::Other
+            && self.context.barrier.is_none()
+        {
+            return Ok(());
         }
         let symbol = batch::word(&self.source[start..end]);
         self.token(symbol, start, end)
