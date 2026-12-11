@@ -6,7 +6,7 @@ use crate::config::Argument;
 use crate::errors;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyInt, PyTuple};
+use pyo3::types::{PyBool, PyInt};
 use smallvec::SmallVec;
 use sqlaero_core::bind::sql_func::{Form, Keyword, Part, Role};
 
@@ -142,9 +142,7 @@ macro_rules! row_offset_calls {
                     let form = with_modifiers(
                         py, Form::Call(concat!($name, "(")), operands.len(), None, treatment,
                     )?;
-                    let expression = SqlFunction::new(
-                        $name, Kind::Scalar, form, PyTuple::new(py, operands)?,
-                    )?;
+                    let expression = SqlFunction::new_call(py, $name, form, operands)?;
                     Ok(PyClassInitializer::from(expression).add_subclass(Self))
                 }
             }

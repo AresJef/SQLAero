@@ -75,6 +75,22 @@ pub(super) fn dynamic(py: Python<'_>, parts: &[Part]) -> PyResult<Form> {
 }
 
 impl<'py> Operands<Bound<'py, PyAny>, Bound<'py, PyTuple>> {
+    fn from_values(
+        py: Python<'py>,
+        mut values: impl ExactSizeIterator<Item = PyResult<Bound<'py, PyAny>>>,
+    ) -> PyResult<Self> {
+        match values.len() {
+            1 => Ok(Self::Single(
+                values.next().ok_or_else(|| operand_index(py))??,
+            )),
+            2 => Ok(Self::Pair([
+                values.next().ok_or_else(|| operand_index(py))??,
+                values.next().ok_or_else(|| operand_index(py))??,
+            ])),
+            _ => crate::py_util::tuple_from_values(py, values).map(Self::Tuple),
+        }
+    }
+
     pub(crate) fn len(&self) -> usize {
         match self {
             Self::Single(_) => 1,
@@ -97,23 +113,14 @@ impl<'py> Operands<Bound<'py, PyAny>, Bound<'py, PyTuple>> {
 }
 
 impl SqlFunction {
-    pub(crate) fn new_fixed_call<'py, const N: usize>(
+    fn new_call<'py>(
         py: Python<'py>,
         name: &'static str,
         form: Form,
-        arguments: [Bound<'py, PyAny>; N],
+        arguments: impl IntoIterator<Item = Bound<'py, PyAny>, IntoIter: ExactSizeIterator>,
     ) -> PyResult<Self> {
-        if matches!(N, 1 | 2) {
-            let mut arguments = arguments.into_iter();
-            let first = arguments.next().ok_or_else(|| operand_index(py))?;
-            if let Some(second) = arguments.next() {
-                Self::new_pair(name, form, [first, second])
-            } else {
-                Self::new_single(name, Kind::Scalar, form, first)
-            }
-        } else {
-            Self::new(name, Kind::Scalar, form, PyTuple::new(py, arguments)?)
-        }
+        let operands = Operands::from_values(py, arguments.into_iter().map(Ok))?;
+        Self::from_operands(py, name, Kind::Scalar, form, operands)
     }
 
     pub(crate) fn new_single(
@@ -133,7 +140,13 @@ impl SqlFunction {
         operands: Bound<'_, PyTuple>,
     ) -> PyResult<Self> {
         let py = operands.py();
-        Self::from_operands(py, name, kind, form, Operands::Tuple(operands))
+        // Compound intervals retain the tuple required by their renderer.
+        let operands = match (kind, operands.len()) {
+            (Kind::Scalar, 1) => Operands::Single(operands.get_item(0)?),
+            (Kind::Scalar, 2) => Operands::Pair([operands.get_item(0)?, operands.get_item(1)?]),
+            _ => Operands::Tuple(operands),
+        };
+        Self::from_operands(py, name, kind, form, operands)
     }
 
     pub(crate) fn new_pair<'py>(

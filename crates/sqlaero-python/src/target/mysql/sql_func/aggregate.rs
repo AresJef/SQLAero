@@ -58,8 +58,7 @@ macro_rules! distinct_calls {
                     } else {
                         Form::Call(concat!($name, "("))
                     };
-                    let operands = PyTuple::new(value.py(), [value])?;
-                    let expression = SqlFunction::new($name, Kind::Scalar, form, operands)?;
+                    let expression = SqlFunction::new_single($name, Kind::Scalar, form, value)?;
                     Ok(PyClassInitializer::from(expression).add_subclass(Self))
                 }
             }
@@ -152,7 +151,8 @@ impl GroupConcat {
         let ordered = order_by.map(sort_entries).transpose()?;
         let ordered = ordered.filter(|keys| !keys.is_empty());
         let expression = if ordered.is_none() && separator.is_none() {
-            SqlFunction::new(
+            SqlFunction::from_operands(
+                py,
                 "GROUP_CONCAT",
                 Kind::Scalar,
                 call,
@@ -218,12 +218,7 @@ impl GroupConcat {
             }
             parts.push(Part::Syntax(")"));
             let form = Form::Dynamic(parts);
-            SqlFunction::new(
-                "GROUP_CONCAT",
-                Kind::Scalar,
-                form,
-                PyTuple::new(py, operands)?,
-            )?
+            SqlFunction::new_call(py, "GROUP_CONCAT", form, operands)?
         };
         Ok(PyClassInitializer::from(expression).add_subclass(Self))
     }

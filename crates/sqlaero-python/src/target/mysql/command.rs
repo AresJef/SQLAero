@@ -11,6 +11,7 @@ use pyo3::types::{PyBytes, PyList, PyString, PyTuple};
 use sqlaero_core::bind::{Context, writer};
 use sqlaero_core::charset::codec::Codec;
 use sqlaero_core::transport::deadline::{IoBudget, TimeoutKind};
+use std::cell::Cell;
 
 /// The three explicitly selected native savepoint operations.
 #[derive(Clone, Copy)]
@@ -195,16 +196,37 @@ fn copy_sql(
 ) -> PyResult<String> {
     let py = source.py();
     // PyAny's length protocol can invoke a str subclass override.
-    let result = if source.is_exact_instance_of::<PyString>() && source.is_empty()? {
-        String::new()
-    } else {
-        unicode::snapshot(source, budget).map_err(|error| {
-            if !error.is_instance_of::<PyUnicodeEncodeError>(py) {
+    let mut result = String::new();
+    if !source.is_exact_instance_of::<PyString>() || !source.is_empty()? {
+        let read_budget = InitSqlCheckpoint {
+            budget,
+            failed: Cell::new(false),
+        };
+        let append = |output: &mut String, fragment: &str| {
+            sqlaero_transcode::buffer::append_text(output, fragment, usize::MAX)
+                .map_err(|_| errors::memory_error(py))
+        };
+        unicode::read_text(
+            source,
+            &mut result,
+            &read_budget,
+            "utf-8",
+            append,
+            |output, part| {
+                if let TextPart::Fragment(_, fragment) = part {
+                    append(output, fragment).map_err(TextFailure::Python)?;
+                }
+                Ok(())
+            },
+            std::convert::identity,
+        )
+        .map_err(|error| {
+            if read_budget.failed.get() || !error.is_instance_of::<PyUnicodeEncodeError>(py) {
                 return error;
             }
-            init_sql_unicode_error(source, budget, error)
-        })?
-    };
+            init_sql_unicode_error(source, error)
+        })?;
+    }
     if result.is_empty() {
         let name = index.map_or_else(
             || "init_sql".to_owned(),
@@ -219,37 +241,32 @@ fn copy_sql(
     Ok(result)
 }
 
+// A checkpoint can propagate any Python exception, including one with the
+// same type and source object as an error produced by the Unicode reader.
+struct InitSqlCheckpoint<'a> {
+    budget: &'a dyn Checkpoint,
+    failed: Cell<bool>,
+}
+
+impl Checkpoint for InitSqlCheckpoint<'_> {
+    fn checkpoint(&self, py: Python<'_>) -> PyResult<()> {
+        self.budget
+            .checkpoint(py)
+            .inspect_err(|_| self.failed.set(true))
+    }
+
+    fn bytes(&self, py: Python<'_>, amount: usize) -> PyResult<()> {
+        self.budget
+            .bytes(py, amount)
+            .inspect_err(|_| self.failed.set(true))
+    }
+}
+
 #[cold]
-fn init_sql_unicode_error(
-    source: &Bound<'_, PyString>,
-    budget: &dyn Checkpoint,
-    original: PyErr,
-) -> PyErr {
-    if !original
-        .value(source.py())
-        .getattr("object")
-        .is_ok_and(|object| object.is(source))
-    {
-        return original;
-    }
-    // The snapshot reports one invalid point. CPython's init_sql diagnostic
-    // covered the entire first surrogate run, including across work windows.
-    let result = unicode::read_text(
-        source,
-        &mut (),
-        budget,
-        "utf-8",
-        |_, _| Ok(()),
-        |_, _| Ok(()),
-        std::convert::identity,
-    );
-    let Err(error) = result else {
-        return original;
-    };
-    if !error.is_instance_of::<PyUnicodeEncodeError>(source.py()) {
-        return original;
-    }
-    let value = error.value(source.py());
+fn init_sql_unicode_error(source: &Bound<'_, PyString>, original: PyErr) -> PyErr {
+    // Preserve init_sql's CPython diagnostic wording with the reader's
+    // complete surrogate range, including runs across work windows.
+    let value = original.value(source.py());
     let indices = || -> PyResult<(usize, usize)> {
         Ok((
             value.getattr("start")?.extract()?,

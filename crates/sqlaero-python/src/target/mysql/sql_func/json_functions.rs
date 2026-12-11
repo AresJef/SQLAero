@@ -2,7 +2,7 @@
 
 use super::super::sql_type;
 use super::calls::{fixed_calls, optional_calls, prefix_arguments, variadic_calls};
-use super::{Kind, SqlFunction, is_literal};
+use super::{Kind, Operands, SqlFunction, is_literal};
 use crate::config::Argument;
 use crate::errors;
 use pyo3::exceptions::{PyTypeError, PyValueError};
@@ -75,8 +75,8 @@ macro_rules! json_modifiers {
                 ) -> PyResult<PyClassInitializer<Self>> {
                     validate_pairs($name, "paths and values", path_values)?;
                     let operands = prefix_arguments(py, [document, path, value], path_values)?;
-                    let expression = SqlFunction::new(
-                        $name, Kind::Scalar, Form::Call(concat!($name, "(")), operands,
+                    let expression = SqlFunction::from_operands(
+                        py, $name, Kind::Scalar, Form::Call(concat!($name, "(")), operands,
                     )?;
                     Ok(PyClassInitializer::from(expression).add_subclass(Self))
                 }
@@ -179,9 +179,13 @@ impl JsonSearch {
                     "JSON_SEARCH paths require an explicit escape_char",
                 ));
             }
-            (call, PyTuple::new(py, [document, mode, search])?)
+            (
+                call,
+                Operands::Tuple(PyTuple::new(py, [document, mode, search])?),
+            )
         };
-        let expression = SqlFunction::new("JSON_SEARCH", Kind::Scalar, form, operands)?;
+        let expression =
+            SqlFunction::from_operands(py, "JSON_SEARCH", Kind::Scalar, form, operands)?;
         Ok(PyClassInitializer::from(expression).add_subclass(Self))
     }
 }
@@ -297,12 +301,7 @@ impl JsonValue {
         }
         parts.push(Part::Syntax(")"));
         let form = super::dynamic(py, &parts)?;
-        let expression = SqlFunction::new(
-            "JSON_VALUE",
-            Kind::Scalar,
-            form,
-            PyTuple::new(py, operands)?,
-        )?;
+        let expression = SqlFunction::new_call(py, "JSON_VALUE", form, operands)?;
         Ok(PyClassInitializer::from(expression).add_subclass(Self))
     }
 }

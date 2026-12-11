@@ -115,7 +115,7 @@ impl Char {
         } else {
             Form::Call("CHAR(")
         };
-        let expression = SqlFunction::new("CHAR", Kind::Scalar, form, operands)?;
+        let expression = SqlFunction::from_operands(py, "CHAR", Kind::Scalar, form, operands)?;
         Ok(PyClassInitializer::from(expression).add_subclass(Self))
     }
 }

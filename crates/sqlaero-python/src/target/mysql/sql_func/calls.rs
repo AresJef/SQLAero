@@ -14,7 +14,7 @@ macro_rules! define_fixed_call {
                 $($argument: Bound<'py, PyAny>),*
             ) -> PyResult<PyClassInitializer<Self>> {
                 let form = Form::Call(concat!($sql_name, "("));
-                let expression = SqlFunction::new_fixed_call(py, $name, form, [$($argument),*])?;
+                let expression = SqlFunction::new_call(py, $name, form, [$($argument),*])?;
                 Ok(PyClassInitializer::from(expression).add_subclass(Self))
             }
         }
@@ -70,14 +70,7 @@ macro_rules! define_optional_call {
                     }
                 }
                 let form = Form::Call(concat!($sql_name, "("));
-                let expression = if arguments.len() == 2 {
-                    let second = arguments.pop().expect("second optional-call operand");
-                    let first = arguments.pop().expect("first optional-call operand");
-                    SqlFunction::new_pair($name, form, [first, second])?
-                } else {
-                    let operands = PyTuple::new(py, arguments)?;
-                    SqlFunction::new($name, Kind::Scalar, form, operands)?
-                };
+                let expression = SqlFunction::new_call(py, $name, form, arguments)?;
                 Ok(PyClassInitializer::from(expression).add_subclass(Self))
             }
         }
@@ -125,8 +118,8 @@ macro_rules! variadic_calls {
                     $rest: &Bound<'py, PyTuple>,
                 ) -> PyResult<PyClassInitializer<Self>> {
                     let operands = super::calls::prefix_arguments(py, [$($required),+], $rest)?;
-                    let expression = SqlFunction::new(
-                        $name, Kind::Scalar, Form::Call(concat!($name, "(")), operands,
+                    let expression = SqlFunction::from_operands(
+                        py, $name, super::Kind::Scalar, Form::Call(concat!($name, "(")), operands,
                     )?;
                     Ok(PyClassInitializer::from(expression).add_subclass(Self))
                 }
@@ -140,6 +133,7 @@ macro_rules! variadic_calls {
     };
 }
 
+use super::Operands;
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
@@ -154,9 +148,9 @@ pub(super) fn prefix_arguments<'py, const N: usize>(
     py: Python<'py>,
     prefix: [Bound<'py, PyAny>; N],
     tail: &Bound<'py, PyTuple>,
-) -> PyResult<Bound<'py, PyTuple>> {
+) -> PyResult<Operands<Bound<'py, PyAny>, Bound<'py, PyTuple>>> {
     let mut prefix = prefix.into_iter();
-    crate::py_util::tuple_from_values(
+    Operands::from_values(
         py,
         (0..N + tail.len()).map(|index| {
             if let Some(argument) = prefix.next() {

@@ -1,7 +1,7 @@
 //! Scalar control, binary, network, and session functions.
 
+use super::SqlFunction;
 use super::calls::{fixed_calls, optional_calls, variadic_calls};
-use super::{Kind, SqlFunction};
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 use sqlaero_core::bind::sql_func::Form;

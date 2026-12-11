@@ -141,8 +141,7 @@ impl Match {
         }
         parts.push(Part::Syntax(")"));
         let form = Form::Dynamic(parts);
-        let expression =
-            SqlFunction::new("MATCH", Kind::Scalar, form, PyTuple::new(py, operands)?)?;
+        let expression = SqlFunction::new_call(py, "MATCH", form, operands)?;
         Ok(PyClassInitializer::from(expression).add_subclass(Self))
     }
 }
