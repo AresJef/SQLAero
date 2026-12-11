@@ -3,6 +3,8 @@ from collections.abc import Callable
 from typing import ParamSpec, TypeVar
 from ._sqlaero import Retry as Retry, RetryAttempt as RetryAttempt, RetryRule as RetryRule
 
+__all__: list[str] = ['retry', 'Retry', 'RetryRule', 'RetryAttempt']
+
 P = ParamSpec('P')
 R = TypeVar('R')
 

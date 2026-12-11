@@ -3,6 +3,7 @@
 # Private import is used only to verify public identity-preserving re-exports.
 # pyright: reportPrivateUsage=false
 
+import ast
 import inspect
 import json
 from collections.abc import Callable
@@ -14,7 +15,7 @@ from typing import Any
 import pytest
 
 import sqlaero
-from sqlaero import Connection, Cursor, sqlfunc, sqlintv, sqltype
+from sqlaero import Connection, Cursor, error_codes, retry, sqlfunc, sqlintv, sqltype
 
 
 def test_public_stub_modules_export_the_same_native_identities() -> None:
@@ -29,9 +30,34 @@ def test_public_stub_modules_export_the_same_native_identities() -> None:
     assert errors.SQLAeroErrorCode is SQLAeroErrorCode is _sqlaero.SQLAeroErrorCode
     assert sqlaero.Connection is _sqlaero.Connection
     assert sqlaero.CustomEscape is _sqlaero.CustomEscape
-    assert len(sqlfunc.__all__) == len(set(sqlfunc.__all__)) == 411
     assert len(sqlintv.__all__) == len(set(sqlintv.__all__)) == 20
     assert len({getattr(sqltype, name) for name in sqltype.__all__}) == 21
+
+
+def test_installed_sqlfunc_stub_matches_runtime_aliases() -> None:
+    stub = Path(sqlfunc.__file__).with_suffix('.pyi')
+    declarations = ast.parse(stub.read_text(encoding='utf-8'), filename=str(stub)).body
+    aliases = [
+        node.name for node in declarations
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+        and not node.name.startswith('_')
+    ]
+    assert len(set(aliases)) == len(aliases) == len(sqlfunc.__all__) == 411
+    assert set(aliases) == set(sqlfunc.__all__)
+
+
+@pytest.mark.parametrize('module', [retry, error_codes], ids=['retry', 'error_codes'])
+def test_installed_stub_declares_runtime_all(module: Any) -> None:
+    stub = Path(module.__file__).with_suffix('.pyi')
+    declarations = ast.parse(stub.read_text(encoding='utf-8'), filename=str(stub)).body
+    (export_list,) = [
+        node for node in declarations
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)
+        and node.target.id == '__all__'
+    ]
+    assert ast.unparse(export_list.annotation) == 'list[str]'
+    assert export_list.value is not None
+    assert ast.literal_eval(export_list.value) == module.__all__
 
 
 def test_installed_types_reject_forbidden_construction_and_subclassing(tmp_path: Path) -> None:

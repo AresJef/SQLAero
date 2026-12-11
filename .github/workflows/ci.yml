@@ -84,6 +84,52 @@ jobs:
           cargo clippy --workspace --locked -- -D warnings
           python tools/error_catalog.py --check
           pyright
+      - name: Run sqlaero-python Rust unit tests
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+          import sysconfig
+
+          # The extension build leaves CPython linkage to its host. This test
+          # executable embeds the same interpreter selected for compilation.
+          base = Path(sys.base_prefix)
+          if sys.platform == "win32":
+              version = f"{sys.version_info.major}{sys.version_info.minor}"
+              library = base / "libs" / f"python{version}.lib"
+          else:
+              directory = sysconfig.get_config_var("PYTHONFRAMEWORKPREFIX") or sysconfig.get_config_var("LIBDIR")
+              library = Path(directory) / sysconfig.get_config_var("LDLIBRARY")
+          if not library.is_file():
+              raise FileNotFoundError(library)
+
+          env = os.environ.copy()
+          env["PYO3_PYTHON"] = sys.executable
+          build = subprocess.run(
+              ["cargo", "rustc", "--locked", "-p", "sqlaero-python", "--profile", "test", "--lib",
+               "--message-format=json-render-diagnostics", "--", "-C", f"link-arg={library}"],
+              check=True, stdout=subprocess.PIPE, text=True, encoding="utf-8", env=env,
+          )
+          executables = [
+              artifact["executable"]
+              for line in build.stdout.splitlines()
+              if (artifact := json.loads(line))["reason"] == "compiler-artifact"
+              and artifact["target"]["name"] == "_sqlaero"
+              and artifact["profile"]["test"]
+              and artifact["executable"]
+          ]
+          executable, = executables
+          env["PYTHONHOME"] = str(base)
+          env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(
+              sysconfig.get_path(name) for name in ("purelib", "platlib")
+          ))
+          if sys.platform == "win32":
+              env["PATH"] = str(base) + os.pathsep + env["PATH"]
+          subprocess.run([executable, "--test-threads=1"], check=True, env=env)
+          PY
       - name: Build the native probe wheel
         if: ${{ !inputs.published }}
         run: |

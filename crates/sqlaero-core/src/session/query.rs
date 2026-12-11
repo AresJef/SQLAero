@@ -1229,7 +1229,7 @@ mod tests {
         query.stream_in_rows = true;
         // The normal receive driver has accumulated rows but has yet to
         // deliver the batch (for example, a control yield while reading).
-        for value in [b'a', b'b', b'c'] {
+        for &value in b"abc" {
             query.collector.preflight_stream_row(&[1, value]).unwrap();
             assert!(
                 query
@@ -1259,7 +1259,7 @@ mod tests {
         };
         assert_eq!(remaining, 0);
         assert_eq!(rows.row_count, 2);
-        for (index, value) in [b'b', b'c'].into_iter().enumerate() {
+        for (index, &value) in b"bc".iter().enumerate() {
             assert_eq!(
                 rows.row(index).unwrap()[0].get(&rows.bytes).unwrap(),
                 Some(&[value][..])

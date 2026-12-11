@@ -244,7 +244,8 @@ def generate(check: bool) -> None:
     outputs={ROOT/'crates/sqlaero-core/src/error.rs':'\n'.join(rust),ROOT/'crates/sqlaero-core/src/error/catalog.rs':'\n'.join(table),
              ROOT/'python/sqlaero/errors.pyi':'\n'.join(declarations),
              ROOT/'python/sqlaero/error_codes.pyi':('"""Public error-code identities, declared once in errors.pyi."""\n'
-                 'from .errors import SQLAeroErrorCode as SQLAeroErrorCode, MySQLErrorCode as MySQLErrorCode\n'),
+                 'from .errors import SQLAeroErrorCode as SQLAeroErrorCode, MySQLErrorCode as MySQLErrorCode\n\n'
+                 "__all__: list[str] = ['MySQLErrorCode', 'SQLAeroErrorCode']\n"),
              ROOT/'docs/error-codes.md':'\n'.join(docs)+'\n'}
     # rustfmt is part of deterministic Rust output, not an independent registry.
     import subprocess

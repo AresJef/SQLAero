@@ -1358,7 +1358,7 @@ fn unfinished_stream_deadline_stops_after_the_first_slow_decimal() {
             CapabilityFlags::CLIENT_PROTOCOL_41 | CapabilityFlags::CLIENT_DEPRECATE_EOF;
         let mut receiver = Receiver::isolated(capabilities, 1_000_000).unwrap();
         receiver.push(&[2]).unwrap();
-        for name in [b'a', b'b'] {
+        for name in *b"ab" {
             let column = [
                 3, b'd', b'e', b'f', 0, 0, 0, 1, name, 0, 12, 63, 0, 32, 0, 0, 0, 246, 0, 0, 0, 0,
                 0,

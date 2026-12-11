@@ -634,7 +634,7 @@ fn pending_suffix_keeps_whole_rows_and_returns_the_consumed_count() {
     let caps = CapabilityFlags::CLIENT_PROTOCOL_41 | CapabilityFlags::CLIENT_DEPRECATE_EOF;
     let mut receiver = Receiver::isolated(caps, 8192).unwrap();
     receiver.push(&[2]).unwrap();
-    for name in [b'a', b'b'] {
+    for name in *b"ab" {
         receiver
             .push(&[
                 3, b'd', b'e', b'f', 0, 0, 0, 1, name, 0, 12, 63, 0, 32, 0, 0, 0, 253, 0, 0, 0, 0,

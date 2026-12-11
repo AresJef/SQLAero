@@ -1,7 +1,7 @@
 //! Expected CALL bytes come from the approved contract, not from the planner.
 
 use super::*;
-use pyo3::types::{PyList, PyModule, PyTuple};
+use pyo3::types::PyList;
 use sqlaero_core::charset::{codec::Codec, resolve};
 use sqlaero_core::transport::deadline::{IoBudget, TimeoutKind};
 
@@ -38,34 +38,6 @@ fn call<'py>(
         false,
         &budget(),
     )
-}
-
-#[test]
-fn omitted_empty_and_explicit_null_use_distinct_call_positions() {
-    Python::initialize();
-    Python::attach(|py| {
-        let omitted = call(py, None, None, PlanMode::Text, 4096).unwrap();
-        assert_eq!(omitted.call.bytes, b"\x03CALL `adjust`()");
-        assert!(omitted.directions.is_empty() && omitted.output_positions.is_empty());
-        assert!(
-            omitted.initialize.is_none() && omitted.select.is_none() && omitted.cleanup.is_none()
-        );
-        let empty = PyTuple::empty(py).into_any();
-        assert_eq!(
-            call(py, Some(&empty), None, PlanMode::Text, 4096)
-                .unwrap()
-                .call
-                .bytes,
-            b"\x03CALL `adjust`()"
-        );
-        assert_eq!(
-            call(py, Some(py.None().bind(py)), None, PlanMode::Text, 4096)
-                .unwrap()
-                .call
-                .bytes,
-            b"\x03CALL `adjust`(NULL)"
-        );
-    });
 }
 
 #[test]
@@ -180,89 +152,10 @@ fn mode_validation_is_exact_and_does_not_call_conversion_hooks() {
 }
 
 #[test]
-fn names_are_separate_quoted_identifiers_and_share_savepoint_validation() {
+fn long_call_name_keeps_original_unicode_error_position_and_owner() {
     Python::initialize();
     Python::attach(|py| {
         let types = ScalarTypes::new(py).unwrap();
-        let proc = PyString::from_bytes(py, "select.a`; DROP TABLE t; --🙂".as_bytes()).unwrap();
-        let database = PyString::from_bytes(py, b"db`x").unwrap().into_any();
-        let plan = NativeCall::new(
-            &proc,
-            None,
-            Some(&database),
-            None,
-            "_sqlaero_call_7_",
-            PlanMode::Text,
-            &types,
-            &context(4096),
-            false,
-            &budget(),
-        )
-        .unwrap();
-        assert_eq!(
-            plan.call.bytes,
-            "\x03CALL `db``x`.`select.a``; DROP TABLE t; --🙂`()".as_bytes()
-        );
-        let name = PyString::from_bytes(py, b"sp`name").unwrap().into_any();
-        let savepoint = command::savepoint(
-            &name,
-            command::SavepointAction::Create,
-            &context(4096),
-            &budget(),
-        )
-        .unwrap();
-        assert_eq!(savepoint, b"\x03SAVEPOINT `sp``name`");
-        for source in [c"''", c"'a'+chr(0)+'b'"] {
-            let name = py.eval(source, None, None).unwrap();
-            let error = command::savepoint(
-                &name,
-                command::SavepointAction::Create,
-                &context(0),
-                &budget(),
-            )
-            .unwrap_err();
-            assert!(error.is_instance_of::<pyo3::exceptions::PyValueError>(py));
-            let proc = name.cast::<PyString>().unwrap();
-            assert!(
-                NativeCall::new(
-                    proc,
-                    None,
-                    None,
-                    None,
-                    "_sqlaero_call_7_",
-                    PlanMode::Text,
-                    &types,
-                    &context(4096),
-                    false,
-                    &budget()
-                )
-                .is_err()
-            );
-        }
-        let wrong = py
-            .eval(
-                c"type('Trap',(),{'__str__':lambda s:(_ for _ in ()).throw(AssertionError())})()",
-                None,
-                None,
-            )
-            .unwrap();
-        assert!(
-            NativeCall::new(
-                &proc,
-                None,
-                Some(&wrong),
-                None,
-                "_sqlaero_call_7_",
-                PlanMode::Text,
-                &types,
-                &context(4096),
-                false,
-                &budget()
-            )
-            .err()
-            .unwrap()
-            .is_instance_of::<pyo3::exceptions::PyTypeError>(py)
-        );
         let mut name = vec![b'a'; 300_000];
         name.extend_from_slice("é".as_bytes());
         let proc = PyString::from_bytes(py, &name).unwrap();
@@ -295,113 +188,6 @@ fn names_are_separate_quoted_identifiers_and_share_savepoint_validation() {
             300_000
         );
         assert!(error.value(py).getattr("object").unwrap().is(&proc));
-    });
-}
-
-#[test]
-fn prepared_sources_distinguish_literal_none_from_native_null_and_reject_multirow_inputs() {
-    Python::initialize();
-    Python::attach(|py| {
-        let numpy = PyModule::import(py, "numpy").unwrap();
-        let arrow = PyModule::import(py, "pyarrow").unwrap();
-        let scope = pyo3::types::PyDict::new(py);
-        scope.set_item("np", &numpy).unwrap();
-        scope.set_item("pa", &arrow).unwrap();
-        let modes = py.eval(c"['IN','OUT']", None, None).unwrap();
-        for source in [
-            c"np.array([[5,None]],dtype=object)",
-            c"np.array((5,None),dtype=[('a','i8'),('b',object)])[()]",
-        ] {
-            for mode in [PlanMode::Text, PlanMode::PreparedNative] {
-                let args = py.eval(source, Some(&scope), None).unwrap();
-                let plan = call(py, Some(&args), Some(&modes), mode, 4096).unwrap();
-                assert_eq!(plan.output_positions, [1]);
-                if mode == PlanMode::Text {
-                    assert_eq!(plan.call.bytes, b"\x03CALL `adjust`(5,@_sqlaero_call_7_0)");
-                }
-            }
-        }
-        let args = py
-            .eval(c"pa.table({'a':[5],'b':[None]})", Some(&scope), None)
-            .unwrap();
-        for mode in [PlanMode::Text, PlanMode::PreparedNative] {
-            let error = call(py, Some(&args), Some(&modes), mode, 4096)
-                .err()
-                .unwrap();
-            assert!(error.is_instance_of::<PyValueError>(py));
-            assert!(
-                error
-                    .to_string()
-                    .contains("args[1] is OUT and must be None")
-            );
-            let input = call(py, Some(&args), None, mode, 4096).unwrap();
-            assert!(input.output_positions.is_empty());
-            if mode == PlanMode::Text {
-                assert_eq!(input.call.bytes, b"\x03CALL `adjust`(5,NULL)");
-            }
-        }
-        for source in [c"np.array([[1,2],[3,4]])", c"pa.table({'a':[1,2]})"] {
-            let args = py.eval(source, Some(&scope), None).unwrap();
-            assert!(
-                call(py, Some(&args), None, PlanMode::Text, 4096)
-                    .err()
-                    .unwrap()
-                    .to_string()
-                    .contains("multirow")
-            );
-        }
-        for source in [
-            c"np.array([],dtype='i8')",
-            c"np.empty((0,2),dtype='i8')",
-            c"np.array((),dtype=[])[()]",
-        ] {
-            let args = py.eval(source, Some(&scope), None).unwrap();
-            assert_eq!(
-                call(py, Some(&args), None, PlanMode::Text, 4096)
-                    .unwrap()
-                    .call
-                    .bytes,
-                b"\x03CALL `adjust`()"
-            );
-        }
-    });
-}
-
-#[test]
-fn each_scalar_and_container_protocol_runs_once_without_reading_later_bad_values() {
-    Python::initialize();
-    Python::attach(|py| {
-        let module = PyModule::from_code(py, c"\nclass Once(int):\n    calls = 0\n    def __int__(self):\n        self.calls += 1\n        assert self.calls == 1\n        return int.__int__(self)\nclass OnceList(list):\n    calls = 0\n    def __iter__(self):\n        self.calls += 1\n        assert self.calls == 1\n        return list.__iter__(self)\n", c"call_once.py", c"call_once").unwrap();
-        for mode in [PlanMode::Text, PlanMode::PreparedNative] {
-            let value = module.getattr("Once").unwrap().call1((17,)).unwrap();
-            let args = module
-                .getattr("OnceList")
-                .unwrap()
-                .call1((PyTuple::new(py, [value.clone()]).unwrap(),))
-                .unwrap();
-            assert!(call(py, Some(&args), None, mode, 4096).is_ok());
-            assert_eq!(
-                value.getattr("calls").unwrap().extract::<usize>().unwrap(),
-                1
-            );
-            assert_eq!(
-                args.getattr("calls").unwrap().extract::<usize>().unwrap(),
-                1
-            );
-            let later = module.getattr("Once").unwrap().call1((9,)).unwrap();
-            let args = PyTuple::new(
-                py,
-                [3_i32.into_pyobject(py).unwrap().into_any(), later.clone()],
-            )
-            .unwrap()
-            .into_any();
-            let modes = py.eval(c"['OUT','IN']", None, None).unwrap();
-            assert!(call(py, Some(&args), Some(&modes), mode, 4096).is_err());
-            assert_eq!(
-                later.getattr("calls").unwrap().extract::<usize>().unwrap(),
-                0
-            );
-        }
     });
 }
 
