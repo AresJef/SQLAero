@@ -1,6 +1,9 @@
 //! One-time VALUES recognition and complete-row, byte-bounded request assembly.
 
-use super::{template::Template, writer};
+use super::{
+    template::{Template, TextCursor, TextStep},
+    writer,
+};
 use crate::protocol::framing::WireError;
 use std::ops::Range;
 
@@ -8,6 +11,40 @@ pub(crate) struct Token {
     pub(crate) symbol: u8,
     pub(crate) start: usize,
     pub(crate) end: usize,
+}
+
+/// Lexical spans with the terminal statement delimiter and last binding marker
+/// indexed as they are scanned. An UPDATE suffix needs no second token walk.
+#[derive(Default)]
+pub(super) struct Tokens {
+    spans: Vec<Token>,
+    first_delimiter: Option<usize>,
+    last_marker: Option<usize>,
+}
+
+impl Tokens {
+    pub(super) fn push(&mut self, token: Token) -> Result<(), WireError> {
+        self.spans.try_reserve(1)?;
+        let index = self.spans.len();
+        match token.symbol {
+            b';' => {
+                self.first_delimiter.get_or_insert(index);
+            }
+            b'?' => self.last_marker = Some(index),
+            _ => (),
+        }
+        self.spans.push(token);
+        Ok(())
+    }
+
+    pub(super) fn get(&self, index: usize) -> Option<&Token> {
+        self.spans.get(index)
+    }
+
+    pub(super) fn has_single_statement(&self) -> bool {
+        self.first_delimiter
+            .is_none_or(|first| first + 1 == self.spans.len())
+    }
 }
 
 const INSERT: u8 = 128;
@@ -66,7 +103,8 @@ pub struct Layout {
     pub whole_row: bool,
 }
 
-pub(crate) fn recognize(tokens: &[Token], source: &[u8]) -> Option<Layout> {
+pub(super) fn recognize(metadata: &Tokens, source: &[u8]) -> Option<Layout> {
+    let tokens = &metadata.spans;
     let at = |index: usize| tokens.get(index).map(|token| token.symbol);
     let is_word = |index: usize, expected: &[u8]| {
         tokens.get(index).is_some_and(|token| {
@@ -178,16 +216,14 @@ pub(crate) fn recognize(tokens: &[Token], source: &[u8]) -> Option<Layout> {
             return None;
         }
         i += 4;
-        let first = i;
-        while at(i).is_some() && at(i) != Some(b';') {
-            if at(i) == Some(b'?') {
-                return None;
-            }
-            i += 1;
-        }
-        if i == first {
+        let end = metadata.first_delimiter.unwrap_or(tokens.len());
+        if !metadata.has_single_statement()
+            || i >= end
+            || metadata.last_marker.is_some_and(|last| last >= i)
+        {
             return None;
         }
+        i = end;
     }
     if at(i) == Some(b';') {
         i += 1;
@@ -330,35 +366,37 @@ impl Blocks {
         limit: usize,
         target: usize,
     ) -> Result<Self, WireError> {
+        let mut writer = Self::prepare(template, layout, limit, target)?;
+        loop {
+            if let Some(blocks) = writer.advance()? {
+                return Ok(blocks);
+            }
+        }
+    }
+
+    /// Start bounded assembly of the reusable fixed fragments.
+    ///
+    /// # Errors
+    /// Returns a command-byte capacity or allocation failure.
+    pub fn prepare<'template>(
+        template: &'template Template,
+        layout: &Layout,
+        limit: usize,
+        target: usize,
+    ) -> Result<BlocksWriter<'template>, WireError> {
         let mut prefix = Vec::new();
-        writer::append(&mut prefix, &[3], limit)?;
-        let mut cursor = 0;
-        if template
-            .append_range_until_slot(&(0..layout.row.start), &mut cursor, &mut prefix, limit)?
-            .is_some()
-        {
-            return Err(WireError::Malformed("VALUES prefix contains a binding"));
-        }
-        let mut suffix = Vec::new();
-        cursor = 0;
-        if template
-            .append_range_until_slot(
-                &(layout.row.end..template.len()),
-                &mut cursor,
-                &mut suffix,
+        writer::byte(&mut prefix, 3, limit)?;
+        Ok(BlocksWriter {
+            prefix_cursor: Some(template.range_cursor(0..layout.row.start)),
+            suffix_cursor: template.range_cursor(layout.row.end..template.len()),
+            blocks: Some(Self {
+                prefix,
+                suffix: Vec::new(),
+                current: Vec::new(),
+                rows: 0,
                 limit,
-            )?
-            .is_some()
-        {
-            return Err(WireError::Malformed("VALUES suffix contains a binding"));
-        }
-        Ok(Self {
-            prefix,
-            suffix,
-            current: Vec::new(),
-            rows: 0,
-            limit,
-            target: target.min(limit),
+                target: target.min(limit),
+            }),
         })
     }
 
@@ -445,6 +483,53 @@ impl Blocks {
     }
 }
 
+/// Bounded preparation of the fixed prefix and suffix of each merged request.
+pub struct BlocksWriter<'template> {
+    prefix_cursor: Option<TextCursor<'template>>,
+    suffix_cursor: TextCursor<'template>,
+    blocks: Option<Blocks>,
+}
+
+impl BlocksWriter<'_> {
+    /// Copy one bounded prefix or suffix span and return the builder when ready.
+    ///
+    /// # Errors
+    /// Returns a consumed-job, unexpected slot, request-bound or allocation
+    /// failure. A failed writer must be discarded.
+    pub fn advance(&mut self) -> Result<Option<Blocks>, WireError> {
+        let result = self.advance_inner();
+        if result.is_err() {
+            self.blocks = None;
+        }
+        result
+    }
+
+    fn advance_inner(&mut self) -> Result<Option<Blocks>, WireError> {
+        let blocks = self
+            .blocks
+            .as_mut()
+            .ok_or(WireError::Malformed("VALUES writer already consumed"))?;
+        if let Some(cursor) = &mut self.prefix_cursor {
+            match cursor.advance(&mut blocks.prefix, blocks.limit)? {
+                TextStep::Pending => (),
+                TextStep::Slot(_) => {
+                    return Err(WireError::Malformed("VALUES prefix contains a binding"));
+                }
+                TextStep::Done => self.prefix_cursor = None,
+            }
+            return Ok(None);
+        }
+        match self
+            .suffix_cursor
+            .advance(&mut blocks.suffix, blocks.limit)?
+        {
+            TextStep::Pending => Ok(None),
+            TextStep::Slot(_) => Err(WireError::Malformed("VALUES suffix contains a binding")),
+            TextStep::Done => Ok(self.blocks.take()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -509,6 +594,61 @@ mod tests {
         assert_eq!(soft.rows(), 1);
     }
 
+    #[test]
+    fn long_merge_suffix_is_certified_during_lexing_and_written_in_steps() {
+        use crate::bind::template::WORK_BYTES;
+
+        let prefix = format!("INSERT /* {} */ t VALUES ", "x".repeat(WORK_BYTES * 2));
+        let suffix = format!(
+            " ON DUPLICATE KEY UPDATE a=1{}",
+            "+10%%3".repeat(WORK_BYTES / 2),
+        );
+        let stmt = format!("{prefix}(%s){suffix}");
+        let sql = format!("{stmt}; /* protected ; ? */");
+        let mut template = prepared(&sql);
+        let layout = template.prepare_merge().unwrap();
+        assert_eq!(layout.row, prefix.len()..prefix.len() + 4);
+        assert!(template.prepare_merge().is_none());
+
+        let limit = sql.len() + 10;
+        let mut writer = Blocks::prepare(&template, &layout, limit, limit).unwrap();
+        let mut yields = 0;
+        let mut blocks = loop {
+            let before = writer.blocks.as_ref().unwrap();
+            let before = before.prefix.len() + before.suffix.len();
+            if let Some(blocks) = writer.advance().unwrap() {
+                assert!(blocks.prefix.len() + blocks.suffix.len() - before <= WORK_BYTES);
+                break blocks;
+            }
+            let after = writer.blocks.as_ref().unwrap();
+            assert!(after.prefix.len() + after.suffix.len() - before <= WORK_BYTES);
+            yields += 1;
+        };
+        assert!(yields >= 5);
+        let expected = format!(
+            "\x03{prefix}(7),(8){}; /* protected ; ? */",
+            suffix.replace("%%", "%"),
+        );
+        let mut legacy = Blocks::new(&template, &layout, limit, limit).unwrap();
+        for builder in [&mut blocks, &mut legacy] {
+            assert!(builder.push(b"(7)").unwrap());
+            assert!(builder.push(b"(8)").unwrap());
+            assert_eq!(builder.take().unwrap().unwrap(), expected.as_bytes());
+        }
+
+        for tail in [",b=%s", ",b=?", "; SELECT 1", ";;"] {
+            assert!(
+                prepared(&format!("{stmt}{tail}")).prepare_merge().is_none(),
+                "{tail}"
+            );
+        }
+        assert!(
+            prepared("INSERT t VALUES (%s) ON DUPLICATE KEY UPDATE /* no tokens */;")
+                .prepare_merge()
+                .is_none()
+        );
+    }
+
     fn regex() -> &'static regex::bytes::Regex {
         static REGEX: std::sync::OnceLock<regex::bytes::Regex> = std::sync::OnceLock::new();
         REGEX.get_or_init(|| regex::bytes::RegexBuilder::new(
@@ -545,7 +685,7 @@ mod tests {
             let tokens = template.merge_tokens.unwrap();
             assert_eq!(
                 recognize(&tokens, &template.source),
-                recognize_regex(&tokens),
+                recognize_regex(&tokens.spans),
                 "{sql}"
             );
         }
@@ -619,7 +759,7 @@ mod tests {
             let mut template = prepared(black_box(sql));
             let tokens = template.merge_tokens.take().unwrap();
             let layout = if regular {
-                recognize_regex(&tokens)
+                recognize_regex(&tokens.spans)
             } else {
                 recognize(&tokens, &template.source)
             };
