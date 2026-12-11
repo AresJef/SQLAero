@@ -940,3 +940,295 @@ def test_numpy_watched_export_is_current_after_concurrent_writes() -> None:
         np.datetime_data = original
         assert json_dumps(source) == second
     """)
+
+
+@pytest.mark.parametrize("module", ["numpy", "pandas", "pandas.arrays", "pyarrow.lib"])
+@pytest.mark.parametrize("storage", ["inherited", "mixed", "property", "property_dict"])
+def test_provider_spec_descriptor_precedence(module: str, storage: str) -> None:
+    pytest.importorskip(module)
+    check_provider_script("""
+        import sys
+        from sqlaero import json_dumps
+
+        name, storage = sys.argv[1:]
+        if name == "numpy":
+            import numpy as np
+            value, expected, export = np.int8(7), b"7", "bool_"
+        elif name == "pyarrow.lib":
+            import pyarrow as pa
+            value, expected, export = pa.table({"n": [7]}), b'[{"n":7}]', "Table"
+        else:
+            import pandas as pd
+            export = "IntegerArray" if name == "pandas.arrays" else "DataFrame"
+            value, expected = pd.Series([7]), b"[7]"
+
+        class Base:
+            __slots__ = ("_initializing",)
+
+        class Inherited(Base):
+            __slots__ = ()
+
+        class Mixed:
+            __slots__ = ("_initializing", "__dict__")
+
+        class Property:
+            __slots__ = ("flag",)
+            @property
+            def _initializing(self):
+                return self.flag
+
+        class PropertyDict(Property):
+            pass
+
+        def forbidden(self, key):
+            if key == "_initializing":
+                raise AssertionError("custom spec lookup")
+            return object.__getattribute__(self, key)
+
+        spec = dict(inherited=Inherited, mixed=Mixed, property=Property,
+                    property_dict=PropertyDict)[storage]()
+        type(spec).__getattribute__ = forbidden
+        if storage in ("mixed", "property_dict"):
+            vars(spec)["_initializing"] = False
+        target = sys.modules[name]
+        target.__spec__ = spec
+        reads = []
+        def unexpected(key):
+            reads.append(key)
+            raise AssertionError(key)
+        target.__getattr__ = unexpected
+
+        def set_flag(flag):
+            if isinstance(spec, Property):
+                spec.flag = flag
+            else:
+                spec._initializing = flag
+
+        def reject():
+            try:
+                json_dumps(value)
+            except TypeError as error:
+                assert "unsupported JSON input" in str(error)
+            else:
+                raise AssertionError("initializing dependency was consumed")
+            assert not reads
+
+        set_flag(True)
+        reject()
+        set_flag(False)
+        assert json_dumps(value) == expected
+        set_flag(True)
+        reject()
+        set_flag(False)
+        assert json_dumps(value) == expected
+        set_flag(True)
+        original = vars(target).pop(export)
+        reject()
+        setattr(target, export, original)
+        set_flag(False)
+        assert json_dumps(value) == expected and not reads
+    """, module, storage)
+
+
+def test_provider_spec_non_data_descriptor_and_class_default() -> None:
+    pytest.importorskip("numpy")
+    check_provider_script("""
+        import numpy as np
+        from sqlaero import json_dumps
+
+        class Descriptor:
+            def __get__(self, instance, cls):
+                assert instance is spec and cls is Spec
+                return True
+
+        class Spec:
+            _initializing = Descriptor()
+            def __getattr__(self, name):
+                raise AssertionError(name)
+
+        spec = Spec()
+        np.__spec__ = spec
+        value = np.int8(7)
+        for default in (Descriptor(), True):
+            Spec._initializing = default
+            spec._initializing = False
+            assert json_dumps(value) == b"7"
+            del spec._initializing
+            try:
+                json_dumps(value)
+            except TypeError:
+                pass
+            else:
+                raise AssertionError("class default ignored")
+        del Spec._initializing
+        assert json_dumps(value) == b"7"
+    """)
+
+
+@pytest.mark.parametrize("warm", [False, True])
+def test_provider_public_table_and_package_must_agree(warm: bool) -> None:
+    pytest.importorskip("pandas")
+    pytest.importorskip("pyarrow")
+    check_provider_script("""
+        import sys
+        from types import ModuleType
+        import numpy as np
+        import pandas as pd
+        import pyarrow as pa
+        from sqlaero import json_dumps
+
+        values = [(np.int8(7), b"7"), (pd.Series([7]), b"[7]"), (pa.array([7]), b"[7]")]
+        def verify():
+            for value, expected in values:
+                assert json_dumps(value) == expected
+        def reject(value):
+            try:
+                json_dumps(value)
+            except TypeError as error:
+                assert "unsupported JSON input" in str(error)
+            else:
+                raise AssertionError("stale provider")
+        def unexpected(key):
+            raise AssertionError(key)
+
+        if sys.argv[1] == "True":
+            verify()
+        old = sys.modules
+        try:
+            for public in (dict(old, numpy=None, pandas=None, pyarrow=None), None, object()):
+                sys.modules = public
+                for value, _ in values:
+                    reject(value)
+        finally:
+            sys.modules = old
+        for name, package, key, value in (
+            ("pyarrow.lib", pa, "lib", values[2][0]),
+            ("pandas.arrays", pd, "arrays", values[1][0]),
+        ):
+            saved = old[name]
+            package.__getattr__ = unexpected
+            try:
+                for replacement in (None, ModuleType(name)):
+                    old[name] = replacement
+                    reject(value)
+                old[name] = saved
+                delattr(package, key)
+                assert json_dumps(value) == b"[7]"
+                old[name] = None
+                reject(value)
+            finally:
+                old[name] = saved
+                setattr(package, key, saved)
+            assert json_dumps(value) == b"[7]"
+        verify()
+    """, str(warm))
+
+
+def test_numpy_first_catalog_publication_races_first_write() -> None:
+    pytest.importorskip("numpy")
+    check_provider_script("""
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        import numpy as np
+        import sys
+        from sqlaero import json_dumps
+
+        source = np.datetime64(1, "s")
+        original = np.datetime_data
+        second = b'"1970-01-01T00:00:01"'
+        minute = b'"1970-01-01T00:01:00"'
+        start = Barrier(5, timeout=10)
+        def replacement(dtype):
+            return "m", 1
+
+        def run(writer):
+            for index in range(512):
+                start.wait()
+                if writer:
+                    np.datetime_data = original if index % 2 else replacement
+                else:
+                    assert json_dumps(source) in (second, minute)
+                start.wait()
+                assert json_dumps(source) == (second if index % 2 else minute)
+
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            futures = [pool.submit(run, i == 0) for i in range(5)]
+            for future in futures:
+                future.result()
+        if "free-threading" in sys.version:
+            assert not sys._is_gil_enabled()
+    """)
+
+
+@pytest.mark.parametrize("module", ["numpy", "pandas.arrays", "pyarrow.lib"])
+def test_provider_rebinding_during_spec_evaluation_rejects_stale_catalog(module: str) -> None:
+    pytest.importorskip(module)
+    check_provider_script("""
+        import numpy as np
+        import sys
+        from sqlaero import json_dumps
+
+        original = sys.modules
+        class Spec:
+            enabled = False
+            @property
+            def _initializing(self):
+                if self.enabled:
+                    sys.modules = dict(original, numpy=None)
+                return False
+
+        spec = Spec()
+        name = sys.argv[1]
+        if name == "numpy":
+            value, expected = np.int8(7), b"7"
+        elif name == "pandas.arrays":
+            import pandas as pd
+            value, expected = pd.Series([7]), b"[7]"
+        else:
+            import pyarrow as pa
+            value, expected = pa.array([7]), b"[7]"
+        target = sys.modules[name]
+        target.__spec__ = spec
+        assert json_dumps(value) == expected
+        # Force a rescan even when dictionary watchers are available.
+        target.changed = True
+        spec.enabled = True
+        try:
+            json_dumps(value)
+        except TypeError as error:
+            assert "unsupported JSON input" in str(error)
+        else:
+            raise AssertionError("spec rebound sys.modules")
+        finally:
+            sys.modules = original
+        spec.enabled = False
+        assert json_dumps(value) == expected
+    """, module)
+
+
+def test_provider_cannot_observe_a_substitute_sys_owner() -> None:
+    pytest.importorskip("numpy")
+    check_provider_script("""
+        import math
+        import numpy as np
+        import sys
+        from sqlaero import json_dumps
+
+        old, refcount = sys.modules, sys.getrefcount
+        value = np.int8(7)
+        try:
+            old["sys"] = math
+            sys.getrefcount = math.getrefcount = math.sin
+            assert json_dumps(value) == b"7"
+            sys.modules = dict(old, numpy=None)
+            json_dumps(value)
+        except TypeError as error:
+            assert "unsupported JSON input" in str(error)
+        else:
+            raise AssertionError("an unrelated module certified sys.modules")
+        finally:
+            sys.modules = old
+            old["sys"] = sys
+            sys.getrefcount = refcount
+        assert json_dumps(value) == b"7"
+    """)

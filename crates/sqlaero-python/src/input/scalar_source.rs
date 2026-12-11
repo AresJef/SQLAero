@@ -213,7 +213,7 @@ fn provider_or_subclass<'a, 'py, const PROBE: bool>(
             .filter(|first| {
                 current
                     .as_deref()
-                    .is_none_or(|current| !std::ptr::eq(current, *first))
+                    .is_some_and(|current| !std::ptr::eq(current, *first))
             });
         for pandas in current.as_deref().into_iter().chain(first) {
             if pandas.is_missing(value) {

@@ -1303,3 +1303,97 @@ def test_arrow_secondary_lookup_never_invokes_lazy_exports(export: str) -> None:
             setattr(pa.lib, key, original)
             assert json_dumps(value) == expected
     """, export)
+
+
+@pytest.mark.parametrize("warm", [False, True])
+@pytest.mark.parametrize("export", ["Array", "ChunkedArray", "RecordBatch", "Table", "Int64Array"])
+def test_arrow_dual_export_impostors_never_enter_protocol(export: str, warm: bool) -> None:
+    check_provider_script("""
+        import sys
+        import pyarrow as pa
+        from sqlaero import json_dumps
+
+        name, warm = sys.argv[1:]
+        value = {
+            "Array": pa.array([7]),
+            "Int64Array": pa.array([7]),
+            "Table": pa.table({"n": [7]}),
+            "RecordBatch": pa.record_batch({"n": [7]}),
+            "ChunkedArray": pa.chunked_array([[7]]),
+        }[name]
+        expected = b'[{"n":7}]' if name in ("RecordBatch", "Table") else b"[7]"
+        calls = []
+        def forbidden(*args):
+            calls.append("entered")
+            raise AssertionError("provider protocol entered")
+
+        class Proxy:
+            is_cpu = num_rows = num_columns = schema = property(forbidden)
+            __arrow_c_stream__ = __arrow_c_array__ = forbidden
+            __len__ = forbidden
+
+        Proxy.__name__, Proxy.__module__ = name, "pyarrow.lib"
+        def reject(source):
+            try:
+                json_dumps(source)
+            except TypeError as error:
+                assert "unsupported JSON input" in str(error)
+            else:
+                raise AssertionError("impostor or obsolete source admitted")
+            assert calls == []
+
+        if warm == "True":
+            assert json_dumps(value) == expected
+        native = vars(pa)[name]
+        assert vars(pa.lib)[name] is native
+        setattr(pa, name, Proxy)
+        setattr(pa.lib, name, Proxy)
+        reject(Proxy())
+        reject(value)
+        setattr(pa, name, native)
+        setattr(pa.lib, name, native)
+        assert json_dumps(value) == expected
+        for owner in (pa, pa.lib):
+            owner.__getattr__ = forbidden
+            delattr(owner, name)
+            reject(value)
+            setattr(owner, name, native)
+            assert json_dumps(value) == expected
+        assert not calls
+    """, export, str(warm))
+
+
+@pytest.mark.parametrize("warm", [False, True])
+def test_arrow_allocation_buffer_requires_native_dictionary_exports(warm: bool) -> None:
+    pytest.importorskip("numpy")
+    check_provider_script("""
+        import sys
+        import pyarrow as pa
+        from sqlaero import json_dumps
+
+        view = pa.array([10, 20]).to_numpy()
+        assert not view.flags.writeable
+        original = pa.Buffer
+        reads = []
+        def forbidden(name):
+            reads.append(name)
+            raise RuntimeError(name)
+
+        if sys.argv[1] == "True":
+            assert json_dumps(view) == b"[10,20]"
+        pa.__getattr__ = pa.lib.__getattr__ = forbidden
+        for owner in (pa, pa.lib, None):
+            if owner is None:
+                pa.Buffer = pa.lib.Buffer = type("Buffer", (), {"__module__": "pyarrow.lib"})
+            else:
+                del owner.Buffer
+            try:
+                json_dumps(view)
+            except (BufferError, TypeError):
+                pass
+            else:
+                raise AssertionError("missing Arrow owner proof")
+            assert not reads
+            pa.Buffer = pa.lib.Buffer = original
+            assert json_dumps(view) == b"[10,20]"
+    """, str(warm))

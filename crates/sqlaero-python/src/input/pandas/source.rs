@@ -70,9 +70,9 @@ impl SourceTypes {
         module: &Bound<'_, PyModule>,
         series: &Bound<'_, PyType>,
         numpy: &Bound<'_, PyModule>,
-        keys: &crate::input::ModuleKeys,
+        array_module: &Bound<'_, PyModule>,
         bindings: &mut ProviderBindings,
-    ) -> PyResult<Option<Self>> {
+    ) -> PyResult<Self> {
         let py = module.py();
         let mut native_indices = Vec::new();
         native_indices
@@ -86,12 +86,6 @@ impl SourceTypes {
             c"CategoricalIndex",
         ] {
             native_indices.push(super::exact_type(bindings, module, name)?);
-        }
-        let array_module = bindings
-            .attribute(module, c"arrays")?
-            .cast_into::<PyModule>()?;
-        if !bindings.ready(keys, &array_module)? {
-            return Ok(None);
         }
         let mut arrays = Vec::new();
         arrays
@@ -109,7 +103,7 @@ impl SourceTypes {
             c"TimedeltaArray",
             c"NumpyExtensionArray",
         ] {
-            arrays.push(super::exact_type(bindings, &array_module, name)?);
+            arrays.push(super::exact_type(bindings, array_module, name)?);
         }
         let definitions: &[(&CStr, Family)] = &[
             (c"Int8Dtype", Family::Nullable),
@@ -180,7 +174,7 @@ impl SourceTypes {
                 family,
             });
         }
-        Ok(Some(Self {
+        Ok(Self {
             series: series.clone().unbind(),
             index: native_indices[0].clone_ref(py),
             frame: super::exact_type(bindings, module, c"DataFrame")?,
@@ -195,7 +189,7 @@ impl SourceTypes {
             native_arrays,
             name_api,
             offset_api,
-        }))
+        })
     }
 
     fn receiver<'py>(

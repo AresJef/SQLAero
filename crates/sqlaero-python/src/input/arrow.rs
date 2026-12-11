@@ -443,6 +443,20 @@ pub(super) struct ArrowTypes {
     columns_key: Py<PyString>,
 }
 
+/// Two mutable dictionaries alone cannot establish native provenance.
+/// Check flags before any type metadata that could dispatch to a metaclass.
+fn native_arrow_class(typ: &Bound<'_, PyType>, name: &Bound<'_, PyString>) -> PyResult<bool> {
+    // SAFETY: the strong type reference is live on this attached thread.
+    let flags = unsafe { pyo3::ffi::PyType_GetFlags(typ.as_type_ptr()) };
+    if flags & pyo3::ffi::Py_TPFLAGS_HEAPTYPE != 0
+        || flags & pyo3::ffi::Py_TPFLAGS_IMMUTABLETYPE == 0
+        || !typ.is_exact_instance_of::<PyType>()
+    {
+        return Ok(false);
+    }
+    Ok(typ.module()?.to_str()? == "pyarrow.lib" && typ.name()?.to_str()? == name.to_str()?)
+}
+
 impl ArrowTypes {
     pub(super) fn new(
         module: &Bound<'_, PyModule>,
@@ -450,14 +464,28 @@ impl ArrowTypes {
         library: Bound<'_, PyModule>,
         bindings: &mut ProviderBindings,
     ) -> PyResult<Option<Self>> {
+        let array_key = super::provider_key(module.py(), b"Array")?;
+        if !native_arrow_class(array, array_key.bind(module.py()))?
+            || !bindings
+                .item(&library.dict(), array_key.bind(module.py()))?
+                .is_some_and(|base| base.is(array))
+        {
+            return Ok(None);
+        }
         let mut class = |name: &[u8]| -> PyResult<Option<ClassExport>> {
             let key = super::provider_key(module.py(), name)?;
             let Some(value) = bindings.item(&module.dict(), key.bind(module.py()))? else {
                 return Ok(None);
             };
+            let Ok(class) = value.cast_into::<PyType>() else {
+                return Ok(None);
+            };
+            if !native_arrow_class(&class, key.bind(module.py()))? {
+                return Ok(None);
+            }
             Ok(Some(ClassExport {
                 key,
-                class: value.cast_into::<PyType>()?.unbind(),
+                class: class.unbind(),
             }))
         };
         let (Some(chunked), Some(batch), Some(table)) = (
@@ -486,7 +514,26 @@ impl ArrowTypes {
         }
         // Concrete array types are open-ended. Qualify the actual name
         // against the current library dictionary on every acquisition.
-        self.library_class(dtype, &dtype.name()?)
+        let name = dtype.name()?;
+        if !self.library_class(dtype, &name)?
+            || !self
+                .module
+                .bind(dtype.py())
+                .dict()
+                .get_item(&name)?
+                .is_some_and(|class| dtype.is(&class))
+        {
+            return Ok(false);
+        }
+        if !native_arrow_class(dtype, &name)? {
+            // Registered heap extensions (including UUID arrays) are not
+            // ordinary scalars. Reject before binding width or any export.
+            return Err(invalid(
+                dtype.py(),
+                "Arrow extension storage is outside the supported input contract",
+            ));
+        }
+        Ok(true)
     }
 
     fn library_class(
@@ -545,8 +592,19 @@ pub(super) fn allocation_buffer<'py>(
     if !types.canonical_array(&owner.get_type())? || !is_cpu(owner)? {
         return Ok(None);
     }
-    let buffer_type =
-        errors::attribute(types.module.bind(py).as_any(), c"Buffer")?.cast_into::<PyType>()?;
+    let key = super::provider_key(py, b"Buffer")?.into_bound(py);
+    let Some(buffer_type) = types
+        .module
+        .bind(py)
+        .dict()
+        .get_item(&key)?
+        .and_then(|value| value.cast_into::<PyType>().ok())
+    else {
+        return Ok(None);
+    };
+    if !native_arrow_class(&buffer_type, &key)? || !types.library_class(&buffer_type, &key)? {
+        return Ok(None);
+    }
     let buffers = owner.call_method0(c"buffers")?.cast_into::<PyList>()?;
     crate::control::check(py, budget)?;
     for index in 0..buffers.len() {

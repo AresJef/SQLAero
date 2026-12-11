@@ -45,15 +45,16 @@ impl PandasTypes {
         bindings: &mut ProviderBindings,
     ) -> PyResult<Option<Self>> {
         let py = module.py();
+        let Some(arrays) = bindings.submodule(keys, module, c"arrays", b"pandas.arrays")? else {
+            return Ok(None);
+        };
         let timestamp = exact_type(bindings, module, c"Timestamp")?;
         let timedelta = exact_type(bindings, module, c"Timedelta")?;
         let missing = bindings.attribute(module, c"NA")?.unbind();
         let nat = bindings.attribute(module, c"NaT")?.unbind();
         let timestamp_storage = GetSet::new(timestamp.bind(py), c"asm8", None)?;
         let timedelta_storage = GetSet::new(timedelta.bind(py), c"asm8", None)?;
-        let Some(sources) = source::SourceTypes::new(module, series, numpy, keys, bindings)? else {
-            return Ok(None);
-        };
+        let sources = source::SourceTypes::new(module, series, numpy, &arrays, bindings)?;
         Ok(Some(Self {
             missing,
             nat,
