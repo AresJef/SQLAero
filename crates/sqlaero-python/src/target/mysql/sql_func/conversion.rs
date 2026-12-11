@@ -1,14 +1,14 @@
 //! CAST and CONVERT use native target descriptors and canonical options.
 
 use super::super::sql_type;
-use super::{Kind, SqlFunction};
+use super::{Kind, SqlFunction, dynamic};
 use crate::config::{self, Argument};
 use crate::errors;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyString, PyTuple};
+use pyo3::types::PyString;
 use sqlaero_core::bind::{
-    sql_func::{Form, Part, Role},
+    sql_func::{Part, Role},
     sql_type::Name,
 };
 
@@ -44,18 +44,17 @@ impl Cast {
         } else {
             " AS "
         };
-        let form = Form::Dynamic(
-            [
+        let form = dynamic(
+            py,
+            &[
                 Part::Syntax("CAST("),
                 Part::Operand(0, Role::Scalar),
                 Part::Syntax(separator),
                 Part::Target(target),
                 Part::Syntax(")"),
-            ]
-            .into(),
-        );
-        let operands = PyTuple::new(py, [value])?;
-        let expression = SqlFunction::new("CAST", Kind::Scalar, form, operands)?;
+            ],
+        )?;
+        let expression = SqlFunction::new_single("CAST", Kind::Scalar, form, value)?;
         Ok(PyClassInitializer::from(expression).add_subclass(Self))
     }
 }
@@ -89,18 +88,17 @@ impl Convert {
                 ));
             }
         };
-        let form = Form::Dynamic(
-            [
+        let form = dynamic(
+            py,
+            &[
                 Part::Syntax("CONVERT("),
                 Part::Operand(0, Role::Scalar),
                 Part::Syntax(separator),
                 converted,
                 Part::Syntax(")"),
-            ]
-            .into(),
-        );
-        let operands = PyTuple::new(py, [value])?;
-        let expression = SqlFunction::new("CONVERT", Kind::Scalar, form, operands)?;
+            ],
+        )?;
+        let expression = SqlFunction::new_single("CONVERT", Kind::Scalar, form, value)?;
         Ok(PyClassInitializer::from(expression).add_subclass(Self))
     }
 }

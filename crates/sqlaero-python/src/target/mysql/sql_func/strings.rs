@@ -1,13 +1,14 @@
 //! String, character, base encoding, and regular expression calls.
 
+use super::super::sql_type;
 use super::calls::{fixed_calls, optional_calls, prefix_arguments, variadic_calls};
-use super::{Kind, SqlFunction, keyword};
+use super::{Kind, SqlFunction, dynamic, keyword};
 use crate::config::Argument;
 use crate::errors;
-use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyString, PyTuple};
-use sqlaero_core::bind::sql_func::{Form, Keyword, Part, Role};
+use smallvec::SmallVec;
+use sqlaero_core::bind::sql_func::{Form, Part, Role};
 
 fixed_calls! {
     Ascii, "ASCII", (value), "Return the numeric code of the first byte of value.";
@@ -82,20 +83,18 @@ impl Char {
     ) -> PyResult<PyClassInitializer<Self>> {
         let py = code.py();
         let charset = using
-            .map(|name| {
-                Keyword::charset(name.to_str()?).ok_or_else(|| {
-                    errors::builtin_message::<PyValueError>(
-                        py,
-                        "CHAR using requires a server charset name",
-                    )
-                })
-            })
+            .map(|name| sql_type::charset_option(name, "CHAR using"))
             .transpose()?;
         let operands = prefix_arguments(py, [code], codes)?;
         let form = if let Some(charset) = charset {
+            let part_count = operands
+                .len()
+                .checked_mul(2)
+                .and_then(|count| count.checked_add(3))
+                .ok_or_else(|| errors::memory_error(py))?;
             let mut parts = Vec::new();
             parts
-                .try_reserve_exact(operands.len().saturating_mul(2).saturating_add(4))
+                .try_reserve_exact(part_count)
                 .map_err(|_| errors::memory_error(py))?;
             parts.push(Part::Syntax("CHAR("));
             for index in 0..operands.len() {
@@ -112,11 +111,11 @@ impl Char {
                 Part::Option(charset),
                 Part::Syntax(")"),
             ]);
-            Form::Dynamic(parts.into())
+            Form::Dynamic(parts)
         } else {
             Form::Call("CHAR(")
         };
-        let expression = SqlFunction::new("CHAR", Kind::Scalar, form, operands)?;
+        let expression = SqlFunction::from_operands(py, "CHAR", Kind::Scalar, form, operands)?;
         Ok(PyClassInitializer::from(expression).add_subclass(Self))
     }
 }
@@ -139,8 +138,7 @@ impl Position {
             Part::Operand(1, Role::Scalar),
             Part::Syntax(")"),
         ]);
-        let operands = PyTuple::new(substring.py(), [substring, value])?;
-        let expression = SqlFunction::new("POSITION", Kind::Scalar, FORM, operands)?;
+        let expression = SqlFunction::new_pair("POSITION", FORM, [substring, value])?;
         Ok(PyClassInitializer::from(expression).add_subclass(Self))
     }
 }
@@ -175,7 +173,7 @@ impl Trim {
         let form = if direction.is_none() && remove.is_none() {
             Form::Call("TRIM(")
         } else {
-            let mut parts = Vec::with_capacity(7);
+            let mut parts = SmallVec::<[Part; 7]>::new();
             parts.push(Part::Syntax("TRIM("));
             if let Some(direction) = direction {
                 parts.push(Part::Option(direction));
@@ -191,16 +189,12 @@ impl Trim {
                 Part::Operand(0, Role::Scalar),
                 Part::Syntax(")"),
             ]);
-            Form::Dynamic(parts.into())
+            dynamic(py, &parts)?
         };
-        let operands = PyTuple::new(
-            py,
-            [Some(value), remove]
-                .into_iter()
-                .flatten()
-                .collect::<smallvec::SmallVec<[_; 2]>>(),
-        )?;
-        let expression = SqlFunction::new("TRIM", Kind::Scalar, form, operands)?;
+        let expression = match remove {
+            Some(remove) => SqlFunction::new_pair("TRIM", form, [value, remove])?,
+            None => SqlFunction::new_single("TRIM", Kind::Scalar, form, value)?,
+        };
         Ok(PyClassInitializer::from(expression).add_subclass(Self))
     }
 }

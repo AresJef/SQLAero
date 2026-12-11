@@ -19,6 +19,31 @@ pub(crate) fn sql(
     context: &Context,
     budget: &dyn Checkpoint,
 ) -> PyResult<()> {
+    python_text(source, context, budget, |text| {
+        context.codec.encode(text, output, context.limit)
+    })
+}
+
+/// Write the contents of an already opened identifier.
+pub(super) fn identifier(
+    source: &Bound<'_, PyString>,
+    output: &mut Vec<u8>,
+    context: &Context,
+    budget: &dyn Checkpoint,
+) -> PyResult<()> {
+    python_text(source, context, budget, |text| {
+        context
+            .codec
+            .identifier_fragment(text, output, context.limit)
+    })
+}
+
+fn python_text(
+    source: &Bound<'_, PyString>,
+    context: &Context,
+    budget: &dyn Checkpoint,
+    mut write: impl FnMut(&str) -> Result<(), CodecError>,
+) -> PyResult<()> {
     let py = source.py();
     let encoding = context.codec.name();
     let mut window = String::new();
@@ -27,13 +52,10 @@ pub(crate) fn sql(
         if text.is_empty() {
             return Ok(());
         }
-        context
-            .codec
-            .encode(text, output, context.limit)
-            .map_err(|error| {
-                let position = position + encode_position(text, &error);
-                (error, position)
-            })
+        write(text).map_err(|error| {
+            let position = position + encode_position(text, &error);
+            (error, position)
+        })
     };
     unicode::read_text(
         source,
@@ -110,10 +132,7 @@ pub(crate) fn sql_utf8(
     check(py, budget)?;
     let mut start = 0;
     while start < source.len() {
-        let mut end = start.saturating_add(WORK_BYTES).min(source.len());
-        while !source.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end = source.floor_char_boundary(start.saturating_add(WORK_BYTES).min(source.len()));
         context
             .codec
             .encode(&source[start..end], request, context.limit)

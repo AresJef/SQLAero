@@ -2,11 +2,13 @@
 
 use super::super::{sql_intv::SqlInterval, sql_type};
 use super::calls::{fixed_calls, optional_calls};
-use super::{Kind, SqlFunction, keyword};
+use super::{Kind, SqlFunction, dynamic, keyword};
 use crate::config::Argument;
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
-use sqlaero_core::bind::sql_func::{Form, Keyword, Part, Role, date_shift};
+use sqlaero_core::bind::sql_func::{Form, Keyword, Part, Role, date_shift, extract};
+
+use sqlaero_core::bind::sql_intv::EXTRACT_UNITS;
 
 fixed_calls! {
     Addtime, "ADDTIME", (value, time), "Add a time value to a time or datetime.";
@@ -133,8 +135,7 @@ macro_rules! date_quantity_calls {
                     } else {
                         Form::Call(concat!($name, "("))
                     };
-                    let operands = PyTuple::new(date.py(), [date, days])?;
-                    let expression = SqlFunction::new($name, Kind::Scalar, form, operands)?;
+                    let expression = SqlFunction::new_pair($name, form, [date, days])?;
                     Ok(PyClassInitializer::from(expression).add_subclass(Self))
                 }
             }
@@ -159,8 +160,7 @@ impl DateSub {
         interval: Bound<'py, PyAny>,
     ) -> PyResult<PyClassInitializer<Self>> {
         const FORM: Form = Form::Static(&date_shift("DATE_SUB(", Role::Interval));
-        let operands = PyTuple::new(date.py(), [date, interval])?;
-        let expression = SqlFunction::new("DATE_SUB", Kind::Scalar, FORM, operands)?;
+        let expression = SqlFunction::new_pair("DATE_SUB", FORM, [date, interval])?;
         Ok(PyClassInitializer::from(expression).add_subclass(Self))
     }
 }
@@ -179,18 +179,17 @@ impl GetFormat {
         format: Bound<'py, PyAny>,
     ) -> PyResult<PyClassInitializer<Self>> {
         let data_type = keyword("GET_FORMAT", "type", r#type, FORMAT_TYPES)?;
-        let form = Form::Dynamic(
-            [
+        let form = dynamic(
+            format.py(),
+            &[
                 Part::Syntax("GET_FORMAT("),
                 Part::Option(data_type),
                 Part::Syntax(","),
                 Part::Operand(0, Role::Scalar),
                 Part::Syntax(")"),
-            ]
-            .into(),
-        );
-        let operands = PyTuple::new(format.py(), [format])?;
-        let expression = SqlFunction::new("GET_FORMAT", Kind::Scalar, form, operands)?;
+            ],
+        )?;
+        let expression = SqlFunction::new_single("GET_FORMAT", Kind::Scalar, form, format)?;
         Ok(PyClassInitializer::from(expression).add_subclass(Self))
     }
 }
@@ -238,8 +237,7 @@ macro_rules! timestamp_units_calls {
                     } else {
                         unit
                     };
-                    let form = Form::Dynamic(
-                        [
+                    let form = dynamic($from.py(), &[
                             Part::Syntax(concat!($name, "(")),
                             Part::Option(unit),
                             Part::Syntax(","),
@@ -247,11 +245,8 @@ macro_rules! timestamp_units_calls {
                             Part::Syntax(","),
                             Part::Operand(1, Role::Scalar),
                             Part::Syntax(")"),
-                        ]
-                        .into(),
-                    );
-                    let operands = PyTuple::new($from.py(), [$from, $to])?;
-                    let expression = SqlFunction::new($name, Kind::Scalar, form, operands)?;
+                        ])?;
+                    let expression = SqlFunction::new_pair($name, form, [$from, $to])?;
                     Ok(PyClassInitializer::from(expression).add_subclass(Self))
                 }
             }
@@ -264,6 +259,54 @@ timestamp_units_calls! {
     TimestampDiff, "TIMESTAMPDIFF", (start, end), "Return end minus start as a count of completed units.";
 }
 
+/// Extract the date part of a date or datetime expression.
+#[pyclass(extends = SqlFunction, name = "DATE", module = "sqlaero.sqlfunc")]
+struct Date;
+
+#[pymethods]
+impl Date {
+    #[new]
+    fn new(value: Bound<'_, PyAny>) -> PyResult<PyClassInitializer<Self>> {
+        let expression = SqlFunction::new_single("DATE", Kind::Scalar, Form::Call("DATE("), value)?;
+        Ok(PyClassInitializer::from(expression).add_subclass(Self))
+    }
+}
+
+/// Extract the requested MySQL temporal unit from a scalar expression.
+#[pyclass(extends = SqlFunction, name = "EXTRACT", module = "sqlaero.sqlfunc")]
+struct Extract;
+
+#[pymethods]
+impl Extract {
+    #[new]
+    fn new<'py>(
+        unit: &Bound<'py, PyAny>,
+        value: Bound<'py, PyAny>,
+    ) -> PyResult<PyClassInitializer<Self>> {
+        let unit = keyword("EXTRACT", "unit", unit, EXTRACT_UNITS)?;
+        let form = dynamic(value.py(), &extract(unit))?;
+        let expression = SqlFunction::new_single("EXTRACT", Kind::Scalar, form, value)?;
+        Ok(PyClassInitializer::from(expression).add_subclass(Self))
+    }
+}
+
+/// Add one MySQL interval to a date or datetime expression.
+#[pyclass(extends = SqlFunction, name = "DATE_ADD", module = "sqlaero.sqlfunc")]
+struct DateAdd;
+
+#[pymethods]
+impl DateAdd {
+    #[new]
+    fn new<'py>(
+        date: Bound<'py, PyAny>,
+        interval: Bound<'py, PyAny>,
+    ) -> PyResult<PyClassInitializer<Self>> {
+        const FORM: Form = Form::Static(&date_shift("DATE_ADD(", Role::Interval));
+        let expression = SqlFunction::new_pair("DATE_ADD", FORM, [date, interval])?;
+        Ok(PyClassInitializer::from(expression).add_subclass(Self))
+    }
+}
+
 pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     register_fixed(module)?;
     register_optional(module)?;
@@ -273,5 +316,8 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<DateSub>()?;
     module.add_class::<GetFormat>()?;
     module.add_class::<TimestampAdd>()?;
-    module.add_class::<TimestampDiff>()
+    module.add_class::<TimestampDiff>()?;
+    module.add_class::<Date>()?;
+    module.add_class::<Extract>()?;
+    module.add_class::<DateAdd>()
 }

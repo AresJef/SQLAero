@@ -58,7 +58,7 @@ struct FailoverAddManaged;
 #[pymethods]
 impl FailoverAddManaged {
     #[new]
-    #[allow(
+    #[expect(
         clippy::too_many_arguments,
         reason = "The public signature mirrors all eight named MySQL arguments."
     )]

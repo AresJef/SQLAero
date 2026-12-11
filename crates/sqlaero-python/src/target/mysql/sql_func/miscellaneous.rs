@@ -2,7 +2,7 @@
 
 use super::super::sql_type;
 use super::calls::{fixed_calls, sequence_snapshot, variadic_calls};
-use super::{Kind, SqlFunction, is_literal, keyword};
+use super::{Kind, SqlFunction, dynamic, is_literal, keyword};
 use crate::errors;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -60,8 +60,7 @@ macro_rules! column_calls {
                         Part::Operand(0, Role::Identifier),
                         Part::Syntax(")"),
                     ]);
-                    let operands = PyTuple::new(column.py(), [column])?;
-                    let expression = SqlFunction::new($name, Kind::Scalar, FORM, operands)?;
+                    let expression = SqlFunction::new_single($name, Kind::Scalar, FORM, column)?;
                     Ok(PyClassInitializer::from(expression).add_subclass(Self))
                 }
             }
@@ -113,10 +112,10 @@ impl Match {
         let mode = mode
             .map(|mode| keyword("MATCH", "mode", mode, SEARCH_MODES))
             .transpose()?;
-        let mut parts = SmallVec::<[Part; 10]>::new();
+        let mut parts = Vec::new();
         let mut operands = SmallVec::<[Bound<'py, PyAny>; 4]>::new();
         parts
-            .try_reserve_exact(2 * columns.len() + 5)
+            .try_reserve_exact(2 * columns.len() + 3 + 2 * usize::from(mode.is_some()))
             .map_err(|_| errors::memory_error(py))?;
         operands
             .try_reserve_exact(columns.len() + 1)
@@ -141,9 +140,8 @@ impl Match {
             parts.extend([Part::Syntax(" "), Part::Option(mode)]);
         }
         parts.push(Part::Syntax(")"));
-        let form = Form::Dynamic(parts.into_iter().collect());
-        let expression =
-            SqlFunction::new("MATCH", Kind::Scalar, form, PyTuple::new(py, operands)?)?;
+        let form = Form::Dynamic(parts);
+        let expression = SqlFunction::new_call(py, "MATCH", form, operands)?;
         Ok(PyClassInitializer::from(expression).add_subclass(Self))
     }
 }
@@ -173,8 +171,7 @@ impl NameConst {
                 "NAME_CONST value must be a string, bytes, number, boolean or None literal",
             ));
         }
-        let operands = PyTuple::new(py, [name.into_any(), value])?;
-        let expression = SqlFunction::new("NAME_CONST", Kind::Scalar, FORM, operands)?;
+        let expression = SqlFunction::new_pair("NAME_CONST", FORM, [name.into_any(), value])?;
         Ok(PyClassInitializer::from(expression).add_subclass(Self))
     }
 }
@@ -203,25 +200,20 @@ impl WeightString {
                     "WEIGHT_STRING target requires CHAR(N) or BINARY(N)",
                 ));
             }
-            Form::Dynamic(
-                [
+            dynamic(
+                py,
+                &[
                     Part::Syntax("WEIGHT_STRING("),
                     Part::Operand(0, Role::Scalar),
                     Part::Syntax(" AS "),
                     Part::Target(target),
                     Part::Syntax(")"),
-                ]
-                .into(),
-            )
+                ],
+            )?
         } else {
             Form::Call("WEIGHT_STRING(")
         };
-        let expression = SqlFunction::new(
-            "WEIGHT_STRING",
-            Kind::Scalar,
-            form,
-            PyTuple::new(py, [value])?,
-        )?;
+        let expression = SqlFunction::new_single("WEIGHT_STRING", Kind::Scalar, form, value)?;
         Ok(PyClassInitializer::from(expression).add_subclass(Self))
     }
 }

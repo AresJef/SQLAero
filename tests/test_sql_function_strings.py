@@ -102,3 +102,40 @@ def test_controlled_charset_and_trim_roles(connection: Connection) -> None:
     with connection.cursor() as cursor:
         cursor.execute("SELECT %s,%s,%s", (char, leading, trailing))
         assert cursor.fetchone() == ("AB", "x''", "''x")
+
+
+@requires_mysql
+def test_large_char_and_trim_recipes_render_the_complete_operands(connection: Connection) -> None:
+    count = 16_385
+    char = sqlfunc.CHAR(65, *(66,) * count, using="UTF8MB4")
+    value = "中" * 90_000
+    trim = sqlfunc.TRIM(value, remove="中", direction="leading")
+    assert connection.escape(char) == "CHAR(65" + ",66" * count + " USING utf8mb4)"
+    assert connection.escape(trim) == f"TRIM(LEADING '中' FROM '{value}')"
+
+
+@requires_mysql
+def test_temporal_and_binary_function_roles_in_prepared_preview(connection: Connection) -> None:
+    from sqlaero import sqlintv
+    from sqlaero.errors import NotSupportedError
+
+    expressions: tuple[EscapeInput, ...] = (
+        sqlfunc.DATE("2024-01-01 10:00:00"),
+        sqlfunc.EXTRACT("year_month", "2024-01-01"),
+        sqlfunc.DATE_ADD(sqlfunc.DATE("2024-01-01"), sqlintv.DAY(2)),
+        sqlfunc.POSITION("b", "abc"),
+        sqlfunc.LEFT("abc", 2),
+        sqlfunc.NAME_CONST("label", 3),
+    )
+    template = "SELECT %s,%s,%s,%s,%s,%s"
+    expected = (
+        "SELECT DATE('2024-01-01 10:00:00'),EXTRACT(YEAR_MONTH FROM '2024-01-01'),"
+        "DATE_ADD(DATE('2024-01-01'),INTERVAL 2 DAY),POSITION('b' IN 'abc'),"
+        "LEFT('abc',2),NAME_CONST('label',3)"
+    )
+    with connection.cursor() as text, connection.cursor(prepared=True) as prepared:
+        assert text.mogrify(template, expressions) == expected
+        assert prepared.mogrify(template, expressions) == expected
+        with pytest.raises(NotSupportedError) as caught:
+            prepared.execute(template, expressions)
+        assert not caught.value.is_server_error

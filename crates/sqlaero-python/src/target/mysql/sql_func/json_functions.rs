@@ -2,7 +2,7 @@
 
 use super::super::sql_type;
 use super::calls::{fixed_calls, optional_calls, prefix_arguments, variadic_calls};
-use super::{Kind, SqlFunction, is_literal};
+use super::{Kind, Operands, SqlFunction, is_literal};
 use crate::config::Argument;
 use crate::errors;
 use pyo3::exceptions::{PyTypeError, PyValueError};
@@ -75,8 +75,8 @@ macro_rules! json_modifiers {
                 ) -> PyResult<PyClassInitializer<Self>> {
                     validate_pairs($name, "paths and values", path_values)?;
                     let operands = prefix_arguments(py, [document, path, value], path_values)?;
-                    let expression = SqlFunction::new(
-                        $name, Kind::Scalar, Form::Call(concat!($name, "(")), operands,
+                    let expression = SqlFunction::from_operands(
+                        py, $name, Kind::Scalar, Form::Call(concat!($name, "(")), operands,
                     )?;
                     Ok(PyClassInitializer::from(expression).add_subclass(Self))
                 }
@@ -171,14 +171,7 @@ impl JsonSearch {
                 }
             }
             let operands = prefix_arguments(py, [document, mode, search, escape], paths)?;
-            let parts = call
-                .parts(operands.len())
-                .map(|part| match part {
-                    Part::Operand(3, _) => Part::Operand(3, Role::Value),
-                    other => other,
-                })
-                .collect();
-            (Form::Dynamic(parts), operands)
+            (Form::CallWithRole("JSON_SEARCH(", 3, Role::Value), operands)
         } else {
             if !paths.is_empty() {
                 return Err(errors::builtin_message::<PyTypeError>(
@@ -186,9 +179,13 @@ impl JsonSearch {
                     "JSON_SEARCH paths require an explicit escape_char",
                 ));
             }
-            (call, PyTuple::new(py, [document, mode, search])?)
+            (
+                call,
+                Operands::Tuple(PyTuple::new(py, [document, mode, search])?),
+            )
         };
-        let expression = SqlFunction::new("JSON_SEARCH", Kind::Scalar, form, operands)?;
+        let expression =
+            SqlFunction::from_operands(py, "JSON_SEARCH", Kind::Scalar, form, operands)?;
         Ok(PyClassInitializer::from(expression).add_subclass(Self))
     }
 }
@@ -303,13 +300,8 @@ impl JsonValue {
             append_policy(policy, "on_error", " ON ERROR", &mut operands, &mut parts)?;
         }
         parts.push(Part::Syntax(")"));
-        let form = Form::Dynamic(parts.into_iter().collect());
-        let expression = SqlFunction::new(
-            "JSON_VALUE",
-            Kind::Scalar,
-            form,
-            PyTuple::new(py, operands)?,
-        )?;
+        let form = super::dynamic(py, &parts)?;
+        let expression = SqlFunction::new_call(py, "JSON_VALUE", form, operands)?;
         Ok(PyClassInitializer::from(expression).add_subclass(Self))
     }
 }

@@ -2,11 +2,14 @@
 
 # pyright: reportPrivateUsage=false
 
+from functools import partial
+from types import FrameType
 from typing import Any, Never
 import re
 
 import pytest
-from sqlaero import _sqlaero
+from _native_signal import NativeAlarm, native_call_offsets
+from sqlaero import _sqlaero, connect
 
 
 def request(name: object, **options: Any) -> bytes:
@@ -131,3 +134,72 @@ def test_native_rust_sql_source_encoding_checks_complete_size_work_and_global_er
         encode("abc", prefix=b"\x03", limit=3)
     with pytest.raises(OperationalTimeoutError):
         encode("x" * 300_000, timeout_ns=1)
+
+
+def test_uncached_wide_control_inputs_preserve_quoting_and_nul() -> None:
+    name = "中" * 70_000 + "`" + "😀" * 25_000
+    expected = b"\x03SAVEPOINT `" + "中".encode() * 70_000 + b"``" + "😀".encode() * 25_000 + b"`"
+    assert request(name, limit=len(expected)) == expected
+    with pytest.raises(ValueError, match="name must be nonempty and contain no NUL"):
+        request("中" * 70_000 + "\0" + "😀", charset="ascii", limit=1)
+
+    sql = NameString("SELECT '" + "中" * 70_000 + "\0😀'; SELECT 2")
+    assert initialize([sql, "SELECT 3"]) == [sql, "SELECT 3"]
+
+
+def test_late_surrogate_run_wins_over_nul_and_mysql_encoding_errors() -> None:
+    prefix = "中" * 50_000 + "\0" + "😀" * 81_070
+    source = prefix + "\ud800\udfff" + "end"
+    positions = (len(prefix), len(prefix) + 2)
+    with pytest.raises(UnicodeEncodeError) as caught:
+        request(source, charset="ascii", limit=1)
+    error = caught.value
+    assert error.object is source
+    assert (error.encoding, error.start, error.end) == ("ascii", *positions)
+
+    sql = NameString(prefix + "\ud800\udfff" + "end")
+    with pytest.raises(UnicodeEncodeError) as caught:
+        initialize(["SELECT 1", sql])
+    error = caught.value
+    assert error.object is sql
+    assert (error.encoding, error.start, error.end, error.reason) == (
+        "utf-8", *positions, "surrogates not allowed",
+    )
+
+
+@pytest.mark.parametrize("public", [False, True], ids=["prepare", "connect"])
+def test_init_sql_preserves_unicode_error_raised_by_signal_handler(public: bool) -> None:
+    source = "SELECT '" + "中" * 12_000_000 + "\ud800\udfff'"
+    original = UnicodeEncodeError("handler", source, 0, 1, "callback sentinel")
+    prepare = (
+        partial(connect, user="audit", host="/invalid", init_sql=source)
+        if public else partial(getattr(_sqlaero, "_prepare_init_sql"), source)
+    )
+
+    def read() -> object:
+        return prepare()
+
+    offsets = native_call_offsets(read.__code__)
+    raised = False
+
+    def interrupt(_number: int, frame: FrameType | None) -> None:
+        nonlocal raised
+        if frame is not None and frame.f_code is read.__code__ and frame.f_lasti in offsets:
+            raised = True
+            alarm.cancel()
+            raise original
+
+    alarm = NativeAlarm(interrupt)
+    try:
+        alarm.start(0.002, 0.002, wait_ready=True)
+        with pytest.raises(UnicodeEncodeError) as caught:
+            read()
+    finally:
+        alarm.close()
+
+    assert raised
+    error = caught.value
+    assert error is original and error.object is source
+    assert (error.encoding, error.start, error.end, error.reason) == (
+        "handler", 0, 1, "callback sentinel",
+    )

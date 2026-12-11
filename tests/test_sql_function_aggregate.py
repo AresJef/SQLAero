@@ -3,6 +3,7 @@
 from collections.abc import Callable
 from datetime import datetime
 from inspect import signature
+import gc
 import json
 
 import pytest
@@ -203,3 +204,67 @@ def test_window_integer_limits(
             "preview": preview, "result_with_native_control": row, "overflow_Com_select_delta": sent,
             "overflow_callbacks": calls if name == "LAG" else None,
         }))
+
+
+@requires_mysql
+def test_group_concat_large_recipe_keeps_value_and_order_positions(connection: Connection) -> None:
+    value_count = 16_385
+    order_count = 16_385
+    keys = [(Column("k", table="t"), "desc")] * order_count
+    expression = sqlfunc.GROUP_CONCAT(
+        "first", *(1,) * value_count, distinct=True, order_by=keys, separator="|",
+    )
+    expected = (
+        "GROUP_CONCAT(DISTINCT 'first'" + ",1" * value_count + " ORDER BY "
+        + ",".join(["`t`.`k` DESC"] * order_count) + " SEPARATOR '|')"
+    )
+    assert connection.escape(expression) == expected
+    with connection.cursor(prepared=True) as cursor:
+        assert cursor.mogrify("SELECT %s", expression) == "SELECT " + expected
+
+
+@pytest.mark.parametrize("distinct", [False, True])
+def test_distinct_aggregates_hold_the_operand_directly(distinct: bool) -> None:
+    value = int("1701")
+    for constructor in (sqlfunc.AVG, sqlfunc.MAX, sqlfunc.MIN, sqlfunc.SUM, sqlfunc.ST_Collect):
+        references = gc.get_referents(constructor(value, distinct=distinct))
+        assert len(references) == 1 and references[0] is value
+
+
+@requires_mysql
+@pytest.mark.parametrize("distinct", [False, True])
+def test_distinct_aggregate_text_and_prepared_preview(connection: Connection, distinct: bool) -> None:
+    modifier = "DISTINCT " if distinct else ""
+    with connection.cursor(prepared=True) as cursor:
+        for constructor in (sqlfunc.AVG, sqlfunc.MAX, sqlfunc.MIN, sqlfunc.SUM):
+            expression = constructor(1701, distinct=distinct)
+            sql = f"{constructor.__name__}({modifier}1701)"
+            assert connection.escape(expression) == sql
+            assert cursor.mogrify("SELECT %s", expression) == "SELECT " + sql
+
+
+def test_small_operand_branches_hold_values_in_recipe_order() -> None:
+    column = Column("title")
+    cases: tuple[tuple[EscapeInput, list[object]], ...] = (
+        (sqlfunc.COUNT(1701), [1701]),
+        (sqlfunc.COUNT(1701, 1702, distinct=True), [1701, 1702]),
+        (sqlfunc.LAG(1701), [1701]),
+        (sqlfunc.LAG(1701, 2), [1701, 2]),
+        (sqlfunc.LEAD(1701, null_treatment="RESPECT NULLS"), [1701]),
+        (sqlfunc.LEAD(1701, 2, null_treatment="RESPECT NULLS"), [1701, 2]),
+        (sqlfunc.TIMESTAMP("2024-01-01"), ["2024-01-01"]),
+        (sqlfunc.TIMESTAMP("2024-01-01", "01:00:00"), ["2024-01-01", "01:00:00"]),
+        (sqlfunc.CONCAT("a"), ["a"]),
+        (sqlfunc.CONCAT("a", "b"), ["a", "b"]),
+        (sqlfunc.CHAR(65, using="utf8mb4"), [65]),
+        (sqlfunc.CHAR(65, 66), [65, 66]),
+        (sqlfunc.GROUP_CONCAT("a"), ["a"]),
+        (sqlfunc.GROUP_CONCAT("a", separator="|"), ["a", "|"]),
+        (sqlfunc.MATCH([column], "term"), [column, "term"]),
+        (sqlfunc.JSON_VALUE("{}", "$.k"), ["{}", "$.k"]),
+        (sqlfunc.JSON_ARRAY(1), [1]),
+        (sqlfunc.JSON_OBJECT("key", "value"), ["key", "value"]),
+        (sqlfunc.GeometryCollection(column), [column]),
+    )
+    for expression, values in cases:
+        assert gc.get_referents(expression) == values, type(expression).__name__
