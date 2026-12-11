@@ -3,8 +3,9 @@
 use super::connect::ServerMetadata;
 use super::initialize::Ready;
 use super::state::{ExecutionContext, Facts};
-use crate::memory::{Pool, Scope};
+use crate::memory::{Scope, control_frame_scope};
 use crate::protocol::framing::{MessageWriter, WireError};
+use crate::result::lifecycle::Lifecycle;
 use crate::transport::channel::{Channel, ChannelError, Step};
 use crate::transport::deadline::IoBudget;
 use crate::transport::socket::WaitStatus;
@@ -43,7 +44,7 @@ pub enum AccessError {
 /// different Cursor's buffered fetch or for immutable metadata reads.
 pub struct Connection {
     wire: Mutex<Option<WireSession>>,
-    closed: AtomicBool,
+    lifecycle: Lifecycle,
     /// Immutable received metadata, still available after close.
     pub metadata: ServerMetadata,
     /// One authoritative set of confirmed facts. Borrow briefly and release
@@ -99,7 +100,7 @@ impl Connection {
         (
             Self {
                 wire: Mutex::new(Some(wire)),
-                closed: AtomicBool::new(false),
+                lifecycle: Lifecycle::default(),
                 metadata: authenticated.metadata,
                 facts: Mutex::new(facts),
                 reference: Mutex::new(reference),
@@ -114,7 +115,7 @@ impl Connection {
     /// Return the authoritative local lifecycle flag without network traffic.
     #[must_use]
     pub fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
+        self.lifecycle.is_retired()
     }
 
     /// Register an owned, synchronized statement for its next safe release.
@@ -149,7 +150,7 @@ impl Connection {
         &self,
         lease: &CommandLease<'_>,
     ) -> Result<Option<u32>, AccessError> {
-        if !std::ptr::eq(lease.closed, &self.closed) || lease.has_owned_response() {
+        if !std::ptr::eq(lease.owner.connection, self) || lease.has_owned_response() {
             return Err(AccessError::Busy);
         }
         if !self.releases_pending.load(Ordering::Acquire) {
@@ -230,7 +231,7 @@ impl Connection {
         self: &Arc<Self>,
         lease: &mut CommandLease<'_>,
     ) -> Result<OwnedCommand, AccessError> {
-        if !std::ptr::eq(lease.closed, &self.closed) {
+        if !std::ptr::eq(lease.owner.connection, self.as_ref()) {
             return Err(AccessError::Busy);
         }
         if lease.session()?.owner.is_some() {
@@ -248,7 +249,12 @@ impl Connection {
     /// Irreversibly retire without waiting or performing network cleanup.
     /// An in-flight lease releases its transport at its next safe exit.
     pub fn retire(&self) {
-        self.closed.store(true, Ordering::Release);
+        if self.lifecycle.retire() {
+            self.release_wire();
+        }
+    }
+
+    fn release_wire(&self) {
         match self.wire.try_lock() {
             Ok(mut wire) => {
                 wire.take();
@@ -269,12 +275,19 @@ impl Connection {
         if self.is_closed() {
             return Err(AccessError::Closed);
         }
+        if !self.lifecycle.try_begin() {
+            return Err(AccessError::Busy);
+        }
+        let permit = WirePermit { connection: self };
+        if self.is_closed() {
+            return Err(AccessError::Closed);
+        }
         let wire = match self.wire.try_lock() {
             Ok(wire) => wire,
             Err(TryLockError::WouldBlock) => return Err(AccessError::Busy),
             Err(TryLockError::Poisoned(error)) => {
                 error.into_inner().take();
-                self.closed.store(true, Ordering::Release);
+                self.retire();
                 self.wire.clear_poison();
                 return Err(AccessError::Poisoned);
             }
@@ -294,8 +307,7 @@ impl Connection {
         }
         Ok(CommandLease {
             wire,
-            closed: &self.closed,
-            pool: &self.result_pool,
+            owner: permit,
         })
     }
 }
@@ -334,8 +346,8 @@ impl Drop for OwnedCommand {
 /// Scoped native execution ownership. Releasing it never performs network I/O.
 pub struct CommandLease<'a> {
     wire: MutexGuard<'a, Option<WireSession>>,
-    closed: &'a AtomicBool,
-    pool: &'a Arc<Pool>,
+    // Fields drop in order. Unlock before publishing the idle lifecycle state.
+    owner: WirePermit<'a>,
 }
 
 impl CommandLease<'_> {
@@ -354,7 +366,7 @@ impl CommandLease<'_> {
     /// Returns Closed after retirement, or Busy for a different command owner.
     /// This does not infer synchronization from the presence of buffered rows.
     pub fn finish_owned(&mut self, owner: &OwnedCommand) -> Result<(), AccessError> {
-        if self.closed.load(Ordering::Acquire) {
+        if self.owner.connection.is_closed() {
             return Err(AccessError::Closed);
         }
         let session = self.session()?;
@@ -381,7 +393,7 @@ impl CommandLease<'_> {
     /// Begin irreversible local close while retaining the transport long enough
     /// for a separately bounded, explicit COM_QUIT attempt.
     pub fn begin_close(&self) {
-        self.closed.store(true, Ordering::Release);
+        self.owner.connection.retire();
     }
 
     /// Disable and release the owned transport after protocol loss or close.
@@ -392,10 +404,14 @@ impl CommandLease<'_> {
     }
 }
 
-impl Drop for CommandLease<'_> {
+struct WirePermit<'a> {
+    connection: &'a Connection,
+}
+
+impl Drop for WirePermit<'_> {
     fn drop(&mut self) {
-        if self.closed.load(Ordering::Acquire) {
-            self.wire.take();
+        if self.connection.lifecycle.finish() {
+            self.connection.release_wire();
         }
     }
 }
@@ -432,12 +448,11 @@ impl<'a> Close<'a> {
     /// retirement still takes place on every preparation failure.
     pub fn new(mut lease: CommandLease<'a>) -> Result<Self, CloseError> {
         lease.begin_close();
-        let pool = lease.pool;
         let prepared = (|| -> Result<_, CloseError> {
             let session = lease.session()?;
             session.channel.new_command()?;
             let scope = if session.channel.is_compressed() {
-                Some(Scope::new(Arc::clone(pool), usize::MAX).map_err(WireError::from)?)
+                Some(control_frame_scope().map_err(WireError::from)?)
             } else {
                 None
             };
@@ -623,6 +638,10 @@ mod tests {
             Transport::tcp(listener.local_addr().unwrap()).unwrap(),
             false,
         );
+        connection_with_channel(channel)
+    }
+
+    fn connection_with_channel(channel: Channel) -> Arc<Connection> {
         Arc::new(Connection {
             wire: Mutex::new(Some(WireSession {
                 channel,
@@ -631,7 +650,7 @@ mod tests {
                 max_receive: 1024,
                 owner: None,
             })),
-            closed: AtomicBool::new(false),
+            lifecycle: Lifecycle::default(),
             metadata: ServerMetadata {
                 version: "8.4.0".into(),
                 version_tuple: (8, 4, 0),
@@ -708,6 +727,88 @@ mod tests {
         drop(lease);
         assert!(connection.wire.lock().unwrap().is_none());
         drop(owner);
+    }
+
+    #[test]
+    fn retirement_claim_crosses_the_wire_unlock_on_lease_exit() {
+        for retire_before_unlock in [false, true] {
+            let connection = connection();
+            let CommandLease { wire, owner } = connection.try_command().unwrap();
+            let wire = if retire_before_unlock {
+                Some(wire)
+            } else {
+                drop(wire);
+                None
+            };
+            std::thread::scope(|threads| {
+                threads.spawn(|| connection.retire()).join().unwrap();
+            });
+            assert!(matches!(connection.try_command(), Err(AccessError::Closed)));
+            if let Some(wire) = wire {
+                assert!(wire.is_some());
+                drop(wire);
+            }
+            drop(owner);
+            assert!(connection.wire.try_lock().unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn compressed_control_frames_flush_when_results_own_the_total_quota() {
+        use crate::protocol::prepared::Close as StatementClose;
+        use crate::transport::compression::Algorithm;
+        use crate::transport::deadline::{Direction, TimeoutKind};
+        use std::io::Read;
+        use std::time::Duration;
+
+        for algorithm in [Algorithm::Zlib, Algorithm::Zstd] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let mut channel = Channel::new(
+                Transport::tcp(listener.local_addr().unwrap()).unwrap(),
+                false,
+            );
+            let (mut peer, _) = listener.accept().unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut budget = IoBudget::new(
+                TimeoutKind::Operation,
+                Some(Duration::from_secs(2)),
+                None,
+                None,
+            );
+            while !channel.connected().unwrap() {
+                channel.wait(Direction::Write, &mut budget).unwrap();
+            }
+            channel.enable_compression(algorithm, 3).unwrap();
+            let connection = connection_with_channel(channel);
+            let scope = Scope::new(Arc::clone(&connection.result_pool), 4096).unwrap();
+            let _credit = scope.charge(4096 - scope.used()).unwrap();
+            let mut lease = connection.try_command().unwrap();
+            let mut statement = StatementClose::new(42, 1024, Some(scope)).unwrap();
+            while !matches!(
+                statement
+                    .advance(&mut lease.session().unwrap().channel, &mut budget)
+                    .unwrap(),
+                Step::Ready(())
+            ) {}
+            assert_eq!(connection.result_pool.used(), 4096);
+            assert!(!connection.is_closed());
+            let mut close = Close::new(lease).unwrap();
+            while !matches!(close.advance(&mut budget).unwrap(), Step::Ready(())) {}
+            assert!(connection.is_closed());
+            assert_eq!(connection.result_pool.used(), 4096);
+            // Both frames are below the compression threshold and have their
+            // own sequence zero and exact payload, with no server response.
+            let mut wire = [0; 28];
+            peer.read_exact(&mut wire).unwrap();
+            assert_eq!(
+                wire,
+                [
+                    9, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0x19, 42, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 1, 0,
+                    0, 0, 0x01,
+                ]
+            );
+            assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        }
     }
 
     #[test]

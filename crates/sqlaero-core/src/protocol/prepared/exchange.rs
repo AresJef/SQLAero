@@ -1,7 +1,7 @@
 //! Cooperative prepared control commands over the one shared channel.
 
 use super::{PrepareReceiver, Statement};
-use crate::memory::{Pool, Reservation, Scope};
+use crate::memory::{Pool, Reservation, Scope, control_frame_scope};
 use crate::protocol::CapabilityFlags;
 use crate::protocol::framing::{MessageReader, MessageWriter, WireError};
 use crate::result::text::ResultError;
@@ -22,6 +22,7 @@ pub struct Prepare {
     max_receive: usize,
     started: bool,
     sent: bool,
+    discarded_unsent: bool,
     finished: bool,
     _owner: Reservation,
 }
@@ -56,6 +57,7 @@ impl Prepare {
             max_receive,
             started: false,
             sent: false,
+            discarded_unsent: false,
             finished: false,
             _owner: owner,
         })
@@ -66,7 +68,7 @@ impl Prepare {
     pub fn progress(&self) -> RequestProgress {
         if self.sent {
             RequestProgress::AwaitingResponse
-        } else if self.sender.has_started() {
+        } else if !self.discarded_unsent && self.sender.has_started() {
             RequestProgress::Sending
         } else {
             RequestProgress::NotSent
@@ -123,12 +125,11 @@ impl Prepare {
         let mut processed = 0_usize;
         loop {
             if !self.sent {
-                match channel.send_step(
-                    &mut self.sender,
-                    &self.request,
-                    budget,
-                    Some(&self.scope),
-                )? {
+                match channel
+                    .send_step(&mut self.sender, &self.request, budget, Some(&self.scope))
+                    .inspect_err(|_| {
+                        self.discarded_unsent = channel.discarded_unsent_command();
+                    })? {
                     Step::Ready(()) => self.sent = true,
                     Step::Control => return Ok(Step::Control),
                     Step::Wait(direction) => {
@@ -178,18 +179,28 @@ pub struct Close {
     started: bool,
     finished: bool,
     scope: Option<Arc<Scope>>,
+    discarded_unsent: bool,
 }
 
 impl Close {
-    /// Prepare the current connection's explicitly owned statement handle.
+    /// Compatibility bridge for the Python statement binding until Wave 5.
+    /// Compression work uses its own quota, independently of the old scope.
     ///
     /// # Errors
     /// Returns a send-limit failure before a channel is touched.
     pub fn new(
         statement_id: u32,
         max_send: usize,
-        scope: Option<Arc<Scope>>,
+        _scope: Option<Arc<Scope>>,
     ) -> Result<Self, WireError> {
+        Self::new_control(statement_id, max_send)
+    }
+
+    /// Prepare release of the current connection's explicitly owned handle.
+    ///
+    /// # Errors
+    /// Returns a send-limit failure before a channel is touched.
+    pub fn new_control(statement_id: u32, max_send: usize) -> Result<Self, WireError> {
         let mut request = [0x19, 0, 0, 0, 0];
         request[1..].copy_from_slice(&statement_id.to_le_bytes());
         Ok(Self {
@@ -197,14 +208,15 @@ impl Close {
             sender: MessageWriter::new(5, max_send)?,
             started: false,
             finished: false,
-            scope,
+            scope: None,
+            discarded_unsent: false,
         })
     }
 
     /// Actual transfer entry, without claiming that the peer applied CLOSE.
     #[must_use]
     pub fn has_started(&self) -> bool {
-        self.sender.has_started()
+        !self.discarded_unsent && self.sender.has_started()
     }
 
     /// Advance one no-response command at an already safe command boundary.
@@ -232,11 +244,18 @@ impl Close {
             return Err(WireError::Malformed("close exchange already ended").into());
         }
         if !self.started {
+            if channel.is_compressed() {
+                self.scope = Some(control_frame_scope().map_err(WireError::from)?);
+            }
             channel.new_command()?;
             self.started = true;
         }
         loop {
-            match channel.send_step(&mut self.sender, &self.request, budget, self.scope.as_ref())? {
+            match channel
+                .send_step(&mut self.sender, &self.request, budget, self.scope.as_ref())
+                .inspect_err(|_| {
+                    self.discarded_unsent = channel.discarded_unsent_command();
+                })? {
                 Step::Ready(()) => {
                     self.finished = true;
                     return Ok(Step::Ready(()));
