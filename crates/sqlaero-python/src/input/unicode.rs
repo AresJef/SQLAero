@@ -67,11 +67,7 @@ pub(crate) fn short_ucs4_text<'a>(
 /// An owned native metadata snapshot through the same base-string reader as
 /// ordinary values. No subclass conversion or whole long UTF-8 conversion.
 pub(crate) fn snapshot(source: &Bound<'_, PyString>, budget: &dyn Checkpoint) -> PyResult<String> {
-    let py = source.py();
-    let append = |output: &mut String, text: &str| {
-        sqlaero_transcode::buffer::append_text(output, text, usize::MAX)
-            .map_err(|_| errors::memory_error(py))
-    };
+    let append = |output: &mut String, text: &str| append_fragment(source.py(), output, text);
     let mut output = String::new();
     read_write_text(
         source,
@@ -79,12 +75,38 @@ pub(crate) fn snapshot(source: &Bound<'_, PyString>, budget: &dyn Checkpoint) ->
         Some(budget),
         "utf-8",
         append,
-        |output, part| match part {
-            TextPart::Fragment(_, text) => append(output, text),
-            TextPart::Start | TextPart::End(_) => Ok(()),
-        },
+        |output, part| append_part(source.py(), output, part),
     )?;
     Ok(output)
+}
+
+/// Append bounded UTF-8 windows with the complete surrogate-run diagnostic.
+pub(crate) fn append_utf8(
+    source: &Bound<'_, PyString>,
+    output: &mut String,
+    budget: &dyn Checkpoint,
+) -> PyResult<()> {
+    read_text(
+        source,
+        output,
+        budget,
+        "utf-8",
+        |output, text| append_fragment(source.py(), output, text),
+        |output, part| append_part(source.py(), output, part).map_err(TextFailure::Python),
+        std::convert::identity,
+    )
+}
+
+fn append_fragment(py: Python<'_>, output: &mut String, text: &str) -> PyResult<()> {
+    sqlaero_transcode::buffer::append_text(output, text, usize::MAX)
+        .map_err(|_| errors::memory_error(py))
+}
+
+fn append_part(py: Python<'_>, output: &mut String, part: TextPart<'_>) -> PyResult<()> {
+    match part {
+        TextPart::Fragment(_, text) => append_fragment(py, output, text),
+        TextPart::Start | TextPart::End(_) => Ok(()),
+    }
 }
 
 /// Source C-string admission, independent of target encoding or key policy.

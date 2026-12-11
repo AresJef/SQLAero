@@ -11,7 +11,7 @@ use pyo3::types::{PyDateTime, PyModule, PyType, PyTzInfoAccess};
 use sqlaero_transcode::temporal::{TimeKind, TimeUnit};
 use std::ffi::CStr;
 
-use super::ProviderBindings;
+use super::{ModuleKeys, ProviderBindings};
 
 mod source;
 
@@ -41,23 +41,28 @@ impl PandasTypes {
         module: &Bound<'_, PyModule>,
         series: &Bound<'_, PyType>,
         numpy: &Bound<'_, PyModule>,
+        keys: &ModuleKeys,
         bindings: &mut ProviderBindings,
-    ) -> PyResult<Self> {
+    ) -> PyResult<Option<Self>> {
         let py = module.py();
         let timestamp = exact_type(bindings, module, c"Timestamp")?;
         let timedelta = exact_type(bindings, module, c"Timedelta")?;
-        Ok(Self {
-            missing: bindings.attribute(module, c"NA")?.unbind(),
-            nat: bindings.attribute(module, c"NaT")?.unbind(),
-            timestamp_storage: GetSet::new(timestamp.bind(py), c"asm8", None)?,
-            timedelta_storage: GetSet::new(timedelta.bind(py), c"asm8", None)?,
+        let missing = bindings.attribute(module, c"NA")?.unbind();
+        let nat = bindings.attribute(module, c"NaT")?.unbind();
+        let timestamp_storage = GetSet::new(timestamp.bind(py), c"asm8", None)?;
+        let timedelta_storage = GetSet::new(timedelta.bind(py), c"asm8", None)?;
+        let Some(sources) = source::SourceTypes::new(module, series, numpy, keys, bindings)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            missing,
+            nat,
+            timestamp_storage,
+            timedelta_storage,
             timestamp,
             timedelta,
-            sources: Py::new(
-                py,
-                source::SourceTypes::new(module, series, numpy, bindings)?,
-            )?,
-        })
+            sources: Py::new(py, sources)?,
+        }))
     }
 
     /// Normalize only supported public sources into the shared typed contract.
@@ -79,6 +84,21 @@ impl PandasTypes {
         value.is(self.missing.bind(py)) || value.is(self.nat.bind(py))
     }
 
+    pub(super) fn recognizes_temporal(&self, value: &Bound<'_, PyAny>) -> bool {
+        self.temporal_storage(value).is_some()
+    }
+
+    fn temporal_storage(&self, value: &Bound<'_, PyAny>) -> Option<(&GetSet, bool)> {
+        let py = value.py();
+        if super::actual_instance(value, self.timestamp.bind(py)) {
+            Some((&self.timestamp_storage, true))
+        } else if super::actual_instance(value, self.timedelta.bind(py)) {
+            Some((&self.timedelta_storage, false))
+        } else {
+            None
+        }
+    }
+
     /// asm8 retains the canonical scalar's unit and nanoseconds. Aware
     /// Timestamp exposes UTC epoch ticks without converting through Python.
     pub(crate) fn read_temporal(
@@ -88,16 +108,10 @@ impl PandasTypes {
         budget: Option<&dyn Checkpoint>,
     ) -> PyResult<Option<PandasTemporal>> {
         let py = value.py();
-        let (storage, aware) = if super::actual_instance(value, self.timestamp.bind(py)) {
-            (
-                &self.timestamp_storage,
-                value.cast::<PyDateTime>()?.get_tzinfo().is_some(),
-            )
-        } else if super::actual_instance(value, self.timedelta.bind(py)) {
-            (&self.timedelta_storage, false)
-        } else {
+        let Some((storage, timestamp)) = self.temporal_storage(value) else {
             return Ok(None);
         };
+        let aware = timestamp && value.cast::<PyDateTime>()?.get_tzinfo().is_some();
         let scalar = crate::control::callback(py, budget, || storage.get(value))?;
         let Some(NumpyScalar::Temporal {
             ticks,

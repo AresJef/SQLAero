@@ -63,7 +63,7 @@ pub(crate) struct ScalarTypes {
     pub(crate) sequences: sequence::Types,
     pub(crate) dicts: dict::DictTypes,
     module_keys: ModuleKeys,
-    uuid: OptionalProvider<identifier::UuidType>,
+    uuid: OptionalProvider<UuidBinding>,
     enum_type: OptionalProvider<Py<PyType>>,
     numpy: OptionalProvider<numpy::NumpyTypes>,
     pandas: OptionalProvider<pandas::PandasTypes>,
@@ -112,6 +112,11 @@ impl ArrowProvider {
             },
         )
     }
+}
+
+struct UuidBinding {
+    typ: Py<PyType>,
+    reader: identifier::UuidType,
 }
 
 impl ScalarTypes {
@@ -179,22 +184,40 @@ impl ScalarTypes {
         value: &Bound<'_, PyAny>,
         budget: Option<&dyn Checkpoint>,
     ) -> PyResult<Option<u128>> {
-        let py = value.py();
+        self.with_uuid(value.py(), budget, |types| types.reader.read(value, budget))
+    }
+
+    fn is_uuid(&self, value: &Bound<'_, PyAny>, budget: Option<&dyn Checkpoint>) -> PyResult<bool> {
+        self.with_uuid(value.py(), budget, |types| {
+            Ok(actual_instance(value, types.typ.bind(value.py())).then_some(()))
+        })
+        .map(|source| source.is_some())
+    }
+
+    fn with_uuid<T>(
+        &self,
+        py: Python<'_>,
+        budget: Option<&dyn Checkpoint>,
+        read: impl Fn(&UuidBinding) -> PyResult<Option<T>>,
+    ) -> PyResult<Option<T>> {
         let current =
             load_optional_provider(py, &self.module_keys, &self.uuid, budget, |_, typ, _| {
-                Ok(Some(identifier::UuidType::new(typ.clone().unbind())))
+                Ok(Some(UuidBinding {
+                    typ: typ.clone().unbind(),
+                    reader: identifier::UuidType::new(typ.clone().unbind()),
+                }))
             })?;
         if let Some(types) = &current
-            && let Some(number) = types.read(value, budget)?
+            && let Some(value) = read(types)?
         {
-            return Ok(Some(number));
+            return Ok(Some(value));
         }
         if let Some(entry) = self.uuid.entry.get()
             && current
                 .as_deref()
                 .is_none_or(|types| !std::ptr::eq(types, &entry.types))
         {
-            return entry.types.read(value, budget);
+            return read(&entry.types);
         }
         Ok(None)
     }
@@ -300,7 +323,7 @@ impl ScalarTypes {
                 {
                     return Ok(None);
                 }
-                pandas::PandasTypes::new(module, series, numpy, bindings).map(Some)
+                pandas::PandasTypes::new(module, series, numpy, &self.module_keys, bindings)
             },
         )
     }
@@ -390,6 +413,7 @@ struct ProviderBindings {
     entries: Vec<ProviderBinding>,
     ready_modules: Vec<Py<PyModule>>,
     used_lazy_attribute: bool,
+    changed_during_preparation: bool,
 }
 
 struct ProviderBinding {
@@ -424,6 +448,18 @@ impl ProviderBindings {
         key: &Bound<'_, PyString>,
         value: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<()> {
+        let key_bytes = key.to_str()?.as_bytes();
+        for entry in &self.entries {
+            if entry.dict.as_ref().map(Py::as_ptr) == dict.as_ref().map(Py::as_ptr)
+                && (entry.key.as_ptr() == key.as_ptr()
+                    || entry.key.bind(key.py()).to_str()?.as_bytes() == key_bytes)
+            {
+                // A catalog built from mixed exports must fail validation.
+                self.changed_during_preparation |=
+                    entry.value.as_ref().map(Py::as_ptr) != value.map(Bound::as_ptr);
+                return Ok(());
+            }
+        }
         self.entries
             .try_reserve(1)
             .map_err(|_| errors::memory_error(key.py()))?;
@@ -470,6 +506,9 @@ impl ProviderBindings {
     }
 
     fn matches(&self, modules: &Bound<'_, PyDict>, keys: &ModuleKeys) -> PyResult<bool> {
+        if self.changed_during_preparation {
+            return Ok(false);
+        }
         let py = modules.py();
         for entry in &self.entries {
             let dictionary = entry.dict.as_ref().map_or(modules, |dict| dict.bind(py));

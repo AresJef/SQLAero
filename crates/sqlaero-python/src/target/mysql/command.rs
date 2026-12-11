@@ -202,25 +202,7 @@ fn copy_sql(
             budget,
             failed: Cell::new(false),
         };
-        let append = |output: &mut String, fragment: &str| {
-            sqlaero_transcode::buffer::append_text(output, fragment, usize::MAX)
-                .map_err(|_| errors::memory_error(py))
-        };
-        unicode::read_text(
-            source,
-            &mut result,
-            &read_budget,
-            "utf-8",
-            append,
-            |output, part| {
-                if let TextPart::Fragment(_, fragment) = part {
-                    append(output, fragment).map_err(TextFailure::Python)?;
-                }
-                Ok(())
-            },
-            std::convert::identity,
-        )
-        .map_err(|error| {
+        unicode::append_utf8(source, &mut result, &read_budget).map_err(|error| {
             if read_budget.failed.get() || !error.is_instance_of::<PyUnicodeEncodeError>(py) {
                 return error;
             }

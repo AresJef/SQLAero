@@ -23,6 +23,9 @@ pub(crate) enum FragmentRole {
     Standalone,
 }
 
+pub(crate) type ObjectConsumer<'a, 'py> =
+    dyn FnMut(&mut dyn CellWriter, &Bound<'py, PyAny>) -> PyResult<()> + 'a;
+
 /// Reuse the production visitor for Python leaves and native nesting facts.
 /// Implementations live at the attached Python boundary, never in the core.
 pub(crate) trait CellWriter {
@@ -81,6 +84,18 @@ pub(crate) trait CellWriter {
         child: Option<usize>,
     ) -> PyResult<()>;
 
+    /// Give a normal value visitor a flat transparent ancestry. Validators
+    /// decline so they can inspect the first actual payload directly.
+    fn with_object_scalar<'py>(
+        &mut self,
+        _owner: &Bound<'py, PyAny>,
+        _value: &Bound<'py, PyAny>,
+        _sequences_first: bool,
+        _consume: &mut ObjectConsumer<'_, 'py>,
+    ) -> PyResult<bool> {
+        Ok(false)
+    }
+
     /// Account for a native nested sequence under the common depth limit.
     fn enter_native(&mut self, py: Python<'_>) -> PyResult<()>;
 
@@ -103,6 +118,8 @@ pub(crate) struct Mysql<'a, D: MysqlSink + ?Sized> {
     context: &'a Context,
     visitor: &'a mut dyn CellWriter,
     pending_error: Option<ValueError>,
+    object_child: Option<usize>,
+    delegated_object: bool,
 }
 
 impl<'a, D: MysqlSink + ?Sized> Mysql<'a, D> {
@@ -116,7 +133,18 @@ impl<'a, D: MysqlSink + ?Sized> Mysql<'a, D> {
             context,
             visitor,
             pending_error: None,
+            object_child: None,
+            delegated_object: false,
         }
+    }
+
+    pub(crate) fn with_object_child(mut self, child: Option<usize>) -> Self {
+        self.object_child = child;
+        self
+    }
+
+    pub(crate) fn delegated_object(&self) -> bool {
+        self.delegated_object
     }
 
     #[cold]
@@ -288,6 +316,30 @@ impl<D: MysqlSink + ?Sized> ProviderSink for Mysql<'_, D> {
             )
         } else {
             self.finish_native_error(py)
+        }
+    }
+    fn object_scalar(
+        &mut self,
+        owner: &Bound<'_, PyAny>,
+        value: &Bound<'_, PyAny>,
+        _budget: &dyn Checkpoint,
+    ) -> PyResult<()> {
+        let output = &mut self.output;
+        let child = self.object_child;
+        let delegated = &mut self.delegated_object;
+        let sequences_first = output.text_len().is_some();
+        if self.visitor.with_object_scalar(
+            owner,
+            value,
+            sequences_first,
+            &mut |visitor, payload| {
+                *delegated = true;
+                output.python(visitor, payload, child)
+            },
+        )? {
+            Ok(())
+        } else {
+            self.python(value, None)
         }
     }
     fn python(&mut self, value: &Bound<'_, PyAny>, child: Option<usize>) -> PyResult<()> {

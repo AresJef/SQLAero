@@ -5,10 +5,139 @@
 
 use super::source::PreparedSource;
 use crate::control::Checkpoint;
+use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::PyString;
 use sqlaero_transcode::value::{ChunkRef, ScalarRef};
+use std::collections::HashSet;
 use std::num::NonZeroUsize;
+
+use super::{ScalarTypes, scalar_source, transparent};
+use crate::{control, errors};
+
+/// A flat stack of owning references for transparent Object and Enum layers.
+/// Identities stay live until the final value has finished traversing.
+pub(crate) struct ObjectChain<'py> {
+    payload: Bound<'py, PyAny>,
+    owners: Vec<Bound<'py, PyAny>>,
+    identities: HashSet<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ObjectDispatch {
+    MysqlText,
+    MysqlPrepared,
+    Json,
+}
+
+impl<'py> ObjectChain<'py> {
+    pub(crate) fn read(
+        owner: &Bound<'py, PyAny>,
+        value: &Bound<'py, PyAny>,
+        types: &ScalarTypes,
+        active: &[usize],
+        budget: &dyn Checkpoint,
+        dispatch: ObjectDispatch,
+        cycle: impl Fn(Python<'_>, bool) -> PyErr,
+    ) -> PyResult<Self> {
+        let py = value.py();
+        let mut chain = Self {
+            payload: value.clone(),
+            owners: Vec::new(),
+            identities: HashSet::new(),
+        };
+        let root = owner.as_ptr() as usize;
+        if !transparent::contains(py, active, root, Some(budget))? {
+            chain.reserve_identities(1)?;
+            chain.identities.insert(root);
+        }
+        let mut enum_payload = false;
+        loop {
+            let value = &chain.payload;
+            let id = value.as_ptr() as usize;
+            if chain.identities.contains(&id)
+                || transparent::contains(py, active, id, Some(budget))?
+            {
+                return Err(cycle(
+                    py,
+                    enum_payload && types.enum_type(value, Some(budget))?.is_some(),
+                ));
+            }
+            if scalar_source::precedes_providers(types, value)?
+                || (dispatch != ObjectDispatch::MysqlPrepared
+                    && super::sequence::kind(value, types).is_some())
+            {
+                return Ok(chain);
+            }
+            control::check(py, budget)?;
+            let numpy = types.numpy_types(py, Some(budget))?;
+            let json_array = dispatch == ObjectDispatch::Json
+                && numpy
+                    .as_deref()
+                    .is_some_and(|numpy| numpy.recognizes_array(value));
+            let next = if !json_array && types.enum_type(value, Some(budget))?.is_some() {
+                if scalar_source::provider_or_subclass_precedes_enum(types, value, budget)? {
+                    return Ok(chain);
+                }
+                enum_payload = true;
+                control::callback(py, Some(budget), || {
+                    super::attribute::instance_item(value, "_value_")?.ok_or_else(|| {
+                        errors::builtin_message::<PyTypeError>(
+                            py,
+                            "Enum's actual member dictionary has no _value_ storage",
+                        )
+                    })
+                })?
+            } else {
+                let Some(numpy) = numpy else {
+                    return Ok(chain);
+                };
+                let Some(next) = numpy.object_scalar(value, budget)? else {
+                    return Ok(chain);
+                };
+                enum_payload = false;
+                next
+            };
+            chain.reserve_identities(1)?;
+            chain
+                .owners
+                .try_reserve(1)
+                .map_err(|_| errors::memory_error(py))?;
+            chain.identities.insert(id);
+            chain
+                .owners
+                .push(std::mem::replace(&mut chain.payload, next));
+        }
+    }
+
+    fn reserve_identities(&mut self, count: usize) -> PyResult<()> {
+        self.identities
+            .try_reserve(count)
+            .map_err(|_| errors::memory_error(self.payload.py()))
+    }
+
+    pub(crate) fn payload(&self) -> &Bound<'py, PyAny> {
+        &self.payload
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.identities.len()
+    }
+
+    pub(crate) fn for_each_identity(
+        &self,
+        budget: &dyn Checkpoint,
+        mut consume: impl FnMut(usize),
+    ) -> PyResult<()> {
+        for (index, &identity) in self.identities.iter().enumerate() {
+            if index.is_multiple_of(256) {
+                control::check(self.payload.py(), budget)?;
+            }
+            consume(identity);
+        }
+        Ok(())
+    }
+}
 
 pub(crate) use super::arrow::TextReference;
 
@@ -155,6 +284,13 @@ pub(crate) trait ProviderSink {
     ) -> PyErr {
         self.finish_native_error(py)
     }
+    /// Consume a transparent 0D Object layer from an already prepared source.
+    fn object_scalar(
+        &mut self,
+        owner: &Bound<'_, PyAny>,
+        value: &Bound<'_, PyAny>,
+        budget: &dyn Checkpoint,
+    ) -> PyResult<()>;
     fn python(&mut self, value: &Bound<'_, PyAny>, child: Option<usize>) -> PyResult<()>;
     fn text(&mut self, value: &Bound<'_, PyString>, budget: &dyn Checkpoint) -> PyResult<()>;
     fn text_utf8(&mut self, py: Python<'_>, value: &str, budget: &dyn Checkpoint) -> PyResult<()>;

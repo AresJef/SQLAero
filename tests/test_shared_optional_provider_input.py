@@ -354,6 +354,34 @@ def test_pandas_probe_while_real_import_is_paused() -> None:
     check_provider_import_pause("pandas")
 
 
+@pytest.mark.parametrize("warm", [False, True])
+def test_pandas_arrays_initializing_defers_missing_array_exports(warm: bool) -> None:
+    pytest.importorskip("pandas")
+    check_provider_script("""
+        import sys
+        from uuid import UUID
+        import pandas as pd
+        from sqlaero import _sqlaero, json_dumps
+
+        series = pd.Series([7])
+        if sys.argv[1] == "True":
+            assert json_dumps(series) == b"[7]"
+        array_type = pd.arrays.IntegerArray
+        spec = pd.arrays.__spec__
+        saved = getattr(spec, "_initializing", False)
+        spec._initializing = True
+        del pd.arrays.IntegerArray
+        try:
+            value = UUID(int=7)
+            assert json_dumps(value) == b'"00000000-0000-0000-0000-000000000007"'
+            assert _sqlaero._encode_value(value).to_bytes() == b"'00000000-0000-0000-0000-000000000007'"
+        finally:
+            pd.arrays.IntegerArray = array_type
+            spec._initializing = saved
+        assert json_dumps(series) == b"[7]"
+    """, str(warm))
+
+
 def check_provider_import_pause(name: str) -> None:
     check_provider_script("""
         from concurrent.futures import ThreadPoolExecutor

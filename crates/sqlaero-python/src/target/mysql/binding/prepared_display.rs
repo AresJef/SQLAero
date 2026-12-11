@@ -1,9 +1,12 @@
 //! One native adaptation writes both real-capacity validation and readable SQL.
 
 use super::super::sink::ParameterSink;
+use super::rows::append_text_step;
+use crate::control::Checkpoint;
+use pyo3::prelude::*;
 use sqlaero_core::bind::{
     Context,
-    template::{SpliceBoundary, Template},
+    template::{SpliceBoundary, Template, TextCursor},
     value::{CalendarComponents, TextSink, ValueError},
     writer,
 };
@@ -11,16 +14,18 @@ use sqlaero_core::protocol::{framing::WireError, prepared::Parameters};
 use sqlaero_transcode::stack::StackBuf;
 use sqlaero_transcode::value::{Consumer, ScalarRef};
 
-pub(super) struct DisplaySink<'template> {
+pub(super) struct DisplaySink<'template, 'py> {
     native: Parameters,
-    template: &'template Template,
+    cursor: TextCursor<'template>,
+    py: Python<'py>,
+    budget: &'template dyn Checkpoint,
+    error: Option<PyErr>,
     output: Vec<u8>,
-    cursor: usize,
     integer: StackBuf<66>,
     splices: Option<Vec<SpliceBoundary>>,
 }
 
-impl ParameterSink for DisplaySink<'_> {
+impl ParameterSink for DisplaySink<'_, '_> {
     fn write_calendar_components(
         &mut self,
         components: CalendarComponents<'_>,
@@ -40,6 +45,10 @@ impl ParameterSink for DisplaySink<'_> {
         Ok(Some(&mut self.output))
     }
 
+    fn take_display_error(&mut self) -> Option<PyErr> {
+        self.error.take()
+    }
+
     fn add_splices(&mut self, splices: Vec<SpliceBoundary>) -> Result<(), ValueError> {
         if let Some(previous) = &mut self.splices {
             previous
@@ -52,31 +61,46 @@ impl ParameterSink for DisplaySink<'_> {
         Ok(())
     }
 }
-impl<'template> DisplaySink<'template> {
+impl<'template, 'py> DisplaySink<'template, 'py> {
     pub(super) fn new(
         template: &'template Template,
         expected: u16,
         limit: usize,
+        py: Python<'py>,
+        budget: &'template dyn Checkpoint,
     ) -> Result<Self, ValueError> {
         let native = Parameters::new(0, expected, limit)?;
         let mut output = Vec::new();
         writer::append(&mut output, &[3], usize::MAX)?;
         Ok(Self {
             native,
-            template,
+            cursor: template.text_cursor(),
+            py,
+            budget,
+            error: None,
             output,
-            cursor: 0,
             integer: StackBuf::new(),
             splices: None,
         })
     }
     fn before(&mut self) -> Result<(), ValueError> {
-        if self
-            .template
-            .append_until_slot(&mut self.cursor, &mut self.output, usize::MAX)?
-            .is_none()
-        {
-            return Err(WireError::Malformed("prepared display position is unavailable").into());
+        match append_text_step(
+            self.py,
+            self.budget,
+            &mut self.cursor,
+            &mut self.output,
+            usize::MAX,
+        ) {
+            Ok(Some(_)) => (),
+            Ok(None) => {
+                return Err(
+                    WireError::Malformed("prepared display position is unavailable").into(),
+                );
+            }
+            Err(error) => {
+                self.error = Some(error);
+                return Err(WireError::Malformed("prepared display text assembly failed").into());
+            }
         }
         if let Some(splices) = &mut self.splices {
             splices.try_reserve(1).map_err(WireError::from)?;
@@ -87,10 +111,11 @@ impl<'template> DisplaySink<'template> {
         }
         Ok(())
     }
-    pub(super) fn finish(self) -> Result<(Vec<u8>, Option<Vec<SpliceBoundary>>), ValueError> {
+    pub(super) fn finish(self) -> PyResult<(Vec<u8>, Option<Vec<SpliceBoundary>>)> {
         let Self {
             native,
-            template,
+            py,
+            budget,
             mut output,
             mut cursor,
             splices,
@@ -99,17 +124,21 @@ impl<'template> DisplaySink<'template> {
         // This payload is a local validation artifact only. Neither statement
         // id zero nor any byte here is sent, and the native buffer is released
         // before final readable text allocation. Peak native + SQL cost remains.
-        drop(native.finish()?);
-        if template
-            .append_until_slot(&mut cursor, &mut output, usize::MAX)?
-            .is_some()
-        {
-            return Err(WireError::Malformed("prepared display has an unconsumed position").into());
+        drop(
+            native
+                .finish()
+                .map_err(|error| super::super::sink::failure(py, error))?,
+        );
+        if append_text_step(py, budget, &mut cursor, &mut output, usize::MAX)?.is_some() {
+            return Err(crate::errors::wire(
+                py,
+                WireError::Malformed("prepared display has an unconsumed position"),
+            ));
         }
         Ok((output, splices))
     }
 }
-impl Consumer for DisplaySink<'_> {
+impl Consumer for DisplaySink<'_, '_> {
     type Context = Context;
     type Error = ValueError;
     fn write(&mut self, value: ScalarRef<'_>, context: &Context) -> Result<(), ValueError> {
