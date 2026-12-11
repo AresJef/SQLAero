@@ -1,16 +1,17 @@
 //! Strict boundary configuration, shared path parsing and reusable TLS material.
 
+use crate::py_util::{self, SignedInteger};
 use num_bigint::BigUint;
 use pyo3::exceptions::{PyTypeError, PyUnicodeEncodeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyFloat, PyInt, PyString};
 use rustls::sign::CertifiedKey;
-use rustls_pki_types::{CertificateDer, ServerName};
+use rustls_pki_types::ServerName;
 use sqlaero_core::{
     config::size,
     transport::{
         deadline::{IoBudget, TimeoutKind},
-        tls::{self, Mode, Version},
+        tls::{self, Mode, Version, materials::PreparedCaRoots},
     },
 };
 use std::{
@@ -137,11 +138,44 @@ pub(crate) fn positive(value: &Bound<'_, PyAny>, name: &str) -> PyResult<BigUint
         })?;
     Ok(value)
 }
+
+fn positive_integer(value: &Bound<'_, PyAny>, name: &str) -> PyResult<SignedInteger> {
+    let py = value.py();
+    if !value.is_exact_instance_of::<PyInt>() {
+        return Err(crate::errors::builtin_message::<PyTypeError>(
+            py,
+            format!("{name} must be a positive int; bool is not accepted"),
+        ));
+    }
+    let number = SignedInteger::from_python(value)?;
+    if matches!(
+        number,
+        SignedInteger::Small(..=0) | SignedInteger::Large { negative: true, .. }
+    ) {
+        return Err(crate::errors::builtin_message::<PyValueError>(
+            py,
+            format!("{name} must be greater than zero"),
+        ));
+    }
+    Ok(number)
+}
+
+fn bounded_positive<T: TryFrom<i128>>(
+    value: &Bound<'_, PyAny>,
+    name: &str,
+    overflow: impl FnOnce() -> PyErr,
+) -> PyResult<T> {
+    match positive_integer(value, name)? {
+        SignedInteger::Small(number) => T::try_from(number).map_err(|_| overflow()),
+        SignedInteger::Large { .. } => Err(overflow()),
+    }
+}
+
 pub(crate) fn timeout(value: Option<&Bound<'_, PyAny>>, name: &str) -> PyResult<Option<Duration>> {
     value.filter(|value| !value.is_none()).map(|value| {
         let py = value.py();
         let duration = if value.is_exact_instance_of::<PyInt>() {
-            let seconds = u64::try_from(positive(value, name)?).map_err(|_| {
+            let seconds = bounded_positive(value, name, || {
                 crate::errors::builtin_message::<PyValueError>(py, format!("{name} cannot be represented safely as a client duration"))
             })?;
             Duration::from_secs(seconds)
@@ -174,15 +208,10 @@ pub(crate) fn timeout_object<'py>(
     let Some(value) = value else {
         return Ok(py.None().into_bound(py));
     };
-    // SAFETY: both public CPython constructors return a new owned reference or
-    // their actual allocation error. No source Python object is retained.
-    unsafe {
-        let pointer = if value.subsec_nanos() == 0 {
-            pyo3::ffi::PyLong_FromUnsignedLongLong(value.as_secs())
-        } else {
-            pyo3::ffi::PyFloat_FromDouble(value.as_secs_f64())
-        };
-        Bound::from_owned_ptr_or_err(py, pointer)
+    if value.subsec_nanos() == 0 {
+        py_util::int_u64(py, value.as_secs()).map(Bound::into_any)
+    } else {
+        py_util::float_f64(py, value.as_secs_f64()).map(Bound::into_any)
     }
 }
 
@@ -193,7 +222,7 @@ pub(crate) fn bytes_limit(value: &Bound<'_, PyAny>, name: &str, maximum: usize) 
             crate::errors::builtin_message::<PyValueError>(py, format!("{name}: {error}"))
         })?
     } else {
-        usize::try_from(positive(value, name)?).map_err(|_| {
+        bounded_positive(value, name, || {
             crate::errors::builtin_message::<PyValueError>(py, format!("{name} is too large"))
         })?
     };
@@ -383,7 +412,7 @@ pub(crate) struct Ssl {
     ca_mode: tls::CaMode,
     minimum_value: OnceLock<Py<PyString>>,
     maximum_value: OnceLock<Py<PyString>>,
-    roots: Option<Vec<CertificateDer<'static>>>,
+    roots: Option<PreparedCaRoots>,
     identity: Option<Arc<CertifiedKey>>,
     server_name: Option<ServerName<'static>>,
     tcp: OnceLock<Option<Arc<rustls::ClientConfig>>>,
@@ -413,18 +442,16 @@ impl Ssl {
         mode: Mode,
         unix: bool,
     ) -> PyResult<Option<Arc<rustls::ClientConfig>>> {
-        let roots = self.roots.as_deref();
+        let roots = self.roots.clone();
         let minimum = self.minimum;
         let maximum = self.maximum;
         let ca_mode = self.ca_mode;
         let identity = self.identity.clone();
         let unnamed_unix = unix && self.server_name.is_none();
         py.detach(|| {
-            let roots = roots
-                .map(tls::materials::clone_roots)
-                .transpose()
-                .map_err(tls::ConfigError::Allocation)?;
-            let mut config = tls::client_config(mode, minimum, maximum, ca_mode, roots, identity)?;
+            let mut config = tls::client_config_with_prepared_roots(
+                mode, minimum, maximum, ca_mode, roots, identity,
+            )?;
             if unnamed_unix && let Some(config) = config.as_mut() {
                 Arc::make_mut(config).enable_sni = false;
             }
@@ -487,7 +514,7 @@ impl Ssl {
             None => {
                 let config = self.native_config(py, mode, unix)?;
                 let _ = cached.set(config.clone());
-                config
+                cached.get().cloned().unwrap_or(config)
             }
         };
         let Some(config) = config else {
@@ -675,7 +702,7 @@ impl Ssl {
 
         let roots = if let Some(path) = ca_dir {
             Some(
-                py.detach(|| tls::materials::directory_certificates(&path))
+                py.detach(|| tls::materials::prepare_directory_roots(&path))
                     .map_err(|error| tls_directory_error(py, error))?,
             )
         } else {
@@ -689,9 +716,8 @@ impl Ssl {
                     let roots = tls::ca_certificates(&material.bytes).map_err(|error| {
                         material.failure(py, tls_material_error(py, material.name, error))
                     })?;
-                    py.detach(|| tls::materials::validate_roots(&roots))
-                        .map_err(|error| material.failure(py, tls_config_error(py, error)))?;
-                    Ok::<_, PyErr>(roots)
+                    py.detach(|| tls::materials::prepare_roots(roots))
+                        .map_err(|error| material.failure(py, tls_config_error(py, error)))
                 })
                 .transpose()?
         };
@@ -797,5 +823,49 @@ impl Timeouts {
             self.read,
             self.write,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{sync::Barrier, thread};
+
+    #[test]
+    fn t8_concurrent_cold_ssl_preparation_returns_the_published_config() {
+        Python::initialize();
+        let roots = tls::ca_certificates(include_bytes!(
+            "../../sqlaero-core/tests/fixtures/tls-diagnostics/anchors.pem"
+        ))
+        .unwrap();
+        let ssl = Ssl {
+            roots: Some(tls::materials::prepare_roots(roots).unwrap()),
+            ..Ssl::default_config()
+        };
+        let start = Barrier::new(8);
+        thread::scope(|scope| {
+            let workers: Vec<_> = (0..8)
+                .map(|index| {
+                    let ssl = &ssl;
+                    let start = &start;
+                    scope.spawn(move || {
+                        let host = format!("host{index}.example.invalid");
+                        start.wait();
+                        Python::attach(|py| {
+                            let prepared = ssl.prepare(py, false, &host).unwrap().unwrap();
+                            assert_eq!(prepared.name, ServerName::try_from(host).unwrap());
+                            prepared.config
+                        })
+                    })
+                })
+                .collect();
+            for worker in workers {
+                let config = worker.join().unwrap();
+                assert!(Arc::ptr_eq(
+                    &config,
+                    ssl.tcp.get().unwrap().as_ref().unwrap(),
+                ));
+            }
+        });
     }
 }

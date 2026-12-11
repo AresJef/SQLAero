@@ -1,13 +1,15 @@
 //! Immutable Python compression permissions backed by the shared native options.
 
-use crate::{config::Argument, errors};
+use crate::{
+    config::Argument,
+    control::{Checkpoint, WORK_BYTES, checkpoint},
+    errors,
+};
 use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyInt, PyList, PyString, PyTuple};
 use sqlaero_core::transport::compression::{Algorithm, Algorithms, Options};
 use sqlaero_core::transport::deadline::IoBudget;
-
-const WORK_BYTES: usize = 256 * 1024;
 
 /// Immutable connection-compression permissions. Supply algorithms explicitly
 /// as CSV text, a finite list/tuple of names, or None for uncompressed only.
@@ -102,8 +104,15 @@ pub(crate) fn parse(
     if let Ok(config) = value.cast::<Compression>() {
         return Ok(config.get().options());
     }
-    Options::new(parse_algorithms(value, "compression", budget)?, 3)
-        .map_err(|message| errors::builtin_message::<PyValueError>(value.py(), message))
+    Options::new(
+        parse_algorithms(
+            value,
+            "compression",
+            budget.map(|budget| budget as &dyn Checkpoint),
+        )?,
+        3,
+    )
+    .map_err(|message| errors::builtin_message::<PyValueError>(value.py(), message))
 }
 
 fn level(value: Option<&Bound<'_, PyAny>>, py: Python<'_>) -> PyResult<u8> {
@@ -149,14 +158,14 @@ fn names_object(py: Python<'_>, algorithms: Algorithms) -> PyResult<Py<PyTuple>>
 fn parse_algorithms(
     value: &Bound<'_, PyAny>,
     path: &str,
-    budget: Option<&IoBudget>,
+    budget: Option<&dyn Checkpoint>,
 ) -> PyResult<Algorithms> {
     let py = value.py();
-    check(py, budget)?;
+    checkpoint(py, budget)?;
     if value.is_none() {
         return Ok(Algorithms::UNCOMPRESSED);
     }
-    let mut names = Vec::new();
+    let mut algorithms = Algorithms::empty();
     if let Ok(text) = value.cast::<PyString>() {
         let text = text.to_str()?;
         let mut start = 0;
@@ -165,67 +174,65 @@ fn parse_algorithms(
             for (position, byte) in bytes.iter().enumerate() {
                 if *byte == b',' {
                     let end = chunk * WORK_BYTES + position;
-                    add_name(py, &text[start..end], path, item, &mut names, budget)?;
+                    algorithms =
+                        algorithms.union(parse_name(py, &text[start..end], path, item, budget)?);
                     item += 1;
                     start = end + 1;
                 }
             }
-            check(py, budget)?;
+            checkpoint(py, budget)?;
         }
-        add_name(py, &text[start..], path, item, &mut names, budget)?;
+        algorithms = algorithms.union(parse_name(py, &text[start..], path, item, budget)?);
+    } else if let Ok(list) = value.cast::<PyList>() {
+        algorithms = parse_sequence(py, path, budget, list.len(), |index| list.get_item(index))?;
+    } else if let Ok(tuple) = value.cast::<PyTuple>() {
+        algorithms = parse_sequence(py, path, budget, tuple.len(), |index| tuple.get_item(index))?;
     } else {
-        let list = value.cast::<PyList>().ok();
-        let tuple = value.cast::<PyTuple>().ok();
-        let length = if let Some(list) = list {
-            list.len()
-        } else if let Some(tuple) = tuple {
-            tuple.len()
-        } else {
-            return Err(errors::builtin_format::<PyTypeError>(
-                py,
-                format_args!("{path} must be str, list or tuple of str, or None"),
-            ));
-        };
-        for index in 0..length {
-            if index.is_multiple_of(1024) {
-                check(py, budget)?;
-            }
-            let value = if let Some(list) = list {
-                list.get_item(index)?
-            } else if let Some(tuple) = tuple {
-                tuple.get_item(index)?
-            } else {
-                return Err(errors::client(
-                    py,
-                    sqlaero_core::error::ClientErrorCode::InternalState,
-                    "compression sequence was not retained",
-                ));
-            };
-            let name = value.cast::<PyString>().map_err(|_| {
-                errors::builtin_format::<PyTypeError>(
-                    py,
-                    format_args!("{path}[{index}] must be str"),
-                )
-            })?;
-            add_name(py, name.to_str()?, path, index, &mut names, budget)?;
-        }
+        return Err(errors::builtin_format::<PyTypeError>(
+            py,
+            format_args!("{path} must be str, list or tuple of str, or None"),
+        ));
     }
-    check(py, budget)?;
-    Algorithms::from_names(names).map_err(|message| {
-        errors::builtin_format::<PyValueError>(py, format_args!("{path}: {message}"))
-    })
+    checkpoint(py, budget)?;
+    if algorithms.is_empty() {
+        return Err(errors::builtin_format::<PyValueError>(
+            py,
+            format_args!("{path}: compression algorithms must not be empty"),
+        ));
+    }
+    Ok(algorithms)
+}
+
+fn parse_sequence<'py>(
+    py: Python<'py>,
+    path: &str,
+    budget: Option<&dyn Checkpoint>,
+    length: usize,
+    get_item: impl Fn(usize) -> PyResult<Bound<'py, PyAny>>,
+) -> PyResult<Algorithms> {
+    let mut algorithms = Algorithms::empty();
+    for index in 0..length {
+        if index.is_multiple_of(1024) {
+            checkpoint(py, budget)?;
+        }
+        let value = get_item(index)?;
+        let name = value.cast::<PyString>().map_err(|_| {
+            errors::builtin_format::<PyTypeError>(py, format_args!("{path}[{index}] must be str"))
+        })?;
+        algorithms = algorithms.union(parse_name(py, name.to_str()?, path, index, budget)?);
+    }
+    Ok(algorithms)
 }
 
 /// Bound whitespace scans as well as large CSV/list walks. The shared core
 /// remains the sole authority for accepted algorithm names and permissions.
-fn add_name(
+fn parse_name(
     py: Python<'_>,
     name: &str,
     path: &str,
     index: usize,
-    names: &mut Vec<&'static str>,
-    budget: Option<&IoBudget>,
-) -> PyResult<()> {
+    budget: Option<&dyn Checkpoint>,
+) -> PyResult<Algorithms> {
     let bytes = name.as_bytes();
     let mut start = 0;
     let mut end = bytes.len();
@@ -234,7 +241,7 @@ fn add_name(
         start += 1;
         work += 1;
         if work == WORK_BYTES {
-            check(py, budget)?;
+            checkpoint(py, budget)?;
             work = 0;
         }
     }
@@ -242,27 +249,13 @@ fn add_name(
         end -= 1;
         work += 1;
         if work == WORK_BYTES {
-            check(py, budget)?;
+            checkpoint(py, budget)?;
             work = 0;
         }
     }
-    let parsed = Algorithms::from_names([&name[start..end]]).map_err(|message| {
+    Algorithms::parse_name(&name[start..end]).map_err(|message| {
         errors::builtin_format::<PyValueError>(py, format_args!("{path}[{index}]: {message}"))
-    })?;
-    for canonical in parsed.names() {
-        if !names.contains(&canonical) {
-            names.try_reserve(1).map_err(|_| errors::memory_error(py))?;
-            names.push(canonical);
-        }
-    }
-    Ok(())
-}
-
-fn check(py: Python<'_>, budget: Option<&IoBudget>) -> PyResult<()> {
-    budget.map_or_else(
-        || py.check_signals(),
-        |budget| crate::control::check(py, budget),
-    )
+    })
 }
 
 /// Observe shared native preparation; this does not negotiate a connection.

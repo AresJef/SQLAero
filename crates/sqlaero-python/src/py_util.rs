@@ -594,10 +594,6 @@ pub(crate) fn int_signed_le_bytes<'py>(
 }
 
 #[inline]
-#[expect(
-    dead_code,
-    reason = "Callers migrate to this shared constructor in Wave 4/5"
-)]
 pub(crate) fn float_f64(py: Python<'_>, value: f64) -> PyResult<Bound<'_, PyFloat>> {
     // SAFETY: the attached constructor returns a new exact float or NULL
     // with its original error. f64 matches the C double parameter.

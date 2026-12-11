@@ -1,6 +1,6 @@
 //! Retry configuration and attempt boundaries; no implicit database replay.
 
-use crate::{config::Argument, errors};
+use crate::{config::Argument, errors, py_util};
 use pyo3::class::{PyTraverseError, PyVisit};
 use pyo3::exceptions::{
     PyException, PyOSError, PyOverflowError, PyRuntimeError, PyTypeError, PyValueError,
@@ -43,7 +43,9 @@ pub(crate) struct RetryRule {
 }
 impl RetryRule {
     fn matches(&self, py: Python<'_>, error: &PyErr) -> bool {
-        if !error.is_instance_of::<PyException>(py) {
+        if (self.types.is_none() && self.numbers.is_none())
+            || !error.is_instance_of::<PyException>(py)
+        {
             return false;
         }
         let types = self
@@ -137,6 +139,7 @@ impl RetryRule {
     fn __clear__(&mut self) {
         self.types = None;
         self.codes = None;
+        self.numbers = None;
     }
 }
 
@@ -147,14 +150,7 @@ fn numeric(
     default: f64,
 ) -> PyResult<(f64, Py<PyAny>)> {
     let original = value.0.as_ref().map_or_else(
-        || {
-            // SAFETY: this attached scalar constructor returns a new exact
-            // float or its original allocation failure; it must not use an
-            // infallible IntoPyObject conversion at the FFI boundary.
-            unsafe {
-                Bound::<PyAny>::from_owned_ptr_or_err(py, pyo3::ffi::PyFloat_FromDouble(default))
-            }
-        },
+        || py_util::float_f64(py, default).map(Bound::into_any),
         |value| Ok(value.clone()),
     )?;
     if !original.is_exact_instance_of::<PyInt>() && !original.is_exact_instance_of::<PyFloat>() {
@@ -385,15 +381,15 @@ impl RetryIterator {
         slf
     }
     fn __next__(&self, py: Python<'_>) -> PyResult<Option<RetryAttempt>> {
+        let owner = self.owner.as_ref().ok_or_else(|| {
+            crate::errors::builtin_message::<PyRuntimeError>(py, "retry traversal was released")
+        })?;
         let begun = lock(py, &self.state)?.begin();
         let delay = begun
             .map_err(|message| crate::errors::builtin_message::<PyRuntimeError>(py, message))?;
         let Some(delay) = delay else {
             return Ok(None);
         };
-        let owner = self.owner.as_ref().ok_or_else(|| {
-            crate::errors::builtin_message::<PyRuntimeError>(py, "retry traversal was released")
-        })?;
         if let Err(error) = wait(py, delay, owner.borrow(py).jitter) {
             lock(py, &self.state)?.cancel();
             return Err(error);
@@ -466,5 +462,58 @@ impl RetryAttempt {
     }
     fn __clear__(&mut self) {
         self.owner = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pyo3::exceptions::PyValueError;
+
+    #[test]
+    fn t8_cleared_rule_releases_codes_and_never_matches() {
+        Python::initialize();
+        Python::attach(|py| {
+            let types = PyTuple::new(py, [py.get_type::<PyValueError>()]).unwrap();
+            let codes = PyTuple::new(py, [42]).unwrap();
+            let mut rule = RetryRule::new(py, Some(types.as_any()), Some(codes.as_any())).unwrap();
+            rule.__clear__();
+            assert!(rule.types.is_none() && rule.codes.is_none() && rule.numbers.is_none());
+            assert!(!rule.matches(py, &PyValueError::new_err("unmatched")));
+        });
+    }
+
+    #[test]
+    fn t8_released_retry_iterator_leaves_the_first_attempt_unreserved() {
+        Python::initialize();
+        Python::attach(|py| {
+            let types = PyTuple::new(py, [py.get_type::<PyValueError>()]).unwrap();
+            let rule = RetryRule::new(py, Some(types.as_any()), None).unwrap();
+            let rules = PyTuple::new(py, [Py::new(py, rule).unwrap()]).unwrap();
+            let retry = Retry::new(
+                py,
+                &rules,
+                Argument::default(),
+                Argument::default(),
+                Argument::default(),
+                Argument::default(),
+                Argument::default(),
+            )
+            .unwrap();
+            let mut iterator = RetryIterator {
+                state: Arc::new(Mutex::new(retry.policy.run())),
+                owner: Some(Py::new(py, retry).unwrap()),
+            };
+            iterator.__clear__();
+            let Err(error) = iterator.__next__(py) else {
+                panic!("released iterator must fail");
+            };
+            assert!(error.is_instance_of::<PyRuntimeError>(py));
+            assert_eq!(
+                error.value(py).str().unwrap().to_str().unwrap(),
+                "retry traversal was released"
+            );
+            assert_eq!(lock(py, &iterator.state).unwrap().begin(), Ok(Some(0.0)));
+        });
     }
 }
