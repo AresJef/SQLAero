@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, tzinfo
 import gc
 import socket
+from typing import Literal, cast
 import weakref
 
 import pytest
@@ -340,4 +341,126 @@ def test_scroll_preserves_the_terminal_server_error_and_does_not_replay() -> Non
         with pytest.raises(type(immediate.value)) as retained:
             cursor.nextset()
         assert retained.value.code == 1064 and retained.value.is_server_error
+        cursor.scroll(1, mode='absolute')
         assert connection.ping()
+
+
+@pytest.mark.parametrize('dictionary', [False, True])
+def test_wire_scroll_preserves_decode_error_row_and_fetch_position(dictionary: bool) -> None:
+    def script(peer: socket.socket) -> None:
+        assert _request(peer) == b'\x03SELECT letters'
+        _send(peer, _rows([column('letter', 253, 255)], [(b'good',), (b'ok',), (b'\xff',)]))
+        assert _request(peer) == b'\x01'
+
+    with _connection(script) as connection, connection.cursor(
+        dict if dictionary else tuple, streaming=True,
+    ) as cursor:
+        cursor.execute('SELECT letters')
+        cursor.scroll(2)
+        for _ in range(2):
+            with pytest.raises(UnicodeDecodeError) as caught:
+                cursor.fetchone()
+            error = caught.value
+            assert error.object == b'\xff' and (error.start, error.end) == (0, 1)
+            note = '\n'.join(error.__notes__)
+            assert 'while decoding result row 2, column 0' in note
+            assert 'fetch position remains 2' in note
+            if dictionary:
+                assert "(key='letter')" in note
+        cursor.scroll(3, mode='absolute')
+        assert cursor.fetchone() is None
+        assert cursor.row_count == 3
+
+
+def test_nextset_resets_position_after_wire_scroll() -> None:
+    def script(peer: socket.socket) -> None:
+        assert _request(peer) == b'\x03SELECT letters; SELECT broken'
+        first = _rows([column('letter', 253, 255)], [(b'a',), (b'b',), (b'c',)],
+                      status=_AUTOCOMMIT | _MORE)
+        second = _rows([column('broken', 253, 255)], [(b'\xff',), (b'ok',)])
+        _send(peer, first + second)
+        assert _request(peer) == b'\x01'
+
+    with _connection(script) as connection, connection.cursor(streaming=True) as cursor:
+        cursor.execute('SELECT letters; SELECT broken')
+        cursor.scroll(2)
+        assert cursor.nextset() is True
+        with pytest.raises(UnicodeDecodeError) as caught:
+            cursor.fetchone()
+        assert 'while decoding result row 0, column 0; fetch position remains 0' in caught.value.__notes__
+        cursor.scroll(1, mode='absolute')
+        assert cursor.fetchone() == ('ok',)
+        assert cursor.nextset() is None
+
+
+@pytest.mark.parametrize('dictionary', [False, True])
+def test_scroll_tracks_cached_rows_pending_packet_and_wire_rows(dictionary: bool) -> None:
+    def script(peer: socket.socket) -> None:
+        assert _request(peer) == b'\x03SELECT payload'
+        values: list[tuple[bytes | None, ...]] = [
+            (f'{i:04}'.encode() + b'x' * 2048,) for i in range(220)
+        ]
+        values.extend([(b'good',), (b'\xff',), (b'last',)])
+        _send(peer, _rows([column('payload', 253, 255)], values))
+        assert _request(peer) == b'\x01'
+
+    with _connection(script) as connection, connection.cursor(
+        dict if dictionary else tuple, streaming=True,
+    ) as cursor:
+        cursor.execute('SELECT payload')
+        with pytest.raises(OperationalError) as paused:
+            cursor.fetchall()
+        assert paused.value.code == SQLAeroErrorCode.RESOURCE_LIMIT and not connection.closed
+        first = '0000' + 'x' * 2048
+        assert cursor.fetchone() == ({'payload': first} if dictionary else (first,))
+        cursor.scroll(1)
+        third = '0002' + 'x' * 2048
+        assert cursor.fetchone() == ({'payload': third} if dictionary else (third,))
+        cursor.scroll(220, mode='absolute')
+        with pytest.raises(UnicodeDecodeError) as caught:
+            cursor.fetchmany(2)
+        note = '\n'.join(caught.value.__notes__)
+        assert 'while decoding result row 221, column 0' in note
+        assert 'fetch position remains 220' in note
+        assert cursor.fetchone() == ({'payload': 'good'} if dictionary else ('good',))
+        cursor.scroll(1)
+        assert cursor.fetchone() == ({'payload': 'last'} if dictionary else ('last',))
+        assert cursor.fetchone() is None and cursor.row_count == 223
+
+
+@pytest.mark.parametrize('streaming', [False, True])
+def test_scroll_parameter_validation_preserves_order_messages_and_position(streaming: bool) -> None:
+    def script(peer: socket.socket) -> None:
+        assert _request(peer) == b'\x03SELECT value'
+        _send(peer, _rows([column('value')], [(b'7',), (b'8',)]))
+        assert _request(peer) == b'\x01'
+
+    class IndexFailure(OverflowError):
+        pass
+
+    original = IndexFailure('user index keeps its original OverflowError')
+    calls = 0
+
+    class Index:
+        def __index__(self) -> int:
+            nonlocal calls
+            calls += 1
+            raise original
+
+    with _connection(script) as connection, connection.cursor(streaming=streaming) as cursor:
+        cursor.execute('SELECT value')
+        with pytest.raises(ValueError, match="^scroll mode must be 'relative' or 'absolute'$"):
+            cursor.scroll(Index(), mode=cast(Literal['relative', 'absolute'], 'invalid'))
+        with pytest.raises(TypeError, match='bool is not accepted'):
+            cursor.scroll(True)
+        assert calls == 0
+        with pytest.raises(IndexFailure) as caught:
+            cursor.scroll(Index())
+        assert caught.value is original and calls == 1
+        overflow_message = (
+            'scroll target exceeds the representable native row range; the position is unchanged'
+            if streaming else 'scroll target is outside the current result'
+        )
+        with pytest.raises(IndexError, match=f'^{overflow_message}$'):
+            cursor.scroll(1 << 140)
+        assert cursor.fetchone() == (7,)

@@ -320,7 +320,6 @@ impl CursorCore {
         use sqlaero_core::result::text::StreamEvent;
         match event.value {
             StreamEvent::Header(header) => {
-                stream.skipped_rows = 0;
                 let codec=event.codec.ok_or_else(||errors::client(py,ClientErrorCode::UnsupportedCharset,"The current streaming result's metadata encoding is unknown or unsupported; no older encoding was substituted"))?;
                 stream.rows = Some(
                     self.reader
@@ -363,13 +362,17 @@ impl CursorCore {
                     if let Some(tail) = tail {
                         rows.push(tail).map_err(|error| output::memory(py, error))?;
                     }
-                    rows.finish(total_rows.ok_or_else(|| {
-                        errors::client(
-                            py,
-                            ClientErrorCode::InternalState,
-                            "row stream ended as a command result",
-                        )
-                    })?);
+                    self.reader.finish_stream(
+                        py,
+                        rows,
+                        total_rows.ok_or_else(|| {
+                            errors::client(
+                                py,
+                                ClientErrorCode::InternalState,
+                                "row stream ended as a command result",
+                            )
+                        })?,
+                    )?;
                 } else {
                     self.reader.clear_result(py)?;
                 }
@@ -446,6 +449,7 @@ impl CursorCore {
             return Ok(());
         };
         rows.discard();
+        self.reader.sync_stream_position(py, rows)?;
         if rows.is_complete() {
             return Ok(());
         }
@@ -467,6 +471,14 @@ impl CursorCore {
                 metadata_status,
             } => {
                 drop(tail);
+                if let Some(total) = total_rows
+                    && let Some(rows) = &mut stream.rows
+                {
+                    let remaining = total.checked_sub(rows.position()).ok_or_else(|| {
+                        errors::internal_state(py, "Drained row count precedes the stream position")
+                    })?;
+                    rows.advance_unbuffered(py, remaining)?;
+                }
                 self.stream_event(
                     py,
                     stream,
@@ -657,46 +669,17 @@ impl CursorCore {
     fn stream_scroll(&self, py: Python<'_>, value: &Bound<'_, PyAny>, mode: &str) -> PyResult<()> {
         let _operation = self.reader.operation(py)?;
         self.reader.open(py)?;
-        let absolute = match mode {
-            "relative" => false,
-            "absolute" => true,
-            _ => {
-                return Err(errors::builtin_message::<pyo3::exceptions::PyValueError>(
-                    py,
-                    "scroll mode must be 'relative' or 'absolute'",
-                ));
-            }
-        };
-        if value.is_instance_of::<pyo3::types::PyBool>() {
-            return Err(errors::builtin_message::<pyo3::exceptions::PyTypeError>(
-                py,
-                "scroll value must support __index__; bool is not accepted",
-            ));
-        }
+        let absolute = Reader::scroll_absolute(py, value, mode)?;
         // Resume the operation before invoking the index protocol: time spent
         // inside this API is library work, not the caller's between-call idle.
         // HeldStream restores ownership without keeping a state lock across it.
         let mut held = self.hold_stream(py)?;
-        // SAFETY: the attached public index protocol returns an owned exact int
-        // or its original exception. No state lock or native view crosses it.
-        let index = unsafe {
-            Bound::<PyAny>::from_owned_ptr_or_err(py, pyo3::ffi::PyNumber_Index(value.as_ptr()))?
-        };
-        self.reader.open(py)?;
-        let offset=index.extract::<i128>().map_err(|error| {
-            if error.is_instance_of::<pyo3::exceptions::PyOverflowError>(py) {errors::builtin_message::<pyo3::exceptions::PyIndexError>(py,"scroll target exceeds the representable native row range; the position is unchanged")} else {error}
-        })?;
-        let current = if let Some(held) = &mut held {
-            let stream = held.get(py)?;
-            stream
-                .rows
-                .as_ref()
-                .map_or(self.reader.position(py)?, |rows| {
-                    stream.skipped_rows + rows.position()
-                })
-        } else {
-            self.reader.position(py)?
-        };
+        let offset = self.reader.scroll_offset(
+            py,
+            value,
+            "scroll target exceeds the representable native row range; the position is unchanged",
+        )?;
+        let current = self.reader.position(py)?;
         let target = if absolute {
             Some(offset)
         } else {
@@ -749,25 +732,34 @@ impl CursorCore {
             ));
         }
         let requested = target - current;
-        let remaining = requested - rows.skip(requested);
+        let remaining = requested - self.reader.skip_stream_cached(py, rows, requested)?;
         if remaining == 0 {
             return Ok(());
         }
         if !rows.is_complete() {
-            let result = stream.skip(py, &connection, remaining).and_then(|event| {
-                self.reader.open(py)?;
-                if let Some(event) = event {
-                    if matches!(
-                        event.value,
-                        sqlaero_core::result::text::StreamEvent::Rows(_)
-                    ) {
-                        stream.pending = Some(event);
-                    } else {
-                        self.stream_event(py, stream, event)?;
+            let result = stream
+                .skip(py, &connection, &self.reader, remaining)
+                .and_then(|event| {
+                    self.reader.open(py)?;
+                    if let Some(event) = event {
+                        if matches!(
+                            event.value,
+                            sqlaero_core::result::text::StreamEvent::Rows(_)
+                        ) {
+                            stream.pending = Some(event);
+                        } else {
+                            self.stream_event(py, stream, event)?;
+                            if let Some(rows) = &mut stream.rows {
+                                self.reader.skip_stream_cached(
+                                    py,
+                                    rows,
+                                    target - rows.position(),
+                                )?;
+                            }
+                        }
                     }
-                }
-                Ok(())
-            });
+                    Ok(())
+                });
             if let Err(error) = result {
                 if let Err(recording) = self.save_stream_failure(py, &error, stream) {
                     errors::additional(py, &error, recording, "cursor.scroll.failure_boundary");
@@ -775,7 +767,7 @@ impl CursorCore {
                 return Err(error);
             }
         }
-        let actual = stream.skipped_rows + stream.rows.as_ref().map_or(0, |rows| rows.position());
+        let actual = self.reader.position(py)?;
         if actual == target {
             Ok(())
         } else {

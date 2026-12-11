@@ -6,7 +6,7 @@
 use crate::{
     connection::{CommandRole, Connection, ResourcePause},
     errors,
-    reader::StreamRows,
+    reader::{Reader, StreamRows},
 };
 use pyo3::prelude::*;
 use sqlaero_core::{
@@ -32,6 +32,26 @@ pub(crate) struct Event {
     /// A real row terminator disclosed a different results charset after the
     /// Header had already been returned. Names are static catalog identities.
     pub(crate) charset_change: Option<(&'static str, &'static str)>,
+}
+
+fn skip_pending_rows(pending: &mut Option<Event>, count: usize) -> usize {
+    let Some(Event {
+        value: StreamEvent::Rows(batch),
+        ..
+    }) = pending
+    else {
+        return 0;
+    };
+    let skipped = batch.row_count.min(count);
+    if skipped == batch.row_count {
+        *pending = None;
+    } else {
+        let fields = skipped * batch.columns.len();
+        batch.fields.as_mut_slice().copy_within(fields.., 0);
+        batch.fields.truncate(batch.fields.len() - fields);
+        batch.row_count -= skipped;
+    }
+    skipped
 }
 
 fn results_charset(facts: &sqlaero_core::session::state::Facts) -> Option<&'static str> {
@@ -74,8 +94,6 @@ pub(crate) struct Stream {
     pub(crate) budget: IoBudget,
     returned: Option<Instant>,
     pub(crate) rows: Option<StreamRows>,
-    // Rows consumed by the wire parser without being placed in StreamRows.
-    pub(crate) skipped_rows: usize,
     pub(crate) pending: Option<Event>,
     pub(crate) options: Options,
     pub(crate) request_index: usize,
@@ -124,7 +142,6 @@ impl Stream {
             budget,
             returned: None,
             rows: None,
-            skipped_rows: 0,
             pending: None,
             options,
             request_index: prefix.commands,
@@ -299,33 +316,38 @@ impl Stream {
         &mut self,
         py: Python<'_>,
         connection: &Connection,
+        reader: &Reader,
         mut remaining: usize,
     ) -> PyResult<Option<Event>> {
         self.resource_paused = false;
         let requested = remaining;
         // A previous skip can own a suffix before there is space for a
         // Reader batch slot. Consume it directly before touching the wire.
-        if let Some(event) = &mut self.pending
-            && let StreamEvent::Rows(batch) = &mut event.value
-        {
-            let skipped = batch.row_count.min(remaining);
-            remaining -= skipped;
-            if skipped == batch.row_count {
-                self.pending = None;
-            } else {
-                let fields = skipped * batch.columns.len();
-                batch.fields.as_mut_slice().copy_within(fields.., 0);
-                batch.fields.truncate(batch.fields.len() - fields);
-                batch.row_count -= skipped;
-            }
-        }
+        remaining -= skip_pending_rows(&mut self.pending, remaining);
         let result = if remaining == 0 {
             Ok(None)
         } else {
             self.advance_wire(py, connection, Receive::Skip(&mut remaining))
         };
-        self.skipped_rows += requested - remaining;
-        result
+        // The parser can consume rows before returning an error or EOF.
+        let position = self
+            .rows
+            .as_mut()
+            .ok_or_else(|| {
+                errors::internal_state(py, "Missing stream rows while advancing position")
+            })
+            .and_then(|rows| {
+                rows.advance_unbuffered(py, requested - remaining)?;
+                reader.sync_stream_position(py, rows)
+            });
+        match (result, position) {
+            (Err(primary), Err(position)) => {
+                errors::additional(py, &primary, position, "cursor.scroll.position");
+                Err(primary)
+            }
+            (Ok(_), Err(position)) => Err(position),
+            (result, Ok(())) => result,
+        }
     }
 
     fn advance_wire(
@@ -599,4 +621,51 @@ impl Stream {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn pending_suffix_keeps_whole_rows_and_returns_the_consumed_count() {
+    use sqlaero_core::{
+        protocol::CapabilityFlags,
+        result::text::{Receiver, Response},
+    };
+
+    let caps = CapabilityFlags::CLIENT_PROTOCOL_41 | CapabilityFlags::CLIENT_DEPRECATE_EOF;
+    let mut receiver = Receiver::isolated(caps, 8192).unwrap();
+    receiver.push(&[2]).unwrap();
+    for name in [b'a', b'b'] {
+        receiver
+            .push(&[
+                3, b'd', b'e', b'f', 0, 0, 0, 1, name, 0, 12, 63, 0, 32, 0, 0, 0, 253, 0, 0, 0, 0,
+                0,
+            ])
+            .unwrap();
+    }
+    for row in [b"\x01a\x01b", b"\x01c\x01d", b"\x01e\x01f"] {
+        receiver.push(row).unwrap();
+    }
+    let Some(Response::Rows(rows)) = receiver.push(&[0xfe, 0, 0, 2, 0, 0, 0]).unwrap() else {
+        panic!("the parser must supply a complete row batch");
+    };
+    let mut pending = Some(Event {
+        value: StreamEvent::Rows(rows.rows),
+        codec: None,
+        charset_change: None,
+    });
+    assert_eq!(skip_pending_rows(&mut pending, 1), 1);
+    assert_eq!(skip_pending_rows(&mut pending, 1), 1);
+    let Some(Event {
+        value: StreamEvent::Rows(suffix),
+        ..
+    }) = &pending
+    else {
+        panic!("one row must remain pending");
+    };
+    assert_eq!(suffix.row_count, 1);
+    let fields = suffix.row(0).unwrap();
+    assert_eq!(fields[0].get(&suffix.bytes).unwrap(), Some(b"e".as_slice()));
+    assert_eq!(fields[1].get(&suffix.bytes).unwrap(), Some(b"f".as_slice()));
+    assert_eq!(skip_pending_rows(&mut pending, 3), 1);
+    assert!(pending.is_none());
 }

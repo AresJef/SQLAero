@@ -150,6 +150,20 @@ impl StreamRows {
     pub(crate) fn position(&self) -> usize {
         self.position
     }
+    /// Advance only rows actually consumed outside the cache, before a set
+    /// terminator has been applied. Cached rows must be consumed first.
+    pub(crate) fn advance_unbuffered(&mut self, py: Python<'_>, count: usize) -> PyResult<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        self.position = self
+            .position
+            .checked_add(count)
+            .filter(|_| self.available == 0 && self.total.is_none())
+            .ok_or_else(|| errors::internal_state(py, "Invalid unbuffered stream position"))?;
+        Ok(())
+    }
+
     /// The outer protocol owner passes only an actually confirmed row total.
     pub(crate) fn finish(&mut self, total: usize) {
         self.total = Some(total);
@@ -212,6 +226,15 @@ struct State {
     total: usize,
     arraysize: usize,
     abandoned: bool,
+}
+
+impl State {
+    fn update_stream_position(&mut self, rows: &StreamRows) {
+        self.position = rows.position;
+        if let Some(total) = rows.total {
+            self.total = total;
+        }
+    }
 }
 
 /// A concrete per-Cursor operation owner. It never owns the connection wire.
@@ -637,11 +660,41 @@ impl Reader {
         validate()?;
         let mut state = self.lock(py)?;
         rows.skip(count);
-        state.position = rows.position;
-        if let Some(total) = rows.total {
-            state.total = total;
-        }
+        state.update_stream_position(rows);
         Ok(output)
+    }
+
+    pub(crate) fn finish_stream(
+        &self,
+        py: Python<'_>,
+        rows: &mut StreamRows,
+        total: usize,
+    ) -> PyResult<()> {
+        if rows.position.checked_add(rows.available) != Some(total) {
+            return Err(errors::internal_state(
+                py,
+                "Stream position and cached rows do not match the confirmed row count",
+            ));
+        }
+        rows.finish(total);
+        self.sync_stream_position(py, rows)
+    }
+
+    pub(crate) fn sync_stream_position(&self, py: Python<'_>, rows: &StreamRows) -> PyResult<()> {
+        self.lock(py)?.update_stream_position(rows);
+        Ok(())
+    }
+
+    pub(crate) fn skip_stream_cached(
+        &self,
+        py: Python<'_>,
+        rows: &mut StreamRows,
+        count: usize,
+    ) -> PyResult<usize> {
+        let mut state = self.navigation_state(py)?;
+        let skipped = rows.skip(count);
+        state.update_stream_position(rows);
+        Ok(skipped)
     }
 
     /// The real send handoff clears only this Cursor's current result. Calling
@@ -676,14 +729,11 @@ impl Reader {
         Ok(self.lock(py)?.metadata.clone())
     }
 
-    pub(crate) fn scroll(
-        &self,
+    pub(crate) fn scroll_absolute(
         py: Python<'_>,
         value: &Bound<'_, PyAny>,
         mode: &str,
-    ) -> PyResult<()> {
-        let _operation = self.operation(py)?;
-        self.open(py)?;
+    ) -> PyResult<bool> {
         let absolute = match mode {
             "relative" => false,
             "absolute" => true,
@@ -700,23 +750,41 @@ impl Reader {
                 "scroll value must support __index__; bool is not accepted",
             ));
         }
+        Ok(absolute)
+    }
+
+    pub(crate) fn scroll_offset(
+        &self,
+        py: Python<'_>,
+        value: &Bound<'_, PyAny>,
+        overflow_message: &'static str,
+    ) -> PyResult<i128> {
         // SAFETY: attached Python owns value. The public integer protocol
         // returns a new owning exact integer or the original callback error.
-        // No native state mutex or borrowed source pointer crosses that call.
+        // Callers hold only the operation permit, with no locked state.
         let index = unsafe {
             Bound::<PyAny>::from_owned_ptr_or_err(py, pyo3::ffi::PyNumber_Index(value.as_ptr()))?
         };
         self.open(py)?;
-        let offset = match index.extract::<i128>() {
-            Ok(value) => value,
-            Err(error) if error.is_instance_of::<PyOverflowError>(py) => {
-                return Err(errors::builtin_message::<pyo3::exceptions::PyIndexError>(
-                    py,
-                    "scroll target is outside the current result",
-                ));
-            }
-            Err(error) => return Err(error),
-        };
+        match index.extract::<i128>() {
+            Err(error) if error.is_instance_of::<PyOverflowError>(py) => Err(
+                errors::builtin_message::<pyo3::exceptions::PyIndexError>(py, overflow_message),
+            ),
+            result => result,
+        }
+    }
+
+    pub(crate) fn scroll(
+        &self,
+        py: Python<'_>,
+        value: &Bound<'_, PyAny>,
+        mode: &str,
+    ) -> PyResult<()> {
+        let _operation = self.operation(py)?;
+        self.open(py)?;
+        let absolute = Self::scroll_absolute(py, value, mode)?;
+        let offset =
+            self.scroll_offset(py, value, "scroll target is outside the current result")?;
         py.check_signals()?;
         let mut state = self.navigation_state(py)?;
         if state.metadata.is_none() || state.abandoned {
