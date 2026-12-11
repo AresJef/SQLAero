@@ -6,8 +6,10 @@ from collections.abc import Callable
 
 
 from decimal import Decimal
+from datetime import timedelta, timezone
 import json
 import struct
+import zoneinfo
 
 import pytest
 from sqlaero import _sqlaero, json_dumps
@@ -16,6 +18,25 @@ from sqlaero.errors import InterfaceError, SQLAeroErrorCode
 from test_public_connection import live, requires_mysql
 
 pa = pytest.importorskip("pyarrow")
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+def test_long_timezone_keeps_complete_logical_text_across_utf8_windows(
+    chunked: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    zone = "a" * 1023 + "😀" + "é" * 16_384
+    value = pa.array([0, 1, None], type=pa.timestamp("s", zone))
+    if chunked:
+        value = pa.chunked_array([value[:1], value[1:]])
+    resolved: list[str] = []
+
+    def lookup(name: str) -> timezone:
+        resolved.append(name)
+        return timezone(timedelta(hours=3))
+
+    monkeypatch.setattr(zoneinfo, "ZoneInfo", lookup)
+    assert json_dumps(value) == b'["1970-01-01T03:00:00+03:00","1970-01-01T03:00:01+03:00",null]'
+    assert resolved == [zone]
 
 
 @pytest.mark.parametrize("zone", ["UTC\x00bad", "\x00bad"])

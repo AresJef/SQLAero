@@ -93,7 +93,7 @@ fn resolve<'a>(
 fn scalar_storage(array: &ArrayRef) -> bool {
     matches!(
         array,
-        ArrayRef::Leaf(_) | ArrayRef::Bytes(_) | ArrayRef::View(_)
+        ArrayRef::Leaf(_) | ArrayRef::Timestamp { .. } | ArrayRef::Bytes(_) | ArrayRef::View(_)
     )
 }
 

@@ -5,6 +5,7 @@
 import pytest
 import subprocess
 import sys
+from time import sleep
 from typing import Any, Never, cast
 
 from sqlaero import _sqlaero, json_dumps
@@ -12,6 +13,118 @@ from sqlaero._sqlaero import DataError, ProgrammingError
 
 pd = pytest.importorskip("pandas")
 np = pytest.importorskip("numpy")
+
+
+@pytest.mark.parametrize("family", ["arrow", "categorical"])
+def test_series_rejects_dtype_spoofing_before_storage_protocols(
+    family: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pa = pytest.importorskip("pyarrow")
+    dtype = pd.ArrowDtype(pa.int64()) if family == "arrow" else pd.CategoricalDtype(["a"])
+    source = pd.Series([1])
+
+    class FakeStorage:
+        @property
+        def dtype(self) -> Any:
+            return dtype
+
+        def __getattribute__(self, name: str) -> Any:
+            if name == "__class__":
+                return pd.arrays.ArrowExtensionArray if family == "arrow" else pd.Categorical
+            return super().__getattribute__(name)
+
+        def __len__(self) -> int:
+            return 1
+
+        def __arrow_array__(self) -> Never:
+            raise AssertionError("unqualified Arrow exporter ran")
+
+        @property
+        def codes(self) -> Never:
+            raise AssertionError("unqualified categorical storage was read")
+
+    storage = FakeStorage()
+    monkeypatch.setattr(pd.Series, "array", property(lambda _: storage))
+    message = "actual ArrowStringArray or ArrowExtensionArray" if family == "arrow" else "qualified native Categorical"
+    with pytest.raises(TypeError, match=message):
+        json_dumps(source)
+
+
+@pytest.mark.parametrize("export_kind", ["array", "chunked", "lookalike"])
+def test_pandas_arrow_subclass_uses_one_base_export(
+    export_kind: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pa = pytest.importorskip("pyarrow")
+    array = pa.array([7, None], type=pa.int64())
+    base = pd.arrays.ArrowExtensionArray
+    calls: list[object] = []
+
+    class Lookalike:
+        def __getattribute__(self, name: str) -> Any:
+            if name == "__class__":
+                return pa.Array
+            return super().__getattribute__(name)
+
+        def __arrow_c_array__(self) -> Never:
+            raise AssertionError("a noncanonical PyArrow result reached C export")
+
+    def export(receiver: object) -> Any:
+        calls.append(type(receiver))
+        if export_kind == "lookalike":
+            return Lookalike()
+        return array if export_kind == "array" else pa.chunked_array([array])
+
+    def replacement(receiver: object) -> Never:
+        raise AssertionError("subclass export override ran")
+
+    derived = type("ArrowSubclass", (base,), {"__arrow_array__": replacement})
+    source = derived(array)
+    monkeypatch.setattr(base, "__arrow_array__", export)
+    if export_kind == "lookalike":
+        with pytest.raises(TypeError, match="canonical CPU Arrow Array or ChunkedArray"):
+            json_dumps(source)
+    else:
+        assert json_dumps(source) == b"[7,null]"
+    assert calls == [base]
+
+
+@pytest.mark.parametrize("expire_at", ["iloc", "getitem", "array"])
+def test_positional_frame_column_callbacks_recheck_the_operation_deadline(
+    expire_at: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A numeric Index selects positional lookup, unlike a RangeIndex or
+    # an Arrow-backed string Index.
+    source = pd.DataFrame([[7]], columns=pd.Index([41], dtype="int64"))
+    series = source.iloc[:, 0]
+    storage = series.array
+    assert _sqlaero._bind_sql("SELECT %s", source) == [b"\x03SELECT 7"]
+    calls: list[str] = []
+
+    def record(stage: str) -> None:
+        calls.append(stage)
+        if stage == expire_at:
+            sleep(0.25)
+
+    class Positional:
+        def __getitem__(self, key: object) -> Any:
+            assert key == (slice(None), 0)
+            record("getitem")
+            return series
+
+    def iloc(receiver: object) -> Positional:
+        record("iloc")
+        return Positional()
+
+    def array(receiver: object) -> Any:
+        record("array")
+        return storage
+
+    monkeypatch.setattr(pd.DataFrame, "iloc", property(iloc))
+    monkeypatch.setattr(pd.Series, "array", property(array))
+    with pytest.raises(_sqlaero.OperationalTimeoutError):
+        _sqlaero._bind_sql("SELECT %s", source, timeout_ns=200_000_000)
+    order = ["iloc", "getitem", "array"]
+    assert calls == order[:order.index(expire_at) + 1]
 
 
 @pytest.mark.parametrize("kind", ["Series", "Index"])

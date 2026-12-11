@@ -1,7 +1,7 @@
 //! One-dimensional MultiIndex values, acquired as current-row facts before
 //! either target emits that row. No Python tuple or formatted row is built.
 
-use super::{Column, SourceTypes, inherits, invalid, numpy_source};
+use super::{Column, SourceTypes, actual_instance, invalid, numpy_source};
 use crate::control::{self, Checkpoint};
 use crate::errors;
 use crate::input::cell::{ProviderSink, Schema};
@@ -69,7 +69,7 @@ pub(super) fn prepare<'py>(
             .native_indices
             .iter()
             .rev()
-            .find(|base| inherits(&level, base.bind(py)))
+            .find(|base| actual_instance(&level, base.bind(py)))
             .ok_or_else(|| {
                 invalid(
                     py,

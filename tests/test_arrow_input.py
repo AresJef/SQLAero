@@ -13,16 +13,82 @@ import gc
 import math
 import struct
 import sys
-from types import FrameType
+from types import FrameType, ModuleType
 from typing import Any, cast
 import weakref
 
 import pytest
 from _native_signal import NativeAlarm
 
-from sqlaero import _sqlaero
+from sqlaero import _sqlaero, json_dumps
 
 pa = pytest.importorskip("pyarrow")
+
+
+def test_arrow_entry_types_follow_the_loaded_module_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    array = pa.array([7])
+    assert json_dumps(array) == b"[7]"
+
+    # Once prepared, an unrelated source has no need to read PyArrow's entry
+    # attributes again. Leave the provider identity in place for this probe.
+    with monkeypatch.context() as context:
+        for name in ("Array", "ChunkedArray", "RecordBatch", "Table"):
+            context.delattr(pa, name)
+        with pytest.raises(TypeError, match="unsupported JSON input"):
+            json_dumps(object())
+
+    replacement = ModuleType("pyarrow")
+    for name in ("Array", "ChunkedArray", "RecordBatch", "Table"):
+        setattr(replacement, name, type(name, (), {}))
+    setattr(replacement, "lib", ModuleType("pyarrow.lib"))
+    with monkeypatch.context() as context:
+        context.setitem(sys.modules, "pyarrow", replacement)
+        assert json_dumps([7]) == b"[7]"
+        with pytest.raises(TypeError):
+            json_dumps(array)
+
+    with monkeypatch.context() as context:
+        context.setitem(sys.modules, "pyarrow", None)
+        assert json_dumps([7]) == b"[7]"
+        with pytest.raises(TypeError):
+            json_dumps(array)
+        context.delitem(sys.modules, "pyarrow")
+        assert json_dumps([7]) == b"[7]"
+        assert "pyarrow" not in sys.modules
+
+    assert json_dumps(array) == b"[7]"
+
+
+@pytest.mark.parametrize("kind", ["text", "binary"])
+def test_arrow_medium_leaves_check_signals_during_one_native_chunk(kind: str) -> None:
+    # Fewer values than the MySQL node checkpoint, but many byte windows.
+    payload = b"\0" * (64 * 1024)
+    array = pa.array([payload if kind == "binary" else payload.decode()] * 512,
+                     type=pa.binary() if kind == "binary" else pa.string())
+    original = RuntimeError("signal during medium Arrow leaves")
+
+    def bind() -> list[bytes]:
+        return _sqlaero._bind_sql("SELECT %s,%s", (datetime(2024, 1, 1, tzinfo=Arm()), array),
+                                  limit=128 * 1024 * 1024)
+
+    def interrupt(number: int, frame: FrameType | None) -> None:
+        if frame is not None and frame.f_code is bind.__code__:
+            alarm.cancel()
+            raise original
+
+    class Arm(tzinfo):
+        def utcoffset(self, value: datetime | None) -> timedelta:
+            alarm.start(0.002, 0.002, wait_ready=True)
+            return timedelta(0)
+
+    alarm = NativeAlarm(interrupt)
+    try:
+        with pytest.raises(RuntimeError) as caught:
+            bind()
+        assert caught.value is original
+        assert "args[1][" in "\n".join(getattr(original, "__notes__", ()))
+    finally:
+        alarm.close()
 
 
 @pytest.mark.parametrize("kind", ["record-batch", "table"])
@@ -627,6 +693,8 @@ def test_arrow_prepared_boolean_vectors_keep_bit_and_validity_offsets(length: in
     source = pa.array([False] * offset + values, type=pa.bool_()).slice(offset, length)
     expected = b"(" + b",".join(b"NULL" if value is None else b"1" if value else b"0" for value in values) + b")"
     assert _sqlaero._encode_value(source).to_bytes() == expected
+    document = b"[" + b",".join(b"null" if value is None else b"true" if value else b"false" for value in values) + b"]"
+    assert json_dumps(source) == document
 
 
 @pytest.mark.parametrize("kind", ["float32", "float64", "boolean"])
@@ -815,8 +883,7 @@ def test_arrow_invalid_utf8_from_public_buffer_constructor_fails_before_native_t
 def test_arrow_real_stream_failure_keeps_status_bounded_detail_and_one_release(
     monkeypatch: pytest.MonkeyPatch, long_message: bool
 ) -> None:
-    """A public Pandas export bridges the actual capsule on both GIL ABIs."""
-    pd = pytest.importorskip("pandas", reason="CStream failure observation uses the public Pandas Arrow export")
+    """An exact PyArrow ChunkedArray supplies the failing C Stream."""
 
     class Stream(ctypes.Structure):
         _fields_ = [(name, ctypes.c_void_p) for name in ("get_schema", "get_next", "get_last_error", "release", "private_data")]
@@ -863,20 +930,46 @@ def test_arrow_real_stream_failure_keeps_status_bounded_detail_and_one_release(
         ctypes.PYFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p)(last_error),
         release_type(release),
     )
-    for name, callback in zip(("get_next", "get_last_error", "release"), callbacks, strict=True):
-        setattr(stream.contents, name, ctypes.cast(callback, ctypes.c_void_p).value)
 
-    class Export:
-        def __arrow_c_stream__(self) -> object:
-            return capsule
+    def export(receiver: object) -> object:
+        assert receiver is source
+        return capsule
 
-    def export(_source: object, _type: object = None) -> object:
-        return Export()
-
-    value = pd.array([7], dtype=pd.ArrowDtype(pa.int64()))
-    monkeypatch.setattr(pd.arrays.ArrowExtensionArray, "__arrow_array__", export)
-    with pytest.raises(TypeError) as caught:
-        _sqlaero._encode_value(value)
+    # PyArrow's extension class is immutable to setattr. Replace just this
+    # method for the synchronous test, retaining the exact source class.
+    cls = cast(type[object], type(source))
+    assert cls is pa.ChunkedArray
+    get_dict = ctypes.pythonapi.PyType_GetDict
+    get_dict.argtypes = [ctypes.py_object]
+    get_dict.restype = ctypes.c_void_p
+    modified = ctypes.pythonapi.PyType_Modified
+    modified.argtypes = [ctypes.py_object]
+    modified.restype = None
+    decref = ctypes.pythonapi.Py_DecRef
+    decref.argtypes = [ctypes.c_void_p]
+    decref.restype = None
+    namespace_pointer = get_dict(cls)
+    assert namespace_pointer is not None
+    try:
+        namespace = cast(dict[str, object], ctypes.cast(namespace_pointer, ctypes.py_object).value)
+    finally:
+        decref(namespace_pointer)
+    try:
+        with monkeypatch.context() as context:
+            context.setitem(namespace, "__arrow_c_stream__", export)
+            modified(cls)
+            for name, callback in zip(("get_next", "get_last_error", "release"), callbacks, strict=True):
+                setattr(stream.contents, name, ctypes.cast(callback, ctypes.c_void_p).value)
+            with pytest.raises(TypeError) as caught:
+                _sqlaero._encode_value(source)
+    finally:
+        modified(cls)
+        if stream.contents.release:
+            # If a regression leaves the capsule unconsumed, its destructor
+            # must still have the original producer callbacks to release it.
+            stream.contents.get_next = original_next
+            stream.contents.get_last_error = original_error
+            stream.contents.release = original_release
     message = str(caught.value)
     expected_detail = payload[:512].decode("ascii", "backslashreplace")
     assert "Arrow stream get_next failed with status 73:" in message
