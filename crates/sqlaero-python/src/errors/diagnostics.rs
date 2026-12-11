@@ -7,7 +7,7 @@
 use super::{SQLAeroError, attribute, memory_error, message};
 use crate::py_util::{self, tuple_from_ready_vec};
 use pyo3::class::{PyTraverseError, PyVisit};
-use pyo3::exceptions::{PyAttributeError, PyRuntimeError};
+use pyo3::exceptions::{PyAttributeError, PyBaseException, PyRuntimeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyInt, PyList, PyString, PyTuple, PyType};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -435,36 +435,57 @@ fn from_native(
     })
 }
 
-/// Own a source and its intrinsic relationships from before any display or
-/// metadata callback runs on that source.
-struct Pending<'py> {
-    original: Bound<'py, PyAny>,
-    stored: [Bound<'py, PyAny>; 2],
-    info: Py<ErrorInfo>,
+const RELATIONSHIPS: [&std::ffi::CStr; 2] = [c"__cause__", c"__context__"];
+type StoredRelationships<'py> = [Bound<'py, PyAny>; 2];
+
+fn stored_relationships<'py>(
+    source: &Bound<'py, PyAny>,
+    base: &Bound<'py, PyType>,
+) -> PyResult<StoredRelationships<'py>> {
+    Ok([
+        super::saved_intrinsic(source, base, RELATIONSHIPS[0])?,
+        super::saved_intrinsic(source, base, RELATIONSHIPS[1])?,
+    ])
 }
 
-const RELATIONSHIPS: [&std::ffi::CStr; 2] = [c"__cause__", c"__context__"];
-
-impl<'py> Pending<'py> {
-    fn new(
-        original: Bound<'py, PyAny>,
-        stage: Option<&str>,
-        include_additional: bool,
-        construction: &mut Construction<'py>,
-    ) -> PyResult<Self> {
-        let py = original.py();
-        let base = py.get_type::<pyo3::exceptions::PyBaseException>();
-        let stored = [
-            super::saved_intrinsic(&original, &base, RELATIONSHIPS[0])?,
-            super::saved_intrinsic(&original, &base, RELATIONSHIPS[1])?,
-        ];
-        let info = fresh(py, &original, stage, include_additional, construction)?;
-        Ok(Self {
-            original,
-            stored,
-            info,
-        })
+/// Record the entire intrinsic graph before invoking display or relationship
+/// callbacks. Every identity key is kept alive by its recorded inbound edge
+/// or the borrowed root, even if a later callback unlinks that source.
+fn relationship_baseline<'py>(
+    root: &Bound<'py, PyAny>,
+) -> PyResult<HashMap<usize, StoredRelationships<'py>>> {
+    let py = root.py();
+    let base = py.get_type::<PyBaseException>();
+    let stored = stored_relationships(root, &base)?;
+    let mut baseline = HashMap::new();
+    if stored.iter().all(Bound::is_none) {
+        return Ok(baseline);
     }
+
+    baseline.try_reserve(1).map_err(|_| memory_error(py))?;
+    baseline.insert(root.as_ptr() as usize, stored.clone());
+    let mut pending = Vec::new();
+    let mut current = Some(stored);
+    let mut processed = 0usize;
+    while let Some(stored) = current {
+        processed += 1;
+        if processed.is_multiple_of(64) {
+            py.check_signals()?;
+        }
+        for source in stored {
+            let address = source.as_ptr() as usize;
+            if source.is_none() || baseline.contains_key(&address) {
+                continue;
+            }
+            baseline.try_reserve(1).map_err(|_| memory_error(py))?;
+            pending.try_reserve(1).map_err(|_| memory_error(py))?;
+            let stored = stored_relationships(&source, &base)?;
+            baseline.insert(address, stored.clone());
+            pending.push(stored);
+        }
+        current = pending.pop();
+    }
+    Ok(baseline)
 }
 
 /// Capture actual Python relationships iteratively, before the originals leave
@@ -475,35 +496,31 @@ pub(super) fn capture(
     stage: Option<&str>,
 ) -> PyResult<Py<ErrorInfo>> {
     let root_source = error.value(py).as_any();
+    let baseline = relationship_baseline(root_source)?;
     let mut construction = Construction::new(py);
-    let root_work = Pending::new(root_source.clone(), stage, true, &mut construction)?;
-    let root = root_work.info.clone_ref(py);
+    let root = fresh(py, root_source, stage, true, &mut construction)?;
     let root_address = root_source.as_ptr() as usize;
     let mut seen = HashMap::new();
     let mut pending = VecDeque::new();
     // Process the root on the stack. Leaf captures need no graph-work storage.
-    let mut current = Some(root_work);
+    let mut current = Some((root_source.clone(), root.clone_ref(py)));
     // Callbacks can create a never-ending sequence of fresh exceptions.
     // Bound new relationships independently of stored exception chains.
     const MAX_DYNAMIC_NODES: usize = 4_096;
     let mut dynamic_nodes = 0;
     let mut processed = 0;
-    while let Some(Pending {
-        original,
-        stored,
-        info,
-    }) = current
-    {
+    while let Some((original, info)) = current {
         if processed % 64 == 0 {
             py.check_signals()?;
         }
         processed += 1;
-        for (index, (name, stored)) in RELATIONSHIPS.into_iter().zip(stored).enumerate() {
+        let stored = baseline.get(&(original.as_ptr() as usize));
+        for (index, name) in RELATIONSHIPS.into_iter().enumerate() {
             let target = attribute(&original, name)?;
             if target.is_none() {
                 continue;
             }
-            if !target.is(&stored) {
+            if !stored.is_some_and(|stored| target.is(&stored[index])) {
                 dynamic_nodes += 1;
                 if dynamic_nodes > MAX_DYNAMIC_NODES {
                     return Err(super::builtin_message::<PyRuntimeError>(
@@ -527,13 +544,10 @@ pub(super) fn capture(
             } else {
                 seen.try_reserve(1).map_err(|_| memory_error(py))?;
                 pending.try_reserve(1).map_err(|_| memory_error(py))?;
-                let work = Pending::new(target, None, false, &mut construction)?;
-                let node = work.info.clone_ref(py);
-                seen.insert(
-                    address,
-                    (work.original.clone().unbind(), node.clone_ref(py)),
-                );
-                pending.push_back(work);
+                target.cast::<PyBaseException>()?;
+                let node = fresh(py, &target, None, false, &mut construction)?;
+                seen.insert(address, (target.clone().unbind(), node.clone_ref(py)));
+                pending.push_back((target, node.clone_ref(py)));
                 node
             };
             if index == 0 {
@@ -551,6 +565,7 @@ pub(super) fn capture(
     // Source finalizers may call Python. Release the capture-only owners after
     // graph completion, outside Rust locks; snapshots do not retain sources.
     drop(seen);
+    drop(baseline);
     Ok(root)
 }
 

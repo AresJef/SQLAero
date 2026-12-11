@@ -916,10 +916,7 @@ def test_native_diagnostic_signal_checkpoint_interrupts_and_allows_retry(phase: 
     from types import FrameType
     from _native_signal import NativeAlarm, native_call_offsets
 
-    primary, nodes = _stored_cause_chain(16_000)
-    # The sources are exact built-ins with empty traceback slots. The call
-    # therefore has no Python relationship, display, or traceback callbacks.
-    target: object = primary if phase == 'capture' else primary.error_info
+    target: object
     attribute = 'error_info' if phase == 'capture' else 'traceback'
     interrupted = KeyboardInterrupt('stop native diagnostic traversal')
 
@@ -933,11 +930,25 @@ def test_native_diagnostic_signal_checkpoint_interrupts_and_allows_retry(phase: 
             raise interrupted
 
     with closing(NativeAlarm(interrupt)) as alarm:
-        alarm.start(0.001, interval=0.001, wait_ready=True)
-        with pytest.raises(KeyboardInterrupt) as result:
-            read()
-        alarm.cancel()
-    assert result.value is interrupted
+        # A fast traversal can finish before the sender is scheduled. Keep
+        # each attempt cold so a timing miss cannot turn the next read into
+        # a cache lookup. Both phases use callback-free built-in sources.
+        for _ in range(8):
+            primary, nodes = _stored_cause_chain(16_000)
+            target = primary if phase == 'capture' else primary.error_info
+            alarm.start(0.0001, interval=0.0001, wait_ready=True)
+            try:
+                read()
+            except KeyboardInterrupt as caught:
+                assert caught is interrupted
+                break
+            finally:
+                alarm.cancel()
+            for node in nodes:
+                node.__cause__ = None
+        else:
+            pytest.fail('the alarm never interrupted the native diagnostic traversal')
+
     interrupted.__traceback__ = None
     snapshot = primary.error_info
     assert snapshot.traceback is None
@@ -945,3 +956,109 @@ def test_native_diagnostic_signal_checkpoint_interrupts_and_allows_retry(phase: 
     assert snapshot.cause is not None
     for node in nodes:
         node.__cause__ = None
+
+
+@pytest.mark.parametrize('case', ['B1-display', 'B2-display-from-leaf', 'B3-attribute'])
+def test_parent_callback_cannot_exempt_new_child_causes(case: str) -> None:
+    remaining = 5_000
+    dynamic_reads = 0
+    enabled = True
+
+    class Lookahead(SQLAeroError):
+        def _extend(self, child: BaseException | None) -> None:
+            nonlocal remaining
+            if child is not None and remaining:
+                remaining -= 1
+                child.__cause__ = Lookahead('new cause')
+
+        def __str__(self) -> str:
+            if enabled and case != 'B3-attribute':
+                child: BaseException | None = super().__getattribute__('__cause__')
+                if self is primary and case == 'B2-display-from-leaf':
+                    child = Lookahead('new first cause')
+                    self.__cause__ = child
+                self._extend(child)
+            return 'lookahead display'
+
+        def __getattribute__(self, name: str) -> object:
+            nonlocal dynamic_reads
+            if name != '__cause__':
+                return super().__getattribute__(name)
+            child: BaseException | None = super().__getattribute__(name)
+            if enabled:
+                if child is not None and (self is not primary or case == 'B2-display-from-leaf'):
+                    dynamic_reads += 1
+                if case == 'B3-attribute':
+                    self._extend(child)
+            return child
+
+    primary = Lookahead('root')
+    if case != 'B2-display-from-leaf':
+        primary.__cause__ = Lookahead('preexisting cause')
+
+    with pytest.raises(RuntimeError, match='dynamic relationship limit'):
+        _ = primary.error_info
+    assert dynamic_reads == 4_097
+
+    enabled = False
+    primary.__cause__ = ValueError('retry cause')
+    recovered = primary.error_info
+    assert recovered.cause is not None and recovered.cause.message == 'retry cause'
+    assert recovered.cause.cause is None and recovered is primary.error_info
+
+
+def test_display_cannot_exempt_a_whole_new_cause_chain() -> None:
+    dynamic_reads = 0
+    enabled = True
+
+    class ChainNode(ValueError):
+        def __getattribute__(self, name: str) -> object:
+            nonlocal dynamic_reads
+            value = super().__getattribute__(name)
+            if enabled and name == '__cause__' and value is not None:
+                dynamic_reads += 1
+            return value
+
+    class AttachChain(SQLAeroError):
+        def __str__(self) -> str:
+            if enabled:
+                cause: BaseException | None = None
+                for _ in range(5_000):
+                    node = ChainNode('new chain node')
+                    node.__cause__ = cause
+                    cause = node
+                self.__cause__ = cause
+            return 'chain display'
+
+        def __getattribute__(self, name: str) -> object:
+            nonlocal dynamic_reads
+            value = super().__getattribute__(name)
+            if enabled and name == '__cause__' and value is not None:
+                dynamic_reads += 1
+            return value
+
+    primary = AttachChain('root')
+    with pytest.raises(RuntimeError, match='dynamic relationship limit'):
+        _ = primary.error_info
+    assert dynamic_reads == 4_097
+
+    enabled = False
+    primary.__cause__ = ValueError('retry cause')
+    recovered = primary.error_info
+    assert recovered.cause is not None and recovered.cause.message == 'retry cause'
+    assert recovered.cause.cause is None and recovered is primary.error_info
+
+
+def test_intrinsic_prescan_preserves_diamond_sharing_and_self_loop() -> None:
+    primary = SQLAeroError('root')
+    left, right, shared = (ValueError(message) for message in ('left', 'right', 'shared'))
+    primary.__cause__, primary.__context__ = left, right
+    left.__cause__ = shared
+    right.__context__ = shared
+    shared.__cause__ = shared
+
+    snapshot = primary.error_info
+    assert snapshot.cause is not None and snapshot.context is not None
+    shared_info = snapshot.cause.cause
+    assert shared_info is not None and shared_info is snapshot.context.context
+    assert shared_info.cause is shared_info
