@@ -185,22 +185,35 @@ fn write_extended<D: sink::ParameterSink + ?Sized>(
     match source {
         scalar_source::Source::Native(value) => emit(output, py, value, context)?,
         scalar_source::Source::Decimal(value) => {
-            types.decimal().read(value, budget, |source| {
-                let (header, digits) = (source.header, source.digits);
-                decimal::consume(py, source, output, context, budget, |error| {
-                    let error = sink::failure(py, error);
-                    if error.is_instance_of::<errors::DataError>(py) {
-                        decimal::attach_preview_note(py, &error, header, digits);
-                    }
-                    error
-                })
-            })?;
+            write_decimal(types, value, output, context, budget)?;
         }
         scalar_source::Source::StructTime(value) => {
             write_struct_time(types, value, output, context, budget)?;
         }
     }
     Ok(true)
+}
+
+// Keep the Decimal snapshot and renderer in their own stack frame.
+#[inline(never)]
+fn write_decimal(
+    types: &ScalarTypes,
+    value: &Bound<'_, PyAny>,
+    output: &mut (impl sink::ParameterSink + ?Sized),
+    context: &Context,
+    budget: Option<&dyn Checkpoint>,
+) -> PyResult<()> {
+    let py = value.py();
+    types.decimal().read(value, budget, |source| {
+        let (header, digits) = (source.header, source.digits);
+        decimal::consume(py, source, output, context, budget, |error| {
+            let error = sink::failure(py, error);
+            if error.is_instance_of::<errors::DataError>(py) {
+                decimal::attach_preview_note(py, &error, header, digits);
+            }
+            error
+        })
+    })
 }
 
 #[inline(never)]
