@@ -2,8 +2,9 @@
 
 use crate::memory::{Buffer, MemoryError, Pool, Reservation, Scope};
 use crate::protocol::framing::{MAX_FRAME_PAYLOAD, WireError};
+use crate::protocol::lenenc;
 use crate::protocol::packets::{self, OkKind};
-use mysql_common::constants::{CapabilityFlags, StatusFlags};
+use mysql_common::constants::{CapabilityFlags, ColumnFlags, StatusFlags};
 use mysql_common::packets::{OkPacket, ServerError, SqlState};
 use std::mem::size_of;
 use std::ops::{Deref, DerefMut};
@@ -138,22 +139,22 @@ impl Column {
     /// Applicable unsigned flag; the raw flags remain separately observable.
     #[must_use]
     pub fn is_unsigned(&self) -> bool {
-        self.numeric() && self.flags & 32 != 0
+        self.numeric() && self.flags & ColumnFlags::UNSIGNED_FLAG.bits() != 0
     }
     /// Applicable legacy zero-fill flag.
     #[must_use]
     pub fn is_zerofill(&self) -> bool {
-        self.numeric() && self.flags & 64 != 0
+        self.numeric() && self.flags & ColumnFlags::ZEROFILL_FLAG.bits() != 0
     }
     /// Actual ENUM type/flag, without assuming one-character values.
     #[must_use]
     pub fn is_enum(&self) -> bool {
-        self.type_code == 247 || self.flags & 256 != 0
+        self.type_code == 247 || self.flags & ColumnFlags::ENUM_FLAG.bits() != 0
     }
     /// Actual SET type/flag, without inferring its schema members.
     #[must_use]
     pub fn is_set(&self) -> bool {
-        self.type_code == 248 || self.flags & 2048 != 0
+        self.type_code == 248 || self.flags & ColumnFlags::SET_FLAG.bits() != 0
     }
     /// Binary string family under binary encoding, excluding ENUM/SET and the
     /// unrelated BINARY_FLAG on numeric or textual binary-collation columns.
@@ -280,28 +281,30 @@ impl Completion {
     /// # Errors
     /// Returns the actual result or connection capacity failure.
     pub fn new(packet: OkPacket<'_>, scope: &Arc<Scope>) -> Result<Self, MemoryError> {
-        let payload = packet
-            .info_ref()
-            .map_or(0, <[u8]>::len)
-            .checked_add(packet.session_state_info_ref().map_or(0, <[u8]>::len))
-            .and_then(|size| size.checked_add(size_of::<Self>()))
-            .ok_or(MemoryError::Result {
-                required: usize::MAX,
-                limit: usize::MAX,
-            })?;
-        let owner = scope.charge(payload)?;
+        let info = packet.info_ref().map_or(0, <[u8]>::len);
+        let state = packet.session_state_info_ref().map_or(0, <[u8]>::len);
+        // An overflowing request cannot fit alongside the live scope itself.
+        // Let the scope report its configured limit, including for overflow.
+        let owner = reserve_completion(scope, info, state)?;
         Ok(Self {
             packet: packet.into_owned(),
             _owner: owner,
         })
     }
-    /// Transfer confirmation from result ownership into the session-state
-    /// parser. It no longer represents a Cursor-owned native row result.
-    #[must_use]
-    pub fn into_packet(self) -> OkPacket<'static> {
-        self.packet
-    }
 }
+
+fn reserve_completion(
+    scope: &Arc<Scope>,
+    info: usize,
+    state: usize,
+) -> Result<Reservation, MemoryError> {
+    scope.charge(
+        size_of::<Completion>()
+            .saturating_add(info)
+            .saturating_add(state),
+    )
+}
+
 impl Deref for Completion {
     type Target = OkPacket<'static>;
     fn deref(&self) -> &Self::Target {
@@ -405,6 +408,16 @@ pub enum StreamEvent {
     },
 }
 
+/// Work completed by one logical packet at a streaming row boundary.
+pub struct StreamSkip {
+    /// One for a validated row, zero for a terminator.
+    pub rows: usize,
+    /// Logical payload bytes processed, including a terminator's bytes.
+    pub bytes: usize,
+    /// The real End event, if the packet terminated this result set.
+    pub end: Option<StreamEvent>,
+}
+
 /// A fully consumed response. A counted intermediate result deliberately
 /// owns no complete row buffer or externally publishable metadata.
 pub enum Response {
@@ -440,12 +453,6 @@ impl Response {
             Self::Counted { completion, .. } => completion,
         }
     }
-    /// Move real completion facts into session-state ownership.
-    #[must_use]
-    pub fn into_completion(self) -> OkPacket<'static> {
-        self.into_owned_completion().into_packet()
-    }
-
     /// Keep completion capacity owned across a bounded control yield between
     /// unexpected result sets, without retaining their discarded row data.
     #[must_use]
@@ -707,7 +714,7 @@ impl Receiver {
         if self.streaming {
             return Err(WireError::Malformed("streaming receiver needs stream delivery").into());
         }
-        self.consume(data, usize::MAX)?
+        self.consume(data, usize::MAX, false)?
             .map(|event| match event {
                 Delivery::Buffered(response) => Ok(response),
                 Delivery::Streaming(_) => Err(WireError::Malformed("wrong result delivery").into()),
@@ -737,10 +744,14 @@ impl Receiver {
             );
         }
         self.discard = true;
+        self.release_empty_stream_storage();
+        Ok(())
+    }
+
+    fn release_empty_stream_storage(&mut self) {
         self.row_owner = None;
         self.fields = Buffer::tracked(&self.scope);
         self.bytes = Buffer::tracked(&self.scope);
-        Ok(())
     }
 
     pub(crate) fn enable_set_option_ack(&mut self) {
@@ -769,29 +780,7 @@ impl Receiver {
         if let Err(error) = result {
             // This failure-only scan shares the wire decoders, not Python
             // values. A malformed row remains terminal even under pressure.
-            if self.encoding == super::value::RowEncoding::Binary {
-                crate::protocol::binary::scan_row(
-                    data,
-                    self.frozen_columns
-                        .as_deref()
-                        .map_or(self.columns.as_slice(), |columns| &columns[..]),
-                    self.bytes.len(),
-                    None,
-                )?;
-            } else {
-                let mut position = 0;
-                for _ in 0..self.column_count {
-                    if let Some(size) = length(data, &mut position)? {
-                        position = position
-                            .checked_add(size)
-                            .filter(|end| *end <= data.len())
-                            .ok_or(WireError::Malformed("truncated text field"))?;
-                    }
-                }
-                if position != data.len() {
-                    return Err(WireError::Malformed("text row has trailing fields").into());
-                }
-            }
+            self.scan_row(data, false)?;
             return Err(ResultError::Memory(error));
         }
         Ok(())
@@ -817,7 +806,7 @@ impl Receiver {
         if !self.streaming || rows == 0 {
             return Err(WireError::Malformed("invalid streaming delivery").into());
         }
-        self.consume(data, rows)?
+        self.consume(data, rows, false)?
             .map(|event| match event {
                 Delivery::Streaming(event) => Ok(event),
                 Delivery::Buffered(_) => Err(WireError::Malformed("wrong result delivery").into()),
@@ -825,11 +814,46 @@ impl Receiver {
             .transpose()
     }
 
-    fn consume(&mut self, data: &[u8], rows: usize) -> Result<Option<Delivery>, ResultError> {
+    /// Validate and skip one complete message at a streaming row boundary.
+    ///
+    /// The caller keeps the incoming message charged to this result's scope
+    /// through framing. Skipping creates no row batch and performs no batch
+    /// preflight. Normal streaming delivery may resume on the following row.
+    ///
+    /// # Errors
+    /// Rejects use before the header or while a batch is pending. Malformed
+    /// packets, real server errors and completion quota failures are terminal.
+    pub fn push_stream_skip(&mut self, data: &[u8]) -> Result<StreamSkip, ResultError> {
+        if !self.streaming || !matches!(self.phase, Phase::Rows) || self.batch_rows != 0 {
+            return Err(WireError::Malformed("skip requires a streaming row boundary").into());
+        }
+        if self.row_owner.is_some() {
+            // A previous preflight can leave unused credit even though it
+            // produced no rows. The caller still owns the pending message.
+            self.release_empty_stream_storage();
+        }
+        let end = match self.consume(data, usize::MAX, true)? {
+            None => None,
+            Some(Delivery::Streaming(end @ StreamEvent::End { .. })) => Some(end),
+            Some(_) => return Err(WireError::Malformed("wrong skip delivery").into()),
+        };
+        Ok(StreamSkip {
+            rows: usize::from(end.is_none()),
+            bytes: data.len(),
+            end,
+        })
+    }
+
+    fn consume(
+        &mut self,
+        data: &[u8],
+        rows: usize,
+        skip: bool,
+    ) -> Result<Option<Delivery>, ResultError> {
         if matches!(self.phase, Phase::Finished) {
             return Err(WireError::Malformed("result collector already consumed").into());
         }
-        let result = self.push_inner(data, rows);
+        let result = self.push_inner(data, rows, skip);
         if result.is_err() {
             self.phase = Phase::Finished;
         }
@@ -921,22 +945,62 @@ impl Receiver {
     pub const fn received_server_err(&self) -> bool {
         self.server_err_received
     }
-    fn confirm(&mut self, packet: &OkPacket<'_>, rows: Option<usize>) {
+    fn finish(
+        &mut self,
+        packet: OkPacket<'_>,
+        rows: Option<usize>,
+    ) -> Result<Delivery, ResultError> {
         if !self.legacy_out_has_tail()
             && !packet
                 .status_flags()
                 .contains(StatusFlags::SERVER_MORE_RESULTS_EXISTS)
         {
-            self.confirmation = Some(CommandConfirmation {
-                count: rows.map_or_else(|| u128::from(packet.affected_rows()), |rows| rows as u128),
-                warnings: packet.warnings(),
-                last_insert_id: packet.last_insert_id(),
-                status: packet.status_flags(),
-                has_rows: rows.is_some(),
-            });
+            self.confirmation = Some(CommandConfirmation::from_completion(&packet, rows));
+        }
+        let completion = Completion::new(packet, &self.scope)?;
+        let delivery = if self.streaming {
+            Delivery::Streaming(StreamEvent::End {
+                tail: self.take_stream_rows()?,
+                completion,
+                total_rows: rows,
+                metadata_status: self.metadata_status,
+            })
+        } else {
+            Delivery::Buffered(match rows {
+                None => Response::Command(completion),
+                Some(rows) if self.discard => Response::Counted { rows, completion },
+                Some(_) => Response::Rows(Buffered {
+                    rows: self.take_rows()?,
+                    completion,
+                }),
+            })
+        };
+        self.phase = Phase::Finished;
+        Ok(delivery)
+    }
+
+    fn scan_row(&mut self, data: &[u8], retain: bool) -> Result<(), ResultError> {
+        let base = self.bytes.len();
+        let fields = retain.then_some(&mut self.fields);
+        match self.encoding {
+            super::value::RowEncoding::Binary => crate::protocol::binary::scan_row(
+                data,
+                self.frozen_columns
+                    .as_deref()
+                    .map_or(self.columns.as_slice(), |columns| &columns[..]),
+                base,
+                fields,
+            ),
+            super::value::RowEncoding::Text => scan_text_row(data, self.column_count, base, fields),
         }
     }
-    fn push_inner(&mut self, data: &[u8], rows: usize) -> Result<Option<Delivery>, ResultError> {
+
+    fn push_inner(
+        &mut self,
+        data: &[u8],
+        rows: usize,
+        skip: bool,
+    ) -> Result<Option<Delivery>, ResultError> {
         if data.first() == Some(&0xff) {
             let packet = packets::server_error(data, self.capabilities)?;
             self.server_err_received = true;
@@ -970,19 +1034,7 @@ impl Receiver {
                         )
                         .into());
                     }
-                    self.confirm(&packet, None);
-                    let completion = Completion::new(packet, &self.scope)?;
-                    self.phase = Phase::Finished;
-                    return Ok(Some(if self.streaming {
-                        Delivery::Streaming(StreamEvent::End {
-                            tail: None,
-                            completion,
-                            total_rows: None,
-                            metadata_status: None,
-                        })
-                    } else {
-                        Delivery::Buffered(Response::Command(completion))
-                    }));
+                    return self.finish(packet, None).map(Some);
                 }
                 if self.set_option_ack {
                     return Err(WireError::Malformed(
@@ -1049,96 +1101,27 @@ impl Receiver {
                         OkKind::LegacyEnd
                     };
                     let packet = packets::ok(data, self.capabilities, kind)?;
-                    self.confirm(&packet, Some(self.row_count));
-                    let completion = Completion::new(packet, &self.scope)?;
-                    let response = if self.streaming {
-                        Delivery::Streaming(StreamEvent::End {
-                            tail: self.take_stream_rows()?,
-                            completion,
-                            total_rows: Some(self.row_count),
-                            metadata_status: self.metadata_status,
-                        })
-                    } else if self.discard {
-                        Delivery::Buffered(Response::Counted {
-                            rows: self.row_count,
-                            completion,
-                        })
-                    } else {
-                        Delivery::Buffered(Response::Rows(Buffered {
-                            rows: self.take_rows()?,
-                            completion,
-                        }))
-                    };
-                    self.phase = Phase::Finished;
-                    return Ok(Some(response));
+                    return self.finish(packet, Some(self.row_count)).map(Some);
                 }
-                let base = self.bytes.len();
-                if self.encoding == super::value::RowEncoding::Binary {
-                    crate::protocol::binary::scan_row(
-                        data,
-                        self.frozen_columns
-                            .as_deref()
-                            .map_or(self.columns.as_slice(), |columns| &columns[..]),
-                        base,
-                        if self.discard {
-                            None
-                        } else {
-                            Some(&mut self.fields)
-                        },
-                    )?;
-                } else {
-                    if !self.discard {
-                        self.fields.reserve(self.column_count)?;
-                    }
-                    let mut position = 0;
-                    for _ in 0..self.column_count {
-                        let cell = match length(data, &mut position)? {
-                            None => Cell {
-                                start: usize::MAX,
-                                end: 0,
-                            },
-                            Some(size) => {
-                                let end = position
-                                    .checked_add(size)
-                                    .filter(|end| *end <= data.len())
-                                    .ok_or(WireError::Malformed("truncated text field"))?;
-                                let cell = Cell {
-                                    start: base
-                                        .checked_add(position)
-                                        .ok_or(WireError::Malformed("row offset overflow"))?,
-                                    end: base
-                                        .checked_add(end)
-                                        .ok_or(WireError::Malformed("row offset overflow"))?,
-                                };
-                                position = end;
-                                cell
-                            }
-                        };
-                        if !self.discard {
-                            self.fields.push(cell)?;
-                        }
-                    }
-                    if position != data.len() {
-                        return Err(WireError::Malformed("text row has trailing fields").into());
-                    }
-                }
-                if !self.discard {
+                let retain = !self.discard && !skip;
+                self.scan_row(data, retain)?;
+                if retain {
                     self.bytes.extend_from_slice(data)?;
                 }
                 self.row_count = self
                     .row_count
                     .checked_add(1)
                     .ok_or(WireError::Malformed("row count overflow"))?;
-                if self.streaming && !self.discard {
+                if self.streaming && retain {
                     self.batch_rows = self
                         .batch_rows
                         .checked_add(1)
                         .ok_or(WireError::Malformed("batch row count overflow"))?;
-                }
-                if self.streaming && !self.discard && self.batch_rows >= rows {
-                    return self
-                        .take_rows()
-                        .map(|rows| Some(Delivery::Streaming(StreamEvent::Rows(rows))));
+                    if self.batch_rows >= rows {
+                        return self
+                            .take_rows()
+                            .map(|rows| Some(Delivery::Streaming(StreamEvent::Rows(rows))));
+                    }
                 }
             }
             Phase::Finished => {
@@ -1149,30 +1132,55 @@ impl Receiver {
     }
 }
 
-/// Checked length-encoded integer/NULL with no per-field allocation.
+fn scan_text_row(
+    data: &[u8],
+    columns: usize,
+    base: usize,
+    mut fields: Option<&mut Buffer<Cell>>,
+) -> Result<(), ResultError> {
+    if let Some(fields) = &mut fields {
+        fields.reserve(columns)?;
+    }
+    let mut position = 0;
+    for _ in 0..columns {
+        let cell = match length(data, &mut position)? {
+            None => Cell::null(),
+            Some(size) => {
+                let start = position;
+                position = start
+                    .checked_add(size)
+                    .filter(|end| *end <= data.len())
+                    .ok_or(WireError::Malformed("truncated text field"))?;
+                Cell::range(
+                    base.checked_add(start)
+                        .ok_or(WireError::Malformed("row offset overflow"))?,
+                    base.checked_add(position)
+                        .ok_or(WireError::Malformed("row offset overflow"))?,
+                )?
+            }
+        };
+        if let Some(fields) = &mut fields {
+            fields.push(cell)?;
+        }
+    }
+    if position != data.len() {
+        return Err(WireError::Malformed("text row has trailing fields").into());
+    }
+    Ok(())
+}
+
 fn length(data: &[u8], position: &mut usize) -> Result<Option<usize>, WireError> {
-    let first = *data
-        .get(*position)
-        .ok_or(WireError::Malformed("missing length-encoded field"))?;
-    *position += 1;
-    let count = match first {
-        0..=250 => return Ok(Some(usize::from(first))),
-        251 => return Ok(None),
-        252 => 2,
-        253 => 3,
-        254 => 8,
-        _ => return Err(WireError::Malformed("invalid length-encoded marker")),
-    };
-    let end = position
-        .checked_add(count)
-        .filter(|end| *end <= data.len())
-        .ok_or(WireError::Malformed("truncated length-encoded integer"))?;
-    let mut bytes = [0; 8];
-    bytes[..count].copy_from_slice(&data[*position..end]);
-    *position = end;
-    usize::try_from(u64::from_le_bytes(bytes))
-        .map(Some)
-        .map_err(|_| WireError::Malformed("field length does not fit native storage"))
+    match lenenc::read(data, position) {
+        Ok(value) => value
+            .map(usize::try_from)
+            .transpose()
+            .map_err(|_| WireError::Malformed("field length does not fit native storage")),
+        Err(lenenc::Error::Missing) => Err(WireError::Malformed("missing length-encoded field")),
+        Err(lenenc::Error::Reserved) => Err(WireError::Malformed("invalid length-encoded marker")),
+        Err(lenenc::Error::Truncated) => {
+            Err(WireError::Malformed("truncated length-encoded integer"))
+        }
+    }
 }
 
 /// Whether the actual final status declares another result.
@@ -1334,6 +1342,187 @@ mod tests {
         )
         .unwrap()
     }
+
+    fn stream_receiver(
+        scope: &Arc<Scope>,
+        legacy: bool,
+        encoding: super::super::value::RowEncoding,
+    ) -> Receiver {
+        let mut caps = CapabilityFlags::CLIENT_PROTOCOL_41;
+        caps.set(CapabilityFlags::CLIENT_DEPRECATE_EOF, !legacy);
+        let mut collector =
+            Receiver::with_encoding(caps, Arc::clone(scope), false, encoding).unwrap();
+        collector.enable_streaming().unwrap();
+        assert!(collector.push_stream(&[1], 1).unwrap().is_none());
+        let definition = collector.push_stream(&packet(253), 1).unwrap();
+        let header = if legacy {
+            assert!(definition.is_none());
+            collector.push_stream(&[0xfe, 0, 0, 2, 0], 1).unwrap()
+        } else {
+            definition
+        };
+        let Some(StreamEvent::Header(header)) = header else {
+            panic!("expected streaming header")
+        };
+        assert_eq!(
+            header.columns.label(0, Label::OriginalName),
+            Some(&b"name"[..])
+        );
+        assert_eq!(
+            header.metadata_status,
+            legacy.then_some(StatusFlags::SERVER_STATUS_AUTOCOMMIT)
+        );
+        collector
+    }
+
+    #[test]
+    fn streamed_skips_use_only_one_message_and_preserve_a_later_fetch() {
+        use super::super::value::RowEncoding;
+        let pool = Pool::new(8192);
+        for (encoding, payload) in [
+            (RowEncoding::Text, &b"\x03abc"[..]),
+            (RowEncoding::Binary, &b"\x00\x00\x03abc"[..]),
+        ] {
+            for legacy in [false, true] {
+                let scope = Scope::new(Arc::clone(&pool), 2048).unwrap();
+                let mut collector = stream_receiver(&scope, legacy, encoding);
+                let mut message = Buffer::tracked(&scope);
+                message.extend_from_slice(payload).unwrap();
+                let live = scope.used();
+                let mut rows = 0;
+                let mut bytes = 0;
+                for _ in 0..100_000 {
+                    let skipped = collector.push_stream_skip(&message).unwrap();
+                    assert!(skipped.end.is_none());
+                    rows += skipped.rows;
+                    bytes += skipped.bytes;
+                    assert_eq!(scope.used(), live);
+                }
+                assert_eq!(rows, 100_000);
+                assert_eq!(bytes, rows * payload.len());
+                assert_eq!(collector.bytes.capacity(), 0);
+                assert_eq!(collector.fields.capacity(), 0);
+
+                collector.preflight_stream_row(&message).unwrap();
+                let Some(StreamEvent::Rows(batch)) = collector.push_stream(&message, 1).unwrap()
+                else {
+                    panic!("expected a materialized row after skipping")
+                };
+                assert_eq!(batch.row_count, 1);
+                assert_eq!(
+                    batch.row(0).unwrap()[0].get(&batch.bytes).unwrap(),
+                    Some(&b"abc"[..])
+                );
+
+                let terminator: &[u8] = if legacy {
+                    &[0xfe, 3, 0, 2, 0]
+                } else {
+                    &[0xfe, 0, 0, 2, 0, 3, 0]
+                };
+                message.clear();
+                message.extend_from_slice(terminator).unwrap();
+                let ended = collector.push_stream_skip(&message).unwrap();
+                assert_eq!((ended.rows, ended.bytes), (0, terminator.len()));
+                let Some(StreamEvent::End {
+                    tail: None,
+                    total_rows: Some(total),
+                    completion,
+                    metadata_status,
+                }) = ended.end
+                else {
+                    panic!("expected a real terminator without buffered rows")
+                };
+                assert_eq!(total, rows + 1);
+                assert_eq!(completion.warnings(), 3);
+                assert_eq!(
+                    completion.status_flags(),
+                    StatusFlags::SERVER_STATUS_AUTOCOMMIT
+                );
+                assert_eq!(
+                    metadata_status,
+                    legacy.then_some(StatusFlags::SERVER_STATUS_AUTOCOMMIT)
+                );
+                assert_eq!(
+                    collector.take_confirmation().unwrap().count(),
+                    total as u128
+                );
+            }
+        }
+        assert_eq!(pool.used(), 0);
+    }
+
+    #[test]
+    fn streamed_skip_retains_real_err_and_single_message_quota_failures() {
+        use super::super::value::RowEncoding;
+        use crate::protocol::framing::{MessageReader, Sequence};
+        let pool = Pool::new(8192);
+        let scope = Scope::new(pool, 2048).unwrap();
+        let mut collector = stream_receiver(&scope, false, RowEncoding::Text);
+        let mut input = Buffer::tracked(&scope);
+        input.extend_from_slice(b"\x03abc").unwrap();
+        collector.preflight_stream_row(&input).unwrap();
+        assert!(collector.row_owner.is_some());
+        assert_eq!(collector.push_stream_skip(&input).unwrap().rows, 1);
+        assert!(collector.row_owner.is_none());
+
+        let mut wire = vec![0, 16, 0, 0, 0xfc, 253, 15];
+        wire.resize(4100, b'x');
+        let mut reader = MessageReader::tracked(8192, &scope);
+        assert!(matches!(
+            reader.step(&mut wire.as_slice(), &mut Sequence::default()),
+            Err(WireError::Memory(MemoryError::Result { required, limit: 2048 }))
+                if required > 2048
+        ));
+        assert_eq!(collector.row_count, 1);
+        drop(reader);
+
+        input.clear();
+        input.extend_from_slice(b"\xff\x26\x04#23000a\0b").unwrap();
+        let Err(ResultError::Server(error)) = collector.push_stream_skip(&input) else {
+            panic!("expected a real server ERR")
+        };
+        assert_eq!(error.error_code(), 1062);
+        assert_eq!(error.sql_state_ref().unwrap().as_bytes(), *b"23000");
+        assert_eq!(error.message_ref(), b"a\0b");
+        assert!(collector.received_server_err());
+        assert!(collector.take_confirmation().is_none());
+        assert_eq!(collector.row_count, 1);
+        assert!(collector.push_stream_skip(&input).is_err());
+    }
+
+    #[test]
+    fn completion_quota_preserves_scope_limit_and_overflow_classification() {
+        let pool = Pool::new(65_536);
+        let scope = Scope::new(pool, 1024).unwrap();
+        let baseline = scope.used();
+        assert!(matches!(
+            reserve_completion(&scope, usize::MAX, 1),
+            Err(MemoryError::Result {
+                required: usize::MAX,
+                limit: 1024
+            })
+        ));
+        let mut packet = vec![0, 0, 0, 2, 0, 0, 0, 0xfc, 0, 4];
+        packet.resize(packet.len() + 1024, b'x');
+        let packet = packets::ok(
+            &packet,
+            CapabilityFlags::CLIENT_PROTOCOL_41,
+            OkKind::Command,
+        )
+        .unwrap();
+        assert!(matches!(
+            Completion::new(packet, &scope),
+            Err(MemoryError::Result { required, limit: 1024 })
+                if required == baseline + size_of::<Completion>() + 1024
+        ));
+        assert_eq!(scope.used(), baseline);
+        let mut untracked = Buffer::<u8>::new();
+        assert!(matches!(
+            untracked.reserve(usize::MAX),
+            Err(MemoryError::Allocation(_))
+        ));
+    }
+
     #[test]
     fn zero_row_completion_is_not_a_no_row_command_confirmation() {
         let pool = Pool::new(1_000_000);

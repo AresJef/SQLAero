@@ -82,7 +82,6 @@ impl Plan {
     ) -> Self {
         use mysql_common::constants::ColumnFlags;
         let unsigned = flags & ColumnFlags::UNSIGNED_FLAG.bits() != 0;
-        let text = OutputCodec::for_collation(collation_id);
         let kind = match type_code {
             1 => Kind::Integer { unsigned, bits: 8 },
             2 => Kind::Integer { unsigned, bits: 16 },
@@ -147,11 +146,15 @@ impl Plan {
             kind,
             Kind::Decimal { .. } | Kind::Date { .. } | Kind::Datetime { .. }
         ) {
-            OutputCodec::for_collation(11)
+            OutputCodec::ascii()
         } else if type_code == 245 && collation_id == 63 {
-            OutputCodec::for_collation(255)
+            OutputCodec::utf8()
         } else {
-            text
+            match collation_id {
+                11 | 65 => OutputCodec::ascii(),
+                45 | 46 | 255 => OutputCodec::utf8(),
+                _ => OutputCodec::for_collation(collation_id),
+            }
         };
         Self {
             kind,
@@ -434,6 +437,13 @@ fn fraction(data: &[u8]) -> Option<u32> {
     Some(digits(&data[1..])? * 10_u32.pow(7 - data.len() as u32))
 }
 
+fn minute_second(data: &[u8]) -> Option<(u8, u8)> {
+    let [m0, m1, b':', s0, s1] = *data else {
+        return None;
+    };
+    Some((digits(&[m0, m1])? as u8, digits(&[s0, s1])? as u8))
+}
+
 /// Naive DATETIME/TIMESTAMP components exactly as the server sent them.
 ///
 /// # Errors
@@ -445,8 +455,7 @@ pub fn datetime(data: &[u8]) -> Result<(Date, Clock), ContentError> {
     }
     let date = date(&data[..10])?;
     let hour = digits(&data[11..13]).ok_or(error)? as u8;
-    let minute = digits(&data[14..16]).ok_or(error)? as u8;
-    let second = digits(&data[17..19]).ok_or(error)? as u8;
+    let (minute, second) = minute_second(&data[14..19]).ok_or(error)?;
     let microsecond = fraction(&data[19..]).ok_or(error)?;
     Ok((date, clock_components(hour, minute, second, microsecond)?))
 }
@@ -501,23 +510,53 @@ pub fn time(data: &[u8]) -> Result<i64, ContentError> {
         (false, data)
     };
     let colon = data.iter().position(|byte| *byte == b':').ok_or(error)?;
-    if !(2..=3).contains(&colon) || data.len() < colon + 6 || data[colon + 3] != b':' {
+    if !(2..=3).contains(&colon) || data.len() < colon + 6 {
         return Err(error);
     }
     let hours = digits(&data[..colon]).ok_or(error)?;
-    let minute = digits(&data[colon + 1..colon + 3]).ok_or(error)?;
-    let second = digits(&data[colon + 4..colon + 6]).ok_or(error)?;
+    let (minute, second) = minute_second(&data[colon + 1..colon + 6]).ok_or(error)?;
     let micro = fraction(&data[colon + 6..]).ok_or(error)?;
     if hours > 838 || minute > 59 || second > 59 {
         return Err(error);
     }
-    let value = i64::from((hours * 60 + minute) * 60 + second) * 1_000_000 + i64::from(micro);
+    let seconds = (hours * 60 + u32::from(minute)) * 60 + u32::from(second);
+    let value = i64::from(seconds) * 1_000_000 + i64::from(micro);
     Ok(if negative { -value } else { value })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_output_routes_match_catalog_and_preserve_protocol_overrides() {
+        let options = Options::default();
+        for id in [11, 65, 45, 46, 255] {
+            assert_eq!(
+                Plan::new(253, 0, id, 10, options).text.name(),
+                OutputCodec::for_collation(id).name()
+            );
+        }
+        for type_code in [0, 7, 10, 12, 246] {
+            assert!(matches!(
+                Plan::new(type_code, 0, u16::MAX, 10, options).text,
+                OutputCodec::Ascii(_)
+            ));
+        }
+        assert!(matches!(
+            Plan::new(245, 0, 63, 10, options).text,
+            OutputCodec::Utf8(_)
+        ));
+        assert!(matches!(
+            Plan::new(253, 0, 33, 10, options).text,
+            OutputCodec::Utf8mb3
+        ));
+        assert!(matches!(
+            Plan::new(253, 0, u16::MAX, 10, options).text,
+            OutputCodec::Unknown(u16::MAX)
+        ));
+    }
+
     #[test]
     fn exact_integer_widths_and_received_float_precision_are_preserved() {
         assert_eq!(
