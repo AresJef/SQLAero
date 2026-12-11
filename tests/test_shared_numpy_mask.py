@@ -218,3 +218,15 @@ def test_cached_numeric_failure_keeps_the_actual_json_index(provider: str, posit
     with pytest.raises(ValueError, match="nonfinite") as caught:
         json_dumps(source, allow_nan=False)
     assert any(f"data[{position}]" in note for note in getattr(caught.value, "__notes__", []))
+
+
+@pytest.mark.parametrize("stride", [1, -1, 2])
+def test_masked_boolean_payload_and_validity_roundtrip_across_chunks(stride: int) -> None:
+    length = 2051
+    raw = (bytes([0, 2, 255, 0, 1, 128, 0]) * length)[:length]
+    missing = [index % 5 in (0, 2) for index in range(length)]
+    source = np.ma.array(np.frombuffer(raw, dtype=bool), mask=missing)[::stride]
+    expected = [None if missing[index] else bool(raw[index]) for index in range(length)[::stride]]
+    assert json_dumps(source) == json.dumps(expected, separators=(",", ":")).encode("ascii")
+    sql = b",".join(b"NULL" if value is None else b"1" if value else b"0" for value in expected)
+    assert _sqlaero._encode_value(source).to_bytes() == b"(" + sql + b")"

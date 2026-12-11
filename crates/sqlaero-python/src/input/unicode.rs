@@ -67,67 +67,24 @@ pub(crate) fn short_ucs4_text<'a>(
 /// An owned native metadata snapshot through the same base-string reader as
 /// ordinary values. No subclass conversion or whole long UTF-8 conversion.
 pub(crate) fn snapshot(source: &Bound<'_, PyString>, budget: &dyn Checkpoint) -> PyResult<String> {
-    struct Text(String);
-    impl Consumer for Text {
-        type Context = ();
-        type Error = ();
-        fn write(&mut self, value: ScalarRef<'_>, _: &()) -> Result<(), ()> {
-            let ScalarRef::Text(value) = value else {
-                return Err(());
-            };
-            self.text_fragment(value, &())
-        }
-        fn integer_start(&mut self, _: bool, _: Option<usize>, _: &()) -> Result<(), ()> {
-            Err(())
-        }
-        fn integer_fragment(&mut self, _: &str, _: &()) -> Result<(), ()> {
-            Err(())
-        }
-        fn integer_end(&mut self, _: &()) -> Result<(), ()> {
-            Err(())
-        }
-        fn decimal_start(
-            &mut self,
-            _: sqlaero_transcode::decimal::Header,
-            _: &(),
-        ) -> Result<Option<sqlaero_transcode::decimal::Layout>, ()> {
-            Err(())
-        }
-        fn decimal_fragment(&mut self, _: &str, _: &()) -> Result<(), ()> {
-            Err(())
-        }
-        fn decimal_end(&mut self, _: &()) -> Result<(), ()> {
-            Err(())
-        }
-        fn text_start(&mut self, _: Option<usize>, _: &()) -> Result<(), ()> {
-            Ok(())
-        }
-        fn text_fragment(&mut self, value: &str, _: &()) -> Result<(), ()> {
-            sqlaero_transcode::buffer::append_text(&mut self.0, value, usize::MAX).map_err(|_| ())
-        }
-        fn text_end(&mut self, _: &()) -> Result<(), ()> {
-            Ok(())
-        }
-        fn bytes_start(&mut self, _: usize, _: &()) -> Result<(), ()> {
-            Err(())
-        }
-        fn bytes_fragment(&mut self, _: &[u8], _: &()) -> Result<(), ()> {
-            Err(())
-        }
-        fn bytes_end(&mut self, _: &()) -> Result<(), ()> {
-            Err(())
-        }
-    }
-    let mut output = Text(String::new());
-    write(
+    let py = source.py();
+    let append = |output: &mut String, text: &str| {
+        sqlaero_transcode::buffer::append_text(output, text, usize::MAX)
+            .map_err(|_| errors::memory_error(py))
+    };
+    let mut output = String::new();
+    read_write_text(
         source,
         &mut output,
-        &(),
         Some(budget),
         "utf-8",
-        |(), _, _| errors::memory_error(source.py()),
+        append,
+        |output, part| match part {
+            TextPart::Fragment(_, text) => append(output, text),
+            TextPart::Start | TextPart::End(_) => Ok(()),
+        },
     )?;
-    Ok(output.0)
+    Ok(output)
 }
 
 /// Source C-string admission, independent of target encoding or key policy.
@@ -361,7 +318,41 @@ pub(crate) fn write<C: Consumer + ?Sized>(
     context: &C::Context,
     budget: Option<&dyn Checkpoint>,
     encoding_label: &str,
-    mut failure: impl FnMut(C::Error, usize, &str) -> PyErr,
+    failure: impl FnMut(C::Error, usize, &str) -> PyErr,
+) -> PyResult<()> {
+    read_write_text(
+        source,
+        &mut (target, failure),
+        budget,
+        encoding_label,
+        |(target, failure), text| {
+            target
+                .write(ScalarRef::Text(text), context)
+                .map_err(|error| failure(error, 0, text))
+        },
+        |(target, failure), part| match part {
+            TextPart::Start => target
+                .text_start(None, context)
+                .map_err(|error| failure(error, 0, "")),
+            TextPart::Fragment(position, text) => target
+                .text_fragment(text, context)
+                .map_err(|error| failure(error, position, text)),
+            TextPart::End(position) => target
+                .text_end(context)
+                .map_err(|error| failure(error, position, "")),
+        },
+    )
+}
+
+// Keep the write path's single-codepoint surrogate diagnostic for short and
+// long strings. read_text uses its separate complete-run diagnostics.
+fn read_write_text<S>(
+    source: &Bound<'_, PyString>,
+    state: &mut S,
+    budget: Option<&dyn Checkpoint>,
+    encoding_label: &str,
+    on_short: impl FnOnce(&mut S, &str) -> PyResult<()>,
+    mut on_part: impl FnMut(&mut S, TextPart<'_>) -> PyResult<()>,
 ) -> PyResult<()> {
     let mut data = std::ptr::null();
     let mut checkpoint_length = 0;
@@ -399,9 +390,7 @@ pub(crate) fn write<C: Consumer + ?Sized>(
                 ))
             }
         };
-        return target
-            .write(ScalarRef::Text(text), context)
-            .map_err(|error| failure(error, 0, text));
+        return on_short(state, text);
     }
     if length == -2 {
         return Err(window_error(
@@ -416,20 +405,7 @@ pub(crate) fn write<C: Consumer + ?Sized>(
         budget,
         encoding_label,
         false,
-        |part| {
-            let result = match part {
-                TextPart::Start => target
-                    .text_start(None, context)
-                    .map_err(|error| failure(error, 0, "")),
-                TextPart::Fragment(position, text) => target
-                    .text_fragment(text, context)
-                    .map_err(|error| failure(error, position, text)),
-                TextPart::End(position) => target
-                    .text_end(context)
-                    .map_err(|error| failure(error, position, "")),
-            };
-            result.map_err(TextFailure::Python)
-        },
+        |part| on_part(state, part).map_err(TextFailure::Python),
         std::convert::identity,
     )
 }

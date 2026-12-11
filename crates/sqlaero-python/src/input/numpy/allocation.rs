@@ -49,14 +49,7 @@ impl<'py> Allocation<'py> {
             }
             chain.try_reserve(1).map_err(|_| errors::memory_error(py))?;
             chain.push(current.clone());
-            // SAFETY: both operands are live actual PyType objects. This
-            // checks their real MRO, not an overridable instance __class__.
-            let is_array = unsafe {
-                pyo3::ffi::PyType_IsSubtype(
-                    current.get_type().as_ptr().cast(),
-                    api.array.typ(py).as_ptr().cast(),
-                ) != 0
-            };
+            let is_array = crate::input::actual_instance(&current, api.array.typ(py));
             let is_record = crate::input::actual_instance(&current, api.record.typ(py));
             let next = if is_array {
                 guards

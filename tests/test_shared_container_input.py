@@ -54,6 +54,9 @@ def test_true_container_subclasses_use_base_storage_for_both_targets(base: type,
     range(-2**63 + 31, -2**63 - 1, -1),
     range(2**63 - 32, 2**63),
     range(2**63 - 16, 2**63 + 20),
+    # Here offset * step can exceed signed width while every value fits.
+    range(-2**63, 2**63, 2**58),
+    range(2**63 - 1, -2**63 - 1, -(2**58)),
     range(0, 32 * 2**64, 2**64),
 ])
 def test_range_keeps_exact_values_and_target_shapes(source: range) -> None:

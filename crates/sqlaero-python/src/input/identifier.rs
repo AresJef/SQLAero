@@ -13,13 +13,11 @@ pub(super) struct UuidType {
 }
 
 impl UuidType {
-    pub(super) fn new(py: Python<'_>) -> PyResult<Self> {
-        let module = errors::module(py, c"uuid")?;
-        let typ = errors::attribute(module.as_any(), c"UUID")?.cast_into::<PyType>()?;
-        Ok(Self {
-            typ: typ.unbind(),
+    pub(super) fn new(typ: Py<PyType>) -> Self {
+        Self {
+            typ,
             getter: std::sync::OnceLock::new(),
-        })
+        }
     }
 
     fn prepare_getter(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
