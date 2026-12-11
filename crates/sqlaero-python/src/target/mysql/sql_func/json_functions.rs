@@ -171,14 +171,7 @@ impl JsonSearch {
                 }
             }
             let operands = prefix_arguments(py, [document, mode, search, escape], paths)?;
-            let parts = call
-                .parts(operands.len())
-                .map(|part| match part {
-                    Part::Operand(3, _) => Part::Operand(3, Role::Value),
-                    other => other,
-                })
-                .collect();
-            (Form::Dynamic(parts), operands)
+            (Form::CallWithRole("JSON_SEARCH(", 3, Role::Value), operands)
         } else {
             if !paths.is_empty() {
                 return Err(errors::builtin_message::<PyTypeError>(
@@ -303,7 +296,7 @@ impl JsonValue {
             append_policy(policy, "on_error", " ON ERROR", &mut operands, &mut parts)?;
         }
         parts.push(Part::Syntax(")"));
-        let form = Form::Dynamic(parts.into_iter().collect());
+        let form = super::dynamic(py, &parts)?;
         let expression = SqlFunction::new(
             "JSON_VALUE",
             Kind::Scalar,

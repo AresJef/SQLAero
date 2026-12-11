@@ -160,20 +160,23 @@ impl GroupConcat {
             )?
         } else {
             let key_count = ordered.as_ref().map_or(0, PyTupleMethods::len);
-            let mut parts = SmallVec::<[Part; 12]>::new();
+            let mut parts = Vec::new();
             let mut operands = SmallVec::<[Bound<'py, PyAny>; 6]>::new();
             parts
-                .try_reserve_exact(2 * value_count + 4 * key_count + 3)
+                .try_reserve_exact(
+                    2 * value_count + 4 * key_count + 2 * usize::from(separator.is_some()) + 1,
+                )
                 .map_err(|_| errors::memory_error(py))?;
             operands
                 .try_reserve_exact(value_count + key_count + 1)
                 .map_err(|_| errors::memory_error(py))?;
-            parts.extend(call.parts(value_count).take(2 * value_count));
+            parts.extend(call.parts(value_count).take(2));
             operands.push(value);
             for (index, argument) in values.iter().enumerate() {
                 if index.is_multiple_of(16_384) {
                     py.check_signals()?;
                 }
+                parts.extend([Part::Syntax(","), Part::Operand(index + 1, Role::Scalar)]);
                 operands.push(argument);
             }
             if let Some(keys) = ordered {
@@ -214,7 +217,7 @@ impl GroupConcat {
                 operands.push(separator.into_any());
             }
             parts.push(Part::Syntax(")"));
-            let form = Form::Dynamic(parts.into_iter().collect());
+            let form = Form::Dynamic(parts);
             SqlFunction::new(
                 "GROUP_CONCAT",
                 Kind::Scalar,

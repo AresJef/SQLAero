@@ -203,3 +203,20 @@ def test_window_integer_limits(
             "preview": preview, "result_with_native_control": row, "overflow_Com_select_delta": sent,
             "overflow_callbacks": calls if name == "LAG" else None,
         }))
+
+
+@requires_mysql
+def test_group_concat_large_recipe_keeps_value_and_order_positions(connection: Connection) -> None:
+    value_count = 16_385
+    order_count = 16_385
+    keys = [(Column("k", table="t"), "desc")] * order_count
+    expression = sqlfunc.GROUP_CONCAT(
+        "first", *(1,) * value_count, distinct=True, order_by=keys, separator="|",
+    )
+    expected = (
+        "GROUP_CONCAT(DISTINCT 'first'" + ",1" * value_count + " ORDER BY "
+        + ",".join(["`t`.`k` DESC"] * order_count) + " SEPARATOR '|')"
+    )
+    assert connection.escape(expression) == expected
+    with connection.cursor(prepared=True) as cursor:
+        assert cursor.mogrify("SELECT %s", expression) == "SELECT " + expected

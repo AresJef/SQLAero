@@ -1,7 +1,5 @@
 //! Native SQL expression grammar. The binding supplies arguments by role.
 
-use std::sync::Arc;
-
 /// The structural forms an operand position can accept.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -57,14 +55,15 @@ pub enum Part {
 }
 
 /// The rendering recipe contains only native grammar, never source objects.
-#[derive(Clone)]
 pub enum Form {
     /// A literal function name followed by its opening parenthesis.
     Call(&'static str),
+    /// A call with an explicit role for one operand.
+    CallWithRole(&'static str, usize, Role),
     /// A fixed recipe shared by all instances with the same syntax.
     Static(&'static [Part]),
     /// A recipe with checked choices specific to this expression.
-    Dynamic(Arc<[Part]>),
+    Dynamic(Vec<Part>),
 }
 
 impl Form {
@@ -75,11 +74,18 @@ impl Form {
             let part = match self {
                 Self::Static(parts) => parts.get(index).copied(),
                 Self::Dynamic(parts) => parts.get(index).copied(),
-                Self::Call(open) => match index {
+                Self::Call(open) | Self::CallWithRole(open, ..) => match index {
                     0 => Some(Part::Syntax(open)),
                     1 if count == 0 => Some(Part::Syntax(")")),
                     n if count == 0 || (n - 1) / 2 >= count => None,
-                    n if n % 2 == 1 => Some(Part::Operand(n / 2, Role::Scalar)),
+                    n if n % 2 == 1 => {
+                        let operand = n / 2;
+                        let role = match self {
+                            Self::CallWithRole(_, position, role) if *position == operand => *role,
+                            _ => Role::Scalar,
+                        };
+                        Some(Part::Operand(operand, role))
+                    }
                     n if n / 2 == count => Some(Part::Syntax(")")),
                     _ => Some(Part::Syntax(",")),
                 },

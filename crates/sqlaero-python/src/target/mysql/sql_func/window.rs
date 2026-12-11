@@ -1,7 +1,7 @@
 //! Window function bodies. The SQL template supplies the OVER clause.
 
 use super::calls::fixed_calls;
-use super::{Kind, SqlFunction, keyword};
+use super::{Kind, SqlFunction, dynamic, keyword};
 use crate::config::Argument;
 use crate::errors;
 use pyo3::exceptions::{PyTypeError, PyValueError};
@@ -59,13 +59,14 @@ fn null_clause(function: &str, value: Option<&Bound<'_, PyAny>>) -> PyResult<Opt
 }
 
 fn with_modifiers(
+    py: Python<'_>,
     call: Form,
     count: usize,
     position: Option<Keyword>,
     treatment: Option<Keyword>,
-) -> Form {
+) -> PyResult<Form> {
     if position.is_none() && treatment.is_none() {
-        return call;
+        return Ok(call);
     }
     let mut parts = SmallVec::<[Part; 11]>::new();
     parts.extend(call.parts(count));
@@ -75,7 +76,7 @@ fn with_modifiers(
     if let Some(treatment) = treatment {
         parts.extend([Part::Syntax(" "), Part::Option(treatment)]);
     }
-    Form::Dynamic(parts.into_iter().collect())
+    dynamic(py, &parts)
 }
 
 macro_rules! frame_bound_calls {
@@ -93,9 +94,8 @@ macro_rules! frame_bound_calls {
                     value: Bound<'py, PyAny>, null_treatment: Option<&Bound<'py, PyAny>>,
                 ) -> PyResult<PyClassInitializer<Self>> {
                     let treatment = null_clause($name, null_treatment)?;
-                    let form = with_modifiers(Form::Call(concat!($name, "(")), 1, None, treatment);
-                    let operands = PyTuple::new(value.py(), [value])?;
-                    let expression = SqlFunction::new($name, Kind::Scalar, form, operands)?;
+                    let form = with_modifiers(value.py(), Form::Call(concat!($name, "(")), 1, None, treatment)?;
+                    let expression = SqlFunction::new_single($name, Kind::Scalar, form, value)?;
                     Ok(PyClassInitializer::from(expression).add_subclass(Self))
                 }
             }
@@ -140,8 +140,8 @@ macro_rules! row_offset_calls {
                         ));
                     }
                     let form = with_modifiers(
-                        Form::Call(concat!($name, "(")), operands.len(), None, treatment,
-                    );
+                        py, Form::Call(concat!($name, "(")), operands.len(), None, treatment,
+                    )?;
                     let expression = SqlFunction::new(
                         $name, Kind::Scalar, form, PyTuple::new(py, operands)?,
                     )?;
@@ -177,9 +177,8 @@ impl NthValue {
             .map(|position| keyword("NTH_VALUE", "from_position", position, START_POSITIONS))
             .transpose()?;
         let treatment = null_clause("NTH_VALUE", null_treatment)?;
-        let form = with_modifiers(Form::Call("NTH_VALUE("), 2, starting, treatment);
-        let operands = PyTuple::new(py, [value, row.into_any()])?;
-        let expression = SqlFunction::new("NTH_VALUE", Kind::Scalar, form, operands)?;
+        let form = with_modifiers(py, Form::Call("NTH_VALUE("), 2, starting, treatment)?;
+        let expression = SqlFunction::new_pair("NTH_VALUE", form, [value, row.into_any()])?;
         Ok(PyClassInitializer::from(expression).add_subclass(Self))
     }
 }
@@ -198,8 +197,7 @@ impl Ntile {
             Part::Syntax(")"),
         ]);
         let buckets = window_integer(buckets, "NTILE", "buckets", 1)?;
-        let operands = PyTuple::new(buckets.py(), [buckets])?;
-        let expression = SqlFunction::new("NTILE", Kind::Scalar, FORM, operands)?;
+        let expression = SqlFunction::new_single("NTILE", Kind::Scalar, FORM, buckets.into_any())?;
         Ok(PyClassInitializer::from(expression).add_subclass(Self))
     }
 }

@@ -6,8 +6,7 @@ use pyo3::class::gc::{PyTraverseError, PyVisit};
 use pyo3::exceptions::{PyIndexError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyString, PyTuple};
-use sqlaero_core::bind::sql_func::{self, Form, Keyword, Part, Role};
-use sqlaero_core::bind::sql_intv::EXTRACT_UNITS;
+use sqlaero_core::bind::sql_func::{Form, Keyword, Part, Role};
 
 mod aggregate;
 mod calls;
@@ -51,8 +50,28 @@ pub(crate) enum Kind {
 pub(crate) struct Expression<'py> {
     pub(crate) name: &'static str,
     pub(crate) kind: Kind,
-    pub(crate) form: Form,
+    pub(crate) form: ExpressionForm<'py>,
     pub(crate) operands: Operands<Bound<'py, PyAny>, Bound<'py, PyTuple>>,
+}
+
+/// Keep the expression's immutable grammar alive across rendering. Shared
+/// borrows can coexist during callbacks, and this owner keeps GC from clearing
+/// the expression while its grammar is in use.
+pub(crate) struct ExpressionForm<'py>(PyRef<'py, SqlFunction>);
+
+impl ExpressionForm<'_> {
+    pub(crate) fn parts(&self, count: usize) -> impl Iterator<Item = Part> + '_ {
+        self.0.form.parts(count)
+    }
+}
+
+pub(super) fn dynamic(py: Python<'_>, parts: &[Part]) -> PyResult<Form> {
+    let mut owned = Vec::new();
+    owned
+        .try_reserve_exact(parts.len())
+        .map_err(|_| errors::memory_error(py))?;
+    owned.extend_from_slice(parts);
+    Ok(Form::Dynamic(owned))
 }
 
 impl<'py> Operands<Bound<'py, PyAny>, Bound<'py, PyTuple>> {
@@ -84,11 +103,16 @@ impl SqlFunction {
         form: Form,
         arguments: [Bound<'py, PyAny>; N],
     ) -> PyResult<Self> {
-        if N == 1 {
-            let value = arguments.into_iter().next().expect("one fixed operand");
-            Self::new_single(name, Kind::Scalar, form, value)
+        if matches!(N, 1 | 2) {
+            let mut arguments = arguments.into_iter();
+            let first = arguments.next().ok_or_else(|| operand_index(py))?;
+            if let Some(second) = arguments.next() {
+                Self::new_pair(name, form, [first, second])
+            } else {
+                Self::new_single(name, Kind::Scalar, form, first)
+            }
         } else {
-            Self::new(name, Kind::Scalar, form, PyTuple::new(py, &arguments)?)
+            Self::new(name, Kind::Scalar, form, PyTuple::new(py, arguments)?)
         }
     }
 
@@ -158,7 +182,6 @@ impl SqlFunction {
         Ok(Expression {
             name: expression.name,
             kind: expression.kind,
-            form: expression.form.clone(),
             operands: match operands {
                 Operands::Single(value) => Operands::Single(value.bind(py).clone()),
                 Operands::Pair([first, second]) => {
@@ -166,6 +189,7 @@ impl SqlFunction {
                 }
                 Operands::Tuple(values) => Operands::Tuple(values.bind(py).clone()),
             },
+            form: ExpressionForm(expression),
         })
     }
 }
@@ -245,55 +269,6 @@ pub(super) fn keyword(
     })
 }
 
-/// Extract the date part of a date or datetime expression.
-#[pyclass(extends = SqlFunction, name = "DATE", module = "sqlaero.sqlfunc")]
-struct Date;
-
-#[pymethods]
-impl Date {
-    #[new]
-    fn new(value: Bound<'_, PyAny>) -> PyResult<PyClassInitializer<Self>> {
-        let expression = SqlFunction::new_single("DATE", Kind::Scalar, Form::Call("DATE("), value)?;
-        Ok(PyClassInitializer::from(expression).add_subclass(Self))
-    }
-}
-
-/// Extract the requested MySQL temporal unit from a scalar expression.
-#[pyclass(extends = SqlFunction, name = "EXTRACT", module = "sqlaero.sqlfunc")]
-struct Extract;
-
-#[pymethods]
-impl Extract {
-    #[new]
-    fn new<'py>(
-        unit: &Bound<'py, PyAny>,
-        value: Bound<'py, PyAny>,
-    ) -> PyResult<PyClassInitializer<Self>> {
-        let unit = keyword("EXTRACT", "unit", unit, EXTRACT_UNITS)?;
-        let operands = PyTuple::new(value.py(), [value])?;
-        let form = Form::Dynamic(sql_func::extract(unit).into());
-        let expression = SqlFunction::new("EXTRACT", Kind::Scalar, form, operands)?;
-        Ok(PyClassInitializer::from(expression).add_subclass(Self))
-    }
-}
-
-/// Add one MySQL interval to a date or datetime expression.
-#[pyclass(extends = SqlFunction, name = "DATE_ADD", module = "sqlaero.sqlfunc")]
-struct DateAdd;
-
-#[pymethods]
-impl DateAdd {
-    #[new]
-    fn new<'py>(
-        date: Bound<'py, PyAny>,
-        interval: Bound<'py, PyAny>,
-    ) -> PyResult<PyClassInitializer<Self>> {
-        const FORM: Form = Form::Static(&sql_func::date_shift("DATE_ADD(", Role::Interval));
-        let expression = SqlFunction::new_pair("DATE_ADD", FORM, [date, interval])?;
-        Ok(PyClassInitializer::from(expression).add_subclass(Self))
-    }
-}
-
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     let functions = PyModule::new(module.py(), "_sqlfunc")?;
     aggregate::register(&functions)?;
@@ -307,8 +282,5 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     strings::register(&functions)?;
     temporal::register(&functions)?;
     window::register(&functions)?;
-    functions.add_class::<Date>()?;
-    functions.add_class::<Extract>()?;
-    functions.add_class::<DateAdd>()?;
     module.add_submodule(&functions)
 }

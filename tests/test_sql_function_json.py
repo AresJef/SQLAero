@@ -161,3 +161,13 @@ def test_json_value_null_and_zero_policies(
             "mysql": connection.server_version, "policy": policy, "empty_sql": empty_sql,
             "error_sql": error_sql, "result": row,
         }))
+
+
+@requires_mysql
+def test_json_search_large_recipe_preserves_escape_and_path_positions(connection: Connection) -> None:
+    paths = ("$.missing",) * 16_385 + ("$[0]",)
+    expression = sqlfunc.JSON_SEARCH('["abc"]', "one", "a!%", "!", *paths)
+    expected = r"""JSON_SEARCH('[\"abc\"]','one','a!%','!'""" + ",'$.missing'" * 16_385 + ",'$[0]')"
+    assert connection.escape(expression) == expected
+    with connection.cursor(prepared=True) as cursor:
+        assert cursor.mogrify("SELECT %s", expression) == "SELECT " + expected

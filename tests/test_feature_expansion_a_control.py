@@ -131,3 +131,34 @@ def test_native_rust_sql_source_encoding_checks_complete_size_work_and_global_er
         encode("abc", prefix=b"\x03", limit=3)
     with pytest.raises(OperationalTimeoutError):
         encode("x" * 300_000, timeout_ns=1)
+
+
+def test_uncached_wide_control_inputs_preserve_quoting_and_nul() -> None:
+    name = "中" * 70_000 + "`" + "😀" * 25_000
+    expected = b"\x03SAVEPOINT `" + "中".encode() * 70_000 + b"``" + "😀".encode() * 25_000 + b"`"
+    assert request(name, limit=len(expected)) == expected
+    with pytest.raises(ValueError, match="name must be nonempty and contain no NUL"):
+        request("中" * 70_000 + "\0" + "😀", charset="ascii", limit=1)
+
+    sql = NameString("SELECT '" + "中" * 70_000 + "\0😀'; SELECT 2")
+    assert initialize([sql, "SELECT 3"]) == [sql, "SELECT 3"]
+
+
+def test_late_surrogate_run_wins_over_nul_and_mysql_encoding_errors() -> None:
+    prefix = "中" * 50_000 + "\0" + "😀" * 81_070
+    source = prefix + "\ud800\udfff" + "end"
+    positions = (len(prefix), len(prefix) + 2)
+    with pytest.raises(UnicodeEncodeError) as caught:
+        request(source, charset="ascii", limit=1)
+    error = caught.value
+    assert error.object is source
+    assert (error.encoding, error.start, error.end) == ("ascii", *positions)
+
+    sql = NameString(prefix + "\ud800\udfff" + "end")
+    with pytest.raises(UnicodeEncodeError) as caught:
+        initialize(["SELECT 1", sql])
+    error = caught.value
+    assert error.object is sql
+    assert (error.encoding, error.start, error.end, error.reason) == (
+        "utf-8", *positions, "surrogates not allowed",
+    )
