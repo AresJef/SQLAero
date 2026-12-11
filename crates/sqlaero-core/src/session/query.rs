@@ -541,10 +541,9 @@ impl Query {
             .and_then(|managed| managed.failed_completion.take())
     }
 
-    /// A Header/Rows/End was returned and no later logical message was started.
-    /// The host can reserve its accumulation slot here before calling advance:
-    /// a local reservation failure outside Query leaves this state and all
-    /// already delivered batches intact. Native receive failures are separate.
+    /// A Header, Rows, End, or completed skip was delivered. The host can
+    /// reserve its accumulation slot before advancing again. Query still owns
+    /// any unread message or framing already retained across a control yield.
     #[must_use]
     pub const fn at_stream_boundary(&self) -> bool {
         self.streaming && self.stream_boundary
@@ -825,8 +824,8 @@ impl Query {
         if *remaining == 0 {
             return Ok(Step::Ready(None));
         }
-        self.stream_boundary = false;
         let result = self.advance_stream_skip_inner(channel, budget, remaining);
+        self.stream_boundary = matches!(&result, Ok(Step::Ready(_)));
         if result.is_err() {
             self.fail_stream();
             if let Some(managed) = self.managed.as_mut() {
@@ -852,16 +851,13 @@ impl Query {
                 match event {
                     StreamEvent::Rows(rows) => {
                         if let Some(suffix) = skip_batch(rows, remaining) {
-                            self.stream_boundary = true;
                             return Ok(Step::Ready(Some(StreamEvent::Rows(suffix))));
                         }
                         if *remaining == 0 {
-                            self.stream_boundary = true;
                             return Ok(Step::Ready(None));
                         }
                     }
                     end @ StreamEvent::End { .. } => {
-                        self.stream_boundary = true;
                         return Ok(Step::Ready(Some(end)));
                     }
                     StreamEvent::Header(_) => {
@@ -1164,11 +1160,10 @@ impl Query {
                     }
                     Delivery::Streaming(_) => (),
                 }
-                self.stream_boundary = self.streaming;
+                self.stream_boundary = matches!(mode, ReadMode::Stream(_));
                 return Ok(Step::Ready(Some(delivery)));
             }
             if matches!(&mode, ReadMode::Skip(remaining) if **remaining == 0) {
-                self.stream_boundary = true;
                 return Ok(Step::Ready(None));
             }
             if processed >= 256 * 1024 {
