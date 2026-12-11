@@ -5,7 +5,7 @@
 //! not accepted by the fixed-width reader.
 
 use super::buffer::{Canonical, Export};
-use super::{ModuleKeys, loaded_module, module_dict};
+use super::{ModuleKeys, ProviderBindings, loaded_module, module_dict};
 use crate::control::Checkpoint;
 use crate::errors;
 use pyo3::exceptions::{PyBufferError, PyTypeError};
@@ -137,6 +137,7 @@ pub(crate) struct NumpyTypes {
 /// The two owned public API references needed by bounded column re-preparation.
 /// Scalar caches are not borrowed across the lifetime of a prepared source.
 pub(crate) struct NumpyArrayApi {
+    pub(super) arrow: Py<super::ArrowProvider>,
     array: Canonical,
     dtype: super::attribute::GetSet,
     base: super::attribute::GetSet,
@@ -228,14 +229,16 @@ impl NumpyArrayApi {
         array: &Bound<'_, PyType>,
         numeric: &[(Canonical, Kind)],
         datetime_data: &Bound<'_, PyAny>,
+        arrow: &Py<super::ArrowProvider>,
         budget: Option<&dyn Checkpoint>,
+        bindings: &mut ProviderBindings,
     ) -> PyResult<Self> {
         let py = module.py();
         let buffer = Canonical::new(array.clone().unbind(), py)?;
         let dtype = super::attribute::GetSet::new(array, c"dtype", budget)?;
         let base = super::attribute::GetSet::new(array, c"base", budget)?;
         let flags = super::attribute::GetSet::new(array, c"flags", budget)?;
-        let record = exact_type(module, c"void", budget)?;
+        let record = exact_type(bindings, module, c"void", budget)?;
         let record_dtype = super::attribute::GetSet::new(record.bind(py), c"dtype", budget)?;
         let record_base = super::attribute::GetSet::new(record.bind(py), c"base", budget)?;
         let record_array = crate::control::callback(py, budget, || {
@@ -254,7 +257,7 @@ impl NumpyArrayApi {
                 errors::builtin_message::<PyTypeError>(py, "NumPy bool base is missing")
             })?;
         let constructor =
-            crate::control::callback(py, budget, || errors::attribute(module.as_any(), c"dtype"))?;
+            crate::control::callback(py, budget, || bindings.attribute(module, c"dtype"))?;
         let mut schemas = Vec::new();
         schemas
             .try_reserve_exact(numeric.len() + 4)
@@ -266,7 +269,7 @@ impl NumpyArrayApi {
             schemas.push(value.get_type().into_any().unbind());
         }
         for name in [c"str_", c"bytes_", c"object_", c"void"] {
-            let typ = exact_type(module, name, budget)?;
+            let typ = exact_type(bindings, module, name, budget)?;
             let args = crate::py_util::tuple_from_ready(py, [typ.into_bound(py).into_any()])?;
             let value = crate::control::callback(py, budget, || constructor.call1(args))?;
             schemas.push(value.get_type().into_any().unbind());
@@ -285,6 +288,7 @@ impl NumpyArrayApi {
         let item =
             unsafe { std::mem::transmute::<*mut std::ffi::c_void, pyo3::ffi::binaryfunc>(item) };
         Ok(Self {
+            arrow: arrow.clone_ref(py),
             array: buffer,
             dtype,
             base,
@@ -304,6 +308,7 @@ impl NumpyArrayApi {
 
     fn clone_ref(&self, py: Python<'_>) -> Self {
         Self {
+            arrow: self.arrow.clone_ref(py),
             array: self.array.clone_ref(py),
             dtype: self.dtype.clone_ref(py),
             base: self.base.clone_ref(py),
@@ -407,7 +412,9 @@ impl NumpyTypes {
     pub(super) fn new(
         module: &Bound<'_, PyModule>,
         array: &Bound<'_, PyType>,
+        arrow: &Py<super::ArrowProvider>,
         budget: Option<&dyn Checkpoint>,
+        bindings: &mut ProviderBindings,
     ) -> PyResult<Self> {
         let py = module.py();
         let definitions: &[(&CStr, Kind)] = &[
@@ -435,7 +442,10 @@ impl NumpyTypes {
             .try_reserve_exact(definitions.len())
             .map_err(|_| errors::memory_error(py))?;
         for &(name, kind) in definitions {
-            numeric.push((Canonical::new(exact_type(module, name, budget)?, py)?, kind));
+            numeric.push((
+                Canonical::new(exact_type(bindings, module, name, budget)?, py)?,
+                kind,
+            ));
         }
         let module_type = py.get_type::<PyModule>();
         let exact_export = numeric.iter().all(|(registered, _)| {
@@ -443,45 +453,53 @@ impl NumpyTypes {
             // class reassignment between module subtypes despite that flag.
             !super::actual_type_is_subtype(registered.typ(py), &module_type)
         });
-        let numeric_base = crate::control::callback(py, budget, || {
-            module
-                .dict()
-                .get_item(PyString::from_bytes(py, b"generic")?)
-        })?
-        .and_then(|value| value.cast_into::<PyType>().ok())
-        .filter(|base| {
-            // Static CPython types can only have immutable static bases. Only
-            // use this rejection shortcut while that common ancestry is proven.
-            numeric.iter().all(|(registered, _)| {
-                let candidate = registered.typ(py);
-                // SAFETY: the registered canonical type is retained and live.
-                let flags = unsafe { pyo3::ffi::PyType_GetFlags(candidate.as_type_ptr()) };
-                flags & pyo3::ffi::Py_TPFLAGS_HEAPTYPE == 0
-                    && flags & pyo3::ffi::Py_TPFLAGS_IMMUTABLETYPE != 0
-                    && super::actual_type_is_subtype(candidate, base)
-            })
-        })
-        .map(Bound::unbind);
-        let datetime_data = crate::control::callback(py, budget, || {
-            errors::attribute(module.as_any(), c"datetime_data")
-        })?;
+        let numeric_base =
+            crate::control::callback(py, budget, || bindings.export(module, c"generic"))?
+                .and_then(|value| value.cast_into::<PyType>().ok())
+                .filter(|base| {
+                    // Static CPython types can only have immutable static bases. Only
+                    // use this rejection shortcut while that common ancestry is proven.
+                    numeric.iter().all(|(registered, _)| {
+                        let candidate = registered.typ(py);
+                        // SAFETY: the registered canonical type is retained and live.
+                        let flags = unsafe { pyo3::ffi::PyType_GetFlags(candidate.as_type_ptr()) };
+                        flags & pyo3::ffi::Py_TPFLAGS_HEAPTYPE == 0
+                            && flags & pyo3::ffi::Py_TPFLAGS_IMMUTABLETYPE != 0
+                            && super::actual_type_is_subtype(candidate, base)
+                    })
+                })
+                .map(Bound::unbind);
+        let datetime_data =
+            crate::control::callback(py, budget, || bindings.attribute(module, c"datetime_data"))?;
         if !datetime_data.is_callable() {
             return Err(errors::builtin_message::<PyTypeError>(
                 py,
                 "NumPy datetime_data API must be callable before preparing input",
             ));
         }
-        let arrays = NumpyArrayApi::new(module, array, &numeric, &datetime_data, budget)?;
+        let arrays = NumpyArrayApi::new(
+            module,
+            array,
+            &numeric,
+            &datetime_data,
+            arrow,
+            budget,
+            bindings,
+        )?;
         Ok(Self {
             numeric,
             exact_export,
             numeric_base,
             datetime_data: datetime_data.unbind(),
-            datetime_dtype_get: dtype_get(module, c"datetime64", budget)?,
-            duration_dtype_get: dtype_get(module, c"timedelta64", budget)?,
+            datetime_dtype_get: dtype_get(bindings, module, c"datetime64", budget)?,
+            duration_dtype_get: dtype_get(bindings, module, c"timedelta64", budget)?,
             arrays,
-            void: exact_type(module, c"void", budget)?,
+            void: exact_type(bindings, module, c"void", budget)?,
         })
+    }
+
+    pub(super) fn module<'py>(&self, py: Python<'py>) -> &Bound<'py, PyModule> {
+        self.arrays.masked.get().numpy.bind(py)
     }
 
     /// Prepare only an exact ndarray; logical shape is independent of SQL.
@@ -577,7 +595,7 @@ impl NumpyTypes {
     }
 
     /// Uses only the common immutable base proved for all registered scalars.
-    pub(super) fn outside_numeric_base(&self, typ: &Bound<'_, PyType>) -> bool {
+    fn outside_numeric_base(&self, typ: &Bound<'_, PyType>) -> bool {
         self.numeric_base
             .as_ref()
             .is_some_and(|base| !super::actual_type_is_subtype(typ, base.bind(typ.py())))
@@ -692,25 +710,27 @@ fn temporal_dtype_metadata(
 }
 
 fn dtype_get(
+    bindings: &mut ProviderBindings,
     module: &Bound<'_, PyModule>,
     name: &CStr,
     budget: Option<&dyn Checkpoint>,
 ) -> PyResult<Py<PyAny>> {
-    let typ = exact_type(module, name, budget)?;
+    let typ = exact_type(bindings, module, name, budget)?;
     let descriptor = errors::attribute(typ.bind(module.py()).as_any(), c"dtype")?;
     Ok(errors::attribute(&descriptor, c"__get__")?.unbind())
 }
 
 fn exact_type(
+    bindings: &mut ProviderBindings,
     module: &Bound<'_, PyModule>,
     name: &CStr,
     budget: Option<&dyn Checkpoint>,
 ) -> PyResult<Py<PyType>> {
-    Ok(crate::control::callback(module.py(), budget, || {
-        errors::attribute(module.as_any(), name)
-    })?
-    .cast_into::<PyType>()?
-    .unbind())
+    Ok(
+        crate::control::callback(module.py(), budget, || bindings.attribute(module, name))?
+            .cast_into::<PyType>()?
+            .unbind(),
+    )
 }
 
 /// Copy at most eight bytes from an immutable canonical scalar export.

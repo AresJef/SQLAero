@@ -39,7 +39,7 @@ pub(crate) fn prepare<'py>(
         if let Some(source) = numpy.prepare_array(value, budget)? {
             return Ok(Some(crate::py_util::boxed(value.py(), source)?));
         }
-        if let Some(pandas) = types.pandas_types(value.py(), Some(budget))?
+        if let Some(pandas) = types.pandas_types(value.py(), &numpy, Some(budget))?
             && let Some(source) = pandas.prepare(value, &numpy, budget)?
         {
             return Ok(Some(source));
@@ -50,7 +50,7 @@ pub(crate) fn prepare<'py>(
     {
         return Ok(Some(crate::py_util::boxed(value.py(), source)?));
     }
-    if let Some(source) = super::arrow::prepare(value, budget)? {
+    if let Some(source) = super::arrow::prepare(types, value, budget)? {
         return Ok(Some(crate::py_util::boxed(value.py(), source)?));
     }
     Ok(None)

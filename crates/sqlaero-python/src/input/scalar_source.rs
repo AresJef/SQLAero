@@ -128,34 +128,36 @@ pub(crate) fn read_provider_or_subclass<'a, 'py>(
 ) -> PyResult<Option<Source<'a, 'py>>> {
     let py = value.py();
     if let Some(numpy) = types.numpy_types(py, budget)? {
-        let mut pandas = types.pandas.get();
-        let mut missing = pandas.is_some_and(|types| types.is_missing(value));
-        // The proven NumPy base rules out every registered scalar type. Only
-        // then may a cached Pandas singleton skip the NumPy type-table scan.
-        if missing && numpy.outside_numeric_base(&value.get_type()) {
-            return Ok(Some(Source::Native(ScalarRef::Null)));
-        }
         if let Some(facts) = numpy.read(value, budget)? {
             return Ok(Some(Source::Native(numpy_fact(py, facts)?)));
         }
-        if pandas.is_none() {
-            pandas = types.pandas_types(py, budget)?;
-            missing = pandas.is_some_and(|types| types.is_missing(value));
-        }
-        if missing {
-            return Ok(Some(Source::Native(ScalarRef::Null)));
-        }
-        // Pandas temporal facts win over standard datetime/timedelta ancestry.
-        if let Some(pandas) = pandas
-            && let Some(facts) = pandas.read_temporal(value, &numpy, budget)?
-        {
-            return Ok(Some(Source::Native(pandas_fact(
-                types,
-                value,
-                facts,
-                need_local_offset,
-                budget,
-            )?)));
+        let current = types.pandas_types(py, &numpy, budget)?;
+        // Retained scalar identities still describe existing values after a
+        // reload. Never use the first catalog to qualify a new class.
+        let first = types
+            .pandas
+            .entry
+            .get()
+            .map(|entry| &entry.types)
+            .filter(|first| {
+                current
+                    .as_deref()
+                    .is_none_or(|current| !std::ptr::eq(current, *first))
+            });
+        for pandas in current.as_deref().into_iter().chain(first) {
+            if pandas.is_missing(value) {
+                return Ok(Some(Source::Native(ScalarRef::Null)));
+            }
+            // Pandas temporal facts win over standard datetime/timedelta ancestry.
+            if let Some(facts) = pandas.read_temporal(value, &numpy, budget)? {
+                return Ok(Some(Source::Native(pandas_fact(
+                    types,
+                    value,
+                    facts,
+                    need_local_offset,
+                    budget,
+                )?)));
+            }
         }
     }
     if value.is_instance_of::<PyDateTime>() {

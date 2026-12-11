@@ -138,9 +138,12 @@ impl<'py> Allocation<'py> {
                 let address = source.raw.buf as usize;
                 let empty = source.raw.len == 0;
                 drop(source);
-                if let Some(buffer) =
-                    crate::input::arrow::allocation_buffer(&current, address, budget)?
-                {
+                if let Some(buffer) = crate::input::arrow::allocation_buffer(
+                    api.arrow.get(),
+                    &current,
+                    address,
+                    budget,
+                )? {
                     current = buffer;
                     contiguous_origin(&current, api, budget)?
                 } else if empty {
