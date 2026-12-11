@@ -279,3 +279,19 @@ def test_retained_failure_skips_argument_display_and_keeps_full_code(connection:
 
     assert calls == 0
     assert original.args is args
+
+
+def test_native_result_chain_uses_only_the_saved_python_failure_boundary() -> None:
+    from pathlib import Path
+    import re
+
+    root = Path(__file__).resolve().parents[1] / 'crates'
+    chain = (root / 'sqlaero-core/src/result/chain.rs').read_text()
+    assert not re.search(r'\b(?:struct Failure|fn fail|fn failure)\b', chain)
+    binding = root / 'sqlaero-python/src'
+    for name in ('connection.rs', 'cursor.rs', 'stream.rs', 'call/flow.rs'):
+        source = (binding / name).read_text()
+        assert 'Arc<QueryError>' not in source
+        assert 'Arc::new(error)' not in source
+        assert 'native_failure' not in source
+        assert not re.search(r'\b(?:chain\.fail|pending\.failure)\(', source)

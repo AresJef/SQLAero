@@ -183,19 +183,6 @@ pub struct Close {
 }
 
 impl Close {
-    /// Compatibility bridge for the Python statement binding until Wave 5.
-    /// Compression work uses its own quota, independently of the old scope.
-    ///
-    /// # Errors
-    /// Returns a send-limit failure before a channel is touched.
-    pub fn new(
-        statement_id: u32,
-        max_send: usize,
-        _scope: Option<Arc<Scope>>,
-    ) -> Result<Self, WireError> {
-        Self::new_control(statement_id, max_send)
-    }
-
     /// Prepare release of the current connection's explicitly owned handle.
     ///
     /// # Errors

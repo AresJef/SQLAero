@@ -8,7 +8,7 @@ use crate::{
     target::mysql::{command, text},
 };
 use num_bigint::BigUint;
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::exceptions::{PyMemoryError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 use sqlaero_core::{
@@ -96,6 +96,14 @@ impl Received for sqlaero_core::result::text::StreamEvent {
         }
     }
 }
+impl<T: Received> Received for Option<T> {
+    fn completion(&self) -> Option<&sqlaero_core::protocol::OkPacket<'static>> {
+        self.as_ref().and_then(Received::completion)
+    }
+    fn command_set_confirmation(&self) -> Option<CommandConfirmation> {
+        self.as_ref().and_then(Received::command_set_confirmation)
+    }
+}
 impl<T: Received> Received for Managed<T> {
     fn completion(&self) -> Option<&sqlaero_core::protocol::OkPacket<'static>> {
         match self {
@@ -150,7 +158,8 @@ impl FailureOutcome {
 pub(crate) struct DriveFailure {
     error: PyErr,
     unavailable: bool,
-    facts: FailureFacts,
+    confirmation: Option<CommandConfirmation>,
+    statement_invalidated: bool,
     outcome: FailureOutcome,
 }
 
@@ -170,11 +179,6 @@ impl ResourcePause {
             sqlaero_core::memory::MemoryError::Allocation(_) => Self::Allocation,
         }
     }
-}
-enum FailureFacts {
-    None,
-    Completion(CommandConfirmation),
-    Native(Arc<QueryError>),
 }
 impl DriveFailure {
     /// One cold host boundary for native LOCAL facts, including an original
@@ -202,7 +206,8 @@ impl DriveFailure {
         Self {
             error,
             unavailable,
-            facts: confirmed.map_or(FailureFacts::None, FailureFacts::Completion),
+            confirmation: confirmed,
+            statement_invalidated: false,
             outcome,
         }
     }
@@ -215,42 +220,24 @@ impl DriveFailure {
     fn with_command_set_confirmation(mut self, value: Option<CommandConfirmation>) -> Self {
         // Ready publication failures carry either the stronger whole-command
         // confirmation or this parsed no-row set. They never need two copies.
-        if matches!(self.facts, FailureFacts::None)
-            && let Some(value) = value
-        {
-            self.facts = FailureFacts::Completion(value);
-        }
+        self.confirmation = self.confirmation.or(value);
         self
     }
     pub(crate) fn command_set_confirmation(&self) -> Option<CommandConfirmation> {
-        match self.facts {
-            FailureFacts::Completion(value) if !value.has_rows() => Some(value),
-            _ => None,
-        }
-    }
-    fn with_native(mut self, error: Arc<QueryError>, _codec: Option<OutputCodec>) -> Self {
-        // Keep parsed completion facts without a second native error owner.
-        // Only outcome=Confirmed certifies a whole request; a public set with
-        // MORE keeps its original incomplete/retired outcome independently.
-        if matches!(self.facts, FailureFacts::None) {
-            self.facts = FailureFacts::Native(error);
-        }
-        self
+        self.confirmation.filter(|value| !value.has_rows())
     }
     pub(crate) fn confirmation(&self) -> Option<CommandConfirmation> {
-        match (self.outcome, &self.facts) {
-            (FailureOutcome::Confirmed, FailureFacts::Completion(value)) => Some(*value),
-            _ => None,
+        if matches!(self.outcome, FailureOutcome::Confirmed) {
+            self.confirmation
+        } else {
+            None
         }
     }
-    pub(crate) fn native_failure(&self) -> Option<sqlaero_core::result::chain::Failure> {
-        match &self.facts {
-            FailureFacts::Native(error) => Some(sqlaero_core::result::chain::Failure {
-                error: Arc::clone(error),
-                codec: None,
-            }),
-            _ => None,
-        }
+    fn is_unavailable(&self, py: Python<'_>) -> bool {
+        self.unavailable && !self.error.is_instance_of::<PyMemoryError>(py)
+    }
+    pub(crate) fn invalidates_statement(&self) -> bool {
+        self.statement_invalidated
     }
     pub(crate) fn record_prefix(
         self,
@@ -262,18 +249,18 @@ impl DriveFailure {
         if let Some(confirmed) = self.confirmation()
             && let Err(error) = prefix.record_confirmation(rows.clone(), first.unwrap_or(confirmed))
         {
-            errors::note(
+            errors::note_format(
                 py,
                 &self.error,
-                format!(
+                format_args!(
                     "A complete response was received, but cumulative prefix recording failed: {error}"
                 ),
             );
         }
-        errors::note(
+        errors::note_format(
             py,
             &self.error,
-            format!(
+            format_args!(
                 "The current source rows {}..{} belong to this request; any subsequent source rows were not attempted.",
                 rows.start, rows.end
             ),
@@ -286,7 +273,7 @@ impl From<DriveFailure> for PyErr {
         failure.error
     }
 }
-fn unavailable(error: &QueryError) -> bool {
+pub(crate) fn unavailable(error: &QueryError) -> bool {
     use sqlaero_core::{
         protocol::framing::WireError,
         transport::{channel::ChannelError, socket::TransportError},
@@ -308,6 +295,7 @@ fn unavailable(error: &QueryError) -> bool {
                 | ErrorKind::ConnectionAborted
                 | ErrorKind::NotConnected
                 | ErrorKind::BrokenPipe
+                | ErrorKind::WriteZero
                 | ErrorKind::TimedOut
         ),
         _ => false,
@@ -376,10 +364,10 @@ impl Connection {
         let runtime = self.runtime(py)?;
         if self.native.is_closed() {
             drop(runtime);
-            return Err(errors::client(
+            return Err(errors::client_format(
                 py,
                 ClientErrorCode::SessionState,
-                format!(
+                format_args!(
                     "Cannot modify Connection.{name} because this connection is closed or retired. Its saved value remains readable."
                 ),
             ));
@@ -411,7 +399,13 @@ impl Connection {
         // This fixed, unquoted ASCII command is valid independently of SQL
         // mode under MySQL's admitted ASCII-compatible client charsets. Its
         // fields use their returned collation IDs, never a guessed old codec.
-        let request = b"\x03SELECT @@SESSION.character_set_client,@@SESSION.character_set_connection,@@SESSION.character_set_results,@@SESSION.collation_connection,@@SESSION.sql_mode,@@SESSION.time_zone".to_vec();
+        let mut request = Vec::new();
+        writer::append(
+            &mut request,
+            b"\x03SELECT @@SESSION.character_set_client,@@SESSION.character_set_connection,@@SESSION.character_set_results,@@SESSION.collation_connection,@@SESSION.sql_mode,@@SESSION.time_zone",
+            self.max_send,
+        )
+        .map_err(|error| errors::wire(py, error))?;
         let job = self.query_job(py, lease, request, false)?;
         let response = self.drive(py, lease, job, budget, CommandRole::InternalControl)?;
         let Response::Rows(rows) = response else {
@@ -458,7 +452,7 @@ impl Connection {
                     ClientErrorCode::UnsupportedCharset
                 }
             };
-            errors::client(py, code, error.to_string())
+            errors::client_format(py, code, format_args!("{error}"))
         })
     }
     pub(crate) fn context(&self, py: Python<'_>) -> PyResult<(Context, bool, OutputCodec)> {
@@ -631,6 +625,23 @@ impl Connection {
             job.advance_stream(channel, budget, row_limit)
         })
     }
+    pub(crate) fn drive_stream_skip(
+        &self,
+        py: Python<'_>,
+        lease: &mut CommandLease<'_>,
+        job: &mut Query,
+        budget: &mut IoBudget,
+        remaining: &mut usize,
+    ) -> Result<Option<sqlaero_core::result::text::StreamEvent>, DriveFailure> {
+        self.drive_next(
+            py,
+            lease,
+            job,
+            budget,
+            CommandRole::UserSql,
+            |job, channel, budget| job.advance_stream_skip(channel, budget, remaining),
+        )
+    }
     pub(crate) fn drive_managed_set(
         &self,
         py: Python<'_>,
@@ -691,7 +702,7 @@ impl Connection {
                         lease,
                         job,
                         errors::access(py, error),
-                        false,
+                        error == sqlaero_core::session::shared::AccessError::Closed,
                         false,
                     ));
                 }
@@ -712,8 +723,18 @@ impl Connection {
                     return Ok(response);
                 }
                 Ok(Step::Control) => {
-                    if let Err(error) = crate::control::check(py, budget) {
+                    if let Err(error) = py.check_signals() {
                         return Err(self.query_failure(py, lease, job, error, false, true));
+                    }
+                    if let Err(error) = budget.check() {
+                        return Err(self.query_failure(
+                            py,
+                            lease,
+                            job,
+                            errors::timeout(py, error),
+                            true,
+                            true,
+                        ));
                     }
                 }
                 Ok(Step::Wait(_)) => {
@@ -762,8 +783,8 @@ impl Connection {
                                 facts.database = None;
                             }
                         }
-                        let error = Arc::new(error);
-                        let mapped = errors::query_with_codec(py, error.as_ref(), error_codec);
+                        let statement_invalidated = crate::statement::invalidates(&error);
+                        let mapped = errors::query_with_codec(py, &error, error_codec);
                         if let Some(secondary) = managed_publication_error {
                             errors::additional(
                                 py,
@@ -772,28 +793,24 @@ impl Connection {
                                 "publishing managed output state",
                             );
                         }
-                        return Err(DriveFailure::new(
-                            py,
-                            mapped,
-                            FailureOutcome::ServerErr,
-                            false,
-                            None,
-                        )
-                        .with_local(py, job)
-                        .with_native(error, error_codec));
+                        let mut failure =
+                            DriveFailure::new(py, mapped, FailureOutcome::ServerErr, false, None)
+                                .with_local(py, job);
+                        failure.statement_invalidated = statement_invalidated;
+                        return Err(failure);
                     }
                     let unavailable = unavailable(&error);
-                    let keep_unsent = matches!(
-                        error,
-                        QueryError::Channel(
-                            sqlaero_core::transport::channel::ChannelError::Timeout(_)
-                                | sqlaero_core::transport::channel::ChannelError::Transport(
-                                    sqlaero_core::transport::socket::TransportError::Timeout(_)
-                                )
-                        )
-                    );
-                    let error = Arc::new(error);
-                    let mapped = errors::query_with_codec(py, error.as_ref(), error_codec);
+                    let keep_unsent = job.discarded_unsent_command()
+                        || matches!(
+                            error,
+                            QueryError::Channel(
+                                sqlaero_core::transport::channel::ChannelError::Timeout(_)
+                                    | sqlaero_core::transport::channel::ChannelError::Transport(
+                                        sqlaero_core::transport::socket::TransportError::Timeout(_)
+                                    )
+                            )
+                        );
+                    let mapped = errors::query_with_codec(py, &error, error_codec);
                     if let Some(secondary) = managed_publication_error {
                         errors::additional(
                             py,
@@ -802,9 +819,14 @@ impl Connection {
                             "publishing managed output state",
                         );
                     }
-                    return Err(self
-                        .query_failure(py, lease, job, mapped, unavailable, keep_unsent)
-                        .with_native(error, error_codec));
+                    return Err(self.query_failure(
+                        py,
+                        lease,
+                        job,
+                        mapped,
+                        unavailable,
+                        keep_unsent,
+                    ));
                 }
             }
         }
@@ -850,10 +872,10 @@ impl Connection {
                     _ => None,
                 };
                 if let Some(action) = action {
-                    errors::note(
+                    errors::note_format(
                         py,
                         &failure.error,
-                        format!(
+                        format_args!(
                             "{action} outcome is unknown; no complete confirmation was received. The action was not replayed and must not be assumed unexecuted."
                         ),
                     );
@@ -880,7 +902,7 @@ impl Connection {
                 )
             })?
             .server_timeouts[index];
-        timeout.ok_or_else(|| errors::client(py, ClientErrorCode::SessionState, format!("MySQL SESSION {name} is no longer reliably confirmed; its previous value is not returned as current")))
+        timeout.ok_or_else(|| errors::client_format(py, ClientErrorCode::SessionState, format_args!("MySQL SESSION {name} is no longer reliably confirmed; its previous value is not returned as current")))
     }
     fn set_server_timeout(
         &self,
@@ -1394,18 +1416,32 @@ macro_rules! connection_api {
             fn rollback(&self,py:Python<'_>)->PyResult<()> {self.control(py,b"ROLLBACK AND NO CHAIN NO RELEASE").map_err(|error|errors::at(py,error,"connection.rollback"))}
             /// Actively send COM_PING without reconnecting or replaying SQL.
             fn ping(&self,py:Python<'_>)->PyResult<bool> {
-                let mut budget=self.runtime(py)?.timeouts.operation();
-                let mut lease=match self.native.try_command() {
-                    Ok(value)=>value,Err(sqlaero_core::session::shared::AccessError::Closed)=>return Ok(false),
-                    Err(error)=>return Err(errors::access(py,error)),
-                };
-                crate::statement::flush(py,self,&mut lease,&mut budget)?;
-                let job=self.query_job(py,&mut lease,vec![14],true)?;
-                match self.drive(py,&mut lease,job,&mut budget,CommandRole::InternalControl) {
-                    Ok(_)=>{ py.check_signals()?; if budget.check().is_err(){Ok(false)}else{Ok(true)} },
-                    Err(failure) if failure.unavailable=>Ok(false),
-                    Err(failure)=>Err(failure.error),
-                }
+                let result = (|| {
+                    let mut budget = self.runtime(py)?.timeouts.operation();
+                    let mut lease = match self.native.try_command() {
+                        Ok(value) => value,
+                        Err(sqlaero_core::session::shared::AccessError::Closed) => return Ok(false),
+                        Err(error) => return Err(errors::access(py, error)),
+                    };
+                    match crate::statement::flush(py, self, &mut lease, &mut budget) {
+                        Ok(()) => (),
+                        Err(failure) if failure.is_unavailable(py) => return Ok(false),
+                        Err(failure) => return Err(failure.into()),
+                    }
+                    let mut request = Vec::new();
+                    request.try_reserve_exact(1).map_err(|_| errors::memory_error(py))?;
+                    request.push(14);
+                    let job = self.query_job(py, &mut lease, request, true)?;
+                    match self.drive(py, &mut lease, job, &mut budget, CommandRole::InternalControl) {
+                        Ok(_) => {
+                            py.check_signals()?;
+                            Ok(!self.native.is_closed() && budget.check().is_ok())
+                        }
+                        Err(failure) if failure.is_unavailable(py) => Ok(false),
+                        Err(failure) => Err(failure.error),
+                    }
+                })();
+                result.map_err(|error| errors::at(py, error, "connection.ping"))
             }
             fn __enter__<'py>(slf:PyRef<'py,Self>,py:Python<'py>)->PyResult<PyRef<'py,Self>> {slf.open(py)?;Ok(slf)}
             fn __exit__(&self,py:Python<'_>,_typ:&Bound<'_,PyAny>,value:&Bound<'_,PyAny>,_traceback:&Bound<'_,PyAny>)->PyResult<bool>{
@@ -1622,7 +1658,7 @@ pub(crate) fn connect(
         config::optional_text(charset, "charset", false)?.as_deref(),
         config::optional_text(collation, "collation", false)?.as_deref(),
     )
-    .map_err(|error| crate::errors::builtin_message::<PyValueError>(py, error.to_string()))?;
+    .map_err(|error| errors::builtin_format::<PyValueError>(py, format_args!("{error}")))?;
     let sql_mode = config::optional_text(sql_mode, "sql_mode", true)?;
     let autocommit = configured_bool(&autocommit, "autocommit", true)?;
     let max_send = configured_size(
@@ -1650,29 +1686,18 @@ pub(crate) fn connect(
         isize::MAX as usize,
     )?;
     let server_public_key = config::public_key(server_public_key)?;
-    let server_timeouts = [
-        net_read_timeout,
-        net_write_timeout,
-        wait_timeout,
-        innodb_lock_wait_timeout,
-    ]
-    .into_iter()
-    .zip([
-        "net_read_timeout",
-        "net_write_timeout",
-        "wait_timeout",
-        "innodb_lock_wait_timeout",
-    ])
-    .map(|(value, name)| {
+    let server_timeout = |value: Option<&Bound<'_, PyAny>>, name| {
         value
             .filter(|value| !value.is_none())
             .map(|value| config::positive(value, name))
             .transpose()
-    })
-    .collect::<PyResult<Vec<_>>>()?;
-    let server_timeouts = server_timeouts.try_into().map_err(|_| {
-        crate::errors::builtin_message::<PyValueError>(py, "invalid internal server timeout count")
-    })?;
+    };
+    let server_timeouts = [
+        server_timeout(net_read_timeout, "net_read_timeout")?,
+        server_timeout(net_write_timeout, "net_write_timeout")?,
+        server_timeout(wait_timeout, "wait_timeout")?,
+        server_timeout(innodb_lock_wait_timeout, "innodb_lock_wait_timeout")?,
+    ];
     let options = Options {
         decode_json: configured_bool(&decode_json, "decode_json", false)?,
         decode_set: configured_bool(&decode_set, "decode_set", false)?,
@@ -1694,14 +1719,8 @@ pub(crate) fn connect(
         .filter(|_| !unix || selected.has_explicit_server_name())
         .map(|tls| tls.name.clone());
     crate::control::check(py, &budget).map_err(|error| errors::at(py, error, "connect"))?;
-    let multi_statements = multi_statements
-        .0
-        .as_ref()
-        .map_or(Ok(true), |value| config::boolean(value, "multi_statements"))?;
-    let local_infile = local_infile
-        .0
-        .as_ref()
-        .map_or(Ok(false), |value| config::boolean(value, "local_infile"))?;
+    let multi_statements = configured_bool(&multi_statements, "multi_statements", true)?;
+    let local_infile = configured_bool(&local_infile, "local_infile", false)?;
     let params = ConnectParams {
         endpoint: match socket {
             Some(socket) => Endpoint::Unix(socket),
