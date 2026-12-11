@@ -100,7 +100,7 @@ fn read_opened_file(mut file: File) -> io::Result<Vec<u8>> {
             Ok(length) => {
                 bytes
                     .try_reserve(length)
-                    .map_err(|error| io::Error::new(io::ErrorKind::OutOfMemory, error))?;
+                    .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
                 bytes.extend_from_slice(&chunk[..length]);
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => (),

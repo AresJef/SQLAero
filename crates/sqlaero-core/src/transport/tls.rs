@@ -1,6 +1,6 @@
 //! TLS material preparation performed once before opening a connection.
 
-use pkcs8::der::{Decode, SecretDocument};
+use pkcs8::der::{Decode, Header, Reader, SliceReader, Tag};
 use rustls::crypto::{CryptoProvider, aws_lc_rs};
 use rustls::sign::CertifiedKey;
 use rustls_pki_types::pem::PemObject;
@@ -9,6 +9,7 @@ use rustls_pki_types::{
 };
 use std::collections::TryReserveError;
 use std::sync::{Arc, OnceLock};
+use zeroize::Zeroizing;
 
 pub mod info;
 pub mod materials;
@@ -222,10 +223,18 @@ fn owned_bytes(bytes: &[u8]) -> Result<Vec<u8>, TryReserveError> {
     Ok(owned)
 }
 
+fn validate_der_document(bytes: &[u8]) -> pkcs8::der::Result<()> {
+    let mut reader = SliceReader::new(bytes)?;
+    let header = Header::decode(&mut reader)?;
+    header.tag().assert_eq(Tag::Sequence)?;
+    reader.read_slice(header.length())?;
+    reader.finish()
+}
+
 /// Decode a PEM private key, decrypting modern PBES2 PKCS#8 when necessary.
 ///
-/// SecretDocument and PrivateKeyDer own and erase their controlled plaintext
-/// buffers. The caller remains responsible for its input and password storage.
+/// Temporary decoded and decrypted key bytes are held in zeroizing buffers.
+/// The caller remains responsible for its input, password and returned key.
 /// No Python codec or external crypto process is used by this product path.
 ///
 /// # Errors
@@ -235,26 +244,36 @@ pub fn private_key(
     pem: &[u8],
     password: Option<&[u8]>,
 ) -> Result<PrivateKeyDer<'static>, MaterialError> {
-    let text = std::str::from_utf8(pem).map_err(|_| MaterialError::PrivateKey)?;
-    let (label, document) =
-        SecretDocument::from_pem(text).map_err(|_| MaterialError::PrivateKey)?;
-    match label {
+    std::str::from_utf8(pem).map_err(|_| MaterialError::PrivateKey)?;
+    let mut decoder = pem_rfc7468::Decoder::new(pem).map_err(|_| MaterialError::PrivateKey)?;
+    let length = decoder.remaining_len();
+    let mut document = Zeroizing::new(Vec::new());
+    document.try_reserve_exact(length)?;
+    document.resize(length, 0);
+    decoder
+        .decode(&mut document)
+        .map_err(|_| MaterialError::PrivateKey)?;
+    validate_der_document(&document).map_err(|_| MaterialError::PrivateKey)?;
+    match decoder.type_label() {
         "ENCRYPTED PRIVATE KEY" => {
             let password = password.ok_or(MaterialError::PasswordRequired)?;
-            let encrypted = pkcs8::EncryptedPrivateKeyInfoRef::from_der(document.as_bytes())
+            let encrypted = pkcs8::EncryptedPrivateKeyInfoRef::from_der(&document)
                 .map_err(|_| MaterialError::PrivateKey)?;
+            let mut buffer = Zeroizing::new(owned_bytes(encrypted.encrypted_data.as_ref())?);
             let plaintext = encrypted
-                .decrypt(password)
+                .encryption_algorithm
+                .decrypt_in_place(password, &mut buffer)
                 .map_err(|_| MaterialError::Decryption)?;
-            Ok(PrivatePkcs8KeyDer::from(owned_bytes(plaintext.as_bytes())?).into())
+            validate_der_document(plaintext).map_err(|_| MaterialError::Decryption)?;
+            Ok(PrivatePkcs8KeyDer::from(owned_bytes(plaintext)?).into())
         }
         "PRIVATE KEY" | "RSA PRIVATE KEY" | "EC PRIVATE KEY" => {
             if password.is_some() {
                 return Err(MaterialError::UnexpectedPassword);
             }
-            let parsed = PrivateKeyDer::try_from(document.as_bytes())
+            let parsed = PrivateKeyDer::try_from(document.as_slice())
                 .map_err(|_| MaterialError::PrivateKey)?;
-            let key = || owned_bytes(document.as_bytes());
+            let key = || owned_bytes(&document);
             match parsed {
                 PrivateKeyDer::Pkcs1(_) => Ok(PrivatePkcs1KeyDer::from(key()?).into()),
                 PrivateKeyDer::Pkcs8(_) => Ok(PrivatePkcs8KeyDer::from(key()?).into()),
@@ -796,11 +815,77 @@ mod tests {
         // DER SEQUENCE containing only a NULL. PEM and the outer DER document
         // decode successfully, but the borrowed key format check rejects it.
         let pem = b"-----BEGIN PRIVATE KEY-----\nMAIFAA==\n-----END PRIVATE KEY-----\n";
-        assert!(SecretDocument::from_pem(std::str::from_utf8(pem).unwrap()).is_ok());
+        assert!(validate_der_document(b"\x30\x02\x05\x00").is_ok());
         assert!(matches!(
             private_key(pem, None),
             Err(MaterialError::PrivateKey)
         ));
+    }
+
+    #[test]
+    fn malformed_plaintext_der_document_stays_a_private_key_format_error() {
+        for der in [&b"\x30\x03\x05\x00"[..], &b"\x30\x02\x05\x00\x00"[..]] {
+            for label in ["PRIVATE KEY", "ENCRYPTED PRIVATE KEY"] {
+                let pem =
+                    pem_rfc7468::encode_string(label, pem_rfc7468::LineEnding::LF, der).unwrap();
+                for password in [None, Some(&b"test password"[..])] {
+                    assert!(matches!(
+                        private_key(pem.as_bytes(), password),
+                        Err(MaterialError::PrivateKey)
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn decrypted_der_document_is_checked_inside_the_decryption_error_boundary() {
+        use pkcs8::der::{Encode, asn1::OctetStringRef};
+        use pkcs8::pkcs5::pbes2::Parameters;
+
+        let params =
+            Parameters::generate_pbkdf2_sha256_aes128cbc(1000, b"fixed test salt", [0x42; 16])
+                .unwrap();
+        let password = b"test password";
+        let complete = b"\x30\x02\x05\x00";
+        for der in [
+            &complete[..],
+            &b"\x30\x03\x05\x00"[..],
+            &b"\x30\x02\x05\x00\x00"[..],
+        ] {
+            let encrypted = params.encrypt(password, der).unwrap();
+            let document = pkcs8::EncryptedPrivateKeyInfoRef {
+                encryption_algorithm: params.clone().into(),
+                encrypted_data: OctetStringRef::new(&encrypted).unwrap(),
+            }
+            .to_der()
+            .unwrap();
+            let pem = pem_rfc7468::encode_string(
+                "ENCRYPTED PRIVATE KEY",
+                pem_rfc7468::LineEnding::LF,
+                &document,
+            )
+            .unwrap();
+
+            assert!(matches!(
+                private_key(pem.as_bytes(), None),
+                Err(MaterialError::PasswordRequired)
+            ));
+            if der == complete {
+                let key = private_key(pem.as_bytes(), Some(password)).unwrap();
+                assert!(matches!(key, PrivateKeyDer::Pkcs8(_)));
+                assert_eq!(key.secret_der(), der);
+                assert!(matches!(
+                    private_key(pem.as_bytes(), Some(b"wrong password")),
+                    Err(MaterialError::Decryption)
+                ));
+            } else {
+                assert!(matches!(
+                    private_key(pem.as_bytes(), Some(password)),
+                    Err(MaterialError::Decryption)
+                ));
+            }
+        }
     }
 
     #[test]

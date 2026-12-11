@@ -20,6 +20,8 @@ pub(super) struct Outbound {
     encoded_body: bool,
     pending: bool,
     write_attempted: bool,
+    #[cfg(test)]
+    encoding_error: Option<WireError>,
 }
 
 impl Outbound {
@@ -34,6 +36,8 @@ impl Outbound {
             encoded_body: false,
             pending: false,
             write_attempted: false,
+            #[cfg(test)]
+            encoding_error: None,
         })
     }
 
@@ -51,6 +55,11 @@ impl Outbound {
 
     pub(super) fn zstd_workspace_bytes(&self) -> Option<usize> {
         self.encoder.zstd_workspace_bytes()
+    }
+
+    #[cfg(test)]
+    pub(super) fn fail_next_encoding(&mut self, error: WireError) {
+        self.encoding_error = Some(error);
     }
 
     pub(super) fn release(&mut self) {
@@ -98,6 +107,10 @@ impl Outbound {
         let mut expanded = 0;
         if length >= 50 {
             self.encoded.resize(Encoder::bound(length), 0)?;
+            #[cfg(test)]
+            if let Some(error) = self.encoding_error.take() {
+                return Err(error);
+            }
             let compressed = self
                 .encoder
                 .encode(&self.plain, self.encoded.as_mut_slice())?;

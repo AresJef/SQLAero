@@ -244,17 +244,23 @@ impl Codec {
         if self.outbound.write_attempted() {
             self.command_write = CommandWrite::Exchanged;
         }
-        if matches!(result, Err(WireError::Memory(_) | WireError::Allocation(_)))
-            && let CommandWrite::Staging(initial) = self.command_write
-        {
-            // No downstream write was attempted and no input was read, so
-            // the compressed sequence has not advanced. Only local staging
-            // accepted bytes and advanced the ordinary sequence.
-            self.outbound.release();
-            *ordinary = initial;
-            self.command_write = CommandWrite::Discarded;
-        } else if result.is_err() {
-            self.failed = true;
+        if let Err(error) = &result {
+            let local_allocation = match error {
+                WireError::Memory(_) | WireError::Allocation(_) => true,
+                // On the send path, Decode originates in the native encoder.
+                WireError::Decode(source) => source.kind() == io::ErrorKind::OutOfMemory,
+                _ => false,
+            };
+            if local_allocation && let CommandWrite::Staging(initial) = self.command_write {
+                // No downstream write was attempted and no input was read, so
+                // the compressed sequence has not advanced. Only local staging
+                // accepted bytes and advanced the ordinary sequence.
+                self.outbound.release();
+                *ordinary = initial;
+                self.command_write = CommandWrite::Discarded;
+            } else {
+                self.failed = true;
+            }
         }
         result
     }
@@ -500,7 +506,8 @@ impl Options {
     /// Prepare one already type-checked native level in the approved 1..=22 range.
     ///
     /// # Errors
-    /// Returns an out-of-range level; Python exact-int validation stays upstream.
+    /// Rejects an empty permission set or an out-of-range level. Python
+    /// exact-int validation stays upstream.
     pub fn new(algorithms: Algorithms, zstd_level: u8) -> Result<Self, &'static str> {
         if algorithms.is_empty() {
             return Err("compression algorithms must not be empty");
@@ -972,6 +979,57 @@ mod tests {
             assert!(!codec.discarded_unsent_command());
             assert!(codec.start_command().is_err());
         }
+    }
+
+    #[test]
+    fn native_encoding_oom_recovers_only_before_downstream_writes() {
+        let scope = self::scope();
+        let initial_used = scope.used();
+        let input = [b'a'; 300];
+        let mut codec = Codec::new(Algorithm::Zstd, 3).unwrap();
+        codec.start_command().unwrap();
+        codec.sequence = 23;
+        let mut ordinary = Sequence::new(17);
+        let mut message = MessageWriter::new(input.len(), input.len()).unwrap();
+        let mut target = CountingWriter::default();
+        let oom = || WireError::Decode(io::ErrorKind::OutOfMemory.into());
+        codec.outbound.fail_next_encoding(oom());
+        assert!(matches!(
+            codec.write_message_step(&mut message, &input, &mut target, &mut ordinary, &scope),
+            Err(WireError::Decode(source)) if source.kind() == io::ErrorKind::OutOfMemory
+        ));
+        assert!(message.is_complete());
+        assert_eq!(target.calls, 0);
+        assert_eq!(codec.sequence, 23);
+        assert_eq!(ordinary.next(), 17);
+        assert_eq!(scope.used(), initial_used);
+        assert!(codec.discarded_unsent_command());
+
+        codec.start_command().unwrap();
+        ordinary = Sequence::default();
+        let next = [b'b'; 64];
+        send(&mut codec, &next, &mut target, &mut ordinary, &scope);
+        let mut peer = Codec::new(Algorithm::Zstd, 3).unwrap();
+        let mut input = target.bytes.as_slice();
+        assert_eq!(
+            receive(&mut peer, &mut input, &mut Sequence::default(), &scope)
+                .unwrap()
+                .as_slice(),
+            next
+        );
+        assert!(input.is_empty());
+
+        let first_writes = target.calls;
+        assert!(first_writes > 0);
+        let mut message = MessageWriter::new(next.len(), next.len()).unwrap();
+        codec.outbound.fail_next_encoding(oom());
+        assert!(matches!(
+            codec.write_message_step(&mut message, &next, &mut target, &mut ordinary, &scope),
+            Err(WireError::Decode(source)) if source.kind() == io::ErrorKind::OutOfMemory
+        ));
+        assert_eq!(target.calls, first_writes);
+        assert!(!codec.discarded_unsent_command());
+        assert!(codec.start_command().is_err());
     }
 
     fn tight_write_scope() -> Arc<Scope> {
