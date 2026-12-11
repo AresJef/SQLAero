@@ -8,6 +8,17 @@ mod multibyte_delta;
 pub mod output;
 mod single_byte;
 
+const ASCII: &Charset = &catalog::CHARSETS[1];
+const UTF8MB3: &Charset = &catalog::CHARSETS[39];
+const UTF8MB4: &Charset = &catalog::CHARSETS[40];
+
+// Keep direct routes tied to their canonical entries if the catalog is regenerated.
+const _: () = {
+    assert!(matches!(ASCII.name.as_bytes(), b"ascii"));
+    assert!(matches!(UTF8MB3.name.as_bytes(), b"utf8mb3"));
+    assert!(matches!(UTF8MB4.name.as_bytes(), b"utf8mb4"));
+};
+
 /// MySQL-specific multibyte families. Similar Web encodings are not aliases;
 /// each route applies its own verified validity and mapping differences.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
