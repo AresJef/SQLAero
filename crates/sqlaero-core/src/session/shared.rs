@@ -3,7 +3,7 @@
 use super::connect::ServerMetadata;
 use super::initialize::Ready;
 use super::state::{ExecutionContext, Facts};
-use crate::memory::{Scope, control_frame_scope};
+use crate::memory::control_frame_scope;
 use crate::protocol::framing::{MessageWriter, WireError};
 use crate::result::lifecycle::Lifecycle;
 use crate::transport::channel::{Channel, ChannelError, Step};
@@ -127,6 +127,26 @@ impl Connection {
         if self.is_closed() {
             return true;
         }
+        self.push_deferred_statement(id)
+    }
+
+    /// Return an unsent statement release to the next safe command boundary.
+    /// The caller must have established that the CLOSE was discarded before
+    /// any downstream write. An invalid boundary or queue failure retires
+    /// this physical session so the statement cannot be left unrecorded.
+    #[must_use]
+    pub fn requeue_deferred_statement(&self, lease: &CommandLease<'_>, id: u32) -> bool {
+        if self.is_closed()
+            || !std::ptr::eq(lease.owner.connection, self)
+            || lease.has_owned_response()
+        {
+            self.retire();
+            return false;
+        }
+        self.push_deferred_statement(id)
+    }
+
+    fn push_deferred_statement(&self, id: u32) -> bool {
         let Ok(mut pending) = self.statement_releases.lock() else {
             self.retire();
             return false;
@@ -436,7 +456,6 @@ pub enum CloseError {
 pub struct Close<'a> {
     lease: CommandLease<'a>,
     sender: MessageWriter,
-    scope: Option<Arc<Scope>>,
     finished: bool,
 }
 
@@ -451,14 +470,9 @@ impl<'a> Close<'a> {
         let prepared = (|| -> Result<_, CloseError> {
             let session = lease.session()?;
             session.channel.new_command()?;
-            let scope = if session.channel.is_compressed() {
-                Some(control_frame_scope().map_err(WireError::from)?)
-            } else {
-                None
-            };
-            Ok((MessageWriter::new(1, session.max_send)?, scope))
+            Ok(MessageWriter::new(1, session.max_send)?)
         })();
-        let (sender, scope) = match prepared {
+        let sender = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
                 lease.invalidate();
@@ -468,7 +482,6 @@ impl<'a> Close<'a> {
         Ok(Self {
             lease,
             sender,
-            scope,
             finished: false,
         })
     }
@@ -501,7 +514,6 @@ impl<'a> Close<'a> {
         Ok(CloseIo {
             channel: &mut self.lease.session()?.channel,
             sender: &mut self.sender,
-            scope: self.scope.as_ref(),
         })
     }
 }
@@ -511,7 +523,6 @@ impl<'a> Close<'a> {
 pub struct CloseIo<'a> {
     channel: &'a mut Channel,
     sender: &'a mut MessageWriter,
-    scope: Option<&'a Arc<Scope>>,
 }
 
 impl CloseIo<'_> {
@@ -523,7 +534,7 @@ impl CloseIo<'_> {
         loop {
             match self
                 .channel
-                .send_step(self.sender, &[1], budget, self.scope)?
+                .send_step(self.sender, &[1], budget, control_frame_scope())?
             {
                 Step::Wait(direction) => {
                     if self.channel.wait(direction, budget)? == WaitStatus::Control {
@@ -545,6 +556,7 @@ impl Drop for Close<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memory::Scope;
     use crate::protocol::auth::AuthPath;
     use crate::session::initialize::Confirmed;
     use crate::transport::socket::Transport;
@@ -579,6 +591,24 @@ mod tests {
         assert!(!connection.releases_pending.load(Ordering::Acquire));
         drop(owned);
         assert!(!connection.is_closed());
+    }
+
+    #[test]
+    fn deferred_statement_requeue_retires_on_foreign_or_unread_lease() {
+        let first = connection();
+        let other = connection();
+        let foreign = other.try_command().unwrap();
+        assert!(!first.requeue_deferred_statement(&foreign, 17));
+        assert!(first.is_closed());
+        assert!(!other.is_closed());
+        assert!(first.statement_releases.lock().unwrap().is_empty());
+
+        drop(foreign);
+        let owner = other.try_owned().unwrap();
+        let unread = owner.resume().unwrap();
+        assert!(!other.requeue_deferred_statement(&unread, 29));
+        assert!(other.is_closed());
+        assert!(other.statement_releases.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -757,31 +787,14 @@ mod tests {
     fn compressed_control_frames_flush_when_results_own_the_total_quota() {
         use crate::protocol::prepared::Close as StatementClose;
         use crate::transport::compression::Algorithm;
-        use crate::transport::deadline::{Direction, TimeoutKind};
         use std::io::Read;
-        use std::time::Duration;
 
         for algorithm in [Algorithm::Zlib, Algorithm::Zstd] {
-            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-            let mut channel = Channel::new(
-                Transport::tcp(listener.local_addr().unwrap()).unwrap(),
-                false,
-            );
-            let (mut peer, _) = listener.accept().unwrap();
-            peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-            let mut budget = IoBudget::new(
-                TimeoutKind::Operation,
-                Some(Duration::from_secs(2)),
-                None,
-                None,
-            );
-            while !channel.connected().unwrap() {
-                channel.wait(Direction::Write, &mut budget).unwrap();
-            }
-            channel.enable_compression(algorithm, 3).unwrap();
-            let connection = connection_with_channel(channel);
+            let (connection, mut peer, mut budget) = compressed_connection(algorithm);
             let scope = Scope::new(Arc::clone(&connection.result_pool), 4096).unwrap();
             let _credit = scope.charge(4096 - scope.used()).unwrap();
+            let marker = control_frame_scope().unwrap();
+            let marker_used = marker.used();
             let mut lease = connection.try_command().unwrap();
             let mut statement = StatementClose::new_control(42, 1024).unwrap();
             while !matches!(
@@ -796,6 +809,7 @@ mod tests {
             while !matches!(close.advance(&mut budget).unwrap(), Step::Ready(())) {}
             assert!(connection.is_closed());
             assert_eq!(connection.result_pool.used(), 4096);
+            assert_eq!(marker.used(), marker_used);
             // Both frames are below the compression threshold and have their
             // own sequence zero and exact payload, with no server response.
             let mut wire = [0; 28];
@@ -809,6 +823,100 @@ mod tests {
             );
             assert_eq!(peer.read(&mut [0]).unwrap(), 0);
         }
+    }
+
+    #[test]
+    fn discarded_statement_close_requeues_once_but_partial_write_cannot_be_requeued() {
+        use crate::memory::{MemoryError, NEXT_CONTROL_FRAME_LIMIT};
+        use crate::protocol::prepared::Close as StatementClose;
+        use crate::session::query::QueryError;
+        use crate::transport::compression::{Algorithm, FAIL_NEXT_COMPRESSED_BODY_WRITE};
+        use std::io::Read;
+
+        for algorithm in [Algorithm::Zlib, Algorithm::Zstd] {
+            let (connection, mut peer, mut budget) = compressed_connection(algorithm);
+            assert!(connection.defer_statement(17));
+            assert!(connection.defer_statement(42));
+            let mut lease = connection.try_command().unwrap();
+            assert_eq!(connection.take_deferred_statement(&lease), Ok(Some(42)));
+            let mut close = StatementClose::new_control(42, 1024).unwrap();
+            NEXT_CONTROL_FRAME_LIMIT.set(Some(8));
+            assert!(matches!(
+                close.advance(&mut lease.session().unwrap().channel, &mut budget),
+                Err(QueryError::Channel(ChannelError::Wire(WireError::Memory(
+                    MemoryError::Result {
+                        required: 9,
+                        limit: 8
+                    }
+                ))))
+            ));
+            assert!(close.discarded_unsent_command());
+            assert!(!close.has_started());
+            peer.set_nonblocking(true).unwrap();
+            assert_eq!(
+                peer.read(&mut [0]).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            peer.set_nonblocking(false).unwrap();
+            assert!(connection.requeue_deferred_statement(&lease, 42));
+            drop(lease);
+            let mut lease = connection.try_command().unwrap();
+            assert_eq!(connection.take_deferred_statement(&lease), Ok(Some(42)));
+            let mut close = StatementClose::new_control(42, 1024).unwrap();
+            while !matches!(
+                close
+                    .advance(&mut lease.session().unwrap().channel, &mut budget)
+                    .unwrap(),
+                Step::Ready(())
+            ) {}
+            let mut wire = [0; 16];
+            peer.read_exact(&mut wire).unwrap();
+            assert_eq!(wire, [9, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0x19, 42, 0, 0, 0]);
+            assert_eq!(connection.take_deferred_statement(&lease), Ok(Some(17)));
+            assert_eq!(connection.take_deferred_statement(&lease), Ok(None));
+
+            let mut close = StatementClose::new_control(17, 1024).unwrap();
+            FAIL_NEXT_COMPRESSED_BODY_WRITE.set(true);
+            assert!(matches!(
+                close.advance(&mut lease.session().unwrap().channel, &mut budget),
+                Err(QueryError::Channel(ChannelError::Wire(WireError::Io(error))))
+                    if error.kind() == std::io::ErrorKind::BrokenPipe
+            ));
+            assert!(close.has_started());
+            assert!(!close.discarded_unsent_command());
+            assert!(lease.session().unwrap().channel.new_command().is_err());
+            lease.invalidate();
+            let mut header = [0; 7];
+            peer.read_exact(&mut header).unwrap();
+            assert_eq!(header, [9, 0, 0, 0, 0, 0, 0]);
+            assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        }
+    }
+
+    fn compressed_connection(
+        algorithm: crate::transport::compression::Algorithm,
+    ) -> (Arc<Connection>, std::net::TcpStream, IoBudget) {
+        use crate::transport::deadline::{Direction, TimeoutKind};
+        use std::time::Duration;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut channel = Channel::new(
+            Transport::tcp(listener.local_addr().unwrap()).unwrap(),
+            false,
+        );
+        let (peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut budget = IoBudget::new(
+            TimeoutKind::Operation,
+            Some(Duration::from_secs(2)),
+            None,
+            None,
+        );
+        while !channel.connected().unwrap() {
+            channel.wait(Direction::Write, &mut budget).unwrap();
+        }
+        channel.enable_compression(algorithm, 3).unwrap();
+        (connection_with_channel(channel), peer, budget)
     }
 
     #[test]

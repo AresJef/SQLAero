@@ -1,8 +1,9 @@
 //! Windows chain-policy adapter for the two MySQL CA verification modes.
 //!
 //! The operating system performs certificate and revocation validation. An
-//! explicit CA bundle replaces system anchors, while VERIFY_CA omits only
-//! hostname matching. All handles remain local to one verification call.
+//! explicit CA bundle supplies the exclusive roots, or an additional trust
+//! path under APPEND. VERIFY_CA omits only hostname matching. Only the
+//! explicit root store is shared across calls.
 
 use rustls::{CertificateError, Error};
 use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
@@ -28,6 +29,7 @@ use windows_sys::Win32::Security::Cryptography::{
     HCERTCHAINENGINE, HCERTSTORE, HTTPSPolicyCallbackData, USAGE_MATCH_TYPE_AND, X509_ASN_ENCODING,
 };
 
+#[derive(Debug)]
 struct Store(HCERTSTORE);
 
 impl Store {
@@ -88,20 +90,46 @@ impl Drop for Certificate {
     }
 }
 
-struct Engine {
-    handle: HCERTCHAINENGINE,
-    _roots: Store,
+#[derive(Debug)]
+pub(super) struct ExplicitRoots {
+    store: Store,
 }
 
-impl Engine {
-    fn exclusive(anchors: &[CertificateDer<'_>]) -> Result<Self, Error> {
-        let roots = Store::memory()?;
+impl ExplicitRoots {
+    pub(super) fn new() -> Result<Self, Error> {
+        Ok(Self {
+            store: Store::memory()?,
+        })
+    }
+
+    pub(super) fn add(&mut self, anchors: &[CertificateDer<'_>]) -> Result<(), Error> {
         for anchor in anchors {
-            roots.add(anchor.as_ref())?;
+            self.store.add(anchor.as_ref())?;
         }
+        Ok(())
+    }
+}
+
+// SAFETY: This owns an in-memory CryptoAPI store without a thread-affine
+// provider. The handle may be used or closed by the thread owning the store.
+unsafe impl Send for ExplicitRoots {}
+
+// SAFETY: CryptoAPI permits concurrent use of an unchanged memory store.
+// Adding certificates requires exclusive Rust access. CertGetCertificateChain
+// only consults these roots through a per-verification engine, which borrows
+// the store until after its chain contexts and the engine have been freed.
+unsafe impl Sync for ExplicitRoots {}
+
+struct Engine<'a> {
+    handle: HCERTCHAINENGINE,
+    _roots: &'a ExplicitRoots,
+}
+
+impl<'a> Engine<'a> {
+    fn exclusive(roots: &'a ExplicitRoots) -> Result<Self, Error> {
         let configuration = CERT_CHAIN_ENGINE_CONFIG {
             cbSize: size_of::<CERT_CHAIN_ENGINE_CONFIG>() as u32,
-            hExclusiveRoot: roots.0,
+            hExclusiveRoot: roots.store.0,
             ..Default::default()
         };
         let mut handle = ptr::null_mut();
@@ -119,10 +147,10 @@ impl Engine {
     }
 }
 
-impl Drop for Engine {
+impl Drop for Engine<'_> {
     fn drop(&mut self) {
         // SAFETY: The handle was created successfully and is freed once. The
-        // owned root store is dropped only after this method returns.
+        // borrowed root store remains live until after this method returns.
         unsafe { CertFreeCertificateChainEngine(self.handle) };
     }
 }
@@ -167,7 +195,7 @@ pub(super) fn verify(
     end: &CertificateDer<'_>,
     intermediates: &[CertificateDer<'_>],
     name: Option<&ServerName<'_>>,
-    anchors: Option<&[CertificateDer<'static>]>,
+    anchors: Option<&ExplicitRoots>,
     include_system: bool,
     ocsp: &[u8],
     now: UnixTime,
@@ -197,6 +225,7 @@ pub(super) fn verify(
             return Err(system_error());
         }
     }
+    // Keep the chain engine and its native cache local to this verification.
     let engine = anchors.map(Engine::exclusive).transpose()?;
     let intervals = now
         .as_secs()
