@@ -3,7 +3,7 @@
 use super::compression::{Algorithm, Codec as CompressionCodec, Options as CompressionOptions};
 use super::deadline::{Direction, IoBudget, TimeoutKind};
 use super::socket::{Transport, TransportError, WaitStatus};
-use crate::memory::Scope;
+use crate::memory::{Buffer, Scope};
 use crate::protocol::framing::{MessageReader, MessageWriter, Progress, Sequence, WireError};
 use rustls::{ClientConfig, ClientConnection};
 use rustls_pki_types::ServerName;
@@ -117,6 +117,16 @@ impl Channel {
         Ok(())
     }
 
+    /// Whether a compressed command was discarded after a local staging
+    /// failure, before any downstream write attempt, with framing synchronized.
+    /// Start a new command with a fresh message writer before sending again.
+    #[must_use]
+    pub fn discarded_unsent_command(&self) -> bool {
+        self.compression
+            .as_ref()
+            .is_some_and(CompressionCodec::discarded_unsent_command)
+    }
+
     /// Whether the authenticated channel uses an additional compression layer.
     #[must_use]
     pub const fn is_compressed(&self) -> bool {
@@ -212,18 +222,9 @@ impl Channel {
             if !tls.is_handshaking() {
                 return Ok(Step::Ready(()));
             }
-            match tls.read_tls(&mut self.transport.io(budget)) {
-                Ok(0) => return Err(WireError::Io(io::ErrorKind::UnexpectedEof.into()).into()),
-                Ok(_) => {
-                    tls.process_new_packets()?;
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    return Ok(Step::Wait(Direction::Read));
-                }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
-                    return Ok(Step::Control);
-                }
-                Err(error) => return Err(WireError::Io(error).into()),
+            match self.read_tls_record(budget)? {
+                Step::Ready(()) => (),
+                other => return Ok(other),
             }
         }
         Ok(Step::Control)
@@ -293,7 +294,7 @@ impl Channel {
         message: &mut MessageReader,
         budget: &mut IoBudget,
         scope: Option<&Arc<Scope>>,
-    ) -> Result<Step<crate::memory::Buffer<u8>>, ChannelError> {
+    ) -> Result<Step<Buffer<u8>>, ChannelError> {
         budget.check()?;
         if self.compression.is_some() {
             return self.receive_compressed(
@@ -310,40 +311,13 @@ impl Channel {
                 .map(|step| convert(step, Direction::Read))
                 .map_err(ChannelError::from);
         }
-        for _ in 0..16 {
-            let tls = self
+        self.receive_tls_loop(budget, |channel| {
+            let tls = channel
                 .tls
                 .as_mut()
                 .ok_or(WireError::Malformed("missing TLS state"))?;
-            match message.step(&mut tls.reader(), &mut self.sequence)? {
-                Progress::Ready(bytes) => return Ok(Step::Ready(bytes)),
-                Progress::Yield => return Ok(Step::Control),
-                Progress::Pending => (),
-            }
-            match self.flush_tls(budget)? {
-                Step::Ready(()) => (),
-                Step::Wait(direction) => return Ok(Step::Wait(direction)),
-                Step::Control => return Ok(Step::Control),
-            }
-            let tls = self
-                .tls
-                .as_mut()
-                .ok_or(WireError::Malformed("missing TLS state"))?;
-            match tls.read_tls(&mut self.transport.io(budget)) {
-                Ok(0) => return Err(WireError::Io(io::ErrorKind::UnexpectedEof.into()).into()),
-                Ok(_) => {
-                    tls.process_new_packets()?;
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    return Ok(Step::Wait(Direction::Read));
-                }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
-                    return Ok(Step::Control);
-                }
-                Err(error) => return Err(WireError::Io(error).into()),
-            }
-        }
-        Ok(Step::Control)
+            message.step(&mut tls.reader(), &mut channel.sequence)
+        })
     }
 
     fn send_compressed(
@@ -400,7 +374,7 @@ impl Channel {
         message: &mut MessageReader,
         budget: &mut IoBudget,
         scope: &Arc<Scope>,
-    ) -> Result<Step<crate::memory::Buffer<u8>>, ChannelError> {
+    ) -> Result<Step<Buffer<u8>>, ChannelError> {
         if self.tls.is_none() {
             let compression = self
                 .compression
@@ -416,22 +390,30 @@ impl Channel {
                 .map(|step| convert(step, Direction::Read))
                 .map_err(ChannelError::from);
         }
-        for _ in 0..16 {
-            let tls = self
+        self.receive_tls_loop(budget, |channel| {
+            let tls = channel
                 .tls
                 .as_mut()
                 .ok_or(WireError::Malformed("missing TLS state"))?;
-            let compression = self
+            let compression = channel
                 .compression
                 .as_mut()
                 .ok_or(WireError::Malformed("missing compression layer"))?;
-            match compression.read_message_step(
-                message,
-                &mut tls.reader(),
-                &mut self.sequence,
-                scope,
-            )? {
-                Progress::Ready(bytes) => return Ok(Step::Ready(bytes)),
+            compression.read_message_step(message, &mut tls.reader(), &mut channel.sequence, scope)
+        })
+    }
+
+    fn receive_tls_loop<T>(
+        &mut self,
+        budget: &mut IoBudget,
+        mut receive: impl FnMut(&mut Self) -> Result<Progress<T>, WireError>,
+    ) -> Result<Step<T>, ChannelError> {
+        if self.tls.as_ref().is_some_and(|tls| tls.is_handshaking()) {
+            return Err(WireError::Malformed("application data before TLS completion").into());
+        }
+        for _ in 0..16 {
+            match receive(self)? {
+                Progress::Ready(value) => return Ok(Step::Ready(value)),
                 Progress::Yield => return Ok(Step::Control),
                 Progress::Pending => (),
             }
@@ -440,25 +422,32 @@ impl Channel {
                 Step::Wait(direction) => return Ok(Step::Wait(direction)),
                 Step::Control => return Ok(Step::Control),
             }
-            let tls = self
-                .tls
-                .as_mut()
-                .ok_or(WireError::Malformed("missing TLS state"))?;
-            match tls.read_tls(&mut self.transport.io(budget)) {
-                Ok(0) => return Err(WireError::Io(io::ErrorKind::UnexpectedEof.into()).into()),
-                Ok(_) => {
-                    tls.process_new_packets()?;
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    return Ok(Step::Wait(Direction::Read));
-                }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
-                    return Ok(Step::Control);
-                }
-                Err(error) => return Err(WireError::Io(error).into()),
+            match self.read_tls_record(budget)? {
+                Step::Ready(()) => (),
+                Step::Wait(direction) => return Ok(Step::Wait(direction)),
+                Step::Control => return Ok(Step::Control),
             }
         }
         Ok(Step::Control)
+    }
+
+    fn read_tls_record(&mut self, budget: &mut IoBudget) -> Result<Step<()>, ChannelError> {
+        let tls = self
+            .tls
+            .as_mut()
+            .ok_or(WireError::Malformed("missing TLS state"))?;
+        match tls.read_tls(&mut self.transport.io(budget)) {
+            Ok(0) => Err(WireError::Io(io::ErrorKind::UnexpectedEof.into()).into()),
+            Ok(_) => {
+                tls.process_new_packets()?;
+                Ok(Step::Ready(()))
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                Ok(Step::Wait(Direction::Read))
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(Step::Control),
+            Err(error) => Err(WireError::Io(error).into()),
+        }
     }
 
     fn flush_tls(&mut self, budget: &mut IoBudget) -> Result<Step<()>, ChannelError> {

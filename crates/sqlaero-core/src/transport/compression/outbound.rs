@@ -19,6 +19,9 @@ pub(super) struct Outbound {
     body_sent: usize,
     encoded_body: bool,
     pending: bool,
+    write_attempted: bool,
+    #[cfg(test)]
+    encoding_error: Option<WireError>,
 }
 
 impl Outbound {
@@ -32,6 +35,9 @@ impl Outbound {
             body_sent: 0,
             encoded_body: false,
             pending: false,
+            write_attempted: false,
+            #[cfg(test)]
+            encoding_error: None,
         })
     }
 
@@ -39,8 +45,21 @@ impl Outbound {
         !self.pending && self.plain.is_empty()
     }
 
+    pub(super) fn start_command(&mut self) {
+        self.write_attempted = false;
+    }
+
+    pub(super) fn write_attempted(&self) -> bool {
+        self.write_attempted
+    }
+
     pub(super) fn zstd_workspace_bytes(&self) -> Option<usize> {
         self.encoder.zstd_workspace_bytes()
+    }
+
+    #[cfg(test)]
+    pub(super) fn fail_next_encoding(&mut self, error: WireError) {
+        self.encoding_error = Some(error);
     }
 
     pub(super) fn release(&mut self) {
@@ -88,6 +107,10 @@ impl Outbound {
         let mut expanded = 0;
         if length >= 50 {
             self.encoded.resize(Encoder::bound(length), 0)?;
+            #[cfg(test)]
+            if let Some(error) = self.encoding_error.take() {
+                return Err(error);
+            }
             let compressed = self
                 .encoder
                 .encode(&self.plain, self.encoded.as_mut_slice())?;
@@ -149,6 +172,7 @@ impl Outbound {
                 return Ok(Progress::Ready(()));
             }
             let bytes = &bytes[..bytes.len().min(STEP - *work)];
+            self.write_attempted = true;
             match target.write(bytes) {
                 Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero).into()),
                 Ok(length) => {

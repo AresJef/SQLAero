@@ -4,8 +4,9 @@ use crate::memory::{Buffer, Reservation, Scope};
 use crate::protocol::framing::{MessageWriter, WireError};
 use crate::transport::channel::{Channel, ChannelError, Step};
 use crate::transport::deadline::IoBudget;
+use crate::transport::open_regular_file;
 use crate::transport::socket::WaitStatus;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 use std::sync::Arc;
@@ -179,13 +180,12 @@ impl Upload {
             }
             self.sender = Some(MessageWriter::new(self.buffer.len(), self.max_send)?);
         }
+        let sender = match &mut self.sender {
+            Some(sender) => sender,
+            None => return Err(WireError::Malformed("LOCAL upload has no prepared message").into()),
+        };
         loop {
-            match channel.send_step(
-                self.sender.as_mut().expect("prepared LOCAL message"),
-                &self.buffer,
-                budget,
-                Some(&self.work_scope),
-            )? {
+            match channel.send_step(sender, &self.buffer, budget, Some(&self.work_scope))? {
                 Step::Ready(()) => {
                     self.sender = None;
                     if self.eof {
@@ -225,24 +225,7 @@ impl Source {
     /// # Errors
     /// Preserves actual open/metadata failures or rejects a non-regular object.
     pub fn open(path: &Path) -> io::Result<Self> {
-        let mut options = OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            // A FIFO must not block waiting for a writer before the actual
-            // opened object can be rejected. Regular-file reads keep their
-            // normal filesystem semantics; this does not promise hard timeout.
-            options.custom_flags(libc::O_NONBLOCK);
-        }
-        let file = options.open(path)?;
-        let metadata = file.metadata()?;
-        if !metadata.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "LOCAL source must be a regular file",
-            ));
-        }
+        let (file, metadata) = open_regular_file(path, "LOCAL source must be a regular file")?;
         Ok(Self {
             file,
             length: metadata.len(),
