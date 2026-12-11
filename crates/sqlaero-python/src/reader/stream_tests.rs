@@ -79,9 +79,11 @@ fn reader(py: Python<'_>, dictionary: bool) -> Reader {
 
 #[test]
 fn reserve_precedes_append_and_empty_queue_returns_real_capacity() {
+    Python::initialize();
     let scope = scope();
     let rows = batch(&scope, &[("v", 3)], &[vec![1, b'1'], vec![1, b'2']], false);
-    let mut cache = StreamRows::new(header(&rows), Options::default()).unwrap();
+    let mut cache =
+        Python::attach(|py| StreamRows::new(py, header(&rows), Options::default()).unwrap());
     cache.reserve_batch().unwrap();
     let reserved = scope.used();
     cache.push(rows).unwrap();
@@ -106,9 +108,11 @@ fn reserve_precedes_append_and_empty_queue_returns_real_capacity() {
 
 #[test]
 fn repeated_prefix_consumption_does_not_retain_old_batches_or_grow_heads() {
+    Python::initialize();
     let scope = scope();
     let first = batch(&scope, &[("v", 3)], &[vec![1, b'0']], false);
-    let mut cache = StreamRows::new(header(&first), Options::default()).unwrap();
+    let mut cache =
+        Python::attach(|py| StreamRows::new(py, header(&first), Options::default()).unwrap());
     drop(first);
     let empty = scope.used();
     for _ in 0..512 {
@@ -128,9 +132,11 @@ fn repeated_prefix_consumption_does_not_retain_old_batches_or_grow_heads() {
 
 #[test]
 fn reservation_failure_preserves_existing_cache_and_credit() {
+    Python::initialize();
     let scope = scope();
     let rows = batch(&scope, &[("v", 3)], &[vec![1, b'1']], false);
-    let mut cache = StreamRows::new(header(&rows), Options::default()).unwrap();
+    let mut cache =
+        Python::attach(|py| StreamRows::new(py, header(&rows), Options::default()).unwrap());
     cache.reserve_batch().unwrap();
     cache.push(rows).unwrap();
     let length = cache.batches.capacity();
@@ -158,9 +164,11 @@ fn reservation_failure_preserves_existing_cache_and_credit() {
 
 #[test]
 fn partial_prefix_queue_compacts_without_losing_remaining_order() {
+    Python::initialize();
     let scope = scope();
     let first = batch(&scope, &[("v", 3)], &[vec![1, b'0']], false);
-    let mut cache = StreamRows::new(header(&first), Options::default()).unwrap();
+    let mut cache =
+        Python::attach(|py| StreamRows::new(py, header(&first), Options::default()).unwrap());
     cache.reserve_batch().unwrap();
     cache.push(first).unwrap();
     for _ in 0..128 {
