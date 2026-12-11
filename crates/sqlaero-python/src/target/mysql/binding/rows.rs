@@ -898,27 +898,63 @@ impl<'r, 'py> Row<'r, 'py> {
         } = output;
         let py = self.value.py();
         check(py, budget)?;
-        let mut piece = 0;
-        // Bound the entire source, including pieces outside a repeated
-        // range that the short range helper may still have to inspect.
-        let mut bounded = (template.len() > crate::control::WORK_BYTES).then(|| {
-            if FULL_TEMPLATE {
+        // Select once per row. The short cursor also scans pieces outside
+        // a repeated range, so its bound must cover the complete source.
+        let target = TextOutput {
+            bytes: output,
+            conversions,
+        };
+        let walked = if template.len() <= crate::control::WORK_BYTES {
+            let mut piece = 0;
+            self.fill_slots::<TRACK_ROLE>(template, types, context, budget, target, |bytes| {
+                if FULL_TEMPLATE {
+                    template.append_until_slot(&mut piece, bytes, context.limit)
+                } else {
+                    template.append_range_until_slot(&range, &mut piece, bytes, context.limit)
+                }
+                .map_err(|error| errors::wire(py, error))
+            })?
+        } else {
+            let mut cursor = if FULL_TEMPLATE {
                 template.text_cursor()
             } else {
                 template.range_cursor(range.clone())
-            }
-        });
-        let mut append = |output: &mut Vec<u8>| {
-            if let Some(cursor) = &mut bounded {
-                return append_text_step(py, budget, cursor, output, context.limit);
-            }
-            if FULL_TEMPLATE {
-                template.append_until_slot(&mut piece, output, context.limit)
-            } else {
-                template.append_range_until_slot(&range, &mut piece, output, context.limit)
-            }
-            .map_err(|error| errors::wire(py, error))
+            };
+            self.fill_slots::<TRACK_ROLE>(template, types, context, budget, target, |bytes| {
+                append_text_step(py, budget, &mut cursor, bytes, context.limit)
+            })?
         };
+        if let Some(splices) = walked.splices {
+            if FULL_TEMPLATE || (range.start == 0 && range.end == template.len()) {
+                *output = custom_escape::verify_splices(
+                    py,
+                    std::mem::take(output),
+                    Some(splices),
+                    context,
+                    budget,
+                )?;
+            } else {
+                verify_repeated_splices(py, template, range, output, splices, context, budget)?;
+            }
+        }
+        check(py, budget)?;
+        Ok(walked.role)
+    }
+
+    #[inline]
+    fn fill_slots<const TRACK_ROLE: bool>(
+        self,
+        template: &Template,
+        types: &ScalarTypes,
+        context: &Context,
+        budget: &dyn Checkpoint,
+        TextOutput {
+            bytes: output,
+            conversions,
+        }: TextOutput<'_>,
+        mut append: impl FnMut(&mut Vec<u8>) -> PyResult<Option<usize>>,
+    ) -> PyResult<Walked> {
+        let py = self.value.py();
         let width = self.width();
         self.validate_width(width, template.slots())?;
         let walked = self.walk::<TRACK_ROLE>(
@@ -950,21 +986,7 @@ impl<'r, 'py> Row<'r, 'py> {
                 "unconsumed binding position",
             ));
         }
-        if let Some(splices) = walked.splices {
-            if FULL_TEMPLATE || (range.start == 0 && range.end == template.len()) {
-                *output = custom_escape::verify_splices(
-                    py,
-                    std::mem::take(output),
-                    Some(splices),
-                    context,
-                    budget,
-                )?;
-            } else {
-                verify_repeated_splices(py, template, range, output, splices, context, budget)?;
-            }
-        }
-        check(py, budget)?;
-        Ok(walked.role)
+        Ok(walked)
     }
 
     /// Traverse each existing positional role exactly once. Binder framing and

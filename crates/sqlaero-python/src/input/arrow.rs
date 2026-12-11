@@ -425,13 +425,19 @@ fn current_python_error(py: Python<'_>) -> PyResult<()> {
     }
 }
 
+/// The package and its native library must both publish this exact class.
+struct ClassExport {
+    key: Py<PyString>,
+    class: Py<PyType>,
+}
+
 pub(super) struct ArrowTypes {
     module: Py<PyModule>,
     library: Py<PyModule>,
     array: Py<PyType>,
-    chunked: Py<PyType>,
-    batch: Py<PyType>,
-    table: Py<PyType>,
+    chunked: ClassExport,
+    batch: ClassExport,
+    table: ClassExport,
     cpu_key: Py<PyString>,
     rows_key: Py<PyString>,
     columns_key: Py<PyString>,
@@ -444,17 +450,20 @@ impl ArrowTypes {
         library: Bound<'_, PyModule>,
         bindings: &mut ProviderBindings,
     ) -> PyResult<Option<Self>> {
-        let mut class = |name| -> PyResult<Option<Py<PyType>>> {
-            bindings
-                .export(module, name)?
-                .map(|value| value.cast_into::<PyType>().map(Bound::unbind))
-                .transpose()
-                .map_err(Into::into)
+        let mut class = |name: &[u8]| -> PyResult<Option<ClassExport>> {
+            let key = super::provider_key(module.py(), name)?;
+            let Some(value) = bindings.item(&module.dict(), key.bind(module.py()))? else {
+                return Ok(None);
+            };
+            Ok(Some(ClassExport {
+                key,
+                class: value.cast_into::<PyType>()?.unbind(),
+            }))
         };
         let (Some(chunked), Some(batch), Some(table)) = (
-            class(c"ChunkedArray")?,
-            class(c"RecordBatch")?,
-            class(c"Table")?,
+            class(b"ChunkedArray")?,
+            class(b"RecordBatch")?,
+            class(b"Table")?,
         ) else {
             return Ok(None);
         };
@@ -471,31 +480,45 @@ impl ArrowTypes {
         }))
     }
 
-    fn canonical_array(&self, value: &Bound<'_, PyAny>) -> PyResult<bool> {
-        let py = value.py();
-        if !super::actual_instance(value, self.array.bind(py)) {
+    fn canonical_array(&self, dtype: &Bound<'_, PyType>) -> PyResult<bool> {
+        if !super::actual_type_is_subtype(dtype, self.array.bind(dtype.py())) {
             return Ok(false);
         }
-        self.library_class(&value.get_type())
+        // Concrete array types are open-ended. Qualify the actual name
+        // against the current library dictionary on every acquisition.
+        self.library_class(dtype, &dtype.name()?)
     }
 
-    fn library_class(&self, dtype: &Bound<'_, PyType>) -> PyResult<bool> {
-        let name = dtype.name()?;
+    fn library_class(
+        &self,
+        dtype: &Bound<'_, PyType>,
+        key: &Bound<'_, PyString>,
+    ) -> PyResult<bool> {
         Ok(self
             .library
             .bind(dtype.py())
             .dict()
-            .get_item(&name)?
+            .get_item(key)?
             .is_some_and(|canonical| dtype.is(&canonical)))
     }
 
-    fn canonical_vector(&self, value: &Bound<'_, PyAny>) -> PyResult<bool> {
-        let dtype = value.get_type();
-        if dtype.is(self.chunked.bind(value.py())) {
-            self.library_class(&dtype)
+    fn canonical_vector(&self, dtype: &Bound<'_, PyType>) -> PyResult<bool> {
+        let py = dtype.py();
+        if dtype.is(self.chunked.class.bind(py)) {
+            self.library_class(dtype, self.chunked.key.bind(py))
         } else {
-            self.canonical_array(value)
+            self.canonical_array(dtype)
         }
+    }
+
+    fn canonical_table(&self, dtype: &Bound<'_, PyType>) -> PyResult<bool> {
+        let py = dtype.py();
+        for export in [&self.table, &self.batch] {
+            if dtype.is(export.class.bind(py)) && self.library_class(dtype, export.key.bind(py))? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -519,7 +542,7 @@ pub(super) fn allocation_buffer<'py>(
     let Some(types) = provider.types(py, budget)? else {
         return Ok(None);
     };
-    if !types.canonical_array(owner)? || !is_cpu(owner)? {
+    if !types.canonical_array(&owner.get_type())? || !is_cpu(owner)? {
         return Ok(None);
     }
     let buffer_type =
@@ -575,11 +598,8 @@ pub(crate) fn prepare<'py>(
         return Ok(None);
     };
     let dtype = value.get_type();
-    let vector = types.canonical_vector(value)?;
-    if !vector
-        && (!(dtype.is(types.batch.bind(py)) || dtype.is(types.table.bind(py)))
-            || !types.library_class(&dtype)?)
-    {
+    let vector = types.canonical_vector(&dtype)?;
+    if !vector && !types.canonical_table(&dtype)? {
         return Ok(None);
     }
     if !value.getattr(types.cpu_key.bind(py))?.extract::<bool>()? {
@@ -616,7 +636,7 @@ pub(super) fn prepare_pandas_export<'py>(
 ) -> PyResult<Prepared<'py>> {
     let py = owner.py();
     let canonical = match provider.types(py, budget)? {
-        Some(types) => types.canonical_vector(exported)? && is_cpu(exported)?,
+        Some(types) => types.canonical_vector(&exported.get_type())? && is_cpu(exported)?,
         None => false,
     };
     if !canonical {
