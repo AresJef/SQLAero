@@ -6,6 +6,7 @@ use crate::types::OutputTypes;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDate, PyDateTime, PyDict, PyModule, PyString, PyTime, PyType};
 
+use std::ffi::CStr;
 use std::ops::Deref;
 use std::sync::OnceLock;
 
@@ -92,27 +93,22 @@ impl ArrowProvider {
             &self.keys,
             &self.provider,
             Some(budget),
-            |module, array| {
-                let library =
-                    if let Some(library) = module.dict().get_item(self.library_export.bind(py))? {
-                        Some(library.cast_into::<PyModule>()?)
-                    } else {
-                        // Reimport can reuse pyarrow.lib without rebinding it on
-                        // the new package module. Retain that already loaded child.
-                        loaded_module(&module_dict(py), self.library_name.bind(py))?
-                    };
-                let library = match library {
-                    Some(library) if !self.keys.initializing(&library)? => library,
-                    _ => {
-                        return Err(
-                            errors::builtin_message::<pyo3::exceptions::PyAttributeError>(
-                                py,
-                                "PyArrow has no ready pyarrow.lib module",
-                            ),
-                        );
-                    }
+            |module, array, bindings| {
+                let package_binding =
+                    bindings.item(&module.dict(), self.library_export.bind(py))?;
+                let import_binding = bindings.import(self.library_name.bind(py))?;
+                // Reimport can reuse pyarrow.lib without rebinding it on
+                // the new package module. Observe both bindings.
+                let Some(library) = package_binding
+                    .or(import_binding)
+                    .and_then(|library| library.cast_into::<PyModule>().ok())
+                else {
+                    return Ok(None);
                 };
-                arrow::ArrowTypes::new(module, array, library)
+                if !bindings.ready(&self.keys, &library)? {
+                    return Ok(None);
+                }
+                arrow::ArrowTypes::new(module, array, library, bindings)
             },
         )
     }
@@ -125,10 +121,13 @@ impl ScalarTypes {
         budget: Option<&dyn Checkpoint>,
     ) -> PyResult<Option<Bound<'py, PyType>>> {
         let py = value.py();
-        let current =
-            load_optional_provider(py, &self.module_keys, &self.enum_type, budget, |_, typ| {
-                Ok(typ.clone().unbind())
-            })?;
+        let current = load_optional_provider(
+            py,
+            &self.module_keys,
+            &self.enum_type,
+            budget,
+            |_, typ, _| Ok(Some(typ.clone().unbind())),
+        )?;
         if let Some(typ) = current
             && actual_instance(value, typ.bind(py))
         {
@@ -182,8 +181,8 @@ impl ScalarTypes {
     ) -> PyResult<Option<u128>> {
         let py = value.py();
         let current =
-            load_optional_provider(py, &self.module_keys, &self.uuid, budget, |_, typ| {
-                Ok(identifier::UuidType::new(typ.clone().unbind()))
+            load_optional_provider(py, &self.module_keys, &self.uuid, budget, |_, typ, _| {
+                Ok(Some(identifier::UuidType::new(typ.clone().unbind())))
             })?;
         if let Some(types) = &current
             && let Some(number) = types.read(value, budget)?
@@ -229,7 +228,7 @@ impl ScalarTypes {
                     spec: module_keys.spec.clone_ref(py),
                     initializing: module_keys.initializing.clone_ref(py),
                 },
-                provider: OptionalProvider::new(py, b"pyarrow", b"Array")?,
+                provider: OptionalProvider::dictionary_export(py, b"pyarrow", b"Array")?,
                 library_name: PyString::from_bytes(py, b"pyarrow.lib")?.unbind(),
                 library_export: PyString::from_bytes(py, b"lib")?.unbind(),
             },
@@ -273,7 +272,9 @@ impl ScalarTypes {
             &self.module_keys,
             &self.numpy,
             budget,
-            |module, array| numpy::NumpyTypes::new(module, array, &self.arrow, budget),
+            |module, array, bindings| {
+                numpy::NumpyTypes::new(module, array, &self.arrow, budget, bindings).map(Some)
+            },
         )
     }
 
@@ -290,7 +291,17 @@ impl ScalarTypes {
             &self.module_keys,
             &self.pandas,
             budget,
-            |module, series| pandas::PandasTypes::new(module, series, numpy.module(py)),
+            |module, series, bindings| {
+                let numpy = numpy.module(py);
+                if !bindings
+                    .import(self.numpy.name.bind(py))?
+                    .is_some_and(|current| current.is(numpy))
+                    || !bindings.ready(&self.module_keys, numpy)?
+                {
+                    return Ok(None);
+                }
+                pandas::PandasTypes::new(module, series, numpy, bindings).map(Some)
+            },
         )
     }
 
@@ -318,7 +329,7 @@ impl ScalarTypes {
             &self.module_keys,
             &self.polars,
             Some(budget),
-            polars::PolarsTypes::new,
+            |module, series, _| polars::PolarsTypes::new(module, series).map(Some),
         )
     }
 }
@@ -361,13 +372,121 @@ impl ModuleKeys {
 struct OptionalProvider<T> {
     name: Py<PyString>,
     export: Py<PyString>,
+    lazy_export: bool,
     entry: OnceLock<ProviderEntry<T>>,
 }
 
 struct ProviderEntry<T> {
     module: Py<PyModule>,
     export: Py<PyType>,
+    bindings: ProviderBindings,
     types: T,
+}
+
+/// Bindings consumed during preparation, including owners of nested exports.
+/// A warm check uses only owned dictionary lookups with retained string keys.
+#[derive(Default)]
+struct ProviderBindings {
+    entries: Vec<ProviderBinding>,
+    ready_modules: Vec<Py<PyModule>>,
+    used_lazy_attribute: bool,
+}
+
+struct ProviderBinding {
+    // None refers to the interpreter's current import dictionary. Keeping a
+    // strong reference to sys.modules would keep the extension alive through
+    // its own provider registry.
+    dict: Option<Py<PyDict>>,
+    key: Py<PyString>,
+    value: Option<Py<PyAny>>,
+}
+
+impl ProviderBindings {
+    fn item<'py>(
+        &mut self,
+        dict: &Bound<'py, PyDict>,
+        key: &Bound<'py, PyString>,
+    ) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let value = dict.get_item(key)?;
+        self.record(Some(dict.clone().unbind()), key, value.as_ref())?;
+        Ok(value)
+    }
+
+    fn import<'py>(&mut self, key: &Bound<'py, PyString>) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let value = module_dict(key.py()).get_item(key)?;
+        self.record(None, key, value.as_ref())?;
+        Ok(value)
+    }
+
+    fn record(
+        &mut self,
+        dict: Option<Py<PyDict>>,
+        key: &Bound<'_, PyString>,
+        value: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
+        self.entries
+            .try_reserve(1)
+            .map_err(|_| errors::memory_error(key.py()))?;
+        self.entries.push(ProviderBinding {
+            dict,
+            key: key.clone().unbind(),
+            value: value.map(|value| value.clone().unbind()),
+        });
+        Ok(())
+    }
+
+    fn export<'py>(
+        &mut self,
+        module: &Bound<'py, PyModule>,
+        name: &CStr,
+    ) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let key = PyString::from_bytes(module.py(), name.to_bytes())?;
+        self.item(&module.dict(), &key)
+    }
+
+    fn attribute<'py>(
+        &mut self,
+        module: &Bound<'py, PyModule>,
+        name: &CStr,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        if let Some(value) = self.export(module, name)? {
+            return Ok(value);
+        }
+        // Preserve the cold attribute protocol and its original error. A
+        // successful lazy result cannot be verified through the dictionary.
+        self.used_lazy_attribute = true;
+        errors::attribute(module.as_any(), name)
+    }
+
+    fn ready(&mut self, keys: &ModuleKeys, module: &Bound<'_, PyModule>) -> PyResult<bool> {
+        if keys.initializing(module)? {
+            return Ok(false);
+        }
+        self.ready_modules
+            .try_reserve(1)
+            .map_err(|_| errors::memory_error(module.py()))?;
+        self.ready_modules.push(module.clone().unbind());
+        Ok(true)
+    }
+
+    fn matches(&self, modules: &Bound<'_, PyDict>, keys: &ModuleKeys) -> PyResult<bool> {
+        let py = modules.py();
+        for entry in &self.entries {
+            let dictionary = entry.dict.as_ref().map_or(modules, |dict| dict.bind(py));
+            let actual = dictionary.get_item(entry.key.bind(py))?;
+            match (&entry.value, actual) {
+                (Some(expected), Some(actual)) if actual.is(expected.bind(py)) => {}
+                (None, None) => {}
+                _ => return Ok(false),
+            }
+        }
+        for module in &self.ready_modules {
+            if keys.initializing(module.bind(py))? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 
 pub(crate) enum ProviderTypes<'a, T> {
@@ -391,18 +510,33 @@ impl<T> OptionalProvider<T> {
         Ok(Self {
             name: PyString::from_bytes(py, name)?.unbind(),
             export: PyString::from_bytes(py, export)?.unbind(),
+            lazy_export: true,
             entry: OnceLock::new(),
         })
     }
 
-    fn cached(&self, module: &Bound<'_, PyModule>, export: &Bound<'_, PyAny>) -> Option<&T> {
-        self.entry
-            .get()
-            .filter(|entry| {
-                module.is(entry.module.bind(module.py()))
-                    && export.is(entry.export.bind(module.py()))
-            })
-            .map(|entry| &entry.types)
+    fn dictionary_export(py: Python<'_>, name: &[u8], export: &[u8]) -> PyResult<Self> {
+        let mut provider = Self::new(py, name, export)?;
+        provider.lazy_export = false;
+        Ok(provider)
+    }
+
+    fn cached(
+        &self,
+        module: &Bound<'_, PyModule>,
+        export: &Bound<'_, PyAny>,
+        modules: &Bound<'_, PyDict>,
+        keys: &ModuleKeys,
+    ) -> PyResult<Option<&ProviderEntry<T>>> {
+        let py = module.py();
+        if let Some(entry) = self.entry.get()
+            && module.is(entry.module.bind(py))
+            && export.is(entry.export.bind(py))
+            && entry.bindings.matches(modules, keys)?
+        {
+            return Ok(Some(entry));
+        }
+        Ok(None)
     }
 }
 
@@ -420,7 +554,11 @@ fn load_optional_provider<'a, T>(
     keys: &ModuleKeys,
     provider: &'a OptionalProvider<T>,
     budget: Option<&dyn Checkpoint>,
-    mut prepare: impl FnMut(&Bound<'_, PyModule>, &Bound<'_, PyType>) -> PyResult<T>,
+    mut prepare: impl FnMut(
+        &Bound<'_, PyModule>,
+        &Bound<'_, PyType>,
+        &mut ProviderBindings,
+    ) -> PyResult<Option<T>>,
 ) -> PyResult<Option<ProviderTypes<'a, T>>> {
     let modules = module_dict(py);
     let name = provider.name.bind(py);
@@ -437,10 +575,14 @@ fn load_optional_provider<'a, T>(
         let dictionary = module.dict();
         let binding = dictionary.get_item(export_name)?;
         if let Some(export) = &binding
-            && let Some(types) = provider.cached(&module, export)
+            && let Some(entry) = provider.cached(&module, export, &modules, keys)?
         {
-            return Ok(Some(ProviderTypes::Cached(types)));
+            return Ok(Some(ProviderTypes::Cached(&entry.types)));
         }
+        if binding.is_none() && !provider.lazy_export {
+            return Ok(None);
+        }
+        let mut bindings = ProviderBindings::default();
         let prepared = callback(py, budget, || {
             let export = match &binding {
                 Some(value) => Some(value.clone()),
@@ -450,13 +592,12 @@ fn load_optional_provider<'a, T>(
                 return Ok(None);
             };
             let export = export.cast_into::<PyType>()?;
-            let types = prepare(&module, &export)?;
-            Ok(Some((export, types)))
+            Ok(prepare(&module, &export, &mut bindings)?.map(|types| (export, types)))
         })?;
         let Some((export, types)) = prepared else {
             return Ok(None);
         };
-        let still_current = || -> PyResult<bool> {
+        let still_current = |bindings: &ProviderBindings| -> PyResult<bool> {
             let current = dictionary.get_item(export_name)?;
             Ok(current
                 .as_ref()
@@ -464,36 +605,46 @@ fn load_optional_provider<'a, T>(
                 && !keys.initializing(&module)?
                 && modules
                     .get_item(name)?
-                    .is_some_and(|current| current.is(&module)))
+                    .is_some_and(|current| current.is(&module))
+                && bindings.matches(&modules, keys)?)
         };
-        if !still_current()? {
+        if !still_current(&bindings)? {
             drop(types);
             checkpoint(py, budget)?;
             continue;
         }
-        let unretained = if binding.is_some() && provider.entry.get().is_none() {
-            let entry = ProviderEntry {
-                module: module.clone().unbind(),
-                export: export.clone().unbind(),
-                types,
+        let unretained =
+            if binding.is_some() && !bindings.used_lazy_attribute && provider.entry.get().is_none()
+            {
+                let entry = ProviderEntry {
+                    module: module.clone().unbind(),
+                    export: export.clone().unbind(),
+                    bindings,
+                    types,
+                };
+                provider
+                    .entry
+                    .set(entry)
+                    .err()
+                    .map(|loser| (loser.types, loser.bindings))
+            } else {
+                Some((types, bindings))
             };
-            provider.entry.set(entry).err().map(|loser| loser.types)
-        } else {
-            Some(types)
-        };
-        let result = if let Some(winner) = provider.cached(&module, export.as_any()) {
+        if let Some(winner) = provider.cached(&module, export.as_any(), &modules, keys)? {
             drop(unretained);
-            Some(ProviderTypes::Cached(winner))
+            // A drop or checkpoint may mutate imports, so check again.
+            checkpoint(py, budget)?;
+            if still_current(&winner.bindings)? {
+                return Ok(Some(ProviderTypes::Cached(&winner.types)));
+            }
+        } else if let Some((types, bindings)) = unretained {
+            let current = crate::py_util::boxed(py, types)?;
+            checkpoint(py, budget)?;
+            if still_current(&bindings)? {
+                return Ok(Some(ProviderTypes::Current(current)));
+            }
         } else {
-            unretained
-                .map(|types| crate::py_util::boxed(py, types).map(ProviderTypes::Current))
-                .transpose()?
-        };
-        // Publication is independent of Python mutation. Revalidate after
-        // loser cleanup and the checkpoint, and revalidate every warm use.
-        checkpoint(py, budget)?;
-        if still_current()? {
-            return Ok(result);
+            checkpoint(py, budget)?;
         }
     }
     Ok(None)

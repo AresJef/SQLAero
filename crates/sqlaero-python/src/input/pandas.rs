@@ -11,6 +11,8 @@ use pyo3::types::{PyDateTime, PyModule, PyType, PyTzInfoAccess};
 use sqlaero_transcode::temporal::{TimeKind, TimeUnit};
 use std::ffi::CStr;
 
+use super::ProviderBindings;
+
 mod source;
 
 /// Pandas temporal facts retain their original native unit and precision.
@@ -39,18 +41,22 @@ impl PandasTypes {
         module: &Bound<'_, PyModule>,
         series: &Bound<'_, PyType>,
         numpy: &Bound<'_, PyModule>,
+        bindings: &mut ProviderBindings,
     ) -> PyResult<Self> {
         let py = module.py();
-        let timestamp = exact_type(module, c"Timestamp")?;
-        let timedelta = exact_type(module, c"Timedelta")?;
+        let timestamp = exact_type(bindings, module, c"Timestamp")?;
+        let timedelta = exact_type(bindings, module, c"Timedelta")?;
         Ok(Self {
-            missing: errors::attribute(module.as_any(), c"NA")?.unbind(),
-            nat: errors::attribute(module.as_any(), c"NaT")?.unbind(),
+            missing: bindings.attribute(module, c"NA")?.unbind(),
+            nat: bindings.attribute(module, c"NaT")?.unbind(),
             timestamp_storage: GetSet::new(timestamp.bind(py), c"asm8", None)?,
             timedelta_storage: GetSet::new(timedelta.bind(py), c"asm8", None)?,
             timestamp,
             timedelta,
-            sources: Py::new(py, source::SourceTypes::new(module, series, numpy)?)?,
+            sources: Py::new(
+                py,
+                source::SourceTypes::new(module, series, numpy, bindings)?,
+            )?,
         })
     }
 
@@ -115,8 +121,13 @@ impl PandasTypes {
     }
 }
 
-fn exact_type(module: &Bound<'_, PyModule>, name: &CStr) -> PyResult<Py<PyType>> {
-    Ok(errors::attribute(module.as_any(), name)?
+fn exact_type(
+    bindings: &mut ProviderBindings,
+    module: &Bound<'_, PyModule>,
+    name: &CStr,
+) -> PyResult<Py<PyType>> {
+    Ok(bindings
+        .attribute(module, name)?
         .cast_into::<PyType>()?
         .unbind())
 }

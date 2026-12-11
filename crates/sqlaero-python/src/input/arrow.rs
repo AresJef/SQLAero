@@ -5,7 +5,7 @@ use std::ffi::{c_char, c_int, c_void};
 use std::ptr;
 
 use super::cell::{NativeError, ProviderSink, Schema};
-use super::{ArrowProvider, ScalarTypes};
+use super::{ArrowProvider, ProviderBindings, ScalarTypes};
 use arrow_array::ffi::FFI_ArrowArray;
 use arrow_array::{
     Array, BooleanArray, Date32Array, Date64Array, Decimal32Array, Decimal64Array, Decimal128Array,
@@ -439,20 +439,30 @@ impl ArrowTypes {
         module: &Bound<'_, PyModule>,
         array: &Bound<'_, PyType>,
         library: Bound<'_, PyModule>,
-    ) -> PyResult<Self> {
-        let class = |name| -> PyResult<Py<PyType>> {
-            Ok(errors::attribute(module.as_any(), name)?
-                .cast_into::<PyType>()?
-                .unbind())
+        bindings: &mut ProviderBindings,
+    ) -> PyResult<Option<Self>> {
+        let mut class = |name| -> PyResult<Option<Py<PyType>>> {
+            bindings
+                .export(module, name)?
+                .map(|value| value.cast_into::<PyType>().map(Bound::unbind))
+                .transpose()
+                .map_err(Into::into)
         };
-        Ok(Self {
+        let (Some(chunked), Some(batch), Some(table)) = (
+            class(c"ChunkedArray")?,
+            class(c"RecordBatch")?,
+            class(c"Table")?,
+        ) else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
             module: module.clone().unbind(),
             library: library.unbind(),
             array: array.clone().unbind(),
-            chunked: class(c"ChunkedArray")?,
-            batch: class(c"RecordBatch")?,
-            table: class(c"Table")?,
-        })
+            chunked,
+            batch,
+            table,
+        }))
     }
 
     fn canonical_array(&self, value: &Bound<'_, PyAny>) -> PyResult<bool> {

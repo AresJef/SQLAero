@@ -19,23 +19,90 @@ import weakref
 
 import pytest
 from _native_signal import NativeAlarm
+from test_shared_optional_provider_input import (
+    check_optional_provider_reload,
+    check_optional_provider_unready,
+    check_provider_import_pause,
+    check_provider_script,
+)
 
 from sqlaero import _sqlaero, json_dumps
 
 pa = pytest.importorskip("pyarrow")
 
 
+@pytest.mark.parametrize("state", ["none", "placeholder", "initializing"])
+def test_arrow_warm_catalog_ignores_unready_entries(state: str) -> None:
+    check_optional_provider_unready("pyarrow", state, warm=True)
+
+
+@pytest.mark.parametrize("change", ["reload", "reimport"])
+def test_arrow_catalog_follows_module_and_export(change: str) -> None:
+    check_optional_provider_reload("pyarrow", change)
+
+
+def test_arrow_probe_while_real_import_is_paused() -> None:
+    check_provider_import_pause("pyarrow")
+
+
+@pytest.mark.parametrize("export", ["ChunkedArray", "RecordBatch", "Table", "lib"])
+def test_arrow_catalog_refreshes_with_stable_array_export(export: str) -> None:
+    check_provider_script("""
+        import sys
+        from types import ModuleType
+        import pyarrow as pa
+        from sqlaero import _sqlaero, json_dumps
+
+        export = sys.argv[1]
+        base, original = pa.Array, vars(pa)[export]
+        value, document, literal = {
+            "ChunkedArray": (pa.chunked_array([[7]]), b"[7]", b"(7)"),
+            "RecordBatch": (pa.record_batch({"k": [7]}), b'[{"k":7}]', b"((7))"),
+            "Table": (pa.table({"k": [7]}), b'[{"k":7}]', b"((7))"),
+            "lib": (pa.array([7]), b"[7]", b"(7)"),
+        }[export]
+
+        def assert_accepted():
+            assert json_dumps(value) == document
+            assert _sqlaero._encode_value(value).to_bytes() == literal
+
+        def assert_rejected():
+            try:
+                json_dumps(value)
+            except TypeError as error:
+                assert "unsupported JSON input" in str(error)
+            else:
+                raise AssertionError("an obsolete Arrow export remained admissible")
+
+        replacement = ModuleType("pyarrow.lib") if export == "lib" else type(export, (), {})
+        setattr(pa, export, replacement)
+        assert_rejected()
+        setattr(pa, export, original)
+        assert pa.Array is base
+        assert_accepted()
+        setattr(pa, export, replacement)
+        assert_rejected()
+        setattr(pa, export, original)
+        assert_accepted()
+    """, export)
+
+
 def test_arrow_entry_types_follow_the_loaded_module_identity(monkeypatch: pytest.MonkeyPatch) -> None:
     array = pa.array([7])
     assert json_dumps(array) == b"[7]"
 
-    # Once prepared, an unrelated source has no need to read PyArrow's entry
-    # attributes again. Leave the provider identity in place for this probe.
-    with monkeypatch.context() as context:
-        for name in ("Array", "ChunkedArray", "RecordBatch", "Table"):
-            context.delattr(pa, name)
-        with pytest.raises(TypeError, match="unsupported JSON input"):
-            json_dumps(object())
+    # A missing binding makes the directory unavailable without invoking
+    # the module attribute protocol, even when the Array anchor is intact.
+    def unexpected_attribute(name: str) -> None:
+        raise AssertionError(f"unexpected Arrow attribute lookup: {name}")
+
+    for missing in (("Array", "ChunkedArray", "RecordBatch", "Table"), ("ChunkedArray",)):
+        with monkeypatch.context() as context:
+            for name in missing:
+                context.delattr(pa, name)
+            context.setattr(pa, "__getattr__", unexpected_attribute, raising=False)
+            with pytest.raises(TypeError, match="unsupported JSON input"):
+                json_dumps(object())
 
     replacement = ModuleType("pyarrow")
     for name in ("Array", "ChunkedArray", "RecordBatch", "Table"):

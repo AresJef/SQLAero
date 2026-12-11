@@ -7,7 +7,7 @@ use crate::input::cell::{ChunkWork, ProviderSink, Schema};
 use crate::input::sequence::NativeIntegers;
 use crate::input::source::{Child, PreparedSource, Selected, Shape};
 use crate::input::{
-    actual_instance, arrow,
+    ProviderBindings, actual_instance, arrow,
     numpy::{NumpyArrayApi, NumpySource, NumpyTypes, RowValue},
 };
 use pyo3::exceptions::{PyIndexError, PyOverflowError, PyTypeError, PyValueError};
@@ -70,6 +70,7 @@ impl SourceTypes {
         module: &Bound<'_, PyModule>,
         series: &Bound<'_, PyType>,
         numpy: &Bound<'_, PyModule>,
+        bindings: &mut ProviderBindings,
     ) -> PyResult<Self> {
         let py = module.py();
         let mut native_indices = Vec::new();
@@ -83,14 +84,16 @@ impl SourceTypes {
             c"TimedeltaIndex",
             c"CategoricalIndex",
         ] {
-            native_indices.push(super::exact_type(module, name)?);
+            native_indices.push(super::exact_type(bindings, module, name)?);
         }
-        let array_module = errors::attribute(module.as_any(), c"arrays")?;
+        let array_module = bindings
+            .attribute(module, c"arrays")?
+            .cast_into::<PyModule>()?;
         let mut arrays = Vec::new();
         arrays
             .try_reserve_exact(10)
             .map_err(|_| errors::memory_error(py))?;
-        arrays.push(super::exact_type(module, c"Categorical")?);
+        arrays.push(super::exact_type(bindings, module, c"Categorical")?);
         for name in [
             c"IntegerArray" as &CStr,
             c"FloatingArray",
@@ -102,11 +105,7 @@ impl SourceTypes {
             c"TimedeltaArray",
             c"NumpyExtensionArray",
         ] {
-            arrays.push(
-                errors::attribute(&array_module, name)?
-                    .cast_into::<PyType>()?
-                    .unbind(),
-            );
+            arrays.push(super::exact_type(bindings, &array_module, name)?);
         }
         let definitions: &[(&CStr, Family)] = &[
             (c"Int8Dtype", Family::Nullable),
@@ -129,7 +128,7 @@ impl SourceTypes {
             .try_reserve_exact(definitions.len())
             .map_err(|_| errors::memory_error(py))?;
         for &(name, family) in definitions {
-            dtypes.push((super::exact_type(module, name)?, family));
+            dtypes.push((super::exact_type(bindings, module, name)?, family));
         }
         let object_new = errors::attribute(py.get_type::<PyAny>().as_any(), c"__new__")?;
         let mut name_api = Vec::new();
@@ -137,7 +136,8 @@ impl SourceTypes {
             .try_reserve_exact(7)
             .map_err(|_| errors::memory_error(py))?;
         name_api.push(object_new.clone().unbind());
-        name_api.push(super::exact_type(module, c"MultiIndex")?.into_any());
+        let multi = super::exact_type(bindings, module, c"MultiIndex")?;
+        name_api.push(multi.clone_ref(py).into_any());
         for base in native_indices.iter().rev() {
             name_api.push(base.clone_ref(py).into_any());
         }
@@ -146,7 +146,7 @@ impl SourceTypes {
         let offset_api = crate::py_util::tuple_from_ready(
             py,
             [
-                super::exact_type(module, c"Timestamp")?
+                super::exact_type(bindings, module, c"Timestamp")?
                     .into_bound(py)
                     .into_any(),
                 errors::attribute(
@@ -178,15 +178,15 @@ impl SourceTypes {
         }
         Ok(Self {
             series: series.clone().unbind(),
-            index: super::exact_type(module, c"Index")?,
-            frame: super::exact_type(module, c"DataFrame")?,
-            range: super::exact_type(module, c"RangeIndex")?,
-            multi: super::exact_type(module, c"MultiIndex")?,
+            index: native_indices[0].clone_ref(py),
+            frame: super::exact_type(bindings, module, c"DataFrame")?,
+            range: native_indices[1].clone_ref(py),
+            multi,
             native_indices,
             arrays,
             dtypes,
-            string_dtype: super::exact_type(module, c"StringDtype")?,
-            numpy_dtype: super::exact_type(numpy, c"dtype")?,
+            string_dtype: super::exact_type(bindings, module, c"StringDtype")?,
+            numpy_dtype: super::exact_type(bindings, numpy, c"dtype")?,
             object_new: object_new.unbind(),
             native_arrays,
             name_api,
