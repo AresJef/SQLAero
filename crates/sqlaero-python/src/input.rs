@@ -1,10 +1,13 @@
 //! Exact Python scalar readers; no Python objects cross into the native core.
 
-use crate::control::{Checkpoint, callback, check, checkpoint};
+use crate::control::{Checkpoint, callback, checkpoint};
 use crate::errors;
 use crate::types::OutputTypes;
 use pyo3::prelude::*;
-use pyo3::types::{PyDate, PyDateTime, PyString, PyTime, PyType};
+use pyo3::types::{PyBool, PyDate, PyDateTime, PyDict, PyModule, PyString, PyTime, PyType};
+
+use std::ops::Deref;
+use std::sync::OnceLock;
 
 pub(crate) mod arrow;
 mod attribute;
@@ -58,29 +61,40 @@ pub(crate) struct ScalarTypes {
     struct_time_offset_name: Py<PyString>,
     pub(crate) sequences: sequence::Types,
     pub(crate) dicts: dict::DictTypes,
-    uuid: std::sync::OnceLock<identifier::UuidType>,
-    enum_type: std::sync::OnceLock<Py<PyType>>,
-    numpy: std::sync::OnceLock<numpy::NumpyTypes>,
+    module_keys: ModuleKeys,
+    uuid: OptionalProvider<identifier::UuidType>,
+    enum_type: OptionalProvider<Py<PyType>>,
+    numpy: OptionalProvider<numpy::NumpyTypes>,
     pandas: std::sync::OnceLock<pandas::PandasTypes>,
-    polars: std::sync::OnceLock<polars::PolarsTypes>,
+    polars: OptionalProvider<polars::PolarsTypes>,
     output_types: Py<OutputTypes>,
 }
 
 impl ScalarTypes {
     fn enum_type<'py>(
         &self,
-        py: Python<'py>,
+        value: &Bound<'py, PyAny>,
         budget: Option<&dyn Checkpoint>,
-    ) -> PyResult<Option<&Bound<'py, PyType>>> {
-        if self.enum_type.get().is_none() {
-            if !provider_loaded(py, b"enum")? {
-                return Ok(None);
-            }
-            let candidate = callback(py, budget, || transparent::prepare_type(py))?;
-            let _ = self.enum_type.set(candidate);
-            checkpoint(py, budget)?;
+    ) -> PyResult<Option<Bound<'py, PyType>>> {
+        let py = value.py();
+        let current =
+            load_optional_provider(py, &self.module_keys, &self.enum_type, budget, |_, typ| {
+                Ok(typ.clone().unbind())
+            })?;
+        if let Some(typ) = current
+            && actual_instance(value, typ.bind(py))
+        {
+            return Ok(Some(typ.bind(py).clone()));
         }
-        Ok(self.enum_type.get().map(|typ| typ.bind(py)))
+        // Existing members of the first qualified class retain that identity
+        // after reload. Check the actual instance before admitting it.
+        Ok(self
+            .enum_type
+            .entry
+            .get()
+            .map(|entry| entry.types.bind(py))
+            .filter(|typ| actual_instance(value, typ))
+            .cloned())
     }
 
     pub(crate) fn transparent<'py>(
@@ -119,20 +133,23 @@ impl ScalarTypes {
         budget: Option<&dyn Checkpoint>,
     ) -> PyResult<Option<u128>> {
         let py = value.py();
-        if self.uuid.get().is_none() {
-            if !provider_loaded(py, b"uuid")? {
-                return Ok(None);
-            }
-            let candidate = callback(py, budget, || identifier::UuidType::new(py))?;
-            let _ = self.uuid.set(candidate);
-            // A losing candidate is dropped after OnceLock has released its
-            // publish lock, before actual source facts are consumed.
-            checkpoint(py, budget)?;
+        let current =
+            load_optional_provider(py, &self.module_keys, &self.uuid, budget, |_, typ| {
+                Ok(identifier::UuidType::new(typ.clone().unbind()))
+            })?;
+        if let Some(types) = &current
+            && let Some(number) = types.read(value, budget)?
+        {
+            return Ok(Some(number));
         }
-        match self.uuid.get() {
-            Some(types) => types.read(value, budget),
-            None => Ok(None),
+        if let Some(entry) = self.uuid.entry.get()
+            && current
+                .as_deref()
+                .is_none_or(|types| !std::ptr::eq(types, &entry.types))
+        {
+            return entry.types.read(value, budget);
         }
+        Ok(None)
     }
     pub(crate) fn new(py: Python<'_>) -> PyResult<Self> {
         // PyO3's exact datetime type checks expect an initialized C API. Its
@@ -160,8 +177,9 @@ impl ScalarTypes {
             decimal: decimal_api,
             sequences: sequence::Types::new(py)?,
             dicts: dict::DictTypes::new(py)?,
-            uuid: std::sync::OnceLock::new(),
-            enum_type: std::sync::OnceLock::new(),
+            module_keys: ModuleKeys::new(py)?,
+            uuid: OptionalProvider::new(py, b"uuid", b"UUID")?,
+            enum_type: OptionalProvider::new(py, b"enum", b"Enum")?,
             utc: utc.unbind(),
             fixed_timezone: fixed_timezone.unbind(),
             fixed_timezone_offset: fixed_timezone_offset.unbind(),
@@ -173,9 +191,9 @@ impl ScalarTypes {
                 .cast_into::<PyType>()?
                 .unbind(),
             struct_time_offset_name,
-            numpy: std::sync::OnceLock::new(),
+            numpy: OptionalProvider::new(py, b"numpy", b"ndarray")?,
             pandas: std::sync::OnceLock::new(),
-            polars: std::sync::OnceLock::new(),
+            polars: OptionalProvider::new(py, b"polars", b"Series")?,
             output_types: Py::new(py, OutputTypes::new(decimal_type.unbind()))?,
         })
     }
@@ -187,17 +205,14 @@ impl ScalarTypes {
         &self,
         py: Python<'_>,
         budget: Option<&dyn Checkpoint>,
-    ) -> PyResult<Option<&numpy::NumpyTypes>> {
-        if let Some(types) = self.numpy.get() {
-            return Ok(Some(types));
-        }
-        if !provider_loaded(py, b"numpy")? {
-            return Ok(None);
-        }
-        let candidate = callback(py, budget, || numpy::NumpyTypes::new(py, budget))?;
-        let _ = self.numpy.set(candidate);
-        checkpoint(py, budget)?;
-        Ok(self.numpy.get())
+    ) -> PyResult<Option<ProviderTypes<'_, numpy::NumpyTypes>>> {
+        load_optional_provider(
+            py,
+            &self.module_keys,
+            &self.numpy,
+            budget,
+            |module, array| numpy::NumpyTypes::new(module, array, budget),
+        )
     }
 
     /// Discover Pandas only after the caller imported it, and publish a fully
@@ -225,26 +240,201 @@ impl ScalarTypes {
         &self,
         py: Python<'_>,
         budget: &dyn Checkpoint,
-    ) -> PyResult<Option<&polars::PolarsTypes>> {
-        if let Some(types) = self.polars.get() {
-            return Ok(Some(types));
+    ) -> PyResult<Option<ProviderTypes<'_, polars::PolarsTypes>>> {
+        if self.polars.entry.get().is_none() {
+            crate::control::check(py, budget)?;
         }
-        check(py, budget)?;
-        let Some(candidate) = callback(py, Some(budget), || polars::PolarsTypes::loaded(py))?
-        else {
+        load_optional_provider(
+            py,
+            &self.module_keys,
+            &self.polars,
+            Some(budget),
+            polars::PolarsTypes::new,
+        )
+    }
+}
+
+/// Read import readiness without invoking a module's lazy attribute hook.
+struct ModuleKeys {
+    spec: Py<PyString>,
+    initializing: Py<PyString>,
+}
+
+impl ModuleKeys {
+    fn new(py: Python<'_>) -> PyResult<Self> {
+        Ok(Self {
+            spec: PyString::from_bytes(py, b"__spec__")?.unbind(),
+            initializing: PyString::from_bytes(py, b"_initializing")?.unbind(),
+        })
+    }
+
+    fn initializing(&self, module: &Bound<'_, PyModule>) -> PyResult<bool> {
+        let py = module.py();
+        let Some(spec) = module.dict().get_item(self.spec.bind(py))? else {
+            return Ok(false);
+        };
+        if spec.is_none() {
+            return Ok(false);
+        }
+        match attribute::instance_item(&spec, self.initializing.bind(py)) {
+            Ok(flag) => Ok(flag.is_some_and(|flag| flag.is(PyBool::new(py, true)))),
+            // Synthetic modules can have a spec without instance storage.
+            Err(error) if error.is_instance_of::<pyo3::exceptions::PyAttributeError>(py) => {
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// The first complete catalog remains available for its original class.
+/// A successor catalog is owned only for the current operation.
+struct OptionalProvider<T> {
+    name: Py<PyString>,
+    export: Py<PyString>,
+    entry: OnceLock<ProviderEntry<T>>,
+}
+
+struct ProviderEntry<T> {
+    module: Py<PyModule>,
+    export: Py<PyType>,
+    types: T,
+}
+
+pub(crate) enum ProviderTypes<'a, T> {
+    Cached(&'a T),
+    Current(Box<T>),
+}
+
+impl<T> Deref for ProviderTypes<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        match self {
+            Self::Cached(types) => types,
+            Self::Current(types) => types,
+        }
+    }
+}
+
+impl<T> OptionalProvider<T> {
+    fn new(py: Python<'_>, name: &[u8], export: &[u8]) -> PyResult<Self> {
+        Ok(Self {
+            name: PyString::from_bytes(py, name)?.unbind(),
+            export: PyString::from_bytes(py, export)?.unbind(),
+            entry: OnceLock::new(),
+        })
+    }
+
+    fn cached(&self, module: &Bound<'_, PyModule>, export: &Bound<'_, PyAny>) -> Option<&T> {
+        self.entry
+            .get()
+            .filter(|entry| {
+                module.is(entry.module.bind(module.py()))
+                    && export.is(entry.export.bind(module.py()))
+            })
+            .map(|entry| &entry.types)
+    }
+}
+
+fn loaded_module<'py>(
+    modules: &Bound<'py, PyDict>,
+    name: &Bound<'py, PyString>,
+) -> PyResult<Option<Bound<'py, PyModule>>> {
+    Ok(modules
+        .get_item(name)?
+        .and_then(|value| value.cast_into::<PyModule>().ok()))
+}
+
+fn load_optional_provider<'a, T>(
+    py: Python<'_>,
+    keys: &ModuleKeys,
+    provider: &'a OptionalProvider<T>,
+    budget: Option<&dyn Checkpoint>,
+    mut prepare: impl FnMut(&Bound<'_, PyModule>, &Bound<'_, PyType>) -> PyResult<T>,
+) -> PyResult<Option<ProviderTypes<'a, T>>> {
+    let modules = module_dict(py);
+    let name = provider.name.bind(py);
+    let export_name = provider.export.bind(py);
+    // Retry one concurrent replacement. A repeatedly changing entry is
+    // unavailable to this operation and never becomes a negative cache.
+    for _ in 0..2 {
+        let Some(module) = loaded_module(&modules, name)? else {
             return Ok(None);
         };
-        let _ = self.polars.set(candidate);
-        checkpoint(py, Some(budget))?;
-        Ok(self.polars.get())
+        if keys.initializing(&module)? {
+            return Ok(None);
+        }
+        let dictionary = module.dict();
+        let binding = dictionary.get_item(export_name)?;
+        if let Some(export) = &binding
+            && let Some(types) = provider.cached(&module, export)
+        {
+            return Ok(Some(ProviderTypes::Cached(types)));
+        }
+        let (export, types) = callback(py, budget, || {
+            let export = match &binding {
+                Some(value) => value.clone(),
+                None => module.getattr(export_name)?,
+            }
+            .cast_into::<PyType>()?;
+            let types = prepare(&module, &export)?;
+            Ok((export, types))
+        })?;
+        let still_current = || -> PyResult<bool> {
+            let current = dictionary.get_item(export_name)?;
+            Ok(current
+                .as_ref()
+                .map_or(binding.is_none(), |current| current.is(&export))
+                && !keys.initializing(&module)?
+                && modules
+                    .get_item(name)?
+                    .is_some_and(|current| current.is(&module)))
+        };
+        if !still_current()? {
+            drop(types);
+            checkpoint(py, budget)?;
+            continue;
+        }
+        let unretained = if binding.is_some() && provider.entry.get().is_none() {
+            let entry = ProviderEntry {
+                module: module.clone().unbind(),
+                export: export.clone().unbind(),
+                types,
+            };
+            provider.entry.set(entry).err().map(|loser| loser.types)
+        } else {
+            Some(types)
+        };
+        let result = if let Some(winner) = provider.cached(&module, export.as_any()) {
+            drop(unretained);
+            Some(ProviderTypes::Cached(winner))
+        } else {
+            unretained
+                .map(|types| crate::py_util::boxed(py, types).map(ProviderTypes::Current))
+                .transpose()?
+        };
+        // Publication is independent of Python mutation. Revalidate after
+        // loser cleanup and the checkpoint, and revalidate every warm use.
+        checkpoint(py, budget)?;
+        if still_current()? {
+            return Ok(result);
+        }
+    }
+    Ok(None)
+}
+
+fn module_dict(py: Python<'_>) -> Bound<'_, PyDict> {
+    // SAFETY: an attached interpreter owns this permanent exact dictionary.
+    // Take an owned reference before performing owned dictionary lookups.
+    unsafe {
+        Bound::<PyAny>::from_borrowed_ptr(py, pyo3::ffi::PyImport_GetModuleDict())
+            .cast_into_unchecked::<PyDict>()
     }
 }
 
 fn provider_loaded(py: Python<'_>, name: &[u8]) -> PyResult<bool> {
-    // SAFETY: CPython owns sys.modules for this interpreter; acquire an owned
-    // reference while attached and use PyO3's owned dictionary lookup API.
-    let modules =
-        unsafe { Bound::<PyAny>::from_borrowed_ptr(py, pyo3::ffi::PyImport_GetModuleDict()) }
-            .cast_into::<pyo3::types::PyDict>()?;
-    Ok(modules.get_item(PyString::from_bytes(py, name)?)?.is_some())
+    Ok(module_dict(py)
+        .get_item(PyString::from_bytes(py, name)?)?
+        .is_some())
 }

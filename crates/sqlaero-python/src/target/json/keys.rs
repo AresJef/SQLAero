@@ -21,8 +21,8 @@ use std::hash::{BuildHasher, Hasher};
 struct Text(String);
 
 const INLINE_NAMES: usize = 4;
-type InlineNames<'py> = SmallVec<[EmittedKey<'py>; INLINE_NAMES]>;
-type EqualHash<'py> = SmallVec<[EmittedKey<'py>; 1]>;
+type InlineNames<T> = SmallVec<[T; INLINE_NAMES]>;
+type EqualHash<T> = SmallVec<[T; 1]>;
 
 /// Hold the normalized spelling already emitted, even if a callback removes its key.
 pub(super) enum EmittedKey<'py> {
@@ -59,18 +59,18 @@ impl<'py> EmittedKey<'py> {
 }
 
 /// Check only the names already emitted in this traversal.
-pub(super) enum Names<'py> {
+pub(super) enum Names<T> {
     Unique,
-    Inline(InlineNames<'py>),
-    Indexed(HashMap<u64, EqualHash<'py>>, RandomState),
+    Inline(InlineNames<T>),
+    Indexed(HashMap<u64, EqualHash<T>>, RandomState),
 }
 
-pub(super) enum Slot<'a, 'py> {
-    Inline(&'a mut InlineNames<'py>),
-    Indexed(Entry<'a, u64, EqualHash<'py>>),
+pub(super) enum Slot<'a, T> {
+    Inline(&'a mut InlineNames<T>),
+    Indexed(Entry<'a, u64, EqualHash<T>>),
 }
 
-impl<'py> Names<'py> {
+impl<T> Names<T> {
     #[inline]
     pub(super) fn new(length: usize) -> Self {
         if length <= 1 {
@@ -90,7 +90,7 @@ impl<'py> Names<'py> {
         py: Python<'_>,
         name: &str,
         budget: Option<&dyn Checkpoint>,
-    ) -> PyResult<Option<Slot<'_, 'py>>> {
+    ) -> PyResult<Option<Slot<'_, T>>> {
         match self {
             Self::Unique => Ok(None),
             Self::Inline(names) => Ok(Some(Slot::Inline(names))),
@@ -103,21 +103,16 @@ impl<'py> Names<'py> {
     }
 }
 
-impl<'py> Slot<'_, 'py> {
+impl<T> Slot<'_, T> {
     #[inline]
-    pub(super) fn contains(
-        &self,
-        py: Python<'_>,
-        key: &str,
-        budget: Option<&dyn Checkpoint>,
-    ) -> PyResult<bool> {
+    pub(super) fn contains(&self, matches: impl Fn(&T) -> PyResult<bool>) -> PyResult<bool> {
         let candidates = match self {
             Self::Inline(names) => names.as_slice(),
             Self::Indexed(Entry::Occupied(bucket)) => bucket.get().as_slice(),
             Self::Indexed(Entry::Vacant(_)) => return Ok(false),
         };
         for name in candidates {
-            if same(py, name.as_str()?, key, budget)? {
+            if matches(name)? {
                 return Ok(true);
             }
         }
@@ -125,7 +120,7 @@ impl<'py> Slot<'_, 'py> {
     }
 
     #[inline]
-    pub(super) fn keep(self, py: Python<'_>, key: EmittedKey<'py>) -> PyResult<()> {
+    pub(super) fn keep(self, py: Python<'_>, key: T) -> PyResult<()> {
         match self {
             Self::Inline(names) => {
                 names.try_reserve(1).map_err(|_| errors::memory_error(py))?;
@@ -237,7 +232,7 @@ pub(super) fn read(
     Ok(output.0)
 }
 
-pub(super) fn hash(
+fn hash(
     py: Python<'_>,
     name: &str,
     budget: Option<&dyn Checkpoint>,

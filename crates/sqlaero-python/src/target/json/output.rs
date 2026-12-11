@@ -148,22 +148,6 @@ impl<'a, S: Utf8Sink> Output<'a, S> {
         S::BUFFERED || self.stream.is_none()
     }
 
-    #[inline]
-    pub(super) fn buffered_signed(&mut self, value: i64) -> Result<(), Error> {
-        debug_assert!(self.is_buffered());
-        self.writer.signed(value)
-    }
-
-    #[inline]
-    pub(super) fn buffered_scalar(
-        &mut self,
-        value: ScalarRef<'_>,
-        options: &Options,
-    ) -> Result<(), Error> {
-        debug_assert!(self.is_buffered());
-        self.writer.write(value, options)
-    }
-
     pub(super) fn buffered_chunk(
         &mut self,
         chunk: ChunkRef<'_>,

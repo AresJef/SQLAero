@@ -1,6 +1,6 @@
 //! Canonical record schemas and native fields retain their original owners.
 
-use super::array::{fixed_kind, fixed_number};
+use super::array::fixed_kind;
 use super::mask::{Reader, State};
 use super::{Kind, NumpyArrayApi, NumpySource};
 use crate::control::Checkpoint;
@@ -127,7 +127,7 @@ impl<'py> Record<'py> {
         mask: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Option<Self>> {
         let py = value.py();
-        if mask.is_none() && crate::input::actual_instance(value, api.masked.bind(py)) {
+        if mask.is_none() && api.is_masked(value, budget)? {
             return Ok(None);
         }
         let dtype_get = if is_void {
@@ -164,7 +164,7 @@ impl<'py> Record<'py> {
             if scalar_mask {
                 Some(mask.clone())
             } else {
-                if !api.accepts(mask) {
+                if !api.accepts(mask) || api.is_masked(mask, budget)? {
                     return Err(errors::builtin_message::<PyTypeError>(
                         py,
                         "structured mask requires actual bool fields with matching data axes",
@@ -551,13 +551,13 @@ impl<'py> RecordSource<'py> {
                             &mut bytes[..width],
                             budget,
                         )?;
-                        let value = fixed_number(kind, bytes).ok_or_else(|| {
+                        let value = kind.fixed_number(&bytes).ok_or_else(|| {
                             errors::builtin_message::<PyTypeError>(
                                 py,
                                 "record field is outside the prepared number layout",
                             )
                         })?;
-                        return target.scalar(py, value);
+                        return target.scalar(py, value.fact());
                     }
                     Field::ShortText { offset, width } => {
                         return record.write_short_text((row, cell), offset, width, target, budget);

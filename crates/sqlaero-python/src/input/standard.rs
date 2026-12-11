@@ -43,15 +43,18 @@ fn integer<'a, 'py>(
     value: &'a Bound<'py, PyAny>,
     index: usize,
     budget: Option<&dyn Checkpoint>,
-) -> PyResult<Cow<'a, Bound<'py, PyAny>>> {
-    if value.is_instance_of::<PyInt>() {
-        return Ok(Cow::Borrowed(value));
+) -> PyResult<Cow<'a, Bound<'py, PyInt>>> {
+    if let Ok(integer) = value.cast::<PyInt>() {
+        return Ok(Cow::Borrowed(integer));
     }
     let py = value.py();
     crate::control::callback(py, budget, || {
         // SAFETY: attached and owned input; the approved integer protocol
         // returns a new exact integer or preserves its actual exception.
-        unsafe { Bound::from_owned_ptr_or_err(py, pyo3::ffi::PyNumber_Index(value.as_ptr())) }
+        unsafe {
+            Ok(Bound::<PyAny>::from_owned_ptr_or_err(py, pyo3::ffi::PyNumber_Index(value.as_ptr()))?
+                .cast_into_unchecked::<PyInt>())
+        }
     }).inspect_err(|error| {
         errors::note_format(py, error, format_args!(
             "while reading struct_time {} [{index}]; an integer or __index__ result is required",
@@ -61,11 +64,9 @@ fn integer<'a, 'py>(
     .map(Cow::Owned)
 }
 
-fn compact_integer(value: &Bound<'_, PyAny>) -> PyResult<(i64, i32)> {
+fn compact_integer(value: &Bound<'_, PyInt>) -> PyResult<(i64, i32)> {
     let mut overflow = 0;
-    // SAFETY: integer() obtained a real int from the immutable tuple slot or
-    // an owned __index__ result. The base-storage API does not call overrides.
-    let number = unsafe { pyo3::ffi::PyLong_AsLongLongAndOverflow(value.as_ptr(), &mut overflow) };
+    let number = super::integer::as_i64_with_overflow(value, &mut overflow);
     if number == -1
         && let Some(error) = PyErr::take(value.py())
     {
@@ -133,7 +134,7 @@ pub(crate) fn for_each_calendar_component(
         }
         let slot = if overflow > 0 {
             CalendarSlot::WidePositive {
-                value: converted.cast()?,
+                value: &converted,
                 overflow,
             }
         } else {

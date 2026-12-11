@@ -2,15 +2,12 @@
 
 use super::{Serialize, Utf8Sink, failure, output::OutputError, output_failure};
 use crate::control::Checkpoint;
-use crate::input::cell::{
-    ChunkWork, NativeError, ProviderSink, Schema, SignedSlice, TextReference,
-};
+use crate::input::cell::{ChunkWork, NativeError, ProviderSink, Schema, TextReference};
 use crate::input::source::{PreparedSource, Shape};
 use crate::{errors, input};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyString;
-use smallvec::SmallVec;
 use sqlaero_core::json::{DirectKey, Error};
 use sqlaero_transcode::diagnostic::{Coordinate, Path};
 use sqlaero_transcode::value::{ChunkRef, Consumer, ScalarRef};
@@ -65,37 +62,6 @@ impl<'a, 'b, 'c, S: Utf8Sink> Cell<'a, 'b, 'c, S> {
                 .write_dict_text(dict, index, text, &self.state.options);
         }
         self.state.writer.write(value, &self.state.options)
-    }
-    fn write_signed_slice<const BUFFERED: bool>(
-        &mut self,
-        py: Python<'_>,
-        slice: &SignedSlice<'_>,
-    ) -> PyResult<()> {
-        for row in 0..slice.len() {
-            let result = self.checkpoint(py, 1).and_then(|()| match slice.get(row) {
-                Some(Some(value)) if BUFFERED => self
-                    .state
-                    .writer
-                    .buffered_signed(value)
-                    .map_err(|error| output_failure::<S>(py, error)),
-                Some(None) if BUFFERED => self
-                    .state
-                    .writer
-                    .buffered_scalar(ScalarRef::Null, &self.state.options)
-                    .map_err(|error| output_failure::<S>(py, error)),
-                Some(Some(value)) => self.signed(py, value),
-                Some(None) => self.scalar(py, ScalarRef::Null),
-                None => Err(errors::internal_state(
-                    py,
-                    "signed slice position exceeds its window",
-                )),
-            });
-            if let Err(error) = result {
-                self.locate_index(py, &error, row);
-                return Err(error);
-            }
-        }
-        Ok(())
     }
 }
 
@@ -204,22 +170,6 @@ impl<S: Utf8Sink> ProviderSink for Cell<'_, '_, '_, S> {
         })
     }
 
-    fn signed_slice(&mut self, py: Python<'_>, slice: &SignedSlice<'_>) -> PyResult<bool> {
-        self.state
-            .writer
-            .array_start()
-            .map_err(|error| output_failure::<S>(py, error))?;
-        if self.state.writer.is_buffered() {
-            self.write_signed_slice::<true>(py, slice)?;
-        } else {
-            self.write_signed_slice::<false>(py, slice)?;
-        }
-        self.state
-            .writer
-            .array_end()
-            .map_err(|error| output_failure::<S>(py, error))?;
-        Ok(true)
-    }
     fn needs_field_names(&self) -> bool {
         true
     }
@@ -463,16 +413,33 @@ impl<S: Utf8Sink> Serialize<'_, S> {
         Ok(())
     }
 
+    pub(super) fn range_chunk(
+        &mut self,
+        py: Python<'_>,
+        integers: input::sequence::NativeIntegers,
+        path: &Path<'_>,
+    ) -> PyResult<()> {
+        let range = integers.chunk_range(0, integers.length).ok_or_else(|| {
+            errors::internal_state(py, "native range does not cover its declared length")
+        })?;
+        // Each integer fits in 20 ASCII bytes. The shared chunk writer checks
+        // nodes at most 256 items apart, also bounding bytes between checks.
+        Cell::new(self, path).write_chunk(
+            py,
+            0,
+            ChunkRef::Range(range),
+            ChunkWork::Uniform(std::num::NonZeroUsize::MIN),
+        )
+    }
+
     fn source_keys(
         &mut self,
         source: &mut dyn PreparedSource<'_>,
         fields: usize,
         path: &Path<'_>,
     ) -> PyResult<Vec<SourceKey>> {
-        use std::collections::{HashMap, hash_map::RandomState};
         let py = source.owner().py();
-        let seed = RandomState::new();
-        let mut positions: HashMap<u64, SmallVec<[usize; 1]>> = HashMap::new();
+        let mut seen = super::keys::Names::<usize>::new(fields);
         let mut names: Vec<SourceKey> = Vec::new();
         names
             .try_reserve_exact(fields)
@@ -483,15 +450,10 @@ impl<S: Utf8Sink> Serialize<'_, S> {
                 errors::builtin_message::<PyValueError>(py, "native field name is missing")
             })?;
             let key = super::keys::read(&name, self.types, self.budget)?;
-            let hash = super::keys::hash(py, &key, self.budget, &seed)?;
-            positions
-                .try_reserve(1)
-                .map_err(|_| errors::memory_error(py))?;
-            // The first index for a hash needs no separate allocation. Full
-            // key bytes still decide equality, including when hashes collide.
-            let previous = positions.entry(hash).or_default();
-            for &index in previous.iter() {
-                if super::keys::same(py, names[index].name(), &key, self.budget)? {
+            if let Some(slot) = seen.slot(py, &key, self.budget)? {
+                if slot.contains(|index| {
+                    super::keys::same(py, names[*index].name(), &key, self.budget)
+                })? {
                     return Err(errors::builtin_format::<PyValueError>(
                         py,
                         format_args!(
@@ -499,11 +461,8 @@ impl<S: Utf8Sink> Serialize<'_, S> {
                         ),
                     ));
                 }
+                slot.keep(py, column)?;
             }
-            previous
-                .try_reserve(1)
-                .map_err(|_| errors::memory_error(py))?;
-            previous.push(column);
             let name = match DirectKey::from_name(key) {
                 Ok(key) => SourceKey::Direct(key),
                 Err(name) => SourceKey::Fragmented(name),
@@ -550,17 +509,7 @@ impl<S: Utf8Sink> Serialize<'_, S> {
                         .map_err(|error| output_failure::<S>(py, error))?;
                 }
                 SourceKey::Fragmented(_) => {
-                    self.writer
-                        .key_start(name.len())
-                        .map_err(|error| output_failure::<S>(py, error))?;
-                    input::unicode::native_fragments(py, name, self.budget, |_, text| {
-                        self.writer
-                            .text_fragment(text, &self.options)
-                            .map_err(|error| output_failure::<S>(py, error))
-                    })?;
-                    self.writer
-                        .text_end(&self.options)
-                        .map_err(|error| output_failure::<S>(py, error))?;
+                    self.write_key_fragments(py, name)?;
                 }
             }
             let child = path.child(Coordinate::Field {

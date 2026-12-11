@@ -1,21 +1,17 @@
 //! One CALL's attached input preparation and owned native target requests.
 
-use super::super::command;
-use super::super::{
-    cell::{CellWriter, FragmentRole},
-    sink::{self, ParameterSink},
-};
-use super::{PlanMode, PreparedKey, PreparedTemplate, Request, Rows, ScalarTypes};
+use super::super::{command, sink};
+use super::rows::Positions;
+use super::{PlanMode, PreparedKey, PreparedTemplate, Request, Rows, prepared_count};
 use crate::control::Checkpoint;
 use crate::errors;
+use crate::input::ScalarTypes;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyString, PyTuple};
-use sqlaero_core::bind::value::{CalendarComponents, ValueError};
 use sqlaero_core::bind::{Context, scalar, writer};
 use sqlaero_core::error::ClientErrorCode;
 use sqlaero_core::protocol::prepared::Parameters;
-use sqlaero_transcode::value::{Consumer, ScalarRef};
 use std::{cell::Cell, sync::Arc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,7 +90,17 @@ impl NativeCall {
             .transpose()?
             .flatten();
         let width = row.as_ref().map_or(0, |row| row.width());
-        let directions = modes(py, parameter_modes, width, budget)?;
+        let oversized = mode == PlanMode::PreparedNative && width > usize::from(u16::MAX);
+        let directions = modes(py, parameter_modes, width, oversized, budget)?;
+        let positions = Positions {
+            width,
+            template: None,
+        };
+        let parameters = if mode == PlanMode::PreparedNative {
+            Some(prepared_count(py, width)?)
+        } else {
+            None
+        };
         let mut output_positions = Vec::new();
         for (position, direction) in directions.iter().enumerate() {
             if position.is_multiple_of(4096) {
@@ -108,21 +114,28 @@ impl NativeCall {
             }
         }
         let source_rows = 0..usize::from(args.is_some());
-        if mode == PlanMode::PreparedNative {
-            let parameters = super::prepared_count(py, width)?;
+        if let Some(parameters) = parameters {
             let mut sink = Parameters::new(0, parameters, context.limit)
                 .map_err(|error| sink::failure(py, error))?;
             if let Some(row) = row {
-                row.write_parameters_checked(types, context, budget, &mut sink, None, |index| {
-                    let direction = directions.get(index).ok_or_else(|| {
-                        errors::client(
-                            py,
-                            ClientErrorCode::ParameterCount,
-                            "CALL parameter row changed width during preparation",
-                        )
-                    })?;
-                    Ok(*direction == Direction::Out)
-                })?;
+                crate::control::check(py, budget)?;
+                row.write_parameters_checked(
+                    types,
+                    context,
+                    budget,
+                    &mut sink,
+                    positions,
+                    |index| {
+                        let direction = directions.get(index).ok_or_else(|| {
+                            errors::client(
+                                py,
+                                ClientErrorCode::ParameterCount,
+                                "CALL parameter row changed width during preparation",
+                            )
+                        })?;
+                        Ok(*direction == Direction::Out)
+                    },
+                )?;
             }
             let bytes = sink.finish().map_err(|error| sink::failure(py, error))?;
             let mut request = Vec::new();
@@ -175,7 +188,7 @@ impl NativeCall {
                 },
                 budget,
                 &mut values,
-                None,
+                positions,
                 None,
                 |index, output| {
                     start.set(output.len());
@@ -316,13 +329,19 @@ fn modes(
     py: Python<'_>,
     value: Option<&Bound<'_, PyAny>>,
     width: usize,
+    oversized: bool,
     budget: &dyn Checkpoint,
 ) -> PyResult<Vec<Direction>> {
     let mut modes = Vec::new();
-    modes
-        .try_reserve_exact(width)
-        .map_err(|_| errors::memory_error(py))?;
+    if !oversized {
+        modes
+            .try_reserve_exact(width)
+            .map_err(|_| errors::memory_error(py))?;
+    }
     let Some(value) = value.filter(|value| !value.is_none()) else {
+        if oversized {
+            return Ok(modes);
+        }
         for index in 0..width {
             if index.is_multiple_of(4096) {
                 crate::control::check(py, budget)?;
@@ -372,22 +391,13 @@ fn modes(
                 format_args!("parameter_modes[{index}] must be IN, OUT, or INOUT"),
             ));
         };
-        modes.push(direction);
+        // Preserve explicit direction errors even for a row that cannot fit
+        // the prepared protocol, without allocating its direction table.
+        if !oversized {
+            modes.push(direction);
+        }
     }
     Ok(modes)
-}
-fn placeholder_error(py: Python<'_>, index: usize) -> PyErr {
-    errors::builtin_format::<PyValueError>(
-        py,
-        format_args!("args[{index}] is OUT and must be None (the literal Python placeholder)"),
-    )
-}
-
-pub(super) fn require_none(value: &Bound<'_, PyAny>, index: usize) -> PyResult<()> {
-    if !value.is_none() {
-        return Err(placeholder_error(value.py(), index));
-    }
-    Ok(())
 }
 fn validate_prefix(py: Python<'_>, prefix: &str, count: usize) -> PyResult<()> {
     let digits = count
@@ -439,163 +449,68 @@ fn append_chunks(
     Ok(())
 }
 
-/// Check the source of one OUT cell during the provider's existing read.
-/// Only a literal Python None qualifies. The ordinary visitor stays neutral.
-pub(super) struct LiteralNoneWriter<'a> {
-    visitor: &'a mut dyn CellWriter,
-    index: usize,
-    observed: bool,
-}
-impl<'a> LiteralNoneWriter<'a> {
-    pub(super) fn new(visitor: &'a mut dyn CellWriter, index: usize) -> Self {
-        Self {
-            visitor,
-            index,
-            observed: false,
-        }
-    }
-
-    fn observe(&mut self, value: &Bound<'_, PyAny>) -> PyResult<()> {
-        require_none(value, self.index)?;
-        self.observed = true;
-        Ok(())
-    }
-
-    pub(super) fn validate(&self, py: Python<'_>) -> PyResult<()> {
-        if !self.observed {
-            return Err(placeholder_error(py, self.index));
-        }
-        Ok(())
-    }
-}
-
-impl CellWriter for LiteralNoneWriter<'_> {
-    fn source(
-        &mut self,
-        source: &mut dyn crate::input::source::PreparedSource<'_>,
-        _output: &mut Vec<u8>,
-    ) -> PyResult<FragmentRole> {
-        Err(placeholder_error(source.owner().py(), self.index))
-    }
-
-    fn python(
-        &mut self,
-        value: &Bound<'_, PyAny>,
-        output: &mut Vec<u8>,
-        child: Option<usize>,
-    ) -> PyResult<()> {
-        self.observe(value)?;
-        self.visitor.python(value, output, child)
-    }
-
-    fn python_role(
-        &mut self,
-        value: &Bound<'_, PyAny>,
-        output: &mut Vec<u8>,
-        child: Option<usize>,
-    ) -> PyResult<FragmentRole> {
-        self.observe(value)?;
-        self.visitor.python_role(value, output, child)
-    }
-
-    fn native_python(
-        &mut self,
-        value: &Bound<'_, PyAny>,
-        sink: &mut dyn ParameterSink,
-        child: Option<usize>,
-    ) -> PyResult<()> {
-        self.observe(value)?;
-        self.visitor.native_python(value, sink, child)
-    }
-
-    fn enter_native(&mut self, py: Python<'_>) -> PyResult<()> {
-        // A nested native container cannot itself be the None placeholder,
-        // even if one of its children later visits a Python None.
-        Err(placeholder_error(py, self.index))
-    }
-
-    fn leave_native(&mut self) {
-        self.visitor.leave_native();
-    }
-
-    fn push_index(&mut self, py: Python<'_>, index: usize) -> PyResult<()> {
-        self.visitor.push_index(py, index)
-    }
-
-    fn pop_index(&mut self) {
-        self.visitor.pop_index();
-    }
-
-    fn checkpoint(&mut self, py: Python<'_>, work: usize) -> PyResult<()> {
-        self.visitor.checkpoint(py, work)
-    }
-}
-
-/// Text CALL substitutes its own NULL after the source check. Consume the
-/// existing cell read without formatting or treating an adapted NULL as proof.
-pub(super) struct DiscardValue;
-impl ParameterSink for DiscardValue {
-    fn write_calendar_components(
-        &mut self,
-        _: CalendarComponents<'_>,
-        _: &Context,
-    ) -> Result<(), ValueError> {
-        Ok(())
-    }
-}
-
-impl Consumer for DiscardValue {
-    type Context = Context;
-    type Error = ValueError;
-    fn write(&mut self, _: ScalarRef<'_>, _: &Context) -> Result<(), ValueError> {
-        Ok(())
-    }
-    fn integer_start(
-        &mut self,
-        _: bool,
-        _: Option<usize>,
-        _: &Self::Context,
-    ) -> Result<(), Self::Error> {
-        Ok(())
-    }
-    fn integer_fragment(&mut self, _: &str, _: &Self::Context) -> Result<(), Self::Error> {
-        Ok(())
-    }
-    fn integer_end(&mut self, _: &Self::Context) -> Result<(), Self::Error> {
-        Ok(())
-    }
-    fn decimal_start(
-        &mut self,
-        _: sqlaero_transcode::decimal::Header,
-        _: &Context,
-    ) -> Result<Option<sqlaero_transcode::decimal::Layout>, ValueError> {
-        Ok(None)
-    }
-    fn decimal_fragment(&mut self, _: &str, _: &Context) -> Result<(), ValueError> {
-        Ok(())
-    }
-    fn decimal_end(&mut self, _: &Context) -> Result<(), ValueError> {
-        Ok(())
-    }
-    fn text_start(&mut self, _: Option<usize>, _: &Context) -> Result<(), ValueError> {
-        Ok(())
-    }
-    fn text_fragment(&mut self, _: &str, _: &Context) -> Result<(), ValueError> {
-        Ok(())
-    }
-    fn text_end(&mut self, _: &Context) -> Result<(), ValueError> {
-        Ok(())
-    }
-    fn bytes_start(&mut self, _: usize, _: &Context) -> Result<(), ValueError> {
-        Ok(())
-    }
-    fn bytes_fragment(&mut self, _: &[u8], _: &Context) -> Result<(), ValueError> {
-        Ok(())
-    }
-    fn bytes_end(&mut self, _: &Context) -> Result<(), ValueError> {
-        Ok(())
-    }
-}
 #[cfg(test)]
 #[path = "call_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn oversized_prepared_call_validates_modes_without_storing_directions() {
+    use crate::control::Control;
+    use sqlaero_core::charset::{codec::Codec, resolve};
+
+    Python::initialize();
+    Python::attach(|py| {
+        let budget = Control::unlimited();
+        let width = 65_536;
+        let declared = py.eval(c"('IN',) * 65536", None, None).unwrap();
+        for value in [None, Some(&declared)] {
+            assert_eq!(
+                modes(py, value, width, true, &budget).unwrap().capacity(),
+                0
+            );
+        }
+        let proc_name = PyString::new(py, "example");
+        let args = py.eval(c"range(65536)", None, None).unwrap();
+        let types = ScalarTypes::new(py).unwrap();
+        let context = Context {
+            codec: Codec::new(resolve(None, None).unwrap().charset),
+            no_backslash_escapes: false,
+            ansi_quotes: false,
+            utc_confirmed: true,
+            limit: 4096,
+        };
+        let prepare = |declaration: Option<&Bound<'_, PyAny>>| {
+            NativeCall::new(
+                &proc_name,
+                Some(&args),
+                None,
+                declaration,
+                SLOT_NAMESPACE,
+                PlanMode::PreparedNative,
+                &types,
+                &context,
+                false,
+                &budget,
+            )
+            .err()
+            .unwrap()
+        };
+        for value in [None, Some(&declared)] {
+            let error = prepare(value);
+            assert!(error.to_string().contains("65542"), "{error}");
+        }
+        for (expression, expected) in [
+            (c"range(65536)", "must be an exact list or tuple"),
+            (c"('IN',)", "must contain exactly 65536 directions"),
+            (
+                c"('IN',) * 65535 + ('WRONG',)",
+                "parameter_modes[65535] must be IN",
+            ),
+        ] {
+            let declaration = py.eval(expression, None, None).unwrap();
+            let error = prepare(Some(&declaration));
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+    });
+}

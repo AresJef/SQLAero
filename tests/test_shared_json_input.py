@@ -763,3 +763,72 @@ def test_streaming_json_strict_float_keeps_root_diagnostic() -> None:
     with pytest.raises(ValueError, match="nonfinite") as caught:
         sql.encode(JSON(math.inf, allow_nan=False))
     assert "while serializing JSON at data" in caught.value.__notes__
+
+
+@pytest.mark.parametrize("values", [
+    range(7, 1_000, 3),
+    range(400, -400, -3),
+    range(-(2**63), -(2**63) + 300),
+    range(2**63 - 1, 2**63 - 301, -1),
+    range(2**63 - 16, 2**63 + 40),
+    range(2**64, 2**64 + 1),
+    range(0),
+    range(7, 8, 2**70),
+])
+def test_range_keeps_exact_order_and_integer_boundaries(values: range) -> None:
+    expected = json.dumps([list(values)], separators=(",", ":")).encode()
+    assert json_dumps([values]) == expected
+    assert _sqlaero._encode_native_scalar(JSON([values])) == b"'" + expected + b"'"
+
+
+def test_range_reports_signal_at_a_native_element() -> None:
+    from types import FrameType
+
+    from _native_signal import NativeAlarm, native_call_offsets
+
+    value = range(10_000_000, -10_000_000, -1)
+    original = RuntimeError("original range signal")
+
+    def serialize() -> bytes:
+        return json_dumps(value)
+
+    offsets = native_call_offsets(serialize.__code__)
+    deliveries = 0
+
+    def interrupt(number: int, frame: FrameType | None) -> None:
+        nonlocal deliveries
+        if frame is None or frame.f_code is not serialize.__code__ or frame.f_lasti not in offsets:
+            return
+        deliveries += 1
+        if deliveries == 3:
+            alarm.cancel()
+            raise original
+
+    alarm = NativeAlarm(interrupt)
+    try:
+        alarm.start(0.001, 0.001, wait_ready=True)
+        with pytest.raises(RuntimeError) as caught:
+            serialize()
+        assert caught.value is original
+        assert "while serializing JSON at data[" in "\n".join(getattr(caught.value, "__notes__", []))
+    finally:
+        alarm.close()
+
+
+def test_namedtuple_and_struct_time_emit_names_in_field_order() -> None:
+    from time import struct_time
+    from typing import NamedTuple
+
+    class Record(NamedTuple):
+        short: int
+        café: None
+
+    record = Record(7, None)
+    expected = '{"short":7,"café":null}'.encode()
+    assert json_dumps(record) == expected
+    assert _sqlaero._encode_native_scalar(JSON(record)) == b"'" + expected.replace(b'"', rb'\"') + b"'"
+    calendar = struct_time((2024, 2, 29, 1, 2, 3, 3, 60, 0, "UTC", 0))
+    assert json_dumps(calendar) == (
+        b'{"tm_year":2024,"tm_mon":2,"tm_mday":29,"tm_hour":1,"tm_min":2,'
+        b'"tm_sec":3,"tm_wday":3,"tm_yday":60,"tm_isdst":0,"tm_zone":"UTC","tm_gmtoff":0}'
+    )

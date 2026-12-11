@@ -4,7 +4,6 @@ use super::ScalarTypes;
 use crate::control::{Checkpoint, callback};
 use crate::errors;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyType};
 use std::collections::HashSet;
 
 /// One value position with retained transparent owners, not a parameter row.
@@ -91,12 +90,9 @@ pub(super) fn read<'py>(
     budget: Option<&dyn Checkpoint>,
 ) -> PyResult<Option<Value<'py>>> {
     let py = root.py();
-    let Some(base) = types.enum_type(py, budget)? else {
+    let Some(base) = types.enum_type(root, budget)? else {
         return Ok(None);
     };
-    if !super::actual_instance(root, base) {
-        return Ok(None);
-    }
     let mut value = Value {
         owners: Vec::new(),
         identities: HashSet::new(),
@@ -107,7 +103,7 @@ pub(super) fn read<'py>(
         // Integer/text/float mixins obey the already approved actual base
         // storage priority, even if their member metadata was replaced.
         if super::primitive::read(&value.payload)?.is_some()
-            || !super::actual_instance(&value.payload, base)
+            || !super::actual_instance(&value.payload, &base)
         {
             break;
         }
@@ -128,21 +124,7 @@ pub(super) fn read<'py>(
             .try_reserve(1)
             .map_err(|_| errors::memory_error(py))?;
         let next = callback(py, budget, || {
-            // SAFETY: the public generic-dictionary getter reads actual base
-            // storage, bypassing __getattribute__ and replacement .value.
-            // Its new owned dictionary reference survives the owned lookup;
-            // public APIs supply the free-threaded dictionary protection.
-            let dictionary = unsafe {
-                Bound::<PyAny>::from_owned_ptr_or_err(
-                    py,
-                    pyo3::ffi::PyObject_GenericGetDict(
-                        value.payload.as_ptr(),
-                        std::ptr::null_mut(),
-                    ),
-                )
-            }?
-            .cast_into::<PyDict>()?;
-            dictionary.get_item("_value_")?.ok_or_else(|| {
+            super::attribute::instance_item(&value.payload, "_value_")?.ok_or_else(|| {
                 errors::builtin_message::<pyo3::exceptions::PyTypeError>(
                     py,
                     "Enum's actual member dictionary has no _value_ storage",
@@ -154,12 +136,4 @@ pub(super) fn read<'py>(
             .push(std::mem::replace(&mut value.payload, next));
     }
     Ok(Some(value))
-}
-
-pub(super) fn prepare_type(py: Python<'_>) -> PyResult<Py<PyType>> {
-    Ok(
-        errors::attribute(errors::module(py, c"enum")?.as_any(), c"Enum")?
-            .cast_into::<PyType>()?
-            .unbind(),
-    )
 }

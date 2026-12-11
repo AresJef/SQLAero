@@ -136,3 +136,20 @@ def test_prepared_list_dictionary_children_keep_resolution_and_field_names(compo
         assert json_dumps(source) == b"[[7,null],[8,7]]"
         assert _sqlaero._escape_projection(source) == ("(7,NULL)", "(8,7)")
         assert _sqlaero._escape_projection(source, many=True) == [("7", "NULL"), ("8", "7")]
+
+
+@pytest.mark.parametrize("nullable", [False, True])
+def test_selected_arrow_int64_chunk_preserves_offsets_and_null_bits(nullable: bool) -> None:
+    expected = [-(2**63), None if nullable else -7, 0, 2**63 - 1] * 80
+    # Both the child buffer and the selected parent row begin at nonzero offsets.
+    child = pa.array([99, 11, 22, 33, *expected, 44], type=pa.int64()).slice(1)
+    width = len(expected)
+    offsets = pa.array([0, 3, 3 + width, 4 + width], type=pa.int32())
+    source = pa.ListArray.from_arrays(offsets, child).slice(1, 1)
+
+    assert json_dumps(source) == json.dumps([expected], separators=(",", ":")).encode()
+    sql_values = ",".join("NULL" if value is None else str(value) for value in expected)
+    assert _sqlaero._bind_sql("SELECT %s", source) == [f"\x03SELECT ({sql_values})".encode()]
+    assert _sqlaero._escape_projection(source, many=True) == [
+        tuple("NULL" if value is None else str(value) for value in expected),
+    ]

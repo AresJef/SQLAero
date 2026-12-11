@@ -384,7 +384,12 @@ def test_json_writer_has_no_ffi_or_mysql_coupling() -> None:
 def test_mysql_writer_leaves_ffi_and_container_access_to_input() -> None:
     files = [PYTHON / "target/mysql.rs", *(PYTHON / "target/mysql").rglob("*.rs")]
     _reject(files, WRITER_FFI, code_only=True, forbidden_paths=FFI_PATHS)
-    _reject([PYTHON / "target/mysql/binding.rs"], BINDING_ACCESS, code_only=True)
+    binding = PYTHON / "target/mysql/binding"
+    _reject(
+        [binding.with_suffix(".rs"), *(binding / name for name in ("planner.rs", "rows.rs", "visit.rs"))],
+        BINDING_ACCESS,
+        code_only=True,
+    )
 
 
 def test_core_json_and_charset_are_decoupled() -> None:
