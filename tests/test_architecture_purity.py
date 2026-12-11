@@ -1,5 +1,7 @@
 """Guard the direction and ownership of SQLAero's transcode layers."""
 
+from collections.abc import Iterator
+from html import unescape
 from pathlib import Path
 import re
 from urllib.parse import unquote
@@ -21,11 +23,40 @@ RUST_NON_CODE = re.compile(
 )
 BLOCK_BOUNDARY = re.compile(r"/\*|\*/")
 TARGET_IDENTIFIER = re.compile(r"\b\w*(?:mysql|json)\w*\b", re.IGNORECASE)
+IDENTIFIER = r"(?:r#)?[^\W\d]\w*"
+PATH_TOKEN = re.compile(rf"{IDENTIFIER}|::|[{{}},*]")
+RUST_PATH = re.compile(
+    rf"(?<![\w#])use\s+(?P<tree>(?={IDENTIFIER}|::|[{{*])[^;]*);"
+    rf"|(?P<path>{IDENTIFIER}(?:\s*::\s*(?:{IDENTIFIER}|\*))+)"
+)
 SOURCE_LINK = re.compile(
     r"<(?P<angle>\.\./crates/[^>#\n]+)(?:#[^>\n]*)?>"
     r"|(?:\]\(\s*|^[ \t]{0,3}\[[^\]\n]+\]:[ \t]*)"
-    r"(?P<bare>\.\./crates/[^\s)#>]+)",
+    r"(?P<bare>\.\./crates/[^\s)#>]+)"
+    r"""|(?i:<a\b[^>]*?\shref)\s*=\s*(?P<quote>["'])"""
+    r"""(?P<html>\.\./crates/[^#"'<>]+)(?:#[^"'<>]*)?(?P=quote)""",
     re.MULTILINE,
+)
+
+type Segment = tuple[str, int]
+type RustPath = tuple[Segment, ...]
+type ForbiddenPaths = tuple[tuple[str, ...], ...]
+
+INPUT_PATHS: ForbiddenPaths = (("target",), ("output",))
+RESULT_PATHS: ForbiddenPaths = (("input",),)
+FFI_PATHS: ForbiddenPaths = (("pyo3", "ffi"),)
+JSON_WRITER_PATHS: ForbiddenPaths = (
+    *FFI_PATHS, ("target", "mysql"), ("input", "numpy"),
+    *(("sqlaero_core", name) for name in
+      ("bind", "error", "charset", "protocol", "result", "session", "transport")),
+)
+CORE_JSON_PATHS: ForbiddenPaths = (("crate",),)
+CHARSET_PATHS: ForbiddenPaths = (("bind",),)
+WRITER_FFI = re.compile(r"\bunsafe\b|Py_GIL_DISABLED|with_critical_section")
+BINDING_ACCESS = re.compile(
+    rf"\bis_exact_instance_of\s*::\s*<\s*(?:\(\s*)*(?:::\s*)?"
+    rf"(?:{IDENTIFIER}\s*::\s*)*(?:r#)?Py(?:List|Tuple)\s*(?:\)\s*)*,?\s*>"
+    r"|\.\s*(?P<token>as_slice)\s*\(\s*\)"
 )
 
 
@@ -55,19 +86,91 @@ def _rust_code(source: str) -> str:
     return "".join(parts)
 
 
-def _site(path: Path, source: str, offset: int, hit: str) -> str:
-    line = source.count("\n", 0, offset) + 1
+def _use_paths(tree: str, start: int) -> Iterator[RustPath]:
+    """Expand an import tree, keeping each segment's original position."""
+    tokens = list(PATH_TOKEN.finditer(tree))
+    path: list[Segment] = []
+    group_prefixes: list[int] = []
+    alias = False
+    for index, token in enumerate(tokens):
+        part = token.group()
+        following = tokens[index + 1].group() if index + 1 < len(tokens) else ""
+        if alias:
+            alias = False
+        elif part == "as":
+            alias = True
+        elif part == "{":
+            group_prefixes.append(len(path))
+            if following == "}" and path:
+                yield tuple(path)
+        elif part == ",":
+            del path[group_prefixes[-1]:]
+        elif part == "}":
+            group_prefixes.pop()
+            del path[group_prefixes[-1] if group_prefixes else 0:]
+        elif part != "::":
+            # A terminal group-local self denotes the enclosing path.
+            if part != "self" or not path or following == "::":
+                path.append((part.removeprefix("r#"), start + token.start()))
+            if following != "::":
+                yield tuple(path)
+
+
+def _rust_paths(code: str) -> Iterator[RustPath]:
+    """Read paths in use declarations and in the surrounding Rust code."""
+    for match in RUST_PATH.finditer(code):
+        if (tree := match.group("tree")) is not None:
+            yield from _use_paths(tree, match.start("tree"))
+        else:
+            yield tuple(
+                (token.group().removeprefix("r#"), match.start() + token.start())
+                for token in PATH_TOKEN.finditer(match.group())
+                if token.group() != "::"
+            )
+
+
+def _path_hits(source: str, code: str, forbidden: ForbiddenPaths) -> set[tuple[int, str]]:
+    """Return UTF-8 byte offsets of the first restricted segments."""
+    hits: set[tuple[int, str]] = set()
+    for path in _rust_paths(code):
+        names = tuple(name for name, _ in path)
+        for start in range(len(path)):
+            for rule in forbidden:
+                stop = start + len(rule)
+                if names[start:stop] == rule:
+                    offset = len(source[:path[stop - 1][1]].encode("utf-8"))
+                    hits.add((offset, "::".join(names[:stop])))
+    return hits
+
+
+def _site(path: Path, source: bytes, offset: int, hit: str) -> str:
+    line = source.count(b"\n", 0, offset) + 1
     return f"{path.relative_to(ROOT)}:{line}: {hit}"
 
 
-def _reject(paths: list[Path], pattern: re.Pattern[str], *, code_only: bool = False) -> None:
+def _reject(
+    paths: list[Path],
+    pattern: re.Pattern[str] | None = None,
+    *,
+    code_only: bool = False,
+    forbidden_paths: ForbiddenPaths = (),
+) -> None:
+    assert paths, _site(ROOT, b"", 0, "no files to scan")
     violations: list[str] = []
     for path in sorted(paths):
-        assert path.is_file(), _site(path, "", 0, "required file missing")
-        source = path.read_text(encoding="utf-8")
-        view = _rust_code(source) if code_only else source
-        for match in pattern.finditer(view):
-            violations.append(_site(path, source, match.start(), match.group()))
+        assert path.is_file(), _site(path, b"", 0, "required file missing")
+        raw = path.read_bytes()
+        source = raw.decode("utf-8")
+        code = _rust_code(source) if code_only or forbidden_paths else source
+        hits: set[tuple[int, str]] = set()
+        if forbidden_paths:
+            hits.update(_path_hits(source, code, forbidden_paths))
+        if pattern is not None:
+            for match in pattern.finditer(code if code_only else source):
+                start = match.start("token") if match.groupdict().get("token") else match.start()
+                offset = len(source[:start].encode("utf-8"))
+                hits.add((offset, " ".join(match.group().split())))
+        violations.extend(_site(path, raw, offset, hit) for offset, hit in sorted(hits))
     assert not violations, "\n".join(violations)
 
 
@@ -88,6 +191,140 @@ def test_rust_mask_preserves_code_and_line_numbers(source: str) -> None:
     assert code.count("\n", 0, hits[0][1]) == 1
 
 
+def test_use_tree_expands_every_branch() -> None:
+    source = """pub(crate) use {
+        ::pyo3::prelude::*,
+        crate::{target::{self as writers, mysql as db, json::{self, keys}}, errors},
+        super::{self, control},
+    };"""
+    assert [tuple(name for name, _ in path) for path in _rust_paths(_rust_code(source))] == [
+        ("pyo3", "prelude", "*"),
+        ("crate", "target"),
+        ("crate", "target", "mysql"),
+        ("crate", "target", "json"),
+        ("crate", "target", "json", "keys"),
+        ("crate", "errors"),
+        ("super",),
+        ("super", "control"),
+    ]
+    nested = "use crate::" + "{" * 1100 + "target" + "}" * 1100 + ";"
+    assert list(_rust_paths(nested)) == [(("crate", 4), ("target", nested.index("target")))]
+
+
+@pytest.mark.parametrize(
+    ("source", "forbidden", "marker", "path"),
+    [
+        ("use crate::{errors, sub::{\n    target as writer}, control};",
+         INPUT_PATHS, "target", "crate::sub::target"),
+        ("use output /* reason */ ::{self as exports, types::*};",
+         INPUT_PATHS, "output", "output"),
+        ("use super::{self, /* café */\n    input as src};",
+         RESULT_PATHS, "input", "super::input"),
+        ("let f = crate /* a */ :: input /* b */ :: read;",
+         RESULT_PATHS, "input", "crate::input"),
+        ("use ::pyo3::{prelude::*,\n    r#ffi as raw};",
+         JSON_WRITER_PATHS, "r#ffi", "pyo3::ffi"),
+        ("use crate::{errors, target::{json,\n mysql as db}};",
+         JSON_WRITER_PATHS, "mysql", "crate::target::mysql"),
+        ("use crate::{input::{sequence, numpy::{self as np, Kind}}, errors};",
+         JSON_WRITER_PATHS, "numpy", "crate::input::numpy"),
+        ("use sqlaero_core::{json::{self, Error}, charset as chars};",
+         JSON_WRITER_PATHS, "charset", "sqlaero_core::charset"),
+        ("let x: ::pyo3 /* note */ :: ffi :: PyObject;",
+         FFI_PATHS, "ffi", "pyo3::ffi"),
+        ("use pyo3::{prelude::*, ffi /* nested /* comment */ ok */ ::{self as raw}};",
+         FFI_PATHS, "ffi", "pyo3::ffi"),
+        ("use {self::format, crate::{self as root, helpers}};",
+         CORE_JSON_PATHS, "crate", "crate"),
+        ("use crate::{protocol::{self, framing::WireError}, bind as bindings};",
+         CHARSET_PATHS, "bind", "crate::bind"),
+    ],
+)
+def test_restricted_paths_preserve_utf8_offsets_and_lines(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+    forbidden: ForbiddenPaths,
+    marker: str,
+    path: str,
+) -> None:
+    source = "// 检查\r\n" + source
+    start = source.index(marker)
+    byte_offset = len(source[:start].encode("utf-8"))
+    assert _path_hits(source, _rust_code(source), forbidden) == {(byte_offset, path)}
+    line = source.count("\n", 0, start) + 1
+    monkeypatch.setitem(globals(), "ROOT", tmp_path)
+    probe = tmp_path / "probe.rs"
+    probe.write_bytes(source.encode("utf-8"))
+    with pytest.raises(AssertionError, match=re.escape(f"probe.rs:{line}: {path}")):
+        _reject([probe], forbidden_paths=forbidden)
+
+
+@pytest.mark.parametrize(
+    ("source", "forbidden"),
+    [
+        ("use crate::{errors as target, control};", INPUT_PATHS),
+        ("use super::{self, errors as input, output};", RESULT_PATHS),
+        ("use crate::{target::json, input::{self, sequence}};", JSON_WRITER_PATHS),
+        ("use ::pyo3::{prelude::*, types::PyBytes as ffi};", FFI_PATHS),
+        ("use self::{format as crate_helpers, stringify};", CORE_JSON_PATHS),
+        ("use crate::{protocol::{self, framing::WireError}, errors as bind};", CHARSET_PATHS),
+    ],
+)
+def test_legal_grouped_imports_and_masked_text(
+    source: str, forbidden: ForbiddenPaths,
+) -> None:
+    source += '\n// use crate::{target, output, input, bind};\n'
+    source += 'let x = r#"use ::pyo3::{ffi}; crate::target::mysql; input::numpy"#;'
+    assert not _path_hits(source, _rust_code(source), forbidden)
+
+
+@pytest.mark.parametrize(
+    ("source", "line", "hit"),
+    [
+        ("value.\n    as_slice /* view */ ();", 2, "as_slice"),
+        ("value.is_exact_instance_of /* method */ ::<pyo3::types::PyList /* exact */>();",
+         1, "is_exact_instance_of"),
+        ("value.is_exact_instance_of::< /* before */ PyTuple>();", 1, "is_exact_instance_of"),
+        ("value.is_exact_instance_of::<(::pyo3::types::PyList),>();", 1, "is_exact_instance_of"),
+    ],
+)
+def test_binding_access_ignores_comment_slots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str, line: int, hit: str,
+) -> None:
+    monkeypatch.setitem(globals(), "ROOT", tmp_path)
+    path = tmp_path / "binding.rs"
+    legal = ('let text = "as_slice()"; /* value.as_slice(); */ '
+             'value.is_exact_instance_of::<PyInt>() && other::<PyList>();')
+    path.write_text(legal, encoding="utf-8")
+    _reject([path], BINDING_ACCESS, code_only=True)
+    path.write_text(source, encoding="utf-8")
+    with pytest.raises(AssertionError, match=rf"binding\.rs:{line}: [^\n]*{hit}"):
+        _reject([path], BINDING_ACCESS, code_only=True)
+
+
+def test_html_source_links_check_the_destination(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    crates = tmp_path / "crates"
+    crates.mkdir()
+    (crates / "valid path.rs").touch()
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    page = docs / "guide.md"
+    monkeypatch.setitem(globals(), "ROOT", tmp_path)
+    monkeypatch.setitem(globals(), "CRATES", crates)
+    page.write_text('<a HREF="../crates/valid%20path.rs#L2">源码</a>\n'
+                    "<a class='src'\n href='../crates/missing.rs#L1'>源码</a>",
+                    encoding="utf-8")
+    assert list(_broken_source_links(page)) == ["docs/guide.md:3: ../crates/missing.rs"]
+
+
+def test_reject_requires_files() -> None:
+    with pytest.raises(AssertionError, match=r"\.:1: no files to scan"):
+        _reject([], forbidden_paths=CORE_JSON_PATHS)
+
+
 def test_transcode_has_no_target_coupling() -> None:
     files = list((CRATES / "sqlaero-transcode/src").rglob("*.rs"))
     _reject(files, re.compile(
@@ -97,17 +334,24 @@ def test_transcode_has_no_target_coupling() -> None:
     _reject(files, TARGET_IDENTIFIER, code_only=True)
 
 
+def test_transcode_rejects_grouped_target_identifiers() -> None:
+    for identifier in ("MySqlCodec", "jSoN"):
+        source = f'use crate::{{primitive, scopes::{{{identifier} as codec}}}};'
+        assert TARGET_IDENTIFIER.findall(_rust_code(source)) == [identifier]
+    assert not TARGET_IDENTIFIER.search(_rust_code('/* JSON */ use crate::{primitive as codec};'))
+
+
 def test_input_only_reads_sources() -> None:
     files = [PYTHON / "input.rs", *(PYTHON / "input").rglob("*.rs")]
     _reject(files, re.compile(
-        r"sqlaero_core|\b(?:target|output)\s*::|\bcrate\s*::\s*(?:target|output)\b|"
+        r"sqlaero_core|"
         r"RefCell|PyDict_Next|during escape|CustomEscape|SQLFunction|SQLInterval|"
         r"Py_3_1[0-9]|PY_VERSION_HEX"
-    ))
+    ), forbidden_paths=INPUT_PATHS)
     _reject([PYTHON / "input/numpy/array.rs"], re.compile(r"Py_GIL_DISABLED"))
-    assert SHIM.is_file(), _site(SHIM, "", 0, "required C shim missing")
+    assert SHIM.is_file(), _site(SHIM, b"", 0, "required C shim missing")
     obsolete = SHIM.with_name("long_export.c")
-    assert not obsolete.exists(), _site(obsolete, "", 0, obsolete.name)
+    assert not obsolete.exists(), _site(obsolete, b"", 0, obsolete.name)
     _reject([*CRATES.rglob("*.rs"), *(p for p in CRATES.rglob("*.c") if p != SHIM)],
             re.compile(r"PyDict_Next"))
 
@@ -118,44 +362,39 @@ def test_results_and_output_do_not_import_input() -> None:
         ("output.rs", "reader.rs", "call_output.rs", "metadata.rs", "errors/diagnostics.rs")
     ]
     files.extend((PYTHON / "reader").rglob("*.rs"))
-    _reject(files, re.compile(r"\binput\s*::|\b(?:crate|super)\s*::\s*input\b"))
-
-
-WRITER_FFI = r"\bunsafe\b|\bpyo3\s*::\s*ffi\b|Py_GIL_DISABLED|with_critical_section"
+    _reject(files, forbidden_paths=RESULT_PATHS)
 
 
 def test_json_writer_has_no_ffi_or_mysql_coupling() -> None:
     files = [PYTHON / "target/json.rs", *(PYTHON / "target/json").rglob("*.rs")]
-    _reject(files, re.compile(
-        WRITER_FFI + r"|\btarget\s*::\s*mysql\b|\binput\s*::\s*numpy\b|"
-        r"\bsqlaero_core\s*::\s*(?:bind|error|charset|protocol|result|session|transport)\b"
-    ))
+    _reject(files, WRITER_FFI, code_only=True, forbidden_paths=JSON_WRITER_PATHS)
 
 
 def test_mysql_writer_leaves_ffi_and_container_access_to_input() -> None:
     files = [PYTHON / "target/mysql.rs", *(PYTHON / "target/mysql").rglob("*.rs")]
-    _reject(files, re.compile(WRITER_FFI))
-    _reject([PYTHON / "target/mysql/binding.rs"], re.compile(
-        r"\bis_exact_instance_of\s*::\s*<[^;]*?\bPy(?:List|Tuple)\s*>|\.\s*as_slice\s*\(\s*\)"
-    ))
+    _reject(files, WRITER_FFI, code_only=True, forbidden_paths=FFI_PATHS)
+    _reject([PYTHON / "target/mysql/binding.rs"], BINDING_ACCESS, code_only=True)
 
 
 def test_core_json_and_charset_are_decoupled() -> None:
-    _reject([CORE / "json.rs", *(CORE / "json").rglob("*.rs")], re.compile(r"\bcrate\s*::"))
-    _reject(list((CORE / "charset").rglob("*.rs")),
-            re.compile(r"\bbind\s*::|\bcrate\s*::\s*bind\b"))
+    _reject([CORE / "json.rs", *(CORE / "json").rglob("*.rs")], forbidden_paths=CORE_JSON_PATHS)
+    _reject(list((CORE / "charset").rglob("*.rs")), forbidden_paths=CHARSET_PATHS)
+
+
+def _broken_source_links(path: Path) -> Iterator[str]:
+    raw = path.read_bytes()
+    source = raw.decode("utf-8")
+    for match in SOURCE_LINK.finditer(source):
+        group = next(name for name in ("angle", "bare", "html") if match.group(name) is not None)
+        target = match.group(group)
+        resolved = (path.parent / unquote(unescape(target))).resolve()
+        if not resolved.is_relative_to(CRATES) or not resolved.is_file():
+            offset = len(source[:match.start(group)].encode("utf-8"))
+            yield _site(path, raw, offset, target)
 
 
 def test_development_docs_use_current_source_paths() -> None:
     _reject([ROOT / "AGENTS.md", SPEC], re.compile(r"long_export\.c"))
     _reject([SPEC], re.compile(r"共享转码核心与JSON输入讨论稿-20261111\.md"))
-    violations: list[str] = []
-    for path in (SPEC, DISCUSSION):
-        source = path.read_text(encoding="utf-8")
-        for match in SOURCE_LINK.finditer(source):
-            group = "angle" if match.group("angle") is not None else "bare"
-            target = match.group(group)
-            resolved = (path.parent / unquote(target)).resolve()
-            if not resolved.is_relative_to(CRATES) or not resolved.is_file():
-                violations.append(_site(path, source, match.start(group), target))
+    violations = [hit for path in (SPEC, DISCUSSION) for hit in _broken_source_links(path)]
     assert not violations, "\n".join(violations)
