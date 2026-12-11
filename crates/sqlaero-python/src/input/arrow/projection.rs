@@ -6,11 +6,11 @@ use super::{
     ArrayRef, Int64Array, Read, StructArray, consume_scalar, dictionary_label, invalid, names,
 };
 use crate::control::Checkpoint;
-use crate::input::cell::{ProviderSink, SignedSlice};
+use crate::input::cell::{ChunkWork, ProviderSink};
 use crate::input::source::{PreparedSource, Shape};
 use arrow_array::Array;
 use pyo3::prelude::*;
-use sqlaero_transcode::value::{ScalarRef, Validity};
+use sqlaero_transcode::value::{ChunkRef, Validity};
 
 enum Kind<'a> {
     Scalar,
@@ -20,7 +20,7 @@ enum Kind<'a> {
         start: usize,
         length: usize,
     },
-    Int64Slice(SignedSlice<'a>),
+    Int64Slice(ChunkRef<'a>),
 }
 
 impl<'a> Kind<'a> {
@@ -50,10 +50,16 @@ impl<'a> Kind<'a> {
                     && let Some(end) = start.checked_add(length)
                     && let Some(window) = array.values().get(start..end)
                 {
-                    let validity = array.nulls().map(|nulls| {
-                        Validity::Bitmap(nulls.inner().values(), nulls.offset() + start)
-                    });
-                    if let Some(slice) = SignedSlice::new(window, validity) {
+                    let chunk = match array.nulls() {
+                        Some(nulls) => nulls.offset().checked_add(start).and_then(|offset| {
+                            ChunkRef::masked_i64(
+                                window,
+                                Validity::Bitmap(nulls.inner().values(), offset),
+                            )
+                        }),
+                        None => Some(ChunkRef::I64(window)),
+                    };
+                    if let Some(slice) = chunk {
                         return Self::Int64Slice(slice);
                     }
                 }
@@ -163,11 +169,6 @@ pub(super) fn consume<'py>(
         read.dictionary(array.data_type(), true, budget)?;
     }
     let selected = selected.prepare_leaf();
-    if let Kind::Int64Slice(slice) = &selected
-        && target.signed_slice(py, slice)?
-    {
-        return Ok(());
-    }
     target.source(
         &mut View {
             read,
@@ -226,21 +227,13 @@ fn consume_selected_child<'py>(
     match selected {
         Kind::Int64Slice(slice) if column == 0 => {
             let py = read.owner.py();
-            if row >= slice.len() {
-                return Err(invalid(
-                    py,
-                    "Arrow selected cell is outside its actual row shape",
-                ));
+            if row < slice.len() {
+                target.checkpoint(py, 1)?;
             }
-            target.checkpoint(py, 1)?;
-            match slice.get(row) {
-                Some(Some(value)) => target.signed(py, value),
-                Some(None) => target.scalar(py, ScalarRef::Null),
-                None => Err(invalid(
-                    py,
-                    "Arrow selected cell is outside its actual row shape",
-                )),
-            }
+            let value = slice.iter().nth(row).ok_or_else(|| {
+                invalid(py, "Arrow selected cell is outside its actual row shape")
+            })?;
+            target.scalar(py, value)
         }
         Kind::Record(record) if row == 0 && column < record.num_columns() => {
             let value = record.column(column);
@@ -333,6 +326,22 @@ impl<'py> PreparedSource<'py> for View<'_, 'py> {
             target,
             budget,
         )
+    }
+    fn drain_chunks(
+        &mut self,
+        target: &mut dyn ProviderSink,
+        _budget: &dyn Checkpoint,
+    ) -> PyResult<bool> {
+        let Kind::Int64Slice(chunk) = self.selected else {
+            return Ok(false);
+        };
+        target.write_chunk(
+            self.read.owner.py(),
+            0,
+            chunk,
+            ChunkWork::Uniform(std::num::NonZeroUsize::MIN),
+        )?;
+        Ok(true)
     }
     fn as_source(&mut self) -> &mut dyn PreparedSource<'py> {
         self

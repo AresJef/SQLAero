@@ -2,9 +2,7 @@
 
 use super::{Serialize, Utf8Sink, failure, output::OutputError, output_failure};
 use crate::control::Checkpoint;
-use crate::input::cell::{
-    ChunkWork, NativeError, ProviderSink, Schema, SignedSlice, TextReference,
-};
+use crate::input::cell::{ChunkWork, NativeError, ProviderSink, Schema, TextReference};
 use crate::input::source::{PreparedSource, Shape};
 use crate::{errors, input};
 use pyo3::exceptions::PyValueError;
@@ -64,37 +62,6 @@ impl<'a, 'b, 'c, S: Utf8Sink> Cell<'a, 'b, 'c, S> {
                 .write_dict_text(dict, index, text, &self.state.options);
         }
         self.state.writer.write(value, &self.state.options)
-    }
-    fn write_signed_slice<const BUFFERED: bool>(
-        &mut self,
-        py: Python<'_>,
-        slice: &SignedSlice<'_>,
-    ) -> PyResult<()> {
-        for row in 0..slice.len() {
-            let result = self.checkpoint(py, 1).and_then(|()| match slice.get(row) {
-                Some(Some(value)) if BUFFERED => self
-                    .state
-                    .writer
-                    .buffered_signed(value)
-                    .map_err(|error| output_failure::<S>(py, error)),
-                Some(None) if BUFFERED => self
-                    .state
-                    .writer
-                    .buffered_scalar(ScalarRef::Null, &self.state.options)
-                    .map_err(|error| output_failure::<S>(py, error)),
-                Some(Some(value)) => self.signed(py, value),
-                Some(None) => self.scalar(py, ScalarRef::Null),
-                None => Err(errors::internal_state(
-                    py,
-                    "signed slice position exceeds its window",
-                )),
-            });
-            if let Err(error) = result {
-                self.locate_index(py, &error, row);
-                return Err(error);
-            }
-        }
-        Ok(())
     }
 }
 
@@ -203,22 +170,6 @@ impl<S: Utf8Sink> ProviderSink for Cell<'_, '_, '_, S> {
         })
     }
 
-    fn signed_slice(&mut self, py: Python<'_>, slice: &SignedSlice<'_>) -> PyResult<bool> {
-        self.state
-            .writer
-            .array_start()
-            .map_err(|error| output_failure::<S>(py, error))?;
-        if self.state.writer.is_buffered() {
-            self.write_signed_slice::<true>(py, slice)?;
-        } else {
-            self.write_signed_slice::<false>(py, slice)?;
-        }
-        self.state
-            .writer
-            .array_end()
-            .map_err(|error| output_failure::<S>(py, error))?;
-        Ok(true)
-    }
     fn needs_field_names(&self) -> bool {
         true
     }

@@ -7,7 +7,7 @@ use super::source::PreparedSource;
 use crate::control::Checkpoint;
 use pyo3::prelude::*;
 use pyo3::types::PyString;
-use sqlaero_transcode::value::{ChunkRef, ScalarRef, Validity};
+use sqlaero_transcode::value::{ChunkRef, ScalarRef};
 use std::num::NonZeroUsize;
 
 pub(crate) use super::arrow::TextReference;
@@ -25,34 +25,6 @@ pub(crate) enum NativeError {
 #[derive(Clone, Copy)]
 pub(crate) enum Schema {
     Binary,
-}
-
-/// A checked window of signed values and optional source validity.
-pub(crate) struct SignedSlice<'a> {
-    values: &'a [i64],
-    validity: Option<Validity<'a>>,
-}
-
-impl<'a> SignedSlice<'a> {
-    pub(crate) fn new(values: &'a [i64], validity: Option<Validity<'a>>) -> Option<Self> {
-        if validity.is_some_and(|mask| !mask.covers(values.len())) {
-            return None;
-        }
-        Some(Self { values, validity })
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.values.len()
-    }
-
-    #[inline]
-    pub(crate) fn get(&self, index: usize) -> Option<Option<i64>> {
-        let value = self.values.get(index)?;
-        if self.validity.is_some_and(|mask| !mask.is_valid(index)) {
-            return Some(None);
-        }
-        Some(Some(*value))
-    }
 }
 
 /// Work charged by the original scalar path, in order of consumption.
@@ -140,11 +112,6 @@ pub(crate) trait ProviderSink {
         _reference: &TextReference<'_>,
         _budget: &dyn Checkpoint,
     ) -> PyResult<bool> {
-        Ok(false)
-    }
-    /// Accept an already selected native integer window as one array.
-    /// Targets that own another layout may use the usual projected cells.
-    fn signed_slice(&mut self, _py: Python<'_>, _slice: &SignedSlice<'_>) -> PyResult<bool> {
         Ok(false)
     }
     fn needs_field_names(&self) -> bool {

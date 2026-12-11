@@ -5,7 +5,7 @@ use super::text;
 use crate::control::Checkpoint;
 use crate::errors;
 use crate::input::{
-    cell::{ChunkWork, NativeError, ProviderSink, Schema, SignedSlice, TextReference},
+    cell::{ChunkWork, NativeError, ProviderSink, Schema, TextReference},
     source::PreparedSource,
 };
 use pyo3::prelude::*;
@@ -180,44 +180,6 @@ impl<D: MysqlSink + ?Sized> ProviderSink for Mysql<'_, D> {
         consume(self)?;
         self.visitor.pop_index();
         Ok(())
-    }
-
-    fn signed_slice(&mut self, py: Python<'_>, slice: &SignedSlice<'_>) -> PyResult<bool> {
-        // Destinations that track a role or bind a parameter classify the row.
-        let Some(output) = self.output.text_buffer() else {
-            return Ok(false);
-        };
-        let mut target = Mysql::new(output, self.context, &mut *self.visitor);
-        let limit = target.context.limit;
-        let append = |output: &mut Vec<u8>, bytes: &[u8]| {
-            sqlaero_core::bind::writer::append(output, bytes, limit)
-                .map_err(|error| crate::errors::wire(py, error))
-        };
-        target.visitor.enter_native(py)?;
-        let result = (|| {
-            append(target.output, b"(")?;
-            for index in 0..slice.len() {
-                target.visitor.push_index(py, index)?;
-                if index != 0 {
-                    append(target.output, b",")?;
-                }
-                target.checkpoint(py, 1)?;
-                match slice.get(index) {
-                    Some(Some(value)) => target.signed(py, value)?,
-                    Some(None) => target.scalar(py, ScalarRef::Null)?,
-                    None => {
-                        return Err(errors::internal_state(
-                            py,
-                            "signed slice position exceeds its window",
-                        ));
-                    }
-                }
-                target.visitor.pop_index();
-            }
-            append(target.output, b")")
-        })();
-        target.visitor.leave_native();
-        result.map(|()| true)
     }
 
     fn referenced_text(
