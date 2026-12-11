@@ -157,10 +157,7 @@ fn scaled(ticks: i64, multiplier: u64) -> Result<i128, Error> {
 }
 
 /// Split an exact fixed-unit value into mathematical floor seconds and fraction.
-fn seconds<const SIGNED_EPOCH: bool>(
-    value: i128,
-    unit: TimeUnit,
-) -> Result<(i128, u32, usize), Error> {
+fn seconds(value: i128, unit: TimeUnit) -> Result<(i128, u32, usize), Error> {
     let factor = match unit {
         TimeUnit::Week => 604_800,
         TimeUnit::Day => 86_400,
@@ -168,31 +165,27 @@ fn seconds<const SIGNED_EPOCH: bool>(
         TimeUnit::Minute => 60,
         TimeUnit::Second => 1,
         TimeUnit::Millisecond => {
-            return Ok(split_fraction::<SIGNED_EPOCH>(value, 1_000, 3));
+            return Ok(split_fraction(value, 1_000, 3));
         }
         TimeUnit::Microsecond => {
-            return Ok(split_fraction::<SIGNED_EPOCH>(value, 1_000_000, 6));
+            return Ok(split_fraction(value, 1_000_000, 6));
         }
         TimeUnit::Nanosecond => {
-            return Ok(split_fraction::<SIGNED_EPOCH>(value, 1_000_000_000, 9));
+            return Ok(split_fraction(value, 1_000_000_000, 9));
         }
         _ => return Err(Error::Range("finite temporal unit is not supported")),
     };
     Ok((value.checked_mul(factor).ok_or_else(range)?, 0, 0))
 }
 
-fn split_fraction<const SIGNED_EPOCH: bool>(
-    value: i128,
-    divisor: i64,
-    precision: usize,
-) -> (i128, u32, usize) {
-    let (second, fraction) = split_euclid::<SIGNED_EPOCH>(value, divisor);
+fn split_fraction(value: i128, divisor: i64, precision: usize) -> (i128, u32, usize) {
+    let (second, fraction) = split_euclid(value, divisor);
     (second, fraction, precision)
 }
 
 /// Divide a signed temporal count by a positive unit no larger than u32.
-fn split_euclid<const PREFER_I64: bool>(value: i128, divisor: i64) -> (i128, u32) {
-    if PREFER_I64 && let Ok(value) = i64::try_from(value) {
+fn split_euclid(value: i128, divisor: i64) -> (i128, u32) {
+    if let Ok(value) = i64::try_from(value) {
         return (
             i128::from(value.div_euclid(divisor)),
             value.rem_euclid(divisor) as u32,
@@ -205,7 +198,7 @@ fn split_euclid<const PREFER_I64: bool>(value: i128, divisor: i64) -> (i128, u32
 fn civil(days: i128) -> Result<(i128, u8, u8), Error> {
     // Gregorian eras use Euclidean division, including dates before year zero.
     let z = days.checked_add(719_468).ok_or_else(range)?;
-    let (era, day) = split_euclid::<true>(z, 146_097);
+    let (era, day) = split_euclid(z, 146_097);
     let day = i128::from(day);
     let year_in_era = (day - day / 1_460 + day / 36_524 - day / 146_096) / 365;
     let mut year = year_in_era + era * 400;
@@ -260,8 +253,8 @@ pub fn decompose(
                     )
                 }
                 _ => {
-                    let (seconds, part, precision) = seconds::<true>(value, unit)?;
-                    let (days, second) = split_euclid::<true>(seconds, 86_400);
+                    let (seconds, part, precision) = seconds(value, unit)?;
+                    let (days, second) = split_euclid(seconds, 86_400);
                     let (year, month, day) = civil(days)?;
                     (year, month, day, second, part, precision)
                 }
@@ -284,7 +277,7 @@ pub fn decompose(
                     unit,
                 });
             }
-            let (second, part, precision) = seconds::<false>(absolute, unit)?;
+            let (second, part, precision) = seconds(absolute, unit)?;
             Ok(Value::Duration {
                 negative,
                 second: second as u128,
@@ -305,14 +298,14 @@ pub fn decompose_utc(
     multiplier: u64,
     offset_micros: i128,
 ) -> Result<Value, Error> {
-    let (second, part, precision) = seconds::<true>(scaled(ticks, multiplier)?, unit)?;
+    let (second, part, precision) = seconds(scaled(ticks, multiplier)?, unit)?;
     let fraction =
         i128::from(nanoseconds(part, precision)) + offset_micros.rem_euclid(1_000_000) * 1000;
     let second = second
         .checked_add(offset_micros.div_euclid(1_000_000))
         .and_then(|n| n.checked_add(fraction.div_euclid(1_000_000_000)))
         .ok_or_else(range)?;
-    let (days, second) = split_euclid::<true>(second, 86_400);
+    let (days, second) = split_euclid(second, 86_400);
     let (year, month, day) = civil(days)?;
     Ok(Value::Datetime {
         year,
@@ -330,7 +323,7 @@ pub fn decompose_utc(
 pub fn decompose_clock(ticks: i64, unit: TimeUnit, multiplier: u64) -> Result<Value, Error> {
     let value = scaled(ticks, multiplier)?;
     let absolute = value.checked_abs().ok_or_else(range)?;
-    let (second, part, precision) = seconds::<false>(absolute, unit)?;
+    let (second, part, precision) = seconds(absolute, unit)?;
     Ok(Value::Clock {
         negative: value < 0,
         second: second as u128,
@@ -358,6 +351,35 @@ pub fn month_days(year: i128, month: u8) -> u8 {
         4 | 6 | 9 | 11 => 30,
         _ => 31,
     }
+}
+
+/// Shift a proleptic Gregorian date by one day in the given direction.
+///
+/// # Errors
+/// Returns an error for an invalid input date or an overflowing year.
+pub fn shift_day(year: i128, month: u8, day: u8, forward: bool) -> Result<(i128, u8, u8), Error> {
+    let last = month_days(year, month);
+    if !(1..=12).contains(&month) || day == 0 || day > last {
+        return Err(Error::Range("invalid Gregorian month or day"));
+    }
+    if forward {
+        if day < last {
+            return Ok((year, month, day + 1));
+        }
+        if month < 12 {
+            return Ok((year, month + 1, 1));
+        }
+        return Ok((year.checked_add(1).ok_or_else(range)?, 1, 1));
+    }
+    if day > 1 {
+        return Ok((year, month, day - 1));
+    }
+    let (year, month) = if month == 1 {
+        (year.checked_sub(1).ok_or_else(range)?, 12)
+    } else {
+        (year, month - 1)
+    };
+    Ok((year, month, month_days(year, month)))
 }
 
 /// Append a Gregorian date with at least four year digits and two digits
@@ -442,6 +464,36 @@ pub fn fixed_clock(
     Some(width)
 }
 
+/// Append clock fields without narrowing the total hours or truncating digits.
+/// Hours, minutes, and seconds use at least two digits. A nonzero fraction
+/// uses at least six digits. Callers enforce any calendar or clock limits.
+///
+/// # Errors
+/// Returns a stack capacity failure if the spelling does not fit.
+#[inline]
+pub fn wide_clock<const N: usize>(
+    stamp: &mut StackBuf<N>,
+    hours: u128,
+    minutes: u8,
+    seconds: u8,
+    micros: u32,
+) -> Result<(), StackError> {
+    let mut text = [0; 15];
+    if let Some(width) = fixed_clock(hours, minutes, seconds, micros, &mut text) {
+        return stamp.push_bytes(&text[..width]);
+    }
+    stamp.push_padded_uint(hours, 2)?;
+    stamp.push_byte(b':')?;
+    stamp.push_padded_uint(minutes, 2)?;
+    stamp.push_byte(b':')?;
+    stamp.push_padded_uint(seconds, 2)?;
+    if micros != 0 {
+        stamp.push_byte(b'.')?;
+        stamp.push_padded_uint(micros, 6)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod utc_tests {
     use super::*;
@@ -468,14 +520,11 @@ mod utc_tests {
                 high + 1,
                 i128::MAX,
             ] {
-                let signed_epoch = seconds::<true>(value, unit).unwrap();
-                let absolute_clock = seconds::<false>(value, unit).unwrap();
                 let remainder = value.rem_euclid(divisor);
                 assert_eq!(
-                    signed_epoch,
+                    seconds(value, unit).unwrap(),
                     (value.div_euclid(divisor), remainder as u32, precision,)
                 );
-                assert_eq!(absolute_clock, signed_epoch);
             }
         }
     }

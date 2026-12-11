@@ -189,6 +189,7 @@ impl TextSink<'_> {
     ) -> bool {
         let width = match chunk {
             ChunkRef::Bool(_) => 1,
+            ChunkRef::MaskedBool(_) => b"NULL".len(),
             ChunkRef::F64(_) | ChunkRef::MaskedF64(_) => scalar::FLOAT_SQL_MAX,
             _ => 20, // i64 with sign, u64, and NULL all fit.
         };
@@ -234,25 +235,21 @@ impl TextSink<'_> {
                     separator,
                 );
             }
-            ChunkRef::MaskedI64(slice) => chunk_integers(output, valid_values(slice), separator),
-            ChunkRef::MaskedU64(slice) => chunk_integers(output, valid_values(slice), separator),
-            ChunkRef::MaskedF64(slice) => chunk_floats(output, valid_values(slice), separator),
+            ChunkRef::MaskedI64(slice) => chunk_integers(output, slice.iter(), separator),
+            ChunkRef::MaskedU64(slice) => chunk_integers(output, slice.iter(), separator),
+            ChunkRef::MaskedF64(slice) => chunk_floats(output, slice.iter(), separator),
+            ChunkRef::MaskedBool(slice) => {
+                for value in slice.iter() {
+                    separator(output);
+                    match value {
+                        Some(value) => output.push(b'0' + u8::from(value)),
+                        None => output.extend_from_slice(b"NULL"),
+                    }
+                }
+            }
         }
         true
     }
-}
-
-fn valid_values<T: Copy>(
-    slice: sqlaero_transcode::value::MaskedSlice<'_, T>,
-) -> impl Iterator<Item = Option<T>> {
-    let (values, validity) = slice.parts();
-    values.iter().enumerate().map(move |(index, value)| {
-        if validity.is_valid(index) {
-            Some(*value)
-        } else {
-            None
-        }
-    })
 }
 
 fn chunk_integers<T: Integer>(

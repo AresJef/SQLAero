@@ -2,6 +2,41 @@
 
 use sqlaero_transcode::decimal::{Digits, Inspect, Layout, Notation, Render};
 
+#[test]
+fn write_all_flushes_each_chunk_in_order_and_stops_after_a_sink_error() {
+    let digits = Digits::Ascii(b"00125", b"00");
+    let header = digits.inspect(true, -3).unwrap();
+    let layout = Layout::new(header, Notation::Scientific).unwrap();
+    let mut render = Render::new(digits, layout).unwrap();
+    let mut chunks = Vec::new();
+    render
+        .write_all::<3, ()>(|part| {
+            chunks.push(part.to_vec());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(chunks, [b"-1.".as_slice(), b"250", b"0E+", b"1"]);
+    render
+        .write_all::<3, ()>(|_| panic!("no pending bytes"))
+        .unwrap();
+
+    let mut render = Render::new(digits, layout).unwrap();
+    let mut attempts = 0;
+    let result = render.write_all::<3, _>(|part| {
+        attempts += 1;
+        if attempts == 2 {
+            assert_eq!(part, b"250");
+            return Err("stopped");
+        }
+        Ok(())
+    });
+    assert_eq!(result, Err("stopped"));
+    assert_eq!(attempts, 2);
+    let mut remaining = [0; 8];
+    let n = render.read(&mut remaining);
+    assert_eq!(&remaining[..n], b"0E+1");
+}
+
 fn rendered(
     coefficient: &[u8],
     exponent: i64,

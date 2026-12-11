@@ -1,6 +1,22 @@
 //! Exact magnitude bit lengths across the supported native layouts.
 
-use sqlaero_transcode::integer::{Digits, Error};
+use sqlaero_transcode::integer::{Digits, Error, validate_canonical_digits};
+
+#[test]
+fn canonical_decimal_fragments_preserve_zero_and_reject_invalid_extensions() {
+    assert_eq!(validate_canonical_digits(false, false, "0"), Ok(true));
+    assert_eq!(validate_canonical_digits(false, false, "1230"), Ok(false));
+    assert_eq!(validate_canonical_digits(true, false, "0009"), Ok(false));
+    for fragment in ["", "٠", "１２", "2e3", "+1", "-1", " 1", "1\n", "00", "012"] {
+        assert!(validate_canonical_digits(false, false, fragment).is_err());
+    }
+    for fragment in ["", "1é", "-5"] {
+        assert!(validate_canonical_digits(true, false, fragment).is_err());
+    }
+    for fragment in ["0", "1", "123"] {
+        assert!(validate_canonical_digits(true, true, fragment).is_err());
+    }
+}
 
 #[test]
 fn bit_length_reads_the_highest_significant_native_digit() {
