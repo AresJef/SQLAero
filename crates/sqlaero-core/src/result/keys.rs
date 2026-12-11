@@ -1,6 +1,7 @@
 //! Deterministic unique result keys, independent of Python object construction.
 
 use crate::memory::{Buffer, MemoryError, Scope};
+use sqlaero_transcode::number::IntegerBuffer;
 use std::sync::Arc;
 
 /// Canonical label/source bytes. The boundary supplies lossless UTF-8/WTF-8,
@@ -137,7 +138,7 @@ impl Keys {
                 let candidate = &mut values.as_mut_slice()[index];
                 candidate.truncate(base);
                 candidate.push(b'.')?;
-                number_into(candidate, number)?;
+                candidate.extend_from_slice(IntegerBuffer::new().format(number).as_bytes())?;
                 let occupied = reserved
                     .binary_search_by(|reserved| {
                         values[*reserved].as_slice().cmp(values[index].as_slice())
@@ -176,23 +177,36 @@ impl Keys {
 fn buffer<T>(scope: Option<&Arc<Scope>>) -> Buffer<T> {
     scope.map_or_else(Buffer::new, Buffer::tracked)
 }
-fn number_into(output: &mut Buffer<u8>, mut number: usize) -> Result<(), MemoryError> {
-    let mut bytes = [0; usize::BITS as usize];
-    let mut position = bytes.len();
-    loop {
-        position -= 1;
-        bytes[position] = b'0' + (number % 10) as u8;
-        number /= 10;
-        if number == 0 {
-            break;
-        }
-    }
-    output.extend_from_slice(&bytes[position..])
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numbered_suffixes_cross_decimal_widths_and_skip_reserved_labels() {
+        let count = 110;
+        let mut names: Vec<_> = (0..count)
+            .map(|_| Name {
+                label: b"value",
+                database: b"db",
+                table: b"",
+            })
+            .collect();
+        names.push(Name {
+            label: b"value.10",
+            database: b"db",
+            table: b"",
+        });
+        let keys = Keys::new(&names, None).unwrap();
+        for index in 0..count {
+            let suffix = index + 1 + usize::from(index >= 9);
+            let key = format!("value.{suffix}");
+            assert_eq!(keys.get(index), Some(key.as_bytes()));
+            assert_eq!(keys.find(key.as_bytes()), Some(index));
+        }
+        assert_eq!(keys.find(b"value.10"), Some(count));
+    }
+
     fn check(labels: &[(&str, &str)], expected: &[&str]) {
         let names: Vec<_> = labels
             .iter()

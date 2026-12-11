@@ -3,6 +3,7 @@
 pub mod auth;
 pub mod binary;
 pub mod framing;
+pub(crate) mod lenenc;
 pub mod local_infile;
 pub mod packets;
 pub mod prepared;

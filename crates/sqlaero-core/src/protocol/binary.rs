@@ -1,6 +1,7 @@
 //! Checked binary rows borrowing the shared result's native byte owner.
 
 use super::framing::WireError;
+use super::lenenc;
 use crate::memory::Buffer;
 use crate::result::text::{Cell, Column, ResultError};
 use crate::result::value::FieldValue;
@@ -155,22 +156,19 @@ fn advance(data: &[u8], position: &mut usize, width: usize) -> Result<usize, Wir
 }
 
 fn length(data: &[u8], position: &mut usize) -> Result<usize, WireError> {
-    let marker = *data
-        .get(*position)
-        .ok_or(WireError::Malformed("missing binary field length"))?;
-    *position += 1;
-    let size = match marker {
-        0..=250 => return Ok(usize::from(marker)),
-        252 => 2,
-        253 => 3,
-        254 => 8,
-        _ => return Err(WireError::Malformed("invalid binary field length marker")),
+    let value = match lenenc::read(data, position) {
+        Ok(Some(value)) => value,
+        Ok(None) | Err(lenenc::Error::Reserved) => {
+            return Err(WireError::Malformed("invalid binary field length marker"));
+        }
+        Err(lenenc::Error::Missing) => {
+            return Err(WireError::Malformed("missing binary field length"));
+        }
+        Err(lenenc::Error::Truncated) => {
+            return Err(WireError::Malformed("truncated binary field"));
+        }
     };
-    let start = *position;
-    let end = advance(data, position, size)?;
-    let mut bytes = [0; 8];
-    bytes[..size].copy_from_slice(&data[start..end]);
-    usize::try_from(u64::from_le_bytes(bytes))
+    usize::try_from(value)
         .map_err(|_| WireError::Malformed("binary field length overflows native index"))
 }
 
