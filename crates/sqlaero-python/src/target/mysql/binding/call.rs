@@ -1,23 +1,17 @@
 //! One CALL's attached input preparation and owned native target requests.
 
-use super::super::command;
-use super::super::{
-    cell::{CellWriter, FragmentRole},
-    sink::{self, ParameterSink},
-};
-use super::planner::prepared_count;
-use super::{PlanMode, PreparedKey, PreparedTemplate, Request, Rows};
+use super::super::{command, sink};
+use super::rows::Positions;
+use super::{PlanMode, PreparedKey, PreparedTemplate, Request, Rows, prepared_count};
 use crate::control::Checkpoint;
 use crate::errors;
 use crate::input::ScalarTypes;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyString, PyTuple};
-use sqlaero_core::bind::value::{CalendarComponents, ValueError};
 use sqlaero_core::bind::{Context, scalar, writer};
 use sqlaero_core::error::ClientErrorCode;
 use sqlaero_core::protocol::prepared::Parameters;
-use sqlaero_transcode::value::{Consumer, ScalarRef};
 use std::{cell::Cell, sync::Arc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,6 +92,10 @@ impl NativeCall {
         let width = row.as_ref().map_or(0, |row| row.width());
         let oversized = mode == PlanMode::PreparedNative && width > usize::from(u16::MAX);
         let directions = modes(py, parameter_modes, width, oversized, budget)?;
+        let positions = Positions {
+            width,
+            template: None,
+        };
         let parameters = if mode == PlanMode::PreparedNative {
             Some(prepared_count(py, width)?)
         } else {
@@ -120,16 +118,24 @@ impl NativeCall {
             let mut sink = Parameters::new(0, parameters, context.limit)
                 .map_err(|error| sink::failure(py, error))?;
             if let Some(row) = row {
-                row.write_parameters_checked(types, context, budget, &mut sink, None, |index| {
-                    let direction = directions.get(index).ok_or_else(|| {
-                        errors::client(
-                            py,
-                            ClientErrorCode::ParameterCount,
-                            "CALL parameter row changed width during preparation",
-                        )
-                    })?;
-                    Ok(*direction == Direction::Out)
-                })?;
+                crate::control::check(py, budget)?;
+                row.write_parameters_checked(
+                    types,
+                    context,
+                    budget,
+                    &mut sink,
+                    positions,
+                    |index| {
+                        let direction = directions.get(index).ok_or_else(|| {
+                            errors::client(
+                                py,
+                                ClientErrorCode::ParameterCount,
+                                "CALL parameter row changed width during preparation",
+                            )
+                        })?;
+                        Ok(*direction == Direction::Out)
+                    },
+                )?;
             }
             let bytes = sink.finish().map_err(|error| sink::failure(py, error))?;
             let mut request = Vec::new();
@@ -182,7 +188,7 @@ impl NativeCall {
                 },
                 budget,
                 &mut values,
-                None,
+                positions,
                 None,
                 |index, output| {
                     start.set(output.len());
@@ -393,19 +399,6 @@ fn modes(
     }
     Ok(modes)
 }
-fn placeholder_error(py: Python<'_>, index: usize) -> PyErr {
-    errors::builtin_format::<PyValueError>(
-        py,
-        format_args!("args[{index}] is OUT and must be None (the literal Python placeholder)"),
-    )
-}
-
-pub(super) fn require_none(value: &Bound<'_, PyAny>, index: usize) -> PyResult<()> {
-    if !value.is_none() {
-        return Err(placeholder_error(value.py(), index));
-    }
-    Ok(())
-}
 fn validate_prefix(py: Python<'_>, prefix: &str, count: usize) -> PyResult<()> {
     let digits = count
         .saturating_sub(1)
@@ -456,163 +449,6 @@ fn append_chunks(
     Ok(())
 }
 
-/// Check the source of one OUT cell during the provider's existing read.
-/// Only a literal Python None qualifies. The ordinary visitor stays neutral.
-pub(super) struct LiteralNoneWriter<'a> {
-    visitor: &'a mut dyn CellWriter,
-    index: usize,
-    observed: bool,
-}
-impl<'a> LiteralNoneWriter<'a> {
-    pub(super) fn new(visitor: &'a mut dyn CellWriter, index: usize) -> Self {
-        Self {
-            visitor,
-            index,
-            observed: false,
-        }
-    }
-
-    fn observe(&mut self, value: &Bound<'_, PyAny>) -> PyResult<()> {
-        require_none(value, self.index)?;
-        self.observed = true;
-        Ok(())
-    }
-
-    pub(super) fn validate(&self, py: Python<'_>) -> PyResult<()> {
-        if !self.observed {
-            return Err(placeholder_error(py, self.index));
-        }
-        Ok(())
-    }
-}
-
-impl CellWriter for LiteralNoneWriter<'_> {
-    fn source(
-        &mut self,
-        source: &mut dyn crate::input::source::PreparedSource<'_>,
-        _output: &mut Vec<u8>,
-    ) -> PyResult<FragmentRole> {
-        Err(placeholder_error(source.owner().py(), self.index))
-    }
-
-    fn python(
-        &mut self,
-        value: &Bound<'_, PyAny>,
-        output: &mut Vec<u8>,
-        child: Option<usize>,
-    ) -> PyResult<()> {
-        self.observe(value)?;
-        self.visitor.python(value, output, child)
-    }
-
-    fn python_role(
-        &mut self,
-        value: &Bound<'_, PyAny>,
-        output: &mut Vec<u8>,
-        child: Option<usize>,
-    ) -> PyResult<FragmentRole> {
-        self.observe(value)?;
-        self.visitor.python_role(value, output, child)
-    }
-
-    fn native_python(
-        &mut self,
-        value: &Bound<'_, PyAny>,
-        sink: &mut dyn ParameterSink,
-        child: Option<usize>,
-    ) -> PyResult<()> {
-        self.observe(value)?;
-        self.visitor.native_python(value, sink, child)
-    }
-
-    fn enter_native(&mut self, py: Python<'_>) -> PyResult<()> {
-        // A nested native container cannot itself be the None placeholder,
-        // even if one of its children later visits a Python None.
-        Err(placeholder_error(py, self.index))
-    }
-
-    fn leave_native(&mut self) {
-        self.visitor.leave_native();
-    }
-
-    fn push_index(&mut self, py: Python<'_>, index: usize) -> PyResult<()> {
-        self.visitor.push_index(py, index)
-    }
-
-    fn pop_index(&mut self) {
-        self.visitor.pop_index();
-    }
-
-    fn checkpoint(&mut self, py: Python<'_>, work: usize) -> PyResult<()> {
-        self.visitor.checkpoint(py, work)
-    }
-}
-
-/// Text CALL substitutes its own NULL after the source check. Consume the
-/// existing cell read without formatting or treating an adapted NULL as proof.
-pub(super) struct DiscardValue;
-impl ParameterSink for DiscardValue {
-    fn write_calendar_components(
-        &mut self,
-        _: CalendarComponents<'_>,
-        _: &Context,
-    ) -> Result<(), ValueError> {
-        Ok(())
-    }
-}
-
-impl Consumer for DiscardValue {
-    type Context = Context;
-    type Error = ValueError;
-    fn write(&mut self, _: ScalarRef<'_>, _: &Context) -> Result<(), ValueError> {
-        Ok(())
-    }
-    fn integer_start(
-        &mut self,
-        _: bool,
-        _: Option<usize>,
-        _: &Self::Context,
-    ) -> Result<(), Self::Error> {
-        Ok(())
-    }
-    fn integer_fragment(&mut self, _: &str, _: &Self::Context) -> Result<(), Self::Error> {
-        Ok(())
-    }
-    fn integer_end(&mut self, _: &Self::Context) -> Result<(), Self::Error> {
-        Ok(())
-    }
-    fn decimal_start(
-        &mut self,
-        _: sqlaero_transcode::decimal::Header,
-        _: &Context,
-    ) -> Result<Option<sqlaero_transcode::decimal::Layout>, ValueError> {
-        Ok(None)
-    }
-    fn decimal_fragment(&mut self, _: &str, _: &Context) -> Result<(), ValueError> {
-        Ok(())
-    }
-    fn decimal_end(&mut self, _: &Context) -> Result<(), ValueError> {
-        Ok(())
-    }
-    fn text_start(&mut self, _: Option<usize>, _: &Context) -> Result<(), ValueError> {
-        Ok(())
-    }
-    fn text_fragment(&mut self, _: &str, _: &Context) -> Result<(), ValueError> {
-        Ok(())
-    }
-    fn text_end(&mut self, _: &Context) -> Result<(), ValueError> {
-        Ok(())
-    }
-    fn bytes_start(&mut self, _: usize, _: &Context) -> Result<(), ValueError> {
-        Ok(())
-    }
-    fn bytes_fragment(&mut self, _: &[u8], _: &Context) -> Result<(), ValueError> {
-        Ok(())
-    }
-    fn bytes_end(&mut self, _: &Context) -> Result<(), ValueError> {
-        Ok(())
-    }
-}
 #[cfg(test)]
 #[path = "call_tests.rs"]
 mod tests;

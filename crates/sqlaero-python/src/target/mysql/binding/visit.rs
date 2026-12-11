@@ -10,7 +10,7 @@ use super::super::{
     sink::{self, ParameterSink},
     unsupported,
 };
-use super::{call, dictionary};
+use super::{dictionary, out::LiteralNoneWriter};
 use crate::control::{Checkpoint, check};
 use crate::input::sequence::{self, Forward, Kind, NativeIntegers, RangeSource, Sequence};
 use crate::input::source::{self, PreparedSource, Shape};
@@ -168,7 +168,7 @@ impl<'a> Visit<'a> {
         index: usize,
         write: impl FnOnce(&mut dyn CellWriter) -> PyResult<()>,
     ) -> PyResult<()> {
-        let mut writer = call::LiteralNoneWriter::new(self, index);
+        let mut writer = LiteralNoneWriter::new(self, index);
         write(&mut writer)?;
         writer.validate(py)
     }

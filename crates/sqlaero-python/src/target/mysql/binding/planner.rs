@@ -1,6 +1,7 @@
 //! Compile binding templates and assemble complete requests incrementally.
 
 use super::super::{cell::FragmentRole, custom_escape::Conversions, sink, text};
+use super::prepared_count;
 use super::rows::{Rows, TextOutput};
 use crate::control::{Checkpoint, check};
 use crate::{errors, input::ScalarTypes};
@@ -492,16 +493,6 @@ impl<'types, 'py> Planner<'types, 'py> {
     }
 }
 
-pub(super) fn prepared_count(py: Python<'_>, count: usize) -> PyResult<u16> {
-    u16::try_from(count).map_err(|_| {
-        errors::client(
-            py,
-            ClientErrorCode::ParameterCount,
-            "prepared parameters exceed the native u16 position count",
-        )
-    })
-}
-
 fn validate_prepared_template(
     py: Python<'_>,
     template: &Template,
@@ -524,78 +515,6 @@ fn validate_prepared_template(
             return Ok(request);
         }
     }
-}
-
-/// Materialize final SQL text using the writer's connection codec, never
-/// result metadata or a Python codec callback. UTF-8 has no native transcode.
-pub(crate) fn display<'py>(
-    py: Python<'py>,
-    bytes: &[u8],
-    codec: sqlaero_core::charset::codec::Codec,
-) -> PyResult<Bound<'py, PyString>> {
-    use sqlaero_core::charset::output::OutputCodec;
-    // These strict routes are self-inverse over their complete valid domains:
-    // UTF-8 encodes exactly its decoded scalar bytes, ASCII exactly its bytes.
-    let route = match codec.name() {
-        "utf8mb4" => return crate::output::text(py, bytes, OutputCodec::Utf8(codec), true, None),
-        "ascii" => return crate::output::text(py, bytes, OutputCodec::Ascii(codec), true, None),
-        "binary" => OutputCodec::ByteValues(codec),
-        _ => OutputCodec::Mysql(codec),
-    };
-    let points = crate::output::points(py, bytes, route, true, None)?;
-    const CHUNK: usize = 256 * 1024;
-    let mut text = String::new();
-    text.try_reserve_exact(points.len().saturating_mul(4).min(CHUNK + 4))
-        .map_err(|_| errors::memory_error(py))?;
-    let mut encoded = Vec::new();
-    let mut consumed = 0;
-    let mut verify = |text: &str| -> PyResult<()> {
-        encoded.clear();
-        codec
-            .encode(text, &mut encoded, usize::MAX)
-            .map_err(|error| match error {
-                sqlaero_core::charset::codec::CodecError::Wire(error) => errors::wire(py, error),
-                _ => display_error(py, codec.name()),
-            })?;
-        if !bytes
-            .get(consumed..)
-            .is_some_and(|remaining| remaining.starts_with(&encoded))
-        {
-            return Err(display_error(py, codec.name()));
-        }
-        consumed += encoded.len();
-        py.check_signals()
-    };
-    for point in points.iter() {
-        let point = char::from_u32(*point).ok_or_else(|| {
-            errors::client(
-                py,
-                ClientErrorCode::InternalState,
-                "strict text decoder produced a non-scalar value",
-            )
-        })?;
-        text.push(point);
-        if text.len() >= CHUNK {
-            verify(&text)?;
-            text.clear();
-        }
-    }
-    if !text.is_empty() {
-        verify(&text)?;
-    }
-    if consumed != bytes.len() {
-        return Err(display_error(py, codec.name()));
-    }
-    crate::py_util::codepoints(py, &points)
-}
-
-fn display_error(py: Python<'_>, charset: &str) -> PyErr {
-    errors::builtin_message::<pyo3::exceptions::PyValueError>(
-        py,
-        format!(
-            "auxiliary SQL text for charset {charset} cannot be represented losslessly as str: decoding and re-encoding changes bytes; no SQL was executed"
-        ),
-    )
 }
 
 fn finish_steps<T>(

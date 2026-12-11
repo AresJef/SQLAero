@@ -7,9 +7,8 @@ use super::super::{
     rollover::RolloverSequence,
     sink::{self, ParameterSink},
 };
-use super::planner::{display, prepared_count};
 use super::visit::{Visit, mysql_source, path_text, tensor_error};
-use super::{call, dictionary, prepared_display};
+use super::{dictionary, display, out, prepared_count, prepared_display};
 use crate::control::{Checkpoint, check};
 use crate::input::sequence::{self, RangeSource};
 use crate::input::source::{self, PreparedSource, Shape};
@@ -432,6 +431,12 @@ pub(super) struct TextOutput<'a> {
     pub(super) conversions: Option<&'a mut Conversions>,
 }
 
+/// One width snapshot and the optional immutable SQL position metadata.
+pub(super) struct Positions<'a> {
+    pub(super) width: usize,
+    pub(super) template: Option<&'a Template>,
+}
+
 /// A row has one prepared strategy; ordinary scalars need neither provider.
 enum RowInput<'r, 'py> {
     Scalar,
@@ -517,12 +522,16 @@ impl<'r, 'py> Row<'r, 'py> {
         let ProjectionScratch { encoded, values } = scratch;
         let mut single = None;
         check(py, budget)?;
+        let positions = Positions {
+            width: self.width(),
+            template: None,
+        };
         self.walk::<false>(
             types,
             context,
             budget,
             encoded,
-            None,
+            positions,
             None,
             |_, output| {
                 output.clear();
@@ -587,7 +596,12 @@ impl<'r, 'py> Row<'r, 'py> {
         budget: &dyn Checkpoint,
         sink: &mut S,
     ) -> PyResult<()> {
-        self.write_parameters_checked(types, context, budget, sink, None, |_| Ok(false))
+        check(self.value.py(), budget)?;
+        let positions = Positions {
+            width: self.width(),
+            template: None,
+        };
+        self.write_parameters_checked(types, context, budget, sink, positions, |_| Ok(false))
     }
 
     pub(super) fn write_parameters_checked<S: ParameterSink>(
@@ -596,12 +610,10 @@ impl<'r, 'py> Row<'r, 'py> {
         context: &Context,
         budget: &dyn Checkpoint,
         sink: &mut S,
-        template: Option<&Template>,
+        Positions { width, template }: Positions<'_>,
         mut out: impl FnMut(usize) -> PyResult<bool>,
     ) -> PyResult<()> {
         let py = self.value.py();
-        check(py, budget)?;
-        let width = self.width();
         let progress = crate::control::Control::local(budget);
         let mut visit = Visit::new(
             self.dictionary,
@@ -704,7 +716,7 @@ impl<'r, 'py> Row<'r, 'py> {
                         None => self.value.clone(),
                     };
                 if require_none {
-                    call::require_none(&value, index)
+                    out::require_none(&value, index)
                         .and_then(|()| visit.native_python(&value, sink, sequence.map(|_| index)))
                 } else {
                     visit.native_python(&value, sink, sequence.map(|_| index))
@@ -726,11 +738,15 @@ impl<'r, 'py> Row<'r, 'py> {
         check(py, budget)
     }
     fn parameter_count(&self, expected: usize) -> PyResult<u16> {
-        let py = self.value.py();
         let width = self.width();
+        self.validate_width(width, expected)?;
+        prepared_count(self.value.py(), width)
+    }
+
+    fn validate_width(&self, width: usize, expected: usize) -> PyResult<()> {
         if width != expected {
             return Err(errors::client_format(
-                py,
+                self.value.py(),
                 ClientErrorCode::ParameterCount,
                 format_args!(
                     "SQL expects {expected} positions but {} provides {width}; current request was not sent",
@@ -738,7 +754,7 @@ impl<'r, 'py> Row<'r, 'py> {
                 ),
             ));
         }
-        prepared_count(py, expected)
+        Ok(())
     }
 
     pub(super) fn native_parameters(
@@ -750,13 +766,15 @@ impl<'r, 'py> Row<'r, 'py> {
         budget: &dyn Checkpoint,
     ) -> PyResult<Vec<u8>> {
         let py = self.value.py();
-        self.parameter_count(usize::from(expected))?;
-        let mut sink =
-            sqlaero_core::protocol::prepared::Parameters::new(0, expected, context.limit)
-                .map_err(|error| sink::failure(py, error))?;
-        self.write_parameters_checked(types, context, budget, &mut sink, Some(template), |_| {
-            Ok(false)
-        })?;
+        let count = self.parameter_count(usize::from(expected))?;
+        let positions = Positions {
+            width: usize::from(count),
+            template: Some(template),
+        };
+        let mut sink = sqlaero_core::protocol::prepared::Parameters::new(0, count, context.limit)
+            .map_err(|error| sink::failure(py, error))?;
+        check(py, budget)?;
+        self.write_parameters_checked(types, context, budget, &mut sink, positions, |_| Ok(false))?;
         sink.finish().map_err(|error| sink::failure(py, error))
     }
 
@@ -768,9 +786,14 @@ impl<'r, 'py> Row<'r, 'py> {
         budget: &dyn Checkpoint,
     ) -> PyResult<Vec<u8>> {
         let py = self.value.py();
-        let expected = self.parameter_count(template.slots())?;
-        let mut sink = prepared_display::DisplaySink::new(template, expected, context.limit)
+        let count = self.parameter_count(template.slots())?;
+        let positions = Positions {
+            width: usize::from(count),
+            template: Some(template),
+        };
+        let mut sink = prepared_display::DisplaySink::new(template, count, context.limit)
             .map_err(|error| sink::failure(py, error))?;
+        check(py, budget)?;
         self.write_parameters_checked(
             types,
             &Context {
@@ -779,7 +802,7 @@ impl<'r, 'py> Row<'r, 'py> {
             },
             budget,
             &mut sink,
-            Some(template),
+            positions,
             |_| Ok(false),
         )?;
         let (output, splices) = sink.finish().map_err(|error| sink::failure(py, error))?;
@@ -879,12 +902,17 @@ impl<'r, 'py> Row<'r, 'py> {
                 template.append_range_until_slot(&range, cursor, output, context.limit)
             }
         };
+        let width = self.width();
+        self.validate_width(width, template.slots())?;
         let walked = self.walk::<TRACK_ROLE>(
             types,
             context,
             budget,
             output,
-            Some(template),
+            Positions {
+                width,
+                template: Some(template),
+            },
             conversions,
             |_, output| {
                 if append(&mut cursor, output)
@@ -942,20 +970,20 @@ impl<'r, 'py> Row<'r, 'py> {
         context: &Context,
         budget: &dyn Checkpoint,
         output: &mut Vec<u8>,
-        template: Option<&Template>,
+        positions: Positions<'_>,
         conversions: Option<&mut Conversions>,
         before: impl FnMut(usize, &mut Vec<u8>) -> PyResult<bool>,
         after: impl FnMut(usize, &mut Vec<u8>, FragmentRole) -> PyResult<()>,
     ) -> PyResult<Walked> {
         // Completed template facts are immutable during this traversal. Keep
         // the common base context without refining it again for every value.
-        if context.utc_confirmed && template.is_some_and(Template::has_utc_overrides) {
+        if context.utc_confirmed && positions.template.is_some_and(Template::has_utc_overrides) {
             self.walk_context::<TRACK_ROLE, true>(
                 types,
                 context,
                 budget,
                 output,
-                template,
+                positions,
                 conversions,
                 before,
                 after,
@@ -966,7 +994,7 @@ impl<'r, 'py> Row<'r, 'py> {
                 context,
                 budget,
                 output,
-                template,
+                positions,
                 conversions,
                 before,
                 after,
@@ -984,26 +1012,13 @@ impl<'r, 'py> Row<'r, 'py> {
         context: &Context,
         budget: &dyn Checkpoint,
         output: &mut Vec<u8>,
-        template: Option<&Template>,
+        positions: Positions<'_>,
         conversions: Option<&mut Conversions>,
         mut before: impl FnMut(usize, &mut Vec<u8>) -> PyResult<bool>,
         mut after: impl FnMut(usize, &mut Vec<u8>, FragmentRole) -> PyResult<()>,
     ) -> PyResult<Walked> {
         let py = self.value.py();
-        let width = self.width();
-        if let Some(template) = template {
-            let slots = template.slots();
-            if width != slots {
-                return Err(errors::client_format(
-                    py,
-                    ClientErrorCode::ParameterCount,
-                    format_args!(
-                        "SQL expects {slots} positions but {} provides {width}; current request was not sent",
-                        path_text(&self.path)
-                    ),
-                ));
-            }
-        }
+        let Positions { width, template } = positions;
         let progress = crate::control::Control::local(budget);
         let mut visit = Visit::new(
             self.dictionary,
@@ -1089,7 +1104,7 @@ impl<'r, 'py> Row<'r, 'py> {
                 custom_escape::boundary(py, splices, output.len(), false)?;
             }
             let result = if out {
-                let mut sink = call::DiscardValue;
+                let mut sink = out::DiscardValue;
                 if let Some(native) = native.as_deref_mut() {
                     let (source_row, column) = match native.source.shape() {
                         Shape::Scalar => (0, 0),
@@ -1112,7 +1127,7 @@ impl<'r, 'py> Row<'r, 'py> {
                     })?;
                     visit.pop_index();
                 } else {
-                    call::require_none(source, index)?;
+                    out::require_none(source, index)?;
                     visit.native_python(source, &mut sink, row.map(|_| index))?;
                 }
                 writer::append(output, b"NULL", context.limit)
