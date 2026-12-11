@@ -1,7 +1,6 @@
+use super::WireError;
 use super::compiler::Lex;
 use super::context_guard::ContextChange;
-use super::{TemplateError, WireError, source_position};
-use crate::charset::codec::Codec;
 
 /// An offset in an assembled query that must remain lexically reachable.
 #[derive(Clone, Copy)]
@@ -18,6 +17,11 @@ pub(super) struct Splices {
     word_digits: bool,
     word_exponent: bool,
     previous_exponent: Option<usize>,
+}
+
+pub(super) enum SpliceError {
+    Fragment { byte: usize },
+    Context { byte: usize, change: ContextChange },
 }
 
 pub(super) fn word_byte(byte: u8) -> bool {
@@ -73,18 +77,16 @@ impl Splices {
     pub(super) fn check(
         &mut self,
         source: &[u8],
-        codec: Codec,
         position: usize,
         state: Lex,
         special: bool,
         barrier: Option<ContextChange>,
-    ) -> Result<bool, TemplateError> {
+    ) -> Result<bool, SpliceError> {
         if let Some(change) = barrier {
             if let Some(marker) = self.boundaries.get(self.next) {
-                return Err(TemplateError::ContextChange {
-                    offset: source_position(source, codec, marker.offset)?,
-                    change_offset: source_position(source, codec, change.start)?,
-                    setting: change.setting,
+                return Err(SpliceError::Context {
+                    byte: marker.offset,
+                    change,
                 });
             }
             return Ok(true);
@@ -98,9 +100,8 @@ impl Splices {
                 || !matches!(state, Lex::Code | Lex::Word { .. })
                 || (marker.fragment && self.joins_spliced_token(source, position, state))
             {
-                return Err(TemplateError::Fragment {
-                    offset: source_position(source, codec, marker.offset)?,
-                    reason: "SQL token crosses a dynamic fragment boundary",
+                return Err(SpliceError::Fragment {
+                    byte: marker.offset,
                 });
             }
             self.next += 1;

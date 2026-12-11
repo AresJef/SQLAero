@@ -1,6 +1,6 @@
 use super::context_guard::{ContextChange, ContextGuard, ContextStatement};
 use super::position::PositionCursor;
-use super::splice::{SpliceBoundary, Splices, word_byte};
+use super::splice::{SpliceBoundary, SpliceError, Splices, word_byte};
 use super::utc_hints::UtcHints;
 use super::{Piece, Template, TemplateError, WORK_BYTES};
 use crate::bind::{
@@ -272,7 +272,8 @@ impl Compiler {
     }
 
     /// Scan at most 256 KiB of source plus one complete encoded character.
-    /// None yields to the host; Some commits the finished immutable template.
+    /// None yields to the host, including while resolving a diagnostic
+    /// position. Some commits the finished immutable template.
     /// Unterminated quotes/comments do not create an extra SQL grammar check.
     ///
     /// # Errors
@@ -686,18 +687,27 @@ impl Compiler {
     }
 
     #[inline]
-    fn check_splice(&mut self) -> Result<bool, TemplateError> {
+    fn check_splice(&mut self) -> Result<bool, ScanError> {
         let Mode::Spliced(splices) = &mut self.mode else {
             return Ok(false);
         };
-        let finished = splices.check(
-            &self.source,
-            self.codec,
-            self.position,
-            self.state,
-            self.special,
-            self.context.barrier,
-        )?;
+        let finished = splices
+            .check(
+                &self.source,
+                self.position,
+                self.state,
+                self.special,
+                self.context.barrier,
+            )
+            .map_err(|error| match error {
+                SpliceError::Fragment { byte } => ScanError::Located(
+                    byte,
+                    Diagnostic::Fragment("SQL token crosses a dynamic fragment boundary"),
+                ),
+                SpliceError::Context { byte, change } => {
+                    ScanError::Located(byte, Diagnostic::Context(change))
+                }
+            })?;
         if finished {
             self.position = self.source.len();
         }

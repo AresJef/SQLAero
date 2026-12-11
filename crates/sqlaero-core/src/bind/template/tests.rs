@@ -244,6 +244,29 @@ fn hint_offsets_are_encoded_bytes_until_unicode_diagnostics_are_requested() {
         Some(source[..offset].chars().count())
     );
 }
+
+#[test]
+fn long_gbk_utc_override_cursor_yields_before_returning_the_character_offset() {
+    let codec = Codec::new(crate::charset::resolve(Some("gbk"), None).unwrap().charset);
+    let prefix = format!("SELECT  '{}', %s /*+ ", "界".repeat(WORK_BYTES));
+    let mut encoded = Vec::new();
+    codec
+        .encode(
+            &format!("{prefix}SET_VAR(time_zone=SYSTEM) */"),
+            &mut encoded,
+            usize::MAX,
+        )
+        .unwrap();
+    let template = Template::compile(encoded, codec, false, false).unwrap();
+    assert!(template.utc_override_cursor(1, codec).is_none());
+    let mut cursor = template.utc_override_cursor(0, codec).unwrap();
+    assert_eq!(cursor.advance().unwrap(), None);
+    assert_eq!(cursor.advance().unwrap(), None);
+    let expected = Some(prefix.chars().count());
+    assert_eq!(cursor.advance().unwrap(), expected);
+    assert_eq!(template.utc_override_character(0, codec).unwrap(), expected);
+}
+
 #[test]
 fn exact_utc_and_same_comment_first_utc_duplicates_keep_no_fact_allocation() {
     for source in [
@@ -540,6 +563,101 @@ fn splice_exponent_check_distinguishes_numeric_words_and_identifiers() {
     }
 }
 
+fn compiler_error(job: &mut Compiler) -> (usize, TemplateError) {
+    for call in 1..=12 {
+        match job.advance() {
+            Ok(None) => (),
+            Ok(Some(_)) => panic!("invalid SQL was accepted"),
+            Err(error) => {
+                assert!(matches!(
+                    job.advance(),
+                    Err(TemplateError::Wire(WireError::Malformed(
+                        "template compiler already consumed"
+                    )))
+                ));
+                return (call, error);
+            }
+        }
+    }
+    panic!("compiler diagnostic did not complete");
+}
+
+#[test]
+fn long_gbk_fragment_splice_diagnostics_yield_in_scan_and_finish() {
+    let context = context(Codec::new(
+        crate::charset::resolve(Some("gbk"), None).unwrap().charset,
+    ));
+    let quoted = "界".repeat(WORK_BYTES);
+    // The numeric splice joins a token while scanning. The end splice is
+    // still inside an open quote and is first checked during finalization.
+    for (before, after) in [("1", "2"), ("'", "")] {
+        let prefix = format!("\x03SELECT '{quoted}', {before}");
+        let mut request = Vec::new();
+        context
+            .codec
+            .encode(&prefix, &mut request, context.limit)
+            .unwrap();
+        let offset = request.len();
+        request.extend_from_slice(after.as_bytes());
+        let mut job = Compiler::for_spliced_query(
+            request,
+            vec![SpliceBoundary {
+                offset,
+                fragment: true,
+            }],
+            &context,
+        )
+        .unwrap();
+        let (call, error) = compiler_error(&mut job);
+        assert!(call >= 5, "diagnostic returned on call {call}");
+        assert!(matches!(
+            error,
+            TemplateError::Fragment {
+                offset,
+                reason: "SQL token crosses a dynamic fragment boundary",
+            } if offset == prefix.chars().count()
+        ));
+    }
+}
+
+#[test]
+fn long_gbk_context_splice_diagnostics_share_the_budget_across_both_offsets() {
+    let context = context(Codec::new(
+        crate::charset::resolve(Some("gbk"), None).unwrap().charset,
+    ));
+    let quoted = "界".repeat(WORK_BYTES);
+    // In the second request the semicolon establishes the barrier at EOF, so
+    // the diagnostic is first reached during finalization.
+    for (before, after) in [(" SELECT ", "7"), ("", "")] {
+        let prefix = format!("\x03SELECT '{quoted}'; SET sql_mode='ANSI_QUOTES';{before}");
+        let change = prefix.find("sql_mode").unwrap();
+        let mut request = Vec::new();
+        context
+            .codec
+            .encode(&prefix, &mut request, context.limit)
+            .unwrap();
+        let offset = request.len();
+        request.extend_from_slice(after.as_bytes());
+        let mut job = Compiler::for_spliced_query(
+            request,
+            vec![SpliceBoundary {
+                offset,
+                fragment: false,
+            }],
+            &context,
+        )
+        .unwrap();
+        let (call, error) = compiler_error(&mut job);
+        assert!(call >= 7, "diagnostic returned on call {call}");
+        assert!(matches!(
+            error,
+            TemplateError::ContextChange { offset, change_offset, setting: "sql_mode" }
+                if offset == prefix.chars().count()
+                    && change_offset == prefix[..change].chars().count()
+        ));
+    }
+}
+
 #[test]
 fn long_text_spans_yield_at_work_bound_and_match_legacy_output() {
     let prefix = format!("SELECT '中文{}', ", "a".repeat(WORK_BYTES * 2));
@@ -634,10 +752,6 @@ fn non_utf8_lexical_offsets_count_original_characters() {
         counted_bytes += WORK_BYTES - budget;
         if let Some(characters) = step {
             assert_eq!(characters, prefix.chars().count());
-            assert_eq!(
-                characters,
-                source_position(&encoded, codec, encoded_prefix).unwrap()
-            );
             break;
         }
         // The odd byte count before the first GBK character forces a
@@ -676,16 +790,28 @@ fn non_utf8_lexical_offsets_count_original_characters() {
     ));
 
     let malformed = b"SELECT '\x81\x30', %(name)s".to_vec();
-    let result = finish(&mut Compiler::new(malformed, codec, false, false));
-    let Err(TemplateError::Wire(WireError::Decode(error))) = result else {
-        panic!("expected a codec diagnostic");
-    };
-    assert!(matches!(
-        error
-            .get_ref()
-            .and_then(|cause| cause.downcast_ref::<crate::charset::codec::CodecError>()),
-        Some(crate::charset::codec::CodecError::Decode { start: 8, .. })
-    ));
+    let mut ordinary = Compiler::new(malformed, codec, false, false);
+    let mut spliced = Compiler::for_spliced_query(
+        b"\x03SELECT '\x81\x30', 12".to_vec(),
+        vec![SpliceBoundary {
+            offset: 15,
+            fragment: true,
+        }],
+        &context(codec),
+    )
+    .unwrap();
+    for (job, invalid_byte) in [(&mut ordinary, 8), (&mut spliced, 9)] {
+        let (_, error) = compiler_error(job);
+        let TemplateError::Wire(WireError::Decode(error)) = error else {
+            panic!("expected a codec diagnostic");
+        };
+        assert!(matches!(
+            error
+                .get_ref()
+                .and_then(|cause| cause.downcast_ref::<crate::charset::codec::CodecError>()),
+            Some(crate::charset::codec::CodecError::Decode { start, .. }) if *start == invalid_byte
+        ));
+    }
 }
 
 #[test]

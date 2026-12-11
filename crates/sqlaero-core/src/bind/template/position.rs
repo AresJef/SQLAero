@@ -48,16 +48,29 @@ impl PositionCursor {
     }
 }
 
-pub(super) fn source_position(
-    source: &[u8],
+/// Bounded resolution of a time-zone hint's original SQL character offset.
+pub struct HintPositionCursor<'template> {
+    source: &'template [u8],
     codec: Codec,
-    byte: usize,
-) -> Result<usize, WireError> {
-    let mut cursor = PositionCursor::new(byte);
-    loop {
-        let mut budget = WORK_BYTES;
-        if let Some(characters) = cursor.advance(source, codec, &mut budget)? {
-            return Ok(characters);
+    position: PositionCursor,
+}
+
+impl<'template> HintPositionCursor<'template> {
+    pub(super) fn new(source: &'template [u8], codec: Codec, byte: usize) -> Self {
+        Self {
+            source,
+            codec,
+            position: PositionCursor::new(byte),
         }
+    }
+
+    /// Count characters over at most 256 KiB of encoded SQL. Returns `None`
+    /// if more work remains, or the zero-based character offset when complete.
+    ///
+    /// # Errors
+    /// Returns a decoding error if the source prefix is invalid for the codec.
+    pub fn advance(&mut self) -> Result<Option<usize>, WireError> {
+        let mut budget = WORK_BYTES;
+        self.position.advance(self.source, self.codec, &mut budget)
     }
 }
