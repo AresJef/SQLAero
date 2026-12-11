@@ -833,3 +833,323 @@ def test_transient_relationship_sources_cannot_alias_a_later_exception() -> None
         }
         gc.collect()
         assert state.source is not None and state.source() is None, 'source escaped capture'
+
+
+def test_dynamic_diagnostic_capture_stops_and_does_not_cache_a_partial_graph() -> None:
+    remaining = 20_000
+
+    class DynamicCause(Exception):
+        def __getattribute__(self, name: str) -> object:
+            nonlocal remaining
+            if name == '__cause__':
+                if remaining:
+                    remaining -= 1
+                    return DynamicCause('next')
+                return None
+            return super().__getattribute__(name)
+
+    error = SQLAeroError('root')
+    error.__cause__ = DynamicCause('first')
+    with pytest.raises(RuntimeError, match='dynamic relationship limit'):
+        _ = error.error_info
+    assert 0 < remaining < 20_000
+
+    remaining = 1_023
+    complete = error.error_info
+    assert complete is error.error_info
+    current = complete.cause
+    count = 0
+    while current is not None:
+        count += 1
+        current = current.cause
+    assert count == 1_024 and remaining == 0
+
+
+def _stored_cause_chain(size: int) -> tuple[SQLAeroError, list[ValueError]]:
+    nodes = [ValueError('stored cause') for _ in range(size)]
+    primary = SQLAeroError('root')
+    primary.__cause__ = nodes[0]
+    for parent, child in zip(nodes, nodes[1:]):
+        parent.__cause__ = child
+    return primary, nodes
+
+
+def test_display_created_causes_count_toward_the_dynamic_limit() -> None:
+    remaining = 5_000
+
+    class DisplayCause(SQLAeroError):
+        def __str__(self) -> str:
+            nonlocal remaining
+            if remaining:
+                remaining -= 1
+                self.__cause__ = DisplayCause('created during display')
+            else:
+                self.__cause__ = None
+            return 'display'
+
+    primary = DisplayCause('root')
+    with pytest.raises(RuntimeError, match='dynamic relationship limit'):
+        _ = primary.error_info
+    assert remaining == 5_000 - 4_097
+
+    remaining = 2
+    complete = primary.error_info
+    assert complete is primary.error_info
+    assert complete.cause is not None and complete.cause.cause is not None
+    assert complete.cause.cause.cause is None
+
+
+def test_five_thousand_preexisting_causes_survive_the_dynamic_limit() -> None:
+    primary, nodes = _stored_cause_chain(5_000)
+    snapshot = primary.error_info
+    current = snapshot.cause
+    for original in nodes:
+        assert current is not None and current.message == str(original)
+        current = current.cause
+    assert current is None
+    assert primary.error_info is snapshot
+
+
+@pytest.mark.parametrize('phase', ['capture', 'traceback'])
+def test_native_diagnostic_signal_checkpoint_interrupts_and_allows_retry(phase: str) -> None:
+    from contextlib import closing
+    from types import FrameType
+    from _native_signal import NativeAlarm, native_call_offsets
+
+    target: object
+    attribute = 'error_info' if phase == 'capture' else 'traceback'
+    interrupted = KeyboardInterrupt('stop native diagnostic traversal')
+
+    def read() -> object:
+        return getattr(target, attribute)
+
+    call_offsets = native_call_offsets(read.__code__)
+
+    def interrupt(_number: int, frame: FrameType | None) -> None:
+        if frame is not None and frame.f_code is read.__code__ and frame.f_lasti in call_offsets:
+            raise interrupted
+
+    with closing(NativeAlarm(interrupt)) as alarm:
+        # A fast traversal can finish before the sender is scheduled. Keep
+        # each attempt cold so a timing miss cannot turn the next read into
+        # a cache lookup. Both phases use callback-free built-in sources.
+        for _ in range(8):
+            primary, nodes = _stored_cause_chain(16_000)
+            target = primary if phase == 'capture' else primary.error_info
+            alarm.start(0.0001, interval=0.0001, wait_ready=True)
+            try:
+                read()
+            except KeyboardInterrupt as caught:
+                assert caught is interrupted
+                break
+            finally:
+                alarm.cancel()
+            for node in nodes:
+                node.__cause__ = None
+        else:
+            pytest.fail('the alarm never interrupted the native diagnostic traversal')
+
+    interrupted.__traceback__ = None
+    snapshot = primary.error_info
+    assert snapshot.traceback is None
+    assert snapshot is primary.error_info
+    assert snapshot.cause is not None
+    for node in nodes:
+        node.__cause__ = None
+
+
+@pytest.mark.parametrize('case', ['B1-display', 'B2-display-from-leaf', 'B3-attribute'])
+def test_parent_callback_cannot_exempt_new_child_causes(case: str) -> None:
+    remaining = 5_000
+    dynamic_reads = 0
+    enabled = True
+
+    class Lookahead(SQLAeroError):
+        def _extend(self, child: BaseException | None) -> None:
+            nonlocal remaining
+            if child is not None and remaining:
+                remaining -= 1
+                child.__cause__ = Lookahead('new cause')
+
+        def __str__(self) -> str:
+            if enabled and case != 'B3-attribute':
+                child: BaseException | None = super().__getattribute__('__cause__')
+                if self is primary and case == 'B2-display-from-leaf':
+                    child = Lookahead('new first cause')
+                    self.__cause__ = child
+                self._extend(child)
+            return 'lookahead display'
+
+        def __getattribute__(self, name: str) -> object:
+            nonlocal dynamic_reads
+            if name != '__cause__':
+                return super().__getattribute__(name)
+            child: BaseException | None = super().__getattribute__(name)
+            if enabled:
+                if child is not None and (self is not primary or case == 'B2-display-from-leaf'):
+                    dynamic_reads += 1
+                if case == 'B3-attribute':
+                    self._extend(child)
+            return child
+
+    primary = Lookahead('root')
+    if case != 'B2-display-from-leaf':
+        primary.__cause__ = Lookahead('preexisting cause')
+
+    with pytest.raises(RuntimeError, match='dynamic relationship limit'):
+        _ = primary.error_info
+    assert dynamic_reads == 4_097
+
+    enabled = False
+    primary.__cause__ = ValueError('retry cause')
+    recovered = primary.error_info
+    assert recovered.cause is not None and recovered.cause.message == 'retry cause'
+    assert recovered.cause.cause is None and recovered is primary.error_info
+
+
+def test_display_cannot_exempt_a_whole_new_cause_chain() -> None:
+    dynamic_reads = 0
+    enabled = True
+
+    class ChainNode(ValueError):
+        def __getattribute__(self, name: str) -> object:
+            nonlocal dynamic_reads
+            value = super().__getattribute__(name)
+            if enabled and name == '__cause__' and value is not None:
+                dynamic_reads += 1
+            return value
+
+    class AttachChain(SQLAeroError):
+        def __str__(self) -> str:
+            if enabled:
+                cause: BaseException | None = None
+                for _ in range(5_000):
+                    node = ChainNode('new chain node')
+                    node.__cause__ = cause
+                    cause = node
+                self.__cause__ = cause
+            return 'chain display'
+
+        def __getattribute__(self, name: str) -> object:
+            nonlocal dynamic_reads
+            value = super().__getattribute__(name)
+            if enabled and name == '__cause__' and value is not None:
+                dynamic_reads += 1
+            return value
+
+    primary = AttachChain('root')
+    with pytest.raises(RuntimeError, match='dynamic relationship limit'):
+        _ = primary.error_info
+    assert dynamic_reads == 4_097
+
+    enabled = False
+    primary.__cause__ = ValueError('retry cause')
+    recovered = primary.error_info
+    assert recovered.cause is not None and recovered.cause.message == 'retry cause'
+    assert recovered.cause.cause is None and recovered is primary.error_info
+
+
+def test_intrinsic_prescan_preserves_diamond_sharing_and_self_loop() -> None:
+    primary = SQLAeroError('root')
+    left, right, shared = (ValueError(message) for message in ('left', 'right', 'shared'))
+    primary.__cause__, primary.__context__ = left, right
+    left.__cause__ = shared
+    right.__context__ = shared
+    shared.__cause__ = shared
+
+    snapshot = primary.error_info
+    assert snapshot.cause is not None and snapshot.context is not None
+    shared_info = snapshot.cause.cause
+    assert shared_info is not None and shared_info is snapshot.context.context
+    assert shared_info.cause is shared_info
+
+
+@pytest.mark.parametrize(('access', 'relationship'), [
+    ('property', '__cause__'),
+    ('attribute', '__cause__'),
+    ('property', '__context__'),
+    ('attribute', '__context__'),
+])
+def test_invalid_dynamic_relationship_preserves_type_error_under_oom(access: str, relationship: str) -> None:
+    import subprocess
+    import sys
+
+    source = r'''
+import _testcapi
+from functools import partial
+import sys
+from sqlaero.errors import SQLAeroError
+
+access, relationship, offset_text = sys.argv[1:]
+offset = int(offset_text)
+invalid = True
+replacement = ValueError('recovered relationship')
+message = 'exception cause or context must be None or a BaseException instance'
+
+if access == 'property':
+    def relation(self):
+        return 42 if invalid else replacement
+
+    InvalidRelationship = type(
+        'InvalidRelationship', (SQLAeroError,), {relationship: property(relation)},
+    )
+else:
+    class InvalidRelationship(SQLAeroError):
+        # Keep the fixture's delegation path free of missing-attribute errors
+        # and super() allocations while testing the native relationship lookup.
+        __notes__ = ()
+
+        def __getattribute__(self, name):
+            if name == relationship:
+                return 42 if invalid else replacement
+            return BaseException.__getattribute__(self, name)
+
+primary = InvalidRelationship('invalid diagnostic relationship')
+# Enter the native getter directly so the fault does not unwind through a
+# second Python __getattribute__ frame. Relationship lookups still use the
+# property or __getattribute__ hook under test.
+operation = partial(SQLAeroError.error_info.__get__, primary)
+enable = _testcapi.set_nomemory
+disable = _testcapi.remove_mem_hooks
+try:
+    try:
+        enable(offset, offset + 1)
+        operation()
+    finally:
+        disable()
+except (TypeError, MemoryError) as error:
+    assert type(error) in (TypeError, MemoryError)
+    failure = type(error).__name__
+    if type(error) is TypeError:
+        assert str(error) == message
+else:
+    raise AssertionError('invalid relationship accepted during allocation test')
+
+for _ in range(2):
+    try:
+        primary.error_info
+    except TypeError as error:
+        assert type(error) is TypeError and str(error) == message
+    else:
+        raise AssertionError('invalid relationship accepted or partial diagnostic cached')
+
+invalid = False
+snapshot = primary.error_info
+related = snapshot.cause if relationship == '__cause__' else snapshot.context
+assert related is not None and related.message == 'recovered relationship'
+assert related.exception_type is ValueError and primary.error_info is snapshot
+print(failure)
+'''
+    outcomes = {'TypeError': 0, 'MemoryError': 0}
+    for offset in range(35):
+        result = subprocess.run(
+            [sys.executable, '-I', '-B', '-', access, relationship, str(offset)],
+            input=source, text=True, capture_output=True, timeout=20, check=False,
+        )
+        outcome = result.stdout.strip()
+        context = (access, relationship, offset, result.returncode, result.stdout, result.stderr)
+        assert result.returncode == 0, context
+        assert outcome in outcomes and 'PanicException' not in result.stderr, context
+        outcomes[outcome] += 1
+    assert all(outcomes.values()), outcomes
+    print(f'{access} {relationship} offsets 0..34: {outcomes}')

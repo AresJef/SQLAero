@@ -1,6 +1,7 @@
 //! Native exception identity and immutable public constructor values.
 
-use num_bigint::BigInt;
+use crate::py_util;
+use num_bigint::{BigInt, Sign};
 use pyo3::exceptions::{PyException, PyRuntimeError, PyTypeError, PyWarning};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyInt, PyString, PyTuple, PyType};
@@ -64,11 +65,11 @@ pub(crate) fn io_error(py: Python<'_>, source: &std::io::Error) -> PyErr {
         let Some(code) = source.raw_os_error() else {
             return Ok(builtin_error(&py.get_type::<PyOSError>(), text.to_str()?));
         };
-        let code = code_object(py, &BigInt::from(code))?;
+        let code = py_util::int_i64(py, i64::from(code))?;
         #[cfg(windows)]
-        let value = py
-            .get_type::<PyOSError>()
-            .call1((0, text, py.None(), code))?;
+        let value =
+            py.get_type::<PyOSError>()
+                .call1((py_util::int_i64(py, 0)?, text, py.None(), code))?;
         #[cfg(not(windows))]
         let value = py.get_type::<PyOSError>().call1((code, text))?;
         Ok(PyErr::from_value(value))
@@ -143,13 +144,7 @@ pub(crate) fn note_format(py: Python<'_>, primary: &PyErr, arguments: std::fmt::
 
 /// Allocate a keyword dictionary with its actual Python failure preserved.
 pub(crate) fn dictionary(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
-    // SAFETY: this attached C constructor returns a new exact dict or NULL
-    // with its original error. No unchecked ownership conversion is used.
-    unsafe {
-        Bound::<PyAny>::from_owned_ptr_or_err(py, pyo3::ffi::PyDict_New())?
-            .cast_into::<PyDict>()
-            .map_err(Into::into)
-    }
+    py_util::dict_new(py)
 }
 
 /// Import through CPython's fallible C boundary, without a Rust-name conversion.
@@ -166,155 +161,89 @@ pub(crate) fn module<'py>(py: Python<'py>, name: &CStr) -> PyResult<Bound<'py, P
 /// Prepare the shared driver-error keywords without unchecked conversions.
 fn error_keywords(py: Python<'_>, code: u32, server: bool) -> PyResult<Bound<'_, PyDict>> {
     let keywords = dictionary(py)?;
-    // SAFETY: u32 fits u64 on every supported target. Python is attached
-    // and this normal constructor returns an owned integer or its actual error.
-    let code = unsafe {
-        Bound::<PyAny>::from_owned_ptr_or_err(
-            py,
-            pyo3::ffi::PyLong_FromUnsignedLongLong(u64::from(code)),
-        )?
-    };
+    let code = py_util::int_u64(py, u64::from(code))?;
     keywords.set_item(PyString::from_bytes(py, b"code")?, code)?;
-    keywords.set_item(PyString::from_bytes(py, b"is_server_error")?, server)?;
+    keywords.set_item(
+        PyString::from_bytes(py, b"is_server_error")?,
+        py_util::bool_obj(py, server)?,
+    )?;
     Ok(keywords)
 }
 
-/// Call the existing integer method without an infallible temporary name.
-#[inline]
-pub(crate) fn integer_bit_length<'py>(value: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
-    value.call_method0(PyString::from_bytes(value.py(), b"bit_length")?)
-}
+pub(crate) use py_util::{SignedInteger, integer_bit_length};
 
-/// Read a caller-validated int while preserving its actual conversion errors.
-#[inline]
+/// Adapt the connection configuration's existing BigInt contract. Error
+/// construction and retry matching use SignedInteger directly.
 pub(crate) fn integer_value(value: &Bound<'_, PyAny>) -> PyResult<BigInt> {
-    #[cfg(Py_3_13)]
-    {
-        value.extract::<BigInt>()
-    }
-    #[cfg(not(Py_3_13))]
-    {
-        let value = value.cast::<PyInt>()?;
-        // The pinned PyO3's 3.12 extraction interns this method name through
-        // an infallible constructor. Keep its method/subclass semantics with
-        // a fallible name, then use the same signed native-byte conversion.
-        let reported = integer_bit_length(value.as_any())?.extract::<usize>()?;
-        let bits = if value.is_exact_instance_of::<PyInt>() {
-            reported
-        } else {
-            // Keep the existing subclass callback and its errors above, but
-            // never trust its width as the value. A small report only selects
-            // a bounded signed native attempt (at most 32 bytes). The existing
-            // C conversion must prove that the whole value fits; it cannot
-            // truncate successfully.
-            if reported <= 255 {
-                match integer_value_with_bits(value, reported.max(63)) {
-                    Ok(actual) => return Ok(actual),
-                    Err(error)
-                        if error
-                            .is_instance_of::<pyo3::exceptions::PyOverflowError>(value.py()) => {}
-                    Err(error) => return Err(error),
-                }
-            }
-            // A large report or an insufficient native attempt uses int's
-            // actual base width. Do not reserve arbitrary storage from an
-            // untrusted override or mask a real allocation/conversion error.
-            let method = attribute(value.py().get_type::<PyInt>().as_any(), c"bit_length")?;
-            // SAFETY: both owned references stay live while attached. This
-            // calls int's descriptor, not a second subclass override.
-            unsafe {
-                Bound::<PyAny>::from_owned_ptr_or_err(
-                    value.py(),
-                    pyo3::ffi::PyObject_CallOneArg(method.as_ptr(), value.as_ptr()),
-                )?
-            }
-            .extract::<usize>()?
-        };
-        integer_value_with_bits(value, bits)
-    }
-}
-
-/// Read an int into checked signed storage derived from a bit-capacity hint.
-/// Insufficient capacity is rejected before consuming any truncated value;
-/// success preserves the whole original signed value, even when the supplied
-/// hint understates its width. The caller chooses the maximum native storage.
-#[cfg(not(Py_3_13))]
-#[inline]
-fn integer_value_with_bits(value: &Bound<'_, PyInt>, bits: usize) -> PyResult<BigInt> {
-    if bits == 0 {
-        return Ok(BigInt::from(0u8));
-    }
-    let digits = bits / 32 + 1;
-    let mut buffer = Vec::<u32>::new();
-    buffer
-        .try_reserve_exact(digits)
-        .map_err(|_| memory_error(value.py()))?;
-    // SAFETY: value is a live int and Python remains attached. The native
-    // reservation proves the full byte count fits both its allocation and
-    // Py_ssize_t. Success initializes all requested signed little-endian
-    // bytes; errors and truncation leave len zero. The 3.12 call is the same
-    // narrow fallback as pinned PyO3, without private layout reads.
-    unsafe {
-        if pyo3::ffi::_PyLong_AsByteArray(
-            value.as_ptr().cast(),
-            buffer.as_mut_ptr().cast(),
-            digits * std::mem::size_of::<u32>(),
-            1,
-            1,
-        ) == -1
-        {
-            return Err(PyErr::fetch(value.py()));
+    Ok(match SignedInteger::from_python(value)? {
+        SignedInteger::Small(value) => BigInt::from(value),
+        SignedInteger::Large { negative, digits } => {
+            BigInt::from_slice(if negative { Sign::Minus } else { Sign::Plus }, &digits)
         }
-        buffer.set_len(digits);
-    }
-    for word in &mut buffer {
-        *word = u32::from_le(*word);
-    }
-    let sign = if buffer.last().is_some_and(|word| word >> 31 != 0) {
-        let mut words = buffer.iter_mut();
-        for word in words.by_ref() {
-            *word = (!*word).wrapping_add(1);
-            if *word != 0 {
-                break;
-            }
-        }
-        for word in words {
-            *word = !*word;
-        }
-        num_bigint::Sign::Minus
-    } else {
-        num_bigint::Sign::Plus
-    };
-    Ok(BigInt::new(sign, buffer))
+    })
 }
 
 /// Materialize an exact code with fallible CPython constructors at every size.
 pub(crate) fn code_object<'py>(py: Python<'py>, value: &BigInt) -> PyResult<Bound<'py, PyInt>> {
-    // SAFETY: every constructor copies its native input and returns an owned
-    // exact int or NULL with its original error. Common codes use direct scalar
-    // constructors; only arbitrary-precision values need a signed byte buffer.
-    unsafe {
-        let pointer = if let Ok(value) = i64::try_from(value) {
-            pyo3::ffi::PyLong_FromLongLong(value)
-        } else if let Ok(value) = u64::try_from(value) {
-            pyo3::ffi::PyLong_FromUnsignedLongLong(value)
-        } else {
-            let bytes = value.to_signed_bytes_le();
-            #[cfg(Py_3_13)]
-            let pointer = pyo3::ffi::PyLong_FromNativeBytes(
-                bytes.as_ptr().cast(),
-                bytes.len(),
-                pyo3::ffi::Py_ASNATIVEBYTES_LITTLE_ENDIAN,
-            );
-            // CPython 3.12 lacks the public native-byte constructor. This is the
-            // same narrow fallback used by the pinned PyO3, with NULL checked.
-            #[cfg(not(Py_3_13))]
-            let pointer = pyo3::ffi::_PyLong_FromByteArray(bytes.as_ptr(), bytes.len(), 1, 1);
-            pointer
-        };
-        let value = Bound::<PyAny>::from_owned_ptr_or_err(py, pointer)?;
-        Ok(value.cast_into_unchecked())
+    if let Ok(value) = i64::try_from(value) {
+        return py_util::int_i64(py, value);
     }
+    if let Ok(value) = u64::try_from(value) {
+        return py_util::int_u64(py, value);
+    }
+    if let Ok(value) = u128::try_from(value) {
+        return py_util::int_u128(py, value);
+    }
+    py_util::int_from_magnitude(py, value.sign() == Sign::Minus, value.iter_u32_digits())
+}
+
+/// Render the exact decimal spelling, independent of Python's digit limit.
+fn code_text(py: Python<'_>, code: &SignedInteger) -> PyResult<String> {
+    let (negative, digits) = match code {
+        SignedInteger::Small(value) => return message(py, format_args!("{value}")),
+        SignedInteger::Large { negative, digits } => (*negative, digits),
+    };
+    // Each step multiplies the current decimal magnitude by 2^32 and adds
+    // one input word. A base-10^9 chunk keeps intermediate arithmetic in u64.
+    const BASE: u64 = 1_000_000_000;
+    let mut chunks = Vec::<u32>::new();
+    for (index, word) in digits.iter().copied().rev().enumerate() {
+        if index % 64 == 0 {
+            py.check_signals()?;
+        }
+        let mut carry = u64::from(word);
+        for chunk in &mut chunks {
+            carry += u64::from(*chunk) << 32;
+            *chunk = (carry % BASE) as u32;
+            carry /= BASE;
+        }
+        while carry != 0 {
+            chunks.try_reserve(1).map_err(|_| memory_error(py))?;
+            chunks.push((carry % BASE) as u32);
+            carry /= BASE;
+        }
+    }
+    let capacity = chunks
+        .len()
+        .checked_mul(9)
+        .and_then(|n| n.checked_add(1))
+        .ok_or_else(|| memory_error(py))?;
+    let mut text = String::new();
+    text.try_reserve_exact(capacity)
+        .map_err(|_| memory_error(py))?;
+    if negative {
+        text.push('-');
+    }
+    if let Some(first) = chunks.pop() {
+        let mut buffer = itoa::Buffer::new();
+        text.push_str(buffer.format(first));
+        for chunk in chunks.into_iter().rev() {
+            let digits = buffer.format(chunk);
+            text.push_str(&"000000000"[digits.len()..]);
+            text.push_str(digits);
+        }
+    }
+    Ok(text)
 }
 
 pyo3::create_exception!(
@@ -445,23 +374,32 @@ fn exception_type(py: Python<'_>, class: ExceptionClass) -> Bound<'_, PyType> {
 /// from malformed wire data without parsing a human error string.
 pub(crate) fn wire(py: Python<'_>, error: impl std::borrow::Borrow<WireError>) -> PyErr {
     let error = error.borrow();
-    let detail =
-        diagnostics::Native::capture(error, Some("sqlaero_core::protocol::framing::WireError"));
-    let mapped = match error {
-        WireError::Allocation(_) => memory_error(py),
+    let mapped = map_wire(py, error);
+    native(
+        py,
+        &mapped,
+        error,
+        "sqlaero_core::protocol::framing::WireError",
+    );
+    mapped
+}
+
+fn map_wire(py: Python<'_>, error: &WireError) -> PyErr {
+    let code = match error {
+        WireError::Allocation(_)
+        | WireError::Memory(sqlaero_core::memory::MemoryError::Allocation(_)) => {
+            return memory_error(py);
+        }
         WireError::Io(error) | WireError::Decode(error)
             if error.kind() == std::io::ErrorKind::OutOfMemory =>
         {
-            memory_error(py)
+            return memory_error(py);
         }
-        error @ WireError::Io(_) => client(py, ClientErrorCode::Transport, error.to_string()),
-        error @ (WireError::Limit { .. } | WireError::Memory(_)) => {
-            client(py, ClientErrorCode::ResourceLimit, error.to_string())
-        }
-        error => client(py, ClientErrorCode::Protocol, error.to_string()),
+        WireError::Io(_) => ClientErrorCode::Transport,
+        WireError::Limit { .. } | WireError::Memory(_) => ClientErrorCode::ResourceLimit,
+        _ => ClientErrorCode::Protocol,
     };
-    native(py, &mapped, detail);
-    mapped
+    client_format(py, code, format_args!("{error}"))
 }
 
 /// Base exception for SQLAero client and server failures.
@@ -474,7 +412,7 @@ pub(crate) fn wire(py: Python<'_>, error: impl std::borrow::Borrow<WireError>) -
 #[pyclass(extends = PyException, subclass, module = "sqlaero.errors")]
 pub(crate) struct SQLAeroError {
     message: Py<PyString>,
-    code: Option<BigInt>,
+    code: Option<SignedInteger>,
     is_server_error: Option<bool>,
     args: Py<PyTuple>,
     // Ordinary access is attached and guards contain only native work and
@@ -483,7 +421,7 @@ pub(crate) struct SQLAeroError {
     diagnostics: Mutex<diagnostics::State>,
 }
 impl SQLAeroError {
-    pub(crate) fn code(&self) -> Option<&BigInt> {
+    pub(crate) fn code(&self) -> Option<&SignedInteger> {
         self.code.as_ref()
     }
 }
@@ -532,7 +470,7 @@ impl SQLAeroError {
                                     "code must be int or None, not bool",
                                 ));
                             }
-                            code = Some(integer_value(&value)?);
+                            code = Some(SignedInteger::from_python(&value)?);
                         }
                     }
                     "is_server_error" => {
@@ -547,9 +485,9 @@ impl SQLAeroError {
                         }
                     }
                     key => {
-                        return Err(crate::errors::builtin_message::<PyTypeError>(
+                        return Err(builtin_format::<PyTypeError>(
                             py,
-                            format!("unexpected keyword argument {key:?}"),
+                            format_args!("unexpected keyword argument {key:?}"),
                         ));
                     }
                 }
@@ -561,16 +499,7 @@ impl SQLAeroError {
                 value.cast::<PyString>().map_err(|_| {
                     crate::errors::builtin_message::<PyTypeError>(py, "message must be str")
                 })?;
-                // SAFETY: the attached copying/base-normalizing Unicode API
-                // receives a live str. It preserves lone surrogates without
-                // calling a str subclass's conversion hooks or retaining it.
-                unsafe {
-                    Bound::<PyAny>::from_owned_ptr_or_err(
-                        py,
-                        pyo3::ffi::PyUnicode_FromObject(value.as_ptr()),
-                    )?
-                }
-                .cast_into::<PyString>()?
+                py_util::unicode_from_object(&value)?
             }
             None => PyString::from_bytes(py, b"")?,
         };
@@ -607,7 +536,7 @@ impl SQLAeroError {
     fn python_code<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyInt>>> {
         self.code
             .as_ref()
-            .map(|value| code_object(py, value))
+            .map(|value| value.to_python(py))
             .transpose()
     }
 
@@ -687,35 +616,28 @@ impl SQLAeroError {
     }
 
     fn __str__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyString>> {
-        let mut prefix = match self.is_server_error {
-            Some(true) => "Server Error".to_owned(),
-            Some(false) => "Client Error".to_owned(),
-            None if self.code.is_some() => "Error".to_owned(),
-            None => String::new(),
+        let label = match self.is_server_error {
+            Some(true) => "Server Error",
+            Some(false) => "Client Error",
+            None if self.code.is_some() => "Error",
+            None => return Ok(self.message.clone_ref(py).into_bound(py)),
         };
-        if let Some(code) = &self.code {
-            prefix.push_str(&format!(" [{code}]"));
-        }
-        if prefix.is_empty() {
-            return Ok(self.message.clone_ref(py).into_bound(py));
-        }
-        let message = self.message.bind(py);
-        if !message.is_empty()? {
-            prefix.push_str(": ");
-        }
-        let prefix = crate::output::text(
-            py,
-            prefix.as_bytes(),
-            sqlaero_core::charset::output::OutputCodec::for_collation(255),
-            true,
-            None,
-        )?;
+        let body = self.message.bind(py);
+        let separator = if body.is_empty()? { "" } else { ": " };
+        let prefix = match &self.code {
+            Some(code) => {
+                let code = code_text(py, code)?;
+                message(py, format_args!("{label} [{code}]{separator}"))?
+            }
+            None => message(py, format_args!("{label}{separator}"))?,
+        };
+        let prefix = PyString::from_bytes(py, prefix.as_bytes())?;
         // SAFETY: both attached operands are owned exact Unicode values. The
         // concatenation returns a new reference or the actual allocation error.
         unsafe {
             Bound::<PyAny>::from_owned_ptr_or_err(
                 py,
-                pyo3::ffi::PyUnicode_Concat(prefix.as_ptr(), message.as_ptr()),
+                pyo3::ffi::PyUnicode_Concat(prefix.as_ptr(), body.as_ptr()),
             )?
         }
         .cast_into()
@@ -757,38 +679,54 @@ pub(crate) fn timeout(
         TimeoutKind::Read => ClientErrorCode::ReadDeadline,
         TimeoutKind::Write => ClientErrorCode::WriteDeadline,
     };
-    client(py, code, error.to_string())
+    client_format(py, code, format_args!("{error}"))
 }
 pub(crate) fn access(py: Python<'_>, error: sqlaero_core::session::shared::AccessError) -> PyErr {
     use sqlaero_core::session::shared::AccessError;
     match error {
-        AccessError::Busy => client(py, ClientErrorCode::InterfaceBusy, error.to_string()),
-        AccessError::Closed => client(py, ClientErrorCode::SessionState, error.to_string()),
-        AccessError::Poisoned => client(py, ClientErrorCode::InternalState, error.to_string()),
+        AccessError::Busy => {
+            client_format(py, ClientErrorCode::InterfaceBusy, format_args!("{error}"))
+        }
+        AccessError::Closed => {
+            client_format(py, ClientErrorCode::SessionState, format_args!("{error}"))
+        }
+        AccessError::Poisoned => {
+            client_format(py, ClientErrorCode::InternalState, format_args!("{error}"))
+        }
     }
 }
 pub(crate) fn channel(
     py: Python<'_>,
     error: impl std::borrow::Borrow<sqlaero_core::transport::channel::ChannelError>,
 ) -> PyErr {
-    use sqlaero_core::transport::{channel::ChannelError, socket::TransportError};
     let error = error.borrow();
-    let detail = diagnostics::Native::capture(
+    let mapped = map_channel(py, error);
+    native(
+        py,
+        &mapped,
         error,
-        Some("sqlaero_core::transport::channel::ChannelError"),
+        "sqlaero_core::transport::channel::ChannelError",
     );
-    let mapped = match error {
-        ChannelError::Wire(error) => wire(py, error),
+    mapped
+}
+
+fn map_channel(py: Python<'_>, error: &sqlaero_core::transport::channel::ChannelError) -> PyErr {
+    use sqlaero_core::transport::{channel::ChannelError, socket::TransportError};
+    match error {
+        ChannelError::Wire(error) => map_wire(py, error),
         ChannelError::Timeout(error) | ChannelError::Transport(TransportError::Timeout(error)) => {
             timeout(py, *error)
         }
-        error @ ChannelError::Transport(_) => {
-            client(py, ClientErrorCode::Transport, error.to_string())
+        ChannelError::Transport(TransportError::Io(error))
+            if error.kind() == std::io::ErrorKind::OutOfMemory =>
+        {
+            memory_error(py)
         }
-        error @ ChannelError::Tls(_) => client(py, ClientErrorCode::Tls, error.to_string()),
-    };
-    native(py, &mapped, detail);
-    mapped
+        ChannelError::Transport(_) => {
+            client_format(py, ClientErrorCode::Transport, format_args!("{error}"))
+        }
+        ChannelError::Tls(_) => client_format(py, ClientErrorCode::Tls, format_args!("{error}")),
+    }
 }
 /// Preserve actual server code/state and decode the final Python error text
 /// using the response's real encoding. Unknown encoding uses lossless byte
@@ -838,13 +776,7 @@ fn server_with_codec(
             // ASCII bytes are already a reversible representation; preserve
             // normal server punctuation instead of needlessly escaping it.
             if message.is_ascii() {
-                match crate::output::text(
-                    py,
-                    message,
-                    sqlaero_core::charset::output::OutputCodec::for_collation(255),
-                    true,
-                    None,
-                ) {
+                match PyString::from_bytes(py, message) {
                     Ok(value) => value,
                     Err(error) => return error,
                 }
@@ -860,15 +792,16 @@ fn server_with_codec(
         Ok(value) => {
             let error = PyErr::from_value(value);
             if raw_text {
-                let _ = error.add_note(py, "MySQL ERR text has an unconfirmed encoding or invalid/incomplete byte sequence; message preserves the received bytes as ASCII with lossless byte escapes where needed.");
+                note(
+                    py,
+                    &error,
+                    "MySQL ERR text has an unconfirmed encoding or invalid/incomplete byte sequence; message preserves the received bytes as ASCII with lossless byte escapes where needed.",
+                );
             }
-            if let Some(state) = state {
-                let state: String = state
-                    .iter()
-                    .flat_map(|byte| std::ascii::escape_default(*byte))
-                    .map(char::from)
-                    .collect();
-                let _ = error.add_note(py, format!("MySQL SQLSTATE: {state}"));
+            if let Some(state) = state
+                && let Ok(state) = escaped_ascii(py, &state)
+            {
+                note_format(py, &error, format_args!("MySQL SQLSTATE: {state}"));
             }
             error
         }
@@ -877,18 +810,20 @@ fn server_with_codec(
 }
 
 fn escaped_error_text<'py>(py: Python<'py>, message: &[u8]) -> PyResult<Bound<'py, PyString>> {
-    let escaped: String = message
-        .iter()
-        .flat_map(|byte| std::ascii::escape_default(*byte))
-        .map(char::from)
-        .collect();
-    crate::output::text(
-        py,
-        escaped.as_bytes(),
-        sqlaero_core::charset::output::OutputCodec::for_collation(255),
-        true,
-        None,
-    )
+    let escaped = escaped_ascii(py, message)?;
+    PyString::from_bytes(py, escaped.as_bytes())
+}
+
+fn escaped_ascii(py: Python<'_>, bytes: &[u8]) -> PyResult<String> {
+    let capacity = bytes.len().checked_mul(4).ok_or_else(|| memory_error(py))?;
+    let mut escaped = String::new();
+    escaped
+        .try_reserve_exact(capacity)
+        .map_err(|_| memory_error(py))?;
+    for byte in bytes {
+        escaped.extend(std::ascii::escape_default(*byte).map(char::from));
+    }
+    Ok(escaped)
 }
 /// A bounded, frame-free failure boundary owned only by the Python binding.
 /// No exception instance, traceback, arbitrary arguments or custom state survive.
@@ -898,7 +833,8 @@ pub(crate) struct SavedFailure {
     base: SavedBase,
     args: Py<PyTuple>,
     notes: Py<PyTuple>,
-    code: Option<BigInt>,
+    code: Option<SignedInteger>,
+    code_summary: Option<String>,
     server: Option<bool>,
     native: Option<diagnostics::Native>,
     stage: Option<&'static str>,
@@ -1080,11 +1016,24 @@ impl SavedFailure {
             args: PyTuple::empty(py).unbind(),
             notes: PyTuple::empty(py).unbind(),
             code: None,
+            code_summary: None,
             server: None,
             native: None,
             stage: None,
             summary: None,
             unavailable: None,
+        };
+        let intrinsic_args = if matches!(base, SavedBase::Exception | SavedBase::Os) {
+            Some(
+                saved_intrinsic(
+                    value,
+                    &py.get_type::<pyo3::exceptions::PyBaseException>(),
+                    c"args",
+                )?
+                .cast_into::<PyTuple>()?,
+            )
+        } else {
+            None
         };
         let summary = if let Some(error) = &library {
             saved_summary(error.message.bind(py).as_any())?
@@ -1102,13 +1051,7 @@ impl SavedFailure {
                     reason.as_deref().unwrap_or("not safely available")
                 ),
             )?)
-        } else {
-            let args = saved_intrinsic(
-                value,
-                &py.get_type::<pyo3::exceptions::PyBaseException>(),
-                c"args",
-            )?
-            .cast_into::<PyTuple>()?;
+        } else if let Some(args) = &intrinsic_args {
             let mut summary = None;
             for (index, argument) in args.iter().take(SAVED_FAILURE_TEXT_BYTES).enumerate() {
                 if let Some(text) = saved_summary(&argument)? {
@@ -1121,6 +1064,8 @@ impl SavedFailure {
                 }
             }
             summary
+        } else {
+            None
         };
         if let Some(summary) = summary
             && summary.len() <= remaining
@@ -1210,16 +1155,15 @@ impl SavedFailure {
             result.unavailable =
                 Some("structured OS error fields require data beyond the retained scalar payload");
         }
-        if matches!(base, SavedBase::Exception) {
-            let args = saved_intrinsic(
-                value,
-                &py.get_type::<pyo3::exceptions::PyBaseException>(),
-                c"args",
-            )?
-            .cast_into::<PyTuple>()?;
-            if args.len() > 1
-                || (args.len() == 1 && !args.get_item(0)?.is_instance_of::<PyString>())
-            {
+        let mut argument = None;
+        if let Some(args) = &intrinsic_args {
+            if args.len() == 1 {
+                let text = args.get_item(0)?;
+                if text.is_exact_instance_of::<PyString>() {
+                    argument = Some(text);
+                }
+            }
+            if !args.is_empty() && argument.is_none() {
                 result.unavailable = Some(
                     "non-text exception arguments cannot be safely reconstructed without retaining original parameters",
                 );
@@ -1244,13 +1188,13 @@ impl SavedFailure {
         }
         if let Some(library) = &library {
             if let Some(code) = &library.code {
-                let bytes = code.bits().div_ceil(8);
-                if bytes > remaining as u64 {
+                let bytes = code.magnitude_bytes();
+                if bytes > remaining {
                     result.unavailable =
                         Some("original error code exceeds the bounded retained failure facts");
                 } else {
-                    remaining -= bytes as usize;
-                    result.code = Some(code.clone());
+                    remaining -= bytes;
+                    result.code = Some(code.try_clone(py)?);
                 }
             }
             result.server = library.is_server_error;
@@ -1265,7 +1209,7 @@ impl SavedFailure {
             }
             if let Some(native) = &state.native {
                 if saved_native_fits(native, &mut remaining) {
-                    result.native = Some(native.clone());
+                    result.native = Some(native.try_clone(py)?);
                 } else {
                     result.unavailable =
                         Some("native cause text exceeds the retained diagnostic limit");
@@ -1296,15 +1240,8 @@ impl SavedFailure {
                 if result.unavailable.is_none() {
                     for key in [c"start", c"end"] {
                         let number: isize = attribute(value, key)?.extract()?;
-                        // SAFETY: attached scalar constructor; NULL preserves
-                        // the actual allocation error instead of panicking.
-                        let number = unsafe {
-                            Bound::<PyAny>::from_owned_ptr_or_err(
-                                py,
-                                pyo3::ffi::PyLong_FromSsize_t(number),
-                            )?
-                        };
-                        arguments.push(number.unbind());
+                        let number = py_util::int_isize(py, number)?;
+                        arguments.push(number.into_any().unbind());
                     }
                     match saved_text(&attribute(value, c"reason")?, &mut remaining)? {
                         Some(text) => arguments.push(text.into_any().unbind()),
@@ -1314,20 +1251,12 @@ impl SavedFailure {
                         }
                     }
                 }
-            } else if matches!(base, SavedBase::Library)
-                || !saved_intrinsic(
-                    value,
-                    &py.get_type::<pyo3::exceptions::PyBaseException>(),
-                    c"args",
-                )?
-                .cast_into::<PyTuple>()?
-                .is_empty()
+            } else if let Some(text) = library
+                .as_ref()
+                .map(|error| error.message.bind(py).clone().into_any())
+                .or(argument)
             {
-                let text = match &library {
-                    Some(error) => error.message.bind(py).clone(),
-                    None => value.str()?,
-                };
-                match saved_text(text.as_any(), &mut remaining)? {
+                match saved_text(&text, &mut remaining)? {
                     Some(text) => arguments.push(text.into_any().unbind()),
                     None => {
                         result.unavailable =
@@ -1349,6 +1278,9 @@ impl SavedFailure {
         if result.unavailable.is_some() {
             // An unreconstructible boundary needs its copied type name only.
             // Do not keep arbitrary class dictionaries/closures alive for it.
+            if let Some(code) = &result.code {
+                result.code_summary = Some(code_text(py, code)?);
+            }
             result.typ = None;
         }
         Ok(result)
@@ -1363,16 +1295,19 @@ impl SavedFailure {
     }
     pub(crate) fn restore(&self, py: Python<'_>) -> PyErr {
         if let Some(reason) = self.unavailable {
+            let (code_prefix, code, code_suffix) = match self.code_summary.as_deref() {
+                Some(code) => ("Some(", code, ")"),
+                None => ("", "None", ""),
+            };
             let error = client_format(
                 py,
                 ClientErrorCode::SessionState,
                 format_args!(
-                    "The original {} failure cannot be reconstructed safely at this retained boundary: {reason}. Original reason summary: {}; original code={:?}, is_server_error={:?}. The immediate original exception was preserved in full; this is a local diagnostic limitation, not a new database failure.",
+                    "The original {} failure cannot be reconstructed safely at this retained boundary: {reason}. Original reason summary: {}; original code={code_prefix}{code}{code_suffix}, is_server_error={:?}. The immediate original exception was preserved in full; this is a local diagnostic limitation, not a new database failure.",
                     self.name,
                     self.summary
                         .as_deref()
                         .unwrap_or("not safely available from intrinsic text diagnostics"),
-                    self.code.as_ref().and_then(|code| u32::try_from(code).ok()),
                     self.server
                 ),
             );
@@ -1427,10 +1362,13 @@ impl SavedFailure {
         let keywords = dictionary(py)?;
         if matches!(self.base, SavedBase::Library) {
             if let Some(code) = &self.code {
-                keywords.set_item(PyString::from_bytes(py, b"code")?, code_object(py, code)?)?;
+                keywords.set_item(PyString::from_bytes(py, b"code")?, code.to_python(py)?)?;
             }
             if let Some(server) = self.server {
-                keywords.set_item(PyString::from_bytes(py, b"is_server_error")?, server)?;
+                keywords.set_item(
+                    PyString::from_bytes(py, b"is_server_error")?,
+                    py_util::bool_obj(py, server)?,
+                )?;
             }
         }
         // SAFETY: these slots belong to the fixed trusted built-in/library base,
@@ -1468,7 +1406,11 @@ impl SavedFailure {
                     "restored diagnostic ownership is unavailable",
                 )
             })?;
-            state.native = self.native.clone();
+            state.native = self
+                .native
+                .as_ref()
+                .map(|native| native.try_clone(py))
+                .transpose()?;
             state.stage = self.stage;
         }
         Ok(value)
@@ -1494,17 +1436,15 @@ pub(crate) fn query_with_codec(
         QueryError::Local(error) => {
             use sqlaero_core::protocol::local_infile::LocalError;
             let mapped = match error {
-                LocalError::Wire(error) => wire(py, error),
-                LocalError::Channel(error) => channel(py, error),
+                LocalError::Wire(error) => map_wire(py, error),
+                LocalError::Channel(error) => map_channel(py, error),
                 LocalError::Source(error) => io_error(py, error),
             };
             native(
                 py,
                 &mapped,
-                diagnostics::Native::capture(
-                    error,
-                    Some("sqlaero_core::protocol::local_infile::LocalError"),
-                ),
+                error,
+                "sqlaero_core::protocol::local_infile::LocalError",
             );
             mapped
         }
@@ -1520,10 +1460,10 @@ pub(crate) fn query_with_codec(
             error.message_ref(),
             codec,
         ),
-        error @ QueryError::Result(ResultError::Unsupported(_)) => client(
+        error @ QueryError::Result(ResultError::Unsupported(_)) => client_format(
             py,
             ClientErrorCode::UnsupportedCapability,
-            error.to_string(),
+            format_args!("{error}"),
         ),
     }
 }
@@ -1531,52 +1471,69 @@ pub(crate) fn establish(
     py: Python<'_>,
     error: sqlaero_core::session::connect::ConnectError,
 ) -> PyErr {
+    let mapped = map_establish(py, &error);
+    native(
+        py,
+        &mapped,
+        &error,
+        "sqlaero_core::session::connect::ConnectError",
+    );
+    mapped
+}
+
+fn map_establish(py: Python<'_>, error: &sqlaero_core::session::connect::ConnectError) -> PyErr {
     use sqlaero_core::{protocol::auth::AuthError, session::connect::ConnectError};
-    let detail =
-        diagnostics::Native::capture(&error, Some("sqlaero_core::session::connect::ConnectError"));
-    let mapped = match error {
-        ConnectError::Wire(error) | ConnectError::Auth(AuthError::Wire(error)) => wire(py, error),
-        ConnectError::Channel(error) => channel(py, error),
+    match error {
+        ConnectError::Wire(error) | ConnectError::Auth(AuthError::Wire(error)) => {
+            map_wire(py, error)
+        }
+        ConnectError::Channel(error) => map_channel(py, error),
+        ConnectError::Preparation(error) | ConnectError::PublicKeyFile { source: error, .. }
+            if error.kind() == std::io::ErrorKind::OutOfMemory =>
+        {
+            memory_error(py)
+        }
         ConnectError::TlsHandshake {
             minimum,
             maximum,
             source,
         } => {
-            let primary = channel(py, source);
-            note_format(
-                py,
-                &primary,
-                format_args!(
-                    "allowed TLS range: {}..{}",
-                    minimum.as_str(),
-                    maximum.map_or(
-                        "None (no extra maximum)",
-                        sqlaero_core::transport::tls::Version::as_str
-                    )
-                ),
-            );
+            let primary = map_channel(py, source);
+            if primary.is_instance_of::<SQLAeroError>(py) {
+                note_format(
+                    py,
+                    &primary,
+                    format_args!(
+                        "allowed TLS range: {}..{}",
+                        minimum.as_str(),
+                        maximum.map_or(
+                            "None (no extra maximum)",
+                            sqlaero_core::transport::tls::Version::as_str
+                        )
+                    ),
+                );
+            }
             primary
         }
-        ConnectError::Timeout(error) => timeout(py, error),
+        ConnectError::Timeout(error) => timeout(py, *error),
         ConnectError::Auth(AuthError::Server(error)) => server(
             py,
             error.error_code(),
             error.sql_state_ref().map(|state| state.as_bytes()),
             error.message_ref(),
         ),
-        error @ (ConnectError::Unsupported(_)
-        | ConnectError::Auth(AuthError::UnsupportedPlugin(_))) => client(
-            py,
-            ClientErrorCode::UnsupportedCapability,
-            error.to_string(),
-        ),
-        error @ ConnectError::Auth(_) => {
-            client(py, ClientErrorCode::Authentication, error.to_string())
+        ConnectError::Unsupported(_) | ConnectError::Auth(AuthError::UnsupportedPlugin(_)) => {
+            client_format(
+                py,
+                ClientErrorCode::UnsupportedCapability,
+                format_args!("{error}"),
+            )
         }
-        error => client(py, ClientErrorCode::Transport, error.to_string()),
-    };
-    native(py, &mapped, detail);
-    mapped
+        ConnectError::Auth(_) => {
+            client_format(py, ClientErrorCode::Authentication, format_args!("{error}"))
+        }
+        _ => client_format(py, ClientErrorCode::Transport, format_args!("{error}")),
+    }
 }
 pub(crate) fn initialize(
     py: Python<'_>,
@@ -1587,15 +1544,14 @@ pub(crate) fn initialize(
         InitializeError::Connect(error) => establish(py, error),
         InitializeError::Query(error) => query(py, error),
         InitializeError::Wire(error) => wire(py, error),
-        error => client(py, ClientErrorCode::SessionState, error.to_string()),
+        error => client_format(py, ClientErrorCode::SessionState, format_args!("{error}")),
     }
 }
 
 /// Preserve the same primary exception while recording a real independent
-/// cleanup failure. Diagnostic snapshot publication is implemented in P05.3.
+/// cleanup failure. Ordinary Python exceptions receive a bounded note.
 pub(crate) fn additional(py: Python<'_>, primary: &PyErr, secondary: PyErr, stage: &str) {
-    let message = format!("Additional failure at {stage}: {secondary}");
-    additional_detail(py, primary, secondary, stage, Some(message));
+    record_additional(py, primary, secondary, stage, None, true);
 }
 
 /// Record an independent failure while letting its owner compose one fact block.
@@ -1607,12 +1563,27 @@ pub(crate) fn additional_detail(
     stage: &str,
     message: Option<String>,
 ) {
-    let captured = diagnostics::capture(py, &secondary, Some(stage));
+    record_additional(py, primary, secondary, stage, message, false);
+}
+
+fn record_additional(
+    py: Python<'_>,
+    primary: &PyErr,
+    secondary: PyErr,
+    stage: &str,
+    message: Option<String>,
+    default_note: bool,
+) {
+    let library = primary.value(py).extract::<PyRef<'_, SQLAeroError>>().ok();
+    let captured = library
+        .as_ref()
+        .and_then(|_| diagnostics::capture(py, &secondary, Some(stage)).ok());
     if let Some(message) = message {
         note(py, primary, message);
+    } else if default_note {
+        additional_note(py, primary, &secondary, captured.as_ref(), stage);
     }
-    let Ok(captured) = captured else { return };
-    let Ok(error) = primary.value(py).extract::<PyRef<'_, SQLAeroError>>() else {
+    let (Some(error), Some(captured)) = (library, captured) else {
         return;
     };
     let retired = if let Ok(mut state) = error.diagnostics.lock() {
@@ -1626,6 +1597,43 @@ pub(crate) fn additional_detail(
         None
     };
     drop(retired);
+}
+
+fn additional_note(
+    py: Python<'_>,
+    primary: &PyErr,
+    secondary: &PyErr,
+    captured: Option<&Py<ErrorInfo>>,
+    stage: &str,
+) {
+    // For ordinary primaries only inspect the secondary's intrinsic arguments.
+    // A user display method could perform arbitrary work to produce the note.
+    let summary = || -> PyResult<Option<String>> {
+        if let Some(info) = captured {
+            return saved_summary(info.borrow(py).display.bind(py).as_any());
+        }
+        let args = saved_intrinsic(
+            secondary.value(py).as_any(),
+            &py.get_type::<pyo3::exceptions::PyBaseException>(),
+            c"args",
+        )?
+        .cast_into::<PyTuple>()?;
+        for argument in args.iter().take(5) {
+            if let Some(text) = saved_summary(&argument)? {
+                return Ok(Some(text));
+            }
+        }
+        Ok(None)
+    };
+    if let Ok(Some(summary)) = summary() {
+        note_format(
+            py,
+            primary,
+            format_args!("Additional failure at {stage}: {summary}"),
+        );
+    } else {
+        note_format(py, primary, format_args!("Additional failure at {stage}"));
+    }
 }
 
 /// Record a real new fact without changing the primary object or older views.
@@ -1680,10 +1688,19 @@ pub(crate) fn at(py: Python<'_>, primary: PyErr, stage: &'static str) -> PyErr {
 }
 
 /// Attach actual native source facts before consuming the native error value.
-fn native(py: Python<'_>, primary: &PyErr, captured: diagnostics::Native) {
-    let retired = if let Ok(error) = primary.value(py).extract::<PyRef<'_, SQLAeroError>>()
-        && let Ok(mut state) = error.diagnostics.lock()
-    {
+fn native(
+    py: Python<'_>,
+    primary: &PyErr,
+    source: &(dyn std::error::Error + 'static),
+    name: &'static str,
+) {
+    let Ok(error) = primary.value(py).extract::<PyRef<'_, SQLAeroError>>() else {
+        return;
+    };
+    let Some(captured) = diagnostics::Native::capture(py, source, name) else {
+        return;
+    };
+    let retired = if let Ok(mut state) = error.diagnostics.lock() {
         state.native = Some(captured);
         state.invalidate()
     } else {
@@ -1705,11 +1722,7 @@ pub(crate) fn tls_certificate<E: std::error::Error + 'static>(
         ClientErrorCode::TlsCertificateContent,
         format_args!("Cannot read peer_certificates[{certificate_index}].{property}: {source}"),
     );
-    native(
-        py,
-        &primary,
-        diagnostics::Native::capture(source, Some(std::any::type_name::<E>())),
-    );
+    native(py, &primary, source, std::any::type_name::<E>());
     at(py, primary, "tls_certificate_details")
 }
 
@@ -1753,18 +1766,300 @@ mod tests {
     use std::io;
 
     #[test]
+    fn code_normalization_is_unique_and_exact_across_signed_boundaries() {
+        Python::initialize();
+        Python::attach(|py| {
+            for (decimal, wide) in [
+                ("0", false),
+                ("-1", false),
+                ("9223372036854775808", false),
+                ("-9223372036854775808", false),
+                ("18446744073709551616", false),
+                ("-18446744073709551616", false),
+                ("170141183460469231731687303715884105727", false),
+                ("-170141183460469231731687303715884105728", false),
+                ("170141183460469231731687303715884105728", true),
+                ("-170141183460469231731687303715884105729", true),
+                ("340282366920938463463374607431768211456", true),
+                ("-340282366920938463463374607431768211456", true),
+            ] {
+                let original = py
+                    .get_type::<PyInt>()
+                    .call1((PyString::from_bytes(py, decimal.as_bytes()).unwrap(),))
+                    .unwrap();
+                let code = SignedInteger::from_python(&original).unwrap();
+                assert_eq!(
+                    matches!(code, SignedInteger::Large { .. }),
+                    wide,
+                    "{decimal}"
+                );
+                assert_eq!(code_text(py, &code).unwrap(), decimal);
+                assert_eq!(code.try_clone(py).unwrap(), code);
+                let exported = code.to_python(py).unwrap();
+                assert!(exported.as_any().eq(&original).unwrap());
+                assert_eq!(SignedInteger::from_python(exported.as_any()).unwrap(), code);
+            }
+        });
+    }
+
+    #[test]
+    fn wide_code_allocation_failure_preserves_memory_error_and_ownership() {
+        use std::alloc::{GlobalAlloc, Layout, System};
+        use std::cell::Cell;
+
+        struct ScopedFailure;
+
+        std::thread_local! {
+            static REJECT_SIZE: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+        }
+
+        // SAFETY: all real allocations and deallocations use System with the
+        // original layout. A test-local filter simulates allocation failure.
+        unsafe impl GlobalAlloc for ScopedFailure {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                let reject = REJECT_SIZE
+                    .try_with(|state| {
+                        let (size, hits) = state.get();
+                        if layout.size() == size {
+                            state.set((size, hits.saturating_add(1)));
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if reject {
+                    return std::ptr::null_mut();
+                }
+                // SAFETY: caller supplied the valid allocation layout.
+                unsafe { System.alloc(layout) }
+            }
+
+            unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+                // SAFETY: ptr was allocated by System with this layout.
+                unsafe { System.dealloc(ptr, layout) };
+            }
+        }
+
+        #[global_allocator]
+        static ALLOCATOR: ScopedFailure = ScopedFailure;
+
+        Python::initialize();
+        Python::attach(|py| {
+            let mut bytes = [0; 513];
+            bytes[512] = 1; // 4097 bits
+            let original = py_util::int_signed_le_bytes(py, &bytes).unwrap();
+            let kwargs = dictionary(py).unwrap();
+            kwargs
+                .set_item(PyString::from_bytes(py, b"code").unwrap(), &original)
+                .unwrap();
+            let message = PyString::from_bytes(py, b"wide").unwrap();
+            let constructor = py.get_type::<SQLAeroError>();
+            let construct = || constructor.call((&message,), Some(&kwargs));
+            let with_rejection = |size| {
+                REJECT_SIZE.with(|state| state.set((size, 0)));
+                let result = construct();
+                let (_, hits) = REJECT_SIZE.with(|state| state.replace((0, 0)));
+                (result, hits)
+            };
+
+            let (failed, hits) = with_rejection(516);
+            assert_eq!(hits, 1);
+            assert!(
+                failed
+                    .unwrap_err()
+                    .is_instance_of::<pyo3::exceptions::PyMemoryError>(py)
+            );
+
+            // The previous num-bigint handoff repacked the 129 u32 digits
+            // to 65 u64 digits. Denying that size must have no effect now.
+            let (constructed, hits) = with_rejection(520);
+            assert_eq!(hits, 0);
+            for recovered in [constructed.unwrap(), construct().unwrap()] {
+                assert!(
+                    attribute(&recovered, c"code")
+                        .unwrap()
+                        .eq(&original)
+                        .unwrap()
+                );
+            }
+            let source = SignedInteger::from_python(original.as_any()).unwrap();
+            REJECT_SIZE.with(|state| state.set((516, 0)));
+            let failed_copy = source.try_clone(py);
+            let (_, hits) = REJECT_SIZE.with(|state| state.replace((0, 0)));
+            assert_eq!(hits, 1);
+            assert!(
+                failed_copy
+                    .unwrap_err()
+                    .is_instance_of::<pyo3::exceptions::PyMemoryError>(py)
+            );
+            assert_eq!(source.try_clone(py).unwrap(), source);
+        });
+    }
+
+    #[test]
+    fn raw_server_note_allocation_failures_preserve_the_primary() {
+        #[pyfunction]
+        fn raw_server_failure(py: Python<'_>) -> PyResult<()> {
+            Err(server_with_codec(
+                py,
+                1146,
+                None,
+                b"raw server error \xff",
+                None,
+            ))
+        }
+
+        Python::initialize();
+        Python::attach(|py| {
+            let probe = PyModule::new(py, "raw_server_error_oom").unwrap();
+            probe
+                .add_function(pyo3::wrap_pyfunction!(raw_server_failure, &probe).unwrap())
+                .unwrap();
+            let globals = dictionary(py).unwrap();
+            globals
+                .set_item("fail", probe.getattr("raw_server_failure").unwrap())
+                .unwrap();
+            py.run(
+                cr"
+import _testcapi
+enable = _testcapi.set_nomemory
+disable = _testcapi.remove_mem_hooks
+
+def check_uninjected():
+    try:
+        fail()
+    except Exception as error:
+        assert error.code == 1146 and error.message == r'raw server error \xff'
+        assert any('unconfirmed encoding' in note for note in error.__notes__)
+    else:
+        raise AssertionError('the conversion must raise')
+
+check_uninjected()
+lost_notes = 0
+memory_errors = 0
+for offset in range(30):
+    try:
+        enable(offset, offset + 1)
+        try:
+            fail()
+        finally:
+            disable()
+    except BaseException as error:
+        if type(error) is MemoryError:
+            memory_errors += 1
+        else:
+            assert error.code == 1146, (offset, type(error))
+            assert error.is_server_error is True
+            assert error.message == r'raw server error \xff'
+            lost_notes += not getattr(error, '__notes__', ())
+    else:
+        raise AssertionError('the conversion must raise')
+assert lost_notes > 0 and memory_errors > 0, (lost_notes, memory_errors)
+check_uninjected()
+",
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+        });
+    }
+
+    #[test]
     fn wire_out_of_memory_preserves_python_memory_error() {
         Python::initialize();
         Python::attach(|py| {
-            // Controlled error kinds verify mapping; no global/native OOM is
-            // induced, and compression's typed classification is tested there.
-            for source in [
-                WireError::Io(io::ErrorKind::OutOfMemory.into()),
-                WireError::Decode(io::ErrorKind::OutOfMemory.into()),
+            use sqlaero_core::{
+                protocol::local_infile::LocalError, session::connect::ConnectError,
+                session::query::QueryError, transport::channel::ChannelError,
+            };
+            let allocation = || Vec::<u8>::new().try_reserve(usize::MAX).unwrap_err();
+            diagnostics::NATIVE_CAPTURES.with(|count| count.set(0));
+            for error in [
+                wire(py, WireError::Allocation(allocation())),
+                wire(py, WireError::Io(io::ErrorKind::OutOfMemory.into())),
+                wire(py, WireError::Decode(io::ErrorKind::OutOfMemory.into())),
+                establish(
+                    py,
+                    ConnectError::Channel(ChannelError::Wire(WireError::Allocation(allocation()))),
+                ),
+                query(
+                    py,
+                    QueryError::Local(LocalError::Source(io::ErrorKind::OutOfMemory.into())),
+                ),
             ] {
-                let error = wire(py, source);
                 assert!(error.is_instance_of::<pyo3::exceptions::PyMemoryError>(py));
             }
+            let ordinary = query(
+                py,
+                QueryError::Local(LocalError::Source(io::ErrorKind::NotFound.into())),
+            );
+            assert!(ordinary.is_instance_of::<pyo3::exceptions::PyOSError>(py));
+            diagnostics::NATIVE_CAPTURES.with(|count| assert_eq!(count.get(), 0));
+            let nested = establish(
+                py,
+                ConnectError::Channel(ChannelError::Wire(WireError::Io(
+                    io::ErrorKind::ConnectionReset.into(),
+                ))),
+            );
+            assert!(nested.is_instance_of::<SQLAeroError>(py));
+            diagnostics::NATIVE_CAPTURES.with(|count| assert_eq!(count.get(), 1));
+        });
+    }
+
+    #[test]
+    fn ordinary_primary_never_reads_secondary_relationships() {
+        Python::initialize();
+        Python::attach(|py| {
+            let cases = PyModule::from_code(
+                py,
+                c"
+reads = []
+class Secondary(Exception):
+    def __getattribute__(self, name):
+        if name in ('__cause__', '__context__'):
+            reads.append(name)
+        return super().__getattribute__(name)
+
+primary = ValueError('original')
+secondary = Secondary('cleanup problem')
+",
+                c"<additional diagnostic test>",
+                c"additional_diagnostic_test",
+            )
+            .unwrap();
+            let primary_object = cases.getattr("primary").unwrap();
+            let primary = PyErr::from_value(primary_object.clone());
+            let secondary = || PyErr::from_value(cases.getattr("secondary").unwrap());
+            additional(py, &primary, secondary(), "close");
+            additional_detail(
+                py,
+                &primary,
+                secondary(),
+                "release",
+                Some("release failed".into()),
+            );
+            assert!(
+                cases
+                    .getattr("reads")
+                    .unwrap()
+                    .cast_into::<pyo3::types::PyList>()
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(primary.value(py).is(&primary_object));
+            let notes = primary_object
+                .getattr("__notes__")
+                .unwrap()
+                .extract::<Vec<String>>()
+                .unwrap();
+            assert_eq!(
+                notes,
+                [
+                    "Additional failure at close: 'cleanup problem'",
+                    "release failed"
+                ]
+            );
         });
     }
 

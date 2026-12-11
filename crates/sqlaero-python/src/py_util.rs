@@ -2,9 +2,9 @@
 
 use crate::control::{Checkpoint, checkpoint};
 use crate::errors;
-use pyo3::exceptions::PyOverflowError;
+use pyo3::exceptions::{PyOverflowError, PyTypeError};
 use pyo3::prelude::*;
-use pyo3::types::{PyList, PyString, PyTuple};
+use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 use std::fmt::{self, Write};
 
 /// Publish a small final list while preserving the original allocation error.
@@ -192,9 +192,10 @@ pub(crate) fn bytes_bounded<'py>(
 }
 pub(crate) fn codepoints<'py>(py: Python<'py>, data: &[u32]) -> PyResult<Bound<'py, PyString>> {
     // SAFETY: every u32 is a Unicode code point (surrogates are intentional
-    // only under surrogateescape); CPython copies the initialized slice.
+    // only under surrogateescape). CPython copies the initialized slice and
+    // returns a new exact str or NULL with its original error.
     unsafe {
-        Bound::<PyAny>::from_owned_ptr_or_err(
+        Ok(Bound::<PyAny>::from_owned_ptr_or_err(
             py,
             pyo3::ffi::PyUnicode_FromKindAndData(
                 pyo3::ffi::PyUnicode_4BYTE_KIND as i32,
@@ -202,8 +203,7 @@ pub(crate) fn codepoints<'py>(py: Python<'py>, data: &[u32]) -> PyResult<Bound<'
                 data.len() as isize,
             ),
         )?
-        .cast_into::<PyString>()
-        .map_err(Into::into)
+        .cast_into_unchecked())
     }
 }
 
@@ -229,11 +229,424 @@ pub(crate) fn boxed<T>(py: Python<'_>, value: T) -> PyResult<Box<T>> {
 }
 
 /// Build a public Python index fallibly, shared by provider boundary adapters.
-/// No intermediate Python value or implicit infallible tuple conversion is used.
 pub(crate) fn python_index<'py>(py: Python<'py>, index: usize) -> PyResult<Bound<'py, PyAny>> {
-    // SAFETY: CPython returns a new integer reference or its actual allocation
-    // exception. `usize` is exactly the argument domain of PyLong_FromSize_t.
-    unsafe { Bound::from_owned_ptr_or_err(py, pyo3::ffi::PyLong_FromSize_t(index)) }
+    int_usize(py, index).map(Bound::into_any)
+}
+
+#[inline]
+pub(crate) fn int_i64(py: Python<'_>, value: i64) -> PyResult<Bound<'_, PyInt>> {
+    // SAFETY: the attached constructor returns a new exact int or NULL with
+    // its original error. Its C argument accepts the entire i64 domain.
+    unsafe {
+        Ok(
+            Bound::<PyAny>::from_owned_ptr_or_err(py, pyo3::ffi::PyLong_FromLongLong(value))?
+                .cast_into_unchecked(),
+        )
+    }
+}
+
+#[inline]
+pub(crate) fn int_u64(py: Python<'_>, value: u64) -> PyResult<Bound<'_, PyInt>> {
+    // SAFETY: the attached constructor returns a new exact int or NULL with
+    // its original error. Its C argument accepts the entire u64 domain.
+    unsafe {
+        Ok(Bound::<PyAny>::from_owned_ptr_or_err(
+            py,
+            pyo3::ffi::PyLong_FromUnsignedLongLong(value),
+        )?
+        .cast_into_unchecked())
+    }
+}
+
+#[inline]
+pub(crate) fn int_usize(py: Python<'_>, value: usize) -> PyResult<Bound<'_, PyInt>> {
+    // SAFETY: the attached constructor receives a size_t and returns a new
+    // exact int or NULL with its original error.
+    unsafe {
+        Ok(
+            Bound::<PyAny>::from_owned_ptr_or_err(py, pyo3::ffi::PyLong_FromSize_t(value))?
+                .cast_into_unchecked(),
+        )
+    }
+}
+
+#[inline]
+pub(crate) fn int_isize(py: Python<'_>, value: isize) -> PyResult<Bound<'_, PyInt>> {
+    // SAFETY: the attached constructor receives a Py_ssize_t and returns a new
+    // exact int or NULL with its original error.
+    unsafe {
+        Ok(
+            Bound::<PyAny>::from_owned_ptr_or_err(py, pyo3::ffi::PyLong_FromSsize_t(value))?
+                .cast_into_unchecked(),
+        )
+    }
+}
+
+#[inline]
+pub(crate) fn int_u128(py: Python<'_>, value: u128) -> PyResult<Bound<'_, PyInt>> {
+    if let Ok(value) = u64::try_from(value) {
+        return int_u64(py, value);
+    }
+    // The extra zero byte keeps values with bit 127 set positive.
+    let mut bytes = [0; 17];
+    bytes[..16].copy_from_slice(&value.to_le_bytes());
+    int_signed_le_bytes(py, &bytes)
+}
+
+/// Canonical native code. Only magnitudes outside i128 use owned digits.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SignedInteger {
+    Small(i128),
+    Large { negative: bool, digits: Vec<u32> },
+}
+
+impl SignedInteger {
+    pub(crate) fn from_python(value: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let integer = value.cast::<PyInt>().map_err(|_| {
+            errors::builtin_message::<PyTypeError>(value.py(), "integer value must be an int")
+        })?;
+        read_signed_integer(integer)
+    }
+
+    pub(crate) fn to_python<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyInt>> {
+        match self {
+            Self::Small(value) => {
+                if let Ok(value) = i64::try_from(*value) {
+                    int_i64(py, value)
+                } else if let Ok(value) = u128::try_from(*value) {
+                    int_u128(py, value)
+                } else {
+                    int_signed_le_bytes(py, &value.to_le_bytes())
+                }
+            }
+            Self::Large { negative, digits } => {
+                int_from_magnitude(py, *negative, digits.iter().copied())
+            }
+        }
+    }
+
+    pub(crate) fn try_clone(&self, py: Python<'_>) -> PyResult<Self> {
+        match self {
+            Self::Small(value) => Ok(Self::Small(*value)),
+            Self::Large { negative, digits } => {
+                let mut copy = reserve_signed_words(py, digits.len())?;
+                copy.extend_from_slice(digits);
+                Ok(Self::Large {
+                    negative: *negative,
+                    digits: copy,
+                })
+            }
+        }
+    }
+
+    pub(crate) fn magnitude_bytes(&self) -> usize {
+        match self {
+            Self::Small(value) => (128 - value.unsigned_abs().leading_zeros()).div_ceil(8) as usize,
+            Self::Large { digits, .. } => {
+                digits.len() * size_of::<u32>()
+                    - digits
+                        .last()
+                        .map_or(0, |word| word.leading_zeros() as usize / 8)
+            }
+        }
+    }
+}
+
+/// Keep the existing integer method call, including 3.12's subclass hook.
+pub(crate) fn integer_bit_length<'py>(value: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    value.call_method0(PyString::from_bytes(value.py(), b"bit_length")?)
+}
+
+#[cfg(Py_3_13)]
+fn read_signed_integer(value: &Bound<'_, PyInt>) -> PyResult<SignedInteger> {
+    let py = value.py();
+    let mut overflow = 0;
+    // SAFETY: the attached value is a live int and cannot dispatch __index__.
+    // The signed result reports arithmetic overflow through our out-parameter.
+    let signed = unsafe { pyo3::ffi::PyLong_AsLongLongAndOverflow(value.as_ptr(), &mut overflow) };
+    if overflow == 0 {
+        if signed == -1
+            && let Some(error) = PyErr::take(py)
+        {
+            return Err(error);
+        }
+        return Ok(SignedInteger::Small(i128::from(signed)));
+    }
+
+    // Attempt an entire i128 on the stack. If truncated, CPython returns
+    // the required byte count and the local partial value is discarded.
+    let flags = pyo3::ffi::Py_ASNATIVEBYTES_LITTLE_ENDIAN;
+    let mut stack = [0u32; 4];
+    // SAFETY: the initialized stack buffer is writable for its full length.
+    // Python copies the live int and the requested flags forbid __index__.
+    let required = unsafe {
+        pyo3::ffi::PyLong_AsNativeBytes(
+            value.as_ptr(),
+            stack.as_mut_ptr().cast(),
+            size_of_val(&stack) as isize,
+            flags,
+        )
+    };
+    if required < 0 {
+        return Err(PyErr::fetch(py));
+    }
+    if required as usize <= size_of_val(&stack) {
+        return signed_integer_from_stack(py, &mut stack);
+    }
+    let words = (required as usize).div_ceil(size_of::<u32>());
+    let mut digits = reserve_signed_words(py, words)?;
+    let capacity = words * size_of::<u32>();
+    // SAFETY: the checked reservation proves the writable byte range fits
+    // the Vec and Py_ssize_t. Only a successful, non-truncated call gives
+    // ownership of the entire initialized range, including sign padding.
+    unsafe {
+        let written = pyo3::ffi::PyLong_AsNativeBytes(
+            value.as_ptr(),
+            digits.as_mut_ptr().cast(),
+            capacity as isize,
+            flags,
+        );
+        if written < 0 {
+            return Err(PyErr::fetch(py));
+        }
+        if written as usize > capacity {
+            return Err(errors::internal_state(
+                py,
+                "native integer buffer was too short",
+            ));
+        }
+        digits.set_len(words);
+    }
+    Ok(signed_integer_from_vec(digits))
+}
+
+#[cfg(not(Py_3_13))]
+fn read_signed_integer(value: &Bound<'_, PyInt>) -> PyResult<SignedInteger> {
+    let py = value.py();
+    let reported = integer_bit_length(value.as_any())?.extract::<usize>()?;
+    let bits = if value.is_exact_instance_of::<PyInt>() {
+        reported
+    } else {
+        // Keep the subclass callback and original errors. A small hint can
+        // only authorize a bounded attempt without allocating a work buffer.
+        if reported <= 255 {
+            let mut stack = [0u32; 8];
+            let words = &mut stack[..reported.max(63) / 32 + 1];
+            match write_signed_words_312(value, words) {
+                Ok(()) => return signed_integer_from_stack(py, words),
+                Err(error) if error.is_instance_of::<PyOverflowError>(py) => (),
+                Err(error) => return Err(error),
+            }
+        }
+        let method = errors::attribute(py.get_type::<PyInt>().as_any(), c"bit_length")?;
+        // SAFETY: the owned references remain attached. Calling int's actual
+        // descriptor preserves the first subclass callback without trusting
+        // its width or invoking another override.
+        unsafe {
+            Bound::<PyAny>::from_owned_ptr_or_err(
+                py,
+                pyo3::ffi::PyObject_CallOneArg(method.as_ptr(), value.as_ptr()),
+            )?
+        }
+        .extract::<usize>()?
+    };
+    let words = bits / 32 + 1;
+    if words <= 4 {
+        let mut stack = [0u32; 4];
+        write_signed_words_312(value, &mut stack[..words])?;
+        return signed_integer_from_stack(py, &mut stack[..words]);
+    }
+    let mut digits = reserve_signed_words(py, words)?;
+    digits.resize(words, 0);
+    write_signed_words_312(value, &mut digits)?;
+    Ok(signed_integer_from_vec(digits))
+}
+
+#[cfg(not(Py_3_13))]
+fn write_signed_words_312(value: &Bound<'_, PyInt>, words: &mut [u32]) -> PyResult<()> {
+    // SAFETY: the attached int is live and the entire initialized output
+    // slice is exclusively writable. On overflow no partial result is used.
+    let status = unsafe {
+        pyo3::ffi::_PyLong_AsByteArray(
+            value.as_ptr().cast(),
+            words.as_mut_ptr().cast(),
+            size_of_val(words),
+            1,
+            1,
+        )
+    };
+    if status < 0 {
+        return Err(PyErr::fetch(value.py()));
+    }
+    Ok(())
+}
+
+fn reserve_signed_words(py: Python<'_>, words: usize) -> PyResult<Vec<u32>> {
+    let mut digits = Vec::new();
+    digits
+        .try_reserve_exact(words)
+        .map_err(|_| errors::memory_error(py))?;
+    Ok(digits)
+}
+
+/// Normalize signed little-endian bytes in their existing allocation.
+fn signed_magnitude(words: &mut [u32]) -> (bool, usize) {
+    let negative = words
+        .last()
+        .is_some_and(|word| u32::from_le(*word) >> 31 != 0);
+    let mut carry = negative;
+    for word in words.iter_mut() {
+        *word = u32::from_le(*word);
+        if negative {
+            (*word, carry) = (!*word).overflowing_add(u32::from(carry));
+        }
+    }
+    let length = words
+        .iter()
+        .rposition(|word| *word != 0)
+        .map_or(0, |index| index + 1);
+    (negative, length)
+}
+
+fn small_integer(negative: bool, digits: &[u32]) -> Option<SignedInteger> {
+    if digits.len() > 4 {
+        return None;
+    }
+    let magnitude = digits
+        .iter()
+        .rev()
+        .fold(0u128, |value, digit| (value << 32) | u128::from(*digit));
+    let signed = if negative {
+        if magnitude > i128::MIN.unsigned_abs() {
+            return None;
+        }
+        (magnitude as i128).wrapping_neg()
+    } else {
+        i128::try_from(magnitude).ok()?
+    };
+    Some(SignedInteger::Small(signed))
+}
+
+fn signed_integer_from_stack(py: Python<'_>, words: &mut [u32]) -> PyResult<SignedInteger> {
+    let (negative, length) = signed_magnitude(words);
+    let words = &words[..length];
+    if let Some(small) = small_integer(negative, words) {
+        return Ok(small);
+    }
+    let mut digits = reserve_signed_words(py, length)?;
+    digits.extend_from_slice(words);
+    Ok(SignedInteger::Large { negative, digits })
+}
+
+fn signed_integer_from_vec(mut digits: Vec<u32>) -> SignedInteger {
+    let (negative, length) = signed_magnitude(&mut digits);
+    digits.truncate(length);
+    small_integer(negative, &digits).unwrap_or(SignedInteger::Large { negative, digits })
+}
+
+/// Materialize a large code directly from its little-endian magnitude.
+pub(crate) fn int_from_magnitude(
+    py: Python<'_>,
+    negative: bool,
+    digits: impl ExactSizeIterator<Item = u32>,
+) -> PyResult<Bound<'_, PyInt>> {
+    let capacity = digits
+        .len()
+        .checked_mul(size_of::<u32>())
+        .and_then(|length| length.checked_add(1))
+        .ok_or_else(|| errors::memory_error(py))?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(capacity)
+        .map_err(|_| errors::memory_error(py))?;
+    for digit in digits {
+        bytes.extend_from_slice(&digit.to_le_bytes());
+    }
+    bytes.push(0);
+    if negative {
+        let mut carry = true;
+        for byte in &mut bytes {
+            (*byte, carry) = (!*byte).overflowing_add(u8::from(carry));
+        }
+    }
+    int_signed_le_bytes(py, &bytes)
+}
+
+#[inline]
+pub(crate) fn int_signed_le_bytes<'py>(
+    py: Python<'py>,
+    bytes: &[u8],
+) -> PyResult<Bound<'py, PyInt>> {
+    // SAFETY: the attached constructors read the live byte slice as signed
+    // little-endian two's complement. Both return a new exact int or NULL
+    // with their original error. CPython 3.12 lacks the public constructor.
+    unsafe {
+        #[cfg(Py_3_13)]
+        let pointer = pyo3::ffi::PyLong_FromNativeBytes(
+            bytes.as_ptr().cast(),
+            bytes.len(),
+            pyo3::ffi::Py_ASNATIVEBYTES_LITTLE_ENDIAN,
+        );
+        #[cfg(not(Py_3_13))]
+        let pointer = pyo3::ffi::_PyLong_FromByteArray(bytes.as_ptr(), bytes.len(), 1, 1);
+        Ok(Bound::<PyAny>::from_owned_ptr_or_err(py, pointer)?.cast_into_unchecked())
+    }
+}
+
+#[inline]
+#[expect(
+    dead_code,
+    reason = "Callers migrate to this shared constructor in Wave 4/5"
+)]
+pub(crate) fn float_f64(py: Python<'_>, value: f64) -> PyResult<Bound<'_, PyFloat>> {
+    // SAFETY: the attached constructor returns a new exact float or NULL
+    // with its original error. f64 matches the C double parameter.
+    unsafe {
+        Ok(
+            Bound::<PyAny>::from_owned_ptr_or_err(py, pyo3::ffi::PyFloat_FromDouble(value))?
+                .cast_into_unchecked(),
+        )
+    }
+}
+
+#[inline]
+pub(crate) fn bool_obj(py: Python<'_>, value: bool) -> PyResult<Bound<'_, PyBool>> {
+    // SAFETY: the attached constructor returns a new reference to the exact
+    // bool singleton selected by the C long argument.
+    unsafe {
+        Ok(
+            Bound::<PyAny>::from_owned_ptr_or_err(py, pyo3::ffi::PyBool_FromLong(value.into()))?
+                .cast_into_unchecked(),
+        )
+    }
+}
+
+#[inline]
+pub(crate) fn dict_new(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
+    // SAFETY: the attached constructor returns a new exact dict or NULL with
+    // its original error.
+    unsafe {
+        Ok(
+            Bound::<PyAny>::from_owned_ptr_or_err(py, pyo3::ffi::PyDict_New())?
+                .cast_into_unchecked(),
+        )
+    }
+}
+
+#[inline]
+pub(crate) fn unicode_from_object<'py>(
+    value: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyString>> {
+    // SAFETY: the attached call borrows a live object and returns a new
+    // reference to an exact str or NULL with its original error. A str
+    // subclass is normalized without invoking its conversion hooks.
+    unsafe {
+        Ok(Bound::<PyAny>::from_owned_ptr_or_err(
+            value.py(),
+            pyo3::ffi::PyUnicode_FromObject(value.as_ptr()),
+        )?
+        .cast_into_unchecked())
+    }
 }
 
 /// Borrow the bounded raw preview; formatting itself creates no intermediate

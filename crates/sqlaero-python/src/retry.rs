@@ -1,7 +1,6 @@
 //! Retry configuration and attempt boundaries; no implicit database replay.
 
 use crate::{config::Argument, errors};
-use num_bigint::BigInt;
 use pyo3::class::{PyTraverseError, PyVisit};
 use pyo3::exceptions::{
     PyException, PyOSError, PyOverflowError, PyRuntimeError, PyTypeError, PyValueError,
@@ -40,7 +39,7 @@ fn entries(value: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<Py<PyAny>>> {
 pub(crate) struct RetryRule {
     types: Option<Py<PyTuple>>,
     codes: Option<Py<PyTuple>>,
-    numbers: Option<Vec<BigInt>>,
+    numbers: Option<Vec<errors::SignedInteger>>,
 }
 impl RetryRule {
     fn matches(&self, py: Python<'_>, error: &PyErr) -> bool {
@@ -56,8 +55,7 @@ impl RetryRule {
                 .value(py)
                 .extract::<PyRef<'_, errors::SQLAeroError>>()
                 .ok()
-                .and_then(|error| error.code().cloned())
-                .is_some_and(|code| codes.contains(&code))
+                .is_some_and(|error| error.code().is_some_and(|code| codes.contains(code)))
         });
         types && codes
     }
@@ -93,7 +91,7 @@ impl RetryRule {
                                 format!("error_codes[{index}] must be int or IntEnum, not bool"),
                             ));
                         }
-                        errors::integer_value(value)
+                        errors::SignedInteger::from_python(value)
                     })
                     .collect::<PyResult<Vec<_>>>()
             })
@@ -111,7 +109,7 @@ impl RetryRule {
                     py,
                     values
                         .iter()
-                        .map(|value| errors::code_object(py, value).map(Bound::into_any)),
+                        .map(|value| value.to_python(py).map(Bound::into_any)),
                 )
                 .map(Bound::unbind)
             })
