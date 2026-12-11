@@ -289,3 +289,52 @@ def test_json_checks_signals_inside_whitespace_before_an_object_colon() -> None:
         assert observed == [1]
     finally:
         alarm.close()
+
+
+@pytest.mark.parametrize(
+    ("document", "message"),
+    [
+        (b"", "EOF while parsing a value at line 1 column 0"),
+        (b" \t\r\n" * 16384, "EOF while parsing a value at line 16385 column 0"),
+        (b" \t\r\n" * 16384 + b'["\xc3\xa9"]   >', "trailing characters at line 16385 column 10"),
+        (b" \t\r\n" * 16384 + b'["\xc3\xa9",\n  ]', "trailing comma at line 16386 column 3"),
+        (b" \t\r\n" * 16384 + b'"\xc3\xa9', "EOF while parsing a string at line 16385 column 3"),
+        (b'["\xc3\xa9"]' + b" " * 65536 + b">", "trailing characters at line 1 column 65543"),
+    ],
+)
+def test_root_whitespace_preserves_jiter_error_coordinates(document: bytes, message: str) -> None:
+    with pytest.raises(ValueError) as caught:
+        decode(document)
+    assert str(caught.value) == message
+
+
+@pytest.mark.parametrize("leading", [False, True])
+def test_json_checks_real_signals_while_consuming_root_whitespace(leading: bool) -> None:
+    from time import monotonic, sleep
+    from types import FrameType
+
+    padding = b" " * (64 * 1024 * 1024)
+    document = padding + b"1" if leading else b"1" + padding
+    original = KeyboardInterrupt("interrupted in root whitespace")
+    decode_calls = native_call_offsets(decode.__code__)
+    deliveries = 0
+
+    def interrupt(_signum: int, frame: FrameType | None) -> None:
+        nonlocal deliveries
+        deliveries += 1
+        if frame is not None and frame.f_code is decode.__code__ and frame.f_lasti in decode_calls:
+            alarm.cancel()
+            raise original
+
+    alarm = NativeAlarm(interrupt)
+    try:
+        alarm.start(0.0001, 0.0001, wait_ready=True)
+        deadline = monotonic() + 5
+        while deliveries == 0 and monotonic() < deadline:
+            sleep(0.001)
+        assert deliveries > 0, "no real OS signal reached the prepared JSON handler"
+        with pytest.raises(KeyboardInterrupt) as caught:
+            decode(document)
+        assert caught.value is original
+    finally:
+        alarm.close()
