@@ -133,6 +133,33 @@ impl Drop for Transaction {
 }
 #[pymethods]
 impl Transaction {
+    fn __traverse__(
+        &self,
+        visit: pyo3::class::PyVisit<'_>,
+    ) -> Result<(), pyo3::class::PyTraverseError> {
+        visit.call(&self.connection)?;
+        let cursor = self
+            .cursor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match cursor.as_ref() {
+            Some(CursorHandle::Tuple(value)) => visit.call(value),
+            Some(CursorHandle::Dictionary(value)) => visit.call(value),
+            Some(CursorHandle::StreamingTuple(value)) => visit.call(value),
+            Some(CursorHandle::StreamingDictionary(value)) => visit.call(value),
+            None => Ok(()),
+        }
+    }
+
+    fn __clear__(&self) {
+        let cursor = self
+            .cursor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        drop(cursor);
+    }
+
     fn __enter__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let _operation = self.operation(py)?;
         if self.entered.swap(true, Ordering::AcqRel) {
@@ -281,8 +308,13 @@ impl Transaction {
         let mut primary = business.as_ref().map(|error| error.clone_ref(py));
         let mut commit_confirmed = false;
         let mut acquired = false;
+        let mut action = if business.is_some() {
+            "ROLLBACK"
+        } else {
+            "COMMIT"
+        };
         let mut unattempted = None;
-        let mut cleanup_detail = String::new();
+        let mut cleanup_error = None;
         let finish = (|| {
             let mut budget = connection.runtime(py)?.timeouts.operation();
             if let Some(cursor) = &cursor
@@ -293,6 +325,9 @@ impl Transaction {
                 } else {
                     primary = Some(errors::at(py, error, "transaction.drain"));
                 }
+            }
+            if primary.is_some() {
+                action = "ROLLBACK";
             }
             let mut lease = connection.acquire(py, &mut budget)?;
             acquired = true;
@@ -338,7 +373,7 @@ impl Transaction {
         })();
         if let Err(error) = finish {
             if !acquired {
-                unattempted = Some(error.to_string());
+                unattempted = Some(error.clone_ref(py));
             }
             if let Some(existing) = &primary {
                 if acquired {
@@ -357,7 +392,7 @@ impl Transaction {
             // the completed context must not leave its Cursor reusable.
             cursor.retire(py);
             if unattempted.is_some() {
-                cleanup_detail = format!(" Cleanup also failed: {error}.");
+                cleanup_error = Some(error.clone_ref(py));
             }
             if let Some(existing) = &primary {
                 if unattempted.is_some() {
@@ -378,20 +413,20 @@ impl Transaction {
         }
         self.release();
         if let (Some(reason), Some(error)) = (unattempted, primary.as_ref()) {
-            let action = if business.is_some() {
-                "ROLLBACK"
-            } else {
-                "COMMIT"
-            };
             let lifecycle = if connection.native.is_closed() {
                 "The connection is locally retired."
             } else {
                 "This exit did not close the connection or cancel the in-flight command."
             };
-            Self::note(
+            let cleanup_detail = cleanup_error
+                .and_then(|error| {
+                    errors::message(py, format_args!(" Cleanup also failed: {error}.")).ok()
+                })
+                .unwrap_or_default();
+            errors::note_format(
                 py,
                 error,
-                format!(
+                format_args!(
                     "SQLAero context:\nTransaction: {action} was not attempted: {reason}. No transaction-control command was sent by this exit; no new confirmation of server transaction state was obtained.\nCleanup: This scope's Cursor was closed or retired and its local scope was released.{cleanup_detail}\nConnection: {lifecycle}"
                 ),
             );

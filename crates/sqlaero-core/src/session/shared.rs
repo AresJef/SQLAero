@@ -783,7 +783,7 @@ mod tests {
             let scope = Scope::new(Arc::clone(&connection.result_pool), 4096).unwrap();
             let _credit = scope.charge(4096 - scope.used()).unwrap();
             let mut lease = connection.try_command().unwrap();
-            let mut statement = StatementClose::new(42, 1024, Some(scope)).unwrap();
+            let mut statement = StatementClose::new_control(42, 1024).unwrap();
             while !matches!(
                 statement
                     .advance(&mut lease.session().unwrap().channel, &mut budget)

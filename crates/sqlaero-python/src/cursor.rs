@@ -109,15 +109,18 @@ impl Drop for HeldStatement<'_> {
         let Some(value) = self.value.take() else {
             return;
         };
-        if self.cursor.reader.is_closed() {
-            return;
-        }
-        let old = self
-            .cursor
-            .statement
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .replace(value);
+        let old = {
+            let mut slot = self
+                .cursor
+                .statement
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if self.cursor.reader.is_closed() {
+                Some(value)
+            } else {
+                slot.replace(value)
+            }
+        };
         drop(old);
     }
 }
@@ -141,16 +144,17 @@ impl Drop for HeldStream<'_> {
             return;
         };
         value.returned();
-        if self.cursor.reader.is_closed() {
-            return;
-        }
         let old = {
             let mut state = self
                 .cursor
                 .results
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.stream.replace(value)
+            if self.cursor.reader.is_closed() {
+                Some(value)
+            } else {
+                state.stream.replace(value)
+            }
         };
         drop(old);
     }
@@ -316,6 +320,7 @@ impl CursorCore {
         use sqlaero_core::result::text::StreamEvent;
         match event.value {
             StreamEvent::Header(header) => {
+                stream.skipped_rows = 0;
                 let codec=event.codec.ok_or_else(||errors::client(py,ClientErrorCode::UnsupportedCharset,"The current streaming result's metadata encoding is unknown or unsupported; no older encoding was substituted"))?;
                 stream.rows = Some(
                     self.reader
@@ -444,6 +449,14 @@ impl CursorCore {
         if rows.is_complete() {
             return Ok(());
         }
+        if stream.pending.as_ref().is_some_and(|event| {
+            matches!(
+                event.value,
+                sqlaero_core::result::text::StreamEvent::Rows(_)
+            )
+        }) {
+            stream.pending = None;
+        }
         stream.discard_current(py)?;
         let event = stream.advance(py, connection, usize::MAX)?;
         match event.value {
@@ -521,6 +534,29 @@ impl CursorCore {
         result
     }
 
+    fn drain_response(
+        &self,
+        py: Python<'_>,
+        connection: &Connection,
+        stream: &mut crate::stream::Stream,
+    ) -> PyResult<()> {
+        self.drain_current(py, connection, stream)?;
+        stream.rows = None;
+        while stream.pending.is_some() || !stream.finished() {
+            let Some(event) = stream.advance_optional(py, connection, usize::MAX)? else {
+                break;
+            };
+            if matches!(
+                event.value,
+                sqlaero_core::result::text::StreamEvent::Header(_)
+            ) {
+                stream.discard_current(py)?;
+            }
+            // Later sets never replace the selected metadata or counters.
+        }
+        Ok(())
+    }
+
     fn close_cursor(&self, py: Python<'_>) -> PyResult<()> {
         let _operation = self.reader.operation(py)?;
         let mut stream = self.results(py)?.stream.take();
@@ -529,22 +565,7 @@ impl CursorCore {
             if let Some(stream) = &mut stream {
                 stream.enter(py)?;
                 if !connection.native.is_closed() {
-                    self.drain_current(py, &connection, stream)?;
-                    stream.rows = None;
-                    while stream.pending.is_some() || !stream.finished() {
-                        let Some(event) = stream.advance_optional(py, &connection, usize::MAX)?
-                        else {
-                            break;
-                        };
-                        if matches!(
-                            event.value,
-                            sqlaero_core::result::text::StreamEvent::Header(_)
-                        ) {
-                            stream.discard_current(py)?;
-                        }
-                        // Unselected later results never replace current
-                        // metadata/counters and never materialize Python rows.
-                    }
+                    self.drain_response(py, &connection, stream)?;
                 }
             }
             Ok(())
@@ -579,7 +600,7 @@ impl CursorCore {
             let budget = stream
                 .as_mut()
                 .map_or(&mut local, |stream| &mut stream.budget);
-            crate::statement::flush(py, &connection, &mut lease, budget)
+            crate::statement::flush(py, &connection, &mut lease, budget).map_err(PyErr::from)
         })();
         let result = match (result, release) {
             (Err(primary), Err(cleanup)) => {
@@ -625,22 +646,7 @@ impl CursorCore {
             stream.abort(&connection);
             return Err(errors::timeout(py, error));
         }
-        let result = (|| {
-            self.drain_current(py, &connection, stream)?;
-            stream.rows = None;
-            while stream.pending.is_some() || !stream.finished() {
-                let Some(event) = stream.advance_optional(py, &connection, usize::MAX)? else {
-                    break;
-                };
-                if matches!(
-                    event.value,
-                    sqlaero_core::result::text::StreamEvent::Header(_)
-                ) {
-                    stream.discard_current(py)?;
-                }
-            }
-            Ok(())
-        })();
+        let result = self.drain_response(py, &connection, stream);
         self.results(py)?.batch = stream.batch;
         if let Err(error) = &result {
             self.save_stream_failure(py, error, stream)?;
@@ -681,10 +687,13 @@ impl CursorCore {
             if error.is_instance_of::<pyo3::exceptions::PyOverflowError>(py) {errors::builtin_message::<pyo3::exceptions::PyIndexError>(py,"scroll target exceeds the representable native row range; the position is unchanged")} else {error}
         })?;
         let current = if let Some(held) = &mut held {
-            held.get(py)?
+            let stream = held.get(py)?;
+            stream
                 .rows
                 .as_ref()
-                .map_or(self.reader.position(py)?, |rows| rows.position())
+                .map_or(self.reader.position(py)?, |rows| {
+                    stream.skipped_rows + rows.position()
+                })
         } else {
             self.reader.position(py)?
         };
@@ -724,41 +733,58 @@ impl CursorCore {
             self.save_stream_failure(py, &error, stream)?;
             return Err(error);
         }
-        loop {
-            // Budget checks and receiving the previous batch can invoke Python.
-            // Revalidate before committing another actual forward skip, without
-            // cancelling an unrelated already-active local fetch.
-            self.reader.open(py)?;
-            let rows = stream.rows.as_mut().ok_or_else(|| {
-                errors::client(
-                    py,
-                    ClientErrorCode::InternalState,
-                    "stream row owner is unavailable",
-                )
-            })?;
-            if !rows.is_complete() && connection.native.is_closed() {
-                return Err(errors::client(
-                    py,
-                    ClientErrorCode::SessionState,
-                    "Cannot scroll an unfinished streaming result after its Connection closed",
-                ));
+        self.reader.open(py)?;
+        let rows = stream.rows.as_mut().ok_or_else(|| {
+            errors::client(
+                py,
+                ClientErrorCode::InternalState,
+                "stream row owner is unavailable",
+            )
+        })?;
+        if !rows.is_complete() && connection.native.is_closed() {
+            return Err(errors::client(
+                py,
+                ClientErrorCode::SessionState,
+                "Cannot scroll an unfinished streaming result after its Connection closed",
+            ));
+        }
+        let requested = target - current;
+        let remaining = requested - rows.skip(requested);
+        if remaining == 0 {
+            return Ok(());
+        }
+        if !rows.is_complete() {
+            let result = stream.skip(py, &connection, remaining).and_then(|event| {
+                self.reader.open(py)?;
+                if let Some(event) = event {
+                    if matches!(
+                        event.value,
+                        sqlaero_core::result::text::StreamEvent::Rows(_)
+                    ) {
+                        stream.pending = Some(event);
+                    } else {
+                        self.stream_event(py, stream, event)?;
+                    }
+                }
+                Ok(())
+            });
+            if let Err(error) = result {
+                if let Err(recording) = self.save_stream_failure(py, &error, stream) {
+                    errors::additional(py, &error, recording, "cursor.scroll.failure_boundary");
+                }
+                return Err(error);
             }
-            let remaining = target.saturating_sub(rows.position());
-            rows.skip(remaining);
-            if rows.position() == target {
-                return Ok(());
-            }
-            if rows.is_complete() {
-                return Err(errors::builtin_message::<pyo3::exceptions::PyIndexError>(
-                    py,
-                    format!(
-                        "scroll target {target} is beyond EOF; the streaming cursor actually skipped to position {}",
-                        rows.position()
-                    ),
-                ));
-            }
-            let remaining = target.saturating_sub(rows.position());
-            self.receive_stream_event(py, &connection, stream, remaining)?;
+        }
+        let actual = stream.skipped_rows + stream.rows.as_ref().map_or(0, |rows| rows.position());
+        if actual == target {
+            Ok(())
+        } else {
+            Err(errors::builtin_format::<pyo3::exceptions::PyIndexError>(
+                py,
+                format_args!(
+                    "scroll target {target} is beyond EOF; the streaming cursor actually skipped to position {actual}",
+                ),
+            ))
         }
     }
 
@@ -953,10 +979,10 @@ impl CursorCore {
     }
     fn modifying(&self, py: Python<'_>, property: &str) -> PyResult<()> {
         if self.reader.is_closed() {
-            Err(errors::client(
+            Err(errors::client_format(
                 py,
                 ClientErrorCode::SessionState,
-                format!(
+                format_args!(
                     "Cannot modify Cursor.{property} because this cursor is closed or retired. Its saved value remains readable."
                 ),
             ))
@@ -1032,11 +1058,7 @@ impl CursorCore {
             ) {
                 Ok(response) => response,
                 Err(failure) => {
-                    if let Some(native) = failure.native_failure() {
-                        collected.statement_invalidated |=
-                            crate::statement::invalidates(&native.error);
-                        collected.chain.fail(native);
-                    }
+                    collected.statement_invalidated |= failure.invalidates_statement();
                     let recovery_error = match (first, failure.confirmation()) {
                         (None, Some(confirmation)) => {
                             match collected.first_confirmation(py, confirmation, final_request) {
@@ -1207,9 +1229,6 @@ impl CursorCore {
                 Err(primary) => {
                     if let Err(secondary) = recovery {
                         errors::additional(py, &primary, secondary, "cursor.first_confirmation");
-                    }
-                    if let Some(native) = flow.take_native_failure() {
-                        collected.chain.fail(native);
                     }
                     if let Err(secondary) = recording {
                         errors::additional(py, &primary, secondary, "cursor.call_confirmation");
@@ -1806,14 +1825,393 @@ impl CursorCore {
         result
     }
 }
+impl CursorCore {
+    fn decode_option(&self, py: Python<'_>, read: impl FnOnce(Options) -> bool) -> PyResult<bool> {
+        Ok(read(self.settings(py)?.options))
+    }
+
+    fn set_decode_option(
+        &self,
+        py: Python<'_>,
+        value: &Bound<'_, PyAny>,
+        name: &str,
+        set: impl FnOnce(&mut Options, bool),
+    ) -> PyResult<()> {
+        let value = config::boolean(value, name)?;
+        let _operation = self.reader.operation(py)?;
+        self.modifying(py, name)?;
+        set(&mut self.settings(py)?.options, value);
+        Ok(())
+    }
+
+    fn mogrify<'py>(
+        &self,
+        py: Python<'py>,
+        sql: &Bound<'py, PyAny>,
+        args: Argument<'py>,
+        many: Argument<'_>,
+        itemize: Argument<'_>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        (|| {
+            let connection = self.connection.borrow(py);
+            let reference = connection.auxiliary_context(py)?;
+            let many = many
+                .0
+                .as_ref()
+                .map_or(Ok(false), |value| config::boolean(value, "many"))?;
+            let itemize = itemize
+                .0
+                .as_ref()
+                .map_or(Ok(true), |value| config::boolean(value, "itemize"))?;
+            let sql = sql.cast::<PyString>().map_err(|_| {
+                errors::builtin_message::<pyo3::exceptions::PyTypeError>(
+                    py,
+                    "sql must be str; already encoded bytes are not accepted",
+                )
+            })?;
+            let budget = crate::control::Control::unlimited();
+            let types = connection.types.borrow(py);
+            let mode = if self.prepared {
+                binding::PlanMode::PreparedDisplay
+            } else {
+                binding::PlanMode::Text
+            };
+            let mut planner =
+                binding::Planner::new(sql, args.0.as_ref(), many, itemize, mode, &types, &budget)?;
+            let mut first: Option<Bound<'py, PyString>> = None;
+            let mut output: Option<Bound<'py, pyo3::types::PyList>> = None;
+            while let Some(request) = planner.next(py, &reference.binding, &budget)? {
+                let text = request.bytes.get(1..).ok_or_else(|| {
+                    errors::client(
+                        py,
+                        ClientErrorCode::InternalState,
+                        "SQL preview produced no command payload",
+                    )
+                })?;
+                let value = binding::display(py, text, reference.binding.codec)?;
+                if let Some(output) = &output {
+                    output.append(value)?;
+                } else if let Some(previous) = first.take() {
+                    let list = crate::py_util::list(py, [previous.into_any(), value.into_any()])?;
+                    output = Some(list);
+                } else {
+                    first = Some(value);
+                }
+                crate::control::check(py, &budget)?;
+            }
+            match (output, first) {
+                (Some(output), _) => Ok(output.into_any()),
+                (_, Some(first)) => Ok(first.into_any()),
+                _ => Err(errors::client(
+                    py,
+                    ClientErrorCode::InternalState,
+                    "SQL preview produced no logical request",
+                )),
+            }
+        })()
+        .map_err(|error| errors::at(py, error, "cursor.mogrify"))
+    }
+
+    fn execute<'py>(
+        &self,
+        py: Python<'py>,
+        sql: &Bound<'_, PyAny>,
+        args: Argument<'_>,
+        many: Argument<'_>,
+        itemize: Argument<'_>,
+        local_file: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        self.run(py, sql, args, &many, &itemize, local_file)
+            .map_err(|error| errors::at(py, error, "cursor.execute"))
+    }
+
+    fn callproc<'py>(
+        &self,
+        py: Python<'py>,
+        proc_name: &Bound<'_, PyAny>,
+        args: Argument<'_>,
+        database: Option<&Bound<'_, PyAny>>,
+        parameter_modes: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        self.run_call(py, proc_name, args, database, parameter_modes)
+            .map_err(|error| errors::at(py, error, "cursor.callproc"))
+    }
+
+    fn executemany<'py>(
+        &self,
+        py: Python<'py>,
+        sql: &Bound<'_, PyAny>,
+        args: &Bound<'_, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let many = crate::py_util::bool_obj(py, true)?.into_any();
+        self.run(
+            py,
+            sql,
+            Argument(Some(args.clone())),
+            &Argument(Some(many.clone())),
+            &Argument(Some(many)),
+            None,
+        )
+        .map_err(|error| errors::at(py, error, "cursor.executemany"))
+    }
+
+    fn nextset(&self, py: Python<'_>) -> PyResult<Option<bool>> {
+        let _operation = self.reader.operation(py)?;
+        self.reader.open(py)?;
+        if !self.results(py)?.started {
+            return Err(errors::client(
+                py,
+                ClientErrorCode::SessionState,
+                "Cursor has no result sequence; execute a command before nextset",
+            ));
+        }
+        let next = self.results(py)?.pending.take_next();
+        if let Some(set) = next {
+            self.reader.end_set(py)?;
+            let (request, set_index) = (set.request_index, set.set_index);
+            if let Err(error) = self.publish_set(py, set) {
+                errors::note_format(
+                    py,
+                    &error,
+                    format_args!(
+                        "while publishing request {request}, result set {set_index}; later sets cannot be skipped after this local failure"
+                    ),
+                );
+                if let Err(recording) = self.save_set_failure(py, &error) {
+                    errors::additional(py, &error, recording, "cursor.nextset.failure_boundary");
+                }
+                return Err(errors::at(py, error, "cursor.nextset"));
+            }
+            return Ok(Some(true));
+        }
+        if !self.streaming {
+            self.reader.end_set(py)?;
+        }
+        let (failed, snapshot) = {
+            let state = self.results(py)?;
+            (
+                state.failed,
+                state.failure_note.as_ref().map(std::sync::Arc::clone),
+            )
+        };
+        if let Some(snapshot) = snapshot {
+            return Err(errors::at(py, snapshot.restore(py), "cursor.nextset"));
+        }
+        if failed {
+            return Err(errors::client(
+                py,
+                ClientErrorCode::SessionState,
+                "The immediate original failure was preserved, but its retained diagnostic could not be saved. This is a local diagnostic limitation, not a new database failure.",
+            ));
+        }
+        if self.streaming {
+            return self
+                .next_stream(py)
+                .map_err(|error| errors::at(py, error, "cursor.nextset"));
+        }
+        Ok(None)
+    }
+
+    fn batch_row_count<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let count = self.results(py)?.batch;
+        output::optional_count(py, count)
+    }
+
+    fn call_output_params<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let output = self
+            .results(py)?
+            .call_output
+            .as_ref()
+            .map(std::sync::Arc::clone);
+        let Some(output) = output else {
+            return Ok(py.None().into_bound(py));
+        };
+        if !output.is_ready() {
+            return Ok(py.None().into_bound(py));
+        }
+        if let Some(cached) = output.cached(py) {
+            return Ok(cached);
+        }
+        let _operation = self.reader.operation(py)?;
+        let connection = self.connection.borrow(py);
+        output
+            .get(py, connection.output_types())
+            .map_err(|error| errors::at(py, error, "cursor.call_output_params"))
+    }
+
+    fn scroll(&self, py: Python<'_>, value: &Bound<'_, PyAny>, mode: &str) -> PyResult<()> {
+        if self.streaming {
+            self.stream_scroll(py, value, mode)
+                .map_err(|error| errors::at(py, error, "cursor.scroll"))
+        } else {
+            self.reader.scroll(py, value, mode)
+        }
+    }
+
+    fn fetchone<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        if self.streaming {
+            self.stream_fetch(py, Some(1), true)
+                .map_err(|error| errors::at(py, error, "cursor.fetchone"))
+        } else {
+            self.reader.fetchone(py)
+        }
+    }
+
+    fn fetchmany<'py>(
+        &self,
+        py: Python<'py>,
+        size: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        if self.streaming {
+            let count = self.reader.fetch_size(py, size)?;
+            self.stream_fetch(py, Some(count), false)
+                .map_err(|error| errors::at(py, error, "cursor.fetchmany"))
+        } else {
+            self.reader.fetchmany(py, size)
+        }
+    }
+
+    fn fetchall<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        if self.streaming {
+            self.stream_fetch(py, None, false)
+                .map_err(|error| errors::at(py, error, "cursor.fetchall"))
+        } else {
+            self.reader.fetchall(py)
+        }
+    }
+
+    pub(crate) fn close(&self, py: Python<'_>) -> PyResult<()> {
+        self.close_cursor(py)
+            .map_err(|error| errors::at(py, error, "cursor.close"))
+    }
+
+    fn closed(&self) -> bool {
+        self.reader.is_closed()
+    }
+
+    fn prepared(&self) -> bool {
+        self.prepared
+    }
+
+    fn arraysize(&self, py: Python<'_>) -> PyResult<BigUint> {
+        Ok(self.settings(py)?.arraysize.clone())
+    }
+
+    fn set_arraysize(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        let value = config::positive(value, "arraysize")?;
+        let count = usize::try_from(value.clone()).unwrap_or(usize::MAX);
+        let _operation = self.reader.operation(py)?;
+        self.modifying(py, "arraysize")?;
+        self.reader.set_arraysize(py, count)?;
+        self.settings(py)?.arraysize = value;
+        Ok(())
+    }
+
+    fn rowcount<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let rows = self.counters(py)?.as_ref().map(|value| value.rows);
+        match rows {
+            None => crate::py_util::int_i64(py, -1).map(Bound::into_any),
+            Some(rows) => output::count(py, rows),
+        }
+    }
+
+    fn row_count<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let count = self.counters(py)?.as_ref().map(|value| value.rows);
+        output::optional_count(py, count)
+    }
+
+    fn affected_rows<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.row_count(py)
+    }
+
+    fn lastrowid<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let count = self
+            .counters(py)?
+            .as_ref()
+            .and_then(|value| value.last_id)
+            .map(u128::from);
+        output::optional_count(py, count)
+    }
+
+    fn last_row_id<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.lastrowid(py)
+    }
+
+    fn warning_count<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let count = self.counters(py)?.as_ref().map(|value| value.warnings);
+        output::optional_count(py, count)
+    }
+
+    fn columns(&self, py: Python<'_>) -> PyResult<Py<metadata::Columns>> {
+        self.reader.columns(py)
+    }
+
+    fn description<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.reader.description(py)
+    }
+
+    fn traverse(
+        &self,
+        visit: pyo3::class::PyVisit<'_>,
+    ) -> Result<(), pyo3::class::PyTraverseError> {
+        visit.call(&self.connection)?;
+        let state = self
+            .results
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(snapshot) = &state.failure_note {
+            snapshot.traverse(&visit)?;
+        }
+        if let Some(output) = &state.call_output {
+            output.traverse(&visit)?;
+        }
+        Ok(())
+    }
+
+    fn clear(&self) {
+        let old = {
+            let mut state = self
+                .results
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                state.failure_note.take(),
+                state.call_output.take(),
+                state.stream.take(),
+            )
+        };
+        drop(old);
+    }
+
+    fn next_row<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let row = self.fetchone(py)?;
+        if row.is_none() {
+            Err(PyStopIteration::new_err(()))
+        } else {
+            Ok(row)
+        }
+    }
+
+    fn exit(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<bool> {
+        match self.close(py) {
+            Ok(()) => Ok(false),
+            Err(error) if !value.is_none() => {
+                errors::additional(py, &PyErr::from_value(value.clone()), error, "cursor.close");
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
 macro_rules! cursor_api {
     ($(($name:ident,$set:ident,$doc:literal)),* $(,)?) => {
-        cursor_api!(@impl Cursor,false; $(($name,$set,$doc)),*);
-        cursor_api!(@impl DictCursor,false; $(($name,$set,$doc)),*);
-        cursor_api!(@impl SSCursor,true; $(($name,$set,$doc)),*);
-        cursor_api!(@impl SSDictCursor,true; $(($name,$set,$doc)),*);
+        cursor_api!(@impl Cursor; $(($name,$set,$doc)),*);
+        cursor_api!(@impl DictCursor; $(($name,$set,$doc)),*);
+        cursor_api!(@impl SSCursor; $(($name,$set,$doc)),*);
+        cursor_api!(@impl SSDictCursor; $(($name,$set,$doc)),*);
     };
-    (@impl $class:ident,$streaming:literal; $(($name:ident,$set:ident,$doc:literal)),* $(,)?) => {
+    (@impl $class:ident; $(($name:ident,$set:ident,$doc:literal)),* $(,)?) => {
         #[pymethods]
         impl $class {
             /// Preview every actual text request without sending SQL, advancing
@@ -1834,42 +2232,14 @@ macro_rules! cursor_api {
             /// whether those rows have been committed.
             #[pyo3(signature=(sql,args=Argument::default(),*,many=Argument::default(),itemize=Argument::default()))]
             #[pyo3(text_signature="($self, sql, args=..., *, many=False, itemize=True)")]
-            fn mogrify<'py>(&self,py:Python<'py>,sql:&Bound<'py,PyAny>,args:Argument<'py>,many:Argument<'_>,itemize:Argument<'_>)->PyResult<Bound<'py,PyAny>> {
-                (|| {
-                    let connection=self.connection.borrow(py);
-                    let reference=connection.auxiliary_context(py)?;
-                    let many=many.0.as_ref().map_or(Ok(false),|value|config::boolean(value,"many"))?;
-                    let itemize=itemize.0.as_ref().map_or(Ok(true),|value|config::boolean(value,"itemize"))?;
-                    let sql=sql.cast::<PyString>().map_err(|_|errors::builtin_message::<pyo3::exceptions::PyTypeError>(py,"sql must be str; already encoded bytes are not accepted"))?;
-                    let budget=crate::control::Control::unlimited();
-                    let types=connection.types.borrow(py);
-                    let mode=if self.prepared {binding::PlanMode::PreparedDisplay} else {binding::PlanMode::Text};
-                    let mut planner=binding::Planner::new(sql,args.0.as_ref(),many,itemize,mode,&types,&budget)?;
-                    let mut first:Option<Bound<'py,PyString>>=None;
-                    let mut output:Option<Bound<'py,pyo3::types::PyList>>=None;
-                    while let Some(request)=planner.next(py,&reference.binding,&budget)? {
-                        let text=request.bytes.get(1..).ok_or_else(||errors::client(py,ClientErrorCode::InternalState,"SQL preview produced no command payload"))?;
-                        let value=binding::display(py,text,reference.binding.codec)?;
-                        if let Some(output)=&output { output.append(value)?; }
-                        else if let Some(previous)=first.take() {
-                            let list=crate::py_util::list(py,[previous.into_any(),value.into_any()])?;
-                            output=Some(list);
-                        } else { first=Some(value); }
-                        crate::control::check(py,&budget)?;
-                    }
-                    match (output,first) {
-                        (Some(output),_)=>Ok(output.into_any()),
-                        (_,Some(first))=>Ok(first.into_any()),
-                        _=>Err(errors::client(py,ClientErrorCode::InternalState,"SQL preview produced no logical request")),
-                    }
-                })().map_err(|error|errors::at(py,error,"cursor.mogrify"))
-            }
+            fn mogrify<'py>(&self,py:Python<'py>,sql:&Bound<'py,PyAny>,args:Argument<'py>,many:Argument<'_>,itemize:Argument<'_>)->PyResult<Bound<'py,PyAny>> { self.core.mogrify(py, sql, args, many, itemize) }
             $(#[getter] #[doc=$doc]
-            fn $name(&self,py:Python<'_>)->PyResult<bool>{Ok(self.settings(py)?.options.$name)}
-            #[setter] fn $set(&self,py:Python<'_>,value:&Bound<'_,PyAny>)->PyResult<()> {
-                let value=config::boolean(value,stringify!($name))?;
-                let _operation=self.reader.operation(py)?;self.modifying(py,stringify!($name))?;
-                self.settings(py)?.options.$name=value;Ok(())
+            fn $name(&self, py: Python<'_>) -> PyResult<bool> {
+                self.core.decode_option(py, |options| options.$name)
+            }
+            #[setter]
+            fn $set(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<()> {
+                self.core.set_decode_option(py, value, stringify!($name), |options, value| options.$name = value)
             })*
             /// Execute one SQL operation. SS returns None while a required
             /// first-result count is unknown; this is not execution failure.
@@ -1923,7 +2293,7 @@ macro_rules! cursor_api {
             /// Native opening errors preserve standard OSError/errno details.
             #[pyo3(signature=(sql,args=Argument::default(),*,many=Argument::default(),itemize=Argument::default(),local_file=None))]
             #[pyo3(text_signature="($self, sql, args=..., *, many=False, itemize=True, local_file=None)")]
-            fn execute<'py>(&self,py:Python<'py>,sql:&Bound<'_,PyAny>,args:Argument<'_>,many:Argument<'_>,itemize:Argument<'_>,local_file:Option<&Bound<'_,PyAny>>)->PyResult<Bound<'py,PyAny>> {self.run(py,sql,args,&many,&itemize,local_file).map_err(|error|errors::at(py,error,"cursor.execute"))}
+            fn execute<'py>(&self,py:Python<'py>,sql:&Bound<'_,PyAny>,args:Argument<'_>,many:Argument<'_>,itemize:Argument<'_>,local_file:Option<&Bound<'_,PyAny>>)->PyResult<Bound<'py,PyAny>> { self.core.execute(py, sql, args, many, itemize, local_file) }
             /// Call one stored procedure using one shared-Escape parameter row.
             /// proc_name and optional database are nonempty raw str identifiers,
             /// quoted separately; NUL is invalid and a dot is not a separator.
@@ -1985,9 +2355,7 @@ macro_rules! cursor_api {
             /// and real execution/transaction facts; it does not replay CALL.
             #[pyo3(signature=(proc_name,args=Argument::default(),*,database=None,parameter_modes=None))]
             #[pyo3(text_signature="($self, proc_name, args=(), *, database=None, parameter_modes=None)")]
-            fn callproc<'py>(&self,py:Python<'py>,proc_name:&Bound<'_,PyAny>,args:Argument<'_>,database:Option<&Bound<'_,PyAny>>,parameter_modes:Option<&Bound<'_,PyAny>>)->PyResult<Bound<'py,PyAny>> {
-                self.run_call(py,proc_name,args,database,parameter_modes).map_err(|error|errors::at(py,error,"cursor.callproc"))
-            }
+            fn callproc<'py>(&self,py:Python<'py>,proc_name:&Bound<'_,PyAny>,args:Argument<'_>,database:Option<&Bound<'_,PyAny>>,parameter_modes:Option<&Bound<'_,PyAny>>)->PyResult<Bound<'py,PyAny>> { self.core.callproc(py, proc_name, args, database, parameter_modes) }
             /// Execute using the same native many=True,itemize=True operation.
             /// Input value and timezone rules are the same as execute().
             /// Text VALUES merging is automatic for approved shapes and limits;
@@ -1996,45 +2364,12 @@ macro_rules! cursor_api {
             /// Keep args and all nested mutable values unchanged until this
             /// call returns. Each constructed Rust request owns stable bytes;
             /// batch construction does not provide an atomic snapshot of all inputs.
-            fn executemany<'py>(&self,py:Python<'py>,sql:&Bound<'_,PyAny>,args:&Bound<'_,PyAny>)->PyResult<Bound<'py,PyAny>> {
-                let many=true.into_pyobject(py)?.to_owned().into_any();
-                self.run(py,sql,Argument(Some(args.clone())),&Argument(Some(many.clone())),&Argument(Some(many)),None)
-                    .map_err(|error|errors::at(py,error,"cursor.executemany"))
-            }
+            fn executemany<'py>(&self,py:Python<'py>,sql:&Bound<'_,PyAny>,args:&Bound<'_,PyAny>)->PyResult<Bound<'py,PyAny>> { self.core.executemany(py, sql, args) }
             /// Advance to the next actual result set, discarding unread rows of
             /// the current set. True selects a set; None confirms normal end.
             /// Buffered sets are already native-owned. A stored failure boundary
             /// raises its original cause rather than claiming natural exhaustion.
-            fn nextset(&self,py:Python<'_>)->PyResult<Option<bool>> {
-                let _operation=self.reader.operation(py)?;
-                self.reader.open(py)?;
-                if !self.results(py)?.started {return Err(errors::client(py,ClientErrorCode::SessionState,"Cursor has no result sequence; execute a command before nextset"));}
-                let next=self.results(py)?.pending.take_next();
-                if let Some(set)=next {
-                    self.reader.end_set(py)?;
-                    let (request,set_index)=(set.request_index,set.set_index);
-                    if let Err(error)=self.publish_set(py,set) {
-                        errors::note_format(py,&error,format_args!("while publishing request {request}, result set {set_index}; later sets cannot be skipped after this local failure"));
-                        if let Err(recording)=self.save_set_failure(py,&error) {
-                            errors::additional(py,&error,recording,"cursor.nextset.failure_boundary");
-                        }
-                        return Err(errors::at(py,error,"cursor.nextset"));
-                    }
-                    return Ok(Some(true));
-                }
-                if !$streaming {self.reader.end_set(py)?;}
-                let (failed,snapshot)={let state=self.results(py)?;(state.failed,state.failure_note.as_ref().map(std::sync::Arc::clone))};
-                if let Some(snapshot)=snapshot {return Err(errors::at(py,snapshot.restore(py),"cursor.nextset"));}
-                if failed {return Err(errors::client(py,ClientErrorCode::SessionState,
-                    "The immediate original failure was preserved, but its retained diagnostic could not be saved. This is a local diagnostic limitation, not a new database failure."));}
-                let native=self.results(py)?.pending.failure().map(|failure|
-                    (std::sync::Arc::clone(&failure.error),failure.codec));
-                if let Some((error,codec))=native {
-                    return Err(errors::at(py,errors::query_with_codec(py,error.as_ref(),codec),"cursor.nextset"));
-                }
-                if $streaming {return self.next_stream(py).map_err(|error|errors::at(py,error,"cursor.nextset"));}
-                Ok(None)
-            }
+            fn nextset(&self,py:Python<'_>)->PyResult<Option<bool>> { self.core.nextset(py) }
             /// Reliable sum of each actual request's first result count in this
             /// call, not a count per source row or a sum of every nextset().
             /// Actual zero is 0; None means a required contribution or an
@@ -2048,20 +2383,12 @@ macro_rules! cursor_api {
             /// local and does not drain or refresh a deadline. Reliable saved
             /// counts remain readable after Cursor/Connection close; unknown
             /// stays None. Keeping counts does not retain whole row buffers.
-            #[getter] fn batch_row_count<'py>(&self,py:Python<'py>)->PyResult<Bound<'py,PyAny>> {let count=self.results(py)?.batch;output::optional_count(py,count)}
+            #[getter] fn batch_row_count<'py>(&self,py:Python<'py>)->PyResult<Bound<'py,PyAny>> { self.core.batch_row_count(py) }
             /// Confirmed callproc OUT/INOUT values by original argument index,
             /// or None while unready. Reading sends no SQL. Successful values
             /// are reused; output Decode follows this operation's frozen policy.
             /// Confirmed output stays readable after close and failed cleanup.
-            #[getter] fn call_output_params<'py>(&self,py:Python<'py>)->PyResult<Bound<'py,PyAny>> {
-                let output=self.results(py)?.call_output.as_ref().map(std::sync::Arc::clone);
-                let Some(output)=output else{return Ok(py.None().into_bound(py));};
-                if !output.is_ready(){return Ok(py.None().into_bound(py));}
-                if let Some(cached)=output.cached(py){return Ok(cached);}
-                let _operation=self.reader.operation(py)?;
-                let connection=self.connection.borrow(py);
-                output.get(py,connection.output_types()).map_err(|error|errors::at(py,error,"cursor.call_output_params"))
-            }
+            #[getter] fn call_output_params<'py>(&self,py:Python<'py>)->PyResult<Bound<'py,PyAny>> { self.core.call_output_params(py) }
             /// Move within the current set; success returns None. value uses
             /// __index__ (bool excluded); mode is relative by default or absolute.
             /// Buffered results allow both directions, including exact EOF;
@@ -2073,16 +2400,12 @@ macro_rules! cursor_api {
             /// retiring this Cursor, navigation raises InterfaceError before a
             /// new position is committed. No replay, nextset or clipping occurs.
             #[pyo3(signature=(value,mode="relative"))]
-            fn scroll(&self,py:Python<'_>,value:&Bound<'_,PyAny>,mode:&str)->PyResult<()> {
-                if $streaming {self.stream_scroll(py,value,mode).map_err(|error|errors::at(py,error,"cursor.scroll"))} else {self.reader.scroll(py,value,mode)}
-            }
+            fn scroll(&self,py:Python<'_>,value:&Bound<'_,PyAny>,mode:&str)->PyResult<()> { self.core.scroll(py, value, mode) }
             /// Return the next row in this Cursor format, or None when a valid result is exhausted.
             /// Buffered fetching remains valid after its Connection is closed,
             /// as long as this Cursor stays open, and needs no network access.
             /// SS may continue its original response; no SQL is reissued.
-            fn fetchone<'py>(&self,py:Python<'py>)->PyResult<Bound<'py,PyAny>> {
-                if $streaming {self.stream_fetch(py,Some(1),true).map_err(|error|errors::at(py,error,"cursor.fetchone"))} else {self.reader.fetchone(py)}
-            }
+            fn fetchone<'py>(&self,py:Python<'py>)->PyResult<Bound<'py,PyAny>> { self.core.fetchone(py) }
             /// Return at most size rows in this Cursor format atomically; None uses arraysize.
             /// Zero preserves the position but still requires a current result.
             /// Failed conversion leaves the complete original position unchanged.
@@ -2091,83 +2414,48 @@ macro_rules! cursor_api {
             /// other result owners. No partial batch or fresh deadline is given.
             /// Unsafe receive failures instead retire the incomplete Connection.
             #[pyo3(signature=(size=None))]
-            fn fetchmany<'py>(&self,py:Python<'py>,size:Option<&Bound<'py,PyAny>>)->PyResult<Bound<'py,PyAny>> {
-                if $streaming {let count=self.reader.fetch_size(py,size)?;self.stream_fetch(py,Some(count),false).map_err(|error|errors::at(py,error,"cursor.fetchmany"))} else {self.reader.fetchmany(py,size)}
-            }
+            fn fetchmany<'py>(&self,py:Python<'py>,size:Option<&Bound<'py,PyAny>>)->PyResult<Bound<'py,PyAny>> { self.core.fetchmany(py, size) }
             /// Return all remaining rows in this Cursor format atomically.
             /// No SQL is reissued. SS follows fetchmany's explicit safe-resource
             /// continuation rule; failures never return a partial batch.
-            fn fetchall<'py>(&self,py:Python<'py>)->PyResult<Bound<'py,PyAny>> {
-                if $streaming {self.stream_fetch(py,None,false).map_err(|error|errors::at(py,error,"cursor.fetchall"))} else {self.reader.fetchall(py)}
-            }
+            fn fetchall<'py>(&self,py:Python<'py>)->PyResult<Bound<'py,PyAny>> { self.core.fetchall(py) }
             /// Close only this Cursor, retaining readable local metadata,
             /// counters and configuration. SS drains unread data under the
             /// original budget; unsafe cleanup retires its Connection.
-            pub(crate) fn close(&self,py:Python<'_>)->PyResult<()> {
-                self.close_cursor(py).map_err(|error|errors::at(py,error,"cursor.close"))
-            }
+            pub(crate) fn close(&self,py:Python<'_>)->PyResult<()> { self.core.close(py) }
             /// True after this Cursor has been permanently retired locally.
-            #[getter] fn closed(&self)->bool {self.reader.is_closed()}
+            #[getter] fn closed(&self)->bool { self.core.closed() }
             /// Fixed native prepared-execution policy selected at creation.
             /// This is readable after close and does not imply an active handle.
-            #[getter] fn prepared(&self)->bool {self.core.prepared}
+            #[getter] fn prepared(&self)->bool { self.core.prepared() }
             /// Positive default row count for fetchmany(None); initial value 1.
             /// Local assignment sends no SQL, never changes existing decode
             /// policy, and fails after this Cursor is closed. Readable after close.
-            #[getter] fn arraysize(&self,py:Python<'_>)->PyResult<BigUint>{Ok(self.settings(py)?.arraysize.clone())}
-            #[setter] fn set_arraysize(&self,py:Python<'_>,value:&Bound<'_,PyAny>)->PyResult<()> {
-                let value=config::positive(value,"arraysize")?;
-                let count=usize::try_from(value.clone()).unwrap_or(usize::MAX);
-                let _operation=self.reader.operation(py)?; self.modifying(py,"arraysize")?;
-                self.reader.set_arraysize(py,count)?;self.settings(py)?.arraysize=value;Ok(())
-            }
+            #[getter] fn arraysize(&self,py:Python<'_>)->PyResult<BigUint>{ self.core.arraysize(py) }
+            #[setter] fn set_arraysize(&self,py:Python<'_>,value:&Bound<'_,PyAny>)->PyResult<()> { self.core.set_arraysize(py, value) }
             /// PEP 249 row count, or -1 if not known. Readable after close.
-            #[getter] fn rowcount<'py>(&self,py:Python<'py>)->PyResult<Bound<'py,PyAny>> {
-                let rows=self.counters(py)?.as_ref().map(|value|value.rows);
-                match rows {
-                    None=>Ok((-1i32).into_pyobject(py)?.into_any()),
-                    Some(rows)=>output::count(py,rows),
-                }
-            }
+            #[getter] fn rowcount<'py>(&self,py:Python<'py>)->PyResult<Bound<'py,PyAny>> { self.core.rowcount(py) }
             /// Actual row count, or None if unknown; alias of affected_rows.
-            #[getter] fn row_count<'py>(&self,py:Python<'py>)->PyResult<Bound<'py,PyAny>>{let count=self.counters(py)?.as_ref().map(|value|value.rows);output::optional_count(py,count)}
+            #[getter] fn row_count<'py>(&self,py:Python<'py>)->PyResult<Bound<'py,PyAny>>{ self.core.row_count(py) }
             /// Actual affected/result row count, or None if unknown.
-            #[getter] fn affected_rows<'py>(&self,py:Python<'py>)->PyResult<Bound<'py,PyAny>>{self.row_count(py)}
+            #[getter] fn affected_rows<'py>(&self,py:Python<'py>)->PyResult<Bound<'py,PyAny>>{ self.core.affected_rows(py) }
             /// Actual current-result insert ID, or None; no ID range is inferred.
-            #[getter] fn lastrowid<'py>(&self,py:Python<'py>)->PyResult<Bound<'py,PyAny>>{let count=self.counters(py)?.as_ref().and_then(|value|value.last_id).map(u128::from);output::optional_count(py,count)}
+            #[getter] fn lastrowid<'py>(&self,py:Python<'py>)->PyResult<Bound<'py,PyAny>>{ self.core.lastrowid(py) }
             /// Alias of lastrowid, reliably readable after close.
-            #[getter] fn last_row_id<'py>(&self,py:Python<'py>)->PyResult<Bound<'py,PyAny>>{self.lastrowid(py)}
+            #[getter] fn last_row_id<'py>(&self,py:Python<'py>)->PyResult<Bound<'py,PyAny>>{ self.core.last_row_id(py) }
             /// Actual current-result warning count, or None when unknown.
             /// Readable after close; no warning history is accumulated.
-            #[getter] fn warning_count<'py>(&self,py:Python<'py>)->PyResult<Bound<'py,PyAny>>{let count=self.counters(py)?.as_ref().map(|value|value.warnings);output::optional_count(py,count)}
+            #[getter] fn warning_count<'py>(&self,py:Python<'py>)->PyResult<Bound<'py,PyAny>>{ self.core.warning_count(py) }
             /// Immutable current-result metadata, available lazily after close.
-            #[getter] fn columns(&self,py:Python<'_>)->PyResult<Py<metadata::Columns>>{self.reader.columns(py)}
+            #[getter] fn columns(&self,py:Python<'_>)->PyResult<Py<metadata::Columns>>{ self.core.columns(py) }
             /// Seven-field PEP 249 metadata, or None without a row result.
-            #[getter] fn description<'py>(&self,py:Python<'py>)->PyResult<Bound<'py,PyAny>>{self.reader.description(py)}
-            fn __traverse__(&self,visit:pyo3::class::PyVisit<'_>)->Result<(),pyo3::class::PyTraverseError>{
-                visit.call(&self.connection)?;
-                let state=self.results.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(snapshot)=&state.failure_note {snapshot.traverse(&visit)?;}
-                if let Some(output)=&state.call_output {output.traverse(&visit)?;}
-                Ok(())
-            }
-            fn __clear__(&self){
-                let old={let mut state=self.results.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    (state.failure_note.take(),state.call_output.take(),state.stream.take())};
-                drop(old);
-            }
+            #[getter] fn description<'py>(&self,py:Python<'py>)->PyResult<Bound<'py,PyAny>>{ self.core.description(py) }
+            fn __traverse__(&self,visit:pyo3::class::PyVisit<'_>)->Result<(),pyo3::class::PyTraverseError>{ self.core.traverse(visit) }
+            fn __clear__(&self){ self.core.clear() }
             fn __iter__(slf:PyRef<'_,Self>)->PyRef<'_,Self>{slf}
-            fn __next__<'py>(&self,py:Python<'py>)->PyResult<Bound<'py,PyAny>> {
-                let row=self.fetchone(py)?; if row.is_none(){Err(PyStopIteration::new_err(()))}else{Ok(row)}
-            }
+            fn __next__<'py>(&self,py:Python<'py>)->PyResult<Bound<'py,PyAny>> { self.core.next_row(py) }
             fn __enter__<'py>(slf:PyRef<'py,Self>,py:Python<'py>)->PyResult<PyRef<'py,Self>>{slf.reader.open(py)?;Ok(slf)}
-            fn __exit__(&self,py:Python<'_>,_typ:&Bound<'_,PyAny>,value:&Bound<'_,PyAny>,_traceback:&Bound<'_,PyAny>)->PyResult<bool>{
-                match self.close(py) {
-                    Ok(())=>Ok(false),
-                    Err(error) if !value.is_none()=>{ errors::additional(py,&PyErr::from_value(value.clone()),error,"cursor.close");Ok(false) },
-                    Err(error)=>Err(error),
-                }
-            }
+            fn __exit__(&self,py:Python<'_>,_typ:&Bound<'_,PyAny>,value:&Bound<'_,PyAny>,_traceback:&Bound<'_,PyAny>)->PyResult<bool>{ self.core.exit(py, value) }
         }
     }
 }

@@ -2,7 +2,7 @@
 
 use sqlaero_core::bind::Context;
 use sqlaero_core::charset::{self, codec::Codec};
-use sqlaero_core::memory::{Pool, Scope};
+use sqlaero_core::memory::Pool;
 use sqlaero_core::protocol::prepared::{Close, Parameters, Prepare, Statement};
 use sqlaero_core::protocol::{CapabilityFlags, StatusFlags, binary};
 use sqlaero_core::result::text::{Response, RowBatch, StreamEvent};
@@ -127,11 +127,7 @@ fn values(rows: &RowBatch) -> Vec<Vec<i64>> {
         .collect()
 }
 fn close(connection: &mut Authenticated, statement: Statement) {
-    let scope = connection
-        .channel
-        .is_compressed()
-        .then(|| Scope::new(Pool::new(LIMIT), LIMIT).unwrap());
-    let mut job = Close::new(statement.id, LIMIT, scope).unwrap();
+    let mut job = Close::new_control(statement.id, LIMIT).unwrap();
     let mut budget = budget();
     loop {
         match job.advance(&mut connection.channel, &mut budget).unwrap() {

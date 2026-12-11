@@ -11,7 +11,7 @@ use sqlaero_core::{
     protocol::prepared::{Close, Prepare, Statement},
     session::{
         query::RequestProgress,
-        shared::{CommandLease, Connection as NativeConnection},
+        shared::{AccessError, CommandLease, Connection as NativeConnection},
     },
     transport::{channel::Step, deadline::IoBudget},
 };
@@ -138,10 +138,10 @@ pub(crate) fn resolve(
     }
     let handle = prepare(py, connection, lease, request, budget)?;
     if handle.info.parameters != template.parameters {
-        let error = errors::client(
+        let error = errors::client_format(
             py,
             ClientErrorCode::ParameterCount,
-            format!(
+            format_args!(
                 "MySQL prepared {} parameter positions, but the safely bound template supplies {}; the target SQL was not executed",
                 handle.info.parameters, template.parameters
             ),
@@ -179,7 +179,7 @@ impl Handle {
         // release_id retires on failure. No ID remains live in a reusable
         // connection, and Drop must not schedule a duplicate CLOSE.
         self.armed = false;
-        result
+        result.map_err(PyErr::from)
     }
 }
 
@@ -242,6 +242,7 @@ pub(crate) fn prepare(
                     let _recorded_or_retired = connection.native.defer_statement(id);
                 }
             } else if job.progress() != RequestProgress::NotSent {
+                // Prepare reports a discarded compressed first frame as NotSent.
                 lease.invalidate();
             }
             return Err(error);
@@ -254,18 +255,65 @@ pub(crate) fn prepare(
     })
 }
 
+pub(crate) struct FlushFailure {
+    error: PyErr,
+    unavailable: bool,
+}
+
+impl From<FlushFailure> for PyErr {
+    fn from(failure: FlushFailure) -> Self {
+        failure.error
+    }
+}
+
+impl FlushFailure {
+    pub(crate) fn is_unavailable(&self, py: Python<'_>) -> bool {
+        self.unavailable
+            && !self
+                .error
+                .is_instance_of::<pyo3::exceptions::PyMemoryError>(py)
+    }
+
+    fn access(py: Python<'_>, error: AccessError) -> Self {
+        Self {
+            unavailable: error == AccessError::Closed,
+            error: errors::access(py, error),
+        }
+    }
+
+    fn checkpoint(py: Python<'_>, budget: &IoBudget) -> Result<(), Self> {
+        py.check_signals().map_err(Self::from)?;
+        budget.check().map_err(|error| Self {
+            error: errors::timeout(py, error),
+            unavailable: true,
+        })
+    }
+}
+
+impl From<PyErr> for FlushFailure {
+    fn from(error: PyErr) -> Self {
+        Self {
+            error,
+            unavailable: false,
+        }
+    }
+}
+
 pub(crate) fn flush(
     py: Python<'_>,
     connection: &Connection,
     lease: &mut CommandLease<'_>,
     budget: &mut IoBudget,
-) -> PyResult<()> {
+) -> Result<(), FlushFailure> {
     while let Some(id) = connection
         .native
         .take_deferred_statement(lease)
-        .map_err(|error| errors::access(py, error))?
+        .map_err(|error| FlushFailure::access(py, error))?
     {
         release_id(py, connection, lease, id, budget)?;
+    }
+    if connection.native.is_closed() {
+        return Err(FlushFailure::access(py, AccessError::Closed));
     }
     Ok(())
 }
@@ -276,54 +324,59 @@ fn release_id(
     lease: &mut CommandLease<'_>,
     id: u32,
     budget: &mut IoBudget,
-) -> PyResult<()> {
-    let result = (|| {
-        crate::control::check(py, budget)?;
-        let session = lease.session().map_err(|error| errors::access(py, error))?;
-        let scope = if session.channel.compression_options().is_some() {
-            Some(
-                sqlaero_core::memory::Scope::new(
-                    Arc::clone(&connection.native.result_pool),
-                    usize::MAX,
-                )
-                .map_err(|error| crate::output::memory(py, error))?,
-            )
-        } else {
-            None
-        };
+) -> Result<(), FlushFailure> {
+    let result: Result<(), FlushFailure> = (|| {
+        FlushFailure::checkpoint(py, budget)?;
+        let session = lease
+            .session()
+            .map_err(|error| FlushFailure::access(py, error))?;
         let mut job =
-            Close::new(id, session.max_send, scope).map_err(|error| errors::wire(py, error))?;
+            Close::new_control(id, session.max_send).map_err(|error| errors::wire(py, error))?;
         loop {
-            let session = lease.session().map_err(|error| errors::access(py, error))?;
+            let session = lease
+                .session()
+                .map_err(|error| FlushFailure::access(py, error))?;
             match py.detach(|| job.advance(&mut session.channel, budget)) {
                 Ok(Step::Ready(())) => return Ok(()),
-                Ok(Step::Control) => crate::control::check(py, budget)?,
+                Ok(Step::Control) => FlushFailure::checkpoint(py, budget)?,
                 Ok(Step::Wait(_)) => {
                     return Err(errors::client(
                         py,
                         ClientErrorCode::InternalState,
                         "The native statement CLOSE returned an undriven I/O wait",
-                    ));
+                    )
+                    .into());
                 }
-                Err(error) => return Err(errors::query(py, error)),
+                Err(error) => {
+                    return Err(FlushFailure {
+                        unavailable: crate::connection::unavailable(&error),
+                        error: errors::query(py, error),
+                    });
+                }
             }
         }
     })();
-    if let Err(error) = result {
+    result.map_err(|failure| {
         lease.invalidate();
         errors::note(
             py,
-            &error,
+            &failure.error,
             "Releasing a prepared statement could not complete safely within the existing operation. The physical Connection was retired; the target SQL was not replayed. CLOSE has no server acknowledgement and is not a transaction commit.",
         );
-        return Err(errors::at(py, error, "cursor.statement_close"));
-    }
+        FlushFailure {
+            error: errors::at(py, failure.error, "cursor.statement_close"),
+            unavailable: failure.unavailable,
+        }
+    })?;
     if connection.native.is_closed() {
-        return Err(errors::client(
-            py,
-            ClientErrorCode::SessionState,
-            "The physical Connection was retired while releasing a prepared statement",
-        ));
+        return Err(FlushFailure {
+            error: errors::client(
+                py,
+                ClientErrorCode::SessionState,
+                "The physical Connection was retired while releasing a prepared statement",
+            ),
+            unavailable: true,
+        });
     }
     Ok(())
 }

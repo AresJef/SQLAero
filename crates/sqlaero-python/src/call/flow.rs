@@ -10,7 +10,6 @@ use sqlaero_core::error::ClientErrorCode;
 use sqlaero_core::memory::{Reservation, Scope};
 use sqlaero_core::protocol::StatusFlags;
 use sqlaero_core::protocol::framing::{MessageWriter, WireError};
-use sqlaero_core::result::chain::Failure;
 use sqlaero_core::result::text::{CommandConfirmation, Response, RowBatch, StreamEvent};
 use sqlaero_core::session::query::{Managed, Query, RequestProgress};
 use sqlaero_core::session::shared::CommandLease;
@@ -58,9 +57,8 @@ impl Phase {
 /// Only CALL pays for this fixed, checked allocation. No Python live
 /// exception, Connection, lease or IoBudget is retained across public returns.
 pub(crate) struct Flow {
-    state: Vec<State>,
+    state: Box<State>,
     _owner: Reservation,
-    _extra_capacity: Option<Reservation>,
 }
 struct State {
     layout: Layout,
@@ -91,7 +89,6 @@ struct State {
     cleanup_attempted: bool,
     cleanup_confirmed: bool,
     last_synchronized: bool,
-    failure: Option<Failure>,
     statement_invalidated: bool,
     resource_pause: Option<ResourcePause>,
 }
@@ -260,103 +257,75 @@ impl Flow {
         let owner = scope
             .charge(std::mem::size_of::<State>())
             .map_err(|error| crate::output::memory(py, error))?;
-        let mut state = Vec::new();
-        state
-            .try_reserve_exact(1)
-            .map_err(|_| errors::memory_error(py))?;
-        let actual = state
-            .capacity()
-            .checked_mul(std::mem::size_of::<State>())
-            .ok_or_else(|| internal(py, "CALL control capacity overflow"))?;
-        let extra = actual
-            .checked_sub(std::mem::size_of::<State>())
-            .ok_or_else(|| internal(py, "CALL control allocation has no slot"))?;
-        let extra_capacity = if extra == 0 {
-            None
-        } else {
-            Some(
-                scope
-                    .charge(extra)
-                    .map_err(|error| crate::output::memory(py, error))?,
-            )
-        };
-        state.push(State {
-            layout,
-            phase,
-            current,
-            call: later_call,
-            select: later_select,
-            cleanup: later_cleanup,
-            current_streaming,
-            streaming: policy.streaming,
-            prepared,
-            expected,
-            output,
-            private_row: None,
-            pending_native: None,
-            native_codec: None,
-            output_saved: false,
-            private_header: false,
-            select_codec: None,
-            live_codec,
-            public_codec: None,
-            boundary: false,
-            variables_touched: false,
-            call_started: false,
-            call_complete: false,
-            call_confirmation: None,
-            output_received: false,
-            cleanup_attempted: false,
-            cleanup_confirmed: false,
-            last_synchronized: true,
-            failure: None,
-            statement_invalidated: false,
-            resource_pause: None,
-        });
+        let state = crate::py_util::boxed(
+            py,
+            State {
+                layout,
+                phase,
+                current,
+                call: later_call,
+                select: later_select,
+                cleanup: later_cleanup,
+                current_streaming,
+                streaming: policy.streaming,
+                prepared,
+                expected,
+                output,
+                private_row: None,
+                pending_native: None,
+                native_codec: None,
+                output_saved: false,
+                private_header: false,
+                select_codec: None,
+                live_codec,
+                public_codec: None,
+                boundary: false,
+                variables_touched: false,
+                call_started: false,
+                call_complete: false,
+                call_confirmation: None,
+                output_received: false,
+                cleanup_attempted: false,
+                cleanup_confirmed: false,
+                last_synchronized: true,
+                statement_invalidated: false,
+                resource_pause: None,
+            },
+        )?;
         Ok(Self {
             state,
             _owner: owner,
-            _extra_capacity: extra_capacity,
         })
     }
-    fn inner(&self) -> &State {
-        &self.state[0]
-    }
-    fn inner_mut(&mut self) -> &mut State {
-        &mut self.state[0]
-    }
     pub(crate) fn is_finished(&self) -> bool {
-        matches!(self.inner().phase, Phase::Done | Phase::Failed)
+        matches!(self.state.phase, Phase::Done | Phase::Failed)
     }
     pub(crate) fn call_completed(&self) -> bool {
-        self.inner().call_complete
+        self.state.call_complete
     }
     pub(crate) fn call_confirmation(&self) -> Option<CommandConfirmation> {
-        self.inner().call_confirmation
+        self.state.call_confirmation
     }
     pub(crate) fn invalidates_statement(&self) -> bool {
-        self.inner().statement_invalidated
+        self.state.statement_invalidated
     }
     pub(crate) fn resource_pause(&self) -> Option<ResourcePause> {
-        self.inner().resource_pause
+        self.state.resource_pause
     }
     pub(crate) fn synchronized(&self) -> bool {
-        let state = self.inner();
+        let state = &self.state;
         self.is_finished()
             && state.last_synchronized
             && (!state.variables_touched || state.cleanup_confirmed)
     }
     pub(crate) fn metadata_codec(&self) -> Option<OutputCodec> {
-        self.inner().public_codec
+        self.state.public_codec
     }
     pub(crate) fn at_stream_boundary(&self) -> bool {
-        let state = self.inner();
+        let state = &self.state;
         state.phase == Phase::Call
             && ((state.boundary && state.current.at_stream_boundary())
                 || state.current.resource_paused())
-    }
-    pub(crate) fn take_native_failure(&mut self) -> Option<Failure> {
-        self.inner_mut().failure.take()
     }
     pub(crate) fn discard_current_rows(&mut self, py: Python<'_>) -> PyResult<()> {
         if !self.at_stream_boundary() {
@@ -365,7 +334,7 @@ impl Flow {
                 "CALL discard requires a current public row boundary",
             ));
         }
-        self.inner_mut()
+        self.state
             .current
             .discard_current_rows()
             .map_err(|error| errors::query(py, error))
@@ -377,15 +346,42 @@ impl Flow {
         lease: &mut CommandLease<'_>,
         budget: &mut IoBudget,
     ) -> PyResult<Option<Response>> {
-        if self.inner().streaming {
+        if self.state.streaming {
             return Err(internal(py, "Streaming CALL requires streaming delivery"));
         }
-        let result = self.inner_mut().buffered(py, connection, lease, budget);
-        result.map_err(|error| {
-            self.inner_mut()
-                .failed(py, connection, lease, budget, error)
-        })
+        let result = self.state.buffered(py, connection, lease, budget);
+        result.map_err(|error| self.state.failed(py, connection, lease, budget, error))
     }
+    pub(crate) fn advance_stream_skip(
+        &mut self,
+        py: Python<'_>,
+        connection: &Connection,
+        lease: &mut CommandLease<'_>,
+        budget: &mut IoBudget,
+        remaining: &mut usize,
+    ) -> PyResult<Option<StreamEvent>> {
+        if !self.at_stream_boundary() {
+            return Err(internal(
+                py,
+                "CALL skip requires a current public row boundary",
+            ));
+        }
+        let state = &mut *self.state;
+        state.boundary = false;
+        state.resource_pause = None;
+        let result = (|| {
+            let result =
+                connection.drive_stream_skip(py, lease, &mut state.current, budget, remaining);
+            let event = state.received(result)?;
+            if let Some(event) = &event {
+                state.public_event(py, connection, event)?;
+            }
+            state.boundary = state.phase == Phase::Call;
+            Ok(event)
+        })();
+        result.map_err(|error| state.failed(py, connection, lease, budget, error))
+    }
+
     pub(crate) fn advance_stream(
         &mut self,
         py: Python<'_>,
@@ -394,20 +390,17 @@ impl Flow {
         budget: &mut IoBudget,
         row_limit: NonZeroUsize,
     ) -> PyResult<Option<StreamEvent>> {
-        if !self.inner().streaming {
+        if !self.state.streaming {
             return Err(internal(py, "Buffered CALL requires buffered delivery"));
         }
-        self.inner_mut().boundary = false;
-        self.inner_mut().resource_pause = None;
-        let result = self
-            .inner_mut()
-            .stream(py, connection, lease, budget, row_limit);
+        self.state.boundary = false;
+        self.state.resource_pause = None;
+        let result = self.state.stream(py, connection, lease, budget, row_limit);
         result.map_err(|error| {
-            if self.inner().resource_pause.is_some() {
+            if self.state.resource_pause.is_some() {
                 error
             } else {
-                self.inner_mut()
-                    .failed(py, connection, lease, budget, error)
+                self.state.failed(py, connection, lease, budget, error)
             }
         })
     }
@@ -447,13 +440,7 @@ impl State {
                     self.call_complete = true;
                     self.call_confirmation = Some(confirmation);
                 }
-                if let Some(native) = failure.native_failure() {
-                    self.statement_invalidated |=
-                        self.prepared && crate::statement::invalidates(&native.error);
-                    if self.failure.is_none() {
-                        self.failure = Some(native);
-                    }
-                }
+                self.statement_invalidated |= self.prepared && failure.invalidates_statement();
                 Err(failure.into())
             }
         }
@@ -539,10 +526,9 @@ impl State {
         rows: RowBatch,
         codec: Option<OutputCodec>,
     ) -> PyResult<()> {
-        // A local save failure may still consume the already ordered cleanup.
-        self.phase = Phase::Cleanup;
-        self.output.save(py, rows, codec)?;
         self.output_received = true;
+        self.output.save(py, rows, codec)?;
+        self.phase = Phase::Cleanup;
         self.output_saved = true;
         if self.layout == Layout::Combined {
             self.more(py, connection, true)?;
@@ -693,6 +679,38 @@ impl State {
             }
         }
     }
+    fn public_event(
+        &mut self,
+        py: Python<'_>,
+        connection: &Connection,
+        event: &StreamEvent,
+    ) -> PyResult<()> {
+        match event {
+            StreamEvent::Header(header) => {
+                self.no_unmanaged_output(py, StatusFlags::empty(), header.metadata_status)?;
+                self.public_codec = self.live_codec;
+            }
+            StreamEvent::End {
+                completion,
+                metadata_status,
+                total_rows,
+                ..
+            } => {
+                self.no_unmanaged_output(py, completion.status_flags(), *metadata_status)?;
+                if total_rows.is_none() {
+                    self.called(
+                        py,
+                        connection,
+                        CommandConfirmation::from_completion(completion, None),
+                    )?;
+                }
+                self.track(py, connection, completion.status_flags())?;
+            }
+            StreamEvent::Rows(_) => (),
+        }
+        Ok(())
+    }
+
     fn stream(
         &mut self,
         py: Python<'_>,
@@ -750,29 +768,7 @@ impl State {
                 self.received(result)?
             };
             if public {
-                match &event {
-                    StreamEvent::Header(header) => {
-                        self.no_unmanaged_output(py, StatusFlags::empty(), header.metadata_status)?;
-                        self.public_codec = self.live_codec;
-                    }
-                    StreamEvent::End {
-                        completion,
-                        metadata_status,
-                        total_rows,
-                        ..
-                    } => {
-                        self.no_unmanaged_output(py, completion.status_flags(), *metadata_status)?;
-                        if total_rows.is_none() {
-                            self.called(
-                                py,
-                                connection,
-                                CommandConfirmation::from_completion(completion, None),
-                            )?;
-                        }
-                        self.track(py, connection, completion.status_flags())?;
-                    }
-                    StreamEvent::Rows(_) => (),
-                }
+                self.public_event(py, connection, &event)?;
                 self.boundary = self.phase == Phase::Call;
                 return Ok(Some(event));
             }
@@ -850,6 +846,12 @@ impl State {
             }
         }
     }
+    fn has_ordered_cleanup(&self) -> bool {
+        self.layout == Layout::Combined
+            && !self.current.is_finished()
+            && (self.phase == Phase::Cleanup || self.phase == Phase::Select && self.output_received)
+    }
+
     fn clean_once(
         &mut self,
         py: Python<'_>,
@@ -864,10 +866,7 @@ impl State {
                 "CALL cleanup was already attempted and is not replayed",
             ));
         }
-        if self.phase != Phase::Cleanup
-            || self.layout != Layout::Combined
-            || self.current.is_finished()
-        {
+        if !self.has_ordered_cleanup() {
             if !self.last_synchronized {
                 return Err(internal(
                     py,
@@ -946,8 +945,7 @@ impl State {
             && !self.cleanup_attempted
             && !connection.native.is_closed()
             && budget.check().is_ok()
-            && (self.last_synchronized
-                || self.phase == Phase::Cleanup && self.layout == Layout::Combined)
+            && (self.last_synchronized || self.has_ordered_cleanup())
             && let Err(secondary) = self.clean_once(py, connection, lease, budget)
         {
             errors::additional(py, &primary, secondary, "clearing private CALL slots");
@@ -1259,7 +1257,7 @@ mod tests {
                                 &operation,
                             )
                             .unwrap();
-                            assert_eq!(flow.inner().layout == Layout::Combined, !prepared && multi);
+                            assert_eq!(flow.state.layout == Layout::Combined, !prepared && multi);
                             assert_eq!(
                                 drain(
                                     py,
@@ -1277,10 +1275,10 @@ mod tests {
                                 flow.is_finished() && flow.synchronized() && flow.call_completed()
                             );
                             assert!(flow.call_confirmation().is_some());
-                            assert!(flow.inner().output_received && output.is_ready());
+                            assert!(flow.state.output_received && output.is_ready());
                             assert_eq!(numbers(output.rows.get().unwrap()), [vec![i64::MIN, 11]]);
                             if !prepared {
-                                assert!(flow.inner().cleanup_confirmed);
+                                assert!(flow.state.cleanup_confirmed);
                                 let Response::Rows(rows) = sql(
                                     py,
                                     &connection,
@@ -1296,7 +1294,6 @@ mod tests {
                                 Some("utf8mb4")
                             );
                             assert!(!connection.native.is_closed());
-                            assert!(flow.take_native_failure().is_none());
                             assert!(!flow.invalidates_statement());
                             eprintln!(
                                 "MySQL {label} prepared={prepared} multi={multi} streaming={streaming}: business 0/1/3+tail, exact native outputs, cleanup confirmed"
@@ -1402,9 +1399,8 @@ mod tests {
                         assert_eq!(flow.call_completed(), cleanup_error);
                         assert_eq!(output.is_ready(), cleanup_error);
                         assert_eq!(connection.native.is_closed(), cleanup_error);
-                        assert!(flow.inner().cleanup_attempted);
-                        assert_eq!(flow.inner().cleanup_confirmed, !cleanup_error);
-                        assert!(flow.take_native_failure().is_some());
+                        assert!(flow.state.cleanup_attempted);
+                        assert_eq!(flow.state.cleanup_confirmed, !cleanup_error);
                         if cleanup_error {
                             assert_eq!(numbers(output.rows.get().unwrap()), [vec![99, 11]]);
                         } else {
@@ -1562,7 +1558,7 @@ mod tests {
                     loop {
                         let internal = if streaming {
                             match flow
-                                .inner_mut()
+                                .state
                                 .current
                                 .advance_managed_stream(
                                     &mut channel,
@@ -1577,7 +1573,7 @@ mod tests {
                             }
                         } else {
                             match flow
-                                .inner_mut()
+                                .state
                                 .current
                                 .advance_managed(&mut channel, &mut operation)
                                 .unwrap()
@@ -1591,14 +1587,14 @@ mod tests {
                             break;
                         }
                     }
-                    flow.inner_mut().received_native(py).unwrap();
+                    flow.state.received_native(py).unwrap();
                     assert!(!flow.call_completed());
                     assert!(
                         output.rows.get().is_none(),
                         "OUT must not enter the ready-capable owner before CALL tail"
                     );
                     assert!(!output.is_ready());
-                    assert!(flow.inner().output_received && flow.inner().pending_native.is_some());
+                    assert!(flow.state.output_received && flow.state.pending_native.is_some());
                     assert!(
                         output.get(py, connection.output_types()).unwrap().is_none(),
                         "getter before CALL tail"
@@ -1611,7 +1607,7 @@ mod tests {
                     }
                     let error = loop {
                         let result = if streaming {
-                            flow.inner_mut()
+                            flow.state
                                 .current
                                 .advance_managed_stream(
                                     &mut channel,
@@ -1623,7 +1619,7 @@ mod tests {
                                     _ => panic!("no successful CALL tail"),
                                 })
                         } else {
-                            flow.inner_mut()
+                            flow.state
                                 .current
                                 .advance_managed(&mut channel, &mut operation)
                                 .map(|step| match step {
@@ -1645,23 +1641,17 @@ mod tests {
                     if expired {
                         assert_eq!(operation.check(), Err(TimeoutKind::Operation));
                     }
-                    let error = Arc::new(error);
-                    let primary = errors::query_with_codec(py, error.as_ref(), None);
-                    flow.inner_mut().last_synchronized = flow.inner().current.received_server_err();
-                    flow.inner_mut().failure = Some(Failure { error, codec: None });
-                    let _original = flow.inner_mut().failed(
-                        py,
-                        &connection,
-                        &mut lease,
-                        &mut operation,
-                        primary,
-                    );
+                    let primary = errors::query_with_codec(py, &error, None);
+                    flow.state.last_synchronized = flow.state.current.received_server_err();
+                    let _original =
+                        flow.state
+                            .failed(py, &connection, &mut lease, &mut operation, primary);
                     assert!(
-                        flow.inner().output_received,
+                        flow.state.output_received,
                         "actual carrier observation is retained"
                     );
                     assert!(
-                        flow.inner().pending_native.is_none(),
+                        flow.state.pending_native.is_none(),
                         "unconfirmed row is discarded"
                     );
                     assert!(!flow.call_completed() && flow.call_confirmation().is_none());
@@ -1746,7 +1736,7 @@ mod tests {
                         &operation,
                     )
                     .unwrap();
-                    assert!(flow.inner().layout == Layout::Split);
+                    assert!(flow.state.layout == Layout::Split);
                     assert_eq!(
                         drain(
                             py,
@@ -2320,7 +2310,7 @@ mod tests {
                     let old = std::mem::replace(&mut lease.session().unwrap().channel, channel);
                     drop(old);
                     let failure = loop {
-                        let role = if flow.inner().phase == Phase::Initialize {
+                        let role = if flow.state.phase == Phase::Initialize {
                             CommandRole::InternalControl
                         } else {
                             CommandRole::UserSql
@@ -2331,7 +2321,7 @@ mod tests {
                                     .drive_stream(
                                         py,
                                         &mut lease,
-                                        &mut flow.inner_mut().current,
+                                        &mut flow.state.current,
                                         &mut operation,
                                         role,
                                         NonZeroUsize::MIN,
@@ -2341,7 +2331,7 @@ mod tests {
                                 connection.drive_managed_stream(
                                     py,
                                     &mut lease,
-                                    &mut flow.inner_mut().current,
+                                    &mut flow.state.current,
                                     &mut operation,
                                     CommandRole::UserSql,
                                     NonZeroUsize::MIN,
@@ -2349,13 +2339,13 @@ mod tests {
                             };
                             match result {
                                 Err(failure) => break failure,
-                                Ok(event) => match flow.inner_mut().received(Ok(event)).unwrap() {
+                                Ok(event) => match flow.state.received(Ok(event)).unwrap() {
                                     Managed::InternalOutput { completion, .. } => {
                                         assert!(!zero_row_business);
-                                        flow.inner_mut()
+                                        flow.state
                                             .track(py, &connection, completion.status_flags())
                                             .unwrap();
-                                        flow.inner_mut().received_native(py).unwrap();
+                                        flow.state.received_native(py).unwrap();
                                     }
                                     Managed::Public(StreamEvent::Header(_)) => {
                                         assert!(zero_row_business)
@@ -2365,10 +2355,10 @@ mod tests {
                                         completion,
                                         ..
                                     }) if combined => {
-                                        flow.inner_mut()
+                                        flow.state
                                             .track(py, &connection, completion.status_flags())
                                             .unwrap();
-                                        flow.inner_mut().initialized(py, &connection).unwrap();
+                                        flow.state.initialized(py, &connection).unwrap();
                                     }
                                     _ => panic!(
                                         "only internal OUT or empty-business header can precede host publication failure"
@@ -2381,7 +2371,7 @@ mod tests {
                                     .drive_set(
                                         py,
                                         &mut lease,
-                                        &mut flow.inner_mut().current,
+                                        &mut flow.state.current,
                                         &mut operation,
                                         role,
                                     )
@@ -2390,26 +2380,26 @@ mod tests {
                                 connection.drive_managed_set(
                                     py,
                                     &mut lease,
-                                    &mut flow.inner_mut().current,
+                                    &mut flow.state.current,
                                     &mut operation,
                                     CommandRole::UserSql,
                                 )
                             };
                             match result {
                                 Err(failure) => break failure,
-                                Ok(event) => match flow.inner_mut().received(Ok(event)).unwrap() {
+                                Ok(event) => match flow.state.received(Ok(event)).unwrap() {
                                     Managed::InternalOutput { completion, .. } => {
                                         assert!(!zero_row_business);
-                                        flow.inner_mut()
+                                        flow.state
                                             .track(py, &connection, completion.status_flags())
                                             .unwrap();
-                                        flow.inner_mut().received_native(py).unwrap();
+                                        flow.state.received_native(py).unwrap();
                                     }
                                     Managed::Public(Response::Command(completion)) if combined => {
-                                        flow.inner_mut()
+                                        flow.state
                                             .track(py, &connection, completion.status_flags())
                                             .unwrap();
-                                        flow.inner_mut().initialized(py, &connection).unwrap();
+                                        flow.state.initialized(py, &connection).unwrap();
                                     }
                                     _ => panic!(
                                         "no public successful set is delivered after host publication failure"
@@ -2418,7 +2408,7 @@ mod tests {
                             }
                         }
                     };
-                    assert_eq!(flow.inner().current.is_finished(), !combined);
+                    assert_eq!(flow.state.current.is_finished(), !combined);
                     if combined {
                         assert!(
                             failure.confirmation().is_none(),
@@ -2442,15 +2432,11 @@ mod tests {
                         !zero_row_business
                     );
                     assert_eq!(failure.synchronized(), !combined);
-                    let primary = flow.inner_mut().received::<()>(Err(failure)).unwrap_err();
+                    let primary = flow.state.received::<()>(Err(failure)).unwrap_err();
                     let original = primary.value(py).clone();
-                    let error = flow.inner_mut().failed(
-                        py,
-                        &connection,
-                        &mut lease,
-                        &mut operation,
-                        primary,
-                    );
+                    let error =
+                        flow.state
+                            .failed(py, &connection, &mut lease, &mut operation, primary);
                     assert!(
                         error.value(py).is(&original),
                         "host primary exception identity survives"
@@ -2476,7 +2462,7 @@ mod tests {
                     }
                     if combined {
                         assert!(!flow.synchronized());
-                        assert!(!flow.inner().cleanup_attempted && !flow.inner().cleanup_confirmed);
+                        assert!(!flow.state.cleanup_attempted && !flow.state.cleanup_confirmed);
                     }
                     server.join().unwrap();
                     drop(lease);

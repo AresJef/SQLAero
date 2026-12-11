@@ -1,0 +1,343 @@
+"""Offline protocol boundaries for stream navigation and transaction cleanup."""
+
+from collections.abc import Callable, Generator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from datetime import datetime, timedelta, tzinfo
+import gc
+import socket
+import weakref
+
+import pytest
+from sqlaero import Connection, CustomEscape, SSL, connect
+from sqlaero.errors import InterfaceBusyError, InterfaceError, OperationalError, SQLAeroError, SQLAeroErrorCode
+
+from test_buffered_reader import column, packets
+
+
+_AUTOCOMMIT = 2
+_IN_TRANSACTION = 3
+_MORE = 8
+_STATEMENT = (17).to_bytes(4, 'little')
+
+
+def _send(peer: socket.socket, payloads: list[bytes], *, first: int = 1) -> None:
+    peer.sendall(b''.join(
+        len(payload).to_bytes(3, 'little') + bytes([sequence % 256]) + payload
+        for sequence, payload in enumerate(payloads, first)
+    ))
+
+
+def _read(peer: socket.socket, size: int) -> bytes:
+    data = bytearray()
+    while len(data) < size:
+        part = peer.recv(size - len(data))
+        if not part:
+            raise EOFError('scripted peer ended before the expected packet')
+        data.extend(part)
+    return bytes(data)
+
+
+def _request(peer: socket.socket, *, seq: int = 0) -> bytes:
+    header = _read(peer, 4)
+    assert header[3] == seq
+    return _read(peer, int.from_bytes(header[:3], 'little'))
+
+
+def _ok(status: int = _AUTOCOMMIT) -> bytes:
+    return b'\x00\x00\x00' + status.to_bytes(2, 'little') + b'\x00\x00\x00'
+
+
+def _rows(
+    columns: list[bytes], rows: list[tuple[bytes | None, ...]], *, status: int = _AUTOCOMMIT,
+) -> list[bytes]:
+    result = packets(columns, rows)
+    result[-1] = b'\xfe' + _ok(status)[1:]
+    return result
+
+
+def _initialize(peer: socket.socket, multi: bool) -> None:
+    # Protocol 4.1, secure connection, plugin auth, session tracking, and
+    # deprecated EOF. Requests are asserted before any scripted response.
+    capabilities = 0x019EA200
+    if multi:
+        capabilities |= 0x00010000
+    greeting = (
+        b'\x0a8.4.0\x00\x01\x00\x00\x00abcdefgh\x00'
+        + (capabilities & 0xffff).to_bytes(2, 'little')
+        + b'\xff\x02\x00'
+        + (capabilities >> 16).to_bytes(2, 'little')
+        + b'\x15' + bytes(10) + b'ijklmnopqrst\x00caching_sha2_password\x00'
+    )
+    _send(peer, [greeting], first=0)
+    _request(peer, seq=1)
+    _send(peer, [_ok()], first=2)
+    assert _request(peer) == b'\x03SELECT @@SESSION.max_allowed_packet,DATABASE()'
+    _send(peer, _rows([column('packet'), column('database')], [(b'1048576', None)]))
+    assert _request(peer).startswith(b'\x03SET SESSION ')
+    _send(peer, [_ok()])
+    assert _request(peer).startswith(b'\x03SELECT @@SESSION.autocommit,')
+    values = (
+        b'1', b'+00:00', b'', b'utf8mb4', b'utf8mb4', b'utf8mb4', b'utf8mb4_0900_ai_ci',
+        b'30', b'60', b'28800', b'50', b'1048576',
+    )
+    _send(peer, _rows([column(f'f{i}', 253, 255) for i in range(len(values))], [values]))
+
+
+@contextmanager
+def _connection(
+    script: Callable[[socket.socket], None], *, multi: bool = True, limit: int = 32 * 1024,
+) -> Generator[Connection]:
+    with socket.socket() as listener, ThreadPoolExecutor(max_workers=1) as executor:
+        listener.bind(('127.0.0.1', 0))
+        listener.listen(1)
+        listener.settimeout(5)
+
+        def run() -> None:
+            with listener.accept()[0] as peer:
+                peer.settimeout(5)
+                _initialize(peer, multi)
+                script(peer)
+
+        future = executor.submit(run)
+        try:
+            with connect(
+                user='fixture', host='127.0.0.1', port=listener.getsockname()[1],
+                ssl=SSL(mode='DISABLED'), multi_statements=multi, autocommit=True,
+                operation_timeout=3, connect_timeout=3, result_memory_limit=limit,
+            ) as connection:
+                yield connection
+        finally:
+            future.result(timeout=6)
+
+
+@pytest.mark.parametrize('pause_first', [False, True])
+def test_large_scroll_keeps_only_the_unread_suffix(pause_first: bool) -> None:
+    def script(peer: socket.socket) -> None:
+        assert _request(peer) == b'\x03SELECT payload'
+        values: list[tuple[bytes | None, ...]] = [
+            (f'{i:04}'.encode() + b'x' * 2048,) for i in range(256)
+        ]
+        _send(peer, _rows([column('payload', 253, 255)], values))
+        assert _request(peer) == b'\x0e'
+        _send(peer, [_ok()])
+        assert _request(peer) == b'\x01'
+
+    with _connection(script) as connection, connection.cursor(streaming=True) as cursor:
+        assert cursor.execute('SELECT payload') is None
+        if pause_first:
+            with pytest.raises(OperationalError) as pause:
+                cursor.fetchall()
+            assert pause.value.code == SQLAeroErrorCode.RESOURCE_LIMIT
+            assert not connection.closed
+            cursor.scroll(1)
+            assert cursor.fetchone() == ('0001' + 'x' * 2048,)
+        else:
+            assert cursor.fetchone() == ('0000' + 'x' * 2048,)
+        cursor.scroll(250, mode='absolute')
+        assert cursor.fetchone() == ('0250' + 'x' * 2048,)
+        with pytest.raises(IndexError, match='actually skipped to position 256'):
+            cursor.scroll(100)
+        cursor.scroll(256, mode='absolute')
+        assert cursor.fetchone() is None
+        assert cursor.row_count == 256 and connection.ping()
+
+
+def test_unfinished_scroll_rejects_a_single_oversized_row() -> None:
+    def script(peer: socket.socket) -> None:
+        assert _request(peer) == b'\x03SELECT payload'
+        _send(peer, _rows([column('payload', 253, 255)], [(b'x' * 40_000,)]))
+
+    with _connection(script) as connection, connection.cursor(streaming=True) as cursor:
+        cursor.execute('SELECT payload')
+        with pytest.raises(OperationalError) as caught:
+            cursor.scroll(1)
+        assert caught.value.code == SQLAeroErrorCode.RESOURCE_LIMIT
+        assert connection.closed and not connection.ping()
+
+
+def test_transaction_drain_failure_describes_the_unattempted_rollback() -> None:
+    def script(peer: socket.socket) -> None:
+        assert _request(peer) == b'\x03START TRANSACTION'
+        _send(peer, [_ok(_IN_TRANSACTION)])
+        assert _request(peer) == b'\x03SELECT value'
+        _send(peer, [b'\x01', column('value')])
+        peer.shutdown(socket.SHUT_WR)
+        assert peer.recv(1) == b''
+
+    with _connection(script) as connection:
+        context = connection.transaction(streaming=True)
+        cursor = context.__enter__()
+        cursor.execute('SELECT value')
+        with pytest.raises(OperationalError) as caught:
+            context.__exit__(None, None, None)
+        notes = '\n'.join(caught.value.__notes__)
+        assert 'ROLLBACK was not attempted' in notes
+        assert 'COMMIT was not attempted' not in notes
+        assert connection.closed and cursor.closed
+
+
+def test_transaction_saved_exception_type_cycle_is_collected() -> None:
+    def script(peer: socket.socket) -> None:
+        assert _request(peer) == b'\x03START TRANSACTION'
+        _send(peer, [_ok(_IN_TRANSACTION)])
+        assert _request(peer) == b'\x03SELECT 7'
+        _send(peer, _rows([column('value')], [(b'7',)], status=_IN_TRANSACTION))
+        assert _request(peer) == b'\x01'
+
+    with _connection(script) as connection:
+        def cycle() -> weakref.ReferenceType[type[LookupError]]:
+            context = connection.transaction()
+            cursor = context.__enter__()
+
+            class Sentinel(LookupError):
+                owner = context
+
+            def fail(_value: int) -> str:
+                raise Sentinel('saved type owns its transaction')
+
+            with pytest.raises(Sentinel):
+                cursor.executemany('SELECT %s', [(7,), (CustomEscape(8, fail),)])
+            assert cursor.fetchall() == ((7,),)
+            with pytest.raises(Sentinel, match='saved type owns'):
+                cursor.nextset()
+            return weakref.ref(Sentinel)
+
+        reference = cycle()
+        gc.collect()
+        assert reference() is None
+
+
+@pytest.mark.parametrize('multi', [False, True])
+@pytest.mark.parametrize('streaming', [False, True])
+def test_output_save_failure_keeps_select_stage_and_actual_carrier(
+    multi: bool, streaming: bool,
+) -> None:
+    def script(peer: socket.socket) -> None:
+        initialize = _request(peer)
+        assert initialize.startswith(b'\x03SET @')
+        wrong_output = _rows([column('a'), column('b')], [(b'12', b'13')])
+        if multi:
+            assert b'CALL' in initialize and b'SELECT' in initialize
+            wrong_output[-1] = b'\xfe' + _ok(_AUTOCOMMIT | _MORE)[1:]
+            _send(peer, [_ok(_AUTOCOMMIT | _MORE), _ok(_AUTOCOMMIT | _MORE),
+                         *wrong_output, _ok()])
+        else:
+            _send(peer, [_ok()])
+            assert _request(peer).startswith(b'\x03CALL ')
+            _send(peer, [_ok()])
+            assert _request(peer).startswith(b'\x03SELECT @')
+            _send(peer, wrong_output)
+            assert _request(peer).startswith(b'\x03SET @')
+            _send(peer, [_ok()])
+        assert _request(peer) == b'\x0e'
+        _send(peer, [_ok()])
+        assert _request(peer) == b'\x01'
+
+    with _connection(script, multi=multi) as connection, connection.cursor(streaming=streaming) as cursor:
+        if streaming:
+            cursor.callproc('output_once', (None,), parameter_modes=('OUT',))
+            with pytest.raises(SQLAeroError, match='matching the declared original') as caught:
+                cursor.nextset()
+        else:
+            with pytest.raises(SQLAeroError, match='matching the declared original') as caught:
+                cursor.callproc('output_once', (None,), parameter_modes=('OUT',))
+        notes = '\n'.join(caught.value.__notes__)
+        assert 'while receiving private CALL output' in notes
+        assert 'complete OUT carrier received=true, output committed=false' in notes
+        assert 'private cleanup confirmed=true' in notes
+        assert connection.ping()
+
+
+def test_retirement_while_stream_owner_is_held() -> None:
+    def script(peer: socket.socket) -> None:
+        assert _request(peer) == b'\x03START TRANSACTION'
+        _send(peer, [_ok(_IN_TRANSACTION)])
+        assert _request(peer) == b'\x03SELECT value'
+        _send(peer, [b'\x01', column('value')])
+        assert peer.recv(1) == b''
+
+    with _connection(script) as connection, ThreadPoolExecutor(max_workers=1) as executor:
+        context = connection.transaction(streaming=True)
+        cursor = context.__enter__()
+        cursor.execute('SELECT value')
+
+        class Index:
+            def __index__(self) -> int:
+                exit_scope = executor.submit(context.__exit__, None, None, None)
+                with pytest.raises(InterfaceBusyError):
+                    exit_scope.result(timeout=5)
+                assert cursor.closed
+                return 0
+
+        with pytest.raises(InterfaceError, match='closed|retired'):
+            cursor.scroll(Index())
+        assert connection.closed
+
+
+def test_retirement_while_prepared_owner_is_held_releases_it_once() -> None:
+    def script(peer: socket.socket) -> None:
+        assert _request(peer) == b'\x03START TRANSACTION'
+        _send(peer, [_ok(_IN_TRANSACTION)])
+        assert _request(peer) == b'\x16DO ?'
+        _send(peer, [b'\x00' + _STATEMENT + b'\x00\x00\x01\x00\x00\x00\x00', column('param')])
+        assert _request(peer).startswith(b'\x17' + _STATEMENT)
+        _send(peer, [_ok(_IN_TRANSACTION)])
+        assert _request(peer) == b'\x19' + _STATEMENT
+        assert _request(peer) == b'\x0e'
+        _send(peer, [_ok(_IN_TRANSACTION)])
+        assert _request(peer) == b'\x01'
+
+    with _connection(script) as connection, ThreadPoolExecutor(max_workers=1) as executor:
+        context = connection.transaction(prepared=True)
+        cursor = context.__enter__()
+        cursor.execute('DO %s', (7,))
+
+        class Offset(tzinfo):
+            def utcoffset(self, _value: datetime | None) -> timedelta:
+                exit_scope = executor.submit(context.__exit__, None, None, None)
+                with pytest.raises(InterfaceBusyError):
+                    exit_scope.result(timeout=5)
+                assert cursor.closed
+                return timedelta()
+
+        with pytest.raises(InterfaceError, match='closed|retired'):
+            cursor.execute('DO %s', (datetime(2026, 1, 1, tzinfo=Offset()),))
+        assert connection.ping()
+
+
+@pytest.mark.parametrize('disconnect', [False, True])
+def test_ping_reports_availability_and_preserves_protocol_errors(disconnect: bool) -> None:
+    def script(peer: socket.socket) -> None:
+        assert _request(peer) == b'\x0e'
+        if not disconnect:
+            _send(peer, [_ok()], first=2)
+
+    with _connection(script) as connection:
+        if disconnect:
+            assert not connection.ping()
+        else:
+            with pytest.raises(OperationalError, match='sequence mismatch') as caught:
+                connection.ping()
+            assert caught.value.error_info.stage == 'connection.ping'
+        assert connection.closed and not connection.ping()
+
+
+def test_scroll_preserves_the_terminal_server_error_and_does_not_replay() -> None:
+    def script(peer: socket.socket) -> None:
+        assert _request(peer) == b'\x03SELECT value'
+        _send(peer, [b'\x01', column('value'), b'\x01' + b'7',
+                     b'\xff\x28\x04#42000controlled error after one row'])
+        assert _request(peer) == b'\x0e'
+        _send(peer, [_ok()])
+        assert _request(peer) == b'\x01'
+
+    with _connection(script) as connection, connection.cursor(streaming=True) as cursor:
+        cursor.execute('SELECT value')
+        with pytest.raises(SQLAeroError, match='controlled error after one row') as immediate:
+            cursor.scroll(2)
+        assert immediate.value.code == 1064 and immediate.value.is_server_error
+        with pytest.raises(type(immediate.value)) as retained:
+            cursor.nextset()
+        assert retained.value.code == 1064 and retained.value.is_server_error
+        assert connection.ping()

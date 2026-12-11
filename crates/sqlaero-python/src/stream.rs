@@ -74,6 +74,8 @@ pub(crate) struct Stream {
     pub(crate) budget: IoBudget,
     returned: Option<Instant>,
     pub(crate) rows: Option<StreamRows>,
+    // Rows consumed by the wire parser without being placed in StreamRows.
+    pub(crate) skipped_rows: usize,
     pub(crate) pending: Option<Event>,
     pub(crate) options: Options,
     pub(crate) request_index: usize,
@@ -89,6 +91,11 @@ pub(crate) struct Stream {
     pub(crate) resource_paused: bool,
     pub(crate) statement_invalidated: bool,
     pub(crate) call_output: Option<std::sync::Arc<crate::call::Output>>,
+}
+
+enum Receive<'a> {
+    Rows(NonZeroUsize),
+    Skip(&'a mut usize),
 }
 
 impl Stream {
@@ -117,6 +124,7 @@ impl Stream {
             budget,
             returned: None,
             rows: None,
+            skipped_rows: 0,
             pending: None,
             options,
             request_index: prefix.commands,
@@ -225,6 +233,10 @@ impl Stream {
     ) {
         if kind == ResourcePause::Result
             && self.rows.as_ref().is_none_or(|rows| rows.available() == 0)
+            && !self
+                .pending
+                .as_ref()
+                .is_some_and(|event| matches!(event.value, StreamEvent::Rows(_)))
         {
             self.abort(connection);
             errors::note(
@@ -279,13 +291,50 @@ impl Stream {
         if let Some(event) = self.pending.take() {
             return Ok(Some(event));
         }
-        let limit = NonZeroUsize::new(count.max(1)).ok_or_else(|| {
-            errors::client(
-                py,
-                ClientErrorCode::InternalState,
-                "stream row boundary is zero",
-            )
-        })?;
+        let limit = NonZeroUsize::new(count).unwrap_or(NonZeroUsize::MIN);
+        self.advance_wire(py, connection, Receive::Rows(limit))
+    }
+
+    pub(crate) fn skip(
+        &mut self,
+        py: Python<'_>,
+        connection: &Connection,
+        mut remaining: usize,
+    ) -> PyResult<Option<Event>> {
+        self.resource_paused = false;
+        let requested = remaining;
+        // A previous skip can own a suffix before there is space for a
+        // Reader batch slot. Consume it directly before touching the wire.
+        if let Some(event) = &mut self.pending
+            && let StreamEvent::Rows(batch) = &mut event.value
+        {
+            let skipped = batch.row_count.min(remaining);
+            remaining -= skipped;
+            if skipped == batch.row_count {
+                self.pending = None;
+            } else {
+                let fields = skipped * batch.columns.len();
+                batch.fields.as_mut_slice().copy_within(fields.., 0);
+                batch.fields.truncate(batch.fields.len() - fields);
+                batch.row_count -= skipped;
+            }
+        }
+        let result = if remaining == 0 {
+            Ok(None)
+        } else {
+            self.advance_wire(py, connection, Receive::Skip(&mut remaining))
+        };
+        self.skipped_rows += requested - remaining;
+        result
+    }
+
+    fn advance_wire(
+        &mut self,
+        py: Python<'_>,
+        connection: &Connection,
+        receive: Receive<'_>,
+    ) -> PyResult<Option<Event>> {
+        let skipping = matches!(receive, Receive::Skip(_));
         let owner = self.owner.as_ref().ok_or_else(|| {
             errors::client(
                 py,
@@ -296,14 +345,25 @@ impl Stream {
         let mut lease = owner.resume().map_err(|error| errors::access(py, error))?;
         let (result, synchronized, confirmation, resource_pause) = match &mut self.job {
             Job::Query(query) => {
-                let result = connection.drive_stream(
-                    py,
-                    &mut lease,
-                    query,
-                    &mut self.budget,
-                    CommandRole::UserSql,
-                    limit,
-                );
+                let result = match receive {
+                    Receive::Rows(limit) => connection
+                        .drive_stream(
+                            py,
+                            &mut lease,
+                            query,
+                            &mut self.budget,
+                            CommandRole::UserSql,
+                            limit,
+                        )
+                        .map(Some),
+                    Receive::Skip(remaining) => connection.drive_stream_skip(
+                        py,
+                        &mut lease,
+                        query,
+                        &mut self.budget,
+                        remaining,
+                    ),
+                };
                 let synchronized = result
                     .as_ref()
                     .map_or_else(|failure| failure.synchronized(), |_| query.is_finished());
@@ -316,20 +376,28 @@ impl Stream {
                     .err()
                     .and_then(|failure| failure.resource_pause());
                 if let Err(failure) = &result {
-                    self.statement_invalidated |= failure
-                        .native_failure()
-                        .is_some_and(|failure| crate::statement::invalidates(&failure.error));
+                    self.statement_invalidated |= failure.invalidates_statement();
                 }
                 (
-                    result.map(Some).map_err(PyErr::from),
+                    result.map_err(PyErr::from),
                     synchronized,
                     confirmation,
                     resource_pause,
                 )
             }
             Job::Call(flow) => {
-                let result =
-                    flow.advance_stream(py, connection, &mut lease, &mut self.budget, limit);
+                let result = match receive {
+                    Receive::Rows(limit) => {
+                        flow.advance_stream(py, connection, &mut lease, &mut self.budget, limit)
+                    }
+                    Receive::Skip(remaining) => flow.advance_stream_skip(
+                        py,
+                        connection,
+                        &mut lease,
+                        &mut self.budget,
+                        remaining,
+                    ),
+                };
                 self.statement_invalidated |= flow.invalidates_statement();
                 (
                     result,
@@ -387,6 +455,9 @@ impl Stream {
             }
         };
         let Some(event) = event else {
+            if skipping {
+                return Ok(None);
+            }
             if !self.job.is_finished() {
                 self.abort(connection);
                 return Err(errors::client(

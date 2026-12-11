@@ -26,10 +26,10 @@ pub(crate) fn slot_prefix<'a>(
     if connection.call_slots.get().is_none() {
         let mut random = [0_u8; 8];
         getrandom::fill(&mut random).map_err(|error| {
-            errors::client(
+            errors::client_format(
                 py,
                 ClientErrorCode::InternalState,
-                format!("Cannot prepare private CALL variable slots: {error}"),
+                format_args!("Cannot prepare private CALL variable slots: {error}"),
             )
         })?;
         let mut name = String::new();

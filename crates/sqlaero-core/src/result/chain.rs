@@ -3,8 +3,6 @@
 use super::{decode::Options, text::Response};
 use crate::charset::output::OutputCodec;
 use crate::memory::{Buffer, MemoryError};
-use crate::session::query::QueryError;
-use std::sync::Arc;
 
 /// A complete trusted set and the output policy fixed for its execution.
 pub struct Set {
@@ -20,15 +18,6 @@ pub struct Set {
     pub set_index: usize,
 }
 
-/// An actual native error at the boundary after a trusted result prefix.
-/// No Python exception, traceback, callback, or execution replay is retained.
-pub struct Failure {
-    /// The original typed server, transport, protocol or resource failure.
-    pub error: Arc<QueryError>,
-    /// A codec only when it is actually certified for the ERR bytes.
-    pub codec: Option<OutputCodec>,
-}
-
 /// Current operation's ordered native owners. The ordinary one-set case keeps
 /// its first set inline and allocates no list or registry. Later entries are
 /// capacity-charged to the same result pool as their actual native response.
@@ -39,7 +28,6 @@ pub struct Chain {
     count: usize,
     next: usize,
     later_base: usize,
-    failure: Option<Failure>,
 }
 
 impl Chain {
@@ -80,19 +68,5 @@ impl Chain {
             }
         }
         set
-    }
-
-    /// Save only one terminal native cause; repeated reads do not append an
-    /// exception history or alter a previously returned host snapshot.
-    pub fn fail(&mut self, failure: Failure) {
-        self.failure = Some(failure);
-    }
-
-    /// Borrow the terminal failure only after all complete sets were consumed.
-    #[must_use]
-    pub fn failure(&self) -> Option<&Failure> {
-        (self.next == self.count)
-            .then_some(self.failure.as_ref())
-            .flatten()
     }
 }
