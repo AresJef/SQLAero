@@ -833,3 +833,70 @@ def test_transient_relationship_sources_cannot_alias_a_later_exception() -> None
         }
         gc.collect()
         assert state.source is not None and state.source() is None, 'source escaped capture'
+
+
+def test_dynamic_diagnostic_capture_stops_and_does_not_cache_a_partial_graph() -> None:
+    remaining = 20_000
+
+    class DynamicCause(Exception):
+        def __getattribute__(self, name: str) -> object:
+            nonlocal remaining
+            if name == '__cause__':
+                if remaining:
+                    remaining -= 1
+                    return DynamicCause('next')
+                return None
+            return super().__getattribute__(name)
+
+    error = SQLAeroError('root')
+    error.__cause__ = DynamicCause('first')
+    with pytest.raises(RuntimeError, match='dynamic relationship limit'):
+        _ = error.error_info
+    assert 0 < remaining < 20_000
+
+    remaining = 1_023
+    complete = error.error_info
+    assert complete is error.error_info
+    current = complete.cause
+    count = 0
+    while current is not None:
+        count += 1
+        current = current.cause
+    assert count == 1_024 and remaining == 0
+
+
+def test_signal_interrupts_dynamic_diagnostic_capture_and_retry_can_complete() -> None:
+    from contextlib import closing
+    from types import FrameType
+    import time
+    from _native_signal import NativeAlarm
+
+    primary = SQLAeroError('root')
+    interrupted = KeyboardInterrupt('stop diagnostic capture')
+    reads = 0
+    active = True
+
+    def interrupt(_number: int, _frame: FrameType | None) -> None:
+        if reads:
+            raise interrupted
+
+    class Cause(Exception):
+        def __getattribute__(self, name: str) -> object:
+            nonlocal reads
+            if name == '__cause__' and active:
+                reads += 1
+                time.sleep(0.001)
+                return Cause('dynamic')
+            return super().__getattribute__(name)
+
+    primary.__cause__ = Cause('first')
+    with closing(NativeAlarm(interrupt)) as alarm:
+        alarm.start(0.01, interval=0.01, wait_ready=True)
+        with pytest.raises(KeyboardInterrupt) as result:
+            _ = primary.error_info
+        alarm.cancel()
+    assert reads > 0 and result.value is interrupted
+    active = False
+    snapshot = primary.error_info
+    assert snapshot is primary.error_info
+    assert snapshot.cause is not None and snapshot.cause.cause is None

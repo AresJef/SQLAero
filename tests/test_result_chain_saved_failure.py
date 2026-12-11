@@ -227,3 +227,55 @@ def test_unreconstructible_state_is_explicit_at_retained_boundary(connection: Co
                 assert 'original code=Some(1146), is_server_error=Some(true)' in boundary.value.message
             if kind != 'getattribute':
                 assert any('result set 1' in note for note in boundary.value.__notes__)
+
+
+@requires_mysql
+@pytest.mark.parametrize('kind', ['os-object', 'os-many-args', 'str-subclass', 'negative-code', 'wide-code'])
+def test_retained_failure_skips_argument_display_and_keeps_full_code(connection: Connection, kind: str) -> None:
+    calls = 0
+
+    class EvilObj:
+        def __str__(self) -> str:
+            nonlocal calls
+            calls += 1
+            return 'unexpected display'
+
+    class EvilStr(str):
+        def __str__(self) -> str:
+            nonlocal calls
+            calls += 1
+            return 'unexpected display'
+
+    code: int | None = None
+    if kind == 'os-object':
+        original = OSError(EvilObj())
+    elif kind == 'os-many-args':
+        original = OSError(1, 2, 3, 4, 5, 6)
+    elif kind == 'str-subclass':
+        original = ValueError(EvilStr('x'))
+    else:
+        code = -1 if kind == 'negative-code' else 2**40
+        original = SQLAeroError('m', code=code)
+        setattr(original, 'payload', object())
+    args = original.args
+
+    def interrupt(_number: int, _frame: FrameType | None) -> None:
+        raise original
+
+    with closing(NativeAlarm(interrupt)) as alarm, connection.cursor() as cur:
+        alarm.start(0.1)
+        with pytest.raises(type(original)) as immediate:
+            cur.execute('SELECT 23 AS trusted; DO SLEEP(1)')
+        alarm.cancel()
+        assert immediate.value is original
+        assert cur.fetchall() == ((23,),)
+        with pytest.raises(InterfaceError) as boundary:
+            cur.nextset()
+        assert boundary.value.code == SQLAeroErrorCode.SESSION_STATE
+        if code is None:
+            assert 'non-text exception arguments' in boundary.value.message
+        else:
+            assert f'original code=Some({code})' in boundary.value.message
+
+    assert calls == 0
+    assert original.args is args

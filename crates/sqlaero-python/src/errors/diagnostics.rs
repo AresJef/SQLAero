@@ -4,9 +4,8 @@
 //! readable and collectible. The short-lived capture map only preserves object
 //! identity during capture; it is not a persistent registry or public node ID.
 
-use super::{SQLAeroError, attribute, code_object};
-use crate::py_util::tuple_from_ready_vec;
-use num_bigint::BigInt;
+use super::{SQLAeroError, attribute, code_object, memory_error, message};
+use crate::py_util::{self, tuple_from_ready_vec};
 use pyo3::class::{PyTraverseError, PyVisit};
 use pyo3::exceptions::{PyAttributeError, PyRuntimeError};
 use pyo3::prelude::*;
@@ -15,79 +14,104 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::OnceLock;
 
 /// Native facts copied only on a real failure, before its Rust source is dropped.
-#[derive(Clone)]
 pub(super) struct Native {
     pub name: Option<&'static str>,
     pub message: String,
     pub os_errno: Option<i32>,
     pub cause: Option<Box<Self>>,
 }
+#[cfg(test)]
+std::thread_local! {
+    pub(super) static NATIVE_CAPTURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Native {
     pub(super) fn capture(
+        py: Python<'_>,
+        error: &(dyn std::error::Error + 'static),
+        name: &'static str,
+    ) -> Option<Self> {
+        #[cfg(test)]
+        NATIVE_CAPTURES.with(|count| count.set(count.get() + 1));
+        Self::capture_source(py, error, Some(name), 64).ok()
+    }
+
+    fn capture_source(
+        py: Python<'_>,
         error: &(dyn std::error::Error + 'static),
         name: Option<&'static str>,
-    ) -> Self {
+        remaining: usize,
+    ) -> PyResult<Self> {
+        use sqlaero_core::{
+            protocol::framing::WireError,
+            transport::{channel::ChannelError, socket::TransportError},
+        };
         let io = error.downcast_ref::<std::io::Error>();
         // Transparent native wrappers can delegate Error::source past their
         // immediate stored error. Preserve that actual owned edge explicitly.
-        let wrapped = error
-            .downcast_ref::<sqlaero_core::protocol::framing::WireError>()
-            .and_then(|error| match error {
-                sqlaero_core::protocol::framing::WireError::Io(io)
-                | sqlaero_core::protocol::framing::WireError::Decode(io) => {
-                    Some(Self::capture(io, Some("std::io::Error")))
-                }
-                _ => None,
-            })
-            .or_else(|| {
-                error
-                    .downcast_ref::<sqlaero_core::transport::channel::ChannelError>()
-                    .map(|error| match error {
-                        sqlaero_core::transport::channel::ChannelError::Transport(error) => {
-                            Self::capture(
-                                error,
-                                Some("sqlaero_core::transport::socket::TransportError"),
-                            )
-                        }
-                        sqlaero_core::transport::channel::ChannelError::Wire(error) => {
-                            Self::capture(error, Some("sqlaero_core::protocol::framing::WireError"))
-                        }
-                        sqlaero_core::transport::channel::ChannelError::Tls(error) => {
-                            Self::capture(error, Some("rustls::Error"))
-                        }
-                        sqlaero_core::transport::channel::ChannelError::Timeout(error) => {
-                            Self::capture(
-                                error,
-                                Some("sqlaero_core::transport::deadline::TimeoutKind"),
-                            )
-                        }
-                    })
-            })
-            .or_else(|| {
-                error
-                    .downcast_ref::<sqlaero_core::transport::socket::TransportError>()
-                    .map(|error| match error {
-                        sqlaero_core::transport::socket::TransportError::Io(error) => {
-                            Self::capture(error, Some("std::io::Error"))
-                        }
-                        sqlaero_core::transport::socket::TransportError::Timeout(error) => {
-                            Self::capture(
-                                error,
-                                Some("sqlaero_core::transport::deadline::TimeoutKind"),
-                            )
-                        }
-                    })
-            });
-        Self {
+        let wrapped: Option<(&dyn std::error::Error, &str)> =
+            if let Some(WireError::Io(io) | WireError::Decode(io)) =
+                error.downcast_ref::<WireError>()
+            {
+                Some((io, "std::io::Error"))
+            } else if let Some(error) = error.downcast_ref::<ChannelError>() {
+                Some(match error {
+                    ChannelError::Transport(error) => {
+                        (error, "sqlaero_core::transport::socket::TransportError")
+                    }
+                    ChannelError::Wire(error) => {
+                        (error, "sqlaero_core::protocol::framing::WireError")
+                    }
+                    ChannelError::Tls(error) => (error, "rustls::Error"),
+                    ChannelError::Timeout(error) => {
+                        (error, "sqlaero_core::transport::deadline::TimeoutKind")
+                    }
+                })
+            } else if let Some(error) = error.downcast_ref::<TransportError>() {
+                Some(match error {
+                    TransportError::Io(error) => (error, "std::io::Error"),
+                    TransportError::Timeout(error) => {
+                        (error, "sqlaero_core::transport::deadline::TimeoutKind")
+                    }
+                })
+            } else {
+                None
+            };
+        let source = wrapped
+            .map(|(error, name)| (error, Some(name)))
+            .or_else(|| error.source().map(|source| (source, None)));
+        let cause = match source {
+            Some((error, name)) if remaining > 1 => Some(py_util::boxed(
+                py,
+                Self::capture_source(py, error, name, remaining - 1)?,
+            )?),
+            Some(_) => {
+                return Err(super::builtin_message::<PyRuntimeError>(
+                    py,
+                    "native diagnostic source chain exceeds its work limit",
+                ));
+            }
+            None => None,
+        };
+        Ok(Self {
             name: io.map(|_| "std::io::Error").or(name),
-            message: error.to_string(),
+            message: message(py, format_args!("{error}"))?,
             os_errno: io.and_then(std::io::Error::raw_os_error),
-            cause: wrapped.map(Box::new).or_else(|| {
-                error
-                    .source()
-                    .map(|source| Box::new(Self::capture(source, None)))
-            }),
-        }
+            cause,
+        })
+    }
+
+    pub(super) fn try_clone(&self, py: Python<'_>) -> PyResult<Self> {
+        Ok(Self {
+            name: self.name,
+            message: copy_text(py, &self.message)?,
+            os_errno: self.os_errno,
+            cause: self
+                .cause
+                .as_deref()
+                .map(|cause| py_util::boxed(py, cause.try_clone(py)?))
+                .transpose()?,
+        })
     }
 }
 
@@ -131,8 +155,8 @@ pub(crate) struct ErrorInfo {
     exception_type: Option<Py<PyType>>,
     native_type: Option<String>,
     message: Py<PyString>,
-    display: Py<PyString>,
-    code: Option<BigInt>,
+    pub(super) display: Py<PyString>,
+    code: Option<Py<PyInt>>,
     os_errno: Option<i32>,
     is_server_error: Option<bool>,
     cause: Option<Py<Self>>,
@@ -200,18 +224,10 @@ impl Drop for Construction<'_> {
     }
 }
 
-fn copied_text<'py>(value: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyString>> {
-    // SAFETY: callers pass a checked str. This normalizes a subclass without
-    // retaining it or losing lone surrogates through a Rust UTF-8 conversion.
-    unsafe {
-        Bound::<PyAny>::from_owned_ptr_or_err(
-            value.py(),
-            pyo3::ffi::PyUnicode_FromObject(value.as_ptr()),
-        )?
-    }
-    .cast_into()
-    .map_err(Into::into)
+fn copy_text(py: Python<'_>, text: &str) -> PyResult<String> {
+    message(py, format_args!("{text}"))
 }
+
 fn notes<'py>(value: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyTuple>> {
     let py = value.py();
     let notes = match attribute(value, c"__notes__") {
@@ -225,9 +241,13 @@ fn notes<'py>(value: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyTuple>> {
         return Ok(PyTuple::empty(py));
     };
     let mut frozen = Vec::new();
-    for note in notes.iter() {
+    for (index, note) in notes.iter().enumerate() {
+        if index % 64 == 0 {
+            py.check_signals()?;
+        }
         if note.is_instance_of::<PyString>() {
-            frozen.push(copied_text(&note)?.into_any().unbind());
+            frozen.try_reserve(1).map_err(|_| memory_error(py))?;
+            frozen.push(py_util::unicode_from_object(&note)?.into_any().unbind());
         }
     }
     tuple_from_ready_vec(py, frozen)
@@ -278,9 +298,15 @@ fn stack(py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<Option<Py<PyAny>>
     }
     let module = super::module(py, c"traceback")?;
     let frames = attribute(module.as_any(), c"walk_tb")?.call1((traceback,))?;
-    let keywords = super::dictionary(py)?;
-    keywords.set_item(PyString::from_bytes(py, b"capture_locals")?, false)?;
-    keywords.set_item(PyString::from_bytes(py, b"lookup_lines")?, false)?;
+    let keywords = py_util::dict_new(py)?;
+    keywords.set_item(
+        PyString::from_bytes(py, b"capture_locals")?,
+        py_util::bool_obj(py, false)?,
+    )?;
+    keywords.set_item(
+        PyString::from_bytes(py, b"lookup_lines")?,
+        py_util::bool_obj(py, false)?,
+    )?;
     // StackSummary consumes walk_tb now. It stores source locations, not the
     // traceback, live frames or their locals; line formatting remains lazy.
     Ok(Some(
@@ -300,32 +326,40 @@ fn fresh(
     include_additional: bool,
     construction: &mut Construction<'_>,
 ) -> PyResult<Py<ErrorInfo>> {
-    let display = copied_text(value.str()?.as_any())?.unbind();
+    let display = py_util::unicode_from_object(value.str()?.as_any())?.unbind();
     let (message, code, is_server_error, native, additional, actual_stage) =
         if let Ok(error) = value.extract::<PyRef<'_, SQLAeroError>>() {
+            let code = error
+                .code()
+                .map(|code| code_object(py, code).map(Bound::unbind))
+                .transpose()?;
             let state = error.diagnostics.lock().map_err(|_| {
                 crate::errors::builtin_message::<PyRuntimeError>(
                     py,
                     "error diagnostic ownership is unavailable",
                 )
             })?;
+            let mut additional = Vec::new();
+            if include_additional {
+                additional
+                    .try_reserve_exact(state.additional.len())
+                    .map_err(|_| memory_error(py))?;
+                additional.extend(state.additional.iter().map(|info| info.clone_ref(py)));
+            }
             (
                 error.message.clone_ref(py),
-                error.code.clone(),
+                code,
                 error.is_server_error,
-                state.native.clone(),
-                if include_additional {
-                    state
-                        .additional
-                        .iter()
-                        .map(|info| info.clone_ref(py))
-                        .collect()
-                } else {
-                    Vec::new()
-                },
+                state
+                    .native
+                    .as_ref()
+                    .map(|native| native.try_clone(py))
+                    .transpose()?,
+                additional,
                 stage
-                    .map(str::to_owned)
-                    .or_else(|| state.stage.map(str::to_owned)),
+                    .or(state.stage)
+                    .map(|stage| copy_text(py, stage))
+                    .transpose()?,
             )
         } else {
             (
@@ -334,7 +368,7 @@ fn fresh(
                 None,
                 None,
                 Vec::new(),
-                stage.map(str::to_owned),
+                stage.map(|stage| copy_text(py, stage)).transpose()?,
             )
         };
     let os_errno = if value.is_instance_of::<pyo3::exceptions::PyOSError>() {
@@ -347,7 +381,9 @@ fn fresh(
         exception_type: Some(value.get_type().unbind()),
         native_type: native
             .as_ref()
-            .and_then(|native| native.name.map(str::to_owned)),
+            .and_then(|native| native.name)
+            .map(|name| copy_text(py, name))
+            .transpose()?,
         message,
         display,
         code,
@@ -373,14 +409,7 @@ fn from_native(
     native: &Native,
     construction: &mut Construction<'_>,
 ) -> PyResult<Py<ErrorInfo>> {
-    let message = crate::output::text(
-        py,
-        native.message.as_bytes(),
-        sqlaero_core::charset::output::OutputCodec::for_collation(255),
-        true,
-        None,
-    )?
-    .unbind();
+    let message = PyString::from_bytes(py, native.message.as_bytes())?.unbind();
     let cause = native
         .cause
         .as_deref()
@@ -389,7 +418,7 @@ fn from_native(
     construction.object(ErrorInfo {
         stage: None,
         exception_type: None,
-        native_type: native.name.map(str::to_owned),
+        native_type: native.name.map(|name| copy_text(py, name)).transpose()?,
         display: message.clone_ref(py),
         message,
         code: None,
@@ -417,29 +446,51 @@ pub(super) fn capture(
     let mut construction = Construction::new(py);
     let root = fresh(py, root_source, stage, true, &mut construction)?;
     let root_address = root_source.as_ptr() as usize;
-    let mut seen = None;
+    let mut seen = HashMap::new();
     let mut pending = VecDeque::new();
     // Process the root on the stack. Leaf captures need no graph-work storage.
     let mut current = Some((root_source.clone().unbind(), root.clone_ref(py)));
+    // Dynamic getters can create a never-ending sequence of fresh exceptions.
+    // Bound their new relationships independently of stored exception chains.
+    const MAX_DYNAMIC_NODES: usize = 4_096;
+    let base = py.get_type::<pyo3::exceptions::PyBaseException>();
+    let mut dynamic_nodes = 0;
+    let mut processed = 0;
     while let Some((original, info)) = current {
+        if processed % 64 == 0 {
+            py.check_signals()?;
+        }
+        processed += 1;
         for (name, is_cause) in [(c"__cause__", true), (c"__context__", false)] {
+            let stored = super::saved_intrinsic(original.bind(py), &base, name)?;
             let target = attribute(original.bind(py), name)?;
             if target.is_none() {
                 continue;
             }
-            // Own the root before the first edge lookup. Every identity key
-            // keeps its source alive until capture ends, including temporary
-            // exceptions returned by dynamic relationship getters.
-            let seen = seen.get_or_insert_with(|| {
-                HashMap::from([(
+            // Keep every identity key alive until capture ends, including
+            // temporary exceptions returned by dynamic relationship getters.
+            if seen.is_empty() {
+                seen.try_reserve(1).map_err(|_| memory_error(py))?;
+                seen.insert(
                     root_address,
                     (root_source.clone().unbind(), root.clone_ref(py)),
-                )])
-            });
+                );
+            }
             let address = target.as_ptr() as usize;
             let node = if let Some((_, node)) = seen.get(&address) {
                 node.clone_ref(py)
             } else {
+                if !target.is(&stored) {
+                    dynamic_nodes += 1;
+                    if dynamic_nodes > MAX_DYNAMIC_NODES {
+                        return Err(super::builtin_message::<PyRuntimeError>(
+                            py,
+                            "exception diagnostic graph exceeds its dynamic relationship limit",
+                        ));
+                    }
+                }
+                seen.try_reserve(1).map_err(|_| memory_error(py))?;
+                pending.try_reserve(1).map_err(|_| memory_error(py))?;
                 let node = fresh(py, &target, None, false, &mut construction)?;
                 seen.insert(address, (target.clone().unbind(), node.clone_ref(py)));
                 pending.push_back((target.unbind(), node.clone_ref(py)));
@@ -466,18 +517,17 @@ pub(super) fn capture(
 fn label(py: Python<'_>, info: &ErrorInfo, qualified: bool) -> PyResult<String> {
     if let Some(typ) = &info.exception_type {
         let typ = typ.bind(py);
-        let name = attribute(typ.as_any(), c"__qualname__")?.extract::<String>()?;
-        let module = attribute(typ.as_any(), c"__module__")?.extract::<String>()?;
-        return Ok(if qualified && module != "builtins" {
-            format!("{module}.{name}")
+        let name = attribute(typ.as_any(), c"__qualname__")?;
+        let module = attribute(typ.as_any(), c"__module__")?;
+        let name = name.extract::<&str>()?;
+        let module = module.extract::<&str>()?;
+        return if qualified && module != "builtins" {
+            message(py, format_args!("{module}.{name}"))
         } else {
-            name
-        });
+            copy_text(py, name)
+        };
     }
-    Ok(info
-        .native_type
-        .clone()
-        .unwrap_or_else(|| "NativeError".to_owned()))
+    copy_text(py, info.native_type.as_deref().unwrap_or("NativeError"))
 }
 fn format_traceback(py: Python<'_>, root: &Bound<'_, ErrorInfo>) -> PyResult<Option<Py<PyString>>> {
     let mut chain = Vec::new();
@@ -486,6 +536,10 @@ fn format_traceback(py: Python<'_>, root: &Bound<'_, ErrorInfo>) -> PyResult<Opt
     let mut cyclic = false;
     let mut has_frames = false;
     while let Some(info) = current {
+        if chain.len() % 64 == 0 {
+            py.check_signals()?;
+        }
+        seen.try_reserve(1).map_err(|_| memory_error(py))?;
         if !seen.insert(info.as_ptr() as usize) {
             cyclic = true;
             break;
@@ -506,6 +560,7 @@ fn format_traceback(py: Python<'_>, root: &Bound<'_, ErrorInfo>) -> PyResult<Opt
         };
         has_frames |= value.stack.is_some();
         drop(value);
+        chain.try_reserve(1).map_err(|_| memory_error(py))?;
         chain.push((info, relation));
         current = next;
     }
@@ -513,21 +568,29 @@ fn format_traceback(py: Python<'_>, root: &Bound<'_, ErrorInfo>) -> PyResult<Opt
         return Ok(None);
     }
     let mut lines: Vec<Py<PyAny>> = Vec::new();
+    let mut push_line = |line| -> PyResult<()> {
+        if lines.len().is_multiple_of(64) {
+            py.check_signals()?;
+        }
+        lines.try_reserve(1).map_err(|_| memory_error(py))?;
+        lines.push(line);
+        Ok(())
+    };
     if cyclic {
-        lines.push(
+        push_line(
             PyString::from_bytes(py, b"[cycle in captured exception chain]\n")?
                 .into_any()
                 .unbind(),
-        );
+        )?;
     }
     let mut first = true;
     for (info, relation) in chain.into_iter().rev() {
         if !first && !relation.is_empty() {
-            lines.push(
+            push_line(
                 PyString::from_bytes(py, relation.as_bytes())?
                     .into_any()
                     .unbind(),
-            );
+            )?;
         }
         first = false;
         let value = info.borrow(py);
@@ -537,34 +600,34 @@ fn format_traceback(py: Python<'_>, root: &Bound<'_, ErrorInfo>) -> PyResult<Opt
         let name = PyString::from_bytes(py, label(py, &value, true)?.as_bytes())?;
         drop(value);
         if let Some(stack) = stack {
-            lines.push(
+            push_line(
                 PyString::from_bytes(py, b"Traceback (most recent call last):\n")?
                     .into_any()
                     .unbind(),
-            );
+            )?;
             for line in stack
                 .bind(py)
                 .call_method0(PyString::from_bytes(py, b"format")?)?
                 .try_iter()?
             {
-                lines.push(copied_text(&line?)?.into_any().unbind());
+                push_line(py_util::unicode_from_object(&line?)?.into_any().unbind())?;
             }
         }
-        lines.push(
+        push_line(
             PyString::from_bytes(py, b"{}: {}\n")?
                 .call_method1(PyString::from_bytes(py, b"format")?, (name, display))?
                 .cast_into::<PyString>()?
                 .into_any()
                 .unbind(),
-        );
+        )?;
         for note in notes.bind(py).iter() {
-            lines.push(
+            push_line(
                 PyString::from_bytes(py, b"{}\n")?
                     .call_method1(PyString::from_bytes(py, b"format")?, (note,))?
                     .cast_into::<PyString>()?
                     .into_any()
                     .unbind(),
-            );
+            )?;
         }
     }
     Ok(Some(
@@ -604,11 +667,8 @@ impl ErrorInfo {
     }
     /// This node's actual library code, or None for an unnumbered node.
     #[getter]
-    fn code<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyInt>>> {
-        self.code
-            .as_ref()
-            .map(|value| code_object(py, value))
-            .transpose()
+    fn code(&self, py: Python<'_>) -> Option<Py<PyInt>> {
+        self.code.as_ref().map(|value| value.clone_ref(py))
     }
     /// Actual OS error number of this node alone, when one was recorded.
     #[getter]
@@ -648,11 +708,15 @@ impl ErrorInfo {
         if let Some(cached) = info.additional_tuple.get() {
             return Ok(cached.clone_ref(py));
         }
-        let values: Vec<_> = info
-            .additional
-            .iter()
-            .map(|value| value.clone_ref(py).into_any())
-            .collect();
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(info.additional.len())
+            .map_err(|_| memory_error(py))?;
+        values.extend(
+            info.additional
+                .iter()
+                .map(|value| value.clone_ref(py).into_any()),
+        );
         let value = tuple_from_ready_vec(py, values)?.unbind();
         // Construction can call Python. Only the finished reference enters the
         // publication slot, so concurrent readers can reuse the first winner.
@@ -712,7 +776,7 @@ impl ErrorInfo {
             PyString::from_bytes(py, b"{} [stage={}, code={}, is_server_error={}]: {}")?
                 .call_method1(
                     PyString::from_bytes(py, b"format")?,
-                    (name, stage, self.code(py)?, self.is_server_error, content),
+                    (name, stage, self.code(py), self.is_server_error, content),
                 )?
                 .cast_into::<PyString>()?
                 .unbind(),
@@ -722,7 +786,7 @@ impl ErrorInfo {
         let name = if self.exception_type.is_some() {
             label(py, self, true)?
         } else {
-            "None".to_owned()
+            copy_text(py, "None")?
         };
         let exception_type = PyString::from_bytes(py, name.as_bytes())?;
         let stage = self
@@ -737,19 +801,10 @@ impl ErrorInfo {
             .transpose()?;
         let os_errno = self
             .os_errno
-            .map(|value| {
-                // SAFETY: Python is attached; i32 fits i64 on every supported target.
-                // The constructor returns a new integer or its original error.
-                unsafe {
-                    Bound::<PyAny>::from_owned_ptr_or_err(
-                        py,
-                        pyo3::ffi::PyLong_FromLongLong(i64::from(value)),
-                    )
-                }
-            })
+            .map(|value| py_util::int_i64(py, i64::from(value)))
             .transpose()?;
         Ok(PyString::from_bytes(py, b"ErrorInfo(stage={!r}, exception_type={}, native_type={!r}, code={}, os_errno={}, is_server_error={}, message={!r})")?
-            .call_method1(PyString::from_bytes(py, b"format")?, (stage, exception_type, native_type, self.code(py)?, os_errno, self.is_server_error, self.message.bind(py)))?
+            .call_method1(PyString::from_bytes(py, b"format")?, (stage, exception_type, native_type, self.code(py), os_errno, self.is_server_error, self.message.bind(py)))?
             .cast_into::<PyString>()?.unbind())
     }
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {

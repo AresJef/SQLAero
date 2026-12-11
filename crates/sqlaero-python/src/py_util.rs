@@ -4,7 +4,7 @@ use crate::control::{Checkpoint, checkpoint};
 use crate::errors;
 use pyo3::exceptions::PyOverflowError;
 use pyo3::prelude::*;
-use pyo3::types::{PyList, PyString, PyTuple};
+use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 use std::fmt::{self, Write};
 
 /// Publish a small final list while preserving the original allocation error.
@@ -229,11 +229,145 @@ pub(crate) fn boxed<T>(py: Python<'_>, value: T) -> PyResult<Box<T>> {
 }
 
 /// Build a public Python index fallibly, shared by provider boundary adapters.
-/// No intermediate Python value or implicit infallible tuple conversion is used.
 pub(crate) fn python_index<'py>(py: Python<'py>, index: usize) -> PyResult<Bound<'py, PyAny>> {
-    // SAFETY: CPython returns a new integer reference or its actual allocation
-    // exception. `usize` is exactly the argument domain of PyLong_FromSize_t.
-    unsafe { Bound::from_owned_ptr_or_err(py, pyo3::ffi::PyLong_FromSize_t(index)) }
+    int_usize(py, index).map(Bound::into_any)
+}
+
+#[inline]
+pub(crate) fn int_i64(py: Python<'_>, value: i64) -> PyResult<Bound<'_, PyInt>> {
+    // SAFETY: the attached constructor returns a new exact int or NULL with
+    // its original error. Its C argument accepts the entire i64 domain.
+    unsafe {
+        Ok(
+            Bound::<PyAny>::from_owned_ptr_or_err(py, pyo3::ffi::PyLong_FromLongLong(value))?
+                .cast_into_unchecked(),
+        )
+    }
+}
+
+#[inline]
+pub(crate) fn int_u64(py: Python<'_>, value: u64) -> PyResult<Bound<'_, PyInt>> {
+    // SAFETY: the attached constructor returns a new exact int or NULL with
+    // its original error. Its C argument accepts the entire u64 domain.
+    unsafe {
+        Ok(Bound::<PyAny>::from_owned_ptr_or_err(
+            py,
+            pyo3::ffi::PyLong_FromUnsignedLongLong(value),
+        )?
+        .cast_into_unchecked())
+    }
+}
+
+#[inline]
+pub(crate) fn int_usize(py: Python<'_>, value: usize) -> PyResult<Bound<'_, PyInt>> {
+    // SAFETY: the attached constructor receives a size_t and returns a new
+    // exact int or NULL with its original error.
+    unsafe {
+        Ok(
+            Bound::<PyAny>::from_owned_ptr_or_err(py, pyo3::ffi::PyLong_FromSize_t(value))?
+                .cast_into_unchecked(),
+        )
+    }
+}
+
+#[inline]
+pub(crate) fn int_isize(py: Python<'_>, value: isize) -> PyResult<Bound<'_, PyInt>> {
+    // SAFETY: the attached constructor receives a Py_ssize_t and returns a new
+    // exact int or NULL with its original error.
+    unsafe {
+        Ok(
+            Bound::<PyAny>::from_owned_ptr_or_err(py, pyo3::ffi::PyLong_FromSsize_t(value))?
+                .cast_into_unchecked(),
+        )
+    }
+}
+
+#[inline]
+pub(crate) fn int_u128(py: Python<'_>, value: u128) -> PyResult<Bound<'_, PyInt>> {
+    if let Ok(value) = u64::try_from(value) {
+        return int_u64(py, value);
+    }
+    // The extra zero byte keeps values with bit 127 set positive.
+    let mut bytes = [0; 17];
+    bytes[..16].copy_from_slice(&value.to_le_bytes());
+    int_signed_le_bytes(py, &bytes)
+}
+
+#[inline]
+pub(crate) fn int_signed_le_bytes<'py>(
+    py: Python<'py>,
+    bytes: &[u8],
+) -> PyResult<Bound<'py, PyInt>> {
+    // SAFETY: the attached constructors read the live byte slice as signed
+    // little-endian two's complement. Both return a new exact int or NULL
+    // with their original error. CPython 3.12 lacks the public constructor.
+    unsafe {
+        #[cfg(Py_3_13)]
+        let pointer = pyo3::ffi::PyLong_FromNativeBytes(
+            bytes.as_ptr().cast(),
+            bytes.len(),
+            pyo3::ffi::Py_ASNATIVEBYTES_LITTLE_ENDIAN,
+        );
+        #[cfg(not(Py_3_13))]
+        let pointer = pyo3::ffi::_PyLong_FromByteArray(bytes.as_ptr(), bytes.len(), 1, 1);
+        Ok(Bound::<PyAny>::from_owned_ptr_or_err(py, pointer)?.cast_into_unchecked())
+    }
+}
+
+#[inline]
+#[expect(
+    dead_code,
+    reason = "Callers migrate to this shared constructor in Wave 4/5"
+)]
+pub(crate) fn float_f64(py: Python<'_>, value: f64) -> PyResult<Bound<'_, PyFloat>> {
+    // SAFETY: the attached constructor returns a new exact float or NULL
+    // with its original error. f64 matches the C double parameter.
+    unsafe {
+        Ok(
+            Bound::<PyAny>::from_owned_ptr_or_err(py, pyo3::ffi::PyFloat_FromDouble(value))?
+                .cast_into_unchecked(),
+        )
+    }
+}
+
+#[inline]
+pub(crate) fn bool_obj(py: Python<'_>, value: bool) -> PyResult<Bound<'_, PyBool>> {
+    // SAFETY: the attached constructor returns a new reference to the exact
+    // bool singleton selected by the C long argument.
+    unsafe {
+        Ok(
+            Bound::<PyAny>::from_owned_ptr_or_err(py, pyo3::ffi::PyBool_FromLong(value.into()))?
+                .cast_into_unchecked(),
+        )
+    }
+}
+
+#[inline]
+pub(crate) fn dict_new(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
+    // SAFETY: the attached constructor returns a new exact dict or NULL with
+    // its original error.
+    unsafe {
+        Ok(
+            Bound::<PyAny>::from_owned_ptr_or_err(py, pyo3::ffi::PyDict_New())?
+                .cast_into_unchecked(),
+        )
+    }
+}
+
+#[inline]
+pub(crate) fn unicode_from_object<'py>(
+    value: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyString>> {
+    // SAFETY: the attached call borrows a live object and returns a new
+    // reference to an exact str or NULL with its original error. A str
+    // subclass is normalized without invoking its conversion hooks.
+    unsafe {
+        Ok(Bound::<PyAny>::from_owned_ptr_or_err(
+            value.py(),
+            pyo3::ffi::PyUnicode_FromObject(value.as_ptr()),
+        )?
+        .cast_into_unchecked())
+    }
 }
 
 /// Borrow the bounded raw preview; formatting itself creates no intermediate
