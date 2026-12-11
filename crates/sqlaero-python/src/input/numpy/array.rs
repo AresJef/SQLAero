@@ -47,13 +47,7 @@ impl RawBlock {
     }
 
     fn copy_item(&self, index: usize, output: &mut [u8]) -> bool {
-        // Short fixed copies help on the GIL build. The free-threaded
-        // build keeps its measured generic path for the two smallest widths.
         match output.len() {
-            #[cfg(not(Py_GIL_DISABLED))]
-            1 => self.copy_word::<1>(index, output),
-            #[cfg(not(Py_GIL_DISABLED))]
-            2 => self.copy_word::<2>(index, output),
             4 => self.copy_word::<4>(index, output),
             8 => self.copy_word::<8>(index, output),
             width => {
@@ -88,7 +82,6 @@ impl RawBlock {
     /// A checked, already owned native-endian floating-point word.
     fn float(&self, index: usize, kind: Kind) -> Option<f64> {
         match kind {
-            #[cfg(Py_GIL_DISABLED)]
             Kind::F16 => Some(half_to_f64(u16::from_ne_bytes(
                 self.item(index, 2)?.try_into().ok()?,
             ))),
@@ -1538,11 +1531,7 @@ impl<'py> PreparedSource<'py> for NumpySource<'py> {
         // The copied block already proved these native vector positions.
         // Keep short values, block misses, other layouts and byte orders on
         // the existing checked read and preserve every target checkpoint.
-        // The shared half decoder stays in both builds. Only free-threaded
-        // builds use it here because enabling this shortcut on the GIL build
-        // regressed unrelated native integer workloads.
-        if (matches!(kind, Kind::F32 | Kind::F64)
-            || (cfg!(Py_GIL_DISABLED) && matches!(kind, Kind::F16)))
+        if matches!(kind, Kind::F16 | Kind::F32 | Kind::F64)
             && !self.swap
             && column == 0
             && matches!(self.shape, Shape::Vector { length } if row < length)
@@ -1573,9 +1562,9 @@ impl<'py> PreparedSource<'py> for NumpySource<'py> {
                 target.scalar(py, ScalarRef::Unsigned(u64::from(u32::from_ne_bytes(word))))
             };
         }
-        // A checked vector block already owns this complete unsigned byte.
+        // A checked vector block already owns the complete one-byte value.
         // The generic reader still acquires new blocks and handles misses.
-        if matches!(kind, Kind::U8)
+        if matches!(kind, Kind::I8 | Kind::U8 | Kind::Bool)
             && column == 0
             && matches!(self.shape, Shape::Vector { length } if row < length)
             && let Some(value) = self
@@ -1583,7 +1572,11 @@ impl<'py> PreparedSource<'py> for NumpySource<'py> {
                 .as_ref()
                 .and_then(|block| block.item(row, 1)?.first().copied())
         {
-            return target.scalar(py, ScalarRef::Unsigned(u64::from(value)));
+            return match kind {
+                Kind::I8 => target.signed(py, i64::from(i8::from_ne_bytes([value]))),
+                Kind::U8 => target.scalar(py, ScalarRef::Unsigned(u64::from(value))),
+                _ => target.scalar(py, ScalarRef::Boolean(value != 0)),
+            };
         }
         if matches!(kind, Kind::U16)
             && !self.swap
@@ -1595,15 +1588,6 @@ impl<'py> PreparedSource<'py> for NumpySource<'py> {
                 .and_then(|block| block.item(row, 2)?.try_into().ok())
         {
             return target.scalar(py, ScalarRef::Unsigned(u64::from(u16::from_ne_bytes(word))));
-        }
-        // Keep the generic read on free-threaded builds, where this shortcut
-        // regressed ordinary boolean lists in paired benchmarks.
-        #[cfg(not(Py_GIL_DISABLED))]
-        if matches!(kind, Kind::Bool)
-            && matches!(self.shape, Shape::Vector { .. })
-            && let Some(value) = self.copied_bool(row, column)
-        {
-            return target.scalar(py, ScalarRef::Boolean(value));
         }
         let b = self.cell_bytes(row, column, budget)?;
         let value = self.scalar_fact(kind, b, budget)?;

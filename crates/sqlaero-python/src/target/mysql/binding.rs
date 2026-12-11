@@ -151,9 +151,7 @@ impl Prepared {
         )?;
         // Avoid a thread-state round trip for small, already-owned text templates.
         const ATTACHED_TEXT_LIMIT: usize = 128;
-        let scan_attached = cfg!(not(Py_GIL_DISABLED))
-            && mode == PlanMode::Text
-            && encoded.len() <= ATTACHED_TEXT_LIMIT;
+        let scan_attached = mode == PlanMode::Text && encoded.len() <= ATTACHED_TEXT_LIMIT;
         let mut compiler = if mode == PlanMode::PreparedNative {
             Compiler::for_prepared(encoded, context.codec, context.no_backslash_escapes, ansi)
         } else if mode == PlanMode::PreparedDisplay {
@@ -1673,8 +1671,6 @@ impl<'r, 'py> Row<'r, 'py> {
         if let Some(row) = row {
             visit.enter(py, row.identity())?;
         }
-        #[cfg(Py_GIL_DISABLED)]
-        let allow_tuple_borrow = template.is_some();
         let mut native = match &mut self.input {
             RowInput::Native(native) => Some(native),
             _ => None,
@@ -1704,40 +1700,29 @@ impl<'r, 'py> Row<'r, 'py> {
                 visit.context = effective;
             }
             let owned_source;
-            #[cfg(Py_GIL_DISABLED)]
-            let mut retained = None;
-            let source = if let Some(row) = row {
-                #[cfg(Py_GIL_DISABLED)]
-                let item = row.row_item_borrowing_tuple(
-                    index,
-                    Some(budget),
-                    allow_tuple_borrow,
-                    &mut retained,
-                );
-                #[cfg(not(Py_GIL_DISABLED))]
-                let item = row.row_item(index, Some(budget));
-                let item = item.inspect_err(|error| {
-                    errors::note_format(
-                        py,
-                        error,
-                        format_args!(
-                            "while binding {}[{index}]; current request was not sent",
-                            path_text(&visit.path)
-                        ),
-                    );
-                })?;
-                #[cfg(Py_GIL_DISABLED)]
+            let source = match row {
+                Some(RolloverSequence::Tuple(tuple))
+                    if let Some(item) = sequence::tuple_items(tuple).get(index) =>
                 {
                     item
                 }
-                #[cfg(not(Py_GIL_DISABLED))]
-                {
-                    owned_source = item;
+                Some(row) => {
+                    owned_source = row.row_item(index, Some(budget)).inspect_err(|error| {
+                        errors::note_format(
+                            py,
+                            error,
+                            format_args!(
+                                "while binding {}[{index}]; current request was not sent",
+                                path_text(&visit.path)
+                            ),
+                        );
+                    })?;
                     &owned_source
                 }
-            } else {
-                owned_source = self.value.clone();
-                &owned_source
+                None => {
+                    owned_source = self.value.clone();
+                    &owned_source
+                }
             };
             let out = before(index, output)?;
             if let Some(splices) = &mut visit.splices {
@@ -2164,12 +2149,8 @@ impl Visit<'_> {
             }
             Ok(false) => (),
         }
-        let sequence = if value.is_exact_instance_of::<pyo3::types::PyList>() {
-            Some(Sequence::List(value.cast::<pyo3::types::PyList>()?.clone()))
-        } else if value.is_exact_instance_of::<pyo3::types::PyTuple>() {
-            Some(Sequence::Tuple(
-                value.cast::<pyo3::types::PyTuple>()?.clone(),
-            ))
+        let sequence = if let Some(sequence) = Sequence::plain(value)? {
+            Some(sequence)
         } else {
             match scalar::try_write_extended(
                 self.types,
@@ -2448,9 +2429,10 @@ impl Visit<'_> {
         result
     }
 
+    #[inline(never)]
     fn list_items(&mut self, value: &Bound<'_, PyList>, output: &mut Vec<u8>) -> PyResult<()> {
         self.sequence_items(value.py(), value.len(), output, |visit, index, output| {
-            let item = value.get_item(index).inspect_err(|_| {
+            let item = sequence::list_item(value, index).inspect_err(|_| {
                 visit.try_push_error_index(index);
             })?;
             visit.value(&item, output, Some(index))
@@ -2459,7 +2441,7 @@ impl Visit<'_> {
 
     #[inline(never)]
     fn tuple_items(&mut self, value: &Bound<'_, PyTuple>, output: &mut Vec<u8>) -> PyResult<()> {
-        let items = value.as_slice();
+        let items = sequence::tuple_items(value);
         self.sequence_items(value.py(), items.len(), output, |visit, index, output| {
             visit.value(&items[index], output, Some(index))
         })
@@ -2792,9 +2774,7 @@ impl CellWriter for Visit<'_> {
                 return result;
             }
             if let Some(kind) = sequence::kind(value, self.types) {
-                if !value.is_exact_instance_of::<PyList>()
-                    && !value.is_exact_instance_of::<PyTuple>()
-                {
+                if !sequence::is_plain(value) {
                     check_cycle(value, &self.active, Some(self.budget))?;
                     if kind == Kind::Dict {
                         self.types.dicts.values(value, Some(self.budget))?;

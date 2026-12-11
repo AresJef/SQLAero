@@ -107,53 +107,11 @@ impl<'py> RolloverSequence<'py> {
         index: usize,
         budget: Option<&dyn Checkpoint>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        self.map_row_item(index, budget, |value| value, |_| None)
-    }
-
-    /// Borrow immutable tuple storage where the row owner outlives binding.
-    #[cfg(Py_GIL_DISABLED)]
-    #[inline]
-    pub(crate) fn row_item_borrowing_tuple<'row>(
-        &'row self,
-        index: usize,
-        budget: Option<&dyn Checkpoint>,
-        allow_tuple_borrow: bool,
-        owned: &'row mut Option<Bound<'py, PyAny>>,
-    ) -> PyResult<&'row Bound<'py, PyAny>> {
-        self.map_row_item(
-            index,
-            budget,
-            move |value| &*owned.insert(value),
-            // The retained tuple owns these immutable slots throughout binding.
-            |tuple| {
-                if allow_tuple_borrow {
-                    tuple.as_slice().get(index)
-                } else {
-                    None
-                }
-            },
-        )
-    }
-
-    #[inline]
-    fn map_row_item<'row, T>(
-        &'row self,
-        index: usize,
-        budget: Option<&dyn Checkpoint>,
-        own: impl FnOnce(Bound<'py, PyAny>) -> T,
-        borrow_tuple: impl FnOnce(&'row Bound<'py, PyTuple>) -> Option<T>,
-    ) -> PyResult<T> {
-        let item = match self {
-            Self::List(value) => value.get_item(index)?,
-            Self::Tuple(value) => {
-                if let Some(item) = borrow_tuple(value) {
-                    return Ok(item);
-                }
-                value.get_item(index)?
-            }
-            Self::Iterator(value) => value.get(index, budget)?,
-        };
-        Ok(own(item))
+        match self {
+            Self::List(value) => sequence::list_item(value, index),
+            Self::Tuple(value) => value.get_item(index),
+            Self::Iterator(value) => value.get(index, budget),
+        }
     }
 
     /// Identify the original owner for MySQL cycle detection.

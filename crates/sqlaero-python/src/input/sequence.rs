@@ -281,6 +281,27 @@ impl Types {
     }
 }
 
+/// Recognize exact list or tuple storage without calling Python protocols.
+#[inline(always)]
+pub(crate) fn is_plain(value: &Bound<'_, PyAny>) -> bool {
+    value.is_exact_instance_of::<PyList>() || value.is_exact_instance_of::<PyTuple>()
+}
+
+/// Retain a list item because its slot can change during consumption.
+#[inline(always)]
+pub(crate) fn list_item<'py>(
+    list: &Bound<'py, PyList>,
+    index: usize,
+) -> PyResult<Bound<'py, PyAny>> {
+    list.get_item(index)
+}
+
+/// Borrow immutable slots for as long as the tuple owner remains live.
+#[inline(always)]
+pub(crate) fn tuple_items<'a, 'py>(tuple: &'a Bound<'py, PyTuple>) -> &'a [Bound<'py, PyAny>] {
+    tuple.as_slice()
+}
+
 /// A container with either direct slot access or one forward iterator.
 pub(crate) enum Sequence<'py> {
     List(Bound<'py, PyList>),
@@ -290,6 +311,7 @@ pub(crate) enum Sequence<'py> {
 
 impl<'py> Sequence<'py> {
     /// Recognize exact list and tuple storage without extended classification.
+    #[inline(always)]
     pub(crate) fn plain(value: &Bound<'py, PyAny>) -> PyResult<Option<Self>> {
         if value.is_exact_instance_of::<PyList>() {
             Ok(Some(Self::List(value.cast::<PyList>()?.clone())))
@@ -316,7 +338,7 @@ impl<'py> Sequence<'py> {
         budget: Option<&dyn Checkpoint>,
     ) -> PyResult<Bound<'py, PyAny>> {
         match self {
-            Self::List(value) => value.get_item(index),
+            Self::List(value) => list_item(value, index),
             Self::Tuple(value) => value.get_item(index),
             Self::Iterator(value) => value.next(budget).cloned(),
         }
