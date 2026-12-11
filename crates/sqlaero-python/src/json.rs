@@ -1,13 +1,15 @@
 //! Single-pass JSON output using jiter's validated streaming interface.
 
+use crate::control::{self, Checkpoint};
 use crate::errors;
+use crate::py_util::{bool_obj, dict_new, float_f64, int_from_magnitude, int_i64};
 use jiter::{
     Jiter, NumberAny, NumberInt, Peek,
-    progress::{CheckedError, Progress},
+    progress::{CheckedError, Progress, WORK_WINDOW},
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyString};
+use pyo3::types::{PyList, PyString};
 
 // Keep the fixed jiter Python parser's container recursion bound. Its number
 // decoder also retains the upstream 4,300-digit resource bound.
@@ -46,11 +48,39 @@ pub(crate) fn decode<'py>(
     py: Python<'py>,
     data: &[u8],
 ) -> Result<Bound<'py, PyAny>, DecodeFailure> {
+    decode_checked(py, data, None)
+}
+
+pub(crate) fn decode_checked<'py>(
+    py: Python<'py>,
+    data: &[u8],
+    control: Option<&dyn Checkpoint>,
+) -> Result<Bound<'py, PyAny>, DecodeFailure> {
+    if data.len() < WORK_WINDOW {
+        decode_document::<false>(py, data, control)
+    } else {
+        decode_document::<true>(py, data, control)
+    }
+}
+
+fn decode_document<'py, const PREFLIGHT: bool>(
+    py: Python<'py>,
+    data: &[u8],
+    control: Option<&dyn Checkpoint>,
+) -> Result<Bound<'py, PyAny>, DecodeFailure> {
     let mut parser = Jiter::new(data);
+    let check = || control::checkpoint(py, control);
+    let mut progress = Progress::new(|_work| check());
+    let mut work = DecodeWork {
+        data,
+        until_check: SIGNAL_WORK,
+        progress: &mut progress,
+        check: &check,
+    };
+    work.preflight::<PREFLIGHT>(0, false, false)?;
     let peek = parser.peek().map_err(|error| syntax(py, &parser, error))?;
-    let mut until_check = SIGNAL_WORK;
-    let mut progress = Progress::new(|_work| py.check_signals());
-    let value = read_value(py, &mut parser, peek, 0, &mut until_check, &mut progress)?;
+    let value = read_value::<PREFLIGHT, _, _>(py, &mut parser, peek, 0, &mut work)?;
+    work.preflight::<PREFLIGHT>(parser.current_index(), false, false)?;
     parser
         .finish()
         .map_err(|error| syntax(py, &parser, error))?;
@@ -58,10 +88,95 @@ pub(crate) fn decode<'py>(
 }
 
 fn syntax(py: Python<'_>, parser: &Jiter<'_>, error: jiter::JiterError) -> DecodeFailure {
-    DecodeFailure::Invalid(crate::errors::builtin_message::<PyValueError>(
-        py,
-        error.description(parser),
-    ))
+    let position = error.get_position(parser);
+    let message = errors::message(py, format_args!("{} at {position}", error.error_type))
+        .and_then(|message| PyString::from_bytes(py, message.as_bytes()));
+    match message {
+        Ok(message) => DecodeFailure::Invalid(PyErr::from_type(
+            py.get_type::<PyValueError>(),
+            message.unbind(),
+        )),
+        Err(error) => DecodeFailure::Python(error),
+    }
+}
+
+struct DecodeWork<'a, F, C> {
+    data: &'a [u8],
+    until_check: usize,
+    progress: &'a mut Progress<F>,
+    check: &'a C,
+}
+
+impl<F, C: Fn() -> PyResult<()>> DecodeWork<'_, F, C> {
+    /// Look only at whitespace the next parser call may skip. Jiter still
+    /// consumes the original input and reports all syntax errors and positions.
+    #[inline]
+    fn preflight<const PREFLIGHT: bool>(
+        &self,
+        start: usize,
+        comma: bool,
+        key: bool,
+    ) -> PyResult<()> {
+        if !PREFLIGHT || self.data.len().saturating_sub(start) < WORK_WINDOW {
+            return Ok(());
+        }
+        let mut rest = whitespace(&self.data[start..], self.check)?;
+        if comma {
+            let Some((b',', tail)) = rest.split_first() else {
+                return Ok(());
+            };
+            rest = whitespace(tail, self.check)?;
+        }
+        if key && let Some((b'"', tail)) = rest.split_first() {
+            // The checked key API also skips the whitespace before its colon.
+            // Locate the closing quote without decoding or allocating a key.
+            let mut escaped = false;
+            for (index, chunk) in tail.chunks(WORK_WINDOW).enumerate() {
+                for (offset, &byte) in chunk.iter().enumerate() {
+                    if byte < b' ' {
+                        return Ok(());
+                    }
+                    if escaped {
+                        escaped = false;
+                    } else if byte == b'\\' {
+                        escaped = true;
+                    } else if byte == b'"' {
+                        whitespace(&tail[index * WORK_WINDOW + offset + 1..], self.check)?;
+                        return Ok(());
+                    }
+                }
+                if chunk.len() == WORK_WINDOW {
+                    (self.check)()?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn node(&mut self) -> PyResult<()> {
+        self.until_check -= 1;
+        if self.until_check == 0 {
+            self.until_check = SIGNAL_WORK;
+            (self.check)()?;
+        }
+        Ok(())
+    }
+}
+
+fn whitespace<'a>(data: &'a [u8], check: &impl Fn() -> PyResult<()>) -> PyResult<&'a [u8]> {
+    for (index, chunk) in data.chunks(WORK_WINDOW).enumerate() {
+        if let Some(offset) = chunk
+            .iter()
+            .position(|byte| !matches!(byte, b' ' | b'\n' | b'\r' | b'\t'))
+        {
+            return Ok(&data[index * WORK_WINDOW + offset..]);
+        }
+        if chunk.len() == WORK_WINDOW {
+            check()?;
+        }
+    }
+    Ok(&[])
 }
 
 /// Bound conversion and copying work as well as JSON token decoding.
@@ -81,15 +196,14 @@ fn string<'py, F>(
 where
     F: FnMut(usize) -> PyResult<()>,
 {
-    const WINDOW: usize = jiter::progress::WORK_WINDOW;
-    if text.len() <= WINDOW {
+    if text.len() <= WORK_WINDOW {
         return PyString::from_bytes(py, text.as_bytes());
     }
     let mut count = 0;
     let mut maxchar = 0x7f;
     let mut start = 0;
     while start < text.len() {
-        let mut end = start.saturating_add(WINDOW).min(text.len());
+        let mut end = start.saturating_add(WORK_WINDOW).min(text.len());
         while !text.is_char_boundary(end) {
             end -= 1;
         }
@@ -134,7 +248,7 @@ where
     let mut start = 0;
     let mut position = 0;
     while start < text.len() {
-        let mut end = start.saturating_add(WINDOW).min(text.len());
+        let mut end = start.saturating_add(WORK_WINDOW).min(text.len());
         while !text.is_char_boundary(end) {
             end -= 1;
         }
@@ -182,16 +296,16 @@ fn checked_error(py: Python<'_>, parser: &Jiter<'_>, error: CheckedError<PyErr>)
     }
 }
 
-fn read_value<'py, F>(
+fn read_value<'py, const PREFLIGHT: bool, F, C>(
     py: Python<'py>,
     parser: &mut Jiter<'_>,
     peek: Peek,
     depth: usize,
-    until_check: &mut usize,
-    progress: &mut Progress<F>,
+    work: &mut DecodeWork<'_, F, C>,
 ) -> Result<Bound<'py, PyAny>, DecodeFailure>
 where
     F: FnMut(usize) -> PyResult<()>,
+    C: Fn() -> PyResult<()>,
 {
     match peek {
         Peek::Null => {
@@ -200,19 +314,18 @@ where
                 .map_err(|error| syntax(py, parser, error))?;
             Ok(py.None().into_bound(py))
         }
-        Peek::True | Peek::False => Ok(parser
-            .known_bool(peek)
-            .map_err(|error| syntax(py, parser, error))?
-            .into_pyobject(py)
-            .map_err(PyErr::from)?
-            .to_owned()
-            .into_any()),
+        Peek::True | Peek::False => {
+            let value = parser
+                .known_bool(peek)
+                .map_err(|error| syntax(py, parser, error))?;
+            Ok(bool_obj(py, value)?.into_any())
+        }
         Peek::String => {
-            let text = match parser.known_str_checked(progress) {
+            let text = match parser.known_str_checked(work.progress) {
                 Ok(text) => text,
                 Err(error) => return Err(checked_error(py, parser, error)),
             };
-            Ok(string(py, text, progress)?.into_any())
+            Ok(string(py, text, work.progress)?.into_any())
         }
         Peek::Array => {
             check_depth(py, depth)?;
@@ -222,19 +335,20 @@ where
                 Bound::from_owned_ptr_or_err(py, pyo3::ffi::PyList_New(0))?
                     .cast_into_unchecked::<PyList>()
             };
+            work.preflight::<PREFLIGHT>(parser.current_index() + 1, false, false)?;
             let mut next = parser
                 .known_array()
                 .map_err(|error| syntax(py, parser, error))?;
             while let Some(item) = next {
-                check_work(py, until_check)?;
-                result.append(read_value(
+                work.node()?;
+                result.append(read_value::<PREFLIGHT, _, _>(
                     py,
                     parser,
                     item,
                     depth + 1,
-                    until_check,
-                    progress,
+                    work,
                 )?)?;
+                work.preflight::<PREFLIGHT>(parser.current_index(), true, false)?;
                 next = parser
                     .array_step()
                     .map_err(|error| syntax(py, parser, error))?;
@@ -243,24 +357,23 @@ where
         }
         Peek::Object => {
             check_depth(py, depth)?;
-            // SAFETY: the public constructor returns a new exact dict or NULL.
-            let result = unsafe {
-                Bound::from_owned_ptr_or_err(py, pyo3::ffi::PyDict_New())?
-                    .cast_into_unchecked::<PyDict>()
-            };
-            let mut next = match parser.known_object_checked(progress) {
-                Ok(key) => key.map(|key| string(py, key, progress)).transpose()?,
+            let result = dict_new(py)?;
+            work.preflight::<PREFLIGHT>(parser.current_index() + 1, false, true)?;
+            let mut next = match parser.known_object_checked(work.progress) {
+                Ok(key) => key.map(|key| string(py, key, work.progress)).transpose()?,
                 Err(error) => return Err(checked_error(py, parser, error)),
             };
             while let Some(key) = next {
-                check_work(py, until_check)?;
+                work.node()?;
+                work.preflight::<PREFLIGHT>(parser.current_index(), false, false)?;
                 let item = parser.peek().map_err(|error| syntax(py, parser, error))?;
                 result.set_item(
                     key,
-                    read_value(py, parser, item, depth + 1, until_check, progress)?,
+                    read_value::<PREFLIGHT, _, _>(py, parser, item, depth + 1, work)?,
                 )?;
-                next = match parser.next_key_checked(progress) {
-                    Ok(key) => key.map(|key| string(py, key, progress)).transpose()?,
+                work.preflight::<PREFLIGHT>(parser.current_index(), true, true)?;
+                next = match parser.next_key_checked(work.progress) {
+                    Ok(key) => key.map(|key| string(py, key, work.progress)).transpose()?,
                     Err(error) => return Err(checked_error(py, parser, error)),
                 };
             }
@@ -278,58 +391,16 @@ where
                     "JSON number is outside the finite binary64 range",
                 )))
             }
-            NumberAny::Float(value) => {
-                // SAFETY: the public constructor returns an exact float or
-                // NULL with the original allocation error set.
-                unsafe {
-                    Ok(Bound::from_owned_ptr_or_err(
-                        py,
-                        pyo3::ffi::PyFloat_FromDouble(value),
-                    )?)
-                }
-            }
-            NumberAny::Int(NumberInt::Int(value)) => {
-                // SAFETY: the public constructor accepts every i64 and returns
-                // a new integer reference or NULL with an allocation error.
-                unsafe {
-                    Ok(Bound::from_owned_ptr_or_err(
-                        py,
-                        pyo3::ffi::PyLong_FromLongLong(value),
-                    )?)
-                }
-            }
-            NumberAny::Int(NumberInt::BigInt(value)) => {
-                // The parser already enforces its 4,300-decimal-digit bound.
-                // Base 16 avoids Python's separate configurable decimal-input
-                // limit and uses the same public fallible API on 3.12–3.15.
-                let mut text = value.to_str_radix(16);
-                text.try_reserve(1).map_err(|_| errors::memory_error(py))?;
-                text.push('\0');
-                // SAFETY: the owned text is NUL terminated, contains only a
-                // sign and hexadecimal digits, and lives through this call.
-                unsafe {
-                    Ok(Bound::from_owned_ptr_or_err(
-                        py,
-                        pyo3::ffi::PyLong_FromString(
-                            text.as_ptr().cast_mut().cast(),
-                            std::ptr::null_mut(),
-                            16,
-                        ),
-                    )?)
-                }
-            }
+            NumberAny::Float(value) => Ok(float_f64(py, value)?.into_any()),
+            NumberAny::Int(NumberInt::Int(value)) => Ok(int_i64(py, value)?.into_any()),
+            NumberAny::Int(NumberInt::BigInt(value)) => Ok(int_from_magnitude(
+                py,
+                value.sign() == num_bigint::Sign::Minus,
+                value.iter_u32_digits(),
+            )?
+            .into_any()),
         },
     }
-}
-
-#[inline]
-fn check_work(py: Python<'_>, until_check: &mut usize) -> PyResult<()> {
-    *until_check -= 1;
-    if *until_check == 0 {
-        *until_check = SIGNAL_WORK;
-        py.check_signals()?;
-    }
-    Ok(())
 }
 
 fn check_depth(py: Python<'_>, depth: usize) -> Result<(), DecodeFailure> {

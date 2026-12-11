@@ -1,6 +1,6 @@
 //! Local, independently owned managed-CALL outputs and atomic Python caching.
 
-use crate::{errors, metadata, output, reader, types::OutputTypes};
+use crate::{errors, output, reader, types::OutputTypes};
 use pyo3::class::{PyTraverseError, PyVisit};
 use pyo3::prelude::*;
 use sqlaero_core::charset::output::OutputCodec;
@@ -17,7 +17,6 @@ struct Native {
     rows: Arc<RowBatch>,
     indices: Buffer<usize>,
     plans: Buffer<Plan>,
-    metadata: Arc<metadata::Snapshot>,
     _owner: Reservation,
 }
 
@@ -46,7 +45,7 @@ impl Snapshot {
         rows: Arc<RowBatch>,
         indices: Buffer<usize>,
         options: Options,
-        codec: OutputCodec,
+        _codec: OutputCodec,
         types: Py<OutputTypes>,
     ) -> PyResult<Self> {
         if rows.row_count != 1
@@ -64,39 +63,12 @@ impl Snapshot {
             .scope()
             .charge(size_of::<Self>() + 2 * size_of::<usize>())
             .map_err(|error| output::memory(py, error))?;
-        let metadata = metadata::Snapshot::new(
-            py,
-            Some(Arc::clone(&rows.columns)),
-            codec,
-            options.decode_text_strict,
-        )?;
-        let mut plans = Buffer::tracked(rows.scope());
-        plans
-            .reserve(indices.len())
-            .map_err(|error| output::memory(py, error))?;
-        for (index, column) in rows.columns.iter().enumerate() {
-            plans
-                .push(
-                    Plan::new(
-                        column.type_code,
-                        column.flags,
-                        column.collation_id,
-                        column.column_length,
-                        options,
-                    )
-                    .with_decimals(column.decimals),
-                )
-                .map_err(|error| output::memory(py, error))?;
-            if index.is_multiple_of(64) {
-                py.check_signals()?;
-            }
-        }
+        let plans = reader::build_column_plans(py, &rows.columns, options)?;
         Ok(Self {
             native: Some(Native {
                 rows,
                 indices,
                 plans,
-                metadata,
                 _owner: owner,
             }),
             types,
@@ -128,7 +100,6 @@ impl Snapshot {
                 &native.rows,
                 &native.plans,
                 &self.types,
-                &native.metadata,
                 &keys,
             )
             .inspect_err(|error| {

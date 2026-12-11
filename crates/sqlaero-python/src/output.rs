@@ -1,6 +1,9 @@
 //! Final Python values from prepared native fields; no Python decoder loops.
 
-use crate::py_util::{bytes, codepoints, tuple_from_ready_vec};
+use crate::control::{self, Checkpoint, WORK_BYTES};
+use crate::py_util::{
+    bytes, codepoints, float_f64, int_i64, int_u64, int_u128, int_usize, tuple_from_ready_vec,
+};
 use crate::{errors, json, types::OutputTypes};
 use pyo3::exceptions::PyUnicodeDecodeError;
 use pyo3::prelude::*;
@@ -14,27 +17,7 @@ use std::sync::Arc;
 /// Publish an exact native count without an infallible host conversion. The
 /// common range uses one scalar constructor; larger sums use a stack buffer.
 pub(crate) fn count<'py>(py: Python<'py>, value: u128) -> PyResult<Bound<'py, PyAny>> {
-    // SAFETY: each constructor copies its input and returns an owned integer
-    // or NULL with the original Python error. The leading zero byte keeps the
-    // complete unsigned range positive for the signed native-byte constructor.
-    unsafe {
-        let pointer = if let Ok(value) = u64::try_from(value) {
-            pyo3::ffi::PyLong_FromUnsignedLongLong(value)
-        } else {
-            let mut bytes = [0u8; 17];
-            bytes[..16].copy_from_slice(&value.to_le_bytes());
-            #[cfg(Py_3_13)]
-            let pointer = pyo3::ffi::PyLong_FromNativeBytes(
-                bytes.as_ptr().cast(),
-                bytes.len(),
-                pyo3::ffi::Py_ASNATIVEBYTES_LITTLE_ENDIAN,
-            );
-            #[cfg(not(Py_3_13))]
-            let pointer = pyo3::ffi::_PyLong_FromByteArray(bytes.as_ptr(), bytes.len(), 1, 0);
-            pointer
-        };
-        Bound::from_owned_ptr_or_err(py, pointer)
-    }
+    int_u128(py, value).map(Bound::into_any)
 }
 
 /// Materialize a saved optional counter with the same checked constructor.
@@ -55,10 +38,21 @@ pub(crate) fn value<'py>(
     types: &OutputTypes,
     scope: Option<&Arc<Scope>>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    value_checked(py, value, plan, types, scope, None)
+}
+
+pub(crate) fn value_checked<'py>(
+    py: Python<'py>,
+    value: sqlaero_core::result::value::FieldValue<'_>,
+    plan: Plan,
+    types: &OutputTypes,
+    scope: Option<&Arc<Scope>>,
+    control: Option<&dyn Checkpoint>,
+) -> PyResult<Bound<'py, PyAny>> {
     use sqlaero_core::result::value::FieldValue;
     match value {
         FieldValue::Null => Ok(py.None().into_bound(py)),
-        FieldValue::Bytes(data) => field(py, data, plan, types, scope),
+        FieldValue::Bytes(data) => field_checked(py, data, plan, types, scope, control),
         FieldValue::Signed(number) => binary_integer(py, Integer::Signed(number), plan.kind),
         FieldValue::Unsigned(number) => binary_integer(py, Integer::Unsigned(number), plan.kind),
         FieldValue::Float(number) if matches!(plan.kind, Kind::Float) => {
@@ -68,9 +62,7 @@ pub(crate) fn value<'py>(
                     ContentError("non-finite MySQL floating result"),
                 ));
             }
-            // SAFETY: this is the actual interpreted IEEE value. The attached
-            // final constructor copies it or returns its original exception.
-            unsafe { Bound::from_owned_ptr_or_err(py, pyo3::ffi::PyFloat_FromDouble(number)) }
+            float_f64(py, number).map(Bound::into_any)
         }
         FieldValue::Duration(microseconds) => match plan.kind {
             Kind::Time { duration } => time_value(py, microseconds, duration),
@@ -204,17 +196,11 @@ fn inconsistent_binary(py: Python<'_>) -> PyErr {
 }
 
 fn integer_object<'py>(py: Python<'py>, value: Integer) -> PyResult<Bound<'py, PyAny>> {
-    // SAFETY: attached constructors return a final exact int or its original
-    // exception, without a Python str, float or narrowing of the u64 domain.
-    unsafe {
-        Bound::from_owned_ptr_or_err(
-            py,
-            match value {
-                Integer::Signed(value) => pyo3::ffi::PyLong_FromLongLong(value),
-                Integer::Unsigned(value) => pyo3::ffi::PyLong_FromUnsignedLongLong(value),
-            },
-        )
+    match value {
+        Integer::Signed(value) => int_i64(py, value),
+        Integer::Unsigned(value) => int_u64(py, value),
     }
+    .map(Bound::into_any)
 }
 
 fn binary_integer<'py>(py: Python<'py>, value: Integer, kind: Kind) -> PyResult<Bound<'py, PyAny>> {
@@ -314,27 +300,39 @@ fn time_value<'py>(py: Python<'py>, value: i128, duration: bool) -> PyResult<Bou
 pub(crate) fn memory(py: Python<'_>, error: impl std::borrow::Borrow<MemoryError>) -> PyErr {
     match error.borrow() {
         MemoryError::Allocation(_) => errors::memory_error(py),
-        error => errors::client(py, ClientErrorCode::ResourceLimit, error.to_string()),
+        error => errors::client_format(py, ClientErrorCode::ResourceLimit, format_args!("{error}")),
     }
 }
 fn content(py: Python<'_>, error: ContentError) -> PyErr {
-    errors::client(py, ClientErrorCode::DecodeContent, error.to_string())
+    errors::client(py, ClientErrorCode::DecodeContent, error.0)
 }
-fn unicode(py: Python<'_>, data: &[u8], codec: OutputCodec, start: usize, end: usize) -> PyErr {
-    let original = match bytes(py, data) {
-        Ok(value) => value,
-        Err(error) => return error,
+pub(crate) fn unknown_collation(py: Python<'_>, id: u16) -> PyErr {
+    errors::client_format(
+        py,
+        ClientErrorCode::UnsupportedCharset,
+        format_args!("cannot decode text with unknown MySQL collation ID {id}"),
+    )
+}
+
+fn unicode(
+    py: Python<'_>,
+    data: &[u8],
+    codec: OutputCodec,
+    start: usize,
+    end: usize,
+    reason: &[u8],
+) -> PyErr {
+    let build = || -> PyResult<PyErr> {
+        let error = py.get_type::<PyUnicodeDecodeError>().call1((
+            PyString::from_bytes(py, codec.name().as_bytes())?,
+            bytes(py, data)?,
+            int_usize(py, start)?,
+            int_usize(py, end)?,
+            PyString::from_bytes(py, reason)?,
+        ))?;
+        Ok(PyErr::from_value(error))
     };
-    match py.get_type::<PyUnicodeDecodeError>().call1((
-        codec.name(),
-        original,
-        start,
-        end,
-        "invalid or incomplete byte sequence",
-    )) {
-        Ok(error) => PyErr::from_value(error),
-        Err(error) => error,
-    }
+    build().unwrap_or_else(|error| error)
 }
 
 pub(crate) fn points(
@@ -344,12 +342,19 @@ pub(crate) fn points(
     strict: bool,
     scope: Option<&Arc<Scope>>,
 ) -> PyResult<Buffer<u32>> {
+    points_checked(py, data, codec, strict, scope, None)
+}
+
+fn points_checked(
+    py: Python<'_>,
+    data: &[u8],
+    codec: OutputCodec,
+    strict: bool,
+    scope: Option<&Arc<Scope>>,
+    control: Option<&dyn Checkpoint>,
+) -> PyResult<Buffer<u32>> {
     if let OutputCodec::Unknown(id) = codec {
-        return Err(errors::client(
-            py,
-            ClientErrorCode::UnsupportedCharset,
-            format!("cannot decode text with unknown MySQL collation ID {id}"),
-        ));
+        return Err(unknown_collation(py, id));
     }
     let mut values = scope.map_or_else(Buffer::new, Buffer::tracked);
     let mut position = 0;
@@ -371,7 +376,14 @@ pub(crate) fn points(
                 position = start + 1;
             }
             Err(CodecError::Decode { start, end }) => {
-                return Err(unicode(py, data, codec, start, end));
+                return Err(unicode(
+                    py,
+                    data,
+                    codec,
+                    start,
+                    end,
+                    b"invalid or incomplete byte sequence",
+                ));
             }
             Err(CodecError::Wire(error)) => return Err(errors::wire(py, error)),
             Err(_) => {
@@ -383,7 +395,7 @@ pub(crate) fn points(
             }
         }
         if position >= checkpoint {
-            py.check_signals()?;
+            control::checkpoint(py, control)?;
             checkpoint = position.saturating_add(64 * 1024);
         }
     }
@@ -399,6 +411,17 @@ pub(crate) fn text<'py>(
     codec: OutputCodec,
     strict: bool,
     scope: Option<&Arc<Scope>>,
+) -> PyResult<Bound<'py, PyString>> {
+    text_checked(py, data, codec, strict, scope, None)
+}
+
+fn text_checked<'py>(
+    py: Python<'py>,
+    data: &[u8],
+    codec: OutputCodec,
+    strict: bool,
+    scope: Option<&Arc<Scope>>,
+    control: Option<&dyn Checkpoint>,
 ) -> PyResult<Bound<'py, PyString>> {
     let handler = if strict {
         c"strict".as_ptr()
@@ -429,7 +452,12 @@ pub(crate) fn text<'py>(
                 )
             }
         }
-        _ => return codepoints(py, &points(py, data, codec, strict, scope)?),
+        _ => {
+            return codepoints(
+                py,
+                &points_checked(py, data, codec, strict, scope, control)?,
+            );
+        }
     };
     // SAFETY: each documented Unicode decoder above returns a new Unicode
     // reference or NULL with the original exception set. The same constructor
@@ -444,11 +472,33 @@ fn json_value<'py>(
     data: &[u8],
     codec: OutputCodec,
     scope: Option<&Arc<Scope>>,
+    control: Option<&dyn Checkpoint>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let mut converted = scope.map_or_else(Buffer::new, Buffer::tracked);
-    let input = if matches!(codec, OutputCodec::Utf8(_) | OutputCodec::Ascii(_)) {
+    let mut converted;
+    let input = if matches!(codec, OutputCodec::Utf8(_)) {
+        data
+    } else if matches!(codec, OutputCodec::Ascii(_)) {
+        for (index, chunk) in data.chunks(WORK_BYTES).enumerate() {
+            if !chunk.is_ascii()
+                && let Some(offset) = chunk.iter().position(|byte| !byte.is_ascii())
+            {
+                let start = index * WORK_BYTES + offset;
+                return Err(unicode(
+                    py,
+                    data,
+                    codec,
+                    start,
+                    start + 1,
+                    b"ordinal not in range(128)",
+                ));
+            }
+            if chunk.len() == WORK_BYTES {
+                control::checkpoint(py, control)?;
+            }
+        }
         data
     } else {
+        converted = scope.map_or_else(Buffer::new, Buffer::tracked);
         let mut position = 0;
         let mut checkpoint = 64 * 1024;
         while position < data.len() {
@@ -461,18 +511,18 @@ fn json_value<'py>(
                 .map_err(|error| memory(py, error))?;
             position = end;
             if position >= checkpoint {
-                py.check_signals()?;
+                control::checkpoint(py, control)?;
                 checkpoint = position.saturating_add(64 * 1024);
             }
         }
         converted.as_slice()
     };
-    match json::decode(py, input) {
+    match json::decode_checked(py, input, control) {
         Err(json::DecodeFailure::Invalid(error)) => {
-            let main = errors::client(
+            let main = errors::client_format(
                 py,
                 ClientErrorCode::DecodeContent,
-                format!("invalid JSON result: {error}"),
+                format_args!("invalid JSON result: {error}"),
             );
             main.set_cause(py, Some(error));
             Err(main)
@@ -491,14 +541,21 @@ pub(crate) fn field<'py>(
     types: &OutputTypes,
     scope: Option<&Arc<Scope>>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    field_checked(py, data, plan, types, scope, None)
+}
+
+pub(crate) fn field_checked<'py>(
+    py: Python<'py>,
+    data: &[u8],
+    plan: Plan,
+    types: &OutputTypes,
+    scope: Option<&Arc<Scope>>,
+    control: Option<&dyn Checkpoint>,
+) -> PyResult<Bound<'py, PyAny>> {
     if matches!(plan.kind, Kind::Text | Kind::Set | Kind::Json)
         && let OutputCodec::Unknown(id) = plan.text
     {
-        return Err(errors::client(
-            py,
-            ClientErrorCode::UnsupportedCharset,
-            format!("cannot decode text with unknown MySQL collation ID {id}"),
-        ));
+        return Err(unknown_collation(py, id));
     }
     match plan.kind {
         Kind::Integer { unsigned, bits } => {
@@ -508,8 +565,7 @@ pub(crate) fn field<'py>(
         }
         Kind::Float => {
             let value = decode::float(data).map_err(|error| content(py, error))?;
-            // SAFETY: attached native constructor, preserving its allocation error.
-            unsafe { Bound::from_owned_ptr_or_err(py, pyo3::ffi::PyFloat_FromDouble(value)) }
+            float_f64(py, value).map(Bound::into_any)
         }
         Kind::Year => {
             let Integer::Unsigned(value) =
@@ -523,22 +579,21 @@ pub(crate) fn field<'py>(
                     ContentError("YEAR result exceeds the MySQL YEAR range"),
                 ));
             }
-            // SAFETY: attached final integer constructor with a bounded year.
-            unsafe {
-                Bound::from_owned_ptr_or_err(py, pyo3::ffi::PyLong_FromUnsignedLongLong(value))
-            }
+            int_u64(py, value).map(Bound::into_any)
         }
         Kind::Decimal { exact } => {
             decode::decimal(data).map_err(|error| content(py, error))?;
             if !exact {
                 let value = decode::float(data).map_err(|error| content(py, error))?;
-                // SAFETY: attached native constructor with a validated finite value.
-                return unsafe {
-                    Bound::from_owned_ptr_or_err(py, pyo3::ffi::PyFloat_FromDouble(value))
-                };
+                return float_f64(py, value).map(Bound::into_any);
             }
-            let value = text(py, data, plan.text, true, scope)?;
-            types.decimal_type(py).call1((value,))
+            let value = text_checked(py, data, plan.text, true, scope, control)?;
+            let convert = || types.decimal_type(py).call1((value,));
+            if control.is_some() {
+                control::callback(py, control, convert)
+            } else {
+                convert()
+            }
         }
         Kind::Bytes => bytes(py, data),
         Kind::Bit { width, integer } => {
@@ -546,21 +601,23 @@ pub(crate) fn field<'py>(
             if !integer {
                 return bytes(py, data);
             }
-            // SAFETY: attached native constructor; the full u64 is preserved.
-            unsafe {
-                Bound::from_owned_ptr_or_err(py, pyo3::ffi::PyLong_FromUnsignedLongLong(value))
-            }
+            int_u64(py, value).map(Bound::into_any)
         }
-        Kind::Text => text(py, data, plan.text, plan.strict_text, scope).map(Bound::into_any),
-        Kind::Json => json_value(py, data, plan.text, scope),
+        Kind::Text => {
+            text_checked(py, data, plan.text, plan.strict_text, scope, control).map(Bound::into_any)
+        }
+        Kind::Json => json_value(py, data, plan.text, scope, control),
         Kind::Set => {
             if data.is_empty() {
                 return Ok(PyTuple::empty(py).into_any());
             }
-            let values = points(py, data, plan.text, plan.strict_text, scope)?;
+            let values = points_checked(py, data, plan.text, plan.strict_text, scope, control)?;
             let mut members = Vec::new();
             let mut start = 0;
             for end in 0..=values.len() {
+                if end != 0 && end.is_multiple_of(WORK_BYTES / size_of::<u32>()) {
+                    control::checkpoint(py, control)?;
+                }
                 if end == values.len() || values[end] == u32::from(b',') {
                     members
                         .try_reserve(1)
@@ -574,7 +631,8 @@ pub(crate) fn field<'py>(
         Kind::Date { strict } => match decode::date(data) {
             Ok(value) => PyDate::new(py, value.year, value.month, value.day).map(Bound::into_any),
             Err(error) if strict => Err(content(py, error)),
-            Err(_) => text(py, data, plan.text, plan.strict_text, scope).map(Bound::into_any),
+            Err(_) => text_checked(py, data, plan.text, plan.strict_text, scope, control)
+                .map(Bound::into_any),
         },
         Kind::Datetime { strict } => match decode::datetime(data) {
             Ok((date, clock)) => PyDateTime::new(
@@ -590,7 +648,8 @@ pub(crate) fn field<'py>(
             )
             .map(Bound::into_any),
             Err(error) if strict => Err(content(py, error)),
-            Err(_) => text(py, data, plan.text, plan.strict_text, scope).map(Bound::into_any),
+            Err(_) => text_checked(py, data, plan.text, plan.strict_text, scope, control)
+                .map(Bound::into_any),
         },
         Kind::Time { duration } => {
             let value = decode::time(data).map_err(|error| content(py, error))?;

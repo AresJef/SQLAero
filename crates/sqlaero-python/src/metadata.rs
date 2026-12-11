@@ -1,5 +1,6 @@
 //! Immutable result metadata with native unique keys and lazy Python values.
 
+use crate::py_util::{bool_obj, int_u64, int_usize};
 use crate::{errors, output};
 use pyo3::exceptions::{
     PyIndexError, PyKeyError, PyOverflowError, PyTypeError, PyUnicodeEncodeError,
@@ -102,17 +103,6 @@ fn lock<'a, T>(py: Python<'_>, value: &'a Mutex<T>) -> PyResult<MutexGuard<'a, T
         }
     }
 }
-fn integer<'py>(py: Python<'py>, value: u64) -> PyResult<Bound<'py, PyAny>> {
-    // SAFETY: attached final constructor; it returns a new exact int reference
-    // or the original Python allocation error, with no intermediate string.
-    unsafe { Bound::from_owned_ptr_or_err(py, pyo3::ffi::PyLong_FromUnsignedLongLong(value)) }
-}
-fn boolean<'py>(py: Python<'py>, value: bool) -> Bound<'py, PyAny> {
-    match value.into_pyobject(py) {
-        Ok(value) => value.to_owned().into_any(),
-        Err(never) => match never {},
-    }
-}
 fn wtf8<'py>(py: Python<'py>, data: &[u8]) -> PyResult<Bound<'py, PyString>> {
     // SAFETY: the initialized lossless UTF-8/WTF-8 slice stays alive for the
     // copying decoder. surrogatepass preserves recovered metadata bytes.
@@ -143,12 +133,13 @@ impl Snapshot {
     }
     /// Reuse only a previously prepared unique key for optional failure detail.
     /// This never prepares all keys or creates a Columns/ColumnInfo object.
-    pub(crate) fn diagnostic_key(&self, py: Python<'_>, index: usize) -> Option<String> {
+    pub(crate) fn diagnostic_key<'py>(
+        &self,
+        py: Python<'py>,
+        index: usize,
+    ) -> Option<Bound<'py, PyString>> {
         let bytes = self.keys.get()?.get(index)?;
-        wtf8(py, bytes)
-            .and_then(|text| text.repr())
-            .and_then(|text| text.extract())
-            .ok()
+        wtf8(py, bytes).and_then(|text| text.repr()).ok()
     }
     pub(crate) fn new(
         py: Python<'_>,
@@ -385,20 +376,22 @@ impl Snapshot {
             }
             return wtf8(py, text_bytes(&value)).map(Bound::into_any);
         }
+        let integer = |value| int_u64(py, value).map(Bound::into_any);
+        let boolean = |value| bool_obj(py, value).map(Bound::into_any);
         let optional = |value: Option<u32>| -> PyResult<Bound<'py, PyAny>> {
             match value {
-                Some(value) => integer(py, u64::from(value)),
+                Some(value) => integer(u64::from(value)),
                 None => Ok(py.None().into_bound(py)),
             }
         };
         let literal = |value: Option<&str>| -> PyResult<Bound<'py, PyAny>> {
             match value {
-                Some(value) => wtf8(py, value.as_bytes()).map(Bound::into_any),
+                Some(value) => PyString::from_bytes(py, value.as_bytes()).map(Bound::into_any),
                 None => Ok(py.None().into_bound(py)),
             }
         };
         match attr {
-            Attr::Index => integer(py, index as u64),
+            Attr::Index => int_usize(py, index).map(Bound::into_any),
             Attr::Key => wtf8(
                 py,
                 self.prepared_keys(py)?
@@ -406,33 +399,33 @@ impl Snapshot {
                     .ok_or_else(|| internal(py, "column key is unavailable"))?,
             )
             .map(Bound::into_any),
-            Attr::TypeCode => integer(py, u64::from(column.type_code)),
+            Attr::TypeCode => integer(u64::from(column.type_code)),
             Attr::TypeName => literal(column.type_name()),
-            Attr::ColumnLength => integer(py, u64::from(column.column_length)),
+            Attr::ColumnLength => integer(u64::from(column.column_length)),
             Attr::Precision => optional(column.precision()),
             Attr::Scale => optional(column.scale().map(u32::from)),
-            Attr::Unsigned => Ok(boolean(py, column.is_unsigned())),
-            Attr::Zerofill => Ok(boolean(py, column.is_zerofill())),
+            Attr::Unsigned => boolean(column.is_unsigned()),
+            Attr::Zerofill => boolean(column.is_zerofill()),
             Attr::FractionalSeconds => {
                 optional(column.fractional_seconds_precision().map(u32::from))
             }
-            Attr::CollationId => integer(py, u64::from(column.collation_id)),
+            Attr::CollationId => integer(u64::from(column.collation_id)),
             Attr::CollationName => {
                 literal(charset::by_id(column.collation_id).map(|(collation, _)| collation.name))
             }
             Attr::CharsetName => {
                 literal(charset::by_id(column.collation_id).map(|(_, charset)| charset.name))
             }
-            Attr::BinaryString => Ok(boolean(py, column.is_binary_string())),
-            Attr::Enum => Ok(boolean(py, column.is_enum())),
-            Attr::Set => Ok(boolean(py, column.is_set())),
-            Attr::Nullable => Ok(boolean(py, column.flags & 1 == 0)),
-            Attr::AutoIncrement => Ok(boolean(py, column.flags & 512 != 0)),
-            Attr::PrimaryKey => Ok(boolean(py, column.flags & 2 != 0)),
-            Attr::UniqueKey => Ok(boolean(py, column.flags & 4 != 0)),
-            Attr::NonUniqueKey => Ok(boolean(py, column.flags & 8 != 0)),
-            Attr::Flags => integer(py, u64::from(column.flags)),
-            Attr::Decimals => integer(py, u64::from(column.decimals)),
+            Attr::BinaryString => boolean(column.is_binary_string()),
+            Attr::Enum => boolean(column.is_enum()),
+            Attr::Set => boolean(column.is_set()),
+            Attr::Nullable => boolean(column.flags & 1 == 0),
+            Attr::AutoIncrement => boolean(column.flags & 512 != 0),
+            Attr::PrimaryKey => boolean(column.flags & 2 != 0),
+            Attr::UniqueKey => boolean(column.flags & 4 != 0),
+            Attr::NonUniqueKey => boolean(column.flags & 8 != 0),
+            Attr::Flags => integer(u64::from(column.flags)),
+            Attr::Decimals => integer(u64::from(column.decimals)),
             _ => Err(internal(py, "invalid metadata attribute action")),
         }
     }
@@ -508,8 +501,9 @@ impl Columns {
     fn __len__(&self) -> usize {
         self.snapshot.len()
     }
-    fn __repr__(&self) -> String {
-        format!("Columns(len={})", self.snapshot.len())
+    fn __repr__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyString>> {
+        let message = errors::message(py, format_args!("Columns(len={})", self.snapshot.len()))?;
+        PyString::from_bytes(py, message.as_bytes())
     }
     /// Actual ordered query labels, preserving AS and duplicates. Cached once;
     /// reading this property does not derive global unique lookup keys.
@@ -603,7 +597,10 @@ macro_rules! attributes {
         #[pymethods]
         impl ColumnInfo {
             $(#[getter] #[doc=$doc] fn $name<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> { self.snapshot.value(py, self.index, Attr::$attr) })*
-            fn __repr__(&self) -> String { format!("ColumnInfo(index={})", self.index) }
+            fn __repr__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyString>> {
+                let message = errors::message(py, format_args!("ColumnInfo(index={})", self.index))?;
+                PyString::from_bytes(py, message.as_bytes())
+            }
         }
     }
 }

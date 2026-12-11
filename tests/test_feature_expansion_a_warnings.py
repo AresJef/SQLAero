@@ -34,7 +34,19 @@ def test_unknown_or_binary_value_encoding_is_never_guessed() -> None:
         for strict in (False, True):
             with pytest.raises(NotSupportedError):
                 decode(source, strict=strict)
-    assert decode(packets(columns(65534), [])) == ()
+
+
+@pytest.mark.parametrize("collation", [65534, 63])
+def test_empty_warning_result_validates_text_column_plans(collation: int) -> None:
+    with pytest.raises(NotSupportedError):
+        decode(packets(columns(collation), []))
+
+
+def test_empty_warning_result_validates_code_column_plan() -> None:
+    source = columns()
+    source[1] = column("Code", 253, 255)
+    with pytest.raises(OperationalError):
+        decode(packets(source, []))
 
 
 def test_strict_text_policy_preserves_existing_unicode_error_or_surrogateescape() -> None:

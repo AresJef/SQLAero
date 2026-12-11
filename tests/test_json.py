@@ -234,3 +234,58 @@ print('parallel JSON and SET construction with GC inspection completed')
                             capture_output=True, timeout=60, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
     assert b'GC inspection completed' in result.stdout
+
+
+def test_long_json_whitespace_keeps_values_and_original_error_positions() -> None:
+    padding = b" \t\r\n" * 20000
+    assert decode(
+        padding + b'[' + padding + b'1' + padding + b',' + padding
+        + b'{' + padding + b'"a"' + padding + b':' + padding + b'2'
+        + padding + b',' + padding + b'"b"' + padding + b':3}'
+        + padding + b']' + padding
+    ) == [1, {"a": 2, "b": 3}]
+    with pytest.raises(ValueError, match=r"trailing comma at line 20001 column 1$"):
+        decode(b"[1," + padding + b"]")
+    with pytest.raises(ValueError, match=r"expected `:` at line 20001 column 1$"):
+        decode(b'{"\\\"escaped"' + padding + b'=1}')
+
+
+def test_json_checks_signals_inside_whitespace_before_an_object_colon() -> None:
+    """Observe the original signal before a long whitespace segment is consumed."""
+    import gc
+    from time import monotonic, sleep
+    from types import FrameType
+
+    marker = 8712394560229
+    payload = b'[' + str(marker).encode() + b',{"key"' + b' ' * (64 * 1024 * 1024) + b':1}]'
+    original = ValueError('original whitespace signal')
+    decode_calls = native_call_offsets(decode.__code__)
+    deliveries = 0
+    observed: list[int] = []
+
+    def inspect_progress(_signum: int, frame: FrameType | None) -> None:
+        nonlocal deliveries
+        deliveries += 1
+        if frame is None or frame.f_code is not decode.__code__ or frame.f_lasti not in decode_calls:
+            return
+        for value in gc.get_objects():
+            if type(value) is list:
+                candidate = cast(list[object], value)
+                if len(candidate) == 1 and type(candidate[0]) is int and candidate[0] == marker:
+                    observed.append(len(candidate))
+                    alarm.cancel()
+                    raise original
+
+    alarm = NativeAlarm(inspect_progress)
+    try:
+        alarm.start(0.0001, 0.0001, wait_ready=True)
+        deadline = monotonic() + 5
+        while deliveries == 0 and monotonic() < deadline:
+            sleep(0.001)
+        assert deliveries > 0, 'no real OS signal reached the prepared JSON handler'
+        with pytest.raises(ValueError) as caught:
+            decode(payload)
+        assert caught.value is original
+        assert observed == [1]
+    finally:
+        alarm.close()

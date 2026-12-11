@@ -1,6 +1,6 @@
 //! Buffered fetch ownership and one atomic position commit per output call.
 
-use crate::{errors, metadata, output, types::OutputTypes};
+use crate::{control, errors, metadata, output, types::OutputTypes};
 use pyo3::exceptions::{
     PyOverflowError, PyStopIteration, PyTypeError, PyUnicodeDecodeError, PyValueError,
 };
@@ -12,7 +12,7 @@ use sqlaero_core::memory::{Buffer, MemoryError, Reservation};
 use sqlaero_core::result::{
     decode::{Options, Plan},
     lifecycle::Lifecycle,
-    text::{Buffered, Cell, Header, RowBatch},
+    text::{Buffered, Cell, Columns, Header, RowBatch},
 };
 use sqlaero_core::transport::deadline::IoBudget;
 use std::mem::size_of;
@@ -29,16 +29,46 @@ struct FetchProgress {
     bytes: usize,
 }
 impl FetchProgress {
-    fn field(&mut self, py: Python<'_>, bytes: usize) -> PyResult<()> {
+    fn field(&mut self, py: Python<'_>, bytes: usize, budget: Option<&IoBudget>) -> PyResult<()> {
         self.fields += 1;
         self.bytes = self.bytes.saturating_add(bytes);
         if self.fields == 64 || self.bytes >= 64 * 1024 {
-            py.check_signals()?;
+            control::checkpoint(py, budget.map(|budget| budget as &dyn control::Checkpoint))?;
             self.fields = 0;
             self.bytes = 0;
         }
         Ok(())
     }
+}
+
+/// Freeze column decode policy under the native column owner's memory scope.
+pub(crate) fn build_column_plans(
+    py: Python<'_>,
+    columns: &Columns,
+    options: Options,
+) -> PyResult<Buffer<Plan>> {
+    let mut plans = Buffer::tracked(columns.scope());
+    plans
+        .reserve(columns.len())
+        .map_err(|error| output::memory(py, error))?;
+    for (index, column) in columns.iter().enumerate() {
+        plans
+            .push(
+                Plan::new(
+                    column.type_code,
+                    column.flags,
+                    column.collation_id,
+                    column.column_length,
+                    options,
+                )
+                .with_decimals(column.decimals),
+            )
+            .map_err(|error| output::memory(py, error))?;
+        if index.is_multiple_of(64) {
+            py.check_signals()?;
+        }
+    }
+    Ok(plans)
 }
 
 struct ReadData {
@@ -69,23 +99,12 @@ pub(crate) struct StreamRows {
     _owner: Reservation,
 }
 impl StreamRows {
-    fn new(header: Header, options: Options) -> Result<Self, MemoryError> {
+    fn new(py: Python<'_>, header: Header, options: Options) -> PyResult<Self> {
         let scope = header.columns.scope();
-        let owner = scope.charge(size_of::<Self>())?;
-        let mut plans = Buffer::tracked(scope);
-        plans.reserve(header.columns.len())?;
-        for column in header.columns.iter() {
-            plans.push(
-                Plan::new(
-                    column.type_code,
-                    column.flags,
-                    column.collation_id,
-                    column.column_length,
-                    options,
-                )
-                .with_decimals(column.decimals),
-            )?;
-        }
+        let owner = scope
+            .charge(size_of::<Self>())
+            .map_err(|error| output::memory(py, error))?;
+        let plans = build_column_plans(py, &header.columns, options)?;
         Ok(Self {
             batches: Buffer::tracked(scope),
             plans,
@@ -183,6 +202,7 @@ struct RowSource<'a> {
     rows: &'a RowBatch,
     plans: &'a [Plan],
     base: usize,
+    budget: Option<&'a IoBudget>,
 }
 struct State {
     data: Option<Arc<ReadData>>,
@@ -218,16 +238,13 @@ pub(crate) struct Reader {
 }
 impl Reader {
     /// Decode one confirmed output row directly into a private integer-keyed
-    /// dict. The temporary context is a Rust value, not a Python Reader object;
-    /// it borrows the same native row/plans and calls the ordinary field loop.
-    /// No fetch position or retained input is created, so a failed mapping
-    /// construction can retry from the original immutable native snapshot.
+    /// dict using the ordinary field loop and the confirmed output's own keys.
+    /// A failed mapping can retry from the original immutable native snapshot.
     pub(crate) fn snapshot_dict<'py>(
         py: Python<'py>,
         rows: &RowBatch,
         plans: &[Plan],
         types: &Py<OutputTypes>,
-        metadata: &Arc<metadata::Snapshot>,
         keys: &Bound<'py, PyTuple>,
     ) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
         if rows.row_count != 1 || plans.len() != rows.columns.len() || keys.len() != plans.len() {
@@ -237,18 +254,18 @@ impl Reader {
                 "A confirmed CALL output snapshot requires one row and matching field plans and position keys",
             ));
         }
-        let reader = Self::with_format(types.clone_ref(py), true);
-        reader.lock(py)?.metadata = Some(Arc::clone(metadata));
         let source = RowSource {
             rows,
             plans,
             base: 0,
+            budget: None,
         };
         let types = types.borrow(py);
         let mut progress = FetchProgress::default();
         let output = match rows.encoding {
-            sqlaero_core::result::value::RowEncoding::Binary => reader
-                .row_tuple::<true, true, true>(
+            sqlaero_core::result::value::RowEncoding::Binary => {
+                Self::row_tuple::<true, true, true>(
+                    None,
                     py,
                     &source,
                     &types,
@@ -256,17 +273,18 @@ impl Reader {
                     0,
                     &mut progress,
                     Some(keys),
-                )?,
-            sqlaero_core::result::value::RowEncoding::Text => reader
-                .row_tuple::<true, true, false>(
-                    py,
-                    &source,
-                    &types,
-                    0,
-                    0,
-                    &mut progress,
-                    Some(keys),
-                )?,
+                )?
+            }
+            sqlaero_core::result::value::RowEncoding::Text => Self::row_tuple::<true, true, false>(
+                None,
+                py,
+                &source,
+                &types,
+                0,
+                0,
+                &mut progress,
+                Some(keys),
+            )?,
         };
         output
             .cast_into::<pyo3::types::PyDict>()
@@ -282,9 +300,7 @@ impl Reader {
         let size = match size {
             None => self.lock(py)?.arraysize,
             Some(size) if size.is_none() => self.lock(py)?.arraysize,
-            Some(size)
-                if size.is_exact_instance_of::<PyInt>() && !size.is_instance_of::<PyBool>() =>
-            {
+            Some(size) if size.is_exact_instance_of::<PyInt>() => {
                 if size.lt(0)? {
                     return Err(crate::errors::builtin_message::<PyValueError>(
                         py,
@@ -425,24 +441,7 @@ impl Reader {
                 .scope()
                 .charge(size_of::<ReadData>() + 2 * size_of::<usize>() - size_of::<Buffered>())
                 .map_err(|error| output::memory(py, error))?;
-            let mut plans = Buffer::tracked(rows.scope());
-            plans
-                .reserve(rows.columns.len())
-                .map_err(|error| output::memory(py, error))?;
-            for column in rows.columns.iter() {
-                plans
-                    .push(
-                        Plan::new(
-                            column.type_code,
-                            column.flags,
-                            column.collation_id,
-                            column.column_length,
-                            options,
-                        )
-                        .with_decimals(column.decimals),
-                    )
-                    .map_err(|error| output::memory(py, error))?;
-            }
+            let plans = build_column_plans(py, &rows.columns, options)?;
             Some(Arc::new(ReadData {
                 rows,
                 plans,
@@ -492,7 +491,7 @@ impl Reader {
             codec,
             options.decode_text_strict,
         )?;
-        let rows = StreamRows::new(header, options).map_err(|error| output::memory(py, error))?;
+        let rows = StreamRows::new(py, header, options)?;
         self.publish(
             py,
             PreparedResult {
@@ -510,9 +509,10 @@ impl Reader {
         cache: &StreamRows,
         count: usize,
         one: bool,
-        types: &OutputTypes,
         keys: Option<&Bound<'py, PyTuple>>,
+        budget: Option<&IoBudget>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let types = self.types.borrow(py);
         let start = cache.position;
         let mut progress = FetchProgress::default();
         let mut index = start;
@@ -526,6 +526,7 @@ impl Reader {
             rows,
             plans: &cache.plans,
             base: start - front,
+            budget,
         });
         let mut next = || -> PyResult<Bound<'py, PyAny>> {
             let Some(current) = &source else {
@@ -535,10 +536,11 @@ impl Reader {
                     "stream row owner is unavailable",
                 ));
             };
-            let row = self.row_tuple::<DIRECT, DICT, BINARY>(
+            let row = Self::row_tuple::<DIRECT, DICT, BINARY>(
+                Some(self),
                 py,
                 current,
-                types,
+                &types,
                 index,
                 start,
                 &mut progress,
@@ -552,6 +554,7 @@ impl Reader {
                     rows,
                     plans: &cache.plans,
                     base: index,
+                    budget,
                 });
             }
             Ok(row)
@@ -576,7 +579,8 @@ impl Reader {
         validate: impl FnOnce() -> PyResult<()>,
     ) -> PyResult<Bound<'py, PyAny>> {
         self.open(py)?;
-        crate::control::check(py, budget)?;
+        let budget = (!rows.is_complete()).then_some(budget);
+        control::checkpoint(py, budget.map(|budget| budget as &dyn control::Checkpoint))?;
         let count = count.unwrap_or(rows.available).min(rows.available);
         let count = if one { count.min(1) } else { count };
         let output = if count == 0 {
@@ -586,7 +590,6 @@ impl Reader {
                 PyTuple::empty(py).into_any()
             }
         } else {
-            let types = self.types.borrow(py);
             let keys = if self.dictionary {
                 let metadata = self.lock(py)?.metadata.clone().ok_or_else(|| {
                     errors::client(
@@ -606,8 +609,8 @@ impl Reader {
                         rows,
                         count,
                         one,
-                        &types,
                         keys.as_ref(),
+                        budget,
                     )?,
                 (sqlaero_core::result::value::RowEncoding::Binary, true, _) => self
                     .stream_materialize::<true, true, true>(
@@ -615,22 +618,22 @@ impl Reader {
                         rows,
                         count,
                         one,
-                        &types,
                         keys.as_ref(),
+                        budget,
                     )?,
                 (sqlaero_core::result::value::RowEncoding::Text, false, true) => self
-                    .stream_materialize::<true, false, false>(py, rows, count, one, &types, None)?,
+                    .stream_materialize::<true, false, false>(py, rows, count, one, None, budget)?,
                 (sqlaero_core::result::value::RowEncoding::Binary, false, true) => self
-                    .stream_materialize::<true, false, true>(py, rows, count, one, &types, None)?,
+                    .stream_materialize::<true, false, true>(py, rows, count, one, None, budget)?,
                 (sqlaero_core::result::value::RowEncoding::Text, false, false) => self
                     .stream_materialize::<false, false, false>(
-                        py, rows, count, one, &types, None,
+                        py, rows, count, one, None, budget,
                     )?,
                 (sqlaero_core::result::value::RowEncoding::Binary, false, false) => self
-                    .stream_materialize::<false, false, true>(py, rows, count, one, &types, None)?,
+                    .stream_materialize::<false, false, true>(py, rows, count, one, None, budget)?,
             }
         };
-        crate::control::check(py, budget)?;
+        control::checkpoint(py, budget.map(|budget| budget as &dyn control::Checkpoint))?;
         validate()?;
         let mut state = self.lock(py)?;
         rows.skip(count);
@@ -754,7 +757,7 @@ impl Reader {
         reason = "one shared field loop preserves atomic position and common diagnostics for both final row formats"
     )]
     fn row_tuple<'py, const DIRECT: bool, const DICT: bool, const BINARY: bool>(
-        &self,
+        reader: Option<&Self>,
         py: Python<'py>,
         data: &RowSource<'_>,
         types: &OutputTypes,
@@ -773,6 +776,7 @@ impl Reader {
                     "native row location is unavailable",
                 )
             })?;
+        let budget = data.budget.map(|budget| budget as &dyn control::Checkpoint);
         let mut decode = |column_index: usize,
                           cell: &Cell,
                           plan: Plan|
@@ -795,37 +799,55 @@ impl Reader {
                         sqlaero_core::protocol::binary::value(column, value)
                             .map_err(|error| errors::wire(py, error))
                             .and_then(|value| {
-                                output::value(py, value, plan, types, Some(data.rows.scope()))
+                                output::value_checked(
+                                    py,
+                                    value,
+                                    plan,
+                                    types,
+                                    Some(data.rows.scope()),
+                                    budget,
+                                )
                             })
                     } else {
-                        output::field(py, value, plan, types, Some(data.rows.scope()))
+                        output::field_checked(
+                            py,
+                            value,
+                            plan,
+                            types,
+                            Some(data.rows.scope()),
+                            budget,
+                        )
                     };
                     match decoded {
                         Ok(value) => value,
                         Err(error) => {
-                            let key = self
-                                .state
-                                .lock()
-                                .ok()
+                            let key = reader
+                                .and_then(|reader| reader.state.lock().ok())
                                 .and_then(|state| state.metadata.clone())
-                                .and_then(|metadata| metadata.diagnostic_key(py, column_index))
-                                .map_or_else(String::new, |key| format!(" (key={key})"));
-                            // Keep standard Unicode diagnostics without another
-                            // field copy. Other failures share one bounded byte
-                            // preview, independently of the output value's type.
-                            let preview = if error.is_instance_of::<PyUnicodeDecodeError>(py) {
-                                String::new()
-                            } else {
-                                format!(
-                                    "; {}",
-                                    crate::py_util::binary_diagnostic("field", value, 24)
-                                )
+                                .and_then(|metadata| metadata.diagnostic_key(py, column_index));
+                            let key = key.as_ref().and_then(|key| key.to_str().ok());
+                            // Unicode errors already carry the exact offending bytes.
+                            let preview = (!error.is_instance_of::<PyUnicodeDecodeError>(py))
+                                .then(|| crate::py_util::binary_diagnostic("field", value, 24));
+                            let key_note = |formatter: &mut std::fmt::Formatter<'_>| {
+                                if let Some(key) = &key {
+                                    write!(formatter, " (key={key})")?;
+                                }
+                                Ok(())
                             };
-                            errors::note(
+                            let preview_note = |formatter: &mut std::fmt::Formatter<'_>| {
+                                if let Some(preview) = &preview {
+                                    write!(formatter, "; {preview}")?;
+                                }
+                                Ok(())
+                            };
+                            errors::note_format(
                                 py,
                                 &error,
-                                format!(
-                                    "while decoding result row {row_index}, column {column_index}{key}; fetch position remains {start}{preview}"
+                                format_args!(
+                                    "while decoding result row {row_index}, column {column_index}{}; fetch position remains {start}{}",
+                                    std::fmt::from_fn(key_note),
+                                    std::fmt::from_fn(preview_note),
                                 ),
                             );
                             return Err(error);
@@ -833,7 +855,7 @@ impl Reader {
                     }
                 }
             };
-            progress.field(py, bytes)?;
+            progress.field(py, bytes, data.budget)?;
             Ok(value)
         };
         let row = if DICT {
@@ -892,7 +914,7 @@ impl Reader {
             crate::py_util::tuple_from_ready_vec(py, values)?.into_any()
         };
         if row_index.is_multiple_of(64) {
-            py.check_signals()?;
+            control::checkpoint(py, budget)?;
         }
         Ok(row)
     }
@@ -914,11 +936,13 @@ impl Reader {
             rows: &data.rows,
             plans: &data.plans,
             base: 0,
+            budget: None,
         };
         let mut progress = FetchProgress::default();
         if DIRECT {
             if one {
-                self.row_tuple::<true, DICT, BINARY>(
+                Self::row_tuple::<true, DICT, BINARY>(
+                    Some(self),
                     py,
                     data,
                     types,
@@ -928,7 +952,8 @@ impl Reader {
                     keys,
                 )
             } else if range.len() == 1 {
-                let row = self.row_tuple::<true, DICT, BINARY>(
+                let row = Self::row_tuple::<true, DICT, BINARY>(
+                    Some(self),
                     py,
                     data,
                     types,
@@ -942,7 +967,8 @@ impl Reader {
                 crate::py_util::tuple_from_values(
                     py,
                     range.map(|index| {
-                        self.row_tuple::<true, DICT, BINARY>(
+                        Self::row_tuple::<true, DICT, BINARY>(
+                            Some(self),
                             py,
                             data,
                             types,
@@ -962,7 +988,8 @@ impl Reader {
                 .map_err(|_| errors::memory_error(py))?;
             for index in range {
                 result.push(
-                    self.row_tuple::<false, DICT, BINARY>(
+                    Self::row_tuple::<false, DICT, BINARY>(
+                        Some(self),
                         py,
                         data,
                         types,
@@ -1072,9 +1099,9 @@ impl Reader {
         drop(state);
         drop(released);
         if actual != target {
-            return Err(errors::builtin_message::<pyo3::exceptions::PyIndexError>(
+            return Err(errors::builtin_format::<pyo3::exceptions::PyIndexError>(
                 py,
-                format!(
+                format_args!(
                     "scroll target {target} is beyond EOF; the streaming cursor actually skipped to position {actual}"
                 ),
             ));
@@ -1236,4 +1263,85 @@ impl Reader {
             Ok(value)
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn unfinished_stream_deadline_stops_after_the_first_slow_decimal() {
+    use pyo3::types::PyDict;
+    use sqlaero_core::protocol::CapabilityFlags;
+    use sqlaero_core::result::text::{Receiver, Response};
+    use sqlaero_core::transport::deadline::TimeoutKind;
+    use std::time::Duration;
+
+    Python::initialize();
+    Python::attach(|py| {
+        let namespace = PyDict::new(py);
+        py.run(
+            c"import time\ncalls = []\nclass SlowDecimal:\n def __new__(cls, value):\n  calls.append(value)\n  if len(calls) == 1: time.sleep(1.1)\n  return value",
+            Some(&namespace),
+            None,
+        )
+        .unwrap();
+        let decimal = namespace.get_item("SlowDecimal").unwrap().unwrap();
+        let types = OutputTypes::new(decimal.cast_into().unwrap().unbind());
+        let reader = Reader::empty(Py::new(py, types).unwrap());
+        let capabilities =
+            CapabilityFlags::CLIENT_PROTOCOL_41 | CapabilityFlags::CLIENT_DEPRECATE_EOF;
+        let mut receiver = Receiver::isolated(capabilities, 1_000_000).unwrap();
+        receiver.push(&[2]).unwrap();
+        for name in [b'a', b'b'] {
+            let column = [
+                3, b'd', b'e', b'f', 0, 0, 0, 1, name, 0, 12, 63, 0, 32, 0, 0, 0, 246, 0, 0, 0, 0,
+                0,
+            ];
+            receiver.push(&column).unwrap();
+        }
+        receiver.push(b"\x031.2\x033.4").unwrap();
+        receiver.push(b"\x035.6\x037.8").unwrap();
+        let Some(Response::Rows(rows)) = receiver.push(&[0xfe, 0, 0, 2, 0, 0, 0]).unwrap() else {
+            panic!("the parser must supply a row batch");
+        };
+        let _operation = reader.operation(py).unwrap();
+        let mut stream = reader
+            .stream_header(
+                py,
+                Header {
+                    columns: Arc::clone(&rows.columns),
+                    encoding: rows.encoding,
+                    metadata_status: rows.metadata_status,
+                },
+                Options::default(),
+                OutputCodec::utf8(),
+            )
+            .unwrap();
+        stream.reserve_batch().unwrap();
+        stream.push(rows.rows).unwrap();
+        let budget = IoBudget::new(
+            TimeoutKind::Operation,
+            Some(Duration::from_secs(1)),
+            None,
+            None,
+        );
+        let timeout = reader
+            .stream_read(py, &mut stream, Some(2), false, &budget, || Ok(()))
+            .unwrap_err();
+        assert!(timeout.is_instance_of::<errors::OperationalTimeoutError>(py));
+        let calls = namespace.get_item("calls").unwrap().unwrap();
+        assert_eq!(calls.extract::<Vec<String>>().unwrap(), ["1.2"]);
+        assert_eq!((stream.available(), stream.position()), (2, 0));
+        assert_eq!(reader.lock(py).unwrap().position, 0);
+
+        stream.finish(2);
+        let local = IoBudget::new(TimeoutKind::Operation, None, None, None);
+        assert_eq!(
+            reader
+                .stream_read(py, &mut stream, None, false, &local, || Ok(()))
+                .unwrap()
+                .extract::<((String, String), (String, String))>()
+                .unwrap(),
+            (("1.2".into(), "3.4".into()), ("5.6".into(), "7.8".into()))
+        );
+        assert_eq!((stream.available(), stream.position()), (0, 2));
+    });
 }
