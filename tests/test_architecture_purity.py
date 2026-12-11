@@ -2,7 +2,7 @@
 
 from collections.abc import Iterator
 from html import unescape
-from pathlib import Path
+from pathlib import Path, PurePath, PureWindowsPath
 import re
 from urllib.parse import unquote
 
@@ -143,9 +143,9 @@ def _path_hits(source: str, code: str, forbidden: ForbiddenPaths) -> set[tuple[i
     return hits
 
 
-def _site(path: Path, source: bytes, offset: int, hit: str) -> str:
+def _site(path: PurePath, source: bytes, offset: int, hit: str) -> str:
     line = source.count(b"\n", 0, offset) + 1
-    return f"{path.relative_to(ROOT)}:{line}: {hit}"
+    return f"{path.relative_to(ROOT).as_posix()}:{line}: {hit}"
 
 
 def _reject(
@@ -318,6 +318,17 @@ def test_html_source_links_check_the_destination(
                     "<a class='src'\n href='../crates/missing.rs#L1'>源码</a>",
                     encoding="utf-8")
     assert list(_broken_source_links(page)) == ["docs/guide.md:3: ../crates/missing.rs"]
+
+
+def test_site_formats_windows_paths_with_posix_separators(monkeypatch: pytest.MonkeyPatch) -> None:
+    root = PureWindowsPath(r"C:\repo")
+    monkeypatch.setitem(globals(), "ROOT", root)
+    source = b"first\r\nsecond\r\n../crates/missing.rs"
+    hit = "../crates/missing.rs"
+    path = root / "docs" / "guide.md"
+    assert _site(path, source, source.index(hit.encode("utf-8")), hit) == (
+        "docs/guide.md:3: ../crates/missing.rs"
+    )
 
 
 def test_reject_requires_files() -> None:
