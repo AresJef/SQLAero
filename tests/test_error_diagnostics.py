@@ -54,6 +54,38 @@ def test_native_secondary_keeps_its_details_on_a_builtin_primary(subclass: bool)
         assert display_calls == 0
 
 
+@pytest.mark.parametrize('wide_code', [False, True], ids=['wide-message', 'wide-code'])
+def test_native_secondary_note_bounds_large_intrinsic_fields(wide_code: bool) -> None:
+    primary = RuntimeError('business failure')
+    code = 1 << 1_000_000 if wide_code else 1644
+    secondary = SQLAeroError('é' * 200_000 + 'omitted tail', code=code, is_server_error=True)
+    with rollback_failure_peer(None) as (connection, rollback_received):
+        context = connection.transaction()
+
+        def exit_scope() -> bool:
+            return context.__exit__(type(primary), primary, None)
+
+        def interrupt(_signum: int, frame: FrameType | None) -> None:
+            if rollback_received.is_set() and frame is not None and frame.f_code is exit_scope.__code__:
+                raise secondary
+
+        context.__enter__()
+        alarm = NativeAlarm(interrupt)
+        try:
+            alarm.start(0.002, 0.002, wait_ready=True)
+            assert exit_scope() is False
+        finally:
+            alarm.close()
+
+    prefix = 'Server Error [code too large to summarize]: ' if wide_code else 'Server Error [1644]: '
+    preview = prefix + 'é' * (160 - len(prefix))
+    assert primary.__notes__ == [
+        f"Additional failure at transaction.rollback: {preview!r} [truncated original text]",
+    ]
+    assert secondary.code == code
+    assert secondary.message.endswith('omitted tail')
+
+
 def test_manual_snapshot_fields_are_immutable_and_message_stays_lossless() -> None:
     error = SQLAeroError('é\udcff\n\x00', code=123, is_server_error=False)
     info = error.error_info

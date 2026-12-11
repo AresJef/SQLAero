@@ -325,6 +325,7 @@ fn release_id(
     id: u32,
     budget: &mut IoBudget,
 ) -> Result<(), FlushFailure> {
+    let mut discarded_unsent = false;
     let result: Result<(), FlushFailure> = (|| {
         FlushFailure::checkpoint(py, budget)?;
         let session = lease
@@ -348,6 +349,7 @@ fn release_id(
                     .into());
                 }
                 Err(error) => {
+                    discarded_unsent = job.discarded_unsent_command();
                     return Err(FlushFailure {
                         unavailable: crate::connection::unavailable(&error),
                         error: errors::query(py, error),
@@ -357,16 +359,7 @@ fn release_id(
         }
     })();
     result.map_err(|failure| {
-        lease.invalidate();
-        errors::note(
-            py,
-            &failure.error,
-            "Releasing a prepared statement could not complete safely within the existing operation. The physical Connection was retired; the target SQL was not replayed. CLOSE has no server acknowledgement and is not a transaction commit.",
-        );
-        FlushFailure {
-            error: errors::at(py, failure.error, "cursor.statement_close"),
-            unavailable: failure.unavailable,
-        }
+        failed_release(py, &connection.native, lease, id, discarded_unsent, failure)
     })?;
     if connection.native.is_closed() {
         return Err(FlushFailure {
@@ -379,4 +372,107 @@ fn release_id(
         });
     }
     Ok(())
+}
+
+fn failed_release(
+    py: Python<'_>,
+    connection: &NativeConnection,
+    lease: &mut CommandLease<'_>,
+    id: u32,
+    discarded_unsent: bool,
+    failure: FlushFailure,
+) -> FlushFailure {
+    // Only the core's explicit discard result certifies restoration to a
+    // clean command boundary. Keep the existing retirement policy for
+    // checkpoint and CLOSE construction errors outside that result.
+    if discarded_unsent && connection.requeue_deferred_statement(lease, id) {
+        errors::note(
+            py,
+            &failure.error,
+            "The deferred statement CLOSE failed locally before any wire bytes were written. Its statement ID was returned to the deferred release queue. This failure did not retire the physical Connection; the target SQL was not sent.",
+        );
+        return FlushFailure {
+            error: errors::at(py, failure.error, "cursor.statement_close"),
+            unavailable: false,
+        };
+    }
+    lease.invalidate();
+    errors::note(
+        py,
+        &failure.error,
+        "Releasing a prepared statement could not complete safely within the existing operation. The physical Connection was retired; the target SQL was not replayed. CLOSE has no server acknowledgement and is not a transaction commit.",
+    );
+    FlushFailure {
+        error: errors::at(py, failure.error, "cursor.statement_close"),
+        unavailable: failure.unavailable,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connection::tests::connected_pair;
+    use sqlaero_core::transport::deadline::TimeoutKind;
+    use std::io::Read;
+
+    #[test]
+    fn close_failure_only_requeues_core_certified_discard() {
+        Python::initialize();
+        Python::attach(|py| {
+            for discarded_unsent in [false, true] {
+                let (connection, mut peer) = connected_pair(py);
+                let connection = connection.borrow(py);
+                let id = 17;
+                assert!(connection.native.defer_statement(id));
+                let mut lease = connection.native.try_command().unwrap();
+                assert_eq!(
+                    connection.native.take_deferred_statement(&lease),
+                    Ok(Some(id))
+                );
+                let error = errors::builtin_message::<pyo3::exceptions::PyOSError>(py, "original");
+                let failure = failed_release(
+                    py,
+                    &connection.native,
+                    &mut lease,
+                    id,
+                    discarded_unsent,
+                    FlushFailure {
+                        error: error.clone_ref(py),
+                        unavailable: true,
+                    },
+                );
+                assert!(failure.error.value(py).is(error.value(py)));
+                let notes: Vec<String> = failure
+                    .error
+                    .value(py)
+                    .getattr("__notes__")
+                    .unwrap()
+                    .extract()
+                    .unwrap();
+                drop(lease);
+                if discarded_unsent {
+                    assert!(!failure.is_unavailable(py));
+                    assert!(notes[0].contains("returned to the deferred release queue"));
+                    assert!(notes[0].contains("target SQL was not sent"));
+                    let mut lease = connection.native.try_command().unwrap();
+                    let timeout = Some(std::time::Duration::from_secs(2));
+                    let mut budget =
+                        IoBudget::new(TimeoutKind::Operation, timeout, timeout, timeout);
+                    assert!(flush(py, &connection, &mut lease, &mut budget).is_ok());
+                    assert_eq!(connection.native.take_deferred_statement(&lease), Ok(None));
+                    let mut close = [0; 9];
+                    peer.read_exact(&mut close).unwrap();
+                    assert_eq!(close, [5, 0, 0, 0, 0x19, 17, 0, 0, 0]);
+                } else {
+                    assert!(failure.is_unavailable(py));
+                    assert!(notes[0].contains("physical Connection was retired"));
+                    assert!(matches!(
+                        connection.native.try_command(),
+                        Err(AccessError::Closed)
+                    ));
+                    assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+                }
+            }
+        });
+    }
 }

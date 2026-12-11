@@ -24,9 +24,9 @@ fn entries(value: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<Py<PyAny>>> {
         vec![value.clone().unbind()]
     };
     if values.is_empty() {
-        return Err(crate::errors::builtin_message::<PyValueError>(
+        return Err(crate::errors::builtin_format::<PyValueError>(
             py,
-            format!("{name} cannot be an empty collection"),
+            format_args!("{name} cannot be an empty collection"),
         ));
     }
     Ok(values)
@@ -75,7 +75,7 @@ impl RetryRule {
             let values=entries(value,"error_types")?;
             for (index,value) in values.iter().enumerate() {
                 if !value.bind(py).cast::<PyType>().is_ok_and(|typ| typ.is_subclass_of::<PyException>().unwrap_or(false)) {
-                    return Err(crate::errors::builtin_message::<PyTypeError>(py, format!("error_types[{index}] must be an Exception subclass, excluding control-flow BaseException classes")));
+                    return Err(crate::errors::builtin_format::<PyTypeError>(py, format_args!("error_types[{index}] must be an Exception subclass, excluding control-flow BaseException classes")));
                 }
             }
             crate::py_util::tuple_from_ready_vec(py,values).map(Bound::unbind)
@@ -88,9 +88,11 @@ impl RetryRule {
                     .map(|(index, value)| {
                         let value = value.bind(py);
                         if !value.is_instance_of::<PyInt>() || value.is_instance_of::<PyBool>() {
-                            return Err(crate::errors::builtin_message::<PyTypeError>(
+                            return Err(crate::errors::builtin_format::<PyTypeError>(
                                 py,
-                                format!("error_codes[{index}] must be int or IntEnum, not bool"),
+                                format_args!(
+                                    "error_codes[{index}] must be int or IntEnum, not bool"
+                                ),
                             ));
                         }
                         errors::SignedInteger::from_python(value)
@@ -154,25 +156,25 @@ fn numeric(
         |value| Ok(value.clone()),
     )?;
     if !original.is_exact_instance_of::<PyInt>() && !original.is_exact_instance_of::<PyFloat>() {
-        return Err(crate::errors::builtin_message::<PyTypeError>(
+        return Err(crate::errors::builtin_format::<PyTypeError>(
             py,
-            format!("{name} must be a built-in int or float, not bool"),
+            format_args!("{name} must be a built-in int or float, not bool"),
         ));
     }
     let number = original.extract::<f64>().map_err(|error| {
         if error.is_instance_of::<PyOverflowError>(py) {
-            crate::errors::builtin_message::<PyValueError>(
+            crate::errors::builtin_format::<PyValueError>(
                 py,
-                format!("{name} cannot be represented safely"),
+                format_args!("{name} cannot be represented safely"),
             )
         } else {
             error
         }
     })?;
     if !number.is_finite() || number < 0.0 {
-        return Err(crate::errors::builtin_message::<PyValueError>(
+        return Err(crate::errors::builtin_format::<PyValueError>(
             py,
-            format!("{name} must be finite and nonnegative"),
+            format_args!("{name} must be finite and nonnegative"),
         ));
     }
     Ok((number, original.unbind()))
@@ -227,9 +229,9 @@ impl Retry {
         }
         for (index, rule) in rules.iter().enumerate() {
             if !rule.is_instance_of::<RetryRule>() {
-                return Err(crate::errors::builtin_message::<PyTypeError>(
+                return Err(crate::errors::builtin_format::<PyTypeError>(
                     py,
-                    format!("rules[{index}] must be RetryRule"),
+                    format_args!("rules[{index}] must be RetryRule"),
                 ));
             }
         }
@@ -266,9 +268,9 @@ impl Retry {
         let (factor, multiplier) = numeric(py, &wait_multiplier, "wait_multiplier", 1.0)?;
         let (limit, cap) = numeric(py, &max_wait_interval, "max_wait_interval", 10.0)?;
         let policy = Policy::new(maximum, initial, factor, limit).map_err(|name| {
-            crate::errors::builtin_message::<PyValueError>(
+            crate::errors::builtin_format::<PyValueError>(
                 py,
-                format!("{name} is outside its supported finite timing range"),
+                format_args!("{name} is outside its supported finite timing range"),
             )
         })?;
         let jitter = wait_jitter.0.as_ref().map_or(Ok(false), |value| {
@@ -344,8 +346,9 @@ fn wait(py: Python<'_>, seconds: f64, jitter: bool) -> PyResult<()> {
     }
     let seconds = if jitter {
         let mut bytes = [0; 8];
-        getrandom::fill(&mut bytes)
-            .map_err(|error| crate::errors::builtin_message::<PyOSError>(py, error.to_string()))?;
+        getrandom::fill(&mut bytes).map_err(|error| {
+            crate::errors::builtin_format::<PyOSError>(py, format_args!("{error}"))
+        })?;
         let fraction = (u64::from_ne_bytes(bytes) >> 11) as f64 / ((1u64 << 53) - 1) as f64;
         seconds * fraction
     } else {

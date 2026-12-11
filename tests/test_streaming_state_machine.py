@@ -89,6 +89,7 @@ def _initialize(peer: socket.socket, multi: bool) -> None:
 @contextmanager
 def _connection(
     script: Callable[[socket.socket], None], *, multi: bool = True, limit: int = 32 * 1024,
+    send_limit: int = 64 * 1024 * 1024,
 ) -> Generator[Connection]:
     with socket.socket() as listener, ThreadPoolExecutor(max_workers=1) as executor:
         listener.bind(('127.0.0.1', 0))
@@ -106,7 +107,7 @@ def _connection(
             with connect(
                 user='fixture', host='127.0.0.1', port=listener.getsockname()[1],
                 ssl=SSL(mode='DISABLED'), multi_statements=multi, autocommit=True,
-                operation_timeout=3, connect_timeout=3, result_memory_limit=limit,
+                operation_timeout=3, connect_timeout=3, result_memory_limit=limit, max_allowed_packet=send_limit,
             ) as connection:
                 yield connection
         finally:
@@ -490,3 +491,34 @@ def test_scroll_parameter_validation_preserves_order_messages_and_position(strea
         with pytest.raises(IndexError, match=f'^{overflow_message}$'):
             cursor.scroll(1 << 140)
         assert cursor.fetchone() == (7,)
+
+
+def test_timeout_width_preflight_and_arraysize_preserve_large_integer_contracts() -> None:
+    wide = 10**100
+    enormous = 1 << 1_000_000
+
+    def script(peer: socket.socket) -> None:
+        assert _request(peer) == b'\x03SET SESSION wait_timeout=17'
+        _send(peer, [_ok()])
+        assert _request(peer) == b'\x03SET SESSION wait_timeout=1' + b'0' * 100
+        _send(peer, [b'\xff\x6c\x06#45000wide wait_timeout rejected by scripted peer'])
+        assert _request(peer) == b'\x0e'
+        _send(peer, [_ok()])
+        assert _request(peer) == b'\x01'
+
+    with _connection(script, send_limit=8192) as connection:
+        connection.set_wait_timeout(17)
+        with pytest.raises(SQLAeroError, match='wide wait_timeout rejected') as rejected:
+            connection.set_wait_timeout(wide)
+        assert rejected.value.is_server_error is True
+        assert rejected.value.error_info.stage == 'connection.set_wait_timeout'
+        with pytest.raises(OperationalError, match='exceeding the 8192-byte limit') as oversized:
+            connection.set_wait_timeout(enormous)
+        assert oversized.value.code == SQLAeroErrorCode.RESOURCE_LIMIT
+        assert oversized.value.error_info.stage == 'connection.set_wait_timeout'
+        with connection.cursor() as cursor:
+            cursor.arraysize = enormous
+            assert type(cursor.arraysize) is int
+            assert cursor.arraysize == enormous
+        assert cursor.arraysize == enormous
+        assert connection.ping()

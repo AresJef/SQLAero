@@ -8,7 +8,11 @@ use crate::protocol::framing::WireError;
 use crate::result::text::{Buffered, Response};
 use crate::transport::channel::Step;
 use mysql_common::constants::StatusFlags;
-use num_bigint::BigUint;
+use sqlaero_transcode::{
+    integer::{DecimalDigits, Digits, Error as IntegerError},
+    number::IntegerBuffer,
+};
+use std::num::NonZeroU128;
 
 macro_rules! timeout_columns {
     ($($name:literal),+ $(,)?) => {
@@ -45,6 +49,47 @@ pub(crate) fn read_timeouts<E>(
     Ok(values)
 }
 
+/// Exact positive seconds supplied for a server-side timeout.
+pub struct ServerTimeout(TimeoutMagnitude);
+
+enum TimeoutMagnitude {
+    Small(NonZeroU128),
+    Large(Vec<u32>),
+}
+
+impl ServerTimeout {
+    /// Store a positive native-width timeout without allocating.
+    #[must_use]
+    pub fn new(value: NonZeroU128) -> Self {
+        Self(TimeoutMagnitude::Small(value))
+    }
+
+    /// Take ownership of a previously allocated little-endian magnitude.
+    ///
+    /// # Errors
+    /// Rejects zero and noncanonical magnitudes with leading zero words.
+    pub fn from_words(words: Vec<u32>) -> Result<Self, WireError> {
+        if words.last().is_none_or(|word| *word == 0) {
+            return Err(WireError::Malformed(
+                "invalid positive server timeout magnitude",
+            ));
+        }
+        Ok(Self(TimeoutMagnitude::Large(words)))
+    }
+
+    /// Minimum decimal width plus the command prefix, including COM_QUERY.
+    ///
+    /// # Errors
+    /// Returns a logical request limit error if the value cannot fit.
+    pub fn check_width(bits: usize, prefix: usize, limit: usize) -> Result<(), WireError> {
+        // 2^(b - 1) is a lower bound. Round log2(10) upward so a
+        // boundary value is never rejected by the estimate alone.
+        let digits =
+            bits.saturating_sub(1) as u128 * 1_000_000_000_000_000 / 3_321_928_094_887_363 + 1;
+        check_timeout_length(prefix, usize::try_from(digits).unwrap_or(usize::MAX), limit)
+    }
+}
+
 /// Already validated session configuration. Server timeout integers are not
 /// narrowed to a platform-specific server range; MySQL decides their validity.
 pub struct Options {
@@ -55,7 +100,7 @@ pub struct Options {
     /// None preserves the actual server default; an empty string clears it.
     pub sql_mode: Option<String>,
     /// Optional positive server-side whole-second values in TIMEOUT_NAMES order.
-    pub server_timeouts: [Option<BigUint>; 4],
+    pub server_timeouts: [Option<ServerTimeout>; 4],
     /// Native result assembly limit, also applied to internal confirmation rows.
     pub result_memory_limit: usize,
 }
@@ -355,25 +400,73 @@ fn settings(options: &Options, limit: usize) -> Result<Vec<u8>, WireError> {
     Ok(sql)
 }
 
-fn append_timeout(sql: &mut Vec<u8>, value: &BigUint, limit: usize) -> Result<(), WireError> {
-    // A b-bit integer is at least 2^(b - 1). Round log2(10) upward
-    // to compute a conservative minimum without floating-point rounding.
-    let min_digits = u128::from(value.bits().saturating_sub(1)) * 1_000_000_000_000_000
-        / 3_321_928_094_887_363
-        + 1;
+/// Append exact positive seconds to existing SET SQL.
+///
+/// # Errors
+/// Returns a request-size or allocation error before changing the SQL.
+pub fn append_timeout(
+    sql: &mut Vec<u8>,
+    value: &ServerTimeout,
+    limit: usize,
+) -> Result<(), WireError> {
     let prefix = sql.len().saturating_add(1); // COM_QUERY byte
-    if min_digits > limit.saturating_sub(prefix) as u128 {
-        return Err(WireError::Limit {
-            required: prefix.saturating_add(usize::try_from(min_digits).unwrap_or(usize::MAX)),
-            limit,
-        });
+    let decimal = match &value.0 {
+        TimeoutMagnitude::Small(value) => {
+            let mut buffer = IntegerBuffer::new();
+            let text = buffer.format(value.get()).as_bytes();
+            check_timeout_length(prefix, text.len(), limit)?;
+            return writer::append(sql, text, limit);
+        }
+        TimeoutMagnitude::Large(words) => {
+            // SAFETY: u32 storage is initialized, has no padding, and remains
+            // borrowed for the lifetime of the native byte view.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    words.as_ptr().cast::<u8>(),
+                    std::mem::size_of_val(words.as_slice()),
+                )
+            };
+            let source = Digits::new(bytes, 32, 4, true, cfg!(target_endian = "little"))
+                .map_err(integer_error)?;
+            ServerTimeout::check_width(source.bit_len().map_err(integer_error)?, prefix, limit)?;
+            let mut conversion = DecimalDigits::new(source).map_err(integer_error)?;
+            while !conversion.step(8192).map_err(integer_error)? {}
+            conversion
+                .into_groups()
+                .ok_or(WireError::Malformed("unfinished server timeout conversion"))?
+        }
+    };
+    let (first, rest) = decimal
+        .split_last()
+        .ok_or(WireError::Malformed("missing server timeout digits"))?;
+    let mut first_buffer = IntegerBuffer::new();
+    let head = first_buffer.format(*first).as_bytes();
+    let length = head.len().saturating_add(rest.len().saturating_mul(9));
+    check_timeout_length(prefix, length, limit)?;
+    writer::reserve(sql, length, limit)?;
+    sql.extend_from_slice(head);
+    let mut buffer = IntegerBuffer::new();
+    for group in rest.iter().rev() {
+        let text = buffer.format(*group).as_bytes();
+        sql.extend_from_slice(&b"000000000"[text.len()..]);
+        sql.extend_from_slice(text);
     }
-    let digits = value.to_str_radix(10);
-    let required = prefix.saturating_add(digits.len());
+    Ok(())
+}
+
+fn check_timeout_length(prefix: usize, digits: usize, limit: usize) -> Result<(), WireError> {
+    let required = prefix.saturating_add(digits);
     if required > limit {
         return Err(WireError::Limit { required, limit });
     }
-    writer::append(sql, digits.as_bytes(), limit)
+    Ok(())
+}
+
+fn integer_error(error: IntegerError) -> WireError {
+    match error {
+        IntegerError::Allocation(error) => error.into(),
+        IntegerError::Representation => WireError::Malformed("invalid server timeout digits"),
+    }
 }
 
 fn packet_limit(rows: &Buffered, column: usize) -> Result<usize, InitializeError> {
@@ -427,14 +520,35 @@ mod tests {
     #[test]
     fn timeout_width_is_checked_before_decimal_conversion() {
         let mut sql = b"x=".to_vec();
-        let huge = BigUint::from(1_u8) << 1_000_000_usize;
+        let mut words = vec![0; 31_251];
+        words[31_250] = 1;
+        let huge = ServerTimeout::from_words(words).unwrap();
         assert!(matches!(
             append_timeout(&mut sql, &huge, 32),
             Err(WireError::Limit { required, limit: 32 }) if required > 300_000
         ));
         assert_eq!(sql, b"x=");
-        append_timeout(&mut sql, &BigUint::from(9_u8), 4).unwrap();
+        append_timeout(
+            &mut sql,
+            &ServerTimeout::new(NonZeroU128::new(9).unwrap()),
+            4,
+        )
+        .unwrap();
         assert_eq!(sql, b"x=9"); // The fourth byte is the command opcode.
+    }
+
+    #[test]
+    fn wide_timeout_renders_exact_decimal_within_the_request_limit() {
+        let value = ServerTimeout::from_words(vec![9, 0, 0, 0, 1]).unwrap();
+        let expected = b"x=340282366920938463463374607431768211465";
+        let mut sql = b"x=".to_vec();
+        assert!(matches!(
+            append_timeout(&mut sql, &value, expected.len()),
+            Err(WireError::Limit { required, .. }) if required == expected.len() + 1
+        ));
+        assert_eq!(sql, b"x=");
+        append_timeout(&mut sql, &value, expected.len() + 1).unwrap();
+        assert_eq!(sql, expected);
     }
 
     #[test]

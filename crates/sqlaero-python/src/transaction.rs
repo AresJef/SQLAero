@@ -417,9 +417,12 @@ impl Transaction {
             };
             let cleanup_detail = cleanup_error
                 .and_then(|error| {
-                    errors::message(py, format_args!(" Cleanup also failed: {error}.")).ok()
+                    let summary = errors::intrinsic_error_summary(py, &error).ok()?;
+                    errors::message(py, format_args!(" Cleanup also failed: {summary}.")).ok()
                 })
                 .unwrap_or_default();
+            let reason = errors::intrinsic_error_summary(py, &reason).ok();
+            let reason = reason.as_deref().unwrap_or("details unavailable");
             errors::note_format(
                 py,
                 error,

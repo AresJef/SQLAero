@@ -172,17 +172,6 @@ fn error_keywords(py: Python<'_>, code: u32, server: bool) -> PyResult<Bound<'_,
 
 pub(crate) use py_util::{SignedInteger, integer_bit_length};
 
-/// Adapt the connection configuration's existing BigInt contract. Error
-/// construction and retry matching use SignedInteger directly.
-pub(crate) fn integer_value(value: &Bound<'_, PyAny>) -> PyResult<BigInt> {
-    Ok(match SignedInteger::from_python(value)? {
-        SignedInteger::Small(value) => BigInt::from(value),
-        SignedInteger::Large { negative, digits } => {
-            BigInt::from_slice(if negative { Sign::Minus } else { Sign::Plus }, &digits)
-        }
-    })
-}
-
 /// Materialize an exact code with fallible CPython constructors at every size.
 pub(crate) fn code_object<'py>(py: Python<'py>, value: &BigInt) -> PyResult<Bound<'py, PyInt>> {
     if let Ok(value) = i64::try_from(value) {
@@ -891,38 +880,122 @@ fn saved_intrinsic<'py>(
         )
     }
 }
-fn saved_summary(value: &Bound<'_, PyAny>) -> PyResult<Option<String>> {
-    if !value.is_exact_instance_of::<PyString>() {
-        return Ok(None);
-    }
+const SUMMARY_CHARACTERS: isize = 160;
+
+fn unicode_preview<'py>(
+    value: &Bound<'py, PyString>,
+    limit: isize,
+) -> PyResult<(Bound<'py, PyString>, bool)> {
     let py = value.py();
-    // SAFETY: exact Unicode and a bounded slice. The source is only borrowed
-    // during copying; only this escaped finite summary is retained.
-    let (length, preview) = unsafe {
+    // SAFETY: the attached Unicode source stays live during the bounded copy.
+    unsafe {
         let length = pyo3::ffi::PyUnicode_GetLength(value.as_ptr());
         if length < 0 {
             return Err(PyErr::fetch(py));
         }
         let preview = Bound::<PyAny>::from_owned_ptr_or_err(
             py,
-            pyo3::ffi::PyUnicode_Substring(value.as_ptr(), 0, length.min(160)),
-        )?;
-        (length, preview)
-    };
-    let display = preview.repr()?;
+            pyo3::ffi::PyUnicode_Substring(value.as_ptr(), 0, length.min(limit)),
+        )?
+        .cast_into_unchecked();
+        Ok((preview, length > limit))
+    }
+}
+
+fn escaped_summary(value: &Bound<'_, PyString>, truncated: bool) -> PyResult<String> {
+    let display = value.repr()?;
     message(
-        py,
+        value.py(),
         format_args!(
             "{}{}",
             display.to_str()?,
-            if length > 160 {
+            if truncated {
                 " [truncated original text]"
             } else {
                 ""
             }
         ),
     )
-    .map(Some)
+}
+
+fn saved_summary(value: &Bound<'_, PyAny>) -> PyResult<Option<String>> {
+    let Ok(value) = value.cast_exact::<PyString>() else {
+        return Ok(None);
+    };
+    let (preview, truncated) = unicode_preview(value, SUMMARY_CHARACTERS)?;
+    escaped_summary(&preview, truncated).map(Some)
+}
+
+fn native_summary(py: Python<'_>, error: &SQLAeroError) -> PyResult<String> {
+    let body = error.message.bind(py);
+    let label = match error.is_server_error {
+        Some(true) => "Server Error",
+        Some(false) => "Client Error",
+        None if error.code.is_some() => "Error",
+        None => {
+            let (preview, truncated) = unicode_preview(body, SUMMARY_CHARACTERS)?;
+            return escaped_summary(&preview, truncated);
+        }
+    };
+    let separator = if body.is_empty()? { "" } else { ": " };
+    // Decimal conversion itself must be bounded. At 67 magnitude bytes
+    // the exact code is at most 162 digits, even before display truncation.
+    let prefix = match &error.code {
+        Some(code) if code.magnitude_bytes() <= 67 => {
+            let code = code_text(py, code)?;
+            message(py, format_args!("{label} [{code}]{separator}"))?
+        }
+        Some(_) => message(
+            py,
+            format_args!("{label} [code too large to summarize]{separator}"),
+        )?,
+        None => message(py, format_args!("{label}{separator}"))?,
+    };
+    let limit = SUMMARY_CHARACTERS as usize;
+    let remaining = limit.saturating_sub(prefix.len());
+    let (body, truncated) = unicode_preview(body, remaining as isize)?;
+    let prefix_text = PyString::from_bytes(py, &prefix.as_bytes()[..prefix.len().min(limit)])?;
+    // SAFETY: both operands are attached exact Unicode, and their total
+    // length is at most SUMMARY_CHARACTERS code points.
+    let preview = unsafe {
+        Bound::<PyAny>::from_owned_ptr_or_err(
+            py,
+            pyo3::ffi::PyUnicode_Concat(prefix_text.as_ptr(), body.as_ptr()),
+        )?
+        .cast_into_unchecked::<PyString>()
+    };
+    escaped_summary(&preview, truncated || prefix.len() > limit)
+}
+
+fn intrinsic_argument_summary(value: &Bound<'_, PyAny>) -> PyResult<Option<String>> {
+    let args = saved_intrinsic(
+        value,
+        &value.py().get_type::<pyo3::exceptions::PyBaseException>(),
+        c"args",
+    )?
+    .cast_into::<PyTuple>()?;
+    for argument in args.iter().take(5) {
+        if let Some(text) = saved_summary(&argument)? {
+            return Ok(Some(text));
+        }
+    }
+    Ok(None)
+}
+
+/// Summarize cleanup from the real type and intrinsic data without Python display hooks.
+pub(crate) fn intrinsic_error_summary(py: Python<'_>, error: &PyErr) -> PyResult<String> {
+    let value = error.value(py).as_any();
+    let name = value.get_type().name()?;
+    let (name, _) = unicode_preview(&name, SUMMARY_CHARACTERS)?;
+    let detail = if let Ok(error) = value.extract::<PyRef<'_, SQLAeroError>>() {
+        Some(native_summary(py, &error)?)
+    } else {
+        intrinsic_argument_summary(value)?
+    };
+    match detail {
+        Some(detail) => message(py, format_args!("{}: {detail}", name.to_str()?)),
+        None => message(py, format_args!("{}", name.repr()?.to_str()?)),
+    }
 }
 fn saved_text<'py>(
     value: &Bound<'py, PyAny>,
@@ -1605,27 +1678,15 @@ fn additional_note(
     captured: Option<&Py<ErrorInfo>>,
     stage: &str,
 ) {
-    // Without a snapshot, use native display or intrinsic arguments so a
-    // user-defined display method cannot run while producing the note.
     let summary = || -> PyResult<Option<String>> {
+        let value = secondary.value(py).as_any();
+        if let Ok(error) = value.extract::<PyRef<'_, SQLAeroError>>() {
+            return native_summary(py, &error).map(Some);
+        }
         if let Some(info) = captured {
             return saved_summary(info.borrow(py).display.bind(py).as_any());
         }
-        if let Ok(error) = secondary.value(py).extract::<PyRef<'_, SQLAeroError>>() {
-            return saved_summary(error.__str__(py)?.as_any());
-        }
-        let args = saved_intrinsic(
-            secondary.value(py).as_any(),
-            &py.get_type::<pyo3::exceptions::PyBaseException>(),
-            c"args",
-        )?
-        .cast_into::<PyTuple>()?;
-        for argument in args.iter().take(5) {
-            if let Some(text) = saved_summary(&argument)? {
-                return Ok(Some(text));
-            }
-        }
-        Ok(None)
+        intrinsic_argument_summary(value)
     };
     if let Ok(Some(summary)) = summary() {
         note_format(
@@ -1734,9 +1795,9 @@ fn register_codes(module: &Bound<'_, PyModule>) -> PyResult<()> {
     use sqlaero_core::error::{CLIENT_CODES, catalog::SERVER_CODES};
     let py = module.py();
     let factory = py.import("enum")?.getattr("IntEnum")?;
-    let kwargs = PyDict::new(py);
+    let kwargs = py_util::dict_new(py)?;
     kwargs.set_item("module", "sqlaero.errors")?;
-    let client = PyDict::new(py);
+    let client = py_util::dict_new(py)?;
     for entry in CLIENT_CODES {
         client.set_item(entry.name, entry.code as u32)?;
     }
@@ -1746,7 +1807,7 @@ fn register_codes(module: &Bound<'_, PyModule>) -> PyResult<()> {
         client.getattr(entry.name)?.setattr("__doc__", entry.doc)?;
     }
     module.add("SQLAeroErrorCode", client)?;
-    let server = PyDict::new(py);
+    let server = py_util::dict_new(py)?;
     for entry in SERVER_CODES {
         for name in entry.names {
             server.set_item(*name, entry.code)?;
