@@ -4,7 +4,7 @@
 //! readable and collectible. The short-lived capture map only preserves object
 //! identity during capture; it is not a persistent registry or public node ID.
 
-use super::{SQLAeroError, attribute, code_object, memory_error, message};
+use super::{SQLAeroError, attribute, memory_error, message};
 use crate::py_util::{self, tuple_from_ready_vec};
 use pyo3::class::{PyTraverseError, PyVisit};
 use pyo3::exceptions::{PyAttributeError, PyRuntimeError};
@@ -331,7 +331,7 @@ fn fresh(
         if let Ok(error) = value.extract::<PyRef<'_, SQLAeroError>>() {
             let code = error
                 .code()
-                .map(|code| code_object(py, code).map(Bound::unbind))
+                .map(|code| code.to_python(py).map(Bound::unbind))
                 .transpose()?;
             let state = error.diagnostics.lock().map_err(|_| {
                 crate::errors::builtin_message::<PyRuntimeError>(
@@ -435,6 +435,38 @@ fn from_native(
     })
 }
 
+/// Own a source and its intrinsic relationships from before any display or
+/// metadata callback runs on that source.
+struct Pending<'py> {
+    original: Bound<'py, PyAny>,
+    stored: [Bound<'py, PyAny>; 2],
+    info: Py<ErrorInfo>,
+}
+
+const RELATIONSHIPS: [&std::ffi::CStr; 2] = [c"__cause__", c"__context__"];
+
+impl<'py> Pending<'py> {
+    fn new(
+        original: Bound<'py, PyAny>,
+        stage: Option<&str>,
+        include_additional: bool,
+        construction: &mut Construction<'py>,
+    ) -> PyResult<Self> {
+        let py = original.py();
+        let base = py.get_type::<pyo3::exceptions::PyBaseException>();
+        let stored = [
+            super::saved_intrinsic(&original, &base, RELATIONSHIPS[0])?,
+            super::saved_intrinsic(&original, &base, RELATIONSHIPS[1])?,
+        ];
+        let info = fresh(py, &original, stage, include_additional, construction)?;
+        Ok(Self {
+            original,
+            stored,
+            info,
+        })
+    }
+}
+
 /// Capture actual Python relationships iteratively, before the originals leave
 /// their handling boundary. Shared references and cycles keep their real edges.
 pub(super) fn capture(
@@ -444,28 +476,41 @@ pub(super) fn capture(
 ) -> PyResult<Py<ErrorInfo>> {
     let root_source = error.value(py).as_any();
     let mut construction = Construction::new(py);
-    let root = fresh(py, root_source, stage, true, &mut construction)?;
+    let root_work = Pending::new(root_source.clone(), stage, true, &mut construction)?;
+    let root = root_work.info.clone_ref(py);
     let root_address = root_source.as_ptr() as usize;
     let mut seen = HashMap::new();
     let mut pending = VecDeque::new();
     // Process the root on the stack. Leaf captures need no graph-work storage.
-    let mut current = Some((root_source.clone().unbind(), root.clone_ref(py)));
-    // Dynamic getters can create a never-ending sequence of fresh exceptions.
-    // Bound their new relationships independently of stored exception chains.
+    let mut current = Some(root_work);
+    // Callbacks can create a never-ending sequence of fresh exceptions.
+    // Bound new relationships independently of stored exception chains.
     const MAX_DYNAMIC_NODES: usize = 4_096;
-    let base = py.get_type::<pyo3::exceptions::PyBaseException>();
     let mut dynamic_nodes = 0;
     let mut processed = 0;
-    while let Some((original, info)) = current {
+    while let Some(Pending {
+        original,
+        stored,
+        info,
+    }) = current
+    {
         if processed % 64 == 0 {
             py.check_signals()?;
         }
         processed += 1;
-        for (name, is_cause) in [(c"__cause__", true), (c"__context__", false)] {
-            let stored = super::saved_intrinsic(original.bind(py), &base, name)?;
-            let target = attribute(original.bind(py), name)?;
+        for (index, (name, stored)) in RELATIONSHIPS.into_iter().zip(stored).enumerate() {
+            let target = attribute(&original, name)?;
             if target.is_none() {
                 continue;
+            }
+            if !target.is(&stored) {
+                dynamic_nodes += 1;
+                if dynamic_nodes > MAX_DYNAMIC_NODES {
+                    return Err(super::builtin_message::<PyRuntimeError>(
+                        py,
+                        "exception diagnostic graph exceeds its dynamic relationship limit",
+                    ));
+                }
             }
             // Keep every identity key alive until capture ends, including
             // temporary exceptions returned by dynamic relationship getters.
@@ -480,23 +525,18 @@ pub(super) fn capture(
             let node = if let Some((_, node)) = seen.get(&address) {
                 node.clone_ref(py)
             } else {
-                if !target.is(&stored) {
-                    dynamic_nodes += 1;
-                    if dynamic_nodes > MAX_DYNAMIC_NODES {
-                        return Err(super::builtin_message::<PyRuntimeError>(
-                            py,
-                            "exception diagnostic graph exceeds its dynamic relationship limit",
-                        ));
-                    }
-                }
                 seen.try_reserve(1).map_err(|_| memory_error(py))?;
                 pending.try_reserve(1).map_err(|_| memory_error(py))?;
-                let node = fresh(py, &target, None, false, &mut construction)?;
-                seen.insert(address, (target.clone().unbind(), node.clone_ref(py)));
-                pending.push_back((target.unbind(), node.clone_ref(py)));
+                let work = Pending::new(target, None, false, &mut construction)?;
+                let node = work.info.clone_ref(py);
+                seen.insert(
+                    address,
+                    (work.original.clone().unbind(), node.clone_ref(py)),
+                );
+                pending.push_back(work);
                 node
             };
-            if is_cause {
+            if index == 0 {
                 info.borrow_mut(py).cause = Some(node);
             } else {
                 info.borrow_mut(py).context = Some(node);

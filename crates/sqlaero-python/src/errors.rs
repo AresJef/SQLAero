@@ -170,180 +170,17 @@ fn error_keywords(py: Python<'_>, code: u32, server: bool) -> PyResult<Bound<'_,
     Ok(keywords)
 }
 
-/// Call the existing integer method without an infallible temporary name.
-#[inline]
-pub(crate) fn integer_bit_length<'py>(value: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
-    value.call_method0(PyString::from_bytes(value.py(), b"bit_length")?)
-}
+pub(crate) use py_util::{SignedInteger, integer_bit_length};
 
-/// Read a caller-validated int while preserving its actual conversion errors.
-#[inline]
+/// Adapt the connection configuration's existing BigInt contract. Error
+/// construction and retry matching use SignedInteger directly.
 pub(crate) fn integer_value(value: &Bound<'_, PyAny>) -> PyResult<BigInt> {
-    #[cfg(Py_3_13)]
-    {
-        let value = value.cast::<PyInt>()?;
-        let py = value.py();
-        let mut overflow = 0;
-        // SAFETY: this live int cannot dispatch __index__. The attached call
-        // writes to our initialized out-parameter and reports signed overflow
-        // separately from an exception.
-        let signed =
-            unsafe { pyo3::ffi::PyLong_AsLongLongAndOverflow(value.as_ptr(), &mut overflow) };
-        if overflow == 0 {
-            if signed == -1
-                && let Some(error) = PyErr::take(py)
-            {
-                return Err(error);
-            }
-            return Ok(BigInt::from(signed));
+    Ok(match SignedInteger::from_python(value)? {
+        SignedInteger::Small(value) => BigInt::from(value),
+        SignedInteger::Large { negative, digits } => {
+            BigInt::from_slice(if negative { Sign::Minus } else { Sign::Plus }, &digits)
         }
-        if overflow > 0 {
-            match value.extract::<u64>() {
-                Ok(integer) => return Ok(BigInt::from(integer)),
-                Err(error) if error.is_instance_of::<pyo3::exceptions::PyOverflowError>(py) => (),
-                Err(error) => return Err(error),
-            }
-        }
-        integer_value_native(value)
-    }
-    #[cfg(not(Py_3_13))]
-    {
-        let value = value.cast::<PyInt>()?;
-        // The pinned PyO3's 3.12 extraction interns this method name through
-        // an infallible constructor. Keep its method/subclass semantics with
-        // a fallible name, then use the same signed native-byte conversion.
-        let reported = integer_bit_length(value.as_any())?.extract::<usize>()?;
-        let bits = if value.is_exact_instance_of::<PyInt>() {
-            reported
-        } else {
-            // Keep the existing subclass callback and its errors above, but
-            // never trust its width as the value. A small report only selects
-            // a bounded signed native attempt (at most 32 bytes). The existing
-            // C conversion must prove that the whole value fits; it cannot
-            // truncate successfully.
-            if reported <= 255 {
-                match integer_value_with_bits(value, reported.max(63)) {
-                    Ok(actual) => return Ok(actual),
-                    Err(error)
-                        if error
-                            .is_instance_of::<pyo3::exceptions::PyOverflowError>(value.py()) => {}
-                    Err(error) => return Err(error),
-                }
-            }
-            // A large report or an insufficient native attempt uses int's
-            // actual base width. Do not reserve arbitrary storage from an
-            // untrusted override or mask a real allocation/conversion error.
-            let method = attribute(value.py().get_type::<PyInt>().as_any(), c"bit_length")?;
-            // SAFETY: both owned references stay live while attached. This
-            // calls int's descriptor, not a second subclass override.
-            unsafe {
-                Bound::<PyAny>::from_owned_ptr_or_err(
-                    value.py(),
-                    pyo3::ffi::PyObject_CallOneArg(method.as_ptr(), value.as_ptr()),
-                )?
-            }
-            .extract::<usize>()?
-        };
-        integer_value_with_bits(value, bits)
-    }
-}
-
-#[cfg(Py_3_13)]
-fn integer_value_native(value: &Bound<'_, PyInt>) -> PyResult<BigInt> {
-    let py = value.py();
-    let flags = pyo3::ffi::Py_ASNATIVEBYTES_LITTLE_ENDIAN;
-    // SAFETY: the live int is attached. NULL and zero request the buffer size
-    // without writing any bytes. Index conversion is disabled.
-    let length =
-        unsafe { pyo3::ffi::PyLong_AsNativeBytes(value.as_ptr(), std::ptr::null_mut(), 0, flags) };
-    if length < 0 {
-        return Err(PyErr::fetch(py));
-    }
-    let words = (length as usize).div_ceil(size_of::<u32>());
-    let mut buffer = Vec::<u32>::new();
-    buffer
-        .try_reserve_exact(words)
-        .map_err(|_| memory_error(py))?;
-    let capacity = words * size_of::<u32>();
-    // SAFETY: a successful reservation proves this full byte range fits both
-    // the u32 allocation and Py_ssize_t. Only a successful non-truncated copy
-    // initializes the entire requested buffer, including any sign padding.
-    unsafe {
-        let written = pyo3::ffi::PyLong_AsNativeBytes(
-            value.as_ptr(),
-            buffer.as_mut_ptr().cast(),
-            capacity as isize,
-            flags,
-        );
-        if written < 0 {
-            return Err(PyErr::fetch(py));
-        }
-        if written as usize > capacity {
-            return Err(internal_state(py, "native integer buffer was too short"));
-        }
-        buffer.set_len(words);
-    }
-    Ok(integer_from_signed_words(buffer))
-}
-
-/// Read an int into checked signed storage derived from a bit-capacity hint.
-/// Insufficient capacity is rejected before consuming any truncated value;
-/// success preserves the whole original signed value, even when the supplied
-/// hint understates its width. The caller chooses the maximum native storage.
-#[cfg(not(Py_3_13))]
-#[inline]
-fn integer_value_with_bits(value: &Bound<'_, PyInt>, bits: usize) -> PyResult<BigInt> {
-    if bits == 0 {
-        return Ok(BigInt::from(0u8));
-    }
-    let digits = bits / 32 + 1;
-    let mut buffer = Vec::<u32>::new();
-    buffer
-        .try_reserve_exact(digits)
-        .map_err(|_| memory_error(value.py()))?;
-    // SAFETY: value is a live int and Python remains attached. The native
-    // reservation proves the full byte count fits both its allocation and
-    // Py_ssize_t. Success initializes all requested signed little-endian
-    // bytes; errors and truncation leave len zero. The 3.12 call is the same
-    // narrow fallback as pinned PyO3, without private layout reads.
-    unsafe {
-        if pyo3::ffi::_PyLong_AsByteArray(
-            value.as_ptr().cast(),
-            buffer.as_mut_ptr().cast(),
-            digits * std::mem::size_of::<u32>(),
-            1,
-            1,
-        ) == -1
-        {
-            return Err(PyErr::fetch(value.py()));
-        }
-        buffer.set_len(digits);
-    }
-    Ok(integer_from_signed_words(buffer))
-}
-
-fn integer_from_signed_words(mut buffer: Vec<u32>) -> BigInt {
-    for word in &mut buffer {
-        *word = u32::from_le(*word);
-    }
-    let sign = if buffer.last().is_some_and(|word| word >> 31 != 0) {
-        let mut words = buffer.iter_mut();
-        for word in words.by_ref() {
-            *word = (!*word).wrapping_add(1);
-            if *word != 0 {
-                break;
-            }
-        }
-        for word in words {
-            *word = !*word;
-        }
-        Sign::Minus
-    } else {
-        Sign::Plus
-    };
-    // num-bigint adopts this buffer on 32-bit. Its public constructor
-    // repacks into u64 digits on 64-bit and has no fallible variant.
-    BigInt::new(sign, buffer)
+    })
 }
 
 /// Materialize an exact code with fallible CPython constructors at every size.
@@ -357,42 +194,20 @@ pub(crate) fn code_object<'py>(py: Python<'py>, value: &BigInt) -> PyResult<Boun
     if let Ok(value) = u128::try_from(value) {
         return py_util::int_u128(py, value);
     }
-    let digits = value.iter_u32_digits();
-    let capacity = digits
-        .len()
-        .checked_mul(size_of::<u32>())
-        .and_then(|length| length.checked_add(1))
-        .ok_or_else(|| memory_error(py))?;
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(capacity)
-        .map_err(|_| memory_error(py))?;
-    for digit in digits {
-        bytes.extend_from_slice(&digit.to_le_bytes());
-    }
-    bytes.push(0);
-    if value.sign() == Sign::Minus {
-        let mut carry = true;
-        for byte in &mut bytes {
-            (*byte, carry) = (!*byte).overflowing_add(u8::from(carry));
-        }
-    }
-    py_util::int_signed_le_bytes(py, &bytes)
+    py_util::int_from_magnitude(py, value.sign() == Sign::Minus, value.iter_u32_digits())
 }
 
-/// Decimal rendering without num-bigint's infallible radix-conversion buffers.
-fn code_text(py: Python<'_>, code: &BigInt) -> PyResult<String> {
-    if let Ok(value) = i128::try_from(code) {
-        return message(py, format_args!("{value}"));
-    }
-    if let Ok(value) = u128::try_from(code) {
-        return message(py, format_args!("{value}"));
-    }
+/// Render the exact decimal spelling, independent of Python's digit limit.
+fn code_text(py: Python<'_>, code: &SignedInteger) -> PyResult<String> {
+    let (negative, digits) = match code {
+        SignedInteger::Small(value) => return message(py, format_args!("{value}")),
+        SignedInteger::Large { negative, digits } => (*negative, digits),
+    };
     // Each step multiplies the current decimal magnitude by 2^32 and adds
     // one input word. A base-10^9 chunk keeps intermediate arithmetic in u64.
     const BASE: u64 = 1_000_000_000;
     let mut chunks = Vec::<u32>::new();
-    for (index, word) in code.iter_u32_digits().rev().enumerate() {
+    for (index, word) in digits.iter().copied().rev().enumerate() {
         if index % 64 == 0 {
             py.check_signals()?;
         }
@@ -416,7 +231,7 @@ fn code_text(py: Python<'_>, code: &BigInt) -> PyResult<String> {
     let mut text = String::new();
     text.try_reserve_exact(capacity)
         .map_err(|_| memory_error(py))?;
-    if code.sign() == Sign::Minus {
+    if negative {
         text.push('-');
     }
     if let Some(first) = chunks.pop() {
@@ -597,7 +412,7 @@ fn map_wire(py: Python<'_>, error: &WireError) -> PyErr {
 #[pyclass(extends = PyException, subclass, module = "sqlaero.errors")]
 pub(crate) struct SQLAeroError {
     message: Py<PyString>,
-    code: Option<BigInt>,
+    code: Option<SignedInteger>,
     is_server_error: Option<bool>,
     args: Py<PyTuple>,
     // Ordinary access is attached and guards contain only native work and
@@ -606,7 +421,7 @@ pub(crate) struct SQLAeroError {
     diagnostics: Mutex<diagnostics::State>,
 }
 impl SQLAeroError {
-    pub(crate) fn code(&self) -> Option<&BigInt> {
+    pub(crate) fn code(&self) -> Option<&SignedInteger> {
         self.code.as_ref()
     }
 }
@@ -655,7 +470,7 @@ impl SQLAeroError {
                                     "code must be int or None, not bool",
                                 ));
                             }
-                            code = Some(integer_value(&value)?);
+                            code = Some(SignedInteger::from_python(&value)?);
                         }
                     }
                     "is_server_error" => {
@@ -721,7 +536,7 @@ impl SQLAeroError {
     fn python_code<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyInt>>> {
         self.code
             .as_ref()
-            .map(|value| code_object(py, value))
+            .map(|value| value.to_python(py))
             .transpose()
     }
 
@@ -977,7 +792,11 @@ fn server_with_codec(
         Ok(value) => {
             let error = PyErr::from_value(value);
             if raw_text {
-                let _ = error.add_note(py, "MySQL ERR text has an unconfirmed encoding or invalid/incomplete byte sequence; message preserves the received bytes as ASCII with lossless byte escapes where needed.");
+                note(
+                    py,
+                    &error,
+                    "MySQL ERR text has an unconfirmed encoding or invalid/incomplete byte sequence; message preserves the received bytes as ASCII with lossless byte escapes where needed.",
+                );
             }
             if let Some(state) = state
                 && let Ok(state) = escaped_ascii(py, &state)
@@ -1014,7 +833,7 @@ pub(crate) struct SavedFailure {
     base: SavedBase,
     args: Py<PyTuple>,
     notes: Py<PyTuple>,
-    code: Option<Py<PyInt>>,
+    code: Option<SignedInteger>,
     code_summary: Option<String>,
     server: Option<bool>,
     native: Option<diagnostics::Native>,
@@ -1369,13 +1188,13 @@ impl SavedFailure {
         }
         if let Some(library) = &library {
             if let Some(code) = &library.code {
-                let bytes = code.bits().div_ceil(8);
-                if bytes > remaining as u64 {
+                let bytes = code.magnitude_bytes();
+                if bytes > remaining {
                     result.unavailable =
                         Some("original error code exceeds the bounded retained failure facts");
                 } else {
-                    remaining -= bytes as usize;
-                    result.code = Some(code_object(py, code)?.unbind());
+                    remaining -= bytes;
+                    result.code = Some(code.try_clone(py)?);
                 }
             }
             result.server = library.is_server_error;
@@ -1459,9 +1278,7 @@ impl SavedFailure {
         if result.unavailable.is_some() {
             // An unreconstructible boundary needs its copied type name only.
             // Do not keep arbitrary class dictionaries/closures alive for it.
-            if result.code.is_some()
-                && let Some(code) = library.as_ref().and_then(|error| error.code())
-            {
+            if let Some(code) = &result.code {
                 result.code_summary = Some(code_text(py, code)?);
             }
             result.typ = None;
@@ -1545,7 +1362,7 @@ impl SavedFailure {
         let keywords = dictionary(py)?;
         if matches!(self.base, SavedBase::Library) {
             if let Some(code) = &self.code {
-                keywords.set_item(PyString::from_bytes(py, b"code")?, code.bind(py))?;
+                keywords.set_item(PyString::from_bytes(py, b"code")?, code.to_python(py)?)?;
             }
             if let Some(server) = self.server {
                 keywords.set_item(
@@ -1947,6 +1764,206 @@ fn register_codes(module: &Bound<'_, PyModule>) -> PyResult<()> {
 mod tests {
     use super::*;
     use std::io;
+
+    #[test]
+    fn code_normalization_is_unique_and_exact_across_signed_boundaries() {
+        Python::initialize();
+        Python::attach(|py| {
+            for (decimal, wide) in [
+                ("0", false),
+                ("-1", false),
+                ("9223372036854775808", false),
+                ("-9223372036854775808", false),
+                ("18446744073709551616", false),
+                ("-18446744073709551616", false),
+                ("170141183460469231731687303715884105727", false),
+                ("-170141183460469231731687303715884105728", false),
+                ("170141183460469231731687303715884105728", true),
+                ("-170141183460469231731687303715884105729", true),
+                ("340282366920938463463374607431768211456", true),
+                ("-340282366920938463463374607431768211456", true),
+            ] {
+                let original = py
+                    .get_type::<PyInt>()
+                    .call1((PyString::from_bytes(py, decimal.as_bytes()).unwrap(),))
+                    .unwrap();
+                let code = SignedInteger::from_python(&original).unwrap();
+                assert_eq!(
+                    matches!(code, SignedInteger::Large { .. }),
+                    wide,
+                    "{decimal}"
+                );
+                assert_eq!(code_text(py, &code).unwrap(), decimal);
+                assert_eq!(code.try_clone(py).unwrap(), code);
+                let exported = code.to_python(py).unwrap();
+                assert!(exported.as_any().eq(&original).unwrap());
+                assert_eq!(SignedInteger::from_python(exported.as_any()).unwrap(), code);
+            }
+        });
+    }
+
+    #[test]
+    fn wide_code_allocation_failure_preserves_memory_error_and_ownership() {
+        use std::alloc::{GlobalAlloc, Layout, System};
+        use std::cell::Cell;
+
+        struct ScopedFailure;
+
+        std::thread_local! {
+            static REJECT_SIZE: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+        }
+
+        // SAFETY: all real allocations and deallocations use System with the
+        // original layout. A test-local filter simulates allocation failure.
+        unsafe impl GlobalAlloc for ScopedFailure {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                let reject = REJECT_SIZE
+                    .try_with(|state| {
+                        let (size, hits) = state.get();
+                        if layout.size() == size {
+                            state.set((size, hits.saturating_add(1)));
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if reject {
+                    return std::ptr::null_mut();
+                }
+                // SAFETY: caller supplied the valid allocation layout.
+                unsafe { System.alloc(layout) }
+            }
+
+            unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+                // SAFETY: ptr was allocated by System with this layout.
+                unsafe { System.dealloc(ptr, layout) };
+            }
+        }
+
+        #[global_allocator]
+        static ALLOCATOR: ScopedFailure = ScopedFailure;
+
+        Python::initialize();
+        Python::attach(|py| {
+            let mut bytes = [0; 513];
+            bytes[512] = 1; // 4097 bits
+            let original = py_util::int_signed_le_bytes(py, &bytes).unwrap();
+            let kwargs = dictionary(py).unwrap();
+            kwargs
+                .set_item(PyString::from_bytes(py, b"code").unwrap(), &original)
+                .unwrap();
+            let message = PyString::from_bytes(py, b"wide").unwrap();
+            let constructor = py.get_type::<SQLAeroError>();
+            let construct = || constructor.call((&message,), Some(&kwargs));
+            let with_rejection = |size| {
+                REJECT_SIZE.with(|state| state.set((size, 0)));
+                let result = construct();
+                let (_, hits) = REJECT_SIZE.with(|state| state.replace((0, 0)));
+                (result, hits)
+            };
+
+            let (failed, hits) = with_rejection(516);
+            assert_eq!(hits, 1);
+            assert!(
+                failed
+                    .unwrap_err()
+                    .is_instance_of::<pyo3::exceptions::PyMemoryError>(py)
+            );
+
+            // The previous num-bigint handoff repacked the 129 u32 digits
+            // to 65 u64 digits. Denying that size must have no effect now.
+            let (constructed, hits) = with_rejection(520);
+            assert_eq!(hits, 0);
+            for recovered in [constructed.unwrap(), construct().unwrap()] {
+                assert!(
+                    attribute(&recovered, c"code")
+                        .unwrap()
+                        .eq(&original)
+                        .unwrap()
+                );
+            }
+            let source = SignedInteger::from_python(original.as_any()).unwrap();
+            REJECT_SIZE.with(|state| state.set((516, 0)));
+            let failed_copy = source.try_clone(py);
+            let (_, hits) = REJECT_SIZE.with(|state| state.replace((0, 0)));
+            assert_eq!(hits, 1);
+            assert!(
+                failed_copy
+                    .unwrap_err()
+                    .is_instance_of::<pyo3::exceptions::PyMemoryError>(py)
+            );
+            assert_eq!(source.try_clone(py).unwrap(), source);
+        });
+    }
+
+    #[test]
+    fn raw_server_note_allocation_failures_preserve_the_primary() {
+        #[pyfunction]
+        fn raw_server_failure(py: Python<'_>) -> PyResult<()> {
+            Err(server_with_codec(
+                py,
+                1146,
+                None,
+                b"raw server error \xff",
+                None,
+            ))
+        }
+
+        Python::initialize();
+        Python::attach(|py| {
+            let probe = PyModule::new(py, "raw_server_error_oom").unwrap();
+            probe
+                .add_function(pyo3::wrap_pyfunction!(raw_server_failure, &probe).unwrap())
+                .unwrap();
+            let globals = dictionary(py).unwrap();
+            globals
+                .set_item("fail", probe.getattr("raw_server_failure").unwrap())
+                .unwrap();
+            py.run(
+                cr"
+import _testcapi
+enable = _testcapi.set_nomemory
+disable = _testcapi.remove_mem_hooks
+
+def check_uninjected():
+    try:
+        fail()
+    except Exception as error:
+        assert error.code == 1146 and error.message == r'raw server error \xff'
+        assert any('unconfirmed encoding' in note for note in error.__notes__)
+    else:
+        raise AssertionError('the conversion must raise')
+
+check_uninjected()
+lost_notes = 0
+memory_errors = 0
+for offset in range(30):
+    try:
+        enable(offset, offset + 1)
+        try:
+            fail()
+        finally:
+            disable()
+    except BaseException as error:
+        if type(error) is MemoryError:
+            memory_errors += 1
+        else:
+            assert error.code == 1146, (offset, type(error))
+            assert error.is_server_error is True
+            assert error.message == r'raw server error \xff'
+            lost_notes += not getattr(error, '__notes__', ())
+    else:
+        raise AssertionError('the conversion must raise')
+assert lost_notes > 0 and memory_errors > 0, (lost_notes, memory_errors)
+check_uninjected()
+",
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+        });
+    }
 
     #[test]
     fn wire_out_of_memory_preserves_python_memory_error() {

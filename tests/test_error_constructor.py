@@ -105,3 +105,20 @@ def test_wide_signed_error_code_round_trips_through_constructor_and_snapshot(cod
     assert error.error_info.code == code
     assert str(error) == f'Error [{code}]: wide code'
     assert RetryRule(error_codes=code).error_codes == (code,)
+
+
+@pytest.mark.parametrize('matches', [False, True])
+def test_retry_rule_matches_wide_integer_by_signed_value(matches: bool) -> None:
+    from sqlaero.retry import Retry, RetryRule
+
+    wide = 2**4096
+    original = SQLAeroError(code=-wide)
+    rule = RetryRule(error_codes=-wide if matches else wide)
+    calls = 0
+    with pytest.raises(SQLAeroError) as raised:
+        for attempt in Retry(rule, max_attempts=2, wait_interval=0):
+            with attempt:
+                calls += 1
+                raise original
+    assert raised.value is original
+    assert calls == (2 if matches else 1)

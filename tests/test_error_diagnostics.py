@@ -865,38 +865,83 @@ def test_dynamic_diagnostic_capture_stops_and_does_not_cache_a_partial_graph() -
     assert count == 1_024 and remaining == 0
 
 
-def test_signal_interrupts_dynamic_diagnostic_capture_and_retry_can_complete() -> None:
+def _stored_cause_chain(size: int) -> tuple[SQLAeroError, list[ValueError]]:
+    nodes = [ValueError('stored cause') for _ in range(size)]
+    primary = SQLAeroError('root')
+    primary.__cause__ = nodes[0]
+    for parent, child in zip(nodes, nodes[1:]):
+        parent.__cause__ = child
+    return primary, nodes
+
+
+def test_display_created_causes_count_toward_the_dynamic_limit() -> None:
+    remaining = 5_000
+
+    class DisplayCause(SQLAeroError):
+        def __str__(self) -> str:
+            nonlocal remaining
+            if remaining:
+                remaining -= 1
+                self.__cause__ = DisplayCause('created during display')
+            else:
+                self.__cause__ = None
+            return 'display'
+
+    primary = DisplayCause('root')
+    with pytest.raises(RuntimeError, match='dynamic relationship limit'):
+        _ = primary.error_info
+    assert remaining == 5_000 - 4_097
+
+    remaining = 2
+    complete = primary.error_info
+    assert complete is primary.error_info
+    assert complete.cause is not None and complete.cause.cause is not None
+    assert complete.cause.cause.cause is None
+
+
+def test_five_thousand_preexisting_causes_survive_the_dynamic_limit() -> None:
+    primary, nodes = _stored_cause_chain(5_000)
+    snapshot = primary.error_info
+    current = snapshot.cause
+    for original in nodes:
+        assert current is not None and current.message == str(original)
+        current = current.cause
+    assert current is None
+    assert primary.error_info is snapshot
+
+
+@pytest.mark.parametrize('phase', ['capture', 'traceback'])
+def test_native_diagnostic_signal_checkpoint_interrupts_and_allows_retry(phase: str) -> None:
     from contextlib import closing
     from types import FrameType
-    import time
-    from _native_signal import NativeAlarm
+    from _native_signal import NativeAlarm, native_call_offsets
 
-    primary = SQLAeroError('root')
-    interrupted = KeyboardInterrupt('stop diagnostic capture')
-    reads = 0
-    active = True
+    primary, nodes = _stored_cause_chain(16_000)
+    # The sources are exact built-ins with empty traceback slots. The call
+    # therefore has no Python relationship, display, or traceback callbacks.
+    target: object = primary if phase == 'capture' else primary.error_info
+    attribute = 'error_info' if phase == 'capture' else 'traceback'
+    interrupted = KeyboardInterrupt('stop native diagnostic traversal')
 
-    def interrupt(_number: int, _frame: FrameType | None) -> None:
-        if reads:
+    def read() -> object:
+        return getattr(target, attribute)
+
+    call_offsets = native_call_offsets(read.__code__)
+
+    def interrupt(_number: int, frame: FrameType | None) -> None:
+        if frame is not None and frame.f_code is read.__code__ and frame.f_lasti in call_offsets:
             raise interrupted
 
-    class Cause(Exception):
-        def __getattribute__(self, name: str) -> object:
-            nonlocal reads
-            if name == '__cause__' and active:
-                reads += 1
-                time.sleep(0.001)
-                return Cause('dynamic')
-            return super().__getattribute__(name)
-
-    primary.__cause__ = Cause('first')
     with closing(NativeAlarm(interrupt)) as alarm:
-        alarm.start(0.01, interval=0.01, wait_ready=True)
+        alarm.start(0.001, interval=0.001, wait_ready=True)
         with pytest.raises(KeyboardInterrupt) as result:
-            _ = primary.error_info
+            read()
         alarm.cancel()
-    assert reads > 0 and result.value is interrupted
-    active = False
+    assert result.value is interrupted
+    interrupted.__traceback__ = None
     snapshot = primary.error_info
+    assert snapshot.traceback is None
     assert snapshot is primary.error_info
-    assert snapshot.cause is not None and snapshot.cause.cause is None
+    assert snapshot.cause is not None
+    for node in nodes:
+        node.__cause__ = None
