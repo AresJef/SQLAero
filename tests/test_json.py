@@ -124,6 +124,31 @@ def test_json_string_and_both_key_positions_cross_work_windows(offset: int, asci
     assert decode(document) == expected
 
 
+@pytest.mark.parametrize(('escape', 'message', 'column'), [
+    (br'\uD800', 'unexpected end of hex escape', 9),
+    (br'\uDC00', 'lone leading surrogate in hex escape', 8),
+    (br'\uDC00\uD800', 'lone leading surrogate in hex escape', 8),
+    (br'\uD800\n', 'unexpected end of hex escape', 10),
+    (br'\uD800\u0041', 'lone leading surrogate in hex escape', 14),
+    (br'\uD800\uDEq0', 'invalid escape', 13),
+])
+@pytest.mark.parametrize('prefix', [b'{"', b'{"ok":0,"'])
+def test_json_invalid_key_surrogates_keep_syntax_before_long_whitespace(
+    escape: bytes, message: str, column: int, prefix: bytes,
+) -> None:
+    with pytest.raises(ValueError) as caught:
+        decode(prefix + escape + b'"' + b' ' * 65536 + b':1}')
+    assert str(caught.value) == f'{message} at line 1 column {column + len(prefix) - 2}'
+
+
+@pytest.mark.parametrize('bytes_before_window_end', range(1, 12))
+def test_json_key_surrogate_pair_at_each_interior_work_boundary(bytes_before_window_end: int) -> None:
+    prefix_length = 65536 - bytes_before_window_end
+    key = b'a' * prefix_length + br'\uD83d\uDe00\u0021\"'
+    expected = 'a' * prefix_length + '😀!"'
+    assert decode(b'{"' + key + b'":1,"' + key + b'":2}') == {expected: 2}
+
+
 @pytest.mark.parametrize('point', ['a', '\x7f', '\x80', 'é', 'Ā', '中', '\uffff', '\U00010000', '\U0010ffff'])
 @pytest.mark.parametrize('offset', [-1, 0, 1, 2])
 def test_json_long_unicode_storage_kinds_keep_every_scalar(point: str, offset: int) -> None:

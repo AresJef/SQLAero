@@ -12,7 +12,7 @@ use sqlaero_core::memory::{Buffer, MemoryError, Reservation};
 use sqlaero_core::result::{
     decode::{Options, Plan},
     lifecycle::Lifecycle,
-    text::{Buffered, Cell, Columns, Header, RowBatch},
+    text::{Buffered, Cell, Column, Columns, Header, RowBatch},
 };
 use sqlaero_core::transport::deadline::IoBudget;
 use std::mem::size_of;
@@ -41,6 +41,18 @@ impl FetchProgress {
     }
 }
 
+/// Build the decode plan from parsed column metadata and execute-time options.
+pub(crate) fn column_plan(column: &Column, options: Options) -> Plan {
+    Plan::new(
+        column.type_code,
+        column.flags,
+        column.collation_id,
+        column.column_length,
+        options,
+    )
+    .with_decimals(column.decimals)
+}
+
 /// Freeze column decode policy under the native column owner's memory scope.
 pub(crate) fn build_column_plans(
     py: Python<'_>,
@@ -53,16 +65,7 @@ pub(crate) fn build_column_plans(
         .map_err(|error| output::memory(py, error))?;
     for (index, column) in columns.iter().enumerate() {
         plans
-            .push(
-                Plan::new(
-                    column.type_code,
-                    column.flags,
-                    column.collation_id,
-                    column.column_length,
-                    options,
-                )
-                .with_decimals(column.decimals),
-            )
+            .push(column_plan(column, options))
             .map_err(|error| output::memory(py, error))?;
         if index.is_multiple_of(64) {
             py.check_signals()?;

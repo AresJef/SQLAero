@@ -172,9 +172,13 @@ impl Output {
                         "The ready CALL output has no complete native row",
                     )
                 })?;
-                let codec=self.codec.get().copied().ok_or_else(||errors::client(py,
-                    ClientErrorCode::UnsupportedCharset,
-                    "The CALL output's actual metadata encoding is unknown or unsupported; no earlier encoding was substituted"))?;
+                if self.codec.get().is_none() {
+                    return Err(errors::client(
+                        py,
+                        ClientErrorCode::UnsupportedCharset,
+                        "The CALL output's actual metadata encoding is unknown or unsupported; no earlier encoding was substituted",
+                    ));
+                }
                 let mut indices = Buffer::tracked(rows.scope());
                 indices
                     .extend_from_slice(&self.positions)
@@ -184,7 +188,6 @@ impl Output {
                     Arc::clone(rows),
                     indices,
                     self.options,
-                    codec,
                     types.clone_ref(py),
                 )?
             };

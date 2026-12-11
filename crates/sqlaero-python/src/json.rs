@@ -194,32 +194,29 @@ impl<F, C: Fn() -> PyResult<()>> DecodeWork<'_, F, C> {
         if key && let Some((b'"', tail)) = rest.split_first() {
             // The checked key API also skips the whitespace before its colon.
             // Locate the closing quote without decoding or allocating a key.
-            let mut escaped = false;
+            let mut offset = 0;
             for (index, chunk) in tail.chunks(WORK_WINDOW).enumerate() {
-                for (offset, &byte) in chunk.iter().enumerate() {
-                    if byte < b' ' {
-                        return Ok(());
-                    }
-                    if escaped {
-                        match byte {
-                            b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {}
-                            b'u' => {
-                                let start = index * WORK_WINDOW + offset + 1;
-                                if !tail
-                                    .get(start..start + 4)
-                                    .is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit))
-                                {
-                                    return Ok(());
-                                }
-                            }
-                            _ => return Ok(()),
+                let end = index * WORK_WINDOW + chunk.len();
+                while offset < end {
+                    match tail[offset] {
+                        0..=31 => return Ok(()),
+                        b'\\' => {
+                            let Some(len) = key_escape_len(&tail[offset..]) else {
+                                return Ok(());
+                            };
+                            // An escape can end inside the next window. Keep the
+                            // cursor there while still checking this boundary.
+                            offset += len;
                         }
-                        escaped = false;
-                    } else if byte == b'\\' {
-                        escaped = true;
-                    } else if byte == b'"' {
-                        whitespace(&tail[index * WORK_WINDOW + offset + 1..], self.check)?;
-                        return Ok(());
+                        b'"' => {
+                            let after_quote = offset + 1;
+                            if after_quote.is_multiple_of(WORK_WINDOW) {
+                                (self.check)()?;
+                            }
+                            whitespace(&tail[after_quote..], self.check)?;
+                            return Ok(());
+                        }
+                        _ => offset += 1,
                     }
                 }
                 if chunk.len() == WORK_WINDOW {
@@ -239,6 +236,35 @@ impl<F, C: Fn() -> PyResult<()>> DecodeWork<'_, F, C> {
         }
         Ok(())
     }
+}
+
+fn key_escape_len(data: &[u8]) -> Option<usize> {
+    match data {
+        [
+            b'\\',
+            b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't',
+            ..,
+        ] => Some(2),
+        [b'\\', b'u', ..] => match unicode_escape(data)? {
+            0xDC00..=0xDFFF => None,
+            0xD800..=0xDBFF => match unicode_escape(&data[6..])? {
+                0xDC00..=0xDFFF => Some(12),
+                _ => None,
+            },
+            _ => Some(6),
+        },
+        _ => None,
+    }
+}
+
+fn unicode_escape(data: &[u8]) -> Option<u16> {
+    let [b'\\', b'u', digits @ ..] = data else {
+        return None;
+    };
+    digits.get(..4)?.iter().try_fold(0, |value, &digit| {
+        let digit = char::from(digit).to_digit(16)? as u16;
+        Some(value << 4 | digit)
+    })
 }
 
 /// Consume root whitespace without feeding the scanned prefix back to jiter.
@@ -578,6 +604,49 @@ mod tests {
                 assert_eq!(error.value(py).str().unwrap().to_str().unwrap(), expected);
                 assert_eq!(check.checked.get(), 0);
             }
+        });
+    }
+
+    #[test]
+    fn invalid_key_surrogates_precede_the_whitespace_checkpoint() {
+        Python::initialize();
+        Python::attach(|py| {
+            for (escape, message, column) in [
+                (br"\uD800".as_slice(), "unexpected end of hex escape", 9),
+                (br"\uDC00", "lone leading surrogate in hex escape", 8),
+                (br"\uDC00\uD800", "lone leading surrogate in hex escape", 8),
+                (br"\uD800\n", "unexpected end of hex escape", 10),
+                (br"\uD800\u0041", "lone leading surrogate in hex escape", 14),
+                (br"\uD800\uDEq0", "invalid escape", 13),
+            ] {
+                let mut data = b"{\"".to_vec();
+                data.extend_from_slice(escape);
+                data.push(b'"');
+                data.resize(data.len() + WORK_WINDOW, b' ');
+                data.extend_from_slice(b":1}");
+                let check = Windows::new(1);
+                let Err(DecodeFailure::Invalid(error)) = decode_checked(py, &data, Some(&check))
+                else {
+                    panic!("the malformed surrogate must retain its syntax error");
+                };
+                let expected = format!("{message} at line 1 column {column}");
+                assert_eq!(error.value(py).str().unwrap().to_str().unwrap(), expected);
+                assert_eq!(check.checked.get(), 0);
+            }
+        });
+    }
+
+    #[test]
+    fn a_key_surrogate_pair_crossing_a_work_window_keeps_the_checkpoint() {
+        Python::initialize();
+        Python::attach(|py| {
+            let mut data = b"{\"".to_vec();
+            data.resize(2 + WORK_WINDOW - 6, b'a');
+            data.extend_from_slice(br#"\uD83D\uDE00":1}"#);
+            let check = Windows::new(1);
+            assert!(matches!(decode_checked(py, &data, Some(&check)),
+                Err(DecodeFailure::Python(error)) if error.is_instance_of::<PyKeyboardInterrupt>(py)));
+            assert_eq!(check.checked.get(), 1);
         });
     }
 
