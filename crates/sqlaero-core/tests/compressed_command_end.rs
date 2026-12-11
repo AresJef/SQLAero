@@ -12,6 +12,7 @@ use sqlaero_core::transport::deadline::{Direction, IoBudget, TimeoutKind};
 use sqlaero_core::transport::socket::Transport;
 use std::io::{ErrorKind, Read, Write};
 use std::net::TcpListener;
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -282,5 +283,112 @@ fn prepare_validates_its_actual_control_terminator_without_trusting_extra_bytes(
                 server.join().unwrap();
             }
         }
+    }
+}
+
+#[test]
+fn discarded_first_frame_keeps_query_and_prepare_unsent_and_the_channel_reusable() {
+    use sqlaero_core::memory::MemoryError;
+    use sqlaero_core::protocol::framing::WireError;
+    use sqlaero_core::session::query::RequestProgress;
+
+    let flags = CapabilityFlags::CLIENT_PROTOCOL_41;
+    for algorithm in [Algorithm::Zlib, Algorithm::Zstd] {
+        for (prepared, available) in [(false, 16), (true, 16), (false, 240), (true, 240)] {
+            let next = b"\x03new command".to_vec();
+            let ok = vec![0, 0, 0, 2, 0, 0, 0];
+            let (mut channel, mut budget, server) = peer(next.clone(), algorithm, &[ok], false);
+            let pool = Pool::new(4096);
+            let other = Scope::new(Arc::clone(&pool), 4096).unwrap();
+            let mut request = vec![b'a'; 200];
+            request[0] = if prepared { 0x16 } else { 0x03 };
+            // With 16 bytes the header fits but local payload staging fails.
+            // With 240 bytes the payload fits but encoded storage does not.
+            let error = if prepared {
+                let mut prepare =
+                    Prepare::new(request, flags, 4096, 4096, 4096, Arc::clone(&pool)).unwrap();
+                let credit = other.charge(4096 - pool.used() - available).unwrap();
+                let error = match prepare.advance(&mut channel, &mut budget) {
+                    Err(error) => error,
+                    _ => panic!("first frame must exceed the available staging quota"),
+                };
+                assert_eq!(prepare.progress(), RequestProgress::NotSent);
+                assert!(prepare.is_finished());
+                drop(credit);
+                error
+            } else {
+                let mut query =
+                    Query::with_pool(request, flags, 4096, 4096, 4096, Arc::clone(&pool), false)
+                        .unwrap();
+                let credit = other.charge(4096 - pool.used() - available).unwrap();
+                let error = match query.advance(&mut channel, &mut budget) {
+                    Err(error) => error,
+                    _ => panic!("first frame must exceed the available staging quota"),
+                };
+                assert_eq!(query.progress(), RequestProgress::NotSent);
+                assert!(query.is_finished());
+                assert!(query.discarded_unsent_command());
+                drop(credit);
+                error
+            };
+            assert!(matches!(
+                error,
+                QueryError::Channel(ChannelError::Wire(WireError::Memory(MemoryError::Total {
+                    limit: 4096,
+                    ..
+                })))
+            ));
+            assert!(channel.discarded_unsent_command());
+            let mut later = Query::new(next, flags, 4096, 4096, 1_000_000).unwrap();
+            loop {
+                match later.advance(&mut channel, &mut budget).unwrap() {
+                    Step::Ready(Response::Command(_)) => break,
+                    Step::Control => (),
+                    _ => panic!("expected a synchronized OK for the new command"),
+                }
+            }
+            assert_eq!(later.progress(), RequestProgress::AwaitingResponse);
+            assert!(!channel.discarded_unsent_command());
+            drop(channel);
+            server.join().unwrap();
+        }
+    }
+}
+
+#[test]
+fn post_write_failure_preserves_sent_progress_and_rejects_the_next_command() {
+    use sqlaero_core::session::query::RequestProgress;
+
+    let flags = CapabilityFlags::CLIENT_PROTOCOL_41;
+    for prepared in [false, true] {
+        let request = vec![if prepared { 0x16 } else { 0x03 }, b'x'];
+        let (mut channel, mut budget, server) =
+            peer(request.clone(), Algorithm::Zlib, &[vec![0; 7]], true);
+        if prepared {
+            let mut prepare =
+                Prepare::new(request, flags, 4096, 4096, 1_000_000, Pool::new(1_000_000)).unwrap();
+            loop {
+                match prepare.advance(&mut channel, &mut budget) {
+                    Err(QueryError::Channel(_)) => break,
+                    Ok(Step::Control) => (),
+                    _ => panic!("expected the original post-write channel failure"),
+                }
+            }
+            assert_eq!(prepare.progress(), RequestProgress::AwaitingResponse);
+        } else {
+            let mut query = Query::new(request, flags, 4096, 4096, 1_000_000).unwrap();
+            loop {
+                match query.advance(&mut channel, &mut budget) {
+                    Err(QueryError::Channel(_)) => break,
+                    Ok(Step::Control) => (),
+                    _ => panic!("expected the original post-write channel failure"),
+                }
+            }
+            assert_eq!(query.progress(), RequestProgress::AwaitingResponse);
+        }
+        assert!(!channel.discarded_unsent_command());
+        assert!(channel.new_command().is_err());
+        drop(channel);
+        server.join().unwrap();
     }
 }

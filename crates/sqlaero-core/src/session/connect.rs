@@ -1,5 +1,6 @@
 //! Concrete synchronous establishment steps sharing native protocol primitives.
 
+use crate::memory::Buffer;
 use crate::protocol::auth::{self, AuthError, AuthPath, AuthResponse, CachingSha2};
 use crate::protocol::framing::{MAX_MESSAGE_PAYLOAD, MessageReader, MessageWriter, WireError};
 use crate::protocol::packets;
@@ -300,291 +301,346 @@ impl Establish {
 
     fn advance_inner(&mut self) -> Result<Step<Authenticated>, ConnectError> {
         loop {
-            let budget = self.budget.as_mut().ok_or(ConnectError::Configuration(
-                "establishment already consumed",
-            ))?;
-            budget.check()?;
-            if self.phase == Phase::Socket {
-                if self.channel.is_none() {
-                    let transport = match &self.params.endpoint {
-                        #[cfg(unix)]
-                        Endpoint::Unix(path) => Transport::unix(path),
-                        #[cfg(not(unix))]
-                        Endpoint::Unix(_) => {
-                            return Err(ConnectError::Unsupported(
-                                "unix_socket is not supported on this platform; use host and port for TCP",
-                            ));
-                        }
-                        Endpoint::Tcp { .. } => {
-                            let address =
-                                self.addresses
-                                    .pop_front()
-                                    .ok_or(ConnectError::Configuration(
-                                        "host resolved to no usable address",
-                                    ))?;
-                            match Transport::tcp(address) {
-                                Ok(transport) => Ok(transport),
-                                Err(_) if !self.addresses.is_empty() => continue,
-                                Err(error) => Err(error),
-                            }
-                        }
-                    }
-                    .map_err(ChannelError::from)?;
-                    self.channel = Some(Channel::new(
-                        transport,
-                        matches!(self.params.endpoint, Endpoint::Unix(_)),
-                    ));
-                }
-                let channel = self
-                    .channel
-                    .as_mut()
-                    .ok_or(ConnectError::Configuration("missing endpoint"))?;
-                match channel.connected() {
-                    Ok(true) => self.phase = Phase::Greeting,
-                    Ok(false) => {
-                        if channel.wait(Direction::Write, budget)? == WaitStatus::Control {
-                            return Ok(Step::Control);
-                        }
-                    }
-                    Err(_) if !self.addresses.is_empty() => self.channel = None,
-                    Err(error) => return Err(error.into()),
-                }
-                continue;
-            }
-            let channel = self
-                .channel
-                .as_mut()
-                .ok_or(ConnectError::Configuration("missing channel"))?;
-            if self.phase == Phase::Tls {
-                let tls = self
-                    .params
-                    .tls
-                    .as_ref()
-                    .ok_or(ConnectError::Configuration("missing TLS configuration"))?;
-                let minimum = tls.minimum;
-                let maximum = tls.maximum;
-                let failure = |source| ConnectError::TlsHandshake {
-                    minimum,
-                    maximum,
-                    source,
-                };
-                match channel.handshake_step(budget).map_err(failure)? {
-                    Step::Ready(()) => {
-                        self.phase = Phase::Login;
-                        self.prepare_login()?;
-                    }
-                    Step::Wait(direction) => {
-                        if channel.wait(direction, budget).map_err(failure)? == WaitStatus::Control
-                        {
-                            return Ok(Step::Control);
-                        }
-                    }
-                    Step::Control => return Ok(Step::Control),
-                }
-                continue;
-            }
-            if matches!(self.phase, Phase::SslRequest | Phase::Login | Phase::Reply) {
-                let outgoing = self.outgoing.as_mut().ok_or(ConnectError::Configuration(
-                    "missing authentication response",
-                ))?;
-                match channel.send_step(&mut outgoing.framing, &outgoing.bytes, budget, None)? {
-                    Step::Ready(()) => {
-                        self.outgoing = None;
-                        if self.phase == Phase::SslRequest {
-                            let tls =
-                                self.params.tls.as_ref().ok_or(ConnectError::Configuration(
-                                    "missing TLS configuration",
-                                ))?;
-                            channel.start_tls(Arc::clone(&tls.config), tls.name.clone())?;
-                            self.phase = Phase::Tls;
-                        } else {
-                            self.phase = Phase::Authentication;
-                        }
-                    }
-                    Step::Wait(direction) => {
-                        if channel.wait(direction, budget)? == WaitStatus::Control {
-                            return Ok(Step::Control);
-                        }
-                    }
-                    Step::Control => return Ok(Step::Control),
-                }
-                continue;
-            }
-            if !matches!(self.phase, Phase::Greeting | Phase::Authentication) {
-                return Err(ConnectError::Configuration("establishment already ended"));
-            }
-            let data = match channel.receive_step(&mut self.incoming, budget, None)? {
-                Step::Ready(data) => data,
-                Step::Wait(direction) => {
-                    if channel.wait(direction, budget)? == WaitStatus::Control {
-                        return Ok(Step::Control);
+            self.budget
+                .as_ref()
+                .ok_or(ConnectError::Configuration(
+                    "establishment already consumed",
+                ))?
+                .check()?;
+            let step = match self.phase {
+                Phase::Socket => self.advance_socket()?,
+                Phase::Tls => self.advance_tls()?,
+                Phase::SslRequest | Phase::Login | Phase::Reply => self.send_authentication()?,
+                Phase::Greeting | Phase::Authentication => {
+                    let data = match self.receive_authentication()? {
+                        Step::Ready(data) => data,
+                        Step::Wait(_) => continue,
+                        Step::Control => return Ok(Step::Control),
+                    };
+                    if self.phase == Phase::Greeting {
+                        self.accept_greeting(&data)?;
+                    } else if let Some(ready) = self.accept_authentication(&data)? {
+                        return Ok(Step::Ready(ready));
                     }
                     continue;
                 }
-                Step::Control => return Ok(Step::Control),
+                _ => return Err(ConnectError::Configuration("establishment already ended")),
             };
-            self.incoming = MessageReader::new(self.params.max_receive);
-            if self.phase == Phase::Greeting {
-                if data.first() == Some(&0xff) {
-                    return Err(AuthError::Server(
-                        packets::server_error(&data, CapabilityFlags::empty())?.into_owned(),
-                    )
-                    .into());
-                }
-                let greeting = packets::handshake(&data)?;
-                let version = greeting
-                    .server_version_parsed()
-                    .ok_or(ConnectError::Unsupported("unrecognized version"))?;
-                if !matches!((version.0, version.1), (8, 4) | (9, 7)) {
-                    return Err(ConnectError::Unsupported("expected MySQL 8.4 or 9.7"));
-                }
-                self.metadata = Some(ServerMetadata {
-                    version: std::str::from_utf8(greeting.server_version_ref())
-                        .map_err(|_| WireError::Malformed("invalid server version text"))?
-                        .to_owned(),
-                    version_tuple: version,
-                    connection_id: greeting.connection_id(),
-                    status: greeting.status_flags(),
-                    auth_path: AuthPath::Direct,
-                });
-                self.nonce = greeting
-                    .nonce()
-                    .try_into()
-                    .map_err(|_| WireError::Malformed("invalid greeting nonce"))?;
-                // The greeting name is a hint, not this account's final
-                // authentication requirement. Declare our supported plugin in
-                // login and judge any subsequent AuthSwitch independently.
-                greeting
-                    .auth_plugin_name_ref()
-                    .filter(|name| !name.is_empty())
-                    .ok_or(ConnectError::Unsupported("authentication plugin missing"))?;
-                let required = CapabilityFlags::CLIENT_PROTOCOL_41
-                    | CapabilityFlags::CLIENT_SECURE_CONNECTION
-                    | CapabilityFlags::CLIENT_PLUGIN_AUTH
-                    | CapabilityFlags::CLIENT_SESSION_TRACK;
-                if !greeting.capabilities().contains(required) {
+            if matches!(step, Step::Control) {
+                return Ok(Step::Control);
+            }
+        }
+    }
+
+    fn advance_socket(&mut self) -> Result<Step<()>, ConnectError> {
+        let budget = self.budget.as_mut().ok_or(ConnectError::Configuration(
+            "establishment already consumed",
+        ))?;
+        if self.channel.is_none() {
+            let transport = match &self.params.endpoint {
+                #[cfg(unix)]
+                Endpoint::Unix(path) => Transport::unix(path),
+                #[cfg(not(unix))]
+                Endpoint::Unix(_) => {
                     return Err(ConnectError::Unsupported(
-                        "required protocol-41/auth/session-track capabilities missing",
+                        "unix_socket is not supported on this platform; use host and port for TCP",
                     ));
                 }
-                self.capabilities = required
-                    | ((CapabilityFlags::CLIENT_LONG_PASSWORD
-                        | CapabilityFlags::CLIENT_LONG_FLAG
-                        | CapabilityFlags::CLIENT_TRANSACTIONS
-                        | CapabilityFlags::CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA
-                        | CapabilityFlags::CLIENT_DEPRECATE_EOF
-                        | CapabilityFlags::CLIENT_MULTI_RESULTS
-                        | CapabilityFlags::CLIENT_PS_MULTI_RESULTS)
-                        & greeting.capabilities());
-                let compression = self
-                    .params
-                    .compression
-                    .negotiate(greeting.capabilities())
-                    .map_err(ConnectError::Configuration)?;
-                self.capabilities |= compression.capabilities;
-                self.compression = Some(compression);
-                if self.params.local_infile {
-                    if !greeting
-                        .capabilities()
-                        .contains(CapabilityFlags::CLIENT_LOCAL_FILES)
-                    {
-                        return Err(ConnectError::Unsupported(
-                            "server does not support requested local_infile",
-                        ));
-                    }
-                    self.capabilities
-                        .insert(CapabilityFlags::CLIENT_LOCAL_FILES);
-                }
-                if self.params.multi_statements {
-                    if !greeting
-                        .capabilities()
-                        .contains(CapabilityFlags::CLIENT_MULTI_STATEMENTS)
-                    {
-                        return Err(ConnectError::Unsupported(
-                            "server does not support requested multi_statements",
-                        ));
-                    }
-                    self.capabilities
-                        .insert(CapabilityFlags::CLIENT_MULTI_STATEMENTS);
-                }
-                if self.params.database.is_some() {
-                    self.capabilities
-                        .insert(CapabilityFlags::CLIENT_CONNECT_WITH_DB);
-                }
-                if self.params.tls.is_some() {
-                    if !greeting
-                        .capabilities()
-                        .contains(CapabilityFlags::CLIENT_SSL)
-                    {
-                        return Err(ConnectError::Unsupported(
-                            "server does not support required TLS",
-                        ));
-                    }
-                    self.capabilities.insert(CapabilityFlags::CLIENT_SSL);
-                    let request =
-                        SslRequest::new(self.capabilities, self.params.max_receive as u32, 45);
-                    let mut bytes = Zeroizing::new(Vec::new());
-                    request.serialize(&mut bytes);
-                    self.outgoing = Some(Outgoing {
-                        framing: MessageWriter::new(bytes.len(), self.params.max_send)?,
-                        bytes,
-                    });
-                    self.phase = Phase::SslRequest;
-                } else {
-                    self.phase = Phase::Login;
-                    self.prepare_login()?;
-                }
-            } else {
-                let auth = self
-                    .auth
-                    .as_mut()
-                    .ok_or(ConnectError::Configuration("missing authentication state"))?;
-                match auth.advance(&data)? {
-                    AuthResponse::AwaitConfirmation => (),
-                    AuthResponse::Reply(bytes) => {
-                        self.outgoing = Some(Outgoing {
-                            framing: MessageWriter::new(bytes.len(), self.params.max_send)?,
-                            bytes,
-                        });
-                        self.phase = Phase::Reply;
-                    }
-                    AuthResponse::Complete(ok) => {
-                        let path = auth.path();
-                        self.auth = None;
-                        let mut metadata = self
-                            .metadata
-                            .take()
-                            .ok_or(ConnectError::Configuration("missing server metadata"))?;
-                        metadata.status = ok.status_flags();
-                        metadata.auth_path = path;
-                        let compression = self.compression.ok_or(ConnectError::Configuration(
-                            "missing negotiated compression",
+                Endpoint::Tcp { .. } => {
+                    let address = self
+                        .addresses
+                        .pop_front()
+                        .ok_or(ConnectError::Configuration(
+                            "host resolved to no usable address",
                         ))?;
-                        if let Some(algorithm) = compression.algorithm {
-                            self.channel
-                                .as_mut()
-                                .ok_or(ConnectError::Configuration("missing channel"))?
-                                .enable_compression(algorithm, compression.zstd_level)?;
-                        }
-                        self.phase = Phase::Finished;
-                        return Ok(Step::Ready(Authenticated {
-                            channel: self
-                                .channel
-                                .take()
-                                .ok_or(ConnectError::Configuration("missing channel"))?,
-                            capabilities: self.capabilities,
-                            metadata,
-                            budget: self
-                                .budget
-                                .take()
-                                .ok_or(ConnectError::Configuration("missing original budget"))?,
-                            max_send: self.params.max_send,
-                            max_receive: self.params.max_receive,
-                        }));
+                    match Transport::tcp(address) {
+                        Ok(transport) => Ok(transport),
+                        Err(_) if !self.addresses.is_empty() => return Ok(Step::Ready(())),
+                        Err(error) => Err(error),
                     }
                 }
             }
+            .map_err(ChannelError::from)?;
+            self.channel = Some(Channel::new(
+                transport,
+                matches!(self.params.endpoint, Endpoint::Unix(_)),
+            ));
         }
+        let channel = self
+            .channel
+            .as_mut()
+            .ok_or(ConnectError::Configuration("missing endpoint"))?;
+        match channel.connected() {
+            Ok(true) => self.phase = Phase::Greeting,
+            Ok(false) => {
+                if channel.wait(Direction::Write, budget)? == WaitStatus::Control {
+                    return Ok(Step::Control);
+                }
+            }
+            Err(_) if !self.addresses.is_empty() => self.channel = None,
+            Err(error) => return Err(error.into()),
+        }
+        Ok(Step::Ready(()))
+    }
+
+    fn advance_tls(&mut self) -> Result<Step<()>, ConnectError> {
+        let budget = self.budget.as_mut().ok_or(ConnectError::Configuration(
+            "establishment already consumed",
+        ))?;
+        let channel = self
+            .channel
+            .as_mut()
+            .ok_or(ConnectError::Configuration("missing channel"))?;
+        let tls = self
+            .params
+            .tls
+            .as_ref()
+            .ok_or(ConnectError::Configuration("missing TLS configuration"))?;
+        let minimum = tls.minimum;
+        let maximum = tls.maximum;
+        let failure = |source| ConnectError::TlsHandshake {
+            minimum,
+            maximum,
+            source,
+        };
+        match channel.handshake_step(budget).map_err(failure)? {
+            Step::Ready(()) => {
+                self.phase = Phase::Login;
+                self.prepare_login()?;
+            }
+            Step::Wait(direction) => {
+                if channel.wait(direction, budget).map_err(failure)? == WaitStatus::Control {
+                    return Ok(Step::Control);
+                }
+            }
+            Step::Control => return Ok(Step::Control),
+        }
+        Ok(Step::Ready(()))
+    }
+
+    fn send_authentication(&mut self) -> Result<Step<()>, ConnectError> {
+        let budget = self.budget.as_mut().ok_or(ConnectError::Configuration(
+            "establishment already consumed",
+        ))?;
+        let channel = self
+            .channel
+            .as_mut()
+            .ok_or(ConnectError::Configuration("missing channel"))?;
+        let outgoing = self.outgoing.as_mut().ok_or(ConnectError::Configuration(
+            "missing authentication response",
+        ))?;
+        match channel.send_step(&mut outgoing.framing, &outgoing.bytes, budget, None)? {
+            Step::Ready(()) => {
+                self.outgoing = None;
+                if self.phase == Phase::SslRequest {
+                    let tls = self
+                        .params
+                        .tls
+                        .as_ref()
+                        .ok_or(ConnectError::Configuration("missing TLS configuration"))?;
+                    channel.start_tls(Arc::clone(&tls.config), tls.name.clone())?;
+                    self.phase = Phase::Tls;
+                } else {
+                    self.phase = Phase::Authentication;
+                }
+            }
+            Step::Wait(direction) => {
+                if channel.wait(direction, budget)? == WaitStatus::Control {
+                    return Ok(Step::Control);
+                }
+            }
+            Step::Control => return Ok(Step::Control),
+        }
+        Ok(Step::Ready(()))
+    }
+
+    fn receive_authentication(&mut self) -> Result<Step<Buffer<u8>>, ConnectError> {
+        let budget = self.budget.as_mut().ok_or(ConnectError::Configuration(
+            "establishment already consumed",
+        ))?;
+        let channel = self
+            .channel
+            .as_mut()
+            .ok_or(ConnectError::Configuration("missing channel"))?;
+        match channel.receive_step(&mut self.incoming, budget, None)? {
+            Step::Ready(data) => {
+                self.incoming = MessageReader::new(self.params.max_receive);
+                Ok(Step::Ready(data))
+            }
+            Step::Wait(direction) => match channel.wait(direction, budget)? {
+                WaitStatus::Control => Ok(Step::Control),
+                WaitStatus::Ready => Ok(Step::Wait(direction)),
+            },
+            Step::Control => Ok(Step::Control),
+        }
+    }
+
+    fn accept_greeting(&mut self, data: &[u8]) -> Result<(), ConnectError> {
+        if data.first() == Some(&0xff) {
+            return Err(AuthError::Server(
+                packets::server_error(data, CapabilityFlags::empty())?.into_owned(),
+            )
+            .into());
+        }
+        let greeting = packets::handshake(data)?;
+        let version = greeting
+            .server_version_parsed()
+            .ok_or(ConnectError::Unsupported("unrecognized version"))?;
+        if !matches!((version.0, version.1), (8, 4) | (9, 7)) {
+            return Err(ConnectError::Unsupported("expected MySQL 8.4 or 9.7"));
+        }
+        self.metadata = Some(ServerMetadata {
+            version: std::str::from_utf8(greeting.server_version_ref())
+                .map_err(|_| WireError::Malformed("invalid server version text"))?
+                .to_owned(),
+            version_tuple: version,
+            connection_id: greeting.connection_id(),
+            status: greeting.status_flags(),
+            auth_path: AuthPath::Direct,
+        });
+        self.nonce = greeting
+            .nonce()
+            .try_into()
+            .map_err(|_| WireError::Malformed("invalid greeting nonce"))?;
+        // The greeting name is a hint, not this account's final
+        // authentication requirement. Declare our supported plugin in
+        // login and judge any subsequent AuthSwitch independently.
+        greeting
+            .auth_plugin_name_ref()
+            .filter(|name| !name.is_empty())
+            .ok_or(ConnectError::Unsupported("authentication plugin missing"))?;
+        let required = CapabilityFlags::CLIENT_PROTOCOL_41
+            | CapabilityFlags::CLIENT_SECURE_CONNECTION
+            | CapabilityFlags::CLIENT_PLUGIN_AUTH
+            | CapabilityFlags::CLIENT_SESSION_TRACK;
+        if !greeting.capabilities().contains(required) {
+            return Err(ConnectError::Unsupported(
+                "required protocol-41/auth/session-track capabilities missing",
+            ));
+        }
+        self.capabilities = required
+            | ((CapabilityFlags::CLIENT_LONG_PASSWORD
+                | CapabilityFlags::CLIENT_LONG_FLAG
+                | CapabilityFlags::CLIENT_TRANSACTIONS
+                | CapabilityFlags::CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA
+                | CapabilityFlags::CLIENT_DEPRECATE_EOF
+                | CapabilityFlags::CLIENT_MULTI_RESULTS
+                | CapabilityFlags::CLIENT_PS_MULTI_RESULTS)
+                & greeting.capabilities());
+        let compression = self
+            .params
+            .compression
+            .negotiate(greeting.capabilities())
+            .map_err(ConnectError::Configuration)?;
+        self.capabilities |= compression.capabilities;
+        self.compression = Some(compression);
+        if self.params.local_infile {
+            if !greeting
+                .capabilities()
+                .contains(CapabilityFlags::CLIENT_LOCAL_FILES)
+            {
+                return Err(ConnectError::Unsupported(
+                    "server does not support requested local_infile",
+                ));
+            }
+            self.capabilities
+                .insert(CapabilityFlags::CLIENT_LOCAL_FILES);
+        }
+        if self.params.multi_statements {
+            if !greeting
+                .capabilities()
+                .contains(CapabilityFlags::CLIENT_MULTI_STATEMENTS)
+            {
+                return Err(ConnectError::Unsupported(
+                    "server does not support requested multi_statements",
+                ));
+            }
+            self.capabilities
+                .insert(CapabilityFlags::CLIENT_MULTI_STATEMENTS);
+        }
+        if self.params.database.is_some() {
+            self.capabilities
+                .insert(CapabilityFlags::CLIENT_CONNECT_WITH_DB);
+        }
+        if self.params.tls.is_some() {
+            if !greeting
+                .capabilities()
+                .contains(CapabilityFlags::CLIENT_SSL)
+            {
+                return Err(ConnectError::Unsupported(
+                    "server does not support required TLS",
+                ));
+            }
+            self.capabilities.insert(CapabilityFlags::CLIENT_SSL);
+            let request = SslRequest::new(self.capabilities, self.params.max_receive as u32, 45);
+            let mut bytes = Zeroizing::new(Vec::new());
+            bytes.try_reserve_exact(32).map_err(WireError::Allocation)?;
+            request.serialize(&mut bytes);
+            self.outgoing = Some(Outgoing {
+                framing: MessageWriter::new(bytes.len(), self.params.max_send)?,
+                bytes,
+            });
+            self.phase = Phase::SslRequest;
+        } else {
+            self.phase = Phase::Login;
+            self.prepare_login()?;
+        }
+        Ok(())
+    }
+
+    fn accept_authentication(
+        &mut self,
+        data: &[u8],
+    ) -> Result<Option<Authenticated>, ConnectError> {
+        let auth = self
+            .auth
+            .as_mut()
+            .ok_or(ConnectError::Configuration("missing authentication state"))?;
+        match auth.advance(data)? {
+            AuthResponse::AwaitConfirmation => (),
+            AuthResponse::Reply(bytes) => {
+                self.outgoing = Some(Outgoing {
+                    framing: MessageWriter::new(bytes.len(), self.params.max_send)?,
+                    bytes,
+                });
+                self.phase = Phase::Reply;
+            }
+            AuthResponse::Complete(ok) => {
+                let path = auth.path();
+                self.auth = None;
+                let mut metadata = self
+                    .metadata
+                    .take()
+                    .ok_or(ConnectError::Configuration("missing server metadata"))?;
+                metadata.status = ok.status_flags();
+                metadata.auth_path = path;
+                let compression = self.compression.ok_or(ConnectError::Configuration(
+                    "missing negotiated compression",
+                ))?;
+                if let Some(algorithm) = compression.algorithm {
+                    self.channel
+                        .as_mut()
+                        .ok_or(ConnectError::Configuration("missing channel"))?
+                        .enable_compression(algorithm, compression.zstd_level)?;
+                }
+                self.phase = Phase::Finished;
+                return Ok(Some(Authenticated {
+                    channel: self
+                        .channel
+                        .take()
+                        .ok_or(ConnectError::Configuration("missing channel"))?,
+                    capabilities: self.capabilities,
+                    metadata,
+                    budget: self
+                        .budget
+                        .take()
+                        .ok_or(ConnectError::Configuration("missing original budget"))?,
+                    max_send: self.params.max_send,
+                    max_receive: self.params.max_receive,
+                }));
+            }
+        }
+        Ok(None)
     }
 
     fn prepare_login(&mut self) -> Result<(), ConnectError> {

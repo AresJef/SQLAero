@@ -63,6 +63,12 @@ impl Pool {
     }
 }
 
+// Fixed-size control packets use a separate budget for compression staging.
+pub(crate) fn control_frame_scope() -> Result<Arc<Scope>, MemoryError> {
+    const LIMIT: usize = 4096;
+    Scope::new(Pool::new(LIMIT), LIMIT)
+}
+
 /// A result's quota identity. Metadata and row storage share it, so exported
 /// column snapshots keep only their own allocations alive after rows are gone.
 pub struct Scope {
@@ -226,21 +232,21 @@ impl<T> Buffer<T> {
     /// # Errors
     /// Returns the actual quota or allocation failure, preserving old values.
     pub fn reserve(&mut self, additional: usize) -> Result<(), MemoryError> {
+        let Some(charge) = &self.charge else {
+            self.values.try_reserve(additional)?;
+            return Ok(());
+        };
         let required = self
             .values
             .len()
             .checked_add(additional)
             .ok_or(MemoryError::Result {
                 required: usize::MAX,
-                limit: usize::MAX,
+                limit: charge.scope.limit,
             })?;
         if required <= self.values.capacity() {
             return Ok(());
         }
-        let Some(charge) = &self.charge else {
-            self.values.try_reserve(additional)?;
-            return Ok(());
-        };
         let exact = required
             .checked_mul(size_of::<T>())
             .ok_or(MemoryError::Result {
@@ -328,6 +334,29 @@ impl<T: PartialEq> PartialEq<Vec<T>> for Buffer<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reserve_overflow_respects_the_actual_buffer_accounting() {
+        let scope = Scope::new(Pool::new(8192), 1234).unwrap();
+        let mut tracked = Buffer::tracked(&scope);
+        tracked.push(1_u16).unwrap();
+        for additional in [usize::MAX, usize::MAX / 2] {
+            assert!(matches!(
+                tracked.reserve(additional),
+                Err(MemoryError::Result {
+                    required: usize::MAX,
+                    limit: 1234
+                })
+            ));
+            assert_eq!(tracked.as_slice(), &[1]);
+        }
+        let mut untracked = Buffer::new();
+        untracked.push(1_u16).unwrap();
+        assert!(matches!(
+            untracked.reserve(usize::MAX),
+            Err(MemoryError::Allocation(_))
+        ));
+        assert_eq!(untracked.as_slice(), &[1]);
+    }
     #[test]
     fn reportable_allocator_capacity_failure_is_not_a_quota_error_or_panic() {
         let mut bytes = Buffer::<u8>::new();

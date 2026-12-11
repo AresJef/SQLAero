@@ -9,8 +9,10 @@ use sqlaero_core::session::query::{ConfirmedPrefix, Query, QueryError};
 use sqlaero_core::transport::channel::{Channel, ChannelError, Step};
 use sqlaero_core::transport::deadline::{Direction, IoBudget, TimeoutKind};
 use sqlaero_core::transport::socket::Transport;
-use std::net::TcpListener;
+use std::io::Write;
+use std::net::{TcpListener, TcpStream};
 use std::num::NonZeroUsize;
+use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -64,6 +66,17 @@ fn end(legacy: bool, more: bool) -> Vec<u8> {
 }
 
 fn peer(binary: bool, packets: Vec<Vec<u8>>) -> (Channel, JoinHandle<()>) {
+    serve(binary, move |socket, sequence| {
+        for packet in packets {
+            framing::write_message(socket, &packet, sequence, MAX_PACKET).unwrap();
+        }
+    })
+}
+
+fn serve(
+    binary: bool,
+    send_response: impl FnOnce(&mut TcpStream, &mut Sequence) + Send + 'static,
+) -> (Channel, JoinHandle<()>) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let address = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
@@ -79,9 +92,7 @@ fn peer(binary: bool, packets: Vec<Vec<u8>>) -> (Channel, JoinHandle<()>) {
             framing::read_message(&mut socket, &mut sequence, MAX_PACKET).unwrap(),
             request(binary)
         );
-        for packet in packets {
-            framing::write_message(&mut socket, &packet, &mut sequence, MAX_PACKET).unwrap();
-        }
+        send_response(&mut socket, &mut sequence);
     });
     (
         Channel::new(Transport::tcp(address).unwrap(), false),
@@ -482,6 +493,282 @@ fn discarded_legacy_out_rows_still_wait_for_the_real_command_tail() {
     assert_eq!(total_rows, None);
     assert_eq!(completion.affected_rows(), 5);
     assert_eq!(confirmed_rows(&mut query), 5);
+    assert!(query.is_finished());
+    server.join().unwrap();
+}
+
+#[test]
+fn stream_skip_from_wait_publishes_a_buffered_suffix_boundary() {
+    skip_buffered_rows_and_discard(1, &[4, 5]);
+}
+
+#[test]
+fn stream_skip_from_wait_publishes_the_exact_buffered_end_boundary() {
+    skip_buffered_rows_and_discard(3, &[]);
+}
+
+fn skip_buffered_rows_and_discard(count: usize, suffix_lengths: &[usize]) {
+    let (prefix_sent, wait_for_prefix) = mpsc::channel();
+    let (send_tail, wait_for_discard) = mpsc::channel();
+    let (mut channel, server) = serve(false, move |socket, sequence| {
+        let mut prefix = Vec::new();
+        let mut packets = header(false);
+        packets.extend([row(false, 3), row(false, 4), row(false, 5)]);
+        for packet in packets {
+            framing::write_message(&mut prefix, &packet, sequence, MAX_PACKET).unwrap();
+        }
+        socket.write_all(&prefix).unwrap();
+        prefix_sent.send(()).unwrap();
+        if wait_for_discard
+            .recv_timeout(Duration::from_secs(3))
+            .is_ok()
+        {
+            framing::write_message(socket, &row(false, 6), sequence, MAX_PACKET).unwrap();
+            framing::write_message(socket, &end(false, false), sequence, MAX_PACKET).unwrap();
+        }
+    });
+
+    let mut query = query(false, false, MAX_PACKET);
+    let mut budget = budget();
+    let mut controls = 0;
+    assert!(matches!(
+        next(&mut query, &mut channel, &mut budget, 10, &mut controls).unwrap(),
+        StreamEvent::Header(_)
+    ));
+    assert!(query.at_stream_boundary());
+    wait_for_prefix
+        .recv_timeout(Duration::from_secs(3))
+        .unwrap();
+    assert!(matches!(
+        query
+            .advance_stream(&mut channel, &mut budget, NonZeroUsize::new(10).unwrap())
+            .unwrap(),
+        Step::Control
+    ));
+    assert!(!query.at_stream_boundary());
+    assert!(matches!(
+        query
+            .advance_stream_skip(&mut channel, &mut budget, &mut 0)
+            .unwrap(),
+        Step::Ready(None)
+    ));
+    assert!(
+        !query.at_stream_boundary(),
+        "a zero skip preserves the control boundary"
+    );
+
+    let mut remaining = count;
+    match query
+        .advance_stream_skip(&mut channel, &mut budget, &mut remaining)
+        .unwrap()
+    {
+        Step::Ready(Some(StreamEvent::Rows(rows))) => {
+            assert!(!suffix_lengths.is_empty());
+            assert_eq!(rows.row_count, suffix_lengths.len());
+            for (index, &len) in suffix_lengths.iter().enumerate() {
+                let bytes = rows.row(index).unwrap()[0]
+                    .get(&rows.bytes)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(bytes, &b"xxxxxx"[..len]);
+            }
+        }
+        Step::Ready(None) => assert!(suffix_lengths.is_empty()),
+        _ => panic!("the skip must complete within the collector's pending batch"),
+    }
+    assert_eq!(remaining, 0);
+    assert!(query.at_stream_boundary());
+    query.discard_current_rows().unwrap();
+    send_tail.send(()).unwrap();
+
+    let StreamEvent::End {
+        tail,
+        total_rows,
+        completion,
+        ..
+    } = next(&mut query, &mut channel, &mut budget, 10, &mut controls).unwrap()
+    else {
+        panic!("discard must deliver the real End without another row batch");
+    };
+    assert!(tail.is_none());
+    assert_eq!(total_rows, Some(4));
+    assert_eq!(completion.warnings(), 3);
+    assert_eq!(
+        completion.status_flags(),
+        StatusFlags::SERVER_STATUS_AUTOCOMMIT
+    );
+    assert!(query.at_stream_boundary());
+    assert!(query.is_finished());
+    assert_eq!(confirmed_rows(&mut query), 4);
+    server.join().unwrap();
+}
+
+#[test]
+fn stream_skip_keeps_control_yields_and_the_actual_eof_or_ok() {
+    for legacy in [false, true] {
+        let mut packets = header(legacy);
+        packets.extend((0..600).map(|_| row(false, 1024)));
+        packets.push(end(legacy, false));
+        let (mut channel, server) = peer(false, packets);
+        let mut query = query(false, legacy, 4096);
+        let mut budget = budget();
+        assert!(matches!(
+            next(&mut query, &mut channel, &mut budget, 1, &mut 0).unwrap(),
+            StreamEvent::Header(_)
+        ));
+        let mut remaining = 1;
+        loop {
+            match query
+                .advance_stream_skip(&mut channel, &mut budget, &mut remaining)
+                .unwrap()
+            {
+                Step::Ready(None) => break,
+                Step::Control => assert!(!query.at_stream_boundary()),
+                _ => panic!("expected to skip one freshly read row"),
+            }
+        }
+        assert_eq!(remaining, 0);
+        assert!(query.at_stream_boundary());
+        remaining = 609;
+        let mut controls = 0;
+        loop {
+            match query
+                .advance_stream_skip(&mut channel, &mut budget, &mut remaining)
+                .unwrap()
+            {
+                Step::Ready(Some(StreamEvent::End {
+                    tail,
+                    total_rows,
+                    completion,
+                    ..
+                })) => {
+                    assert!(tail.is_none());
+                    assert_eq!(total_rows, Some(600));
+                    assert_eq!(completion.warnings(), 3);
+                    break;
+                }
+                Step::Control => {
+                    assert!(!query.at_stream_boundary());
+                    controls += 1;
+                }
+                _ => panic!("expected the true set terminator with ten rows left"),
+            }
+        }
+        assert!(controls >= 2);
+        assert_eq!(remaining, 10);
+        assert!(query.at_stream_boundary());
+        assert!(query.is_finished());
+        assert_eq!(confirmed_rows(&mut query), 600);
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn stream_skip_distinguishes_an_oversize_message_from_a_server_error() {
+    for oversized in [false, true] {
+        let mut packets = header(false);
+        packets.push(row(false, 7));
+        packets.push(if oversized {
+            row(false, 12 * 1024)
+        } else {
+            b"\xff\x7a\x04#42S02stream skip failed".to_vec()
+        });
+        let (mut channel, server) = peer(false, packets);
+        let mut query = query(false, false, 4096);
+        let mut budget = budget();
+        assert!(matches!(
+            next(&mut query, &mut channel, &mut budget, 1, &mut 0).unwrap(),
+            StreamEvent::Header(_)
+        ));
+        let mut remaining = 5;
+        let error = loop {
+            match query.advance_stream_skip(&mut channel, &mut budget, &mut remaining) {
+                Err(error) => break error,
+                Ok(Step::Control) => (),
+                _ => panic!("expected a terminal receive failure"),
+            }
+        };
+        assert_eq!(remaining, 4);
+        match error {
+            QueryError::Channel(ChannelError::Wire(WireError::Memory(MemoryError::Result {
+                required,
+                limit,
+            }))) if oversized => {
+                assert_eq!(limit, 4096);
+                assert!(required > limit);
+            }
+            QueryError::Result(ResultError::Server(error)) if !oversized => {
+                assert_eq!(error.error_code(), 1146);
+                assert_eq!(error.message_ref(), b"stream skip failed");
+            }
+            other => panic!("unexpected failure: {other:?}"),
+        }
+        assert_eq!(query.received_server_err(), !oversized);
+        assert!(!query.at_stream_boundary());
+        assert!(query.is_finished());
+        assert!(query.take_confirmation().is_none());
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn managed_stream_skip_consumes_only_the_requested_lookahead_rows() {
+    use sqlaero_core::session::query::Managed;
+
+    let mut packets = header(false);
+    packets.extend([row(true, 7), row(true, 8), row(true, 9), end(false, false)]);
+    let (mut channel, server) = peer(true, packets);
+    let mut query = query(true, false, 4096).with_managed_outputs(1).unwrap();
+    let mut budget = budget();
+    while !channel.connected().unwrap() {
+        channel.wait(Direction::Write, &mut budget).unwrap();
+    }
+    loop {
+        match query
+            .advance_managed_stream(&mut channel, &mut budget, NonZeroUsize::MIN)
+            .unwrap()
+        {
+            Step::Ready(Managed::Public(StreamEvent::Header(_))) => break,
+            Step::Control => (),
+            _ => panic!("expected a published business header"),
+        }
+    }
+    let mut remaining = 1;
+    assert!(matches!(
+        query
+            .advance_stream_skip(&mut channel, &mut budget, &mut remaining)
+            .unwrap(),
+        Step::Ready(None)
+    ));
+    assert_eq!(remaining, 0);
+    assert!(query.at_stream_boundary());
+    let Step::Ready(Managed::Public(StreamEvent::Rows(rows))) = query
+        .advance_managed_stream(&mut channel, &mut budget, NonZeroUsize::MIN)
+        .unwrap()
+    else {
+        panic!("second lookahead row remains available");
+    };
+    assert_eq!(
+        rows.row(0).unwrap()[0].get(&rows.bytes).unwrap().unwrap(),
+        &[b'x'; 8]
+    );
+    remaining = 2;
+    loop {
+        match query
+            .advance_stream_skip(&mut channel, &mut budget, &mut remaining)
+            .unwrap()
+        {
+            Step::Ready(Some(StreamEvent::End {
+                total_rows: Some(3),
+                tail: None,
+                ..
+            })) => break,
+            Step::Control => (),
+            _ => panic!("expected the real business terminator"),
+        }
+    }
+    assert_eq!(remaining, 1);
+    assert!(query.at_stream_boundary());
     assert!(query.is_finished());
     server.join().unwrap();
 }

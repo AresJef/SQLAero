@@ -1380,3 +1380,78 @@ fn a_multi_frame_logical_row_is_paused_only_after_its_complete_owned_message() {
         server.join().unwrap();
     }
 }
+
+#[test]
+fn stream_skip_takes_over_deferred_or_reported_pause_then_resumes_normal_fetch() {
+    for binary in [false, true] {
+        for reported in [false, true] {
+            let (mut channel, mut budget, server) = capacity_response(binary, None);
+            let mut query = Query::new(
+                request(binary),
+                CapabilityFlags::CLIENT_PROTOCOL_41 | CapabilityFlags::CLIENT_DEPRECATE_EOF,
+                8192,
+                8192,
+                20_000,
+            )
+            .unwrap()
+            .with_streaming()
+            .unwrap();
+            assert!(matches!(
+                next(&mut query, &mut channel, &mut budget).unwrap(),
+                StreamEvent::Header(_)
+            ));
+            let rows = loop {
+                match query
+                    .advance_stream(&mut channel, &mut budget, NonZeroUsize::MAX)
+                    .unwrap()
+                {
+                    Step::Ready(StreamEvent::Rows(rows)) => break rows,
+                    Step::Control => (),
+                    _ => panic!("expected an owned prefix followed by a deferred pause"),
+                }
+            };
+            assert!(rows.row_count > 0 && rows.row_count < 7);
+            if reported {
+                assert!(matches!(
+                    query.advance_stream(&mut channel, &mut budget, NonZeroUsize::MAX),
+                    Err(QueryError::Paused(_))
+                ));
+            }
+            let mut remaining = 7 - rows.row_count;
+            loop {
+                match query
+                    .advance_stream_skip(&mut channel, &mut budget, &mut remaining)
+                    .unwrap()
+                {
+                    Step::Ready(None) => break,
+                    Step::Control => (),
+                    _ => panic!("expected a completed skip before the last row"),
+                }
+            }
+            assert_eq!(remaining, 0);
+            assert!(!query.resource_paused());
+            let first = rows.row(0).unwrap()[0].get(&rows.bytes).unwrap().unwrap();
+            assert_eq!(first, &[1; 4096]);
+            drop(rows);
+            let StreamEvent::Rows(last) = next(&mut query, &mut channel, &mut budget).unwrap()
+            else {
+                panic!("normal fetch must resume at row eight");
+            };
+            assert_eq!(
+                last.row(0).unwrap()[0].get(&last.bytes).unwrap().unwrap(),
+                &[8; 4096]
+            );
+            assert!(matches!(
+                next(&mut query, &mut channel, &mut budget).unwrap(),
+                StreamEvent::End {
+                    total_rows: Some(8),
+                    tail: None,
+                    ..
+                }
+            ));
+            assert!(query.is_finished());
+            drop(channel);
+            server.join().unwrap();
+        }
+    }
+}

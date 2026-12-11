@@ -10,14 +10,40 @@ use crate::transport::channel::Step;
 use mysql_common::constants::StatusFlags;
 use num_bigint::BigUint;
 
-pub(crate) const TRACKED: &str = "autocommit,time_zone,sql_mode,character_set_client,character_set_connection,character_set_results,collation_connection,net_read_timeout,net_write_timeout,wait_timeout,innodb_lock_wait_timeout";
-const TIMEOUT_NAMES: [&str; 4] = [
+macro_rules! timeout_columns {
+    ($($name:literal),+ $(,)?) => {
+        pub(crate) const TIMEOUT_NAMES: [&str; 4] = [$($name),+];
+        pub(crate) const TRACKED: &str = concat!(
+            "autocommit,time_zone,sql_mode,character_set_client,character_set_connection,character_set_results,collation_connection",
+            $(",", $name,)+
+        );
+        const CONFIRM: &[u8] = concat!(
+            "SELECT @@SESSION.autocommit,@@SESSION.time_zone,@@SESSION.sql_mode,@@SESSION.character_set_client,@@SESSION.character_set_connection,@@SESSION.character_set_results,@@SESSION.collation_connection",
+            $(",@@SESSION.", $name,)+
+            ",@@SESSION.max_allowed_packet",
+        ).as_bytes();
+    };
+}
+timeout_columns!(
     "net_read_timeout",
     "net_write_timeout",
     "wait_timeout",
     "innodb_lock_wait_timeout",
-];
-const CONFIRM: &[u8] = b"SELECT @@SESSION.autocommit,@@SESSION.time_zone,@@SESSION.sql_mode,@@SESSION.character_set_client,@@SESSION.character_set_connection,@@SESSION.character_set_results,@@SESSION.collation_connection,@@SESSION.net_read_timeout,@@SESSION.net_write_timeout,@@SESSION.wait_timeout,@@SESSION.innodb_lock_wait_timeout,@@SESSION.max_allowed_packet";
+);
+
+const CONFIRM_TIMEOUT_FIRST: usize = 7;
+const CONFIRM_PACKET_COLUMN: usize = CONFIRM_TIMEOUT_FIRST + TIMEOUT_NAMES.len();
+
+pub(crate) fn read_timeouts<E>(
+    first: usize,
+    mut number: impl FnMut(usize) -> Result<u64, E>,
+) -> Result<[u64; TIMEOUT_NAMES.len()], E> {
+    let mut values = [0; TIMEOUT_NAMES.len()];
+    for (index, value) in values.iter_mut().enumerate() {
+        *value = number(first + index)?;
+    }
+    Ok(values)
+}
 
 /// Already validated session configuration. Server timeout integers are not
 /// narrowed to a platform-specific server range; MySQL decides their validity.
@@ -180,14 +206,7 @@ impl Initialize {
             match self.phase {
                 Phase::Probe => {
                     let rows = one_row(response, 2)?;
-                    self.maximum = number(&rows, 0)?
-                        .try_into()
-                        .map_err(|_| InitializeError::Confirmation("server packet limit"))?;
-                    if self.maximum == 0 {
-                        return Err(InitializeError::Confirmation(
-                            "positive server packet limit",
-                        ));
-                    }
+                    self.maximum = packet_limit(&rows, 0)?;
                     self.database = value(&rows, 1)?
                         .map(|bytes| std::str::from_utf8(bytes).map(str::to_owned))
                         .transpose()
@@ -207,7 +226,7 @@ impl Initialize {
                     self.prepare_query(CONFIRM)?;
                 }
                 Phase::Confirm => {
-                    let rows = one_row(response, 12)?;
+                    let rows = one_row(response, CONFIRM_PACKET_COLUMN + 1)?;
                     let client = text(&rows, 3)?;
                     let connection_charset = text(&rows, 4)?;
                     let results = text(&rows, 5)?;
@@ -242,15 +261,10 @@ impl Initialize {
                         time_zone: zone,
                         sql_mode: text(&rows, 2)?.to_owned(),
                         encoding,
-                        server_timeouts: [
-                            number(&rows, 7)?,
-                            number(&rows, 8)?,
-                            number(&rows, 9)?,
-                            number(&rows, 10)?,
-                        ],
-                        server_packet_limit: number(&rows, 11)?
-                            .try_into()
-                            .map_err(|_| InitializeError::Confirmation("server packet limit"))?,
+                        server_timeouts: read_timeouts(CONFIRM_TIMEOUT_FIRST, |index| {
+                            number(&rows, index)
+                        })?,
+                        server_packet_limit: packet_limit(&rows, CONFIRM_PACKET_COLUMN)?,
                     };
                     connection.budget.check().map_err(ConnectError::from)?;
                     self.phase = Phase::Finished;
@@ -335,10 +349,43 @@ fn settings(options: &Options, limit: usize) -> Result<Vec<u8>, WireError> {
             writer::append(&mut sql, b",", limit)?;
             writer::append(&mut sql, name.as_bytes(), limit)?;
             writer::append(&mut sql, b"=", limit)?;
-            writer::append(&mut sql, value.to_str_radix(10).as_bytes(), limit)?;
+            append_timeout(&mut sql, value, limit)?;
         }
     }
     Ok(sql)
+}
+
+fn append_timeout(sql: &mut Vec<u8>, value: &BigUint, limit: usize) -> Result<(), WireError> {
+    // A b-bit integer is at least 2^(b - 1). Round log2(10) upward
+    // to compute a conservative minimum without floating-point rounding.
+    let min_digits = u128::from(value.bits().saturating_sub(1)) * 1_000_000_000_000_000
+        / 3_321_928_094_887_363
+        + 1;
+    let prefix = sql.len().saturating_add(1); // COM_QUERY byte
+    if min_digits > limit.saturating_sub(prefix) as u128 {
+        return Err(WireError::Limit {
+            required: prefix.saturating_add(usize::try_from(min_digits).unwrap_or(usize::MAX)),
+            limit,
+        });
+    }
+    let digits = value.to_str_radix(10);
+    let required = prefix.saturating_add(digits.len());
+    if required > limit {
+        return Err(WireError::Limit { required, limit });
+    }
+    writer::append(sql, digits.as_bytes(), limit)
+}
+
+fn packet_limit(rows: &Buffered, column: usize) -> Result<usize, InitializeError> {
+    let limit = number(rows, column)?
+        .try_into()
+        .map_err(|_| InitializeError::Confirmation("server packet limit"))?;
+    if limit == 0 {
+        return Err(InitializeError::Confirmation(
+            "positive server packet limit",
+        ));
+    }
+    Ok(limit)
 }
 
 fn one_row(response: Response, columns: usize) -> Result<Buffered, InitializeError> {
@@ -366,4 +413,52 @@ fn number(rows: &Buffered, column: usize) -> Result<u64, InitializeError> {
     text(rows, column)?
         .parse()
         .map_err(|_| InitializeError::Confirmation("unsigned session number"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::{Pool, Scope};
+    use crate::result::text::Receiver;
+    use mysql_common::constants::{CapabilityFlags, ColumnType};
+    use mysql_common::packets::Column;
+    use mysql_common::proto::MySerialize;
+
+    #[test]
+    fn timeout_width_is_checked_before_decimal_conversion() {
+        let mut sql = b"x=".to_vec();
+        let huge = BigUint::from(1_u8) << 1_000_000_usize;
+        assert!(matches!(
+            append_timeout(&mut sql, &huge, 32),
+            Err(WireError::Limit { required, limit: 32 }) if required > 300_000
+        ));
+        assert_eq!(sql, b"x=");
+        append_timeout(&mut sql, &BigUint::from(9_u8), 4).unwrap();
+        assert_eq!(sql, b"x=9"); // The fourth byte is the command opcode.
+    }
+
+    #[test]
+    fn zero_packet_limit_is_rejected_from_a_real_confirmation_row() {
+        let mut column = Vec::new();
+        Column::new(ColumnType::MYSQL_TYPE_LONGLONG).serialize(&mut column);
+        for (text, expected) in [(b'0', None), (b'8', Some(8))] {
+            let scope = Scope::new(Pool::new(4096), 4096).unwrap();
+            let flags = CapabilityFlags::CLIENT_PROTOCOL_41 | CapabilityFlags::CLIENT_DEPRECATE_EOF;
+            let mut receiver = Receiver::new(flags, scope, false).unwrap();
+            for packet in [&[1][..], &column, &[1, text]] {
+                assert!(receiver.push(packet).unwrap().is_none());
+            }
+            let response = receiver.push(&[0xfe, 0, 0, 2, 0, 0, 0]).unwrap().unwrap();
+            let rows = one_row(response, 1).unwrap();
+            match expected {
+                Some(limit) => assert_eq!(packet_limit(&rows, 0).unwrap(), limit),
+                None => assert!(matches!(
+                    packet_limit(&rows, 0),
+                    Err(InitializeError::Confirmation(
+                        "positive server packet limit"
+                    ))
+                )),
+            }
+        }
+    }
 }

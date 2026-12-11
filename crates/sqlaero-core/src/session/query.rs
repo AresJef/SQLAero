@@ -275,6 +275,12 @@ impl ConfirmedPrefix {
     }
 }
 
+enum ReadMode<'a> {
+    Buffered,
+    Stream(NonZeroUsize),
+    Skip(&'a mut usize),
+}
+
 /// An owned complete request beginning with its actual MySQL command byte.
 pub struct Query {
     request: Vec<u8>,
@@ -292,6 +298,7 @@ pub struct Query {
     local_progress: Option<UploadProgress>,
     scope: Arc<Scope>,
     sent: bool,
+    discarded_unsent: bool,
     started: bool,
     next_set: bool,
     discard: bool,
@@ -300,6 +307,7 @@ pub struct Query {
     finished: bool,
     streaming: bool,
     stream_boundary: bool,
+    stream_in_rows: bool,
     managed: Option<ManagedStorage>,
 }
 
@@ -335,12 +343,19 @@ impl Query {
     pub fn progress(&self) -> RequestProgress {
         if self.sent {
             RequestProgress::AwaitingResponse
-        } else if self.sender.has_started() {
+        } else if !self.discarded_unsent && self.sender.has_started() {
             RequestProgress::Sending
         } else {
             RequestProgress::NotSent
         }
     }
+    /// The channel discarded a locally failed compressed request before any
+    /// downstream write attempt and can accept a new command.
+    #[must_use]
+    pub const fn discarded_unsent_command(&self) -> bool {
+        self.discarded_unsent
+    }
+
     /// A validated ERR is a complete failure response, not a lost response.
     #[must_use]
     pub fn received_server_err(&self) -> bool {
@@ -424,6 +439,7 @@ impl Query {
             local_progress: None,
             scope,
             sent: false,
+            discarded_unsent: false,
             started: false,
             next_set: false,
             discard,
@@ -432,6 +448,7 @@ impl Query {
             finished: false,
             streaming: false,
             stream_boundary: false,
+            stream_in_rows: false,
             managed: None,
         })
     }
@@ -524,10 +541,9 @@ impl Query {
             .and_then(|managed| managed.failed_completion.take())
     }
 
-    /// A Header/Rows/End was returned and no later logical message was started.
-    /// The host can reserve its accumulation slot here before calling advance:
-    /// a local reservation failure outside Query leaves this state and all
-    /// already delivered batches intact. Native receive failures are separate.
+    /// A Header, Rows, End, or completed skip was delivered. The host can
+    /// reserve its accumulation slot before advancing again. Query still owns
+    /// any unread message or framing already retained across a control yield.
     #[must_use]
     pub const fn at_stream_boundary(&self) -> bool {
         self.streaming && self.stream_boundary
@@ -582,12 +598,10 @@ impl Query {
             return Err(WireError::Malformed("query needs managed buffered delivery").into());
         }
         let result = self.advance_buffered_raw(channel, budget).and_then(|step| {
-            let Step::Ready(response) = step else {
-                return Ok(match step {
-                    Step::Control => Step::Control,
-                    Step::Wait(direction) => Step::Wait(direction),
-                    Step::Ready(_) => unreachable!(),
-                });
+            let response = match step {
+                Step::Ready(response) => response,
+                Step::Control => return Ok(Step::Control),
+                Step::Wait(direction) => return Ok(Step::Wait(direction)),
             };
             let metadata_status = match &response {
                 Response::Rows(rows) => rows.metadata_status,
@@ -596,7 +610,10 @@ impl Query {
             if !output_status(response.completion().status_flags(), metadata_status) {
                 return Ok(Step::Ready(Managed::Public(response)));
             }
-            let managed = self.managed.as_mut().expect("validated managed mode");
+            let managed = self
+                .managed
+                .as_mut()
+                .ok_or(WireError::Malformed("missing managed query state"))?;
             let (rows, completion) = match response {
                 Response::Rows(rows) => (Some(rows.rows), rows.completion),
                 Response::Command(completion) | Response::Counted { completion, .. } => {
@@ -637,10 +654,9 @@ impl Query {
             Err(QueryError::Paused(_)) => self.stream_boundary = false,
             Err(_) => {
                 self.finished = true;
-                self.managed
-                    .as_mut()
-                    .expect("validated managed mode")
-                    .clear_pending();
+                if let Some(managed) = self.managed.as_mut() {
+                    managed.clear_pending();
+                }
             }
             _ => self.stream_boundary = false,
         }
@@ -654,7 +670,10 @@ impl Query {
         row_limit: NonZeroUsize,
     ) -> Result<Step<Managed<StreamEvent>>, QueryError> {
         loop {
-            let managed = self.managed.as_mut().expect("validated managed mode");
+            let managed = self
+                .managed
+                .as_mut()
+                .ok_or(WireError::Malformed("missing managed query state"))?;
             if let Some(event) = managed.pop() {
                 return Ok(Step::Ready(Managed::Public(event)));
             }
@@ -668,7 +687,10 @@ impl Query {
                 Step::Control => return Ok(Step::Control),
                 Step::Wait(direction) => return Ok(Step::Wait(direction)),
             };
-            let managed = self.managed.as_mut().expect("validated managed mode");
+            let managed = self
+                .managed
+                .as_mut()
+                .ok_or(WireError::Malformed("missing managed query state"))?;
             match event {
                 StreamEvent::Header(header) => managed.header = Some(header),
                 StreamEvent::Rows(rows) if managed.business => {
@@ -767,6 +789,131 @@ impl Query {
         self.advance_stream_raw(channel, budget, row_limit)
     }
 
+    /// Skip up to `remaining` rows of the current published streaming set.
+    /// The caller first consumes its own delivered batches. This method
+    /// decrements `remaining` as rows are validated, including across Control
+    /// and Wait returns. Keep the same budget and command owner when resuming.
+    ///
+    /// Ready(None) means the target was reached. Ready(Some(End)) delivers
+    /// the actual terminator, with the remaining count still available to the
+    /// caller. Ready(Some(Rows)) hands back an already-buffered suffix when
+    /// the target fits inside an undelivered batch. Own that suffix as with
+    /// normal delivery. Freshly skipped rows never allocate batch storage.
+    ///
+    /// # Errors
+    /// Rejects calls before the header or after the set has ended. Framing,
+    /// single-message quota, metadata and server failures remain terminal.
+    pub fn advance_stream_skip(
+        &mut self,
+        channel: &mut Channel,
+        budget: &mut IoBudget,
+        remaining: &mut usize,
+    ) -> Result<Step<Option<StreamEvent>>, QueryError> {
+        let queued_end = self
+            .managed
+            .as_ref()
+            .is_some_and(|managed| managed.end.is_some());
+        if (!self.stream_in_rows && !queued_end)
+            || self
+                .managed
+                .as_ref()
+                .is_some_and(|managed| !managed.business || managed.header.is_some())
+        {
+            return Err(WireError::Malformed("skip requires a published streaming header").into());
+        }
+        if *remaining == 0 {
+            return Ok(Step::Ready(None));
+        }
+        let result = self.advance_stream_skip_inner(channel, budget, remaining);
+        self.stream_boundary = matches!(&result, Ok(Step::Ready(_)));
+        if result.is_err() {
+            self.fail_stream();
+            if let Some(managed) = self.managed.as_mut() {
+                managed.clear_pending();
+            }
+        }
+        result
+    }
+
+    fn advance_stream_skip_inner(
+        &mut self,
+        channel: &mut Channel,
+        budget: &mut IoBudget,
+        remaining: &mut usize,
+    ) -> Result<Step<Option<StreamEvent>>, QueryError> {
+        budget.check().map_err(ChannelError::from)?;
+        // The previously paused message is still pending. Waive only the
+        // old batch reservation failure, and validate the message normally.
+        self.deferred_pause = None;
+        self.resource_paused = false;
+        if let Some(managed) = self.managed.as_mut() {
+            while let Some(event) = managed.pop() {
+                match event {
+                    StreamEvent::Rows(rows) => {
+                        if let Some(suffix) = skip_batch(rows, remaining) {
+                            return Ok(Step::Ready(Some(StreamEvent::Rows(suffix))));
+                        }
+                        if *remaining == 0 {
+                            return Ok(Step::Ready(None));
+                        }
+                    }
+                    end @ StreamEvent::End { .. } => {
+                        return Ok(Step::Ready(Some(end)));
+                    }
+                    StreamEvent::Header(_) => {
+                        return Err(WireError::Malformed(
+                            "unexpected managed header while skipping",
+                        )
+                        .into());
+                    }
+                }
+            }
+        }
+        if let Some(rows) = self.collector.take_stream_rows()? {
+            let suffix = skip_batch(rows, remaining);
+            if *remaining == 0 {
+                return Ok(Step::Ready(suffix.map(StreamEvent::Rows)));
+            }
+        }
+        match self.advance_inner(channel, budget, ReadMode::Skip(remaining))? {
+            Step::Ready(Some(Delivery::Streaming(StreamEvent::End {
+                tail,
+                completion,
+                total_rows,
+                metadata_status,
+            }))) => {
+                if let Some(managed) = self.managed.as_mut() {
+                    managed.business = false;
+                    if output_status(completion.status_flags(), metadata_status) {
+                        return Err(managed.invalid(
+                            completion,
+                            metadata_status,
+                            WireError::Malformed("managed output has more than one row"),
+                        ));
+                    }
+                }
+                Ok(Step::Ready(Some(StreamEvent::End {
+                    tail,
+                    completion,
+                    total_rows,
+                    metadata_status,
+                })))
+            }
+            Step::Ready(None) => Ok(Step::Ready(None)),
+            Step::Ready(Some(_)) => Err(WireError::Malformed("wrong skip delivery").into()),
+            Step::Control => Ok(Step::Control),
+            Step::Wait(direction) => Ok(Step::Wait(direction)),
+        }
+    }
+
+    fn fail_stream(&mut self) {
+        self.finished = true;
+        self.stream_in_rows = false;
+        self.pending_message = None;
+        self.deferred_pause = None;
+        self.resource_paused = false;
+    }
+
     fn advance_stream_raw(
         &mut self,
         channel: &mut Channel,
@@ -775,12 +922,10 @@ impl Query {
     ) -> Result<Step<StreamEvent>, QueryError> {
         self.stream_boundary = false;
         let result = if self.streaming {
-            self.advance_inner(channel, budget, Some(row_limit))
+            self.advance_inner(channel, budget, ReadMode::Stream(row_limit))
                 .and_then(|step| match step {
-                    Step::Ready(Delivery::Streaming(event)) => Ok(Step::Ready(event)),
-                    Step::Ready(Delivery::Buffered(_)) => {
-                        Err(WireError::Malformed("wrong query delivery").into())
-                    }
+                    Step::Ready(Some(Delivery::Streaming(event))) => Ok(Step::Ready(event)),
+                    Step::Ready(_) => Err(WireError::Malformed("wrong query delivery").into()),
                     Step::Control => Ok(Step::Control),
                     Step::Wait(direction) => Ok(Step::Wait(direction)),
                 })
@@ -791,10 +936,7 @@ impl Query {
             .as_ref()
             .is_err_and(|error| !matches!(error, QueryError::Paused(_)))
         {
-            self.finished = true;
-            self.pending_message = None;
-            self.deferred_pause = None;
-            self.resource_paused = false;
+            self.fail_stream();
         }
         result
     }
@@ -826,12 +968,10 @@ impl Query {
         let result = if self.streaming {
             Err(WireError::Malformed("streaming query needs stream delivery").into())
         } else {
-            self.advance_inner(channel, budget, None)
+            self.advance_inner(channel, budget, ReadMode::Buffered)
                 .and_then(|step| match step {
-                    Step::Ready(Delivery::Buffered(response)) => Ok(Step::Ready(response)),
-                    Step::Ready(Delivery::Streaming(_)) => {
-                        Err(WireError::Malformed("wrong query delivery").into())
-                    }
+                    Step::Ready(Some(Delivery::Buffered(response))) => Ok(Step::Ready(response)),
+                    Step::Ready(_) => Err(WireError::Malformed("wrong query delivery").into()),
                     Step::Control => Ok(Step::Control),
                     Step::Wait(direction) => Ok(Step::Wait(direction)),
                 })
@@ -852,8 +992,8 @@ impl Query {
         &mut self,
         channel: &mut Channel,
         budget: &mut IoBudget,
-        row_limit: Option<NonZeroUsize>,
-    ) -> Result<Step<Delivery>, QueryError> {
+        mut mode: ReadMode<'_>,
+    ) -> Result<Step<Option<Delivery>>, QueryError> {
         if self.finished {
             return Err(WireError::Malformed("command exchange already ended").into());
         }
@@ -892,12 +1032,11 @@ impl Query {
         }
         loop {
             if !self.sent {
-                match channel.send_step(
-                    &mut self.sender,
-                    &self.request,
-                    budget,
-                    Some(&self.scope),
-                )? {
+                match channel
+                    .send_step(&mut self.sender, &self.request, budget, Some(&self.scope))
+                    .inspect_err(|_| {
+                        self.discarded_unsent = channel.discarded_unsent_command();
+                    })? {
                     Step::Ready(()) => self.sent = true,
                     Step::Wait(direction) => {
                         if channel.wait(direction, budget)? == WaitStatus::Control {
@@ -953,7 +1092,7 @@ impl Query {
                 }
                 self.local_progress = Some(upload.progress());
             }
-            if row_limit.is_some()
+            if matches!(mode, ReadMode::Stream(_))
                 && let Err(error) = self.collector.preflight_stream_row(&data)
             {
                 match error {
@@ -964,7 +1103,9 @@ impl Query {
                             // advance even if another owner releases capacity.
                             self.deferred_pause = Some(error);
                             self.stream_boundary = true;
-                            return Ok(Step::Ready(Delivery::Streaming(StreamEvent::Rows(rows))));
+                            return Ok(Step::Ready(Some(Delivery::Streaming(StreamEvent::Rows(
+                                rows,
+                            )))));
                         }
                         self.resource_paused = true;
                         return Err(QueryError::Paused(error));
@@ -973,14 +1114,21 @@ impl Query {
                 }
             }
             processed = processed.saturating_add(data.len());
-            let delivery = if let Some(limit) = row_limit {
-                self.collector
+            let delivery = match &mut mode {
+                ReadMode::Stream(limit) => self
+                    .collector
                     .push_stream(&data, limit.get())
-                    .map(|event| event.map(Delivery::Streaming))
-            } else {
-                self.collector
+                    .map(|event| event.map(Delivery::Streaming)),
+                ReadMode::Buffered => self
+                    .collector
                     .push(&data)
-                    .map(|response| response.map(Delivery::Buffered))
+                    .map(|response| response.map(Delivery::Buffered)),
+                ReadMode::Skip(remaining) => {
+                    self.collector.push_stream_skip(&data).map(|skipped| {
+                        **remaining -= skipped.rows;
+                        skipped.end.map(Delivery::Streaming)
+                    })
+                }
             };
             // A parsed final OK/ERR is not trusted until its compression frame
             // has ended. This check also precedes exposing terminal facts on a
@@ -1001,7 +1149,9 @@ impl Query {
                             text::has_more(response) || self.collector.legacy_out_has_tail();
                         self.finished = !self.next_set;
                     }
+                    Delivery::Streaming(StreamEvent::Header(_)) => self.stream_in_rows = true,
                     Delivery::Streaming(StreamEvent::End { completion, .. }) => {
+                        self.stream_in_rows = false;
                         self.next_set = self.collector.legacy_out_has_tail()
                             || completion.status_flags().contains(
                                 mysql_common::constants::StatusFlags::SERVER_MORE_RESULTS_EXISTS,
@@ -1010,18 +1160,37 @@ impl Query {
                     }
                     Delivery::Streaming(_) => (),
                 }
-                self.stream_boundary = self.streaming;
-                return Ok(Step::Ready(delivery));
+                self.stream_boundary = matches!(mode, ReadMode::Stream(_));
+                return Ok(Step::Ready(Some(delivery)));
+            }
+            if matches!(&mode, ReadMode::Skip(remaining) if **remaining == 0) {
+                return Ok(Step::Ready(None));
             }
             if processed >= 256 * 1024 {
                 if let Some(rows) = self.collector.take_stream_rows()? {
                     self.stream_boundary = true;
-                    return Ok(Step::Ready(Delivery::Streaming(StreamEvent::Rows(rows))));
+                    return Ok(Step::Ready(Some(Delivery::Streaming(StreamEvent::Rows(
+                        rows,
+                    )))));
                 }
                 return Ok(Step::Control);
             }
         }
     }
+}
+
+fn skip_batch(mut rows: RowBatch, remaining: &mut usize) -> Option<RowBatch> {
+    let skipped = rows.row_count.min(*remaining);
+    *remaining -= skipped;
+    if skipped == rows.row_count {
+        return None;
+    }
+    // The remaining cell offsets still refer to the same owned bytes.
+    let first = skipped * rows.columns.len();
+    rows.fields.as_mut_slice().copy_within(first.., 0);
+    rows.fields.truncate(rows.fields.len() - first);
+    rows.row_count -= skipped;
+    Some(rows)
 }
 
 #[cfg(test)]
@@ -1035,6 +1204,68 @@ mod tests {
         fn drop(&mut self) {
             fs::remove_file(&self.0).unwrap();
         }
+    }
+
+    #[test]
+    fn stream_skip_hands_back_an_undelivered_batch_suffix_in_order() {
+        use crate::transport::socket::Transport;
+        use mysql_common::constants::ColumnType;
+        use mysql_common::packets::Column;
+        use mysql_common::proto::MySerialize;
+        use std::net::TcpListener;
+
+        let flags = CapabilityFlags::CLIENT_PROTOCOL_41 | CapabilityFlags::CLIENT_DEPRECATE_EOF;
+        let mut query = Query::new(vec![3], flags, 4096, 4096, 4096)
+            .unwrap()
+            .with_streaming()
+            .unwrap();
+        let mut column = Vec::new();
+        Column::new(ColumnType::MYSQL_TYPE_VAR_STRING).serialize(&mut column);
+        assert!(query.collector.push_stream(&[1], 8).unwrap().is_none());
+        assert!(matches!(
+            query.collector.push_stream(&column, 8).unwrap(),
+            Some(StreamEvent::Header(_))
+        ));
+        query.stream_in_rows = true;
+        // The normal receive driver has accumulated rows but has yet to
+        // deliver the batch (for example, a control yield while reading).
+        for value in [b'a', b'b', b'c'] {
+            query.collector.preflight_stream_row(&[1, value]).unwrap();
+            assert!(
+                query
+                    .collector
+                    .push_stream(&[1, value], 8)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut channel = Channel::new(
+            Transport::tcp(listener.local_addr().unwrap()).unwrap(),
+            false,
+        );
+        let mut budget = IoBudget::new(
+            crate::transport::deadline::TimeoutKind::Operation,
+            None,
+            None,
+            None,
+        );
+        let mut remaining = 1;
+        let Step::Ready(Some(StreamEvent::Rows(rows))) = query
+            .advance_stream_skip(&mut channel, &mut budget, &mut remaining)
+            .unwrap()
+        else {
+            panic!("the already buffered suffix must be returned without wire access");
+        };
+        assert_eq!(remaining, 0);
+        assert_eq!(rows.row_count, 2);
+        for (index, value) in [b'b', b'c'].into_iter().enumerate() {
+            assert_eq!(
+                rows.row(index).unwrap()[0].get(&rows.bytes).unwrap(),
+                Some(&[value][..])
+            );
+        }
+        assert!(query.collector.take_stream_rows().unwrap().is_none());
     }
 
     #[test]

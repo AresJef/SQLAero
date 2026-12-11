@@ -1,6 +1,6 @@
 //! Confirmed session facts updated only at complete protocol boundaries.
 
-use super::initialize::Confirmed;
+use super::initialize::{Confirmed, TIMEOUT_NAMES, read_timeouts};
 use crate::charset::{self, codec::Codec, output::OutputCodec};
 use crate::protocol::framing::WireError;
 use mysql_common::constants::{SessionStateType, StatusFlags};
@@ -164,15 +164,15 @@ impl Facts {
                     });
             }
             b"collation_connection" => self.connection_collation = Some(text()?),
-            b"net_read_timeout"
-            | b"net_write_timeout"
-            | b"wait_timeout"
-            | b"innodb_lock_wait_timeout" => {
-                let index = match name {
-                    b"net_read_timeout" => 0,
-                    b"net_write_timeout" => 1,
-                    b"wait_timeout" => 2,
-                    _ => 3,
+            // The protocol status is the authoritative autocommit fact. A
+            // textual variable value cannot override its actual status bits.
+            b"autocommit" => (),
+            name => {
+                let Some(index) = TIMEOUT_NAMES
+                    .iter()
+                    .position(|timeout| timeout.as_bytes() == name)
+                else {
+                    return Ok(());
                 };
                 let number = std::str::from_utf8(value)
                     .ok()
@@ -183,15 +183,11 @@ impl Facts {
                     .ok_or(WireError::Malformed("invalid tracked server timeout"))?;
                 self.server_timeouts[index] = Some(number);
             }
-            // The protocol status is the authoritative autocommit fact. A
-            // textual variable value cannot override its actual status bits.
-            b"autocommit" => (),
-            _ => (),
         }
         Ok(())
     }
     /// Borrow the precise supported sending codec. Configuration aliases must
-    /// not reinterpret an actual unsupported server charset such as utf8mb3.
+    /// preserve the actual server charset identity.
     #[must_use]
     pub fn client_codec(&self) -> Option<Codec> {
         let name = self.client_charset.as_deref()?;
@@ -208,11 +204,7 @@ impl Facts {
             // diagnostics retain their system text encoding; this does not
             // change a binary data field's independent bytes output policy.
             Some(name) if name == "binary" => Some(OutputCodec::Utf8mb3),
-            Some(name) => charset::by_charset_name(name).and_then(|charset| {
-                Some(OutputCodec::for_collation(
-                    charset::by_collation_name(charset.default_collation)?.id,
-                ))
-            }),
+            Some(name) => charset::by_charset_name(name).map(OutputCodec::for_charset),
         }
     }
     /// Exact UTC policy for automatic aware-datetime conversion. SYSTEM and
@@ -302,7 +294,9 @@ impl Facts {
         rows: &crate::result::text::Buffered,
     ) -> Result<bool, WireError> {
         use crate::result::decode::{Integer, integer};
-        if rows.row_count != 1 || rows.columns.len() != 13 {
+        const TIMEOUT_FIRST: usize = 6;
+        const TRACKED_COLUMN: usize = TIMEOUT_FIRST + TIMEOUT_NAMES.len();
+        if rows.row_count != 1 || rows.columns.len() != TRACKED_COLUMN + 3 {
             return Err(WireError::Malformed(
                 "user initialization confirmation must contain one row of thirteen fields",
             ));
@@ -324,10 +318,10 @@ impl Facts {
                 _ => Err(WireError::Malformed("signed initialization number")),
             }
         };
-        let timeouts = [number(6)?, number(7)?, number(8)?, number(9)?];
-        let tracked = confirmation_ascii(rows, 10)?
+        let timeouts = read_timeouts(TIMEOUT_FIRST, number)?;
+        let tracked = confirmation_ascii(rows, TRACKED_COLUMN)?
             .ok_or(WireError::Malformed("NULL session tracking configuration"))?;
-        let schema = number(11)?;
+        let schema = number(TRACKED_COLUMN + 1)?;
         let tracking_ready = schema == 1
             && (tracked.trim() == "*"
                 || super::initialize::TRACKED
@@ -338,7 +332,7 @@ impl Facts {
                             .split(',')
                             .any(|name| name.trim().eq_ignore_ascii_case(required))
                     }));
-        let database = raw(12)?
+        let database = raw(TRACKED_COLUMN + 2)?
             .map(|bytes| -> Result<Vec<u8>, WireError> {
                 std::str::from_utf8(bytes)
                     .map_err(|_| WireError::Malformed("invalid UTF-8 database confirmation"))?;
