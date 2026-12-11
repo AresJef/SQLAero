@@ -5,8 +5,8 @@
 //! unchecked-length library call. Each imported buffer shares the moved root
 //! release owner; no Python rows, callbacks or normalized value tree are built.
 
-use super::invalid;
 use super::schema::{Field, View as TypeView};
+use super::{dictionary::KeyReader, invalid};
 use crate::control::Checkpoint;
 use crate::errors;
 use arrow_array::ffi::FFI_ArrowArray;
@@ -76,6 +76,10 @@ fn mul(py: Python<'_>, a: usize, b: usize) -> PyResult<usize> {
         .ok_or_else(|| invalid(py, "Arrow C buffer span exceeds the address range"))
 }
 
+fn buffer_span_fits(address: usize, length: usize) -> bool {
+    length <= isize::MAX as usize && address.checked_add(length).is_some()
+}
+
 impl Read<'_> {
     fn pointer(&self, py: Python<'_>, node: Header, index: usize) -> PyResult<*const u8> {
         if index >= size(py, node.n_buffers)? || node.buffers.is_null() {
@@ -106,8 +110,10 @@ impl Read<'_> {
         let Some(source) = NonNull::new(source.cast_mut()) else {
             return Err(invalid(py, "Arrow C array has a null nonempty buffer"));
         };
-        add(py, source.as_ptr() as usize, length)?;
-        if (source.as_ptr() as usize).is_multiple_of(alignment) {
+        if !buffer_span_fits(source.addr().get(), length) {
+            return Err(invalid(py, "Arrow C buffer span exceeds the address range"));
+        }
+        if source.addr().get().is_multiple_of(alignment) {
             // SAFETY: the qualified source guarantees this buffer's span and
             // stable storage. Cloning the moved root keeps every child buffer
             // and its exact producer release alive through the native owner.
@@ -297,12 +303,26 @@ impl Read<'_> {
                 // constructor promises that unvisited keys are in range.
                 Ok(ArrayRef::Dictionary(Arc::new(Dictionary {
                     dtype: dtype.kind.clone(),
-                    keys,
+                    keys: KeyReader::prepare(py, keys.as_ref())?,
+                    len: keys.len(),
+                    nulls: keys.nulls().cloned(),
                     values,
                 })))
             }
-            TypeView::Scalar(_) if children != 0 => {
+            TypeView::Timestamp(..) | TypeView::Scalar(_) if children != 0 => {
                 Err(invalid(py, "Arrow scalar C array has unexpected children"))
+            }
+            TypeView::Timestamp(unit, _) => {
+                let physical = DataType::Timestamp(*unit, None);
+                let ArrayRef::Leaf(values) =
+                    self.leaf(py, node, &physical, (offset, len), nulls)?
+                else {
+                    return Err(invalid(py, "Arrow timestamp physical storage differs"));
+                };
+                Ok(ArrayRef::Timestamp {
+                    dtype: dtype.kind.clone(),
+                    values,
+                })
             }
             TypeView::Scalar(value) => self.leaf(py, node, value, (offset, len), nulls),
         }
@@ -507,5 +527,18 @@ impl Read<'_> {
             errors::builtin_format::<pyo3::exceptions::PyTypeError>(py, format_args!("{error}"))
         })?;
         Ok(ArrayRef::Leaf(make_array(data)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::buffer_span_fits;
+
+    #[test]
+    fn buffer_span_checks_length_and_address_independently() {
+        let high_address = isize::MAX as usize + 1;
+        assert!(buffer_span_fits(high_address, 4096));
+        assert!(!buffer_span_fits(1, high_address));
+        assert!(!buffer_span_fits(usize::MAX - 7, 8));
     }
 }

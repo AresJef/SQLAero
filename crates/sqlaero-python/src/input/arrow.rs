@@ -1,14 +1,12 @@
 //! Canonical CPU Arrow sources, imported through the public C Data interface.
 
-use crate::control::Checkpoint;
+use crate::control::{self, Checkpoint};
 use std::ffi::{c_char, c_int, c_void};
 use std::ptr;
+use std::sync::OnceLock;
 
 use super::cell::{NativeError, ProviderSink, Schema};
 use arrow_array::ffi::FFI_ArrowArray;
-use arrow_array::types::{
-    Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
-};
 use arrow_array::{
     Array, BooleanArray, Date32Array, Date64Array, Decimal32Array, Decimal64Array, Decimal128Array,
     Decimal256Array, DurationMicrosecondArray, DurationMillisecondArray, DurationNanosecondArray,
@@ -22,7 +20,7 @@ use arrow_data::{ByteView, validate_binary_view};
 use arrow_schema::{DataType, TimeUnit as ArrowTimeUnit, ffi::FFI_ArrowSchema};
 use pyo3::exceptions::{PyBufferError, PyTypeError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyString, PyTuple, PyType};
+use pyo3::types::{PyDict, PyList, PyModule, PyString, PyTuple, PyType};
 use sqlaero_transcode::decimal::Coefficient;
 use sqlaero_transcode::structure::DictionaryId;
 use sqlaero_transcode::value::ScalarRef;
@@ -34,6 +32,7 @@ use sqlaero_transcode::temporal::{TimeKind, TimeUnit};
 mod dictionary;
 pub(super) mod names;
 mod native;
+use dictionary::dictionary_label;
 pub(super) use native::ArrayRef;
 use native::Record as StructArray;
 mod offset;
@@ -426,37 +425,105 @@ fn current_python_error(py: Python<'_>) -> PyResult<()> {
     }
 }
 
-fn loaded_module<'py>(py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
-    // SAFETY: CPython owns sys.modules and returns a borrowed, live dictionary;
-    // the Bound acquires its own reference while this thread is attached.
-    let modules = unsafe { Bound::from_borrowed_ptr(py, pyo3::ffi::PyImport_GetModuleDict()) }
-        .cast_into::<PyDict>()?;
-    let key = PyString::from_bytes(py, b"pyarrow")?;
-    let Some(module) = modules.get_item(key)? else {
-        return Ok(None);
-    };
-    if module.is_none() {
-        return Ok(None);
-    }
-    Ok(Some(module))
+fn modules(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
+    // SAFETY: CPython owns this interpreter's sys.modules; Bound takes an
+    // owning reference while this thread is attached.
+    unsafe { Bound::from_borrowed_ptr(py, pyo3::ffi::PyImport_GetModuleDict()) }
+        .cast_into::<PyDict>()
+        .map_err(Into::into)
 }
 
-/// Use the actual type hierarchy and canonical provider identity in both the
-/// direct Array input and the NumPy-allocation-owner bridge.
-fn canonical_array(value: &Bound<'_, PyAny>, module: &Bound<'_, PyAny>) -> PyResult<bool> {
-    let array_type = errors::attribute(module, c"Array")?.cast_into::<PyType>()?;
-    if !super::actual_instance(value, &array_type) {
-        return Ok(false);
+fn loaded_module<'py>(modules: &Bound<'py, PyDict>) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let key = PyString::from_bytes(modules.py(), b"pyarrow")?;
+    Ok(modules.get_item(key)?.filter(|module| !module.is_none()))
+}
+
+/// Own the entry classes in the extension module of the active interpreter.
+#[pyclass(frozen, module = "sqlaero._sqlaero")]
+struct ArrowCache(OnceLock<ArrowTypes>);
+
+struct ArrowTypes {
+    module: Py<PyAny>,
+    library: Py<PyAny>,
+    array: Py<PyType>,
+    chunked: Py<PyType>,
+    batch: Py<PyType>,
+    table: Py<PyType>,
+}
+
+impl ArrowTypes {
+    fn new(module: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let class = |name| -> PyResult<Py<PyType>> {
+            Ok(errors::attribute(module, name)?
+                .cast_into::<PyType>()?
+                .unbind())
+        };
+        Ok(Self {
+            module: module.clone().unbind(),
+            library: errors::attribute(module, c"lib")?.unbind(),
+            array: class(c"Array")?,
+            chunked: class(c"ChunkedArray")?,
+            batch: class(c"RecordBatch")?,
+            table: class(c"Table")?,
+        })
     }
-    let dtype = value.get_type();
-    let name = dtype.name()?;
-    let library = errors::attribute(module, c"lib")?;
-    let Some(canonical) = library.getattr_opt(&name)? else {
-        return Ok(false);
+
+    fn canonical_array(&self, value: &Bound<'_, PyAny>) -> PyResult<bool> {
+        let py = value.py();
+        if !super::actual_instance(value, self.array.bind(py)) {
+            return Ok(false);
+        }
+        let dtype = value.get_type();
+        let name = dtype.name()?;
+        Ok(self
+            .library
+            .bind(py)
+            .getattr_opt(&name)?
+            .is_some_and(|canonical| dtype.is(&canonical)))
+    }
+
+    fn canonical_vector(&self, value: &Bound<'_, PyAny>) -> PyResult<bool> {
+        Ok(value.get_type().is(self.chunked.bind(value.py())) || self.canonical_array(value)?)
+    }
+}
+
+fn with_types<T>(
+    py: Python<'_>,
+    budget: &dyn Checkpoint,
+    read: impl FnOnce(&ArrowTypes) -> PyResult<Option<T>>,
+) -> PyResult<Option<T>> {
+    let modules = modules(py)?;
+    let Some(module) = loaded_module(&modules)? else {
+        return Ok(None);
     };
-    if !dtype.is(&canonical) {
-        return Ok(false);
+    let build = || control::callback(py, Some(budget), || ArrowTypes::new(&module));
+    let key = PyString::from_bytes(py, b"_arrow_types")?;
+    let name = PyString::from_bytes(py, b"sqlaero._sqlaero")?;
+    let Some(owner) = modules.get_item(&name)? else {
+        return read(&build()?);
+    };
+    let dict = owner.cast::<PyModule>()?.dict();
+    let cache = if let Some(cache) = dict.get_item(&key)? {
+        cache
+    } else {
+        // A concurrent first probe may already have installed the owner.
+        let candidate = Py::new(py, ArrowCache(OnceLock::new()))?;
+        dict.call_method1(c"setdefault", (&key, candidate))?
+    };
+    let cache = cache.cast::<ArrowCache>()?.get();
+    if cache.0.get().is_none() {
+        // No Python calls or losing-candidate drops under the publish lock.
+        let candidate = build()?;
+        let _ = cache.0.set(candidate);
     }
+    match cache.0.get() {
+        Some(types) if types.module.bind(py).is(&module) => read(types),
+        // A replacement provider must never inherit the first module's types.
+        _ => read(&build()?),
+    }
+}
+
+fn is_cpu(value: &Bound<'_, PyAny>) -> PyResult<bool> {
     errors::attribute(value, c"is_cpu")?.extract()
 }
 
@@ -472,49 +539,49 @@ pub(crate) fn allocation_buffer<'py>(
 ) -> PyResult<Option<Bound<'py, PyAny>>> {
     let py = owner.py();
     crate::control::check(py, budget)?;
-    let Some(module) = loaded_module(py)? else {
-        return Ok(None);
-    };
-    if !canonical_array(owner, &module)? {
-        return Ok(None);
-    }
-    let buffer_type = errors::attribute(&module, c"Buffer")?.cast_into::<PyType>()?;
-    let buffers = owner.call_method0(c"buffers")?.cast_into::<PyList>()?;
-    crate::control::check(py, budget)?;
-    for index in 0..buffers.len() {
-        crate::control::check(py, budget)?;
-        let buffer = buffers.get_item(index)?;
-        if buffer.is_none() {
-            continue;
-        }
-        if !super::actual_instance(&buffer, &buffer_type) {
-            return Err(invalid(py, "Arrow buffers() returned a non-Buffer object"));
-        }
-        if !errors::attribute(&buffer, c"is_cpu")?.extract::<bool>()? {
+    with_types(py, budget, |types| {
+        if !types.canonical_array(owner)? || !is_cpu(owner)? {
             return Ok(None);
         }
-        let start: usize = errors::attribute(&buffer, c"address")?.extract()?;
-        let length: usize = errors::attribute(&buffer, c"size")?.extract()?;
-        if length == 0 {
-            continue;
+        let buffer_type =
+            errors::attribute(types.module.bind(py), c"Buffer")?.cast_into::<PyType>()?;
+        let buffers = owner.call_method0(c"buffers")?.cast_into::<PyList>()?;
+        crate::control::check(py, budget)?;
+        for index in 0..buffers.len() {
+            crate::control::check(py, budget)?;
+            let buffer = buffers.get_item(index)?;
+            if buffer.is_none() {
+                continue;
+            }
+            if !super::actual_instance(&buffer, &buffer_type) {
+                return Err(invalid(py, "Arrow buffers() returned a non-Buffer object"));
+            }
+            if !errors::attribute(&buffer, c"is_cpu")?.extract::<bool>()? {
+                return Ok(None);
+            }
+            let start: usize = errors::attribute(&buffer, c"address")?.extract()?;
+            let length: usize = errors::attribute(&buffer, c"size")?.extract()?;
+            if length == 0 {
+                continue;
+            }
+            let end = start.checked_add(length).ok_or_else(|| {
+                errors::builtin_message::<PyBufferError>(
+                    py,
+                    "Arrow Buffer address range overflows usize",
+                )
+            })?;
+            if start == 0 {
+                return Err(errors::builtin_message::<PyBufferError>(
+                    py,
+                    "nonempty Arrow Buffer has a null address",
+                ));
+            }
+            if start <= address && address < end {
+                return Ok(Some(buffer));
+            }
         }
-        let end = start.checked_add(length).ok_or_else(|| {
-            errors::builtin_message::<PyBufferError>(
-                py,
-                "Arrow Buffer address range overflows usize",
-            )
-        })?;
-        if start == 0 {
-            return Err(errors::builtin_message::<PyBufferError>(
-                py,
-                "nonempty Arrow Buffer has a null address",
-            ));
-        }
-        if start <= address && address < end {
-            return Ok(Some(buffer));
-        }
-    }
-    Ok(None)
+        Ok(None)
+    })
 }
 
 /// Recognize only canonical PyArrow CPU classes already loaded by the caller.
@@ -525,34 +592,60 @@ pub(crate) fn prepare<'py>(
 ) -> PyResult<Option<Prepared<'py>>> {
     let py = value.py();
     crate::control::check(py, budget)?;
-    let Some(module) = loaded_module(py)? else {
-        return Ok(None);
-    };
-    let dtype = value.get_type();
-    let shape = if canonical_array(value, &module)?
-        || dtype.is(&errors::attribute(&module, c"ChunkedArray")?)
-    {
-        Shape::Vector {
-            length: value.len()?,
+    with_types(py, budget, |types| {
+        let dtype = value.get_type();
+        let vector = types.canonical_vector(value)?;
+        let table = dtype.is(types.batch.bind(py)) || dtype.is(types.table.bind(py));
+        if !(vector || table) || !is_cpu(value)? {
+            return Ok(None);
         }
-    } else if dtype.is(&errors::attribute(&module, c"RecordBatch")?)
-        || dtype.is(&errors::attribute(&module, c"Table")?)
-    {
-        Shape::Table {
-            rows: errors::attribute(value, c"num_rows")?.extract()?,
-            columns: errors::attribute(value, c"num_columns")?.extract()?,
-        }
-    } else {
-        return Ok(None);
-    };
+        let shape = if vector {
+            Shape::Vector {
+                length: value.len()?,
+            }
+        } else {
+            Shape::Table {
+                rows: errors::attribute(value, c"num_rows")?.extract()?,
+                columns: errors::attribute(value, c"num_columns")?.extract()?,
+            }
+        };
+        prepare_exported(
+            value,
+            value,
+            shape,
+            names::Source::arrow(value, shape),
+            budget,
+        )
+        .map(Some)
+    })
+}
+
+/// Pandas' extension protocol may return either of the canonical CPU vector
+/// containers. Qualify the actual result before any C export can run.
+pub(super) fn prepare_pandas_export<'py>(
+    owner: &Bound<'py, PyAny>,
+    exported: &Bound<'py, PyAny>,
+    length: usize,
+    budget: &dyn Checkpoint,
+) -> PyResult<Prepared<'py>> {
+    let py = owner.py();
+    let canonical = with_types(py, budget, |types| {
+        Ok(Some(types.canonical_vector(exported)? && is_cpu(exported)?))
+    })?;
+    if canonical != Some(true) {
+        return Err(invalid(
+            py,
+            "Pandas Arrow export must return a canonical CPU Arrow Array or ChunkedArray",
+        ));
+    }
+    let shape = Shape::Vector { length };
     prepare_exported(
-        value,
-        value,
+        owner,
+        exported,
         shape,
-        names::Source::arrow(value, shape),
+        names::Source::arrow(exported, shape),
         budget,
     )
-    .map(Some)
 }
 
 /// Import a public CPU export whose canonical outer type was already checked.
@@ -742,7 +835,6 @@ fn validate_field(
             | DataType::BinaryView
             | DataType::Date32
             | DataType::Date64
-            | DataType::Timestamp(_, _)
             | DataType::Duration(_)
             | DataType::Decimal32(_, _)
             | DataType::Decimal64(_, _)
@@ -753,6 +845,7 @@ fn validate_field(
             DataType::FixedSizeBinary(width) if *width >= 0 => Ok(()),
             _ => Err(invalid(py, "unsupported Arrow logical input dtype")),
         },
+        TypeView::Timestamp(..) => Ok(()),
         TypeView::List(child) | TypeView::LargeList(child) => {
             validate_field(py, child, depth + 1, budget)
         }
@@ -1256,7 +1349,7 @@ pub(crate) fn declared_schema(
     budget: &dyn Checkpoint,
 ) -> PyResult<Option<Schema>> {
     let py = dtype.py();
-    let module = loaded_module(py)?
+    let module = loaded_module(&modules(py)?)?
         .ok_or_else(|| invalid(py, "declared Arrow dtype has no loaded provider"))?;
     let base =
         crate::control::callback(py, Some(budget), || errors::attribute(&module, c"DataType"))?
@@ -1325,6 +1418,45 @@ fn consume_scalar<'py>(
                 .value(index)
         };
     }
+    if let ArrayRef::Timestamp { dtype, .. } = array {
+        let TypeView::Timestamp(unit, zone) = dtype.view() else {
+            return Err(invalid(py, "Arrow timestamp logical schema differs"));
+        };
+        let value = match unit {
+            ArrowTimeUnit::Second => native!(TimestampSecondArray),
+            ArrowTimeUnit::Millisecond => native!(TimestampMillisecondArray),
+            ArrowTimeUnit::Microsecond => native!(TimestampMicrosecondArray),
+            ArrowTimeUnit::Nanosecond => native!(TimestampNanosecondArray),
+        };
+        let fact = if let Some(zone) = zone {
+            ScalarRef::UtcTicks {
+                value,
+                unit: time_unit(unit),
+                multiplier: 1,
+                offset_micros: if target.needs_local_offsets() {
+                    if offsets.is_none() {
+                        *offsets = Some(crate::py_util::boxed(py, offset::Offsets::default())?);
+                    }
+                    Some(
+                        offsets
+                            .as_mut()
+                            .ok_or_else(|| invalid(py, "Arrow timezone source was not prepared"))?
+                            .read(py, dtype, zone, value, unit, budget)?,
+                    )
+                } else {
+                    None
+                },
+            }
+        } else {
+            ScalarRef::Ticks {
+                value,
+                unit: time_unit(unit),
+                multiplier: 1,
+                kind: TimeKind::DateTime,
+            }
+        };
+        return target.scalar(py, fact);
+    }
     match array
         .data_type()
         .scalar()
@@ -1359,44 +1491,6 @@ fn consume_scalar<'py>(
                 ));
             }
             target.scalar(py, ScalarRef::DateDays(value / 86_400_000))
-        }
-        DataType::Timestamp(unit, zone) => {
-            let value = match unit {
-                ArrowTimeUnit::Second => native!(TimestampSecondArray),
-                ArrowTimeUnit::Millisecond => native!(TimestampMillisecondArray),
-                ArrowTimeUnit::Microsecond => native!(TimestampMicrosecondArray),
-                ArrowTimeUnit::Nanosecond => native!(TimestampNanosecondArray),
-            };
-            let fact = if let Some(zone) = zone {
-                ScalarRef::UtcTicks {
-                    value,
-                    unit: time_unit(unit),
-                    multiplier: 1,
-                    offset_micros: if target.needs_local_offsets() {
-                        if offsets.is_none() {
-                            *offsets = Some(crate::py_util::boxed(py, offset::Offsets::default())?);
-                        }
-                        Some(
-                            offsets
-                                .as_mut()
-                                .ok_or_else(|| {
-                                    invalid(py, "Arrow timezone source was not prepared")
-                                })?
-                                .read(py, zone, value, unit, budget)?,
-                        )
-                    } else {
-                        None
-                    },
-                }
-            } else {
-                ScalarRef::Ticks {
-                    value,
-                    unit: time_unit(unit),
-                    multiplier: 1,
-                    kind: TimeKind::DateTime,
-                }
-            };
-            target.scalar(py, fact)
         }
         DataType::Duration(unit) => {
             let value = match unit {
@@ -1590,9 +1684,10 @@ fn consume_bytes(
         (length, short)
     };
     if let Some(result) = short {
-        return result
+        result
             .map_err(|error| utf8_error(py, error, 0))?
-            .map_err(|error| finish_byte_error(py, target, array, index, 0, error, budget));
+            .map_err(|error| finish_byte_error(py, target, array, index, 0, error, budget))?;
+        return crate::control::bytes(py, Some(budget), length);
     }
     if !text {
         target.binary_minimum(py, length)?;
@@ -1725,52 +1820,6 @@ fn reconstruct_utf8_source(
         position = end;
     }
     Ok(owned)
-}
-
-/// Resolve one actual key against its own dictionary, for both the ordinary
-/// recursive writer and the bounded native-string label cache.
-fn dictionary_label<'a>(
-    py: Python<'_>,
-    array: &'a ArrayRef,
-    index: usize,
-) -> PyResult<(&'a ArrayRef, usize)> {
-    macro_rules! label {
-        ($key:ty) => {{
-            let dictionary = array
-                .as_any()
-                .downcast_ref::<native::Dictionary>()
-                .ok_or_else(|| invalid(py, "Arrow Dictionary physical key type differs"))?;
-            let keys = dictionary
-                .keys()
-                .as_any()
-                .downcast_ref::<arrow_array::PrimitiveArray<$key>>()
-                .ok_or_else(|| invalid(py, "Arrow Dictionary physical key type differs"))?;
-            let key = keys.value(index);
-            let label = usize::try_from(key)
-                .map_err(|_| invalid(py, "Arrow Dictionary key is negative or exceeds usize"))?;
-            if label >= dictionary.values().len() {
-                return Err(invalid(
-                    py,
-                    "Arrow Dictionary key is outside the current dictionary",
-                ));
-            }
-            Ok((dictionary.values(), label))
-        }};
-    }
-    match array.data_type() {
-        TypeView::Dictionary(key, _) => match key {
-            DataType::Int8 => label!(Int8Type),
-            DataType::Int16 => label!(Int16Type),
-            DataType::Int32 => label!(Int32Type),
-            DataType::Int64 => label!(Int64Type),
-            DataType::UInt8 => label!(UInt8Type),
-            DataType::UInt16 => label!(UInt16Type),
-            DataType::UInt32 => label!(UInt32Type),
-            DataType::UInt64 => label!(UInt64Type),
-            _ => Err(invalid(py, "unsupported Arrow Dictionary key type")),
-        },
-        _ => Err(invalid(py, "Arrow value is not a Dictionary")),
-    }
 }
 
 fn time_unit(unit: &ArrowTimeUnit) -> TimeUnit {

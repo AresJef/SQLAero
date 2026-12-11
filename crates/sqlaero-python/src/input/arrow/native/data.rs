@@ -2,7 +2,10 @@
 //! retain buffers and children without rebuilding them through recursive
 //! ArrayData constructors or promising that unchecked dictionary keys are valid.
 
-use super::super::schema::{Type, View as TypeView};
+use super::super::{
+    dictionary::KeyReader,
+    schema::{Type, View as TypeView},
+};
 use arrow_array::{Array, ArrayRef as Leaf};
 use arrow_buffer::{Buffer, NullBuffer, ScalarBuffer};
 use arrow_schema::DataType;
@@ -12,6 +15,7 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub(crate) enum ArrayRef {
     Leaf(Leaf),
+    Timestamp { dtype: Arc<Type>, values: Leaf },
     Record(Arc<Record>),
     Sequence(Arc<Sequence>),
     Dictionary(Arc<Dictionary>),
@@ -39,7 +43,9 @@ pub(super) enum Offsets {
 }
 pub(crate) struct Dictionary {
     pub(super) dtype: Arc<Type>,
-    pub(super) keys: Leaf,
+    pub(in crate::input::arrow) keys: KeyReader,
+    pub(in crate::input::arrow) len: usize,
+    pub(in crate::input::arrow) nulls: Option<NullBuffer>,
     pub(super) values: ArrayRef,
 }
 pub(crate) struct Bytes {
@@ -60,6 +66,7 @@ impl ArrayRef {
     pub(crate) fn data_type(&self) -> TypeView<'_> {
         match self {
             Self::Leaf(value) => TypeView::Scalar(value.data_type()),
+            Self::Timestamp { dtype, .. } => dtype.view(),
             Self::Record(value) => value.dtype.view(),
             Self::Sequence(value) => value.dtype.view(),
             Self::Dictionary(value) => value.dtype.view(),
@@ -69,10 +76,10 @@ impl ArrayRef {
     }
     pub(crate) fn len(&self) -> usize {
         match self {
-            Self::Leaf(value) => value.len(),
+            Self::Leaf(value) | Self::Timestamp { values: value, .. } => value.len(),
             Self::Record(value) => value.len,
             Self::Sequence(value) => value.len,
-            Self::Dictionary(value) => value.keys.len(),
+            Self::Dictionary(value) => value.len,
             Self::Bytes(value) => value.len,
             Self::View(value) => value.views.len(),
         }
@@ -82,10 +89,10 @@ impl ArrayRef {
     }
     fn nulls(&self) -> Option<&NullBuffer> {
         match self {
-            Self::Leaf(value) => value.nulls(),
+            Self::Leaf(value) | Self::Timestamp { values: value, .. } => value.nulls(),
             Self::Record(value) => value.nulls.as_ref(),
             Self::Sequence(value) => value.nulls.as_ref(),
-            Self::Dictionary(value) => value.keys.nulls(),
+            Self::Dictionary(value) => value.nulls.as_ref(),
             Self::Bytes(value) => value.nulls.as_ref(),
             Self::View(value) => value.nulls.as_ref(),
         }
@@ -104,23 +111,12 @@ impl ArrayRef {
     }
     pub(crate) fn as_any(&self) -> &dyn Any {
         match self {
-            Self::Leaf(value) => value.as_any(),
+            Self::Leaf(value) | Self::Timestamp { values: value, .. } => value.as_any(),
             Self::Record(value) => value.as_ref(),
             Self::Sequence(value) => value.as_ref(),
             Self::Dictionary(value) => value.as_ref(),
             Self::Bytes(value) => value.as_ref(),
             Self::View(value) => value.as_ref(),
-        }
-    }
-    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Leaf(a), Self::Leaf(b)) => Arc::ptr_eq(a, b),
-            (Self::Record(a), Self::Record(b)) => Arc::ptr_eq(a, b),
-            (Self::Sequence(a), Self::Sequence(b)) => Arc::ptr_eq(a, b),
-            (Self::Dictionary(a), Self::Dictionary(b)) => Arc::ptr_eq(a, b),
-            (Self::Bytes(a), Self::Bytes(b)) => Arc::ptr_eq(a, b),
-            (Self::View(a), Self::View(b)) => Arc::ptr_eq(a, b),
-            _ => false,
         }
     }
 }
@@ -161,9 +157,6 @@ impl Offsets {
     }
 }
 impl Dictionary {
-    pub(crate) fn keys(&self) -> &Leaf {
-        &self.keys
-    }
     pub(crate) fn values(&self) -> &ArrayRef {
         &self.values
     }

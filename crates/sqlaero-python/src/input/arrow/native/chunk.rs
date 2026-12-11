@@ -103,29 +103,25 @@ pub(in crate::input::arrow) fn write_chunks(
                 .as_any()
                 .downcast_ref::<BooleanArray>()
                 .ok_or_else(|| invalid(py, "Arrow boolean chunk physical type differs"))?;
-            let mut offset = 0;
-            while offset < length {
+            for offset in (0..length).step_by(WINDOW) {
+                let count = (length - offset).min(WINDOW);
                 let start = local + offset;
-                let limit = (length - offset).min(WINDOW);
-                let null = values.is_null(start);
-                let count = (1..limit)
-                    .find(|step| values.is_null(start + step) != null)
-                    .unwrap_or(limit);
                 let mut payload = [false; WINDOW];
-                let zeros = [0; WINDOW];
-                let chunk = if null {
-                    ChunkRef::masked_i64(&zeros[..count], Validity::Bools(&payload[..count]))
-                        .ok_or_else(|| {
-                            invalid(py, "Arrow boolean validity differs from its length")
-                        })?
-                } else {
-                    for (step, slot) in payload[..count].iter_mut().enumerate() {
+                let mut bitmap = [0; WINDOW.div_ceil(8)];
+                let validity = copy_validity(values.nulls(), start, count, &mut bitmap);
+                for (step, slot) in payload[..count].iter_mut().enumerate() {
+                    if validity.is_none_or(|validity| validity.is_valid(step)) {
                         *slot = values.value(start + step);
                     }
+                }
+                let chunk = if let Some(validity) = validity {
+                    ChunkRef::masked_bool(&payload[..count], validity).ok_or_else(|| {
+                        invalid(py, "Arrow boolean validity differs from its length")
+                    })?
+                } else {
                     ChunkRef::Bool(&payload[..count])
                 };
                 sink.write_chunk(py, index + offset, chunk, work)?;
-                offset += count;
             }
         }
         _ => return Err(invalid(py, "Arrow chunk schema is not primitive")),

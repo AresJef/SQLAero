@@ -1,27 +1,22 @@
 //! Retained native dictionary coordinates, never target-formatted labels.
 use super::schema::View as TypeView;
-use super::{ArrayRef, native};
-use super::{dictionary_label, invalid};
+use super::{ArrayRef, invalid, native};
 use crate::errors;
 use crate::input::cell::TextReference;
 use crate::input::source::Shape;
-use arrow_array::PrimitiveArray;
 use arrow_array::types::{
     Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
-use arrow_buffer::{NullBuffer, ScalarBuffer};
+use arrow_array::{Array, PrimitiveArray};
+use arrow_buffer::ScalarBuffer;
 use arrow_schema::DataType;
 use pyo3::prelude::*;
 use sqlaero_transcode::structure::DictionaryId;
+use std::sync::Arc;
 
 const COLUMNS: usize = 8;
 struct Labels {
-    source: ArrayRef,
-    values: ArrayRef,
-    keys: KeyReader,
-    length: usize,
-    nulls: Option<NullBuffer>,
-    domain_len: usize,
+    source: Arc<native::Dictionary>,
     identity: Option<DictionaryId>,
 }
 
@@ -29,26 +24,14 @@ impl Labels {
     #[cold]
     fn prepare(
         py: Python<'_>,
-        array: &ArrayRef,
-        source: &native::Dictionary,
+        source: &Arc<native::Dictionary>,
         index: usize,
     ) -> PyResult<Option<Self>> {
-        let length = source.keys().len();
-        if index >= length {
-            return Err(invalid(py, "Arrow child index is outside its array"));
-        }
-        let nulls = source.keys().nulls();
-        if nulls.is_some_and(|mask| mask.is_null(index)) {
+        if source.label(py, index)?.is_none() {
             return Ok(None);
         }
-        let (values, _) = dictionary_label(py, array, index)?;
         Ok(Some(Self {
-            source: array.clone(),
-            values: values.clone(),
-            keys: KeyReader::prepare(py, array)?,
-            length,
-            nulls: nulls.cloned(),
-            domain_len: values.len(),
+            source: source.clone(),
             identity: DictionaryId::new(),
         }))
     }
@@ -59,24 +42,43 @@ impl Labels {
         index: usize,
         channel: u8,
     ) -> PyResult<Option<TextReference<'_>>> {
-        if index >= self.length {
-            return Err(invalid(py, "Arrow child index is outside its array"));
-        }
-        if self.nulls.as_ref().is_some_and(|mask| mask.is_null(index)) {
-            return Ok(None);
-        }
-        let label = self.keys.label(py, index, self.domain_len)?;
-        Ok(Some(TextReference {
+        Ok(self.source.label(py, index)?.map(|index| TextReference {
             identity: self.identity,
-            values: &self.values,
-            index: label,
+            values: self.source.values(),
+            index,
             channel,
             scalar_label: false,
         }))
     }
 }
 
-enum KeyReader {
+impl native::Dictionary {
+    fn label(&self, py: Python<'_>, index: usize) -> PyResult<Option<usize>> {
+        if index >= self.len {
+            return Err(invalid(py, "Arrow child index is outside its array"));
+        }
+        if self.nulls.as_ref().is_some_and(|mask| mask.is_null(index)) {
+            return Ok(None);
+        }
+        self.keys.label(py, index, self.values().len()).map(Some)
+    }
+}
+
+pub(super) fn dictionary_label<'a>(
+    py: Python<'_>,
+    array: &'a ArrayRef,
+    index: usize,
+) -> PyResult<(&'a ArrayRef, usize)> {
+    let ArrayRef::Dictionary(source) = array else {
+        return Err(invalid(py, "Arrow value is not a Dictionary"));
+    };
+    let label = source
+        .label(py, index)?
+        .ok_or_else(|| invalid(py, "Arrow Dictionary key is null"))?;
+    Ok((source.values(), label))
+}
+
+pub(super) enum KeyReader {
     Int8(ScalarBuffer<i8>),
     Int16(ScalarBuffer<i16>),
     Int32(ScalarBuffer<i32>),
@@ -88,15 +90,10 @@ enum KeyReader {
 }
 
 impl KeyReader {
-    fn prepare(py: Python<'_>, array: &ArrayRef) -> PyResult<Self> {
+    pub(super) fn prepare(py: Python<'_>, array: &dyn Array) -> PyResult<Self> {
         macro_rules! keys {
             ($kind:ty, $variant:ident) => {{
-                let dictionary = array
-                    .as_any()
-                    .downcast_ref::<native::Dictionary>()
-                    .ok_or_else(|| invalid(py, "Arrow Dictionary physical key type differs"))?;
-                let keys = dictionary
-                    .keys()
+                let keys = array
                     .as_any()
                     .downcast_ref::<PrimitiveArray<$kind>>()
                     .ok_or_else(|| invalid(py, "Arrow Dictionary physical key type differs"))?;
@@ -104,18 +101,15 @@ impl KeyReader {
             }};
         }
         match array.data_type() {
-            TypeView::Dictionary(key, _) => match key {
-                DataType::Int8 => keys!(Int8Type, Int8),
-                DataType::Int16 => keys!(Int16Type, Int16),
-                DataType::Int32 => keys!(Int32Type, Int32),
-                DataType::Int64 => keys!(Int64Type, Int64),
-                DataType::UInt8 => keys!(UInt8Type, UInt8),
-                DataType::UInt16 => keys!(UInt16Type, UInt16),
-                DataType::UInt32 => keys!(UInt32Type, UInt32),
-                DataType::UInt64 => keys!(UInt64Type, UInt64),
-                _ => Err(invalid(py, "unsupported Arrow Dictionary key type")),
-            },
-            _ => Err(invalid(py, "Arrow value is not a Dictionary")),
+            DataType::Int8 => keys!(Int8Type, Int8),
+            DataType::Int16 => keys!(Int16Type, Int16),
+            DataType::Int32 => keys!(Int32Type, Int32),
+            DataType::Int64 => keys!(Int64Type, Int64),
+            DataType::UInt8 => keys!(UInt8Type, UInt8),
+            DataType::UInt16 => keys!(UInt16Type, UInt16),
+            DataType::UInt32 => keys!(UInt32Type, UInt32),
+            DataType::UInt64 => keys!(UInt64Type, UInt64),
+            _ => Err(invalid(py, "unsupported Arrow Dictionary key type")),
         }
     }
 
@@ -214,7 +208,7 @@ impl Reader {
         let channel =
             u8::try_from(column).map_err(|_| invalid(py, "Arrow dictionary channel exceeds u8"))?;
         if self.columns.is_empty() {
-            let Some(labels) = Labels::prepare(py, array, source, index)? else {
+            let Some(labels) = Labels::prepare(py, source, index)? else {
                 return Ok(None);
             };
             self.columns
@@ -231,9 +225,9 @@ impl Reader {
         })?;
         if !slot
             .as_ref()
-            .is_some_and(|labels| labels.source.ptr_eq(array))
+            .is_some_and(|labels| Arc::ptr_eq(&labels.source, source))
         {
-            let Some(labels) = Labels::prepare(py, array, source, index)? else {
+            let Some(labels) = Labels::prepare(py, source, index)? else {
                 return Ok(None);
             };
             *slot = Some(labels);

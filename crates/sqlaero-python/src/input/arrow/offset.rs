@@ -1,7 +1,7 @@
 //! Lazy public timezone protocols for Arrow UTC instants, only when a target
 //! needs the original local representation. MySQL never prepares these APIs.
 
-use super::{invalid, time_unit};
+use super::{invalid, schema, time_unit};
 use crate::control::{self, Checkpoint};
 use crate::{errors, input};
 use arrow_schema::TimeUnit;
@@ -16,7 +16,7 @@ enum Zone<'py> {
 
 #[derive(Default)]
 pub(super) struct Offsets<'py> {
-    zones: Vec<(Arc<str>, Zone<'py>)>,
+    zones: Vec<(Arc<schema::Type>, Zone<'py>)>,
     api: Option<(Bound<'py, PyAny>, Bound<'py, PyAny>)>,
 }
 
@@ -24,7 +24,8 @@ impl<'py> Offsets<'py> {
     pub(super) fn read(
         &mut self,
         py: Python<'py>,
-        name: &Arc<str>,
+        schema: &Arc<schema::Type>,
+        name: &str,
         value: i64,
         unit: &TimeUnit,
         budget: &dyn Checkpoint,
@@ -36,7 +37,7 @@ impl<'py> Offsets<'py> {
             if index != 0 && index.is_multiple_of(64) {
                 crate::control::check(py, budget)?;
             }
-            if Arc::ptr_eq(key, name) {
+            if Arc::ptr_eq(key, schema) {
                 found = Some(index);
                 break;
             }
@@ -59,7 +60,7 @@ impl<'py> Offsets<'py> {
             self.zones
                 .try_reserve(1)
                 .map_err(|_| errors::memory_error(py))?;
-            self.zones.push((name.clone(), zone));
+            self.zones.push((schema.clone(), zone));
             self.zones.len() - 1
         };
         let Zone::Named(zone) = &self.zones[index].1 else {

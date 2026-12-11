@@ -7,12 +7,12 @@ use crate::input::cell::{ChunkWork, ProviderSink, Schema};
 use crate::input::sequence::NativeIntegers;
 use crate::input::source::{Child, PreparedSource, Selected, Shape};
 use crate::input::{
-    arrow,
+    actual_instance, arrow,
     numpy::{NumpyArrayApi, NumpySource, NumpyTypes, RowValue},
 };
 use pyo3::exceptions::{PyIndexError, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyIterator, PyModule, PyTuple, PyType};
+use pyo3::types::{PyIterator, PyModule, PySlice, PyTuple, PyType};
 use sqlaero_transcode::structure::DictionaryId;
 use sqlaero_transcode::temporal::TimeUnit;
 use sqlaero_transcode::value::{ChunkRef, ScalarRef};
@@ -24,6 +24,7 @@ use std::fmt::Write;
 
 const PYTHON_STRING_ARRAY: usize = 4;
 const ARROW_STRING_ARRAY: usize = 5;
+const ARROW_EXTENSION_ARRAY: usize = 6;
 
 /// Fixed public dtype families. Unsupported extension schemas never disappear
 /// merely because an array is empty or every value is missing.
@@ -208,13 +209,13 @@ impl SourceTypes {
     ) -> PyResult<Option<Box<dyn PreparedSource<'py> + 'py>>> {
         let py = value.py();
         let original = value.clone();
-        let is_frame = inherits(value, self.frame.bind(py));
-        let is_series = inherits(value, self.series.bind(py));
-        let is_index = inherits(value, self.index.bind(py));
+        let is_frame = actual_instance(value, self.frame.bind(py));
+        let is_series = actual_instance(value, self.series.bind(py));
+        let is_index = actual_instance(value, self.index.bind(py));
         let is_array = self
             .arrays
             .iter()
-            .any(|array| inherits(value, array.bind(py)));
+            .any(|array| actual_instance(value, array.bind(py)));
         if !is_frame && !is_series && !is_index && !is_array {
             return Ok(None);
         }
@@ -245,13 +246,13 @@ impl SourceTypes {
             self.frame.bind(py)
         } else if is_series {
             self.series.bind(py)
-        } else if inherits(value, self.multi.bind(py)) {
+        } else if actual_instance(value, self.multi.bind(py)) {
             self.multi.bind(py)
         } else {
             self.native_indices
                 .iter()
                 .rev()
-                .find(|base| inherits(value, base.bind(py)))
+                .find(|base| actual_instance(value, base.bind(py)))
                 .ok_or_else(|| invalid(py, "Pandas index has no supported base storage"))?
                 .bind(py)
         };
@@ -358,7 +359,9 @@ impl SourceTypes {
             })?;
             FrameColumns::Items(pairs)
         } else {
-            FrameColumns::Positions(errors::attribute(value, c"iloc")?, full_slice(py)?)
+            let iloc = control::callback(py, Some(budget), || errors::attribute(value, c"iloc"))?;
+            let all = py.get_type::<PySlice>().call1((py.None(),))?;
+            FrameColumns::Positions(iloc, all)
         };
         for index in 0..count {
             let series = match &mut selector {
@@ -370,13 +373,13 @@ impl SourceTypes {
                     pair.cast_into::<PyTuple>()?.get_item(1)?
                 }
                 FrameColumns::Positions(iloc, all) => {
-                    crate::control::check(py, budget)?;
                     let position = crate::py_util::python_index(py, index)?;
                     let key = crate::py_util::tuple_from_ready(py, [all.clone(), position])?;
-                    iloc.get_item(key)?
+                    control::callback(py, Some(budget), || iloc.get_item(key))?
                 }
             };
-            let storage = errors::attribute(&series, c"array")?;
+            let storage =
+                control::callback(py, Some(budget), || errors::attribute(&series, c"array"))?;
             let column = self
                 .column(&storage, api, budget, catalog)
                 .map_err(|error| column_error(py, error, index))?;
@@ -443,7 +446,7 @@ impl SourceTypes {
         {
             return Ok(family);
         }
-        if inherits(dtype, self.numpy_dtype.bind(py)) {
+        if actual_instance(dtype, self.numpy_dtype.bind(py)) {
             return Ok(Family::Numpy);
         }
         Err(invalid(
@@ -492,7 +495,7 @@ impl SourceTypes {
                 .native_indices
                 .iter()
                 .rev()
-                .find(|base| inherits(&categories, base.bind(py)))
+                .find(|base| actual_instance(&categories, base.bind(py)))
                 .ok_or_else(|| {
                     invalid(py, "Pandas categorical labels have no supported Index base")
                 })?;
@@ -534,7 +537,7 @@ impl SourceTypes {
         if let Some(native) = self
             .native_arrays
             .iter()
-            .find(|native| inherits(storage, native.typ.bind(py)))
+            .find(|native| actual_instance(storage, native.typ.bind(py)))
         {
             let data = native.data.get(storage)?;
             let dtype = native.dtype.get(storage)?;
@@ -549,7 +552,7 @@ impl SourceTypes {
                         .native_indices
                         .iter()
                         .rev()
-                        .find(|base| inherits(&categories, base.bind(py)))
+                        .find(|base| actual_instance(&categories, base.bind(py)))
                         .ok_or_else(|| {
                             invalid(py, "Pandas categorical labels have no supported Index base")
                         })?;
@@ -601,7 +604,7 @@ impl SourceTypes {
         let receiver_base = self
             .arrays
             .iter()
-            .find(|array| inherits(storage, array.bind(py)));
+            .find(|array| actual_instance(storage, array.bind(py)));
         let receiver = if let Some(base) = receiver_base {
             self.receiver(storage, base.bind(py), budget)?
         } else {
@@ -626,7 +629,7 @@ impl SourceTypes {
                     .iter()
                     .skip(1)
                     .take(3)
-                    .any(|base| inherits(storage, base.bind(py)))
+                    .any(|base| actual_instance(storage, base.bind(py)))
                 {
                     return Err(invalid(
                         py,
@@ -656,40 +659,26 @@ impl SourceTypes {
                 "Pandas Python strings require qualified native StringArray storage",
             )),
             Family::Arrow => {
-                let exported = errors::attribute(storage, c"__arrow_array__")?.call0()?;
-                crate::control::check(py, budget)?;
-                let source = arrow::prepare_exported(
-                    storage,
-                    &exported,
-                    Shape::Vector { length },
-                    arrow::names::Source::arrow(&exported, Shape::Vector { length }),
-                    budget,
-                )?;
-                Ok(Column::Arrow(source))
-            }
-            Family::Categorical => {
-                let codes = errors::attribute(storage, c"codes")?;
-                let categories = errors::attribute(storage, c"categories")?;
-                let dtype = errors::attribute(&categories, c"dtype")?;
-                let declared = self.declared_schema(&dtype, api, budget)?;
-                let labels = categories.len()?;
-                let codes = numpy_source(api, &codes, budget, length)?;
-                // Labels retain the same qualified base-storage contract.
-                // Only actual cell values run their admitted protocols.
-                Ok(Column::Categorical(crate::py_util::boxed(
-                    py,
-                    Category {
-                        codes,
-                        categories,
-                        labels,
-                        length,
-                        catalog: catalog.clone_ref(py),
-                        declared,
-                        native: None,
-                        text_identity: None,
-                    },
+                if ![ARROW_STRING_ARRAY, ARROW_EXTENSION_ARRAY]
+                    .into_iter()
+                    .any(|index| actual_instance(storage, self.arrays[index].bind(py)))
+                {
+                    return Err(invalid(
+                        py,
+                        "Pandas Arrow storage requires an actual ArrowStringArray or ArrowExtensionArray",
+                    ));
+                }
+                let exported = control::callback(py, Some(budget), || {
+                    storage.call_method0(c"__arrow_array__")
+                })?;
+                Ok(Column::Arrow(arrow::prepare_pandas_export(
+                    storage, &exported, length, budget,
                 )?))
             }
+            Family::Categorical => Err(invalid(
+                py,
+                "Pandas categorical storage requires qualified native Categorical data",
+            )),
             Family::AwareTime => Err(invalid(
                 py,
                 "aware Pandas storage requires qualified native DatetimeArray data",
@@ -738,7 +727,7 @@ impl<'py> PreparedSource<'py> for PandasSource<'py> {
             let mut base = None;
             for value in api.iter().skip(1) {
                 let typ = value.cast_into::<PyType>()?;
-                if inherits(&index, &typ) {
+                if actual_instance(&index, &typ) {
                     base = Some(typ);
                     break;
                 }
@@ -1168,11 +1157,8 @@ impl OffsetSource<'_> {
                 .ok_or_else(|| {
                     invalid(py, "Pandas timezone scalar exceeds its source tick range")
                 })?;
-            // SAFETY: this fallible public constructor returns the exact signed
-            // integer required by the one-value provider timezone protocol.
-            let ticks =
-                unsafe { Bound::from_owned_ptr_or_err(py, pyo3::ffi::PyLong_FromLongLong(ticks)) }?;
-            let keywords = errors::dictionary(py)?;
+            let ticks = crate::py_util::int_i64(py, ticks)?.into_any();
+            let keywords = crate::py_util::dict_new(py)?;
             keywords.set_item(
                 pyo3::types::PyString::from_bytes(py, b"unit")?,
                 pyo3::types::PyString::from_bytes(py, unit)?,
@@ -1377,13 +1363,6 @@ fn numpy_source<'py>(
     Ok(source)
 }
 
-fn inherits(value: &Bound<'_, PyAny>, base: &Bound<'_, PyType>) -> bool {
-    // SAFETY: both are live actual type objects; inspect the real MRO.
-    unsafe {
-        pyo3::ffi::PyType_IsSubtype(value.get_type().as_ptr().cast(), base.as_ptr().cast()) != 0
-    }
-}
-
 fn native_integer(value: &Bound<'_, PyAny>) -> PyResult<Option<i128>> {
     match value.extract::<i128>() {
         Ok(value) => Ok(Some(value)),
@@ -1394,19 +1373,6 @@ fn native_integer(value: &Bound<'_, PyAny>) -> PyResult<Option<i128>> {
 
 fn invalid(py: Python<'_>, message: &str) -> PyErr {
     errors::builtin_message::<PyTypeError>(py, message)
-}
-fn full_slice(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
-    // SAFETY: the attached constructor retains None and reports actual NULL.
-    unsafe {
-        Bound::from_owned_ptr_or_err(
-            py,
-            pyo3::ffi::PySlice_New(
-                pyo3::ffi::Py_None(),
-                pyo3::ffi::Py_None(),
-                pyo3::ffi::Py_None(),
-            ),
-        )
-    }
 }
 fn column_error(py: Python<'_>, error: PyErr, column: usize) -> PyErr {
     let mut message = String::new();
