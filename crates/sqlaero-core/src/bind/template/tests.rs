@@ -162,8 +162,9 @@ fn context_barrier_survives_bounded_yields_without_a_suffix_allocation() {
     let mut compiler = Compiler::new(source, codec(), false, false);
     assert!(compiler.advance().unwrap().is_none());
     assert!(compiler.advance().unwrap().is_none());
+    assert!(compiler.advance().unwrap().is_none());
     assert!(matches!(
-        compiler.advance(),
+        finish(&mut compiler),
         Err(TemplateError::ContextChange { .. })
     ));
 }
@@ -617,14 +618,45 @@ fn long_text_spans_yield_at_work_bound_and_match_legacy_output() {
 #[test]
 fn non_utf8_lexical_offsets_count_original_characters() {
     let codec = Codec::new(crate::charset::resolve(Some("gbk"), None).unwrap().charset);
-    let prefix = format!("SELECT '{}', ", "界".repeat(WORK_BYTES));
+    let prefix = format!("SELECT  '{}', ", "界".repeat(WORK_BYTES));
     let mut encoded = Vec::new();
     codec
         .encode(&format!("{prefix}%(name)s"), &mut encoded, usize::MAX)
         .unwrap();
     assert!(encoded.len() > prefix.chars().count() + WORK_BYTES / 2);
+    let encoded_prefix = encoded.len() - b"%(name)s".len();
+    let mut cursor = position::PositionCursor::new(encoded_prefix);
+    let mut counted_bytes = 0;
+    let mut yields = 0;
+    loop {
+        let mut budget = WORK_BYTES;
+        let step = cursor.advance(&encoded, codec, &mut budget).unwrap();
+        counted_bytes += WORK_BYTES - budget;
+        if let Some(characters) = step {
+            assert_eq!(characters, prefix.chars().count());
+            assert_eq!(
+                characters,
+                source_position(&encoded, codec, encoded_prefix).unwrap()
+            );
+            break;
+        }
+        // The odd byte count before the first GBK character forces a
+        // character to straddle the first nominal boundary.
+        assert_eq!(budget, usize::from(yields == 0));
+        yields += 1;
+        if yields == 1 {
+            assert_eq!(counted_bytes, WORK_BYTES - 1);
+        }
+    }
+    assert_eq!(yields, 2);
+    assert_eq!(counted_bytes, encoded_prefix);
+
+    let mut compiler = Compiler::new(encoded, codec, false, false);
+    for _ in 0..4 {
+        assert!(compiler.advance().unwrap().is_none());
+    }
     assert!(matches!(
-        finish(&mut Compiler::new(encoded, codec, false, false)),
+        finish(&mut compiler),
         Err(TemplateError::Named { offset }) if offset == prefix.chars().count()
     ));
 
@@ -654,6 +686,26 @@ fn non_utf8_lexical_offsets_count_original_characters() {
             .and_then(|cause| cause.downcast_ref::<crate::charset::codec::CodecError>()),
         Some(crate::charset::codec::CodecError::Decode { start: 8, .. })
     ));
+}
+
+#[test]
+fn unbound_preparation_preserves_source_without_allocating_pieces() {
+    let sql = b"SELECT 'literal ? and %s', 10 %% 3";
+    let template = finish(&mut Compiler::for_unbound_prepared(
+        sql.to_vec(),
+        codec(),
+        false,
+        false,
+    ))
+    .unwrap();
+    assert_eq!(template.pieces.capacity(), 0);
+    assert!(template.pieces.is_empty());
+    assert_eq!(template.slots(), 0);
+    let mut request = template.prepare_unbound_request(sql.len() + 1).unwrap();
+    assert_eq!(
+        request.advance().unwrap().unwrap(),
+        [b"\x16".as_slice(), sql.as_slice()].concat()
+    );
 }
 
 #[test]

@@ -4,6 +4,7 @@ use crate::bind::value::{CalendarComponents, ValueError, mysql_components};
 use crate::bind::{Context, scalar, temporal, writer};
 use crate::charset::codec::Codec;
 use crate::protocol::framing::{MAX_MESSAGE_PAYLOAD, WireError};
+use crate::protocol::lenenc;
 use sqlaero_transcode::decimal::{Header, Layout, Render};
 use sqlaero_transcode::temporal::{Value as Temporal, month_days};
 use sqlaero_transcode::value::{Consumer, ScalarRef};
@@ -116,16 +117,14 @@ impl Parameters {
         let codec = context.codec;
         let encoded_length = if codec.is_utf8() { utf8_length } else { None };
         // A fixed wide marker avoids moving a completed multi-fragment value.
-        let header_width = if encoded_length.is_some_and(|len| len < 251) {
+        let header_width = if encoded_length.is_some_and(|len| lenenc::encoded_len(len as u64) == 1)
+        {
             1
         } else {
-            9
+            lenenc::WIDE_LEN
         };
         self.reserve_parameter(header_width, encoded_length.unwrap_or(0))?;
         self.output.resize(prefix + header_width, 0);
-        if header_width == 9 {
-            self.output[prefix] = 254;
-        }
         self.fragment = Some(Fragment::Text {
             prefix,
             codec,
@@ -173,12 +172,10 @@ impl Parameters {
             return Err(WireError::Malformed("incomplete prepared text parameter").into());
         }
         let length = self.output.len() - prefix - header_width;
-        if header_width == 9 {
-            self.output[prefix + 1..prefix + 9].copy_from_slice(&(length as u64).to_le_bytes());
-        } else {
-            // Only a measured UTF-8 parameter uses this marker.
-            self.output[prefix] = length as u8;
-        }
+        lenenc::write_into(
+            length as u64,
+            &mut self.output[prefix..prefix + header_width],
+        )?;
         self.fragment = None;
         Ok(())
     }
@@ -212,14 +209,11 @@ impl Parameters {
     }
 
     fn bytes_prefix(&mut self, length: usize) -> Result<(), ValueError> {
-        if length < 251 {
-            writer::reserve(&mut self.output, length + 1, self.limit)?;
-            self.output.push(length as u8);
-            return Ok(());
-        }
-        let (prefix, width) = length_prefix(length);
+        let width = lenenc::encoded_len(length as u64);
         self.reserve_parameter(width, length)?;
-        self.output.extend_from_slice(&prefix[..width]);
+        let prefix = self.output.len();
+        self.output.resize(prefix + width, 0);
+        lenenc::write_into(length as u64, &mut self.output[prefix..])?;
         Ok(())
     }
 
@@ -239,7 +233,7 @@ impl Parameters {
     }
 
     fn text(&mut self, value: &str, context: &Context) -> Result<(), ValueError> {
-        if value.len() < 251 && context.codec.is_utf8() {
+        if lenenc::encoded_len(value.len() as u64) == 1 && context.codec.is_utf8() {
             return self.bytes(value.as_bytes());
         }
         self.begin_text(Some(value.len()), context)?;
@@ -686,27 +680,6 @@ fn normal_date(year: i128, month: u8, day: u8) -> bool {
         && (1..=12).contains(&month)
         && day != 0
         && day <= month_days(year, month)
-}
-
-fn length_prefix(length: usize) -> ([u8; 9], usize) {
-    let mut prefix = [0; 9];
-    let bytes = (length as u64).to_le_bytes();
-    let width = match length {
-        0..=250 => {
-            prefix[0] = length as u8;
-            return (prefix, 1);
-        }
-        251..=65535 => 3,
-        65536..=16777215 => 4,
-        _ => 9,
-    };
-    prefix[0] = match width {
-        3 => 252,
-        4 => 253,
-        _ => 254,
-    };
-    prefix[1..width].copy_from_slice(&bytes[..width - 1]);
-    (prefix, width)
 }
 
 #[cfg(test)]

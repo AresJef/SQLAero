@@ -452,6 +452,23 @@ impl Blocks {
     /// # Errors
     /// Returns a hard-limit or allocation failure before changing the block.
     pub fn push(&mut self, row: &[u8]) -> Result<bool, WireError> {
+        let Some(mut writer) = self.prepare_push(row)? else {
+            return Ok(false);
+        };
+        while !writer.advance()? {}
+        Ok(true)
+    }
+
+    /// Reserve one complete fragment for bounded append. Returns `None` for
+    /// normal rollover. Dropping the writer before completion restores the
+    /// previous bytes and leaves the number of complete rows unchanged.
+    ///
+    /// # Errors
+    /// Returns a hard-limit or allocation failure before copying any bytes.
+    pub fn prepare_push<'builder, 'row>(
+        &'builder mut self,
+        row: &'row [u8],
+    ) -> Result<Option<PushWriter<'builder, 'row>>, WireError> {
         self.check_single(row)?;
         let required = self
             .current
@@ -461,7 +478,7 @@ impl Blocks {
             .and_then(|length| length.checked_add(self.suffix.len()))
             .unwrap_or(usize::MAX);
         if self.rows != 0 && required > self.target {
-            return Ok(false);
+            return Ok(None);
         }
         let prefix = if self.rows == 0 {
             self.prefix.as_slice()
@@ -470,10 +487,13 @@ impl Blocks {
         };
         let length = prefix.len() + row.len();
         writer::reserve(&mut self.current, length, self.limit - self.suffix.len())?;
-        self.current.extend_from_slice(prefix);
-        self.current.extend_from_slice(row);
-        self.rows += 1;
-        Ok(true)
+        Ok(Some(PushWriter {
+            original_len: Some(self.current.len()),
+            current: &mut self.current,
+            rows: &mut self.rows,
+            prefix,
+            row,
+        }))
     }
 
     /// Number of complete source rows in the current unsent command.
@@ -517,6 +537,53 @@ impl Blocks {
     }
 }
 
+/// Bounded append of a complete fragment to an unsent merged request.
+pub struct PushWriter<'builder, 'row> {
+    current: &'builder mut Vec<u8>,
+    rows: &'builder mut usize,
+    original_len: Option<usize>,
+    prefix: &'builder [u8],
+    row: &'row [u8],
+}
+
+impl PushWriter<'_, '_> {
+    /// Copy at most 256 KiB. Returns `true` after committing the complete row.
+    ///
+    /// # Errors
+    /// Returns a consumed-job error if the row was already committed.
+    pub fn advance(&mut self) -> Result<bool, WireError> {
+        if self.original_len.is_none() {
+            return Err(WireError::Malformed("VALUES push writer already consumed"));
+        }
+        let mut budget = WORK_BYTES;
+        if !copy_part(self.current, &mut self.prefix, &mut budget)
+            || !copy_part(self.current, &mut self.row, &mut budget)
+        {
+            return Ok(false);
+        }
+        *self.rows += 1;
+        self.original_len = None;
+        Ok(true)
+    }
+}
+
+impl Drop for PushWriter<'_, '_> {
+    fn drop(&mut self) {
+        if let Some(original_len) = self.original_len {
+            self.current.truncate(original_len);
+        }
+    }
+}
+
+fn copy_part(output: &mut Vec<u8>, bytes: &mut &[u8], budget: &mut usize) -> bool {
+    let copied = bytes.len().min(*budget);
+    let (part, rest) = bytes.split_at(copied);
+    output.extend_from_slice(part);
+    *bytes = rest;
+    *budget -= copied;
+    rest.is_empty()
+}
+
 struct UnsentBlock<'builder> {
     current: &'builder mut Vec<u8>,
     rows: &'builder mut usize,
@@ -542,15 +609,12 @@ impl RequestWriter<'_> {
             "VALUES request writer already consumed",
         ))?;
         let mut budget = WORK_BYTES;
-        for bytes in &mut self.remaining {
-            let copied = bytes.len().min(budget);
-            let (part, rest) = bytes.split_at(copied);
-            output.extend_from_slice(part);
-            *bytes = rest;
-            if !rest.is_empty() {
-                return Ok(None);
-            }
-            budget -= copied;
+        if !self
+            .remaining
+            .iter_mut()
+            .all(|bytes| copy_part(output, bytes, &mut budget))
+        {
+            return Ok(None);
         }
         Ok(self.output.take())
     }
@@ -708,13 +772,65 @@ mod tests {
         assert_eq!(single.advance().unwrap().unwrap(), expected);
         assert!(matches!(single.advance(), Err(WireError::Malformed(_))));
         drop(single);
-        assert!(blocks.push(b"(7)").unwrap());
+        let mut push = blocks.prepare_push(b"(7)").unwrap().unwrap();
+        let output = push.current.as_ptr();
+        assert!(push.advance().unwrap());
+        assert_eq!(push.current.as_ptr(), output);
+        assert!(matches!(push.advance(), Err(WireError::Malformed(_))));
+        drop(push);
         let mut merged = blocks.prepare_take().unwrap().unwrap();
         assert_eq!(merged.advance().unwrap().unwrap(), expected);
         assert!(matches!(merged.advance(), Err(WireError::Malformed(_))));
         drop(merged);
         assert_eq!(blocks.rows(), 0);
         assert!(blocks.take().unwrap().is_none());
+    }
+
+    #[test]
+    fn long_row_pushes_share_one_copy_budget_and_restore_uncommitted_bytes() {
+        let prefix = format!("INSERT /* {} */ t VALUES ", "x".repeat(2 * WORK_BYTES));
+        let row = format!("('{}')", "y".repeat(2 * WORK_BYTES));
+        let mut template = prepared(&format!("{prefix}(%s)"));
+        let layout = template.prepare_merge().unwrap();
+        let limit = prefix.len() + row.len() + 5;
+        let mut blocks = Blocks::new(&template, &layout, limit, limit).unwrap();
+
+        {
+            let mut push = blocks.prepare_push(row.as_bytes()).unwrap().unwrap();
+            assert!(!push.advance().unwrap());
+            assert_eq!(push.current.len(), WORK_BYTES);
+            assert_eq!(*push.rows, 0);
+        }
+        assert!(blocks.current.is_empty());
+        assert_eq!(blocks.rows(), 0);
+
+        {
+            let mut push = blocks.prepare_push(row.as_bytes()).unwrap().unwrap();
+            let total = prefix.len() + 1 + row.len();
+            for step in 1..=total.div_ceil(WORK_BYTES) {
+                let done = step * WORK_BYTES >= total;
+                assert_eq!(push.advance().unwrap(), done);
+                assert_eq!(push.current.len(), (step * WORK_BYTES).min(total));
+                assert_eq!(*push.rows, usize::from(done));
+            }
+        }
+        assert_eq!(
+            blocks.take().unwrap().unwrap(),
+            format!("\x03{prefix}{row}").as_bytes()
+        );
+
+        assert!(blocks.push(b"(7)").unwrap());
+        let committed = blocks.current.clone();
+        {
+            let mut push = blocks.prepare_push(row.as_bytes()).unwrap().unwrap();
+            assert!(!push.advance().unwrap());
+            assert_eq!(push.current.len(), committed.len() + WORK_BYTES);
+            assert_eq!(push.current[committed.len()], b',');
+            assert_eq!(*push.rows, 1);
+        }
+        assert_eq!(blocks.current, committed);
+        assert_eq!(blocks.rows(), 1);
+        assert_eq!(blocks.take().unwrap().unwrap(), committed);
     }
 
     fn assert_bounded_request(mut writer: RequestWriter<'_>, expected: &[u8]) {
