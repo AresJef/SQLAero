@@ -40,35 +40,71 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
+        mysql_84_version=8.4.13
         if [ "$RUNNER_OS" = macOS ]; then
-          brew install --force-bottle --skip-post-install mysql@8.4 mysql@9.7 openssl@4
-          echo "SQLAERO_MYSQL_84_ROOT=$(brew --prefix mysql@8.4)" >> "$GITHUB_ENV"
-          echo "SQLAERO_MYSQL_97_ROOT=$(brew --prefix mysql@9.7)" >> "$GITHUB_ENV"
-          echo "SQLAERO_OPENSSL=$(brew --prefix openssl@4)/bin/openssl" >> "$GITHUB_ENV"
-        else
-          if [ "$RUNNER_OS" = Linux ]; then
-            sudo apt-get update -qq
-            sudo apt-get install -y libaio1t64 libnuma1 libtinfo6
-            # Both supported Linux architectures have the 64-bit libaio ABI.
-            # The official tarball requests the pre-t64 SONAME; keep the
-            # Ubuntu package alias private to this job and its native ISA.
-            multiarch=$(dpkg-architecture -qDEB_HOST_MULTIARCH)
-            runtime="/usr/lib/$multiarch/libaio.so.1t64"
-            test -f "$runtime"
-            mkdir -p "$RUNNER_TEMP/mysql-runtime"
-            ln -s "$runtime" "$RUNNER_TEMP/mysql-runtime/libaio.so.1"
-            export LD_LIBRARY_PATH="$RUNNER_TEMP/mysql-runtime${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-            echo "LD_LIBRARY_PATH=$LD_LIBRARY_PATH" >> "$GITHUB_ENV"
+          macos_arch=$(uname -m)
+          case "$macos_arch" in
+            arm64) ;;
+            x86_64)
+              # Oracle stopped publishing Intel macOS 8.4 archives after
+              # 8.4.11, and Homebrew stopped Intel bottles in September 2026.
+              # tests/test_sql_function_context.py already supports 8.4.11.
+              mysql_84_version=8.4.11
+              ;;
+            *) echo "Unsupported macOS MySQL fixture architecture: $macos_arch" >&2; exit 1 ;;
+          esac
+
+          openssl4_prefix=$(brew --prefix openssl@4 2>/dev/null || true)
+          openssl3_prefix=$(brew --prefix openssl@3 2>/dev/null || true)
+          openssl_path=
+          for candidate in \
+            "${openssl4_prefix:+$openssl4_prefix/bin/openssl}" \
+            "${openssl3_prefix:+$openssl3_prefix/bin/openssl}" \
+            /opt/homebrew/opt/openssl@4/bin/openssl \
+            /opt/homebrew/opt/openssl@3/bin/openssl \
+            /usr/local/opt/openssl@4/bin/openssl \
+            /usr/local/opt/openssl@3/bin/openssl \
+            "$(command -v openssl 2>/dev/null || true)"; do
+            [ -x "$candidate" ] || continue
+            openssl_version=$("$candidate" version 2>/dev/null) || continue
+            [[ "$openssl_version" =~ ^OpenSSL\ ([3-9]|[1-9][0-9]+)\. ]] || continue
+            # Stream a disposable RSA key through the conversion used by the tests.
+            if "$candidate" genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 2>/dev/null \
+              | "$candidate" pkey -traditional -out /dev/null 2>/dev/null; then
+              openssl_path="$candidate"
+              break
+            fi
+          done
+          if [ -z "$openssl_path" ]; then
+            echo "No preinstalled OpenSSL 3 or newer with working pkey -traditional was found on macOS." >&2
+            exit 1
           fi
-          for pair in 84:8.4.13 97:9.7.4; do
-            label="${pair%%:*}"
-            version="${pair#*:}"
-            line="${version%.*}"
-            destination="$RUNNER_TEMP/mysql-$label"
-            mkdir -p "$destination"
-            if [ "$RUNNER_OS" = Windows ]; then
-              archive="mysql-$version-winx64.zip"
-            else
+          printf 'Using %s (%s)\n' "$openssl_path" "$openssl_version"
+          printf 'SQLAERO_OPENSSL=%s\n' "$openssl_path" >> "$GITHUB_ENV"
+        elif [ "$RUNNER_OS" = Linux ]; then
+          sudo apt-get update -qq
+          sudo apt-get install -y libaio1t64 libnuma1 libtinfo6
+          # Both supported Linux architectures have the 64-bit libaio ABI.
+          # The official tarball requests the pre-t64 SONAME; keep the
+          # Ubuntu package alias private to this job and its native ISA.
+          multiarch=$(dpkg-architecture -qDEB_HOST_MULTIARCH)
+          runtime="/usr/lib/$multiarch/libaio.so.1t64"
+          test -f "$runtime"
+          mkdir -p "$RUNNER_TEMP/mysql-runtime"
+          ln -s "$runtime" "$RUNNER_TEMP/mysql-runtime/libaio.so.1"
+          export LD_LIBRARY_PATH="$RUNNER_TEMP/mysql-runtime${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          echo "LD_LIBRARY_PATH=$LD_LIBRARY_PATH" >> "$GITHUB_ENV"
+        fi
+        for pair in "84:$mysql_84_version" 97:9.7.4; do
+          label="${pair%%:*}"
+          version="${pair#*:}"
+          line="${version%.*}"
+          destination="$RUNNER_TEMP/mysql-$label"
+          mkdir -p "$destination"
+          case "$RUNNER_OS" in
+            Windows) archive="mysql-$version-winx64.zip" ;;
+            macOS) archive="mysql-$version-macos15-$macos_arch.tar.gz" ;;
+            *)
               # Oracle publishes a full aarch64 archive, without the minimal
               # variant available for x86_64. Reject unknown architectures.
               case "$(uname -m)" in
@@ -76,29 +112,36 @@ runs:
                 aarch64) archive="mysql-$version-linux-glibc2.28-aarch64.tar.xz" ;;
                 *) echo "Unsupported MySQL fixture architecture" >&2; exit 1 ;;
               esac
-            fi
-            curl --fail --location --proto '=https' --proto-redir '=https' --retry 2 --retry-all-errors --max-time 240 \
-              "https://dev.mysql.com/get/Downloads/MySQL-$line/$archive" -o "$RUNNER_TEMP/$archive"
-            if [ "$RUNNER_OS" = Windows ]; then
-              python -m zipfile -e "$RUNNER_TEMP/$archive" "$destination"
-            else
-              tar -xf "$RUNNER_TEMP/$archive" -C "$destination"
-            fi
-            if [ "$RUNNER_OS" = Linux ]; then
-              ldd "$destination"/*/bin/mysqld
-            fi
-            MYSQL_LABEL="$label" MYSQL_DIRECTORY="$destination" MYSQL_ARCHIVE="$RUNNER_TEMP/$archive" python - <<'PY'
+              ;;
+          esac
+          curl --fail --location --proto '=https' --proto-redir '=https' --retry 2 --retry-all-errors --max-time 240 \
+            "https://dev.mysql.com/get/Downloads/MySQL-$line/$archive" -o "$RUNNER_TEMP/$archive"
+          if [ "$RUNNER_OS" = Windows ]; then
+            python -m zipfile -e "$RUNNER_TEMP/$archive" "$destination"
+          else
+            tar -xf "$RUNNER_TEMP/$archive" -C "$destination"
+          fi
+          if [ "$RUNNER_OS" = Linux ]; then
+            ldd "$destination"/*/bin/mysqld
+          fi
+          MYSQL_LABEL="$label" MYSQL_DIRECTORY="$destination" MYSQL_ARCHIVE="$RUNNER_TEMP/$archive" python - <<'PY'
         import hashlib
         import os
         from pathlib import Path
+        import subprocess
         directory: Path = Path(os.environ['MYSQL_DIRECTORY'])
         installations: list[Path] = [path for path in directory.iterdir() if path.is_dir() and (path / 'bin').is_dir()]
         assert len(installations) == 1, installations
+        installation = installations[0]
+        if os.environ['RUNNER_OS'] == 'macOS':
+            for program in ('mysqld', 'mysql'):
+                executable = installation / 'bin' / program
+                assert executable.is_file(), executable
+                subprocess.run([executable, '--version'], check=True)
         with Path(os.environ['GITHUB_ENV']).open('a', encoding='utf-8') as output:
-            output.write(f"SQLAERO_MYSQL_{os.environ['MYSQL_LABEL']}_ROOT={installations[0]}\n")
+            output.write(f"SQLAERO_MYSQL_{os.environ['MYSQL_LABEL']}_ROOT={installation}\n")
         archive: Path = Path(os.environ['MYSQL_ARCHIVE'])
         with archive.open('rb') as input_file:
             print(archive.name, hashlib.file_digest(input_file, 'sha256').hexdigest())
         PY
-          done
-        fi
+        done
