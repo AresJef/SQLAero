@@ -137,6 +137,7 @@ pub(crate) struct NumpyTypes {
 /// The two owned public API references needed by bounded column re-preparation.
 /// Scalar caches are not borrowed across the lifetime of a prepared source.
 pub(crate) struct NumpyArrayApi {
+    pub(super) arrow: Py<super::ArrowProvider>,
     array: Canonical,
     dtype: super::attribute::GetSet,
     base: super::attribute::GetSet,
@@ -228,6 +229,7 @@ impl NumpyArrayApi {
         array: &Bound<'_, PyType>,
         numeric: &[(Canonical, Kind)],
         datetime_data: &Bound<'_, PyAny>,
+        arrow: &Py<super::ArrowProvider>,
         budget: Option<&dyn Checkpoint>,
     ) -> PyResult<Self> {
         let py = module.py();
@@ -285,6 +287,7 @@ impl NumpyArrayApi {
         let item =
             unsafe { std::mem::transmute::<*mut std::ffi::c_void, pyo3::ffi::binaryfunc>(item) };
         Ok(Self {
+            arrow: arrow.clone_ref(py),
             array: buffer,
             dtype,
             base,
@@ -304,6 +307,7 @@ impl NumpyArrayApi {
 
     fn clone_ref(&self, py: Python<'_>) -> Self {
         Self {
+            arrow: self.arrow.clone_ref(py),
             array: self.array.clone_ref(py),
             dtype: self.dtype.clone_ref(py),
             base: self.base.clone_ref(py),
@@ -407,6 +411,7 @@ impl NumpyTypes {
     pub(super) fn new(
         module: &Bound<'_, PyModule>,
         array: &Bound<'_, PyType>,
+        arrow: &Py<super::ArrowProvider>,
         budget: Option<&dyn Checkpoint>,
     ) -> PyResult<Self> {
         let py = module.py();
@@ -471,7 +476,7 @@ impl NumpyTypes {
                 "NumPy datetime_data API must be callable before preparing input",
             ));
         }
-        let arrays = NumpyArrayApi::new(module, array, &numeric, &datetime_data, budget)?;
+        let arrays = NumpyArrayApi::new(module, array, &numeric, &datetime_data, arrow, budget)?;
         Ok(Self {
             numeric,
             exact_export,
@@ -482,6 +487,10 @@ impl NumpyTypes {
             arrays,
             void: exact_type(module, c"void", budget)?,
         })
+    }
+
+    pub(super) fn module<'py>(&self, py: Python<'py>) -> &Bound<'py, PyModule> {
+        self.arrays.masked.get().numpy.bind(py)
     }
 
     /// Prepare only an exact ndarray; logical shape is independent of SQL.
@@ -577,7 +586,7 @@ impl NumpyTypes {
     }
 
     /// Uses only the common immutable base proved for all registered scalars.
-    pub(super) fn outside_numeric_base(&self, typ: &Bound<'_, PyType>) -> bool {
+    fn outside_numeric_base(&self, typ: &Bound<'_, PyType>) -> bool {
         self.numeric_base
             .as_ref()
             .is_some_and(|base| !super::actual_type_is_subtype(typ, base.bind(typ.py())))

@@ -108,6 +108,188 @@ def check_provider_script(script: str, *args: str) -> None:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+@pytest.mark.parametrize("name", ["pandas", "pyarrow"])
+@pytest.mark.parametrize("state", ["none", "placeholder", "initializing"])
+def test_optional_provider_unready_entries_are_ignored(name: str, state: str) -> None:
+    pytest.importorskip("numpy")
+    if name == "pyarrow" or state != "none":
+        pytest.importorskip(name)
+    check_provider_script("""
+        import builtins
+        from enum import Enum
+        import importlib
+        from importlib.machinery import ModuleSpec
+        import sys
+        from types import ModuleType
+        from uuid import UUID
+
+        import numpy
+        from sqlaero import _sqlaero, json_dumps
+
+        name, state = sys.argv[1:]
+        assert name not in sys.modules
+        attribute_reads = []
+
+        def unexpected_attribute(attribute):
+            attribute_reads.append(attribute)
+            raise AttributeError("unfinished provider attribute: " + attribute)
+
+        class Placeholder:
+            __getattr__ = staticmethod(unexpected_attribute)
+
+        if state == "none":
+            entry = None
+        elif state == "placeholder":
+            entry = Placeholder()
+        else:
+            entry = ModuleType(name)
+            entry.__spec__ = ModuleSpec(name, loader=None)
+            entry.__spec__._initializing = True
+            entry.__getattr__ = unexpected_attribute
+        sys.modules[name] = entry
+
+        class E(Enum):
+            A = 7
+
+        uuid = UUID(int=0)
+        text = b"00000000-0000-0000-0000-000000000000"
+        original_import = builtins.__import__
+
+        class ForbidProviderImport:
+            def find_spec(self, fullname, path=None, target=None):
+                if fullname == name or fullname.startswith(name + "."):
+                    raise AssertionError("unexpected provider import: " + fullname)
+
+        def no_provider_import(module, *args, **kwargs):
+            if module == name or module.startswith(name + "."):
+                raise AssertionError("unexpected provider import: " + module)
+            return original_import(module, *args, **kwargs)
+
+        def encode_unrelated():
+            assert json_dumps(uuid) == b'"' + text + b'"'
+            assert json_dumps(E.A) == b"7"
+            assert _sqlaero._encode_value(uuid).to_bytes() == b"'" + text + b"'"
+            try:
+                json_dumps(object())
+            except TypeError as error:
+                assert "unsupported JSON input" in str(error)
+            else:
+                raise AssertionError("an unknown source should be rejected")
+
+        finder = ForbidProviderImport()
+        sys.meta_path.insert(0, finder)
+        builtins.__import__ = no_provider_import
+        try:
+            encode_unrelated()
+            assert sys.modules[name] is entry
+            assert attribute_reads == []
+        finally:
+            builtins.__import__ = original_import
+            sys.meta_path.remove(finder)
+        del sys.modules[name]
+        if name == "pandas" and state == "none":
+            # Probe A also runs when Pandas cannot be installed.
+            sys.exit(0)
+
+        provider = importlib.import_module(name)
+        source = provider.Series([7]) if name == "pandas" else provider.array([7])
+        assert json_dumps(source) == b"[7]"
+        assert _sqlaero._encode_value(source).to_bytes() == b"(7)"
+        # Exercise a warm lookup against the very same module and export
+        # while the import flag is set.
+        if state == "initializing":
+            entry = provider
+            spec = provider.__spec__
+            saved_flag = spec._initializing
+            spec._initializing = True
+        sys.modules[name] = entry
+        builtins.__import__ = no_provider_import
+        try:
+            encode_unrelated()
+            try:
+                json_dumps(source)
+            except TypeError:
+                pass
+            else:
+                raise AssertionError("the unready provider used a warm catalog")
+            assert sys.modules[name] is entry
+            assert attribute_reads == []
+        finally:
+            builtins.__import__ = original_import
+            if state == "initializing":
+                spec._initializing = saved_flag
+            sys.modules[name] = provider
+        assert json_dumps(source) == b"[7]"
+    """, name, state)
+
+
+@pytest.mark.parametrize("name", ["pandas", "pyarrow"])
+@pytest.mark.parametrize("change", ["reload", "reimport"])
+def test_optional_provider_catalog_follows_module_and_export(name: str, change: str) -> None:
+    pytest.importorskip(name)
+    check_provider_script("""
+        import importlib
+        import sys
+        from sqlaero import _sqlaero, json_dumps
+
+        name, change = sys.argv[1:]
+        export = "Series" if name == "pandas" else "Array"
+
+        def source(module):
+            return module.Series([7]) if name == "pandas" else module.array([7])
+
+        def encode(value):
+            return json_dumps(value), _sqlaero._encode_value(value).to_bytes()
+
+        original = importlib.import_module(name)
+        old = source(original)
+        expected = (b"[7]", b"(7)")
+        assert encode(old) == expected
+        if name == "pandas":
+            first_na, first_nat = original.NA, original.NaT
+            first_timestamp = original.Timestamp("2024-01-01T00:00:00.000000007")
+            timestamp = (b'"2024-01-01T00:00:00.000000007"', b"'2024-01-01 00:00:00'")
+            assert encode(first_timestamp) == timestamp
+
+        if change == "reload":
+            current = importlib.reload(original)
+            assert current is original
+        else:
+            del sys.modules[name]
+            current = importlib.import_module(name)
+            assert current is not original
+        current_value = source(current)
+        assert encode(current_value) == expected
+
+        # Both packages can reuse native exports from retained submodules.
+        # Force a distinct export identity after the actual reload/reimport.
+        canonical = vars(current)[export]
+        setattr(current, export, type(export, (), {}))
+        try:
+            for value in (old, current_value):
+                try:
+                    json_dumps(value)
+                except TypeError:
+                    pass
+                else:
+                    raise AssertionError("accepted a source from a superseded catalog")
+            if name == "pandas":
+                saved = current.NA, current.NaT, current.Timestamp
+                current.NA, current.NaT, current.Timestamp = object(), object(), current.Timedelta
+                try:
+                    assert encode(current.NA) == (b"null", b"NULL")
+                    assert encode(current.NaT) == (b"null", b"NULL")
+                    assert encode(first_na) == (b"null", b"NULL")
+                    assert encode(first_nat) == (b"null", b"NULL")
+                    assert encode(first_timestamp) == timestamp
+                finally:
+                    current.NA, current.NaT, current.Timestamp = saved
+        finally:
+            setattr(current, export, canonical)
+        assert encode(current_value) == expected
+    """, name, change)
+
+
 def test_mask_survives_before_import_publishes_the_numpy_parent_binding() -> None:
     pytest.importorskip("numpy")
     check_provider_script("""

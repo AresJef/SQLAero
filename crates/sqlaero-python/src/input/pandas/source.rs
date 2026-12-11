@@ -66,7 +66,11 @@ struct NativeArray {
 }
 
 impl SourceTypes {
-    pub(super) fn new(module: &Bound<'_, PyModule>) -> PyResult<Self> {
+    pub(super) fn new(
+        module: &Bound<'_, PyModule>,
+        series: &Bound<'_, PyType>,
+        numpy: &Bound<'_, PyModule>,
+    ) -> PyResult<Self> {
         let py = module.py();
         let mut native_indices = Vec::new();
         native_indices
@@ -127,7 +131,6 @@ impl SourceTypes {
         for &(name, family) in definitions {
             dtypes.push((super::exact_type(module, name)?, family));
         }
-        let numpy = errors::module(py, c"numpy")?;
         let object_new = errors::attribute(py.get_type::<PyAny>().as_any(), c"__new__")?;
         let mut name_api = Vec::new();
         name_api
@@ -174,7 +177,7 @@ impl SourceTypes {
             });
         }
         Ok(Self {
-            series: super::exact_type(module, c"Series")?,
+            series: series.clone().unbind(),
             index: super::exact_type(module, c"Index")?,
             frame: super::exact_type(module, c"DataFrame")?,
             range: super::exact_type(module, c"RangeIndex")?,
@@ -183,7 +186,7 @@ impl SourceTypes {
             arrays,
             dtypes,
             string_dtype: super::exact_type(module, c"StringDtype")?,
-            numpy_dtype: super::exact_type(&numpy, c"dtype")?,
+            numpy_dtype: super::exact_type(numpy, c"dtype")?,
             object_new: object_new.unbind(),
             native_arrays,
             name_api,
@@ -519,7 +522,7 @@ impl SourceTypes {
                 let arrow_dtype = control::callback(dtype.py(), Some(budget), || {
                     errors::attribute(dtype, c"pyarrow_dtype")
                 })?;
-                arrow::declared_schema(&arrow_dtype, budget)
+                arrow::declared_schema(api.arrow.get(), &arrow_dtype, budget)
             }
             _ => Ok(None),
         }
@@ -672,7 +675,11 @@ impl SourceTypes {
                     storage.call_method0(c"__arrow_array__")
                 })?;
                 Ok(Column::Arrow(arrow::prepare_pandas_export(
-                    storage, &exported, length, budget,
+                    api.arrow.get(),
+                    storage,
+                    &exported,
+                    length,
+                    budget,
                 )?))
             }
             Family::Categorical => Err(invalid(

@@ -65,9 +65,57 @@ pub(crate) struct ScalarTypes {
     uuid: OptionalProvider<identifier::UuidType>,
     enum_type: OptionalProvider<Py<PyType>>,
     numpy: OptionalProvider<numpy::NumpyTypes>,
-    pandas: std::sync::OnceLock<pandas::PandasTypes>,
+    pandas: OptionalProvider<pandas::PandasTypes>,
     polars: OptionalProvider<polars::PolarsTypes>,
+    arrow: Py<ArrowProvider>,
     output_types: Py<OutputTypes>,
+}
+
+/// Keep the shared Arrow catalog available to owned NumPy array APIs as well
+/// as direct inputs, without retaining the whole scalar registry.
+#[pyclass(frozen)]
+struct ArrowProvider {
+    keys: ModuleKeys,
+    provider: OptionalProvider<arrow::ArrowTypes>,
+    library_name: Py<PyString>,
+    library_export: Py<PyString>,
+}
+
+impl ArrowProvider {
+    fn types(
+        &self,
+        py: Python<'_>,
+        budget: &dyn Checkpoint,
+    ) -> PyResult<Option<ProviderTypes<'_, arrow::ArrowTypes>>> {
+        load_optional_provider(
+            py,
+            &self.keys,
+            &self.provider,
+            Some(budget),
+            |module, array| {
+                let library =
+                    if let Some(library) = module.dict().get_item(self.library_export.bind(py))? {
+                        Some(library.cast_into::<PyModule>()?)
+                    } else {
+                        // Reimport can reuse pyarrow.lib without rebinding it on
+                        // the new package module. Retain that already loaded child.
+                        loaded_module(&module_dict(py), self.library_name.bind(py))?
+                    };
+                let library = match library {
+                    Some(library) if !self.keys.initializing(&library)? => library,
+                    _ => {
+                        return Err(
+                            errors::builtin_message::<pyo3::exceptions::PyAttributeError>(
+                                py,
+                                "PyArrow has no ready pyarrow.lib module",
+                            ),
+                        );
+                    }
+                };
+                arrow::ArrowTypes::new(module, array, library)
+            },
+        )
+    }
 }
 
 impl ScalarTypes {
@@ -173,11 +221,24 @@ impl ScalarTypes {
         }?
         .cast_into::<PyString>()?
         .unbind();
+        let module_keys = ModuleKeys::new(py)?;
+        let arrow = Py::new(
+            py,
+            ArrowProvider {
+                keys: ModuleKeys {
+                    spec: module_keys.spec.clone_ref(py),
+                    initializing: module_keys.initializing.clone_ref(py),
+                },
+                provider: OptionalProvider::new(py, b"pyarrow", b"Array")?,
+                library_name: PyString::from_bytes(py, b"pyarrow.lib")?.unbind(),
+                library_export: PyString::from_bytes(py, b"lib")?.unbind(),
+            },
+        )?;
         Ok(Self {
             decimal: decimal_api,
             sequences: sequence::Types::new(py)?,
             dicts: dict::DictTypes::new(py)?,
-            module_keys: ModuleKeys::new(py)?,
+            module_keys,
             uuid: OptionalProvider::new(py, b"uuid", b"UUID")?,
             enum_type: OptionalProvider::new(py, b"enum", b"Enum")?,
             utc: utc.unbind(),
@@ -192,8 +253,9 @@ impl ScalarTypes {
                 .unbind(),
             struct_time_offset_name,
             numpy: OptionalProvider::new(py, b"numpy", b"ndarray")?,
-            pandas: std::sync::OnceLock::new(),
+            pandas: OptionalProvider::new(py, b"pandas", b"Series")?,
             polars: OptionalProvider::new(py, b"polars", b"Series")?,
+            arrow,
             output_types: Py::new(py, OutputTypes::new(decimal_type.unbind()))?,
         })
     }
@@ -211,7 +273,7 @@ impl ScalarTypes {
             &self.module_keys,
             &self.numpy,
             budget,
-            |module, array| numpy::NumpyTypes::new(module, array, budget),
+            |module, array| numpy::NumpyTypes::new(module, array, &self.arrow, budget),
         )
     }
 
@@ -220,18 +282,25 @@ impl ScalarTypes {
     pub(crate) fn pandas_types(
         &self,
         py: Python<'_>,
+        numpy: &numpy::NumpyTypes,
         budget: Option<&dyn Checkpoint>,
-    ) -> PyResult<Option<&pandas::PandasTypes>> {
-        if let Some(types) = self.pandas.get() {
-            return Ok(Some(types));
-        }
-        if !provider_loaded(py, b"pandas")? {
-            return Ok(None);
-        }
-        let candidate = callback(py, budget, || pandas::PandasTypes::new(py))?;
-        let _ = self.pandas.set(candidate);
-        checkpoint(py, budget)?;
-        Ok(self.pandas.get())
+    ) -> PyResult<Option<ProviderTypes<'_, pandas::PandasTypes>>> {
+        load_optional_provider(
+            py,
+            &self.module_keys,
+            &self.pandas,
+            budget,
+            |module, series| pandas::PandasTypes::new(module, series, numpy.module(py)),
+        )
+    }
+
+    /// Discover the current Arrow catalog without importing PyArrow.
+    fn arrow_types(
+        &self,
+        py: Python<'_>,
+        budget: &dyn Checkpoint,
+    ) -> PyResult<Option<ProviderTypes<'_, arrow::ArrowTypes>>> {
+        self.arrow.get().types(py, budget)
     }
 
     /// Retain complete provider identities without caching absence or holding
@@ -372,15 +441,21 @@ fn load_optional_provider<'a, T>(
         {
             return Ok(Some(ProviderTypes::Cached(types)));
         }
-        let (export, types) = callback(py, budget, || {
+        let prepared = callback(py, budget, || {
             let export = match &binding {
-                Some(value) => value.clone(),
-                None => module.getattr(export_name)?,
-            }
-            .cast_into::<PyType>()?;
+                Some(value) => Some(value.clone()),
+                None => module.getattr_opt(export_name)?,
+            };
+            let Some(export) = export else {
+                return Ok(None);
+            };
+            let export = export.cast_into::<PyType>()?;
             let types = prepare(&module, &export)?;
-            Ok((export, types))
+            Ok(Some((export, types)))
         })?;
+        let Some((export, types)) = prepared else {
+            return Ok(None);
+        };
         let still_current = || -> PyResult<bool> {
             let current = dictionary.get_item(export_name)?;
             Ok(current
@@ -431,10 +506,4 @@ fn module_dict(py: Python<'_>) -> Bound<'_, PyDict> {
         Bound::<PyAny>::from_borrowed_ptr(py, pyo3::ffi::PyImport_GetModuleDict())
             .cast_into_unchecked::<PyDict>()
     }
-}
-
-fn provider_loaded(py: Python<'_>, name: &[u8]) -> PyResult<bool> {
-    Ok(module_dict(py)
-        .get_item(PyString::from_bytes(py, name)?)?
-        .is_some())
 }

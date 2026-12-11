@@ -1,11 +1,11 @@
 //! Canonical CPU Arrow sources, imported through the public C Data interface.
 
-use crate::control::{self, Checkpoint};
+use crate::control::Checkpoint;
 use std::ffi::{c_char, c_int, c_void};
 use std::ptr;
-use std::sync::OnceLock;
 
 use super::cell::{NativeError, ProviderSink, Schema};
+use super::{ArrowProvider, ScalarTypes};
 use arrow_array::ffi::FFI_ArrowArray;
 use arrow_array::{
     Array, BooleanArray, Date32Array, Date64Array, Decimal32Array, Decimal64Array, Decimal128Array,
@@ -20,7 +20,7 @@ use arrow_data::{ByteView, validate_binary_view};
 use arrow_schema::{DataType, TimeUnit as ArrowTimeUnit, ffi::FFI_ArrowSchema};
 use pyo3::exceptions::{PyBufferError, PyTypeError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyModule, PyString, PyTuple, PyType};
+use pyo3::types::{PyList, PyModule, PyTuple, PyType};
 use sqlaero_transcode::decimal::Coefficient;
 use sqlaero_transcode::structure::DictionaryId;
 use sqlaero_transcode::value::ScalarRef;
@@ -425,26 +425,9 @@ fn current_python_error(py: Python<'_>) -> PyResult<()> {
     }
 }
 
-fn modules(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
-    // SAFETY: CPython owns this interpreter's sys.modules; Bound takes an
-    // owning reference while this thread is attached.
-    unsafe { Bound::from_borrowed_ptr(py, pyo3::ffi::PyImport_GetModuleDict()) }
-        .cast_into::<PyDict>()
-        .map_err(Into::into)
-}
-
-fn loaded_module<'py>(modules: &Bound<'py, PyDict>) -> PyResult<Option<Bound<'py, PyAny>>> {
-    let key = PyString::from_bytes(modules.py(), b"pyarrow")?;
-    Ok(modules.get_item(key)?.filter(|module| !module.is_none()))
-}
-
-/// Own the entry classes in the extension module of the active interpreter.
-#[pyclass(frozen, module = "sqlaero._sqlaero")]
-struct ArrowCache(OnceLock<ArrowTypes>);
-
-struct ArrowTypes {
-    module: Py<PyAny>,
-    library: Py<PyAny>,
+pub(super) struct ArrowTypes {
+    module: Py<PyModule>,
+    library: Py<PyModule>,
     array: Py<PyType>,
     chunked: Py<PyType>,
     batch: Py<PyType>,
@@ -452,16 +435,20 @@ struct ArrowTypes {
 }
 
 impl ArrowTypes {
-    fn new(module: &Bound<'_, PyAny>) -> PyResult<Self> {
+    pub(super) fn new(
+        module: &Bound<'_, PyModule>,
+        array: &Bound<'_, PyType>,
+        library: Bound<'_, PyModule>,
+    ) -> PyResult<Self> {
         let class = |name| -> PyResult<Py<PyType>> {
-            Ok(errors::attribute(module, name)?
+            Ok(errors::attribute(module.as_any(), name)?
                 .cast_into::<PyType>()?
                 .unbind())
         };
         Ok(Self {
             module: module.clone().unbind(),
-            library: errors::attribute(module, c"lib")?.unbind(),
-            array: class(c"Array")?,
+            library: library.unbind(),
+            array: array.clone().unbind(),
             chunked: class(c"ChunkedArray")?,
             batch: class(c"RecordBatch")?,
             table: class(c"Table")?,
@@ -487,42 +474,6 @@ impl ArrowTypes {
     }
 }
 
-fn with_types<T>(
-    py: Python<'_>,
-    budget: &dyn Checkpoint,
-    read: impl FnOnce(&ArrowTypes) -> PyResult<Option<T>>,
-) -> PyResult<Option<T>> {
-    let modules = modules(py)?;
-    let Some(module) = loaded_module(&modules)? else {
-        return Ok(None);
-    };
-    let build = || control::callback(py, Some(budget), || ArrowTypes::new(&module));
-    let key = PyString::from_bytes(py, b"_arrow_types")?;
-    let name = PyString::from_bytes(py, b"sqlaero._sqlaero")?;
-    let Some(owner) = modules.get_item(&name)? else {
-        return read(&build()?);
-    };
-    let dict = owner.cast::<PyModule>()?.dict();
-    let cache = if let Some(cache) = dict.get_item(&key)? {
-        cache
-    } else {
-        // A concurrent first probe may already have installed the owner.
-        let candidate = Py::new(py, ArrowCache(OnceLock::new()))?;
-        dict.call_method1(c"setdefault", (&key, candidate))?
-    };
-    let cache = cache.cast::<ArrowCache>()?.get();
-    if cache.0.get().is_none() {
-        // No Python calls or losing-candidate drops under the publish lock.
-        let candidate = build()?;
-        let _ = cache.0.set(candidate);
-    }
-    match cache.0.get() {
-        Some(types) if types.module.bind(py).is(&module) => read(types),
-        // A replacement provider must never inherit the first module's types.
-        _ => read(&build()?),
-    }
-}
-
 fn is_cpu(value: &Bound<'_, PyAny>) -> PyResult<bool> {
     errors::attribute(value, c"is_cpu")?.extract()
 }
@@ -532,107 +483,113 @@ fn is_cpu(value: &Bound<'_, PyAny>) -> PyResult<bool> {
 /// allocation; neither logical Array bytes nor NumPy nbytes define this range.
 /// Only metadata is inspected here. The NumPy reader acquires its own public
 /// buffer export before checking the complete proposed shape/stride span.
-pub(crate) fn allocation_buffer<'py>(
+pub(super) fn allocation_buffer<'py>(
+    provider: &ArrowProvider,
     owner: &Bound<'py, PyAny>,
     address: usize,
     budget: &dyn Checkpoint,
 ) -> PyResult<Option<Bound<'py, PyAny>>> {
     let py = owner.py();
     crate::control::check(py, budget)?;
-    with_types(py, budget, |types| {
-        if !types.canonical_array(owner)? || !is_cpu(owner)? {
+    let Some(types) = provider.types(py, budget)? else {
+        return Ok(None);
+    };
+    if !types.canonical_array(owner)? || !is_cpu(owner)? {
+        return Ok(None);
+    }
+    let buffer_type =
+        errors::attribute(types.module.bind(py).as_any(), c"Buffer")?.cast_into::<PyType>()?;
+    let buffers = owner.call_method0(c"buffers")?.cast_into::<PyList>()?;
+    crate::control::check(py, budget)?;
+    for index in 0..buffers.len() {
+        crate::control::check(py, budget)?;
+        let buffer = buffers.get_item(index)?;
+        if buffer.is_none() {
+            continue;
+        }
+        if !super::actual_instance(&buffer, &buffer_type) {
+            return Err(invalid(py, "Arrow buffers() returned a non-Buffer object"));
+        }
+        if !errors::attribute(&buffer, c"is_cpu")?.extract::<bool>()? {
             return Ok(None);
         }
-        let buffer_type =
-            errors::attribute(types.module.bind(py), c"Buffer")?.cast_into::<PyType>()?;
-        let buffers = owner.call_method0(c"buffers")?.cast_into::<PyList>()?;
-        crate::control::check(py, budget)?;
-        for index in 0..buffers.len() {
-            crate::control::check(py, budget)?;
-            let buffer = buffers.get_item(index)?;
-            if buffer.is_none() {
-                continue;
-            }
-            if !super::actual_instance(&buffer, &buffer_type) {
-                return Err(invalid(py, "Arrow buffers() returned a non-Buffer object"));
-            }
-            if !errors::attribute(&buffer, c"is_cpu")?.extract::<bool>()? {
-                return Ok(None);
-            }
-            let start: usize = errors::attribute(&buffer, c"address")?.extract()?;
-            let length: usize = errors::attribute(&buffer, c"size")?.extract()?;
-            if length == 0 {
-                continue;
-            }
-            let end = start.checked_add(length).ok_or_else(|| {
-                errors::builtin_message::<PyBufferError>(
-                    py,
-                    "Arrow Buffer address range overflows usize",
-                )
-            })?;
-            if start == 0 {
-                return Err(errors::builtin_message::<PyBufferError>(
-                    py,
-                    "nonempty Arrow Buffer has a null address",
-                ));
-            }
-            if start <= address && address < end {
-                return Ok(Some(buffer));
-            }
+        let start: usize = errors::attribute(&buffer, c"address")?.extract()?;
+        let length: usize = errors::attribute(&buffer, c"size")?.extract()?;
+        if length == 0 {
+            continue;
         }
-        Ok(None)
-    })
+        let end = start.checked_add(length).ok_or_else(|| {
+            errors::builtin_message::<PyBufferError>(
+                py,
+                "Arrow Buffer address range overflows usize",
+            )
+        })?;
+        if start == 0 {
+            return Err(errors::builtin_message::<PyBufferError>(
+                py,
+                "nonempty Arrow Buffer has a null address",
+            ));
+        }
+        if start <= address && address < end {
+            return Ok(Some(buffer));
+        }
+    }
+    Ok(None)
 }
 
 /// Recognize only canonical PyArrow CPU classes already loaded by the caller.
 /// Ordinary SQLAero input never imports an optional provider merely to probe it.
 pub(crate) fn prepare<'py>(
+    scalar_types: &ScalarTypes,
     value: &Bound<'py, PyAny>,
     budget: &dyn Checkpoint,
 ) -> PyResult<Option<Prepared<'py>>> {
     let py = value.py();
     crate::control::check(py, budget)?;
-    with_types(py, budget, |types| {
-        let dtype = value.get_type();
-        let vector = types.canonical_vector(value)?;
-        let table = dtype.is(types.batch.bind(py)) || dtype.is(types.table.bind(py));
-        if !(vector || table) || !is_cpu(value)? {
-            return Ok(None);
+    let Some(types) = scalar_types.arrow_types(py, budget)? else {
+        return Ok(None);
+    };
+    let dtype = value.get_type();
+    let vector = types.canonical_vector(value)?;
+    let table = dtype.is(types.batch.bind(py)) || dtype.is(types.table.bind(py));
+    if !(vector || table) || !is_cpu(value)? {
+        return Ok(None);
+    }
+    let shape = if vector {
+        Shape::Vector {
+            length: value.len()?,
         }
-        let shape = if vector {
-            Shape::Vector {
-                length: value.len()?,
-            }
-        } else {
-            Shape::Table {
-                rows: errors::attribute(value, c"num_rows")?.extract()?,
-                columns: errors::attribute(value, c"num_columns")?.extract()?,
-            }
-        };
-        prepare_exported(
-            value,
-            value,
-            shape,
-            names::Source::arrow(value, shape),
-            budget,
-        )
-        .map(Some)
-    })
+    } else {
+        Shape::Table {
+            rows: errors::attribute(value, c"num_rows")?.extract()?,
+            columns: errors::attribute(value, c"num_columns")?.extract()?,
+        }
+    };
+    prepare_exported(
+        value,
+        value,
+        shape,
+        names::Source::arrow(value, shape),
+        budget,
+    )
+    .map(Some)
 }
 
 /// Pandas' extension protocol may return either of the canonical CPU vector
 /// containers. Qualify the actual result before any C export can run.
 pub(super) fn prepare_pandas_export<'py>(
+    provider: &ArrowProvider,
     owner: &Bound<'py, PyAny>,
     exported: &Bound<'py, PyAny>,
     length: usize,
     budget: &dyn Checkpoint,
 ) -> PyResult<Prepared<'py>> {
     let py = owner.py();
-    let canonical = with_types(py, budget, |types| {
-        Ok(Some(types.canonical_vector(exported)? && is_cpu(exported)?))
-    })?;
-    if canonical != Some(true) {
+    let canonical = match provider.types(py, budget)? {
+        Some(types) => types.canonical_vector(exported)? && is_cpu(exported)?,
+        None => false,
+    };
+    if !canonical {
         return Err(invalid(
             py,
             "Pandas Arrow export must return a canonical CPU Arrow Array or ChunkedArray",
@@ -1344,16 +1301,19 @@ fn binary_schema(dtype: TypeView<'_>, check: &mut impl FnMut() -> PyResult<()>) 
 /// Inspect an existing declared Arrow dtype, never an unused label array.
 /// Reuse the same qualified public C Schema importer and admitted logical
 /// kinds as actual arrays; targets still decide whether Binary is writable.
-pub(crate) fn declared_schema(
+pub(super) fn declared_schema(
+    provider: &ArrowProvider,
     dtype: &Bound<'_, PyAny>,
     budget: &dyn Checkpoint,
 ) -> PyResult<Option<Schema>> {
     let py = dtype.py();
-    let module = loaded_module(&modules(py)?)?
+    let types = provider
+        .types(py, budget)?
         .ok_or_else(|| invalid(py, "declared Arrow dtype has no loaded provider"))?;
-    let base =
-        crate::control::callback(py, Some(budget), || errors::attribute(&module, c"DataType"))?
-            .cast_into::<PyType>()?;
+    let base = crate::control::callback(py, Some(budget), || {
+        errors::attribute(types.module.bind(py).as_any(), c"DataType")
+    })?
+    .cast_into::<PyType>()?;
     if !super::actual_instance(dtype, &base) {
         return Err(invalid(
             py,
@@ -1362,9 +1322,9 @@ pub(crate) fn declared_schema(
     }
     let actual = dtype.get_type();
     let name = actual.name()?;
-    let library =
-        crate::control::callback(py, Some(budget), || errors::attribute(&module, c"lib"))?;
-    let canonical = crate::control::callback(py, Some(budget), || library.getattr_opt(&name))?;
+    let canonical = crate::control::callback(py, Some(budget), || {
+        types.library.bind(py).getattr_opt(&name)
+    })?;
     if !canonical.is_some_and(|canonical| actual.is(&canonical)) {
         return Err(invalid(
             py,
