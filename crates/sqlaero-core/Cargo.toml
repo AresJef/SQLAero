@@ -26,8 +26,6 @@ zeroize.workspace = true
 encoding_rs.workspace = true
 num-bigint.workspace = true
 thiserror.workspace = true
-itoa.workspace = true
-zmij.workspace = true
 memchr.workspace = true
 
 [dev-dependencies]

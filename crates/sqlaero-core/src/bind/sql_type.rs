@@ -2,6 +2,7 @@
 
 use super::{sql_func::Keyword, writer};
 use crate::protocol::framing::WireError;
+use sqlaero_transcode::number::IntegerBuffer;
 
 macro_rules! type_names {
     ($( $name:ident = $keyword:literal; )+) => {
@@ -79,7 +80,7 @@ impl Target {
     pub fn write(self, output: &mut Vec<u8>, limit: usize) -> Result<(), WireError> {
         writer::append(output, self.name.keyword().as_bytes(), limit)?;
         if let Some(first) = self.first {
-            let mut number = itoa::Buffer::new();
+            let mut number = IntegerBuffer::new();
             writer::append(output, b"(", limit)?;
             writer::append(output, number.format(first).as_bytes(), limit)?;
             if let Some(second) = self.second {

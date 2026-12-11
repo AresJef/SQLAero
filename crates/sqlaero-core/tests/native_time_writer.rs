@@ -1,4 +1,4 @@
-//! Independent literals and original temporal-component limit boundaries.
+//! Independent literals and atomic temporal literal capacity checks.
 
 use sqlaero_core::bind::scalar;
 use sqlaero_core::protocol::framing::WireError;
@@ -14,7 +14,6 @@ enum Value {
 struct Case {
     value: Value,
     expected: &'static [u8],
-    components: &'static [usize],
 }
 
 impl Case {
@@ -39,7 +38,6 @@ fn cases() -> Vec<Case> {
                 None,
             ),
             expected: b"'0000-01-01'",
-            components: &[1, 4, 1, 2, 1, 2, 1],
         },
         Case {
             value: Value::Date(
@@ -51,7 +49,6 @@ fn cases() -> Vec<Case> {
                 None,
             ),
             expected: b"'10000-01-01'",
-            components: &[1, 5, 1, 2, 1, 2, 1],
         },
         Case {
             value: Value::Date(
@@ -62,8 +59,7 @@ fn cases() -> Vec<Case> {
                 },
                 None,
             ),
-            expected: b"'00-1-01-01'",
-            components: &[1, 4, 1, 2, 1, 2, 1],
+            expected: b"'-0001-01-01'",
         },
         Case {
             value: Value::Date(
@@ -75,7 +71,6 @@ fn cases() -> Vec<Case> {
                 None,
             ),
             expected: b"'-2147483648-01-01'",
-            components: &[1, 11, 1, 2, 1, 2, 1],
         },
         Case {
             value: Value::Date(
@@ -87,7 +82,6 @@ fn cases() -> Vec<Case> {
                 None,
             ),
             expected: b"'2147483647-01-01'",
-            components: &[1, 10, 1, 2, 1, 2, 1],
         },
         Case {
             value: Value::Date(
@@ -104,7 +98,6 @@ fn cases() -> Vec<Case> {
                 }),
             ),
             expected: b"'0000-12-31 23:59:59'",
-            components: &[1, 4, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1],
         },
         Case {
             value: Value::Date(
@@ -121,7 +114,6 @@ fn cases() -> Vec<Case> {
                 }),
             ),
             expected: b"'10000-01-01 00:00:00.000001'",
-            components: &[1, 5, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 6, 1],
         },
         Case {
             value: Value::Date(
@@ -138,7 +130,6 @@ fn cases() -> Vec<Case> {
                 }),
             ),
             expected: b"'2024-02-29 12:34:56.100000'",
-            components: &[1, 4, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 6, 1],
         },
         Case {
             value: Value::Date(
@@ -155,7 +146,6 @@ fn cases() -> Vec<Case> {
                 }),
             ),
             expected: b"'-2147483648-255-255 255:255:255.4294967295'",
-            components: &[1, 11, 1, 3, 1, 3, 1, 3, 1, 3, 1, 3, 1, 10, 1],
         },
         Case {
             value: Value::Time(Clock {
@@ -165,7 +155,6 @@ fn cases() -> Vec<Case> {
                 microsecond: 1,
             }),
             expected: b"'12:34:56.000001'",
-            components: &[1, 2, 1, 2, 1, 2, 1, 6, 1],
         },
         Case {
             value: Value::Time(Clock {
@@ -175,7 +164,6 @@ fn cases() -> Vec<Case> {
                 microsecond: 999999,
             }),
             expected: b"'23:59:59.999999'",
-            components: &[1, 2, 1, 2, 1, 2, 1, 6, 1],
         },
         Case {
             value: Value::Time(Clock {
@@ -185,52 +173,42 @@ fn cases() -> Vec<Case> {
                 microsecond: 5_000_001,
             }),
             expected: b"'97:06:35.000001'",
-            components: &[1, 2, 1, 2, 1, 2, 1, 6, 1],
         },
         Case {
             value: Value::Duration(3_599_999_999),
             expected: b"'00:59:59.999999'",
-            components: &[1, 2, 1, 2, 1, 2, 1, 6, 1],
         },
         Case {
             value: Value::Duration(-3_600_000_000),
             expected: b"'-01:00:00'",
-            components: &[1, 1, 2, 1, 2, 1, 2, 1],
         },
         Case {
             value: Value::Duration(i128::MIN),
             expected: b"'-47261439850130342147690917698:51:24.105728'",
-            components: &[1, 1, 29, 1, 2, 1, 2, 1, 6, 1],
         },
         Case {
             value: Value::Duration(i128::MAX),
             expected: b"'47261439850130342147690917698:51:24.105727'",
-            components: &[1, 29, 1, 2, 1, 2, 1, 6, 1],
         },
         Case {
             value: Value::Duration(0),
             expected: b"'00:00:00'",
-            components: &[1, 2, 1, 2, 1, 2, 1],
         },
         Case {
             value: Value::Duration(-1),
             expected: b"'-00:00:00.000001'",
-            components: &[1, 1, 2, 1, 2, 1, 2, 1, 6, 1],
         },
         Case {
             value: Value::Duration(100000),
             expected: b"'00:00:00.100000'",
-            components: &[1, 2, 1, 2, 1, 2, 1, 6, 1],
         },
         Case {
             value: Value::Duration(999999),
             expected: b"'00:00:00.999999'",
-            components: &[1, 2, 1, 2, 1, 2, 1, 6, 1],
         },
         Case {
             value: Value::Duration(-999999999 * 86400000000i128 + 1),
             expected: b"'-23999999975:59:59.999999'",
-            components: &[1, 1, 11, 1, 2, 1, 2, 1, 6, 1],
         },
     ]
 }
@@ -246,9 +224,8 @@ fn temporal_literals_preserve_full_integer_domains_and_microseconds() {
 }
 
 #[test]
-fn temporal_first_limit_error_keeps_original_component_boundaries() {
+fn temporal_limit_error_reports_full_width_without_writing() {
     for case in cases() {
-        assert_eq!(case.components.iter().sum::<usize>(), case.expected.len());
         for prefix in [&b""[..], &b"\x03SELECT "[..]] {
             let full = prefix.len() + case.expected.len();
             for limit in 0..=full + 1 {
@@ -259,18 +236,10 @@ fn temporal_first_limit_error_keeps_original_component_boundaries() {
                     assert_eq!(&output[..prefix.len()], prefix);
                     assert_eq!(&output[prefix.len()..], case.expected);
                 } else {
-                    let mut required = prefix.len();
-                    let expected = case
-                        .components
-                        .iter()
-                        .find_map(|length| {
-                            required += *length;
-                            (required > limit).then_some(required)
-                        })
-                        .unwrap();
                     assert!(matches!(result, Err(WireError::Limit {
                         required, limit: actual_limit,
-                    }) if required == expected && actual_limit == limit));
+                    }) if required == full && actual_limit == limit));
+                    assert_eq!(output, prefix);
                 }
             }
         }

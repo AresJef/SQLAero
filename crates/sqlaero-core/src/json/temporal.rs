@@ -3,7 +3,7 @@
 use super::Error;
 use sqlaero_transcode::number::Integer;
 use sqlaero_transcode::stack::{StackBuf, StackError};
-use sqlaero_transcode::temporal::{Clock, Date, TimeUnit, Value, fixed_clock, wide_date};
+use sqlaero_transcode::temporal::{Clock, Date, TimeUnit, Value, wide_clock, wide_date};
 
 pub(super) fn source_error(error: sqlaero_transcode::temporal::Error) -> Error {
     match error {
@@ -45,26 +45,14 @@ impl Formatter {
     }
 
     fn clock(&mut self, clock: Clock) -> Result<(), Error> {
-        let mut text = [0; 15];
-        if let Some(width) = fixed_clock(
+        wide_clock(
+            &mut self.0,
             u128::from(clock.hour),
             clock.minute,
             clock.second,
             clock.microsecond,
-            &mut text,
-        ) {
-            return self.put(&text[..width]);
-        }
-        self.number(clock.hour, 2)?;
-        self.put(b":")?;
-        self.number(clock.minute, 2)?;
-        self.put(b":")?;
-        self.number(clock.second, 2)?;
-        if clock.microsecond != 0 {
-            self.put(b".")?;
-            self.number(clock.microsecond, 6)?;
-        }
-        Ok(())
+        )
+        .map_err(formatting_error)
     }
 
     fn offset(&mut self, offset: Option<i128>) -> Result<(), Error> {
@@ -167,12 +155,27 @@ impl Formatter {
         if negative {
             self.put(b"-")?;
         }
-        self.number(second / 3600, 2)?;
-        self.put(b":")?;
-        self.number(second / 60 % 60, 2)?;
-        self.put(b":")?;
-        self.number(second % 60, 2)?;
-        self.fraction(nanosecond, false)
+        if nanosecond >= 1_000_000_000 {
+            return Err(Error::Range("fraction must be smaller than one second"));
+        }
+        let whole_microseconds = nanosecond.is_multiple_of(1000);
+        wide_clock(
+            &mut self.0,
+            second / 3600,
+            (second / 60 % 60) as u8,
+            (second % 60) as u8,
+            if whole_microseconds {
+                nanosecond / 1000
+            } else {
+                0
+            },
+        )
+        .map_err(formatting_error)?;
+        if whole_microseconds {
+            Ok(())
+        } else {
+            self.fraction(nanosecond, false)
+        }
     }
 
     pub(super) fn native(value: Value) -> Result<Self, Error> {

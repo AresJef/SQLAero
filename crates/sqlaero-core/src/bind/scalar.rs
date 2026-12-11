@@ -3,9 +3,12 @@
 use super::writer::{append, reserve};
 use crate::protocol::framing::WireError;
 use sqlaero_transcode::decimal::{Digits, Render};
+use sqlaero_transcode::integer::validate_canonical_digits;
 use sqlaero_transcode::number;
 use sqlaero_transcode::stack::StackBuf;
-use sqlaero_transcode::temporal::{Clock, Date, fixed_calendar, fixed_clock, month_days};
+use sqlaero_transcode::temporal::{
+    Clock, Date, fixed_calendar, fixed_clock, shift_day, wide_clock, wide_date,
+};
 
 /// Necessary bit bound before formatting a signed value with at most 65 digits.
 /// Values at this bit width still undergo the exact decimal-length check.
@@ -70,13 +73,8 @@ impl ExactInteger {
         if ascii.len() > MAX_INTEGER_DIGITS - digits.len() {
             return Err(integer_range());
         }
-        if ascii.is_empty()
-            || !ascii.bytes().all(|byte| byte.is_ascii_digit())
-            || digits == b"0"
-            || (digits.is_empty() && ascii.starts_with('0') && ascii.len() > 1)
-        {
-            return Err(WireError::Malformed("invalid integer digit fragment").into());
-        }
+        validate_canonical_digits(!digits.is_empty(), digits == b"0", ascii)
+            .map_err(WireError::Malformed)?;
         self.0.push_str(ascii).map_err(|_| integer_range())
     }
 
@@ -139,17 +137,11 @@ pub fn decimal(
         .map_err(ScalarError::Range)?;
     let layout = decimal_layout(header)?;
     let mut render = Render::new(digits, layout).map_err(ScalarError::Range)?;
-    // Native provider coefficients are bounded; long Python coefficients use
-    // this same plan through the fragmented Consumer contract at the boundary.
-    let mut chunk = [0; 128];
-    loop {
-        let length = render.read(&mut chunk);
-        if length == 0 {
-            break;
-        }
-        append(output, &chunk[..length], limit)?;
-    }
-    Ok(())
+    reserve(output, layout.len(), limit)?;
+    render.write_all::<128, ScalarError>(|chunk| {
+        output.extend_from_slice(chunk);
+        Ok(())
+    })
 }
 
 /// Apply only MySQL's necessary-value precision policy, retaining source scale.
@@ -173,37 +165,11 @@ pub fn decimal_layout(
 
 const DAY_MICROS: i128 = 86_400_000_000;
 
-fn shift_one(date: &mut Date, forward: bool) {
-    if forward {
-        if date.day < month_days(i128::from(date.year), date.month) {
-            date.day += 1;
-        } else {
-            date.day = 1;
-            if date.month == 12 {
-                date.month = 1;
-                date.year += 1;
-            } else {
-                date.month += 1;
-            }
-        }
-    } else if date.day > 1 {
-        date.day -= 1;
-    } else {
-        if date.month == 1 {
-            date.month = 12;
-            date.year -= 1;
-        } else {
-            date.month -= 1;
-        }
-        date.day = month_days(i128::from(date.year), date.month);
-    }
-}
-
 /// Apply a validated offset shorter than a day using exact integer arithmetic.
 /// Aware-input admission and the real tzinfo protocol remain at the boundary.
 ///
 /// # Errors
-/// Returns a malformed offset failure; no floating timestamp is used.
+/// Rejects invalid offsets, invalid dates when shifting, and year overflow.
 pub fn utc(
     mut date: Date,
     clock: Clock,
@@ -215,10 +181,22 @@ pub fn utc(
         ));
     }
     let adjusted = clock.micros() - offset_micros;
-    if adjusted < 0 {
-        shift_one(&mut date, false);
-    } else if adjusted >= DAY_MICROS {
-        shift_one(&mut date, true);
+    if !(0..DAY_MICROS).contains(&adjusted) {
+        let (year, month, day) = shift_day(
+            i128::from(date.year),
+            date.month,
+            date.day,
+            adjusted >= DAY_MICROS,
+        )
+        .map_err(|sqlaero_transcode::temporal::Error::Range(message)| {
+            ScalarError::Range(message)
+        })?;
+        date = Date {
+            year: i32::try_from(year)
+                .map_err(|_| ScalarError::Range("UTC calendar year exceeds its native range"))?,
+            month,
+            day,
+        };
     }
     let value = adjusted.rem_euclid(DAY_MICROS);
     Ok((
@@ -230,29 +208,6 @@ pub fn utc(
             microsecond: (value % 1_000_000) as u32,
         },
     ))
-}
-
-fn padded<T: itoa::Integer>(
-    output: &mut Vec<u8>,
-    value: T,
-    minimum: usize,
-    limit: usize,
-) -> Result<(), WireError> {
-    let mut buffer = itoa::Buffer::new();
-    let text = buffer.format(value).as_bytes();
-    let zeroes = minimum.saturating_sub(text.len());
-    reserve(output, zeroes + text.len(), limit)?;
-    output.resize(output.len() + zeroes, b'0');
-    output.extend_from_slice(text);
-    Ok(())
-}
-
-fn date_body(output: &mut Vec<u8>, value: Date, limit: usize) -> Result<(), WireError> {
-    padded(output, value.year, 4, limit)?;
-    append(output, b"-", limit)?;
-    padded(output, value.month, 2, limit)?;
-    append(output, b"-", limit)?;
-    padded(output, value.day, 2, limit)
 }
 
 pub(super) const FIXED_DATE_TIME_WIDTH: usize = 28;
@@ -291,31 +246,8 @@ pub(super) fn fixed_date_time(
     Some(end)
 }
 
-fn clock_body(
-    output: &mut Vec<u8>,
-    hours: u128,
-    minutes: u8,
-    seconds: u8,
-    micros: u32,
-    limit: usize,
-) -> Result<(), WireError> {
-    let mut text = [0; 15];
-    if let Some(width) = fixed_clock(hours, minutes, seconds, micros, &mut text)
-        && limit.saturating_sub(output.len()) >= width
-    {
-        return append(output, &text[..width], limit);
-    }
-    // Wide durations and close request limits still use the general writer.
-    padded(output, hours, 2, limit)?;
-    append(output, b":", limit)?;
-    padded(output, minutes, 2, limit)?;
-    append(output, b":", limit)?;
-    padded(output, seconds, 2, limit)?;
-    if micros != 0 {
-        append(output, b".", limit)?;
-        padded(output, micros, 6, limit)?;
-    }
-    Ok(())
+fn temporal_width(_: sqlaero_transcode::stack::StackError) -> WireError {
+    WireError::Malformed("temporal literal exceeds its native formatting bound")
 }
 
 /// Write a date, or a datetime when clock components are present.
@@ -328,51 +260,28 @@ pub fn date_time(
     clock: Option<Clock>,
     limit: usize,
 ) -> Result<(), WireError> {
-    if let Some(clock) = clock {
-        let length = if clock.microsecond == 0 { 21 } else { 28 };
-        // Reserve the complete fixed literal once. At the limit, keep the
-        // component writer's original first-failure boundary.
-        if limit.saturating_sub(output.len()) >= length {
-            let mut literal = [0; FIXED_DATE_TIME_WIDTH];
-            if let Some(written) = fixed_date_time(
-                &mut literal,
-                i128::from(date.year),
-                date.month,
-                date.day,
-                Some(clock),
-                true,
-            ) {
-                return append(output, &literal[..written], limit);
-            }
-        }
+    let year = i128::from(date.year);
+    let mut literal = [0; FIXED_DATE_TIME_WIDTH];
+    if let Some(width) = fixed_date_time(&mut literal, year, date.month, date.day, clock, true) {
+        return append(output, &literal[..width], limit);
     }
-    let delimiter = if clock.is_some() { b' ' } else { b'\'' };
-    let mut prefix = *b"'0000-00-00'";
-    if limit.saturating_sub(output.len()) >= prefix.len()
-        && let Some(calendar) = fixed_calendar(i128::from(date.year), date.month, date.day)
-    {
-        prefix[1..11].copy_from_slice(&calendar);
-        prefix[11] = delimiter;
-        append(output, &prefix, limit)?;
-    } else {
-        // Keep exact wide components and the original failing boundary when
-        // the request has fewer bytes available than the fixed prefix.
-        append(output, b"'", limit)?;
-        date_body(output, date, limit)?;
-        append(output, &[delimiter], limit)?;
-    }
+
+    let mut literal = StackBuf::<64>::new();
+    literal.push_byte(b'\'').map_err(temporal_width)?;
+    wide_date(&mut literal, year, date.month, date.day).map_err(temporal_width)?;
     if let Some(clock) = clock {
-        clock_body(
-            output,
+        literal.push_byte(b' ').map_err(temporal_width)?;
+        wide_clock(
+            &mut literal,
             u128::from(clock.hour),
             clock.minute,
             clock.second,
             clock.microsecond,
-            limit,
-        )?;
-        append(output, b"'", limit)?;
+        )
+        .map_err(temporal_width)?;
     }
-    Ok(())
+    literal.push_byte(b'\'').map_err(temporal_width)?;
+    append(output, literal.as_bytes(), limit)
 }
 
 /// Write a native clock without consulting or applying any time-zone metadata.
@@ -445,19 +354,17 @@ fn clock_literal(
             1
         };
         literal[2 + width] = b'\'';
-        let literal = &literal[start..=2 + width];
-        if limit.saturating_sub(output.len()) >= literal.len() {
-            return append(output, literal, limit);
-        }
+        return append(output, &literal[start..=2 + width], limit);
     }
-    // Preserve the original component error when available request space is
-    // shorter than the complete literal, or the wide clock is general.
-    append(output, b"'", limit)?;
+
+    let mut literal = StackBuf::<64>::new();
+    literal.push_byte(b'\'').map_err(temporal_width)?;
     if negative {
-        append(output, b"-", limit)?;
+        literal.push_byte(b'-').map_err(temporal_width)?;
     }
-    clock_body(output, hours, minutes, seconds, micros, limit)?;
-    append(output, b"'", limit)
+    wide_clock(&mut literal, hours, minutes, seconds, micros).map_err(temporal_width)?;
+    literal.push_byte(b'\'').map_err(temporal_width)?;
+    append(output, literal.as_bytes(), limit)
 }
 
 #[cfg(test)]
@@ -480,7 +387,7 @@ mod tests {
     }
 
     #[test]
-    fn datetime_literal_preserves_microseconds_and_component_limits() {
+    fn datetime_literal_preserves_microseconds_and_atomic_limits() {
         let date = Date {
             year: 2024,
             month: 2,
@@ -515,11 +422,11 @@ mod tests {
         assert!(matches!(
             date_time(&mut limited, date, Some(clock), 14),
             Err(WireError::Limit {
-                required: 15,
+                required: 29,
                 limit: 14
             })
         ));
-        assert_eq!(limited, b"x'2024-02-29 ");
+        assert_eq!(limited, b"x");
     }
 
     #[test]
@@ -537,11 +444,11 @@ mod tests {
         assert!(matches!(
             duration(&mut limited, 1_234_567, 13),
             Err(WireError::Limit {
-                required: 16,
+                required: 17,
                 limit: 13
             })
         ));
-        assert_eq!(limited, b"'00:00:01.");
+        assert!(limited.is_empty());
     }
 
     #[test]
@@ -563,7 +470,7 @@ mod tests {
                 limit: 12
             })
         ));
-        assert_eq!(limited, b"x'0000-01-09");
+        assert_eq!(limited, b"x");
 
         let mut wide = Vec::new();
         date_time(
@@ -622,6 +529,71 @@ mod tests {
         assert!(decimal(&mut Vec::new(), false, Digits::Values(&[1]), -66, 1024).is_err());
         assert!(decimal(&mut Vec::new(), false, Digits::Values(&[1]), 65, 1024).is_err());
         assert!(decimal(&mut Vec::new(), false, Digits::Values(&[1]), i64::MIN, 1024).is_err());
+    }
+
+    #[test]
+    fn decimal_reserves_the_complete_literal_before_rendering_any_chunks() {
+        let mut output = b"prefix".to_vec();
+        let digits = Digits::Ascii(b"0", b"");
+        assert!(matches!(
+            decimal(&mut output, false, digits, -300, 150),
+            Err(ScalarError::Wire(WireError::Limit {
+                required: 308,
+                limit: 150,
+            }))
+        ));
+        assert_eq!(output, b"prefix");
+        decimal(&mut output, false, digits, -300, 308).unwrap();
+        assert_eq!(output, format!("prefix0.{}", "0".repeat(300)).as_bytes());
+    }
+
+    #[test]
+    fn utc_crosses_year_zero_and_checks_both_native_year_limits() {
+        let midnight = Clock {
+            hour: 0,
+            minute: 0,
+            second: 0,
+            microsecond: 0,
+        };
+        let new_year = Date {
+            year: 0,
+            month: 1,
+            day: 1,
+        };
+        let (date, clock) = utc(new_year, midnight, 1).unwrap();
+        let mut output = Vec::new();
+        date_time(&mut output, date, Some(clock), 128).unwrap();
+        assert_eq!(output, b"'-0001-12-31 23:59:59.999999'");
+
+        let end_of_year = Date {
+            year: i32::MAX,
+            month: 12,
+            day: 31,
+        };
+        let last = Clock {
+            hour: 23,
+            minute: 59,
+            second: 59,
+            microsecond: 999_999,
+        };
+        for (date, clock, offset) in [
+            (
+                Date {
+                    year: i32::MIN,
+                    ..new_year
+                },
+                midnight,
+                1,
+            ),
+            (end_of_year, last, -1),
+        ] {
+            assert!(matches!(
+                utc(date, clock, offset),
+                Err(ScalarError::Range(
+                    "UTC calendar year exceeds its native range"
+                ))
+            ));
+        }
     }
 
     #[test]

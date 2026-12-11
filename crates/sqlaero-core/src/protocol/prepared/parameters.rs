@@ -2,7 +2,9 @@
 
 use crate::bind::value::{CalendarComponents, ValueError, mysql_components};
 use crate::bind::{Context, scalar, temporal, writer};
+use crate::charset::codec::Codec;
 use crate::protocol::framing::{MAX_MESSAGE_PAYLOAD, WireError};
+use sqlaero_transcode::decimal::{Header, Layout, Render};
 use sqlaero_transcode::temporal::{Value as Temporal, month_days};
 use sqlaero_transcode::value::{Consumer, ScalarRef};
 
@@ -13,6 +15,7 @@ pub struct Parameters {
     expected: usize,
     position: usize,
     types: usize,
+    committed: usize,
     fragment: Option<Fragment>,
     failed: bool,
 }
@@ -20,6 +23,7 @@ pub struct Parameters {
 enum Fragment {
     Text {
         prefix: usize,
+        codec: Codec,
         header_width: usize,
         expected: Option<usize>,
         written: usize,
@@ -64,6 +68,7 @@ impl Parameters {
             expected,
             position: 0,
             types,
+            committed: length,
             fragment: None,
             failed: false,
         })
@@ -87,6 +92,7 @@ impl Parameters {
             self.output[10 + self.position / 8] |= 1 << (self.position % 8);
         }
         self.position += 1;
+        self.committed = self.output.len();
     }
 
     fn append(&mut self, bytes: &[u8]) -> Result<(), ValueError> {
@@ -95,7 +101,7 @@ impl Parameters {
     }
 
     fn ready(&self) -> Result<(), ValueError> {
-        if self.failed || self.fragment.is_some() || self.position >= self.expected {
+        if self.fragment.is_some() || self.position >= self.expected {
             return Err(WireError::Malformed("invalid prepared parameter writer state").into());
         }
         Ok(())
@@ -106,20 +112,23 @@ impl Parameters {
         utf8_length: Option<usize>,
         context: &Context,
     ) -> Result<(), ValueError> {
-        self.ready()?;
         let prefix = self.output.len();
-        // The marker carries the actual encoded byte count, filled at end.
-        // MySQL net_field_length_ll accepts this fixed length-integer form;
-        // it avoids an unbounded whole-value move after chunked conversion.
-        let header_width = if context.codec.is_utf8() && utf8_length.is_some_and(|len| len < 251) {
-            self.append(&[0])?;
+        let codec = context.codec;
+        let encoded_length = if codec.is_utf8() { utf8_length } else { None };
+        // A fixed wide marker avoids moving a completed multi-fragment value.
+        let header_width = if encoded_length.is_some_and(|len| len < 251) {
             1
         } else {
-            self.append(&[254, 0, 0, 0, 0, 0, 0, 0, 0])?;
             9
         };
+        self.reserve_parameter(header_width, encoded_length.unwrap_or(0))?;
+        self.output.resize(prefix + header_width, 0);
+        if header_width == 9 {
+            self.output[prefix] = 254;
+        }
         self.fragment = Some(Fragment::Text {
             prefix,
+            codec,
             header_width,
             expected: utf8_length,
             written: 0,
@@ -129,19 +138,23 @@ impl Parameters {
 
     fn append_text(&mut self, value: &str, context: &Context) -> Result<(), ValueError> {
         let Some(Fragment::Text {
-            expected, written, ..
-        }) = &self.fragment
+            codec,
+            expected,
+            written,
+            ..
+        }) = &mut self.fragment
         else {
             return Err(WireError::Malformed("text fragment without a text parameter").into());
         };
+        if codec.name() != context.codec.name() {
+            return Err(WireError::Malformed("prepared text parameter codec changed").into());
+        }
         let next = written
             .checked_add(value.len())
             .filter(|next| expected.is_none_or(|expected| *next <= expected))
             .ok_or(WireError::Malformed("text parameter source length changed"))?;
-        context.codec.encode(value, &mut self.output, self.limit)?;
-        if let Some(Fragment::Text { written, .. }) = &mut self.fragment {
-            *written = next;
-        }
+        codec.encode(value, &mut self.output, self.limit)?;
+        *written = next;
         Ok(())
     }
 
@@ -151,6 +164,7 @@ impl Parameters {
             header_width,
             expected,
             written,
+            ..
         }) = self.fragment
         else {
             return Err(WireError::Malformed("text end without a text parameter").into());
@@ -161,24 +175,15 @@ impl Parameters {
         let length = self.output.len() - prefix - header_width;
         if header_width == 9 {
             self.output[prefix + 1..prefix + 9].copy_from_slice(&(length as u64).to_le_bytes());
-        } else if length < 251 {
-            self.output[prefix] = length as u8;
         } else {
-            // The compact path has a bounded source. If callers supply a
-            // different codec for fragments, use the actual encoded length.
-            let (header, width) = length_prefix(length);
-            writer::reserve(&mut self.output, width - 1, self.limit)?;
-            let end = self.output.len();
-            self.output.resize(end + width - 1, 0);
-            self.output.copy_within(prefix + 1..end, prefix + width);
-            self.output[prefix..prefix + width].copy_from_slice(&header[..width]);
+            // Only a measured UTF-8 parameter uses this marker.
+            self.output[prefix] = length as u8;
         }
         self.fragment = None;
         Ok(())
     }
 
     fn begin_bytes(&mut self, length: usize) -> Result<(), ValueError> {
-        self.ready()?;
         self.bytes_prefix(length)?;
         self.fragment = Some(Fragment::Bytes { remaining: length });
         Ok(())
@@ -213,12 +218,17 @@ impl Parameters {
             return Ok(());
         }
         let (prefix, width) = length_prefix(length);
-        let total = width.checked_add(length).ok_or(WireError::Limit {
+        self.reserve_parameter(width, length)?;
+        self.output.extend_from_slice(&prefix[..width]);
+        Ok(())
+    }
+
+    fn reserve_parameter(&mut self, header: usize, length: usize) -> Result<(), ValueError> {
+        let total = header.checked_add(length).ok_or(WireError::Limit {
             required: usize::MAX,
             limit: self.limit,
         })?;
         writer::reserve(&mut self.output, total, self.limit)?;
-        self.output.extend_from_slice(&prefix[..width]);
         Ok(())
     }
 
@@ -226,6 +236,15 @@ impl Parameters {
         self.bytes_prefix(bytes.len())?;
         self.output.extend_from_slice(bytes);
         Ok(())
+    }
+
+    fn text(&mut self, value: &str, context: &Context) -> Result<(), ValueError> {
+        if value.len() < 251 && context.codec.is_utf8() {
+            return self.bytes(value.as_bytes());
+        }
+        self.begin_text(Some(value.len()), context)?;
+        self.append_text(value, context)?;
+        self.finish_text()
     }
 
     fn temporal(&mut self, value: Temporal) -> Result<u8, ValueError> {
@@ -241,13 +260,9 @@ impl Parameters {
                 day,
                 second,
                 nanosecond,
-            } if normal_date(year, month, day)
-                && second < 86_400
-                && nanosecond.is_multiple_of(1000)
-                && nanosecond < 1_000_000_000 =>
-            {
+            } if normal_date(year, month, day) && second < 86_400 => {
                 let micros = nanosecond / 1000;
-                self.append(&[
+                let mut wire = [
                     if micros == 0 { 7 } else { 11 },
                     year as u8,
                     (year >> 8) as u8,
@@ -256,10 +271,14 @@ impl Parameters {
                     (second / 3600) as u8,
                     (second / 60 % 60) as u8,
                     (second % 60) as u8,
-                ])?;
-                if micros != 0 {
-                    self.append(&micros.to_le_bytes())?;
-                }
+                    0,
+                    0,
+                    0,
+                    0,
+                ];
+                wire[8..].copy_from_slice(&micros.to_le_bytes());
+                let width = usize::from(wire[0]) + 1;
+                self.append(&wire[..width])?;
                 return Ok(12);
             }
             Temporal::Clock {
@@ -271,20 +290,13 @@ impl Parameters {
                 negative,
                 second,
                 nanosecond,
-            } if second <= 3_020_399 && nanosecond < 1_000_000_000 => {
+            } if second <= 3_020_399 => {
                 self.native_duration(negative, second, nanosecond / 1000)?;
                 return Ok(11);
             }
             _ => (),
         }
         let text = temporal::stamp(value, false)?;
-        if text.len() > self.limit {
-            return Err(WireError::Limit {
-                required: text.len(),
-                limit: self.limit,
-            }
-            .into());
-        }
         self.bytes(text.as_bytes())?;
         Ok(253)
     }
@@ -308,13 +320,6 @@ impl Parameters {
         wire[8] = (seconds % 60) as u8;
         wire[9..].copy_from_slice(&micros.to_le_bytes());
         let width = usize::from(wire[0]) + 1;
-        // Near the limit, preserve the previous first failing component.
-        if self.limit.saturating_sub(self.output.len()) < width {
-            self.append(&wire[..2])?;
-            self.append(&wire[2..6])?;
-            self.append(&wire[6..9])?;
-            return self.append(&wire[9..width]);
-        }
         self.append(&wire[..width])
     }
 
@@ -347,22 +352,16 @@ impl Parameters {
                 digits,
                 exponent,
             } => {
-                use sqlaero_transcode::decimal::Render;
                 let header = digits
                     .inspect(negative, exponent)
                     .map_err(scalar::ScalarError::Range)?;
                 let layout = scalar::decimal_layout(header)?;
                 let mut render = Render::new(digits, layout).map_err(scalar::ScalarError::Range)?;
-                self.begin_bytes(layout.len())?;
-                let mut chunk = [0; 128];
-                loop {
-                    let n = render.read(&mut chunk);
-                    if n == 0 {
-                        break;
-                    }
-                    self.append_bytes(&chunk[..n])?;
-                }
-                self.finish_bytes()?;
+                self.bytes_prefix(layout.len())?;
+                render.write_all::<128, ValueError>(|chunk| {
+                    self.output.extend_from_slice(chunk);
+                    Ok(())
+                })?;
                 246
             }
             ScalarRef::Bytes(value) => {
@@ -370,16 +369,12 @@ impl Parameters {
                 252
             }
             ScalarRef::Text(value) => {
-                self.begin_text(Some(value.len()), context)?;
-                self.append_text(value, context)?;
-                self.finish_text()?;
+                self.text(value, context)?;
                 253
             }
             ScalarRef::Uuid(value) => {
                 let text = sqlaero_transcode::identifier::UuidText::new(value);
-                self.begin_text(Some(36), context)?;
-                self.append_text(text.as_str(), context)?;
-                self.finish_text()?;
+                self.text(text.as_str(), context)?;
                 253
             }
             ScalarRef::Date(value) => self.temporal(Temporal::Date {
@@ -401,7 +396,7 @@ impl Parameters {
                     second: u32::from(clock.hour) * 3600
                         + u32::from(clock.minute) * 60
                         + u32::from(clock.second),
-                    nanosecond: clock.microsecond * 1000,
+                    nanosecond: clock_nanoseconds(clock.microsecond)?,
                 })?
             }
             ScalarRef::Time { clock, .. } => self.temporal(Temporal::Clock {
@@ -409,7 +404,7 @@ impl Parameters {
                 second: u128::from(clock.hour) * 3600
                     + u128::from(clock.minute) * 60
                     + u128::from(clock.second),
-                nanosecond: clock.microsecond * 1000,
+                nanosecond: clock_nanoseconds(clock.microsecond)?,
             })?,
             ScalarRef::Duration(micros) => {
                 let absolute = micros.unsigned_abs();
@@ -472,29 +467,22 @@ impl Parameters {
             self.temporal(value)?
         } else {
             let mut values = [0_u32; 6];
-            let native = parts.iter().zip(&mut values).all(|(part, target)| {
-                if part.is_empty() {
-                    return false;
-                }
-                let Some(value) = part.iter().try_fold(0_u32, |value, digit| {
-                    if !digit.is_ascii_digit() {
-                        return None;
-                    }
-                    value.checked_mul(10)?.checked_add(u32::from(digit - b'0'))
-                }) else {
-                    return false;
-                };
-                *target = value;
-                true
-            });
-            if native
-                && normal_date(
-                    i128::from(values[0]),
-                    values[1].min(255) as u8,
-                    values[2].min(255) as u8,
-                )
-                && values[1] <= 12
+            for (part, target) in parts.iter().zip(&mut values) {
+                // Continue checking digits past overflow. Those components
+                // use their original spelling in the text representation.
+                let parsed = part.iter().try_fold(0_u32, |value, digit| {
+                    let digit = digit.wrapping_sub(b'0');
+                    (digit < 10).then(|| value.saturating_mul(10).saturating_add(u32::from(digit)))
+                });
+                *target = parsed
+                    .filter(|_| !part.is_empty())
+                    .ok_or(scalar::ScalarError::Range(
+                        "calendar components must contain nonnegative integer digits",
+                    ))?;
+            }
+            if values[1] <= 12
                 && values[2] <= 31
+                && normal_date(i128::from(values[0]), values[1] as u8, values[2] as u8)
                 && values[3] < 24
                 && values[4] < 60
                 && values[5] < 60
@@ -511,9 +499,8 @@ impl Parameters {
                     required: usize::MAX,
                     limit: self.limit,
                 })?;
-                let (prefix, width) = length_prefix(length);
-                self.append(&prefix[..width])?;
-                temporal::write_components_text(&mut self.output, *parts, self.limit)?;
+                self.bytes_prefix(length)?;
+                temporal::append_components(&mut self.output, *parts, false);
                 253
             }
         };
@@ -521,27 +508,33 @@ impl Parameters {
     }
 
     #[inline]
+    fn perform<T>(
+        &mut self,
+        action: impl FnOnce(&mut Self) -> Result<T, ValueError>,
+    ) -> Result<T, ValueError> {
+        if self.failed {
+            return Err(WireError::Malformed("failed prepared parameter writer").into());
+        }
+        let result = action(self);
+        if result.is_err() {
+            self.output.truncate(self.committed);
+            self.fragment = None;
+            self.failed = true;
+        }
+        result
+    }
+
+    #[inline]
     fn write_encoded(
         &mut self,
         encode: impl FnOnce(&mut Self) -> Result<(u8, bool), ValueError>,
     ) -> Result<(), ValueError> {
-        if let Err(error) = self.ready() {
-            self.failed = true;
-            return Err(error);
-        }
-        let start = self.output.len();
-        match encode(self) {
-            Ok((kind, unsigned)) => {
-                self.complete(kind, unsigned);
-                Ok(())
-            }
-            Err(error) => {
-                self.output.truncate(start);
-                self.fragment = None;
-                self.failed = true;
-                Err(error)
-            }
-        }
+        self.perform(|parameters| {
+            parameters.ready()?;
+            let (kind, unsigned) = encode(parameters)?;
+            parameters.complete(kind, unsigned);
+            Ok(())
+        })
     }
 }
 
@@ -559,110 +552,82 @@ impl Consumer for Parameters {
         bit_len: Option<usize>,
         _: &Context,
     ) -> Result<(), ValueError> {
-        let result = (|| {
-            self.ready()?;
-            self.fragment = Some(Fragment::Integer(scalar::ExactInteger::new(
+        self.perform(|parameters| {
+            parameters.ready()?;
+            parameters.fragment = Some(Fragment::Integer(scalar::ExactInteger::new(
                 negative, bit_len,
             )?));
             Ok(())
-        })();
-        if result.is_err() {
-            self.failed = true;
-        }
-        result
+        })
     }
 
     fn integer_fragment(&mut self, ascii: &str, _: &Context) -> Result<(), ValueError> {
-        let result = match &mut self.fragment {
-            Some(Fragment::Integer(integer)) if !self.failed => {
-                integer.push(ascii).map_err(Into::into)
-            }
-            _ => Err(WireError::Malformed("integer fragment without an active parameter").into()),
-        };
-        if result.is_err() {
-            self.failed = true;
-        }
-        result
+        self.perform(|parameters| {
+            let Some(Fragment::Integer(integer)) = &mut parameters.fragment else {
+                return Err(
+                    WireError::Malformed("integer fragment without an active parameter").into(),
+                );
+            };
+            integer.push(ascii)?;
+            Ok(())
+        })
     }
 
     fn integer_end(&mut self, _: &Context) -> Result<(), ValueError> {
-        let result = (|| {
-            if self.failed || !matches!(self.fragment, Some(Fragment::Integer(_))) {
-                return Err(WireError::Malformed("integer end without an active parameter").into());
-            }
-            let Some(Fragment::Integer(integer)) = self.fragment.take() else {
+        self.perform(|parameters| {
+            let Some(Fragment::Integer(integer)) = parameters.fragment.take() else {
                 return Err(WireError::Malformed("integer end without an active parameter").into());
             };
             let text = integer.finish()?;
-            if text.len() > self.limit {
-                return Err(WireError::Limit {
-                    required: text.len(),
-                    limit: self.limit,
-                }
-                .into());
-            }
-            self.bytes(text.as_bytes())?;
-            self.complete(246, false);
+            parameters.bytes(text.as_bytes())?;
+            parameters.complete(246, false);
             Ok(())
-        })();
-        if result.is_err() {
-            self.failed = true;
-        }
-        result
+        })
     }
 
-    fn decimal_start(
-        &mut self,
-        header: sqlaero_transcode::decimal::Header,
-        context: &Context,
-    ) -> Result<Option<sqlaero_transcode::decimal::Layout>, ValueError> {
-        let result = (|| {
+    fn decimal_start(&mut self, header: Header, _: &Context) -> Result<Option<Layout>, ValueError> {
+        self.perform(|parameters| {
+            parameters.ready()?;
             if header.category().is_some() {
-                self.write(ScalarRef::Null, context)?;
+                parameters.complete(6, false);
                 return Ok(None);
             }
             let layout = scalar::decimal_layout(header)?;
-            self.begin_bytes(layout.len())?;
-            self.fragment = Some(Fragment::Decimal {
+            parameters.bytes_prefix(layout.len())?;
+            parameters.fragment = Some(Fragment::Decimal {
                 remaining: layout.len(),
             });
             Ok(Some(layout))
-        })();
-        if result.is_err() {
-            self.failed = true;
-        }
-        result
+        })
     }
+
     fn decimal_fragment(&mut self, ascii: &str, _: &Context) -> Result<(), ValueError> {
-        let result = (|| {
-            let Some(Fragment::Decimal { remaining }) = self.fragment else {
+        self.perform(|parameters| {
+            let Some(Fragment::Decimal { remaining }) = &mut parameters.fragment else {
                 return Err(
                     WireError::Malformed("decimal fragment without a decimal parameter").into(),
                 );
             };
-            if self.failed {
-                return Err(WireError::Malformed("failed prepared decimal writer").into());
-            }
-            let remaining = remaining
+            *remaining = remaining
                 .checked_sub(ascii.len())
                 .ok_or(WireError::Malformed("decimal source length changed"))?;
-            self.output.extend_from_slice(ascii.as_bytes());
-            self.fragment = Some(Fragment::Decimal { remaining });
+            parameters.output.extend_from_slice(ascii.as_bytes());
             Ok(())
-        })();
-        if result.is_err() {
-            self.failed = true;
-        }
-        result
+        })
     }
+
     fn decimal_end(&mut self, _: &Context) -> Result<(), ValueError> {
-        if self.failed || !matches!(self.fragment, Some(Fragment::Decimal { remaining: 0 })) {
-            self.failed = true;
-            return Err(WireError::Malformed("incomplete prepared decimal parameter").into());
-        }
-        self.fragment = None;
-        self.complete(246, false);
-        Ok(())
+        self.perform(|parameters| {
+            if !matches!(
+                parameters.fragment,
+                Some(Fragment::Decimal { remaining: 0 })
+            ) {
+                return Err(WireError::Malformed("incomplete prepared decimal parameter").into());
+            }
+            parameters.fragment = None;
+            parameters.complete(246, false);
+            Ok(())
+        })
     }
 
     fn text_start(
@@ -670,80 +635,50 @@ impl Consumer for Parameters {
         utf8_length: Option<usize>,
         context: &Context,
     ) -> Result<(), ValueError> {
-        let result = self.begin_text(utf8_length, context);
-        if result.is_err() {
-            self.failed = true;
-        }
-        result
+        self.perform(|parameters| {
+            parameters.ready()?;
+            parameters.begin_text(utf8_length, context)
+        })
     }
 
     fn text_fragment(&mut self, value: &str, context: &Context) -> Result<(), ValueError> {
-        let result = if self.failed {
-            Err(WireError::Malformed("failed prepared parameter writer").into())
-        } else {
-            self.append_text(value, context)
-        };
-        if result.is_err() {
-            self.failed = true;
-        }
-        result
+        self.perform(|parameters| parameters.append_text(value, context))
     }
 
     fn text_end(&mut self, _: &Context) -> Result<(), ValueError> {
-        let result = if self.failed {
-            Err(WireError::Malformed("failed prepared parameter writer").into())
-        } else {
-            self.finish_text()
-        };
-        match result {
-            Ok(()) => {
-                self.complete(253, false);
-                Ok(())
-            }
-            Err(error) => {
-                self.failed = true;
-                Err(error)
-            }
-        }
+        self.perform(|parameters| {
+            parameters.finish_text()?;
+            parameters.complete(253, false);
+            Ok(())
+        })
     }
 
     fn bytes_start(&mut self, length: usize, _: &Context) -> Result<(), ValueError> {
-        let result = self.begin_bytes(length);
-        if result.is_err() {
-            self.failed = true;
-        }
-        result
+        self.perform(|parameters| {
+            parameters.ready()?;
+            parameters.begin_bytes(length)
+        })
     }
 
     fn bytes_fragment(&mut self, value: &[u8], _: &Context) -> Result<(), ValueError> {
-        let result = if self.failed {
-            Err(WireError::Malformed("failed prepared parameter writer").into())
-        } else {
-            self.append_bytes(value)
-        };
-        if result.is_err() {
-            self.failed = true;
-        }
-        result
+        self.perform(|parameters| parameters.append_bytes(value))
     }
 
     fn bytes_end(&mut self, _: &Context) -> Result<(), ValueError> {
-        let result = if self.failed {
-            Err(WireError::Malformed("failed prepared parameter writer").into())
-        } else {
-            self.finish_bytes()
-        };
-        match result {
-            Ok(()) => {
-                self.complete(252, false);
-                Ok(())
-            }
-            Err(error) => {
-                self.failed = true;
-                Err(error)
-            }
-        }
+        self.perform(|parameters| {
+            parameters.finish_bytes()?;
+            parameters.complete(252, false);
+            Ok(())
+        })
     }
+}
+
+fn clock_nanoseconds(microsecond: u32) -> Result<u32, scalar::ScalarError> {
+    microsecond
+        .checked_mul(1000)
+        .ok_or(scalar::ScalarError::Range(
+            "clock microseconds exceed the native nanosecond range",
+        ))
 }
 
 fn normal_date(year: i128, month: u8, day: u8) -> bool {
@@ -777,7 +712,6 @@ fn length_prefix(length: usize) -> ([u8; 9], usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::charset::codec::Codec;
     use sqlaero_transcode::temporal::{Clock, Date, TimeKind, TimeUnit};
 
     fn context() -> Context {
@@ -943,6 +877,193 @@ mod tests {
     }
 
     #[test]
+    fn decimal_start_checks_writer_state_before_source_range() {
+        use sqlaero_transcode::decimal::{Digits, Special};
+
+        let context = context();
+        let overwide = Digits::Ascii(b"1", b"").inspect(false, 65).unwrap();
+        let special = Header::special(false, Special::Infinity);
+
+        let mut fresh = Parameters::new(7, 1, 100).unwrap();
+        let original = fresh.output.clone();
+        assert!(matches!(
+            fresh.decimal_start(overwide, &context),
+            Err(ValueError::Scalar(scalar::ScalarError::Range(_)))
+        ));
+        assert!(matches!(
+            fresh.decimal_start(overwide, &context),
+            Err(ValueError::Wire(WireError::Malformed(
+                "failed prepared parameter writer"
+            )))
+        ));
+        assert_eq!(fresh.output, original);
+
+        for header in [overwide, special] {
+            let mut active = Parameters::new(7, 1, 100).unwrap();
+            active.bytes_start(2, &context).unwrap();
+            active.bytes_fragment(b"x", &context).unwrap();
+            assert!(matches!(
+                active.decimal_start(header, &context),
+                Err(ValueError::Wire(WireError::Malformed(
+                    "invalid prepared parameter writer state"
+                )))
+            ));
+            assert_eq!(active.output, original);
+            assert!(active.bytes_end(&context).is_err());
+            assert!(active.finish().is_err());
+        }
+
+        let mut full = Parameters::new(7, 1, 100).unwrap();
+        assert_eq!(
+            full.decimal_start(special, &context)
+                .unwrap()
+                .map(Layout::len),
+            None
+        );
+        let completed = full.output.clone();
+        assert_eq!(&completed[10..], &[1, 1, 6, 0]);
+        assert!(matches!(
+            full.decimal_start(overwide, &context),
+            Err(ValueError::Wire(WireError::Malformed(
+                "invalid prepared parameter writer state"
+            )))
+        ));
+        assert_eq!(full.output, completed);
+    }
+
+    #[test]
+    fn full_parameter_limits_include_existing_payload_and_length_marker() {
+        use sqlaero_transcode::decimal::Digits;
+
+        let context = context();
+        let date = Date {
+            year: 2026,
+            month: 1,
+            day: 1,
+        };
+        let clock = Clock {
+            hour: 0,
+            minute: 0,
+            second: 0,
+            microsecond: 1,
+        };
+        let wide_text = "a".repeat(251);
+        for (value, width) in [
+            (
+                ScalarRef::Datetime {
+                    date,
+                    clock,
+                    offset_micros: None,
+                },
+                12,
+            ),
+            (ScalarRef::Duration(1), 13),
+            (
+                ScalarRef::Date(Date {
+                    year: 10_000,
+                    ..date
+                }),
+                12,
+            ),
+            (ScalarRef::Text("é"), 3),
+            (ScalarRef::Text(&wide_text), 260),
+            (
+                ScalarRef::Decimal {
+                    negative: false,
+                    digits: Digits::Ascii(b"0", b""),
+                    exponent: -300,
+                },
+                305,
+            ),
+        ] {
+            // Two slots take 16 bytes. The completed first value takes 8.
+            let full = 24 + width;
+            for limit in [24, full - 1, full] {
+                let mut writer = Parameters::new(1, 2, limit).unwrap();
+                writer.write(ScalarRef::Signed(7), &context).unwrap();
+                let completed = writer.output.clone();
+                if limit < full {
+                    assert!(matches!(
+                        writer.write(value, &context),
+                        Err(ValueError::Wire(WireError::Limit { required, limit: actual }))
+                            if required == full && actual == limit
+                    ));
+                    assert_eq!(writer.output, completed);
+                    assert!(writer.finish().is_err());
+                } else {
+                    writer.write(value, &context).unwrap();
+                    assert_eq!(writer.finish().unwrap().len(), full);
+                }
+            }
+        }
+
+        let parts = [b"2026".as_slice(), b"13", b"32", b"24", b"60", b"61"];
+        let components = CalendarComponents {
+            parts: &parts,
+            offset_seconds: None,
+        };
+        let mut writer = Parameters::new(1, 1, 14).unwrap();
+        let original = writer.output.clone();
+        assert!(matches!(
+            writer.write_calendar_components(components, &context),
+            Err(ValueError::Wire(WireError::Limit {
+                required: 34,
+                limit: 14
+            }))
+        ));
+        assert_eq!(writer.output, original);
+
+        let mut writer = Parameters::new(1, 1, 17).unwrap();
+        let original = writer.output.clone();
+        assert!(matches!(
+            writer.text_start(Some(3), &context),
+            Err(ValueError::Wire(WireError::Limit {
+                required: 18,
+                limit: 17
+            }))
+        ));
+        assert_eq!(writer.output, original);
+    }
+
+    #[test]
+    fn invalid_clock_microseconds_are_checked_before_the_parameter_is_written() {
+        let context = context();
+        let date = Date {
+            year: 2026,
+            month: 1,
+            day: 1,
+        };
+        for microsecond in [u32::MAX / 1000, u32::MAX / 1000 + 1, u32::MAX] {
+            let clock = Clock {
+                hour: 0,
+                minute: 0,
+                second: 0,
+                microsecond,
+            };
+            for value in [
+                ScalarRef::Time {
+                    clock,
+                    offset_micros: None,
+                },
+                ScalarRef::Datetime {
+                    date,
+                    clock,
+                    offset_micros: None,
+                },
+            ] {
+                let mut writer = Parameters::new(1, 1, 100).unwrap();
+                let original = writer.output.clone();
+                assert!(matches!(
+                    writer.write(value, &context),
+                    Err(ValueError::Scalar(scalar::ScalarError::Range(_)))
+                ));
+                assert_eq!(writer.output, original);
+                assert!(writer.finish().is_err());
+            }
+        }
+    }
+
+    #[test]
     fn native_temporal_payloads_keep_microseconds_without_text_roundtrip() {
         let mut writer = Parameters::new(9, 2, 4096).unwrap();
         writer
@@ -1010,6 +1131,33 @@ mod tests {
         assert_eq!(&bytes[12..16], &[253, 0, 8, 0]);
         assert_eq!(&bytes[16..27], &[254, 2, 0, 0, 0, 0, 0, 0, 0, 0xe9, b'\'']);
         assert_eq!(&bytes[27..], &7_i64.to_le_bytes());
+    }
+
+    #[test]
+    fn fragmented_text_rejects_codec_switches_with_either_length_marker() {
+        let utf8 = context();
+        let mut latin1 = context();
+        latin1.codec = Codec::new(
+            crate::charset::resolve(Some("latin1"), None)
+                .unwrap()
+                .charset,
+        );
+        for (first, second) in [(&utf8, &latin1), (&latin1, &utf8)] {
+            let mut writer = Parameters::new(1, 2, 100).unwrap();
+            writer.write(ScalarRef::Signed(7), first).unwrap();
+            let completed = writer.output.clone();
+            writer.text_start(Some(3), first).unwrap();
+            writer.text_fragment("a", first).unwrap();
+            assert!(matches!(
+                writer.text_fragment("é", second),
+                Err(ValueError::Wire(WireError::Malformed(
+                    "prepared text parameter codec changed"
+                )))
+            ));
+            assert_eq!(writer.output, completed);
+            assert!(writer.text_end(first).is_err());
+            assert!(writer.finish().is_err());
+        }
     }
 
     #[test]
