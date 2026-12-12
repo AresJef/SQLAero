@@ -1193,3 +1193,304 @@ def test_provider_cannot_observe_a_substitute_sys_owner() -> None:
             sys.getrefcount = refcount
         assert json_dumps(value) == b"7"
     """)
+
+
+def test_known_pandas_scalars_require_ready_providers() -> None:
+    pytest.importorskip("pandas")
+    check_provider_script("""
+        from datetime import datetime, timedelta
+        from enum import Enum
+        import sys
+        import pandas as pd
+        import numpy as np
+        from sqlaero import json_dumps, _sqlaero
+
+        class Date(datetime):
+            pass
+        class Delta(timedelta):
+            pass
+        stamp = pd.Timestamp("2024-01-01T00:00:00.123456789")
+        delta = pd.Timedelta(123456789, unit="ns")
+        class Mixed(pd.Timestamp, Enum):
+            def __new__(cls, text):
+                member = pd.Timestamp(text)
+                member.__class__ = cls
+                member._value_ = 9
+                return member
+
+            STAMP = "2024-01-01T00:00:00.123456789"
+
+        class Wrapped(Enum):
+            STAMP = stamp
+            NAT = pd.NaT
+
+        def sql(value):
+            return _sqlaero._encode_value(value).to_bytes()
+
+        def ready():
+            assert json_dumps(stamp) == b'"2024-01-01T00:00:00.123456789"'
+            assert json_dumps(delta) == b'"PT0.123456789S"'
+            assert json_dumps(Mixed.STAMP) == json_dumps(stamp)
+            assert sql(stamp) == b"'2024-01-01 00:00:00.123456'"
+            assert sql(delta) == b"'00:00:00.123456'"
+            assert json_dumps(pd.NaT) == json_dumps(pd.NA) == b"null"
+            assert sql(pd.NaT) == sql(pd.NA) == b"NULL"
+
+        ready()
+        for state in ("none", "delete", "initializing", "numpy"):
+            try:
+                if state == "none":
+                    sys.modules["pandas"] = None
+                elif state == "delete":
+                    del sys.modules["pandas"]
+                elif state == "numpy":
+                    sys.modules["numpy"] = None
+                else:
+                    pd.__spec__._initializing = True
+                for value in (stamp, delta, pd.NaT, pd.NA, Mixed.STAMP, Wrapped.STAMP, Wrapped.NAT):
+                    for encode in (json_dumps, sql):
+                        try:
+                            encode(value)
+                        except TypeError as error:
+                            assert "Pandas scalar" in str(error), error
+                        else:
+                            raise AssertionError((state, type(value)))
+                assert json_dumps(Date(2024, 1, 1)) == b'"2024-01-01T00:00:00"'
+                assert json_dumps(Delta(seconds=1)) == b'"PT1S"'
+            finally:
+                sys.modules.update(pandas=pd, numpy=np)
+                pd.__spec__._initializing = False
+            ready()
+    """)
+
+
+@pytest.mark.parametrize("phase", ["publish", "warm", "dirty", "exhausted", "dependency"])
+def test_provider_rechecks_live_imports_after_readiness(phase: str) -> None:
+    pytest.importorskip("numpy")
+    if phase == "dependency":
+        pytest.importorskip("pandas")
+    check_provider_script("""
+        import ctypes
+        import sys
+        from types import ModuleType
+        import numpy as np
+        from sqlaero import json_dumps
+
+        phase = sys.argv[1]
+        if phase == "exhausted":
+            callback = ctypes.CFUNCTYPE(
+                ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p
+            )(lambda *_: 0)
+            add = ctypes.pythonapi.PyDict_AddWatcher
+            add.argtypes = [type(callback)]
+            slots = []
+            try:
+                while True:
+                    slots.append(add(callback))
+            except RuntimeError as error:
+                assert "watcher" in str(error)
+
+        table = sys.modules
+        if phase == "dependency":
+            import pandas as pd
+            owner, value, expected = pd.arrays, pd.Series([7]), b"[7]"
+        else:
+            owner, value, expected = np, np.int8(7), b"7"
+
+        class Spec:
+            remaining = 0
+            @property
+            def _initializing(self):
+                self.remaining -= 1
+                if self.remaining == 0:
+                    if change == "table":
+                        sys.modules = dict(table, numpy=None)
+                    elif change == "delete":
+                        del table["numpy"]
+                    elif change == "replace":
+                        table["numpy"] = ModuleType("numpy")
+                    else:
+                        table["numpy"] = None
+                return False
+
+        spec = owner.__spec__ = Spec()
+        if phase != "publish":
+            assert json_dumps(value) == expected
+        for change in ("none", "delete", "replace", "table"):
+            if phase == "dirty":
+                owner.unrelated = object()
+            spec.remaining = 2 if phase == "publish" else 1
+            try:
+                json_dumps(value)
+            except TypeError:
+                assert spec.remaining <= 0
+            else:
+                raise AssertionError((phase, change))
+            finally:
+                sys.modules = table
+                table["numpy"] = np
+            if phase != "publish":
+                assert json_dumps(value) == expected
+        assert json_dumps(value) == expected
+        if phase == "exhausted":
+            for slot in slots:
+                assert ctypes.pythonapi.PyDict_ClearWatcher(slot) == 0
+    """, phase)
+
+
+@pytest.mark.parametrize("owner", ["pandas", "arrays"])
+@pytest.mark.parametrize("phase", ["publish", "warm", "dirty", "successor"])
+@pytest.mark.parametrize("target", ["json", "sql"])
+@pytest.mark.parametrize("change", ["replace", "delete"])
+def test_pandas_revalidates_numpy_exports_before_temporal_read(
+    owner: str, phase: str, target: str, change: str,
+) -> None:
+    pytest.importorskip("pandas")
+    check_provider_script("""
+        import sys
+        import numpy as np
+        import pandas as pd
+        from sqlaero import _sqlaero, json_dumps
+
+        owner, phase, target, change = sys.argv[1:]
+        timestamp = pd.Timestamp("2025-01-01 00:00:00.123456789")
+        original = np.datetime_data
+        events = []
+
+        def encode():
+            if target == "json":
+                return json_dumps(timestamp)
+            return _sqlaero._encode_value(timestamp).to_bytes()
+
+        expected = (b'"2025-01-01T00:00:00.123456789"' if target == "json"
+                    else b"'2025-01-01 00:00:00.123456'")
+
+        def previous(dtype):
+            events.append("stale")
+            return original(dtype)
+
+        def replacement(dtype):
+            events.append("read")
+            return original(dtype)
+
+        class Spec:
+            @property
+            def _initializing(self):
+                if not events:
+                    events.append("rebind")
+                    if change == "delete":
+                        del np.datetime_data
+                    else:
+                        np.datetime_data = replacement
+                return False
+
+        if phase != "publish":
+            assert encode() == expected
+        if phase == "successor":
+            np.datetime_data = previous
+        if phase == "dirty":
+            np.unrelated = pd.unrelated = True
+        module = pd if owner == "pandas" else pd.arrays
+        module.__spec__ = Spec()
+        if change == "delete":
+            try:
+                encode()
+            except AttributeError as error:
+                assert "datetime_data" in str(error)
+            else:
+                raise AssertionError("deleted NumPy export was consumed")
+            assert events == ["rebind"]
+        else:
+            assert encode() == expected
+            assert events == ["rebind", "read"], events
+        np.datetime_data = original
+        assert encode() == expected
+    """, owner, phase, target, change)
+
+
+def test_pandas_series_rejects_changed_numpy_catalog_during_preparation() -> None:
+    pytest.importorskip("pandas")
+    check_provider_script("""
+        import numpy as np
+        import pandas as pd
+        from sqlaero import json_dumps
+
+        value = pd.Series([7])
+        assert json_dumps(value) == b"[7]"
+        original = np.void
+        class Spec:
+            @property
+            def _initializing(self):
+                np.void = np.int8
+                return False
+
+        spec = pd.arrays.__spec__
+        pd.arrays.__spec__ = Spec()
+        try:
+            json_dumps(value)
+        except TypeError:
+            assert np.void is np.int8
+        else:
+            raise AssertionError("Pandas accepted a stale NumPy catalog")
+        finally:
+            np.void = original
+            pd.arrays.__spec__ = spec
+        assert json_dumps(value) == b"[7]"
+    """)
+
+
+def test_numpy_successor_proofs_survive_reentry_and_bound_retries() -> None:
+    pytest.importorskip("pandas")
+    check_provider_script("""
+        import numpy as np
+        import pandas as pd
+        from sqlaero import json_dumps
+
+        stamp = pd.Timestamp("2025-01-01 00:00:00.123456789")
+        expected = b'"2025-01-01T00:00:00.123456789"'
+        assert json_dumps(stamp) == expected
+        original = np.datetime_data
+        events = []
+
+        def outer(dtype):
+            events.append("outer")
+            return original(dtype)
+
+        def inner(dtype):
+            events.append("inner")
+            return original(dtype)
+
+        class Spec:
+            @property
+            def _initializing(self):
+                if not events:
+                    events.append("nested")
+                    np.datetime_data = inner
+                    try:
+                        assert json_dumps(stamp) == expected
+                    finally:
+                        np.datetime_data = outer
+                return False
+
+        np.datetime_data = outer
+        pd.arrays.__spec__ = Spec()
+        assert json_dumps(stamp) == expected
+        assert events == ["nested", "inner", "outer"]
+
+        class Churn:
+            @property
+            def _initializing(self):
+                events.append("changed")
+                np.datetime_data = inner if np.datetime_data is outer else outer
+                return False
+
+        pd.arrays.__spec__ = Churn()
+        events.clear()
+        try:
+            json_dumps(stamp)
+        except TypeError as error:
+            assert "NumPy exports changed" in str(error)
+        else:
+            raise AssertionError("accepted an unstable dependency")
+        assert events == ["changed", "changed"], events
+    """)

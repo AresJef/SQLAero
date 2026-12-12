@@ -401,3 +401,174 @@ def test_primitive_provider_blocks_preserve_control(layout: str) -> None:
     with pytest.raises(_sqlaero.OperationalTimeoutError):
         _sqlaero._bind_sql(sql, (value,), timeout_ns=2_000_000)
     assert _sqlaero._bind_sql(sql, (short,)) == _sqlaero._bind_sql(sql, (expected,))
+
+
+@pytest.mark.parametrize("export", ["DataFrame", "Int64", "Object"])
+@pytest.mark.parametrize("change", ["delete", "replace"])
+def test_polars_cached_exports_are_checked_without_lazy_hooks(
+    export: str, change: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    value = pl.DataFrame({"a": [7]}) if export == "DataFrame" else pl.Series([7])
+    if export == "Object":
+        value = pl.Series([7], dtype=pl.Object)
+    expected = json_dumps(value)
+    series = pl.Series
+    calls: list[str] = []
+
+    def missing(name: str) -> object:
+        calls.append(name)
+        raise AttributeError(name)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pl, "__getattr__", missing, raising=False)
+        if change == "delete":
+            patch.delattr(pl, export)
+        else:
+            patch.setattr(pl, export, type("Replacement", (), {}))
+        assert pl.Series is series
+        with pytest.raises(TypeError):
+            json_dumps(value)
+        assert not calls
+    assert json_dumps(value) == expected
+
+
+@pytest.mark.parametrize("boundary", ["base_type", "inner", "fields", "dtype"])
+def test_polars_schema_timeout_stops_next_callback(
+    boundary: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+
+    value = pl.Series([7])
+    assert json_dumps(value) == b"[7]"
+    calls: list[str] = []
+
+    def visit(name: str) -> None:
+        calls.append(name)
+        if name == boundary:
+            time.sleep(0.05)
+
+    class Field:
+        @property
+        def name(self) -> str:
+            visit("name")
+            return "child"
+
+        @property
+        def dtype(self) -> object:
+            visit("dtype")
+            return Schema()
+
+    class Schema:
+        def base_type(self) -> object:
+            visit("base_type")
+            return pl.List if boundary in ("base_type", "inner") else pl.Struct
+
+        @property
+        def inner(self) -> object:
+            visit("inner")
+            return Schema()
+
+        @property
+        def fields(self) -> list[Field]:
+            visit("fields")
+            return [Field()]
+
+    monkeypatch.setattr(pl.Series, "dtype", property(lambda _: Schema()))
+    with pytest.raises(_sqlaero.OperationalTimeoutError):
+        _sqlaero._bind_sql("SELECT %s", (value,), timeout_ns=20_000_000)
+    assert calls[-1] == boundary
+    assert calls.count(boundary) == 1
+
+
+def test_polars_cold_frame_requires_a_published_binding() -> None:
+    from test_shared_optional_provider_input import check_provider_script
+
+    check_provider_script("""
+        import polars as pl
+        from sqlaero import json_dumps
+
+        frame = pl.DataFrame
+        value = frame({"n": [7]})
+        del pl.DataFrame
+
+        def unpublished(name):
+            if name == "DataFrame":
+                return frame
+            raise AttributeError(name)
+
+        pl.__getattr__ = unpublished
+        try:
+            json_dumps(value)
+        except TypeError:
+            assert "DataFrame" not in vars(pl)
+        else:
+            raise AssertionError("accepted a DataFrame returned only by a hook")
+        pl.DataFrame = frame
+        assert json_dumps(value) == b'[{"n":7}]'
+    """)
+
+
+@pytest.mark.parametrize("method", ["base_type", "clone", "get_columns", "item"])
+@pytest.mark.parametrize("failure", ["deadline", "lookup", "body"])
+def test_polars_dynamic_method_boundaries(
+    method: str, failure: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+
+    events: list[str] = []
+    marker = ValueError("original Polars method error")
+
+    class Descriptor:
+        def __get__(self, instance: object, owner: type[object]) -> Callable[..., object]:
+            events.append("lookup")
+            if failure == "lookup":
+                raise marker
+            if failure == "deadline":
+                time.sleep(0.06)
+
+            def body(*args: object) -> object:
+                events.append("called")
+                raise marker
+
+            return body
+
+    class Dtype:
+        base_type = Descriptor()
+
+    value = pl.Series([8], dtype=pl.Object if method == "item" else pl.Int64)
+    if method == "get_columns":
+        value = pl.DataFrame({"a": [8], "b": pl.Series("b", [5], dtype=pl.Object)})
+    json_dumps(value)
+    if method == "base_type":
+        monkeypatch.setattr(pl.Series, "dtype", property(lambda _: Dtype()))
+    else:
+        monkeypatch.setattr(pl.DataFrame if method == "get_columns" else pl.Series, method, Descriptor())
+    sql, args = ("SELECT %s,%s", value) if method == "get_columns" else ("SELECT %s", (value,))
+    if failure == "deadline":
+        with pytest.raises(_sqlaero.OperationalTimeoutError):
+            _sqlaero._bind_sql(sql, args, timeout_ns=30_000_000)
+    else:
+        with pytest.raises(ValueError) as caught:
+            _sqlaero._bind_sql(sql, args)
+        assert caught.value is marker
+    assert events == (["lookup", "called"] if failure == "body" else ["lookup"])
+
+
+def test_polars_object_item_is_resolved_for_each_row(monkeypatch: pytest.MonkeyPatch) -> None:
+    value = pl.Series([7, 8], dtype=pl.Object)
+    events: list[int] = []
+    original = pl.Series.item
+
+    def second(series: Any, index: int) -> object:
+        events.append(index)
+        return original(series, index)
+
+    def first(series: Any, index: int) -> object:
+        assert index == 0
+        events.append(index)
+        monkeypatch.setattr(pl.Series, "item", second)
+        return original(series, index)
+
+    monkeypatch.setattr(pl.Series, "item", first)
+    assert json_dumps(value) == b"[7,8]"
+    assert events == [0, 1]

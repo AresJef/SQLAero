@@ -602,9 +602,6 @@ fn invalid_scalar(
     encoding_label: &str,
     original: PyErr,
 ) -> PyErr {
-    if !original.is_instance_of::<PyUnicodeEncodeError>(source.py()) {
-        return original;
-    }
     let invalid = match data {
         PyStringData::Ucs1(_) => None,
         PyStringData::Ucs2(values) => values.iter().position(|&value| is_surrogate(value)),

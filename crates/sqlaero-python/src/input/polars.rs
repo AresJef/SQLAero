@@ -9,8 +9,8 @@ use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyModule, PyString, PyType};
 
-use super::arrow;
 use super::source::{Child, PreparedSource, Selected, Shape};
+use super::{ProviderBindings, arrow, module_dict};
 use crate::errors;
 
 enum Column<'py> {
@@ -26,7 +26,6 @@ enum Storage<'py> {
 
 struct ObjectColumn<'py> {
     series: Bound<'py, PyAny>,
-    item_name: Option<Bound<'py, PyString>>,
 }
 
 /// The original source retains identity; private Polars COW shells retain the
@@ -39,6 +38,7 @@ pub(crate) struct Prepared<'py> {
 }
 
 struct Dtypes {
+    bindings: ProviderBindings,
     primitive: Vec<Py<PyAny>>,
     list: Py<PyAny>,
     array: Py<PyAny>,
@@ -49,7 +49,7 @@ struct Dtypes {
 /// Immutable identities owned by this interpreter's ScalarTypes. Entry types
 /// are prepared separately so an unrelated value does not prepare dtype APIs.
 pub(crate) struct PolarsTypes {
-    module: Py<PyAny>,
+    module: Py<PyModule>,
     series: Py<PyType>,
     frame: Py<PyType>,
     object_new: Py<PyAny>,
@@ -58,6 +58,27 @@ pub(crate) struct PolarsTypes {
 
 fn invalid(py: Python<'_>, message: impl AsRef<str>) -> PyErr {
     errors::builtin_message::<PyTypeError>(py, message)
+}
+
+// Method lookup can run a descriptor. Check the original deadline and
+// pending signals before entering the callable it returned.
+fn method<'py>(
+    receiver: &Bound<'py, PyAny>,
+    name: &CStr,
+    budget: &dyn Checkpoint,
+) -> PyResult<Bound<'py, PyAny>> {
+    control::callback(receiver.py(), Some(budget), || {
+        errors::attribute(receiver, name)
+    })
+}
+
+fn call_method<'py>(
+    receiver: &Bound<'py, PyAny>,
+    name: &CStr,
+    budget: &dyn Checkpoint,
+) -> PyResult<Bound<'py, PyAny>> {
+    let callable = method(receiver, name, budget)?;
+    control::callback(receiver.py(), Some(budget), || callable.call0())
 }
 
 fn export_name(
@@ -77,7 +98,7 @@ fn export_name(
 }
 
 impl Dtypes {
-    fn new(module: &Bound<'_, PyAny>) -> PyResult<Self> {
+    fn new(module: &Bound<'_, PyModule>, budget: &dyn Checkpoint) -> PyResult<Self> {
         const NATIVE: &[&CStr] = &[
             c"Int8",
             c"Int16",
@@ -101,19 +122,28 @@ impl Dtypes {
             c"Categorical",
             c"Enum",
         ];
+        let mut bindings = ProviderBindings::default();
+        // A missing cold export may be lazy. Record its absence too, so
+        // subsequent checks never have to invoke the module hook again.
+        let mut export = |name: &CStr| {
+            control::callback(module.py(), Some(budget), || {
+                bindings.attribute(module, name)
+            })
+        };
         let mut primitive = Vec::new();
         primitive
             .try_reserve(NATIVE.len())
             .map_err(|_| errors::memory_error(module.py()))?;
         for name in NATIVE {
-            primitive.push(errors::attribute(module, name)?.unbind());
+            primitive.push(export(name)?.unbind());
         }
         Ok(Self {
             primitive,
-            list: errors::attribute(module, c"List")?.unbind(),
-            array: errors::attribute(module, c"Array")?.unbind(),
-            structure: errors::attribute(module, c"Struct")?.unbind(),
-            object: errors::attribute(module, c"Object")?.unbind(),
+            list: export(c"List")?.unbind(),
+            array: export(c"Array")?.unbind(),
+            structure: export(c"Struct")?.unbind(),
+            object: export(c"Object")?.unbind(),
+            bindings,
         })
     }
 
@@ -133,7 +163,7 @@ impl Dtypes {
                 "Polars dtype exceeds 64 nested container levels",
             ));
         }
-        let base = dtype.call_method0(c"base_type")?;
+        let base = call_method(dtype, c"base_type", budget)?;
         if self.primitive.iter().any(|kind| base.is(kind.bind(py))) {
             return Ok(false);
         }
@@ -146,7 +176,7 @@ impl Dtypes {
         }
         if base.is(self.list.bind(py)) || base.is(self.array.bind(py)) {
             self.validate(
-                &errors::attribute(dtype, c"inner")?,
+                &control::callback(py, Some(budget), || errors::attribute(dtype, c"inner"))?,
                 false,
                 depth + 1,
                 budget,
@@ -154,7 +184,9 @@ impl Dtypes {
             return Ok(false);
         }
         if base.is(self.structure.bind(py)) {
-            let fields = errors::attribute(dtype, c"fields")?.cast_into::<PyList>()?;
+            let fields =
+                control::callback(py, Some(budget), || errors::attribute(dtype, c"fields"))?
+                    .cast_into::<PyList>()?;
             for index in 0..fields.len() {
                 let field = fields.get_item(index)?;
                 let name =
@@ -165,7 +197,7 @@ impl Dtypes {
                     budget,
                 )?;
                 self.validate(
-                    &errors::attribute(&field, c"dtype")?,
+                    &control::callback(py, Some(budget), || errors::attribute(&field, c"dtype"))?,
                     false,
                     depth + 1,
                     budget,
@@ -178,31 +210,44 @@ impl Dtypes {
 }
 
 impl PolarsTypes {
-    pub(super) fn new(module: &Bound<'_, PyModule>, series: &Bound<'_, PyType>) -> PyResult<Self> {
-        let frame_type = errors::attribute(module.as_any(), c"DataFrame")?;
-        Ok(Self {
-            module: module.clone().into_any().unbind(),
+    pub(super) fn new(
+        module: &Bound<'_, PyModule>,
+        series: &Bound<'_, PyType>,
+        bindings: &mut ProviderBindings,
+    ) -> PyResult<Option<Self>> {
+        let Some(frame_type) = bindings.export(module, c"DataFrame")? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            module: module.clone().unbind(),
             series: series.clone().unbind(),
             frame: frame_type.cast_into::<PyType>()?.unbind(),
             object_new: errors::attribute(module.py().get_type::<PyAny>().as_any(), c"__new__")?
                 .unbind(),
             dtypes: OnceLock::new(),
-        })
+        }))
     }
 
     fn dtypes(&self, py: Python<'_>, budget: &dyn Checkpoint) -> PyResult<&Dtypes> {
-        if let Some(types) = self.dtypes.get() {
-            return Ok(types);
+        if self.dtypes.get().is_none() {
+            let candidate = Dtypes::new(self.module.bind(py), budget)?;
+            control::check(py, budget)?;
+            if !candidate.bindings.matches(&module_dict(py), false)? {
+                return Err(invalid(
+                    py,
+                    "Polars dtype exports changed during preparation",
+                ));
+            }
+            let _ = self.dtypes.set(candidate);
         }
-        crate::control::check(py, budget)?;
-        // All Python work and candidate cleanup happen outside OnceLock's
-        // short publication. In a race only a complete candidate is visible.
-        let candidate = Dtypes::new(self.module.bind(py))?;
-        crate::control::check(py, budget)?;
-        let _ = self.dtypes.set(candidate);
-        self.dtypes
+        let types = self
+            .dtypes
             .get()
-            .ok_or_else(|| invalid(py, "Polars dtype identities were not published"))
+            .ok_or_else(|| invalid(py, "Polars dtype identities were not published"))?;
+        if !types.bindings.matches(&module_dict(py), false)? {
+            return Err(invalid(py, "Polars dtype exports changed"));
+        }
+        Ok(types)
     }
 
     /// Reuse immutable identities, but resolve actual data, methods, dtype
@@ -227,7 +272,7 @@ impl PolarsTypes {
         let base = if series { series_type } else { frame_type };
         let receiver =
             super::attribute::receiver_view(value, base, self.object_new.bind(py), budget)?;
-        let snapshot = control::callback(py, Some(budget), || receiver.call_method0(c"clone"))?;
+        let snapshot = call_method(&receiver, c"clone", budget)?;
         if !snapshot.get_type().is(base) {
             return Err(invalid(py, "Polars clone returned a different source type"));
         }
@@ -256,12 +301,12 @@ impl PolarsTypes {
             };
             (shape, storage)
         } else {
-            let rows: usize = control::callback(py, Some(budget), || {
-                errors::attribute(&snapshot, c"height")?.extract()
-            })?;
-            let columns: usize = control::callback(py, Some(budget), || {
-                errors::attribute(&snapshot, c"width")?.extract()
-            })?;
+            let height =
+                control::callback(py, Some(budget), || errors::attribute(&snapshot, c"height"))?;
+            let rows: usize = control::callback(py, Some(budget), || height.extract())?;
+            let width =
+                control::callback(py, Some(budget), || errors::attribute(&snapshot, c"width"))?;
+            let columns: usize = control::callback(py, Some(budget), || width.extract())?;
             let shape = Shape::Table { rows, columns };
             let dtypes =
                 control::callback(py, Some(budget), || errors::attribute(&snapshot, c"dtypes"))?
@@ -277,8 +322,7 @@ impl PolarsTypes {
                 let mut prepared_names =
                     arrow::names::Source::polars(dtypes.clone().into_any(), Some(snapshot.clone()));
                 let sources =
-                    control::callback(py, Some(budget), || snapshot.call_method0(c"get_columns"))?
-                        .cast_into::<PyList>()?;
+                    call_method(&snapshot, c"get_columns", budget)?.cast_into::<PyList>()?;
                 if sources.len() != columns {
                     return Err(invalid(py, "Polars column count does not match its width"));
                 }
@@ -455,24 +499,14 @@ impl<'py> PreparedSource<'py> for Prepared<'py> {
 
 impl<'py> ObjectColumn<'py> {
     fn new(series: Bound<'py, PyAny>) -> Self {
-        Self {
-            series,
-            item_name: None,
-        }
+        Self { series }
     }
 
     fn value(&mut self, row: usize, budget: &dyn Checkpoint) -> PyResult<Bound<'py, PyAny>> {
         let py = self.series.py();
         crate::control::check(py, budget)?;
         let index = crate::py_util::python_index(py, row)?;
-        control::callback(py, Some(budget), || {
-            // Reuse only the immutable name. Each value still resolves item
-            // on its actual Series, so method changes remain observable.
-            let name = match &mut self.item_name {
-                slot @ None => slot.insert(PyString::from_bytes(py, b"item")?),
-                Some(name) => name,
-            };
-            self.series.call_method1(&*name, (index,))
-        })
+        let item = method(&self.series, c"item", budget)?;
+        control::callback(py, Some(budget), || item.call1((index,)))
     }
 }
