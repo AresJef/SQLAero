@@ -238,8 +238,6 @@ def test_native_contiguous_and_strided_vectors_reach_both_writers(
     ("FloatingArray", lambda: pd.array([0.5], dtype="Float64"), b"[0.5]", b"(0.5e0)"),
     ("BooleanArray", lambda: pd.array([True], dtype="boolean"), b"[true]", b"(1)"),
     ("StringArray", lambda: pd.array(["a"], dtype="string[python]"), b'["a"]', b"('a')"),
-    ("ArrowStringArray", lambda: pd.array(["a"], dtype="string[pyarrow]"), b'["a"]', b"('a')"),
-    ("ArrowExtensionArray", lambda: pd.array([7], dtype="int64[pyarrow]"), b"[7]", b"(7)"),
     ("DatetimeArray", lambda: pd.array(["2026-01-01"], dtype="datetime64[ns]"),
      b'["2026-01-01T00:00:00"]', b"('2026-01-01 00:00:00')"),
     ("TimedeltaArray", lambda: pd.array([1], dtype="timedelta64[ns]"),
@@ -249,8 +247,6 @@ def test_native_contiguous_and_strided_vectors_reach_both_writers(
 def test_pandas_array_catalog_uses_actual_storage(
     name: str, factory: Callable[[], Any], document: bytes, sql: bytes,
 ) -> None:
-    if name.startswith("Arrow"):
-        pytest.importorskip("pyarrow")
     source = factory()
     base = pd.Categorical if name == "Categorical" else getattr(pd.arrays, name)
     assert type(source) is base

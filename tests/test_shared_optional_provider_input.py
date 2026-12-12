@@ -777,8 +777,7 @@ def test_provider_readers_follow_published_changes_across_threads() -> None:
 def test_provider_watcher_is_optional_and_released(exhaust: str) -> None:
     pytest.importorskip("numpy")
     if exhaust == "all_providers":
-        for provider in ("pandas", "pyarrow", "polars"):
-            pytest.importorskip(provider)
+        pytest.importorskip("pandas")
     check_provider_script("""
         import ctypes
         import gc
@@ -787,10 +786,18 @@ def test_provider_watcher_is_optional_and_released(exhaust: str) -> None:
         import numpy as np
 
         if sys.argv[1] == "all_providers":
+            import importlib.util
             import pandas as pd
-            import pyarrow as pa
-            import polars as pl
-            values = (pd.Series([7]), pa.array([7]), pl.Series([7]))
+            loaded_providers = [np, pd]
+            values = [pd.Series([7])]
+            if importlib.util.find_spec("pyarrow") is not None:
+                import pyarrow as pa
+                loaded_providers.append(pa)
+                values.append(pa.array([7]))
+            if importlib.util.find_spec("polars") is not None:
+                import polars as pl
+                loaded_providers.append(pl)
+                values.append(pl.Series([7]))
 
         # Reserve slots without watching any dictionary. The placeholder
         # callback is never invoked, even if another library watches a dict.
@@ -832,7 +839,7 @@ def test_provider_watcher_is_optional_and_released(exhaust: str) -> None:
             if sys.argv[1] == "all_providers":
                 for value in values:
                     assert json_dumps(value) == b"[7]"
-                expected = 5
+                expected = 1 + len(loaded_providers)
             slots = reserve_all()
             used = min(expected, len(free)) if not held and sys.version_info >= (3, 13) else 0
             assert len(slots) == len(free) - len(held) - used

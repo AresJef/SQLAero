@@ -572,3 +572,33 @@ def test_polars_object_item_is_resolved_for_each_row(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(pl.Series, "item", first)
     assert json_dumps(value) == b"[7,8]"
     assert events == [0, 1]
+
+
+def test_polars_member_is_cloned_once_per_reached_value(monkeypatch: pytest.MonkeyPatch) -> None:
+    from enum import Enum
+
+    from test_shared_json_input import _check_provider_member
+
+    class Frame(pl.DataFrame, Enum):
+        def __new__(cls, n: int) -> Any:
+            value = object.__new__(cls)
+            pl.DataFrame.__init__(value, {"a": [n, n + 1]})
+            value._value_ = n
+            return value
+
+        def __init__(self, n: int) -> None:
+            pass
+
+        X = 73
+
+    original = pl.DataFrame.clone
+    calls: list[object] = []
+
+    def clone(frame: object) -> Any:
+        calls.append(frame)
+        return original(frame)
+
+    monkeypatch.setattr(pl.DataFrame, "clone", clone)
+    _check_provider_member(Frame.X, b'[{"a":73},{"a":74}]')
+    # Five individual positions and two vector elements, each serialized twice.
+    assert len(calls) == 14

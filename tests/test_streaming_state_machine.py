@@ -6,9 +6,11 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta, tzinfo
 import gc
+from pathlib import Path
 import signal
 import socket
 import struct
+import subprocess
 import sys
 from threading import Event
 from time import perf_counter, sleep
@@ -438,20 +440,39 @@ def test_ping_preserves_the_signal_exception_from_deferred_close_flush() -> None
         signal.signal(signal.SIGINT, previous)
 
 
-@pytest.mark.skipif(not getattr(sys, '_is_gil_enabled', lambda: True)(),
-                    reason='the peer holds the GIL across native receipt and publication')
+def run_with_gil(probe: str) -> None:
+    """Run the same publication assertions with a GIL on free-threaded builds."""
+    setup = """
+import sys
+assert getattr(sys, '_is_gil_enabled', lambda: True)()
+sys.path.insert(0, sys.argv[1])
+"""
+    subprocess.run(
+        [sys.executable, '-X', 'gil=1', '-I', '-B', '-c', setup + probe, str(Path(__file__).parent)],
+        check=True, timeout=20,
+    )
+
+
 @pytest.mark.parametrize('dictionary', [False, True])
 @pytest.mark.parametrize('interrupt', [False, True], ids=['deadline', 'signal'])
 @pytest.mark.parametrize('command', ['insert', 'batch', 'call'])
 def test_stream_publication_preserves_confirmed_prefix(
     command: str, interrupt: bool, dictionary: bool,
 ) -> None:
+    if not getattr(sys, '_is_gil_enabled', lambda: True)():
+        run_with_gil(
+            'from test_streaming_state_machine import test_stream_publication_preserves_confirmed_prefix as probe\n'
+            f'probe({command!r}, {interrupt}, {dictionary})'
+        )
+        return
+
     original = RuntimeError('publication interrupted')
 
     def handler(_number: int, _frame: FrameType | None) -> None:
         raise original
 
     def script(peer: socket.socket) -> None:
+        peer.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         if command == 'batch':
             for number in (1, 2):
                 assert _request(peer) == f'\x03UPDATE t SET v={number}'.encode()
@@ -470,12 +491,12 @@ def test_stream_publication_preserves_confirmed_prefix(
                          b'\xfe' + _ok(out_status)[1:]])
             # Let the binding consume the hidden OUT carrier and start its
             # separate read of the public CALL terminator before holding the GIL.
-            sleep(0.04)
+            sleep(0.35)
             _send(peer, [_ok()], first=5)
 
         # Keep the caller detached until its budget expires. A pending signal
         # must then win over the deadline without losing the acknowledged OK.
-        stop = perf_counter() + 0.32
+        stop = perf_counter() + 0.75
         while perf_counter() < stop:
             pass
         if interrupt:
@@ -496,9 +517,9 @@ def test_stream_publication_preserves_confirmed_prefix(
     previous_interval = sys.getswitchinterval()
     previous_handler = signal.signal(signal.SIGINT, handler)
     try:
-        sys.setswitchinterval(1.0)
+        sys.setswitchinterval(2.0)
         with _connection(script) as connection:
-            connection.operation_timeout = 0.16
+            connection.operation_timeout = 0.7 if command == 'call' else 0.55
             cursor = connection.cursor(dict if dictionary else tuple, streaming=True, prepared=command == 'call')
             with pytest.raises(RuntimeError if interrupt else OperationalTimeoutError) as first:
                 if command == 'batch':
@@ -530,15 +551,21 @@ def test_stream_publication_preserves_confirmed_prefix(
         sys.setswitchinterval(previous_interval)
 
 
-@pytest.mark.skipif(not getattr(sys, '_is_gil_enabled', lambda: True)(),
-                    reason='the peer holds the GIL across native receipt and publication')
 @pytest.mark.parametrize('more', [False, True], ids=['server-err', 'more-results'])
 def test_stream_publication_does_not_confirm_an_incomplete_command(more: bool) -> None:
+    if not getattr(sys, '_is_gil_enabled', lambda: True)():
+        run_with_gil(
+            'from test_streaming_state_machine import test_stream_publication_does_not_confirm_an_incomplete_command as probe\n'
+            f'probe({more})'
+        )
+        return
+
     def script(peer: socket.socket) -> None:
+        peer.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         assert _request(peer) == b'\x03CALL p()'
         response = _ok(_AUTOCOMMIT | _MORE) if more else b'\xff\x28\x04#42000controlled error'
         _send(peer, [response])
-        stop = perf_counter() + 0.32
+        stop = perf_counter() + 0.75
         while perf_counter() < stop:
             pass
         if more:
@@ -550,9 +577,9 @@ def test_stream_publication_does_not_confirm_an_incomplete_command(more: bool) -
 
     previous = sys.getswitchinterval()
     try:
-        sys.setswitchinterval(1.0)
+        sys.setswitchinterval(2.0)
         with _connection(script) as connection:
-            connection.operation_timeout = 0.16
+            connection.operation_timeout = 0.55
             cursor = connection.cursor(streaming=True)
             with pytest.raises(SQLAeroError) as first:
                 cursor.execute('CALL p()')

@@ -62,9 +62,8 @@ def test_tls_non_bmp_path_calls_protocol_once(tmp_path: Path) -> None:
     assert source.calls == 1
 
 
-@pytest.mark.skipif(os.name != 'nt', reason='Windows preserves isolated UTF-16 surrogates')
 @pytest.mark.parametrize('prefix', [254, 255, 256, 100_000])
-def test_windows_wide_path_preserves_surrogates_until_validation(prefix: int) -> None:
+def test_wide_path_surrogates_follow_filesystem_validation(prefix: int) -> None:
     class WidePath:
         calls = 0
 
@@ -73,6 +72,12 @@ def test_windows_wide_path_preserves_surrogates_until_validation(prefix: int) ->
             return 'x' * prefix + '\ud83d\ude00\U0001f642\ud800a\udfff\0'
 
     source = WidePath()
-    with pytest.raises(ValueError, match='must be a nonempty filesystem path without NUL'):
-        SSL(ca_file=source)
+    if os.name == 'nt':
+        with pytest.raises(ValueError, match='must be a nonempty filesystem path without NUL'):
+            SSL(ca_file=source)
+    else:
+        with pytest.raises(UnicodeEncodeError, match='surrogates not allowed') as error:
+            SSL(ca_file=source)
+        assert type(error.value) is UnicodeEncodeError
+        assert error.value.start == prefix
     assert source.calls == 1

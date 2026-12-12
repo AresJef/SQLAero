@@ -328,22 +328,23 @@ with _connection(peer) as client:
 """)
 
 
-@pytest.mark.skipif(not getattr(sys, '_is_gil_enabled', lambda: True)(),
-                    reason='delaying the confirmed control handoff requires the GIL')
 @pytest.mark.parametrize('streaming', [False, True], ids=['buffered', 'streaming'])
 @pytest.mark.parametrize('rollback', [False, True], ids=['commit', 'rollback'])
 def test_confirmed_exit_deadline_defers_prepared_call_close(streaming: bool, rollback: bool) -> None:
-    from test_public_connection import run_scripted_peer
+    from test_streaming_state_machine import run_with_gil
 
     case = f'streaming, rollback = {streaming}, {rollback}\n'
-    run_scripted_peer(case + r"""
+    run_with_gil(case + r"""
+import socket
+from test_buffered_reader import column
+from test_streaming_state_machine import _connection, _ok, _request, _send
 import select
 from threading import Event
 import time
 import pytest
 from sqlaero.errors import OperationalTimeoutError
 
-sys.setswitchinterval(1.0)
+sys.setswitchinterval(2.0)
 statement = (17).to_bytes(4, 'little')
 exit_complete = Event()
 wire_checked = Event()
@@ -363,13 +364,15 @@ def peer(channel):
     assert _request(channel) == b'\x03' + action + b' AND NO CHAIN NO RELEASE'
 
     # Let native code receive OK, then hold the GIL past the exit deadline.
-    time.sleep(0.025)
+    channel.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     _send(channel, [_ok()])
-    until = time.monotonic() + 0.35
+    until = time.monotonic() + 0.75
     while time.monotonic() < until:
         pass
     assert exit_complete.wait(2)
-    assert not select.select([channel], [], [], 0.1)[0], 'packet sent after exit deadline'
+    if select.select([channel], [], [], 0.1)[0]:
+        assert channel.recv(1, socket.MSG_PEEK) == b'', 'packet sent after exit deadline'
+        raise EOFError('connection closed before the wire check')
     wire_checked.set()
     assert _request(channel) == b'\x19' + statement
     assert _request(channel) == b'\x0e'
@@ -383,7 +386,7 @@ with _connection(peer, limit=1024 * 1024) as client:
             cursor.callproc('give', (None,), parameter_modes=('OUT',))
             columns = cursor.columns
             assert columns.names == ('business',)
-            client.operation_timeout = 0.16
+            client.operation_timeout = 0.6
             if rollback:
                 raise original
     exit_complete.set()

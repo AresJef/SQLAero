@@ -473,3 +473,52 @@ def test_native_label_resource_diagnostics_and_rollback(
             ]
             cursor.execute("SELECT value FROM r1_packet_labels ORDER BY value")
             assert cursor.fetchall() == ((41,), (42,))
+
+
+def test_arrow_member_rejection_does_not_enter_export() -> None:
+    from enum import Enum
+
+    calls: list[str] = []
+
+    class Unsupported(pa.Array, Enum):
+        def __new__(cls, n: int) -> Any:
+            value = pa.Array.__new__(cls)
+            value._value_ = n
+            return value
+
+        def __init__(self, n: int) -> None:
+            pass
+
+        def __arrow_c_array__(self, *args: object) -> None:
+            calls.append("array")
+            raise AssertionError("unqualified array was exported")
+
+        def __arrow_c_stream__(self, *args: object) -> None:
+            calls.append("stream")
+            raise AssertionError("unqualified stream was exported")
+
+        X = 73
+
+    class Outer(Enum):
+        X = Unsupported.X
+
+    for value in (Unsupported.X, Outer.X):
+        with pytest.raises(TypeError, match="Arrow extension storage"):
+            json_dumps(value)
+    assert calls == []
+
+
+@pytest.mark.parametrize(("name", "value", "dtype", "document", "sql"), [
+    ("ArrowStringArray", "a", "string[pyarrow]", b'["a"]', b"('a')"),
+    ("ArrowExtensionArray", 7, "int64[pyarrow]", b"[7]", b"(7)"),
+])
+def test_pandas_arrow_array_catalog_uses_actual_storage(
+    name: str, value: str | int, dtype: str, document: bytes, sql: bytes,
+) -> None:
+    pd = pytest.importorskip("pandas")
+    source = pd.array([value], dtype=dtype)
+    base = getattr(pd.arrays, name)
+    assert type(source) is base
+    assert json_dumps(source[:0]) == b"[]"
+    assert json_dumps(source) == document
+    assert _sqlaero._encode_value(source).to_bytes() == sql
