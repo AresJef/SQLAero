@@ -147,7 +147,9 @@ impl NativeCall {
                     append(py, &mut request, b",", context.limit)?;
                 }
                 append(py, &mut request, b"?", context.limit)?;
-                crate::control::check(py, budget)?;
+                if index.is_multiple_of(4096) {
+                    crate::control::check(py, budget)?;
+                }
             }
             append(py, &mut request, b")", context.limit)?;
             crate::control::check(py, budget)?;
@@ -239,7 +241,9 @@ impl NativeCall {
                 append_slot(py, &mut call, slot_prefix, slot, context.limit)?;
                 slot += 1;
             }
-            crate::control::check(py, budget)?;
+            if index.is_multiple_of(4096) {
+                crate::control::check(py, budget)?;
+            }
         }
         append(py, &mut call, b")", context.limit)?;
         let (initialize, select, cleanup) = if output_positions.is_empty() {
@@ -362,9 +366,12 @@ fn modes(
             format_args!("parameter_modes must contain exactly {width} directions"),
         ));
     }
+    let list = value.cast::<PyList>().ok();
     for index in 0..width {
-        crate::control::check(py, budget)?;
-        let item = if let Ok(list) = value.cast::<PyList>() {
+        if index.is_multiple_of(4096) {
+            crate::control::check(py, budget)?;
+        }
+        let item = if let Some(list) = list {
             list.get_item(index)?
         } else {
             value
@@ -378,7 +385,7 @@ fn modes(
                 format_args!("parameter_modes[{index}] must be str"),
             )
         })?;
-        let text = source.to_str()?;
+        let text = super::bounded_word(source, 5, Some(budget))?.unwrap_or("");
         let direction = if text.eq_ignore_ascii_case("IN") {
             Direction::In
         } else if text.eq_ignore_ascii_case("OUT") {
@@ -502,6 +509,10 @@ fn oversized_prepared_call_validates_modes_without_storing_directions() {
         }
         for (expression, expected) in [
             (c"range(65536)", "must be an exact list or tuple"),
+            (
+                c"('IN',) * 65535 + ('界' * 200000,)",
+                "parameter_modes[65535] must be IN",
+            ),
             (c"('IN',)", "must contain exactly 65536 directions"),
             (
                 c"('IN',) * 65535 + ('WRONG',)",
@@ -512,5 +523,233 @@ fn oversized_prepared_call_validates_modes_without_storing_directions() {
             let error = prepare(Some(&declaration));
             assert!(error.to_string().contains(expected), "{error}");
         }
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn out_errors_share_the_actual_row_path() {
+    use crate::control::Control;
+    use sqlaero_core::charset::{codec::Codec, resolve};
+    Python::initialize();
+    Python::attach(|py| {
+        let budget = Control::unlimited();
+        let types = ScalarTypes::new(py).unwrap();
+        let context = Context {
+            codec: Codec::new(resolve(None, None).unwrap().charset),
+            no_backslash_escapes: false,
+            ansi_quotes: false,
+            utc_confirmed: true,
+            limit: 4096,
+        };
+        let name = PyString::new(py, "adjust");
+        for (expression, declaration, path) in [
+            (c"7", c"['out']", "args"),
+            (c"__import__('numpy').array(7)", c"('OUT',)", "args"),
+            (
+                c"__import__('numpy').array(7,dtype=object)",
+                c"('OUT',)",
+                "args",
+            ),
+            (c"[1, 7]", c"['in','Out']", "args"),
+            (c"(None, 7)", c"('OUT','OUT')", "args"),
+            (
+                c"__import__('numpy').array([None,7],dtype=object)",
+                c"('OUT','OUT')",
+                "args[1]",
+            ),
+            (
+                c"__import__('numpy').array([1,7])",
+                c"('IN','OUT')",
+                "args[1]",
+            ),
+            (
+                c"__import__('numpy').array([(1,7)], dtype='i4,i4')[0]",
+                c"('IN','OUT')",
+                "args[1]",
+            ),
+        ] {
+            let args = py.eval(expression, None, None).unwrap();
+            let declaration = py.eval(declaration, None, None).unwrap();
+            for mode in [PlanMode::Text, PlanMode::PreparedNative] {
+                let error = NativeCall::new(
+                    &name,
+                    Some(&args),
+                    None,
+                    Some(&declaration),
+                    SLOT_NAMESPACE,
+                    mode,
+                    &types,
+                    &context,
+                    false,
+                    &budget,
+                )
+                .err()
+                .unwrap();
+                assert!(
+                    error.is_instance_of::<PyValueError>(py),
+                    "{expression:?}: {error}"
+                );
+                let notes: Vec<String> = error
+                    .value(py)
+                    .getattr("__notes__")
+                    .unwrap()
+                    .extract()
+                    .unwrap();
+                assert_eq!(
+                    notes,
+                    [format!(
+                        "while binding {path}; current request was not sent"
+                    )],
+                    "{expression:?}"
+                );
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn modes_validate_base_strings_in_interruptible_windows() {
+    use pyo3::exceptions::{PyKeyboardInterrupt, PyUnicodeEncodeError};
+    struct Cancel(Cell<usize>, PyErr);
+    impl Checkpoint for Cancel {
+        fn checkpoint(&self, py: Python<'_>) -> PyResult<()> {
+            self.0.set(self.0.get() + 1);
+            if self.0.get() == 2 {
+                Err(self.1.clone_ref(py))
+            } else {
+                Ok(())
+            }
+        }
+    }
+    Python::initialize();
+    Python::attach(|py| {
+        let budget = crate::control::Control::unlimited();
+        let scope = pyo3::types::PyDict::new(py);
+        py.run(c"class Word(str):\n def __len__(self): raise AssertionError\n def __str__(self): raise AssertionError", Some(&scope),None).unwrap();
+        let declared = py
+            .eval(
+                c"[Word('in'),Word('OuT'),Word('iNoUt')]",
+                Some(&scope),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            modes(py, Some(&declared), 3, false, &budget).unwrap(),
+            [Direction::In, Direction::Out, Direction::InOut]
+        );
+        for expression in [c"['']", c"['😀']", c"[Word('界'*200000)]"] {
+            let words = py.eval(expression, Some(&scope), None).unwrap();
+            assert!(
+                modes(py, Some(&words), 1, false, &budget)
+                    .unwrap_err()
+                    .is_instance_of::<PyValueError>(py)
+            );
+        }
+        let words = py
+            .eval(c"['界'*65535+'\\ud800\\ud801'+'界'*100000]", None, None)
+            .unwrap();
+        let err = modes(py, Some(&words), 1, false, &budget).unwrap_err();
+        assert!(err.is_instance_of::<PyUnicodeEncodeError>(py));
+        assert_eq!(
+            err.value(py)
+                .getattr("end")
+                .unwrap()
+                .extract::<usize>()
+                .unwrap(),
+            65537
+        );
+        let words = py.eval(c"['界'*200000]", None, None).unwrap();
+        let cancel = Cancel(Cell::new(0), PyKeyboardInterrupt::new_err("stop"));
+        let err = modes(py, Some(&words), 1, false, &cancel).unwrap_err();
+        assert!(err.value(py).is(cancel.1.value(py)));
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn text_out_append_failure_retains_only_the_current_slot() {
+    use crate::control::Control;
+    use sqlaero_core::charset::{codec::Codec, resolve};
+
+    Python::initialize();
+    Python::attach(|py| {
+        let scope = pyo3::types::PyDict::new(py);
+        py.run(c"import numpy as np", Some(&scope), None).unwrap();
+        let budget = Control::unlimited();
+        let types = ScalarTypes::new(py).unwrap();
+        let name = PyString::new(py, "p");
+        let mut mismatches = Vec::new();
+        // The smaller case fills the staging buffer exactly after eleven
+        // successful OUTs. In the larger case only two bytes remain.
+        for (limit, length, outputs, required, index) in
+            [(1024, 1000, 12, 2052, 13), (131072, 131069, 1, 262146, 2)]
+        {
+            let context = Context {
+                codec: Codec::new(resolve(None, None).unwrap().charset),
+                no_backslash_escapes: false,
+                ansi_quotes: false,
+                utc_confirmed: true,
+                limit,
+            };
+            scope.set_item("length", length).unwrap();
+            scope.set_item("outputs", outputs).unwrap();
+            py.run(
+                c"row = ['x'*length, 'y'*length] + [None]*outputs",
+                Some(&scope),
+                None,
+            )
+            .unwrap();
+            let modes = py
+                .eval(c"['IN', 'INOUT'] + ['OUT']*outputs", Some(&scope), None)
+                .unwrap();
+            for (expression, parent) in [
+                (c"row", "args"),
+                (c"tuple(row)", "args"),
+                (c"np.array(row, dtype=object)", "args"),
+                (c"np.array([row], dtype=object)", "args[0]"),
+                (
+                    c"np.array([tuple(row)], dtype=[(str(i), object) for i in range(len(row))])[0]",
+                    "args",
+                ),
+            ] {
+                let args = py.eval(expression, Some(&scope), None).unwrap();
+                let error = NativeCall::new(
+                    &name,
+                    Some(&args),
+                    None,
+                    Some(&modes),
+                    SLOT_NAMESPACE,
+                    PlanMode::Text,
+                    &types,
+                    &context,
+                    false,
+                    &budget,
+                )
+                .err()
+                .unwrap();
+                let value = error.value(py);
+                assert_eq!(
+                    value.getattr("code").unwrap().extract::<u32>().unwrap(),
+                    65538,
+                    "{error}"
+                );
+                assert!(
+                    error.to_string().contains(&format!(
+                        "requires {required} bytes, exceeding the {}-byte limit",
+                        limit * 2
+                    )),
+                    "{error}"
+                );
+                let notes: Vec<String> = value.getattr("__notes__").unwrap().extract().unwrap();
+                let expected =
+                    format!("while binding {parent}[{index}]; current request was not sent");
+                if notes.len() != 1 || notes[0] != expected {
+                    mismatches.push((expression, expected, notes));
+                }
+            }
+        }
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
     });
 }

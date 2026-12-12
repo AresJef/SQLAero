@@ -159,7 +159,6 @@ pub(crate) struct Rows<'py> {
     single: Option<RolloverSequence<'py>>,
     native: Option<Box<dyn PreparedSource<'py> + 'py>>,
     dictionary: Option<Box<dictionary::Cache>>,
-    structured_root: bool,
     itemize: bool,
     many: bool,
     position: usize,
@@ -243,7 +242,6 @@ impl<'py> Rows<'py> {
             single,
             native,
             dictionary: None,
-            structured_root,
             itemize,
             many,
             position: 0,
@@ -351,13 +349,6 @@ impl<'py> Rows<'py> {
         let sequence = self.single.as_ref().map(SequenceRef::Borrowed);
         let input = if let Some(sequence) = sequence {
             RowInput::Sequence(sequence)
-        } else if !self.empty && !self.structured_root {
-            match mysql_source(&value, types, budget)? {
-                Some(source) => RowInput::Native(NativeRow {
-                    source: SourceRef::Owned(source),
-                }),
-                None => RowInput::Scalar,
-            }
         } else {
             RowInput::Scalar
         };
@@ -447,6 +438,163 @@ enum RowInput<'r, 'py> {
     Scalar,
     Sequence(SequenceRef<'r, 'py>),
     Native(NativeRow<'r, 'py>),
+}
+
+type NativeInput<'a, 'py> = (Shape, &'a mut (dyn PreparedSource<'py> + 'a));
+
+impl<'r, 'py> RowInput<'r, 'py> {
+    fn open<'a>(
+        &'a mut self,
+        value: &Bound<'py, PyAny>,
+        itemize: bool,
+        visit: &mut Visit<'_>,
+    ) -> PyResult<(Option<SequenceRef<'r, 'py>>, Option<NativeInput<'a, 'py>>)> {
+        let py = value.py();
+        // Keep Sequence's original local-drop lifetime and NativeRow's
+        // original value-before-provider field-drop order.
+        let sequence = match std::mem::replace(self, RowInput::Scalar) {
+            RowInput::Sequence(sequence) => Some(sequence),
+            input => {
+                *self = input;
+                None
+            }
+        };
+        let row = if itemize {
+            sequence.as_ref().map(SequenceRef::sequence)
+        } else {
+            None
+        };
+        if let Some(row) = row {
+            visit.enter(py, row.identity())?;
+        }
+        // The prepared logical shape belongs to this row. Resolve its
+        // owner once, but still acquire each physical cell at its slot.
+        let native = if let RowInput::Native(native) = self {
+            let shape = native.source.shape();
+            if matches!(native.source, SourceRef::Selected(_)) {
+                if shape != Shape::Scalar {
+                    visit.enter_native(py)?;
+                }
+            } else {
+                visit.enter_source(py, value.as_ptr() as usize, shape != Shape::Scalar)?;
+            }
+            Some((shape, native.source.source()))
+        } else {
+            None
+        };
+
+        Ok((sequence, native))
+    }
+}
+
+struct Slot<'a, 'py> {
+    value: &'a Bound<'py, PyAny>,
+    index: usize,
+    child: Option<usize>,
+    itemize: bool,
+    budget: &'a dyn Checkpoint,
+}
+
+impl<'py> Slot<'_, 'py> {
+    // Text OUT uses the discard validator only. Its SQL NULL is written by
+    // the text caller. Prepared parameters always use their own native sink.
+    fn parameter(
+        &self,
+        visit: &mut Visit<'_>,
+        native: Option<&mut NativeInput<'_, 'py>>,
+        sink: &mut dyn ParameterSink,
+        require_none: bool,
+        finish: Option<&mut dyn FnMut() -> PyResult<()>>,
+    ) -> PyResult<()> {
+        let py = self.value.py();
+        let index = self.index;
+        let positional = if let Some((shape, source)) = native {
+            let (row, column) = match *shape {
+                Shape::Scalar => (0, 0),
+                Shape::Vector { .. } if self.itemize => (index, 0),
+                Shape::Record { .. } if self.itemize => (0, index),
+                _ => return Err(sink::fragment_error(py)),
+            };
+            let positional = *shape != Shape::Scalar;
+            if positional {
+                visit.push_index(py, index)?;
+            }
+            let effective = visit.context;
+            let mut read = |writer: &mut dyn CellWriter| {
+                source.read_cell(
+                    row,
+                    column,
+                    &mut Mysql::new(&mut *sink, &effective, writer),
+                    self.budget,
+                )
+            };
+            if require_none {
+                visit.with_literal_none(py, index, read)?;
+            } else {
+                read(visit)?;
+            }
+            positional
+        } else {
+            if require_none {
+                out::require_none(self.value, index)?;
+            }
+            // native_python diagnoses its own child. Only the subsequent
+            // text write needs a new scope after successful validation.
+            visit.native_python(self.value, sink, self.child)?;
+            let positional = finish.is_some() && self.child.is_some();
+            if positional {
+                visit.push_index(py, index)?;
+            }
+            positional
+        };
+        // A slot is complete only after the caller's write succeeds. Leave
+        // its index on the path for Slot::note on any earlier return.
+        if let Some(finish) = finish {
+            finish()?;
+        }
+        if positional {
+            visit.pop_index();
+        }
+        Ok(())
+    }
+
+    fn note(
+        &self,
+        visit: &Visit<'_>,
+        error: &PyErr,
+        template: Option<&Template>,
+        context: &Context,
+    ) {
+        let py = self.value.py();
+        note_slot_context(py, error, template, self.index, context, self.budget);
+        errors::note_format(
+            py,
+            error,
+            format_args!(
+                "while binding {}; current request was not sent",
+                path_text(&visit.path)
+            ),
+        );
+    }
+}
+
+fn row_item<'py>(
+    row: &RolloverSequence<'py>,
+    index: usize,
+    py: Python<'py>,
+    visit: &Visit<'_>,
+    budget: &dyn Checkpoint,
+) -> PyResult<Bound<'py, PyAny>> {
+    row.row_item(index, Some(budget)).inspect_err(|error| {
+        errors::note_format(
+            py,
+            error,
+            format_args!(
+                "while binding {}[{index}]; current request was not sent",
+                path_text(&visit.path)
+            ),
+        );
+    })
 }
 
 pub(crate) struct Row<'r, 'py> {
@@ -632,112 +780,33 @@ impl<'r, 'py> Row<'r, 'py> {
             None,
         )
         .with_outer(self.outer);
-        let sequence = match std::mem::replace(&mut self.input, RowInput::Scalar) {
-            RowInput::Sequence(sequence) => Some(sequence),
-            input => {
-                self.input = input;
-                None
-            }
-        };
-        let sequence = sequence
+        let (sequence, mut native) = self.input.open(&self.value, self.itemize, &mut visit)?;
+        let row = sequence
             .as_ref()
             .filter(|_| self.itemize)
             .map(SequenceRef::sequence);
-        if let Some(sequence) = sequence {
-            visit.enter(py, sequence.identity())?;
-        }
-        let mut native = match &mut self.input {
-            RowInput::Native(native) => Some(native),
-            _ => None,
-        };
-        if let Some(native) = native.as_ref() {
-            if matches!(native.source, SourceRef::Selected(_)) {
-                if native.source.shape() != Shape::Scalar {
-                    visit.enter_native(py)?;
-                }
-            } else {
-                visit.enter_source(
-                    py,
-                    self.value.as_ptr() as usize,
-                    native.source.shape() != Shape::Scalar,
-                )?;
-            }
-        }
         for index in 0..width {
-            let effective = slot_context(template, index, context);
-            visit.context = effective;
+            visit.context = slot_context(template, index, context);
             let require_none = out(index)?;
-            let result = if let Some(native) = native.as_deref_mut() {
-                let shape = native.source.shape();
-                let coordinates = match (self.itemize, shape) {
-                    (_, Shape::Scalar) => Some((0, 0, false)),
-                    (true, Shape::Vector { .. }) => Some((index, 0, true)),
-                    (true, Shape::Record { .. }) => Some((0, index, true)),
-                    _ => None,
-                };
-                if let Some((row, column, positional)) = coordinates {
-                    if positional {
-                        visit.push_index(py, index)?;
-                    }
-                    let result = if require_none {
-                        visit.with_literal_none(py, index, |writer| {
-                            native.source.source().read_cell(
-                                row,
-                                column,
-                                &mut Mysql::new(sink as &mut dyn ParameterSink, &effective, writer),
-                                budget,
-                            )
-                        })
-                    } else {
-                        native.source.source().read_cell(
-                            row,
-                            column,
-                            &mut Mysql::new(sink as &mut dyn ParameterSink, &effective, &mut visit),
-                            budget,
-                        )
-                    };
-                    if result.is_ok() && positional {
-                        visit.pop_index();
-                    }
-                    result
-                } else {
-                    Err(sink::fragment_error(py))
-                }
+            let owned;
+            let value = if let Some(row) = row {
+                owned = row_item(row, index, py, &visit, budget)?;
+                &owned
             } else {
-                let value =
-                    match sequence {
-                        Some(sequence) => sequence.row_item(index, Some(budget)).inspect_err(
-                            |error| {
-                                errors::note_format(
-                                    py,
-                                    error,
-                                    format_args!(
-                                        "while binding {}[{index}]; current request was not sent",
-                                        path_text(&visit.path),
-                                    ),
-                                );
-                            },
-                        )?,
-                        None => self.value.clone(),
-                    };
-                if require_none {
-                    out::require_none(&value, index)
-                        .and_then(|()| visit.native_python(&value, sink, sequence.map(|_| index)))
-                } else {
-                    visit.native_python(&value, sink, sequence.map(|_| index))
-                }
+                &self.value
             };
-            if let Err(error) = result {
+            let slot = Slot {
+                value,
+                index,
+                child: row.map(|_| index),
+                itemize: self.itemize,
+                budget,
+            };
+            if let Err(error) =
+                slot.parameter(&mut visit, native.as_mut(), sink, require_none, None)
+            {
                 let error = sink.take_display_error().unwrap_or(error);
-                note_slot_context(py, &error, template, index, context, budget);
-                errors::note_format(
-                    py,
-                    &error,
-                    format_args!(
-                        "while binding {}; current request was not sent",
-                        path_text(&visit.path)
-                    ),
-                );
+                slot.note(&visit, &error, template, context);
                 return Err(error);
             }
         }
@@ -1093,38 +1162,11 @@ impl<'r, 'py> Row<'r, 'py> {
             conversions,
         )
         .with_outer(self.outer);
-        // Keep Sequence's original local-drop lifetime and NativeRow's
-        // original value-before-provider field-drop order.
-        let sequence = match std::mem::replace(&mut self.input, RowInput::Scalar) {
-            RowInput::Sequence(sequence) => Some(sequence),
-            input => {
-                self.input = input;
-                None
-            }
-        };
-        let row = if self.itemize {
-            sequence.as_ref().map(SequenceRef::sequence)
-        } else {
-            None
-        };
-        if let Some(row) = row {
-            visit.enter(py, row.identity())?;
-        }
-        // The prepared logical shape belongs to this row. Resolve its
-        // owner once, but still acquire each physical cell at its slot.
-        let mut native = if let RowInput::Native(native) = &mut self.input {
-            let shape = native.source.shape();
-            if matches!(native.source, SourceRef::Selected(_)) {
-                if shape != Shape::Scalar {
-                    visit.enter_native(py)?;
-                }
-            } else {
-                visit.enter_source(py, self.value.as_ptr() as usize, shape != Shape::Scalar)?;
-            }
-            Some((shape, native.source.source()))
-        } else {
-            None
-        };
+        let (sequence, mut native) = self.input.open(&self.value, self.itemize, &mut visit)?;
+        let row = sequence
+            .as_ref()
+            .filter(|_| self.itemize)
+            .map(SequenceRef::sequence);
         // A tuple owner is retained through this walk. Mutable sequences
         // must still acquire each item when its position is reached.
         let tuple_items = match row {
@@ -1146,16 +1188,7 @@ impl<'r, 'py> Row<'r, 'py> {
             let source = match row {
                 Some(_) if let Some(item) = tuple_items.and_then(|items| items.get(index)) => item,
                 Some(row) => {
-                    owned_source = row.row_item(index, Some(budget)).inspect_err(|error| {
-                        errors::note_format(
-                            py,
-                            error,
-                            format_args!(
-                                "while binding {}[{index}]; current request was not sent",
-                                path_text(&visit.path)
-                            ),
-                        );
-                    })?;
+                    owned_source = row_item(row, index, py, &visit, budget)?;
                     &owned_source
                 }
                 None => &self.value,
@@ -1164,36 +1197,25 @@ impl<'r, 'py> Row<'r, 'py> {
             if let Some(splices) = &mut visit.splices {
                 custom_escape::boundary(py, splices, output.len(), false)?;
             }
+            let slot = Slot {
+                value: source,
+                index,
+                child: row.map(|_| index),
+                itemize: self.itemize,
+                budget,
+            };
             let result = if out {
-                let mut sink = out::DiscardValue;
-                if let Some((shape, source)) = native.as_mut() {
-                    let (source_row, column) = match *shape {
-                        Shape::Scalar => (0, 0),
-                        Shape::Vector { .. } if self.itemize => (index, 0),
-                        Shape::Record { .. } if self.itemize => (0, index),
-                        _ => return Err(sink::fragment_error(py)),
-                    };
-                    visit.push_index(py, index)?;
-                    visit.with_literal_none(py, index, |writer| {
-                        source.read_cell(
-                            source_row,
-                            column,
-                            &mut Mysql::new(
-                                &mut sink as &mut dyn ParameterSink,
-                                &effective,
-                                writer,
-                            ),
-                            budget,
-                        )
-                    })?;
-                    visit.pop_index();
-                } else {
-                    out::require_none(source, index)?;
-                    visit.native_python(source, &mut sink, row.map(|_| index))?;
-                }
-                writer::append(output, b"NULL", context.limit)
-                    .map_err(|error| errors::wire(py, error))?;
-                Ok(FragmentRole::Scalar)
+                slot.parameter(
+                    &mut visit,
+                    native.as_mut(),
+                    &mut out::DiscardValue,
+                    true,
+                    Some(&mut || {
+                        writer::append(output, b"NULL", context.limit)
+                            .map_err(|e| errors::wire(py, e))
+                    }),
+                )
+                .map(|()| FragmentRole::Scalar)
             } else if let Some((shape, source)) = native.as_mut() {
                 if *shape == Shape::Scalar {
                     visit.native_cell::<TRACK_ROLE>(*source, 0, 0, output)
@@ -1241,15 +1263,7 @@ impl<'r, 'py> Row<'r, 'py> {
                     role
                 }
                 Err(error) => {
-                    note_slot_context(py, &error, template, index, context, budget);
-                    errors::note_format(
-                        py,
-                        &error,
-                        format_args!(
-                            "while binding {}; current request was not sent",
-                            path_text(&visit.path)
-                        ),
-                    );
+                    slot.note(&visit, &error, template, context);
                     return Err(error);
                 }
             };
@@ -1302,7 +1316,8 @@ fn verify_repeated_splices(
 ) -> PyResult<()> {
     // The batch framing already proved there are no binding positions
     // outside the repeated row. Verify its seams with the actual fixed bytes.
-    let mut request = vec![3];
+    let mut request = Vec::new();
+    writer::append(&mut request, &[3], usize::MAX).map_err(|e| errors::wire(py, e))?;
     let prefix = 0..range.start;
     let suffix = range.end..template.len();
     let fixed = |range, request: &mut Vec<u8>| {
@@ -1397,6 +1412,74 @@ mod tests {
     use sqlaero_core::bind::template::Compiler;
     use sqlaero_core::charset::{codec::Codec, resolve};
     use sqlaero_core::transport::deadline::TimeoutKind;
+
+    #[test]
+    fn text_out_append_preserves_batch_ancestry_and_scalar_shape() {
+        Python::initialize();
+        Python::attach(|py| {
+            let types = ScalarTypes::new(py).unwrap();
+            let budget = crate::control::Control::unlimited();
+            // Exercise the row writer directly so the CALL header cannot
+            // exhaust the tiny limit before a scalar NULL reaches its slot.
+            for (expression, many, limit, expected) in [
+                (c"None", false, 3, "args"),
+                (
+                    c"__import__('numpy').array(None, dtype=object)",
+                    false,
+                    3,
+                    "args",
+                ),
+                (c"[[], [None, None]]", true, 4, "args[1][1]"),
+                (c"((), (None, None))", true, 4, "args[1][1]"),
+            ] {
+                let args = py.eval(expression, None, None).unwrap();
+                let context = Context {
+                    codec: Codec::new(resolve(None, None).unwrap().charset),
+                    no_backslash_escapes: false,
+                    ansi_quotes: false,
+                    utc_confirmed: true,
+                    limit,
+                };
+                let mut rows = Rows::new(&args, many, true, &types, &budget).unwrap();
+                let row = rows.at(usize::from(many), &types, &budget).unwrap();
+                let positions = Positions {
+                    width: row.width(),
+                    template: None,
+                };
+                let mut output = Vec::new();
+                let error = row
+                    .walk::<false>(
+                        &types,
+                        &context,
+                        &budget,
+                        &mut output,
+                        positions,
+                        None,
+                        |_, _| Ok(true),
+                        |_, _, _| Ok(()),
+                    )
+                    .err()
+                    .unwrap();
+                let value = error.value(py);
+                assert_eq!(
+                    value.getattr("code").unwrap().extract::<u32>().unwrap(),
+                    65538
+                );
+                let notes: Vec<String> = value.getattr("__notes__").unwrap().extract().unwrap();
+                assert_eq!(
+                    notes,
+                    [format!(
+                        "while binding {expected}; current request was not sent"
+                    )]
+                );
+                if many {
+                    assert_eq!(output, b"NULL");
+                } else {
+                    assert!(output.is_empty());
+                }
+            }
+        });
+    }
 
     #[test]
     fn interrupted_hint_note_preserves_the_primary_error() {

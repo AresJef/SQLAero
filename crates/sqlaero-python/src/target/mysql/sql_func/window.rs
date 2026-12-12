@@ -39,17 +39,27 @@ fn window_integer<'py>(
                 format_args!("{function} {argument} must be an integer literal"),
             )
         })?;
-    integer
-        .extract::<u64>()
-        .ok()
-        .filter(|number| (minimum..=MAX_WINDOW_NUMBER).contains(number))
-        .map(|number| PyInt::new(py, number))
-        .ok_or_else(|| {
-            errors::builtin_format::<PyValueError>(
-                py,
-                format_args!("{function} {argument} must be in {minimum}..={MAX_WINDOW_NUMBER}"),
-            )
-        })
+    checked_integer(py, integer.extract::<u64>(), function, argument, minimum)
+}
+
+// Keep literal admission above separate from conversion error classification.
+fn checked_integer<'py>(
+    py: Python<'py>,
+    converted: PyResult<u64>,
+    function: &str,
+    argument: &str,
+    minimum: u64,
+) -> PyResult<Bound<'py, PyInt>> {
+    match converted {
+        Ok(number) if (minimum..=MAX_WINDOW_NUMBER).contains(&number) => {
+            crate::py_util::int_u64(py, number)
+        }
+        Err(error) if !error.is_instance_of::<pyo3::exceptions::PyOverflowError>(py) => Err(error),
+        _ => Err(errors::builtin_format::<PyValueError>(
+            py,
+            format_args!("{function} {argument} must be in {minimum}..={MAX_WINDOW_NUMBER}"),
+        )),
+    }
 }
 
 fn null_clause(function: &str, value: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Keyword>> {
@@ -208,4 +218,32 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Lead>()?;
     module.add_class::<NthValue>()?;
     module.add_class::<Ntile>()
+}
+
+#[cfg(test)]
+#[test]
+fn non_range_conversion_failures_keep_the_original_exception() {
+    Python::initialize();
+    Python::attach(|py| {
+        // Public constructors require an int literal. Exercise the conversion
+        // boundary independently without allowing index-only objects there.
+        let scope = pyo3::types::PyDict::new(py);
+        py.run(
+            c"class Index:\n def __index__(self): raise failure",
+            Some(&scope),
+            None,
+        )
+        .unwrap();
+        let value = py.eval(c"Index()", Some(&scope), None).unwrap();
+        for original in [
+            PyTypeError::new_err("unexpected type"),
+            pyo3::exceptions::PyRuntimeError::new_err("conversion interrupted"),
+            pyo3::exceptions::PyMemoryError::new_err("allocation failed"),
+        ] {
+            scope.set_item("failure", original.value(py)).unwrap();
+            let error =
+                checked_integer(py, value.extract::<u64>(), "NTILE", "buckets", 1).unwrap_err();
+            assert!(error.value(py).is(original.value(py)), "{error}");
+        }
+    });
 }

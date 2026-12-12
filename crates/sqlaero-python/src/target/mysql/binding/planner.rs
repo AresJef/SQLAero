@@ -157,7 +157,7 @@ impl Prepared {
             None
         };
         let layout = if merge && mode == PlanMode::Text {
-            template.prepare_merge()
+            recognize_merge(py, &mut template, budget)?
         } else {
             None
         };
@@ -291,7 +291,9 @@ impl<'types, 'py> Planner<'types, 'py> {
                     (bytes, None)
                 }
             } else {
-                let mut bytes = vec![3];
+                let mut bytes = Vec::new();
+                sqlaero_core::bind::writer::append(&mut bytes, &[3], usize::MAX)
+                    .map_err(|e| errors::wire(py, e))?;
                 text::sql(&self.sql, &mut bytes, context, budget)?;
                 (bytes, None)
             };
@@ -511,6 +513,15 @@ fn validate_prepared_template(
     }
 }
 
+fn recognize_merge(
+    py: Python<'_>,
+    template: &mut Template,
+    budget: &dyn Checkpoint,
+) -> PyResult<Option<Layout>> {
+    let mut cursor = template.merge_cursor();
+    finish_steps(py, budget, || Ok(cursor.step(crate::control::WORK_BYTES)))
+}
+
 fn finish_steps<T>(
     py: Python<'_>,
     budget: &dyn Checkpoint,
@@ -566,6 +577,59 @@ mod tests {
                 None => Err(self.error.clone_ref(py)),
             }
         }
+    }
+
+    #[test]
+    fn interrupt_merge_inside_literal() {
+        Python::initialize();
+        Python::attach(|py| {
+            let original = PyKeyboardInterrupt::new_err("merge interrupted");
+            let codec = Codec::new(resolve(None, None).unwrap().charset);
+            for literal in ["X'{}'", "B'{}'", "{}"] {
+                let literal = literal.replace("{}", &"1".repeat(WORK_BYTES * 4));
+                let sql = format!("INSERT t VALUES ({literal}, %s)");
+                let mut compiler = Compiler::for_batch(sql.into_bytes(), codec, false, false);
+                let mut template = loop {
+                    if let Some(template) = compiler.advance().unwrap() {
+                        break template;
+                    }
+                };
+                let budget = InterruptDuringCopy {
+                    available: Cell::new(1),
+                    error: &original,
+                };
+                let err = recognize_merge(py, &mut template, &budget).unwrap_err();
+                assert!(err.value(py).is(original.value(py)));
+                assert_eq!(template.merge_cursor().step(1), Some(None));
+            }
+        });
+    }
+
+    #[test]
+    fn unbound_command_byte_keeps_packet_boundaries() {
+        Python::initialize();
+        Python::attach(|py| {
+            let types = ScalarTypes::new(py).unwrap();
+            let budget = Control::unlimited();
+            let sql = PyString::new(py, "SELECT 1");
+            for limit in [0, 8, 9] {
+                let context = Context {
+                    codec: Codec::new(resolve(None, None).unwrap().charset),
+                    no_backslash_escapes: false,
+                    ansi_quotes: false,
+                    utc_confirmed: true,
+                    limit,
+                };
+                let mut planner =
+                    Planner::new(&sql, None, false, true, PlanMode::Text, &types, &budget).unwrap();
+                let result = planner.next(py, &context, &budget);
+                if limit == 9 {
+                    assert_eq!(result.unwrap().unwrap().bytes, b"\x03SELECT 1");
+                } else {
+                    assert!(result.is_err());
+                }
+            }
+        });
     }
 
     #[test]
@@ -626,7 +690,9 @@ mod tests {
                     break template;
                 }
             };
-            let layout = template.prepare_merge().unwrap();
+            let layout = recognize_merge(py, &mut template, &Control::unlimited())
+                .unwrap()
+                .unwrap();
             let args = py.eval(c"(7,)", None, None).unwrap();
             let mut rows = Rows::new(&args, false, true, &types, &unlimited).unwrap();
             let row = rows.next(&types, &unlimited).unwrap().unwrap();
@@ -680,7 +746,9 @@ mod tests {
             let mut compiler =
                 Compiler::for_batch(b"INSERT t VALUES (%s)".to_vec(), codec, false, false);
             let mut template = compiler.advance().unwrap().unwrap();
-            let layout = template.prepare_merge().unwrap();
+            let layout = recognize_merge(py, &mut template, &Control::unlimited())
+                .unwrap()
+                .unwrap();
             let mut prepare = Blocks::prepare(&template, &layout, usize::MAX, usize::MAX).unwrap();
             let unlimited = Control::unlimited();
             let mut blocks = finish_steps(py, &unlimited, || prepare.advance()).unwrap();
@@ -781,7 +849,9 @@ mod tests {
                     break template;
                 }
             };
-            let layout = template.prepare_merge().unwrap();
+            let layout = recognize_merge(py, &mut template, &Control::unlimited())
+                .unwrap()
+                .unwrap();
             let mut fixed = Blocks::prepare(&template, &layout, usize::MAX, usize::MAX).unwrap();
             let mut blocks = finish_steps(py, &Control::unlimited(), || fixed.advance()).unwrap();
             assert!(blocks.push(b"(7)").unwrap());

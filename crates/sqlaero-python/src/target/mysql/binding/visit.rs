@@ -330,8 +330,8 @@ impl<'a> Visit<'a> {
             }
             Ok(false) => (),
         }
-        let sequence = if let Some(sequence) = Sequence::plain(value)? {
-            Some(sequence)
+        let mut sequence = if let Some(sequence) = Sequence::plain(value)? {
+            sequence
         } else {
             match scalar::try_write_extended(
                 self.types,
@@ -391,16 +391,11 @@ impl<'a> Visit<'a> {
                     .write_dict_values(value, items, kind, output, child)
                     .map(|()| project(FragmentRole::Row));
             }
-            Some(prepared)
+            prepared
         };
-        if let Some(mut sequence) = sequence {
-            self.allow_row(py, operand)?;
-            self.sequence(&mut sequence, output, child)
-                .map(|()| project(FragmentRole::Row))
-        } else {
-            self.native_or_unsupported(value, output, child, operand)
-                .map(project)
-        }
+        self.allow_row(py, operand)?;
+        self.sequence(&mut sequence, output, child)
+            .map(|()| project(FragmentRole::Row))
     }
 
     #[inline(always)]
@@ -758,7 +753,7 @@ impl<'a> Visit<'a> {
             Shape::Tensor { .. } => Err(tensor_error(py)),
             Shape::Table { rows, columns } => {
                 writer::byte(output, b'(', self.context.limit).map_err(|e| errors::wire(py, e))?;
-                if columns == 1 && rows != 0 {
+                if columns != 0 && rows != 0 {
                     // Sibling rows have the same depth and operand role.
                     // Keep the first row's path for a failed depth check.
                     self.push_index(py, 0)?;

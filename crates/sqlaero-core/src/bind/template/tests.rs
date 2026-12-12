@@ -427,7 +427,8 @@ fn late_hint_ranges_survive_bounded_scans_and_remain_after_merge_metadata_is_tak
     };
     assert!(yields >= 2);
     let offset = source.find("SET_VAR(time_zone").unwrap();
-    template.prepare_merge();
+    let mut cursor = template.merge_cursor();
+    while cursor.step(WORK_BYTES).is_none() {}
     assert_eq!(template.utc_override(0), Some(offset));
     assert_eq!(template.utc_override(1), Some(offset));
     assert_eq!(template.utc_override(2), None);

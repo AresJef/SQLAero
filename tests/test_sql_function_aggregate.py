@@ -268,3 +268,36 @@ def test_small_operand_branches_hold_values_in_recipe_order() -> None:
     )
     for expression, values in cases:
         assert gc.get_referents(expression) == values, type(expression).__name__
+
+
+def test_window_integer_and_bounded_keyword_contracts() -> None:
+    from typing import Any, cast
+
+    class Word(str):
+        def __len__(self) -> int:
+            raise AssertionError("subclass length")
+
+        def __str__(self) -> str:
+            raise AssertionError("subclass conversion")
+
+    class IndexOnly:
+        def __index__(self) -> int:
+            raise AssertionError("integer literals do not invoke conversion hooks")
+
+    for value in (1, 2**63 - 1):
+        assert sqlfunc.NTILE(value) is not None
+    assert sqlfunc.LAG(1, 0) is not None
+    for value in (-1, 0, 2**63, 2**128):
+        with pytest.raises(ValueError, match="buckets"):
+            sqlfunc.NTILE(value)
+    for invalid in (True, IndexOnly()):
+        with pytest.raises(TypeError, match="integer literal"):
+            sqlfunc.NTILE(cast(Any, invalid))
+    for word in ("respect nulls", "RESPECT NULLS", "ReSpEcT Nulls"):
+        sqlfunc.LAG(1, null_treatment=cast(Any, Word(word)))
+    for word in ("", "😀", "界" * 200_000):
+        with pytest.raises(ValueError, match="null_treatment"):
+            sqlfunc.LAG(1, null_treatment=cast(Any, Word(word)))
+    with pytest.raises(UnicodeEncodeError) as error:
+        sqlfunc.LAG(1, null_treatment=cast(Any, Word("界" * 65535 + "\ud800\ud801" + "界" * 65536)))
+    assert (error.value.start, error.value.end) == (65535, 65537)

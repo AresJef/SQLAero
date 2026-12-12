@@ -541,3 +541,21 @@ def test_nested_zero_column_table_checks_signals_within_rows() -> None:
         assert "while binding args[0][" in "\n".join(getattr(caught.value, "__notes__", []))
     finally:
         alarm.close()
+
+
+def test_multicolumn_table_depth_and_failed_cell_path() -> None:
+    np = pytest.importorskip("numpy")
+    table = np.array([[1, 2], [3, 4]])
+    nested: object = table
+    for _ in range(62):
+        nested = [nested]
+    assert _sqlaero._bind_sql("SELECT %s", nested, itemize=False) == [
+        b"\x03SELECT " + b"(" * 62 + b"((1,2),(3,4))" + b")" * 62
+    ]
+    with pytest.raises(DataError, match="exceeds 64") as depth:
+        _sqlaero._bind_sql("SELECT %s", [nested], itemize=False)
+    assert "args" + "[0]" * 64 + " exceeds 64" in str(depth.value)
+    broken = np.array([[1, 2], [3, object()]], dtype=object)
+    with pytest.raises(TypeError) as cell:
+        _sqlaero._bind_sql("SELECT %s", (broken,))
+    assert "while binding args[0][1][1]; current request was not sent" in cell.value.__notes__

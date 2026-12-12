@@ -171,3 +171,34 @@ def test_json_search_large_recipe_preserves_escape_and_path_positions(connection
     assert connection.escape(expression) == expected
     with connection.cursor(prepared=True) as cursor:
         assert cursor.mogrify("SELECT %s", expression) == "SELECT " + expected
+
+
+def test_json_bounded_options_keep_unicode_error_precedence() -> None:
+    from typing import Any, cast
+
+    class Word(str):
+        def __len__(self) -> int:
+            raise AssertionError("subclass length")
+
+        def __str__(self) -> str:
+            raise AssertionError("subclass conversion")
+
+    for escape in ("", "😀", "!"):
+        sqlfunc.JSON_SEARCH("{}", "one", "x", Word(escape))
+    for policy in ("NuLl", "eRRoR", ("DeFaUlT", 1)):
+        sqlfunc.JSON_VALUE("{}", "$", on_empty=cast(Any, policy))
+    for invalid in ("", "😀", "界" * 200_000, Word("null")):
+        for policy in (invalid, (invalid, 1)):
+            with pytest.raises(TypeError, match="on_error"):
+                sqlfunc.JSON_VALUE("{}", "$", on_error=cast(Any, policy))
+    with pytest.raises(ValueError, match="escape_char"):
+        sqlfunc.JSON_SEARCH("{}", "one", "x", Word("界" * 200_000))
+    broken = "界" * 65535 + "\ud800\ud801" + "界" * 65536
+    for action in (
+        lambda: sqlfunc.JSON_SEARCH("{}", "one", "x", Word(broken)),
+        lambda: sqlfunc.JSON_VALUE("{}", "$", on_empty=cast(Any, broken)),
+        lambda: sqlfunc.JSON_VALUE("{}", "$", on_error=cast(Any, (broken, 1))),
+    ):
+        with pytest.raises(UnicodeEncodeError) as error:
+            action()
+        assert (error.value.start, error.value.end) == (65535, 65537)

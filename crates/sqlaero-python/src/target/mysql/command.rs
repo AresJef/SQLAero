@@ -181,7 +181,7 @@ pub(crate) fn init_sql(
             ));
         };
         let source = item.cast::<PyString>().map_err(|_| {
-            errors::builtin_message::<PyTypeError>(py, format!("init_sql[{index}] must be str"))
+            errors::builtin_format::<PyTypeError>(py, format_args!("init_sql[{index}] must be str"))
         })?;
         result.push(copy_sql(source, Some(index), budget)?);
     }
@@ -210,14 +210,13 @@ fn copy_sql(
         })?;
     }
     if result.is_empty() {
-        let name = index.map_or_else(
-            || "init_sql".to_owned(),
-            |index| format!("init_sql[{index}]"),
-        );
-        return Err(errors::builtin_message::<PyValueError>(
-            py,
-            format!("{name} must be nonempty"),
-        ));
+        return Err(match index {
+            Some(index) => errors::builtin_format::<PyValueError>(
+                py,
+                format_args!("init_sql[{index}] must be nonempty"),
+            ),
+            None => errors::builtin_message::<PyValueError>(py, "init_sql must be nonempty"),
+        });
     }
     check(py, budget)?;
     Ok(result)
