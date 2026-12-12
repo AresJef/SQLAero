@@ -17,7 +17,7 @@ pub use position::HintPositionCursor;
 pub use splice::SpliceBoundary;
 pub use text::{PrepareWriter, TextCursor, TextStep};
 
-use super::batch::{Layout, Tokens};
+use super::batch::{Layout, MergeCursor, Tokens};
 use utc_hints::UtcOverride;
 
 pub(super) const WORK_BYTES: usize = 256 * 1024;
@@ -83,6 +83,7 @@ pub struct Template {
     pieces: Vec<Piece>,
     slots: usize,
     pub(super) merge_tokens: Option<Tokens>,
+    local_infile: bool,
     utc_overrides: Vec<UtcOverride>,
     fragment_is_scalar: bool,
 }
@@ -144,27 +145,6 @@ impl Template {
             .map(|entry| entry.hint)
     }
 
-    /// Resolve a hint's original Unicode position only when an actual aware
-    /// value needs a diagnostic. Ordinary and non-aware values pay no prefix
-    /// decoding or allocation merely because the SQL contains a fixed hint.
-    ///
-    /// # Errors
-    /// Returns an invalid encoded-source failure using the caller's real codec.
-    pub fn utc_override_character(
-        &self,
-        slot: usize,
-        codec: Codec,
-    ) -> Result<Option<usize>, WireError> {
-        let Some(mut cursor) = self.utc_override_cursor(slot, codec) else {
-            return Ok(None);
-        };
-        loop {
-            if let Some(offset) = cursor.advance()? {
-                return Ok(Some(offset));
-            }
-        }
-    }
-
     /// Start bounded resolution of the time-zone hint for a parameter slot.
     /// Returns `None` for a slot without a hint or outside the template.
     /// The codec must match the one used to encode the template.
@@ -174,32 +154,12 @@ impl Template {
             .map(|offset| HintPositionCursor::new(&self.source, codec, offset))
     }
 
-    /// Recognize one ordinary `LOAD DATA ... LOCAL INFILE` request using the
-    /// retained lexical tokens. Call before `prepare_merge` consumes them.
-    /// Missing or unsafe lexical metadata returns false; quoted/commented
-    /// semicolons do not delimit a statement. This neither validates the rest
-    /// of MySQL's LOAD grammar nor authorizes any local filesystem source.
+    /// Whether the lexer found a single ordinary LOAD DATA LOCAL INFILE.
+    /// Inspect before consuming lexical metadata with the merge cursor.
+    /// This does not authorize access to a local filesystem source.
     #[must_use]
     pub fn is_single_local_infile(&self) -> bool {
-        let Some(tokens) = &self.merge_tokens else {
-            return false;
-        };
-        let word = |index: usize, expected: &[u8]| {
-            tokens.get(index).is_some_and(|token| {
-                self.source
-                    .get(token.start..token.end)
-                    .is_some_and(|source| source.eq_ignore_ascii_case(expected))
-            })
-        };
-        if !word(0, b"LOAD") || !word(1, b"DATA") {
-            return false;
-        }
-        let local = if word(2, b"LOW_PRIORITY") || word(2, b"CONCURRENT") {
-            3
-        } else {
-            2
-        };
-        word(local, b"LOCAL") && word(local + 1, b"INFILE") && tokens.has_single_statement()
+        self.local_infile
     }
 
     /// Return the same encoded allocation after a read-only lexical check.
@@ -208,12 +168,20 @@ impl Template {
         self.source
     }
 
-    /// Consume optional lexical metadata and recognize the approved repeated
-    /// VALUES row. This preparation happens once, never once per input row.
+    /// Consume the optional merge metadata once, even if the cursor is dropped.
+    pub fn merge_cursor(&mut self) -> MergeCursor<'_> {
+        self.local_infile = false;
+        MergeCursor::new(self.merge_tokens.take(), &self.source)
+    }
+
+    /// Drive recognition to completion for synchronous callers.
     pub fn prepare_merge(&mut self) -> Option<Layout> {
-        self.merge_tokens
-            .take()
-            .and_then(|tokens| super::batch::recognize(&tokens, &self.source))
+        let mut cursor = self.merge_cursor();
+        loop {
+            if let Some(layout) = cursor.step(WORK_BYTES) {
+                return layout;
+            }
+        }
     }
 
     /// Encoded source length used by range-based request assembly.

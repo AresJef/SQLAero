@@ -13,37 +13,30 @@ pub(crate) struct Token {
     pub(crate) end: usize,
 }
 
-/// Lexical spans with the terminal statement delimiter and last binding marker
-/// indexed as they are scanned. An UPDATE suffix needs no second token walk.
+/// Retain only potential merge candidates. A single trailing delimiter
+/// is legal and does not belong to the row or the UPDATE suffix.
 #[derive(Default)]
 pub(super) struct Tokens {
     spans: Vec<Token>,
-    first_delimiter: Option<usize>,
-    last_marker: Option<usize>,
+    delimited: bool,
 }
 
 impl Tokens {
-    pub(super) fn push(&mut self, token: Token) -> Result<(), WireError> {
-        self.spans.try_reserve(1)?;
-        let index = self.spans.len();
-        match token.symbol {
-            b';' => {
-                self.first_delimiter.get_or_insert(index);
-            }
-            b'?' => self.last_marker = Some(index),
-            _ => (),
+    pub(super) fn is_empty(&self) -> bool {
+        self.spans.is_empty()
+    }
+
+    pub(super) fn push(&mut self, token: Token) -> Result<bool, WireError> {
+        if self.delimited || (self.is_empty() && !matches!(token.symbol, INSERT | REPLACE)) {
+            return Ok(false);
         }
-        self.spans.push(token);
-        Ok(())
-    }
-
-    pub(super) fn get(&self, index: usize) -> Option<&Token> {
-        self.spans.get(index)
-    }
-
-    pub(super) fn has_single_statement(&self) -> bool {
-        self.first_delimiter
-            .is_none_or(|first| first + 1 == self.spans.len())
+        if token.symbol == b';' {
+            self.delimited = true;
+        } else {
+            self.spans.try_reserve(1)?;
+            self.spans.push(token);
+        }
+        Ok(true)
     }
 }
 
@@ -89,8 +82,8 @@ pub(crate) fn word(bytes: &[u8]) -> u8 {
     }
 }
 
-fn identifier(symbol: Option<u8>) -> bool {
-    symbol.is_some_and(|symbol| symbol == b'i' || (INSERT..=UPDATE).contains(&symbol))
+fn identifier(symbol: u8) -> bool {
+    symbol == b'i' || (INSERT..=UPDATE).contains(&symbol)
 }
 
 /// Source range of one complete, indivisible input fragment. Prefix and
@@ -103,244 +96,288 @@ pub struct Layout {
     pub whole_row: bool,
 }
 
-pub(super) fn recognize(metadata: &Tokens, source: &[u8]) -> Option<Layout> {
-    let tokens = &metadata.spans;
-    let at = |index: usize| tokens.get(index).map(|token| token.symbol);
-    let is_word = |index: usize, expected: &[u8]| {
-        tokens.get(index).is_some_and(|token| {
-            token.symbol == b'i' && source[token.start..token.end].eq_ignore_ascii_case(expected)
-        })
-    };
-    let replace = match at(0)? {
-        INSERT => false,
-        REPLACE => true,
-        _ => return None,
-    };
-    let mut i = 1;
-    if matches!(at(i), Some(LOW | DELAYED)) || (!replace && at(i) == Some(HIGH)) {
-        i += 1;
-    }
-    if !replace && at(i) == Some(IGNORE) {
-        i += 1;
-    }
-    if at(i) == Some(INTO) {
-        i += 1;
-    }
-    if !identifier(at(i)) {
-        return None;
-    }
-    i += 1;
-    if at(i) == Some(b'.') {
-        if !identifier(at(i + 1)) {
-            return None;
-        }
-        i += 2;
-    }
-    if is_word(i, b"PARTITION") {
-        if at(i + 1) != Some(b'(') {
-            return None;
-        }
-        i = names(tokens, i + 1, false)?;
-    }
-    if at(i) == Some(b'(') {
-        i = names(tokens, i, true)?;
-    }
-    if at(i) != Some(VALUES) {
-        return None;
-    }
-    i += 1;
-    let start = tokens.get(i)?.start;
-    let whole_row = at(i) == Some(b'?');
-    let row_constructor = is_word(i, b"ROW");
-    if whole_row {
-        if &source[tokens[i].start..tokens[i].end] != b"%s" {
-            return None;
-        }
-        i += 1;
-    } else {
-        loop {
-            if row_constructor {
-                if !is_word(i, b"ROW") {
-                    return None;
-                }
-                i += 1;
-            }
-            if at(i) != Some(b'(') {
-                return None;
-            }
-            i += 1;
-            if at(i) != Some(b')') {
-                loop {
-                    let first = i;
-                    while at(i).is_some() && !matches!(at(i), Some(b',' | b')')) {
-                        if matches!(at(i), Some(b'(' | b';')) {
-                            return None;
-                        }
-                        i += 1;
-                    }
-                    if !value_item(&tokens[first..i], source) {
-                        return None;
-                    }
-                    if at(i) != Some(b',') {
-                        break;
-                    }
-                    i += 1;
-                }
-            }
-            if at(i) != Some(b')') {
-                return None;
-            }
-            i += 1;
-            if at(i) != Some(b',') {
-                break;
-            }
-            i += 1;
-        }
-    }
-    let end = tokens.get(i.checked_sub(1)?)?.end;
-    if at(i) == Some(AS) {
-        if replace || row_constructor || !identifier(at(i + 1)) {
-            return None;
-        }
-        i += 2;
-        if at(i) == Some(b'(') {
-            i = names(tokens, i, false)?;
-        }
-    }
-    if at(i) == Some(ON) {
-        if replace
-            || at(i + 1) != Some(DUPLICATE)
-            || at(i + 2) != Some(KEY)
-            || at(i + 3) != Some(UPDATE)
-        {
-            return None;
-        }
-        i += 4;
-        let end = metadata.first_delimiter.unwrap_or(tokens.len());
-        if !metadata.has_single_statement()
-            || i >= end
-            || metadata.last_marker.is_some_and(|last| last >= i)
-        {
-            return None;
-        }
-        i = end;
-    }
-    if at(i) == Some(b';') {
-        i += 1;
-    }
-    (i == tokens.len()).then_some(Layout {
-        row: start..end,
-        whole_row,
-    })
+#[derive(Clone, Copy)]
+enum Names {
+    Partition,
+    Columns,
+    Aliases,
 }
 
-fn value_item(tokens: &[Token], source: &[u8]) -> bool {
-    let Some(first) = tokens.first() else {
-        return false;
-    };
-    let bytes = &source[first.start..tokens[tokens.len() - 1].end];
-    if tokens.len() == 1 {
-        if first.symbol == b'?' && bytes == b"%s" {
-            return true;
-        }
-        if first.symbol == b'x' && matches!(bytes.first(), Some(b'\'' | b'"')) {
-            return true;
-        }
-        if [b"NULL".as_slice(), b"TRUE", b"FALSE", b"DEFAULT"]
-            .iter()
-            .any(|word| bytes.eq_ignore_ascii_case(word))
-        {
-            return true;
+#[derive(Clone, Copy)]
+enum Phase {
+    Verb,
+    Priority,
+    Ignore,
+    Into,
+    Table,
+    AfterTable,
+    QualifiedTable,
+    Partition,
+    PartitionOpen,
+    Columns,
+    Name(Names),
+    NameEnd(Names),
+    Values,
+    FirstRow,
+    Row,
+    Open,
+    Item(usize),
+    AfterRow,
+    Alias,
+    AliasColumns,
+    Suffix,
+    Duplicate,
+    Key,
+    Update,
+    Assignment,
+    Tail,
+    Done,
+}
+
+/// One-shot recognition of an INSERT or REPLACE layout. The token vector
+/// moves out of the template, while literal checks borrow the original SQL.
+pub struct MergeCursor<'a> {
+    tokens: Vec<Token>,
+    source: &'a [u8],
+    index: usize,
+    phase: Phase,
+    replace: bool,
+    constructor: bool,
+    layout: Layout,
+    literal: Option<Literal<'a>>,
+}
+
+impl<'a> MergeCursor<'a> {
+    pub(super) fn new(metadata: Option<Tokens>, source: &'a [u8]) -> Self {
+        Self {
+            tokens: metadata.map_or_else(Vec::new, |tokens| tokens.spans),
+            source,
+            index: 0,
+            phase: Phase::Verb,
+            replace: false,
+            constructor: false,
+            layout: Layout {
+                row: 0..0,
+                whole_row: false,
+            },
+            literal: None,
         }
     }
+
+    /// Spend one unit per token transition or literal byte. Return None
+    /// while pending, Some(None) on rejection or after consumption.
+    pub fn step(&mut self, work: usize) -> Option<Option<Layout>> {
+        for _ in 0..work {
+            if let Some(literal) = &mut self.literal {
+                if !literal.advance() {
+                    self.phase = Phase::Done;
+                    self.literal = None;
+                    return Some(None);
+                }
+                if literal.bytes.is_empty() {
+                    self.literal = None;
+                }
+            } else if self.index == self.tokens.len() {
+                let accepted = matches!(
+                    self.phase,
+                    Phase::AfterRow | Phase::AliasColumns | Phase::Suffix | Phase::Tail
+                );
+                self.phase = Phase::Done;
+                return Some(accepted.then(|| self.layout.clone()));
+            } else if self.transition().is_none() {
+                self.phase = Phase::Done;
+                return Some(None);
+            }
+        }
+        None
+    }
+
+    // Optional clauses can advance the grammar without consuming the token.
+    // Each such transition still spends one unit of the caller's budget.
+    fn transition(&mut self) -> Option<()> {
+        use Phase as P;
+        let token = &self.tokens[self.index];
+        let symbol = token.symbol;
+        let word = |name: &[u8]| {
+            symbol == b'i' && self.source[token.start..token.end].eq_ignore_ascii_case(name)
+        };
+        let next = self.index + 1;
+        self.phase = match self.phase {
+            P::Verb if matches!(symbol, INSERT | REPLACE) => {
+                self.replace = symbol == REPLACE;
+                P::Priority
+            }
+            P::Priority if matches!(symbol, LOW | DELAYED) || (!self.replace && symbol == HIGH) => {
+                P::Ignore
+            }
+            P::Priority => return self.retry(P::Ignore),
+            P::Ignore if !self.replace && symbol == IGNORE => P::Into,
+            P::Ignore => return self.retry(P::Into),
+            P::Into if symbol == INTO => P::Table,
+            P::Into => return self.retry(P::Table),
+            P::Table if identifier(symbol) => P::AfterTable,
+            P::AfterTable if symbol == b'.' => P::QualifiedTable,
+            P::AfterTable => return self.retry(P::Partition),
+            P::QualifiedTable if identifier(symbol) => P::Partition,
+            P::Partition if word(b"PARTITION") => P::PartitionOpen,
+            P::Partition => return self.retry(P::Columns),
+            P::PartitionOpen if symbol == b'(' => P::Name(Names::Partition),
+            P::Columns if symbol == b'(' => P::Name(Names::Columns),
+            P::Columns => return self.retry(P::Values),
+            P::Name(kind) if identifier(symbol) => P::NameEnd(kind),
+            P::Name(Names::Columns)
+                if symbol == b')' && self.tokens[self.index - 1].symbol == b'(' =>
+            {
+                P::Values
+            }
+            P::NameEnd(kind) if symbol == b',' => P::Name(kind),
+            P::NameEnd(kind) if symbol == b')' => match kind {
+                Names::Partition => P::Columns,
+                Names::Columns => P::Values,
+                Names::Aliases => P::Suffix,
+            },
+            P::Values if symbol == VALUES => P::FirstRow,
+            P::FirstRow => {
+                self.layout.row.start = token.start;
+                self.constructor = word(b"ROW");
+                if symbol == b'?' && &self.source[token.start..token.end] == b"%s" {
+                    self.layout.whole_row = true;
+                    self.layout.row.end = token.end;
+                    P::AfterRow
+                } else {
+                    return self.retry(P::Row);
+                }
+            }
+            P::Row if !self.constructor => return self.retry(P::Open),
+            P::Row if word(b"ROW") => P::Open,
+            P::Open if symbol == b'(' => P::Item(next),
+            P::Item(first) => match symbol {
+                b'(' => return None,
+                b',' | b')' => {
+                    if first != self.index {
+                        self.literal = value_item(&self.tokens[first..self.index], self.source)?;
+                    } else if symbol != b')' || self.tokens[first - 1].symbol != b'(' {
+                        return None;
+                    }
+                    if symbol == b',' {
+                        P::Item(next)
+                    } else {
+                        self.layout.row.end = token.end;
+                        P::AfterRow
+                    }
+                }
+                _ => P::Item(first),
+            },
+            P::AfterRow if symbol == b',' && !self.layout.whole_row => P::Row,
+            P::AfterRow if symbol == AS && !self.replace && !self.constructor => P::Alias,
+            P::AfterRow => return self.retry(P::Suffix),
+            P::Alias if identifier(symbol) => P::AliasColumns,
+            P::AliasColumns if symbol == b'(' => P::Name(Names::Aliases),
+            P::AliasColumns => return self.retry(P::Suffix),
+            P::Suffix if symbol == ON && !self.replace => P::Duplicate,
+            P::Duplicate if symbol == DUPLICATE => P::Key,
+            P::Key if symbol == KEY => P::Update,
+            P::Update if symbol == UPDATE => P::Assignment,
+            P::Assignment | P::Tail if symbol != b'?' => P::Tail,
+            _ => return None,
+        };
+        self.index = next;
+        Some(())
+    }
+
+    fn retry(&mut self, phase: Phase) -> Option<()> {
+        self.phase = phase;
+        Some(())
+    }
+}
+
+/// Fixed-size tests use exact lengths. Only numeric and bit/hex payloads
+/// require a second walk over source bytes, which the cursor resumes.
+fn value_item<'a>(tokens: &[Token], source: &'a [u8]) -> Option<Option<Literal<'a>>> {
+    let first = tokens.first()?;
+    let bytes = &source[first.start..tokens.last()?.end];
+    if tokens.len() == 1
+        && ((first.symbol == b'?' && bytes == b"%s")
+            || (first.symbol == b'x' && matches!(bytes.first(), Some(b'\'' | b'"')))
+            || [b"NULL".as_slice(), b"TRUE", b"FALSE", b"DEFAULT"]
+                .iter()
+                .any(|word| bytes.eq_ignore_ascii_case(word)))
+    {
+        return Some(None);
+    }
     if let [prefix, quoted] = tokens {
-        let prefix_bytes = &source[prefix.start..prefix.end];
         let quote = &source[quoted.start..quoted.end];
         if prefix.end == quoted.start
             && quoted.symbol == b'x'
-            && quote.first() == Some(&b'\'')
-            && quote.last() == Some(&b'\'')
+            && let [b'\'', contents @ .., b'\''] = quote
         {
-            let contents = &quote[1..quote.len() - 1];
-            if prefix_bytes.eq_ignore_ascii_case(b"X") {
-                return contents.len().is_multiple_of(2)
-                    && contents.iter().all(u8::is_ascii_hexdigit);
-            }
-            if prefix_bytes.eq_ignore_ascii_case(b"B") {
-                return contents.iter().all(|byte| matches!(byte, b'0' | b'1'));
-            }
-            if prefix_bytes.eq_ignore_ascii_case(b"N") {
-                return true;
-            }
+            let kind = match &source[prefix.start..prefix.end] {
+                b"X" | b"x" if contents.len().is_multiple_of(2) => Digit::Hex,
+                b"B" | b"b" => Digit::Bit,
+                b"N" | b"n" => return Some(None),
+                _ => return None,
+            };
+            return Some((!contents.is_empty()).then_some(Literal {
+                bytes: contents,
+                kind,
+            }));
         }
     }
-    number(bytes)
+    Some(Some(Literal {
+        bytes,
+        kind: Digit::Start,
+    }))
 }
 
-/// A small literal grammar over the original source span, not an expression
-/// parser. Unsupported forms take ordinary per-row execution unchanged.
-fn number(mut bytes: &[u8]) -> bool {
-    if matches!(bytes.first(), Some(b'+' | b'-')) {
-        bytes = &bytes[1..];
-        while bytes.first().is_some_and(u8::is_ascii_whitespace) {
-            bytes = &bytes[1..];
-        }
-    }
-    if bytes.starts_with(b"0x") || bytes.starts_with(b"0X") {
-        return bytes.len() > 2 && bytes[2..].iter().all(u8::is_ascii_hexdigit);
-    }
-    if bytes.starts_with(b"0b") || bytes.starts_with(b"0B") {
-        return bytes.len() > 2 && bytes[2..].iter().all(|byte| matches!(byte, b'0' | b'1'));
-    }
-    let mut i = 0;
-    while bytes.get(i).is_some_and(u8::is_ascii_digit) {
-        i += 1;
-    }
-    let mut digits = i;
-    if bytes.get(i) == Some(&b'.') {
-        i += 1;
-        let start = i;
-        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
-            i += 1;
-        }
-        digits += i - start;
-    }
-    if digits == 0 {
-        return false;
-    }
-    if matches!(bytes.get(i), Some(b'e' | b'E')) {
-        i += 1;
-        if matches!(bytes.get(i), Some(b'+' | b'-')) {
-            i += 1;
-        }
-        let start = i;
-        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
-            i += 1;
-        }
-        if i == start {
-            return false;
-        }
-    }
-    i == bytes.len()
+struct Literal<'a> {
+    bytes: &'a [u8],
+    kind: Digit,
 }
 
-fn names(tokens: &[Token], start: usize, empty: bool) -> Option<usize> {
-    let at = |index: usize| tokens.get(index).map(|token| token.symbol);
-    let mut i = start + 1;
-    if empty && at(i) == Some(b')') {
-        return Some(i + 1);
+#[derive(Clone, Copy)]
+enum Digit {
+    Start,
+    Signed,
+    Zero,
+    Integer,
+    LeadingDot,
+    Fraction,
+    Exponent,
+    ExponentSign,
+    ExponentDigits,
+    Hex,
+    Bit,
+}
+
+impl Literal<'_> {
+    fn advance(&mut self) -> bool {
+        use Digit as D;
+        let byte = self.bytes[0];
+        self.bytes = &self.bytes[1..];
+        self.kind = match (self.kind, byte) {
+            (D::Start, b'+' | b'-') => D::Signed,
+            (D::Signed, b) if b.is_ascii_whitespace() => D::Signed,
+            (D::Start | D::Signed, b'0') => D::Zero,
+            (D::Start | D::Signed, b'.') => D::LeadingDot,
+            (D::Zero, b'x' | b'X') if !self.bytes.is_empty() => D::Hex,
+            (D::Zero, b'b' | b'B') if !self.bytes.is_empty() => D::Bit,
+            (D::Start | D::Signed | D::Zero | D::Integer, b'0'..=b'9') => D::Integer,
+            (D::Zero | D::Integer, b'.') | (D::LeadingDot | D::Fraction, b'0'..=b'9') => {
+                D::Fraction
+            }
+            (D::Zero | D::Integer | D::Fraction, b'e' | b'E') => D::Exponent,
+            (D::Exponent, b'+' | b'-') => D::ExponentSign,
+            (D::Exponent | D::ExponentSign | D::ExponentDigits, b'0'..=b'9') => D::ExponentDigits,
+            (D::Hex, b) if b.is_ascii_hexdigit() => D::Hex,
+            (D::Bit, b'0' | b'1') => D::Bit,
+            _ => return false,
+        };
+        !self.bytes.is_empty()
+            || matches!(
+                self.kind,
+                D::Zero | D::Integer | D::Fraction | D::ExponentDigits | D::Hex | D::Bit
+            )
     }
-    if !identifier(at(i)) {
-        return None;
-    }
-    i += 1;
-    while at(i) == Some(b',') {
-        if !identifier(at(i + 1)) {
-            return None;
-        }
-        i += 2;
-    }
-    (at(i) == Some(b')')).then_some(i + 1)
 }
 
 /// Reusable, native complete-row request builder. An overflowing but legal
@@ -959,7 +996,7 @@ mod tests {
     }
 
     #[test]
-    fn long_merge_suffix_is_certified_during_lexing_and_written_in_steps() {
+    fn long_merge_suffix_is_recognized_and_written_in_steps() {
         let prefix = format!("INSERT /* {} */ t VALUES ", "x".repeat(WORK_BYTES * 2));
         let suffix = format!(
             " ON DUPLICATE KEY UPDATE a=1{}",
@@ -1009,48 +1046,6 @@ mod tests {
                 .prepare_merge()
                 .is_none()
         );
-    }
-
-    fn regex() -> &'static regex::bytes::Regex {
-        static REGEX: std::sync::OnceLock<regex::bytes::Regex> = std::sync::OnceLock::new();
-        REGEX.get_or_init(|| regex::bytes::RegexBuilder::new(
-            r"\A(?:\x80[\x82-\x84]?\x85?|\x81[\x82\x84]?)\x86?[i\x80-\x8c](?:\.[i\x80-\x8c])?(?:\((?:[i\x80-\x8c](?:,[i\x80-\x8c])*)?\))?\x87(?P<row>\((?:\?(?:,\?)*)?\))(?:\x88[i\x80-\x8c](?:\([i\x80-\x8c](?:,[i\x80-\x8c])*\))?)?(?:\x89\x8a\x8b\x8c[^;?]+)?;?\z"
-        ).unicode(false).build().unwrap())
-    }
-    fn recognize_regex(tokens: &[Token]) -> Option<Layout> {
-        let symbols: Vec<u8> = tokens.iter().map(|token| token.symbol).collect();
-        let matched = regex().captures(&symbols)?.name("row")?;
-        Some(Layout {
-            row: tokens[matched.start()].start..tokens[matched.end() - 1].end,
-            whole_row: false,
-        })
-    }
-
-    const PROBE_SQL: &[&str] = &[
-        "INSERT INTO t VALUES (%s,%s)",
-        "REPLACE LOW_PRIORITY INTO `db`.`t` (`a`,`b`) VALUE (%s, %s);",
-        "INSERT HIGH_PRIORITY IGNORE t(a,b) VALUES (%s /* value */, %s) AS new(x,y) ON DUPLICATE KEY UPDATE a=new.x,b=IF(b='VALUES(%s)',10%%3,b); # tail",
-        "INSERT INTO t () VALUES ()",
-        "SELECT %s, '%s', 10%%3 /* fixed */",
-        "INSERT INTO t VALUES (%s) ON DUPLICATE KEY UPDATE a=%s",
-    ];
-
-    #[test]
-    fn scanner_and_precompiled_regex_recognize_the_same_lexical_inputs() {
-        for sql in PROBE_SQL.iter().copied().chain([
-            "INSERT INTO t VALUES (ABS(%s))",
-            "INSERT INTO t VALUES (%s) AS new()",
-            "INSERT INTO t VALUES (%s); SELECT 1",
-            "INSERT INTO t VALUES (# %s\n%s)",
-        ]) {
-            let template = prepared(sql);
-            let tokens = template.merge_tokens.unwrap();
-            assert_eq!(
-                recognize(&tokens, &template.source),
-                recognize_regex(&tokens.spans),
-                "{sql}"
-            );
-        }
     }
 
     #[test]
@@ -1106,131 +1101,134 @@ mod tests {
         );
     }
 
-    // This bounded development comparison is not a public performance gate.
-    // Both alternatives include exactly the same lexical preparation and SQL
-    // ownership, and regex initialization is outside every timed call.
     #[test]
-    #[cfg(unix)]
-    #[ignore = "bounded release-only implementation-choice measurement"]
-    fn compare_recognition_paths() {
-        use std::{
-            hint::black_box,
-            time::{Duration, Instant},
-        };
-        fn call(sql: &str, regular: bool, assembled: bool) {
-            let mut template = prepared(black_box(sql));
-            let tokens = template.merge_tokens.take().unwrap();
-            let layout = if regular {
-                recognize_regex(&tokens.spans)
-            } else {
-                recognize(&tokens, &template.source)
-            };
-            if assembled {
-                if let Some(layout) = layout {
-                    let mut blocks = Blocks::new(&template, &layout, 67108864, 67108864).unwrap();
-                    let row = if template.slots() == 0 {
-                        b"()".as_slice()
-                    } else {
-                        b"(7,'Ada')".as_slice()
-                    };
-                    for _ in 0..100 {
-                        assert!(blocks.push(black_box(row)).unwrap());
+    fn excluded_statements_and_load_tails_retain_no_merge_storage() {
+        for count in [8, 150_000] {
+            let list = "1,".repeat(count);
+            for head in [
+                "UPDATE t SET a=%s WHERE id IN (",
+                "SELECT ",
+                "INSERT t VALUES (%s); SELECT ",
+                "INSERT t VALUES (%s) /*+ hint */ ON DUPLICATE KEY UPDATE a=",
+            ] {
+                let template = prepared(&format!("{head}{list}%s"));
+                assert!(template.merge_tokens.is_none());
+                assert_eq!(template.slots(), head.matches("%s").count() + 1);
+            }
+            for (tail, single) in [
+                ("", true),
+                ("; /* ; */ -- ;\n", true),
+                ("; SELECT 2", false),
+                ("; 'other'", false),
+                (";;", false),
+                (" /*+ hint */", false),
+            ] {
+                let sql = format!(
+                    "LOAD DATA CONCURRENT LOCAL INFILE 'a;b' INTO TABLE t SET a=({list}1){tail}"
+                );
+                let mut batch = prepared(&sql);
+                assert!(batch.merge_tokens.is_none());
+                assert_eq!(batch.is_single_local_infile(), single);
+                assert_eq!(batch.prepare_merge(), None);
+                assert!(!batch.is_single_local_infile());
+                let codec = Codec::new(resolve(None, None).unwrap().charset);
+                let mut compiler = Compiler::for_local_query(
+                    format!("\x03{sql}").into_bytes(),
+                    codec,
+                    false,
+                    false,
+                );
+                loop {
+                    if let Some(local) = compiler.advance().unwrap() {
+                        assert!(local.merge_tokens.is_none());
+                        assert_eq!(local.is_single_local_infile(), single);
+                        break;
                     }
-                    black_box(blocks.take().unwrap());
                 }
-            } else {
-                black_box(layout);
             }
         }
-        fn thread_ns() -> u64 {
-            let mut time = libc::timespec {
-                tv_sec: 0,
-                tv_nsec: 0,
-            };
-            assert_eq!(
-                // SAFETY: the destination is a valid writable timespec and
-                // the OS counter belongs to this synchronous test thread.
-                unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) },
-                0
-            );
-            u64::try_from(time.tv_sec).unwrap() * 1_000_000_000
-                + u64::try_from(time.tv_nsec).unwrap()
-        }
-        fn elapsed(sql: &str, regular: bool, assembled: bool, n: usize) -> (u64, u64) {
-            let cpu = thread_ns();
-            let start = Instant::now();
-            for _ in 0..n {
-                call(sql, regular, assembled);
+    }
+
+    fn check_steps(sql: &str, row: Option<&str>, minimum: usize) {
+        let expected = row.map(|row| {
+            let start = sql.find(row).unwrap();
+            Layout {
+                row: start..start + row.len(),
+                whole_row: false,
             }
-            let wall = start.elapsed().as_nanos() as u64;
-            (wall, thread_ns() - cpu)
+        });
+        assert_eq!(prepared(sql).prepare_merge(), expected);
+        let mut template = prepared(sql);
+        let mut cursor = template.merge_cursor();
+        assert_eq!(cursor.step(0), None);
+        let mut yields = 0;
+        loop {
+            let before = cursor.index;
+            let pending = cursor.literal.as_ref().map(|literal| literal.bytes.len());
+            let result = cursor.step(17);
+            let consumed = cursor.index - before;
+            assert!(consumed <= 17);
+            if let Some(bytes) = pending
+                && bytes > 17
+            {
+                assert_eq!(consumed, 0);
+                assert_eq!(cursor.literal.as_ref().unwrap().bytes.len(), bytes - 17);
+            }
+            if let Some(layout) = result {
+                assert_eq!(layout, expected);
+                break;
+            }
+            yields += 1;
+            assert!(yields <= sql.len());
         }
-        regex();
-        let mut read_margin = 0_u64;
-        for _ in 0..256 {
-            let (wall, cpu) = elapsed(PROBE_SQL[0], false, false, 0);
-            read_margin = read_margin.max(wall.abs_diff(cpu));
+        assert!(yields >= minimum / 17);
+        assert_eq!(cursor.step(1), Some(None));
+        assert_eq!(template.prepare_merge(), None);
+    }
+
+    #[test]
+    fn merge_cursor_charges_each_literal_byte_including_late_failures() {
+        let length = WORK_BYTES * 2;
+        let digits = "1".repeat(length);
+        for literal in [
+            format!("X'{digits}'"),
+            format!("B'{digits}'"),
+            format!("- {digits}.5e-3"),
+        ] {
+            let row = format!("(%s,{literal})");
+            check_steps(&format!("INSERT t VALUES {row}"), Some(&row), length);
         }
-        // Empirical interface allowance, not an absolute bound on interference.
-        let read_margin = read_margin.saturating_mul(2).saturating_add(1000);
-        println!(
-            "{{\"phase\":\"clock_probe\",\"empirical_read_margin_ns\":{read_margin},\"off_cpu_limit\":0.1,\"target_ns\":2000000,\"group_limit_ns\":250000000,\"pairs_per_scale\":6}}"
+        check_steps(&format!("INSERT t VALUES (B'{digits}2')"), None, length);
+        check_steps(&format!("INSERT t VALUES ({digits}e+)"), None, length);
+    }
+
+    #[test]
+    fn merge_cursor_charges_names_rows_and_suffix_and_consumes_on_drop() {
+        let count = 2048;
+        let names = "a,".repeat(count);
+        let rows = format!("{}(%s)", "(%s),".repeat(count));
+        let tail = "a=1,".repeat(count);
+        for sql in [
+            format!("INSERT t PARTITION ({names}p) VALUES (%s)"),
+            format!("INSERT t ({names}b) VALUES (%s)"),
+            format!("INSERT t VALUES (%s) AS n({names}b)"),
+            format!("INSERT t VALUES (%s) ON DUPLICATE KEY UPDATE {tail}a=2"),
+        ] {
+            check_steps(&sql, Some("(%s)"), count * 2);
+        }
+        check_steps(&format!("INSERT t VALUES {rows}"), Some(&rows), count * 3);
+        check_steps(
+            &format!("INSERT t VALUES {rows} AS n({names})"),
+            None,
+            count * 5,
         );
-        let until = Instant::now() + Duration::from_secs(30);
-        for (scene, sql) in PROBE_SQL.iter().enumerate() {
-            for assembled in [false, true] {
-                for _ in 0..32 {
-                    call(sql, false, assembled);
-                    call(sql, true, assembled);
-                }
-                let mut n = 16;
-                while elapsed(sql, false, assembled, n).0 < 2_000_000 && n < 1_048_576 {
-                    n *= 2;
-                }
-                for scale in [1, 2] {
-                    let mut group = 0;
-                    while group < 6 {
-                        assert!(
-                            Instant::now() < until,
-                            "comparison exhausted its 30-second bound"
-                        );
-                        let order = if group % 2 == 0 {
-                            [false, true]
-                        } else {
-                            [true, false]
-                        };
-                        let mut samples = [(0_u64, 0_u64); 2];
-                        let started = Instant::now();
-                        for regular in order {
-                            samples[usize::from(regular)] =
-                                elapsed(sql, regular, assembled, n * scale);
-                        }
-                        let valid = started.elapsed() <= Duration::from_millis(250)
-                            && samples.iter().all(|(wall, cpu)| {
-                                *wall >= 1_000_000
-                                    && cpu.saturating_sub(*wall) <= read_margin
-                                    && (*wall as f64 - *cpu as f64 + read_margin as f64)
-                                        / *wall as f64
-                                        <= 0.1
-                            });
-                        let values = samples.map(|(wall, _)| wall as f64 / (n * scale) as f64);
-                        println!(
-                            "{{\"scene\":{scene},\"assembled100\":{assembled},\"scale\":{scale},\"group\":{group},\"n\":{},\"valid\":{valid},\"scanner_wall\":{},\"scanner_cpu\":{},\"regex_wall\":{},\"regex_cpu\":{},\"scanner_ns\":{},\"regex_ns\":{},\"ratio\":{}}}",
-                            n * scale,
-                            samples[0].0,
-                            samples[0].1,
-                            samples[1].0,
-                            samples[1].1,
-                            values[0],
-                            values[1],
-                            values[1] / values[0]
-                        );
-                        if valid {
-                            group += 1;
-                        }
-                    }
-                }
-            }
-        }
+        check_steps(
+            &format!("INSERT t VALUES (%s) ON DUPLICATE KEY UPDATE {tail}a=%s"),
+            None,
+            count * 3,
+        );
+        let mut template = prepared("INSERT t VALUES %s");
+        assert_eq!(template.merge_cursor().step(1), None);
+        assert_eq!(template.prepare_merge(), None);
     }
 }

@@ -1545,7 +1545,6 @@ dependencies = [
  "num-bigint 0.4.8",
  "pem-rfc7468",
  "pkcs8",
- "regex",
  "rustls",
  "rustls-native-certs",
  "rustls-pki-types",

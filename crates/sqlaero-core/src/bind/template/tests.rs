@@ -240,7 +240,11 @@ fn hint_offsets_are_encoded_bytes_until_unicode_diagnostics_are_requested() {
     let offset = source.find("SET_VAR").unwrap();
     assert_eq!(template.utc_override(0), Some(offset));
     assert_eq!(
-        template.utc_override_character(0, codec()).unwrap(),
+        template
+            .utc_override_cursor(0, codec())
+            .unwrap()
+            .advance()
+            .unwrap(),
         Some(source[..offset].chars().count())
     );
 }
@@ -264,7 +268,6 @@ fn long_gbk_utc_override_cursor_yields_before_returning_the_character_offset() {
     assert_eq!(cursor.advance().unwrap(), None);
     let expected = Some(prefix.chars().count());
     assert_eq!(cursor.advance().unwrap(), expected);
-    assert_eq!(template.utc_override_character(0, codec).unwrap(), expected);
 }
 
 #[test]
@@ -555,7 +558,7 @@ fn splice_exponent_check_distinguishes_numeric_words_and_identifiers() {
         let result = finish(&mut job);
         if crosses {
             assert!(
-                matches!(result, Err(TemplateError::Fragment { offset: actual, .. }) if actual == offset)
+                matches!(result, Err(TemplateError::Fragment { offset: actual, .. }) if actual == offset - 1)
             );
         } else {
             assert_eq!(result.unwrap().into_source(), sql);
@@ -615,7 +618,7 @@ fn long_gbk_fragment_splice_diagnostics_yield_in_scan_and_finish() {
             TemplateError::Fragment {
                 offset,
                 reason: "SQL token crosses a dynamic fragment boundary",
-            } if offset == prefix.chars().count()
+            } if offset == prefix[1..].chars().count()
         ));
     }
 }
@@ -652,8 +655,8 @@ fn long_gbk_context_splice_diagnostics_share_the_budget_across_both_offsets() {
         assert!(matches!(
             error,
             TemplateError::ContextChange { offset, change_offset, setting: "sql_mode" }
-                if offset == prefix.chars().count()
-                    && change_offset == prefix[..change].chars().count()
+                if offset == prefix[1..].chars().count()
+                    && change_offset == prefix[1..change].chars().count()
         ));
     }
 }
@@ -743,7 +746,7 @@ fn non_utf8_lexical_offsets_count_original_characters() {
         .unwrap();
     assert!(encoded.len() > prefix.chars().count() + WORK_BYTES / 2);
     let encoded_prefix = encoded.len() - b"%(name)s".len();
-    let mut cursor = position::PositionCursor::new(encoded_prefix);
+    let mut cursor = position::PositionCursor::new(0, encoded_prefix);
     let mut counted_bytes = 0;
     let mut yields = 0;
     loop {
@@ -800,7 +803,7 @@ fn non_utf8_lexical_offsets_count_original_characters() {
         &context(codec),
     )
     .unwrap();
-    for (job, invalid_byte) in [(&mut ordinary, 8), (&mut spliced, 9)] {
+    for (job, invalid_byte) in [(&mut ordinary, 8), (&mut spliced, 8)] {
         let (_, error) = compiler_error(job);
         let TemplateError::Wire(WireError::Decode(error)) = error else {
             panic!("expected a codec diagnostic");
@@ -851,4 +854,21 @@ fn short_text_uses_one_fixed_piece_and_keeps_existing_output_storage() {
     assert_eq!(cursor.advance(&mut output, 9).unwrap(), TextStep::Done);
     assert_eq!(output, b"\x03SELECT 1");
     assert_eq!(output.as_ptr(), output_pointer);
+}
+
+#[test]
+fn splice_rejects_command_byte_boundaries() {
+    for fragment in [true, false] {
+        assert!(matches!(
+            Compiler::for_spliced_query(
+                b"\x03SELECT 1".to_vec(),
+                vec![SpliceBoundary {
+                    offset: 0,
+                    fragment
+                }],
+                &context(codec()),
+            ),
+            Err(WireError::Malformed("invalid SQL splice boundaries"))
+        ));
+    }
 }

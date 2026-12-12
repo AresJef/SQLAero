@@ -3,14 +3,16 @@ use std::io;
 
 /// Count a diagnostic prefix on demand without allocating or splitting characters.
 pub(super) struct PositionCursor {
+    start: usize,
     byte: usize,
     offset: usize,
     characters: usize,
 }
 
 impl PositionCursor {
-    pub(super) fn new(byte: usize) -> Self {
+    pub(super) fn new(start: usize, byte: usize) -> Self {
         Self {
+            start,
             byte,
             offset: 0,
             characters: 0,
@@ -24,7 +26,7 @@ impl PositionCursor {
         budget: &mut usize,
     ) -> Result<Option<usize>, WireError> {
         let prefix = source
-            .get(..self.byte)
+            .get(self.start..self.byte)
             .ok_or(WireError::Malformed("SQL position lies outside the source"))?;
         let start = self.offset;
         let boundary = start.saturating_add(*budget).min(prefix.len());
@@ -60,7 +62,7 @@ impl<'template> HintPositionCursor<'template> {
         Self {
             source,
             codec,
-            position: PositionCursor::new(byte),
+            position: PositionCursor::new(0, byte),
         }
     }
 
