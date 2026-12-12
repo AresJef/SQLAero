@@ -156,3 +156,35 @@ Py_ssize_t sqlaero_unicode_window(
     *data = PyUnicode_AsUTF8AndSize(source, &length);
     return *data != NULL ? length : -2;
 }
+
+/* Compare against the interpreter's actual sys dictionary, even if the
+ * public sys module entry is a substitute. Both arguments are owned by
+ * the attached caller. Return -1 with the original exception on failure. */
+int sqlaero_sys_attr_is(PyObject *name, PyObject *expected)
+{
+#if defined(Py_GIL_DISABLED) && PY_VERSION_HEX < 0x030F0000
+    /* The compatibility getter promotes a borrowed PySys_GetObject result.
+     * On free-threaded 3.14 a concurrent replacement can invalidate it before
+     * promotion. Compare addresses only, without touching the borrowed object. */
+    const char *key = PyUnicode_AsUTF8(name);
+    if (key == NULL) {
+        return -1;
+    }
+    PyObject *borrowed = PySys_GetObject(key);
+    if (borrowed == NULL && PyErr_Occurred()) {
+        return -1;
+    }
+    return borrowed == expected;
+#else
+    PyObject *value = NULL;
+    int res = PySys_GetOptionalAttr(name, &value);
+    if (res <= 0) {
+        return res;
+    }
+    /* Both the native getter and the GIL compatibility path transfer
+     * exactly one strong reference on success, including a mismatch. */
+    int matches = value == expected;
+    Py_DECREF(value);
+    return matches;
+#endif
+}

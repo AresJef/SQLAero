@@ -166,10 +166,24 @@ struct NativeText {
     bytes: Buffer<u8>,
     _owner: Option<Reservation>,
 }
-struct OwnedNames {
-    name: Option<Arc<NativeText>>,
-    database: Option<Arc<NativeText>>,
-    table: Option<Arc<NativeText>>,
+enum KeyLabel<'a> {
+    Borrowed(&'a [u8]),
+    Decoded(Arc<NativeText>),
+}
+
+impl KeyLabel<'_> {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(raw) => raw,
+            Self::Decoded(text) => text.bytes.as_slice(),
+        }
+    }
+}
+
+struct KeyLabels<'a> {
+    name: KeyLabel<'a>,
+    database: KeyLabel<'a>,
+    table: KeyLabel<'a>,
 }
 
 /// One execution-time metadata owner. It cannot retain a Cursor, Connection,
@@ -322,6 +336,30 @@ impl Snapshot {
     fn prepared_keys(&self, py: Python<'_>) -> PyResult<&Keys> {
         once_try_init(&self.keys, || self.build_keys(py))
     }
+    fn key_label(&self, py: Python<'_>, index: usize, label: Label) -> PyResult<KeyLabel<'_>> {
+        let raw = self
+            .raw
+            .as_ref()
+            .and_then(|columns| columns.label(index, label))
+            .ok_or_else(|| internal(py, "column label ownership is unavailable"))?;
+        // The immutable snapshot owns raw bytes through Keys::new. Borrow only
+        // when decoding cannot change them or report a codec error.
+        if raw.is_empty()
+            || match self.codec {
+                OutputCodec::Utf8(_) => std::str::from_utf8(raw).is_ok(),
+                OutputCodec::Ascii(_) | OutputCodec::ByteValues(_) | OutputCodec::Utf8mb3 => {
+                    raw.is_ascii()
+                }
+                _ => false,
+            }
+        {
+            return Ok(KeyLabel::Borrowed(raw));
+        }
+        self.label(py, index, label)?
+            .map(KeyLabel::Decoded)
+            .ok_or_else(|| internal(py, "nonempty column label is unavailable"))
+    }
+
     fn build_keys(&self, py: Python<'_>) -> PyResult<Keys> {
         // Prepare outside the publication boundary: label conversion and
         // signal handlers may execute Python. Every native candidate remains
@@ -332,10 +370,10 @@ impl Snapshot {
             .map_err(|error| output::memory(py, error))?;
         for index in 0..self.len() {
             owned
-                .push(OwnedNames {
-                    name: self.label(py, index, Label::Name)?,
-                    database: self.label(py, index, Label::Database)?,
-                    table: self.label(py, index, Label::Table)?,
+                .push(KeyLabels {
+                    name: self.key_label(py, index, Label::Name)?,
+                    database: self.key_label(py, index, Label::Database)?,
+                    table: self.key_label(py, index, Label::Table)?,
                 })
                 .map_err(|error| output::memory(py, error))?;
             if index % 256 == 0 {
@@ -349,18 +387,23 @@ impl Snapshot {
         for item in owned.iter() {
             names
                 .push(Name {
-                    label: text_bytes(&item.name),
-                    database: text_bytes(&item.database),
-                    table: text_bytes(&item.table),
+                    label: item.name.bytes(),
+                    database: item.database.bytes(),
+                    table: item.table.bytes(),
                 })
                 .map_err(|error| output::memory(py, error))?;
         }
         let scope = self.scope.as_ref();
-        py.detach(|| Keys::new(&names, scope))
+        let keys = py
+            .detach(|| Keys::new(&names, scope))
             .map_err(|error| match error {
                 KeyError::Memory(error) => output::memory(py, error),
                 KeyError::Invariant(message) => internal(py, message),
-            })
+            })?;
+        // Signals may arrive during detached duplicate-key resolution.
+        // Handle them before publishing, while re-entry can still win.
+        py.check_signals()?;
+        Ok(keys)
     }
     fn cached<'py>(
         &self,

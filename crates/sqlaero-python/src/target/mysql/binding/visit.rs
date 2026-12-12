@@ -300,6 +300,7 @@ impl<'a> Visit<'a> {
 
     /// Keep ordinary traversal unit-returning while shape consumers receive
     /// the role from the same visitor. The projection is static native code.
+    #[inline(always)]
     fn value_with<T>(
         &mut self,
         value: &Bound<'_, PyAny>,
@@ -329,6 +330,18 @@ impl<'a> Visit<'a> {
             }
             Ok(false) => (),
         }
+        self.extended_value(value, output, child, operand, project)
+    }
+
+    fn extended_value<T>(
+        &mut self,
+        value: &Bound<'_, PyAny>,
+        output: &mut Vec<u8>,
+        child: Option<usize>,
+        operand: Option<Role>,
+        project: impl FnOnce(FragmentRole) -> T,
+    ) -> PyResult<T> {
+        let py = value.py();
         let mut sequence = if let Some(sequence) = Sequence::plain(value)? {
             sequence
         } else {

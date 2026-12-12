@@ -773,15 +773,24 @@ def test_provider_readers_follow_published_changes_across_threads() -> None:
     """)
 
 
-@pytest.mark.parametrize("exhaust", ["full", "available"])
+@pytest.mark.parametrize("exhaust", ["full", "available", "all_providers"])
 def test_provider_watcher_is_optional_and_released(exhaust: str) -> None:
     pytest.importorskip("numpy")
+    if exhaust == "all_providers":
+        for provider in ("pandas", "pyarrow", "polars"):
+            pytest.importorskip(provider)
     check_provider_script("""
         import ctypes
         import gc
         import sys
         from types import ModuleType
         import numpy as np
+
+        if sys.argv[1] == "all_providers":
+            import pandas as pd
+            import pyarrow as pa
+            import polars as pl
+            values = (pd.Series([7]), pa.array([7]), pl.Series([7]))
 
         # Reserve slots without watching any dictionary. The placeholder
         # callback is never invoked, even if another library watches a dict.
@@ -814,13 +823,18 @@ def test_provider_watcher_is_optional_and_released(exhaust: str) -> None:
         assert json_dumps(7) == b"7"
         held = reserve_all()
         assert len(held) == len(free)
-        if sys.argv[1] == "available":
+        if sys.argv[1] != "full":
             release(held)
             held = []
         try:
             assert json_dumps(np.int8(7)) == b"7"
+            expected = 2  # NumPy exports and the internal import dictionary.
+            if sys.argv[1] == "all_providers":
+                for value in values:
+                    assert json_dumps(value) == b"[7]"
+                expected = 5
             slots = reserve_all()
-            used = int(not held and bool(free) and sys.version_info >= (3, 13))
+            used = min(expected, len(free)) if not held and sys.version_info >= (3, 13) else 0
             assert len(slots) == len(free) - len(held) - used
             release(slots)
             sys.modules["unrelated_probe"] = ModuleType("unrelated_probe")
@@ -1264,7 +1278,7 @@ def test_known_pandas_scalars_require_ready_providers() -> None:
     """)
 
 
-@pytest.mark.parametrize("phase", ["publish", "warm", "dirty", "exhausted", "dependency"])
+@pytest.mark.parametrize("phase", ["publish", "warm", "armed", "dirty", "exhausted", "dependency"])
 def test_provider_rechecks_live_imports_after_readiness(phase: str) -> None:
     pytest.importorskip("numpy")
     if phase == "dependency":
@@ -1315,6 +1329,10 @@ def test_provider_rechecks_live_imports_after_readiness(phase: str) -> None:
 
         spec = owner.__spec__ = Spec()
         if phase != "publish":
+            assert json_dumps(value) == expected
+        if phase in ("armed", "dependency"):
+            # Exercise the fully validated import and export revisions.
+            assert json_dumps(value) == expected
             assert json_dumps(value) == expected
         for change in ("none", "delete", "replace", "table"):
             if phase == "dirty":
