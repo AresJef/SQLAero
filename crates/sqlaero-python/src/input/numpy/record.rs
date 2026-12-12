@@ -118,6 +118,16 @@ impl<'py> Node<'py> {
     }
 }
 
+pub(super) fn field_names<'py>(
+    dtype: &Bound<'py, PyAny>,
+    budget: &dyn Checkpoint,
+) -> PyResult<Option<Bound<'py, PyTuple>>> {
+    let names = crate::control::callback(dtype.py(), Some(budget), || {
+        errors::attribute(dtype, c"names")
+    })?;
+    Ok(names.cast_into::<PyTuple>().ok())
+}
+
 impl<'py> Record<'py> {
     fn prepare(
         value: &Bound<'py, PyAny>,
@@ -136,9 +146,8 @@ impl<'py> Record<'py> {
             &api.dtype
         };
         let dtype = dtype_get.get(value)?;
-        let fields = match errors::attribute(&dtype, c"names")?.cast_into::<PyTuple>() {
-            Ok(fields) => fields,
-            Err(_) => return Ok(None),
+        let Some(fields) = field_names(&dtype, budget)? else {
+            return Ok(None);
         };
         let view = crate::control::callback(py, Some(budget), || {
             if is_void {

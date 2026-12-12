@@ -92,6 +92,14 @@ struct NativeArray {
     family: Family,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SourceKind {
+    Array,
+    Frame,
+    Series,
+    Index,
+}
+
 impl SourceTypes {
     pub(super) fn new(
         module: &Bound<'_, PyModule>,
@@ -206,6 +214,30 @@ impl SourceTypes {
         receiver_view(value, base, self.object_new.bind(value.py()), budget)
     }
 
+    fn source_kind(&self, value: &Bound<'_, PyAny>) -> Option<SourceKind> {
+        let py = value.py();
+        let typ = value.get_type();
+        if self
+            .arrays
+            .iter()
+            .any(|array| actual_type_is_subtype(&typ, array.bind(py)))
+        {
+            Some(SourceKind::Array)
+        } else if actual_type_is_subtype(&typ, self.frame.bind(py)) {
+            Some(SourceKind::Frame)
+        } else if actual_type_is_subtype(&typ, self.series.bind(py)) {
+            Some(SourceKind::Series)
+        } else if actual_type_is_subtype(&typ, self.index.bind(py)) {
+            Some(SourceKind::Index)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn recognizes(&self, value: &Bound<'_, PyAny>) -> bool {
+        self.source_kind(value).is_some()
+    }
+
     pub(super) fn prepare<'py>(
         &self,
         value: &Bound<'py, PyAny>,
@@ -214,22 +246,14 @@ impl SourceTypes {
         catalog: &Py<Self>,
     ) -> PyResult<Option<Box<dyn PreparedSource<'py> + 'py>>> {
         let py = value.py();
-        let typ = value.get_type();
-        let is_frame = actual_type_is_subtype(&typ, self.frame.bind(py));
-        let is_series = actual_type_is_subtype(&typ, self.series.bind(py));
-        let is_index = actual_type_is_subtype(&typ, self.index.bind(py));
-        let is_array = self
-            .arrays
-            .iter()
-            .any(|array| actual_type_is_subtype(&typ, array.bind(py)));
-        drop(typ);
-        if !is_frame && !is_series && !is_index && !is_array {
+        let Some(kind) = self.source_kind(value) else {
             return Ok(None);
-        }
+        };
+        let is_frame = kind == SourceKind::Frame;
         let original = value.clone();
         crate::control::check(py, budget)?;
         let api = numpy.array_api(py);
-        if is_array {
+        if kind == SourceKind::Array {
             let column = self.column(value, &api, budget, catalog)?;
             let length = column.length()?;
             let mut columns = Vec::new();
@@ -252,7 +276,7 @@ impl SourceTypes {
         }
         let base = if is_frame {
             self.frame.bind(py)
-        } else if is_series {
+        } else if kind == SourceKind::Series {
             self.series.bind(py)
         } else if actual_instance(value, self.multi.bind(py)) {
             self.multi.bind(py)

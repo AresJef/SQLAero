@@ -151,7 +151,7 @@ impl<S: Utf8Sink> Serialize<'_, S> {
             self.budget,
             crate::input::transparent::UnwrapPolicy {
                 stop_at_sequence: true,
-                array_precedes_enum: true,
+                provider_source_precedes_enum: true,
                 unwrap_numpy_object: false,
             },
         )? {

@@ -87,7 +87,7 @@ pub(crate) fn contains(
 #[derive(Clone, Copy)]
 pub(crate) struct UnwrapPolicy {
     pub(crate) stop_at_sequence: bool,
-    pub(crate) array_precedes_enum: bool,
+    pub(crate) provider_source_precedes_enum: bool,
     pub(crate) unwrap_numpy_object: bool,
 }
 
@@ -143,17 +143,19 @@ pub(super) fn read<'py>(
             break;
         }
         crate::control::check(py, budget)?;
-        if numpy.is_none() && (policy.array_precedes_enum || policy.unwrap_numpy_object) {
+        if numpy.is_none() && (policy.provider_source_precedes_enum || policy.unwrap_numpy_object) {
             numpy = Some(types.numpy_types(py, Some(budget))?);
         }
         let arrays = numpy.as_ref().and_then(Option::as_deref);
-        let array_first = policy.array_precedes_enum
-            && arrays
-                .map(|api| api.recognizes_array(value, Some(budget)))
-                .transpose()?
-                .unwrap_or(false);
-        enum_payload = !array_first && types.enum_type(value, Some(budget))?.is_some();
+        enum_payload = types.enum_type(value, Some(budget))?.is_some();
         let next = if enum_payload {
+            // Non-member Object layers still drain iteratively. Only a real
+            // member could lose its provider storage by following _value_.
+            if policy.provider_source_precedes_enum
+                && super::source::recognizes(value, types, arrays, budget)?
+            {
+                break;
+            }
             if super::scalar_source::provider_or_subclass_precedes_enum(types, value, budget)? {
                 break;
             }

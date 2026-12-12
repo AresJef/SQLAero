@@ -546,6 +546,11 @@ impl ArrowTypes {
             .is_some_and(|canonical| dtype.is(&canonical)))
     }
 
+    pub(super) fn recognizes_source(&self, value: &Bound<'_, PyAny>) -> PyResult<bool> {
+        let dtype = value.get_type();
+        Ok(self.canonical_vector(&dtype)? || self.canonical_table(&dtype)?)
+    }
+
     fn canonical_vector(&self, dtype: &Bound<'_, PyType>) -> PyResult<bool> {
         let py = dtype.py();
         if dtype.is(self.chunked.class.bind(py)) {

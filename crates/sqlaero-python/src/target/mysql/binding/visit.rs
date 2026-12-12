@@ -681,7 +681,7 @@ impl<'a> Visit<'a> {
                 self.budget,
                 crate::input::transparent::UnwrapPolicy {
                     stop_at_sequence: true,
-                    array_precedes_enum: false,
+                    provider_source_precedes_enum: false,
                     unwrap_numpy_object: false,
                 },
             )? {
@@ -984,7 +984,7 @@ impl CellWriter for Visit<'_> {
                 self.budget,
                 crate::input::transparent::UnwrapPolicy {
                     stop_at_sequence: false,
-                    array_precedes_enum: false,
+                    provider_source_precedes_enum: false,
                     unwrap_numpy_object: false,
                 },
             )? {
@@ -1048,7 +1048,7 @@ impl CellWriter for Visit<'_> {
             self.budget,
             crate::input::transparent::UnwrapPolicy {
                 stop_at_sequence: sequences_first,
-                array_precedes_enum: false,
+                provider_source_precedes_enum: false,
                 unwrap_numpy_object: true,
             },
             |py, is_enum| {

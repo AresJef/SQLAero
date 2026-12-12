@@ -1030,3 +1030,198 @@ def test_namedtuple_and_struct_time_emit_names_in_field_order() -> None:
         b'{"tm_year":2024,"tm_mon":2,"tm_mday":29,"tm_hour":1,"tm_min":2,'
         b'"tm_sec":3,"tm_wday":3,"tm_yday":60,"tm_isdst":0,"tm_zone":"UTC","tm_gmtoff":0}'
     )
+
+
+def _check_provider_member(member: object, document: bytes, mysql: bytes | None = None) -> None:
+    from enum import Enum
+
+    np = pytest.importorskip("numpy")
+
+    class Outer(Enum):
+        X = member
+
+    class Double(Enum):
+        X = Outer.X
+
+    def box(value: object) -> Any:
+        array = np.empty((), dtype=object)
+        array[()] = value
+        return array
+
+    vector = np.empty(2, dtype=object)
+    vector[0], vector[1] = member, Outer.X
+    for value in (member, Outer.X, Double.X, box(member), box(Outer.X), vector):
+        expected = b"[" + document + b"," + document + b"]" if value is vector else document
+        assert json_dumps(value) == expected
+        quoted = expected.replace(b'"', b'\\"')
+        assert _sqlaero._bind_sql("SELECT %s", JSON(value)) == [b"\x03SELECT '" + quoted + b"'"]
+        if mysql is not None and value is not vector:
+            assert _sqlaero._encode_value(value).to_bytes() == mysql
+            assert _sqlaero._encode_native_rows((value,)) == [mysql]
+
+
+def test_numpy_provider_members_keep_mask_and_record_before_enum() -> None:
+    from enum import Enum
+
+    np = pytest.importorskip("numpy")
+
+    class Reading(np.ma.MaskedArray, Enum):
+        def __new__(cls, n: int, missing: bool) -> Any:
+            value = np.ma.MaskedArray.__new__(cls, n + 1, mask=missing)
+            value._value_ = n
+            return value
+
+        MISSING = (42, True)
+        PRESENT = (51, False)
+
+    class Record(np.void, Enum):
+        def __new__(cls, n: int) -> Any:
+            value = np.array([(n,)], dtype=(cls, [("id", "i8")]))[0]
+            value._value_ = n
+            return value
+
+        X = 121
+
+    class Blob(np.void, Enum):
+        def __new__(cls, n: int) -> Any:
+            value = np.zeros(1, dtype=(cls, 8))[0]
+            value._value_ = n
+            return value
+
+        X = 73
+
+    class Plain(np.ndarray, Enum):
+        def __new__(cls, n: int) -> Any:
+            value = np.array(92).view(cls)
+            value._value_ = n
+            return value
+
+        X = 55
+
+    assert np.ma.is_masked(Reading.MISSING) and not np.ma.is_masked(Reading.PRESENT)
+    _check_provider_member(Reading.MISSING, b"null", b"42")
+    _check_provider_member(Reading.PRESENT, b"52", b"51")
+    _check_provider_member(Record.X, b'{"id":121}')
+    _check_provider_member(Blob.X, b"73")
+    _check_provider_member(Plain.X, b"92", b"55")
+
+
+def test_pandas_provider_members_keep_real_container_storage() -> None:
+    from enum import Enum
+
+    np = pytest.importorskip("numpy")
+    pd = pytest.importorskip("pandas")
+
+    class Series(pd.Series, Enum):
+        def __new__(cls, n: int) -> Any:
+            value = object.__new__(cls)
+            pd.Series.__init__(value, [n, n + 1])
+            value._value_ = n
+            return value
+
+        def __init__(self, n: int) -> None:
+            pass
+
+        X = 73
+
+    class Frame(pd.DataFrame, Enum):
+        def __new__(cls, n: int) -> Any:
+            value = object.__new__(cls)
+            pd.DataFrame.__init__(value, {"a": [n, n + 1]})
+            value._value_ = n
+            return value
+
+        def __init__(self, n: int) -> None:
+            pass
+
+        X = 73
+
+    class Index(pd.Index, Enum):
+        def __new__(cls, n: int) -> Any:
+            value = pd.Index([n, n + 1])
+            value.__class__ = cls
+            value._value_ = n
+            return value
+
+        X = 73
+
+    class Nullable(pd.arrays.IntegerArray, Enum):
+        def __new__(cls, n: int) -> Any:
+            value = object.__new__(cls)
+            pd.arrays.IntegerArray.__init__(value, np.array([n, n + 1]), np.array([False, True]))
+            value._value_ = n
+            return value
+
+        def __init__(self, n: int) -> None:
+            pass
+
+        X = 73
+
+    _check_provider_member(Series.X, b"[73,74]")
+    _check_provider_member(Frame.X, b'[{"a":73},{"a":74}]')
+    _check_provider_member(Index.X, b"[73,74]")
+    _check_provider_member(Nullable.X, b"[73,null]")
+
+
+def test_polars_member_is_cloned_once_per_reached_value(monkeypatch: pytest.MonkeyPatch) -> None:
+    from enum import Enum
+
+    pl = pytest.importorskip("polars")
+
+    class Frame(pl.DataFrame, Enum):
+        def __new__(cls, n: int) -> Any:
+            value = object.__new__(cls)
+            pl.DataFrame.__init__(value, {"a": [n, n + 1]})
+            value._value_ = n
+            return value
+
+        def __init__(self, n: int) -> None:
+            pass
+
+        X = 73
+
+    original = pl.DataFrame.clone
+    calls: list[object] = []
+
+    def clone(frame: object) -> Any:
+        calls.append(frame)
+        return original(frame)
+
+    monkeypatch.setattr(pl.DataFrame, "clone", clone)
+    _check_provider_member(Frame.X, b'[{"a":73},{"a":74}]')
+    # Five individual positions and two vector elements, each serialized twice.
+    assert len(calls) == 14
+
+
+def test_arrow_member_rejection_does_not_enter_export() -> None:
+    from enum import Enum
+
+    pa = pytest.importorskip("pyarrow")
+    calls: list[str] = []
+
+    class Unsupported(pa.Array, Enum):
+        def __new__(cls, n: int) -> Any:
+            value = pa.Array.__new__(cls)
+            value._value_ = n
+            return value
+
+        def __init__(self, n: int) -> None:
+            pass
+
+        def __arrow_c_array__(self, *args: object) -> None:
+            calls.append("array")
+            raise AssertionError("unqualified array was exported")
+
+        def __arrow_c_stream__(self, *args: object) -> None:
+            calls.append("stream")
+            raise AssertionError("unqualified stream was exported")
+
+        X = 73
+
+    class Outer(Enum):
+        X = Unsupported.X
+
+    for value in (Unsupported.X, Outer.X):
+        with pytest.raises(TypeError, match="Arrow extension storage"):
+            json_dumps(value)
+    assert calls == []

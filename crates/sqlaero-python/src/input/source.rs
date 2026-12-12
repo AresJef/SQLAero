@@ -5,18 +5,11 @@ use crate::control::Checkpoint;
 use pyo3::prelude::*;
 pub(crate) use sqlaero_transcode::structure::Shape;
 
-/// Prepare a recognized typed provider at the Python boundary. The caller
-/// checks ordinary scalar and sequence paths first; no provider is imported
-/// merely because an unsupported object was supplied.
-pub(crate) fn prepare<'py>(
-    value: &Bound<'py, PyAny>,
-    types: &super::ScalarTypes,
-    budget: &dyn crate::control::Checkpoint,
-) -> PyResult<Option<Box<dyn PreparedSource<'py> + 'py>>> {
+fn excludes_providers(value: &Bound<'_, PyAny>, types: &super::ScalarTypes) -> bool {
     use pyo3::types::{PyBytes, PyDate, PyDelta, PyFloat, PyInt, PyString, PyTime};
     // Scalar shape discovery cannot import or prepare a foreign provider. This
     // also keeps repeated ordinary many=True leaves off the optional paths.
-    if value.is_none()
+    value.is_none()
         || value.is_instance_of::<PyInt>()
         || value.is_instance_of::<PyFloat>()
         || value.is_instance_of::<PyString>()
@@ -26,7 +19,51 @@ pub(crate) fn prepare<'py>(
         || value.is_instance_of::<PyDelta>()
         || value.get_type().is(types.decimal_type(value.py()))
         || value.get_type().is(types.struct_time.bind(value.py()))
+}
+
+/// Decide whether a transparent member belongs to the ordinary source
+/// dispatcher. Never acquire storage, call an exporter, or clone a frame here.
+/// The dispatcher retains responsibility for masks and schema validation.
+pub(super) fn recognizes(
+    value: &Bound<'_, PyAny>,
+    types: &super::ScalarTypes,
+    numpy: Option<&super::numpy::NumpyTypes>,
+    budget: &dyn Checkpoint,
+) -> PyResult<bool> {
+    if excludes_providers(value, types) {
+        return Ok(false);
+    }
+    let py = value.py();
+    if let Some(numpy) = numpy {
+        if numpy.recognizes_source(value, budget)? {
+            return Ok(true);
+        }
+        if let Some(pandas) = types.pandas_types(py, numpy, Some(budget))?
+            && pandas.recognizes_source(value)
+        {
+            return Ok(true);
+        }
+    }
+    if let Some(polars) = types.polars_types(py, budget)?
+        && polars.source_base(value).is_some()
     {
+        return Ok(true);
+    }
+    if let Some(arrow) = types.arrow_types(py, budget)? {
+        return arrow.recognizes_source(value);
+    }
+    Ok(false)
+}
+
+/// Prepare a recognized typed provider at the Python boundary. The caller
+/// checks ordinary scalar and sequence paths first; no provider is imported
+/// merely because an unsupported object was supplied.
+pub(crate) fn prepare<'py>(
+    value: &Bound<'py, PyAny>,
+    types: &super::ScalarTypes,
+    budget: &dyn crate::control::Checkpoint,
+) -> PyResult<Option<Box<dyn PreparedSource<'py> + 'py>>> {
+    if excludes_providers(value, types) {
         return Ok(None);
     }
     if let Some(numpy) = types.numpy_types(value.py(), Some(budget))? {

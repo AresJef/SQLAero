@@ -320,12 +320,22 @@ impl super::NumpyTypes {
         self.recognize(value).is_some()
     }
 
-    pub(in crate::input) fn recognizes_array(
+    pub(in crate::input) fn recognizes_source(
         &self,
         value: &Bound<'_, PyAny>,
-        budget: Option<&dyn Checkpoint>,
+        budget: &dyn Checkpoint,
     ) -> PyResult<bool> {
-        self.arrays.accepts(value, budget)
+        let py = value.py();
+        // Both plain and masked arrays must return to prepare_masked first.
+        // Checking mask readiness here too would run its descriptor twice.
+        if crate::input::actual_instance(value, self.arrays.array.typ(py)) {
+            return Ok(true);
+        }
+        if !crate::input::actual_instance(value, self.arrays.record.typ(py)) {
+            return Ok(false);
+        }
+        let dtype = self.arrays.record_dtype.get(value)?;
+        Ok(super::record::field_names(&dtype, budget)?.is_some())
     }
 }
 

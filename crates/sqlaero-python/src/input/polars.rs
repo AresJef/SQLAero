@@ -250,6 +250,16 @@ impl PolarsTypes {
         Ok(types)
     }
 
+    pub(super) fn source_base<'py>(
+        &self,
+        value: &Bound<'py, PyAny>,
+    ) -> Option<&Bound<'py, PyType>> {
+        let py = value.py();
+        [self.series.bind(py), self.frame.bind(py)]
+            .into_iter()
+            .find(|base| super::actual_instance(value, base))
+    }
+
     /// Reuse immutable identities, but resolve actual data, methods, dtype
     /// structure and export ownership anew for every independent call.
     pub(crate) fn prepare<'py>(
@@ -259,17 +269,14 @@ impl PolarsTypes {
     ) -> PyResult<Option<Prepared<'py>>> {
         let py = value.py();
         crate::control::check(py, budget)?;
-        let series_type = self.series.bind(py);
-        let frame_type = self.frame.bind(py);
-        let dtype = value.get_type();
-        let series = dtype.is(series_type) || super::actual_instance(value, series_type);
-        if !series && !dtype.is(frame_type) && !super::actual_instance(value, frame_type) {
+        let Some(base) = self.source_base(value) else {
             return Ok(None);
-        }
+        };
+        let series_type = self.series.bind(py);
+        let series = base.is(series_type);
 
         // Public clone creates a private COW header, not a full data snapshot. The
         // metadata inspected below and the export come from that same header.
-        let base = if series { series_type } else { frame_type };
         let receiver =
             super::attribute::receiver_view(value, base, self.object_new.bind(py), budget)?;
         let snapshot = call_method(&receiver, c"clone", budget)?;

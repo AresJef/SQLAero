@@ -66,6 +66,10 @@ impl PandasTypes {
         }))
     }
 
+    pub(super) fn recognizes_source(&self, value: &Bound<'_, PyAny>) -> bool {
+        self.sources.get().recognizes(value)
+    }
+
     /// Normalize only supported public sources into the shared typed contract.
     pub(crate) fn prepare<'py>(
         &self,

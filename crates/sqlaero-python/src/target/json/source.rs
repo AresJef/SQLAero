@@ -258,7 +258,7 @@ impl<S: Utf8Sink> ProviderSink for Cell<'_, '_, '_, S> {
                 budget,
                 crate::input::transparent::UnwrapPolicy {
                     stop_at_sequence: true,
-                    array_precedes_enum: true,
+                    provider_source_precedes_enum: true,
                     unwrap_numpy_object: true,
                 },
                 |py, is_enum| {
