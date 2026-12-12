@@ -1747,8 +1747,7 @@ impl CursorCore {
         } = publication;
         let mut result = result.and_then(|()| {
             if let Some(stream) = &mut live {
-                let event = stream.advance(py, connection, 1)?;
-                stream.pending = Some(event);
+                stream.stage_first(py, connection)?;
             }
             Ok(())
         });
@@ -1814,7 +1813,11 @@ impl CursorCore {
             }
         });
         if let Err(error) = &result {
-            errors::note(py, error, collected.prefix.diagnostic());
+            let diagnostic = live.as_ref().map_or_else(
+                || collected.prefix.diagnostic(),
+                crate::stream::Stream::prefix_diagnostic,
+            );
+            errors::note(py, error, diagnostic);
         }
         let failure_note = result.as_ref().err().and_then(|error| {
             errors::SavedFailure::capture(py, error)
@@ -2533,7 +2536,7 @@ mod tests {
                 .unwrap();
                 drop(lease);
                 let packets: &[&[u8]] = if synchronized {
-                    &[b"\x00\x00\x00\x02\x00\x00\x00"]
+                    &[b"\x00\x05\x0b\x02\x00\x02\x00"]
                 } else {
                     &[
                         b"\x01",
@@ -2575,6 +2578,18 @@ mod tests {
                     error.is_instance_of::<errors::OperationalTimeoutError>(py),
                     "{error}"
                 );
+                let notes = error
+                    .value(py)
+                    .getattr("__notes__")
+                    .unwrap()
+                    .extract::<Vec<String>>()
+                    .unwrap();
+                let expected = if synchronized {
+                    "confirmed 1 commands covering source rows 0..1; actual cumulative row count 5, warnings 2, final insert ID Some(11); confirmation does not imply transaction commit"
+                } else {
+                    "confirmed 0 commands covering source rows 0..0; actual cumulative row count 0, warnings 0, final insert ID None; confirmation does not imply transaction commit"
+                };
+                assert_eq!(notes, [expected]);
                 assert_eq!(connection.native.is_closed(), !synchronized);
                 assert_eq!(connection.native.try_command().is_ok(), synchronized);
             }

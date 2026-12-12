@@ -168,6 +168,10 @@ impl Stream {
     pub(crate) fn returned(&mut self) {
         self.returned = Some(Instant::now());
     }
+    pub(crate) fn prefix_diagnostic(&self) -> String {
+        self.prefix.diagnostic()
+    }
+
     pub(crate) fn finished(&self) -> bool {
         self.job.is_finished()
     }
@@ -234,6 +238,7 @@ impl Stream {
             let kind = ResourcePause::from_memory(&error);
             let error = crate::output::memory(py, &error);
             self.resource_failure(py, connection, kind, &error);
+            errors::note(py, &error, self.prefix_diagnostic());
             return Err(error);
         }
         Ok(())
@@ -275,7 +280,6 @@ impl Stream {
                 self.request_index, self.set_index, self.source_rows.start, self.source_rows.end
             ),
         );
-        errors::note(py, error, self.prefix.diagnostic());
     }
 
     pub(crate) fn advance(
@@ -284,7 +288,24 @@ impl Stream {
         connection: &Connection,
         count: usize,
     ) -> PyResult<Event> {
-        self.advance_optional(py, connection, count)?
+        self.receive_event(py, connection, count)
+            .inspect_err(|error| errors::note(py, error, self.prefix_diagnostic()))
+    }
+
+    /// Execution publication owns its prefix note, including failures after
+    /// the first event has already been received.
+    pub(crate) fn stage_first(&mut self, py: Python<'_>, connection: &Connection) -> PyResult<()> {
+        self.pending = Some(self.receive_event(py, connection, 1)?);
+        Ok(())
+    }
+
+    fn receive_event(
+        &mut self,
+        py: Python<'_>,
+        connection: &Connection,
+        count: usize,
+    ) -> PyResult<Event> {
+        self.receive_optional(py, connection, count)?
             .ok_or_else(|| {
                 errors::client(
                     py,
@@ -297,6 +318,16 @@ impl Stream {
     /// A managed CALL may finish private output/cleanup after its last public
     /// set. That completion is not an extra result or an invented terminator.
     pub(crate) fn advance_optional(
+        &mut self,
+        py: Python<'_>,
+        connection: &Connection,
+        count: usize,
+    ) -> PyResult<Option<Event>> {
+        self.receive_optional(py, connection, count)
+            .inspect_err(|error| errors::note(py, error, self.prefix_diagnostic()))
+    }
+
+    fn receive_optional(
         &mut self,
         py: Python<'_>,
         connection: &Connection,
@@ -326,6 +357,7 @@ impl Stream {
             Ok(None)
         } else {
             self.advance_wire(py, connection, Receive::Skip(&mut remaining))
+                .inspect_err(|error| errors::note(py, error, self.prefix_diagnostic()))
         };
         // The parser can consume rows before returning an error or EOF.
         let position = self
@@ -473,7 +505,6 @@ impl Stream {
                         self.source_rows.end
                     ),
                 );
-                errors::note(py, &error, self.prefix.diagnostic());
                 return Err(error);
             }
         };
