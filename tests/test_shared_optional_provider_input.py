@@ -773,53 +773,6 @@ def test_provider_readers_follow_published_changes_across_threads() -> None:
     """)
 
 
-def test_provider_changes_during_active_reads() -> None:
-    pytest.importorskip("pyarrow")
-    check_provider_script("""
-        from concurrent.futures import ThreadPoolExecutor
-        import importlib
-        import sys
-        from threading import Barrier
-        import pyarrow as pa
-        from sqlaero import json_dumps
-
-        value = pa.table({"n": [1]})
-        expected = b'[{"n":1}]'
-        assert json_dumps(value) == expected
-        spec = pa.lib.__spec__
-        original = pa.Table
-        barrier = Barrier(4, timeout=10)
-
-        def read():
-            barrier.wait()
-            for _ in range(512):
-                try:
-                    encoded = json_dumps(value)
-                except TypeError as error:
-                    assert "unsupported JSON input" in str(error)
-                else:
-                    assert encoded == expected
-
-        def mutate():
-            barrier.wait()
-            for _ in range(32):
-                del pa.Table
-                pa.Table = original
-                spec._initializing = True
-                spec._initializing = False
-                sys.modules["pyarrow"] = None
-                sys.modules["pyarrow"] = pa
-            assert importlib.reload(pa) is pa
-
-        with ThreadPoolExecutor(max_workers=4) as workers:
-            futures = [workers.submit(read) for _ in range(3)]
-            workers.submit(mutate).result()
-            for future in futures:
-                future.result()
-        assert json_dumps(value) == expected
-    """)
-
-
 @pytest.mark.parametrize("exhaust", ["full", "available"])
 def test_provider_watcher_is_optional_and_released(exhaust: str) -> None:
     pytest.importorskip("numpy")
@@ -942,25 +895,28 @@ def test_numpy_watched_export_is_current_after_concurrent_writes() -> None:
     """)
 
 
-@pytest.mark.parametrize("module", ["numpy", "pandas", "pandas.arrays", "pyarrow.lib"])
+@pytest.mark.parametrize("module", ["numpy", "pandas", "pandas.arrays"])
 @pytest.mark.parametrize("storage", ["inherited", "mixed", "property", "property_dict"])
 def test_provider_spec_descriptor_precedence(module: str, storage: str) -> None:
     pytest.importorskip(module)
+    check_provider_descriptor(module, storage, """
+        if name == "numpy":
+            import numpy as np
+            value, expected, export = np.int8(7), b"7", "bool_"
+        else:
+            import pandas as pd
+            export = "IntegerArray" if name == "pandas.arrays" else "DataFrame"
+            value, expected = pd.Series([7]), b"[7]"
+    """)
+
+
+def check_provider_descriptor(module: str, storage: str, setup: str) -> None:
     check_provider_script("""
         import sys
         from sqlaero import json_dumps
 
         name, storage = sys.argv[1:]
-        if name == "numpy":
-            import numpy as np
-            value, expected, export = np.int8(7), b"7", "bool_"
-        elif name == "pyarrow.lib":
-            import pyarrow as pa
-            value, expected, export = pa.table({"n": [7]}), b'[{"n":7}]', "Table"
-        else:
-            import pandas as pd
-            export = "IntegerArray" if name == "pandas.arrays" else "DataFrame"
-            value, expected = pd.Series([7]), b"[7]"
+    """ + setup + """
 
         class Base:
             __slots__ = ("_initializing",)
@@ -1068,16 +1024,21 @@ def test_provider_spec_non_data_descriptor_and_class_default() -> None:
 @pytest.mark.parametrize("warm", [False, True])
 def test_provider_public_table_and_package_must_agree(warm: bool) -> None:
     pytest.importorskip("pandas")
-    pytest.importorskip("pyarrow")
+    check_provider_public_table(warm, """
+        from sqlaero import json_dumps
+
+        values = [(np.int8(7), b"7"), (pd.Series([7]), b"[7]")]
+        packages = [("pandas.arrays", pd, "arrays", values[1][0])]
+    """)
+
+
+def check_provider_public_table(warm: bool, setup: str) -> None:
     check_provider_script("""
         import sys
         from types import ModuleType
         import numpy as np
         import pandas as pd
-        import pyarrow as pa
-        from sqlaero import json_dumps
-
-        values = [(np.int8(7), b"7"), (pd.Series([7]), b"[7]"), (pa.array([7]), b"[7]")]
+    """ + setup + """
         def verify():
             for value, expected in values:
                 assert json_dumps(value) == expected
@@ -1101,10 +1062,7 @@ def test_provider_public_table_and_package_must_agree(warm: bool) -> None:
                     reject(value)
         finally:
             sys.modules = old
-        for name, package, key, value in (
-            ("pyarrow.lib", pa, "lib", values[2][0]),
-            ("pandas.arrays", pd, "arrays", values[1][0]),
-        ):
+        for name, package, key, value in packages:
             saved = old[name]
             package.__getattr__ = unexpected
             try:
@@ -1160,9 +1118,19 @@ def test_numpy_first_catalog_publication_races_first_write() -> None:
     """)
 
 
-@pytest.mark.parametrize("module", ["numpy", "pandas.arrays", "pyarrow.lib"])
+@pytest.mark.parametrize("module", ["numpy", "pandas.arrays"])
 def test_provider_rebinding_during_spec_evaluation_rejects_stale_catalog(module: str) -> None:
     pytest.importorskip(module)
+    check_provider_rebinding(module, """
+        if name == "numpy":
+            value, expected = np.int8(7), b"7"
+        else:
+            import pandas as pd
+            value, expected = pd.Series([7]), b"[7]"
+    """)
+
+
+def check_provider_rebinding(module: str, setup: str) -> None:
     check_provider_script("""
         import numpy as np
         import sys
@@ -1179,14 +1147,7 @@ def test_provider_rebinding_during_spec_evaluation_rejects_stale_catalog(module:
 
         spec = Spec()
         name = sys.argv[1]
-        if name == "numpy":
-            value, expected = np.int8(7), b"7"
-        elif name == "pandas.arrays":
-            import pandas as pd
-            value, expected = pd.Series([7]), b"[7]"
-        else:
-            import pyarrow as pa
-            value, expected = pa.array([7]), b"[7]"
+    """ + setup + """
         target = sys.modules[name]
         target.__spec__ = spec
         assert json_dumps(value) == expected

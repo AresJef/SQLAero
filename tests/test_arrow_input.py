@@ -24,7 +24,10 @@ from test_public_connection import live, requires_mysql
 from test_shared_optional_provider_input import (
     check_optional_provider_reload,
     check_optional_provider_unready,
+    check_provider_descriptor,
     check_provider_import_pause,
+    check_provider_public_table,
+    check_provider_rebinding,
     check_provider_script,
 )
 
@@ -65,6 +68,82 @@ def test_arrow_catalog_follows_module_and_export(change: str) -> None:
 
 def test_arrow_probe_while_real_import_is_paused() -> None:
     check_provider_import_pause("pyarrow")
+
+
+def test_provider_changes_during_active_reads() -> None:
+    check_provider_script("""
+        from concurrent.futures import ThreadPoolExecutor
+        import importlib
+        import sys
+        from threading import Barrier
+        import pyarrow as pa
+        from sqlaero import json_dumps
+
+        value = pa.table({"n": [1]})
+        expected = b'[{"n":1}]'
+        assert json_dumps(value) == expected
+        spec = pa.lib.__spec__
+        original = pa.Table
+        barrier = Barrier(4, timeout=10)
+
+        def read():
+            barrier.wait()
+            for _ in range(512):
+                try:
+                    encoded = json_dumps(value)
+                except TypeError as error:
+                    assert "unsupported JSON input" in str(error)
+                else:
+                    assert encoded == expected
+
+        def mutate():
+            barrier.wait()
+            for _ in range(32):
+                del pa.Table
+                pa.Table = original
+                spec._initializing = True
+                spec._initializing = False
+                sys.modules["pyarrow"] = None
+                sys.modules["pyarrow"] = pa
+            assert importlib.reload(pa) is pa
+
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            futures = [workers.submit(read) for _ in range(3)]
+            workers.submit(mutate).result()
+            for future in futures:
+                future.result()
+        assert json_dumps(value) == expected
+    """)
+
+
+@pytest.mark.parametrize("storage", ["inherited", "mixed", "property", "property_dict"])
+def test_provider_spec_descriptor_precedence(storage: str) -> None:
+    check_provider_descriptor("pyarrow.lib", storage, """
+        import pyarrow as pa
+        value, expected, export = pa.table({"n": [7]}), b'[{"n":7}]', "Table"
+    """)
+
+
+@pytest.mark.parametrize("warm", [False, True])
+def test_provider_public_table_and_package_must_agree(warm: bool) -> None:
+    pytest.importorskip("pandas")
+    check_provider_public_table(warm, """
+        import pyarrow as pa
+        from sqlaero import json_dumps
+
+        values = [(np.int8(7), b"7"), (pd.Series([7]), b"[7]"), (pa.array([7]), b"[7]")]
+        packages = [
+            ("pyarrow.lib", pa, "lib", values[2][0]),
+            ("pandas.arrays", pd, "arrays", values[1][0]),
+        ]
+    """)
+
+
+def test_provider_rebinding_during_spec_evaluation_rejects_stale_catalog() -> None:
+    check_provider_rebinding("pyarrow.lib", """
+        import pyarrow as pa
+        value, expected = pa.array([7]), b"[7]"
+    """)
 
 
 @pytest.mark.parametrize("export", ["ChunkedArray", "RecordBatch", "Table", "lib"])
