@@ -426,18 +426,15 @@ impl<'types, 'py> Planner<'types, 'py> {
                 (bytes, end)
             } else {
                 let pending = self.pending.take();
-                let index = pending
-                    .as_ref()
-                    .map_or(rows.position(), |pending| pending.index);
-                let row = if pending.is_some() {
-                    rows.at(index, self.types, budget)?
+                let index = if let Some(previous) = &pending {
+                    previous.index
+                } else if let Some(next) = rows.next_index() {
+                    next
                 } else {
-                    let Some(row) = rows.next(self.types, budget)? else {
-                        self.finished = true;
-                        return Ok(None);
-                    };
-                    row
+                    self.finished = true;
+                    return Ok(None);
                 };
+                let row = rows.at(index, self.types, budget)?;
                 let bytes = match self.mode {
                     PlanMode::PreparedDisplay => {
                         row.display_parameters(&prepared.template, self.types, context, budget)?

@@ -256,13 +256,28 @@ impl<'py> Rows<'py> {
         types: &ScalarTypes,
         budget: &dyn Checkpoint,
     ) -> PyResult<Option<Row<'r, 'py>>> {
-        if self.position >= self.count {
+        let Some(index) = self.next_index() else {
             return Ok(None);
+        };
+        self.at(index, types, budget).map(Some)
+    }
+
+    /// Advance before preparing a fresh row. A retained rollover row
+    /// already has its index and must not advance the input again.
+    #[inline]
+    pub(super) fn next_index(&mut self) -> Option<usize> {
+        if self.position >= self.count {
+            return None;
         }
         let index = self.position;
         self.position += 1;
-        self.at(index, types, budget).map(Some)
+        Some(index)
     }
+
+    pub(super) fn position(&self) -> usize {
+        self.position
+    }
+
     /// Re-encode only the retained rollover row after a real session change.
     pub(crate) fn at<'r>(
         &'r mut self,
@@ -284,16 +299,21 @@ impl<'py> Rows<'py> {
         let dictionary = &mut self.dictionary;
         if let Some(native) = self.native.as_mut() {
             if let Some(index) = selected {
-                let path = smallvec![index];
-                let outer = Some(self.root.as_ptr() as usize);
+                let outer = self.root.as_ptr() as usize;
                 return match native.child(index, budget)? {
-                    source::Child::Python(value) => {
-                        Row::from_value(value, outer, path, self.itemize, types, budget, dictionary)
-                    }
+                    source::Child::Python(value) => Row::from_value(
+                        value,
+                        outer,
+                        index,
+                        self.itemize,
+                        types,
+                        budget,
+                        dictionary,
+                    ),
                     source::Child::Native(source) => Ok(Row {
                         value: self.root.clone(),
-                        outer,
-                        path,
+                        outer: Some(outer),
+                        path: smallvec![index],
                         itemize: self.itemize,
                         zero_positions: false,
                         dictionary,
@@ -319,8 +339,8 @@ impl<'py> Rows<'py> {
             let value = outer.row_item(index, Some(budget))?;
             return Row::from_value(
                 value,
-                Some(outer.identity()),
-                smallvec![index],
+                outer.identity(),
+                index,
                 self.itemize,
                 types,
                 budget,
@@ -350,9 +370,6 @@ impl<'py> Rows<'py> {
             zero_positions: self.empty,
             dictionary,
         })
-    }
-    pub(crate) fn position(&self) -> usize {
-        self.position
     }
 }
 
@@ -442,10 +459,11 @@ pub(crate) struct Row<'r, 'py> {
     dictionary: &'r mut Option<Box<dictionary::Cache>>,
 }
 impl<'r, 'py> Row<'r, 'py> {
+    #[inline(always)]
     fn from_value(
         value: Bound<'py, PyAny>,
-        outer: Option<usize>,
-        path: SmallVec<[usize; 4]>,
+        outer: usize,
+        index: usize,
         itemize: bool,
         types: &ScalarTypes,
         budget: &dyn Checkpoint,
@@ -464,8 +482,8 @@ impl<'r, 'py> Row<'r, 'py> {
         Ok(Self {
             value,
             input,
-            outer,
-            path,
+            outer: Some(outer),
+            path: smallvec![index],
             itemize,
             zero_positions: false,
             dictionary,
@@ -870,7 +888,7 @@ impl<'r, 'py> Row<'r, 'py> {
         }
     }
 
-    #[inline]
+    #[inline(never)]
     fn fill<const TRACK_ROLE: bool, const FULL_TEMPLATE: bool>(
         self,
         template: &Template,
@@ -903,14 +921,14 @@ impl<'r, 'py> Row<'r, 'py> {
                 .map_err(|error| errors::wire(py, error))
             })?
         } else {
-            let mut cursor = if FULL_TEMPLATE {
-                template.text_cursor()
-            } else {
-                template.range_cursor(range.clone())
-            };
-            self.fill_slots::<TRACK_ROLE>(template, types, context, budget, target, |bytes| {
-                append_text_step(py, budget, &mut cursor, bytes, context.limit)
-            })?
+            self.fill_long::<TRACK_ROLE, FULL_TEMPLATE>(
+                template,
+                types,
+                context,
+                budget,
+                range.clone(),
+                target,
+            )?
         };
         if let Some(splices) = walked.splices {
             if FULL_TEMPLATE || (range.start == 0 && range.end == template.len()) {
@@ -927,6 +945,30 @@ impl<'r, 'py> Row<'r, 'py> {
         }
         check(py, budget)?;
         Ok(walked.role)
+    }
+
+    // Keep the resumable cursor and its checkpoint loop out of the
+    // short-template path. Both paths retain the same slot traversal.
+    #[cold]
+    #[inline(never)]
+    fn fill_long<const TRACK_ROLE: bool, const FULL_TEMPLATE: bool>(
+        self,
+        template: &Template,
+        types: &ScalarTypes,
+        context: &Context,
+        budget: &dyn Checkpoint,
+        range: Range<usize>,
+        output: TextOutput<'_>,
+    ) -> PyResult<Walked> {
+        let py = self.value.py();
+        let mut cursor = if FULL_TEMPLATE {
+            template.text_cursor()
+        } else {
+            template.range_cursor(range)
+        };
+        self.fill_slots::<TRACK_ROLE>(template, types, context, budget, output, |bytes| {
+            append_text_step(py, budget, &mut cursor, bytes, context.limit)
+        })
     }
 
     #[inline]
