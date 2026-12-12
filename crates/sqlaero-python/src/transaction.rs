@@ -307,6 +307,13 @@ impl Transaction {
             let mut lease = connection.acquire(py, &mut budget)?;
             acquired = true;
             if let Some(primary) = &primary {
+                if business.is_none() {
+                    Self::note(
+                        py,
+                        primary,
+                        "COMMIT was not attempted because draining the active response failed.",
+                    );
+                }
                 Self::rollback_after_error(&connection, py, &mut lease, &mut budget, primary);
             } else {
                 let mut commit = ControlAttempt::default();
