@@ -1049,6 +1049,59 @@ mod tests {
     }
 
     #[test]
+    fn confirmed_prefix_uses_actual_responses_without_counting_unsent_rows() {
+        use crate::protocol::packets::{self, OkKind};
+        use crate::result::text::Response;
+        use mysql_common::constants::CapabilityFlags;
+        let caps = CapabilityFlags::CLIENT_PROTOCOL_41;
+        let scope = crate::memory::Scope::new(crate::memory::Pool::new(10000), 10000).unwrap();
+        let first = Response::Command(
+            crate::result::text::Completion::new(
+                packets::ok(&[0, 2, 8, 2, 0, 3, 0], caps, OkKind::Command).unwrap(),
+                &scope,
+            )
+            .unwrap(),
+        );
+        let second = Response::Command(
+            crate::result::text::Completion::new(
+                packets::ok(&[0, 0, 0, 2, 0, 1, 0], caps, OkKind::Command).unwrap(),
+                &scope,
+            )
+            .unwrap(),
+        );
+        let mut prefix = crate::session::query::ConfirmedPrefix::default();
+        prefix.record(0..100, &first).unwrap();
+        assert_eq!(
+            (
+                prefix.commands,
+                prefix.source_rows,
+                prefix.row_count,
+                prefix.warnings,
+                prefix.last_insert_id
+            ),
+            (1, 100, 2, 3, Some(8))
+        );
+        assert!(prefix.record(101..110, &second).is_err());
+        assert_eq!(prefix.commands, 1);
+        prefix.record(100..120, &second).unwrap();
+        assert_eq!(
+            (
+                prefix.commands,
+                prefix.source_rows,
+                prefix.row_count,
+                prefix.warnings,
+                prefix.last_insert_id
+            ),
+            (2, 120, 2, 4, None)
+        );
+        assert!(
+            prefix
+                .diagnostic()
+                .contains("does not imply transaction commit")
+        );
+    }
+
+    #[test]
     fn excluded_statements_and_load_tails_retain_no_merge_storage() {
         for count in [8, 150_000] {
             let list = "1,".repeat(count);
