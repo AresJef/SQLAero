@@ -289,3 +289,17 @@ def test_zero_wait_and_small_capped_jitter_complete_without_extra_retries() -> N
                 if count < 3:
                     raise ValueError('retry')
         assert count == 3
+
+
+def test_long_rule_inputs_keep_snapshot_and_first_invalid_index() -> None:
+    codes = list(range(4097))
+    classes: list[type[Exception]] = [ValueError] * len(codes)
+    rule = RetryRule(error_types=classes, error_codes=codes)
+    classes.clear()
+    codes.clear()
+    assert rule.error_codes == tuple(range(4097))
+    assert rule.error_types == (ValueError,) * 4097
+    assert Retry(*([rule] * 4097)).rules == (rule,) * 4097
+    with pytest.raises(TypeError) as caught:
+        RetryRule(error_codes=(*range(2048), True, False))
+    assert str(caught.value) == 'error_codes[2048] must be int or IntEnum, not bool'

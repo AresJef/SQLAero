@@ -14,20 +14,39 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-fn entries(value: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<Py<PyAny>>> {
+fn entries<'py, T>(
+    value: &Bound<'py, PyAny>,
+    name: &str,
+    validate: impl Fn(usize, Bound<'py, PyAny>) -> PyResult<T>,
+) -> PyResult<Vec<T>> {
     let py = value.py();
-    let values = if let Ok(tuple) = value.cast::<PyTuple>() {
-        tuple.iter().map(Bound::unbind).collect()
+    let tuple = if let Ok(tuple) = value.cast::<PyTuple>() {
+        tuple.clone()
     } else if let Ok(list) = value.cast::<PyList>() {
-        list.iter().map(Bound::unbind).collect()
+        // Snapshot before signal handlers or concurrent writers can resize the list.
+        // SAFETY: a live list is attached. CPython returns an owned tuple or NULL.
+        unsafe {
+            Bound::<PyAny>::from_owned_ptr_or_err(py, pyo3::ffi::PyList_AsTuple(list.as_ptr()))?
+                .cast_into::<PyTuple>()?
+        }
     } else {
-        vec![value.clone().unbind()]
+        py_util::tuple_from_ready(py, [value.clone()])?
     };
-    if values.is_empty() {
-        return Err(crate::errors::builtin_format::<PyValueError>(
+    if tuple.is_empty() {
+        return Err(errors::builtin_format::<PyValueError>(
             py,
             format_args!("{name} cannot be an empty collection"),
         ));
+    }
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(tuple.len())
+        .map_err(|_| errors::memory_error(py))?;
+    for (index, item) in tuple.iter().enumerate() {
+        if index % 1024 == 0 {
+            py.check_signals()?;
+        }
+        values.push(validate(index, item)?);
     }
     Ok(values)
 }
@@ -71,33 +90,36 @@ impl RetryRule {
         error_types: Option<&Bound<'_, PyAny>>,
         error_codes: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
-        let types=error_types.map(|value| {
-            let values=entries(value,"error_types")?;
-            for (index,value) in values.iter().enumerate() {
-                if !value.bind(py).cast::<PyType>().is_ok_and(|typ| typ.is_subclass_of::<PyException>().unwrap_or(false)) {
-                    return Err(crate::errors::builtin_format::<PyTypeError>(py, format_args!("error_types[{index}] must be an Exception subclass, excluding control-flow BaseException classes")));
-                }
-            }
-            crate::py_util::tuple_from_ready_vec(py,values).map(Bound::unbind)
-        }).transpose()?;
+        let types = error_types
+            .map(|value| {
+                let values = entries(value, "error_types", |index, item| {
+                    let valid = item.cast::<PyType>().is_ok_and(|typ| {
+                        typ.is_subclass_of::<PyException>().unwrap_or(false)
+                    });
+                    if !valid {
+                        return Err(errors::builtin_format::<PyTypeError>(
+                            py,
+                            format_args!(
+                                "error_types[{index}] must be an Exception subclass, excluding control-flow BaseException classes"
+                            ),
+                        ));
+                    }
+                    Ok(item.unbind())
+                })?;
+                py_util::tuple_from_ready_vec(py, values).map(Bound::unbind)
+            })
+            .transpose()?;
         let numbers = error_codes
             .map(|value| {
-                entries(value, "error_codes")?
-                    .iter()
-                    .enumerate()
-                    .map(|(index, value)| {
-                        let value = value.bind(py);
-                        if !value.is_instance_of::<PyInt>() || value.is_instance_of::<PyBool>() {
-                            return Err(crate::errors::builtin_format::<PyTypeError>(
-                                py,
-                                format_args!(
-                                    "error_codes[{index}] must be int or IntEnum, not bool"
-                                ),
-                            ));
-                        }
-                        errors::SignedInteger::from_python(value)
-                    })
-                    .collect::<PyResult<Vec<_>>>()
+                entries(value, "error_codes", |index, item| {
+                    if !item.is_instance_of::<PyInt>() || item.is_instance_of::<PyBool>() {
+                        return Err(errors::builtin_format::<PyTypeError>(
+                            py,
+                            format_args!("error_codes[{index}] must be int or IntEnum, not bool"),
+                        ));
+                    }
+                    errors::SignedInteger::from_python(&item)
+                })
             })
             .transpose()?;
         if types.is_none() && numbers.is_none() {
@@ -111,9 +133,12 @@ impl RetryRule {
             .map(|values| {
                 crate::py_util::tuple_from_values(
                     py,
-                    values
-                        .iter()
-                        .map(|value| value.to_python(py).map(Bound::into_any)),
+                    values.iter().enumerate().map(|(index, value)| {
+                        if index % 1024 == 0 {
+                            py.check_signals()?;
+                        }
+                        value.to_python(py).map(Bound::into_any)
+                    }),
                 )
                 .map(Bound::unbind)
             })
@@ -228,6 +253,9 @@ impl Retry {
             ));
         }
         for (index, rule) in rules.iter().enumerate() {
+            if index % 1024 == 0 {
+                py.check_signals()?;
+            }
             if !rule.is_instance_of::<RetryRule>() {
                 return Err(crate::errors::builtin_format::<PyTypeError>(
                     py,

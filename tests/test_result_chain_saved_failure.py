@@ -12,6 +12,7 @@ from sqlaero import Connection
 from sqlaero.errors import InterfaceError, ProgrammingError, SQLAeroError, SQLAeroErrorCode
 
 from test_public_connection import connection as connection, live, requires_mysql
+from test_error_constructor import replay_after_first_result
 
 
 @requires_mysql
@@ -295,3 +296,36 @@ def test_native_result_chain_uses_only_the_saved_python_failure_boundary() -> No
         assert 'Arc::new(error)' not in source
         assert 'native_failure' not in source
         assert not re.search(r'\b(?:chain\.fail|pending\.failure)\(', source)
+
+
+@pytest.mark.parametrize('provided', [False, True])
+def test_saved_library_args_and_absent_notes(provided: bool) -> None:
+    class QuietError(SQLAeroError):
+        def add_note(self, note: str) -> None:
+            # Decline execution annotations so there are no notes to restore.
+            pass
+
+    original = QuietError('') if provided else QuietError()
+    replay = replay_after_first_result(original)
+    assert type(replay) is QuietError
+    assert replay.args == (('',) if provided else ())
+    assert not hasattr(original, '__notes__')
+    assert not hasattr(replay, '__notes__')
+
+
+def test_saved_structured_os_error_reports_first_reason() -> None:
+    replay = replay_after_first_result(OSError(5, 'IO failure', '/example'))
+    assert isinstance(replay, InterfaceError)
+    assert 'structured OS error fields' in replay.message
+    assert 'IO failure' in replay.message
+
+
+def test_saved_unavailable_library_failure_preserves_execution_notes() -> None:
+    original = SQLAeroError('x' * 3800, code=1146, is_server_error=True)
+    setattr(original, 'payload', object())
+    replay = replay_after_first_result(original)
+    assert isinstance(replay, InterfaceError)
+    assert 'custom exception attributes' in replay.message
+    assert 'original code=Some(1146), is_server_error=Some(true)' in replay.message
+    assert any('confirmed 1 commands' in note for note in original.__notes__)
+    assert replay.__notes__ == original.__notes__

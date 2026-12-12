@@ -9,6 +9,7 @@ use sqlaero_core::transport::tls::{
     Mode,
     info::{Certificate, ContentError, Details, DetailsError, Snapshot, UtcDateTime},
 };
+use std::borrow::Cow;
 use std::sync::{Arc, OnceLock};
 
 fn cached<'py, T>(
@@ -16,14 +17,12 @@ fn cached<'py, T>(
     cache: &OnceLock<Py<T>>,
     make: impl FnOnce() -> PyResult<Bound<'py, T>>,
 ) -> PyResult<Bound<'py, T>> {
-    if let Some(value) = cache.get() {
-        return Ok(value.bind(py).clone());
-    }
-    // Prepare outside the cell so errors and reentrant signal handlers cannot
-    // leave it initialized with a failed candidate or waiting on this thread.
-    let value = make()?;
-    py.check_signals()?;
-    Ok(cache.get_or_init(|| value.unbind()).bind(py).clone())
+    let value = py_util::once_try_init(cache, || {
+        let value = make()?;
+        py.check_signals()?;
+        Ok(value.unbind())
+    })?;
+    Ok(value.bind(py).clone())
 }
 
 fn text<'py>(py: Python<'py>, value: &str) -> PyResult<Bound<'py, PyAny>> {
@@ -86,12 +85,12 @@ impl TlsInfo {
             let end = if multiline { "\n)" } else { ")" };
             let maximum = self.snapshot.max_version.map(|v| v.as_str());
             let maximum = maximum.map_or_else(
-                || Ok("None".to_owned()),
-                |v| errors::message(py, format_args!("{v:?}")),
+                || Ok(Cow::Borrowed("None")),
+                |v| errors::message(py, format_args!("{v:?}")).map(Cow::Owned),
             )?;
             let name = self.snapshot.server_name.as_deref().map_or_else(
-                || Ok("None".to_owned()),
-                |v| errors::message(py, format_args!("{v:?}")),
+                || Ok(Cow::Borrowed("None")),
+                |v| errors::message(py, format_args!("{v:?}")).map(Cow::Owned),
             )?;
             let rendered = errors::message(
                 py,
@@ -424,7 +423,7 @@ impl TlsCertificate {
                 Subject => text(py, details.subject.as_ref().map_err(content)?),
                 Issuer => text(py, details.issuer.as_ref().map_err(content)?),
                 SerialNumber => {
-                    errors::code_object(py, &details.serial_number).map(Bound::into_any)
+                    py_util::int_bigint(py, &details.serial_number).map(Bound::into_any)
                 }
                 Version => py_util::int_u64(py, u64::from(details.version)).map(Bound::into_any),
                 NotBefore => self.datetime(py, field, details.not_before),
