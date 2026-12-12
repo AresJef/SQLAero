@@ -10,7 +10,7 @@ import socket
 import struct
 import sys
 from threading import Event
-from time import perf_counter
+from time import perf_counter, sleep
 from types import FrameType
 from typing import Literal, cast
 import weakref
@@ -437,25 +437,78 @@ def test_ping_preserves_the_signal_exception_from_deferred_close_flush() -> None
         signal.signal(signal.SIGINT, previous)
 
 
-def test_scroll_preserves_the_terminal_server_error_and_does_not_replay() -> None:
+@pytest.mark.parametrize('dictionary', [False, True])
+@pytest.mark.parametrize('failure', ['skip', 'slow_index', 'cached'])
+def test_scroll_preserves_the_terminal_server_error_and_does_not_replay(
+    dictionary: bool, failure: str,
+) -> None:
     def script(peer: socket.socket) -> None:
         assert _request(peer) == b'\x03SELECT value'
-        _send(peer, [b'\x01', column('value'), b'\x01' + b'7',
-                     b'\xff\x28\x04#42000controlled error after one row'])
+        # Cross the 256 KiB receive checkpoint so fetchall has an unread batch.
+        value = b'x' * (256 * 1024) if failure == 'cached' else b'7'
+        response = _rows([column('value', 253, 255)], [(value,)])
+        response[-1] = b'\xff\x28\x04#42000controlled error after rows'
+        _send(peer, response)
         assert _request(peer) == b'\x0e'
         _send(peer, [_ok()])
         assert _request(peer) == b'\x01'
 
-    with _connection(script) as connection, connection.cursor(streaming=True) as cursor:
+    class SlowIndex:
+        def __index__(self) -> int:
+            sleep(0.45)
+            return 1
+
+    with _connection(script, limit=4 * 1024 * 1024) as connection, connection.cursor(
+        dict if dictionary else tuple, streaming=True,
+    ) as cursor:
+        connection.operation_timeout = 0.3
         cursor.execute('SELECT value')
-        with pytest.raises(SQLAeroError, match='controlled error after one row') as immediate:
-            cursor.scroll(2)
+        with pytest.raises(SQLAeroError, match='controlled error after rows') as immediate:
+            if failure == 'cached':
+                cursor.fetchall()
+            else:
+                cursor.scroll(2)
         assert immediate.value.code == 1064 and immediate.value.is_server_error
-        with pytest.raises(type(immediate.value)) as retained:
-            cursor.nextset()
-        assert retained.value.code == 1064 and retained.value.is_server_error
-        cursor.scroll(1, mode='absolute')
-        assert connection.ping()
+        position = 0 if failure == 'cached' else 1
+        cursor.scroll(position, mode='absolute')
+        with pytest.raises(type(immediate.value)) as repeated:
+            cursor.scroll(SlowIndex() if failure == 'slow_index' else 1)
+        assert repeated.value.code == 1064 and repeated.value.is_server_error
+        cursor.scroll(position, mode='absolute')
+        for _ in range(2):
+            with pytest.raises(type(immediate.value)) as retained:
+                cursor.nextset()
+            assert retained.value.code == 1064 and retained.value.is_server_error
+            assert retained.value.message == immediate.value.message
+        assert not connection.closed and connection.ping()
+
+
+def test_finished_prepared_stream_closes_with_a_fresh_budget() -> None:
+    def script(peer: socket.socket) -> None:
+        assert _request(peer) == b'\x16SELECT ?'
+        _send(peer, [b'\x00' + _STATEMENT + b'\x01\x00\x01\x00\x00\x00\x00',
+                     column('param'), column('value')])
+        assert _request(peer).startswith(b'\x17' + _STATEMENT)
+        _send(peer, [b'\x01', column('value'), b'\xfe' + _ok()[1:]])
+        assert _request(peer) == b'\x19' + _STATEMENT
+        assert _request(peer) == b'\x0e'
+        _send(peer, [_ok()])
+        assert _request(peer) == b'\x01'
+
+    class SlowZero:
+        def __index__(self) -> int:
+            # Spend library time after EOF. Between-call idle is excluded.
+            sleep(0.45)
+            return 0
+
+    with _connection(script) as connection:
+        connection.operation_timeout = 0.3
+        cursor = connection.cursor(streaming=True, prepared=True)
+        cursor.execute('SELECT %s', (7,))
+        assert cursor.fetchone() is None
+        cursor.scroll(SlowZero())
+        cursor.close()
+        assert cursor.closed and connection.ping()
 
 
 @pytest.mark.parametrize('dictionary', [False, True])

@@ -42,14 +42,9 @@ fn skip_pending_rows(pending: &mut Option<Event>, count: usize) -> usize {
     else {
         return 0;
     };
-    let skipped = batch.row_count.min(count);
-    if skipped == batch.row_count {
+    let skipped = batch.skip_prefix(count);
+    if batch.row_count == 0 {
         *pending = None;
-    } else {
-        let fields = skipped * batch.columns.len();
-        batch.fields.as_mut_slice().copy_within(fields.., 0);
-        batch.fields.truncate(batch.fields.len() - fields);
-        batch.row_count -= skipped;
     }
     skipped
 }
@@ -175,6 +170,9 @@ impl Stream {
     }
     pub(crate) fn finished(&self) -> bool {
         self.job.is_finished()
+    }
+    pub(crate) fn owns_wire(&self) -> bool {
+        self.owner.is_some() && !self.finished()
     }
     pub(crate) fn discard_current(&mut self, py: Python<'_>) -> PyResult<()> {
         self.job.discard_current_rows(py)
@@ -446,6 +444,9 @@ impl Stream {
                 event
             }
             Err(error) => {
+                if let Err(secondary) = released {
+                    errors::additional(py, &error, secondary, "stream.release_wire");
+                }
                 if let Some(kind) = resource_pause {
                     self.resource_failure(py, connection, kind, &error);
                     return Err(error);
