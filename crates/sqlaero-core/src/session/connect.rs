@@ -490,9 +490,10 @@ impl Establish {
             return Err(ConnectError::Unsupported("expected MySQL 8.4 or 9.7"));
         }
         self.metadata = Some(ServerMetadata {
-            version: std::str::from_utf8(greeting.server_version_ref())
-                .map_err(|_| WireError::Malformed("invalid server version text"))?
-                .to_owned(),
+            version: super::state::try_owned_str(
+                std::str::from_utf8(greeting.server_version_ref())
+                    .map_err(|_| WireError::Malformed("invalid server version text"))?,
+            )?,
             version_tuple: version,
             connection_id: greeting.connection_id(),
             status: greeting.status_flags(),

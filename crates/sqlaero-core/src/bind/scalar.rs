@@ -335,6 +335,38 @@ pub fn duration(output: &mut Vec<u8>, micros: i128, limit: usize) -> Result<(), 
     )
 }
 
+/// Format a fixed-width clock after truncation, suppressing negative zero.
+pub(super) fn fixed_clock_literal(
+    text: &mut [u8; FIXED_DATE_TIME_WIDTH],
+    negative: bool,
+    hours: u128,
+    minutes: u8,
+    seconds: u8,
+    micros: u32,
+    quoted: bool,
+) -> Option<usize> {
+    let mut end = usize::from(quoted);
+    if quoted {
+        text[0] = b'\'';
+    }
+    if negative && (hours != 0 || minutes != 0 || seconds != 0 || micros != 0) {
+        text[end] = b'-';
+        end += 1;
+    }
+    end += fixed_clock(
+        hours,
+        minutes,
+        seconds,
+        micros,
+        text[end..].first_chunk_mut::<15>()?,
+    )?;
+    if quoted {
+        text[end] = b'\'';
+        end += 1;
+    }
+    Some(end)
+}
+
 fn clock_literal(
     output: &mut Vec<u8>,
     negative: bool,
@@ -344,17 +376,17 @@ fn clock_literal(
     micros: u32,
     limit: usize,
 ) -> Result<(), WireError> {
-    let mut literal = [b'\''; 18];
-    let [_, _, text @ .., _] = &mut literal;
-    if let Some(width) = fixed_clock(hours, minutes, seconds, micros, text) {
-        let start = if negative {
-            literal[1] = b'-';
-            0
-        } else {
-            1
-        };
-        literal[2 + width] = b'\'';
-        return append(output, &literal[start..=2 + width], limit);
+    let mut literal = [0; FIXED_DATE_TIME_WIDTH];
+    if let Some(width) = fixed_clock_literal(
+        &mut literal,
+        negative,
+        hours,
+        minutes,
+        seconds,
+        micros,
+        true,
+    ) {
+        return append(output, &literal[..width], limit);
     }
 
     let mut literal = StackBuf::<64>::new();

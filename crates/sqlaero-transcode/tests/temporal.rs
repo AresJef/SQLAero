@@ -117,6 +117,7 @@ fn wide_clock_appends_fixed_and_wide_spellings_with_checked_capacity() {
         wide_clock(&mut short, 100, 2, 3, 0),
         Err(StackError::Capacity(_))
     ));
+    assert_eq!(short.as_str(), "100");
 }
 
 #[test]

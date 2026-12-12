@@ -94,7 +94,7 @@ pub enum Error {
 /// Fractions are always nanoseconds; no source precision is discarded.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Value {
-    /// A Gregorian date whose year is not narrowed to the MySQL wire range.
+    /// A Gregorian date whose year is not narrowed to the wire range.
     Date {
         /// Signed Gregorian year.
         year: i128,
@@ -125,7 +125,7 @@ pub enum Value {
         /// Fractional second, less than one billion.
         nanosecond: u32,
     },
-    /// An elapsed duration without a MySQL TIME-range restriction.
+    /// An elapsed duration without a target TIME-range restriction.
     Duration {
         /// Original sign, also for negative subsecond durations.
         negative: bool,
@@ -530,9 +530,7 @@ pub fn wide_clock<const N: usize>(
     } else {
         stamp.push_padded_uint(hours, 2)?;
     }
-    if let Some(width) = fixed_clock(0, minutes, seconds, micros, &mut text)
-        && width - 2 <= N - stamp.len()
-    {
+    if let Some(width) = fixed_clock(0, minutes, seconds, micros, &mut text) {
         return stamp.push_bytes(&text[2..width]);
     }
     stamp.push_byte(b':')?;

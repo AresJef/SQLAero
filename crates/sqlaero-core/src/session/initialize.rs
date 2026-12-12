@@ -2,6 +2,7 @@
 
 use super::connect::{Authenticated, ConnectError, Establish};
 use super::query::{Query, QueryError};
+use super::state::try_owned_str;
 use crate::bind::writer;
 use crate::charset::{self, CatalogError, Resolved};
 use crate::protocol::framing::WireError;
@@ -9,7 +10,7 @@ use crate::result::text::{Buffered, Response};
 use crate::transport::channel::Step;
 use mysql_common::constants::StatusFlags;
 use sqlaero_transcode::{
-    integer::{DecimalDigits, Digits, Error as IntegerError},
+    integer::{DecimalDigits, Error as IntegerError},
     number::IntegerBuffer,
 };
 use std::num::NonZeroU128;
@@ -244,16 +245,15 @@ impl Initialize {
                     .settings
                     .as_mut()
                     .ok_or(InitializeError::Confirmation("settings builder"))?;
-                let step = settings.step(&mut self.options.server_timeouts, limit)?;
+                let step = settings.step(&mut self.options, limit)?;
                 connection.budget.check().map_err(ConnectError::from)?;
-                if let Step::Ready(sql) = step {
-                    self.settings = None;
-                    self.phase = Phase::Apply;
-                    self.prepare_query(&sql)?;
-                }
-                // Return to the host before advancing the new query, even
-                // when the final batch completed the complete SET request.
-                return Ok(Step::Control);
+                let Step::Ready(request) = step else {
+                    return Ok(Step::Control);
+                };
+                self.settings = None;
+                self.prepare_owned_query(request)?;
+                self.phase = Phase::Apply;
+                continue;
             }
             let query = self
                 .query
@@ -275,19 +275,16 @@ impl Initialize {
                     let rows = one_row(response, 2)?;
                     self.maximum = packet_limit(&rows, 0)?;
                     self.database = value(&rows, 1)?
-                        .map(|bytes| std::str::from_utf8(bytes).map(str::to_owned))
+                        .map(std::str::from_utf8)
                         .transpose()
                         .map_err(|_| {
                             InitializeError::Confirmation("database text in the handshake charset")
-                        })?;
+                        })?
+                        .map(try_owned_str)
+                        .transpose()?;
                     let limit = connection.max_send.min(self.maximum);
-                    self.settings = Some(SettingsBuilder {
-                        sql: settings_prefix(&self.options, limit)?,
-                        next: 0,
-                        timeout: None,
-                    });
+                    self.settings = Some(SettingsBuilder::new(&self.options, limit)?);
                     self.phase = Phase::BuildSettings;
-                    return Ok(Step::Control);
                 }
                 Phase::Apply => {
                     if !matches!(response, Response::Command(_)) {
@@ -312,7 +309,7 @@ impl Initialize {
                             "requested charset/collation and all three encoding roles",
                         ));
                     }
-                    let zone = text(&rows, 1)?.to_owned();
+                    let zone = try_owned_str(text(&rows, 1)?)?;
                     if zone != "+00:00" {
                         return Err(InitializeError::Confirmation("UTC session time zone"));
                     }
@@ -330,7 +327,7 @@ impl Initialize {
                         status,
                         database: self.database.take(),
                         time_zone: zone,
-                        sql_mode: text(&rows, 2)?.to_owned(),
+                        sql_mode: try_owned_str(text(&rows, 2)?)?,
                         encoding,
                         server_timeouts: read_timeouts(CONFIRM_TIMEOUT_FIRST, |index| {
                             number(&rows, index)
@@ -353,6 +350,15 @@ impl Initialize {
     }
 
     fn prepare_query(&mut self, sql: &[u8]) -> Result<(), InitializeError> {
+        let (_, limit) = self.query_context()?;
+        let mut request = Vec::new();
+        writer::reserve(&mut request, sql.len().saturating_add(1), limit)?;
+        request.push(3);
+        request.extend_from_slice(sql);
+        self.prepare_owned_query(request)
+    }
+
+    fn query_context(&self) -> Result<(&Authenticated, usize), InitializeError> {
         let connection = self
             .authenticated
             .as_ref()
@@ -362,11 +368,13 @@ impl Initialize {
         } else {
             connection.max_send.min(self.maximum)
         };
-        let mut bytes = Vec::new();
-        writer::append(&mut bytes, &[3], limit)?;
-        writer::append(&mut bytes, sql, limit)?;
+        Ok((connection, limit))
+    }
+
+    fn prepare_owned_query(&mut self, request: Vec<u8>) -> Result<(), InitializeError> {
+        let (connection, limit) = self.query_context()?;
         self.query = Some(Query::new(
-            bytes,
+            request,
             connection.capabilities,
             limit,
             connection.max_receive,
@@ -380,7 +388,7 @@ fn settings_prefix(options: &Options, limit: usize) -> Result<Vec<u8>, WireError
     let mut sql = Vec::new();
     writer::append(
         &mut sql,
-        b"SET SESSION session_track_system_variables=",
+        b"\x03SET SESSION session_track_system_variables=",
         limit,
     )?;
     writer::binary(&mut sql, TRACKED.as_bytes(), limit)?;
@@ -413,81 +421,97 @@ fn settings_prefix(options: &Options, limit: usize) -> Result<Vec<u8>, WireError
     writer::binary(&mut sql, options.encoding.collation.name.as_bytes(), limit)?;
     if let Some(mode) = &options.sql_mode {
         writer::append(&mut sql, b",sql_mode=", limit)?;
-        writer::binary(&mut sql, mode.as_bytes(), limit)?;
+        writer::binary_start(&mut sql, mode.len(), limit)?;
     }
     Ok(sql)
 }
 
+const MODE_WINDOW: usize = 16_384;
+
 struct SettingsBuilder {
     sql: Vec<u8>,
+    mode_offset: usize,
     next: usize,
-    timeout: Option<TimeoutWriter>,
+    timeout: Option<WideTimeout>,
 }
 
 impl SettingsBuilder {
-    fn step(
-        &mut self,
-        timeouts: &mut [Option<ServerTimeout>; 4],
-        limit: usize,
-    ) -> Result<Step<Vec<u8>>, WireError> {
-        if self.timeout.is_none() {
-            while let Some(&name) = TIMEOUT_NAMES.get(self.next) {
-                let value = timeouts[self.next].take();
-                self.next += 1;
-                if let Some(value) = value {
-                    writer::append(&mut self.sql, b",", limit)?;
-                    writer::append(&mut self.sql, name.as_bytes(), limit)?;
-                    writer::append(&mut self.sql, b"=", limit)?;
-                    self.timeout = Some(TimeoutWriter::new(
-                        std::mem::take(&mut self.sql),
-                        value,
-                        limit,
-                    )?);
-                    break;
+    fn new(options: &Options, limit: usize) -> Result<Self, WireError> {
+        Ok(Self {
+            sql: settings_prefix(options, limit)?,
+            mode_offset: 0,
+            next: 0,
+            timeout: None,
+        })
+    }
+
+    fn step(&mut self, options: &mut Options, limit: usize) -> Result<Step<Vec<u8>>, WireError> {
+        if let Some(mode) = &options.sql_mode {
+            let remaining = &mode.as_bytes()[self.mode_offset..];
+            let length = remaining.len().min(MODE_WINDOW);
+            writer::binary_fragment(&mut self.sql, &remaining[..length], limit)?;
+            self.mode_offset += length;
+            if self.mode_offset < mode.len() {
+                return Ok(Step::Control);
+            }
+            writer::binary_end(&mut self.sql, limit)?;
+            options.sql_mode = None;
+        }
+        loop {
+            if let Some(timeout) = &mut self.timeout {
+                if !timeout.step(&mut self.sql, limit)? {
+                    return Ok(Step::Control);
+                }
+                self.timeout = None;
+            }
+            let Some(name) = TIMEOUT_NAMES.get(self.next) else {
+                return Ok(Step::Ready(std::mem::take(&mut self.sql)));
+            };
+            let value = options.server_timeouts[self.next].take();
+            self.next += 1;
+            let Some(ServerTimeout(value)) = value else {
+                continue;
+            };
+            writer::append(&mut self.sql, b",", limit)?;
+            writer::append(&mut self.sql, name.as_bytes(), limit)?;
+            writer::append(&mut self.sql, b"=", limit)?;
+            match value {
+                TimeoutMagnitude::Small(value) => {
+                    let mut buffer = IntegerBuffer::new();
+                    writer::append(&mut self.sql, buffer.format(value.get()).as_bytes(), limit)?;
+                }
+                TimeoutMagnitude::Large(words) => {
+                    self.timeout = Some(WideTimeout::new(words, self.sql.len(), limit)?);
                 }
             }
         }
-        let Some(timeout) = &mut self.timeout else {
-            return Ok(Step::Ready(std::mem::take(&mut self.sql)));
-        };
-        if let Step::Ready(sql) = timeout.step()? {
-            self.sql = sql;
-            self.timeout = None;
-        }
-        Ok(Step::Control)
     }
 }
 
-// Work is measured in source/reduction digit operations or rendered groups.
-// Conversion of a packet-sized integer yields even during its first copy.
+// Work is measured in reduction digit operations or rendered groups.
 const TIMEOUT_WORK: usize = 16_384;
 
 struct WideTimeout {
-    // The conversion's byte view borrows the stable allocation of _words.
-    // It is destroyed first and never exposed outside this owner.
     conversion: DecimalDigits<'static>,
-    _words: Vec<u32>,
+    // Includes the command byte even when the caller stores only SQL.
+    prefix: usize,
     rendered: usize,
 }
 
 impl WideTimeout {
     fn new(words: Vec<u32>, prefix: usize, limit: usize) -> Result<Self, WireError> {
-        // SAFETY: the immutable allocation remains live in _words until
-        // after conversion is dropped. Moving the Vec does not move its
-        // allocation. No mutable access to its elements or view escapes.
-        let bytes = unsafe {
-            std::slice::from_raw_parts(
-                words.as_ptr().cast::<u8>(),
-                std::mem::size_of_val(words.as_slice()),
-            )
-        };
-        let source = Digits::new(bytes, 32, 4, true, cfg!(target_endian = "little"))
-            .map_err(integer_error)?;
-        ServerTimeout::check_width(source.bit_len().map_err(integer_error)?, prefix, limit)?;
-        let conversion = DecimalDigits::new(source).map_err(integer_error)?;
+        let (high, rest) = words
+            .split_last()
+            .ok_or(WireError::Malformed("missing timeout words"))?;
+        let bits = rest
+            .len()
+            .checked_mul(32)
+            .and_then(|bits| bits.checked_add((32 - high.leading_zeros()) as usize))
+            .ok_or(WireError::Malformed("invalid server timeout width"))?;
+        ServerTimeout::check_width(bits, prefix, limit)?;
         Ok(Self {
-            conversion,
-            _words: words,
+            conversion: DecimalDigits::from_words(words).map_err(integer_error)?,
+            prefix,
             rendered: 0,
         })
     }
@@ -504,7 +528,7 @@ impl WideTimeout {
                 .ok_or(WireError::Malformed("missing server timeout digits"))?;
             let head = buffer.format(*first).as_bytes();
             let length = head.len().saturating_add(rest.len().saturating_mul(9));
-            check_timeout_length(sql.len().saturating_add(1), length, limit)?;
+            check_timeout_length(self.prefix, length, limit)?;
             writer::reserve(sql, length, limit)?;
             sql.extend_from_slice(head);
             self.rendered = 1;
@@ -641,6 +665,180 @@ mod tests {
     use mysql_common::constants::{CapabilityFlags, ColumnType};
     use mysql_common::packets::Column;
     use mysql_common::proto::MySerialize;
+
+    fn options() -> Options {
+        Options {
+            encoding: charset::resolve(None, None).unwrap(),
+            autocommit: true,
+            sql_mode: None,
+            server_timeouts: [None, None, None, None],
+            result_memory_limit: 1 << 20,
+        }
+    }
+
+    #[test]
+    fn short_settings_start_sending_in_the_probe_completion_step() {
+        use crate::protocol::auth::AuthPath;
+        use crate::session::connect::ServerMetadata;
+        use crate::session::query::RequestProgress;
+        use crate::transport::channel::Channel;
+        use crate::transport::deadline::{IoBudget, TimeoutKind};
+        use crate::transport::socket::Transport;
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        for small in [false, true] {
+            let mut options = options();
+            if small {
+                options.sql_mode = Some("ANSI".into());
+                options.server_timeouts =
+                    [1, 2, 3, 4].map(|n| Some(ServerTimeout::new(NonZeroU128::new(n).unwrap())));
+            }
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let mut transport = Transport::tcp(listener.local_addr().unwrap()).unwrap();
+            let (mut peer, _) = listener.accept().unwrap();
+            assert!(transport.connected().unwrap());
+            let mut column = Vec::new();
+            Column::new(ColumnType::MYSQL_TYPE_LONGLONG).serialize(&mut column);
+            // Preload only the probe reply. The peer never answers SET.
+            let mut reply = Vec::new();
+            for (i, packet) in [
+                &[2][..],
+                &column,
+                &column,
+                b"\x0516384\xfb",
+                &[0xfe, 0, 0, 2, 0, 0, 0],
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                reply.extend_from_slice(&[
+                    u8::try_from(packet.len()).unwrap(),
+                    0,
+                    0,
+                    (i + 1) as u8,
+                ]);
+                reply.extend_from_slice(packet);
+            }
+            peer.write_all(&reply).unwrap();
+            let mut job = Initialize {
+                establish: None,
+                authenticated: Some(Authenticated {
+                    channel: Channel::new(transport, false),
+                    capabilities: CapabilityFlags::CLIENT_PROTOCOL_41
+                        | CapabilityFlags::CLIENT_DEPRECATE_EOF,
+                    metadata: ServerMetadata {
+                        version: "8.4.0".into(),
+                        version_tuple: (8, 4, 0),
+                        connection_id: 1,
+                        status: StatusFlags::empty(),
+                        auth_path: AuthPath::Direct,
+                    },
+                    budget: IoBudget::new(
+                        TimeoutKind::Connect,
+                        Some(Duration::from_secs(5)),
+                        None,
+                        None,
+                    ),
+                    max_send: 16384,
+                    max_receive: 16384,
+                }),
+                options,
+                phase: Phase::Probe,
+                query: None,
+                settings: None,
+                maximum: 0,
+                database: None,
+            };
+            job.prepare_query(b"SELECT @@SESSION.max_allowed_packet,DATABASE()")
+                .unwrap();
+            while matches!(job.phase, Phase::Probe) {
+                assert!(matches!(job.advance().unwrap(), Step::Control));
+            }
+            assert!(matches!(job.phase, Phase::Apply));
+            assert_ne!(
+                job.query.as_ref().unwrap().progress(),
+                RequestProgress::NotSent
+            );
+        }
+    }
+
+    #[test]
+    fn settings_move_the_command_buffer_and_count_the_opcode_once() {
+        let mut options = options();
+        let mut builder = SettingsBuilder::new(&options, usize::MAX).unwrap();
+        let pointer = builder.sql.as_ptr();
+        let Step::Ready(request) = builder.step(&mut options, usize::MAX).unwrap() else {
+            panic!("unexpected checkpoint");
+        };
+        assert_eq!(request.as_ptr(), pointer);
+        assert!(request.starts_with(b"\x03SET SESSION "));
+        let suffix =
+            b",net_read_timeout=1,net_write_timeout=2,wait_timeout=3,innodb_lock_wait_timeout=4";
+        let required = request.len() + suffix.len();
+        for limit in [required - 1, required] {
+            options.server_timeouts =
+                [1, 2, 3, 4].map(|n| Some(ServerTimeout::new(NonZeroU128::new(n).unwrap())));
+            let mut builder = SettingsBuilder::new(&options, limit).unwrap();
+            if limit == required {
+                assert!(
+                    matches!(builder.step(&mut options, limit).unwrap(), Step::Ready(sql) if sql == [request.as_slice(),suffix].concat())
+                );
+            } else {
+                assert!(
+                    matches!(builder.step(&mut options, limit), Err(WireError::Limit{required: n, ..}) if n == required)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn long_mode_and_wide_timeout_resume_privately_under_exact_limits() {
+        let mut options = options();
+        let mut expected = settings_prefix(&options, usize::MAX).unwrap();
+        let mode = "a".repeat(MODE_WINDOW - 1) + "界";
+        expected.extend_from_slice(b",sql_mode=CAST(X'");
+        expected.extend_from_slice(&b"61".repeat(MODE_WINDOW - 1));
+        expected.extend_from_slice(b"E7958C' AS BINARY)");
+        let mode_width = expected.len();
+        options.sql_mode = Some(mode.clone());
+        assert!(
+            matches!(SettingsBuilder::new(&options, mode_width-1), Err(WireError::Limit{required, ..}) if required == mode_width)
+        );
+        let mut partial = SettingsBuilder::new(&options, mode_width).unwrap();
+        assert!(matches!(
+            partial.step(&mut options, mode_width).unwrap(),
+            Step::Control
+        ));
+        assert_eq!(partial.mode_offset, MODE_WINDOW);
+        drop(partial);
+
+        expected.extend_from_slice(b",wait_timeout=10000000000000000000000000000000000000009");
+        for limit in [expected.len() - 1, expected.len()] {
+            options.sql_mode = Some(mode.clone());
+            options.server_timeouts[2] = Some(
+                ServerTimeout::from_words(vec![9, 3119866112, 1554300843, 1663693251, 29]).unwrap(),
+            );
+            let mut builder = SettingsBuilder::new(&options, limit).unwrap();
+            assert!(matches!(
+                builder.step(&mut options, limit).unwrap(),
+                Step::Control
+            ));
+            assert!(matches!(
+                builder.step(&mut options, limit).unwrap(),
+                Step::Control
+            ));
+            assert!(builder.sql.ends_with(b",wait_timeout="));
+            match builder.step(&mut options, limit) {
+                Ok(Step::Ready(sql)) if limit == expected.len() => assert_eq!(sql, expected),
+                Err(WireError::Limit { required, .. }) if limit < expected.len() => {
+                    assert_eq!(required, expected.len())
+                }
+                _ => panic!("expected complete SET or exact size failure"),
+            }
+        }
+    }
 
     #[test]
     fn timeout_width_is_checked_before_decimal_conversion() {

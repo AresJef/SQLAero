@@ -7,6 +7,7 @@ use sqlaero_transcode::buffer::{self, CapacityError};
 use sqlaero_transcode::integer::validate_canonical_digits;
 use sqlaero_transcode::number;
 use sqlaero_transcode::scan::{TextScan, below, equal, scan};
+use sqlaero_transcode::stack::StackBuf;
 use sqlaero_transcode::structure::DictionaryId;
 use sqlaero_transcode::value::{ChunkRef, Consumer, ScalarRef};
 use std::ops::Range;
@@ -512,30 +513,22 @@ impl Writer {
         second: &'static str,
         rest: &[u8],
     ) -> Result<usize, Error> {
-        let mut buffer = [0; 192];
-        let mut used = 0;
+        const CAPACITY: usize = 192;
+        let mut buffer = StackBuf::<CAPACITY>::new();
         let mut consumed = 0;
         let escapes = [first, second]
             .into_iter()
             .chain(rest.iter().copied().map_while(Self::ascii_escape));
         for escape in escapes {
-            if used + escape.len() > buffer.len() {
-                self.append_ascii_escapes(&buffer[..used])?;
-                used = 0;
+            if buffer.len() + escape.len() > CAPACITY {
+                self.append(buffer.as_str())?;
+                buffer = StackBuf::new();
             }
-            let end = used + escape.len();
-            buffer[used..end].copy_from_slice(escape.as_bytes());
-            used = end;
+            buffer.push_str(escape)?;
             consumed += 1;
         }
-        self.append_ascii_escapes(&buffer[..used])?;
+        self.append(buffer.as_str())?;
         Ok(consumed)
-    }
-
-    fn append_ascii_escapes(&mut self, bytes: &[u8]) -> Result<(), Error> {
-        let escaped =
-            std::str::from_utf8(bytes).map_err(|_| Error::State("invalid ASCII escapes"))?;
-        self.append(escaped)
     }
 
     fn string_end(&mut self) -> Result<(), Error> {

@@ -175,15 +175,6 @@ impl TextSink<'_> {
     pub fn try_write_vector_chunk(
         output: &mut Vec<u8>,
         chunk: ChunkRef<'_>,
-        leading_comma: bool,
-        limit: usize,
-    ) -> bool {
-        Self::try_chunk::<true>(output, chunk, leading_comma, limit)
-    }
-
-    fn try_chunk<const SEPARATE: bool>(
-        output: &mut Vec<u8>,
-        chunk: ChunkRef<'_>,
         mut comma: bool,
         limit: usize,
     ) -> bool {
@@ -193,19 +184,17 @@ impl TextSink<'_> {
             ChunkRef::F64(_) | ChunkRef::MaskedF64(_) => scalar::FLOAT_SQL_MAX,
             _ => 20, // i64 with sign, u64, and NULL all fit.
         };
-        let Some(size) = chunk.len().checked_mul(width + usize::from(SEPARATE)) else {
+        let Some(size) = chunk.len().checked_mul(width + 1) else {
             return false;
         };
         if writer::reserve(output, size, limit).is_err() {
             return false;
         }
         let mut separator = |output: &mut Vec<u8>| {
-            if SEPARATE {
-                if comma {
-                    output.push(b',');
-                }
-                comma = true;
+            if comma {
+                output.push(b',');
             }
+            comma = true;
         };
         match chunk {
             ChunkRef::I64(values) => {
@@ -292,21 +281,6 @@ impl Consumer for TextSink<'_> {
         Self::write_value(self.output, value, context)
     }
 
-    fn write_chunk(&mut self, chunk: ChunkRef<'_>, context: &Context) -> Result<(), ValueError> {
-        if chunk.is_empty() {
-            return Ok(());
-        }
-        self.ready()?;
-        if !Self::try_chunk::<false>(self.output, chunk, false, context.limit) {
-            // At the packet boundary use exact scalar widths, retaining the
-            // first failing value and prefix.
-            for value in chunk.iter() {
-                Self::write_value(self.output, value, context)?;
-            }
-        }
-        Ok(())
-    }
-
     fn integer_start(
         &mut self,
         negative: bool,
@@ -347,14 +321,7 @@ impl Consumer for TextSink<'_> {
             return Ok(None);
         }
         let layout = scalar::decimal_layout(header)?;
-        let required = self.output.len().saturating_add(layout.len());
-        if required > context.limit {
-            return Err(WireError::Limit {
-                required,
-                limit: context.limit,
-            }
-            .into());
-        }
+        writer::reserve(self.output, layout.len(), context.limit)?;
         Ok(Some(layout))
     }
     fn decimal_fragment(&mut self, ascii: &str, context: &Context) -> Result<(), ValueError> {
