@@ -456,17 +456,23 @@ sys.path.insert(0, sys.argv[1])
     )
 
 
-def _send_while_held(
-    peer: socket.socket, control: socket.socket, holding: mmap.mmap, response: bytes, *, first: int = 1,
-) -> None:
+@contextmanager
+def _client_holds_gil(control: socket.socket, holding: mmap.mmap) -> Generator[None]:
     control.sendall(b'HOLD')
     limit = perf_counter() + 5
     while not holding[0]:
         assert perf_counter() < limit, 'client did not acquire the GIL'
         sleep(0.001)
     assert holding[0] == 1
-    _send(peer, [response], first=first)
+    yield
     assert holding[0] == 1, 'GIL hold ended during response send'
+
+
+def _send_while_held(
+    peer: socket.socket, control: socket.socket, holding: mmap.mmap, response: bytes,
+) -> None:
+    with _client_holds_gil(control, holding):
+        _send(peer, [response])
 
 
 def publication_server(port: int, path: str, command: str) -> None:
@@ -491,9 +497,8 @@ def publication_connection(
     command: str, *, interrupt: bool = False, limit: int = 32 * 1024,
 ) -> Generator[tuple[Connection, socket.socket]]:
     """Send the final response from a separate interpreter only after the holder owns the GIL."""
-    # CALL waits for the hidden OUT carrier before HOLD. Keep the combined
-    # handoff and hold beyond its two-second publication deadline.
-    hold_seconds = 1.5 if command == 'call' else 0.75
+    # The CALL prefix takes at least 450 ms. Hold past its 1.5 s deadline.
+    hold_seconds = 1.3 if command == 'call' else 0.75
     wait_timeout = 10 if command == 'call' else 5
     setup = """
 import sys
@@ -597,10 +602,19 @@ def _publication_peer(
         out_status = _AUTOCOMMIT | _MORE | 0x1000  # SERVER_PS_OUT_PARAMS
         _send(peer, [b'\x01', column('value'), b'\x00\x00\x07\x00\x00\x00',
                      b'\xfe' + _ok(out_status)[1:]])
-        # Let the binding consume the hidden OUT carrier and start its
-        # separate read of the public CALL terminator before holding the GIL.
-        sleep(0.75)
-        _send_while_held(peer, control, holding, _ok(), first=5)
+        # Keep the second native read progressing below the 100 ms control
+        # interval. Only the last byte can complete the public CALL terminator.
+        ok = _ok()
+        frame = len(ok).to_bytes(3, 'little') + bytes([5]) + ok
+        # Session tracking adds an empty info field. Send the first header
+        # byte now, then ten more bytes over the 450 ms handoff.
+        assert len(frame) == 12
+        peer.sendall(frame[:1])
+        for index in range(1, len(frame) - 1):
+            sleep(0.045)
+            peer.sendall(frame[index:index + 1])
+        with _client_holds_gil(control, holding):
+            peer.sendall(frame[-1:])
 
     if command == 'call':
         assert _request(peer) == b'\x19' + _STATEMENT
@@ -639,7 +653,7 @@ def test_stream_publication_preserves_confirmed_prefix(
     try:
         sys.setswitchinterval(5.0)
         with publication_connection(command, interrupt=interrupt) as (connection, _):
-            connection.operation_timeout = 2.0 if command == 'call' else 0.55
+            connection.operation_timeout = 1.5 if command == 'call' else 0.55
             cursor = connection.cursor(dict if dictionary else tuple, streaming=True, prepared=command == 'call')
             with pytest.raises(RuntimeError if interrupt else OperationalTimeoutError) as first:
                 if command == 'batch':
