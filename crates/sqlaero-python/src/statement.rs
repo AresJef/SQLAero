@@ -12,6 +12,7 @@ use sqlaero_core::{
     session::{
         query::RequestProgress,
         shared::{AccessError, CommandLease, Connection as NativeConnection},
+        state::Facts,
     },
     transport::{channel::ControlStep, deadline::IoBudget},
 };
@@ -29,54 +30,64 @@ pub(crate) struct Context {
     collation: String,
 }
 
-impl Context {
-    pub(crate) fn capture(
-        py: Python<'_>,
-        connection: &Connection,
-        lease: &mut CommandLease<'_>,
-        budget: &mut IoBudget,
-    ) -> PyResult<Self> {
-        let unknown = {
-            let facts = connection.native.facts.lock().map_err(|_| {
-                errors::client(
-                    py,
-                    ClientErrorCode::InternalState,
-                    "Prepared context facts are unavailable",
-                )
-            })?;
-            facts.needs_context() || facts.database.is_none()
-        };
-        if unknown {
-            connection.confirm_session_state(py, lease, budget)?;
-        }
-        let facts = connection.native.facts.lock().map_err(|_| {
-            errors::client(
-                py,
-                ClientErrorCode::InternalState,
-                "Prepared context facts are unavailable",
-            )
-        })?;
-        let missing = || {
-            errors::client(
+#[derive(Debug)]
+enum ContextError {
+    Missing,
+    Allocation,
+}
+
+impl ContextError {
+    fn into_python(self, py: Python<'_>) -> PyErr {
+        match self {
+            Self::Missing => errors::client(
                 py,
                 ClientErrorCode::SessionState,
                 "The current prepared statement's schema or lexical context is unconfirmed; no earlier context was substituted",
-            )
+            ),
+            Self::Allocation => errors::memory_error(py),
+        }
+    }
+}
+
+impl Context {
+    fn matches(&self, facts: &Facts) -> bool {
+        facts.database.as_ref().map(|value| value.as_deref()) == Some(self.database.as_deref())
+            && facts.sql_mode.as_deref() == Some(self.sql_mode.as_str())
+            && facts.client_charset.as_deref() == Some(self.client_charset.as_str())
+            && facts.connection_charset.as_deref() == Some(self.connection_charset.as_str())
+            && facts.connection_collation.as_deref() == Some(self.collation.as_str())
+    }
+
+    // The facts guard is held here. Even allocation failures must stay native
+    // until it is released, so py_util::copy_str cannot be used in this scope.
+    fn try_from_facts(facts: &Facts) -> Result<Self, ContextError> {
+        fn copy(value: &Option<String>) -> Result<String, ContextError> {
+            let value = value.as_deref().ok_or(ContextError::Missing)?;
+            let mut owned = String::new();
+            owned
+                .try_reserve_exact(value.len())
+                .map_err(|_| ContextError::Allocation)?;
+            owned.push_str(value);
+            Ok(owned)
+        }
+
+        let database = match facts.database.as_ref().ok_or(ContextError::Missing)? {
+            Some(bytes) => {
+                let mut owned = Vec::new();
+                owned
+                    .try_reserve_exact(bytes.len())
+                    .map_err(|_| ContextError::Allocation)?;
+                owned.extend_from_slice(bytes);
+                Some(owned)
+            }
+            None => None,
         };
         Ok(Self {
-            database: facts.database.as_ref().ok_or_else(missing)?.clone(),
-            sql_mode: facts.sql_mode.as_ref().ok_or_else(missing)?.clone(),
-            client_charset: facts.client_charset.as_ref().ok_or_else(missing)?.clone(),
-            connection_charset: facts
-                .connection_charset
-                .as_ref()
-                .ok_or_else(missing)?
-                .clone(),
-            collation: facts
-                .connection_collation
-                .as_ref()
-                .ok_or_else(missing)?
-                .clone(),
+            database,
+            sql_mode: copy(&facts.sql_mode)?,
+            client_charset: copy(&facts.client_charset)?,
+            connection_charset: copy(&facts.connection_charset)?,
+            collation: copy(&facts.connection_collation)?,
         })
     }
 }
@@ -112,16 +123,24 @@ pub(crate) fn resolve(
     budget: &mut IoBudget,
     slot: &mut Option<Cached>,
 ) -> PyResult<u32> {
-    let context = Context::capture(py, connection, lease, budget)?;
+    let mut facts = connection.facts(py)?;
+    if facts.needs_context() || facts.database.is_none() {
+        drop(facts);
+        connection.confirm_session_state(py, lease, budget)?;
+        facts = connection.facts(py)?;
+    }
     if let Some(cached) = slot.as_ref()
         && cached.template.key == template.key
         && cached.template.parameters == template.parameters
         && (Arc::ptr_eq(&cached.template.request, &template.request)
             || cached.template.request.as_slice() == template.request.as_slice())
-        && cached.context == context
+        && cached.context.matches(&facts)
     {
         return Ok(cached.handle.info.id);
     }
+    let context = Context::try_from_facts(&facts);
+    drop(facts);
+    let context = context.map_err(|error| error.into_python(py))?;
     // Complete fallible local request ownership before retiring the old slot.
     let mut request = Vec::new();
     request
@@ -401,6 +420,38 @@ mod tests {
     use crate::connection::tests::connected_pair;
     use sqlaero_core::transport::deadline::TimeoutKind;
     use std::io::Read;
+
+    #[test]
+    fn prepared_identity_distinguishes_missing_schema_and_changed_context() {
+        Python::initialize();
+        Python::attach(|py| {
+            let (connection, _peer) = connected_pair(py);
+            let connection = connection.borrow(py);
+            let mut facts = connection.facts(py).unwrap();
+            let no_schema = Context::try_from_facts(&facts).unwrap();
+            assert!(no_schema.matches(&facts));
+            facts.database = Some(Some(b"schema".to_vec()));
+            assert!(!no_schema.matches(&facts));
+            let context = Context::try_from_facts(&facts).unwrap();
+            assert!(context.matches(&facts));
+            facts.sql_mode = Some("ANSI_QUOTES".into());
+            assert!(!context.matches(&facts));
+            facts.database = None;
+            assert!(!no_schema.matches(&facts));
+            let missing = Context::try_from_facts(&facts);
+            drop(facts);
+            let missing = missing.err().unwrap().into_python(py);
+            assert_eq!(
+                missing
+                    .value(py)
+                    .getattr("code")
+                    .unwrap()
+                    .extract::<u32>()
+                    .unwrap(),
+                ClientErrorCode::SessionState as u32
+            );
+        });
+    }
 
     #[test]
     fn close_failure_only_requeues_core_certified_discard() {

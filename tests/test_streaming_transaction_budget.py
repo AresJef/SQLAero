@@ -238,3 +238,31 @@ def test_confirmed_commit_err_and_needed_rollback_share_exit_remaining_budget(
                                  'COMMIT sent', 'COMMIT ERR held', 'delayed packet delivered',
                                  'ROLLBACK sent', 'control OK held']
         assert cursor.row_count == cursor.batch_row_count == 1
+
+
+def test_commit_deadline_before_send_reports_no_attempt_after_acquisition() -> None:
+    from test_public_connection import run_scripted_peer
+
+    run_scripted_peer(r"""
+import pytest
+from sqlaero.errors import OperationalTimeoutError, SQLAeroErrorCode
+
+def peer(channel) -> None:
+    assert _request(channel) == b'\x03START TRANSACTION'
+    _send(channel, [_ok(0x0003)])
+    assert channel.recv(1) == b''
+
+with _connection(peer) as connection:
+    scope = connection.transaction()
+    cursor = scope.__enter__()
+    connection.operation_timeout = 1e-9
+    with pytest.raises(OperationalTimeoutError) as caught:
+        scope.__exit__(None, None, None)
+    assert caught.value.code == SQLAeroErrorCode.OPERATION_DEADLINE
+    assert caught.value.error_info.stage == 'transaction.exit'
+    assert cursor.closed and connection.closed
+    notes = '\n'.join(caught.value.__notes__)
+    assert 'COMMIT was not attempted' in notes
+    assert 'ROLLBACK was not attempted' in notes
+    assert 'COMMIT entered sending' not in notes
+""")

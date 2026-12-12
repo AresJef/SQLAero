@@ -960,19 +960,13 @@ pub(crate) fn initialize(
 /// Preserve the same primary exception while recording a real independent
 /// cleanup failure. Ordinary Python exceptions receive a bounded note.
 pub(crate) fn additional(py: Python<'_>, primary: &PyErr, secondary: PyErr, stage: &str) {
-    record_additional(py, primary, secondary, stage, None, true);
+    record_additional(py, primary, secondary, stage, true);
 }
 
 /// Record an independent failure while letting its owner compose one fact block.
 /// A deferred note must be supplied by that boundary after its cleanup finishes.
-pub(crate) fn additional_detail(
-    py: Python<'_>,
-    primary: &PyErr,
-    secondary: PyErr,
-    stage: &str,
-    message: Option<String>,
-) {
-    record_additional(py, primary, secondary, stage, message, false);
+pub(crate) fn additional_detail(py: Python<'_>, primary: &PyErr, secondary: PyErr, stage: &str) {
+    record_additional(py, primary, secondary, stage, false);
 }
 
 fn record_additional(
@@ -980,16 +974,13 @@ fn record_additional(
     primary: &PyErr,
     secondary: PyErr,
     stage: &str,
-    message: Option<String>,
     default_note: bool,
 ) {
     let library = primary.value(py).extract::<PyRef<'_, SQLAeroError>>().ok();
     let captured = library
         .as_ref()
         .and_then(|_| diagnostics::capture(py, &secondary, Some(stage)).ok());
-    if let Some(message) = message {
-        note(py, primary, message);
-    } else if default_note {
+    if default_note {
         additional_note(py, primary, &secondary, captured.as_ref(), stage);
     }
     let (Some(error), Some(captured)) = (library, captured) else {
@@ -1432,13 +1423,8 @@ secondary = Secondary('cleanup problem')
             let primary = PyErr::from_value(primary_object.clone());
             let secondary = || PyErr::from_value(cases.getattr("secondary").unwrap());
             additional(py, &primary, secondary(), "close");
-            additional_detail(
-                py,
-                &primary,
-                secondary(),
-                "release",
-                Some("release failed".into()),
-            );
+            additional_detail(py, &primary, secondary(), "release");
+            note(py, &primary, "release failed");
             assert!(
                 cases
                     .getattr("reads")

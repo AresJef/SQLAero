@@ -1,6 +1,6 @@
 """Public native prepared execution on both owned MySQL servers.
 
-These tests require the real factories and real server responses. They do not
+The live tests require the real factories and real server responses. They do not
 substitute a binder probe or a text-protocol fallback for prepared execution.
 """
 
@@ -580,3 +580,30 @@ def test_prepared_zero_date_uses_common_strict_and_canonical_fallback_policies(
         with pytest.raises(DataError):
             current.fetchone()
         assert current.row_count == 1 and not connection.closed
+
+
+def test_prepared_slot_reuses_then_replaces_on_tracked_mode_change() -> None:
+    from test_public_connection import run_scripted_peer
+
+    run_scripted_peer(r"""
+def peer(channel) -> None:
+    for number, executions in [(17, 2), (18, 1)]:
+        statement = number.to_bytes(4, 'little')
+        assert _request(channel) == b'\x16DO ?'
+        _send(channel, [b'\x00' + statement + b'\x00\x00\x01\x00\x00\x00\x00', column('param')])
+        for _ in range(executions):
+            assert _request(channel).startswith(b'\x17' + statement)
+            _send(channel, [_ok()])
+        if number == 17:
+            assert _request(channel) == b"\x03SET SESSION sql_mode='NO_ZERO_DATE'"
+            variable = length(b'sql_mode') + length(b'NO_ZERO_DATE')
+            _send(channel, [_ok(0x4002) + length(b'\x00' + length(variable))])
+        assert _request(channel) == b'\x19' + statement
+    assert _request(channel) == b'\x01'
+
+with _connection(peer) as client, client.cursor(prepared=True) as cursor:
+    cursor.executemany('DO %s', [(1,), (2,)])
+    with client.cursor() as control:
+        control.execute("SET SESSION sql_mode='NO_ZERO_DATE'")
+    cursor.execute('DO %s', (3,))
+""")

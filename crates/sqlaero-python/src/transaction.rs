@@ -186,35 +186,13 @@ impl Transaction {
         let result = (|| {
             let mut budget = connection.runtime(py)?.timeouts.operation();
             let mut lease = connection.acquire(py, &mut budget)?;
-            let mut status = connection
-                .native
-                .facts
-                .lock()
-                .map_err(|_| {
-                    errors::client(
-                        py,
-                        ClientErrorCode::InternalState,
-                        "confirmed transaction state is unavailable",
-                    )
-                })?
-                .status;
+            let mut status = connection.facts(py)?.status;
             if status.is_none() {
                 // One necessary read obtains actual protocol status. A constant
                 // SELECT does not access a transactional table or replace any
                 // user's Cursor result, and shares the original entry budget.
                 connection.control_with(py, &mut lease, b"SELECT 1", &mut budget)?;
-                status = connection
-                    .native
-                    .facts
-                    .lock()
-                    .map_err(|_| {
-                        errors::client(
-                            py,
-                            ClientErrorCode::InternalState,
-                            "confirmed transaction state is unavailable",
-                        )
-                    })?
-                    .status;
+                status = connection.facts(py)?.status;
             }
             let status = status.ok_or_else(|| {
                 errors::client(
@@ -348,19 +326,29 @@ impl Transaction {
                             &error,
                             "COMMIT was fully confirmed; the later local failure does not make its outcome unknown. No rollback or repeated commit was sent.",
                         );
-                    } else if !connection.native.is_closed() {
+                    } else if commit.started && connection.native.is_closed() {
+                        Self::note(
+                            py,
+                            &error,
+                            "COMMIT entered sending without complete confirmation; commit outcome is unknown. No replay or rollback was sent on the retired connection.",
+                        );
+                    } else {
+                        if !commit.started {
+                            Self::note(py, &error, "COMMIT was not attempted.");
+                            if connection.native.is_closed() {
+                                Self::note(
+                                    py,
+                                    &error,
+                                    "COMMIT was not sent because the connection was retired; no replay or rollback was sent.",
+                                );
+                            }
+                        }
                         Self::rollback_after_error(
                             &connection,
                             py,
                             &mut lease,
                             &mut budget,
                             &error,
-                        );
-                    } else {
-                        Self::note(
-                            py,
-                            &error,
-                            "COMMIT entered sending without complete confirmation; commit outcome is unknown. No replay or rollback was sent on the retired connection.",
                         );
                     }
                     return Err(error);
@@ -376,7 +364,7 @@ impl Transaction {
                 if acquired {
                     errors::additional(py, existing, error, "transaction.exit");
                 } else {
-                    errors::additional_detail(py, existing, error, "transaction.exit", None);
+                    errors::additional_detail(py, existing, error, "transaction.exit");
                 }
             } else {
                 primary = Some(errors::at(py, error, "transaction.exit"));
@@ -393,7 +381,7 @@ impl Transaction {
             }
             if let Some(existing) = &primary {
                 if unattempted.is_some() {
-                    errors::additional_detail(py, existing, error, "cursor.close", None);
+                    errors::additional_detail(py, existing, error, "cursor.close");
                 } else {
                     errors::additional(py, existing, error, "cursor.close");
                 }

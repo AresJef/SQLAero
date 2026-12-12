@@ -1850,3 +1850,114 @@ def test_transaction_closed_exit_preserves_unattempted_action(
     assert 'still active' not in notes
     if business_failure:
         assert caught.value is original
+
+
+@pytest.mark.parametrize('name', [
+    'net_read_timeout', 'net_write_timeout', 'wait_timeout', 'innodb_lock_wait_timeout',
+])
+def test_connect_rejects_oversized_server_timeout_before_tcp(name: str) -> None:
+    import socket
+    from sqlaero.errors import OperationalError, SQLAeroErrorCode
+
+    with socket.socket() as listener:
+        listener.bind(('127.0.0.1', 0))
+        listener.listen(1)
+        options: dict[str, Any] = {name: 1 << 20_000_000}
+        with pytest.raises(OperationalError) as caught:
+            connect(user='unopened', host='127.0.0.1', port=listener.getsockname()[1],
+                    max_allowed_packet=1024, connect_timeout=1, **options)
+        assert caught.value.code == SQLAeroErrorCode.RESOURCE_LIMIT
+        assert caught.value.is_server_error is False
+        listener.setblocking(False)
+        with pytest.raises(BlockingIOError):
+            listener.accept()
+
+
+def run_scripted_peer(probe: str) -> None:
+    """Bound native lock and wire waits with an independent process deadline."""
+    import subprocess
+
+    setup = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from test_buffered_reader import column, length
+from test_streaming_state_machine import _connection, _ok, _request, _send
+"""
+    subprocess.run([sys.executable, '-I', '-B', '-c', setup + probe, str(Path(__file__).parent)],
+                   check=True, timeout=20)
+
+
+def test_context_error_constructor_can_read_autocommit() -> None:
+    run_scripted_peer(r"""
+from sqlaero.errors import NotSupportedError, SQLAeroErrorCode
+
+def peer(channel):
+    assert _request(channel) == b'\x03DO 1'
+    variable = length(b'character_set_client') + length(b'unknown_fixture_charset')
+    _send(channel, [_ok(0x4002) + length(b'\x00' + length(variable))])
+    assert _request(channel) == b'\x01'
+
+with _connection(peer) as client:
+    cursor = client.cursor(streaming=True)
+    cursor.execute('DO 1')
+    original = NotSupportedError.__init__
+    observed = []
+
+    def init(self, *args, **kwargs):
+        observed.append(client.autocommit)
+        original(self, *args, **kwargs)
+
+    NotSupportedError.__init__ = init
+    try:
+        cursor.execute('SELECT 2')
+    except NotSupportedError as error:
+        assert error.code == SQLAeroErrorCode.UNSUPPORTED_CHARSET
+        assert observed == [True]
+    else:
+        raise AssertionError('unconfirmed charset was accepted')
+    finally:
+        NotSupportedError.__init__ = original
+""")
+
+
+def test_setters_compare_confirmed_values_without_constructing_getter_errors() -> None:
+    run_scripted_peer(r"""
+import pytest
+from sqlaero.errors import InterfaceError, SQLAeroError
+
+def peer(channel):
+    assert _request(channel) == b'\x03DO 1'
+    _send(channel, [b'\xff\x6c\x06#45000unknown session state'])
+    assert _request(channel) == b'\x03SET SESSION autocommit=1'
+    _send(channel, [_ok()])
+    assert _request(channel) == b'\x03SET SESSION wait_timeout=28800'
+    _send(channel, [_ok()])
+    assert _request(channel) == b'\x1b\x01\x00'
+    _send(channel, [_ok()])
+    assert _request(channel) == b'\x01'
+
+with _connection(peer) as client:
+    client.set_autocommit(True)
+    client.set_wait_timeout(28800)
+    client.set_multi_statements(True)
+    with pytest.raises(SQLAeroError) as caught:
+        client.cursor().execute('DO 1')
+    assert caught.value.code == 1644
+    original = InterfaceError.__init__
+    constructed = []
+
+    def init(self, *args, **kwargs):
+        constructed.append(self)
+        original(self, *args, **kwargs)
+
+    InterfaceError.__init__ = init
+    try:
+        client.set_autocommit(True)
+        client.set_wait_timeout(28800)
+        client.set_multi_statements(False)
+        client.set_multi_statements(False)
+        assert client.multi_statements is False
+        assert not constructed
+    finally:
+        InterfaceError.__init__ = original
+""")
