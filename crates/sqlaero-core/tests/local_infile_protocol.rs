@@ -6,7 +6,7 @@ use sqlaero_core::protocol::framing::{self, Sequence};
 use sqlaero_core::protocol::local_infile::{LocalError, Source};
 use sqlaero_core::result::text::Response;
 use sqlaero_core::session::query::{Query, QueryError, RequestProgress};
-use sqlaero_core::transport::channel::{Channel, Step};
+use sqlaero_core::transport::channel::{Channel, ControlStep};
 use sqlaero_core::transport::deadline::{Direction, IoBudget, TimeoutKind};
 use sqlaero_core::transport::socket::Transport;
 use std::fs::{self, OpenOptions};
@@ -177,9 +177,8 @@ fn advance(query: &mut Query, channel: &mut Channel) -> Result<Response, QueryEr
     }
     loop {
         match query.advance(channel, &mut budget)? {
-            Step::Ready(response) => return Ok(response),
-            Step::Control => (),
-            Step::Wait(_) => panic!("Query drives its concrete readiness waits"),
+            ControlStep::Ready(response) => return Ok(response),
+            ControlStep::Control => (),
         }
     }
 }

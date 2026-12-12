@@ -3,12 +3,10 @@
 use super::connect::ServerMetadata;
 use super::initialize::Ready;
 use super::state::{ExecutionContext, Facts};
-use crate::memory::control_frame_scope;
 use crate::protocol::framing::{MessageWriter, WireError};
 use crate::result::lifecycle::Lifecycle;
-use crate::transport::channel::{Channel, ChannelError, Step};
+use crate::transport::channel::{Channel, ChannelError, ControlStep};
 use crate::transport::deadline::IoBudget;
-use crate::transport::socket::WaitStatus;
 use mysql_common::constants::CapabilityFlags;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
@@ -230,16 +228,6 @@ impl Connection {
     /// Returns the same closed, poisoned or immediate-overlap failures.
     pub fn try_close_command(&self) -> Result<CommandLease<'_>, AccessError> {
         self.try_lease(None, true)
-    }
-
-    /// Reserve one command across host calls without retaining a mutex guard.
-    /// Only this owner can resume the wire until its response is synchronized.
-    ///
-    /// # Errors
-    /// Returns the same immediate availability errors as `try_command`.
-    pub fn try_owned(self: &Arc<Self>) -> Result<OwnedCommand, AccessError> {
-        let mut lease = self.try_command()?;
-        self.retain_command(&mut lease)
     }
 
     /// Retain an already acquired command at its real streaming send handoff,
@@ -492,9 +480,9 @@ impl<'a> Close<'a> {
     /// # Errors
     /// Preserves the actual send, timeout or lifecycle failure after releasing
     /// the transport. A failed close can never make this connection reusable.
-    pub fn advance(&mut self, budget: &mut IoBudget) -> Result<Step<()>, CloseError> {
+    pub fn advance(&mut self, budget: &mut IoBudget) -> Result<ControlStep<()>, CloseError> {
         let result = self.io().and_then(|mut io| io.advance(budget));
-        if result.is_err() || matches!(result, Ok(Step::Ready(()))) {
+        if result.is_err() || matches!(result, Ok(ControlStep::Ready(()))) {
             self.lease.invalidate();
             self.finished = true;
         }
@@ -530,20 +518,10 @@ impl CloseIo<'_> {
     ///
     /// # Errors
     /// Returns the original transport, framing or deadline failure.
-    pub fn advance(&mut self, budget: &mut IoBudget) -> Result<Step<()>, CloseError> {
-        loop {
-            match self
-                .channel
-                .send_step(self.sender, &[1], budget, control_frame_scope())?
-            {
-                Step::Wait(direction) => {
-                    if self.channel.wait(direction, budget)? == WaitStatus::Control {
-                        return Ok(Step::Control);
-                    }
-                }
-                other => return Ok(other),
-            }
-        }
+    pub fn advance(&mut self, budget: &mut IoBudget) -> Result<ControlStep<()>, CloseError> {
+        Ok(self
+            .channel
+            .send_control_until_control(self.sender, &[1], budget)?)
     }
 }
 
@@ -575,7 +553,9 @@ mod tests {
             connection.take_deferred_statement(&foreign),
             Err(AccessError::Busy)
         );
-        let owner = connection.try_owned().unwrap();
+        let owner = connection
+            .retain_command(&mut connection.try_command().unwrap())
+            .unwrap();
         let owned = owner.resume().unwrap();
         assert_eq!(
             connection.take_deferred_statement(&owned),
@@ -604,7 +584,9 @@ mod tests {
         assert!(first.statement_releases.lock().unwrap().is_empty());
 
         drop(foreign);
-        let owner = other.try_owned().unwrap();
+        let owner = other
+            .retain_command(&mut other.try_command().unwrap())
+            .unwrap();
         let unread = owner.resume().unwrap();
         assert!(!other.requeue_deferred_statement(&unread, 29));
         assert!(other.is_closed());
@@ -622,7 +604,9 @@ mod tests {
     #[test]
     fn idle_unread_close_owns_the_actual_boundary_without_draining() {
         let connection = connection();
-        let response = connection.try_owned().unwrap();
+        let response = connection
+            .retain_command(&mut connection.try_command().unwrap())
+            .unwrap();
         let mut close = connection.try_close_command().unwrap();
         assert!(close.has_owned_response());
         close.invalidate();
@@ -634,7 +618,9 @@ mod tests {
     #[test]
     fn actual_response_operation_keeps_close_immediately_busy() {
         let connection = connection();
-        let response = connection.try_owned().unwrap();
+        let response = connection
+            .retain_command(&mut connection.try_command().unwrap())
+            .unwrap();
         let mut active = response.resume().unwrap();
         assert!(matches!(
             connection.try_close_command(),
@@ -710,7 +696,9 @@ mod tests {
     #[test]
     fn persistent_owner_blocks_commands_between_calls_and_moves_across_threads() {
         let connection = connection();
-        let owner = connection.try_owned().unwrap();
+        let owner = connection
+            .retain_command(&mut connection.try_command().unwrap())
+            .unwrap();
         assert!(matches!(connection.try_command(), Err(AccessError::Busy)));
         {
             let _lease = owner.resume().unwrap();
@@ -742,13 +730,17 @@ mod tests {
     #[test]
     fn lost_reader_retires_without_network_and_inflight_lease_releases_wire() {
         let connection = connection();
-        let owner = connection.try_owned().unwrap();
+        let owner = connection
+            .retain_command(&mut connection.try_command().unwrap())
+            .unwrap();
         drop(owner);
         assert!(connection.is_closed());
         assert!(connection.wire.lock().unwrap().is_none());
 
         let connection = self::connection();
-        let owner = connection.try_owned().unwrap();
+        let owner = connection
+            .retain_command(&mut connection.try_command().unwrap())
+            .unwrap();
         let lease = owner.resume().unwrap();
         // A concurrent Connection.close cannot wait for the live operation or
         // send another command over its incomplete response.
@@ -793,23 +785,32 @@ mod tests {
             let (connection, mut peer, mut budget) = compressed_connection(algorithm);
             let scope = Scope::new(Arc::clone(&connection.result_pool), 4096).unwrap();
             let _credit = scope.charge(4096 - scope.used()).unwrap();
-            let marker = control_frame_scope().unwrap();
-            let marker_used = marker.used();
             let mut lease = connection.try_command().unwrap();
+            // Identical bytes on the ordinary path must still respect quota.
+            let channel = &mut lease.session().unwrap().channel;
+            for payload in [&[1][..], &[0x19, 42, 0, 0, 0]] {
+                channel.new_command().unwrap();
+                let mut writer = MessageWriter::new(payload.len(), 1024).unwrap();
+                assert!(matches!(
+                    channel.send_until_control(&mut writer, payload, &mut budget, Some(&scope)),
+                    Err(ChannelError::Wire(WireError::Memory(_)))
+                ));
+                assert!(channel.discarded_unsent_command());
+                assert_eq!(connection.result_pool.used(), 4096);
+            }
             let mut statement = StatementClose::new_control(42, 1024).unwrap();
             while !matches!(
                 statement
                     .advance(&mut lease.session().unwrap().channel, &mut budget)
                     .unwrap(),
-                Step::Ready(())
+                ControlStep::Ready(())
             ) {}
             assert_eq!(connection.result_pool.used(), 4096);
             assert!(!connection.is_closed());
             let mut close = Close::new(lease).unwrap();
-            while !matches!(close.advance(&mut budget).unwrap(), Step::Ready(())) {}
+            while !matches!(close.advance(&mut budget).unwrap(), ControlStep::Ready(())) {}
             assert!(connection.is_closed());
             assert_eq!(connection.result_pool.used(), 4096);
-            assert_eq!(marker.used(), marker_used);
             // Both frames are below the compression threshold and have their
             // own sequence zero and exact payload, with no server response.
             let mut wire = [0; 28];
@@ -867,7 +868,7 @@ mod tests {
                 close
                     .advance(&mut lease.session().unwrap().channel, &mut budget)
                     .unwrap(),
-                Step::Ready(())
+                ControlStep::Ready(())
             ) {}
             let mut wire = [0; 16];
             peer.read_exact(&mut wire).unwrap();

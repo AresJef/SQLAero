@@ -4,7 +4,7 @@ use sqlaero_core::protocol::auth::AuthPath;
 use sqlaero_core::session::connect::{
     Authenticated, ConnectError, ConnectParams, ConnectTls, Endpoint, Establish,
 };
-use sqlaero_core::transport::channel::Step;
+use sqlaero_core::transport::channel::ControlStep;
 use sqlaero_core::transport::tls::{self, Mode, Version};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -130,9 +130,8 @@ fn establish(parameters: ConnectParams) -> Result<Authenticated, ConnectError> {
     let mut job = Establish::new(parameters)?;
     loop {
         match job.advance()? {
-            Step::Ready(connection) => return Ok(connection),
-            Step::Control => (),
-            Step::Wait(_) => panic!("establishment driver must handle its concrete readiness wait"),
+            ControlStep::Ready(connection) => return Ok(connection),
+            ControlStep::Control => (),
         }
     }
 }
@@ -372,9 +371,8 @@ fn query_with_memory(
     );
     loop {
         match query.advance(&mut connection.channel, &mut budget)? {
-            Step::Ready(response) => return Ok(response),
-            Step::Control => (),
-            Step::Wait(_) => panic!("query driver must handle readiness internally"),
+            ControlStep::Ready(response) => return Ok(response),
+            ControlStep::Control => (),
         }
     }
 }
@@ -412,14 +410,13 @@ fn native_call_preserves_all_sets_and_the_terminal_ok_on_the_same_channel() {
         let mut sets = Vec::new();
         loop {
             match job.advance(&mut connection.channel, &mut budget).unwrap() {
-                Step::Ready(response) => {
+                ControlStep::Ready(response) => {
                     sets.push(response);
                     if job.is_finished() {
                         break;
                     }
                 }
-                Step::Control => (),
-                Step::Wait(_) => panic!("query drives its concrete wait"),
+                ControlStep::Control => (),
             }
         }
         assert_eq!(
@@ -639,9 +636,8 @@ fn initialization_confirms_utc_encoding_timeouts_and_server_limit() {
             let mut initialize = Initialize::new(Establish::new(parameters).unwrap(), options);
             let ready = loop {
                 match initialize.advance().unwrap() {
-                    Step::Ready(ready) => break ready,
-                    Step::Control => (),
-                    Step::Wait(_) => panic!("unexpected wait"),
+                    ControlStep::Ready(ready) => break ready,
+                    ControlStep::Control => (),
                 }
             };
             assert_eq!(ready.confirmed.time_zone, "+00:00");
@@ -688,7 +684,7 @@ fn command_ownership_and_close_preserve_confirmed_local_facts() {
                 },
             );
             let ready = loop {
-                if let Step::Ready(ready) = initialize.advance().unwrap() {
+                if let ControlStep::Ready(ready) = initialize.advance().unwrap() {
                     break ready;
                 }
             };
@@ -723,7 +719,9 @@ fn command_ownership_and_close_preserve_confirmed_local_facts() {
                 Some(Duration::from_secs(1)),
             );
             loop {
-                if let Step::Ready(_) = query.advance(&mut session.channel, &mut budget).unwrap() {
+                if let ControlStep::Ready(_) =
+                    query.advance(&mut session.channel, &mut budget).unwrap()
+                {
                     break;
                 }
             }
@@ -731,7 +729,7 @@ fn command_ownership_and_close_preserve_confirmed_local_facts() {
             let mut close = Close::new(connection.try_command().unwrap()).unwrap();
             assert!(connection.is_closed());
             loop {
-                if let Step::Ready(()) = close.advance(&mut budget).unwrap() {
+                if let ControlStep::Ready(()) = close.advance(&mut budget).unwrap() {
                     break;
                 }
             }
@@ -849,7 +847,7 @@ fn all_client_charsets_quote_complete_values_in_both_real_sql_modes() {
                     },
                 );
                 let mut ready = loop {
-                    if let Step::Ready(ready) = initialize.advance().unwrap() {
+                    if let ControlStep::Ready(ready) = initialize.advance().unwrap() {
                         break ready;
                     }
                 };
@@ -898,7 +896,7 @@ fn all_client_charsets_quote_complete_values_in_both_real_sql_modes() {
                 )
                 .unwrap();
                 let response = loop {
-                    if let Step::Ready(response) = query
+                    if let ControlStep::Ready(response) = query
                         .advance(&mut connection.channel, &mut connection.budget)
                         .unwrap()
                     {
@@ -975,7 +973,7 @@ fn native_template_and_value_writers_keep_sql_data_separate_on_the_server() {
                     },
                 );
                 let mut ready = loop {
-                    if let Step::Ready(ready) = job.advance().unwrap() {
+                    if let ControlStep::Ready(ready) = job.advance().unwrap() {
                         break ready;
                     }
                 };
@@ -1023,7 +1021,7 @@ fn native_template_and_value_writers_keep_sql_data_separate_on_the_server() {
                 )
                 .unwrap();
                 let response = loop {
-                    if let Step::Ready(response) = query
+                    if let ControlStep::Ready(response) = query
                         .advance(&mut connection.channel, &mut connection.budget)
                         .unwrap()
                     {
@@ -1097,7 +1095,7 @@ fn dash_comment_space_classification_matches_mysql_for_supported_encodings() {
                 );
                 let response = loop {
                     match job.advance(&mut connection.channel, &mut budget) {
-                        Ok(Step::Ready(value)) => break Ok(value),
+                        Ok(ControlStep::Ready(value)) => break Ok(value),
                         Ok(_) => (),
                         Err(error) => break Err(error),
                     }
@@ -1192,9 +1190,8 @@ fn tracked_session_roles_change_independently_after_actual_confirmations() {
         );
         let ready = loop {
             match initialize.advance().unwrap() {
-                Step::Ready(ready) => break ready,
-                Step::Control => (),
-                Step::Wait(_) => panic!("unexpected wait"),
+                ControlStep::Ready(ready) => break ready,
+                ControlStep::Control => (),
             }
         };
         let connection = Connection::new(ready);
@@ -1234,9 +1231,8 @@ fn tracked_session_roles_change_independently_after_actual_confirmations() {
             );
             let response = loop {
                 match job.advance(&mut session.channel, &mut budget).unwrap() {
-                    Step::Ready(response) => break response,
-                    Step::Control => (),
-                    Step::Wait(_) => panic!("unexpected wait"),
+                    ControlStep::Ready(response) => break response,
+                    ControlStep::Control => (),
                 }
             };
             let mut facts = connection.facts.lock().unwrap();

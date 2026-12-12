@@ -13,7 +13,7 @@ use sqlaero_core::{
         query::RequestProgress,
         shared::{AccessError, CommandLease, Connection as NativeConnection},
     },
-    transport::{channel::Step, deadline::IoBudget},
+    transport::{channel::ControlStep, deadline::IoBudget},
 };
 use std::sync::Arc;
 
@@ -215,7 +215,7 @@ pub(crate) fn prepare(
             let session = lease.session().map_err(|error| errors::access(py, error))?;
             let step = py.detach(|| job.advance(&mut session.channel, budget));
             let error = match step {
-                Ok(Step::Ready(info)) => {
+                Ok(ControlStep::Ready(info)) => {
                     let handle = Handle {
                         info,
                         connection: Arc::clone(&connection.native),
@@ -226,15 +226,10 @@ pub(crate) fn prepare(
                     crate::control::check(py, budget)?;
                     return Ok(handle);
                 }
-                Ok(Step::Control) => match crate::control::check(py, budget) {
+                Ok(ControlStep::Control) => match crate::control::check(py, budget) {
                     Ok(()) => continue,
                     Err(error) => error,
                 },
-                Ok(Step::Wait(_)) => errors::client(
-                    py,
-                    ClientErrorCode::InternalState,
-                    "The native PREPARE returned an undriven I/O wait",
-                ),
                 Err(error) => errors::query(py, error),
             };
             if job.received_server_err() {
@@ -338,16 +333,8 @@ fn release_id(
                 .session()
                 .map_err(|error| FlushFailure::access(py, error))?;
             match py.detach(|| job.advance(&mut session.channel, budget)) {
-                Ok(Step::Ready(())) => return Ok(()),
-                Ok(Step::Control) => FlushFailure::checkpoint(py, budget)?,
-                Ok(Step::Wait(_)) => {
-                    return Err(errors::client(
-                        py,
-                        ClientErrorCode::InternalState,
-                        "The native statement CLOSE returned an undriven I/O wait",
-                    )
-                    .into());
-                }
+                Ok(ControlStep::Ready(())) => return Ok(()),
+                Ok(ControlStep::Control) => FlushFailure::checkpoint(py, budget)?,
                 Err(error) => {
                     discarded_unsent = job.discarded_unsent_command();
                     return Err(FlushFailure {

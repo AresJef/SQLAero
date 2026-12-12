@@ -3,7 +3,7 @@
 use mysql_common::constants::CapabilityFlags;
 use sqlaero_core::result::text::Response;
 use sqlaero_core::session::query::{Query, QueryError};
-use sqlaero_core::transport::channel::{Channel, Step};
+use sqlaero_core::transport::channel::{Channel, ControlStep};
 use sqlaero_core::transport::deadline::{Direction, IoBudget, TimeoutKind};
 use sqlaero_core::transport::socket::Transport;
 use std::io::{Read, Write};
@@ -59,9 +59,8 @@ fn next(
     }
     loop {
         match query.advance(channel, budget)? {
-            Step::Ready(response) => return Ok(response),
-            Step::Control => (),
-            Step::Wait(_) => panic!("Query drives concrete readiness internally"),
+            ControlStep::Ready(response) => return Ok(response),
+            ControlStep::Control => (),
         }
     }
 }

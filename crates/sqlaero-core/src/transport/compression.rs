@@ -1,6 +1,7 @@
 //! The classic compression layer, independent of socket and TLS ownership.
 
-use crate::memory::{Buffer, Scope, control_frame_scope, initialize_control_frame_scope};
+use super::channel::SendScope;
+use crate::memory::{Buffer, Scope};
 use crate::protocol::CapabilityFlags;
 use crate::protocol::framing::{MessageReader, MessageWriter, Progress, Sequence, WireError};
 use std::io::{self, Read, Write};
@@ -45,7 +46,6 @@ impl Codec {
         if !(1..=22).contains(&zstd_level) {
             return Err(WireError::Malformed("invalid Zstandard compression level"));
         }
-        initialize_control_frame_scope()?;
         Ok(Self {
             algorithm,
             zstd_level,
@@ -232,6 +232,17 @@ impl Codec {
         ordinary: &mut Sequence,
         scope: &Arc<Scope>,
     ) -> Result<Progress<()>, WireError> {
+        self.write_scoped(message, bytes, target, ordinary, SendScope::Tracked(scope))
+    }
+
+    pub(super) fn write_scoped<W: Write>(
+        &mut self,
+        message: &mut MessageWriter,
+        bytes: &[u8],
+        target: &mut W,
+        ordinary: &mut Sequence,
+        scope: SendScope<'_>,
+    ) -> Result<Progress<()>, WireError> {
         if self.failed {
             return Err(WireError::Malformed("compression exchange already failed"));
         }
@@ -274,11 +285,11 @@ impl Codec {
         bytes: &[u8],
         target: &mut W,
         ordinary: &mut Sequence,
-        scope: &Arc<Scope>,
+        scope: SendScope<'_>,
     ) -> Result<Progress<()>, WireError> {
         let mut work = 0;
         if !message.is_complete() {
-            if control_frame_scope().is_some_and(|marker| Arc::ptr_eq(scope, marker)) {
+            if matches!(scope, SendScope::ControlFrame) {
                 self.outbound.stage_control_frame(bytes.len())?;
             }
             let mut adapter = Writer {
@@ -336,7 +347,7 @@ struct Writer<'a, W> {
     state: &'a mut Outbound,
     target: &'a mut W,
     sequence: &'a mut u8,
-    scope: &'a Arc<Scope>,
+    scope: SendScope<'a>,
     work: &'a mut usize,
     error: Option<WireError>,
 }

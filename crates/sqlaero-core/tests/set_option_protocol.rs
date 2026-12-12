@@ -4,7 +4,7 @@ use sqlaero_core::protocol::framing::{self, Sequence};
 use sqlaero_core::protocol::{CapabilityFlags, StatusFlags};
 use sqlaero_core::result::text::Response;
 use sqlaero_core::session::query::{Query, QueryError, RequestProgress};
-use sqlaero_core::transport::channel::{Channel, Step};
+use sqlaero_core::transport::channel::{Channel, ControlStep};
 use sqlaero_core::transport::deadline::{Direction, IoBudget, TimeoutKind};
 use sqlaero_core::transport::socket::Transport;
 use std::io::{Read, Write};
@@ -72,9 +72,8 @@ fn advance_with_budget(
     }
     loop {
         match query.advance(channel, budget)? {
-            Step::Ready(response) => return Ok(response),
-            Step::Control => (),
-            Step::Wait(_) => panic!("Query drives concrete readiness"),
+            ControlStep::Ready(response) => return Ok(response),
+            ControlStep::Control => (),
         }
     }
 }

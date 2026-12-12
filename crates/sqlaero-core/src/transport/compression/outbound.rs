@@ -1,11 +1,10 @@
 //! Bounded compression and resumable writing of independent compressed frames.
 
-use super::Algorithm;
 use super::engine::Encoder;
-use crate::memory::{Buffer, Scope, control_frame_buffer};
+use super::{Algorithm, SendScope};
+use crate::memory::{Buffer, control_frame_buffer};
 use crate::protocol::framing::{Progress, WireError};
 use std::io::{self, Write};
-use std::sync::Arc;
 
 pub(super) const BLOCK: usize = 64 * 1024;
 pub(super) const STEP: usize = 256 * 1024;
@@ -92,7 +91,7 @@ impl Outbound {
         target: &mut W,
         sequence: &mut u8,
         input: &[u8],
-        scope: &Arc<Scope>,
+        scope: SendScope<'_>,
         work: &mut usize,
     ) -> Result<Progress<usize>, WireError> {
         if input.is_empty() {
@@ -109,6 +108,9 @@ impl Outbound {
             }
         }
         if self.plain.capacity() == 0 {
+            let SendScope::Tracked(scope) = scope else {
+                return Err(WireError::Malformed("missing compressed frame storage"));
+            };
             self.plain = Buffer::tracked(scope);
             self.encoded = Buffer::tracked(scope);
         }

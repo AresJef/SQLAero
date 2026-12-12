@@ -4,7 +4,7 @@ use crate::memory::Buffer;
 use crate::protocol::auth::{self, AuthError, AuthPath, AuthResponse, CachingSha2};
 use crate::protocol::framing::{MAX_MESSAGE_PAYLOAD, MessageReader, MessageWriter, WireError};
 use crate::protocol::packets;
-use crate::transport::channel::{Channel, ChannelError, Step};
+use crate::transport::channel::{Channel, ChannelError, ControlStep};
 use crate::transport::compression::{Negotiated, Options as CompressionOptions};
 use crate::transport::deadline::{Direction, IoBudget, TimeoutKind};
 use crate::transport::socket::{Transport, WaitStatus};
@@ -287,7 +287,7 @@ impl Establish {
     /// # Errors
     /// Returns a real establishment failure. Controlled secrets and transport
     /// are released immediately on failure; no alternate TLS policy is tried.
-    pub fn advance(&mut self) -> Result<Step<Authenticated>, ConnectError> {
+    pub fn advance(&mut self) -> Result<ControlStep<Authenticated>, ConnectError> {
         let result = self.advance_inner();
         if result.is_err() {
             self.params.password.zeroize();
@@ -299,7 +299,7 @@ impl Establish {
         result
     }
 
-    fn advance_inner(&mut self) -> Result<Step<Authenticated>, ConnectError> {
+    fn advance_inner(&mut self) -> Result<ControlStep<Authenticated>, ConnectError> {
         loop {
             self.budget
                 .as_ref()
@@ -313,26 +313,25 @@ impl Establish {
                 Phase::SslRequest | Phase::Login | Phase::Reply => self.send_authentication()?,
                 Phase::Greeting | Phase::Authentication => {
                     let data = match self.receive_authentication()? {
-                        Step::Ready(data) => data,
-                        Step::Wait(_) => continue,
-                        Step::Control => return Ok(Step::Control),
+                        ControlStep::Ready(data) => data,
+                        ControlStep::Control => return Ok(ControlStep::Control),
                     };
                     if self.phase == Phase::Greeting {
                         self.accept_greeting(&data)?;
                     } else if let Some(ready) = self.accept_authentication(&data)? {
-                        return Ok(Step::Ready(ready));
+                        return Ok(ControlStep::Ready(ready));
                     }
                     continue;
                 }
                 _ => return Err(ConnectError::Configuration("establishment already ended")),
             };
-            if matches!(step, Step::Control) {
-                return Ok(Step::Control);
+            if matches!(step, ControlStep::Control) {
+                return Ok(ControlStep::Control);
             }
         }
     }
 
-    fn advance_socket(&mut self) -> Result<Step<()>, ConnectError> {
+    fn advance_socket(&mut self) -> Result<ControlStep<()>, ConnectError> {
         let budget = self.budget.as_mut().ok_or(ConnectError::Configuration(
             "establishment already consumed",
         ))?;
@@ -355,7 +354,7 @@ impl Establish {
                         ))?;
                     match Transport::tcp(address) {
                         Ok(transport) => Ok(transport),
-                        Err(_) if !self.addresses.is_empty() => return Ok(Step::Ready(())),
+                        Err(_) if !self.addresses.is_empty() => return Ok(ControlStep::Ready(())),
                         Err(error) => Err(error),
                     }
                 }
@@ -374,16 +373,16 @@ impl Establish {
             Ok(true) => self.phase = Phase::Greeting,
             Ok(false) => {
                 if channel.wait(Direction::Write, budget)? == WaitStatus::Control {
-                    return Ok(Step::Control);
+                    return Ok(ControlStep::Control);
                 }
             }
             Err(_) if !self.addresses.is_empty() => self.channel = None,
             Err(error) => return Err(error.into()),
         }
-        Ok(Step::Ready(()))
+        Ok(ControlStep::Ready(()))
     }
 
-    fn advance_tls(&mut self) -> Result<Step<()>, ConnectError> {
+    fn advance_tls(&mut self) -> Result<ControlStep<()>, ConnectError> {
         let budget = self.budget.as_mut().ok_or(ConnectError::Configuration(
             "establishment already consumed",
         ))?;
@@ -403,22 +402,20 @@ impl Establish {
             maximum,
             source,
         };
-        match channel.handshake_step(budget).map_err(failure)? {
-            Step::Ready(()) => {
+        match channel
+            .until_control(budget, Channel::handshake_step)
+            .map_err(failure)?
+        {
+            ControlStep::Ready(()) => {
                 self.phase = Phase::Login;
                 self.prepare_login()?;
             }
-            Step::Wait(direction) => {
-                if channel.wait(direction, budget).map_err(failure)? == WaitStatus::Control {
-                    return Ok(Step::Control);
-                }
-            }
-            Step::Control => return Ok(Step::Control),
+            ControlStep::Control => return Ok(ControlStep::Control),
         }
-        Ok(Step::Ready(()))
+        Ok(ControlStep::Ready(()))
     }
 
-    fn send_authentication(&mut self) -> Result<Step<()>, ConnectError> {
+    fn send_authentication(&mut self) -> Result<ControlStep<()>, ConnectError> {
         let budget = self.budget.as_mut().ok_or(ConnectError::Configuration(
             "establishment already consumed",
         ))?;
@@ -429,8 +426,8 @@ impl Establish {
         let outgoing = self.outgoing.as_mut().ok_or(ConnectError::Configuration(
             "missing authentication response",
         ))?;
-        match channel.send_step(&mut outgoing.framing, &outgoing.bytes, budget, None)? {
-            Step::Ready(()) => {
+        match channel.send_until_control(&mut outgoing.framing, &outgoing.bytes, budget, None)? {
+            ControlStep::Ready(()) => {
                 self.outgoing = None;
                 if self.phase == Phase::SslRequest {
                     let tls = self
@@ -444,17 +441,12 @@ impl Establish {
                     self.phase = Phase::Authentication;
                 }
             }
-            Step::Wait(direction) => {
-                if channel.wait(direction, budget)? == WaitStatus::Control {
-                    return Ok(Step::Control);
-                }
-            }
-            Step::Control => return Ok(Step::Control),
+            ControlStep::Control => return Ok(ControlStep::Control),
         }
-        Ok(Step::Ready(()))
+        Ok(ControlStep::Ready(()))
     }
 
-    fn receive_authentication(&mut self) -> Result<Step<Buffer<u8>>, ConnectError> {
+    fn receive_authentication(&mut self) -> Result<ControlStep<Buffer<u8>>, ConnectError> {
         let budget = self.budget.as_mut().ok_or(ConnectError::Configuration(
             "establishment already consumed",
         ))?;
@@ -462,16 +454,12 @@ impl Establish {
             .channel
             .as_mut()
             .ok_or(ConnectError::Configuration("missing channel"))?;
-        match channel.receive_step(&mut self.incoming, budget, None)? {
-            Step::Ready(data) => {
+        match channel.receive_until_control(&mut self.incoming, budget, None)? {
+            ControlStep::Ready(data) => {
                 self.incoming = MessageReader::new(self.params.max_receive);
-                Ok(Step::Ready(data))
+                Ok(ControlStep::Ready(data))
             }
-            Step::Wait(direction) => match channel.wait(direction, budget)? {
-                WaitStatus::Control => Ok(Step::Control),
-                WaitStatus::Ready => Ok(Step::Wait(direction)),
-            },
-            Step::Control => Ok(Step::Control),
+            ControlStep::Control => Ok(ControlStep::Control),
         }
     }
 

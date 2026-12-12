@@ -9,7 +9,7 @@ use sqlaero_core::session::connect::{
 };
 use sqlaero_core::session::initialize::{Initialize, InitializeError, Options};
 use sqlaero_core::session::query::{Query, QueryError};
-use sqlaero_core::transport::channel::Step;
+use sqlaero_core::transport::channel::ControlStep;
 use sqlaero_core::transport::deadline::{IoBudget, TimeoutKind};
 use sqlaero_core::transport::{compression, tls};
 use std::fs::{self, OpenOptions};
@@ -89,9 +89,8 @@ fn try_connect_mode(
     let mut job = Initialize::new(Establish::new(parameters)?, options);
     loop {
         match job.advance()? {
-            Step::Ready(ready) => return Ok(ready.transport),
-            Step::Control => (),
-            Step::Wait(_) => panic!("initialization drives its own concrete wait"),
+            ControlStep::Ready(ready) => return Ok(ready.transport),
+            ControlStep::Control => (),
         }
     }
 }
@@ -152,12 +151,11 @@ fn query(connection: &mut Authenticated, request: Vec<u8>) -> Result<Response, Q
     let mut budget = budget();
     loop {
         match query.advance(&mut connection.channel, &mut budget)? {
-            Step::Ready(result) => {
+            ControlStep::Ready(result) => {
                 assert!(query.is_finished());
                 return Ok(result);
             }
-            Step::Control => (),
-            Step::Wait(_) => panic!("query drives its own concrete wait"),
+            ControlStep::Control => (),
         }
     }
 }
@@ -224,9 +222,8 @@ fn load(
         .unwrap();
     let result = loop {
         match job.advance(&mut connection.channel, &mut budget) {
-            Ok(Step::Ready(response)) => break Ok(response),
-            Ok(Step::Control) => (),
-            Ok(Step::Wait(_)) => panic!("Query drives concrete readiness"),
+            Ok(ControlStep::Ready(response)) => break Ok(response),
+            Ok(ControlStep::Control) => (),
             Err(error) => break Err(error),
         }
     };
@@ -339,9 +336,8 @@ fn local_cases(label: &str) {
                 )
                 .unwrap()
             {
-                Step::Control => (),
-                Step::Wait(_) => panic!("Query drives concrete readiness"),
-                Step::Ready(StreamEvent::End {
+                ControlStep::Control => (),
+                ControlStep::Ready(StreamEvent::End {
                     tail,
                     completion,
                     total_rows,
@@ -360,7 +356,7 @@ fn local_cases(label: &str) {
                     );
                     break;
                 }
-                Step::Ready(_) => panic!("LOAD must not invent a row header or row batch"),
+                ControlStep::Ready(_) => panic!("LOAD must not invent a row header or row batch"),
             }
         }
         sql(&mut connection, "DO 1").unwrap();

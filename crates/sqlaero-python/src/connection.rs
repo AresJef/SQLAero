@@ -26,7 +26,7 @@ use sqlaero_core::{
         shared::{Close as NativeClose, CloseError, CommandLease, Connection as NativeConnection},
     },
     transport::{
-        channel::Step,
+        channel::ControlStep,
         deadline::{IoBudget, TimeoutKind},
     },
 };
@@ -696,7 +696,7 @@ impl Connection {
             &mut Query,
             &mut sqlaero_core::transport::channel::Channel,
             &mut IoBudget,
-        ) -> Result<Step<T>, QueryError>
+        ) -> Result<ControlStep<T>, QueryError>
         + Send,
     ) -> Result<T, DriveFailure> {
         // A user command can change result encoding and then return ERR without
@@ -729,7 +729,7 @@ impl Connection {
             };
             let step = py.detach(|| advance(job, &mut session.channel, budget));
             match step {
-                Ok(Step::Ready(response)) => {
+                Ok(ControlStep::Ready(response)) => {
                     if let Some(completion) = response.completion()
                         && let Err(error) = self.publish(py, lease, completion)
                     {
@@ -742,7 +742,7 @@ impl Connection {
                     }
                     return Ok(response);
                 }
-                Ok(Step::Control) => {
+                Ok(ControlStep::Control) => {
                     if let Err(error) = py.check_signals() {
                         return Err(self.query_failure(py, lease, job, error, false, true));
                     }
@@ -756,14 +756,6 @@ impl Connection {
                             true,
                         ));
                     }
-                }
-                Ok(Step::Wait(_)) => {
-                    let error = errors::client(
-                        py,
-                        ClientErrorCode::InternalState,
-                        "native query returned an undriven I/O wait",
-                    );
-                    return Err(self.query_failure(py, lease, job, error, false, false));
                 }
                 Err(error) => {
                     if let QueryError::Paused(memory) = &error
@@ -968,16 +960,10 @@ impl Connection {
                     .map_err(|error| errors::wire(py, error))?;
                 crate::control::check(py, &budget)?;
                 match step {
-                    Step::Ready(sql) => {
+                    ControlStep::Ready(sql) => {
                         return self.control_with(py, &mut lease, &sql, &mut budget);
                     }
-                    Step::Control => (),
-                    Step::Wait(_) => {
-                        return Err(errors::internal_state(
-                            py,
-                            "server timeout writer requested I/O",
-                        ));
-                    }
+                    ControlStep::Control => (),
                 }
             }
         })()
@@ -1240,8 +1226,8 @@ macro_rules! connection_api {
                             py.detach(||io.advance(&mut budget)).map_err(|error|close_error(py,error))?
                         };
                         match step {
-                            Step::Ready(())=>return Ok(()),
-                            _=>crate::control::check(py,&budget)?,
+                            ControlStep::Ready(())=>return Ok(()),
+                            ControlStep::Control=>crate::control::check(py,&budget)?,
                         }
                     }
                 })();
@@ -1800,15 +1786,8 @@ pub(crate) fn connect(
             .detach(|| initialize.advance())
             .map_err(|error| errors::at(py, errors::initialize(py, error), "connect"))?
         {
-            Step::Ready(value) => break value,
-            Step::Control => py.check_signals()?,
-            Step::Wait(_) => {
-                return Err(errors::client(
-                    py,
-                    ClientErrorCode::InternalState,
-                    "initialization returned an undriven wait",
-                ));
-            }
+            ControlStep::Ready(value) => break value,
+            ControlStep::Control => py.check_signals()?,
         }
     };
     let compression_snapshot = ready.transport.channel.compression_options();

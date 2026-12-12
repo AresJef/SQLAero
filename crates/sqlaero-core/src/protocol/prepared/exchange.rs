@@ -1,14 +1,13 @@
 //! Cooperative prepared control commands over the one shared channel.
 
 use super::{PrepareReceiver, Statement};
-use crate::memory::{Pool, Reservation, Scope, control_frame_scope};
+use crate::memory::{Pool, Reservation, Scope};
 use crate::protocol::CapabilityFlags;
 use crate::protocol::framing::{MessageReader, MessageWriter, WireError};
 use crate::result::text::ResultError;
 use crate::session::query::{QueryError, RequestProgress};
-use crate::transport::channel::{Channel, Step};
+use crate::transport::channel::{Channel, ControlStep};
 use crate::transport::deadline::IoBudget;
-use crate::transport::socket::WaitStatus;
 use std::mem::size_of;
 use std::sync::Arc;
 
@@ -102,7 +101,7 @@ impl Prepare {
         &mut self,
         channel: &mut Channel,
         budget: &mut IoBudget,
-    ) -> Result<Step<Statement>, QueryError> {
+    ) -> Result<ControlStep<Statement>, QueryError> {
         let result = self.advance_inner(channel, budget);
         if result.is_err() {
             self.finished = true;
@@ -114,7 +113,7 @@ impl Prepare {
         &mut self,
         channel: &mut Channel,
         budget: &mut IoBudget,
-    ) -> Result<Step<Statement>, QueryError> {
+    ) -> Result<ControlStep<Statement>, QueryError> {
         if self.finished {
             return Err(WireError::Malformed("prepare exchange already ended").into());
         }
@@ -126,31 +125,25 @@ impl Prepare {
         loop {
             if !self.sent {
                 match channel
-                    .send_step(&mut self.sender, &self.request, budget, Some(&self.scope))
+                    .send_until_control(&mut self.sender, &self.request, budget, Some(&self.scope))
                     .inspect_err(|_| {
                         self.discarded_unsent = channel.discarded_unsent_command();
                     })? {
-                    Step::Ready(()) => self.sent = true,
-                    Step::Control => return Ok(Step::Control),
-                    Step::Wait(direction) => {
-                        if channel.wait(direction, budget)? == WaitStatus::Control {
-                            return Ok(Step::Control);
-                        }
-                        continue;
+                    ControlStep::Ready(()) => {
+                        self.sent = true;
+                        self.request = Vec::new();
                     }
+                    ControlStep::Control => return Ok(ControlStep::Control),
                 }
             }
-            let packet =
-                match channel.receive_step(&mut self.incoming, budget, Some(&self.scope))? {
-                    Step::Ready(packet) => packet,
-                    Step::Control => return Ok(Step::Control),
-                    Step::Wait(direction) => {
-                        if channel.wait(direction, budget)? == WaitStatus::Control {
-                            return Ok(Step::Control);
-                        }
-                        continue;
-                    }
-                };
+            let packet = match channel.receive_until_control(
+                &mut self.incoming,
+                budget,
+                Some(&self.scope),
+            )? {
+                ControlStep::Ready(packet) => packet,
+                ControlStep::Control => return Ok(ControlStep::Control),
+            };
             self.incoming = MessageReader::tracked(self.max_receive, &self.scope);
             processed = processed.saturating_add(packet.len());
             let result = self.receiver.push(&packet);
@@ -162,10 +155,10 @@ impl Prepare {
             }
             if let Some(statement) = result? {
                 self.finished = true;
-                return Ok(Step::Ready(statement));
+                return Ok(ControlStep::Ready(statement));
             }
             if processed >= 256 * 1024 {
-                return Ok(Step::Control);
+                return Ok(ControlStep::Control);
             }
         }
     }
@@ -219,7 +212,7 @@ impl Close {
         &mut self,
         channel: &mut Channel,
         budget: &mut IoBudget,
-    ) -> Result<Step<()>, QueryError> {
+    ) -> Result<ControlStep<()>, QueryError> {
         let result = self.advance_inner(channel, budget);
         if result.is_err() {
             self.finished = true;
@@ -231,7 +224,7 @@ impl Close {
         &mut self,
         channel: &mut Channel,
         budget: &mut IoBudget,
-    ) -> Result<Step<()>, QueryError> {
+    ) -> Result<ControlStep<()>, QueryError> {
         if self.finished {
             return Err(WireError::Malformed("close exchange already ended").into());
         }
@@ -239,28 +232,57 @@ impl Close {
             channel.new_command()?;
             self.started = true;
         }
-        loop {
-            match channel
-                .send_step(
-                    &mut self.sender,
-                    &self.request,
-                    budget,
-                    control_frame_scope(),
-                )
-                .inspect_err(|_| {
-                    self.discarded_unsent = channel.discarded_unsent_command();
-                })? {
-                Step::Ready(()) => {
-                    self.finished = true;
-                    return Ok(Step::Ready(()));
-                }
-                Step::Control => return Ok(Step::Control),
-                Step::Wait(direction) => {
-                    if channel.wait(direction, budget)? == WaitStatus::Control {
-                        return Ok(Step::Control);
-                    }
-                }
+        match channel
+            .send_control_until_control(&mut self.sender, &self.request, budget)
+            .inspect_err(|_| {
+                self.discarded_unsent = channel.discarded_unsent_command();
+            })? {
+            ControlStep::Ready(()) => {
+                self.finished = true;
+                Ok(ControlStep::Ready(()))
             }
+            ControlStep::Control => Ok(ControlStep::Control),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::{channel::paused_peer, compression::Algorithm};
+
+    #[test]
+    fn prepare_releases_request_only_after_flush() {
+        for compression in [None, Some(Algorithm::Zlib), Some(Algorithm::Zstd)] {
+            let mut request = vec![b'x'; 512 * 1024];
+            request[0] = 0x16;
+            let (mut channel, mut budget, peer) = paused_peer(request.clone(), compression);
+            let mut prepare = Prepare::new(
+                request,
+                CapabilityFlags::CLIENT_PROTOCOL_41,
+                1_000_000,
+                8192,
+                2_000_000,
+                Pool::new(2_000_000),
+            )
+            .unwrap();
+            let capacity = prepare.request.capacity();
+            assert!(matches!(
+                prepare.advance(&mut channel, &mut budget).unwrap(),
+                ControlStep::Control
+            ));
+            assert_eq!(prepare.progress(), RequestProgress::Sending);
+            while !prepare.sent {
+                assert_eq!(prepare.request.capacity(), capacity);
+                assert!(matches!(
+                    prepare.advance(&mut channel, &mut budget).unwrap(),
+                    ControlStep::Control
+                ));
+            }
+            let _socket = peer.join().unwrap();
+            assert_eq!(prepare.progress(), RequestProgress::AwaitingResponse);
+            assert_eq!(prepare.request.capacity(), 0);
+            assert!(!prepare.is_finished());
         }
     }
 }

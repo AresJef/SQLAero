@@ -338,12 +338,17 @@ impl RowBatch {
     pub fn scope(&self) -> &Arc<Scope> {
         self._owner.scope()
     }
-    /// Release fully consumed row allocations at their natural owner boundary.
-    /// Call only after the binding has atomically committed its final fetch;
-    /// metadata, total count, confirmation and delivered Python values remain.
-    pub fn release_rows(&mut self) {
-        self.bytes = Buffer::new();
-        self.fields = Buffer::new();
+    /// Consume up to `count` leading rows and return the number skipped.
+    /// Remaining cells keep their original offsets into the owned payload.
+    pub fn skip_prefix(&mut self, count: usize) -> usize {
+        let skipped = self.row_count.min(count);
+        if skipped != 0 {
+            let first = skipped * self.columns.len();
+            self.fields.as_mut_slice().copy_within(first.., 0);
+            self.fields.truncate(self.fields.len() - first);
+            self.row_count -= skipped;
+        }
+        skipped
     }
 
     /// Borrow one row's locations without allocation or connection locking.
@@ -450,16 +455,6 @@ impl Response {
         match self {
             Self::Command(ok) => ok,
             Self::Rows(rows) => &rows.completion,
-            Self::Counted { completion, .. } => completion,
-        }
-    }
-    /// Keep completion capacity owned across a bounded control yield between
-    /// unexpected result sets, without retaining their discarded row data.
-    #[must_use]
-    pub fn into_owned_completion(self) -> Completion {
-        match self {
-            Self::Command(ok) => ok,
-            Self::Rows(rows) => rows.completion,
             Self::Counted { completion, .. } => completion,
         }
     }
@@ -1545,6 +1540,49 @@ mod tests {
         assert_eq!(pool.used(), 0);
     }
     #[test]
+    fn skip_prefix_keeps_original_payload_and_whole_rows() {
+        for width in [1, 2] {
+            for count in [0, 1, 2, usize::MAX] {
+                let pool = Pool::new(1_000_000);
+                let mut collector = receiver(&pool, false);
+                collector.push(&[width]).unwrap();
+                for _ in 0..width {
+                    collector.push(&packet(253)).unwrap();
+                }
+                let length = 2 * usize::from(width);
+                collector.push(&b"\x01a\x01b"[..length]).unwrap();
+                collector.push(&b"\x01c\x01d"[..length]).unwrap();
+                let Response::Rows(mut batch) =
+                    collector.push(&[0xfe, 0, 0, 2, 0, 0, 0]).unwrap().unwrap()
+                else {
+                    panic!("expected two rows");
+                };
+                let payload = batch.bytes.as_ptr();
+                let expected = count.min(2);
+                assert_eq!(batch.skip_prefix(count), expected);
+                assert_eq!(batch.row_count, 2 - expected);
+                assert_eq!(batch.fields.len(), batch.row_count * usize::from(width));
+                assert_eq!(batch.bytes.as_ptr(), payload);
+                assert_eq!(batch.bytes.len(), 2 * length);
+                for index in 0..batch.row_count {
+                    let row = batch.row(index).unwrap();
+                    for (column, cell) in row.iter().enumerate() {
+                        let offset = (expected + index) * 2 + column;
+                        assert_eq!(
+                            cell.get(&batch.bytes).unwrap(),
+                            Some(&b"abcd"[offset..=offset])
+                        );
+                    }
+                }
+                assert_eq!(batch.skip_prefix(usize::MAX), 2 - expected);
+                assert_eq!(batch.skip_prefix(1), 0);
+                assert!(batch.fields.is_empty());
+                assert!(batch.row(0).is_none());
+            }
+        }
+    }
+
+    #[test]
     fn metadata_matches_public_packet_parser_and_has_separate_ownership() {
         let data = packet(253);
         let native = Column::parse(&data, 0).unwrap();
@@ -1559,7 +1597,7 @@ mod tests {
         collector.push(&[1]).unwrap();
         collector.push(&data).unwrap();
         collector.push(b"\x03abc").unwrap();
-        let Response::Rows(mut rows) = collector.push(&[0xfe, 0, 0, 2, 0, 0, 0]).unwrap().unwrap()
+        let Response::Rows(rows) = collector.push(&[0xfe, 0, 0, 2, 0, 0, 0]).unwrap().unwrap()
         else {
             panic!("expected rows")
         };
@@ -1571,11 +1609,14 @@ mod tests {
         assert_eq!(columns.label(0, Label::Name), Some("名字".as_bytes()));
         drop(collector);
         let before = pool.used();
-        rows.release_rows();
-        assert!(pool.used() < before);
         assert_eq!(rows.row_count, 1);
-        drop(rows);
-        assert!(pool.used() < before);
+        let storage = rows.bytes.capacity() + rows.fields.capacity() * size_of::<Cell>();
+        assert!(storage > 0);
+        drop(rows.rows);
+        assert!(before - pool.used() >= storage);
+        let after_rows = pool.used();
+        drop(rows.completion);
+        assert!(pool.used() < after_rows);
         assert_eq!(columns.label(0, Label::Table), Some(b"alias".as_slice()));
         assert_ne!(pool.used(), 0);
         drop(columns);
