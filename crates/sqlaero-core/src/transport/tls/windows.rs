@@ -5,6 +5,7 @@
 //! path under APPEND. VERIFY_CA omits only hostname matching. Only the
 //! explicit root store is shared across calls.
 
+use super::{CaMode, ConfigError, Policy, PreparedCaRoots};
 use rustls::{CertificateError, Error};
 use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 use std::ffi::c_void;
@@ -91,42 +92,84 @@ impl Drop for Certificate {
 }
 
 #[derive(Debug)]
-pub(super) struct ExplicitRoots {
+pub(super) struct PlatformRoots {
     store: Store,
+    #[cfg(test)]
+    count: usize,
 }
 
-impl ExplicitRoots {
-    pub(super) fn new() -> Result<Self, Error> {
+impl PlatformRoots {
+    pub(super) fn empty() -> Result<Self, ConfigError> {
         Ok(Self {
             store: Store::memory()?,
+            #[cfg(test)]
+            count: 0,
         })
     }
 
-    pub(super) fn add(&mut self, anchors: &[CertificateDer<'_>]) -> Result<(), Error> {
-        for anchor in anchors {
-            self.store.add(anchor.as_ref())?;
+    pub(super) fn push_certificates(
+        &mut self,
+        certificates: &[CertificateDer<'static>],
+    ) -> Result<(), ConfigError> {
+        if certificates.is_empty() {
+            return Err(ConfigError::Invalid("ca_file contains no trust anchors"));
+        }
+        // Preserve rustls validation of the entire bundle before CryptoAPI import.
+        let mut store = rustls::RootCertStore::empty();
+        store.roots.try_reserve_exact(certificates.len())?;
+        for certificate in certificates {
+            store
+                .add(CertificateDer::from(certificate.as_ref()))
+                .map_err(ConfigError::InvalidAnchor)?;
+        }
+        drop(store);
+        for certificate in certificates {
+            self.store
+                .add(certificate.as_ref())
+                .map_err(ConfigError::InvalidAnchor)?;
+            #[cfg(test)]
+            {
+                self.count += 1;
+            }
         }
         Ok(())
     }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.count
+    }
+}
+
+pub(super) fn trust_policy(
+    roots: Option<PreparedCaRoots>,
+    check_name: bool,
+    ca_mode: CaMode,
+) -> Result<Policy, ConfigError> {
+    Ok(Policy::Verify {
+        include_system: roots.is_none() || ca_mode == CaMode::Append,
+        roots: roots.map(|prepared| prepared.0),
+        check_name,
+    })
 }
 
 // SAFETY: This owns an in-memory CryptoAPI store without a thread-affine
 // provider. The handle may be used or closed by the thread owning the store.
-unsafe impl Send for ExplicitRoots {}
+unsafe impl Send for PlatformRoots {}
 
 // SAFETY: CryptoAPI permits concurrent use of an unchanged memory store.
 // Adding certificates requires exclusive Rust access. CertGetCertificateChain
 // only consults these roots through a per-verification engine, which borrows
 // the store until after its chain contexts and the engine have been freed.
-unsafe impl Sync for ExplicitRoots {}
+unsafe impl Sync for PlatformRoots {}
 
 struct Engine<'a> {
     handle: HCERTCHAINENGINE,
-    _roots: &'a ExplicitRoots,
+    _roots: &'a PlatformRoots,
 }
 
 impl<'a> Engine<'a> {
-    fn exclusive(roots: &'a ExplicitRoots) -> Result<Self, Error> {
+    fn exclusive(roots: &'a PlatformRoots) -> Result<Self, Error> {
         let configuration = CERT_CHAIN_ENGINE_CONFIG {
             cbSize: size_of::<CERT_CHAIN_ENGINE_CONFIG>() as u32,
             hExclusiveRoot: roots.store.0,
@@ -191,15 +234,15 @@ fn policy_error(code: u32) -> Error {
 /// decisions. A missing name disables only identity matching, as VERIFY_CA
 /// requires. OS trust work is synchronous; the caller rechecks its original
 /// deadline after returning, just as for the existing Apple adapter.
-pub(super) fn verify(
+pub(super) fn verify_platform_trust(
     end: &CertificateDer<'_>,
     intermediates: &[CertificateDer<'_>],
     name: Option<&ServerName<'_>>,
-    anchors: Option<&ExplicitRoots>,
+    anchors: Option<&PlatformRoots>,
     include_system: bool,
     ocsp: &[u8],
     now: UnixTime,
-) -> Result<(), Error> {
+) -> Result<(), rustls::Error> {
     let certificates = Store::memory()?;
     let end = certificates.add(end.as_ref())?;
     for intermediate in intermediates {

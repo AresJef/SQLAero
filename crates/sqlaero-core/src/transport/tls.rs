@@ -15,125 +15,14 @@ pub mod info;
 pub mod materials;
 use materials::{PreparedCaRoots, prepare_roots};
 
-// Keep native platform trust objects in this transport boundary. The supported
-// Apple wrapper owns its certificates and implements Send + Sync upstream.
-#[cfg(target_vendor = "apple")]
-type TrustAnchor = security_framework::certificate::SecCertificate;
-#[cfg(target_vendor = "apple")]
-type PreparedRoots = Vec<TrustAnchor>;
-#[cfg(windows)]
-type PreparedRoots = windows::ExplicitRoots;
-#[cfg(not(any(target_vendor = "apple", windows)))]
-type PreparedRoots = rustls::RootCertStore;
-
-#[cfg(windows)]
-mod windows;
-
-#[cfg(target_vendor = "apple")]
-type ValidatedRoots = PreparedRoots;
-#[cfg(not(target_vendor = "apple"))]
-type ValidatedRoots = rustls::RootCertStore;
-
-fn validate_anchors(
-    certificates: &[CertificateDer<'static>],
-) -> Result<ValidatedRoots, ConfigError> {
-    if certificates.is_empty() {
-        return Err(ConfigError::Invalid("ca_file contains no trust anchors"));
-    }
-    #[cfg(target_vendor = "apple")]
-    {
-        let mut roots = Vec::new();
-        roots.try_reserve_exact(certificates.len())?;
-        for certificate in certificates {
-            roots.push(
-                TrustAnchor::from_der(certificate.as_ref()).map_err(ConfigError::InvalidAnchor)?,
-            );
-        }
-        Ok(roots)
-    }
-    #[cfg(not(target_vendor = "apple"))]
-    {
-        // Validate and prepare DER at the configuration boundary. The Linux
-        // verifier borrows this store; it does not reload or reparse CA files
-        // while advancing the connection state machine.
-        let mut store = rustls::RootCertStore::empty();
-        store.roots.try_reserve_exact(certificates.len())?;
-        for certificate in certificates {
-            store
-                .add(CertificateDer::from(certificate.as_ref()))
-                .map_err(ConfigError::InvalidAnchor)?;
-        }
-        Ok(store)
-    }
-}
-
-fn prepare_anchors(
-    certificates: Vec<CertificateDer<'static>>,
-) -> Result<PreparedRoots, ConfigError> {
-    #[cfg(windows)]
-    {
-        let mut roots = PreparedRoots::new()?;
-        add_windows_roots(&mut roots, &certificates)?;
-        Ok(roots)
-    }
-    #[cfg(not(windows))]
-    {
-        validate_anchors(&certificates)
-    }
-}
-
-#[cfg(windows)]
-fn add_windows_roots(
-    roots: &mut PreparedRoots,
-    certificates: &[CertificateDer<'static>],
-) -> Result<(), ConfigError> {
-    validate_anchors(certificates)?;
-    roots.add(certificates).map_err(ConfigError::InvalidAnchor)
-}
-
-#[cfg(not(windows))]
-fn append_prepared_roots(
-    target: &mut PreparedRoots,
-    source: PreparedRoots,
-) -> Result<(), TryReserveError> {
-    #[cfg(not(target_vendor = "apple"))]
-    let (target, source) = (&mut target.roots, source.roots);
-    target.try_reserve(source.len())?;
-    target.extend(source);
-    Ok(())
-}
-
-#[cfg(not(any(target_vendor = "apple", windows)))]
-fn load_system_roots(ca_mode: CaMode) -> Result<rustls::RootCertStore, ConfigError> {
-    // Partial loader errors do not discard usable roots. An empty native
-    // store cannot satisfy a system trust policy.
-    let loaded = rustls_native_certs::load_native_certs();
-    let mut roots = rustls::RootCertStore::empty();
-    roots.roots.try_reserve_exact(loaded.certs.len())?;
-    roots.add_parsable_certificates(loaded.certs);
-    if roots.is_empty() {
-        return Err(ConfigError::SystemTrustUnavailable {
-            ca_mode,
-            cause: loaded.errors.into_iter().next(),
-        });
-    }
-    Ok(roots)
-}
-
-fn system_ca_policy(_ca_mode: CaMode) -> Result<Policy, ConfigError> {
-    #[cfg(any(target_vendor = "apple", windows))]
-    {
-        Ok(Policy::SystemCa)
-    }
-    #[cfg(not(any(target_vendor = "apple", windows)))]
-    {
-        Ok(Policy::Explicit {
-            roots: Arc::new(load_system_roots(_ca_mode)?),
-            check_name: false,
-            include_system: false,
-        })
-    }
-}
+#[cfg_attr(target_vendor = "apple", path = "tls/apple.rs")]
+#[cfg_attr(target_os = "windows", path = "tls/windows.rs")]
+#[cfg_attr(
+    not(any(target_vendor = "apple", target_os = "windows")),
+    path = "tls/unix.rs"
+)]
+mod platform;
+use platform::{PlatformRoots, trust_policy, verify_platform_trust};
 
 /// A non-secret explanation of invalid TLS configuration material.
 #[derive(Debug, thiserror::Error)]
@@ -567,11 +456,11 @@ fn build_client_config(
         }),
         (Mode::VerifyCa, None) => Arc::new(PolicyVerifier {
             provider: Arc::clone(&provider),
-            policy: system_ca_policy(ca_mode)?,
+            policy: trust_policy(None, false, ca_mode)?,
         }),
         (Mode::VerifyIdentity | Mode::VerifyCa, Some(prepare)) => Arc::new(PolicyVerifier {
             provider: Arc::clone(&provider),
-            policy: explicit_policy(prepare()?, mode == Mode::VerifyIdentity, ca_mode)?,
+            policy: trust_policy(Some(prepare()?), mode == Mode::VerifyIdentity, ca_mode)?,
         }),
     };
     let builder = rustls::ClientConfig::builder_with_provider(provider)
@@ -586,68 +475,14 @@ fn build_client_config(
     Ok(Some(Arc::new(config)))
 }
 
-fn explicit_policy(
-    PreparedCaRoots(roots): PreparedCaRoots,
-    check_name: bool,
-    ca_mode: CaMode,
-) -> Result<Policy, ConfigError> {
-    #[cfg(not(any(target_vendor = "apple", windows)))]
-    let roots = if ca_mode == CaMode::Append {
-        let system = load_system_roots(ca_mode)?;
-        Arc::new(merge_parsed_roots(roots, system)?)
-    } else {
-        roots
-    };
-    Ok(Policy::Explicit {
-        roots,
-        check_name,
-        include_system: ca_mode == CaMode::Append,
-    })
-}
-
-#[cfg(not(any(target_vendor = "apple", windows)))]
-fn merge_parsed_roots(
-    roots: Arc<PreparedRoots>,
-    system: PreparedRoots,
-) -> Result<PreparedRoots, TryReserveError> {
-    // rustls takes a contiguous anchor slice. Preserve the existing single
-    // chain evaluation and anchor order while using freshly loaded system roots.
-    let roots = match Arc::try_unwrap(roots) {
-        Ok(mut owned) => {
-            append_prepared_roots(&mut owned, system)?;
-            return Ok(owned);
-        }
-        Err(shared) => shared,
-    };
-    let mut merged = rustls::RootCertStore::empty();
-    merged
-        .roots
-        .try_reserve_exact(roots.roots.len() + system.roots.len())?;
-    for anchor in &roots.roots {
-        merged.roots.push(rustls_pki_types::TrustAnchor {
-            subject: owned_bytes(anchor.subject.as_ref())?.into(),
-            subject_public_key_info: owned_bytes(anchor.subject_public_key_info.as_ref())?.into(),
-            name_constraints: anchor
-                .name_constraints
-                .as_ref()
-                .map(|constraints| owned_bytes(constraints.as_ref()).map(Into::into))
-                .transpose()?,
-        });
-    }
-    merged.roots.extend(system.roots);
-    Ok(merged)
-}
-
 #[derive(Debug)]
 enum Policy {
     Required,
-    Explicit {
-        roots: Arc<PreparedRoots>,
+    Verify {
+        roots: Option<Arc<PlatformRoots>>,
         check_name: bool,
         include_system: bool,
     },
-    #[cfg(any(target_vendor = "apple", windows))]
-    SystemCa,
 }
 
 #[derive(Debug)]
@@ -667,7 +502,7 @@ impl rustls::client::danger::ServerCertVerifier for PolicyVerifier {
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
         match &self.policy {
             Policy::Required => (),
-            Policy::Explicit {
+            Policy::Verify {
                 roots,
                 check_name,
                 include_system,
@@ -676,15 +511,11 @@ impl rustls::client::danger::ServerCertVerifier for PolicyVerifier {
                     end,
                     intermediates,
                     check_name.then_some(name),
-                    Some(roots.as_ref()),
+                    roots.as_deref(),
                     *include_system,
                     ocsp,
                     now,
                 )?;
-            }
-            #[cfg(any(target_vendor = "apple", windows))]
-            Policy::SystemCa => {
-                verify_platform_trust(end, intermediates, None, None, true, ocsp, now)?;
             }
         }
         Ok(rustls::client::danger::ServerCertVerified::assertion())
@@ -720,100 +551,6 @@ impl rustls::client::danger::ServerCertVerifier for PolicyVerifier {
             .signature_verification_algorithms
             .supported_schemes()
     }
-}
-
-#[cfg(target_vendor = "apple")]
-fn verify_platform_trust(
-    end: &CertificateDer<'_>,
-    intermediates: &[CertificateDer<'_>],
-    name: Option<&rustls_pki_types::ServerName<'_>>,
-    anchors: Option<&PreparedRoots>,
-    include_system: bool,
-    ocsp: &[u8],
-    now: rustls_pki_types::UnixTime,
-) -> Result<(), rustls::Error> {
-    use core_foundation::date::CFDate;
-    use core_foundation_sys::date::kCFAbsoluteTimeIntervalSince1970;
-    use security_framework::{
-        certificate::SecCertificate, policy::SecPolicy, secure_transport::SslProtocolSide,
-        trust::SecTrust,
-    };
-    let certificates = std::iter::once(end)
-        .chain(intermediates.iter())
-        .map(|certificate| SecCertificate::from_der(certificate.as_ref()))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
-    // SAFETY: CoreFoundation owns this immutable, exported epoch constant.
-    let epoch = unsafe { kCFAbsoluteTimeIntervalSince1970 };
-    let date = CFDate::new(now.as_secs() as f64 - epoch);
-    let hostname = name.map(rustls_pki_types::ServerName::to_str);
-    let policy = SecPolicy::create_ssl(SslProtocolSide::SERVER, hostname.as_deref());
-    let mut trust = SecTrust::create_with_certificates(&certificates, &[policy])
-        .map_err(|error| rustls::Error::General(error.to_string()))?;
-    if let Some(anchors) = anchors {
-        trust
-            .set_anchor_certificates(anchors)
-            .map_err(|error| rustls::Error::General(error.to_string()))?;
-        // Root-source composition does not replace the native SSL policy,
-        // including its applicable revocation rules.
-        trust
-            .set_trust_anchor_certificates_only(!include_system)
-            .map_err(|error| rustls::Error::General(error.to_string()))?;
-    }
-    trust
-        .set_trust_verify_date(&date)
-        .map_err(|error| rustls::Error::General(error.to_string()))?;
-    if !ocsp.is_empty() {
-        trust
-            .set_trust_ocsp_response(std::iter::once(ocsp))
-            .map_err(|error| rustls::Error::General(error.to_string()))?;
-    }
-    // Preserve the system policy, including its possible synchronous work.
-    // The connection driver checks the original deadline after this call; it
-    // does not pretend that OS trust evaluation can be instantly preempted.
-    trust
-        .evaluate_with_error()
-        .map_err(|error| rustls::Error::General(error.to_string()))
-}
-
-#[cfg(not(any(target_vendor = "apple", windows)))]
-fn verify_platform_trust(
-    end: &CertificateDer<'_>,
-    intermediates: &[CertificateDer<'_>],
-    name: Option<&rustls_pki_types::ServerName<'_>>,
-    anchors: Option<&PreparedRoots>,
-    _include_system: bool,
-    _ocsp: &[u8],
-    now: rustls_pki_types::UnixTime,
-) -> Result<(), rustls::Error> {
-    let roots = anchors.ok_or_else(|| {
-        rustls::Error::General("system trust anchors were not prepared".to_owned())
-    })?;
-    let certificate = rustls::server::ParsedCertificate::try_from(end)?;
-    rustls::client::verify_server_cert_signed_by_trust_anchor(
-        &certificate,
-        roots,
-        intermediates,
-        now,
-        provider().signature_verification_algorithms.all,
-    )?;
-    if let Some(name) = name {
-        rustls::client::verify_server_name(&certificate, name)?;
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn verify_platform_trust(
-    end: &CertificateDer<'_>,
-    intermediates: &[CertificateDer<'_>],
-    name: Option<&rustls_pki_types::ServerName<'_>>,
-    anchors: Option<&PreparedRoots>,
-    include_system: bool,
-    ocsp: &[u8],
-    now: rustls_pki_types::UnixTime,
-) -> Result<(), rustls::Error> {
-    windows::verify(end, intermediates, name, anchors, include_system, ocsp, now)
 }
 
 #[cfg(test)]
@@ -909,9 +646,9 @@ mod tests {
         let roots = prepare_roots(ca_certificates(pem).unwrap()).unwrap();
         for (mode, expected_name_check) in [(Mode::VerifyCa, false), (Mode::VerifyIdentity, true)] {
             let policy =
-                explicit_policy(roots.clone(), expected_name_check, CaMode::Replace).unwrap();
-            let Policy::Explicit {
-                roots: retained,
+                trust_policy(Some(roots.clone()), expected_name_check, CaMode::Replace).unwrap();
+            let Policy::Verify {
+                roots: Some(retained),
                 check_name,
                 include_system,
             } = policy
@@ -933,31 +670,6 @@ mod tests {
                 .unwrap()
                 .is_some()
             );
-        }
-    }
-
-    #[cfg(not(any(target_vendor = "apple", windows)))]
-    #[test]
-    fn appending_roots_preserves_order_and_moves_uniquely_owned_anchors() {
-        let pem = include_bytes!("../../tests/fixtures/tls-diagnostics/anchors.pem");
-        for shared in [false, true] {
-            let explicit = prepare_roots(ca_certificates(pem).unwrap()).unwrap().0;
-            let retained = shared.then(|| Arc::clone(&explicit));
-            let explicit_subject = explicit.roots[0].subject.as_ref().as_ptr();
-            let system = validate_anchors(&ca_certificates(pem).unwrap()).unwrap();
-            let system_subject = system.roots[0].subject.as_ref().as_ptr();
-            let merged = merge_parsed_roots(explicit, system).unwrap();
-            assert_eq!(merged.roots.len(), 2);
-            assert_eq!(merged.roots[0], merged.roots[1]);
-            assert_eq!(
-                merged.roots[0].subject.as_ref().as_ptr() == explicit_subject,
-                !shared
-            );
-            assert_eq!(merged.roots[1].subject.as_ref().as_ptr(), system_subject);
-            if let Some(retained) = retained {
-                assert_eq!(retained.roots.len(), 1);
-                assert_eq!(retained.roots[0], merged.roots[0]);
-            }
         }
     }
 
@@ -1042,8 +754,8 @@ mod tests {
         let wrong = rustls_pki_types::ServerName::try_from("unrelated.invalid").unwrap();
         let identity = PolicyVerifier {
             provider: provider(),
-            policy: Policy::Explicit {
-                roots: prepare_roots(ca.clone()).unwrap().0,
+            policy: Policy::Verify {
+                roots: Some(prepare_roots(ca.clone()).unwrap().0),
                 check_name: true,
                 include_system: false,
             },
@@ -1079,8 +791,8 @@ mod tests {
         );
         let ca_only = PolicyVerifier {
             provider: provider(),
-            policy: Policy::Explicit {
-                roots: prepare_roots(ca).unwrap().0,
+            policy: Policy::Verify {
+                roots: Some(prepare_roots(ca).unwrap().0),
                 check_name: false,
                 include_system: false,
             },
@@ -1092,8 +804,8 @@ mod tests {
         );
         let wrong_root = PolicyVerifier {
             provider: provider(),
-            policy: Policy::Explicit {
-                roots: prepare_roots(client).unwrap().0,
+            policy: Policy::Verify {
+                roots: Some(prepare_roots(client).unwrap().0),
                 check_name: false,
                 include_system: false,
             },
@@ -1122,8 +834,8 @@ mod tests {
         for check_name in [false, true] {
             let verifier = PolicyVerifier {
                 provider: provider(),
-                policy: explicit_policy(
-                    prepare_roots(ca.clone()).unwrap(),
+                policy: trust_policy(
+                    Some(prepare_roots(ca.clone()).unwrap()),
                     check_name,
                     CaMode::Append,
                 )
@@ -1152,8 +864,8 @@ mod tests {
             );
             let wrong_root = PolicyVerifier {
                 provider: provider(),
-                policy: explicit_policy(
-                    prepare_roots(client.clone()).unwrap(),
+                policy: trust_policy(
+                    Some(prepare_roots(client.clone()).unwrap()),
                     check_name,
                     CaMode::Append,
                 )
@@ -1180,5 +892,55 @@ mod tests {
             assert!(text.parse::<Version>().is_err());
         }
         assert!("PREFERRED".parse::<Mode>().is_err());
+    }
+
+    #[test]
+    fn directory_is_ordered_complete_nonrecursive_and_follows_file_links() {
+        use materials::{DirectoryError, prepare_directory_roots};
+        use std::fs;
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/tls-diagnostics/anchors.pem");
+        let pem = fs::read(&fixture).unwrap();
+        let directory = std::env::temp_dir().join(format!(
+            "sqlaero-d-ca-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&directory).unwrap();
+        assert!(matches!(
+            prepare_directory_roots(&directory),
+            Err(DirectoryError::Empty(_))
+        ));
+        fs::write(directory.join("b.CRT"), [&pem[..], &pem[..]].concat()).unwrap();
+        assert_eq!(prepare_directory_roots(&directory).unwrap().0.len(), 2);
+        fs::write(directory.join("b.CRT"), &pem).unwrap();
+        fs::write(directory.join("a.pem"), &pem).unwrap();
+        fs::write(directory.join(".hidden.cer"), &pem).unwrap();
+        fs::write(directory.join("README"), b"not PEM").unwrap();
+        fs::create_dir(directory.join("sub.pem")).unwrap();
+        fs::write(directory.join("sub.pem/ignored.pem"), b"broken").unwrap();
+        assert_eq!(prepare_directory_roots(&directory).unwrap().0.len(), 3);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&fixture, directory.join("outside.PEM")).unwrap();
+            std::os::unix::fs::symlink(directory.join("sub.pem"), directory.join("linked-dir.CRT"))
+                .unwrap();
+            assert_eq!(prepare_directory_roots(&directory).unwrap().0.len(), 4);
+            std::os::unix::fs::symlink(directory.join("missing"), directory.join("broken.pem"))
+                .unwrap();
+            assert!(
+                matches!(prepare_directory_roots(&directory), Err(DirectoryError::Io { path, .. }) if path.ends_with("broken.pem"))
+            );
+            fs::remove_file(directory.join("broken.pem")).unwrap();
+        }
+        fs::write(directory.join("a.pem"), b"broken").unwrap();
+        fs::write(directory.join("b.CRT"), b"also broken").unwrap();
+        assert!(
+            matches!(prepare_directory_roots(&directory), Err(DirectoryError::Material { path, .. }) if path.ends_with("a.pem"))
+        );
+        fs::remove_dir_all(directory).unwrap();
     }
 }

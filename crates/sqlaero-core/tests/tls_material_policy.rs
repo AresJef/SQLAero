@@ -97,18 +97,12 @@ fn directory_members_consume_the_same_complete_ca_policy() {
     std::fs::create_dir(&directory.0).unwrap();
     let member = directory.0.join("active.pem");
     std::fs::write(&member, [CA, CA].concat()).unwrap();
-    assert_eq!(
-        tls::materials::directory_certificates(&directory.0)
-            .unwrap()
-            .len(),
-        2
-    );
     let prepared = tls::materials::prepare_directory_roots(&directory.0).unwrap();
     for label in ["PUBLIC KEY", "PRIVATE KEY", "UNRECOGNIZED TEST MATERIAL"] {
         let suffix =
             format!("-----BEGIN {label}-----\nU0VDUkVUX01BUktFUg==\n-----END {label}-----\n");
         std::fs::write(&member, [CA, suffix.as_bytes()].concat()).unwrap();
-        let error = tls::materials::directory_certificates(&directory.0).unwrap_err();
+        let error = tls::materials::prepare_directory_roots(&directory.0).unwrap_err();
         match &error {
             tls::materials::DirectoryError::Material { path, source } => {
                 assert_eq!(path.as_ref(), member);
@@ -117,11 +111,18 @@ fn directory_members_consume_the_same_complete_ca_policy() {
             _ => panic!("the complete member should fail its material policy"),
         }
         assert!(!error.to_string().contains("U0VDUkVUX01BUktFUg"));
-        assert!(matches!(
-            tls::materials::prepare_directory_roots(&directory.0),
-            Err(tls::materials::DirectoryError::Material { path, .. }) if path.as_ref() == member
-        ));
     }
+    std::fs::write(
+        &member,
+        b"-----BEGIN CERTIFICATE-----\nMAA=\n-----END CERTIFICATE-----\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        tls::materials::prepare_directory_roots(&directory.0),
+        Err(tls::materials::DirectoryError::Trust {
+            path, source: tls::ConfigError::InvalidAnchor(_),
+        }) if path.as_ref() == member
+    ));
     assert!(
         tls::client_config_with_prepared_roots(
             tls::Mode::VerifyCa,
@@ -138,8 +139,14 @@ fn directory_members_consume_the_same_complete_ca_policy() {
 
 #[test]
 fn native_anchor_preparation_preserves_its_real_underlying_failure() {
+    assert!(matches!(
+        tls::materials::prepare_roots(Vec::new()),
+        Err(tls::ConfigError::Invalid(
+            "ca_file contains no trust anchors"
+        ))
+    ));
     let error =
-        tls::materials::validate_roots(&[rustls_pki_types::CertificateDer::from(vec![0x30, 0])])
+        tls::materials::prepare_roots(vec![rustls_pki_types::CertificateDer::from(vec![0x30, 0])])
             .unwrap_err();
     assert!(matches!(&error, tls::ConfigError::InvalidAnchor(_)));
     assert!(std::error::Error::source(&error).is_some());
