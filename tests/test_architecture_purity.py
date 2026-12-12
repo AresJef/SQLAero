@@ -427,3 +427,9 @@ def test_development_docs_use_current_source_paths() -> None:
     _reject([SPEC], re.compile(r"共享转码核心与JSON输入讨论稿-20261111\.md"))
     violations = [hit for path in (SPEC, DISCUSSION) for hit in _broken_source_links(path)]
     assert not violations, "\n".join(violations)
+
+
+def test_input_transparency_has_no_target_dispatch() -> None:
+    forbidden = re.compile(r"\b(?:ObjectDispatch|MysqlText|MysqlPrepared|Json)\b")
+    for source in (PYTHON / "input").rglob("*.rs"):
+        assert not forbidden.search(_rust_code(source.read_text(encoding="utf-8"))), source

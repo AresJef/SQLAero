@@ -151,9 +151,11 @@ impl ScalarTypes {
     pub(crate) fn transparent<'py>(
         &self,
         value: &Bound<'py, PyAny>,
-        budget: Option<&dyn Checkpoint>,
+        budget: &dyn Checkpoint,
+        policy: transparent::UnwrapPolicy,
     ) -> PyResult<Option<transparent::Value<'py>>> {
-        transparent::read(value, self, budget)
+        let chain = transparent::read(value, self, budget, policy, None, &[])?;
+        Ok((chain.len() != 0).then_some(chain))
     }
 
     /// Describe only the failed with bounded text and no arbitrary repr

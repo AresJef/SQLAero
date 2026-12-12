@@ -320,8 +320,12 @@ impl super::NumpyTypes {
         self.recognize(value).is_some()
     }
 
-    pub(in crate::input) fn recognizes_array(&self, value: &Bound<'_, PyAny>) -> bool {
-        self.arrays.accepts(value)
+    pub(in crate::input) fn recognizes_array(
+        &self,
+        value: &Bound<'_, PyAny>,
+        budget: Option<&dyn Checkpoint>,
+    ) -> PyResult<bool> {
+        self.arrays.accepts(value, budget)
     }
 }
 
@@ -814,11 +818,14 @@ impl<'py> NumpySource<'py> {
     #[inline]
     fn checked_root(&self) -> PyResult<(Export<'_, 'py>, usize, [usize; 2])> {
         let py = self.owner.py();
-        if !self.dtype_get.get(&self.owner)?.is(&self.dtype) {
-            return Err(errors::builtin_message::<PyBufferError>(
+        let dtype_changed = || {
+            errors::builtin_message::<PyBufferError>(
                 py,
                 "NumPy input dtype changed during serialization; keep input storage stable",
-            ));
+            )
+        };
+        if !self.allocation.native_root() && !self.dtype_get.get(&self.owner)?.is(&self.dtype) {
+            return Err(dtype_changed());
         }
         let (dimensions, lengths) = match self.shape {
             Shape::Scalar => (0, [1, 1]),
@@ -839,7 +846,7 @@ impl<'py> NumpySource<'py> {
         let current_dtype = self.dtype_get.get(&self.owner)?;
         if !current_dtype.is(&self.dtype) {
             drop(root);
-            return Err(super::allocation::bounds_error(py));
+            return Err(dtype_changed());
         }
         Ok((root, dimensions, lengths))
     }
@@ -1720,9 +1727,7 @@ impl NumpySource<'_> {
         let block = self.raw.as_ref()?;
         let index = match self.shape {
             Shape::Vector { length } if column == 0 && row < length => row,
-            Shape::Table { rows, columns }
-                if matches!(kind, Kind::I64) && row < rows && column < columns =>
-            {
+            Shape::Table { rows, columns } if row < rows && column < columns => {
                 row.checked_mul(columns)?.checked_add(column)?
             }
             _ => return None,

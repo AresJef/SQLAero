@@ -164,7 +164,7 @@ impl<'py> Record<'py> {
             if scalar_mask {
                 Some(mask.clone())
             } else {
-                if !api.accepts(mask) || api.is_masked(mask, budget)? {
+                if !api.accepts(mask, Some(budget))? {
                     return Err(errors::builtin_message::<PyTypeError>(
                         py,
                         "structured mask requires actual bool fields with matching data axes",

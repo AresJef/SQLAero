@@ -233,3 +233,39 @@ def test_numpy_temporal_table_real_nat_is_valid_in_strict_json(base: type[Any]) 
     source = base("NaT", "ns")
     assert _sqlaero._escape_projection(source) == "NULL"
     assert json_dumps(source, allow_nan=False) == b"null"
+
+
+@pytest.mark.parametrize("dtype", [
+    "i1", "i2", "i4", "i8", "u1", "u2", "u4", "u8", "f2", "f4", "f8", "?",
+])
+@pytest.mark.parametrize("layout", ["native", "strided", "swapped", "unaligned"])
+def test_numeric_tables_preserve_each_logical_word(dtype: str, layout: str) -> None:
+    values = [[0, 1], [1, 0]]
+    if dtype.startswith("f"):
+        values = [[-0.0, 0.5], [-1.25, 2.0]]
+    elif dtype != "?":
+        limits = np.iinfo(dtype)
+        values = [[limits.min, 1], [limits.max, 0]]
+    # Cross both the minimum copied-run length and the 1024-word boundary.
+    values = values * 257
+    source = np.array(values, dtype=dtype)
+    if layout == "strided":
+        source = np.repeat(source[::-1], 2, axis=1)[::-1, ::2]
+    elif layout == "swapped":
+        source = source.astype(source.dtype.newbyteorder("S"))
+    elif layout == "unaligned":
+        source = np.ndarray(source.shape, dtype=dtype, buffer=bytearray(source.nbytes + 1), offset=1)
+        source[:] = values
+    expected = [[False, True], [True, False]] * 257 if dtype == "?" else values
+    assert json_dumps(source) == json_dumps(expected)
+    assert _sqlaero._encode_value(source).to_bytes() == _sqlaero._encode_value(expected).to_bytes()
+    assert _sqlaero._encode_native_rows(source, many=True) == _sqlaero._encode_native_rows(expected, many=True)
+
+
+@pytest.mark.parametrize("dtype", ["f2", "f4", "f8"])
+def test_nonfinite_table_keeps_target_policy(dtype: str) -> None:
+    source = np.array([[0.5, math.nan], [math.inf, -math.inf]] * 32, dtype=dtype)
+    assert json_dumps(source) == b"[" + b",".join([b"[0.5,null],[null,null]"] * 32) + b"]"
+    with pytest.raises(ValueError):
+        json_dumps(source, allow_nan=False)
+    assert _sqlaero._encode_value(source).to_bytes() == b"(" + b",".join([b"(0.5e0,NULL),(NULL,NULL)"] * 32) + b")"

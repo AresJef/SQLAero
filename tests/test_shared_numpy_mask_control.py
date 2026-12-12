@@ -127,3 +127,83 @@ def test_actual_database_stores_masked_values_as_null(label: str, kind: type, pr
         with connection.cursor() as check:
             check.execute("SELECT value FROM mask_facts ORDER BY id")
             assert check.fetchall() == ((7,), (None,), (8,), (None,))
+
+
+@pytest.mark.parametrize("source_kind", ["array", "enum", "masked", "mask", "record", "nullable"])
+@pytest.mark.parametrize("failure", ["pending", "custom", "interrupt", "memory", "detached"])
+def test_mask_qualification_preserves_readiness_failures(
+    source_kind: str, failure: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from enum import Enum
+    import sys
+    from typing import Any
+
+    class ProbeError(Exception):
+        pass
+
+    class ArrEnum(np.ndarray, Enum):
+        def __new__(cls, value: int) -> Any:
+            member = np.array(value).view(cls)
+            member._value_ = 91
+            return member
+
+        X = 7
+
+    child = type("MaskView", (np.ndarray,), {})
+    source: Any
+    if source_kind == "array":
+        source = np.array([7]).view(child)
+    elif source_kind == "enum":
+        source = np.empty((), dtype=object)
+        source[()] = ArrEnum.X
+    elif source_kind == "nullable":
+        pd = pytest.importorskip("pandas")
+        source = pd.array([7, None], dtype="Int64")
+    elif source_kind == "record":
+        source = np.ma.array([(7,)], dtype=[("x", "i4")], mask=[(True,)])
+    else:
+        source = np.ma.array([7], mask=[True])
+
+    module = np.ma
+    original = {"custom": ProbeError(), "interrupt": KeyboardInterrupt(), "memory": MemoryError()}.get(failure)
+    modules = sys.modules
+
+    class Spec:
+        @property
+        def _initializing(self) -> bool:
+            if original is not None:
+                raise original
+            if failure == "detached":
+                sys.modules = modules.copy()
+                return False
+            return True
+
+    if source_kind in ("record", "mask"):
+        # Arm the fault only after the outer MaskedArray was classified.
+        class MaskKey:
+            def __hash__(self) -> int:
+                return hash("_mask")
+
+            def __eq__(self, other: object) -> bool:
+                if other == "_mask":
+                    monkeypatch.setattr(module, "__spec__", Spec())
+                    return True
+                return False
+
+        source.__dict__[MaskKey()] = source.__dict__.pop("_mask").view(child)
+    else:
+        if source_kind == "nullable":
+            source.__dict__["_mask"] = source.__dict__["_mask"].view(child)
+        monkeypatch.setattr(module, "__spec__", Spec())
+
+    try:
+        with pytest.raises(type(original) if original is not None else TypeError) as caught:
+            json_dumps(source)
+    finally:
+        sys.modules = modules
+    if original is not None:
+        assert caught.value is original
+    elif failure == "pending":
+        assert "NumPy mask types are still initializing" in str(caught.value)
+    else:
+        assert "detached sys.modules" in str(caught.value)

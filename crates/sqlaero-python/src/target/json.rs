@@ -146,7 +146,15 @@ impl<S: Utf8Sink> Serialize<'_, S> {
                 .write(native, &self.options)
                 .map_err(|error| output_failure::<S>(py, error));
         }
-        if let Some(source) = self.types.transparent(value, Some(self.budget))? {
+        if let Some(source) = self.types.transparent(
+            value,
+            self.budget,
+            crate::input::transparent::UnwrapPolicy {
+                stop_at_sequence: true,
+                array_precedes_enum: true,
+                unwrap_numpy_object: false,
+            },
+        )? {
             if source.intersects(&self.active, Some(self.budget))? {
                 return Err(errors::builtin_message::<PyValueError>(
                     py,

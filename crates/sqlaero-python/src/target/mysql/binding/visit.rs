@@ -12,7 +12,6 @@ use super::super::{
 };
 use super::{dictionary, out::LiteralNoneWriter};
 use crate::control::{Checkpoint, check};
-use crate::input::cell::{ObjectChain, ObjectDispatch};
 use crate::input::sequence::{self, Forward, Kind, NativeIntegers, RangeSource, Sequence};
 use crate::input::source::{self, PreparedSource, Shape};
 use crate::{
@@ -677,7 +676,15 @@ impl<'a> Visit<'a> {
                     "input contains a true cycle; current request was not sent",
                 ));
             }
-            if let Some(source) = self.types.transparent(value, Some(self.budget))? {
+            if let Some(source) = self.types.transparent(
+                value,
+                self.budget,
+                crate::input::transparent::UnwrapPolicy {
+                    stop_at_sequence: true,
+                    array_precedes_enum: false,
+                    unwrap_numpy_object: false,
+                },
+            )? {
                 let previous = self.enter_transparent(&source)?;
                 delegated = true;
                 let result = self.value_with(
@@ -972,7 +979,15 @@ impl CellWriter for Visit<'_> {
                 return Ok(None);
             }
             check_cycle(value, &self.active, Some(self.budget))?;
-            if let Some(source) = self.types.transparent(value, Some(self.budget))? {
+            if let Some(source) = self.types.transparent(
+                value,
+                self.budget,
+                crate::input::transparent::UnwrapPolicy {
+                    stop_at_sequence: false,
+                    array_precedes_enum: false,
+                    unwrap_numpy_object: false,
+                },
+            )? {
                 let previous = self.enter_transparent(&source)?;
                 return Ok(Some((source, previous)));
             }
@@ -1025,16 +1040,16 @@ impl CellWriter for Visit<'_> {
         sequences_first: bool,
         consume: &mut ObjectConsumer<'_, 'py>,
     ) -> PyResult<bool> {
-        let chain = ObjectChain::read(
+        let chain = crate::input::transparent::read_object(
             owner,
             value,
             self.types,
             &self.active,
             self.budget,
-            if sequences_first {
-                ObjectDispatch::MysqlText
-            } else {
-                ObjectDispatch::MysqlPrepared
+            crate::input::transparent::UnwrapPolicy {
+                stop_at_sequence: sequences_first,
+                array_precedes_enum: false,
+                unwrap_numpy_object: true,
             },
             |py, is_enum| {
                 if is_enum {
@@ -1053,7 +1068,7 @@ impl CellWriter for Visit<'_> {
             .try_reserve(chain.len())
             .map_err(|_| errors::memory_error(value.py()))?;
         let result = chain
-            .for_each_identity(self.budget, |id| self.active.push(id))
+            .for_each_identity(Some(self.budget), |id| self.active.push(id))
             .and_then(|()| {
                 let previous = std::mem::take(&mut self.escape_diagnosed);
                 let result = consume(self, chain.payload());

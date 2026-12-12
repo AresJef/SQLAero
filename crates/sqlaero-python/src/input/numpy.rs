@@ -63,7 +63,7 @@ impl NumpyScalar {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     I8,
     I16,
@@ -131,7 +131,6 @@ pub(crate) struct NumpyTypes {
     datetime_dtype_get: DtypeGetter,
     duration_dtype_get: DtypeGetter,
     arrays: NumpyArrayApi,
-    void: Py<PyType>,
 }
 
 /// The two owned public API references needed by bounded column re-preparation.
@@ -181,24 +180,35 @@ impl MaskedType {
         })
     }
 
-    fn recognizes(&self, value: &Bound<'_, PyAny>) -> PyResult<bool> {
+    fn recognizes(
+        &self,
+        value: &Bound<'_, PyAny>,
+        budget: Option<&dyn Checkpoint>,
+    ) -> PyResult<bool> {
         let py = value.py();
-        if self
-            .known
-            .get()
-            .is_some_and(|typ| super::actual_instance(value, typ.bind(py)))
-        {
-            return Ok(true);
-        }
         let modules = module_dict(py);
-        let packages = [
-            loaded_module(&self.numpy.bind(py).dict(), self.parent_binding.bind(py))?,
-            loaded_module(&modules, self.package.bind(py))?,
-            loaded_module(&modules, self.core.bind(py))?,
-        ];
+        let check_imports = || {
+            if super::current_imports(&modules) {
+                Ok(())
+            } else {
+                Err(errors::builtin_message::<PyTypeError>(
+                    py,
+                    "cannot qualify NumPy mask with detached sys.modules",
+                ))
+            }
+        };
+        check_imports()?;
+        let parent = loaded_module(&self.numpy.bind(py).dict(), self.parent_binding.bind(py))?;
+        let published = parent.is_some();
+        let package = loaded_module(&modules, self.package.bind(py))?
+            .filter(|module| !parent.as_ref().is_some_and(|p| p.is(module)));
+        let core = loaded_module(&modules, self.core.bind(py))?;
         let mut initializing = false;
-        for module in packages.into_iter().flatten() {
-            if self.keys.initializing(&module)? {
+        let mut matched = None;
+        for module in [parent, package, core].into_iter().flatten() {
+            let pending = crate::control::callback(py, budget, || self.keys.initializing(&module))?;
+            check_imports()?;
+            if pending {
                 initializing = true;
                 continue;
             }
@@ -207,9 +217,16 @@ impl MaskedType {
             };
             let typ = typ.cast_into::<PyType>()?;
             if super::actual_instance(value, &typ) {
-                let _ = self.known.set(typ.unbind());
-                return Ok(true);
+                matched = Some(typ);
             }
+        }
+        // During import the ready core can identify an instance before the
+        // package is attached to its parent. Never infer a plain array then.
+        if (!initializing || !published)
+            && let Some(typ) = matched
+        {
+            let _ = self.known.set(typ.unbind());
+            return Ok(true);
         }
         // A source might belong to the initializing module's new class even
         // when an older class has already been published elsewhere.
@@ -219,7 +236,10 @@ impl MaskedType {
                 "NumPy mask types are still initializing; cannot qualify this ndarray subclass",
             ));
         }
-        Ok(false)
+        Ok(self
+            .known
+            .get()
+            .is_some_and(|typ| super::actual_instance(value, typ.bind(py))))
     }
 }
 
@@ -262,18 +282,30 @@ impl NumpyArrayApi {
         schemas
             .try_reserve_exact(numeric.len() + 4)
             .map_err(|_| errors::memory_error(py))?;
+        let mut registered = Vec::new();
+        registered
+            .try_reserve_exact(numeric.len() + 4)
+            .map_err(|_| errors::memory_error(py))?;
+        let mut register = |typ: &Bound<'_, PyType>| -> PyResult<()> {
+            if registered.iter().any(|prior: &Py<PyType>| prior.is(typ)) {
+                return Ok(());
+            }
+            registered.push(typ.clone().unbind());
+            let args = crate::py_util::tuple_from_ready(py, [typ.clone().into_any()])?;
+            let value = crate::control::callback(py, budget, || constructor.call1(args))?;
+            let schema = value.get_type();
+            if !schemas.iter().any(|other: &Py<PyAny>| other.is(&schema)) {
+                schemas.push(schema.into_any().unbind());
+            }
+            Ok(())
+        };
         for (canonical, _) in numeric {
-            let args =
-                crate::py_util::tuple_from_ready(py, [canonical.typ(py).clone().into_any()])?;
-            let value = crate::control::callback(py, budget, || constructor.call1(args))?;
-            schemas.push(value.get_type().into_any().unbind());
+            register(canonical.typ(py))?;
         }
-        for name in [c"str_", c"bytes_", c"object_", c"void"] {
-            let typ = exact_type(bindings, module, name, budget)?;
-            let args = crate::py_util::tuple_from_ready(py, [typ.into_bound(py).into_any()])?;
-            let value = crate::control::callback(py, budget, || constructor.call1(args))?;
-            schemas.push(value.get_type().into_any().unbind());
+        for name in [c"str_", c"bytes_", c"object_"] {
+            register(exact_type(bindings, module, name, budget)?.bind(py))?;
         }
+        register(record.typ(py))?;
         // SAFETY: this retained immutable native ndarray type owns the public
         // mapping subscript slot. Its exact signature is binaryfunc.
         let item =
@@ -327,15 +359,15 @@ impl NumpyArrayApi {
     }
 
     /// Recognize qualified base storage without invoking replacement methods.
-    pub(crate) fn accepts(&self, value: &Bound<'_, PyAny>) -> bool {
+    pub(crate) fn accepts(
+        &self,
+        value: &Bound<'_, PyAny>,
+        budget: Option<&dyn Checkpoint>,
+    ) -> PyResult<bool> {
         let base = self.array.typ(value.py());
-        value.get_type().is(base)
+        Ok(value.get_type().is(base)
             || (super::actual_instance(value, base)
-                && self
-                    .masked
-                    .get()
-                    .recognizes(value)
-                    .is_ok_and(|masked| !masked))
+                && !self.masked.get().recognizes(value, budget)?))
     }
 
     fn is_masked(&self, value: &Bound<'_, PyAny>, budget: &dyn Checkpoint) -> PyResult<bool> {
@@ -343,9 +375,7 @@ impl NumpyArrayApi {
         if value.get_type().is(base) || !super::actual_instance(value, base) {
             return Ok(false);
         }
-        crate::control::callback(value.py(), Some(budget), || {
-            self.masked.get().recognizes(value)
-        })
+        self.masked.get().recognizes(value, Some(budget))
     }
 
     /// Reuse admitted physical dtype facts without acquiring a value array.
@@ -486,15 +516,21 @@ impl NumpyTypes {
             budget,
             bindings,
         )?;
+        let temporal_getter = |kind: Kind| {
+            let (canonical, _) = numeric
+                .iter()
+                .find(|(_, registered)| *registered == kind)
+                .ok_or_else(|| errors::internal_state(py, "missing NumPy temporal type"))?;
+            dtype_get(canonical.typ(py), budget)
+        };
         Ok(Self {
+            datetime_dtype_get: temporal_getter(Kind::DateTime)?,
+            duration_dtype_get: temporal_getter(Kind::Duration)?,
             numeric,
             exact_export,
             numeric_base,
             datetime_data: datetime_data.unbind(),
-            datetime_dtype_get: dtype_get(bindings, module, c"datetime64", budget)?,
-            duration_dtype_get: dtype_get(bindings, module, c"timedelta64", budget)?,
             arrays,
-            void: exact_type(bindings, module, c"void", budget)?,
         })
     }
 
@@ -522,7 +558,7 @@ impl NumpyTypes {
         value: &Bound<'py, PyAny>,
         budget: &dyn Checkpoint,
     ) -> PyResult<Option<RecordSource<'py>>> {
-        let is_void = super::actual_instance(value, self.void.bind(value.py()));
+        let is_void = super::actual_instance(value, self.arrays.record.typ(value.py()));
         let is_array = super::actual_instance(value, self.arrays.array.typ(value.py()));
         if !is_void && !is_array {
             return Ok(None);
@@ -720,20 +756,18 @@ impl DtypeGetter {
     }
 }
 
-fn dtype_get(
-    bindings: &mut ProviderBindings,
-    module: &Bound<'_, PyModule>,
-    name: &CStr,
-    budget: Option<&dyn Checkpoint>,
-) -> PyResult<DtypeGetter> {
-    let typ = exact_type(bindings, module, name, budget)?;
-    let typ = typ.bind(module.py());
-    let descriptor = errors::attribute(typ.as_any(), c"dtype")?;
+fn dtype_get(typ: &Bound<'_, PyType>, budget: Option<&dyn Checkpoint>) -> PyResult<DtypeGetter> {
+    let descriptor = crate::control::callback(typ.py(), budget, || {
+        errors::attribute(typ.as_any(), c"dtype")
+    })?;
     if descriptor.get_type_ptr() == std::ptr::addr_of_mut!(pyo3::ffi::PyGetSetDescr_Type) {
         return super::attribute::GetSet::new(typ, c"dtype", budget).map(DtypeGetter::Native);
     }
     Ok(DtypeGetter::Dynamic(
-        errors::attribute(&descriptor, c"__get__")?.unbind(),
+        crate::control::callback(typ.py(), budget, || {
+            errors::attribute(&descriptor, c"__get__")
+        })?
+        .unbind(),
     ))
 }
 
@@ -802,4 +836,57 @@ pub(crate) fn half_to_f64(bits: u16) -> f64 {
         (exponent, fraction) => sign | ((exponent + 1008) << 52) | (fraction << 42),
     };
     f64::from_bits(native)
+}
+
+#[cfg(test)]
+#[test]
+fn cold_catalog_looks_up_each_type_once_and_keeps_unique_schemas() {
+    Python::initialize();
+    Python::attach(|py| {
+        // Use an isolated provider namespace so aliasing does not depend on
+        // C long width, and lazy exports expose each individual lookup.
+        let module = PyModule::new(py, "catalog_probe").unwrap();
+        py.run(
+            c"import numpy as np
+longlong = np.int64
+ulonglong = np.uint64
+lookups = []
+constructors = []
+def __getattr__(name):
+    lookups.append(name)
+    return getattr(np, name)
+def dtype(typ):
+    assert typ not in constructors
+    constructors.append(typ)
+    return np.dtype(typ)",
+            Some(&module.dict()),
+            None,
+        )
+        .unwrap();
+        let types = super::ScalarTypes::new(py).unwrap();
+        let array = module
+            .getattr(c"ndarray")
+            .unwrap()
+            .cast_into::<PyType>()
+            .unwrap();
+        let numpy = NumpyTypes::new(
+            &module,
+            &array,
+            &types.arrow,
+            None,
+            &mut ProviderBindings::default(),
+        )
+        .unwrap();
+        let schemas = numpy.arrays.schemas.bind(py);
+        let unique: std::collections::HashSet<_> = schemas.iter().map(|typ| typ.as_ptr()).collect();
+        assert_eq!(unique.len(), schemas.len());
+        py.run(
+            c"for name in ('void', 'datetime64', 'timedelta64'):
+    assert lookups.count(name) == 1
+    assert getattr(np, name) in constructors",
+            Some(&module.dict()),
+            None,
+        )
+        .unwrap();
+    });
 }

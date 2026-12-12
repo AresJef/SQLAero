@@ -1541,3 +1541,88 @@ assert calls==[1]
 """
     result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=30, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("expire_at", [
+    "series_dtype", "series_len", "shape", "columns", "items",
+    "storage_len", "storage_dtype", "export",
+])
+def test_pandas_metadata_timeout_stops_before_next_protocol(
+    expire_at: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+
+    def read(stage: str, value: Any) -> Any:
+        calls.append(stage)
+        if stage == expire_at:
+            sleep(0.15)
+        return value
+
+    def forbidden(*args: object) -> Never:
+        calls.append("unexpected call")
+        raise AssertionError("callable entered after its lookup exceeded the deadline")
+
+    def descriptor(stage: str, value: Any) -> property:
+        def get(receiver: object) -> Any:
+            return read(stage, value)
+        return property(get)
+
+    def length(receiver: object) -> int:
+        return read(length_stage, 1)
+
+    length_stage = "series_len" if expire_at.startswith("series") else "storage_len"
+    if expire_at.startswith("series"):
+        source = pd.Series([7])
+        order = ["series_dtype", "series_len", "array"]
+        monkeypatch.setattr(pd.Series, "dtype", descriptor("series_dtype", source.dtype))
+        monkeypatch.setattr(pd.Series, "__len__", length)
+        monkeypatch.setattr(pd.Series, "array", descriptor("array", None))
+    elif expire_at in ("shape", "columns", "items"):
+        source = pd.DataFrame([[7]])
+        order = ["shape", "columns", "items"]
+
+        class Items:
+            def __get__(self, instance: object, owner: object) -> Any:
+                return read("items", forbidden)
+
+        monkeypatch.setattr(pd.DataFrame, "shape", descriptor("shape", (1, 1)))
+        monkeypatch.setattr(pd.DataFrame, "columns", descriptor("columns", source.columns))
+        monkeypatch.setattr(pd.DataFrame, "items", Items())
+    else:
+        pa = pytest.importorskip("pyarrow")
+        base = pd.arrays.ArrowExtensionArray
+        source = base(pa.array([7]))
+        order = ["storage_len", "storage_dtype", "export"]
+        monkeypatch.setattr(base, "__len__", length)
+        monkeypatch.setattr(base, "dtype", descriptor("storage_dtype", source.dtype))
+        monkeypatch.setattr(base, "__arrow_array__", descriptor("export", forbidden))
+
+    with pytest.raises(_sqlaero.OperationalTimeoutError) as caught:
+        _sqlaero._bind_sql("SELECT %s", source, timeout_ns=100_000_000)
+    assert any("not sent" in note for note in caught.value.__notes__)
+    assert calls == order[:order.index(expire_at) + 1]
+
+
+def test_pandas_offset_lookup_preserves_original_exception(monkeypatch: pytest.MonkeyPatch) -> None:
+    from datetime import datetime, timedelta, tzinfo
+
+    class Zone(tzinfo):
+        def utcoffset(self, dt: datetime | None) -> timedelta:
+            return timedelta(hours=1)
+
+        def dst(self, dt: datetime | None) -> timedelta:
+            return timedelta(0)
+
+    source = pd.date_range("2026-01-01", periods=1, tz=Zone()).array
+    original = MemoryError("offset lookup")
+    calls: list[str] = []
+
+    def fail_lookup(receiver: object) -> Never:
+        calls.append("lookup")
+        raise original
+
+    monkeypatch.setattr(Zone, "utcoffset", property(fail_lookup))
+    with pytest.raises(MemoryError) as caught:
+        json_dumps(source)
+    assert caught.value is original
+    assert calls == ["lookup"]

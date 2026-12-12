@@ -12,7 +12,7 @@ pub(crate) struct Value<'py> {
     owners: Vec<Bound<'py, PyAny>>,
     identities: HashSet<usize>,
     payload: Bound<'py, PyAny>,
-    cycle: bool,
+    cycle: Option<bool>,
 }
 
 impl<'py> Value<'py> {
@@ -48,7 +48,7 @@ impl<'py> Value<'py> {
         active: &[usize],
         budget: Option<&dyn Checkpoint>,
     ) -> PyResult<bool> {
-        if self.cycle {
+        if self.cycle.is_some() {
             return Ok(true);
         }
         for chunk in active.chunks(256) {
@@ -84,56 +84,113 @@ pub(crate) fn contains(
     Ok(false)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct UnwrapPolicy {
+    pub(crate) stop_at_sequence: bool,
+    pub(crate) array_precedes_enum: bool,
+    pub(crate) unwrap_numpy_object: bool,
+}
+
+pub(crate) fn read_object<'py>(
+    owner: &Bound<'py, PyAny>,
+    value: &Bound<'py, PyAny>,
+    types: &ScalarTypes,
+    active: &[usize],
+    budget: &dyn Checkpoint,
+    policy: UnwrapPolicy,
+    cycle: impl Fn(Python<'_>, bool) -> PyErr,
+) -> PyResult<Value<'py>> {
+    let chain = read(value, types, budget, policy, Some(owner), active)?;
+    if let Some(is_enum) = chain.cycle {
+        return Err(cycle(value.py(), is_enum));
+    }
+    Ok(chain)
+}
+
 pub(super) fn read<'py>(
     root: &Bound<'py, PyAny>,
     types: &ScalarTypes,
-    budget: Option<&dyn Checkpoint>,
-) -> PyResult<Option<Value<'py>>> {
+    budget: &dyn Checkpoint,
+    policy: UnwrapPolicy,
+    owner: Option<&Bound<'py, PyAny>>,
+    active: &[usize],
+) -> PyResult<Value<'py>> {
     let py = root.py();
-    let Some(base) = types.enum_type(root, budget)? else {
-        return Ok(None);
-    };
-    let mut value = Value {
+    let mut chain = Value {
         owners: Vec::new(),
         identities: HashSet::new(),
         payload: root.clone(),
-        cycle: false,
+        cycle: None,
     };
+    if let Some(owner) = owner
+        && !contains(py, active, owner.as_ptr() as usize, Some(budget))?
+    {
+        chain.retain(owner.clone())?;
+    }
+    let mut numpy = None;
+    let mut enum_payload = false;
     loop {
-        // Integer/text/float mixins obey the already approved actual base
-        // storage priority, even if their member metadata was replaced.
-        if super::primitive::read(&value.payload)?.is_some()
-            || !super::actual_instance(&value.payload, &base)
+        let value = &chain.payload;
+        let id = value.as_ptr() as usize;
+        if chain.identities.contains(&id) || contains(py, active, id, Some(budget))? {
+            chain.cycle = Some(enum_payload && types.enum_type(value, Some(budget))?.is_some());
+            break;
+        }
+        if super::primitive::read(value)?.is_some()
+            || super::scalar_source::precedes_providers(types, value)?
+            || (policy.stop_at_sequence && super::sequence::kind(value, types).is_some())
         {
             break;
         }
-        if value.owners.len().is_multiple_of(256) {
-            crate::control::checkpoint(py, budget)?;
+        crate::control::check(py, budget)?;
+        if numpy.is_none() && (policy.array_precedes_enum || policy.unwrap_numpy_object) {
+            numpy = Some(types.numpy_types(py, Some(budget))?);
         }
-        let identity = value.payload.as_ptr() as usize;
-        value
-            .identities
-            .try_reserve(1)
-            .map_err(|_| errors::memory_error(py))?;
-        if !value.identities.insert(identity) {
-            value.cycle = true;
+        let arrays = numpy.as_ref().and_then(Option::as_deref);
+        let array_first = policy.array_precedes_enum
+            && arrays
+                .map(|api| api.recognizes_array(value, Some(budget)))
+                .transpose()?
+                .unwrap_or(false);
+        enum_payload = !array_first && types.enum_type(value, Some(budget))?.is_some();
+        let next = if enum_payload {
+            if super::scalar_source::provider_or_subclass_precedes_enum(types, value, budget)? {
+                break;
+            }
+            callback(py, Some(budget), || {
+                super::attribute::instance_item(value, "_value_")?.ok_or_else(|| {
+                    errors::builtin_message::<pyo3::exceptions::PyTypeError>(
+                        py,
+                        "Enum's actual member dictionary has no _value_ storage",
+                    )
+                })
+            })?
+        } else if policy.unwrap_numpy_object
+            && let Some(api) = arrays
+        {
+            let Some(next) = api.object_scalar(value, budget)? else {
+                break;
+            };
+            next
+        } else {
             break;
-        }
-        value
-            .owners
-            .try_reserve(1)
-            .map_err(|_| errors::memory_error(py))?;
-        let next = callback(py, budget, || {
-            super::attribute::instance_item(&value.payload, "_value_")?.ok_or_else(|| {
-                errors::builtin_message::<pyo3::exceptions::PyTypeError>(
-                    py,
-                    "Enum's actual member dictionary has no _value_ storage",
-                )
-            })
-        })?;
-        value
-            .owners
-            .push(std::mem::replace(&mut value.payload, next));
+        };
+        let previous = std::mem::replace(&mut chain.payload, next);
+        chain.retain(previous)?;
     }
-    Ok(Some(value))
+    Ok(chain)
+}
+
+impl<'py> Value<'py> {
+    fn retain(&mut self, owner: Bound<'py, PyAny>) -> PyResult<()> {
+        self.identities
+            .try_reserve(1)
+            .map_err(|_| errors::memory_error(owner.py()))?;
+        self.owners
+            .try_reserve(1)
+            .map_err(|_| errors::memory_error(owner.py()))?;
+        self.identities.insert(owner.as_ptr() as usize);
+        self.owners.push(owner);
+        Ok(())
+    }
 }

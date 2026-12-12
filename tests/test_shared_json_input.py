@@ -99,13 +99,22 @@ OBJECT_CHAIN_PROBE = """
 
 
 SCALAR_ENUM_PROBE = """
-    from datetime import datetime, timedelta, tzinfo
+    from datetime import date, datetime, timedelta, tzinfo
     from decimal import Decimal
     from enum import Enum
     from uuid import UUID
 
     import numpy as np
     from sqlaero import _sqlaero, json_dumps
+
+    class Holiday(date, Enum):
+        X = (2026, 1, 1)
+
+    class Count(np.int64, Enum):
+        X = 83
+
+    Holiday.X._value_ = 7
+    Count.X._value_ = 7
 
     class Amount(Decimal, Enum):
         def __new__(cls, text, member_value):
@@ -173,6 +182,8 @@ SCALAR_ENUM_PROBE = """
         json_dumps,
     )
     expected = (
+        (Holiday.X, ([b"'2026-01-01'"], b"'2026-01-01'", b'"2026-01-01"')),
+        (Count.X, ([b"83"], b"83", b"83")),
         (Amount.X, ([b"1.25"], b"1.25", b'"1.25"')),
         (Stamp.X, ([b"'2024-01-02 03:04:05'"], b"'2024-01-02 03:04:05'", b'"2024-01-02T03:04:05+00:00"')),
         (Identifier.X, ([b"'00000000-0000-0000-0000-00000000002a'"], b"'00000000-0000-0000-0000-00000000002a'", b'"00000000-0000-0000-0000-00000000002a"')),
@@ -182,6 +193,7 @@ SCALAR_ENUM_PROBE = """
     for value, expected_outputs in expected:
         for label, wrapped in (
             ("bare", value),
+            ("ordinary Enum", Enum("Outer", {"VALUE": value}).VALUE),
             ("ndarray", box(value, np)),
             ("MaskedArray", box(value, np.ma)),
             ("nested", box(box(box(value, np), np.ma), np)),

@@ -22,9 +22,37 @@ use std::num::NonZeroUsize;
 mod multi;
 use std::fmt::Write;
 
-const PYTHON_STRING_ARRAY: usize = 4;
-const ARROW_STRING_ARRAY: usize = 5;
-const ARROW_EXTENSION_ARRAY: usize = 6;
+struct ArrayTypes {
+    categorical: Py<PyType>,
+    nullable: [Py<PyType>; 3],
+    string: Py<PyType>,
+    arrow_string: Py<PyType>,
+    arrow_extension: Py<PyType>,
+    datetime: Py<PyType>,
+    timedelta: Py<PyType>,
+    numpy: Py<PyType>,
+}
+
+impl ArrayTypes {
+    fn iter(&self) -> impl Iterator<Item = &Py<PyType>> {
+        std::iter::once(&self.categorical)
+            .chain(&self.nullable)
+            .chain([
+                &self.string,
+                &self.arrow_string,
+                &self.arrow_extension,
+                &self.datetime,
+                &self.timedelta,
+                &self.numpy,
+            ])
+    }
+}
+
+struct OffsetApi {
+    timestamp: Py<PyType>,
+    utc_offset: Py<PyAny>,
+    timezone: Py<PyAny>,
+}
 
 /// Fixed public dtype families. Unsupported extension schemas never disappear
 /// merely because an array is empty or every value is missing.
@@ -45,15 +73,14 @@ pub(super) struct SourceTypes {
     frame: Py<PyType>,
     range: Py<PyType>,
     multi: Py<PyType>,
-    native_indices: Vec<Py<PyType>>,
-    arrays: Vec<Py<PyType>>,
+    native_indices: [Py<PyType>; 5],
+    arrays: ArrayTypes,
     dtypes: Vec<(Py<PyType>, Family)>,
     string_dtype: Py<PyType>,
     numpy_dtype: Py<PyType>,
     object_new: Py<PyAny>,
     native_arrays: Vec<NativeArray>,
-    name_api: Py<PyTuple>,
-    offset_api: Py<PyTuple>,
+    offset_api: OffsetApi,
 }
 
 /// Retained, provider-exposed native getters. No Cython structure offsets or
@@ -74,37 +101,31 @@ impl SourceTypes {
         bindings: &mut ProviderBindings,
     ) -> PyResult<Self> {
         let py = module.py();
-        let mut native_indices = Vec::new();
-        native_indices
-            .try_reserve_exact(5)
-            .map_err(|_| errors::memory_error(py))?;
-        for name in [
-            c"Index" as &CStr,
-            c"RangeIndex",
-            c"DatetimeIndex",
-            c"TimedeltaIndex",
-            c"CategoricalIndex",
-        ] {
-            native_indices.push(super::exact_type(bindings, module, name)?);
-        }
-        let mut arrays = Vec::new();
-        arrays
-            .try_reserve_exact(10)
-            .map_err(|_| errors::memory_error(py))?;
-        arrays.push(super::exact_type(bindings, module, c"Categorical")?);
-        for name in [
-            c"IntegerArray" as &CStr,
-            c"FloatingArray",
-            c"BooleanArray",
-            c"StringArray",
-            c"ArrowStringArray",
-            c"ArrowExtensionArray",
-            c"DatetimeArray",
-            c"TimedeltaArray",
-            c"NumpyExtensionArray",
-        ] {
-            arrays.push(super::exact_type(bindings, array_module, name)?);
-        }
+        let index = super::exact_type(bindings, module, c"Index")?;
+        let range = super::exact_type(bindings, module, c"RangeIndex")?;
+        let native_indices = [
+            index.clone_ref(py),
+            range.clone_ref(py),
+            super::exact_type(bindings, module, c"DatetimeIndex")?,
+            super::exact_type(bindings, module, c"TimedeltaIndex")?,
+            super::exact_type(bindings, module, c"CategoricalIndex")?,
+        ];
+        let categorical = super::exact_type(bindings, module, c"Categorical")?;
+        let mut array = |name| super::exact_type(bindings, array_module, name);
+        let arrays = ArrayTypes {
+            categorical,
+            nullable: [
+                array(c"IntegerArray")?,
+                array(c"FloatingArray")?,
+                array(c"BooleanArray")?,
+            ],
+            string: array(c"StringArray")?,
+            arrow_string: array(c"ArrowStringArray")?,
+            arrow_extension: array(c"ArrowExtensionArray")?,
+            datetime: array(c"DatetimeArray")?,
+            timedelta: array(c"TimedeltaArray")?,
+            numpy: array(c"NumpyExtensionArray")?,
+        };
         let definitions: &[(&CStr, Family)] = &[
             (c"Int8Dtype", Family::Nullable),
             (c"Int16Dtype", Family::Nullable),
@@ -129,44 +150,29 @@ impl SourceTypes {
             dtypes.push((super::exact_type(bindings, module, name)?, family));
         }
         let object_new = errors::attribute(py.get_type::<PyAny>().as_any(), c"__new__")?;
-        let mut name_api = Vec::new();
-        name_api
-            .try_reserve_exact(7)
-            .map_err(|_| errors::memory_error(py))?;
-        name_api.push(object_new.clone().unbind());
         let multi = super::exact_type(bindings, module, c"MultiIndex")?;
-        name_api.push(multi.clone_ref(py).into_any());
-        for base in native_indices.iter().rev() {
-            name_api.push(base.clone_ref(py).into_any());
-        }
-        let name_api = crate::py_util::tuple_from_ready_vec(py, name_api)?.unbind();
         let datetime = errors::module(py, c"datetime")?;
-        let offset_api = crate::py_util::tuple_from_ready(
-            py,
-            [
-                super::exact_type(bindings, module, c"Timestamp")?
-                    .into_bound(py)
-                    .into_any(),
-                errors::attribute(
-                    py.get_type::<pyo3::types::PyDateTime>().as_any(),
-                    c"utcoffset",
-                )?,
-                errors::attribute(datetime.as_any(), c"timezone")?,
-            ],
-        )?
-        .unbind();
+        let offset_api = OffsetApi {
+            timestamp: super::exact_type(bindings, module, c"Timestamp")?,
+            utc_offset: errors::attribute(
+                py.get_type::<pyo3::types::PyDateTime>().as_any(),
+                c"utcoffset",
+            )?
+            .unbind(),
+            timezone: errors::attribute(datetime.as_any(), c"timezone")?.unbind(),
+        };
         let mut native_arrays = Vec::new();
         native_arrays
             .try_reserve_exact(5)
             .map_err(|_| errors::memory_error(py))?;
-        for (index, family) in [
-            (0, Family::Categorical),
-            (PYTHON_STRING_ARRAY, Family::PythonString),
-            (7, Family::Numpy),
-            (8, Family::Numpy),
-            (9, Family::Numpy),
+        for (array, family) in [
+            (&arrays.categorical, Family::Categorical),
+            (&arrays.string, Family::PythonString),
+            (&arrays.datetime, Family::Numpy),
+            (&arrays.timedelta, Family::Numpy),
+            (&arrays.numpy, Family::Numpy),
         ] {
-            let typ = arrays[index].bind(py);
+            let typ = array.bind(py);
             native_arrays.push(NativeArray {
                 typ: typ.clone().unbind(),
                 data: GetSet::new(typ, c"_ndarray", None)?,
@@ -176,9 +182,9 @@ impl SourceTypes {
         }
         Ok(Self {
             series: series.clone().unbind(),
-            index: native_indices[0].clone_ref(py),
+            index,
             frame: super::exact_type(bindings, module, c"DataFrame")?,
-            range: native_indices[1].clone_ref(py),
+            range,
             multi,
             native_indices,
             arrays,
@@ -187,7 +193,6 @@ impl SourceTypes {
             numpy_dtype: super::exact_type(bindings, numpy, c"dtype")?,
             object_new: object_new.unbind(),
             native_arrays,
-            name_api,
             offset_api,
         })
     }
@@ -241,7 +246,7 @@ impl SourceTypes {
                     shape: Shape::Vector { length },
                     columns,
                     numpy: api,
-                    name_api: None,
+                    catalog: None,
                 },
             )?));
         }
@@ -268,8 +273,9 @@ impl SourceTypes {
             // In particular, native PeriodIndex/IntervalIndex and a Sparse
             // Series must not enter the subclass values path and hide their
             // unsupported declared schema behind an empty object ndarray.
-            self.family(&errors::attribute(value, c"dtype")?)?;
-            let length = value.len()?;
+            let dtype = control::callback(py, Some(budget), || errors::attribute(value, c"dtype"))?;
+            self.family(&dtype, budget)?;
+            let length = control::callback(py, Some(budget), || value.len())?;
             let column = if typ.is(self.range.bind(py)) {
                 self.index_column(value, &api, budget, catalog)?
             } else if typ.is(self.multi.bind(py)) {
@@ -277,11 +283,10 @@ impl SourceTypes {
                     py,
                     multi::prepare(catalog, original, value.clone(), length, api, budget)?,
                 )?));
-            } else if is_series || is_index {
-                let storage = errors::attribute(value, c"array")?;
-                self.column(&storage, &api, budget, catalog)?
             } else {
-                self.column(value, &api, budget, catalog)?
+                let storage =
+                    control::callback(py, Some(budget), || errors::attribute(value, c"array"))?;
+                self.column(&storage, &api, budget, catalog)?
             };
             if column.length()? != length {
                 return Err(invalid(
@@ -303,7 +308,7 @@ impl SourceTypes {
                 owner: original,
                 receiver,
                 names: None,
-                name_api: is_frame.then(|| self.name_api.bind(py).clone()),
+                catalog: is_frame.then(|| catalog.bind(py).clone()),
                 shape,
                 columns,
                 numpy: api,
@@ -324,15 +329,16 @@ impl SourceTypes {
         }
 
         let py = value.py();
-        let shape = errors::attribute(value, c"shape")?.cast_into::<PyTuple>()?;
+        let shape = control::callback(py, Some(budget), || errors::attribute(value, c"shape"))?
+            .cast_into::<PyTuple>()?;
         if shape.len() != 2 {
             return Err(invalid(
                 py,
                 "Pandas DataFrame shape must have two dimensions",
             ));
         }
-        let rows = shape.get_item(0)?.extract::<usize>()?;
-        let count = shape.get_item(1)?.extract::<usize>()?;
+        let rows = control::callback(py, Some(budget), || shape.get_item(0)?.extract::<usize>())?;
+        let count = control::callback(py, Some(budget), || shape.get_item(1)?.extract::<usize>())?;
         let mut columns = Vec::new();
         columns
             .try_reserve_exact(count)
@@ -341,29 +347,36 @@ impl SourceTypes {
         // strings can retain str subclasses, so read those columns by position.
         // Arrow-backed labels and exact RangeIndex cannot retain such objects.
         let use_items = {
-            let labels = errors::attribute(value, c"columns")?;
+            let labels =
+                control::callback(py, Some(budget), || errors::attribute(value, c"columns"))?;
             let label_type = labels.get_type();
             label_type.is(self.range.bind(py))
                 || (label_type.is(self.index.bind(py))
-                    && errors::attribute(&labels, c"dtype")?
-                        .get_type()
-                        .is(self.string_dtype.bind(py))
+                    && control::callback(py, Some(budget), || {
+                        errors::attribute(&labels, c"dtype")
+                    })?
+                    .get_type()
+                    .is(self.string_dtype.bind(py))
                     && {
-                        let storage = errors::attribute(&labels, c"array")?;
+                        let storage = control::callback(py, Some(budget), || {
+                            errors::attribute(&labels, c"array")
+                        })?;
                         let typ = storage.get_type();
-                        typ.is(self.arrays[ARROW_STRING_ARRAY].bind(py))
+                        typ.is(self.arrays.arrow_string.bind(py))
                     })
         };
         let mut selector = if use_items {
-            let pairs = control::callback(py, Some(budget), || {
-                errors::attribute(self.frame.bind(py).as_any(), c"items")?
-                    .call1((value,))?
-                    .try_iter()
+            let items = control::callback(py, Some(budget), || {
+                errors::attribute(self.frame.bind(py).as_any(), c"items")
             })?;
+            let iterable = control::callback(py, Some(budget), || items.call1((value,)))?;
+            let pairs = control::callback(py, Some(budget), || iterable.try_iter())?;
             FrameColumns::Items(pairs)
         } else {
             let iloc = control::callback(py, Some(budget), || errors::attribute(value, c"iloc"))?;
-            let all = py.get_type::<PySlice>().call1((py.None(),))?;
+            let all = control::callback(py, Some(budget), || {
+                py.get_type::<PySlice>().call1((py.None(),))
+            })?;
             FrameColumns::Positions(iloc, all)
         };
         for index in 0..count {
@@ -431,11 +444,12 @@ impl SourceTypes {
         self.column(&storage, api, budget, catalog)
     }
 
-    fn family(&self, dtype: &Bound<'_, PyAny>) -> PyResult<Family> {
+    fn family(&self, dtype: &Bound<'_, PyAny>, budget: &dyn Checkpoint) -> PyResult<Family> {
         let py = dtype.py();
         let typ = dtype.get_type();
         if typ.is(self.string_dtype.bind(py)) {
-            let storage = errors::attribute(dtype, c"storage")?;
+            let storage =
+                control::callback(py, Some(budget), || errors::attribute(dtype, c"storage"))?;
             return match storage.extract::<&str>()? {
                 "python" => Ok(Family::PythonString),
                 "pyarrow" => Ok(Family::Arrow),
@@ -466,7 +480,7 @@ impl SourceTypes {
         api: &NumpyArrayApi,
         budget: &dyn Checkpoint,
     ) -> PyResult<Option<Schema>> {
-        let root = self.family(dtype)?;
+        let root = self.family(dtype, budget)?;
         if root != Family::Categorical {
             return self.leaf_schema(dtype, root, api, budget);
         }
@@ -487,7 +501,7 @@ impl SourceTypes {
                 .try_reserve(1)
                 .map_err(|_| errors::memory_error(py))?;
             retained.push(current.clone());
-            let family = self.family(&current)?;
+            let family = self.family(&current, budget)?;
             if family != Family::Categorical {
                 return self.leaf_schema(&current, family, api, budget);
             }
@@ -542,15 +556,17 @@ impl SourceTypes {
             .iter()
             .find(|native| actual_instance(storage, native.typ.bind(py)))
         {
-            let data = native.data.get(storage)?;
-            let dtype = native.dtype.get(storage)?;
+            let data = control::callback(py, Some(budget), || native.data.get(storage))?;
+            let dtype = control::callback(py, Some(budget), || native.dtype.get(storage))?;
             let source = api
                 .prepare(&data, budget)?
                 .ok_or_else(|| invalid(py, "canonical Pandas native storage must be an ndarray"))?;
             let length = require_vector(&source)?;
             return match native.family {
                 Family::Categorical => {
-                    let categories = errors::attribute(&dtype, c"categories")?;
+                    let categories = control::callback(py, Some(budget), || {
+                        errors::attribute(&dtype, c"categories")
+                    })?;
                     let base = self
                         .native_indices
                         .iter()
@@ -564,7 +580,7 @@ impl SourceTypes {
                         errors::attribute(&categories, c"dtype")
                     })?;
                     let declared = self.declared_schema(&label_dtype, api, budget)?;
-                    let labels = categories.len()?;
+                    let labels = control::callback(py, Some(budget), || categories.len())?;
                     Ok(Column::Categorical(crate::py_util::boxed(
                         py,
                         Category {
@@ -594,7 +610,7 @@ impl SourceTypes {
                             py,
                             OffsetSource {
                                 dtype,
-                                api: self.offset_api.bind(py).clone(),
+                                catalog: catalog.bind(py).clone(),
                                 zone: None,
                                 fixed: None,
                             },
@@ -618,9 +634,9 @@ impl SourceTypes {
             require_vector(&array)?;
             return Ok(Column::Numpy(array));
         }
-        let length = storage.len()?;
-        let dtype = errors::attribute(storage, c"dtype")?;
-        let family = self.family(&dtype)?;
+        let length = control::callback(py, Some(budget), || storage.len())?;
+        let dtype = control::callback(py, Some(budget), || errors::attribute(storage, c"dtype"))?;
+        let family = self.family(&dtype, budget)?;
         match family {
             Family::Numpy => Err(invalid(
                 py,
@@ -629,9 +645,8 @@ impl SourceTypes {
             Family::Nullable => {
                 if !self
                     .arrays
+                    .nullable
                     .iter()
-                    .skip(1)
-                    .take(3)
                     .any(|base| actual_instance(storage, base.bind(py)))
                 {
                     return Err(invalid(
@@ -642,13 +657,14 @@ impl SourceTypes {
                 let state = crate::input::numpy::MaskState::new(storage, budget)?;
                 let data = crate::input::attribute::instance(storage, "_data", budget)?;
                 let data = numpy_source(api, &data, budget, length)?;
-                if !api.accepts(state.mask()) {
+                if !api.accepts(state.mask(), Some(budget))? {
                     return Err(invalid(
                         py,
                         "Pandas nullable mask requires a matching bool ndarray",
                     ));
                 }
-                let mask = crate::input::numpy::MaskReader::new(state.mask(), &data, api, budget)?;
+                let mask =
+                    crate::input::numpy::MaskReader::from_array(state.mask(), &data, api, budget)?;
                 state.validate(budget)?;
                 Ok(Column::Masked(Masked {
                     data,
@@ -662,18 +678,19 @@ impl SourceTypes {
                 "Pandas Python strings require qualified native StringArray storage",
             )),
             Family::Arrow => {
-                if ![ARROW_STRING_ARRAY, ARROW_EXTENSION_ARRAY]
+                if ![&self.arrays.arrow_string, &self.arrays.arrow_extension]
                     .into_iter()
-                    .any(|index| actual_instance(storage, self.arrays[index].bind(py)))
+                    .any(|base| actual_instance(storage, base.bind(py)))
                 {
                     return Err(invalid(
                         py,
                         "Pandas Arrow storage requires an actual ArrowStringArray or ArrowExtensionArray",
                     ));
                 }
-                let exported = control::callback(py, Some(budget), || {
-                    storage.call_method0(c"__arrow_array__")
+                let export = control::callback(py, Some(budget), || {
+                    errors::attribute(storage, c"__arrow_array__")
                 })?;
+                let exported = control::callback(py, Some(budget), || export.call0())?;
                 Ok(Column::Arrow(arrow::prepare_pandas_export(
                     api.arrow.get(),
                     storage,
@@ -698,7 +715,7 @@ pub(crate) struct PandasSource<'py> {
     owner: Bound<'py, PyAny>,
     receiver: Bound<'py, PyAny>,
     names: Option<Vec<Bound<'py, PyAny>>>,
-    name_api: Option<Bound<'py, PyTuple>>,
+    catalog: Option<Bound<'py, SourceTypes>>,
     shape: Shape,
     columns: Vec<Column<'py>>,
     numpy: NumpyArrayApi,
@@ -720,9 +737,10 @@ impl<'py> PreparedSource<'py> for PandasSource<'py> {
         }
         let py = self.owner.py();
         let api = self
-            .name_api
+            .catalog
             .as_ref()
-            .ok_or_else(|| invalid(py, "named Pandas table has no prepared Index API"))?;
+            .ok_or_else(|| invalid(py, "named Pandas table has no prepared Index API"))?
+            .get();
         let mut names = Vec::new();
         names
             .try_reserve_exact(columns)
@@ -731,18 +749,13 @@ impl<'py> PreparedSource<'py> for PandasSource<'py> {
             let index = control::callback(py, Some(budget), || {
                 errors::attribute(&self.receiver, c"columns")
             })?;
-            let mut base = None;
-            for value in api.iter().skip(1) {
-                let typ = value.cast_into::<PyType>()?;
-                if actual_instance(&index, &typ) {
-                    base = Some(typ);
-                    break;
-                }
-            }
-            let base = base.ok_or_else(|| {
-                invalid(py, "Pandas columns require supported actual Index storage")
-            })?;
-            let index = receiver_view(&index, &base, &api.get_item(0)?, budget)?;
+            let base = std::iter::once(&api.multi)
+                .chain(api.native_indices.iter().rev())
+                .find(|typ| actual_instance(&index, typ.bind(py)))
+                .ok_or_else(|| {
+                    invalid(py, "Pandas columns require supported actual Index storage")
+                })?;
+            let index = api.receiver(&index, base.bind(py), budget)?;
             let length = control::callback(py, Some(budget), || index.len())?;
             if length != columns {
                 return Err(invalid(
@@ -877,11 +890,6 @@ impl<'py> PreparedSource<'py> for PandasSource<'py> {
             )
         })?;
         target.checkpoint(py, 1)?;
-        if matches!(self.shape, Shape::Table { columns: 1, .. })
-            && let Column::Numpy(array) = source
-        {
-            return array.read_cell(row, 0, target, budget);
-        }
         source.consume(row, target, budget, &self.numpy)
     }
     fn as_source(&mut self) -> &mut dyn PreparedSource<'py> {
@@ -969,7 +977,7 @@ impl Column<'_> {
         match self {
             Self::Numpy(source) => source.read_cell(row, 0, target, budget),
             Self::Arrow(source) => source.read_cell(row, 0, target, budget),
-            Self::Masked(source) => source.consume(row, target, budget, api),
+            Self::Masked(source) => source.consume(row, target, budget),
             Self::String { data, .. } => {
                 let py = data.owner().py();
                 let value = data.object_child(row, 0, budget)?.ok_or_else(|| {
@@ -1120,7 +1128,7 @@ impl<'py> Column<'py> {
 /// actual instant, including DST. No timezone rules or results cross calls.
 struct OffsetSource<'py> {
     dtype: Bound<'py, PyAny>,
-    api: Bound<'py, PyTuple>,
+    catalog: Bound<'py, SourceTypes>,
     zone: Option<Bound<'py, PyAny>>,
     fixed: Option<i128>,
 }
@@ -1146,11 +1154,12 @@ impl OffsetSource<'_> {
             .zone
             .as_ref()
             .ok_or_else(|| invalid(py, "aware Pandas source has no timezone owner"))?;
-        let fixed = zone.get_type().is(&self.api.get_item(2)?);
+        let api = &self.catalog.get().offset_api;
+        let fixed = zone.get_type().is(api.timezone.bind(py));
         let offset = if fixed {
-            control::callback(py, Some(budget), || {
-                zone.call_method1(c"utcoffset", (py.None(),))
-            })?
+            let offset =
+                control::callback(py, Some(budget), || errors::attribute(zone, c"utcoffset"))?;
+            control::callback(py, Some(budget), || offset.call1((py.None(),)))?
         } else {
             let unit = match unit {
                 TimeUnit::Second => b"s".as_slice(),
@@ -1177,14 +1186,14 @@ impl OffsetSource<'_> {
                 pyo3::types::PyString::from_bytes(py, unit)?,
             )?;
             keywords.set_item(pyo3::types::PyString::from_bytes(py, b"tz")?, zone)?;
-            let factory = self.api.get_item(0)?;
+            let factory = api.timestamp.bind(py);
             let value = control::callback(py, Some(budget), || {
                 factory.call(
                     crate::py_util::tuple_from_ready(py, [ticks])?,
                     Some(&keywords),
                 )
             })?;
-            let method = self.api.get_item(1)?;
+            let method = api.utc_offset.bind(py);
             control::callback(py, Some(budget), || method.call1((value,)))?
         };
         if offset.is_none() {
@@ -1335,7 +1344,6 @@ impl Masked<'_> {
         row: usize,
         target: &mut dyn ProviderSink,
         budget: &dyn Checkpoint,
-        _api: &NumpyArrayApi,
     ) -> PyResult<()> {
         if self.mask.checked_vector_missing(&self.state, row, budget)? {
             self.data.validate_layout(budget)?;

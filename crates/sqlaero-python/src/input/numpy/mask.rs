@@ -73,31 +73,41 @@ impl<'py> Reader<'py> {
         api: &NumpyArrayApi,
         budget: &dyn Checkpoint,
     ) -> PyResult<Self> {
-        let py = value.py();
-        let mask = if let Some(value) = Self::scalar(value, api)? {
-            Self::Scalar(value)
-        } else if api.accepts(value) && !api.is_masked(value, budget)? {
-            let source = NumpySource::new(value, api, budget)?;
-            let same_axes = source.shape() == data.shape()
-                && match data.shape() {
-                    Shape::Tensor { dimensions, .. } => (0..dimensions)
-                        .all(|axis| source.axis_length(axis) == data.axis_length(axis)),
-                    _ => true,
-                };
-            if !source.is_boolean() || !same_axes {
-                return Err(errors::builtin_message::<PyTypeError>(
-                    py,
-                    "MaskedArray mask must have actual bool dtype and the same axes as its data",
-                ));
-            }
-            Self::Array(crate::py_util::boxed(py, source)?)
-        } else {
+        if let Some(value) = Self::scalar(value, api)? {
+            return Ok(Self::Scalar(value));
+        }
+        if !api.accepts(value, Some(budget))? {
             return Err(errors::builtin_message::<PyTypeError>(
-                py,
+                value.py(),
                 "MaskedArray mask must be an actual bool value or supported bool ndarray",
             ));
-        };
-        Ok(mask)
+        }
+        Self::from_array(value, data, api, budget)
+    }
+
+    /// Both callers already qualified this array in the current callback window.
+    pub(in crate::input) fn from_array(
+        value: &Bound<'py, PyAny>,
+        data: &NumpySource<'py>,
+        api: &NumpyArrayApi,
+        budget: &dyn Checkpoint,
+    ) -> PyResult<Self> {
+        let py = value.py();
+        let source = NumpySource::new(value, api, budget)?;
+        let same_axes = source.shape() == data.shape()
+            && match data.shape() {
+                Shape::Tensor { dimensions, .. } => {
+                    (0..dimensions).all(|axis| source.axis_length(axis) == data.axis_length(axis))
+                }
+                _ => true,
+            };
+        if !source.is_boolean() || !same_axes {
+            return Err(errors::builtin_message::<PyTypeError>(
+                py,
+                "MaskedArray mask must have actual bool dtype and the same axes as its data",
+            ));
+        }
+        Ok(Self::Array(crate::py_util::boxed(py, source)?))
     }
 
     pub(crate) fn missing(

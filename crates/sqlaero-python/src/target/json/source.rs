@@ -2,9 +2,7 @@
 
 use super::{Serialize, Utf8Sink, failure, output::OutputError, output_failure};
 use crate::control::Checkpoint;
-use crate::input::cell::{
-    ChunkWork, NativeError, ObjectChain, ObjectDispatch, ProviderSink, Schema, TextReference,
-};
+use crate::input::cell::{ChunkWork, NativeError, ProviderSink, Schema, TextReference};
 use crate::input::source::{PreparedSource, Shape};
 use crate::{errors, input};
 use pyo3::exceptions::PyValueError;
@@ -252,13 +250,17 @@ impl<S: Utf8Sink> ProviderSink for Cell<'_, '_, '_, S> {
         budget: &dyn Checkpoint,
     ) -> PyResult<()> {
         self.with_path(|state, path| {
-            let chain = ObjectChain::read(
+            let chain = crate::input::transparent::read_object(
                 owner,
                 value,
                 state.types,
                 &state.active,
                 budget,
-                ObjectDispatch::Json,
+                crate::input::transparent::UnwrapPolicy {
+                    stop_at_sequence: true,
+                    array_precedes_enum: true,
+                    unwrap_numpy_object: true,
+                },
                 |py, is_enum| {
                     if is_enum {
                         errors::builtin_message::<PyValueError>(
@@ -276,7 +278,7 @@ impl<S: Utf8Sink> ProviderSink for Cell<'_, '_, '_, S> {
                 .try_reserve(chain.len())
                 .map_err(|_| errors::memory_error(value.py()))?;
             let result = chain
-                .for_each_identity(budget, |id| state.active.push(id))
+                .for_each_identity(Some(budget), |id| state.active.push(id))
                 .and_then(|()| state.value_at(chain.payload(), path));
             state.active.truncate(previous);
             result

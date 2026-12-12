@@ -92,3 +92,49 @@ def test_public_buffer_window_preserves_actual_owner_and_original_error(label: s
             owner.enabled = False
             if not retired:
                 context.__exit__(RuntimeError, RuntimeError("test cleanup"), None)
+
+
+@pytest.mark.parametrize("mutate_at", [None, "before_export", "during_export"])
+def test_external_array_dtype_is_checked_on_both_sides_of_export(mutate_at: str | None) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from sqlaero import json_dumps
+
+    class Owner:
+        def __init__(self) -> None:
+            self.data = np.full(1025, 7, dtype="i8")
+            self.acquired = 0
+            self.released = 0
+
+        @property
+        def __array_interface__(self) -> dict[str, object]:
+            return self.data.__array_interface__
+
+        def provide(self, flags: int) -> memoryview:
+            self.acquired += 1
+            if self.acquired == 2 and mutate_at == "during_export":
+                mutate()
+            return memoryview(self.data)
+
+        def release(self, view: memoryview) -> None:
+            self.released += 1
+            if self.released == 2 and mutate_at == "before_export":
+                mutate()
+
+    owner = Owner()
+    source = np.asarray(owner)
+    assert source.base is owner
+    setattr(Owner, "__buffer__", Owner.provide)
+    setattr(Owner, "__release_buffer__", Owner.release)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        def mutate() -> None:
+            # Synchronize the writer at the Python callback, outside native reads.
+            pool.submit(setattr, source, "dtype", np.dtype("u8")).result(timeout=5)
+
+        if mutate_at is None:
+            assert json_dumps(source) == b"[" + b"7," * 1024 + b"7]"
+        else:
+            with pytest.raises(BufferError, match="dtype changed"):
+                json_dumps(source)
+            assert owner.acquired == 2
+        assert owner.released == owner.acquired

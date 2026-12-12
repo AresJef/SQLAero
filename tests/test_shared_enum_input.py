@@ -247,3 +247,26 @@ def test_actual_enum_value_and_json_parameter_results(
         result = {"value": expected, "doc": expected} if kind in (DictCursor, SSDictCursor) else (expected, expected)
         assert current.fetchone() == result
         assert current.fetchone() is None
+
+
+def test_transparent_enum_rechecks_base_across_module_reload() -> None:
+    script = """
+        import enum
+        import importlib
+        from sqlaero import _sqlaero, json_dumps
+
+        old = enum.Enum("First", {"VALUE": 23}).VALUE
+        assert json_dumps(old) == b"23"
+        importlib.reload(enum)
+        new = enum.Enum("Second", {"VALUE": old}).VALUE
+        outer = type(old).VALUE
+        outer._value_ = enum.Enum("Third", {"VALUE": 29}).VALUE
+        assert json_dumps(new) == b"29"
+        assert _sqlaero._encode_value(new).to_bytes() == b"29"
+        assert _sqlaero._encode_native_rows((new,)) == [b"29"]
+    """
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", textwrap.dedent(script)],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
