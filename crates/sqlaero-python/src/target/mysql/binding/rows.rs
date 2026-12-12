@@ -504,43 +504,58 @@ impl<'py> Slot<'_, 'py> {
         native: Option<&mut NativeInput<'_, 'py>>,
         sink: &mut dyn ParameterSink,
         require_none: bool,
+        finish: Option<&mut dyn FnMut() -> PyResult<()>>,
     ) -> PyResult<()> {
         let py = self.value.py();
         let index = self.index;
-        let Some((shape, source)) = native else {
+        let positional = if let Some((shape, source)) = native {
+            let (row, column) = match *shape {
+                Shape::Scalar => (0, 0),
+                Shape::Vector { .. } if self.itemize => (index, 0),
+                Shape::Record { .. } if self.itemize => (0, index),
+                _ => return Err(sink::fragment_error(py)),
+            };
+            let positional = *shape != Shape::Scalar;
+            if positional {
+                visit.push_index(py, index)?;
+            }
+            let effective = visit.context;
+            let mut read = |writer: &mut dyn CellWriter| {
+                source.read_cell(
+                    row,
+                    column,
+                    &mut Mysql::new(&mut *sink, &effective, writer),
+                    self.budget,
+                )
+            };
+            if require_none {
+                visit.with_literal_none(py, index, read)?;
+            } else {
+                read(visit)?;
+            }
+            positional
+        } else {
             if require_none {
                 out::require_none(self.value, index)?;
             }
-            return visit.native_python(self.value, sink, self.child);
+            // native_python diagnoses its own child. Only the subsequent
+            // text write needs a new scope after successful validation.
+            visit.native_python(self.value, sink, self.child)?;
+            let positional = finish.is_some() && self.child.is_some();
+            if positional {
+                visit.push_index(py, index)?;
+            }
+            positional
         };
-        let (row, column) = match *shape {
-            Shape::Scalar => (0, 0),
-            Shape::Vector { .. } if self.itemize => (index, 0),
-            Shape::Record { .. } if self.itemize => (0, index),
-            _ => return Err(sink::fragment_error(py)),
-        };
-        let positional = *shape != Shape::Scalar;
-        if positional {
-            visit.push_index(py, index)?;
+        // A slot is complete only after the caller's write succeeds. Leave
+        // its index on the path for Slot::note on any earlier return.
+        if let Some(finish) = finish {
+            finish()?;
         }
-        let effective = visit.context;
-        let mut read = |writer: &mut dyn CellWriter| {
-            source.read_cell(
-                row,
-                column,
-                &mut Mysql::new(&mut *sink, &effective, writer),
-                self.budget,
-            )
-        };
-        let result = if require_none {
-            visit.with_literal_none(py, index, read)
-        } else {
-            read(visit)
-        };
-        if positional && result.is_ok() {
+        if positional {
             visit.pop_index();
         }
-        result
+        Ok(())
     }
 
     fn note(
@@ -787,7 +802,9 @@ impl<'r, 'py> Row<'r, 'py> {
                 itemize: self.itemize,
                 budget,
             };
-            if let Err(error) = slot.parameter(&mut visit, native.as_mut(), sink, require_none) {
+            if let Err(error) =
+                slot.parameter(&mut visit, native.as_mut(), sink, require_none, None)
+            {
                 let error = sink.take_display_error().unwrap_or(error);
                 slot.note(&visit, &error, template, context);
                 return Err(error);
@@ -1188,12 +1205,17 @@ impl<'r, 'py> Row<'r, 'py> {
                 budget,
             };
             let result = if out {
-                slot.parameter(&mut visit, native.as_mut(), &mut out::DiscardValue, true)
-                    .and_then(|()| {
+                slot.parameter(
+                    &mut visit,
+                    native.as_mut(),
+                    &mut out::DiscardValue,
+                    true,
+                    Some(&mut || {
                         writer::append(output, b"NULL", context.limit)
                             .map_err(|e| errors::wire(py, e))
-                    })
-                    .map(|()| FragmentRole::Scalar)
+                    }),
+                )
+                .map(|()| FragmentRole::Scalar)
             } else if let Some((shape, source)) = native.as_mut() {
                 if *shape == Shape::Scalar {
                     visit.native_cell::<TRACK_ROLE>(*source, 0, 0, output)
@@ -1390,6 +1412,74 @@ mod tests {
     use sqlaero_core::bind::template::Compiler;
     use sqlaero_core::charset::{codec::Codec, resolve};
     use sqlaero_core::transport::deadline::TimeoutKind;
+
+    #[test]
+    fn text_out_append_preserves_batch_ancestry_and_scalar_shape() {
+        Python::initialize();
+        Python::attach(|py| {
+            let types = ScalarTypes::new(py).unwrap();
+            let budget = crate::control::Control::unlimited();
+            // Exercise the row writer directly so the CALL header cannot
+            // exhaust the tiny limit before a scalar NULL reaches its slot.
+            for (expression, many, limit, expected) in [
+                (c"None", false, 3, "args"),
+                (
+                    c"__import__('numpy').array(None, dtype=object)",
+                    false,
+                    3,
+                    "args",
+                ),
+                (c"[[], [None, None]]", true, 4, "args[1][1]"),
+                (c"((), (None, None))", true, 4, "args[1][1]"),
+            ] {
+                let args = py.eval(expression, None, None).unwrap();
+                let context = Context {
+                    codec: Codec::new(resolve(None, None).unwrap().charset),
+                    no_backslash_escapes: false,
+                    ansi_quotes: false,
+                    utc_confirmed: true,
+                    limit,
+                };
+                let mut rows = Rows::new(&args, many, true, &types, &budget).unwrap();
+                let row = rows.at(usize::from(many), &types, &budget).unwrap();
+                let positions = Positions {
+                    width: row.width(),
+                    template: None,
+                };
+                let mut output = Vec::new();
+                let error = row
+                    .walk::<false>(
+                        &types,
+                        &context,
+                        &budget,
+                        &mut output,
+                        positions,
+                        None,
+                        |_, _| Ok(true),
+                        |_, _, _| Ok(()),
+                    )
+                    .err()
+                    .unwrap();
+                let value = error.value(py);
+                assert_eq!(
+                    value.getattr("code").unwrap().extract::<u32>().unwrap(),
+                    65538
+                );
+                let notes: Vec<String> = value.getattr("__notes__").unwrap().extract().unwrap();
+                assert_eq!(
+                    notes,
+                    [format!(
+                        "while binding {expected}; current request was not sent"
+                    )]
+                );
+                if many {
+                    assert_eq!(output, b"NULL");
+                } else {
+                    assert!(output.is_empty());
+                }
+            }
+        });
+    }
 
     #[test]
     fn interrupted_hint_note_preserves_the_primary_error() {

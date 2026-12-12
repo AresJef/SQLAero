@@ -546,7 +546,18 @@ fn out_errors_share_the_actual_row_path() {
         for (expression, declaration, path) in [
             (c"7", c"['out']", "args"),
             (c"__import__('numpy').array(7)", c"('OUT',)", "args"),
+            (
+                c"__import__('numpy').array(7,dtype=object)",
+                c"('OUT',)",
+                "args",
+            ),
             (c"[1, 7]", c"['in','Out']", "args"),
+            (c"(None, 7)", c"('OUT','OUT')", "args"),
+            (
+                c"__import__('numpy').array([None,7],dtype=object)",
+                c"('OUT','OUT')",
+                "args[1]",
+            ),
             (
                 c"__import__('numpy').array([1,7])",
                 c"('IN','OUT')",
@@ -653,5 +664,92 @@ fn modes_validate_base_strings_in_interruptible_windows() {
         let cancel = Cancel(Cell::new(0), PyKeyboardInterrupt::new_err("stop"));
         let err = modes(py, Some(&words), 1, false, &cancel).unwrap_err();
         assert!(err.value(py).is(cancel.1.value(py)));
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn text_out_append_failure_retains_only_the_current_slot() {
+    use crate::control::Control;
+    use sqlaero_core::charset::{codec::Codec, resolve};
+
+    Python::initialize();
+    Python::attach(|py| {
+        let scope = pyo3::types::PyDict::new(py);
+        py.run(c"import numpy as np", Some(&scope), None).unwrap();
+        let budget = Control::unlimited();
+        let types = ScalarTypes::new(py).unwrap();
+        let name = PyString::new(py, "p");
+        let mut mismatches = Vec::new();
+        // The smaller case fills the staging buffer exactly after eleven
+        // successful OUTs. In the larger case only two bytes remain.
+        for (limit, length, outputs, required, index) in
+            [(1024, 1000, 12, 2052, 13), (131072, 131069, 1, 262146, 2)]
+        {
+            let context = Context {
+                codec: Codec::new(resolve(None, None).unwrap().charset),
+                no_backslash_escapes: false,
+                ansi_quotes: false,
+                utc_confirmed: true,
+                limit,
+            };
+            scope.set_item("length", length).unwrap();
+            scope.set_item("outputs", outputs).unwrap();
+            py.run(
+                c"row = ['x'*length, 'y'*length] + [None]*outputs",
+                Some(&scope),
+                None,
+            )
+            .unwrap();
+            let modes = py
+                .eval(c"['IN', 'INOUT'] + ['OUT']*outputs", Some(&scope), None)
+                .unwrap();
+            for (expression, parent) in [
+                (c"row", "args"),
+                (c"tuple(row)", "args"),
+                (c"np.array(row, dtype=object)", "args"),
+                (c"np.array([row], dtype=object)", "args[0]"),
+                (
+                    c"np.array([tuple(row)], dtype=[(str(i), object) for i in range(len(row))])[0]",
+                    "args",
+                ),
+            ] {
+                let args = py.eval(expression, Some(&scope), None).unwrap();
+                let error = NativeCall::new(
+                    &name,
+                    Some(&args),
+                    None,
+                    Some(&modes),
+                    SLOT_NAMESPACE,
+                    PlanMode::Text,
+                    &types,
+                    &context,
+                    false,
+                    &budget,
+                )
+                .err()
+                .unwrap();
+                let value = error.value(py);
+                assert_eq!(
+                    value.getattr("code").unwrap().extract::<u32>().unwrap(),
+                    65538,
+                    "{error}"
+                );
+                assert!(
+                    error.to_string().contains(&format!(
+                        "requires {required} bytes, exceeding the {}-byte limit",
+                        limit * 2
+                    )),
+                    "{error}"
+                );
+                let notes: Vec<String> = value.getattr("__notes__").unwrap().extract().unwrap();
+                let expected =
+                    format!("while binding {parent}[{index}]; current request was not sent");
+                if notes.len() != 1 || notes[0] != expected {
+                    mismatches.push((expression, expected, notes));
+                }
+            }
+        }
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
     });
 }
