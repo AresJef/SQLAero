@@ -271,30 +271,20 @@ impl<'py> Rows<'py> {
         budget: &dyn Checkpoint,
     ) -> PyResult<Row<'r, 'py>> {
         let py = self.root.py();
-        let path = (self.public_batch() && !self.empty).then_some(index);
-        self.prepare_at(index, types, budget)
-            .inspect_err(|error| note_preparation(py, error, path))
+        let selected = (self.public_batch() && !self.empty).then_some(index);
+        self.prepare_at(selected, types, budget)
+            .inspect_err(|error| note_preparation(py, error, selected))
     }
     fn prepare_at<'r>(
         &'r mut self,
-        index: usize,
+        selected: Option<usize>,
         types: &ScalarTypes,
         budget: &dyn Checkpoint,
     ) -> PyResult<Row<'r, 'py>> {
         let dictionary = &mut self.dictionary;
         if let Some(native) = self.native.as_mut() {
-            let select = !self.empty
-                && match native.shape() {
-                    Shape::Table { .. } => true,
-                    Shape::Vector { .. } | Shape::Record { .. } => self.many,
-                    Shape::Scalar | Shape::Tensor { .. } => false,
-                };
-            let path = if select {
-                smallvec![index]
-            } else {
-                SmallVec::new()
-            };
-            if select {
+            if let Some(index) = selected {
+                let path = smallvec![index];
                 let outer = Some(self.root.as_ptr() as usize);
                 return match native.child(index, budget)? {
                     source::Child::Python(value) => {
@@ -316,7 +306,7 @@ impl<'py> Rows<'py> {
             return Ok(Row {
                 value: self.root.clone(),
                 outer: None,
-                path,
+                path: SmallVec::new(),
                 itemize: self.itemize,
                 zero_positions: self.empty,
                 dictionary,
@@ -325,22 +315,20 @@ impl<'py> Rows<'py> {
                 }),
             });
         }
-        let (value, outer, path) = match &self.outer {
-            Some(outer) if !self.empty => {
-                let value = outer.row_item(index, Some(budget))?;
-                (value, Some(outer.identity()), smallvec![index])
-            }
-            _ => (self.root.clone(), None, SmallVec::new()),
-        };
-        let sequence = if !self.empty {
-            if self.outer.is_none() {
-                self.single.as_ref().map(SequenceRef::Borrowed)
-            } else {
-                RolloverSequence::from(&value, types, &[], Some(budget))?.map(SequenceRef::Owned)
-            }
-        } else {
-            None
-        };
+        if let (Some(outer), Some(index)) = (&self.outer, selected) {
+            let value = outer.row_item(index, Some(budget))?;
+            return Row::from_value(
+                value,
+                Some(outer.identity()),
+                smallvec![index],
+                self.itemize,
+                types,
+                budget,
+                dictionary,
+            );
+        }
+        let value = self.root.clone();
+        let sequence = self.single.as_ref().map(SequenceRef::Borrowed);
         let input = if let Some(sequence) = sequence {
             RowInput::Sequence(sequence)
         } else if !self.empty && !self.structured_root {
@@ -356,8 +344,8 @@ impl<'py> Rows<'py> {
         Ok(Row {
             value,
             input,
-            outer,
-            path,
+            outer: None,
+            path: SmallVec::new(),
             itemize: self.itemize,
             zero_positions: self.empty,
             dictionary,
@@ -1080,23 +1068,21 @@ impl<'r, 'py> Row<'r, 'py> {
         if let Some(row) = row {
             visit.enter(py, row.identity())?;
         }
-        let mut native = match &mut self.input {
-            RowInput::Native(native) => Some(native),
-            _ => None,
-        };
-        if let Some(native) = native.as_ref() {
+        // The prepared logical shape belongs to this row. Resolve its
+        // owner once, but still acquire each physical cell at its slot.
+        let mut native = if let RowInput::Native(native) = &mut self.input {
+            let shape = native.source.shape();
             if matches!(native.source, SourceRef::Selected(_)) {
-                if native.source.shape() != Shape::Scalar {
+                if shape != Shape::Scalar {
                     visit.enter_native(py)?;
                 }
             } else {
-                visit.enter_source(
-                    py,
-                    self.value.as_ptr() as usize,
-                    native.source.shape() != Shape::Scalar,
-                )?;
+                visit.enter_source(py, self.value.as_ptr() as usize, shape != Shape::Scalar)?;
             }
-        }
+            Some((shape, native.source.source()))
+        } else {
+            None
+        };
         // A tuple owner is retained through this walk. Mutable sequences
         // must still acquire each item when its position is reached.
         let tuple_items = match row {
@@ -1138,8 +1124,8 @@ impl<'r, 'py> Row<'r, 'py> {
             }
             let result = if out {
                 let mut sink = out::DiscardValue;
-                if let Some(native) = native.as_deref_mut() {
-                    let (source_row, column) = match native.source.shape() {
+                if let Some((shape, source)) = native.as_mut() {
+                    let (source_row, column) = match *shape {
                         Shape::Scalar => (0, 0),
                         Shape::Vector { .. } if self.itemize => (index, 0),
                         Shape::Record { .. } if self.itemize => (0, index),
@@ -1147,7 +1133,7 @@ impl<'r, 'py> Row<'r, 'py> {
                     };
                     visit.push_index(py, index)?;
                     visit.with_literal_none(py, index, |writer| {
-                        native.source.source().read_cell(
+                        source.read_cell(
                             source_row,
                             column,
                             &mut Mysql::new(
@@ -1166,26 +1152,19 @@ impl<'r, 'py> Row<'r, 'py> {
                 writer::append(output, b"NULL", context.limit)
                     .map_err(|error| errors::wire(py, error))?;
                 Ok(FragmentRole::Scalar)
-            } else if let Some(native) = native.as_deref_mut() {
-                let shape = native.source.shape();
-                if shape == Shape::Scalar {
-                    visit.native_cell::<TRACK_ROLE>(native.source.source(), 0, 0, output)
+            } else if let Some((shape, source)) = native.as_mut() {
+                if *shape == Shape::Scalar {
+                    visit.native_cell::<TRACK_ROLE>(*source, 0, 0, output)
                 } else if self.itemize {
                     visit.push_index(py, index)?;
                     let result = match shape {
-                        Shape::Vector { .. } => visit.native_cell::<TRACK_ROLE>(
-                            native.source.source(),
-                            index,
-                            0,
-                            output,
-                        ),
-                        Shape::Record { .. } => visit.native_cell::<TRACK_ROLE>(
-                            native.source.source(),
-                            0,
-                            index,
-                            output,
-                        ),
-                        Shape::Table { .. } => match native.source.source().child(index, budget)? {
+                        Shape::Vector { .. } => {
+                            visit.native_cell::<TRACK_ROLE>(*source, index, 0, output)
+                        }
+                        Shape::Record { .. } => {
+                            visit.native_cell::<TRACK_ROLE>(*source, 0, index, output)
+                        }
+                        Shape::Table { .. } => match source.child(index, budget)? {
                             source::Child::Native(mut child) => visit.source(&mut child, output),
                             source::Child::Python(value) => visit.value_role(&value, output, None),
                         },
@@ -1198,7 +1177,7 @@ impl<'r, 'py> Row<'r, 'py> {
                     result
                 } else {
                     visit
-                        .native_value(native.source.source(), output)
+                        .native_value(*source, output)
                         .map(|()| FragmentRole::Row)
                 }
             } else if let Some(sequence) = sequence.as_ref().filter(|_| !self.itemize) {

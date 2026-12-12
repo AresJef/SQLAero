@@ -789,6 +789,12 @@ impl<'py> PreparedSource<'py> for PandasSource<'py> {
             return Ok(Child::Python(value));
         }
         let shape = self.child_shape(index)?;
+        // A validated table row maps each position directly to a parent
+        // column. Keep physical checks in read_cell without rediscovering
+        // the parent shape for every value.
+        if let Shape::Vector { length } = shape {
+            return Ok(Child::Native(Selected::table_row(self, index, length)));
+        }
         Ok(Child::Native(Selected::new(self, index, shape)))
     }
     fn python_child(
