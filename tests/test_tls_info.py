@@ -43,3 +43,36 @@ def test_tls_byte_path_is_normalized_once(tmp_path: Path) -> None:
     config = SSL(ca_file=source)
     assert source.calls == 1
     assert config.min_tls_version == 'TLSv1.2'
+
+
+def test_tls_non_bmp_path_calls_protocol_once(tmp_path: Path) -> None:
+    anchors = Path(__file__).resolve().parents[1] / 'crates/sqlaero-core/tests/fixtures/tls-diagnostics/anchors.pem'
+    path = tmp_path / 'anchor-\U0001f642.pem'
+    path.write_bytes(anchors.read_bytes())
+
+    class TextPath:
+        calls = 0
+
+        def __fspath__(self) -> str:
+            self.calls += 1
+            return str(path)
+
+    source = TextPath()
+    SSL(ca_file=source)
+    assert source.calls == 1
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='Windows preserves isolated UTF-16 surrogates')
+@pytest.mark.parametrize('prefix', [254, 255, 256, 100_000])
+def test_windows_wide_path_preserves_surrogates_until_validation(prefix: int) -> None:
+    class WidePath:
+        calls = 0
+
+        def __fspath__(self) -> str:
+            self.calls += 1
+            return 'x' * prefix + '\ud83d\ude00\U0001f642\ud800a\udfff\0'
+
+    source = WidePath()
+    with pytest.raises(ValueError, match='must be a nonempty filesystem path without NUL'):
+        SSL(ca_file=source)
+    assert source.calls == 1

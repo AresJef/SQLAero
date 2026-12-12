@@ -12,7 +12,7 @@ from sqlaero import Connection
 from sqlaero.errors import InterfaceError, ProgrammingError, SQLAeroError, SQLAeroErrorCode
 
 from test_public_connection import connection as connection, live, requires_mysql
-from test_error_constructor import replay_after_first_result
+from test_error_constructor import replay_after_first_result, replay_twice
 
 
 @requires_mysql
@@ -329,3 +329,143 @@ def test_saved_unavailable_library_failure_preserves_execution_notes() -> None:
     assert 'original code=Some(1146), is_server_error=Some(true)' in replay.message
     assert any('confirmed 1 commands' in note for note in original.__notes__)
     assert replay.__notes__ == original.__notes__
+
+
+@pytest.mark.parametrize('size', [720, 721, 722])
+def test_saved_small_code_survives_note_budget_boundary(size: int) -> None:
+    error = SQLAeroError('x', code=1146, is_server_error=True)
+    error.add_note('a' * size)
+    for replay in replay_twice(error):
+        assert isinstance(replay, SQLAeroError)
+        if isinstance(replay, InterfaceError):
+            assert 'original code=Some(1146), is_server_error=Some(true)' in replay.message
+        else:
+            assert replay.code == 1146 and replay.is_server_error is True
+        assert len(error.__notes__) == 4
+        assert replay.__notes__[-3:] == error.__notes__[-3:]
+
+
+@pytest.mark.parametrize('exponent', [5000, 8000])
+@pytest.mark.parametrize('sign', [-1, 1])
+@pytest.mark.parametrize('custom', [False, True])
+def test_saved_wide_code_distinguishes_over_budget_from_missing(
+    exponent: int, sign: int, custom: bool,
+) -> None:
+    number = sign * 10**exponent
+    error = SQLAeroError('x', code=number, is_server_error=False)
+    if custom:
+        setattr(error, 'extra', True)
+    replay = replay_after_first_result(error)
+    assert isinstance(replay, SQLAeroError)
+    assert replay.__notes__ == error.__notes__
+    if not custom and exponent == 5000:
+        assert type(replay) is SQLAeroError and replay.code == number
+        return
+    assert isinstance(replay, InterfaceError)
+    assert 'original code=None' not in replay.message
+    if custom:
+        assert 'custom exception attributes' in replay.message
+    if exponent == 5000:
+        digits = ('-' if sign < 0 else '') + '1' + '0' * exponent
+        assert f'original code=Some({digits})' in replay.message
+    else:
+        assert 'original code=<present but exceeds retained budget>' in replay.message
+
+
+def test_saved_missing_code_is_distinct_from_zero() -> None:
+    for code, expected in [(None, 'None'), (0, 'Some(0)')]:
+        original = SQLAeroError('x', code=code)
+        setattr(original, 'custom', True)
+        replay = replay_after_first_result(original)
+        assert isinstance(replay, InterfaceError)
+        assert f'original code={expected},' in replay.message
+
+
+def test_saved_inherited_notes_are_frozen_before_first_replay() -> None:
+    class Parent(SQLAeroError):
+        __notes__: list[str] = []
+
+    class Child(Parent):
+        pass
+
+    original = Child('first')
+    captured: list[str] = []
+
+    def change_source() -> None:
+        captured.extend(original.__notes__)
+        original.__notes__[:] = ['later, different execution']
+
+    first, second = replay_twice(original, change_source)
+    assert type(first) is type(second) is Child
+    assert len(captured) == 3
+    assert first.__notes__ == second.__notes__ == captured
+    first.__notes__.append('first only')
+    assert second.__notes__ == captured
+    second.__notes__.clear()
+    assert first.__notes__ == [*captured, 'first only']
+    assert original.__notes__ == ['later, different execution']
+
+
+def test_saved_empty_instance_notes_shadow_class_default() -> None:
+    class Quiet(SQLAeroError):
+        __notes__ = ['class-default']
+
+        def add_note(self, note: str) -> None:
+            pass
+
+    original = Quiet('first')
+    original.__notes__ = []
+    first, second = replay_twice(original)
+    assert type(first) is type(second) is Quiet
+    assert first.__notes__ == second.__notes__ == []
+    assert first.__notes__ is not second.__notes__
+    assert Quiet.__notes__ == ['class-default']
+
+
+def test_saved_notes_descriptor_is_never_bound() -> None:
+    calls: list[str] = []
+
+    class UnsafeNotes(SQLAeroError):
+        def add_note(self, note: str) -> None:
+            pass
+
+    def read(_self: object) -> list[str]:
+        calls.append('read')
+        raise AssertionError('descriptor executed')
+
+    setattr(UnsafeNotes, '__notes__', property(read))
+    original = UnsafeNotes('first')
+    assert original.error_info.notes == ()
+    replay = replay_after_first_result(original)
+    assert isinstance(replay, InterfaceError)
+    assert 'notes cannot be safely copied' in replay.message
+    assert calls == []
+
+
+@pytest.mark.parametrize('oversized', [False, True])
+def test_saved_type_name_uses_intrinsic_unicode_length(oversized: bool) -> None:
+    calls: list[str] = []
+
+    class Short(str):
+        def __len__(self) -> int:
+            calls.append('len')
+            if oversized:
+                return 1
+            raise RuntimeError('unexpected length callback')
+
+    class Named(SQLAeroError):
+        pass
+
+    Named.__name__ = Short('a' * 20_000 if oversized else 'Z')
+    original = Named('hello')
+    if oversized:
+        setattr(original, 'extra', True)
+    replay = replay_after_first_result(original)
+    assert calls == []
+    if oversized:
+        assert isinstance(replay, InterfaceError)
+        assert 'type name exceeds the retained diagnostic limit' in replay.message
+        assert len(replay.message) < 4096
+    else:
+        assert type(replay) is Named
+        assert replay.args == ('hello',)

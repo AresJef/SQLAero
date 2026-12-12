@@ -7,7 +7,7 @@
 use super::{SQLAeroError, attribute, memory_error, message};
 use crate::py_util::{self, tuple_from_ready_vec};
 use pyo3::class::{PyTraverseError, PyVisit};
-use pyo3::exceptions::{PyAttributeError, PyBaseException, PyRuntimeError, PyTypeError};
+use pyo3::exceptions::{PyBaseException, PyRuntimeError, PyTypeError};
 use pyo3::types::{PyBool, PyBoolMethods, PyDict, PyInt, PyList, PyString, PyTuple, PyType};
 use pyo3::{ffi, prelude::*};
 use std::cell::Cell;
@@ -302,16 +302,59 @@ impl Drop for Construction<'_> {
     }
 }
 
+pub(super) fn type_dict<'py>(typ: &Bound<'py, PyType>) -> PyResult<Bound<'py, PyDict>> {
+    // SAFETY: PyType_GetDict returns a new reference for the live type.
+    // Read it without invoking metaclass attribute hooks.
+    let dict = unsafe {
+        Bound::<PyAny>::from_owned_ptr_or_err(typ.py(), ffi::PyType_GetDict(typ.as_type_ptr()))?
+    };
+    Ok(dict.cast_into()?)
+}
+
+enum NoteSource<'py> {
+    Missing,
+    List(Bound<'py, PyList>),
+    Unsupported,
+}
+
+fn note_source<'py>(value: &Bound<'py, PyAny>) -> PyResult<NoteSource<'py>> {
+    let py = value.py();
+    let key = PyString::from_bytes(py, b"__notes__")?;
+    // A descriptor may override even an instance entry. Never bind it.
+    let mut inherited = None;
+    for ancestor in value.get_type().mro().iter() {
+        if let Some(default) = type_dict(ancestor.cast::<PyType>()?)?.get_item(&key)? {
+            if !default.is_exact_instance_of::<PyList>() {
+                return Ok(NoteSource::Unsupported);
+            }
+            inherited = Some(default);
+            break;
+        }
+    }
+    // SAFETY: a live BaseException's intrinsic dictionary can be read without
+    // invoking its custom __getattribute__ or a user __notes__ descriptor.
+    let dictionary = unsafe {
+        Bound::<PyAny>::from_owned_ptr_or_err(
+            py,
+            pyo3::ffi::PyObject_GenericGetDict(value.as_ptr(), std::ptr::null_mut()),
+        )?
+    }
+    .cast_into::<PyDict>()
+    .map_err(|_| {
+        super::builtin_message::<PyTypeError>(py, "exception dictionary must be a dict")
+    })?;
+    Ok(match dictionary.get_item(key)?.or(inherited) {
+        None => NoteSource::Missing,
+        Some(notes) => match notes.cast_into::<PyList>() {
+            Ok(list) => NoteSource::List(list),
+            Err(_) => NoteSource::Unsupported,
+        },
+    })
+}
+
 fn notes<'py>(value: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyTuple>> {
     let py = value.py();
-    let notes = match attribute(value, c"__notes__") {
-        Ok(notes) => notes,
-        Err(error) if error.is_instance_of::<PyAttributeError>(py) => {
-            return Ok(PyTuple::empty(py));
-        }
-        Err(error) => return Err(error),
-    };
-    let Ok(notes) = notes.cast::<PyList>() else {
+    let NoteSource::List(notes) = note_source(value)? else {
         return Ok(PyTuple::empty(py));
     };
     let mut frozen = Vec::new();
@@ -331,28 +374,20 @@ fn notes<'py>(value: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyTuple>> {
 pub(super) fn retained_notes<'py>(
     value: &Bound<'py, PyAny>,
     remaining: &mut usize,
-) -> PyResult<(Bound<'py, PyTuple>, bool)> {
+) -> PyResult<(Option<Bound<'py, PyTuple>>, Option<&'static str>)> {
     let py = value.py();
-    // SAFETY: a live BaseException's intrinsic dictionary can be read without
-    // invoking its custom __getattribute__ or a user __notes__ descriptor.
-    let dictionary = unsafe {
-        Bound::<PyAny>::from_owned_ptr_or_err(
-            py,
-            pyo3::ffi::PyObject_GenericGetDict(value.as_ptr(), std::ptr::null_mut()),
-        )?
-    }
-    .cast_into::<PyDict>()
-    .map_err(|_| {
-        super::builtin_message::<PyTypeError>(py, "exception dictionary must be a dict")
-    })?;
-    let Some(notes) = dictionary.get_item(PyString::from_bytes(py, b"__notes__")?)? else {
-        return Ok((PyTuple::empty(py), true));
-    };
-    let Ok(notes) = notes.cast::<PyList>() else {
-        return Ok((PyTuple::empty(py), false));
+    let notes = match note_source(value)? {
+        NoteSource::Missing => return Ok((None, None)),
+        NoteSource::Unsupported => {
+            return Ok((
+                None,
+                Some("exception notes cannot be safely copied without invoking custom state"),
+            ));
+        }
+        NoteSource::List(notes) => notes,
     };
     let mut copied = Vec::new();
-    let mut complete = true;
+    let mut failure = None;
     for note in notes.iter().rev() {
         match super::saved::saved_text(&note, remaining)? {
             Some(text) => {
@@ -360,13 +395,13 @@ pub(super) fn retained_notes<'py>(
                 copied.push(text.into_any().unbind());
             }
             None => {
-                complete = false;
+                failure = Some("not all original notes fit the bounded retained failure facts");
                 break;
             }
         }
     }
     copied.reverse();
-    Ok((tuple_from_ready_vec(py, copied)?, complete))
+    Ok((Some(tuple_from_ready_vec(py, copied)?), failure))
 }
 fn stack(py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<Option<Py<PyAny>>> {
     let traceback = attribute(value, c"__traceback__")?;
@@ -950,7 +985,7 @@ impl ErrorInfo {
     }
     fn __str__(&self, py: Python<'_>) -> PyResult<Py<PyString>> {
         let escaped = self.message.bind(py).repr()?;
-        let length = escaped.len()?;
+        let length = super::saved::unicode_length(&escaped)?;
         // SAFETY: repr produced a live exact Unicode string enclosed by two
         // quotes. CPython copies this in-bounds interior or reports its actual
         // error; no infallible temporary slice or index objects are needed.

@@ -2,6 +2,7 @@
 
 # pyright: reportPrivateUsage=false
 
+from collections.abc import Callable
 from enum import IntEnum
 import socket
 from typing import Any
@@ -168,6 +169,12 @@ def test_packet_probe_completion_errors_remain_distinct() -> None:
 
 
 def replay_after_first_result(original: Exception) -> Exception:
+    return replay_twice(original)[0]
+
+
+def replay_twice(
+    original: Exception, before_replay: Callable[[], None] | None = None,
+) -> tuple[Exception, Exception]:
     """Exercise the installed cursor with a scripted first response and a failing second input."""
     from sqlaero import CustomEscape
     from test_buffered_reader import column
@@ -178,7 +185,11 @@ def replay_after_first_result(original: Exception) -> Exception:
         _send(peer, _rows([column('value')], [(b'7',)]))
         assert _request(peer) == b'\x01'
 
+    calls = 0
+
     def fail(_value: int) -> str:
+        nonlocal calls
+        calls += 1
         raise original
 
     with _connection(script) as client, client.cursor() as cur:
@@ -186,7 +197,13 @@ def replay_after_first_result(original: Exception) -> Exception:
             cur.executemany('SELECT %s', [(7,), (CustomEscape(8, fail),)])
         assert immediate.value is original
         assert cur.fetchall() == ((7,),)
-        with pytest.raises(Exception) as replay:
+        if before_replay is not None:
+            before_replay()
+        with pytest.raises(Exception) as first:
             cur.nextset()
-        return replay.value
+        with pytest.raises(Exception) as second:
+            cur.nextset()
+        assert calls == 1
+        assert first.value is not second.value
+        return first.value, second.value
     raise AssertionError('the scripted cursor suppressed its failure')

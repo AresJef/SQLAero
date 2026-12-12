@@ -68,6 +68,70 @@ pub(crate) fn optional_text(
         .map(|value| text(value, name, empty))
         .transpose()
 }
+// Windows stores at most four WTF-8 bytes per Python code point. Reserve
+// the whole destination fallibly, keeping temporary wide storage fixed-size.
+#[cfg(any(windows, test))]
+fn wide_destination(py: Python<'_>, length: usize) -> PyResult<std::ffi::OsString> {
+    let capacity = length
+        .checked_mul(4)
+        .ok_or_else(|| crate::errors::memory_error(py))?;
+    let mut path = std::ffi::OsString::new();
+    path.try_reserve_exact(capacity)
+        .map_err(|_| crate::errors::memory_error(py))?;
+    Ok(path)
+}
+
+#[cfg(any(windows, test))]
+fn windows_path(
+    text: &Bound<'_, PyString>,
+    mut from_wide: impl FnMut(&[u16]) -> std::ffi::OsString,
+) -> PyResult<PathBuf> {
+    let py = text.py();
+    match text.to_str() {
+        Ok(value) => return Ok(PathBuf::from(py_util::copy_str(py, value)?)),
+        Err(error) if error.is_instance_of::<PyUnicodeEncodeError>(py) => (),
+        Err(error) => return Err(error),
+    }
+    // SAFETY: the attached string stays alive for the entire conversion.
+    let length = unsafe { pyo3::ffi::PyUnicode_GetLength(text.as_ptr()) };
+    let length = usize::try_from(length).map_err(|_| PyErr::fetch(py))?;
+    let mut path = wide_destination(py, length)?;
+    let mut units = [0_u16; 256];
+    let mut used = 0;
+    for index in 0..length {
+        if index % 4096 == 0 {
+            py.check_signals()?;
+        }
+        // SAFETY: the immutable Unicode object owns this in-bounds code point.
+        let point = unsafe { pyo3::ffi::PyUnicode_ReadChar(text.as_ptr(), index as isize) };
+        if point == u32::MAX {
+            return Err(PyErr::fetch(py));
+        }
+        // Keep an explicit high/low pair together even if Python stored it as
+        // two code points. A non-BMP scalar also needs two contiguous slots.
+        let continues_pair = used > 0
+            && (0xd800..=0xdbff).contains(&units[used - 1])
+            && (0xdc00..=0xdfff).contains(&point);
+        if used >= units.len() - 1 && !continues_pair {
+            path.push(from_wide(&units[..used]));
+            used = 0;
+        }
+        if point <= 0xffff {
+            units[used] = point as u16;
+            used += 1;
+        } else {
+            let pair = point - 0x10000;
+            units[used] = 0xd800 | (pair >> 10) as u16;
+            units[used + 1] = 0xdc00 | (pair & 0x3ff) as u16;
+            used += 2;
+        }
+    }
+    if used != 0 {
+        path.push(from_wide(&units[..used]));
+    }
+    Ok(PathBuf::from(path))
+}
+
 pub(crate) fn path(value: &Bound<'_, PyAny>, name: &str) -> PyResult<PathBuf> {
     let py = value.py();
     if value.is_instance_of::<PyBytes>() {
@@ -119,15 +183,19 @@ pub(crate) fn path(value: &Bound<'_, PyAny>, name: &str) -> PyResult<PathBuf> {
         owned.push(std::ffi::OsStr::from_bytes(bytes));
         PathBuf::from(owned)
     };
-    #[cfg(not(unix))]
-    let path = match normalized.cast::<PyString>()?.to_str() {
-        Ok(text) => PathBuf::from(py_util::copy_str(py, text)?),
-        // Preserve native wide paths containing unpaired surrogates on Windows.
-        Err(error) if error.is_instance_of::<PyUnicodeEncodeError>(py) => {
-            PathBuf::from(normalized.extract::<std::ffi::OsString>()?)
-        }
-        Err(error) => return Err(error),
+    #[cfg(windows)]
+    let path = {
+        use std::os::windows::ffi::OsStringExt;
+        windows_path(
+            normalized.cast::<PyString>()?,
+            std::ffi::OsString::from_wide,
+        )?
     };
+    #[cfg(not(any(unix, windows)))]
+    let path = PathBuf::from(py_util::copy_str(
+        py,
+        normalized.cast::<PyString>()?.to_str()?,
+    )?);
     if path.as_os_str().is_empty() || path.as_os_str().as_encoded_bytes().contains(&0) {
         return Err(crate::errors::builtin_format::<PyValueError>(
             py,
@@ -822,6 +890,46 @@ impl Timeouts {
 mod tests {
     use super::*;
     use std::{sync::Barrier, thread};
+
+    #[test]
+    fn wide_paths_preserve_pairs_and_isolated_surrogates() -> PyResult<()> {
+        Python::initialize();
+        Python::attach(|py| {
+            for prefix in 252..=258 {
+                let mut points = vec![u32::from(b'a'); prefix];
+                points.extend([0xd83d, 0xde00, 0xd800, 0x61, 0xdfff, 0x1f642]);
+                let text = py_util::codepoints(py, &points)?;
+                let mut expected = vec![u16::from(b'a'); prefix];
+                expected.extend([0xd83d, 0xde00, 0xd800, 0x61, 0xdfff, 0xd83d, 0xde42]);
+                let mut actual = Vec::new();
+                windows_path(&text, |chunk| {
+                    assert!(chunk.len() <= 256);
+                    assert!(!chunk.ends_with(&[0xd83d]));
+                    actual.extend_from_slice(chunk);
+                    std::ffi::OsString::new()
+                })?;
+                assert_eq!(actual, expected);
+                #[cfg(windows)]
+                {
+                    use std::os::windows::ffi::OsStrExt;
+                    let path = path(text.as_any(), "path")?;
+                    assert!(path.as_os_str().encode_wide().eq(expected));
+                }
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn wide_path_capacity_failure_is_memory_error() {
+        Python::initialize();
+        Python::attach(|py| {
+            for length in [usize::MAX, usize::MAX / 4] {
+                let error = wide_destination(py, length).unwrap_err();
+                assert!(error.is_instance_of::<pyo3::exceptions::PyMemoryError>(py));
+            }
+        });
+    }
 
     #[test]
     fn t8_concurrent_cold_ssl_preparation_returns_the_published_config() {
