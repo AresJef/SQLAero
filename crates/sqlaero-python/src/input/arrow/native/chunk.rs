@@ -85,14 +85,11 @@ pub(in crate::input::arrow) fn write_chunks(
             }
         }};
     }
-    match array.data_type().scalar() {
-        Some(DataType::Int8) => primitive!(Int8Array, I64, masked_i64, i64::from),
-        Some(DataType::Int16) => primitive!(Int16Array, I64, masked_i64, i64::from),
-        Some(DataType::Int32) => primitive!(Int32Array, I64, masked_i64, i64::from),
-        Some(DataType::Int64) => {
+    macro_rules! direct {
+        ($type:ty, $plain:ident, $masked:ident) => {{
             let values = array
                 .as_any()
-                .downcast_ref::<Int64Array>()
+                .downcast_ref::<$type>()
                 .ok_or_else(|| invalid(py, "Arrow primitive chunk physical type differs"))?;
             if values.nulls().is_none() {
                 // The imported array owns its immutable value buffer for the
@@ -101,19 +98,25 @@ pub(in crate::input::arrow) fn write_chunks(
                     .chunks(WINDOW)
                     .enumerate()
                 {
-                    sink.write_chunk(py, index + offset * WINDOW, ChunkRef::I64(window), work)?;
+                    sink.write_chunk(py, index + offset * WINDOW, ChunkRef::$plain(window), work)?;
                 }
             } else {
-                primitive!(Int64Array, I64, masked_i64, std::convert::identity);
+                primitive!($type, $plain, $masked, std::convert::identity);
             }
-        }
+        }};
+    }
+    match array.data_type().scalar() {
+        Some(DataType::Int8) => primitive!(Int8Array, I64, masked_i64, i64::from),
+        Some(DataType::Int16) => primitive!(Int16Array, I64, masked_i64, i64::from),
+        Some(DataType::Int32) => primitive!(Int32Array, I64, masked_i64, i64::from),
+        Some(DataType::Int64) => direct!(Int64Array, I64, masked_i64),
         Some(DataType::UInt8) => primitive!(UInt8Array, U64, masked_u64, u64::from),
         Some(DataType::UInt16) => primitive!(UInt16Array, U64, masked_u64, u64::from),
         Some(DataType::UInt32) => primitive!(UInt32Array, U64, masked_u64, u64::from),
-        Some(DataType::UInt64) => primitive!(UInt64Array, U64, masked_u64, std::convert::identity),
+        Some(DataType::UInt64) => direct!(UInt64Array, U64, masked_u64),
         Some(DataType::Float32) => primitive!(Float32Array, F64, masked_f64, f64::from),
         Some(DataType::Float64) => {
-            primitive!(Float64Array, F64, masked_f64, std::convert::identity)
+            direct!(Float64Array, F64, masked_f64)
         }
         Some(DataType::Boolean) => {
             let values = array

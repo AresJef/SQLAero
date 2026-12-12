@@ -158,3 +158,33 @@ def test_date64_non_integral_day_is_not_silently_rounded() -> None:
     value = pa.Array.from_buffers(pa.date64(), 1, [None, pa.py_buffer(struct.pack("=q", -1))])
     with pytest.raises(_sqlaero.DataError, match="integral day"):
         json_dumps(value)
+
+
+@pytest.mark.parametrize("width", [1, 8, 128, 512])
+def test_arrow_wide_timezone_columns_across_dst_and_chunks(width: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The final two UTC seconds straddle the New York spring transition.
+    ticks = [-1, 1615705199, 1615705200]
+    expected = {
+        "America/New_York": ["1969-12-31T18:59:59-05:00", "2021-03-14T01:59:59-05:00", "2021-03-14T03:00:00-04:00"],
+        "+05:30": ["1970-01-01T05:29:59+05:30", "2021-03-14T12:29:59+05:30", "2021-03-14T12:30:00+05:30"],
+        None: ["1969-12-31T23:59:59", "2021-03-14T06:59:59", "2021-03-14T07:00:00"],
+    }
+    zones = ["America/New_York" if i % 2 == 0 else "+05:30" for i in range(width)]
+    columns: dict[str, Any] = {}
+    rows: list[dict[str, str]] = [{}, {}, {}]
+    for i, zone in enumerate([*zones, None]):
+        key = f"t{i}"
+        array = pa.array(ticks, type=pa.timestamp("s", zone))
+        columns[key] = pa.chunked_array([array[:2], array[2:]])
+        for row, text in zip(rows, expected[zone], strict=True):
+            row[key] = text
+    source = pa.table(columns)
+    assert json.loads(json_dumps(source)) == rows
+
+    def forbidden(name: str) -> None:
+        raise AssertionError(name)
+
+    monkeypatch.setattr(zoneinfo, "ZoneInfo", forbidden)
+    assert _sqlaero._escape_projection(source, many=True) == [
+        ("'" + stamp.replace("T", " ") + "'",) * len(columns) for stamp in expected[None]
+    ]

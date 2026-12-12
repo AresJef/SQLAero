@@ -1476,3 +1476,62 @@ def test_arrow_allocation_buffer_requires_native_dictionary_exports(warm: bool) 
             pa.Buffer = pa.lib.Buffer = original
             assert json_dumps(view) == b"[10,20]"
     """, str(warm))
+
+
+def test_arrow_array_metaclass_name_is_never_read() -> None:
+    check_provider_script("""
+        import pyarrow as pa
+        from sqlaero import json_dumps
+
+        calls = []
+        class Meta(type):
+            @property
+            def __name__(cls):
+                calls.append("name")
+                return "Array"
+
+        class Proxy(pa.Array, metaclass=Meta):
+            def __arrow_c_array__(self):
+                calls.append("export")
+                raise AssertionError
+
+        try:
+            json_dumps(Proxy.__new__(Proxy))
+        except TypeError:
+            pass
+        else:
+            raise AssertionError("heap subclass admitted")
+        assert calls == [], calls
+    """)
+
+
+@pytest.mark.parametrize("character", ["é", "中", "😀"])
+def test_arrow_utf8_continuations_across_work_windows(character: str) -> None:
+    for split in range(1, len(character.encode())):
+        value = "a" * (256 * 1024 - split) + character + "尾"
+        source = pa.array([value])
+        assert json_dumps(source) == ('["' + value + '"]').encode()
+        assert _sqlaero._escape_projection(source) == ("'" + value + "'",)
+
+
+@pytest.mark.parametrize("nullable", [False, True])
+@pytest.mark.parametrize("floating", [False, True])
+def test_arrow_sliced_64bit_windows(nullable: bool, floating: bool) -> None:
+    if floating:
+        values: list[Any] = [-0.0, 0.5, math.nan, math.inf, -math.inf] * 133
+        tokens = ["-0.0", "0.5", "null", "null", "null"] * 133
+        sql = ["-0.0e0", "0.5e0", "NULL", "NULL", "NULL"] * 133
+    else:
+        values = [0, 2**64 - 1] * 333
+        tokens = ["0", "18446744073709551615"] * 333
+        sql = tokens.copy()
+    if nullable:
+        for index in (0, 255, 256, 510, 512, 600):
+            values[index], tokens[index], sql[index] = None, "null", "NULL"
+    dtype = pa.float64() if floating else pa.uint64()
+    source = pa.array([7] + values + [8], type=dtype).slice(1, len(values))
+    assert json_dumps(source) == ("[" + ",".join(tokens) + "]").encode()
+    assert _sqlaero._escape_projection(source) == tuple(sql)
+    if floating:
+        with pytest.raises(ValueError, match="nonfinite"):
+            json_dumps(source, allow_nan=False)
