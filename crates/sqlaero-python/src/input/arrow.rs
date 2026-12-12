@@ -66,12 +66,6 @@ impl StreamAbi {
     }
 
     fn failure(&mut self, py: Python<'_>, operation: &str, status: c_int) -> PyErr {
-        // A producer may have raised an actual Python exception while handling
-        // the public export/callback. Preserve it before optional diagnostics.
-        // SAFETY: the source is used on this attached Python thread.
-        if !unsafe { pyo3::ffi::PyErr_Occurred() }.is_null() {
-            return PyErr::fetch(py);
-        }
         let mut bytes = [0u8; 512];
         let mut length = 0;
         let mut clipped = false;
@@ -221,10 +215,9 @@ impl Int64Views {
         }
         let views = match shape {
             Shape::Vector { .. } if array.data_type().is_scalar(&DataType::Int64) => {
-                let values = array
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
-                    .ok_or_else(|| invalid(py, "Arrow logical and physical array types differ"))?;
+                let Some(values) = array.as_any().downcast_ref::<Int64Array>() else {
+                    return Ok(None);
+                };
                 Self::Vector(values.clone())
             }
             Shape::Table { columns, .. } if columns != 0 => {
@@ -244,10 +237,9 @@ impl Int64Views {
                         return Ok(None);
                     }
                 }
-                let data = array
-                    .as_any()
-                    .downcast_ref::<StructArray>()
-                    .ok_or_else(|| invalid(py, "Arrow table did not produce a Struct array"))?;
+                let Some(data) = array.as_any().downcast_ref::<StructArray>() else {
+                    return Ok(None);
+                };
                 let mut values = Vec::new();
                 values
                     .try_reserve_exact(columns)
@@ -256,13 +248,10 @@ impl Int64Views {
                     if column != 0 && column.is_multiple_of(64) {
                         crate::control::check(py, budget)?;
                     }
-                    let value = data
-                        .column(column)
-                        .as_any()
-                        .downcast_ref::<Int64Array>()
-                        .ok_or_else(|| {
-                            invalid(py, "Arrow logical and physical array types differ")
-                        })?;
+                    let Some(value) = data.column(column).as_any().downcast_ref::<Int64Array>()
+                    else {
+                        return Ok(None);
+                    };
                     values.push(value.clone());
                 }
                 Self::Table(values)
@@ -342,10 +331,6 @@ struct BooleanReader {
 
 impl BooleanReader {
     fn prepare(array: &ArrayRef) -> Option<Self> {
-        if !array.data_type().is_scalar(&DataType::Boolean) {
-            return None;
-        }
-        // A future physical mismatch keeps the generic value's late failure.
         let values = array.as_any().downcast_ref::<BooleanArray>()?;
         Some(Self {
             values: values.values().clone(),
@@ -384,31 +369,23 @@ fn native_fast_path(
     if !matches!(shape, Shape::Vector { length } if length >= 32) || array.len() < 32 {
         return Ok(None);
     }
-    if !array.data_type().is_scalar(&DataType::Float32) {
-        if let Some(reader) = BooleanReader::prepare(array) {
-            return Ok(Some(FastPath::Boolean(reader)));
-        }
-        if array.data_type().is_scalar(&DataType::Float64) {
-            // Keep any future physical mismatch on the generic value path;
-            // an unused or NULL value must not acquire an earlier type error.
-            let Some(values) = array.as_any().downcast_ref::<Float64Array>() else {
-                return Ok(None);
-            };
-            return Ok(Some(FastPath::Float64(FloatReader {
+    // Defer physical mismatches until a non-null value is requested.
+    Ok(match array.data_type().scalar() {
+        Some(DataType::Boolean) => BooleanReader::prepare(array).map(FastPath::Boolean),
+        Some(DataType::Float32) => array.as_any().downcast_ref::<Float32Array>().map(|values| {
+            FastPath::Float32(FloatReader {
                 values: values.values().clone(),
                 nulls: values.nulls().cloned(),
-            })));
-        }
-        return Ok(None);
-    }
-    let values = array
-        .as_any()
-        .downcast_ref::<Float32Array>()
-        .ok_or_else(|| invalid(py, "Arrow logical and physical array types differ"))?;
-    Ok(Some(FastPath::Float32(FloatReader {
-        values: values.values().clone(),
-        nulls: values.nulls().cloned(),
-    })))
+            })
+        }),
+        Some(DataType::Float64) => array.as_any().downcast_ref::<Float64Array>().map(|values| {
+            FastPath::Float64(FloatReader {
+                values: values.values().clone(),
+                nulls: values.nulls().cloned(),
+            })
+        }),
+        _ => None,
+    })
 }
 
 fn invalid(py: Python<'_>, message: impl AsRef<str>) -> PyErr {
@@ -435,6 +412,7 @@ pub(super) struct ArrowTypes {
     module: Py<PyModule>,
     library: Py<PyModule>,
     array: Py<PyType>,
+    data_type: ClassExport,
     chunked: ClassExport,
     batch: ClassExport,
     table: ClassExport,
@@ -446,18 +424,28 @@ pub(super) struct ArrowTypes {
 /// Two mutable dictionaries alone cannot establish native provenance.
 /// Check flags before any type metadata that could dispatch to a metaclass.
 fn native_arrow_class(typ: &Bound<'_, PyType>, name: &Bound<'_, PyString>) -> PyResult<bool> {
-    // SAFETY: the strong type reference is live on this attached thread.
-    let flags = unsafe { pyo3::ffi::PyType_GetFlags(typ.as_type_ptr()) };
-    if flags & pyo3::ffi::Py_TPFLAGS_HEAPTYPE != 0
-        || flags & pyo3::ffi::Py_TPFLAGS_IMMUTABLETYPE == 0
-        || !typ.is_exact_instance_of::<PyType>()
-    {
-        return Ok(false);
+    match ArrowTypes::native_name(typ)? {
+        Some(actual) => Ok(actual.to_str()? == name.to_str()?),
+        None => Ok(false),
     }
-    Ok(typ.module()?.to_str()? == "pyarrow.lib" && typ.name()?.to_str()? == name.to_str()?)
 }
 
 impl ArrowTypes {
+    fn native_name<'py>(typ: &Bound<'py, PyType>) -> PyResult<Option<Bound<'py, PyString>>> {
+        // SAFETY: the strong type reference is live on this attached thread.
+        let flags = unsafe { pyo3::ffi::PyType_GetFlags(typ.as_type_ptr()) };
+        if flags & pyo3::ffi::Py_TPFLAGS_HEAPTYPE != 0
+            || flags & pyo3::ffi::Py_TPFLAGS_IMMUTABLETYPE == 0
+            || !typ.is_exact_instance_of::<PyType>()
+        {
+            return Ok(None);
+        }
+        if typ.module()?.to_str()? != "pyarrow.lib" {
+            return Ok(None);
+        }
+        typ.name().map(Some)
+    }
+
     pub(super) fn new(
         module: &Bound<'_, PyModule>,
         array: &Bound<'_, PyType>,
@@ -488,14 +476,22 @@ impl ArrowTypes {
                 class: class.unbind(),
             }))
         };
-        let (Some(chunked), Some(batch), Some(table)) = (
+        let (Some(chunked), Some(batch), Some(table), Some(data_type)) = (
             class(b"ChunkedArray")?,
             class(b"RecordBatch")?,
             class(b"Table")?,
+            class(b"DataType")?,
         ) else {
             return Ok(None);
         };
+        if !bindings
+            .item(&library.dict(), data_type.key.bind(module.py()))?
+            .is_some_and(|base| base.is(data_type.class.bind(module.py())))
+        {
+            return Ok(None);
+        }
         Ok(Some(Self {
+            data_type,
             module: module.clone().unbind(),
             library: library.unbind(),
             array: array.clone().unbind(),
@@ -512,28 +508,29 @@ impl ArrowTypes {
         if !super::actual_type_is_subtype(dtype, self.array.bind(dtype.py())) {
             return Ok(false);
         }
-        // Concrete array types are open-ended. Qualify the actual name
-        // against the current library dictionary on every acquisition.
-        let name = dtype.name()?;
-        if !self.library_class(dtype, &name)?
-            || !self
-                .module
-                .bind(dtype.py())
-                .dict()
-                .get_item(&name)?
-                .is_some_and(|class| dtype.is(&class))
-        {
-            return Ok(false);
-        }
-        if !native_arrow_class(dtype, &name)? {
-            // Registered heap extensions (including UUID arrays) are not
-            // ordinary scalars. Reject before binding width or any export.
+        let Some(name) = Self::native_name(dtype)? else {
             return Err(invalid(
                 dtype.py(),
                 "Arrow extension storage is outside the supported input contract",
             ));
+        };
+        self.exported_class(dtype, &name, true)
+    }
+
+    // Concrete DataType classes may be published only by pyarrow.lib.
+    fn exported_class(
+        &self,
+        dtype: &Bound<'_, PyType>,
+        name: &Bound<'_, PyString>,
+        require_public: bool,
+    ) -> PyResult<bool> {
+        if !self.library_class(dtype, name)? {
+            return Ok(false);
         }
-        Ok(true)
+        Ok(match self.module.bind(dtype.py()).dict().get_item(name)? {
+            Some(class) => dtype.is(&class),
+            None => !require_public,
+        })
     }
 
     fn library_class(
@@ -701,6 +698,12 @@ pub(super) fn prepare_pandas_export<'py>(
         return Err(invalid(
             py,
             "Pandas Arrow export must return a canonical CPU Arrow Array or ChunkedArray",
+        ));
+    }
+    if exported.len()? != length {
+        return Err(invalid(
+            py,
+            "Pandas Arrow export length does not match its prepared logical shape",
         ));
     }
     let shape = Shape::Vector { length };
@@ -1418,22 +1421,25 @@ pub(super) fn declared_schema(
     let types = provider
         .types(py, budget)?
         .ok_or_else(|| invalid(py, "declared Arrow dtype has no loaded provider"))?;
-    let base = crate::control::callback(py, Some(budget), || {
-        errors::attribute(types.module.bind(py).as_any(), c"DataType")
-    })?
-    .cast_into::<PyType>()?;
-    if !super::actual_instance(dtype, &base) {
+    let base = types.data_type.class.bind(py);
+    let key = types.data_type.key.bind(py);
+    if !native_arrow_class(base, key)?
+        || !types.exported_class(base, key, true)?
+        || !super::actual_instance(dtype, base)
+    {
         return Err(invalid(
             py,
             "declared Arrow schema requires an actual DataType",
         ));
     }
     let actual = dtype.get_type();
-    let name = actual.name()?;
-    let canonical = crate::control::callback(py, Some(budget), || {
-        types.library.bind(py).getattr_opt(&name)
-    })?;
-    if !canonical.is_some_and(|canonical| actual.is(&canonical)) {
+    let Some(name) = ArrowTypes::native_name(&actual)? else {
+        return Err(invalid(
+            py,
+            "unsupported declared Arrow dtype subclass or extension schema",
+        ));
+    };
+    if !types.exported_class(&actual, &name, actual.is(base))? {
         return Err(invalid(
             py,
             "unsupported declared Arrow dtype subclass or extension schema",
@@ -1725,6 +1731,16 @@ fn utf8_error(py: Python<'_>, error: std::str::Utf8Error, start: usize) -> PyErr
     )
 }
 
+fn utf8_window_end(source: &[u8], mut end: usize) -> usize {
+    for _ in 0..3 {
+        if end == source.len() || source[end] & 0xc0 != 0x80 {
+            break;
+        }
+        end += 1;
+    }
+    end
+}
+
 fn consume_bytes(
     py: Python<'_>,
     array: &ArrayRef,
@@ -1785,16 +1801,12 @@ fn consume_bytes(
                     "Arrow byte value changed length during encoding",
                 ));
             }
-            let mut end = (start + crate::control::WORK_BYTES).min(length);
-            if text {
-                for _ in 0..3 {
-                    if end < length && source[end] & 0xc0 == 0x80 {
-                        end += 1;
-                    } else {
-                        break;
-                    }
-                }
-            }
+            let limit = (start + crate::control::WORK_BYTES).min(length);
+            let end = if text {
+                utf8_window_end(source, limit)
+            } else {
+                limit
+            };
             scratch.clear();
             scratch.extend_from_slice(&source[start..end]);
             end
@@ -1869,14 +1881,8 @@ fn reconstruct_utf8_source(
             if source.len() != length {
                 None
             } else {
-                let mut end = (position + crate::control::WORK_BYTES).min(length);
-                for _ in 0..3 {
-                    if end < length && source[end] & 0xc0 == 0x80 {
-                        end += 1;
-                    } else {
-                        break;
-                    }
-                }
+                let end =
+                    utf8_window_end(source, (position + crate::control::WORK_BYTES).min(length));
                 owned.extend_from_slice(&source[position..end]);
                 Some(end)
             }
@@ -1896,5 +1902,39 @@ fn time_unit(unit: &ArrowTimeUnit) -> TimeUnit {
         ArrowTimeUnit::Millisecond => TimeUnit::Millisecond,
         ArrowTimeUnit::Microsecond => TimeUnit::Microsecond,
         ArrowTimeUnit::Nanosecond => TimeUnit::Nanosecond,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn fast_path_defers_mismatched_physical_values_including_nulls() {
+        Python::initialize();
+        Python::attach(|py| {
+            let budget = crate::control::Control::unlimited();
+            for dtype in [
+                DataType::Int64,
+                DataType::Float32,
+                DataType::Float64,
+                DataType::Boolean,
+            ] {
+                // This internal pair deliberately violates the importer's normal
+                // invariant without forging pointers or a foreign C export.
+                let array = ArrayRef::Timestamp {
+                    dtype: Arc::new(schema::Type::Scalar(dtype)),
+                    values: Arc::new(Int8Array::from_iter((0..32).map(|i| (i != 0).then_some(1)))),
+                };
+                assert!(array.is_null(0));
+                assert!(!array.is_null(1));
+                assert!(
+                    native_fast_path(py, &array, Shape::Vector { length: 32 }, &budget)
+                        .unwrap()
+                        .is_none()
+                );
+            }
+        });
     }
 }

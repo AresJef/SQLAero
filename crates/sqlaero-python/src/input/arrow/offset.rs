@@ -1,13 +1,16 @@
 //! Lazy public timezone protocols for Arrow UTC instants, only when a target
 //! needs the original local representation. MySQL never prepares these APIs.
 
-use super::{invalid, schema, time_unit};
+use super::{invalid, schema};
 use crate::control::{self, Checkpoint};
 use crate::{errors, input};
 use arrow_schema::TimeUnit;
 use pyo3::prelude::*;
 use pyo3::types::{PyDateTime, PyDelta};
+use std::collections::HashMap;
 use std::sync::Arc;
+
+const LINEAR_LIMIT: usize = 16;
 
 enum Zone<'py> {
     Fixed(i128),
@@ -17,6 +20,10 @@ enum Zone<'py> {
 #[derive(Default)]
 pub(super) struct Offsets<'py> {
     zones: Vec<(Arc<schema::Type>, Zone<'py>)>,
+    // Each address stays live through its strong owner in zones.
+    index: HashMap<usize, usize>,
+    #[cfg(test)]
+    probes: usize,
     api: Option<(Bound<'py, PyAny>, Bound<'py, PyAny>)>,
 }
 
@@ -30,18 +37,22 @@ impl<'py> Offsets<'py> {
         unit: &TimeUnit,
         budget: &dyn Checkpoint,
     ) -> PyResult<i128> {
-        // Schema clones share this immutable name owner. Pointer equality
-        // avoids repeatedly scanning or copying an unbounded schema string.
-        let mut found = None;
-        for (index, (key, _)) in self.zones.iter().enumerate() {
-            if index != 0 && index.is_multiple_of(64) {
-                crate::control::check(py, budget)?;
+        let address = Arc::as_ptr(schema).addr();
+        let found = if self.index.is_empty() {
+            self.zones.iter().position(|(key, _)| {
+                #[cfg(test)]
+                {
+                    self.probes += 1;
+                }
+                Arc::ptr_eq(key, schema)
+            })
+        } else {
+            #[cfg(test)]
+            {
+                self.probes += 1;
             }
-            if Arc::ptr_eq(key, schema) {
-                found = Some(index);
-                break;
-            }
-        }
+            self.index.get(&address).copied()
+        };
         let index = if let Some(index) = found {
             index
         } else {
@@ -60,14 +71,25 @@ impl<'py> Offsets<'py> {
             self.zones
                 .try_reserve(1)
                 .map_err(|_| errors::memory_error(py))?;
+            let next = self.zones.len();
+            if next >= LINEAR_LIMIT {
+                let promote = next == LINEAR_LIMIT;
+                self.index
+                    .try_reserve(if promote { LINEAR_LIMIT + 1 } else { 1 })
+                    .map_err(|_| errors::memory_error(py))?;
+                if promote {
+                    for (slot, (key, _)) in self.zones.iter().enumerate() {
+                        self.index.insert(Arc::as_ptr(key).addr(), slot);
+                    }
+                }
+                self.index.insert(address, next);
+            }
             self.zones.push((schema.clone(), zone));
-            self.zones.len() - 1
+            next
         };
-        let Zone::Named(zone) = &self.zones[index].1 else {
-            let Zone::Fixed(offset) = self.zones[index].1 else {
-                unreachable!()
-            };
-            return Ok(offset);
+        let zone = match &self.zones[index].1 {
+            Zone::Fixed(offset) => return Ok(*offset),
+            Zone::Named(zone) => zone,
         };
         if self.api.is_none() {
             self.api = Some(control::callback(py, Some(budget), || {
@@ -82,13 +104,11 @@ impl<'py> Offsets<'py> {
             .api
             .as_ref()
             .ok_or_else(|| invalid(py, "Arrow timezone source API was not prepared"))?;
-        let unit = time_unit(unit);
         let divisor = match unit {
-            sqlaero_transcode::temporal::TimeUnit::Second => 1,
-            sqlaero_transcode::temporal::TimeUnit::Millisecond => 1000,
-            sqlaero_transcode::temporal::TimeUnit::Microsecond => 1_000_000,
-            sqlaero_transcode::temporal::TimeUnit::Nanosecond => 1_000_000_000,
-            _ => unreachable!(),
+            TimeUnit::Second => 1,
+            TimeUnit::Millisecond => 1000,
+            TimeUnit::Microsecond => 1_000_000,
+            TimeUnit::Nanosecond => 1_000_000_000,
         };
         // Resolve the actual UTC second; no binary64 epoch rounding or
         // nanosecond loss is used for the final native calendar conversion.
@@ -125,4 +145,51 @@ fn fixed(name: &str) -> Option<i128> {
     }
     let micros = (hour * 60 + minute) * 60_000_000;
     Some(if bytes[0] == b'-' { -micros } else { micros })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_schema_uses_one_index_lookup_per_cached_zone() {
+        Python::initialize();
+        Python::attach(|py| {
+            let budget = control::Control::unlimited();
+            for width in [1, 8, 16, 17, 128, 512] {
+                let mut offsets = Offsets::default();
+                let fields: Vec<_> = (0..width)
+                    .map(|_| {
+                        Arc::new(schema::Type::Timestamp(
+                            TimeUnit::Second,
+                            Some("UTC".into()),
+                        ))
+                    })
+                    .collect();
+                for row in 0..2 {
+                    offsets.probes = 0;
+                    for field in &fields {
+                        let value = offsets
+                            .read(py, field, "UTC", row, &TimeUnit::Second, &budget)
+                            .unwrap();
+                        assert_eq!(value, 0);
+                    }
+                    assert_eq!(offsets.zones.len(), width);
+                    if width <= LINEAR_LIMIT {
+                        assert_eq!(offsets.index.capacity(), 0);
+                    } else {
+                        assert_eq!(offsets.index.len(), width);
+                        if row == 0 {
+                            assert_eq!(
+                                offsets.probes,
+                                LINEAR_LIMIT * (LINEAR_LIMIT + 1) / 2 + width - LINEAR_LIMIT - 1
+                            );
+                        } else {
+                            assert_eq!(offsets.probes, width);
+                        }
+                    }
+                }
+            }
+        });
+    }
 }

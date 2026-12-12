@@ -17,7 +17,6 @@ use std::sync::Arc;
 /// prepared Vec; they are not bulk-copied into a second immutable field table.
 pub(crate) struct Field {
     pub(super) kind: Arc<Type>,
-    _flags: i64,
 }
 pub(crate) enum Type {
     Scalar(DataType),
@@ -301,7 +300,6 @@ fn build(
     }
     Ok(Field {
         kind: Arc::new(dtype),
-        _flags: node.flags,
     })
 }
 
