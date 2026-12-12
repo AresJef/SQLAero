@@ -200,14 +200,6 @@ pub fn by_charset_name(name: &str) -> Option<&'static Charset> {
         .find(|charset| charset.name == name)
 }
 
-/// Match an actual canonical collation identity from session tracking.
-#[must_use]
-pub fn by_collation_name(name: &str) -> Option<&'static Collation> {
-    catalog::COLLATIONS
-        .iter()
-        .find(|collation| collation.name == name)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

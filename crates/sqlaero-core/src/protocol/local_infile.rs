@@ -2,10 +2,9 @@
 
 use crate::memory::{Buffer, Reservation, Scope};
 use crate::protocol::framing::{MessageWriter, WireError};
-use crate::transport::channel::{Channel, ChannelError, Step};
+use crate::transport::channel::{Channel, ChannelError, ControlStep};
 use crate::transport::deadline::IoBudget;
 use crate::transport::open_regular_file;
-use crate::transport::socket::WaitStatus;
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
@@ -142,7 +141,7 @@ impl Upload {
         &mut self,
         channel: &mut Channel,
         budget: &mut IoBudget,
-    ) -> Result<Step<UploadProgress>, LocalError> {
+    ) -> Result<ControlStep<UploadProgress>, LocalError> {
         let result = self.advance_inner(channel, budget);
         if result.is_err() {
             self.finished = true;
@@ -154,7 +153,7 @@ impl Upload {
         &mut self,
         channel: &mut Channel,
         budget: &mut IoBudget,
-    ) -> Result<Step<UploadProgress>, LocalError> {
+    ) -> Result<ControlStep<UploadProgress>, LocalError> {
         if self.finished || !self.requested {
             return Err(WireError::Malformed("LOCAL upload is not active").into());
         }
@@ -169,7 +168,7 @@ impl Upload {
                 let read = match self.source.read_chunk(self.buffer.as_mut_slice()) {
                     Ok(read) => read,
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => {
-                        return Ok(Step::Control);
+                        return Ok(ControlStep::Control);
                     }
                     Err(error) => return Err(error.into()),
                 };
@@ -184,27 +183,20 @@ impl Upload {
             Some(sender) => sender,
             None => return Err(WireError::Malformed("LOCAL upload has no prepared message").into()),
         };
-        loop {
-            match channel.send_step(sender, &self.buffer, budget, Some(&self.work_scope))? {
-                Step::Ready(()) => {
-                    self.sender = None;
-                    if self.eof {
-                        self.eof_flushed = true;
-                        self.finished = true;
-                        return Ok(Step::Ready(self.progress()));
-                    }
-                    self.flushed += self.buffer.len() as u64;
-                    // At most one bounded file read and complete data packet
-                    // per host signal checkpoint. No sequence/deadline reset.
-                    return Ok(Step::Control);
+        match channel.send_until_control(sender, &self.buffer, budget, Some(&self.work_scope))? {
+            ControlStep::Ready(()) => {
+                self.sender = None;
+                if self.eof {
+                    self.eof_flushed = true;
+                    self.finished = true;
+                    return Ok(ControlStep::Ready(self.progress()));
                 }
-                Step::Control => return Ok(Step::Control),
-                Step::Wait(direction) => {
-                    if channel.wait(direction, budget)? == WaitStatus::Control {
-                        return Ok(Step::Control);
-                    }
-                }
+                self.flushed += self.buffer.len() as u64;
+                // At most one bounded file read and complete data packet
+                // per host signal checkpoint. No sequence/deadline reset.
+                Ok(ControlStep::Control)
             }
+            ControlStep::Control => Ok(ControlStep::Control),
         }
     }
 }
@@ -483,30 +475,24 @@ mod tests {
         let mut message = MessageWriter::new(5, 4096).unwrap();
         loop {
             match channel
-                .send_step(&mut message, b"\x03LOAD", budget, Some(scope))
+                .send_until_control(&mut message, b"\x03LOAD", budget, Some(scope))
                 .unwrap()
             {
-                Step::Ready(()) => break,
-                Step::Wait(direction) => {
-                    channel.wait(direction, budget).unwrap();
-                }
-                Step::Control => (),
+                ControlStep::Ready(()) => break,
+                ControlStep::Control => (),
             }
         }
         let mut incoming = MessageReader::tracked(4096, scope);
         loop {
             match channel
-                .receive_step(&mut incoming, budget, Some(scope))
+                .receive_until_control(&mut incoming, budget, Some(scope))
                 .unwrap()
             {
-                Step::Ready(bytes) => {
+                ControlStep::Ready(bytes) => {
                     assert_eq!(bytes.first(), Some(&0xfb));
                     break;
                 }
-                Step::Wait(direction) => {
-                    channel.wait(direction, budget).unwrap();
-                }
-                Step::Control => (),
+                ControlStep::Control => (),
             }
         }
     }
@@ -537,11 +523,8 @@ mod tests {
             upload.accept_request().unwrap();
             let progress = loop {
                 match upload.advance(&mut channel, &mut budget).unwrap() {
-                    Step::Ready(progress) => break progress,
-                    Step::Control => (),
-                    Step::Wait(direction) => {
-                        channel.wait(direction, &mut budget).unwrap();
-                    }
+                    ControlStep::Ready(progress) => break progress,
+                    ControlStep::Control => (),
                 }
             };
             assert_eq!(
@@ -557,17 +540,14 @@ mod tests {
             let mut incoming = MessageReader::tracked(4096, &scope);
             loop {
                 match channel
-                    .receive_step(&mut incoming, &mut budget, Some(&scope))
+                    .receive_until_control(&mut incoming, &mut budget, Some(&scope))
                     .unwrap()
                 {
-                    Step::Ready(bytes) => {
+                    ControlStep::Ready(bytes) => {
                         assert_eq!(&*bytes, &[0, 3, 0, 2, 0, 0, 0]);
                         break;
                     }
-                    Step::Control => (),
-                    Step::Wait(direction) => {
-                        channel.wait(direction, &mut budget).unwrap();
-                    }
+                    ControlStep::Control => (),
                 }
             }
             peer.join().unwrap();
@@ -597,7 +577,7 @@ mod tests {
         upload.accept_request().unwrap();
         let error = loop {
             match upload.advance(&mut channel, &mut budget) {
-                Ok(Step::Control) => (),
+                Ok(ControlStep::Control) => (),
                 Ok(step) => panic!("unexpected truncated upload result: {step:?}"),
                 Err(error) => break error,
             }

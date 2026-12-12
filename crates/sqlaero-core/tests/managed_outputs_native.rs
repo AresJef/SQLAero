@@ -10,7 +10,7 @@ use sqlaero_core::result::value::FieldValue;
 use sqlaero_core::session::connect::{Authenticated, ConnectParams, Endpoint, Establish};
 use sqlaero_core::session::initialize::{Initialize, Options};
 use sqlaero_core::session::query::{Managed, Query};
-use sqlaero_core::transport::channel::Step;
+use sqlaero_core::transport::channel::ControlStep;
 use sqlaero_core::transport::compression;
 use sqlaero_core::transport::deadline::{IoBudget, TimeoutKind};
 use sqlaero_transcode::value::{Consumer, ScalarRef};
@@ -65,9 +65,8 @@ fn connect(label: &str, algorithm: &str) -> Authenticated {
     let mut job = Initialize::new(Establish::new(parameters).unwrap(), options);
     loop {
         match job.advance().unwrap() {
-            Step::Ready(ready) => return ready.transport,
-            Step::Control => (),
-            Step::Wait(_) => panic!("initialize drives readiness"),
+            ControlStep::Ready(ready) => return ready.transport,
+            ControlStep::Control => (),
         }
     }
 }
@@ -78,12 +77,11 @@ fn sql(connection: &mut Authenticated, source: &str) -> Response {
     let mut budget = budget();
     loop {
         match job.advance(&mut connection.channel, &mut budget).unwrap() {
-            Step::Ready(response) => {
+            ControlStep::Ready(response) => {
                 assert!(job.is_finished());
                 return response;
             }
-            Step::Control => (),
-            Step::Wait(_) => panic!("query drives readiness"),
+            ControlStep::Control => (),
         }
     }
 }
@@ -102,9 +100,8 @@ fn prepare(connection: &mut Authenticated, source: &str) -> Statement {
     let mut budget = budget();
     loop {
         match job.advance(&mut connection.channel, &mut budget).unwrap() {
-            Step::Ready(statement) => return statement,
-            Step::Control => (),
-            Step::Wait(_) => panic!("prepare drives readiness"),
+            ControlStep::Ready(statement) => return statement,
+            ControlStep::Control => (),
         }
     }
 }
@@ -131,9 +128,8 @@ fn close(connection: &mut Authenticated, statement: Statement) {
     let mut budget = budget();
     loop {
         match job.advance(&mut connection.channel, &mut budget).unwrap() {
-            Step::Ready(()) => return,
-            Step::Control => (),
-            Step::Wait(_) => panic!("close drives readiness"),
+            ControlStep::Ready(()) => return,
+            ControlStep::Control => (),
         }
     }
 }
@@ -203,14 +199,14 @@ fn real_managed_call_retains_business_sets_output_status_tracking_and_tail() {
                             )
                             .unwrap()
                         {
-                            Step::Ready(Managed::Public(StreamEvent::Header(header))) => {
+                            ControlStep::Ready(Managed::Public(StreamEvent::Header(header))) => {
                                 assert_eq!(header.columns.len(), 1);
                                 headers += 1;
                             }
-                            Step::Ready(Managed::Public(StreamEvent::Rows(batch))) => {
+                            ControlStep::Ready(Managed::Public(StreamEvent::Rows(batch))) => {
                                 rows.extend(values(&batch))
                             }
-                            Step::Ready(Managed::Public(StreamEvent::End {
+                            ControlStep::Ready(Managed::Public(StreamEvent::End {
                                 tail,
                                 total_rows,
                                 completion,
@@ -229,7 +225,7 @@ fn real_managed_call_retains_business_sets_output_status_tracking_and_tail() {
                                     completion.session_state_info_ref().unwrap_or_default(),
                                 );
                             }
-                            Step::Ready(Managed::InternalOutput {
+                            ControlStep::Ready(Managed::InternalOutput {
                                 completion,
                                 metadata_status,
                             }) => {
@@ -239,15 +235,14 @@ fn real_managed_call_retains_business_sets_output_status_tracking_and_tail() {
                                     completion.session_state_info_ref().unwrap_or_default(),
                                 );
                             }
-                            Step::Control => (),
-                            Step::Wait(_) => panic!("managed stream drives readiness"),
+                            ControlStep::Control => (),
                         }
                     } else {
                         match job
                             .advance_managed(&mut connection.channel, &mut budget)
                             .unwrap()
                         {
-                            Step::Ready(Managed::Public(response)) => {
+                            ControlStep::Ready(Managed::Public(response)) => {
                                 assert!(
                                     response
                                         .completion()
@@ -267,7 +262,7 @@ fn real_managed_call_retains_business_sets_output_status_tracking_and_tail() {
                                         .unwrap_or_default(),
                                 );
                             }
-                            Step::Ready(Managed::InternalOutput {
+                            ControlStep::Ready(Managed::InternalOutput {
                                 completion,
                                 metadata_status,
                             }) => {
@@ -277,8 +272,7 @@ fn real_managed_call_retains_business_sets_output_status_tracking_and_tail() {
                                     completion.session_state_info_ref().unwrap_or_default(),
                                 );
                             }
-                            Step::Control => (),
-                            Step::Wait(_) => panic!("managed buffered drives readiness"),
+                            ControlStep::Control => (),
                         }
                     }
                 }

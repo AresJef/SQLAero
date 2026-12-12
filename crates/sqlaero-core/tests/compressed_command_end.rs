@@ -6,7 +6,7 @@ use sqlaero_core::protocol::framing::{self, MessageReader, Progress, Sequence};
 use sqlaero_core::protocol::prepared::{Prepare, Statement};
 use sqlaero_core::result::text::{Response, ResultError};
 use sqlaero_core::session::query::{Query, QueryError};
-use sqlaero_core::transport::channel::{Channel, ChannelError, Step};
+use sqlaero_core::transport::channel::{Channel, ChannelError, ControlStep};
 use sqlaero_core::transport::compression::{Algorithm, Codec};
 use sqlaero_core::transport::deadline::{Direction, IoBudget, TimeoutKind};
 use sqlaero_core::transport::socket::Transport;
@@ -134,15 +134,14 @@ fn exchange(
         let mut responses = Vec::new();
         loop {
             match query.advance(&mut channel, &mut budget)? {
-                Step::Ready(response) => {
+                ControlStep::Ready(response) => {
                     responses.push(response);
                     if query.is_finished() {
                         return Ok(responses);
                     }
                     assert!(query.take_confirmation().is_none());
                 }
-                Step::Control => (),
-                Step::Wait(_) => panic!("Query drives concrete readiness"),
+                ControlStep::Control => (),
             }
         }
     })();
@@ -252,11 +251,10 @@ fn prepare_validates_its_actual_control_terminator_without_trusting_extra_bytes(
                 let result = (|| {
                     loop {
                         match prepare.advance(&mut channel, &mut budget)? {
-                            Step::Ready(statement) => {
+                            ControlStep::Ready(statement) => {
                                 return Ok::<Statement, QueryError>(statement);
                             }
-                            Step::Control => (),
-                            Step::Wait(_) => panic!("Prepare drives concrete readiness"),
+                            ControlStep::Control => (),
                         }
                     }
                 })();
@@ -342,8 +340,8 @@ fn discarded_first_frame_keeps_query_and_prepare_unsent_and_the_channel_reusable
             let mut later = Query::new(next, flags, 4096, 4096, 1_000_000).unwrap();
             loop {
                 match later.advance(&mut channel, &mut budget).unwrap() {
-                    Step::Ready(Response::Command(_)) => break,
-                    Step::Control => (),
+                    ControlStep::Ready(Response::Command(_)) => break,
+                    ControlStep::Control => (),
                     _ => panic!("expected a synchronized OK for the new command"),
                 }
             }
@@ -370,7 +368,7 @@ fn post_write_failure_preserves_sent_progress_and_rejects_the_next_command() {
             loop {
                 match prepare.advance(&mut channel, &mut budget) {
                     Err(QueryError::Channel(_)) => break,
-                    Ok(Step::Control) => (),
+                    Ok(ControlStep::Control) => (),
                     _ => panic!("expected the original post-write channel failure"),
                 }
             }
@@ -380,7 +378,7 @@ fn post_write_failure_preserves_sent_progress_and_rejects_the_next_command() {
             loop {
                 match query.advance(&mut channel, &mut budget) {
                     Err(QueryError::Channel(_)) => break,
-                    Ok(Step::Control) => (),
+                    Ok(ControlStep::Control) => (),
                     _ => panic!("expected the original post-write channel failure"),
                 }
             }

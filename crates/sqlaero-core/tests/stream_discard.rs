@@ -6,7 +6,7 @@ use sqlaero_core::memory::MemoryError;
 use sqlaero_core::protocol::framing::{self, Sequence, WireError};
 use sqlaero_core::result::text::{ResultError, StreamEvent};
 use sqlaero_core::session::query::{ConfirmedPrefix, Query, QueryError};
-use sqlaero_core::transport::channel::{Channel, ChannelError, Step};
+use sqlaero_core::transport::channel::{Channel, ChannelError, ControlStep};
 use sqlaero_core::transport::deadline::{Direction, IoBudget, TimeoutKind};
 use sqlaero_core::transport::socket::Transport;
 use std::io::Write;
@@ -137,8 +137,8 @@ fn next(
     }
     loop {
         match query.advance_stream(channel, budget, NonZeroUsize::new(rows).unwrap())? {
-            Step::Ready(event) => return Ok(event),
-            Step::Control => {
+            ControlStep::Ready(event) => return Ok(event),
+            ControlStep::Control => {
                 *controls += 1;
                 assert!(!query.at_stream_boundary());
                 assert!(query.discard_current_rows().is_err());
@@ -147,7 +147,6 @@ fn next(
                     "local rejection cannot terminate the command"
                 );
             }
-            Step::Wait(_) => panic!("Query drives concrete readiness"),
         }
     }
 }
@@ -543,14 +542,14 @@ fn skip_buffered_rows_and_discard(count: usize, suffix_lengths: &[usize]) {
         query
             .advance_stream(&mut channel, &mut budget, NonZeroUsize::new(10).unwrap())
             .unwrap(),
-        Step::Control
+        ControlStep::Control
     ));
     assert!(!query.at_stream_boundary());
     assert!(matches!(
         query
             .advance_stream_skip(&mut channel, &mut budget, &mut 0)
             .unwrap(),
-        Step::Ready(None)
+        ControlStep::Ready(None)
     ));
     assert!(
         !query.at_stream_boundary(),
@@ -562,7 +561,7 @@ fn skip_buffered_rows_and_discard(count: usize, suffix_lengths: &[usize]) {
         .advance_stream_skip(&mut channel, &mut budget, &mut remaining)
         .unwrap()
     {
-        Step::Ready(Some(StreamEvent::Rows(rows))) => {
+        ControlStep::Ready(Some(StreamEvent::Rows(rows))) => {
             assert!(!suffix_lengths.is_empty());
             assert_eq!(rows.row_count, suffix_lengths.len());
             for (index, &len) in suffix_lengths.iter().enumerate() {
@@ -573,7 +572,7 @@ fn skip_buffered_rows_and_discard(count: usize, suffix_lengths: &[usize]) {
                 assert_eq!(bytes, &b"xxxxxx"[..len]);
             }
         }
-        Step::Ready(None) => assert!(suffix_lengths.is_empty()),
+        ControlStep::Ready(None) => assert!(suffix_lengths.is_empty()),
         _ => panic!("the skip must complete within the collector's pending batch"),
     }
     assert_eq!(remaining, 0);
@@ -622,8 +621,8 @@ fn stream_skip_keeps_control_yields_and_the_actual_eof_or_ok() {
                 .advance_stream_skip(&mut channel, &mut budget, &mut remaining)
                 .unwrap()
             {
-                Step::Ready(None) => break,
-                Step::Control => assert!(!query.at_stream_boundary()),
+                ControlStep::Ready(None) => break,
+                ControlStep::Control => assert!(!query.at_stream_boundary()),
                 _ => panic!("expected to skip one freshly read row"),
             }
         }
@@ -636,7 +635,7 @@ fn stream_skip_keeps_control_yields_and_the_actual_eof_or_ok() {
                 .advance_stream_skip(&mut channel, &mut budget, &mut remaining)
                 .unwrap()
             {
-                Step::Ready(Some(StreamEvent::End {
+                ControlStep::Ready(Some(StreamEvent::End {
                     tail,
                     total_rows,
                     completion,
@@ -647,7 +646,7 @@ fn stream_skip_keeps_control_yields_and_the_actual_eof_or_ok() {
                     assert_eq!(completion.warnings(), 3);
                     break;
                 }
-                Step::Control => {
+                ControlStep::Control => {
                     assert!(!query.at_stream_boundary());
                     controls += 1;
                 }
@@ -684,7 +683,7 @@ fn stream_skip_distinguishes_an_oversize_message_from_a_server_error() {
         let error = loop {
             match query.advance_stream_skip(&mut channel, &mut budget, &mut remaining) {
                 Err(error) => break error,
-                Ok(Step::Control) => (),
+                Ok(ControlStep::Control) => (),
                 _ => panic!("expected a terminal receive failure"),
             }
         };
@@ -728,8 +727,8 @@ fn managed_stream_skip_consumes_only_the_requested_lookahead_rows() {
             .advance_managed_stream(&mut channel, &mut budget, NonZeroUsize::MIN)
             .unwrap()
         {
-            Step::Ready(Managed::Public(StreamEvent::Header(_))) => break,
-            Step::Control => (),
+            ControlStep::Ready(Managed::Public(StreamEvent::Header(_))) => break,
+            ControlStep::Control => (),
             _ => panic!("expected a published business header"),
         }
     }
@@ -738,11 +737,11 @@ fn managed_stream_skip_consumes_only_the_requested_lookahead_rows() {
         query
             .advance_stream_skip(&mut channel, &mut budget, &mut remaining)
             .unwrap(),
-        Step::Ready(None)
+        ControlStep::Ready(None)
     ));
     assert_eq!(remaining, 0);
     assert!(query.at_stream_boundary());
-    let Step::Ready(Managed::Public(StreamEvent::Rows(rows))) = query
+    let ControlStep::Ready(Managed::Public(StreamEvent::Rows(rows))) = query
         .advance_managed_stream(&mut channel, &mut budget, NonZeroUsize::MIN)
         .unwrap()
     else {
@@ -758,12 +757,12 @@ fn managed_stream_skip_consumes_only_the_requested_lookahead_rows() {
             .advance_stream_skip(&mut channel, &mut budget, &mut remaining)
             .unwrap()
         {
-            Step::Ready(Some(StreamEvent::End {
+            ControlStep::Ready(Some(StreamEvent::End {
                 total_rows: Some(3),
                 tail: None,
                 ..
             })) => break,
-            Step::Control => (),
+            ControlStep::Control => (),
             _ => panic!("expected the real business terminator"),
         }
     }

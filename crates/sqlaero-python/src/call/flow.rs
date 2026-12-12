@@ -1439,7 +1439,7 @@ mod tests {
     #[ignore = "requires C's fixture for host state and a controlled native socket peer"]
     fn complete_native_out_requires_a_confirmed_tail_even_after_err_truncation_or_expiry() {
         use sqlaero_core::protocol::framing::{self, Sequence};
-        use sqlaero_core::transport::channel::{Channel, Step};
+        use sqlaero_core::transport::channel::{Channel, ControlStep};
         use sqlaero_core::transport::deadline::Direction;
         use sqlaero_core::transport::socket::Transport;
         use std::io::Write;
@@ -1567,8 +1567,8 @@ mod tests {
                                 )
                                 .unwrap()
                             {
-                                Step::Ready(Managed::InternalOutput { .. }) => true,
-                                Step::Control => false,
+                                ControlStep::Ready(Managed::InternalOutput { .. }) => true,
+                                ControlStep::Control => false,
                                 _ => panic!("carrier remains internal"),
                             }
                         } else {
@@ -1578,8 +1578,8 @@ mod tests {
                                 .advance_managed(&mut channel, &mut operation)
                                 .unwrap()
                             {
-                                Step::Ready(Managed::InternalOutput { .. }) => true,
-                                Step::Control => false,
+                                ControlStep::Ready(Managed::InternalOutput { .. }) => true,
+                                ControlStep::Control => false,
                                 _ => panic!("carrier remains internal"),
                             }
                         };
@@ -1615,7 +1615,7 @@ mod tests {
                                     NonZeroUsize::MIN,
                                 )
                                 .map(|step| match step {
-                                    Step::Control => (),
+                                    ControlStep::Control => (),
                                     _ => panic!("no successful CALL tail"),
                                 })
                         } else {
@@ -1623,7 +1623,7 @@ mod tests {
                                 .current
                                 .advance_managed(&mut channel, &mut operation)
                                 .map(|step| match step {
-                                    Step::Control => (),
+                                    ControlStep::Control => (),
                                     _ => panic!("no successful CALL tail"),
                                 })
                         };

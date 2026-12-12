@@ -54,6 +54,22 @@ pub enum Step<T> {
     Control,
 }
 
+/// Outcome of synchronous work after handling socket readiness locally.
+#[derive(Debug)]
+pub enum ControlStep<T> {
+    /// The operation reached its next delivery boundary.
+    Ready(T),
+    /// Check host signals before resuming with the same budget.
+    Control,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum SendScope<'a> {
+    None,
+    Tracked(&'a Arc<Scope>),
+    ControlFrame,
+}
+
 /// An owned socket and optional TLS state, shared by authentication and commands.
 pub struct Channel {
     transport: Transport,
@@ -230,6 +246,62 @@ impl Channel {
         Ok(Step::Control)
     }
 
+    /// Drive readiness with the original budget, yielding at each host checkpoint.
+    pub(crate) fn until_control<T>(
+        &mut self,
+        budget: &mut IoBudget,
+        mut step: impl FnMut(&mut Self, &mut IoBudget) -> Result<Step<T>, ChannelError>,
+    ) -> Result<ControlStep<T>, ChannelError> {
+        loop {
+            match step(self, budget)? {
+                Step::Ready(value) => return Ok(ControlStep::Ready(value)),
+                Step::Control => return Ok(ControlStep::Control),
+                Step::Wait(direction) => {
+                    if self.wait(direction, budget)? == WaitStatus::Control {
+                        return Ok(ControlStep::Control);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Send ordinary data, charging compressed storage to the supplied scope.
+    pub(crate) fn send_until_control(
+        &mut self,
+        message: &mut MessageWriter,
+        bytes: &[u8],
+        budget: &mut IoBudget,
+        scope: Option<&Arc<Scope>>,
+    ) -> Result<ControlStep<()>, ChannelError> {
+        self.until_control(budget, |channel, budget| {
+            channel.send_step(message, bytes, budget, scope)
+        })
+    }
+
+    /// Send a bounded CLOSE or QUIT independently of retained results.
+    pub(crate) fn send_control_until_control(
+        &mut self,
+        message: &mut MessageWriter,
+        bytes: &[u8],
+        budget: &mut IoBudget,
+    ) -> Result<ControlStep<()>, ChannelError> {
+        self.until_control(budget, |channel, budget| {
+            channel.send_scoped(message, bytes, budget, SendScope::ControlFrame)
+        })
+    }
+
+    /// Receive one logical message or yield for a host check.
+    pub(crate) fn receive_until_control(
+        &mut self,
+        message: &mut MessageReader,
+        budget: &mut IoBudget,
+        scope: Option<&Arc<Scope>>,
+    ) -> Result<ControlStep<Buffer<u8>>, ChannelError> {
+        self.until_control(budget, |channel, budget| {
+            channel.receive_step(message, budget, scope)
+        })
+    }
+
     /// Advance a native request, keeping plaintext storage alive until every
     /// TLS record has also been flushed. Framing and network completion differ.
     ///
@@ -243,16 +315,27 @@ impl Channel {
         budget: &mut IoBudget,
         scope: Option<&Arc<Scope>>,
     ) -> Result<Step<()>, ChannelError> {
+        self.send_scoped(
+            message,
+            bytes,
+            budget,
+            scope.map_or(SendScope::None, SendScope::Tracked),
+        )
+    }
+
+    fn send_scoped(
+        &mut self,
+        message: &mut MessageWriter,
+        bytes: &[u8],
+        budget: &mut IoBudget,
+        scope: SendScope<'_>,
+    ) -> Result<Step<()>, ChannelError> {
         budget.check()?;
         if self.compression.is_some() {
-            return self.send_compressed(
-                message,
-                bytes,
-                budget,
-                scope.ok_or(WireError::Malformed(
-                    "compressed send has no allocation scope",
-                ))?,
-            );
+            if matches!(scope, SendScope::None) {
+                return Err(WireError::Malformed("compressed send has no allocation scope").into());
+            }
+            return self.send_compressed(message, bytes, budget, scope);
         }
         if self.tls.is_none() {
             return message
@@ -325,7 +408,7 @@ impl Channel {
         message: &mut MessageWriter,
         bytes: &[u8],
         budget: &mut IoBudget,
-        scope: &Arc<Scope>,
+        scope: SendScope<'_>,
     ) -> Result<Step<()>, ChannelError> {
         let compression = self
             .compression
@@ -333,7 +416,7 @@ impl Channel {
             .ok_or(WireError::Malformed("missing compression layer"))?;
         if self.tls.is_none() {
             return compression
-                .write_message_step(
+                .write_scoped(
                     message,
                     bytes,
                     &mut self.transport.io(budget),
@@ -353,7 +436,7 @@ impl Channel {
         // Even after normal framing is complete, the last compressed block may
         // still need flushing. TLS buffer pressure is relieved by flush_tls.
         let complete = matches!(
-            compression.write_message_step(
+            compression.write_scoped(
                 message,
                 bytes,
                 &mut TlsPlaintextWriter(tls.writer()),
@@ -492,15 +575,6 @@ impl Channel {
         self.tls.as_ref()?.protocol_version()
     }
 
-    /// Return the actual negotiated cipher suite, if enabled.
-    #[must_use]
-    pub fn tls_cipher(&self) -> Option<rustls::CipherSuite> {
-        self.tls
-            .as_ref()?
-            .negotiated_cipher_suite()
-            .map(|suite| suite.suite())
-    }
-
     /// Disable the local transport without claiming server-side cancellation.
     ///
     /// # Errors
@@ -516,6 +590,57 @@ fn convert<T>(step: Progress<T>, direction: Direction) -> Step<T> {
         Progress::Pending => Step::Wait(direction),
         Progress::Yield => Step::Control,
     }
+}
+
+#[cfg(test)]
+pub(crate) fn paused_peer(
+    expected: Vec<u8>,
+    compression: Option<Algorithm>,
+) -> (
+    Channel,
+    IoBudget,
+    std::thread::JoinHandle<std::net::TcpStream>,
+) {
+    use crate::memory::Pool;
+    use crate::protocol::framing;
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let timeout = Some(Duration::from_secs(5));
+    let peer = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket.set_read_timeout(timeout).unwrap();
+        let mut sequence = Sequence::default();
+        let received = if let Some(algorithm) = compression {
+            let scope = Scope::new(Pool::new(4_000_000), 4_000_000).unwrap();
+            let mut codec = CompressionCodec::new(algorithm, 3).unwrap();
+            let mut reader = MessageReader::tracked(expected.len(), &scope);
+            loop {
+                if let Progress::Ready(bytes) = codec
+                    .read_message_step(&mut reader, &mut socket, &mut sequence, &scope)
+                    .unwrap()
+                {
+                    codec.finish_response().unwrap();
+                    break bytes;
+                }
+            }
+        } else {
+            framing::read_message(&mut socket, &mut sequence, expected.len()).unwrap()
+        };
+        assert_eq!(received.as_slice(), expected);
+        socket
+    });
+    let mut channel = Channel::new(Transport::tcp(address).unwrap(), false);
+    let mut budget = IoBudget::new(TimeoutKind::Operation, timeout, None, None);
+    while !channel.connected().unwrap() {
+        channel.wait(Direction::Write, &mut budget).unwrap();
+    }
+    if let Some(algorithm) = compression {
+        channel.enable_compression(algorithm, 3).unwrap();
+    }
+    (channel, budget, peer)
 }
 
 #[cfg(test)]

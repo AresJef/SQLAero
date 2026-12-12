@@ -12,7 +12,7 @@ use sqlaero_core::session::connect::{
 };
 use sqlaero_core::session::initialize::{Initialize, InitializeError, Options};
 use sqlaero_core::session::query::{Query, QueryError};
-use sqlaero_core::transport::channel::Step;
+use sqlaero_core::transport::channel::ControlStep;
 use sqlaero_core::transport::deadline::{IoBudget, TimeoutKind};
 use sqlaero_core::transport::{compression, tls};
 use sqlaero_transcode::value::{Consumer, ScalarRef};
@@ -89,9 +89,8 @@ fn try_connect_mode(
     let mut job = Initialize::new(Establish::new(parameters)?, options);
     loop {
         match job.advance()? {
-            Step::Ready(ready) => return Ok(ready.transport),
-            Step::Control => (),
-            Step::Wait(_) => panic!("initialization drives its own concrete wait"),
+            ControlStep::Ready(ready) => return Ok(ready.transport),
+            ControlStep::Control => (),
         }
     }
 }
@@ -120,12 +119,11 @@ fn query(connection: &mut Authenticated, request: Vec<u8>) -> Result<Response, Q
     let mut budget = budget();
     loop {
         match query.advance(&mut connection.channel, &mut budget)? {
-            Step::Ready(result) => {
+            ControlStep::Ready(result) => {
                 assert!(query.is_finished());
                 return Ok(result);
             }
-            Step::Control => (),
-            Step::Wait(_) => panic!("query drives its own concrete wait"),
+            ControlStep::Control => (),
         }
     }
 }
@@ -150,9 +148,8 @@ fn prepare(connection: &mut Authenticated, sql: &str) -> Result<Statement, Query
     let mut budget = budget();
     loop {
         match job.advance(&mut connection.channel, &mut budget)? {
-            Step::Ready(statement) => return Ok(statement),
-            Step::Control => (),
-            Step::Wait(_) => panic!("prepare drives its own concrete wait"),
+            ControlStep::Ready(statement) => return Ok(statement),
+            ControlStep::Control => (),
         }
     }
 }
@@ -162,9 +159,8 @@ fn close(connection: &mut Authenticated, statement: Statement) {
     let mut budget = budget();
     loop {
         match job.advance(&mut connection.channel, &mut budget).unwrap() {
-            Step::Ready(()) => return,
-            Step::Control => (),
-            Step::Wait(_) => panic!("close drives its own concrete wait"),
+            ControlStep::Ready(()) => return,
+            ControlStep::Control => (),
         }
     }
 }
@@ -214,9 +210,8 @@ fn stream(
             )
             .unwrap()
         {
-            Step::Control => (),
-            Step::Wait(_) => panic!("Query drives concrete readiness"),
-            Step::Ready(StreamEvent::Header(header)) => {
+            ControlStep::Control => (),
+            ControlStep::Ready(StreamEvent::Header(header)) => {
                 assert_eq!(header.columns.len(), columns[headers.len()]);
                 assert_eq!(
                     header.metadata_status.is_none(),
@@ -226,11 +221,11 @@ fn stream(
                 );
                 headers.push(header.metadata_status);
             }
-            Step::Ready(StreamEvent::Rows(batch)) => {
+            ControlStep::Ready(StreamEvent::Rows(batch)) => {
                 assert_eq!(batch.row_count, 1);
                 check_rows(&batch, expected, &mut seen);
             }
-            Step::Ready(StreamEvent::End {
+            ControlStep::Ready(StreamEvent::End {
                 tail,
                 completion,
                 total_rows,
@@ -275,17 +270,16 @@ fn short_tail(connection: &mut Authenticated, request: Vec<u8>, expected: &[&[i6
             )
             .unwrap()
         {
-            Step::Control => (),
-            Step::Wait(_) => panic!("Query drives concrete readiness"),
-            Step::Ready(StreamEvent::Header(_)) => {
+            ControlStep::Control => (),
+            ControlStep::Ready(StreamEvent::Header(_)) => {
                 assert!(!header);
                 header = true;
                 assert!(job.take_confirmation().is_none());
             }
-            Step::Ready(StreamEvent::Rows(_)) => {
+            ControlStep::Ready(StreamEvent::Rows(_)) => {
                 panic!("two short rows belong to the actual End tail")
             }
-            Step::Ready(StreamEvent::End {
+            ControlStep::Ready(StreamEvent::End {
                 tail, total_rows, ..
             }) => {
                 assert!(header);

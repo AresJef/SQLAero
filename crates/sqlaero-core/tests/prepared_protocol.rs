@@ -12,7 +12,7 @@ use sqlaero_core::session::connect::{
 };
 use sqlaero_core::session::initialize::{Initialize, Options};
 use sqlaero_core::session::query::{Query, QueryError};
-use sqlaero_core::transport::channel::Step;
+use sqlaero_core::transport::channel::ControlStep;
 use sqlaero_core::transport::deadline::{IoBudget, TimeoutKind};
 use sqlaero_core::transport::{compression, tls};
 use sqlaero_transcode::temporal::{Clock, Date};
@@ -86,9 +86,8 @@ fn connect_mode(label: &str, compression: compression::Options, secure: bool) ->
     let mut job = Initialize::new(Establish::new(parameters).unwrap(), options);
     loop {
         match job.advance().unwrap() {
-            Step::Ready(ready) => return ready.transport,
-            Step::Control => (),
-            Step::Wait(_) => panic!("initialization drives its own concrete wait"),
+            ControlStep::Ready(ready) => return ready.transport,
+            ControlStep::Control => (),
         }
     }
 }
@@ -117,12 +116,11 @@ fn query(connection: &mut Authenticated, request: Vec<u8>) -> Result<Response, Q
     let mut budget = budget();
     loop {
         match query.advance(&mut connection.channel, &mut budget)? {
-            Step::Ready(result) => {
+            ControlStep::Ready(result) => {
                 assert!(query.is_finished());
                 return Ok(result);
             }
-            Step::Control => (),
-            Step::Wait(_) => panic!("query drives its own concrete wait"),
+            ControlStep::Control => (),
         }
     }
 }
@@ -147,9 +145,8 @@ fn prepare(connection: &mut Authenticated, sql: &str) -> Result<Statement, Query
     let mut budget = budget();
     loop {
         match job.advance(&mut connection.channel, &mut budget)? {
-            Step::Ready(statement) => return Ok(statement),
-            Step::Control => (),
-            Step::Wait(_) => panic!("prepare drives its own concrete wait"),
+            ControlStep::Ready(statement) => return Ok(statement),
+            ControlStep::Control => (),
         }
     }
 }
@@ -159,9 +156,8 @@ fn close(connection: &mut Authenticated, statement: Statement) {
     let mut budget = budget();
     loop {
         match job.advance(&mut connection.channel, &mut budget).unwrap() {
-            Step::Ready(()) => return,
-            Step::Control => (),
-            Step::Wait(_) => panic!("close drives its own concrete wait"),
+            ControlStep::Ready(()) => return,
+            ControlStep::Control => (),
         }
     }
 }
@@ -444,14 +440,13 @@ fn real_prepared_call_preserves_business_sets_out_marker_and_final_status() {
             let mut sets = Vec::new();
             loop {
                 match query.advance(&mut connection.channel, &mut budget).unwrap() {
-                    Step::Ready(response) => {
+                    ControlStep::Ready(response) => {
                         sets.push(response);
                         if query.is_finished() {
                             break;
                         }
                     }
-                    Step::Control => (),
-                    Step::Wait(_) => panic!("query drives concrete waits"),
+                    ControlStep::Control => (),
                 }
             }
             assert_eq!(sets.len(), 4);

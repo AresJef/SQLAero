@@ -5,7 +5,7 @@ use mysql_common::proto::MySerialize;
 use sqlaero_core::protocol::framing::{self, Sequence};
 use sqlaero_core::result::text::{Response, RowBatch, StreamEvent};
 use sqlaero_core::session::query::{Managed, Query, QueryError};
-use sqlaero_core::transport::channel::{Channel, Step};
+use sqlaero_core::transport::channel::{Channel, ControlStep};
 use sqlaero_core::transport::deadline::{Direction, IoBudget, TimeoutKind};
 use sqlaero_core::transport::socket::Transport;
 use std::net::TcpListener;
@@ -113,9 +113,8 @@ fn next(
 ) -> Result<Managed<StreamEvent>, QueryError> {
     loop {
         match query.advance_managed_stream(channel, budget, NonZeroUsize::new(1).unwrap())? {
-            Step::Ready(event) => return Ok(event),
-            Step::Control => (),
-            Step::Wait(_) => panic!("Query drives readiness"),
+            ControlStep::Ready(event) => return Ok(event),
+            ControlStep::Control => (),
         }
     }
 }
@@ -160,17 +159,18 @@ fn buffered_and_streaming_keep_business_sets_and_hide_only_actual_output() {
                     }
                 } else {
                     match query.advance_managed(&mut channel, &mut budget).unwrap() {
-                        Step::Control => (),
-                        Step::Wait(_) => panic!("Query drives readiness"),
-                        Step::Ready(Managed::Public(Response::Rows(result))) => {
+                        ControlStep::Control => (),
+                        ControlStep::Ready(Managed::Public(Response::Rows(result))) => {
                             rows.push(value(&result));
                             business_ends += 1;
                         }
-                        Step::Ready(Managed::Public(Response::Command(_))) => business_ends += 1,
-                        Step::Ready(Managed::Public(Response::Counted { .. })) => {
+                        ControlStep::Ready(Managed::Public(Response::Command(_))) => {
+                            business_ends += 1
+                        }
+                        ControlStep::Ready(Managed::Public(Response::Counted { .. })) => {
                             panic!("owned rows")
                         }
-                        Step::Ready(Managed::InternalOutput { .. }) => {
+                        ControlStep::Ready(Managed::InternalOutput { .. }) => {
                             assert_eq!(value(&query.take_call_output().unwrap()), 9);
                             internal += 1;
                         }
@@ -296,7 +296,7 @@ fn shape_error_retains_actual_nonbusiness_completion_without_whole_call_confirma
                 loop {
                     match query.advance_managed(&mut channel, &mut budget) {
                         Err(error) => break error,
-                        Ok(Step::Control) => (),
+                        Ok(ControlStep::Control) => (),
                         Ok(_) => panic!("invalid output is not success"),
                     }
                 }
@@ -477,15 +477,15 @@ fn duplicate_output_and_later_server_error_keep_the_first_completed_output() {
             } else {
                 loop {
                     match query.advance_managed(&mut channel, &mut budget).unwrap() {
-                        Step::Ready(Managed::InternalOutput { .. }) => break,
-                        Step::Control => (),
+                        ControlStep::Ready(Managed::InternalOutput { .. }) => break,
+                        ControlStep::Control => (),
                         _ => panic!("output first"),
                     }
                 }
                 loop {
                     match query.advance_managed(&mut channel, &mut budget) {
                         Err(_) => break,
-                        Ok(Step::Control) => (),
+                        Ok(ControlStep::Control) => (),
                         _ => panic!("real tail failure"),
                     }
                 }
@@ -675,7 +675,7 @@ fn two_large_lookahead_rows_keep_shared_pool_limits_and_control_yields() {
         query
             .advance_managed_stream(&mut channel, &mut budget, NonZeroUsize::MIN)
             .unwrap(),
-        Step::Control
+        ControlStep::Control
     ));
     assert!(
         !query.at_stream_boundary(),

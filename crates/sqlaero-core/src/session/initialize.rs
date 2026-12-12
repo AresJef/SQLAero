@@ -7,7 +7,7 @@ use crate::bind::writer;
 use crate::charset::{self, CatalogError, Resolved};
 use crate::protocol::framing::WireError;
 use crate::result::text::{Buffered, Response};
-use crate::transport::channel::Step;
+use crate::transport::channel::ControlStep;
 use mysql_common::constants::StatusFlags;
 use sqlaero_transcode::{
     integer::{DecimalDigits, Error as IntegerError},
@@ -197,7 +197,7 @@ impl Initialize {
     /// # Errors
     /// Returns actual authentication, request, server, resource or confirmation
     /// failures. The original connect deadline covers all three internal commands.
-    pub fn advance(&mut self) -> Result<Step<Ready>, InitializeError> {
+    pub fn advance(&mut self) -> Result<ControlStep<Ready>, InitializeError> {
         let result = self.advance_inner();
         if result.is_err() {
             self.phase = Phase::Finished;
@@ -209,7 +209,7 @@ impl Initialize {
         result
     }
 
-    fn advance_inner(&mut self) -> Result<Step<Ready>, InitializeError> {
+    fn advance_inner(&mut self) -> Result<ControlStep<Ready>, InitializeError> {
         loop {
             if matches!(self.phase, Phase::Authenticate) {
                 let establish = self
@@ -217,11 +217,8 @@ impl Initialize {
                     .as_mut()
                     .ok_or(InitializeError::Confirmation("authentication state"))?;
                 match establish.advance()? {
-                    Step::Control => return Ok(Step::Control),
-                    Step::Wait(_) => {
-                        return Err(InitializeError::Confirmation("authentication continuation"));
-                    }
-                    Step::Ready(authenticated) => {
+                    ControlStep::Control => return Ok(ControlStep::Control),
+                    ControlStep::Ready(authenticated) => {
                         self.authenticated = Some(authenticated);
                         self.establish = None;
                         self.phase = Phase::Probe;
@@ -247,8 +244,8 @@ impl Initialize {
                     .ok_or(InitializeError::Confirmation("settings builder"))?;
                 let step = settings.step(&mut self.options, limit)?;
                 connection.budget.check().map_err(ConnectError::from)?;
-                let Step::Ready(request) = step else {
-                    return Ok(Step::Control);
+                let ControlStep::Ready(request) = step else {
+                    return Ok(ControlStep::Control);
                 };
                 self.settings = None;
                 self.prepare_owned_query(request)?;
@@ -260,9 +257,8 @@ impl Initialize {
                 .as_mut()
                 .ok_or(InitializeError::Confirmation("internal query"))?;
             let response = match query.advance(&mut connection.channel, &mut connection.budget)? {
-                Step::Ready(response) => response,
-                Step::Control => return Ok(Step::Control),
-                Step::Wait(_) => return Err(InitializeError::Confirmation("query continuation")),
+                ControlStep::Ready(response) => response,
+                ControlStep::Control => return Ok(ControlStep::Control),
             };
             if !query.is_finished() {
                 return Err(InitializeError::Confirmation(
@@ -336,7 +332,7 @@ impl Initialize {
                     };
                     connection.budget.check().map_err(ConnectError::from)?;
                     self.phase = Phase::Finished;
-                    return Ok(Step::Ready(Ready {
+                    return Ok(ControlStep::Ready(Ready {
                         transport: self
                             .authenticated
                             .take()
@@ -445,14 +441,18 @@ impl SettingsBuilder {
         })
     }
 
-    fn step(&mut self, options: &mut Options, limit: usize) -> Result<Step<Vec<u8>>, WireError> {
+    fn step(
+        &mut self,
+        options: &mut Options,
+        limit: usize,
+    ) -> Result<ControlStep<Vec<u8>>, WireError> {
         if let Some(mode) = &options.sql_mode {
             let remaining = &mode.as_bytes()[self.mode_offset..];
             let length = remaining.len().min(MODE_WINDOW);
             writer::binary_fragment(&mut self.sql, &remaining[..length], limit)?;
             self.mode_offset += length;
             if self.mode_offset < mode.len() {
-                return Ok(Step::Control);
+                return Ok(ControlStep::Control);
             }
             writer::binary_end(&mut self.sql, limit)?;
             options.sql_mode = None;
@@ -460,12 +460,12 @@ impl SettingsBuilder {
         loop {
             if let Some(timeout) = &mut self.timeout {
                 if !timeout.step(&mut self.sql, limit)? {
-                    return Ok(Step::Control);
+                    return Ok(ControlStep::Control);
                 }
                 self.timeout = None;
             }
             let Some(name) = TIMEOUT_NAMES.get(self.next) else {
-                return Ok(Step::Ready(std::mem::take(&mut self.sql)));
+                return Ok(ControlStep::Ready(std::mem::take(&mut self.sql)));
             };
             let value = options.server_timeouts[self.next].take();
             self.next += 1;
@@ -579,7 +579,7 @@ impl TimeoutWriter {
     ///
     /// # Errors
     /// Returns an exact request limit, conversion or allocation failure.
-    pub fn step(&mut self) -> Result<Step<Vec<u8>>, WireError> {
+    pub fn step(&mut self) -> Result<ControlStep<Vec<u8>>, WireError> {
         match &mut self.state {
             TimeoutWriterState::Small(value) => {
                 let mut buffer = IntegerBuffer::new();
@@ -589,7 +589,7 @@ impl TimeoutWriter {
             }
             TimeoutWriterState::Wide(value) => {
                 if !value.step(&mut self.sql, self.limit)? {
-                    return Ok(Step::Control);
+                    return Ok(ControlStep::Control);
                 }
             }
             TimeoutWriterState::Finished => {
@@ -599,7 +599,7 @@ impl TimeoutWriter {
             }
         }
         self.state = TimeoutWriterState::Finished;
-        Ok(Step::Ready(std::mem::take(&mut self.sql)))
+        Ok(ControlStep::Ready(std::mem::take(&mut self.sql)))
     }
 }
 
@@ -754,7 +754,7 @@ mod tests {
             job.prepare_query(b"SELECT @@SESSION.max_allowed_packet,DATABASE()")
                 .unwrap();
             while matches!(job.phase, Phase::Probe) {
-                assert!(matches!(job.advance().unwrap(), Step::Control));
+                assert!(matches!(job.advance().unwrap(), ControlStep::Control));
             }
             assert!(matches!(job.phase, Phase::Apply));
             assert_ne!(
@@ -769,7 +769,7 @@ mod tests {
         let mut options = options();
         let mut builder = SettingsBuilder::new(&options, usize::MAX).unwrap();
         let pointer = builder.sql.as_ptr();
-        let Step::Ready(request) = builder.step(&mut options, usize::MAX).unwrap() else {
+        let ControlStep::Ready(request) = builder.step(&mut options, usize::MAX).unwrap() else {
             panic!("unexpected checkpoint");
         };
         assert_eq!(request.as_ptr(), pointer);
@@ -783,7 +783,7 @@ mod tests {
             let mut builder = SettingsBuilder::new(&options, limit).unwrap();
             if limit == required {
                 assert!(
-                    matches!(builder.step(&mut options, limit).unwrap(), Step::Ready(sql) if sql == [request.as_slice(),suffix].concat())
+                    matches!(builder.step(&mut options, limit).unwrap(), ControlStep::Ready(sql) if sql == [request.as_slice(),suffix].concat())
                 );
             } else {
                 assert!(
@@ -809,7 +809,7 @@ mod tests {
         let mut partial = SettingsBuilder::new(&options, mode_width).unwrap();
         assert!(matches!(
             partial.step(&mut options, mode_width).unwrap(),
-            Step::Control
+            ControlStep::Control
         ));
         assert_eq!(partial.mode_offset, MODE_WINDOW);
         drop(partial);
@@ -823,15 +823,15 @@ mod tests {
             let mut builder = SettingsBuilder::new(&options, limit).unwrap();
             assert!(matches!(
                 builder.step(&mut options, limit).unwrap(),
-                Step::Control
+                ControlStep::Control
             ));
             assert!(matches!(
                 builder.step(&mut options, limit).unwrap(),
-                Step::Control
+                ControlStep::Control
             ));
             assert!(builder.sql.ends_with(b",wait_timeout="));
             match builder.step(&mut options, limit) {
-                Ok(Step::Ready(sql)) if limit == expected.len() => assert_eq!(sql, expected),
+                Ok(ControlStep::Ready(sql)) if limit == expected.len() => assert_eq!(sql, expected),
                 Err(WireError::Limit { required, .. }) if limit < expected.len() => {
                     assert_eq!(required, expected.len())
                 }
@@ -854,7 +854,7 @@ mod tests {
             4,
         )
         .unwrap();
-        assert!(matches!(small.step().unwrap(), Step::Ready(sql) if sql == b"x=9"));
+        assert!(matches!(small.step().unwrap(), ControlStep::Ready(sql) if sql == b"x=9"));
     }
 
     #[test]
@@ -867,9 +867,9 @@ mod tests {
                 limit,
             )
             .unwrap();
-            assert!(matches!(writer.step().unwrap(), Step::Control));
+            assert!(matches!(writer.step().unwrap(), ControlStep::Control));
             match writer.step() {
-                Ok(Step::Ready(sql)) => {
+                Ok(ControlStep::Ready(sql)) => {
                     assert_eq!(limit, expected.len() + 1);
                     assert_eq!(sql, expected);
                 }
@@ -892,7 +892,7 @@ mod tests {
             1 << 20,
         )
         .unwrap();
-        assert!(matches!(writer.step().unwrap(), Step::Control));
+        assert!(matches!(writer.step().unwrap(), ControlStep::Control));
         assert_eq!(writer.sql, b"x=");
         let TimeoutWriterState::Wide(wide) = writer.state else {
             panic!("expected resumable wide conversion");

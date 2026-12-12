@@ -7,7 +7,7 @@ use sqlaero_core::protocol::framing::{self, Sequence};
 use sqlaero_core::result::text::{RowBatch, StreamEvent};
 use sqlaero_core::result::value::RowEncoding;
 use sqlaero_core::session::query::{Query, QueryError};
-use sqlaero_core::transport::channel::{Channel, Step};
+use sqlaero_core::transport::channel::{Channel, ControlStep};
 use sqlaero_core::transport::deadline::{Direction, IoBudget, TimeoutKind};
 use sqlaero_core::transport::socket::Transport;
 use std::net::TcpListener;
@@ -38,9 +38,8 @@ fn next(
 ) -> Result<StreamEvent, QueryError> {
     loop {
         match query.advance_stream(channel, budget, NonZeroUsize::new(1).unwrap())? {
-            Step::Ready(event) => return Ok(event),
-            Step::Control => (),
-            Step::Wait(_) => panic!("Query drives concrete readiness"),
+            ControlStep::Ready(event) => return Ok(event),
+            ControlStep::Control => (),
         }
     }
 }
@@ -268,7 +267,9 @@ fn legacy_out_metadata_keeps_the_real_tail_pending_without_rewriting_end_flags()
             );
         } else {
             let response = loop {
-                if let Step::Ready(response) = query.advance(&mut channel, &mut budget).unwrap() {
+                if let ControlStep::Ready(response) =
+                    query.advance(&mut channel, &mut budget).unwrap()
+                {
                     break response;
                 }
             };
@@ -308,7 +309,9 @@ fn legacy_out_metadata_keeps_the_real_tail_pending_without_rewriting_end_flags()
             );
         } else {
             loop {
-                if let Step::Ready(response) = query.advance(&mut channel, &mut budget).unwrap() {
+                if let ControlStep::Ready(response) =
+                    query.advance(&mut channel, &mut budget).unwrap()
+                {
                     assert!(matches!(
                         response,
                         sqlaero_core::result::text::Response::Command(_)
@@ -380,13 +383,12 @@ fn large_fetch_all_yields_complete_rows_at_the_existing_work_quantum() {
             .advance_stream(&mut channel, &mut budget, limit)
             .unwrap()
         {
-            Step::Control => (),
-            Step::Wait(_) => panic!("Query drives concrete readiness"),
-            Step::Ready(StreamEvent::Header(_)) => {
+            ControlStep::Control => (),
+            ControlStep::Ready(StreamEvent::Header(_)) => {
                 assert!(!header);
                 header = true;
             }
-            Step::Ready(StreamEvent::Rows(rows)) => {
+            ControlStep::Ready(StreamEvent::Rows(rows)) => {
                 assert!(header);
                 batches += 1;
                 assert_eq!(rows.row_count, 3);
@@ -403,7 +405,7 @@ fn large_fetch_all_yields_complete_rows_at_the_existing_work_quantum() {
                 assert!(query.take_confirmation().is_none());
                 assert!(query.at_stream_boundary());
             }
-            Step::Ready(StreamEvent::End {
+            ControlStep::Ready(StreamEvent::End {
                 tail, total_rows, ..
             }) => {
                 assert!(tail.is_none());
@@ -499,8 +501,8 @@ fn row_storage_exhaustion_keeps_complete_pending_for_explicit_smaller_fetch() {
             let large = NonZeroUsize::new(usize::MAX).unwrap();
             let error = loop {
                 match query.advance_stream(&mut channel, &mut budget, large) {
-                    Ok(Step::Control) => (),
-                    Ok(Step::Ready(StreamEvent::Rows(rows))) => prefix.push(rows),
+                    Ok(ControlStep::Control) => (),
+                    Ok(ControlStep::Ready(StreamEvent::Rows(rows))) => prefix.push(rows),
                     Ok(_) => panic!("resource refusal must precede the end"),
                     Err(error) => break error,
                 }
@@ -664,8 +666,8 @@ fn a_flushed_capacity_failure_is_reported_even_after_space_becomes_available() {
                 .advance_stream(&mut channel, &mut budget, large)
                 .unwrap()
             {
-                Step::Ready(StreamEvent::Rows(rows)) => break rows,
-                Step::Control => (),
+                ControlStep::Ready(StreamEvent::Rows(rows)) => break rows,
+                ControlStep::Control => (),
                 _ => panic!("complete prefix before explicit failure"),
             }
         };
@@ -739,8 +741,8 @@ fn explicit_discard_clears_reported_or_deferred_pause_but_validates_the_pending_
                         .advance_stream(&mut channel, &mut budget, large)
                         .unwrap()
                     {
-                        Step::Ready(StreamEvent::Rows(rows)) => break rows,
-                        Step::Control => (),
+                        ControlStep::Ready(StreamEvent::Rows(rows)) => break rows,
+                        ControlStep::Control => (),
                         _ => panic!("a complete prefix is available"),
                     }
                 };
@@ -759,8 +761,8 @@ fn explicit_discard_clears_reported_or_deferred_pause_but_validates_the_pending_
                 assert!(!query.resource_paused());
                 loop {
                     match query.advance_stream(&mut channel, &mut budget, large) {
-                        Ok(Step::Control) => (),
-                        Ok(Step::Ready(StreamEvent::End {
+                        Ok(ControlStep::Control) => (),
+                        Ok(ControlStep::Ready(StreamEvent::End {
                             total_rows, tail, ..
                         })) => {
                             assert!(!malformed_last);
@@ -819,7 +821,7 @@ fn aggregate_capacity_pause_waits_for_its_actual_other_owner_to_release() {
         for _ in 0..2 {
             let error = loop {
                 match query.advance_stream(&mut channel, &mut budget, NonZeroUsize::MIN) {
-                    Ok(Step::Control) => (),
+                    Ok(ControlStep::Control) => (),
                     Err(error) => break error,
                     _ => panic!("another owner still holds the required total capacity"),
                 }
@@ -893,13 +895,13 @@ fn managed_capacity_pause_requires_an_already_public_business_header() {
                 &mut budget,
                 NonZeroUsize::new(usize::MAX).unwrap(),
             ) {
-                Ok(Step::Control) => (),
-                Ok(Step::Ready(Managed::Public(StreamEvent::Header(value)))) => {
+                Ok(ControlStep::Control) => (),
+                Ok(ControlStep::Ready(Managed::Public(StreamEvent::Header(value)))) => {
                     assert!(public_business);
                     assert!(header.is_none());
                     header = Some(value);
                 }
-                Ok(Step::Ready(Managed::Public(StreamEvent::Rows(rows)))) => {
+                Ok(ControlStep::Ready(Managed::Public(StreamEvent::Rows(rows)))) => {
                     assert!(header.is_some());
                     prefix.push(rows);
                 }
@@ -932,8 +934,8 @@ fn managed_capacity_pause_requires_an_already_public_business_header() {
                     .advance_managed_stream(&mut channel, &mut budget, NonZeroUsize::MIN)
                     .unwrap()
                 {
-                    Step::Control => (),
-                    Step::Ready(Managed::Public(StreamEvent::Rows(rows))) => {
+                    ControlStep::Control => (),
+                    ControlStep::Ready(Managed::Public(StreamEvent::Rows(rows))) => {
                         assert_eq!(rows.row_count, 1);
                         assert_eq!(
                             rows.row(0).unwrap()[0].get(&rows.bytes).unwrap().unwrap(),
@@ -941,7 +943,9 @@ fn managed_capacity_pause_requires_an_already_public_business_header() {
                         );
                         expected += 1;
                     }
-                    Step::Ready(Managed::Public(StreamEvent::End { total_rows, .. })) => {
+                    ControlStep::Ready(Managed::Public(StreamEvent::End {
+                        total_rows, ..
+                    })) => {
                         assert_eq!(total_rows, Some(8));
                         break;
                     }
@@ -1000,8 +1004,8 @@ fn a_capacity_pause_does_not_restart_the_original_operation_budget() {
                 &mut budget,
                 NonZeroUsize::new(usize::MAX).unwrap(),
             ) {
-                Ok(Step::Ready(StreamEvent::Rows(rows))) => prefix.push(rows),
-                Ok(Step::Control) => (),
+                Ok(ControlStep::Ready(StreamEvent::Rows(rows))) => prefix.push(rows),
+                Ok(ControlStep::Control) => (),
                 Err(QueryError::Paused(_)) => break,
                 _ => panic!("the original capacity pause"),
             }
@@ -1052,7 +1056,7 @@ fn malformed_rows_are_terminal_even_when_their_destination_reservation_would_fai
                 &mut budget,
                 NonZeroUsize::new(usize::MAX).unwrap(),
             ) {
-                Ok(Step::Control) => (),
+                Ok(ControlStep::Control) => (),
                 Err(error) => break error,
                 _ => panic!("malformed third row is not a recoverable allocation pause"),
             }
@@ -1207,7 +1211,7 @@ fn metadata_terminal_packets_and_incomplete_messages_never_become_row_capacity_p
             }
             let error = loop {
                 match query.advance_stream(&mut channel, &mut budget, NonZeroUsize::MIN) {
-                    Ok(Step::Control) => (),
+                    Ok(ControlStep::Control) => (),
                     Err(error) => break error,
                     _ => panic!("the selected old failure remains terminal"),
                 }
@@ -1341,7 +1345,7 @@ fn a_multi_frame_logical_row_is_paused_only_after_its_complete_owned_message() {
         release.send(()).unwrap();
         let error = loop {
             match query.advance_stream(&mut channel, &mut budget, NonZeroUsize::MIN) {
-                Ok(Step::Control) => (),
+                Ok(ControlStep::Control) => (),
                 Err(error) => break error,
                 _ => panic!("the complete large row still needs destination storage"),
             }
@@ -1405,8 +1409,8 @@ fn stream_skip_takes_over_deferred_or_reported_pause_then_resumes_normal_fetch()
                     .advance_stream(&mut channel, &mut budget, NonZeroUsize::MAX)
                     .unwrap()
                 {
-                    Step::Ready(StreamEvent::Rows(rows)) => break rows,
-                    Step::Control => (),
+                    ControlStep::Ready(StreamEvent::Rows(rows)) => break rows,
+                    ControlStep::Control => (),
                     _ => panic!("expected an owned prefix followed by a deferred pause"),
                 }
             };
@@ -1423,8 +1427,8 @@ fn stream_skip_takes_over_deferred_or_reported_pause_then_resumes_normal_fetch()
                     .advance_stream_skip(&mut channel, &mut budget, &mut remaining)
                     .unwrap()
                 {
-                    Step::Ready(None) => break,
-                    Step::Control => (),
+                    ControlStep::Ready(None) => break,
+                    ControlStep::Control => (),
                     _ => panic!("expected a completed skip before the last row"),
                 }
             }
