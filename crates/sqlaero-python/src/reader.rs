@@ -820,6 +820,48 @@ impl Reader {
         Ok(())
     }
 
+    #[cold]
+    #[inline(never)]
+    fn annotate_decode_error(
+        reader: Option<&Self>,
+        py: Python<'_>,
+        error: &PyErr,
+        value: &[u8],
+        row_index: usize,
+        column_index: usize,
+        start: usize,
+    ) {
+        let key = reader
+            .and_then(|reader| reader.state.lock().ok())
+            .and_then(|state| state.metadata.clone())
+            .and_then(|metadata| metadata.diagnostic_key(py, column_index));
+        let key = key.as_ref().and_then(|key| key.to_str().ok());
+        // Unicode errors already carry the exact offending bytes.
+        let preview = (!error.is_instance_of::<PyUnicodeDecodeError>(py))
+            .then(|| crate::py_util::binary_diagnostic("field", value, 24));
+        let key_note = |formatter: &mut std::fmt::Formatter<'_>| {
+            if let Some(key) = &key {
+                write!(formatter, " (key={key})")?;
+            }
+            Ok(())
+        };
+        let preview_note = |formatter: &mut std::fmt::Formatter<'_>| {
+            if let Some(preview) = &preview {
+                write!(formatter, "; {preview}")?;
+            }
+            Ok(())
+        };
+        errors::note_format(
+            py,
+            error,
+            format_args!(
+                "while decoding result row {row_index}, column {column_index}{}; fetch position remains {start}{}",
+                std::fmt::from_fn(key_note),
+                std::fmt::from_fn(preview_note),
+            ),
+        );
+    }
+
     /// Decode one row using the same checked field converter for both
     /// strategies. Const specialization removes per-row strategy branches.
     #[inline(always)]
@@ -848,87 +890,65 @@ impl Reader {
                 )
             })?;
         let budget = data.budget.map(|budget| budget as &dyn control::Checkpoint);
-        let mut decode = |column_index: usize,
-                          cell: &Cell,
-                          plan: Plan|
-         -> PyResult<Bound<'py, PyAny>> {
-            let source = cell
-                .get(&data.rows.bytes)
-                .map_err(|error| errors::wire(py, error))?;
-            let bytes = source.map_or(0, <[u8]>::len);
-            let value = match source {
-                None => py.None().into_bound(py),
-                Some(value) => {
-                    let decoded = if BINARY {
-                        let column = data.rows.columns.get(column_index).ok_or_else(|| {
-                            errors::client(
-                                py,
-                                ClientErrorCode::InternalState,
-                                "binary result column is unavailable",
-                            )
-                        })?;
-                        sqlaero_core::protocol::binary::value(column, value)
-                            .map_err(|error| errors::wire(py, error))
-                            .and_then(|value| {
-                                output::value_checked(
+        let mut decode =
+            |column_index: usize, cell: &Cell, plan: Plan| -> PyResult<Bound<'py, PyAny>> {
+                let source = cell
+                    .get(&data.rows.bytes)
+                    .map_err(|error| errors::wire(py, error))?;
+                let bytes = source.map_or(0, <[u8]>::len);
+                let value = match source {
+                    None => py.None().into_bound(py),
+                    Some(value) => {
+                        let decoded = if BINARY {
+                            let column = data.rows.columns.get(column_index).ok_or_else(|| {
+                                errors::client(
                                     py,
-                                    value,
-                                    plan,
-                                    types,
-                                    Some(data.rows.scope()),
-                                    budget,
+                                    ClientErrorCode::InternalState,
+                                    "binary result column is unavailable",
                                 )
-                            })
-                    } else {
-                        output::field_checked(
-                            py,
-                            value,
-                            plan,
-                            types,
-                            Some(data.rows.scope()),
-                            budget,
-                        )
-                    };
-                    match decoded {
-                        Ok(value) => value,
-                        Err(error) => {
-                            let key = reader
-                                .and_then(|reader| reader.state.lock().ok())
-                                .and_then(|state| state.metadata.clone())
-                                .and_then(|metadata| metadata.diagnostic_key(py, column_index));
-                            let key = key.as_ref().and_then(|key| key.to_str().ok());
-                            // Unicode errors already carry the exact offending bytes.
-                            let preview = (!error.is_instance_of::<PyUnicodeDecodeError>(py))
-                                .then(|| crate::py_util::binary_diagnostic("field", value, 24));
-                            let key_note = |formatter: &mut std::fmt::Formatter<'_>| {
-                                if let Some(key) = &key {
-                                    write!(formatter, " (key={key})")?;
-                                }
-                                Ok(())
-                            };
-                            let preview_note = |formatter: &mut std::fmt::Formatter<'_>| {
-                                if let Some(preview) = &preview {
-                                    write!(formatter, "; {preview}")?;
-                                }
-                                Ok(())
-                            };
-                            errors::note_format(
+                            })?;
+                            sqlaero_core::protocol::binary::value(column, value)
+                                .map_err(|error| errors::wire(py, error))
+                                .and_then(|value| {
+                                    output::value_checked(
+                                        py,
+                                        value,
+                                        plan,
+                                        types,
+                                        Some(data.rows.scope()),
+                                        budget,
+                                    )
+                                })
+                        } else {
+                            output::field_checked(
                                 py,
-                                &error,
-                                format_args!(
-                                    "while decoding result row {row_index}, column {column_index}{}; fetch position remains {start}{}",
-                                    std::fmt::from_fn(key_note),
-                                    std::fmt::from_fn(preview_note),
-                                ),
-                            );
-                            return Err(error);
+                                value,
+                                plan,
+                                types,
+                                Some(data.rows.scope()),
+                                budget,
+                            )
+                        };
+                        match decoded {
+                            Ok(value) => value,
+                            Err(error) => {
+                                Self::annotate_decode_error(
+                                    reader,
+                                    py,
+                                    &error,
+                                    value,
+                                    row_index,
+                                    column_index,
+                                    start,
+                                );
+                                return Err(error);
+                            }
                         }
                     }
-                }
+                };
+                progress.field(py, bytes, data.budget)?;
+                Ok(value)
             };
-            progress.field(py, bytes, data.budget)?;
-            Ok(value)
-        };
         let row = if DICT {
             let keys = keys.ok_or_else(|| {
                 errors::client(

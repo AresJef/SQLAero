@@ -254,37 +254,25 @@ impl CursorHandle {
             Self::StreamingDictionary(value) => Self::StreamingDictionary(value.clone_ref(py)),
         }
     }
-    pub(crate) fn object(&self, py: Python<'_>) -> Py<PyAny> {
+    fn with_core<T>(&self, action: impl FnOnce(&CursorCore, &Py<PyAny>) -> T) -> T {
         match self {
-            Self::Tuple(value) => value.clone_ref(py).into_any(),
-            Self::Dictionary(value) => value.clone_ref(py).into_any(),
-            Self::StreamingTuple(value) => value.clone_ref(py).into_any(),
-            Self::StreamingDictionary(value) => value.clone_ref(py).into_any(),
+            Self::Tuple(value) => action(&value.get().core, value.as_any()),
+            Self::Dictionary(value) => action(&value.get().core, value.as_any()),
+            Self::StreamingTuple(value) => action(&value.get().core, value.as_any()),
+            Self::StreamingDictionary(value) => action(&value.get().core, value.as_any()),
         }
+    }
+    pub(crate) fn object(&self, py: Python<'_>) -> Py<PyAny> {
+        self.with_core(|_, object| object.clone_ref(py))
     }
     pub(crate) fn close(&self, py: Python<'_>) -> PyResult<()> {
-        match self {
-            Self::Tuple(value) => value.borrow(py).close(py),
-            Self::Dictionary(value) => value.borrow(py).close(py),
-            Self::StreamingTuple(value) => value.borrow(py).close(py),
-            Self::StreamingDictionary(value) => value.borrow(py).close(py),
-        }
+        self.with_core(|core, _| core.close(py))
     }
-    pub(crate) fn retire(&self, py: Python<'_>) {
-        match self {
-            Self::Tuple(value) => value.borrow(py).retire(),
-            Self::Dictionary(value) => value.borrow(py).retire(),
-            Self::StreamingTuple(value) => value.borrow(py).retire(),
-            Self::StreamingDictionary(value) => value.borrow(py).retire(),
-        }
+    pub(crate) fn retire(&self, _py: Python<'_>) {
+        self.with_core(|core, _| core.retire())
     }
     pub(crate) fn finish_response(&self, py: Python<'_>, budget: &IoBudget) -> PyResult<()> {
-        match self {
-            Self::Tuple(value) => value.borrow(py).finish_response(py, budget),
-            Self::Dictionary(value) => value.borrow(py).finish_response(py, budget),
-            Self::StreamingTuple(value) => value.borrow(py).finish_response(py, budget),
-            Self::StreamingDictionary(value) => value.borrow(py).finish_response(py, budget),
-        }
+        self.with_core(|core, _| core.finish_response(py, budget))
     }
 }
 impl CursorCore {
@@ -587,8 +575,12 @@ impl CursorCore {
         let _operation = self.reader.operation(py)?;
         let mut stream = self.results(py)?.stream.take();
         let connection = self.connection.borrow(py);
+        // Draining can finish the stream. Select the close budget before it does.
+        let draining = stream
+            .as_ref()
+            .is_some_and(crate::stream::Stream::owns_wire);
         let result = (|| {
-            if let Some(stream) = &mut stream {
+            if let Some(stream) = stream.as_mut().filter(|_| draining) {
                 stream.enter(py)?;
                 if !connection.native.is_closed() {
                     self.drain_response(py, &connection, stream)?;
@@ -625,6 +617,7 @@ impl CursorCore {
             let mut local = connection.runtime(py)?.timeouts.operation();
             let budget = stream
                 .as_mut()
+                .filter(|_| draining)
                 .map_or(&mut local, |stream| &mut stream.budget);
             crate::statement::flush(py, &connection, &mut lease, budget).map_err(PyErr::from)
         })();
@@ -655,7 +648,7 @@ impl CursorCore {
             .results(py)?
             .stream
             .as_ref()
-            .is_some_and(|stream| !stream.finished());
+            .is_some_and(crate::stream::Stream::owns_wire);
         if !needs_wire {
             return Ok(());
         }
@@ -665,7 +658,7 @@ impl CursorCore {
         };
         let stream = held.get(py)?;
         let connection = self.connection.borrow(py);
-        if connection.native.is_closed() || stream.finished() {
+        if connection.native.is_closed() || !stream.owns_wire() {
             return Ok(());
         }
         if let Err(error) = stream.budget.cap_total(enclosing) {
@@ -678,6 +671,27 @@ impl CursorCore {
             self.save_stream_failure(py, error, stream)?;
         }
         result
+    }
+
+    fn check_stream_failure(&self, py: Python<'_>) -> PyResult<()> {
+        let (failed, snapshot) = {
+            let state = self.results(py)?;
+            (
+                state.failed,
+                state.failure_note.as_ref().map(std::sync::Arc::clone),
+            )
+        };
+        if let Some(snapshot) = snapshot {
+            return Err(snapshot.restore(py));
+        }
+        if failed {
+            return Err(errors::client(
+                py,
+                ClientErrorCode::SessionState,
+                "The original stream failure could not be saved for reconstruction; this is a retained diagnostic limitation, not a new database failure",
+            ));
+        }
+        Ok(())
     }
 
     fn stream_scroll(&self, py: Python<'_>, value: &Bound<'_, PyAny>, mode: &str) -> PyResult<()> {
@@ -723,7 +737,12 @@ impl CursorCore {
             return self.reader.forward_to(py, target);
         }
         let connection = self.connection.borrow(py);
-        if stream.rows.as_ref().is_some_and(|rows| !rows.is_complete())
+        let incomplete = stream.rows.as_ref().is_some_and(|rows| !rows.is_complete());
+        if incomplete && target != current {
+            self.check_stream_failure(py)?;
+        }
+        if incomplete
+            && stream.owns_wire()
             && let Err(error) = crate::control::check(py, &stream.budget)
         {
             stream.abort(&connection);
@@ -731,6 +750,9 @@ impl CursorCore {
             return Err(error);
         }
         self.reader.open(py)?;
+        if target == current {
+            return Ok(());
+        }
         let rows = stream.rows.as_mut().ok_or_else(|| {
             errors::client(
                 py,
@@ -775,7 +797,9 @@ impl CursorCore {
                     Ok(())
                 });
             if let Err(error) = result {
-                if let Err(recording) = self.save_stream_failure(py, &error, stream) {
+                if !stream.resource_paused
+                    && let Err(recording) = self.save_stream_failure(py, &error, stream)
+                {
                     errors::additional(py, &error, recording, "cursor.scroll.failure_boundary");
                 }
                 return Err(error);
@@ -831,23 +855,7 @@ impl CursorCore {
             return Ok(output);
         }
         if stream.rows.as_ref().is_some_and(|rows| !rows.is_complete()) {
-            let (failed, snapshot) = {
-                let state = self.results(py)?;
-                (
-                    state.failed,
-                    state.failure_note.as_ref().map(std::sync::Arc::clone),
-                )
-            };
-            if let Some(snapshot) = snapshot {
-                return Err(snapshot.restore(py));
-            }
-            if failed {
-                return Err(errors::client(
-                    py,
-                    ClientErrorCode::SessionState,
-                    "The original stream failure could not be saved for reconstruction; this is a retained diagnostic limitation, not a new database failure",
-                ));
-            }
+            self.check_stream_failure(py)?;
         }
         let connection = self.connection.borrow(py);
         loop {
@@ -890,7 +898,7 @@ impl CursorCore {
         let result=self.reader.stream_read(py,rows,count,one,budget,|| {
             if incomplete && connection.native.is_closed() {Err(errors::client(py,ClientErrorCode::SessionState,"The Connection closed during conversion of an unfinished streaming result; the fetch position was not advanced"))} else {Ok(())}
         });
-        if result.is_err() && incomplete && stream.budget.check().is_err() {
+        if result.is_err() && incomplete && stream.owns_wire() && stream.budget.check().is_err() {
             stream.abort(&connection);
         }
         result
@@ -1318,6 +1326,52 @@ impl CursorCore {
         }
         Ok(())
     }
+    fn resolve_prepared(
+        py: Python<'_>,
+        connection: &Connection,
+        lease: &mut CommandLease<'_>,
+        budget: &mut IoBudget,
+        statement: &mut Option<HeldStatement<'_>>,
+        request: &mut binding::Request,
+    ) -> PyResult<()> {
+        if let Some(template) = request.prepared.take() {
+            let slot = &mut statement
+                .as_mut()
+                .ok_or_else(|| {
+                    errors::client(
+                        py,
+                        ClientErrorCode::InternalState,
+                        "A native prepared request has no Cursor statement slot",
+                    )
+                })?
+                .value;
+            let id = crate::statement::resolve(py, connection, lease, template, budget, slot)?;
+            let slot = request.bytes.get_mut(1..5).ok_or_else(|| {
+                errors::client(
+                    py,
+                    ClientErrorCode::InternalState,
+                    "The prepared request has no native statement-ID field",
+                )
+            })?;
+            slot.copy_from_slice(&id.to_le_bytes());
+        }
+        Ok(())
+    }
+
+    fn discard_invalid_statement(
+        connection: &Connection,
+        collected: &Collected,
+        statement: &mut Option<HeldStatement<'_>>,
+    ) {
+        if collected.statement_invalidated || connection.native.is_closed() {
+            drop(
+                statement
+                    .as_mut()
+                    .and_then(|statement| statement.value.take()),
+            );
+        }
+    }
+
     fn run<'py>(
         &self,
         py: Python<'py>,
@@ -1408,34 +1462,14 @@ impl CursorCore {
                 else {
                     break;
                 };
-                if let Some(template) = request.prepared.take() {
-                    let slot = &mut statement
-                        .as_mut()
-                        .ok_or_else(|| {
-                            errors::client(
-                                py,
-                                ClientErrorCode::InternalState,
-                                "A native prepared request has no Cursor statement slot",
-                            )
-                        })?
-                        .value;
-                    let id = crate::statement::resolve(
-                        py,
-                        &connection,
-                        &mut lease,
-                        template,
-                        &mut budget,
-                        slot,
-                    )?;
-                    let slot = request.bytes.get_mut(1..5).ok_or_else(|| {
-                        errors::client(
-                            py,
-                            ClientErrorCode::InternalState,
-                            "The prepared request has no native statement-ID field",
-                        )
-                    })?;
-                    slot.copy_from_slice(&id.to_le_bytes());
-                }
+                Self::resolve_prepared(
+                    py,
+                    &connection,
+                    &mut lease,
+                    &mut budget,
+                    &mut statement,
+                    &mut request,
+                )?;
                 let source = if self.prepared {
                     None
                 } else {
@@ -1514,13 +1548,7 @@ impl CursorCore {
             }
             Ok(())
         })();
-        if collected.statement_invalidated || connection.native.is_closed() {
-            drop(
-                statement
-                    .as_mut()
-                    .and_then(|statement| statement.value.take()),
-            );
-        }
+        Self::discard_invalid_statement(&connection, &collected, &mut statement);
         // Release the actual wire guard before returning a persistent owner or
         // constructing final host values. Only the native token crosses calls.
         drop(lease);
@@ -1620,34 +1648,14 @@ impl CursorCore {
         } else {
             None
         };
-        if let Some(template) = plan.call.prepared.take() {
-            let slot = &mut statement
-                .as_mut()
-                .ok_or_else(|| {
-                    errors::client(
-                        py,
-                        ClientErrorCode::InternalState,
-                        "A prepared CALL has no current statement slot",
-                    )
-                })?
-                .value;
-            let id = crate::statement::resolve(
-                py,
-                &connection,
-                &mut lease,
-                template,
-                &mut budget,
-                slot,
-            )?;
-            let id_field = plan.call.bytes.get_mut(1..5).ok_or_else(|| {
-                errors::client(
-                    py,
-                    ClientErrorCode::InternalState,
-                    "The prepared CALL has no statement-ID field",
-                )
-            })?;
-            id_field.copy_from_slice(&id.to_le_bytes());
-        }
+        Self::resolve_prepared(
+            py,
+            &connection,
+            &mut lease,
+            &mut budget,
+            &mut statement,
+            &mut plan.call,
+        )?;
         let source_rows = plan.call.source_rows.clone();
         let scope = sqlaero_core::memory::Scope::new(
             std::sync::Arc::clone(&connection.native.result_pool),
@@ -1709,13 +1717,7 @@ impl CursorCore {
                 call_output.fail();
             }
         }
-        if collected.statement_invalidated || connection.native.is_closed() {
-            drop(
-                statement
-                    .as_mut()
-                    .and_then(|statement| statement.value.take()),
-            );
-        }
+        Self::discard_invalid_statement(&connection, &collected, &mut statement);
         drop(lease);
         self.publish_execution(
             py,
@@ -1745,8 +1747,7 @@ impl CursorCore {
         } = publication;
         let mut result = result.and_then(|()| {
             if let Some(stream) = &mut live {
-                let event = stream.advance(py, connection, 1)?;
-                stream.pending = Some(event);
+                stream.stage_first(py, connection)?;
             }
             Ok(())
         });
@@ -1764,19 +1765,30 @@ impl CursorCore {
         } else if result.is_ok()
             && let Some(stream) = &mut live
         {
-            match stream.advance(py, connection, 1) {
-                Ok(event) => self.stream_event(py, stream, event),
-                Err(error) => Err(error),
-            }
+            stream
+                .advance(py, connection, 1)
+                .and_then(|event| self.stream_event(py, stream, event))
         } else {
             Ok(())
         };
-        if let Err(error) = publication {
-            // The first visible set itself could not be published. Later
-            // sets cannot become a substitute for that failed boundary.
+        if publication.is_err() {
+            // Later sets cannot substitute for an unpublished first set.
             collected.chain = Chain::default();
+        }
+        // Reattachment and column planning count against the original deadline.
+        // A batch may already have published a complete buffered prefix while
+        // the last command's Header is pending. Keep that prefix on timeout.
+        let publication = publication.and_then(|()| {
+            if result.is_ok()
+                && let Some(stream) = &live
+            {
+                crate::control::check(py, &stream.budget)?;
+            }
+            Ok(())
+        });
+        if let Err(error) = publication {
             if let Some(stream) = &mut live
-                && !stream.finished()
+                && stream.owns_wire()
             {
                 // A purely local prefix publication failure cannot invalidate
                 // an already synchronized final command (including CALL's
@@ -1801,7 +1813,11 @@ impl CursorCore {
             }
         });
         if let Err(error) = &result {
-            errors::note(py, error, collected.prefix.diagnostic());
+            let diagnostic = live.as_ref().map_or_else(
+                || collected.prefix.diagnostic(),
+                crate::stream::Stream::prefix_diagnostic,
+            );
+            errors::note(py, error, diagnostic);
         }
         let failure_note = result.as_ref().err().and_then(|error| {
             errors::SavedFailure::capture(py, error)
@@ -2004,23 +2020,8 @@ impl CursorCore {
         if !self.streaming {
             self.reader.end_set(py)?;
         }
-        let (failed, snapshot) = {
-            let state = self.results(py)?;
-            (
-                state.failed,
-                state.failure_note.as_ref().map(std::sync::Arc::clone),
-            )
-        };
-        if let Some(snapshot) = snapshot {
-            return Err(errors::at(py, snapshot.restore(py), "cursor.nextset"));
-        }
-        if failed {
-            return Err(errors::client(
-                py,
-                ClientErrorCode::SessionState,
-                "The immediate original failure was preserved, but its retained diagnostic could not be saved. This is a local diagnostic limitation, not a new database failure.",
-            ));
-        }
+        self.check_stream_failure(py)
+            .map_err(|error| errors::at(py, error, "cursor.nextset"))?;
         if self.streaming {
             return self
                 .next_stream(py)
@@ -2498,6 +2499,102 @@ mod tests {
         stream::{Job, Stream},
     };
     use pyo3::exceptions::PyValueError;
+
+    #[test]
+    fn expired_ready_stream_event_only_retires_unsynchronized_wire() {
+        use sqlaero_core::transport::deadline::TimeoutKind;
+        use std::{io::Write, time::Duration};
+
+        Python::initialize();
+        Python::attach(|py| {
+            for synchronized in [false, true] {
+                let (owner, mut peer) = connected_pair(py);
+                let connection = owner.borrow(py);
+                let cursor = CursorCore::with_format(
+                    owner.clone_ref(py),
+                    connection.output_types().clone_ref(py),
+                    Options::default(),
+                    false,
+                    true,
+                    false,
+                );
+                let mut lease = connection.native.try_command().unwrap();
+                let job = connection
+                    .query_job(py, &mut lease, b"\x03SELECT 1".to_vec(), false)
+                    .unwrap();
+                let mut stream = Stream::start(
+                    py,
+                    &connection,
+                    &mut lease,
+                    Job::Query(job.with_streaming().unwrap()),
+                    connection.runtime(py).unwrap().timeouts.operation(),
+                    Options::default(),
+                    0..1,
+                    ConfirmedPrefix::default(),
+                    0,
+                )
+                .unwrap();
+                drop(lease);
+                let packets: &[&[u8]] = if synchronized {
+                    &[b"\x00\x05\x0b\x02\x00\x02\x00"]
+                } else {
+                    &[
+                        b"\x01",
+                        b"\x03def\x02db\x01t\x01t\x01x\x01x\x0c?\x00\xff\x00\x00\x00\x03\x00\x00\x00\x00\x00",
+                        b"\xfe\x00\x00\x02\x00",
+                    ]
+                };
+                for (index, payload) in packets.iter().enumerate() {
+                    peer.write_all(&[payload.len() as u8, 0, 0, index as u8 + 1])
+                        .unwrap();
+                    peer.write_all(payload).unwrap();
+                }
+                let event = stream.advance(py, &connection, 1).unwrap();
+                assert_eq!(stream.finished(), synchronized);
+                assert_eq!(
+                    matches!(
+                        event.value,
+                        sqlaero_core::result::text::StreamEvent::Header(_)
+                    ),
+                    !synchronized
+                );
+                stream.pending = Some(event);
+                stream.budget =
+                    IoBudget::new(TimeoutKind::Operation, Some(Duration::ZERO), None, None);
+                let error = cursor
+                    .publish_execution(
+                        py,
+                        &connection,
+                        None,
+                        Publication {
+                            collected: Collected::default(),
+                            live: Some(stream),
+                            result: Ok(()),
+                            call_output: None,
+                        },
+                    )
+                    .unwrap_err();
+                assert!(
+                    error.is_instance_of::<errors::OperationalTimeoutError>(py),
+                    "{error}"
+                );
+                let notes = error
+                    .value(py)
+                    .getattr("__notes__")
+                    .unwrap()
+                    .extract::<Vec<String>>()
+                    .unwrap();
+                let expected = if synchronized {
+                    "confirmed 1 commands covering source rows 0..1; actual cumulative row count 5, warnings 2, final insert ID Some(11); confirmation does not imply transaction commit"
+                } else {
+                    "confirmed 0 commands covering source rows 0..0; actual cumulative row count 0, warnings 0, final insert ID None; confirmation does not imply transaction commit"
+                };
+                assert_eq!(notes, [expected]);
+                assert_eq!(connection.native.is_closed(), !synchronized);
+                assert_eq!(connection.native.try_command().is_ok(), synchronized);
+            }
+        });
+    }
 
     #[test]
     fn retired_cursor_rejects_stream_owner_and_failure_publication() {

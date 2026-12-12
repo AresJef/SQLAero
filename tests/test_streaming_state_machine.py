@@ -1,5 +1,6 @@
 """Offline protocol boundaries for stream navigation and transaction cleanup."""
 
+import _thread
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -10,7 +11,7 @@ import socket
 import struct
 import sys
 from threading import Event
-from time import perf_counter
+from time import perf_counter, sleep
 from types import FrameType
 from typing import Literal, cast
 import weakref
@@ -437,25 +438,217 @@ def test_ping_preserves_the_signal_exception_from_deferred_close_flush() -> None
         signal.signal(signal.SIGINT, previous)
 
 
-def test_scroll_preserves_the_terminal_server_error_and_does_not_replay() -> None:
+@pytest.mark.skipif(not getattr(sys, '_is_gil_enabled', lambda: True)(),
+                    reason='the peer holds the GIL across native receipt and publication')
+@pytest.mark.parametrize('dictionary', [False, True])
+@pytest.mark.parametrize('interrupt', [False, True], ids=['deadline', 'signal'])
+@pytest.mark.parametrize('command', ['insert', 'batch', 'call'])
+def test_stream_publication_preserves_confirmed_prefix(
+    command: str, interrupt: bool, dictionary: bool,
+) -> None:
+    original = RuntimeError('publication interrupted')
+
+    def handler(_number: int, _frame: FrameType | None) -> None:
+        raise original
+
     def script(peer: socket.socket) -> None:
-        assert _request(peer) == b'\x03SELECT value'
-        _send(peer, [b'\x01', column('value'), b'\x01' + b'7',
-                     b'\xff\x28\x04#42000controlled error after one row'])
+        if command == 'batch':
+            for number in (1, 2):
+                assert _request(peer) == f'\x03UPDATE t SET v={number}'.encode()
+                _send(peer, [bytes([0, number, 0, _AUTOCOMMIT, 0, 1, 0, 0])])
+            assert _request(peer) == b'\x03UPDATE t SET v=3'
+            _send(peer, [bytes([0, 5, 0, _AUTOCOMMIT, 0, 2, 0, 0])])
+        elif command == 'insert':
+            assert _request(peer) == b'\x03INSERT INTO t SELECT * FROM src'
+            _send(peer, [bytes([0, 5, 11, _AUTOCOMMIT, 0, 2, 0, 0])])
+        else:
+            assert _request(peer) == b'\x16CALL `give`(?)'
+            _send(peer, [b'\x00' + _STATEMENT + b'\x00\x00\x01\x00\x00\x00\x00', column('param')])
+            assert _request(peer).startswith(b'\x17' + _STATEMENT)
+            out_status = _AUTOCOMMIT | _MORE | 0x1000  # SERVER_PS_OUT_PARAMS
+            _send(peer, [b'\x01', column('value'), b'\x00\x00\x07\x00\x00\x00',
+                         b'\xfe' + _ok(out_status)[1:]])
+            # Let the binding consume the hidden OUT carrier and start its
+            # separate read of the public CALL terminator before holding the GIL.
+            sleep(0.04)
+            _send(peer, [_ok()], first=5)
+
+        # Keep the caller detached until its budget expires. A pending signal
+        # must then win over the deadline without losing the acknowledged OK.
+        stop = perf_counter() + 0.32
+        while perf_counter() < stop:
+            pass
+        if interrupt:
+            _thread.interrupt_main()
+        if command == 'call':
+            assert _request(peer) == b'\x19' + _STATEMENT
         assert _request(peer) == b'\x0e'
         _send(peer, [_ok()])
         assert _request(peer) == b'\x01'
 
-    with _connection(script) as connection, connection.cursor(streaming=True) as cursor:
+    if command == 'batch':
+        facts = '3 commands covering source rows 0..3; actual cumulative row count 8, warnings 4, final insert ID None'
+    elif command == 'insert':
+        facts = '1 commands covering source rows 0..0; actual cumulative row count 5, warnings 2, final insert ID Some(11)'
+    else:
+        facts = '1 commands covering source rows 0..1; actual cumulative row count 0, warnings 0, final insert ID None'
+    expected = f'confirmed {facts}; confirmation does not imply transaction commit'
+    previous_interval = sys.getswitchinterval()
+    previous_handler = signal.signal(signal.SIGINT, handler)
+    try:
+        sys.setswitchinterval(1.0)
+        with _connection(script) as connection:
+            connection.operation_timeout = 0.16
+            cursor = connection.cursor(dict if dictionary else tuple, streaming=True, prepared=command == 'call')
+            with pytest.raises(RuntimeError if interrupt else OperationalTimeoutError) as first:
+                if command == 'batch':
+                    cursor.executemany('UPDATE t SET v=%s', [(1,), (2,), (3,)])
+                elif command == 'insert':
+                    cursor.execute('INSERT INTO t SELECT * FROM src')
+                else:
+                    cursor.callproc('give', (None,), parameter_modes=('out',))
+            if interrupt:
+                assert first.value is original
+            if command == 'batch':
+                assert cursor.batch_row_count == 8 and cursor.row_count == 1
+                assert cursor.nextset() is True and cursor.row_count == 2
+            elif command == 'insert':
+                assert cursor.batch_row_count == cursor.row_count == 5
+                assert (cursor.lastrowid, cursor.warning_count) == (11, 2)
+            else:
+                assert cursor.batch_row_count == cursor.row_count == 0
+                assert cursor.call_output_params == {0: 7}
+            for _ in range(2):
+                with pytest.raises(type(first.value)) as repeated:
+                    cursor.nextset()
+                assert repeated.value.__notes__ == first.value.__notes__
+            cursor.close()
+            assert connection.ping()
+            assert first.value.__notes__ == [expected]
+    finally:
+        signal.signal(signal.SIGINT, previous_handler)
+        sys.setswitchinterval(previous_interval)
+
+
+@pytest.mark.skipif(not getattr(sys, '_is_gil_enabled', lambda: True)(),
+                    reason='the peer holds the GIL across native receipt and publication')
+@pytest.mark.parametrize('more', [False, True], ids=['server-err', 'more-results'])
+def test_stream_publication_does_not_confirm_an_incomplete_command(more: bool) -> None:
+    def script(peer: socket.socket) -> None:
+        assert _request(peer) == b'\x03CALL p()'
+        response = _ok(_AUTOCOMMIT | _MORE) if more else b'\xff\x28\x04#42000controlled error'
+        _send(peer, [response])
+        stop = perf_counter() + 0.32
+        while perf_counter() < stop:
+            pass
+        if more:
+            assert peer.recv(1) == b''
+        else:
+            assert _request(peer) == b'\x0e'
+            _send(peer, [_ok()])
+            assert _request(peer) == b'\x01'
+
+    previous = sys.getswitchinterval()
+    try:
+        sys.setswitchinterval(1.0)
+        with _connection(script) as connection:
+            connection.operation_timeout = 0.16
+            cursor = connection.cursor(streaming=True)
+            with pytest.raises(SQLAeroError) as first:
+                cursor.execute('CALL p()')
+            if more:
+                assert isinstance(first.value, OperationalTimeoutError)
+                assert cursor.row_count == 0 and connection.closed
+            else:
+                assert first.value.code == 1064 and first.value.is_server_error
+                assert connection.ping()
+            notes = [note for note in first.value.__notes__ if note.startswith('confirmed ')]
+            assert notes == [
+                'confirmed 0 commands covering source rows 0..0; actual cumulative row count 0, '
+                'warnings 0, final insert ID None; confirmation does not imply transaction commit'
+            ]
+            for _ in range(2):
+                with pytest.raises(type(first.value)) as repeated:
+                    cursor.nextset()
+                assert repeated.value.code == first.value.code
+                assert repeated.value.__notes__ == first.value.__notes__
+            cursor.close()
+    finally:
+        sys.setswitchinterval(previous)
+
+
+@pytest.mark.parametrize('dictionary', [False, True])
+@pytest.mark.parametrize('failure', ['skip', 'slow_index', 'cached'])
+def test_scroll_preserves_the_terminal_server_error_and_does_not_replay(
+    dictionary: bool, failure: str,
+) -> None:
+    def script(peer: socket.socket) -> None:
+        assert _request(peer) == b'\x03SELECT value'
+        # Cross the 256 KiB receive checkpoint so fetchall has an unread batch.
+        value = b'x' * (256 * 1024) if failure == 'cached' else b'7'
+        response = _rows([column('value', 253, 255)], [(value,)])
+        response[-1] = b'\xff\x28\x04#42000controlled error after rows'
+        _send(peer, response)
+        assert _request(peer) == b'\x0e'
+        _send(peer, [_ok()])
+        assert _request(peer) == b'\x01'
+
+    class SlowIndex:
+        def __index__(self) -> int:
+            sleep(0.45)
+            return 1
+
+    with _connection(script, limit=4 * 1024 * 1024) as connection, connection.cursor(
+        dict if dictionary else tuple, streaming=True,
+    ) as cursor:
+        connection.operation_timeout = 0.3
         cursor.execute('SELECT value')
-        with pytest.raises(SQLAeroError, match='controlled error after one row') as immediate:
-            cursor.scroll(2)
+        with pytest.raises(SQLAeroError, match='controlled error after rows') as immediate:
+            if failure == 'cached':
+                cursor.fetchall()
+            else:
+                cursor.scroll(2)
         assert immediate.value.code == 1064 and immediate.value.is_server_error
-        with pytest.raises(type(immediate.value)) as retained:
-            cursor.nextset()
-        assert retained.value.code == 1064 and retained.value.is_server_error
-        cursor.scroll(1, mode='absolute')
-        assert connection.ping()
+        position = 0 if failure == 'cached' else 1
+        cursor.scroll(position, mode='absolute')
+        with pytest.raises(type(immediate.value)) as repeated:
+            cursor.scroll(SlowIndex() if failure == 'slow_index' else 1)
+        assert repeated.value.code == 1064 and repeated.value.is_server_error
+        cursor.scroll(position, mode='absolute')
+        for _ in range(2):
+            with pytest.raises(type(immediate.value)) as retained:
+                cursor.nextset()
+            assert retained.value.code == 1064 and retained.value.is_server_error
+            assert retained.value.message == immediate.value.message
+        assert not connection.closed and connection.ping()
+
+
+def test_finished_prepared_stream_closes_with_a_fresh_budget() -> None:
+    def script(peer: socket.socket) -> None:
+        assert _request(peer) == b'\x16SELECT ?'
+        _send(peer, [b'\x00' + _STATEMENT + b'\x01\x00\x01\x00\x00\x00\x00',
+                     column('param'), column('value')])
+        assert _request(peer).startswith(b'\x17' + _STATEMENT)
+        _send(peer, [b'\x01', column('value'), b'\xfe' + _ok()[1:]])
+        assert _request(peer) == b'\x19' + _STATEMENT
+        assert _request(peer) == b'\x0e'
+        _send(peer, [_ok()])
+        assert _request(peer) == b'\x01'
+
+    class SlowZero:
+        def __index__(self) -> int:
+            # Spend library time after EOF. Between-call idle is excluded.
+            sleep(0.45)
+            return 0
+
+    with _connection(script) as connection:
+        connection.operation_timeout = 0.3
+        cursor = connection.cursor(streaming=True, prepared=True)
+        cursor.execute('SELECT %s', (7,))
+        assert cursor.fetchone() is None
+        cursor.scroll(SlowZero())
+        cursor.close()
+        assert cursor.closed and connection.ping()
 
 
 @pytest.mark.parametrize('dictionary', [False, True])
