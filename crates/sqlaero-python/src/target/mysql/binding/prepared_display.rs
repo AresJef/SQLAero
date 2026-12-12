@@ -6,7 +6,7 @@ use crate::control::Checkpoint;
 use pyo3::prelude::*;
 use sqlaero_core::bind::{
     Context,
-    template::{SpliceBoundary, Template, TextCursor},
+    template::{SpliceBoundary, Template, TextCursor, TextStep},
     value::{CalendarComponents, TextSink, ValueError},
     writer,
 };
@@ -102,6 +102,10 @@ impl<'template, 'py> DisplaySink<'template, 'py> {
                 return Err(WireError::Malformed("prepared display text assembly failed").into());
             }
         }
+        self.mark_slot()
+    }
+
+    fn mark_slot(&mut self) -> Result<(), ValueError> {
         if let Some(splices) = &mut self.splices {
             splices.try_reserve(1).map_err(WireError::from)?;
             splices.push(SpliceBoundary {
@@ -111,6 +115,76 @@ impl<'template, 'py> DisplaySink<'template, 'py> {
         }
         Ok(())
     }
+    #[cold]
+    fn resume_value(&mut self, value: ScalarRef<'_>, context: &Context) -> Result<(), ValueError> {
+        use sqlaero_transcode::decimal::Digits;
+        // The native sink has already checked capacity. Snapshot only the
+        // current leaf. Even Native digits can reference an Arrow reader's
+        // stack coefficient. No original slice is read after the checkpoint.
+        let mut storage = Vec::new();
+        let snapshot = match value {
+            ScalarRef::Bytes(bytes) => {
+                storage
+                    .try_reserve_exact(bytes.len())
+                    .map_err(WireError::from)?;
+                storage.extend_from_slice(bytes);
+                ScalarRef::Bytes(&storage)
+            }
+            ScalarRef::Text(text) => {
+                storage
+                    .try_reserve_exact(text.len())
+                    .map_err(WireError::from)?;
+                storage.extend_from_slice(text.as_bytes());
+                ScalarRef::Text(
+                    std::str::from_utf8(&storage)
+                        .map_err(|_| WireError::Malformed("invalid display text"))?,
+                )
+            }
+            ScalarRef::Decimal {
+                negative,
+                digits,
+                exponent,
+            } => {
+                let header = digits
+                    .inspect(negative, exponent)
+                    .map_err(WireError::Malformed)?;
+                storage
+                    .try_reserve_exact(header.digits())
+                    .map_err(WireError::from)?;
+                storage.resize(header.digits(), 0);
+                digits
+                    .preview(header, &mut storage)
+                    .map_err(WireError::Malformed)?;
+                ScalarRef::Decimal {
+                    negative,
+                    digits: Digits::Values(&storage),
+                    exponent,
+                }
+            }
+            // Keep this exhaustive so a new borrowed variant requires review.
+            owned @ (ScalarRef::Null
+            | ScalarRef::Boolean(_)
+            | ScalarRef::Signed(_)
+            | ScalarRef::Unsigned(_)
+            | ScalarRef::Uuid(_)
+            | ScalarRef::Float(_)
+            | ScalarRef::Date(_)
+            | ScalarRef::Datetime { .. }
+            | ScalarRef::Time { .. }
+            | ScalarRef::Duration(_)
+            | ScalarRef::Ticks { .. }
+            | ScalarRef::UtcTicks { .. }
+            | ScalarRef::ClockTicks { .. }
+            | ScalarRef::DateDays(_)) => owned,
+        };
+        if let Err(error) = crate::control::check(self.py, self.budget) {
+            self.error = Some(error);
+            return Err(WireError::Malformed("prepared display text assembly failed").into());
+        }
+        self.before()?;
+        TextSink::new(&mut self.output).write(snapshot, context)
+    }
+
     pub(super) fn finish(self) -> PyResult<(Vec<u8>, Option<Vec<SpliceBoundary>>)> {
         let Self {
             native,
@@ -143,7 +217,17 @@ impl Consumer for DisplaySink<'_, '_> {
     type Error = ValueError;
     fn write(&mut self, value: ScalarRef<'_>, context: &Context) -> Result<(), ValueError> {
         self.native.write(value, context)?;
-        self.before()?;
+        // The first cursor step is pure Rust. Only Pending can reach Python.
+        // Never copy a borrowed leaf on the ordinary short-prefix path.
+        match self.cursor.advance(&mut self.output, usize::MAX)? {
+            TextStep::Slot(_) => self.mark_slot()?,
+            TextStep::Done => {
+                return Err(
+                    WireError::Malformed("prepared display position is unavailable").into(),
+                );
+            }
+            TextStep::Pending => return self.resume_value(value, context),
+        }
         TextSink::new(&mut self.output).write(value, context)
     }
     fn integer_start(
@@ -218,4 +302,124 @@ impl Consumer for DisplaySink<'_, '_> {
         self.native.bytes_end(context)?;
         TextSink::new(&mut self.output).bytes_end(context)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn pending_prefix_preserves_interrupt_and_releases_borrowed_owner_once() {
+    use crate::control::WORK_BYTES;
+    use sqlaero_core::charset::{codec::Codec, resolve};
+    use std::cell::Cell;
+
+    struct Owner<'a>(String, &'a Cell<usize>);
+    impl Drop for Owner<'_> {
+        fn drop(&mut self) {
+            self.1.set(self.1.get() + 1);
+        }
+    }
+    struct Interrupt(PyErr, Cell<usize>);
+    impl Checkpoint for Interrupt {
+        fn checkpoint(&self, py: Python<'_>) -> PyResult<()> {
+            self.1.set(self.1.get() + 1);
+            Err(self.0.clone_ref(py))
+        }
+    }
+    Python::initialize();
+    Python::attach(|py| {
+        let context = Context {
+            codec: Codec::new(resolve(None, None).unwrap().charset),
+            no_backslash_escapes: false,
+            ansi_quotes: false,
+            utc_confirmed: true,
+            limit: usize::MAX,
+        };
+        let sql = format!("SELECT %s, /*{}*/ %s", "x".repeat(WORK_BYTES * 2));
+        let template = Template::compile(sql.into_bytes(), context.codec, false, false).unwrap();
+        for binary in [false, true] {
+            let drops = Cell::new(0);
+            let budget = Interrupt(
+                pyo3::exceptions::PyKeyboardInterrupt::new_err("prefix"),
+                Cell::new(0),
+            );
+            let mut sink = DisplaySink::new(&template, 2, usize::MAX, py, &budget).unwrap();
+            sink.write(ScalarRef::Signed(7), &context).unwrap();
+            let first = sink.output.len();
+            {
+                let owner = Owner("é".into(), &drops);
+                let value = if binary {
+                    ScalarRef::Bytes(owner.0.as_bytes())
+                } else {
+                    ScalarRef::Text(&owner.0)
+                };
+                assert!(sink.write(value, &context).is_err());
+            }
+            assert_eq!(sink.output.len(), first + WORK_BYTES);
+            assert!(
+                sink.take_display_error()
+                    .unwrap()
+                    .value(py)
+                    .is(budget.0.value(py))
+            );
+            assert!(sink.take_display_error().is_none());
+            assert_eq!(budget.1.get(), 1);
+            drop(sink);
+            assert_eq!(drops.get(), 1);
+        }
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn pending_display_preserves_decimal_text_and_native_capacity_priority() {
+    use crate::control::{Control, WORK_BYTES};
+    use sqlaero_core::charset::{codec::Codec, resolve};
+    use sqlaero_transcode::decimal::{Coefficient, Digits};
+    struct Unexpected;
+    impl Checkpoint for Unexpected {
+        fn checkpoint(&self, _py: Python<'_>) -> PyResult<()> {
+            panic!("native failure must precede SQL copy")
+        }
+    }
+    Python::initialize();
+    Python::attach(|py| {
+        let context = Context {
+            codec: Codec::new(resolve(None, None).unwrap().charset),
+            no_backslash_escapes: false,
+            ansi_quotes: false,
+            utc_confirmed: true,
+            limit: usize::MAX,
+        };
+        let prefix = " ".repeat(WORK_BYTES + 1);
+        let template = Template::compile(
+            format!("{prefix}%s").into_bytes(),
+            context.codec,
+            false,
+            false,
+        )
+        .unwrap();
+        let budget = Control::unlimited();
+        let coefficient = Coefficient::from_i128(1230);
+        for digits in [
+            Digits::Values(&[0, 1, 2, 3, 0]),
+            Digits::Ascii(b"012", b"30"),
+            Digits::Native(&coefficient),
+        ] {
+            let mut sink = DisplaySink::new(&template, 1, usize::MAX, py, &budget).unwrap();
+            sink.write(
+                ScalarRef::Decimal {
+                    negative: true,
+                    digits,
+                    exponent: -2,
+                },
+                &context,
+            )
+            .unwrap();
+            let (bytes, _) = sink.finish().unwrap();
+            assert_eq!(&bytes[prefix.len() + 1..], b"-12.30");
+        }
+        let mut sink = DisplaySink::new(&template, 1, 32, py, &Unexpected).unwrap();
+        assert!(sink.write(ScalarRef::Bytes(&[1; 64]), &context).is_err());
+        assert_eq!(sink.output, [3]);
+        assert!(sink.take_display_error().is_none());
+    });
 }

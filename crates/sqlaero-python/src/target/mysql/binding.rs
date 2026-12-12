@@ -24,6 +24,38 @@ mod prepared_native_tests;
 #[cfg(test)]
 mod width_tests;
 
+pub(super) fn bounded_word<'a>(
+    text: &'a Bound<'_, PyString>,
+    max_chars: usize,
+    budget: Option<&dyn crate::control::Checkpoint>,
+) -> PyResult<Option<&'a str>> {
+    // Keep FFI at the input boundary. For subclasses invoke the immutable
+    // base descriptor directly so neither __len__ nor __str__ can intervene.
+    let length = if text.is_exact_instance_of::<PyString>() {
+        text.len()?
+    } else {
+        text.py()
+            .get_type::<PyString>()
+            .call_method1("__len__", (text,))?
+            .extract::<usize>()?
+    };
+    if length <= max_chars {
+        return text.to_str().map(Some);
+    }
+    // Preserve encoding errors before rejecting the option, even in a late window.
+    let local = crate::control::Control::unlimited();
+    crate::input::unicode::read_text(
+        text,
+        &mut (),
+        budget.unwrap_or(&local),
+        "utf-8",
+        |_, _| Ok(()),
+        |_, _| Ok(()),
+        |error: PyErr| error,
+    )?;
+    Ok(None)
+}
+
 fn prepared_count(py: Python<'_>, count: usize) -> PyResult<u16> {
     u16::try_from(count).map_err(|_| {
         errors::client(
@@ -98,9 +130,9 @@ pub(crate) fn display<'py>(
 }
 
 fn display_error(py: Python<'_>, charset: &str) -> PyErr {
-    errors::builtin_message::<pyo3::exceptions::PyValueError>(
+    errors::builtin_format::<pyo3::exceptions::PyValueError>(
         py,
-        format!(
+        format_args!(
             "auxiliary SQL text for charset {charset} cannot be represented losslessly as str: decoding and re-encoding changes bytes; no SQL was executed"
         ),
     )

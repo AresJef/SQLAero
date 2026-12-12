@@ -163,7 +163,7 @@ impl JsonSearch {
                         "JSON_SEARCH escape_char must be str or None",
                     )
                 })?;
-                if value.to_str()?.chars().nth(1).is_some() {
+                if super::super::binding::bounded_word(value, 1, None)?.is_none() {
                     return Err(errors::builtin_message::<PyValueError>(
                         py,
                         "JSON_SEARCH escape_char must contain at most one character",
@@ -206,7 +206,7 @@ fn append_policy<'py>(
         )
     };
     if let Ok(key) = policy.cast_exact::<PyString>() {
-        let key = key.to_str()?;
+        let key = super::super::binding::bounded_word(key, 5, None)?.ok_or_else(invalid)?;
         if key.eq_ignore_ascii_case("null") {
             parts.push(Part::Syntax(" NULL"));
         } else if key.eq_ignore_ascii_case("error") {
@@ -222,7 +222,10 @@ fn append_policy<'py>(
         let key = pair.get_item(0)?;
         let value = pair.get_item(1)?;
         let key = key.cast_exact::<PyString>().map_err(|_| invalid())?;
-        if !key.to_str()?.eq_ignore_ascii_case("default") || !is_literal::<false>(&value, false) {
+        if !super::super::binding::bounded_word(key, 7, None)?
+            .is_some_and(|word| word.eq_ignore_ascii_case("default"))
+            || !is_literal::<false>(&value, false)
+        {
             return Err(invalid());
         }
         if value.is_none() {

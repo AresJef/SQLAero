@@ -274,12 +274,15 @@ pub(super) fn keyword(
             format_args!("{name} {parameter} must be str"),
         )
     })?;
-    Keyword::select(text.to_str()?, allowed).ok_or_else(|| {
-        errors::builtin_format::<PyValueError>(
-            value.py(),
-            format_args!("{name} does not support the supplied {parameter}"),
-        )
-    })
+    let max_chars = allowed.iter().map(|word| word.len()).max().unwrap_or(0);
+    super::binding::bounded_word(text, max_chars, None)?
+        .and_then(|word| Keyword::select(word, allowed))
+        .ok_or_else(|| {
+            errors::builtin_format::<PyValueError>(
+                value.py(),
+                format_args!("{name} does not support the supplied {parameter}"),
+            )
+        })
 }
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {

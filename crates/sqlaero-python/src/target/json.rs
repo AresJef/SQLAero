@@ -38,7 +38,7 @@ fn output_failure<S: Utf8Sink>(py: Python<'_>, error: impl Into<OutputError<S::E
 struct Serialize<'a, S: Utf8Sink> {
     types: &'a ScalarTypes,
     options: Options,
-    budget: Option<&'a dyn Checkpoint>,
+    budget: &'a dyn Checkpoint,
     writer: Output<'a, S>,
     active: Vec<usize>,
     records: RecordCache<'a>,
@@ -74,7 +74,7 @@ impl<S: Utf8Sink> Serialize<'_, S> {
                     source,
                     &mut self.writer,
                     &self.options,
-                    self.budget,
+                    Some(self.budget),
                     "utf-8",
                     |error, _, _| output_failure::<S>(py, error),
                 ),
@@ -84,11 +84,11 @@ impl<S: Utf8Sink> Serialize<'_, S> {
                         overflow,
                         &mut self.writer,
                         &self.options,
-                        self.budget,
+                        Some(self.budget),
                         |error| output_failure::<S>(py, error),
                     )?;
                     if streamed {
-                        crate::control::checkpoint(py, self.budget)?;
+                        crate::control::check(py, self.budget)?;
                     }
                     Ok(())
                 }
@@ -107,27 +107,37 @@ impl<S: Utf8Sink> Serialize<'_, S> {
         }
         // Reject active source identity before any provider preparation or
         // required protocol.
-        if input::transparent::contains(py, &self.active, value.as_ptr() as usize, self.budget)? {
+        if input::transparent::contains(
+            py,
+            &self.active,
+            value.as_ptr() as usize,
+            Some(self.budget),
+        )? {
             return Err(cycle_error(py));
         }
         if self.typed(value, path)? {
             return Ok(());
         }
-        if let Some(source) = input::scalar_source::read(self.types, value, true, self.budget)? {
+        if let Some(source) =
+            input::scalar_source::read(self.types, value, true, Some(self.budget))?
+        {
             use input::scalar_source::Source;
             let native = match source {
                 Source::Native(value) => value,
                 Source::Decimal(value) => {
-                    return self.types.decimal().read(value, self.budget, |source| {
-                        input::decimal::consume(
-                            py,
-                            source,
-                            &mut self.writer,
-                            &self.options,
-                            self.budget,
-                            |error| output_failure::<S>(py, error),
-                        )
-                    });
+                    return self
+                        .types
+                        .decimal()
+                        .read(value, Some(self.budget), |source| {
+                            input::decimal::consume(
+                                py,
+                                source,
+                                &mut self.writer,
+                                &self.options,
+                                Some(self.budget),
+                                |error| output_failure::<S>(py, error),
+                            )
+                        });
                 }
                 Source::StructTime(value) => return self.struct_time(value, path),
             };
@@ -136,8 +146,8 @@ impl<S: Utf8Sink> Serialize<'_, S> {
                 .write(native, &self.options)
                 .map_err(|error| output_failure::<S>(py, error));
         }
-        if let Some(source) = self.types.transparent(value, self.budget)? {
-            if source.intersects(&self.active, self.budget)? {
+        if let Some(source) = self.types.transparent(value, Some(self.budget))? {
+            if source.intersects(&self.active, Some(self.budget))? {
                 return Err(errors::builtin_message::<PyValueError>(
                     py,
                     "transparent JSON source contains a true cycle",
@@ -148,7 +158,7 @@ impl<S: Utf8Sink> Serialize<'_, S> {
                 .try_reserve(source.len())
                 .map_err(|_| errors::memory_error(py))?;
             if let Err(error) =
-                source.for_each_identity(self.budget, |identity| self.active.push(identity))
+                source.for_each_identity(Some(self.budget), |identity| self.active.push(identity))
             {
                 self.active.truncate(previous);
                 return Err(error);
@@ -168,7 +178,7 @@ impl<S: Utf8Sink> Serialize<'_, S> {
         let py = value.py();
         let identity = value.as_ptr() as usize;
         if kind != Kind::Range
-            && input::transparent::contains(py, &self.active, identity, self.budget)?
+            && input::transparent::contains(py, &self.active, identity, Some(self.budget))?
         {
             return Err(cycle_error(py));
         }
@@ -177,7 +187,7 @@ impl<S: Utf8Sink> Serialize<'_, S> {
             .map_err(|_| errors::memory_error(py))?;
         self.active.push(identity);
         let record = if kind == Kind::Tuple {
-            input::record::names(value, self.budget, &mut self.records)?
+            input::record::names(value, Some(self.budget), &mut self.records)?
         } else {
             None
         };
@@ -191,7 +201,7 @@ impl<S: Utf8Sink> Serialize<'_, S> {
         let (dict_items, sequence) = if kind == Kind::Dict {
             let items = input::dict::visit_entries(
                 value,
-                self.budget,
+                Some(self.budget),
                 keys::Names::new,
                 |names, index, entry| {
                     let result = entry.and_then(
@@ -204,7 +214,7 @@ impl<S: Utf8Sink> Serialize<'_, S> {
                                 key,
                                 exact_str_key,
                                 self.types,
-                                self.budget,
+                                Some(self.budget),
                             )?;
                             self.object_entry(names, index, name, current, path)
                         },
@@ -221,7 +231,7 @@ impl<S: Utf8Sink> Serialize<'_, S> {
                 match RangeSource::prepare(
                     value,
                     &self.active[..self.active.len() - 1],
-                    self.budget,
+                    Some(self.budget),
                     cycle_error,
                 )? {
                     RangeSource::Native(integers) => {
@@ -235,7 +245,9 @@ impl<S: Utf8Sink> Serialize<'_, S> {
                     RangeSource::Iterated(items) => Sequence::Iterator(items),
                 }
             } else {
-                self.types.sequences.prepare(value, kind, self.budget)?
+                self.types
+                    .sequences
+                    .prepare(value, kind, Some(self.budget))?
             };
             let length = sequence.len();
             let mut object_keys = record.as_ref().map(|_| keys::Names::new(length));
@@ -246,7 +258,7 @@ impl<S: Utf8Sink> Serialize<'_, S> {
                 let start = input::sequence::visit_compact_list_prefix(
                     list,
                     length,
-                    self.budget,
+                    Some(self.budget),
                     |value| {
                         self.writer
                             .signed(value)
@@ -273,16 +285,16 @@ impl<S: Utf8Sink> Serialize<'_, S> {
                 });
                 let result = (|| {
                     if index.is_multiple_of(256) {
-                        crate::control::checkpoint(py, self.budget)?;
+                        crate::control::check(py, self.budget)?;
                     }
-                    let current = sequence.item(index, self.budget)?;
+                    let current = sequence.item(index, Some(self.budget))?;
                     if let (Some(record), Some(names)) = (&record, &mut object_keys) {
                         let key = record.get(index)?;
                         let name = keys::EmittedKey::read(
                             &key,
                             key.cast_exact::<PyString>().ok(),
                             self.types,
-                            self.budget,
+                            Some(self.budget),
                         )?;
                         self.object_entry(names, index, name, &current, path)
                     } else {
@@ -325,10 +337,12 @@ impl<S: Utf8Sink> Serialize<'_, S> {
     ) -> PyResult<()> {
         let py = source_value.py();
         let name = key.as_str()?;
-        let Some(key_slot) = names.slot(py, name, self.budget)? else {
+        let Some(key_slot) = names.slot(py, name, Some(self.budget))? else {
             return self.object_value(index, name, source_value, path);
         };
-        if key_slot.contains(|previous| keys::same(py, previous.as_str()?, name, self.budget))? {
+        if key_slot
+            .contains(|previous| keys::same(py, previous.as_str()?, name, Some(self.budget)))?
+        {
             return Err(errors::builtin_format::<PyValueError>(
                 py,
                 format_args!("JSON object keys collide after normalization at entry {index}"),
@@ -347,7 +361,7 @@ impl<S: Utf8Sink> Serialize<'_, S> {
     ) -> PyResult<()> {
         let py = source_value.py();
         if name.len() <= crate::control::WORK_BYTES {
-            crate::control::bytes(py, self.budget, name.len())?;
+            crate::control::bytes(py, Some(self.budget), name.len())?;
             self.writer
                 .key(name)
                 .map_err(|error| output_failure::<S>(py, error))?;
@@ -365,7 +379,7 @@ impl<S: Utf8Sink> Serialize<'_, S> {
         self.writer
             .key_start(name.len())
             .map_err(|error| output_failure::<S>(py, error))?;
-        input::unicode::native_fragments(py, name, self.budget, |_, text| {
+        input::unicode::native_fragments(py, name, Some(self.budget), |_, text| {
             self.writer
                 .text_fragment(text, &self.options)
                 .map_err(|error| output_failure::<S>(py, error))
@@ -382,7 +396,7 @@ impl<S: Utf8Sink> Serialize<'_, S> {
     ) -> PyResult<()> {
         let py = source.py();
         let identity = source.as_ptr() as usize;
-        if input::transparent::contains(py, &self.active, identity, self.budget)? {
+        if input::transparent::contains(py, &self.active, identity, Some(self.budget))? {
             return Err(cycle_error(py));
         }
         self.active
@@ -438,7 +452,6 @@ fn serialize_checked<'a, S: Utf8Sink>(
     writer: Output<'a, S>,
 ) -> PyResult<String> {
     let py = value.py();
-    let budget = Some(budget);
     let mut state = Serialize {
         types,
         options,
@@ -451,7 +464,7 @@ fn serialize_checked<'a, S: Utf8Sink>(
     };
     let root = Path::root("data");
     state.value_at(value, &root)?;
-    if let Err(error) = crate::control::checkpoint(py, budget) {
+    if let Err(error) = crate::control::checkpoint(py, Some(budget)) {
         state.locate(py, &error, &root);
         return Err(error);
     }

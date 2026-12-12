@@ -195,7 +195,7 @@ impl<S: Utf8Sink> ProviderSink for Cell<'_, '_, '_, S> {
         let previous = self.state.nodes;
         self.state.nodes = previous.saturating_add(work);
         if previous == 0 || self.state.nodes >= 256 {
-            crate::control::checkpoint(py, self.state.budget)?;
+            crate::control::check(py, self.state.budget)?;
             if self.state.nodes >= 256 {
                 self.state.nodes = 0;
             }
@@ -341,9 +341,7 @@ impl<S: Utf8Sink> ProviderSink for Cell<'_, '_, '_, S> {
 impl<S: Utf8Sink> Serialize<'_, S> {
     pub(super) fn typed(&mut self, value: &Bound<'_, PyAny>, path: &Path<'_>) -> PyResult<bool> {
         let py = value.py();
-        let budget = self.budget.ok_or_else(|| {
-            errors::internal_state(py, "JSON provider traversal has no original work control")
-        })?;
+        let budget = self.budget;
         let Some(mut source) = input::source::prepare(value, self.types, budget)? else {
             return Ok(false);
         };
@@ -489,10 +487,10 @@ impl<S: Utf8Sink> Serialize<'_, S> {
             let name = source.field_name(column)?.ok_or_else(|| {
                 errors::builtin_message::<PyValueError>(py, "native field name is missing")
             })?;
-            let key = super::keys::read(&name, self.types, self.budget)?;
-            if let Some(slot) = seen.slot(py, &key, self.budget)? {
+            let key = super::keys::read(&name, self.types, Some(self.budget))?;
+            if let Some(slot) = seen.slot(py, &key, Some(self.budget))? {
                 if slot.contains(|index| {
-                    super::keys::same(py, names[*index].name(), &key, self.budget)
+                    super::keys::same(py, names[*index].name(), &key, Some(self.budget))
                 })? {
                     return Err(errors::builtin_format::<PyValueError>(
                         py,
@@ -543,7 +541,7 @@ impl<S: Utf8Sink> Serialize<'_, S> {
                 SourceKey::Direct(key) => {
                     // Keep the existing short-name work accounting. Longer
                     // names continue to yield control between fragments.
-                    crate::control::bytes(py, self.budget, name.len())?;
+                    crate::control::bytes(py, Some(self.budget), name.len())?;
                     self.writer
                         .direct_key(key)
                         .map_err(|error| output_failure::<S>(py, error))?;

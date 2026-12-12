@@ -17,7 +17,7 @@ pub use position::HintPositionCursor;
 pub use splice::SpliceBoundary;
 pub use text::{PrepareWriter, TextCursor, TextStep};
 
-use super::batch::{Layout, MergeCursor, Tokens};
+use super::batch::{MergeCursor, Tokens};
 use utc_hints::UtcOverride;
 
 pub(super) const WORK_BYTES: usize = 256 * 1024;
@@ -172,16 +172,6 @@ impl Template {
     pub fn merge_cursor(&mut self) -> MergeCursor<'_> {
         self.local_infile = false;
         MergeCursor::new(self.merge_tokens.take(), &self.source)
-    }
-
-    /// Drive recognition to completion for synchronous callers.
-    pub fn prepare_merge(&mut self) -> Option<Layout> {
-        let mut cursor = self.merge_cursor();
-        loop {
-            if let Some(layout) = cursor.step(WORK_BYTES) {
-                return layout;
-            }
-        }
     }
 
     /// Encoded source length used by range-based request assembly.

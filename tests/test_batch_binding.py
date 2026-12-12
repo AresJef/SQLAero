@@ -136,3 +136,14 @@ def test_native_mysql_executes_merged_rows_and_reports_actual_counts(label: str)
     assert result.returncode == 0, result.stderr.decode(errors="replace")
     expected = ["3", "4", "4", "1\t41", "2\t42", "3\t" + "中文'\\".encode().hex().upper()]
     assert result.stdout.decode().splitlines() == expected
+
+
+def test_root_and_child_strategies_survive_packet_rollover() -> None:
+    np = pytest.importorskip("numpy")
+    sql = "INSERT t VALUES (%s)"
+    expected = [b"\x03INSERT t VALUES (1)", b"\x03INSERT t VALUES (2)"]
+    assert _sqlaero._bind_sql(sql, 1) == expected[:1]
+    for rows in ([1, 2], [(1,), (2,)], np.array([[1], [2]])):
+        assert _sqlaero._bind_sql(sql, rows, many=True, limit=len(expected[0])) == expected
+    for empty in (list[int](), (), np.empty((0, 2))):
+        assert _sqlaero._bind_sql("SELECT 1", empty, many=True) == [b"\x03SELECT 1"]

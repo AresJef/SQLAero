@@ -752,6 +752,14 @@ mod tests {
     use super::*;
     use crate::bind::template::Compiler;
     use crate::charset::{codec::Codec, resolve};
+    fn recognize(template: &mut Template) -> Option<Layout> {
+        let mut cursor = template.merge_cursor();
+        loop {
+            if let Some(layout) = cursor.step(WORK_BYTES) {
+                return layout;
+            }
+        }
+    }
     fn prepared(sql: &str) -> Template {
         let codec = Codec::new(resolve(None, None).unwrap().charset);
         let mut job = Compiler::for_batch(sql.as_bytes().to_vec(), codec, false, false);
@@ -773,7 +781,7 @@ mod tests {
             "INSERT INTO t VALUES (# protected %s\n%s)",
         ] {
             let mut template = prepared(sql);
-            assert!(template.prepare_merge().is_some(), "{sql}");
+            assert!(recognize(&mut template).is_some(), "{sql}");
         }
         for sql in [
             "UPDATE t SET a=%s",
@@ -786,14 +794,14 @@ mod tests {
             "INSERT INTO t VALUES (%s) AS new()",
             "INSERT INTO t VALUES (%s) 'unfinished",
         ] {
-            assert!(prepared(sql).prepare_merge().is_none(), "{sql}");
+            assert!(recognize(&mut prepared(sql)).is_none(), "{sql}");
         }
     }
 
     #[test]
     fn complete_request_boundaries_include_command_suffix_and_delimiters() {
         let mut template = prepared("INSERT t VALUES (%s) ON DUPLICATE KEY UPDATE a=10%%3;");
-        let layout = template.prepare_merge().unwrap();
+        let layout = recognize(&mut template).unwrap();
         let expected = b"\x03INSERT t VALUES (7),(8) ON DUPLICATE KEY UPDATE a=10%3;";
         let mut blocks = Blocks::new(&template, &layout, expected.len(), expected.len()).unwrap();
         assert!(blocks.push(b"(7)").unwrap());
@@ -814,7 +822,7 @@ mod tests {
     #[test]
     fn short_fixed_fragments_and_requests_finish_in_one_step() {
         let mut template = prepared("INSERT t VALUES (%s) ON DUPLICATE KEY UPDATE a=10%%3;");
-        let layout = template.prepare_merge().unwrap();
+        let layout = recognize(&mut template).unwrap();
         let expected = b"\x03INSERT t VALUES (7) ON DUPLICATE KEY UPDATE a=10%3;";
         let mut writer =
             Blocks::prepare(&template, &layout, expected.len(), expected.len()).unwrap();
@@ -845,7 +853,7 @@ mod tests {
         let prefix = format!("INSERT /* {} */ t VALUES ", "x".repeat(2 * WORK_BYTES));
         let row = format!("('{}')", "y".repeat(2 * WORK_BYTES));
         let mut template = prepared(&format!("{prefix}(%s)"));
-        let layout = template.prepare_merge().unwrap();
+        let layout = recognize(&mut template).unwrap();
         let limit = prefix.len() + row.len() + 5;
         let mut blocks = Blocks::new(&template, &layout, limit, limit).unwrap();
 
@@ -925,7 +933,7 @@ mod tests {
             ),
         ] {
             let mut template = prepared(&format!("INSERT t VALUES (%s){raw_suffix}"));
-            let layout = template.prepare_merge().unwrap();
+            let layout = recognize(&mut template).unwrap();
             let merged = format!("\x03INSERT t VALUES (7),(8){normalized_suffix}");
             let single = format!("\x03INSERT t VALUES (9){normalized_suffix}");
             let mut blocks = Blocks::new(&template, &layout, merged.len(), merged.len()).unwrap();
@@ -958,7 +966,7 @@ mod tests {
         let fragment = format!("('{}')", "y".repeat(WORK_BYTES + 20));
         let suffix = " ON DUPLICATE KEY UPDATE a=1;";
         let mut template = prepared(&format!("{prefix}(%s){suffix}"));
-        let layout = template.prepare_merge().unwrap();
+        let layout = recognize(&mut template).unwrap();
         let expected = format!("\x03{prefix}{fragment}{suffix}");
         let blocks = Blocks::new(&template, &layout, expected.len(), expected.len()).unwrap();
         assert_bounded_request(
@@ -970,7 +978,7 @@ mod tests {
     #[test]
     fn request_preflight_keeps_limit_diagnostics_and_unsent_rows() {
         let mut template = prepared("INSERT t VALUES (%s) ON DUPLICATE KEY UPDATE a=10%%3;");
-        let layout = template.prepare_merge().unwrap();
+        let layout = recognize(&mut template).unwrap();
         let expected = b"\x03INSERT t VALUES (7) ON DUPLICATE KEY UPDATE a=10%3;";
         let mut blocks = Blocks::new(&template, &layout, expected.len(), expected.len()).unwrap();
         assert!(blocks.push(b"(7)").unwrap());
@@ -1005,9 +1013,9 @@ mod tests {
         let stmt = format!("{prefix}(%s){suffix}");
         let sql = format!("{stmt}; /* protected ; ? */");
         let mut template = prepared(&sql);
-        let layout = template.prepare_merge().unwrap();
+        let layout = recognize(&mut template).unwrap();
         assert_eq!(layout.row, prefix.len()..prefix.len() + 4);
-        assert!(template.prepare_merge().is_none());
+        assert!(recognize(&mut template).is_none());
 
         let limit = sql.len() + 10;
         let mut writer = Blocks::prepare(&template, &layout, limit, limit).unwrap();
@@ -1037,14 +1045,15 @@ mod tests {
 
         for tail in [",b=%s", ",b=?", "; SELECT 1", ";;"] {
             assert!(
-                prepared(&format!("{stmt}{tail}")).prepare_merge().is_none(),
+                recognize(&mut prepared(&format!("{stmt}{tail}"))).is_none(),
                 "{tail}"
             );
         }
         assert!(
-            prepared("INSERT t VALUES (%s) ON DUPLICATE KEY UPDATE /* no tokens */;")
-                .prepare_merge()
-                .is_none()
+            recognize(&mut prepared(
+                "INSERT t VALUES (%s) ON DUPLICATE KEY UPDATE /* no tokens */;"
+            ))
+            .is_none()
         );
     }
 
@@ -1129,7 +1138,7 @@ mod tests {
                 let mut batch = prepared(&sql);
                 assert!(batch.merge_tokens.is_none());
                 assert_eq!(batch.is_single_local_infile(), single);
-                assert_eq!(batch.prepare_merge(), None);
+                assert_eq!(recognize(&mut batch), None);
                 assert!(!batch.is_single_local_infile());
                 let codec = Codec::new(resolve(None, None).unwrap().charset);
                 let mut compiler = Compiler::for_local_query(
@@ -1157,7 +1166,7 @@ mod tests {
                 whole_row: false,
             }
         });
-        assert_eq!(prepared(sql).prepare_merge(), expected);
+        assert_eq!(recognize(&mut prepared(sql)), expected);
         let mut template = prepared(sql);
         let mut cursor = template.merge_cursor();
         assert_eq!(cursor.step(0), None);
@@ -1183,7 +1192,7 @@ mod tests {
         }
         assert!(yields >= minimum / 17);
         assert_eq!(cursor.step(1), Some(None));
-        assert_eq!(template.prepare_merge(), None);
+        assert_eq!(recognize(&mut template), None);
     }
 
     #[test]
@@ -1229,6 +1238,6 @@ mod tests {
         );
         let mut template = prepared("INSERT t VALUES %s");
         assert_eq!(template.merge_cursor().step(1), None);
-        assert_eq!(template.prepare_merge(), None);
+        assert_eq!(recognize(&mut template), None);
     }
 }

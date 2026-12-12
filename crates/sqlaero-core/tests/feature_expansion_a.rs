@@ -1,6 +1,9 @@
 //! Independent A-lane encoding and SQL-planning contracts.
 
-use sqlaero_core::bind::template::Compiler;
+use sqlaero_core::bind::{
+    batch::Layout,
+    template::{Compiler, Template},
+};
 use sqlaero_core::charset::{
     codec::{Codec, CodecError},
     resolve,
@@ -77,7 +80,16 @@ fn utf8mb3_rejects_supplementary_characters_at_the_original_utf8_offset() {
     assert_eq!(output, "中😀".as_bytes());
 }
 
-fn batch_template(sql: &str, ansi: bool) -> sqlaero_core::bind::template::Template {
+fn recognize(template: &mut Template) -> Option<Layout> {
+    let mut cursor = template.merge_cursor();
+    loop {
+        if let Some(layout) = cursor.step(64 * 1024) {
+            return layout;
+        }
+    }
+}
+
+fn batch_template(sql: &str, ansi: bool) -> Template {
     let codec = Codec::new(resolve(None, None).unwrap().charset);
     let mut compiler = Compiler::for_batch(sql.as_bytes().to_vec(), codec, false, ansi);
     loop {
@@ -121,9 +133,7 @@ fn approved_values_layouts_keep_complete_original_groups_and_fixed_suffixes() {
         ),
     ] {
         let mut template = batch_template(sql, false);
-        let layout = template
-            .prepare_merge()
-            .unwrap_or_else(|| panic!("approved: {sql}"));
+        let layout = recognize(&mut template).unwrap_or_else(|| panic!("approved: {sql}"));
         assert_eq!(&sql[layout.row], repeated, "{sql}");
     }
 }
@@ -154,19 +164,17 @@ fn values_merge_rejects_unapproved_expressions_and_invalid_tail_combinations() {
         "INSERT t PARTITION (%s) VALUES (%s)",
     ] {
         assert!(
-            batch_template(sql, false).prepare_merge().is_none(),
+            recognize(&mut batch_template(sql, false)).is_none(),
             "{sql}"
         );
     }
+    assert!(recognize(&mut batch_template("INSERT t VALUES (\"text\",%s)", false)).is_some());
     assert!(
-        batch_template("INSERT t VALUES (\"text\",%s)", false)
-            .prepare_merge()
-            .is_some()
-    );
-    assert!(
-        batch_template("INSERT t VALUES (\"identifier\",%s)", true)
-            .prepare_merge()
-            .is_none()
+        recognize(&mut batch_template(
+            "INSERT t VALUES (\"identifier\",%s)",
+            true
+        ))
+        .is_none()
     );
 }
 
@@ -177,7 +185,7 @@ fn complete_multigroup_input_is_indivisible_at_the_hard_limit() {
         "INSERT t VALUES (%s),(%s) AS new ON DUPLICATE KEY UPDATE a=new.a+1",
         false,
     );
-    let layout = template.prepare_merge().unwrap();
+    let layout = recognize(&mut template).unwrap();
     let one = b"\x03INSERT t VALUES (1),(2) AS new ON DUPLICATE KEY UPDATE a=new.a+1";
     let mut blocks = Blocks::new(&template, &layout, one.len(), one.len()).unwrap();
     assert!(blocks.push(b"(1),(2)").unwrap());
