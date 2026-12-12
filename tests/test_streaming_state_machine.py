@@ -491,6 +491,10 @@ def publication_connection(
     command: str, *, interrupt: bool = False, limit: int = 32 * 1024,
 ) -> Generator[tuple[Connection, socket.socket]]:
     """Send the final response from a separate interpreter only after the holder owns the GIL."""
+    # CALL waits for the hidden OUT carrier before HOLD. Keep the combined
+    # handoff and hold beyond its two-second publication deadline.
+    hold_seconds = 1.5 if command == 'call' else 0.75
+    wait_timeout = 10 if command == 'call' else 5
     setup = """
 import sys
 sys.path.insert(0, sys.argv[1])
@@ -515,7 +519,7 @@ publication_server(int(sys.argv[2]), sys.argv[3], sys.argv[4])
                         assert _read(control, 4) == b'HOLD'
                         # A socket acknowledgement could release the GIL. This byte store
                         # and the subsequent loop retain it across native receipt.
-                        stop = perf_counter() + 0.75
+                        stop = perf_counter() + hold_seconds
                         holding[0] = 1
                         while perf_counter() < stop:
                             pass
@@ -530,8 +534,8 @@ publication_server(int(sys.argv[2]), sys.argv[3], sys.argv[4])
                     ) as connection:
                         future = executor.submit(hold)
                         yield connection, control
-                        future.result(timeout=5)
-                assert server.wait(timeout=5) == 0
+                        future.result(timeout=wait_timeout)
+                assert server.wait(timeout=wait_timeout) == 0
             finally:
                 if server.poll() is None:
                     server.kill()
@@ -595,7 +599,7 @@ def _publication_peer(
                      b'\xfe' + _ok(out_status)[1:]])
         # Let the binding consume the hidden OUT carrier and start its
         # separate read of the public CALL terminator before holding the GIL.
-        sleep(0.35)
+        sleep(0.75)
         _send_while_held(peer, control, holding, _ok(), first=5)
 
     if command == 'call':
@@ -635,7 +639,7 @@ def test_stream_publication_preserves_confirmed_prefix(
     try:
         sys.setswitchinterval(5.0)
         with publication_connection(command, interrupt=interrupt) as (connection, _):
-            connection.operation_timeout = 0.7 if command == 'call' else 0.55
+            connection.operation_timeout = 2.0 if command == 'call' else 0.55
             cursor = connection.cursor(dict if dictionary else tuple, streaming=True, prepared=command == 'call')
             with pytest.raises(RuntimeError if interrupt else OperationalTimeoutError) as first:
                 if command == 'batch':
