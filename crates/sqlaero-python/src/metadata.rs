@@ -1,12 +1,12 @@
 //! Immutable result metadata with native unique keys and lazy Python values.
 
-use crate::py_util::{bool_obj, int_u64, int_usize};
+use crate::py_util::{bool_obj, int_u64, int_usize, once_try_init};
 use crate::{errors, output};
 use pyo3::exceptions::{
     PyIndexError, PyKeyError, PyOverflowError, PyTypeError, PyUnicodeEncodeError,
 };
 use pyo3::prelude::*;
-use pyo3::types::{PyInt, PySlice, PyString, PyTuple};
+use pyo3::types::{PyBool, PyInt, PySlice, PyString, PyTuple};
 use sqlaero_core::charset::{self, output::OutputCodec};
 use sqlaero_core::error::ClientErrorCode;
 use sqlaero_core::memory::{Buffer, Reservation, Scope};
@@ -15,20 +15,27 @@ use sqlaero_core::result::{
     text::{Columns as NativeColumns, Label},
 };
 use std::mem::size_of;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, OnceLock};
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
 enum Attr {
-    Index,
+    // Only these per-column attributes retain Python objects.
     Key,
     Name,
     OriginalName,
     Table,
     OriginalTable,
     Database,
-    TypeCode,
     TypeName,
+    CollationName,
+    CharsetName,
+    Catalog,
+    Names,
+    Keys,
+    Description,
+    Index,
+    TypeCode,
     ColumnLength,
     Precision,
     Scale,
@@ -36,8 +43,6 @@ enum Attr {
     Zerofill,
     FractionalSeconds,
     CollationId,
-    CollationName,
-    CharsetName,
     BinaryString,
     Enum,
     Set,
@@ -48,24 +53,14 @@ enum Attr {
     NonUniqueKey,
     Flags,
     Decimals,
-    Catalog,
-    Names,
-    Keys,
-    Description,
 }
-struct ValueCache {
-    column: usize,
-    attr: Attr,
-    value: Py<PyAny>,
-}
+
+type ColumnValues = [OnceLock<Py<PyAny>>; Attr::Catalog as usize + 1];
+type ColumnLabels = [OnceLock<Arc<NativeText>>; Label::OriginalName as usize + 1];
+
 struct NativeText {
     bytes: Buffer<u8>,
     _owner: Option<Reservation>,
-}
-struct LabelCache {
-    column: usize,
-    label: usize,
-    value: Arc<NativeText>,
 }
 struct OwnedNames {
     name: Option<Arc<NativeText>>,
@@ -80,8 +75,11 @@ pub(crate) struct Snapshot {
     codec: OutputCodec,
     strict: bool,
     scope: Option<Arc<Scope>>,
-    labels: Mutex<Buffer<LabelCache>>,
-    values: Mutex<Buffer<ValueCache>>,
+    labels: OnceLock<Buffer<ColumnLabels>>,
+    values: OnceLock<Buffer<ColumnValues>>,
+    names: OnceLock<Py<PyAny>>,
+    key_tuple: OnceLock<Py<PyAny>>,
+    description: OnceLock<Py<PyAny>>,
     keys: OnceLock<Keys>,
     _owner: Option<Reservation>,
 }
@@ -90,18 +88,6 @@ fn storage<T>(scope: Option<&Arc<Scope>>) -> Buffer<T> {
 }
 fn internal(py: Python<'_>, message: &'static str) -> PyErr {
     errors::client(py, ClientErrorCode::InternalState, message)
-}
-fn lock<'a, T>(py: Python<'_>, value: &'a Mutex<T>) -> PyResult<MutexGuard<'a, T>> {
-    match value.lock() {
-        Ok(value) => Ok(value),
-        Err(error) => {
-            drop(error.into_inner());
-            Err(internal(
-                py,
-                "immutable metadata cache was invalidated by a native failure",
-            ))
-        }
-    }
 }
 fn wtf8<'py>(py: Python<'py>, data: &[u8]) -> PyResult<Bound<'py, PyString>> {
     // SAFETY: the initialized lossless UTF-8/WTF-8 slice stays alive for the
@@ -157,8 +143,11 @@ impl Snapshot {
             raw,
             codec,
             strict,
-            labels: Mutex::new(storage(scope.as_ref())),
-            values: Mutex::new(storage(scope.as_ref())),
+            labels: OnceLock::new(),
+            values: OnceLock::new(),
+            names: OnceLock::new(),
+            key_tuple: OnceLock::new(),
+            description: OnceLock::new(),
             keys: OnceLock::new(),
             scope,
             _owner: owner,
@@ -166,6 +155,30 @@ impl Snapshot {
     }
     fn len(&self) -> usize {
         self.raw.as_ref().map_or(0, |raw| raw.len())
+    }
+    // Allocate each table lazily and publish only initialized slots. Reverse
+    // traversal and interleaved attribute reads never move existing entries.
+    fn slot<'a, T: Default>(
+        &self,
+        py: Python<'_>,
+        table: &'a OnceLock<Buffer<T>>,
+        index: usize,
+    ) -> PyResult<&'a T> {
+        let slots = once_try_init(table, || {
+            let mut slots = storage(self.scope.as_ref());
+            slots
+                .reserve(self.len())
+                .map_err(|error| output::memory(py, error))?;
+            for _ in 0..self.len() {
+                slots
+                    .push(T::default())
+                    .map_err(|error| output::memory(py, error))?;
+            }
+            Ok(slots)
+        })?;
+        slots
+            .get(index)
+            .ok_or_else(|| internal(py, "column cache index is out of range"))
     }
     fn label(
         &self,
@@ -181,15 +194,12 @@ impl Snapshot {
         if raw.is_empty() {
             return Ok(None);
         }
-        let key = (index, label as usize);
-        {
-            let cache = lock(py, &self.labels)?;
-            if let Ok(position) =
-                cache.binary_search_by_key(&key, |entry| (entry.column, entry.label))
-            {
-                return Ok(Some(Arc::clone(&cache[position].value)));
-            }
-        }
+        let slot = &self.slot(py, &self.labels, index)?[label as usize];
+        once_try_init(slot, || self.decode_label(py, raw))
+            .map(Arc::clone)
+            .map(Some)
+    }
+    fn decode_label(&self, py: Python<'_>, raw: &[u8]) -> PyResult<Arc<NativeText>> {
         let points = output::points(py, raw, self.codec, self.strict, self.scope.as_ref())?;
         let mut bytes = storage(self.scope.as_ref());
         for point in points.iter().copied() {
@@ -219,31 +229,15 @@ impl Snapshot {
             .map(|scope| scope.charge(size_of::<NativeText>() + 2 * size_of::<usize>()))
             .transpose()
             .map_err(|error| output::memory(py, error))?;
-        let value = Arc::new(NativeText {
+        Ok(Arc::new(NativeText {
             bytes,
             _owner: owner,
-        });
-        let inserted = {
-            let mut cache = lock(py, &self.labels)?;
-            match cache.binary_search_by_key(&key, |entry| (entry.column, entry.label)) {
-                Ok(position) => return Ok(Some(Arc::clone(&cache[position].value))),
-                Err(position) => cache.insert(
-                    position,
-                    LabelCache {
-                        column: index,
-                        label: label as usize,
-                        value: Arc::clone(&value),
-                    },
-                ),
-            }
-        };
-        inserted.map_err(|error| output::memory(py, error))?;
-        Ok(Some(value))
+        }))
     }
     fn prepared_keys(&self, py: Python<'_>) -> PyResult<&Keys> {
-        if let Some(keys) = self.keys.get() {
-            return Ok(keys);
-        }
+        once_try_init(&self.keys, || self.build_keys(py))
+    }
+    fn build_keys(&self, py: Python<'_>) -> PyResult<Keys> {
         // Prepare outside the publication boundary: label conversion and
         // signal handlers may execute Python. Every native candidate remains
         // charged to the snapshot's existing scope, including transient work.
@@ -277,47 +271,31 @@ impl Snapshot {
                 .map_err(|error| output::memory(py, error))?;
         }
         let scope = self.scope.as_ref();
-        let keys = py
-            .detach(|| Keys::new(&names, scope))
+        py.detach(|| Keys::new(&names, scope))
             .map_err(|error| match error {
                 KeyError::Memory(error) => output::memory(py, error),
                 KeyError::Invariant(message) => internal(py, message),
-            })?;
-        // OnceLock publishes one complete native value. A losing candidate is
-        // dropped here, outside any Python/cache guard, and readers reuse the
-        // winner. Ordinary immutable reads never expose preparation as Busy.
-        let _ = self.keys.set(keys);
-        self.keys
-            .get()
-            .ok_or_else(|| internal(py, "complete column keys were not published"))
+            })
     }
     fn value<'py>(&self, py: Python<'py>, index: usize, attr: Attr) -> PyResult<Bound<'py, PyAny>> {
-        let key = (index, attr);
-        {
-            let cache = lock(py, &self.values)?;
-            if let Ok(position) =
-                cache.binary_search_by_key(&key, |entry| (entry.column, entry.attr))
-            {
-                return Ok(cache[position].value.clone_ref(py).into_bound(py));
-            }
-        }
-        let value = self.uncached(py, index, attr)?;
-        let inserted = {
-            let mut cache = lock(py, &self.values)?;
-            match cache.binary_search_by_key(&key, |entry| (entry.column, entry.attr)) {
-                Ok(position) => return Ok(cache[position].value.clone_ref(py).into_bound(py)),
-                Err(position) => cache.insert(
-                    position,
-                    ValueCache {
-                        column: index,
-                        attr,
-                        value: value.clone().unbind(),
-                    },
-                ),
-            }
+        let slot = match attr {
+            Attr::Names => &self.names,
+            Attr::Keys => &self.key_tuple,
+            Attr::Description => &self.description,
+            Attr::Key
+            | Attr::Name
+            | Attr::OriginalName
+            | Attr::Table
+            | Attr::OriginalTable
+            | Attr::Database
+            | Attr::TypeName
+            | Attr::CollationName
+            | Attr::CharsetName
+            | Attr::Catalog => &self.slot(py, &self.values, index)?[attr as usize],
+            _ => return self.uncached(py, index, attr),
         };
-        inserted.map_err(|error| output::memory(py, error))?;
-        Ok(value)
+        let value = once_try_init(slot, || self.uncached(py, index, attr).map(Bound::unbind))?;
+        Ok(value.clone_ref(py).into_bound(py))
     }
     fn uncached<'py>(
         &self,
@@ -419,11 +397,11 @@ impl Snapshot {
             Attr::BinaryString => boolean(column.is_binary_string()),
             Attr::Enum => boolean(column.is_enum()),
             Attr::Set => boolean(column.is_set()),
-            Attr::Nullable => boolean(column.flags & 1 == 0),
-            Attr::AutoIncrement => boolean(column.flags & 512 != 0),
-            Attr::PrimaryKey => boolean(column.flags & 2 != 0),
-            Attr::UniqueKey => boolean(column.flags & 4 != 0),
-            Attr::NonUniqueKey => boolean(column.flags & 8 != 0),
+            Attr::Nullable => boolean(column.is_nullable()),
+            Attr::AutoIncrement => boolean(column.is_auto_increment()),
+            Attr::PrimaryKey => boolean(column.is_primary_key_part()),
+            Attr::UniqueKey => boolean(column.is_unique_key_part()),
+            Attr::NonUniqueKey => boolean(column.is_non_unique_key_part()),
             Attr::Flags => integer(u64::from(column.flags)),
             Attr::Decimals => integer(u64::from(column.decimals)),
             _ => Err(internal(py, "invalid metadata attribute action")),
@@ -446,54 +424,32 @@ pub(crate) struct ColumnInfo {
     snapshot: Arc<Snapshot>,
     index: usize,
 }
-struct ItemCache {
-    index: usize,
-    value: Py<ColumnInfo>,
-}
 /// Immutable ordered metadata with integer/slice access and exact unique-key
 /// lookup. Its cached items own only their native metadata snapshot.
 #[pyclass(frozen, module = "sqlaero")]
 pub(crate) struct Columns {
     snapshot: Arc<Snapshot>,
-    items: Mutex<Buffer<ItemCache>>,
+    items: OnceLock<Buffer<OnceLock<Py<ColumnInfo>>>>,
 }
 impl Columns {
     pub(crate) fn new(snapshot: Arc<Snapshot>) -> Self {
-        let items = storage(snapshot.scope.as_ref());
         Self {
             snapshot,
-            items: Mutex::new(items),
+            items: OnceLock::new(),
         }
     }
     fn item(&self, py: Python<'_>, index: usize) -> PyResult<Py<ColumnInfo>> {
-        {
-            let items = lock(py, &self.items)?;
-            if let Ok(position) = items.binary_search_by_key(&index, |item| item.index) {
-                return Ok(items[position].value.clone_ref(py));
-            }
-        }
-        let value = Py::new(
-            py,
-            ColumnInfo {
-                snapshot: Arc::clone(&self.snapshot),
-                index,
-            },
-        )?;
-        let inserted = {
-            let mut items = lock(py, &self.items)?;
-            match items.binary_search_by_key(&index, |item| item.index) {
-                Ok(position) => return Ok(items[position].value.clone_ref(py)),
-                Err(position) => items.insert(
-                    position,
-                    ItemCache {
-                        index,
-                        value: value.clone_ref(py),
-                    },
-                ),
-            }
-        };
-        inserted.map_err(|error| output::memory(py, error))?;
-        Ok(value)
+        let slot = self.snapshot.slot(py, &self.items, index)?;
+        let value = once_try_init(slot, || {
+            Py::new(
+                py,
+                ColumnInfo {
+                    snapshot: Arc::clone(&self.snapshot),
+                    index,
+                },
+            )
+        })?;
+        Ok(value.clone_ref(py))
     }
 }
 #[pymethods]
@@ -537,7 +493,7 @@ impl Columns {
             }
             return Ok(crate::py_util::tuple_from_ready_vec(py, values)?.into_any());
         }
-        if let Ok(key) = key.cast::<PyString>() {
+        if let Ok(key) = key.cast_exact::<PyString>() {
             let keys = self.snapshot.prepared_keys(py)?;
             let encoded;
             let bytes = match key.to_str() {
@@ -564,7 +520,7 @@ impl Columns {
                 .ok_or_else(|| PyKeyError::new_err(key.clone().unbind()))?;
             return Ok(self.item(py, index)?.into_bound(py).into_any());
         }
-        if key.is_instance_of::<PyInt>() {
+        if key.is_instance_of::<PyInt>() && !key.is_instance_of::<PyBool>() {
             let mut index = match key.extract::<isize>() {
                 Ok(value) => value,
                 Err(error) if error.is_instance_of::<PyOverflowError>(py) => {
@@ -634,4 +590,65 @@ attributes! {
     (flags, Flags, "Actual raw MySQL flag bits without inferred schema information."),
     (decimals, Decimals, "Actual raw decimals/fractional-second byte, including special markers."),
     (catalog, Catalog, "Actual validated protocol catalog, def."),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlaero_core::memory::Pool;
+    use sqlaero_core::protocol::CapabilityFlags;
+    use sqlaero_core::result::text::{Receiver, Response};
+
+    #[test]
+    fn scalar_reads_need_no_result_quota() -> PyResult<()> {
+        Python::initialize();
+        Python::attach(|py| {
+            let limit = 65536;
+            let scope = Scope::new(Pool::new(limit), limit).unwrap();
+            let mut receiver = Receiver::new(
+                CapabilityFlags::CLIENT_PROTOCOL_41 | CapabilityFlags::CLIENT_DEPRECATE_EOF,
+                Arc::clone(&scope),
+                false,
+            )
+            .unwrap();
+            receiver.push(&[1]).unwrap();
+            receiver.push(b"\x03def\x00\x00\x00\x01v\x01v\x0c\x3f\x00\x0b\x00\x00\x00\x03\x02\x02\x00\x00\x00").unwrap();
+            let Some(Response::Rows(result)) =
+                receiver.push(b"\xfe\x00\x00\x02\x00\x00\x00").unwrap()
+            else {
+                return Err(internal(py, "missing test metadata"));
+            };
+            let snapshot = Snapshot::new(py, Some(result.rows.columns), OutputCodec::utf8(), true)?;
+            let exhausted = scope.charge(limit - scope.used()).unwrap();
+            for attr in [
+                Attr::Index,
+                Attr::TypeCode,
+                Attr::ColumnLength,
+                Attr::Precision,
+                Attr::Scale,
+                Attr::Unsigned,
+                Attr::Zerofill,
+                Attr::FractionalSeconds,
+                Attr::CollationId,
+                Attr::BinaryString,
+                Attr::Enum,
+                Attr::Set,
+                Attr::Nullable,
+                Attr::AutoIncrement,
+                Attr::PrimaryKey,
+                Attr::UniqueKey,
+                Attr::NonUniqueKey,
+                Attr::Flags,
+                Attr::Decimals,
+            ] {
+                snapshot.value(py, 0, attr)?;
+            }
+            assert_eq!(scope.used(), limit);
+            assert!(snapshot.value(py, 0, Attr::Name).is_err());
+            drop(exhausted);
+            let name = snapshot.value(py, 0, Attr::Name)?;
+            assert!(name.is(snapshot.value(py, 0, Attr::Name)?));
+            Ok(())
+        })
+    }
 }

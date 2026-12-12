@@ -2,9 +2,11 @@
 
 # pyright: reportPrivateUsage=false
 
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
+from contextlib import contextmanager
+from typing import Literal
 import pytest
-from sqlaero import ColumnInfo, Columns
+from sqlaero import ColumnInfo, Columns, Connection
 from sqlaero._sqlaero import _Rows, _rows_from_packets
 from test_buffered_reader import length, packets
 
@@ -320,3 +322,72 @@ def test_fixed_seed_access_order_reuses_objects_and_preserves_old_metadata() -> 
     retained = columns[0]
     value.close()
     assert columns.keys == keys and retained is columns['u.id'] and retained.name == 'id'
+
+
+def test_cold_reverse_slice_preserves_wide_column_and_text_identity() -> None:
+    width = 1024
+    source = result([field(f"field_{i}".encode(), flags=527) for i in range(width)])
+    columns = source.columns
+    reverse = columns[::-1]
+    names = columns.names
+    description = source.description
+    assert description is not None and description is source.description
+    keys = columns.keys
+    source.close()
+    for index, item in enumerate(reversed(reverse)):
+        assert item is columns[index] is columns[keys[index]]
+        assert item.index == index
+        assert item.name is names[index] is description[index][0]
+        assert item.key is keys[index]
+        assert item.table is item.table and item.type_name is item.type_name
+        assert item.is_nullable is False and item.is_auto_increment is True
+        assert item.is_primary_key_part and item.is_unique_key_part and item.is_non_unique_key_part
+        assert item.flags == 527
+
+
+def test_column_lookup_rejects_bool_and_string_subclasses_before_key_preparation() -> None:
+    class Key(str):
+        pass
+
+    columns = result([field(b"a", table=b"\xff"), field(b"b")]).columns
+    for key in (True, False, Key("a")):
+        with pytest.raises(TypeError, match="exact string keys"):
+            columns[key]
+    assert columns[1].name == "b"
+    with pytest.raises(UnicodeDecodeError):
+        _ = columns.keys
+
+
+@contextmanager
+def zero_row_call_peer(outcome: Literal['ok', 'bad_width', 'call_error']) -> Generator[Connection]:
+    """Serve a zero-row business result, a CALL tail and private output metadata."""
+    import socket
+    from test_buffered_reader import column
+    from test_streaming_state_machine import _connection, _ok, _request, _rows, _send
+
+    def script(peer: socket.socket) -> None:
+        command = _request(peer)
+        assert command.startswith(b'\x03SET @') and command.count(b'CALL ') == 1
+        assert b'SELECT @' in command and command.count(b'SET @') == 2
+        more = 2 | 8  # AUTOCOMMIT and MORE_RESULTS_EXISTS
+        business = _rows([column('business')], [], status=more)
+        if outcome == 'call_error':
+            _send(peer, [_ok(more), *business, b'\xff\x6c\x06#45000CALL failed'])
+            cleanup = _request(peer)
+            assert cleanup.startswith(b'\x03SET @') and cleanup.endswith(b'=NULL')
+            _send(peer, [_ok()])
+        else:
+            if outcome == 'bad_width':
+                output = _rows([column('a'), column('b')], [(None, b'7')], status=more)
+            else:
+                output = _rows([column('a')], [(None,)], status=more)
+            _send(peer, [_ok(more), *business, _ok(more), *output, _ok()])
+        assert _request(peer) == b'\x0e'
+        _send(peer, [_ok()])
+        if outcome != 'call_error':
+            assert _request(peer) == b'\x03CALL `pure`()'
+            _send(peer, [_ok()])
+        assert _request(peer) == b'\x01'
+
+    with _connection(script) as connection:
+        yield connection

@@ -701,3 +701,55 @@ def test_server_slot_values_are_cleared_and_names_reused_without_touching_user_v
         assert set(repeated) == set(after), 'repeated calls reuse this session slot names'
         assert all(repeated[name] is None for name in new_names)
         assert dict(saved) == {1: 10, 2: 11}
+
+
+@pytest.mark.parametrize('invalid_output', [False, True])
+def test_combined_stream_cleanup_after_confirmed_call_tail(invalid_output: bool) -> None:
+    from test_column_metadata import zero_row_call_peer
+
+    with (
+        zero_row_call_peer('bad_width' if invalid_output else 'ok') as connection,
+        connection.cursor(streaming=True) as cur,
+    ):
+        cur.callproc('managed', (5, None), parameter_modes=('IN', 'OUT'))
+        business = cur.columns
+        assert business.names == ('business',)
+        assert cur.fetchall() == () and cur.call_output_params is None
+        assert cur.nextset() and cur.description is None
+        assert cur.call_output_params is None
+        if invalid_output:
+            with pytest.raises(SQLAeroError, match='matching the declared original') as caught:
+                cur.nextset()
+            notes = '\n'.join(caught.value.__notes__)
+            assert 'CALL completion confirmed=true' in notes
+            assert 'private cleanup confirmed=true' in notes
+            assert cur.call_output_params is None
+            saved = None
+        else:
+            assert cur.nextset() is None
+            saved = readonly_outputs(cur, {1: None})
+        assert connection.ping()
+        cur.callproc('pure')
+        assert cur.nextset() is None
+        empty = readonly_outputs(cur, {})
+        cur.close()
+        assert cur.call_output_params is empty and dict(empty) == {}
+        assert business[0].name is business.names[0]
+        if saved is not None:
+            assert dict(saved) == {1: None}
+
+
+def test_zero_row_business_end_does_not_confirm_a_failed_call() -> None:
+    from test_column_metadata import zero_row_call_peer
+
+    with zero_row_call_peer('call_error') as connection, connection.cursor(streaming=True) as cur:
+        cur.callproc('managed', (5, None), parameter_modes=('IN', 'OUT'))
+        assert cur.columns.names == ('business',) and cur.fetchall() == ()
+        with pytest.raises(SQLAeroError) as caught:
+            cur.nextset()
+        assert caught.value.code == 1644 and caught.value.is_server_error
+        notes = '\n'.join(caught.value.__notes__)
+        assert 'CALL completion confirmed=false' in notes
+        assert 'private cleanup confirmed=true' in notes
+        assert cur.call_output_params is None
+        assert connection.ping()

@@ -136,6 +136,31 @@ impl Column {
     pub fn numeric(&self) -> bool {
         matches!(self.type_code, 0..=5 | 8 | 9 | 13 | 246)
     }
+    /// Nullability reported by the server.
+    #[must_use]
+    pub fn is_nullable(&self) -> bool {
+        self.flags & ColumnFlags::NOT_NULL_FLAG.bits() == 0
+    }
+    /// Reported auto-increment attribute.
+    #[must_use]
+    pub fn is_auto_increment(&self) -> bool {
+        self.flags & ColumnFlags::AUTO_INCREMENT_FLAG.bits() != 0
+    }
+    /// Reported primary key membership.
+    #[must_use]
+    pub fn is_primary_key_part(&self) -> bool {
+        self.flags & ColumnFlags::PRI_KEY_FLAG.bits() != 0
+    }
+    /// Reported unique index membership.
+    #[must_use]
+    pub fn is_unique_key_part(&self) -> bool {
+        self.flags & ColumnFlags::UNIQUE_KEY_FLAG.bits() != 0
+    }
+    /// Reported non-unique index membership.
+    #[must_use]
+    pub fn is_non_unique_key_part(&self) -> bool {
+        self.flags & ColumnFlags::MULTIPLE_KEY_FLAG.bits() != 0
+    }
     /// Applicable unsigned flag; the raw flags remain separately observable.
     #[must_use]
     pub fn is_unsigned(&self) -> bool {

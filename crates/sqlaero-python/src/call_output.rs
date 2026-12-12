@@ -14,7 +14,6 @@ use std::sync::{Arc, OnceLock};
 
 struct Native {
     rows: Arc<RowBatch>,
-    indices: Buffer<usize>,
     plans: Buffer<Plan>,
     _owner: Reservation,
 }
@@ -22,7 +21,9 @@ struct Native {
 /// One confirmed output row, never the Connection or public result sequence.
 /// The owner can survive Cursor changes/close and retains no input parameters.
 pub(crate) struct Snapshot {
-    native: Option<Native>,
+    // Output reserves the inline snapshot even for an empty mapping. Only
+    // confirmed rows need a separately charged allocation for decode state.
+    native: Option<Box<Native>>,
     types: Py<OutputTypes>,
     cache: OnceLock<Py<PyAny>>,
 }
@@ -42,7 +43,7 @@ impl Snapshot {
     pub(crate) fn new(
         py: Python<'_>,
         rows: Arc<RowBatch>,
-        indices: Buffer<usize>,
+        indices: &[usize],
         options: Options,
         types: Py<OutputTypes>,
     ) -> PyResult<Self> {
@@ -59,16 +60,18 @@ impl Snapshot {
         }
         let owner = rows
             .scope()
-            .charge(size_of::<Self>() + 2 * size_of::<usize>())
+            .charge(size_of::<Native>())
             .map_err(|error| output::memory(py, error))?;
         let plans = reader::build_column_plans(py, &rows.columns, options)?;
         Ok(Self {
-            native: Some(Native {
-                rows,
-                indices,
-                plans,
-                _owner: owner,
-            }),
+            native: Some(crate::py_util::boxed(
+                py,
+                Native {
+                    rows,
+                    plans,
+                    _owner: owner,
+                },
+            )?),
             types,
             cache: OnceLock::new(),
         })
@@ -78,63 +81,47 @@ impl Snapshot {
     /// conversion leaves the native owner intact and never saves the exception.
     /// The caller holds its local Cursor operation permit during an uncached
     /// read; this also rejects callbacks recursively accessing the same getter.
-    pub(crate) fn get<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        if let Some(value) = self.cached(py) {
-            return Ok(value);
-        }
-        py.check_signals()?;
-        let dictionary = if let Some(native) = &self.native {
-            let keys = crate::py_util::tuple_from_values(
-                py,
-                native.indices.iter().enumerate().map(|(column, position)| {
-                    if column.is_multiple_of(64) {
-                        py.check_signals()?;
-                    }
-                    crate::py_util::python_index(py, *position)
-                }),
-            )?;
-            reader::Reader::snapshot_dict(
-                py,
-                &native.rows,
-                &native.plans,
-                &self.types,
-                &keys,
-            )
-            .inspect_err(|error| {
-                errors::note(
+    pub(crate) fn get<'py>(
+        &self,
+        py: Python<'py>,
+        indices: &[usize],
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let value = crate::py_util::once_try_init(&self.cache, || {
+            py.check_signals()?;
+            let dictionary = if let Some(native) = &self.native {
+                let keys = crate::py_util::tuple_from_values(
                     py,
-                    error,
-                    "while decoding confirmed CALL output parameters; native outputs remain available",
-                );
-            })?
-        } else {
-            errors::dictionary(py)?
-        };
-        // SAFETY: this attached constructor owns a reference to the exact dict.
-        // The dict is private and never mutated after its proxy is published.
-        // NULL preserves the actual Python allocation exception.
-        let mapping = unsafe {
-            Bound::<PyAny>::from_owned_ptr_or_err(
-                py,
-                pyo3::ffi::PyDictProxy_New(dictionary.as_ptr()),
-            )?
-        };
-        py.check_signals()?;
-        // set performs only a native publication; Python decoding, callbacks,
-        // allocation, signal checks and loser destruction all happen outside it.
-        if let Err(unpublished) = self.cache.set(mapping.unbind()) {
-            drop(unpublished);
-        }
-        self.cache
-            .get()
-            .map(|value| value.clone_ref(py).into_bound(py))
-            .ok_or_else(|| {
-                errors::client(
+                    indices.iter().enumerate().map(|(column, position)| {
+                        if column.is_multiple_of(64) {
+                            py.check_signals()?;
+                        }
+                        crate::py_util::python_index(py, *position)
+                    }),
+                )?;
+                reader::Reader::snapshot_dict(py, &native.rows, &native.plans, &self.types, &keys)
+                    .inspect_err(|error| {
+                        errors::note(
+                            py,
+                            error,
+                            "while decoding confirmed CALL output parameters; native outputs remain available",
+                        );
+                    })?
+            } else {
+                errors::dictionary(py)?
+            };
+            // SAFETY: this attached constructor owns a reference to the exact dict.
+            // The dict is private and never mutated after its proxy is published.
+            // NULL preserves the actual Python allocation exception.
+            let mapping = unsafe {
+                Bound::<PyAny>::from_owned_ptr_or_err(
                     py,
-                    ClientErrorCode::InternalState,
-                    "managed CALL output cache publication is unavailable",
-                )
-            })
+                    pyo3::ffi::PyDictProxy_New(dictionary.as_ptr()),
+                )?
+            };
+            py.check_signals()?;
+            Ok(mapping.unbind())
+        })?;
+        Ok(value.clone_ref(py).into_bound(py))
     }
 
     /// A cache hit needs no Cursor operation permit or network ownership.
@@ -215,11 +202,28 @@ mod tests {
         positions: &[usize],
         options: Options,
     ) -> Snapshot {
-        let mut indices = Buffer::tracked(rows.scope());
-        for position in positions {
-            indices.push(*position).unwrap();
-        }
-        Snapshot::new(py, rows, indices, options, types(py)).unwrap()
+        Snapshot::new(py, rows, positions, options, types(py)).unwrap()
+    }
+
+    #[test]
+    fn empty_output_needs_only_its_reserved_owner() -> PyResult<()> {
+        Python::initialize();
+        Python::attach(|py| {
+            let pool = Pool::new(65536);
+            let output =
+                crate::call::Output::new(py, &[], Options::default(), Arc::clone(&pool), 65536)?;
+            let types = types(py);
+            let reserved = pool.used();
+            assert!(output.get(py, &types)?.is_none());
+            output.finish();
+            let mapping = output.get(py, &types)?;
+            assert!(mapping.is(output.get(py, &types)?));
+            assert_eq!(pool.used(), reserved);
+            drop(output);
+            assert_eq!(pool.used(), 0);
+            assert_eq!(mapping.len()?, 0);
+            Ok(())
+        })
     }
 
     #[test]
@@ -228,9 +232,9 @@ mod tests {
         Python::attach(|py| {
             let snapshot = Snapshot::empty(types(py));
             assert!(snapshot.cached(py).is_none());
-            let mapping = snapshot.get(py).unwrap();
+            let mapping = snapshot.get(py, &[]).unwrap();
             assert_eq!(mapping.len().unwrap(), 0);
-            assert!(mapping.is(snapshot.get(py).unwrap()));
+            assert!(mapping.is(snapshot.get(py, &[]).unwrap()));
             assert!(
                 mapping
                     .set_item(1, 2)
@@ -259,7 +263,7 @@ mod tests {
                     ..Options::default()
                 },
             );
-            let mapping = snapshot.get(py).unwrap();
+            let mapping = snapshot.get(py, &[1, 4, 7]).unwrap();
             assert_eq!(mapping.get_item(1).unwrap().extract::<i64>().unwrap(), 7);
             assert_eq!(
                 mapping
@@ -274,7 +278,7 @@ mod tests {
             let json = mapping.get_item(7).unwrap();
             assert_eq!(json.get_item("v").unwrap().extract::<i64>().unwrap(), 1);
             json.set_item("v", 9).unwrap();
-            assert!(mapping.is(snapshot.get(py).unwrap()));
+            assert!(mapping.is(snapshot.get(py, &[1, 4, 7]).unwrap()));
             assert!(
                 mapping
                     .set_item(4, 99)
@@ -301,7 +305,7 @@ mod tests {
                 &[b"\x00\x08\x07\x00\x00\x00"],
             );
             let outputs = snapshot(py, native, &[2, 5], Options::default());
-            let mapping = outputs.get(py).unwrap();
+            let mapping = outputs.get(py, &[2, 5]).unwrap();
             assert_eq!(mapping.get_item(2).unwrap().extract::<i64>().unwrap(), 7);
             assert!(mapping.get_item(5).unwrap().is_none());
             let native = rows(RowEncoding::Text, &[(246, 63)], &[b"\x0512.50"]);
@@ -317,7 +321,7 @@ mod tests {
             );
             assert_eq!(
                 decimal
-                    .get(py)
+                    .get(py, &[3])
                     .unwrap()
                     .get_item(3)
                     .unwrap()
@@ -329,7 +333,7 @@ mod tests {
             );
             assert_eq!(
                 float
-                    .get(py)
+                    .get(py, &[3])
                     .unwrap()
                     .get_item(3)
                     .unwrap()
@@ -347,7 +351,7 @@ mod tests {
             let native = rows(RowEncoding::Text, &[(3, 63)], &[b"\x03bad"]);
             let snapshot = snapshot(py, native, &[4], Options::default());
             for _ in 0..2 {
-                let error = snapshot.get(py).unwrap_err();
+                let error = snapshot.get(py, &[4]).unwrap_err();
                 assert_eq!(
                     error
                         .value(py)
@@ -378,15 +382,11 @@ mod tests {
                 ),
                 (rows(RowEncoding::Text, &[(3, 63)], &[b"\x017"]), vec![1, 2]),
             ] {
-                let mut indices = Buffer::tracked(native.scope());
-                for position in positions {
-                    indices.push(position).unwrap();
-                }
                 assert!(
                     Snapshot::new(
                         py,
                         Arc::clone(&native),
-                        indices,
+                        &positions,
                         Options::default(),
                         types(py)
                     )
@@ -402,19 +402,12 @@ mod tests {
         Python::initialize();
         Python::attach(|py| {
             let native = rows(RowEncoding::Text, &[(3, 63)], &[b"\x017"]);
-            let mut indices = Buffer::tracked(native.scope());
-            indices.push(3).unwrap();
             let exhausted = native
                 .scope()
                 .charge(1024 * 1024 - native.scope().used())
                 .unwrap();
-            let result = Snapshot::new(
-                py,
-                Arc::clone(&native),
-                indices,
-                Options::default(),
-                types(py),
-            );
+            let result =
+                Snapshot::new(py, Arc::clone(&native), &[3], Options::default(), types(py));
             let Err(error) = result else {
                 panic!("full scope must reject the new owner");
             };
@@ -432,7 +425,7 @@ mod tests {
             let outputs = snapshot(py, native, &[3], Options::default());
             assert_eq!(
                 outputs
-                    .get(py)
+                    .get(py, &[3])
                     .unwrap()
                     .get_item(3)
                     .unwrap()
@@ -452,7 +445,7 @@ mod tests {
     #[pymethods]
     impl Probe {
         fn get<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-            self.snapshot.get(py)
+            self.snapshot.get(py, &[3])
         }
 
         fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
@@ -538,13 +531,11 @@ mod tests {
             let captured_types = types(py);
             decimal.setattr("Decimal", original_type).unwrap();
             let native = rows(RowEncoding::Text, &[(246, 63)], &[b"\x0512.50"]);
-            let mut indices = Buffer::tracked(native.scope());
-            indices.push(2).unwrap();
             let snapshot =
-                Snapshot::new(py, native, indices, Options::default(), captured_types).unwrap();
+                Snapshot::new(py, native, &[2], Options::default(), captured_types).unwrap();
             let originals = context.get_item("originals").unwrap().unwrap();
             for index in 0..2 {
-                let error = snapshot.get(py).unwrap_err();
+                let error = snapshot.get(py, &[2]).unwrap_err();
                 assert!(error.value(py).is(originals.get_item(index).unwrap()));
                 assert!(if index == 0 {
                     error.is_instance_of::<PyRuntimeError>(py)
@@ -555,7 +546,7 @@ mod tests {
             }
             assert_eq!(
                 snapshot
-                    .get(py)
+                    .get(py, &[2])
                     .unwrap()
                     .get_item(2)
                     .unwrap()
