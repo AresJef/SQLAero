@@ -293,10 +293,11 @@ impl Transaction {
         };
         let mut unattempted = None;
         let mut cleanup_error = None;
+        let mut exit_budget = None;
         let finish = (|| {
-            let mut budget = connection.runtime(py)?.timeouts.operation();
+            let budget = exit_budget.insert(connection.runtime(py)?.timeouts.operation());
             if let Some(cursor) = &cursor
-                && let Err(error) = cursor.finish_response(py, &budget)
+                && let Err(error) = cursor.finish_response(py, budget)
             {
                 if let Some(existing) = &primary {
                     errors::additional(py, existing, error, "transaction.drain");
@@ -304,7 +305,7 @@ impl Transaction {
                     primary = Some(errors::at(py, error, "transaction.drain"));
                 }
             }
-            let mut lease = connection.acquire(py, &mut budget)?;
+            let mut lease = connection.acquire(py, budget)?;
             acquired = true;
             if let Some(primary) = &primary {
                 if business.is_none() {
@@ -314,14 +315,14 @@ impl Transaction {
                         "COMMIT was not attempted because draining the active response failed.",
                     );
                 }
-                Self::rollback_after_error(&connection, py, &mut lease, &mut budget, primary);
+                Self::rollback_after_error(&connection, py, &mut lease, budget, primary);
             } else {
                 let mut commit = ControlAttempt::default();
                 let result = connection.control_recorded(
                     py,
                     &mut lease,
                     b"COMMIT AND NO CHAIN NO RELEASE",
-                    &mut budget,
+                    budget,
                     &mut commit,
                 );
                 commit_confirmed = commit.confirmed;
@@ -350,13 +351,7 @@ impl Transaction {
                                 );
                             }
                         }
-                        Self::rollback_after_error(
-                            &connection,
-                            py,
-                            &mut lease,
-                            &mut budget,
-                            &error,
-                        );
+                        Self::rollback_after_error(&connection, py, &mut lease, budget, &error);
                     }
                     return Err(error);
                 }
@@ -378,7 +373,7 @@ impl Transaction {
             }
         }
         if let Some(cursor) = cursor
-            && let Err(error) = cursor.close(py)
+            && let Err(error) = cursor.close_for_transaction(py, exit_budget.as_mut())
         {
             // This mandatory cleanup differs from an ordinary busy close:
             // the completed context must not leave its Cursor reusable.

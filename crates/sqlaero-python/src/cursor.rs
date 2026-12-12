@@ -237,6 +237,11 @@ impl std::ops::Deref for DictCursor {
     }
 }
 
+enum CloseBudget<'a> {
+    Standalone,
+    Transaction(Option<&'a mut IoBudget>),
+}
+
 /// Typed owners let transaction cleanup use Rust dispatch rather than Python
 /// method lookup, arbitrary subclasses or a second result implementation.
 pub(crate) enum CursorHandle {
@@ -265,8 +270,12 @@ impl CursorHandle {
     pub(crate) fn object(&self, py: Python<'_>) -> Py<PyAny> {
         self.with_core(|_, object| object.clone_ref(py))
     }
-    pub(crate) fn close(&self, py: Python<'_>) -> PyResult<()> {
-        self.with_core(|core, _| core.close(py))
+    pub(crate) fn close_for_transaction(
+        &self,
+        py: Python<'_>,
+        shared: Option<&mut IoBudget>,
+    ) -> PyResult<()> {
+        self.with_core(|core, _| core.close_with_budget(py, CloseBudget::Transaction(shared)))
     }
     pub(crate) fn retire(&self, _py: Python<'_>) {
         self.with_core(|core, _| core.retire())
@@ -571,7 +580,7 @@ impl CursorCore {
         Ok(())
     }
 
-    fn close_cursor(&self, py: Python<'_>) -> PyResult<()> {
+    fn close_cursor(&self, py: Python<'_>, close_budget: CloseBudget<'_>) -> PyResult<()> {
         let _operation = self.reader.operation(py)?;
         let mut stream = self.results(py)?.stream.take();
         let connection = self.connection.borrow(py);
@@ -583,6 +592,19 @@ impl CursorCore {
             if let Some(stream) = stream.as_mut().filter(|_| draining) {
                 stream.enter(py)?;
                 if !connection.native.is_closed() {
+                    match &close_budget {
+                        CloseBudget::Standalone => {}
+                        CloseBudget::Transaction(None) => {
+                            stream.abort(&connection);
+                            return Ok(());
+                        }
+                        CloseBudget::Transaction(Some(enclosing)) => {
+                            if let Err(error) = stream.budget.cap_total(enclosing) {
+                                stream.abort(&connection);
+                                return Err(errors::timeout(py, error));
+                            }
+                        }
+                    }
                     self.drain_response(py, &connection, stream)?;
                 }
             }
@@ -614,11 +636,25 @@ impl CursorCore {
                 Err(sqlaero_core::session::shared::AccessError::Closed) => return Ok(()),
                 Err(error) => return Err(errors::access(py, error)),
             };
-            let mut local = connection.runtime(py)?.timeouts.operation();
-            let budget = stream
-                .as_mut()
-                .filter(|_| draining)
-                .map_or(&mut local, |stream| &mut stream.budget);
+            let mut local;
+            let budget = match close_budget {
+                CloseBudget::Standalone => {
+                    local = connection.runtime(py)?.timeouts.operation();
+                    stream
+                        .as_mut()
+                        .filter(|_| draining)
+                        .map_or(&mut local, |stream| &mut stream.budget)
+                }
+                // Flush takes ownership of the queued ID before its first checkpoint.
+                // Leave it queued for the next command if exit has no time left.
+                CloseBudget::Transaction(None) => return Ok(()),
+                CloseBudget::Transaction(Some(shared)) => {
+                    if shared.check().is_err() {
+                        return Ok(());
+                    }
+                    shared
+                }
+            };
             crate::statement::flush(py, &connection, &mut lease, budget).map_err(PyErr::from)
         })();
         let result = match (result, release) {
@@ -2099,7 +2135,11 @@ impl CursorCore {
     }
 
     pub(crate) fn close(&self, py: Python<'_>) -> PyResult<()> {
-        self.close_cursor(py)
+        self.close_with_budget(py, CloseBudget::Standalone)
+    }
+
+    fn close_with_budget(&self, py: Python<'_>, budget: CloseBudget<'_>) -> PyResult<()> {
+        self.close_cursor(py, budget)
             .map_err(|error| errors::at(py, error, "cursor.close"))
     }
 

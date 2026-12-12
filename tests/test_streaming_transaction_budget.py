@@ -326,3 +326,77 @@ with _connection(peer) as client:
     if not business:
         assert notes.index('COMMIT was not attempted') < notes.index(rollback_note)
 """)
+
+
+@pytest.mark.skipif(not getattr(sys, '_is_gil_enabled', lambda: True)(),
+                    reason='delaying the confirmed control handoff requires the GIL')
+@pytest.mark.parametrize('streaming', [False, True], ids=['buffered', 'streaming'])
+@pytest.mark.parametrize('rollback', [False, True], ids=['commit', 'rollback'])
+def test_confirmed_exit_deadline_defers_prepared_call_close(streaming: bool, rollback: bool) -> None:
+    from test_public_connection import run_scripted_peer
+
+    case = f'streaming, rollback = {streaming}, {rollback}\n'
+    run_scripted_peer(case + r"""
+import select
+from threading import Event
+import time
+import pytest
+from sqlaero.errors import OperationalTimeoutError
+
+sys.setswitchinterval(1.0)
+statement = (17).to_bytes(4, 'little')
+exit_complete = Event()
+wire_checked = Event()
+
+def result(name, value, status):
+    row = b'\x00\x00' + value.to_bytes(4, 'little')
+    return [b'\x01', column(name), row, b'\xfe' + _ok(status)[1:]]
+
+def peer(channel):
+    assert _request(channel) == b'\x03START TRANSACTION'
+    _send(channel, [_ok(3)])
+    assert _request(channel) == b'\x16CALL `give`(?)'
+    _send(channel, [b'\x00' + statement + b'\x00\x00\x01\x00\x00\x00\x00', column('param')])
+    assert _request(channel).startswith(b'\x17' + statement)
+    _send(channel, [*result('business', 31, 11), *result('hidden', 7, 0x100b), _ok(3)])
+    action = b'ROLLBACK' if rollback else b'COMMIT'
+    assert _request(channel) == b'\x03' + action + b' AND NO CHAIN NO RELEASE'
+
+    # Let native code receive OK, then hold the GIL past the exit deadline.
+    time.sleep(0.025)
+    _send(channel, [_ok()])
+    until = time.monotonic() + 0.35
+    while time.monotonic() < until:
+        pass
+    assert exit_complete.wait(2)
+    assert not select.select([channel], [], [], 0.1)[0], 'packet sent after exit deadline'
+    wire_checked.set()
+    assert _request(channel) == b'\x19' + statement
+    assert _request(channel) == b'\x0e'
+    _send(channel, [_ok()])
+    assert _request(channel) == b'\x01'
+
+with _connection(peer, limit=1024 * 1024) as client:
+    original = RuntimeError('business')
+    with pytest.raises(RuntimeError if rollback else OperationalTimeoutError) as caught:
+        with client.transaction(streaming=streaming, prepared=True) as cursor:
+            cursor.callproc('give', (None,), parameter_modes=('OUT',))
+            columns = cursor.columns
+            assert columns.names == ('business',)
+            client.operation_timeout = 0.16
+            if rollback:
+                raise original
+    exit_complete.set()
+    notes = '\n'.join(caught.value.__notes__)
+    if rollback:
+        assert caught.value is original
+        assert 'ROLLBACK of the current transaction was confirmed' in notes
+        assert 'transaction.rollback' in notes and '65544' in notes
+    else:
+        assert caught.value.code == 65544
+        assert 'COMMIT was fully confirmed' in notes
+    assert cursor.closed and cursor.columns is columns
+    assert cursor.call_output_params == {0: 7}
+    assert wire_checked.wait(2)
+    assert client.ping()
+""")
