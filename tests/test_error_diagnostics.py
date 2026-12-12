@@ -1,7 +1,9 @@
 """Immutable diagnostic ownership, real Python chains, and safe display."""
 
+from concurrent.futures import ThreadPoolExecutor
 import errno
 import gc
+import threading
 from types import FrameType
 import tracemalloc
 import weakref
@@ -31,8 +33,13 @@ def test_native_secondary_keeps_its_details_on_a_builtin_primary(subclass: bool)
     with rollback_failure_peer(response) as (connection, rollback_received):
         context = connection.transaction()
 
+        fired = False
+
         def interrupt(_signum: int, frame: FrameType | None) -> None:
-            if rollback_received.is_set() and frame is not None and frame.f_code is exit_scope.__code__:
+            nonlocal fired
+            if not fired and rollback_received.is_set() and frame is not None and frame.f_code is exit_scope.__code__:
+                fired = True
+                alarm.cancel()
                 raise secondary
 
         def exit_scope() -> bool:
@@ -1011,6 +1018,64 @@ def _stored_cause_chain(size: int) -> tuple[SQLAeroError, list[ValueError]]:
     return primary, nodes
 
 
+def _unlink_causes(source: BaseException | None) -> None:
+    while source is not None:
+        child = source.__cause__
+        source.__cause__ = None
+        source = child
+
+
+@pytest.mark.parametrize('edge', ['cause', 'context', 'additional', 'concurrent'])
+def test_deep_snapshot_release_on_small_stack(edge: str) -> None:
+    workers = 2 if edge == 'concurrent' else 1
+    size = 8_000 if workers == 2 else 16_000
+    ready = threading.Barrier(workers, timeout=30)
+
+    def release() -> None:
+        # Keep creation and final decref on one thread. A cross-thread handoff
+        # can defer reference-count merging on free-threaded CPython.
+        source, originals = _stored_cause_chain(size)
+        if edge == 'context':
+            source.__context__ = originals[0]
+            for node in originals:
+                node.__context__ = node.__cause__
+            _unlink_causes(source)
+        elif edge == 'additional':
+            with rollback_failure_peer(b'\xff\x6c\x06#45000rollback failure') as (connection, _):
+                transaction = connection.transaction()
+                transaction.__enter__()
+                assert transaction.__exit__(type(source), source, None) is False
+
+        root = source.error_info
+        _unlink_causes(source)
+        for node in originals:
+            node.__context__ = None
+        del source, originals
+
+        refs = [weakref.ref(root)]
+        cursor = root.context if edge == 'context' else root.cause
+        while cursor is not None:
+            refs.append(weakref.ref(cursor))
+            cursor = cursor.context if edge == 'context' else cursor.cause
+        assert len(refs) == size + 1
+        if edge == 'additional':
+            assert root.additional_errors is root.additional_errors
+            assert len(root.additional_errors) == 1
+            refs.append(weakref.ref(root.additional_errors[0]))
+        ready.wait()
+        del root
+        assert all(ref() is None for ref in refs)
+
+    previous = threading.stack_size(512 * 1024)
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(release) for _ in range(workers)]
+            for future in futures:
+                future.result()
+    finally:
+        threading.stack_size(previous)
+
+
 def test_display_created_causes_count_toward_the_dynamic_limit() -> None:
     remaining = 5_000
 
@@ -1030,6 +1095,7 @@ def test_display_created_causes_count_toward_the_dynamic_limit() -> None:
         _ = primary.error_info
     assert remaining == 5_000 - 4_097
 
+    _unlink_causes(primary.__cause__)
     remaining = 2
     complete = primary.error_info
     assert complete is primary.error_info
@@ -1047,6 +1113,7 @@ def test_five_thousand_preexisting_causes_survive_the_dynamic_limit() -> None:
         current = current.cause
     assert current is None
     assert primary.error_info is snapshot
+    _unlink_causes(primary)
 
 
 @pytest.mark.parametrize('phase', ['capture', 'traceback'])
@@ -1066,14 +1133,16 @@ def test_native_diagnostic_signal_checkpoint_interrupts_and_allows_retry(phase: 
 
     def interrupt(_number: int, frame: FrameType | None) -> None:
         if frame is not None and frame.f_code is read.__code__ and frame.f_lasti in call_offsets:
+            alarm.cancel()
             raise interrupted
 
     with closing(NativeAlarm(interrupt)) as alarm:
         # A fast traversal can finish before the sender is scheduled. Keep
         # each attempt cold so a timing miss cannot turn the next read into
         # a cache lookup. Both phases use callback-free built-in sources.
-        for _ in range(8):
-            primary, nodes = _stored_cause_chain(16_000)
+        # A Windows timer tick can outlast the entire first traversal.
+        for attempt in range(8):
+            primary, nodes = _stored_cause_chain(min(16_000 << attempt, 256_000))
             target = primary if phase == 'capture' else primary.error_info
             alarm.start(0.0001, interval=0.0001, wait_ready=True)
             try:
@@ -1142,6 +1211,7 @@ def test_parent_callback_cannot_exempt_new_child_causes(case: str) -> None:
     assert dynamic_reads == 4_097
 
     enabled = False
+    _unlink_causes(primary)
     primary.__cause__ = ValueError('retry cause')
     recovered = primary.error_info
     assert recovered.cause is not None and recovered.cause.message == 'retry cause'
@@ -1185,6 +1255,7 @@ def test_display_cannot_exempt_a_whole_new_cause_chain() -> None:
     assert dynamic_reads == 4_097
 
     enabled = False
+    _unlink_causes(primary)
     primary.__cause__ = ValueError('retry cause')
     recovered = primary.error_info
     assert recovered.cause is not None and recovered.cause.message == 'retry cause'

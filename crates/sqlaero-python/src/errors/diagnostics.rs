@@ -10,6 +10,7 @@ use pyo3::class::{PyTraverseError, PyVisit};
 use pyo3::exceptions::{PyAttributeError, PyBaseException, PyRuntimeError, PyTypeError};
 use pyo3::types::{PyBool, PyBoolMethods, PyDict, PyInt, PyList, PyString, PyTuple, PyType};
 use pyo3::{ffi, prelude::*};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::OnceLock;
 
@@ -167,6 +168,64 @@ pub(crate) struct ErrorInfo {
     additional: Vec<Py<Self>>,
     additional_tuple: OnceLock<Py<PyTuple>>,
     formatted: OnceLock<Option<Py<PyString>>>,
+}
+
+// A final DECREF can synchronously re-enter ErrorInfo::drop on the same
+// thread. Never hold a borrow across a DECREF, including on reserve failure.
+type PendingDrops = RefCell<Option<Vec<Py<ErrorInfo>>>>;
+thread_local! {
+    static PENDING_DROPS: PendingDrops = const { RefCell::new(None) };
+}
+
+struct DrainGuard<'a>(&'a PendingDrops);
+
+impl Drop for DrainGuard<'_> {
+    fn drop(&mut self) {
+        // Restore the idle state before releasing storage or unwinding.
+        drop(self.0.take());
+    }
+}
+
+impl Drop for ErrorInfo {
+    fn drop(&mut self) {
+        // Each cached tuple element is still owned by the vector, so
+        // releasing the tuple here cannot destroy any child.
+        self.additional_tuple.take();
+        if self.cause.is_none() && self.context.is_none() && self.additional.is_empty() {
+            return;
+        }
+        // During TLS teardown leave the fields to ordinary Rust drop glue.
+        let _ = PENDING_DROPS.try_with(|pending| {
+            let outer = pending.borrow().is_none();
+            let _guard = outer.then(|| {
+                pending.replace(Some(Vec::new()));
+                DrainGuard(pending)
+            });
+            let children = self
+                .cause
+                .take()
+                .into_iter()
+                .chain(self.context.take())
+                .chain(std::mem::take(&mut self.additional));
+            for child in children {
+                if let Some(queue) = pending.borrow_mut().as_mut()
+                    && queue.try_reserve(1).is_ok()
+                {
+                    queue.push(child);
+                    continue;
+                }
+                // Allocation failed. Release only this edge directly.
+                drop(child);
+            }
+            if outer {
+                loop {
+                    let next = pending.borrow_mut().as_mut().and_then(Vec::pop);
+                    let Some(child) = next else { break };
+                    drop(child);
+                }
+            }
+        });
+    }
 }
 
 /// Own only this capture's new nodes until all relationship writes finish.
@@ -957,4 +1016,43 @@ impl ErrorInfo {
         self.additional_tuple.take();
         self.formatted.take();
     }
+}
+
+#[test]
+fn cached_additional_chain_drops_on_a_small_stack() {
+    use pyo3::types::{PyWeakrefMethods, PyWeakrefReference};
+
+    Python::initialize();
+    std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(|| {
+            Python::attach(|py| {
+                // Build private nodes directly to avoid 16,000 wire rollbacks.
+                let native = Native {
+                    name: None,
+                    message: String::new(),
+                    os_errno: None,
+                    cause: None,
+                };
+                let mut construction = Construction::new(py);
+                let mut root = from_native(py, &native, &mut construction).unwrap();
+                for _ in 0..16_000 {
+                    let parent = from_native(py, &native, &mut construction).unwrap();
+                    parent.borrow_mut(py).additional.push(root);
+                    root = parent;
+                }
+                construction.publish();
+                let mut refs = Vec::new();
+                for node in &construction.nodes {
+                    ErrorInfo::additional_errors(node.bind(py)).unwrap();
+                    refs.push(PyWeakrefReference::new(node.bind(py)).unwrap());
+                }
+                drop(construction);
+                drop(root);
+                assert!(refs.iter().all(|reference| reference.upgrade().is_none()));
+            });
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
