@@ -2,9 +2,11 @@
 
 # pyright: reportPrivateUsage=false
 
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
+from contextlib import contextmanager
+from typing import Literal
 import pytest
-from sqlaero import ColumnInfo, Columns
+from sqlaero import ColumnInfo, Columns, Connection
 from sqlaero._sqlaero import _Rows, _rows_from_packets
 from test_buffered_reader import length, packets
 
@@ -320,3 +322,151 @@ def test_fixed_seed_access_order_reuses_objects_and_preserves_old_metadata() -> 
     retained = columns[0]
     value.close()
     assert columns.keys == keys and retained is columns['u.id'] and retained.name == 'id'
+
+
+def test_cold_reverse_slice_preserves_wide_column_and_text_identity() -> None:
+    width = 1024
+    source = result([field(f"field_{i}".encode(), flags=527) for i in range(width)])
+    columns = source.columns
+    reverse = columns[::-1]
+    names = columns.names
+    description = source.description
+    assert description is not None and description is source.description
+    keys = columns.keys
+    source.close()
+    for index, item in enumerate(reversed(reverse)):
+        assert item is columns[index] is columns[keys[index]]
+        assert item.index == index
+        assert item.name is names[index] is description[index][0]
+        assert item.key is keys[index]
+        assert item.table is item.table and item.type_name is item.type_name
+        assert item.is_nullable is False and item.is_auto_increment is True
+        assert item.is_primary_key_part and item.is_unique_key_part and item.is_non_unique_key_part
+        assert item.flags == 527
+
+
+def test_column_lookup_rejects_bool_and_string_subclasses_before_key_preparation() -> None:
+    class Key(str):
+        pass
+
+    columns = result([field(b"a", table=b"\xff"), field(b"b")]).columns
+    for key in (True, False, Key("a")):
+        with pytest.raises(TypeError, match="exact string keys"):
+            columns[key]
+    assert columns[1].name == "b"
+    with pytest.raises(UnicodeDecodeError):
+        _ = columns.keys
+
+
+@contextmanager
+def zero_row_call_peer(outcome: Literal['ok', 'bad_width', 'call_error']) -> Generator[Connection]:
+    """Serve a zero-row business result, a CALL tail and private output metadata."""
+    import socket
+    from test_buffered_reader import column
+    from test_streaming_state_machine import _connection, _ok, _request, _rows, _send
+
+    def script(peer: socket.socket) -> None:
+        command = _request(peer)
+        assert command.startswith(b'\x03SET @') and command.count(b'CALL ') == 1
+        assert b'SELECT @' in command and command.count(b'SET @') == 2
+        more = 2 | 8  # AUTOCOMMIT and MORE_RESULTS_EXISTS
+        business = _rows([column('business')], [], status=more)
+        if outcome == 'call_error':
+            _send(peer, [_ok(more), *business, b'\xff\x6c\x06#45000CALL failed'])
+            cleanup = _request(peer)
+            assert cleanup.startswith(b'\x03SET @') and cleanup.endswith(b'=NULL')
+            _send(peer, [_ok()])
+        else:
+            if outcome == 'bad_width':
+                output = _rows([column('a'), column('b')], [(None, b'7')], status=more)
+            else:
+                output = _rows([column('a')], [(None,)], status=more)
+            _send(peer, [_ok(more), *business, _ok(more), *output, _ok()])
+        assert _request(peer) == b'\x0e'
+        _send(peer, [_ok()])
+        if outcome != 'call_error':
+            assert _request(peer) == b'\x03CALL `pure`()'
+            _send(peer, [_ok()])
+        assert _request(peer) == b'\x01'
+
+    with _connection(script) as connection:
+        yield connection
+
+
+@pytest.mark.parametrize(("width", "kib"), [(128, 48), (128, 64), (1024, 320), (1024, 384), (1024, 512)])
+def test_sparse_metadata_under_result_limit(width: int, kib: int) -> None:
+    import socket
+    from test_streaming_state_machine import _connection, _request, _rows, _send
+
+    names = tuple(f"f{i}" for i in range(width))
+    sql = "SELECT " + ",".join(f"1 AS {name}" for name in names) + " WHERE 0"
+    fields = [
+        field(name.encode(), table=b"", database=b"", original_table=b"", original_name=b"",
+              column_length=1, flags=129)
+        for name in names
+    ]
+
+    def script(peer: socket.socket) -> None:
+        for _ in range(2):
+            assert _request(peer) == b"\x03" + sql.encode()
+            _send(peer, _rows(fields, []))
+        assert _request(peer) == b"\x01"
+
+    with _connection(script, limit=kib * 1024) as connection, connection.cursor() as cur:
+        assert cur.execute(sql) == 0
+        last = cur.columns[-1]
+        assert last.index == width - 1 and last.is_nullable is False
+        assert last.name == names[-1]
+        assert cur.columns.names == names
+        assert cur.columns.names[-1] is last.name
+        description = cur.description
+        assert description is not None and description[-1][0] is last.name
+        # Repeat with the same per-result quota and a cold item cache.
+        assert cur.execute(sql) == 0
+        reverse = cur.columns[::-1]
+        assert reverse[0] is cur.columns[-1] and reverse[-1] is cur.columns[0]
+        assert reverse[0].name == last.name and reverse[0] is not last
+        assert last.name is description[-1][0]
+
+
+@pytest.mark.parametrize("number", [256, 257])
+def test_metadata_integer_identity_boundary(number: int) -> None:
+    columns = result([field(type_code=253, flags=number, collation_id=number,
+                            column_length=number)] * (number + 1)).columns
+    item = columns[number]
+    for attr in ("index", "column_length", "collation_id", "flags"):
+        first = getattr(item, attr)
+        assert first == number and first is getattr(item, attr)
+    # DECIMAL precision is validated by the core and cannot exceed 65.
+    decimal = result([field(type_code=246, column_length=size) for size in (66, 257, 258)]).columns
+    assert decimal[0].precision == 65 and decimal[0].precision is decimal[0].precision
+    assert decimal[1].precision is None and decimal[2].precision is None
+
+
+def test_concurrent_cold_large_integer_and_metadata_identity() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    source = result([field(f"f{i}".encode(), type_code=253, flags=512,
+                           collation_id=309, column_length=4096) for i in range(1024)])
+    columns = source.columns
+    ready = Barrier(8)
+
+    def read(worker: int) -> tuple[object, ...]:
+        ready.wait(timeout=5)
+        if worker % 3 == 0:
+            item = columns[::-1][123]
+        elif worker % 3 == 1:
+            item = columns["f900"]
+        else:
+            item = columns[900]
+        ready.wait(timeout=5)
+        return (item.index, item.column_length, item.collation_id, item.flags, item.precision,
+                item, item.key, item.name, item.table, item.type_name, columns.keys,
+                columns.names, source.description)
+
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        results = list(executor.map(read, range(8)))
+    assert results[0][:5] == (900, 4096, 309, 512, None)
+    for group in zip(*results, strict=True):
+        assert all(value is group[0] for value in group)

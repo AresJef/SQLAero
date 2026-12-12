@@ -69,7 +69,6 @@ struct State {
     cleanup: Option<Query>,
     current_streaming: bool,
     streaming: bool,
-    prepared: bool,
     expected: usize,
     output: Arc<Output>,
     private_row: Option<RowBatch>,
@@ -83,7 +82,6 @@ struct State {
     boundary: bool,
     variables_touched: bool,
     call_started: bool,
-    call_complete: bool,
     call_confirmation: Option<CommandConfirmation>,
     output_received: bool,
     cleanup_attempted: bool,
@@ -268,7 +266,6 @@ impl Flow {
                 cleanup: later_cleanup,
                 current_streaming,
                 streaming: policy.streaming,
-                prepared,
                 expected,
                 output,
                 private_row: None,
@@ -282,7 +279,6 @@ impl Flow {
                 boundary: false,
                 variables_touched: false,
                 call_started: false,
-                call_complete: false,
                 call_confirmation: None,
                 output_received: false,
                 cleanup_attempted: false,
@@ -301,7 +297,7 @@ impl Flow {
         matches!(self.state.phase, Phase::Done | Phase::Failed)
     }
     pub(crate) fn call_completed(&self) -> bool {
-        self.state.call_complete
+        self.state.call_confirmation.is_some()
     }
     pub(crate) fn call_confirmation(&self) -> Option<CommandConfirmation> {
         self.state.call_confirmation
@@ -433,14 +429,12 @@ impl State {
                     return Err(failure.into());
                 }
                 if self.phase == Phase::Call
-                    && let Some(confirmation) = failure
-                        .command_set_confirmation()
-                        .or_else(|| failure.confirmation().filter(|value| !value.has_rows()))
+                    && let Some(confirmation) = failure.command_set_confirmation()
                 {
-                    self.call_complete = true;
                     self.call_confirmation = Some(confirmation);
                 }
-                self.statement_invalidated |= self.prepared && failure.invalidates_statement();
+                self.statement_invalidated |=
+                    self.layout == Layout::Native && failure.invalidates_statement();
                 Err(failure.into())
             }
         }
@@ -489,7 +483,6 @@ impl State {
         connection: &Connection,
         confirmation: CommandConfirmation,
     ) -> PyResult<()> {
-        self.call_complete = true;
         self.call_confirmation = Some(confirmation);
         self.more(py, connection, self.layout == Layout::Combined)?;
         if self.layout == Layout::Combined || self.layout == Layout::Split {
@@ -568,7 +561,7 @@ impl State {
         status: StatusFlags,
         metadata: Option<StatusFlags>,
     ) -> PyResult<()> {
-        if self.prepared && self.expected == 0 && out(status, metadata) {
+        if self.layout == Layout::Native && self.expected == 0 && out(status, metadata) {
             return Err(errors::client(
                 py,
                 ClientErrorCode::ParameterCount,
@@ -732,7 +725,14 @@ impl State {
             }
             let public = self.phase == Phase::Call;
             if self.phase == Phase::Cleanup {
-                self.cleanup_attempted = true;
+                self.drive_cleanup_stream(
+                    py,
+                    connection,
+                    lease,
+                    budget,
+                    "unexpected private CALL streaming response",
+                )?;
+                continue;
             }
             let role = if public {
                 CommandRole::UserSql
@@ -826,17 +826,6 @@ impl State {
                     })?;
                     self.selected(py, connection, rows, self.select_codec)?;
                 }
-                (
-                    Phase::Cleanup,
-                    StreamEvent::End {
-                        total_rows: None,
-                        completion,
-                        ..
-                    },
-                ) => {
-                    self.track(py, connection, completion.status_flags())?;
-                    self.cleanup_done(py, connection)?;
-                }
                 _ => {
                     return Err(errors::wire(
                         py,
@@ -850,6 +839,39 @@ impl State {
         self.layout == Layout::Combined
             && !self.current.is_finished()
             && (self.phase == Phase::Cleanup || self.phase == Phase::Select && self.output_received)
+    }
+
+    fn drive_cleanup_stream(
+        &mut self,
+        py: Python<'_>,
+        connection: &Connection,
+        lease: &mut CommandLease<'_>,
+        budget: &mut IoBudget,
+        unexpected: &'static str,
+    ) -> PyResult<()> {
+        // This is the existing combined request's final response, not a
+        // replacement request. The common parser retains its sequence.
+        self.cleanup_attempted = true;
+        let result = connection.drive_stream(
+            py,
+            lease,
+            &mut self.current,
+            budget,
+            CommandRole::InternalControl,
+            NonZeroUsize::MIN,
+        );
+        let event = self.received(result)?;
+        match event {
+            StreamEvent::End {
+                total_rows: None,
+                completion,
+                ..
+            } => {
+                self.track(py, connection, completion.status_flags())?;
+                self.cleanup_done(py, connection)
+            }
+            _ => Err(errors::wire(py, WireError::Malformed(unexpected))),
+        }
     }
 
     fn clean_once(
@@ -881,32 +903,13 @@ impl State {
         }
         self.phase = Phase::Cleanup;
         if self.current_streaming {
-            // This is the existing combined request's final response, not a
-            // replacement request. The common parser retains its sequence.
-            self.cleanup_attempted = true;
-            let result = connection.drive_stream(
+            self.drive_cleanup_stream(
                 py,
+                connection,
                 lease,
-                &mut self.current,
                 budget,
-                CommandRole::InternalControl,
-                NonZeroUsize::MIN,
-            );
-            let event = self.received(result)?;
-            match event {
-                StreamEvent::End {
-                    total_rows: None,
-                    completion,
-                    ..
-                } => {
-                    self.track(py, connection, completion.status_flags())?;
-                    self.cleanup_done(py, connection)
-                }
-                _ => Err(errors::wire(
-                    py,
-                    WireError::Malformed("unexpected CALL cleanup response"),
-                )),
-            }
+                "unexpected CALL cleanup response",
+            )
         } else {
             self.private_buffered(py, connection, lease, budget)
         }
@@ -933,7 +936,7 @@ impl State {
                 .ok()
                 .and_then(|facts| facts.metadata_codec());
         }
-        if self.call_complete && self.last_synchronized {
+        if self.call_confirmation.is_some() && self.last_synchronized {
             if let Err(secondary) = self.commit_native(py) {
                 errors::additional(py, &primary, secondary, "retaining confirmed CALL output");
             }
@@ -963,7 +966,7 @@ impl State {
                 "while {}; CALL sending started={}, CALL completion confirmed={}, complete OUT carrier received={}, output committed={}, private cleanup confirmed={}; no CALL request was replayed; these facts do not imply transaction commit",
                 stage.name(),
                 self.call_started,
-                self.call_complete,
+                self.call_confirmation.is_some(),
                 self.output_received,
                 self.output_saved,
                 self.cleanup_confirmed

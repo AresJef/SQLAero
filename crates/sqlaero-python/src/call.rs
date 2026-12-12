@@ -23,7 +23,7 @@ pub(crate) fn slot_prefix<'a>(
     py: Python<'_>,
     connection: &'a crate::connection::Connection,
 ) -> PyResult<&'a str> {
-    if connection.call_slots.get().is_none() {
+    crate::py_util::once_try_init(&connection.call_slots, || {
         let mut random = [0_u8; 8];
         getrandom::fill(&mut random).map_err(|error| {
             errors::client_format(
@@ -42,19 +42,9 @@ pub(crate) fn slot_prefix<'a>(
             name.push(char::from(HEX[(byte & 15) as usize]));
         }
         name.push('_');
-        let _existing = connection.call_slots.set(name);
-    }
-    connection
-        .call_slots
-        .get()
-        .map(String::as_str)
-        .ok_or_else(|| {
-            errors::client(
-                py,
-                ClientErrorCode::InternalState,
-                "The private CALL slot namespace could not be retained",
-            )
-        })
+        Ok(name)
+    })
+    .map(String::as_str)
 }
 
 /// Fixed control ownership is reserved before target SQL begins. Raw rows stay
@@ -66,7 +56,7 @@ pub(crate) struct Output {
     rows: OnceLock<Arc<RowBatch>>,
     codec: OnceLock<OutputCodec>,
     ready: AtomicBool,
-    snapshot: OnceLock<Arc<Snapshot>>,
+    snapshot: OnceLock<Snapshot>,
     _owner: Reservation,
 }
 
@@ -161,48 +151,33 @@ impl Output {
         if let Some(cached) = self.cached(py) {
             return Ok(cached);
         }
-        if self.snapshot.get().is_none() {
-            let prepared = if self.positions.is_empty() {
-                Snapshot::empty(types.clone_ref(py))
-            } else {
-                let rows = self.rows.get().ok_or_else(|| {
-                    errors::client(
-                        py,
-                        ClientErrorCode::InternalState,
-                        "The ready CALL output has no complete native row",
-                    )
-                })?;
-                if self.codec.get().is_none() {
-                    return Err(errors::client(
-                        py,
-                        ClientErrorCode::UnsupportedCharset,
-                        "The CALL output's actual metadata encoding is unknown or unsupported; no earlier encoding was substituted",
-                    ));
-                }
-                let mut indices = Buffer::tracked(rows.scope());
-                indices
-                    .extend_from_slice(&self.positions)
-                    .map_err(|error| output::memory(py, error))?;
-                Snapshot::new(
-                    py,
-                    Arc::clone(rows),
-                    indices,
-                    self.options,
-                    types.clone_ref(py),
-                )?
-            };
-            let _already_published = self.snapshot.set(Arc::new(prepared));
-        }
-        self.snapshot
-            .get()
-            .ok_or_else(|| {
+        let snapshot = crate::py_util::once_try_init(&self.snapshot, || {
+            if self.positions.is_empty() {
+                return Ok(Snapshot::empty(types.clone_ref(py)));
+            }
+            let rows = self.rows.get().ok_or_else(|| {
                 errors::client(
                     py,
                     ClientErrorCode::InternalState,
-                    "The CALL output snapshot could not be retained",
+                    "The ready CALL output has no complete native row",
                 )
-            })?
-            .get(py)
+            })?;
+            if self.codec.get().is_none() {
+                return Err(errors::client(
+                    py,
+                    ClientErrorCode::UnsupportedCharset,
+                    "The CALL output's actual metadata encoding is unknown or unsupported; no earlier encoding was substituted",
+                ));
+            }
+            Snapshot::new(
+                py,
+                Arc::clone(rows),
+                &self.positions,
+                self.options,
+                types.clone_ref(py),
+            )
+        })?;
+        snapshot.get(py, &self.positions)
     }
     pub(crate) fn traverse(
         &self,
