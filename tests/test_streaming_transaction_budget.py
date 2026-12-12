@@ -238,3 +238,91 @@ def test_confirmed_commit_err_and_needed_rollback_share_exit_remaining_budget(
                                  'COMMIT sent', 'COMMIT ERR held', 'delayed packet delivered',
                                  'ROLLBACK sent', 'control OK held']
         assert cursor.row_count == cursor.batch_row_count == 1
+
+
+def test_commit_deadline_before_send_reports_no_attempt_after_acquisition() -> None:
+    from test_public_connection import run_scripted_peer
+
+    run_scripted_peer(r"""
+import pytest
+from sqlaero.errors import OperationalTimeoutError, SQLAeroErrorCode
+
+def peer(channel) -> None:
+    assert _request(channel) == b'\x03START TRANSACTION'
+    _send(channel, [_ok(0x0003)])
+    assert channel.recv(1) == b''
+
+with _connection(peer) as connection:
+    scope = connection.transaction()
+    cursor = scope.__enter__()
+    connection.operation_timeout = 1e-9
+    with pytest.raises(OperationalTimeoutError) as caught:
+        scope.__exit__(None, None, None)
+    assert caught.value.code == SQLAeroErrorCode.OPERATION_DEADLINE
+    assert caught.value.error_info.stage == 'transaction.exit'
+    assert cursor.closed and connection.closed
+    notes = '\n'.join(caught.value.__notes__)
+    assert 'COMMIT was not attempted' in notes
+    assert 'ROLLBACK was not attempted' in notes
+    assert 'COMMIT entered sending' not in notes
+""")
+
+
+@pytest.mark.parametrize('local', [True, False], ids=['local-65551', 'server-1644'])
+@pytest.mark.parametrize('rollback_err', [False, True], ids=['rollback-ok', 'rollback-1645'])
+@pytest.mark.parametrize('business', [False, True], ids=['normal', 'business'])
+def test_synchronized_drain_failure_before_rollback(
+    local: bool, rollback_err: bool, business: bool,
+) -> None:
+    from test_public_connection import run_scripted_peer
+
+    case = f'local, rollback_err, business = {local}, {rollback_err}, {business}\n'
+    run_scripted_peer(case + r"""
+import pytest
+from sqlaero.errors import SQLAeroError
+
+def peer(channel):
+    assert _request(channel) == b'\x03START TRANSACTION'
+    _send(channel, [_ok(3)])
+    assert _request(channel) == b'\x03SELECT value'
+    if local:
+        variable = length(b'character_set_results') + length(b'latin1')
+        end = b'\xfe' + _ok(0x4003)[1:] + length(b'\x00' + length(variable))
+    else:
+        end = b'\xff\x6c\x06#45000late stream ERR'
+    _send(channel, [b'\x01', column('value'), end])
+    assert _request(channel) == b'\x03ROLLBACK AND NO CHAIN NO RELEASE'
+    if rollback_err:
+        _send(channel, [b'\xff\x6d\x06#45000rollback ERR'])
+        assert channel.recv(1) == b''
+    else:
+        _send(channel, [_ok()])
+        assert _request(channel) == b'\x01'
+
+with _connection(peer) as client:
+    original = RuntimeError('business')
+    with pytest.raises(RuntimeError if business else SQLAeroError) as caught:
+        with client.transaction(streaming=True) as cursor:
+            cursor.execute('SELECT value')
+            if business:
+                raise original
+    error = caught.value
+    notes = '\n'.join(error.__notes__)
+    if business:
+        assert error is original
+        assert 'transaction.drain' in notes
+    else:
+        assert error.code == (65551 if local else 1644)
+        assert error.is_server_error is (not local)
+        assert error.error_info.stage == 'transaction.drain'
+        additional = [(item.code, item.stage) for item in error.error_info.additional_errors]
+        assert additional == ([(1645, 'transaction.rollback')] if rollback_err else [])
+    assert cursor.closed and client.closed is rollback_err
+    assert notes.count('COMMIT was not attempted') == (0 if business else 1)
+    assert 'entered sending' not in notes
+    assert 'No transaction-control command was sent' not in notes
+    rollback_note = 'transaction.rollback' if rollback_err else 'ROLLBACK of the current transaction was confirmed'
+    assert rollback_note in notes
+    if not business:
+        assert notes.index('COMMIT was not attempted') < notes.index(rollback_note)
+""")
