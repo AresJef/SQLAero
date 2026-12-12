@@ -2,7 +2,9 @@
 
 # pyright: reportPrivateUsage=false
 
+from collections.abc import Callable
 from enum import IntEnum
+import socket
 from typing import Any
 
 import pytest
@@ -136,3 +138,72 @@ def test_port_rejects_unbounded_integers_before_opening_a_socket(port: int, mess
     with pytest.raises(ValueError) as caught:
         connect(user='fixture', port=port)
     assert str(caught.value) == message
+
+
+@pytest.mark.parametrize(('port', 'kind', 'message'), [
+    (False, TypeError, 'port must be a positive int; bool is not accepted'),
+    (0, ValueError, 'port must be greater than zero'),
+    (65536, ValueError, 'port must be an integer in 1..=65535'),
+])
+def test_port_validation_preserves_precise_errors(port: int, kind: type[Exception], message: str) -> None:
+    from sqlaero import connect
+
+    with pytest.raises(kind) as caught:
+        connect(user='fixture', port=port)
+    assert type(caught.value) is kind
+    assert str(caught.value) == message
+
+
+def test_packet_probe_completion_errors_remain_distinct() -> None:
+    from sqlaero._sqlaero import _rows_from_packets
+    from test_feature_expansion_a_warnings import decode as _warnings_from_packets
+
+    with pytest.raises(ValueError, match='fixture has no complete response'):
+        _rows_from_packets([])
+    with pytest.raises(ValueError, match='fixture has no complete diagnostic row response'):
+        _warnings_from_packets([])
+    ok = b'\x00\x00\x00\x02\x00\x00\x00'
+    for probe in (_rows_from_packets, _warnings_from_packets):
+        with pytest.raises(ValueError, match='fixture contains a second response'):
+            probe([ok, ok])
+
+
+def replay_after_first_result(original: Exception) -> Exception:
+    return replay_twice(original)[0]
+
+
+def replay_twice(
+    original: Exception, before_replay: Callable[[], None] | None = None,
+) -> tuple[Exception, Exception]:
+    """Exercise the installed cursor with a scripted first response and a failing second input."""
+    from sqlaero import CustomEscape
+    from test_buffered_reader import column
+    from test_streaming_state_machine import _connection, _request, _rows, _send
+
+    def script(peer: socket.socket) -> None:
+        assert _request(peer) == b'\x03SELECT 7'
+        _send(peer, _rows([column('value')], [(b'7',)]))
+        assert _request(peer) == b'\x01'
+
+    calls = 0
+
+    def fail(_value: int) -> str:
+        nonlocal calls
+        calls += 1
+        raise original
+
+    with _connection(script) as client, client.cursor() as cur:
+        with pytest.raises(type(original)) as immediate:
+            cur.executemany('SELECT %s', [(7,), (CustomEscape(8, fail),)])
+        assert immediate.value is original
+        assert cur.fetchall() == ((7,),)
+        if before_replay is not None:
+            before_replay()
+        with pytest.raises(Exception) as first:
+            cur.nextset()
+        with pytest.raises(Exception) as second:
+            cur.nextset()
+        assert calls == 1
+        assert first.value is not second.value
+        return first.value, second.value
+    raise AssertionError('the scripted cursor suppressed its failure')

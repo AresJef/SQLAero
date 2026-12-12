@@ -1,13 +1,12 @@
 //! Private installation, protocol fixture, and measurement probes.
 
-use crate::{config, diagnostics, errors, input, json, output, reader, target, types};
+use crate::{config, diagnostics, errors, input, json, output, py_util, reader, target};
 use pyo3::exceptions::{PyUnicodeDecodeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyString};
 
-fn output_types_from_owner(owner: &Bound<'_, PyAny>) -> PyResult<Py<types::OutputTypes>> {
-    let scalar = owner.extract::<PyRef<'_, input::ScalarTypes>>()?;
-    Ok(scalar.output_types().clone_ref(owner.py()))
+fn scalar_types<'py>(module: &Bound<'py, PyModule>) -> PyResult<Bound<'py, input::ScalarTypes>> {
+    Ok(errors::attribute(module.as_any(), c"_scalar_types")?.cast_into()?)
 }
 
 /// Exercise the shared native size parser through the installed extension.
@@ -38,7 +37,7 @@ pub(crate) fn _encode_scalar<'py>(
     no_backslash: bool,
 ) -> PyResult<Bound<'py, PyBytes>> {
     let py = module.py();
-    let owner = module.getattr(PyString::from_bytes(module.py(), b"_scalar_types")?)?;
+    let owner = scalar_types(module)?;
     let types = owner.extract::<PyRef<'_, input::ScalarTypes>>()?;
     let mut request = Vec::new();
     let encoding = sqlaero_core::charset::resolve(charset, None)
@@ -51,7 +50,7 @@ pub(crate) fn _encode_scalar<'py>(
         limit,
     };
     target::mysql::scalar::write(&types, data, &mut request, &context, None)?;
-    Ok(PyBytes::new(module.py(), &request))
+    Ok(py_util::bytes(module.py(), &request)?.cast_into()?)
 }
 
 /// Own the actual native writer output; conversion is only for untimed checks.
@@ -137,10 +136,7 @@ pub(crate) fn _prepare_encoder(
     no_backslash: bool,
 ) -> PyResult<_ValueEncoder> {
     let py = module.py();
-    let types = module
-        .getattr(PyString::from_bytes(module.py(), b"_scalar_types")?)?
-        .cast_into::<input::ScalarTypes>()?
-        .unbind();
+    let types = scalar_types(module)?.unbind();
     let encoding = sqlaero_core::charset::resolve(None, None)
         .map_err(|error| errors::builtin_format::<PyValueError>(py, format_args!("{error}")))?;
     let context = sqlaero_core::bind::Context {
@@ -171,7 +167,7 @@ pub(crate) fn _decode_text<'py>(
             .charset,
     );
     match codec.decode(data.as_bytes()) {
-        Ok(text) => Ok(PyString::new(py, &text)),
+        Ok(text) => PyString::from_bytes(py, text.as_bytes()),
         Err(CodecError::Decode { start, end }) => {
             match py.get_type::<PyUnicodeDecodeError>().call1((
                 codec.name(),
@@ -228,7 +224,7 @@ pub(crate) fn _bind_sql<'py>(
     );
     let budget = crate::control::Control::local(&origin);
     crate::control::check(py, &budget)?;
-    let owner = module.getattr(PyString::from_bytes(module.py(), b"_scalar_types")?)?;
+    let owner = scalar_types(module)?;
     let types = owner.extract::<PyRef<'_, input::ScalarTypes>>()?;
     let context = Context {
         codec: Codec::new(
@@ -252,9 +248,9 @@ pub(crate) fn _bind_sql<'py>(
         &types,
         &budget,
     )?;
-    let output = pyo3::types::PyList::empty(py);
+    let output = py_util::list(py, [])?;
     while let Some(request) = planner.next(py, &context, &budget)? {
-        output.append(PyBytes::new(py, &request.bytes))?;
+        output.append(py_util::bytes(py, &request.bytes)?)?;
     }
     Ok(output)
 }
@@ -286,8 +282,8 @@ pub(crate) fn _decode_field<'py>(
     let Some(data) = data else {
         return Ok(py.None().into_bound(py));
     };
-    let owner = module.getattr(PyString::from_bytes(module.py(), b"_scalar_types")?)?;
-    let types = output_types_from_owner(&owner)?;
+    let owner = scalar_types(module)?;
+    let types = owner.get().output_types().clone_ref(py);
     let options = sqlaero_core::result::decode::Options {
         decode_json,
         decode_set,
@@ -362,8 +358,8 @@ pub(crate) fn _decode_binary_field<'py>(
     let column = &rows.columns[0];
     let native = sqlaero_core::protocol::binary::value(column, data.as_bytes())
         .map_err(|error| errors::wire(py, error))?;
-    let owner = errors::attribute(module.as_any(), c"_scalar_types")?;
-    let types = output_types_from_owner(&owner)?;
+    let owner = scalar_types(module)?;
+    let types = owner.get().output_types().clone_ref(py);
     let plan = reader::column_plan(
         column,
         Options {
@@ -379,6 +375,29 @@ pub(crate) fn _decode_binary_field<'py>(
     output::value(py, native, plan, types.get(), None)
 }
 
+fn feed_packets(
+    packets: &Bound<'_, pyo3::types::PyList>,
+    map_error: impl Fn(sqlaero_core::result::text::ResultError) -> PyErr,
+) -> PyResult<Option<sqlaero_core::result::text::Response>> {
+    use sqlaero_core::{protocol::CapabilityFlags, result::text::Receiver};
+    let py = packets.py();
+    let caps = CapabilityFlags::CLIENT_PROTOCOL_41 | CapabilityFlags::CLIENT_DEPRECATE_EOF;
+    let mut receiver = Receiver::isolated(caps, 256 * 1024 * 1024).map_err(&map_error)?;
+    let mut complete = None;
+    for index in 0..packets.len() {
+        if complete.is_some() {
+            return Err(errors::builtin_message::<PyValueError>(
+                py,
+                "packet fixture contains a second response",
+            ));
+        }
+        let packet = packets.get_item(index)?.cast_into::<PyBytes>()?;
+        complete = receiver.push(packet.as_bytes()).map_err(&map_error)?;
+        py.check_signals()?;
+    }
+    Ok(complete)
+}
+
 /// Exercise the real diagnostic decoder with complete real-format responses.
 /// The shared Receiver owns protocol validation; no metadata-name snapshots,
 /// transport, Cursor or alternate protocol parser are constructed here.
@@ -389,37 +408,22 @@ pub(crate) fn _warnings_from_packets<'py>(
     packets: &Bound<'py, pyo3::types::PyList>,
     strict: bool,
 ) -> PyResult<Bound<'py, pyo3::types::PyTuple>> {
-    use sqlaero_core::protocol::CapabilityFlags;
     use sqlaero_core::result::decode::Options;
-    use sqlaero_core::result::text::{Receiver, Response};
+    use sqlaero_core::result::text::Response;
     use sqlaero_core::session::query::QueryError;
     use sqlaero_core::transport::deadline::IoBudget;
     let py = module.py();
-    let caps = CapabilityFlags::CLIENT_PROTOCOL_41 | CapabilityFlags::CLIENT_DEPRECATE_EOF;
-    let mut receiver = Receiver::isolated(caps, 256 * 1024 * 1024)
-        .map_err(|error| errors::query(py, QueryError::Result(error)))?;
-    let mut complete = None;
-    for index in 0..packets.len() {
-        if complete.is_some() {
-            return Err(errors::builtin_message::<PyValueError>(
-                py,
-                "packet fixture contains a second response",
-            ));
-        }
-        let packet = packets.get_item(index)?.cast_into::<PyBytes>()?;
-        complete = receiver
-            .push(packet.as_bytes())
-            .map_err(|error| errors::query(py, QueryError::Result(error)))?;
-        py.check_signals()?;
-    }
+    let complete = feed_packets(packets, |error| {
+        errors::query(py, QueryError::Result(error))
+    })?;
     let Some(Response::Rows(rows)) = complete else {
         return Err(errors::builtin_message::<PyValueError>(
             py,
             "packet fixture has no complete diagnostic row response",
         ));
     };
-    let owner = module.getattr(PyString::from_bytes(py, b"_scalar_types")?)?;
-    let types = output_types_from_owner(&owner)?;
+    let owner = scalar_types(module)?;
+    let types = owner.get().output_types().clone_ref(py);
     let options = Options {
         decode_text_strict: strict,
         ..Options::default()
@@ -453,37 +457,18 @@ pub(crate) fn _rows_from_packets(
     decode_text_strict: bool,
     decode_date_strict: bool,
 ) -> PyResult<reader::Reader> {
-    use sqlaero_core::{
-        protocol::CapabilityFlags,
-        result::text::{Receiver, Response},
-    };
+    use sqlaero_core::result::text::Response;
     let py = module.py();
-    let capabilities = CapabilityFlags::CLIENT_PROTOCOL_41 | CapabilityFlags::CLIENT_DEPRECATE_EOF;
-    let mut collector = Receiver::isolated(capabilities, 256 * 1024 * 1024)
-        .map_err(|error| errors::builtin_format::<PyValueError>(py, format_args!("{error}")))?;
-    let mut complete = None;
-    for index in 0..packets.len() {
-        if complete.is_some() {
-            return Err(crate::errors::builtin_message::<PyValueError>(
-                py,
-                "packet fixture contains a second response",
-            ));
-        }
-        let packet = packets.get_item(index)?.cast_into::<PyBytes>()?;
-        complete = collector
-            .push(packet.as_bytes())
-            .map_err(|error| errors::builtin_format::<PyValueError>(py, format_args!("{error}")))?;
-        py.check_signals()?;
-    }
+    let complete = feed_packets(packets, |error| {
+        errors::builtin_format::<PyValueError>(py, format_args!("{error}"))
+    })?;
     let response = complete.ok_or_else(|| {
         crate::errors::builtin_message::<PyValueError>(
             py,
             "packet fixture has no complete response",
         )
     })?;
-    let types = module
-        .getattr(PyString::from_bytes(module.py(), b"_scalar_types")?)?
-        .cast_into::<input::ScalarTypes>()?;
+    let types = scalar_types(module)?;
     let result = reader::Reader::empty(types.get().output_types().clone_ref(py));
     let options = sqlaero_core::result::decode::Options {
         decode_json,

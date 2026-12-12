@@ -1366,3 +1366,15 @@ print(failure)
         outcomes[outcome] += 1
     assert all(outcomes.values()), outcomes
     print(f'{access} {relationship} offsets 0..34: {outcomes}')
+
+
+@pytest.mark.parametrize('sign', [-1, 1])
+def test_snapshot_code_display_exceeds_python_decimal_limit(sign: int) -> None:
+    code = sign * 10**5000
+    spelling = ('-' if sign < 0 else '') + '1' + '0' * 5000
+    error = SQLAeroError('wide', code=code)
+    info = error.error_info
+    assert info.code == code
+    assert str(error) == f'Error [{spelling}]: wide'
+    assert f'code={spelling},' in str(info)
+    assert f'code={spelling},' in repr(info)

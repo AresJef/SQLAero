@@ -7,7 +7,7 @@
 use super::{SQLAeroError, attribute, memory_error, message};
 use crate::py_util::{self, tuple_from_ready_vec};
 use pyo3::class::{PyTraverseError, PyVisit};
-use pyo3::exceptions::{PyAttributeError, PyBaseException, PyRuntimeError, PyTypeError};
+use pyo3::exceptions::{PyBaseException, PyRuntimeError, PyTypeError};
 use pyo3::types::{PyBool, PyBoolMethods, PyDict, PyInt, PyList, PyString, PyTuple, PyType};
 use pyo3::{ffi, prelude::*};
 use std::cell::Cell;
@@ -106,7 +106,7 @@ impl Native {
     pub(super) fn try_clone(&self, py: Python<'_>) -> PyResult<Self> {
         Ok(Self {
             name: self.name,
-            message: copy_text(py, &self.message)?,
+            message: py_util::copy_str(py, &self.message)?,
             os_errno: self.os_errno,
             cause: self
                 .cause
@@ -302,20 +302,59 @@ impl Drop for Construction<'_> {
     }
 }
 
-fn copy_text(py: Python<'_>, text: &str) -> PyResult<String> {
-    message(py, format_args!("{text}"))
+pub(super) fn type_dict<'py>(typ: &Bound<'py, PyType>) -> PyResult<Bound<'py, PyDict>> {
+    // SAFETY: PyType_GetDict returns a new reference for the live type.
+    // Read it without invoking metaclass attribute hooks.
+    let dict = unsafe {
+        Bound::<PyAny>::from_owned_ptr_or_err(typ.py(), ffi::PyType_GetDict(typ.as_type_ptr()))?
+    };
+    Ok(dict.cast_into()?)
+}
+
+enum NoteSource<'py> {
+    Missing,
+    List(Bound<'py, PyList>),
+    Unsupported,
+}
+
+fn note_source<'py>(value: &Bound<'py, PyAny>) -> PyResult<NoteSource<'py>> {
+    let py = value.py();
+    let key = PyString::from_bytes(py, b"__notes__")?;
+    // A descriptor may override even an instance entry. Never bind it.
+    let mut inherited = None;
+    for ancestor in value.get_type().mro().iter() {
+        if let Some(default) = type_dict(ancestor.cast::<PyType>()?)?.get_item(&key)? {
+            if !default.is_exact_instance_of::<PyList>() {
+                return Ok(NoteSource::Unsupported);
+            }
+            inherited = Some(default);
+            break;
+        }
+    }
+    // SAFETY: a live BaseException's intrinsic dictionary can be read without
+    // invoking its custom __getattribute__ or a user __notes__ descriptor.
+    let dictionary = unsafe {
+        Bound::<PyAny>::from_owned_ptr_or_err(
+            py,
+            pyo3::ffi::PyObject_GenericGetDict(value.as_ptr(), std::ptr::null_mut()),
+        )?
+    }
+    .cast_into::<PyDict>()
+    .map_err(|_| {
+        super::builtin_message::<PyTypeError>(py, "exception dictionary must be a dict")
+    })?;
+    Ok(match dictionary.get_item(key)?.or(inherited) {
+        None => NoteSource::Missing,
+        Some(notes) => match notes.cast_into::<PyList>() {
+            Ok(list) => NoteSource::List(list),
+            Err(_) => NoteSource::Unsupported,
+        },
+    })
 }
 
 fn notes<'py>(value: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyTuple>> {
     let py = value.py();
-    let notes = match attribute(value, c"__notes__") {
-        Ok(notes) => notes,
-        Err(error) if error.is_instance_of::<PyAttributeError>(py) => {
-            return Ok(PyTuple::empty(py));
-        }
-        Err(error) => return Err(error),
-    };
-    let Ok(notes) = notes.cast::<PyList>() else {
+    let NoteSource::List(notes) = note_source(value)? else {
         return Ok(PyTuple::empty(py));
     };
     let mut frozen = Vec::new();
@@ -335,62 +374,41 @@ fn notes<'py>(value: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyTuple>> {
 pub(super) fn retained_notes<'py>(
     value: &Bound<'py, PyAny>,
     remaining: &mut usize,
-) -> PyResult<(Bound<'py, PyTuple>, bool)> {
+) -> PyResult<(Option<Bound<'py, PyTuple>>, Option<&'static str>)> {
     let py = value.py();
-    // SAFETY: a live BaseException's intrinsic dictionary can be read without
-    // invoking its custom __getattribute__ or a user __notes__ descriptor.
-    let dictionary = unsafe {
-        Bound::<PyAny>::from_owned_ptr_or_err(
-            py,
-            pyo3::ffi::PyObject_GenericGetDict(value.as_ptr(), std::ptr::null_mut()),
-        )?
-    }
-    .cast_into::<PyDict>()
-    .map_err(|_| {
-        super::builtin_message::<PyTypeError>(py, "exception dictionary must be a dict")
-    })?;
-    let Some(notes) = dictionary.get_item(PyString::from_bytes(py, b"__notes__")?)? else {
-        return Ok((PyTuple::empty(py), true));
-    };
-    let Ok(notes) = notes.cast::<PyList>() else {
-        return Ok((PyTuple::empty(py), false));
+    let notes = match note_source(value)? {
+        NoteSource::Missing => return Ok((None, None)),
+        NoteSource::Unsupported => {
+            return Ok((
+                None,
+                Some("exception notes cannot be safely copied without invoking custom state"),
+            ));
+        }
+        NoteSource::List(notes) => notes,
     };
     let mut copied = Vec::new();
-    let mut complete = true;
+    let mut failure = None;
     for note in notes.iter().rev() {
-        match super::saved_text(&note, remaining)? {
+        match super::saved::saved_text(&note, remaining)? {
             Some(text) => {
                 copied.try_reserve(1).map_err(|_| super::memory_error(py))?;
                 copied.push(text.into_any().unbind());
             }
             None => {
-                complete = false;
+                failure = Some("not all original notes fit the bounded retained failure facts");
                 break;
             }
         }
     }
     copied.reverse();
-    Ok((tuple_from_ready_vec(py, copied)?, complete))
+    Ok((Some(tuple_from_ready_vec(py, copied)?), failure))
 }
 fn stack(py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<Option<Py<PyAny>>> {
     let traceback = attribute(value, c"__traceback__")?;
     if traceback.is_none() {
         return Ok(None);
     }
-    // SAFETY: Python is attached and the module name is NUL-terminated.
-    // Import returns an owned reference or the original Python error.
-    let module = unsafe {
-        Bound::<PyAny>::from_owned_ptr_or_err(
-            py,
-            pyo3::ffi::PyImport_ImportModule(c"traceback".as_ptr()),
-        )?
-    };
-    if !module.is_instance_of::<PyModule>() {
-        return Err(super::builtin_message::<PyTypeError>(
-            py,
-            "traceback import must return a module",
-        ));
-    }
+    let module = super::module(py, c"traceback")?;
     let frames = attribute(&module, c"walk_tb")?.call1((traceback,))?;
     let keywords = py_util::dict_new(py)?;
     keywords.set_item(
@@ -419,7 +437,7 @@ fn fresh(
     stage: Option<&str>,
     include_additional: bool,
     construction: &mut Construction<'_>,
-) -> PyResult<Py<ErrorInfo>> {
+) -> PyResult<(Py<ErrorInfo>, Option<Box<Native>>)> {
     let (message, native_display, code, is_server_error, native, additional, actual_stage) =
         if let Ok(error) = value.extract::<PyRef<'_, SQLAeroError>>() {
             let code = error
@@ -452,7 +470,7 @@ fn fresh(
                 additional,
                 stage
                     .or(state.stage)
-                    .map(|stage| copy_text(py, stage))
+                    .map(|stage| py_util::copy_str(py, stage))
                     .transpose()?,
             )
         } else {
@@ -463,7 +481,9 @@ fn fresh(
                 None,
                 None,
                 Vec::new(),
-                stage.map(|stage| copy_text(py, stage)).transpose()?,
+                stage
+                    .map(|stage| py_util::copy_str(py, stage))
+                    .transpose()?,
             )
         };
     let os_errno = if value.is_instance_of::<pyo3::exceptions::PyOSError>() {
@@ -477,7 +497,7 @@ fn fresh(
         native_type: native
             .as_ref()
             .and_then(|native| native.name)
-            .map(|name| copy_text(py, name))
+            .map(|name| py_util::copy_str(py, name))
             .transpose()?,
         message,
         native_display,
@@ -502,11 +522,8 @@ fn fresh(
     if !additional.is_empty() {
         result.borrow_mut(py).edges_mut(py)?.additional = additional;
     }
-    if let Some(cause) = native.as_ref().and_then(|native| native.cause.as_deref()) {
-        let cause = from_native(py, cause, construction)?;
-        result.borrow_mut(py).edges_mut(py)?.cause = Some(cause);
-    }
-    Ok(result)
+    // The dynamic Python cause is read exactly once by the graph walk.
+    Ok((result, native.and_then(|native| native.cause)))
 }
 fn from_native(
     py: Python<'_>,
@@ -522,7 +539,10 @@ fn from_native(
     let result = construction.object(ErrorInfo {
         stage: None,
         exception_type: None,
-        native_type: native.name.map(|name| copy_text(py, name)).transpose()?,
+        native_type: native
+            .name
+            .map(|name| py_util::copy_str(py, name))
+            .transpose()?,
         native_display: false,
         message,
         code: None,
@@ -609,18 +629,18 @@ pub(super) fn capture(
     let baseline = relationship_baseline(root_value)?;
     let root_source = root_value.as_any();
     let mut construction = Construction::new(py);
-    let root = fresh(py, root_source, stage, true, &mut construction)?;
+    let (root, native_cause) = fresh(py, root_source, stage, true, &mut construction)?;
     let root_address = root_source.as_ptr() as usize;
     let mut seen = HashMap::new();
     let mut pending = VecDeque::new();
     // Process the root on the stack. Leaf captures need no graph-work storage.
-    let mut current = Some((root_source.clone(), root.clone_ref(py)));
+    let mut current = Some((root_source.clone(), root.clone_ref(py), native_cause));
     // Callbacks can create a never-ending sequence of fresh exceptions.
     // Bound new relationships independently of stored exception chains.
     const MAX_DYNAMIC_NODES: usize = 4_096;
     let mut dynamic_nodes = 0;
     let mut processed = 0;
-    while let Some((original, info)) = current {
+    while let Some((original, info, native_cause)) = current {
         if processed % 64 == 0 {
             py.check_signals()?;
         }
@@ -629,6 +649,12 @@ pub(super) fn capture(
         for (index, name) in RELATIONSHIPS.into_iter().enumerate() {
             let target = attribute(&original, name)?;
             if target.is_none() {
+                if index == 0
+                    && let Some(native) = native_cause.as_deref()
+                {
+                    let cause = from_native(py, native, &mut construction)?;
+                    info.borrow_mut(py).edges_mut(py)?.cause = Some(cause);
+                }
                 continue;
             }
             if !stored
@@ -664,9 +690,9 @@ pub(super) fn capture(
             } else {
                 seen.try_reserve(1).map_err(|_| memory_error(py))?;
                 pending.try_reserve(1).map_err(|_| memory_error(py))?;
-                let node = fresh(py, &target, None, false, &mut construction)?;
+                let (node, native_cause) = fresh(py, &target, None, false, &mut construction)?;
                 seen.insert(address, (target.clone().unbind(), node.clone_ref(py)));
-                pending.push_back((target, node.clone_ref(py)));
+                pending.push_back((target, node.clone_ref(py), native_cause));
                 node
             };
             let mut value = info.borrow_mut(py);
@@ -710,10 +736,10 @@ fn label(py: Python<'_>, info: &ErrorInfo, qualified: bool) -> PyResult<String> 
         return if qualified && module != "builtins" {
             message(py, format_args!("{module}.{name}"))
         } else {
-            copy_text(py, name)
+            py_util::copy_str(py, name)
         };
     }
-    copy_text(py, info.native_type.as_deref().unwrap_or("NativeError"))
+    py_util::copy_str(py, info.native_type.as_deref().unwrap_or("NativeError"))
 }
 fn formatted_text_error(py: Python<'_>) -> PyErr {
     super::builtin_message::<PyTypeError>(py, "diagnostic formatting must return str")
@@ -848,6 +874,19 @@ fn format_traceback(py: Python<'_>, root: &Bound<'_, ErrorInfo>) -> PyResult<Opt
     ))
 }
 
+impl ErrorInfo {
+    fn display_code<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyString>>> {
+        self.code
+            .as_ref()
+            .map(|code| {
+                let value = py_util::SignedInteger::from_python(code.bind(py).as_any())?;
+                let text = super::code_text(py, &value)?;
+                PyString::from_bytes(py, text.as_bytes())
+            })
+            .transpose()
+    }
+}
+
 #[pymethods]
 impl ErrorInfo {
     /// Reliable handling stage, or None when no stage was recorded.
@@ -918,62 +957,35 @@ impl ErrorInfo {
     fn additional_errors(slf: &Bound<'_, Self>) -> PyResult<Py<PyTuple>> {
         let py = slf.py();
         let info = slf.borrow();
-        if let Some(cached) = info.additional_tuple.get() {
-            return Ok(cached.clone_ref(py));
-        }
-        let additional = info
-            .edges
-            .as_ref()
-            .map_or(&[][..], |edges| edges.additional.as_slice());
-        let mut values = Vec::new();
-        values
-            .try_reserve_exact(additional.len())
-            .map_err(|_| memory_error(py))?;
-        values.extend(
-            additional
-                .iter()
-                .map(|value| value.clone_ref(py).into_any()),
-        );
-        let value = tuple_from_ready_vec(py, values)?.unbind();
-        // Construction can call Python. Only the finished reference enters the
-        // publication slot, so concurrent readers can reuse the first winner.
-        let _ = info.additional_tuple.set(value);
-        info.additional_tuple
-            .get()
-            .map(|value| value.clone_ref(py))
-            .ok_or_else(|| {
-                crate::errors::builtin_message::<PyRuntimeError>(
-                    py,
-                    "diagnostic additional-error publication is unavailable",
-                )
-            })
+        let tuple = py_util::once_try_init(&info.additional_tuple, || {
+            let additional = info
+                .edges
+                .as_ref()
+                .map_or(&[][..], |edges| edges.additional.as_slice());
+            let mut values = Vec::new();
+            values
+                .try_reserve_exact(additional.len())
+                .map_err(|_| memory_error(py))?;
+            values.extend(
+                additional
+                    .iter()
+                    .map(|value| value.clone_ref(py).into_any()),
+            );
+            tuple_from_ready_vec(py, values).map(Bound::unbind)
+        })?;
+        Ok(tuple.clone_ref(py))
     }
     /// Captured Python traceback/chain text, formatted once without live frames.
     #[getter]
     fn traceback(slf: &Bound<'_, Self>) -> PyResult<Option<Py<PyString>>> {
         let py = slf.py();
-        {
-            let info = slf.borrow();
-            if let Some(cached) = info.formatted.get() {
-                return Ok(cached.as_ref().map(|value| value.clone_ref(py)));
-            }
-        }
-        let formatted = format_traceback(py, slf)?;
         let info = slf.borrow();
-        let _ = info.formatted.set(formatted);
-        info.formatted
-            .get()
-            .map(|value| value.as_ref().map(|value| value.clone_ref(py)))
-            .ok_or_else(|| {
-                crate::errors::builtin_message::<PyRuntimeError>(
-                    py,
-                    "diagnostic traceback publication is unavailable",
-                )
-            })
+        let formatted = py_util::once_try_init(&info.formatted, || format_traceback(py, slf))?;
+        Ok(formatted.as_ref().map(|value| value.clone_ref(py)))
     }
     fn __str__(&self, py: Python<'_>) -> PyResult<Py<PyString>> {
         let escaped = self.message.bind(py).repr()?;
-        let length = escaped.len()?;
+        let length = super::saved::unicode_length(&escaped)?;
         // SAFETY: repr produced a live exact Unicode string enclosed by two
         // quotes. CPython copies this in-bounds interior or reports its actual
         // error; no infallible temporary slice or index objects are needed.
@@ -993,7 +1005,13 @@ impl ErrorInfo {
             PyString::from_bytes(py, b"{} [stage={}, code={}, is_server_error={}]: {}")?
                 .call_method1(
                     PyString::from_bytes(py, b"format")?,
-                    (name, stage, self.code(py), self.is_server_error, content),
+                    (
+                        name,
+                        stage,
+                        self.display_code(py)?,
+                        self.is_server_error,
+                        content,
+                    ),
                 )?
                 .cast_into::<PyString>()
                 .map_err(|_| formatted_text_error(py))?
@@ -1004,7 +1022,7 @@ impl ErrorInfo {
         let name = if self.exception_type.is_some() {
             label(py, self, true)?
         } else {
-            copy_text(py, "None")?
+            py_util::copy_str(py, "None")?
         };
         let exception_type = PyString::from_bytes(py, name.as_bytes())?;
         let stage = self
@@ -1022,7 +1040,7 @@ impl ErrorInfo {
             .map(|value| py_util::int_i64(py, i64::from(value)))
             .transpose()?;
         Ok(PyString::from_bytes(py, b"ErrorInfo(stage={!r}, exception_type={}, native_type={!r}, code={}, os_errno={}, is_server_error={}, message={!r})")?
-            .call_method1(PyString::from_bytes(py, b"format")?, (stage, exception_type, native_type, self.code(py), os_errno, self.is_server_error, self.message.bind(py)))?
+            .call_method1(PyString::from_bytes(py, b"format")?, (stage, exception_type, native_type, self.display_code(py)?, os_errno, self.is_server_error, self.message.bind(py)))?
             .cast_into::<PyString>().map_err(|_| formatted_text_error(py))?.unbind())
     }
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {

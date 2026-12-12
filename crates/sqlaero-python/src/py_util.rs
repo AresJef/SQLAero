@@ -2,10 +2,48 @@
 
 use crate::control::{Checkpoint, checkpoint};
 use crate::errors;
+use num_bigint::{BigInt, Sign};
 use pyo3::exceptions::{PyOverflowError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 use std::fmt::{self, Write};
+use std::sync::OnceLock;
+
+/// Copy boundary text without an infallible heap allocation.
+pub(crate) fn copy_str(py: Python<'_>, value: &str) -> PyResult<String> {
+    let mut result = String::new();
+    result
+        .try_reserve_exact(value.len())
+        .map_err(|_| errors::memory_error(py))?;
+    result.push_str(value);
+    Ok(result)
+}
+
+/// Run fallible work outside the publication lock, then reuse the first winner.
+pub(crate) fn once_try_init<T>(
+    cell: &OnceLock<T>,
+    make: impl FnOnce() -> PyResult<T>,
+) -> PyResult<&T> {
+    if let Some(value) = cell.get() {
+        return Ok(value);
+    }
+    let value = make()?;
+    Ok(cell.get_or_init(|| value))
+}
+
+/// Materialize an exact code with fallible CPython constructors at every size.
+pub(crate) fn int_bigint<'py>(py: Python<'py>, value: &BigInt) -> PyResult<Bound<'py, PyInt>> {
+    if let Ok(value) = i64::try_from(value) {
+        return int_i64(py, value);
+    }
+    if let Ok(value) = u64::try_from(value) {
+        return int_u64(py, value);
+    }
+    if let Ok(value) = u128::try_from(value) {
+        return int_u128(py, value);
+    }
+    int_from_magnitude(py, value.sign() == Sign::Minus, value.iter_u32_digits())
+}
 
 /// Publish a small final list while preserving the original allocation error.
 /// The private list cannot escape before all owned items have been installed.

@@ -56,7 +56,7 @@ pub(crate) fn text(value: &Bound<'_, PyAny>, name: &str, empty: bool) -> PyResul
             ),
         ));
     }
-    Ok(value.to_owned())
+    py_util::copy_str(py, value)
 }
 pub(crate) fn optional_text(
     value: Option<&Bound<'_, PyAny>>,
@@ -68,6 +68,70 @@ pub(crate) fn optional_text(
         .map(|value| text(value, name, empty))
         .transpose()
 }
+// Windows stores at most four WTF-8 bytes per Python code point. Reserve
+// the whole destination fallibly, keeping temporary wide storage fixed-size.
+#[cfg(any(windows, test))]
+fn wide_destination(py: Python<'_>, length: usize) -> PyResult<std::ffi::OsString> {
+    let capacity = length
+        .checked_mul(4)
+        .ok_or_else(|| crate::errors::memory_error(py))?;
+    let mut path = std::ffi::OsString::new();
+    path.try_reserve_exact(capacity)
+        .map_err(|_| crate::errors::memory_error(py))?;
+    Ok(path)
+}
+
+#[cfg(any(windows, test))]
+fn windows_path(
+    text: &Bound<'_, PyString>,
+    mut from_wide: impl FnMut(&[u16]) -> std::ffi::OsString,
+) -> PyResult<PathBuf> {
+    let py = text.py();
+    match text.to_str() {
+        Ok(value) => return Ok(PathBuf::from(py_util::copy_str(py, value)?)),
+        Err(error) if error.is_instance_of::<PyUnicodeEncodeError>(py) => (),
+        Err(error) => return Err(error),
+    }
+    // SAFETY: the attached string stays alive for the entire conversion.
+    let length = unsafe { pyo3::ffi::PyUnicode_GetLength(text.as_ptr()) };
+    let length = usize::try_from(length).map_err(|_| PyErr::fetch(py))?;
+    let mut path = wide_destination(py, length)?;
+    let mut units = [0_u16; 256];
+    let mut used = 0;
+    for index in 0..length {
+        if index % 4096 == 0 {
+            py.check_signals()?;
+        }
+        // SAFETY: the immutable Unicode object owns this in-bounds code point.
+        let point = unsafe { pyo3::ffi::PyUnicode_ReadChar(text.as_ptr(), index as isize) };
+        if point == u32::MAX {
+            return Err(PyErr::fetch(py));
+        }
+        // Keep an explicit high/low pair together even if Python stored it as
+        // two code points. A non-BMP scalar also needs two contiguous slots.
+        let continues_pair = used > 0
+            && (0xd800..=0xdbff).contains(&units[used - 1])
+            && (0xdc00..=0xdfff).contains(&point);
+        if used >= units.len() - 1 && !continues_pair {
+            path.push(from_wide(&units[..used]));
+            used = 0;
+        }
+        if point <= 0xffff {
+            units[used] = point as u16;
+            used += 1;
+        } else {
+            let pair = point - 0x10000;
+            units[used] = 0xd800 | (pair >> 10) as u16;
+            units[used + 1] = 0xdc00 | (pair & 0x3ff) as u16;
+            used += 2;
+        }
+    }
+    if used != 0 {
+        path.push(from_wide(&units[..used]));
+    }
+    Ok(PathBuf::from(path))
+}
+
 pub(crate) fn path(value: &Bound<'_, PyAny>, name: &str) -> PyResult<PathBuf> {
     let py = value.py();
     if value.is_instance_of::<PyBytes>() {
@@ -78,7 +142,7 @@ pub(crate) fn path(value: &Bound<'_, PyAny>, name: &str) -> PyResult<PathBuf> {
     }
     // Invoke the path protocol exactly once. CPython's filesystem decoder
     // handles a PathLike returning bytes without interpreting it as PEM data.
-    // Extract the resulting native OsString without a second user callback.
+    // Convert the normalized path without a second user callback.
     let normalized = unsafe {
         // SAFETY: Python is attached and value remains owned across the call.
         Bound::<PyAny>::from_owned_ptr_or_err(py, pyo3::ffi::PyOS_FSPath(value.as_ptr()))?
@@ -99,7 +163,39 @@ pub(crate) fn path(value: &Bound<'_, PyAny>, name: &str) -> PyResult<PathBuf> {
     } else {
         normalized
     };
-    let path: PathBuf = normalized.extract::<std::ffi::OsString>()?.into();
+    #[cfg(unix)]
+    let path = {
+        use std::os::unix::ffi::OsStrExt;
+        // SAFETY: the filesystem protocol above produced attached Unicode.
+        // CPython returns owned bytes or the original filesystem encoding error.
+        let encoded = unsafe {
+            Bound::<PyAny>::from_owned_ptr_or_err(
+                py,
+                pyo3::ffi::PyUnicode_EncodeFSDefault(normalized.as_ptr()),
+            )?
+            .cast_into::<PyBytes>()?
+        };
+        let bytes = encoded.as_bytes();
+        let mut owned = std::ffi::OsString::new();
+        owned
+            .try_reserve_exact(bytes.len())
+            .map_err(|_| crate::errors::memory_error(py))?;
+        owned.push(std::ffi::OsStr::from_bytes(bytes));
+        PathBuf::from(owned)
+    };
+    #[cfg(windows)]
+    let path = {
+        use std::os::windows::ffi::OsStringExt;
+        windows_path(
+            normalized.cast::<PyString>()?,
+            std::ffi::OsString::from_wide,
+        )?
+    };
+    #[cfg(not(any(unix, windows)))]
+    let path = PathBuf::from(py_util::copy_str(
+        py,
+        normalized.cast::<PyString>()?.to_str()?,
+    )?);
     if path.as_os_str().is_empty() || path.as_os_str().as_encoded_bytes().contains(&0) {
         return Err(crate::errors::builtin_format::<PyValueError>(
             py,
@@ -141,19 +237,22 @@ pub(crate) fn positive_integer(value: &Bound<'_, PyAny>, name: &str) -> PyResult
     SignedInteger::from_python(positive_int(value, name)?.as_any())
 }
 
-pub(crate) fn bounded_positive<T: TryFrom<i128>>(
+pub(crate) fn bounded_positive<T>(
     value: &Bound<'_, PyAny>,
     name: &str,
     overflow: impl FnOnce() -> PyErr,
-) -> PyResult<T> {
-    let value = positive_int(value, name)?.as_any();
-    if py_util::integer_bit_length(value)?.extract::<usize>()? >= i128::BITS as usize {
-        return Err(overflow());
-    }
-    match SignedInteger::from_python(value)? {
-        SignedInteger::Small(number) => T::try_from(number).map_err(|_| overflow()),
-        SignedInteger::Large { .. } => Err(overflow()),
-    }
+) -> PyResult<T>
+where
+    T: for<'a, 'py> FromPyObject<'a, 'py, Error = PyErr>,
+{
+    let value = positive_int(value, name)?;
+    value.extract::<T>().map_err(|error| {
+        if error.is_instance_of::<pyo3::exceptions::PyOverflowError>(value.py()) {
+            overflow()
+        } else {
+            error
+        }
+    })
 }
 
 pub(crate) fn timeout(value: Option<&Bound<'_, PyAny>>, name: &str) -> PyResult<Option<Duration>> {
@@ -454,21 +553,10 @@ impl Ssl {
         let Some(version) = version else {
             return Ok(py.None().into_bound(py));
         };
-        if let Some(value) = cache.get() {
-            return Ok(value.clone_ref(py).into_bound(py).into_any());
-        }
-        let value = PyString::from_bytes(py, version.as_str().as_bytes())?.unbind();
-        let _ = cache.set(value);
-        cache
-            .get()
-            .map(|value| value.clone_ref(py).into_bound(py).into_any())
-            .ok_or_else(|| {
-                crate::errors::client(
-                    py,
-                    sqlaero_core::error::ClientErrorCode::InternalState,
-                    "SSL version representation was not published",
-                )
-            })
+        let value = py_util::once_try_init(cache, || {
+            PyString::from_bytes(py, version.as_str().as_bytes()).map(Bound::unbind)
+        })?;
+        Ok(value.clone_ref(py).into_bound(py).into_any())
     }
     pub(crate) fn prepare(
         &self,
@@ -476,11 +564,7 @@ impl Ssl {
         unix: bool,
         host: &str,
     ) -> PyResult<Option<sqlaero_core::session::connect::ConnectTls>> {
-        let mode = self.mode.unwrap_or(if unix {
-            Mode::Disabled
-        } else {
-            Mode::VerifyIdentity
-        });
+        let mode = self.resolved_mode(unix);
         if mode == Mode::Disabled && self.server_name.is_some() {
             return Err(crate::errors::builtin_message::<PyValueError>(
                 py,
@@ -494,14 +578,7 @@ impl Ssl {
             ));
         }
         let cached = if unix { &self.unix } else { &self.tcp };
-        let config = match cached.get() {
-            Some(value) => value.clone(),
-            None => {
-                let config = self.native_config(py, mode, unix)?;
-                let _ = cached.set(config.clone());
-                cached.get().cloned().unwrap_or(config)
-            }
-        };
+        let config = py_util::once_try_init(cached, || self.native_config(py, mode, unix))?.clone();
         let Some(config) = config else {
             return Ok(None);
         };
@@ -515,7 +592,7 @@ impl Ssl {
                     )
                 })?
                 .to_owned(),
-            None => ServerName::try_from(host.to_owned()).map_err(|_| {
+            None => ServerName::try_from(py_util::copy_str(py, host)?).map_err(|_| {
                 crate::errors::builtin_message::<PyValueError>(
                     py,
                     "host is not a valid TLS DNS/IP identity; use SSL.server_name when appropriate",
@@ -760,10 +837,10 @@ impl Ssl {
                     "SSL server_name conflicts with DISABLED transport",
                 ));
             }
-            let config = value.native_config(py, mode, false)?;
-            let _ = value.tcp.set(config.clone());
+            let config =
+                py_util::once_try_init(&value.tcp, || value.native_config(py, mode, false))?;
             if value.server_name.is_some() || config.is_none() {
-                let _ = value.unix.set(config);
+                py_util::once_try_init(&value.unix, || Ok(config.clone()))?;
             }
         }
         Ok(value)
@@ -813,6 +890,46 @@ impl Timeouts {
 mod tests {
     use super::*;
     use std::{sync::Barrier, thread};
+
+    #[test]
+    fn wide_paths_preserve_pairs_and_isolated_surrogates() -> PyResult<()> {
+        Python::initialize();
+        Python::attach(|py| {
+            for prefix in 252..=258 {
+                let mut points = vec![u32::from(b'a'); prefix];
+                points.extend([0xd83d, 0xde00, 0xd800, 0x61, 0xdfff, 0x1f642]);
+                let text = py_util::codepoints(py, &points)?;
+                let mut expected = vec![u16::from(b'a'); prefix];
+                expected.extend([0xd83d, 0xde00, 0xd800, 0x61, 0xdfff, 0xd83d, 0xde42]);
+                let mut actual = Vec::new();
+                windows_path(&text, |chunk| {
+                    assert!(chunk.len() <= 256);
+                    assert!(!chunk.ends_with(&[0xd83d]));
+                    actual.extend_from_slice(chunk);
+                    std::ffi::OsString::new()
+                })?;
+                assert_eq!(actual, expected);
+                #[cfg(windows)]
+                {
+                    use std::os::windows::ffi::OsStrExt;
+                    let path = path(text.as_any(), "path")?;
+                    assert!(path.as_os_str().encode_wide().eq(expected));
+                }
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn wide_path_capacity_failure_is_memory_error() {
+        Python::initialize();
+        Python::attach(|py| {
+            for length in [usize::MAX, usize::MAX / 4] {
+                let error = wide_destination(py, length).unwrap_err();
+                assert!(error.is_instance_of::<pyo3::exceptions::PyMemoryError>(py));
+            }
+        });
+    }
 
     #[test]
     fn t8_concurrent_cold_ssl_preparation_returns_the_published_config() {

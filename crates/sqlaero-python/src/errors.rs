@@ -1,7 +1,6 @@
 //! Native exception identity and immutable public constructor values.
 
 use crate::py_util;
-use num_bigint::{BigInt, Sign};
 use pyo3::exceptions::{PyException, PyRuntimeError, PyTypeError, PyWarning};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyInt, PyString, PyTuple, PyType};
@@ -12,7 +11,10 @@ use std::ffi::CStr;
 use std::sync::Mutex;
 
 mod diagnostics;
+mod saved;
 pub(crate) use diagnostics::ErrorInfo;
+pub(crate) use saved::{SavedFailure, intrinsic_error_summary};
+use saved::{intrinsic_argument_summary, native_summary, saved_summary};
 
 pub(crate) fn template_error(py: Python<'_>, error: TemplateError) -> PyErr {
     match error {
@@ -63,7 +65,9 @@ pub(crate) fn io_error(py: Python<'_>, source: &std::io::Error) -> PyErr {
         let text = message(py, format_args!("{source}"))?;
         let text = PyString::from_bytes(py, text.as_bytes())?;
         let Some(code) = source.raw_os_error() else {
-            return Ok(builtin_error(&py.get_type::<PyOSError>(), text.to_str()?));
+            return Ok(PyErr::from_value(
+                py.get_type::<PyOSError>().call1((text,))?,
+            ));
         };
         let code = py_util::int_i64(py, i64::from(code))?;
         #[cfg(windows)]
@@ -171,20 +175,6 @@ fn error_keywords(py: Python<'_>, code: u32, server: bool) -> PyResult<Bound<'_,
 }
 
 pub(crate) use py_util::{SignedInteger, integer_bit_length};
-
-/// Materialize an exact code with fallible CPython constructors at every size.
-pub(crate) fn code_object<'py>(py: Python<'py>, value: &BigInt) -> PyResult<Bound<'py, PyInt>> {
-    if let Ok(value) = i64::try_from(value) {
-        return py_util::int_i64(py, value);
-    }
-    if let Ok(value) = u64::try_from(value) {
-        return py_util::int_u64(py, value);
-    }
-    if let Ok(value) = u128::try_from(value) {
-        return py_util::int_u128(py, value);
-    }
-    py_util::int_from_magnitude(py, value.sign() == Sign::Minus, value.iter_u32_digits())
-}
 
 /// Render the exact decimal spelling, independent of Python's digit limit.
 fn code_text(py: Python<'_>, code: &SignedInteger) -> PyResult<String> {
@@ -613,19 +603,29 @@ impl SQLAeroError {
     }
 }
 
+fn native_label(
+    body: &Bound<'_, PyString>,
+    code: Option<&SignedInteger>,
+    server: Option<bool>,
+) -> PyResult<Option<(&'static str, &'static str)>> {
+    let label = match server {
+        Some(true) => "Server Error",
+        Some(false) => "Client Error",
+        None if code.is_some() => "Error",
+        None => return Ok(None),
+    };
+    Ok(Some((label, if body.is_empty()? { "" } else { ": " })))
+}
+
 fn native_display<'py>(
     body: &Bound<'py, PyString>,
     code: Option<&SignedInteger>,
     is_server_error: Option<bool>,
 ) -> PyResult<Bound<'py, PyString>> {
     let py = body.py();
-    let label = match is_server_error {
-        Some(true) => "Server Error",
-        Some(false) => "Client Error",
-        None if code.is_some() => "Error",
-        None => return Ok(body.clone()),
+    let Some((label, separator)) = native_label(body, code, is_server_error)? else {
+        return Ok(body.clone());
     };
-    let separator = if body.is_empty()? { "" } else { ": " };
     let prefix = match code {
         Some(code) => {
             let code = code_text(py, code)?;
@@ -824,681 +824,6 @@ fn escaped_ascii(py: Python<'_>, bytes: &[u8]) -> PyResult<String> {
         escaped.extend(std::ascii::escape_default(*byte).map(char::from));
     }
     Ok(escaped)
-}
-/// A bounded, frame-free failure boundary owned only by the Python binding.
-/// No exception instance, traceback, arbitrary arguments or custom state survive.
-pub(crate) struct SavedFailure {
-    typ: Option<Py<PyType>>,
-    name: String,
-    base: SavedBase,
-    args: Py<PyTuple>,
-    notes: Py<PyTuple>,
-    code: Option<SignedInteger>,
-    code_summary: Option<String>,
-    server: Option<bool>,
-    native: Option<diagnostics::Native>,
-    stage: Option<&'static str>,
-    summary: Option<String>,
-    unavailable: Option<&'static str>,
-}
-#[derive(Clone, Copy)]
-enum SavedBase {
-    Library,
-    Encode,
-    Os,
-    Exception,
-}
-impl SavedBase {
-    fn typ(self, py: Python<'_>) -> Bound<'_, PyType> {
-        match self {
-            Self::Library => py.get_type::<SQLAeroError>(),
-            Self::Encode => py.get_type::<pyo3::exceptions::PyUnicodeEncodeError>(),
-            Self::Os => py.get_type::<pyo3::exceptions::PyOSError>(),
-            Self::Exception => py.get_type::<pyo3::exceptions::PyBaseException>(),
-        }
-    }
-}
-/// Reuse the earlier retained-message limit for the whole copied text payload.
-/// Four bytes per code point conservatively bounds native Unicode storage and
-/// permits lone surrogates without creating an unbounded UTF-8 cache first.
-const SAVED_FAILURE_TEXT_BYTES: usize = 4096;
-fn saved_intrinsic<'py>(
-    value: &Bound<'py, PyAny>,
-    base: &Bound<'py, PyType>,
-    name: &CStr,
-) -> PyResult<Bound<'py, PyAny>> {
-    let descriptor = attribute(base.as_any(), name)?;
-    // SAFETY: the descriptor comes from a fixed trusted builtin base. Calling
-    // its descriptor slot bypasses a user's __getattribute__ or field override.
-    unsafe {
-        let slot = pyo3::ffi::PyType_GetSlot(
-            descriptor.get_type().as_type_ptr(),
-            pyo3::ffi::Py_tp_descr_get,
-        );
-        if slot.is_null() {
-            return Err(builtin_message::<PyRuntimeError>(
-                value.py(),
-                "intrinsic exception descriptor is unavailable",
-            ));
-        }
-        let get: pyo3::ffi::descrgetfunc = std::mem::transmute(slot);
-        Bound::from_owned_ptr_or_err(
-            value.py(),
-            get(
-                descriptor.as_ptr(),
-                value.as_ptr(),
-                value.get_type().as_ptr(),
-            ),
-        )
-    }
-}
-const SUMMARY_CHARACTERS: isize = 160;
-
-fn unicode_preview<'py>(
-    value: &Bound<'py, PyString>,
-    limit: isize,
-) -> PyResult<(Bound<'py, PyString>, bool)> {
-    let py = value.py();
-    // SAFETY: the attached Unicode source stays live during the bounded copy.
-    unsafe {
-        let length = pyo3::ffi::PyUnicode_GetLength(value.as_ptr());
-        if length < 0 {
-            return Err(PyErr::fetch(py));
-        }
-        let preview = Bound::<PyAny>::from_owned_ptr_or_err(
-            py,
-            pyo3::ffi::PyUnicode_Substring(value.as_ptr(), 0, length.min(limit)),
-        )?
-        .cast_into_unchecked();
-        Ok((preview, length > limit))
-    }
-}
-
-fn escaped_summary(value: &Bound<'_, PyString>, truncated: bool) -> PyResult<String> {
-    let display = value.repr()?;
-    message(
-        value.py(),
-        format_args!(
-            "{}{}",
-            display.to_str()?,
-            if truncated {
-                " [truncated original text]"
-            } else {
-                ""
-            }
-        ),
-    )
-}
-
-fn saved_summary(value: &Bound<'_, PyAny>) -> PyResult<Option<String>> {
-    let Ok(value) = value.cast_exact::<PyString>() else {
-        return Ok(None);
-    };
-    let (preview, truncated) = unicode_preview(value, SUMMARY_CHARACTERS)?;
-    escaped_summary(&preview, truncated).map(Some)
-}
-
-fn native_summary(py: Python<'_>, error: &SQLAeroError) -> PyResult<String> {
-    let body = error.message.bind(py);
-    let label = match error.is_server_error {
-        Some(true) => "Server Error",
-        Some(false) => "Client Error",
-        None if error.code.is_some() => "Error",
-        None => {
-            let (preview, truncated) = unicode_preview(body, SUMMARY_CHARACTERS)?;
-            return escaped_summary(&preview, truncated);
-        }
-    };
-    let separator = if body.is_empty()? { "" } else { ": " };
-    // Decimal conversion itself must be bounded. At 67 magnitude bytes
-    // the exact code is at most 162 digits, even before display truncation.
-    let prefix = match &error.code {
-        Some(code) if code.magnitude_bytes() <= 67 => {
-            let code = code_text(py, code)?;
-            message(py, format_args!("{label} [{code}]{separator}"))?
-        }
-        Some(_) => message(
-            py,
-            format_args!("{label} [code too large to summarize]{separator}"),
-        )?,
-        None => message(py, format_args!("{label}{separator}"))?,
-    };
-    let limit = SUMMARY_CHARACTERS as usize;
-    let remaining = limit.saturating_sub(prefix.len());
-    let (body, truncated) = unicode_preview(body, remaining as isize)?;
-    let prefix_text = PyString::from_bytes(py, &prefix.as_bytes()[..prefix.len().min(limit)])?;
-    // SAFETY: both operands are attached exact Unicode, and their total
-    // length is at most SUMMARY_CHARACTERS code points.
-    let preview = unsafe {
-        Bound::<PyAny>::from_owned_ptr_or_err(
-            py,
-            pyo3::ffi::PyUnicode_Concat(prefix_text.as_ptr(), body.as_ptr()),
-        )?
-        .cast_into_unchecked::<PyString>()
-    };
-    escaped_summary(&preview, truncated || prefix.len() > limit)
-}
-
-fn intrinsic_argument_summary(value: &Bound<'_, PyAny>) -> PyResult<Option<String>> {
-    let args = saved_intrinsic(
-        value,
-        &value.py().get_type::<pyo3::exceptions::PyBaseException>(),
-        c"args",
-    )?
-    .cast_into::<PyTuple>()?;
-    for argument in args.iter().take(5) {
-        if let Some(text) = saved_summary(&argument)? {
-            return Ok(Some(text));
-        }
-    }
-    Ok(None)
-}
-
-/// Summarize cleanup from the real type and intrinsic data without Python display hooks.
-pub(crate) fn intrinsic_error_summary(py: Python<'_>, error: &PyErr) -> PyResult<String> {
-    let value = error.value(py).as_any();
-    let name = value.get_type().name()?;
-    let (name, _) = unicode_preview(&name, SUMMARY_CHARACTERS)?;
-    let detail = if let Ok(error) = value.extract::<PyRef<'_, SQLAeroError>>() {
-        Some(native_summary(py, &error)?)
-    } else {
-        intrinsic_argument_summary(value)?
-    };
-    match detail {
-        Some(detail) => message(py, format_args!("{}: {detail}", name.to_str()?)),
-        None => message(py, format_args!("{}", name.repr()?.to_str()?)),
-    }
-}
-fn saved_text<'py>(
-    value: &Bound<'py, PyAny>,
-    remaining: &mut usize,
-) -> PyResult<Option<Bound<'py, PyString>>> {
-    if !value.is_instance_of::<PyString>() {
-        return Ok(None);
-    }
-    // SAFETY: checked Unicode object, attached thread; length does not allocate.
-    let length = unsafe { pyo3::ffi::PyUnicode_GetLength(value.as_ptr()) };
-    if length < 0 {
-        return Err(PyErr::fetch(value.py()));
-    }
-    let Some(size) = (length as usize)
-        .checked_mul(4)
-        .and_then(|n| n.checked_add(16))
-    else {
-        return Ok(None);
-    };
-    if size > *remaining {
-        return Ok(None);
-    }
-    *remaining -= size;
-    // Explicitly copy bounded code points: a full-range Unicode_Substring can
-    // return the source itself, which would retain an original input object.
-    // SAFETY: Unicode input and checked bounded size. Both public constructors
-    // copy their input; the temporary UCS4 allocation is freed on either exit.
-    unsafe {
-        let points = pyo3::ffi::PyUnicode_AsUCS4Copy(value.as_ptr());
-        if points.is_null() {
-            return Err(PyErr::fetch(value.py()));
-        }
-        let pointer = pyo3::ffi::PyUnicode_FromKindAndData(
-            pyo3::ffi::PyUnicode_4BYTE_KIND as i32,
-            points.cast(),
-            length,
-        );
-        pyo3::ffi::PyMem_Free(points.cast());
-        Bound::<PyAny>::from_owned_ptr_or_err(value.py(), pointer)?
-    }
-    .cast_into()
-    .map(Some)
-    .map_err(Into::into)
-}
-fn saved_native_fits(native: &diagnostics::Native, remaining: &mut usize) -> bool {
-    let Some(required) = native
-        .message
-        .len()
-        .checked_add(std::mem::size_of::<diagnostics::Native>())
-    else {
-        return false;
-    };
-    if required > *remaining {
-        return false;
-    }
-    *remaining -= required;
-    native
-        .cause
-        .as_deref()
-        .is_none_or(|cause| saved_native_fits(cause, remaining))
-}
-impl SavedFailure {
-    pub(crate) fn capture(py: Python<'_>, error: &PyErr) -> PyResult<Self> {
-        let value = error.value(py).as_any();
-        let typ = value.get_type();
-        let mut remaining = SAVED_FAILURE_TEXT_BYTES;
-        let name = typ.name()?;
-        let name = if let Some(name) = saved_text(name.as_any(), &mut remaining)? {
-            message(py, format_args!("{}", name.to_str()?))?
-        } else {
-            message(
-                py,
-                format_args!("exception whose type name exceeds the retained diagnostic limit"),
-            )?
-        };
-        let library = value.extract::<PyRef<'_, SQLAeroError>>().ok();
-        let base = if library.is_some() {
-            SavedBase::Library
-        } else if error.is_instance_of::<pyo3::exceptions::PyUnicodeEncodeError>(py) {
-            SavedBase::Encode
-        } else if error.is_instance_of::<pyo3::exceptions::PyOSError>(py) {
-            SavedBase::Os
-        } else {
-            SavedBase::Exception
-        };
-        let mut result = Self {
-            typ: Some(typ.clone().unbind()),
-            name,
-            base,
-            args: PyTuple::empty(py).unbind(),
-            notes: PyTuple::empty(py).unbind(),
-            code: None,
-            code_summary: None,
-            server: None,
-            native: None,
-            stage: None,
-            summary: None,
-            unavailable: None,
-        };
-        let intrinsic_args = if matches!(base, SavedBase::Exception | SavedBase::Os) {
-            Some(
-                saved_intrinsic(
-                    value,
-                    &py.get_type::<pyo3::exceptions::PyBaseException>(),
-                    c"args",
-                )?
-                .cast_into::<PyTuple>()?,
-            )
-        } else {
-            None
-        };
-        let summary = if let Some(error) = &library {
-            saved_summary(error.message.bind(py).as_any())?
-        } else if matches!(base, SavedBase::Encode) {
-            let base = base.typ(py);
-            let encoding = saved_summary(&saved_intrinsic(value, &base, c"encoding")?)?;
-            let reason = saved_summary(&saved_intrinsic(value, &base, c"reason")?)?;
-            let start: isize = saved_intrinsic(value, &base, c"start")?.extract()?;
-            let end: isize = saved_intrinsic(value, &base, c"end")?.extract()?;
-            Some(message(
-                py,
-                format_args!(
-                    "encoding={}, start={start}, end={end}, reason={}",
-                    encoding.as_deref().unwrap_or("not safely available"),
-                    reason.as_deref().unwrap_or("not safely available")
-                ),
-            )?)
-        } else if let Some(args) = &intrinsic_args {
-            let mut summary = None;
-            for (index, argument) in args.iter().take(SAVED_FAILURE_TEXT_BYTES).enumerate() {
-                if let Some(text) = saved_summary(&argument)? {
-                    summary = Some(if args.len() == 1 {
-                        text
-                    } else {
-                        message(py, format_args!("text argument[{index}]={text}"))?
-                    });
-                    break;
-                }
-            }
-            summary
-        } else {
-            None
-        };
-        if let Some(summary) = summary
-            && summary.len() <= remaining
-        {
-            remaining -= summary.len();
-            result.summary = Some(summary);
-        }
-        // Dynamic exception state is not replayable data. The ordinary custom
-        // subclass with inherited display and no extra instance state is safe.
-        // SAFETY: a live BaseException owns CPython's intrinsic dictionary;
-        // generic dictionary access bypasses user attribute overrides.
-        let dictionary = unsafe {
-            Bound::<PyAny>::from_owned_ptr_or_err(
-                py,
-                pyo3::ffi::PyObject_GenericGetDict(value.as_ptr(), std::ptr::null_mut()),
-            )?
-        }
-        .cast_into::<PyDict>()?;
-        for (key, _) in dictionary.iter() {
-            if key.extract::<&str>().ok() != Some("__notes__") {
-                result.unavailable =
-                    Some("custom exception attributes cannot be safely reconstructed");
-                break;
-            }
-        }
-        let safe_type = base.typ(py);
-        // SAFETY: both attached type objects remain owned. Fixed layout sizes
-        // are immutable; extra C-extension/builtin fields cannot be initialized
-        // safely by this selected base allocator and are never reconstructed.
-        let same_layout = unsafe {
-            (*typ.as_type_ptr()).tp_basicsize == (*safe_type.as_type_ptr()).tp_basicsize
-                && (*typ.as_type_ptr()).tp_itemsize == (*safe_type.as_type_ptr()).tp_itemsize
-        };
-        if !same_layout {
-            result.unavailable = Some(
-                "additional native exception layout cannot be safely initialized by the retained base constructor",
-            );
-        }
-        if !attribute(typ.as_any(), c"__str__")?.is(attribute(safe_type.as_any(), c"__str__")?) {
-            result.unavailable =
-                Some("custom exception display requires state that was not retained");
-        }
-        if !attribute(typ.as_any(), c"__getattribute__")?
-            .is(attribute(safe_type.as_any(), c"__getattribute__")?)
-        {
-            result.unavailable =
-                Some("custom exception attribute access cannot be safely reconstructed");
-        }
-        match attribute(typ.as_any(), c"__del__") {
-            Ok(_) => {
-                result.unavailable =
-                    Some("custom exception finalization requires state that was not retained")
-            }
-            Err(error) if error.is_instance_of::<pyo3::exceptions::PyAttributeError>(py) => (),
-            Err(error) => return Err(error),
-        }
-        if matches!(base, SavedBase::Encode) {
-            for field in [c"encoding", c"object", c"start", c"end", c"reason"] {
-                if !attribute(typ.as_any(), field)?.is(attribute(safe_type.as_any(), field)?) {
-                    result.unavailable =
-                        Some("custom Unicode diagnostic descriptors cannot be safely copied");
-                    break;
-                }
-            }
-        }
-        for ancestor in typ.mro().iter() {
-            if ancestor.is(&safe_type) {
-                break;
-            }
-            let dict = attribute(&ancestor, c"__dict__")?;
-            let slots = PyString::from_bytes(py, b"__slots__")?;
-            match dict.get_item(slots) {
-                Ok(_) => {
-                    result.unavailable =
-                        Some("custom exception slots cannot be safely reconstructed");
-                    break;
-                }
-                Err(error) if error.is_instance_of::<pyo3::exceptions::PyKeyError>(py) => (),
-                Err(error) => return Err(error),
-            }
-        }
-        if matches!(base, SavedBase::Os)
-            && (!saved_intrinsic(value, &safe_type, c"errno")?.is_none()
-                || !saved_intrinsic(value, &safe_type, c"filename")?.is_none()
-                || !saved_intrinsic(value, &safe_type, c"filename2")?.is_none())
-        {
-            result.unavailable =
-                Some("structured OS error fields require data beyond the retained scalar payload");
-        }
-        let mut argument = None;
-        if let Some(args) = &intrinsic_args {
-            if args.len() == 1 {
-                let text = args.get_item(0)?;
-                if text.is_exact_instance_of::<PyString>() {
-                    argument = Some(text);
-                }
-            }
-            if !args.is_empty() && argument.is_none() {
-                result.unavailable = Some(
-                    "non-text exception arguments cannot be safely reconstructed without retaining original parameters",
-                );
-            }
-        }
-        if !saved_intrinsic(
-            value,
-            &py.get_type::<pyo3::exceptions::PyBaseException>(),
-            c"__cause__",
-        )?
-        .is_none()
-            || !saved_intrinsic(
-                value,
-                &py.get_type::<pyo3::exceptions::PyBaseException>(),
-                c"__context__",
-            )?
-            .is_none()
-        {
-            result.unavailable = Some(
-                "external exception chains cannot be safely retained as bounded scalar failure facts",
-            );
-        }
-        if let Some(library) = &library {
-            if let Some(code) = &library.code {
-                let bytes = code.magnitude_bytes();
-                if bytes > remaining {
-                    result.unavailable =
-                        Some("original error code exceeds the bounded retained failure facts");
-                } else {
-                    remaining -= bytes;
-                    result.code = Some(code.try_clone(py)?);
-                }
-            }
-            result.server = library.is_server_error;
-            let state = library.diagnostics.lock().map_err(|_| {
-                builtin_message::<PyRuntimeError>(py, "error diagnostic ownership is unavailable")
-            })?;
-            result.stage = state.stage;
-            if !state.additional.is_empty() {
-                result.unavailable = Some(
-                    "additional exception graphs are outside the bounded retained failure facts",
-                );
-            }
-            if let Some(native) = &state.native {
-                if saved_native_fits(native, &mut remaining) {
-                    result.native = Some(native.try_clone(py)?);
-                } else {
-                    result.unavailable =
-                        Some("native cause text exceeds the retained diagnostic limit");
-                }
-            }
-        }
-        if result.unavailable.is_none() {
-            let mut arguments = Vec::new();
-            arguments
-                .try_reserve_exact(if matches!(base, SavedBase::Encode) {
-                    5
-                } else {
-                    1
-                })
-                .map_err(|_| memory_error(py))?;
-            if matches!(base, SavedBase::Encode) {
-                for key in [c"encoding", c"object"] {
-                    match saved_text(&attribute(value, key)?, &mut remaining)? {
-                        Some(text) => arguments.push(text.into_any().unbind()),
-                        None => {
-                            result.unavailable = Some(
-                                "Unicode diagnostic text exceeds the retained limit or is not safely copyable",
-                            );
-                            break;
-                        }
-                    }
-                }
-                if result.unavailable.is_none() {
-                    for key in [c"start", c"end"] {
-                        let number: isize = attribute(value, key)?.extract()?;
-                        let number = py_util::int_isize(py, number)?;
-                        arguments.push(number.into_any().unbind());
-                    }
-                    match saved_text(&attribute(value, c"reason")?, &mut remaining)? {
-                        Some(text) => arguments.push(text.into_any().unbind()),
-                        None => {
-                            result.unavailable =
-                                Some("Unicode diagnostic reason exceeds the retained limit")
-                        }
-                    }
-                }
-            } else if let Some(text) = library
-                .as_ref()
-                .map(|error| error.message.bind(py).clone().into_any())
-                .or(argument)
-            {
-                match saved_text(&text, &mut remaining)? {
-                    Some(text) => arguments.push(text.into_any().unbind()),
-                    None => {
-                        result.unavailable =
-                            Some("original exception text exceeds the retained diagnostic limit")
-                    }
-                }
-            }
-            if result.unavailable.is_none() {
-                result.args = crate::py_util::tuple_from_ready_vec(py, arguments)?.unbind();
-            }
-        }
-        let (notes, complete) = diagnostics::retained_notes(value, &mut remaining)?;
-        result.notes = notes.unbind();
-        if !complete {
-            result
-                .unavailable
-                .get_or_insert("not all original notes fit the bounded retained failure facts");
-        }
-        if result.unavailable.is_some() {
-            // An unreconstructible boundary needs its copied type name only.
-            // Do not keep arbitrary class dictionaries/closures alive for it.
-            if let Some(code) = &result.code {
-                result.code_summary = Some(code_text(py, code)?);
-            }
-            result.typ = None;
-        }
-        Ok(result)
-    }
-    pub(crate) fn traverse(
-        &self,
-        visit: &pyo3::class::PyVisit<'_>,
-    ) -> Result<(), pyo3::class::PyTraverseError> {
-        visit.call(&self.typ)?;
-        visit.call(&self.args)?;
-        visit.call(&self.notes)
-    }
-    pub(crate) fn restore(&self, py: Python<'_>) -> PyErr {
-        if let Some(reason) = self.unavailable {
-            let (code_prefix, code, code_suffix) = match self.code_summary.as_deref() {
-                Some(code) => ("Some(", code, ")"),
-                None => ("", "None", ""),
-            };
-            let error = client_format(
-                py,
-                ClientErrorCode::SessionState,
-                format_args!(
-                    "The original {} failure cannot be reconstructed safely at this retained boundary: {reason}. Original reason summary: {}; original code={code_prefix}{code}{code_suffix}, is_server_error={:?}. The immediate original exception was preserved in full; this is a local diagnostic limitation, not a new database failure.",
-                    self.name,
-                    self.summary
-                        .as_deref()
-                        .unwrap_or("not safely available from intrinsic text diagnostics"),
-                    self.server
-                ),
-            );
-            return match self.restore_notes(py, error.value(py).as_any()) {
-                Ok(()) => error,
-                Err(resource) => resource,
-            };
-        }
-        match self.rebuild(py) {
-            Ok(value) => PyErr::from_value(value),
-            Err(error) => error,
-        }
-    }
-    fn restore_notes(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<()> {
-        let source = self.notes.bind(py);
-        // SAFETY: exact new list with a bounded tuple length. NULL is checked;
-        // each successful SetItem steals only its own newly owned reference.
-        let notes = unsafe {
-            let list = Bound::<PyAny>::from_owned_ptr_or_err(
-                py,
-                pyo3::ffi::PyList_New(source.len() as isize),
-            )?;
-            for (index, note) in source.iter().enumerate() {
-                if pyo3::ffi::PyList_SetItem(list.as_ptr(), index as isize, note.into_ptr()) < 0 {
-                    return Err(PyErr::fetch(py));
-                }
-            }
-            list
-        };
-        // Bypass a custom __setattr__/__notes__ descriptor. Only the exception's
-        // intrinsic dictionary is changed; arbitrary old attributes are absent.
-        // SAFETY: this newly allocated BaseException owns the intrinsic dict;
-        // the returned dictionary is a new reference or the real Python error.
-        let dict = unsafe {
-            Bound::<PyAny>::from_owned_ptr_or_err(
-                py,
-                pyo3::ffi::PyObject_GenericGetDict(value.as_ptr(), std::ptr::null_mut()),
-            )?
-        }
-        .cast_into::<PyDict>()?;
-        dict.set_item(PyString::from_bytes(py, b"__notes__")?, notes)
-    }
-    fn rebuild<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let Some(typ) = &self.typ else {
-            return Err(builtin_message::<PyRuntimeError>(
-                py,
-                "retained failure type is unavailable",
-            ));
-        };
-        let base = self.base.typ(py);
-        let args = self.args.bind(py);
-        let keywords = dictionary(py)?;
-        if matches!(self.base, SavedBase::Library) {
-            if let Some(code) = &self.code {
-                keywords.set_item(PyString::from_bytes(py, b"code")?, code.to_python(py)?)?;
-            }
-            if let Some(server) = self.server {
-                keywords.set_item(
-                    PyString::from_bytes(py, b"is_server_error")?,
-                    py_util::bool_obj(py, server)?,
-                )?;
-            }
-        }
-        // SAFETY: these slots belong to the fixed trusted built-in/library base,
-        // never the retained user's type. Both accept a true subtype and return
-        // its fully allocated layout. No user __new__ or __init__ is dispatched.
-        let value = unsafe {
-            let slot = pyo3::ffi::PyType_GetSlot(base.as_type_ptr(), pyo3::ffi::Py_tp_new);
-            if slot.is_null() {
-                return Err(builtin_message::<PyRuntimeError>(
-                    py,
-                    "safe exception allocator is unavailable",
-                ));
-            }
-            let create: pyo3::ffi::newfunc = std::mem::transmute(slot);
-            let value = Bound::<PyAny>::from_owned_ptr_or_err(
-                py,
-                create(typ.bind(py).as_type_ptr(), args.as_ptr(), keywords.as_ptr()),
-            )?;
-            if !matches!(self.base, SavedBase::Library) {
-                let slot = pyo3::ffi::PyType_GetSlot(base.as_type_ptr(), pyo3::ffi::Py_tp_init);
-                if !slot.is_null() {
-                    let initialize: pyo3::ffi::initproc = std::mem::transmute(slot);
-                    if initialize(value.as_ptr(), args.as_ptr(), keywords.as_ptr()) < 0 {
-                        return Err(PyErr::fetch(py));
-                    }
-                }
-            }
-            value
-        };
-        self.restore_notes(py, &value)?;
-        if let Ok(library) = value.extract::<PyRef<'_, SQLAeroError>>() {
-            let mut state = library.diagnostics.lock().map_err(|_| {
-                builtin_message::<PyRuntimeError>(
-                    py,
-                    "restored diagnostic ownership is unavailable",
-                )
-            })?;
-            state.native = self
-                .native
-                .as_ref()
-                .map(|native| native.try_clone(py))
-                .transpose()?;
-            state.stage = self.stage;
-        }
-        Ok(value)
-    }
 }
 
 pub(crate) fn query(py: Python<'_>, error: sqlaero_core::session::query::QueryError) -> PyErr {
@@ -2173,5 +1498,29 @@ secondary = Secondary('cleanup problem')
                 );
             }
         });
+    }
+    #[test]
+    fn python_cause_precedes_native_source_and_preserves_root_metadata() -> PyResult<()> {
+        Python::initialize();
+        Python::attach(|py| {
+            let error = wire(py, WireError::Io(std::io::Error::other("native source")));
+            let value = error.value(py);
+            let cause = py.get_type::<PyTypeError>().call1(("python source",))?;
+            value.setattr("__cause__", cause)?;
+            let info = value.getattr("error_info")?;
+            assert!(!info.getattr("native_type")?.is_none());
+            assert_eq!(
+                info.getattr("cause")?
+                    .getattr("message")?
+                    .extract::<String>()?,
+                "python source"
+            );
+            let raw = io_error(py, &std::io::Error::other("no errno"));
+            assert_eq!(
+                raw.value(py).getattr("args")?.extract::<(String,)>()?.0,
+                "no errno"
+            );
+            Ok(())
+        })
     }
 }
