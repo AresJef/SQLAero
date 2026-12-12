@@ -506,3 +506,69 @@ def test_polars_cold_frame_requires_a_published_binding() -> None:
         pl.DataFrame = frame
         assert json_dumps(value) == b'[{"n":7}]'
     """)
+
+
+@pytest.mark.parametrize("method", ["base_type", "clone", "get_columns", "item"])
+@pytest.mark.parametrize("failure", ["deadline", "lookup", "body"])
+def test_polars_dynamic_method_boundaries(
+    method: str, failure: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+
+    events: list[str] = []
+    marker = ValueError("original Polars method error")
+
+    class Descriptor:
+        def __get__(self, instance: object, owner: type[object]) -> Callable[..., object]:
+            events.append("lookup")
+            if failure == "lookup":
+                raise marker
+            if failure == "deadline":
+                time.sleep(0.06)
+
+            def body(*args: object) -> object:
+                events.append("called")
+                raise marker
+
+            return body
+
+    class Dtype:
+        base_type = Descriptor()
+
+    value = pl.Series([8], dtype=pl.Object if method == "item" else pl.Int64)
+    if method == "get_columns":
+        value = pl.DataFrame({"a": [8], "b": pl.Series("b", [5], dtype=pl.Object)})
+    json_dumps(value)
+    if method == "base_type":
+        monkeypatch.setattr(pl.Series, "dtype", property(lambda _: Dtype()))
+    else:
+        monkeypatch.setattr(pl.DataFrame if method == "get_columns" else pl.Series, method, Descriptor())
+    sql, args = ("SELECT %s,%s", value) if method == "get_columns" else ("SELECT %s", (value,))
+    if failure == "deadline":
+        with pytest.raises(_sqlaero.OperationalTimeoutError):
+            _sqlaero._bind_sql(sql, args, timeout_ns=30_000_000)
+    else:
+        with pytest.raises(ValueError) as caught:
+            _sqlaero._bind_sql(sql, args)
+        assert caught.value is marker
+    assert events == (["lookup", "called"] if failure == "body" else ["lookup"])
+
+
+def test_polars_object_item_is_resolved_for_each_row(monkeypatch: pytest.MonkeyPatch) -> None:
+    value = pl.Series([7, 8], dtype=pl.Object)
+    events: list[int] = []
+    original = pl.Series.item
+
+    def second(series: Any, index: int) -> object:
+        events.append(index)
+        return original(series, index)
+
+    def first(series: Any, index: int) -> object:
+        assert index == 0
+        events.append(index)
+        monkeypatch.setattr(pl.Series, "item", second)
+        return original(series, index)
+
+    monkeypatch.setattr(pl.Series, "item", first)
+    assert json_dumps(value) == b"[7,8]"
+    assert events == [0, 1]

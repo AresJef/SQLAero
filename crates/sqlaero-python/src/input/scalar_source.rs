@@ -195,7 +195,10 @@ fn provider_or_subclass<'a, 'py, const PROBE: bool>(
     const QUALIFIED: Option<Source<'_, '_>> = Some(Source::Native(ScalarRef::Null));
     let py = value.py();
     let mut pandas_available = false;
-    if let Some(numpy) = types.numpy_types(py, budget)? {
+    for attempt in 0..2 {
+        let Some(numpy) = types.numpy_types(py, budget)? else {
+            break;
+        };
         if PROBE {
             if numpy.recognizes_scalar(value) {
                 return Ok(QUALIFIED);
@@ -204,6 +207,18 @@ fn provider_or_subclass<'a, 'py, const PROBE: bool>(
             return Ok(Some(Source::Native(numpy_fact(py, facts)?)));
         }
         let current = types.pandas_types(py, &numpy, budget)?;
+        // A readiness descriptor can replace NumPy after the initial read.
+        // Retry the pair once, never consume a stale temporal reader.
+        if current.is_none() && !types.numpy_current(&super::module_dict(py), &numpy)? {
+            if attempt == 0 {
+                crate::control::checkpoint(py, budget)?;
+                continue;
+            }
+            return Err(errors::builtin_message::<PyTypeError>(
+                py,
+                "NumPy exports changed during Pandas preparation",
+            ));
+        }
         pandas_available = current.is_some();
         // Retained scalar identities still describe existing values after a
         // reload. Never use the first catalog to qualify a new class.
@@ -236,6 +251,7 @@ fn provider_or_subclass<'a, 'py, const PROBE: bool>(
                 )?)));
             }
         }
+        break;
     }
     if !pandas_available
         && let Some(first) = types.pandas.entry.get()

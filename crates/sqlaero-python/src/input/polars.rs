@@ -26,7 +26,6 @@ enum Storage<'py> {
 
 struct ObjectColumn<'py> {
     series: Bound<'py, PyAny>,
-    item_name: Option<Bound<'py, PyString>>,
 }
 
 /// The original source retains identity; private Polars COW shells retain the
@@ -59,6 +58,27 @@ pub(crate) struct PolarsTypes {
 
 fn invalid(py: Python<'_>, message: impl AsRef<str>) -> PyErr {
     errors::builtin_message::<PyTypeError>(py, message)
+}
+
+// Method lookup can run a descriptor. Check the original deadline and
+// pending signals before entering the callable it returned.
+fn method<'py>(
+    receiver: &Bound<'py, PyAny>,
+    name: &CStr,
+    budget: &dyn Checkpoint,
+) -> PyResult<Bound<'py, PyAny>> {
+    control::callback(receiver.py(), Some(budget), || {
+        errors::attribute(receiver, name)
+    })
+}
+
+fn call_method<'py>(
+    receiver: &Bound<'py, PyAny>,
+    name: &CStr,
+    budget: &dyn Checkpoint,
+) -> PyResult<Bound<'py, PyAny>> {
+    let callable = method(receiver, name, budget)?;
+    control::callback(receiver.py(), Some(budget), || callable.call0())
 }
 
 fn export_name(
@@ -143,7 +163,7 @@ impl Dtypes {
                 "Polars dtype exceeds 64 nested container levels",
             ));
         }
-        let base = control::callback(py, Some(budget), || dtype.call_method0(c"base_type"))?;
+        let base = call_method(dtype, c"base_type", budget)?;
         if self.primitive.iter().any(|kind| base.is(kind.bind(py))) {
             return Ok(false);
         }
@@ -252,7 +272,7 @@ impl PolarsTypes {
         let base = if series { series_type } else { frame_type };
         let receiver =
             super::attribute::receiver_view(value, base, self.object_new.bind(py), budget)?;
-        let snapshot = control::callback(py, Some(budget), || receiver.call_method0(c"clone"))?;
+        let snapshot = call_method(&receiver, c"clone", budget)?;
         if !snapshot.get_type().is(base) {
             return Err(invalid(py, "Polars clone returned a different source type"));
         }
@@ -302,8 +322,7 @@ impl PolarsTypes {
                 let mut prepared_names =
                     arrow::names::Source::polars(dtypes.clone().into_any(), Some(snapshot.clone()));
                 let sources =
-                    control::callback(py, Some(budget), || snapshot.call_method0(c"get_columns"))?
-                        .cast_into::<PyList>()?;
+                    call_method(&snapshot, c"get_columns", budget)?.cast_into::<PyList>()?;
                 if sources.len() != columns {
                     return Err(invalid(py, "Polars column count does not match its width"));
                 }
@@ -480,24 +499,14 @@ impl<'py> PreparedSource<'py> for Prepared<'py> {
 
 impl<'py> ObjectColumn<'py> {
     fn new(series: Bound<'py, PyAny>) -> Self {
-        Self {
-            series,
-            item_name: None,
-        }
+        Self { series }
     }
 
     fn value(&mut self, row: usize, budget: &dyn Checkpoint) -> PyResult<Bound<'py, PyAny>> {
         let py = self.series.py();
         crate::control::check(py, budget)?;
         let index = crate::py_util::python_index(py, row)?;
-        control::callback(py, Some(budget), || {
-            // Reuse only the immutable name. Each value still resolves item
-            // on its actual Series, so method changes remain observable.
-            let name = match &mut self.item_name {
-                slot @ None => slot.insert(PyString::from_bytes(py, b"item")?),
-                Some(name) => name,
-            };
-            self.series.call_method1(&*name, (index,))
-        })
+        let item = method(&self.series, c"item", budget)?;
+        control::callback(py, Some(budget), || item.call1((index,)))
     }
 }

@@ -7,8 +7,8 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDate, PyDateTime, PyDict, PyModule, PyString, PyTime, PyType};
 use std::ffi::CStr;
 use std::ops::Deref;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 pub(crate) mod arrow;
 mod attribute;
@@ -100,6 +100,7 @@ impl ArrowProvider {
             keys,
             &self.provider,
             Some(budget),
+            |_| Ok(true),
             |module, array, bindings| {
                 let Some(library) = bindings.submodule(keys, module, c"lib", b"pyarrow.lib")?
                 else {
@@ -128,6 +129,7 @@ impl ScalarTypes {
             &self.module_keys,
             &self.enum_type,
             budget,
+            |_| Ok(true),
             |_, typ, _| Ok(Some(typ.clone().unbind())),
         )?;
         if let Some(typ) = current
@@ -197,13 +199,19 @@ impl ScalarTypes {
         budget: Option<&dyn Checkpoint>,
         read: impl Fn(&UuidBinding) -> PyResult<Option<T>>,
     ) -> PyResult<Option<T>> {
-        let current =
-            load_optional_provider(py, &self.module_keys, &self.uuid, budget, |_, typ, _| {
+        let current = load_optional_provider(
+            py,
+            &self.module_keys,
+            &self.uuid,
+            budget,
+            |_| Ok(true),
+            |_, typ, _| {
                 Ok(Some(UuidBinding {
                     typ: typ.clone().unbind(),
                     reader: identifier::UuidType::new(typ.clone().unbind()),
                 }))
-            })?;
+            },
+        )?;
         if let Some(types) = &current
             && let Some(value) = read(types)?
         {
@@ -271,7 +279,10 @@ impl ScalarTypes {
                 .cast_into::<PyType>()?
                 .unbind(),
             struct_time_offset_name,
-            numpy: OptionalProvider::new(py, b"numpy", b"ndarray")?,
+            numpy: OptionalProvider {
+                active: Some(Mutex::default()),
+                ..OptionalProvider::new(py, b"numpy", b"ndarray")?
+            },
             pandas: OptionalProvider::new(py, b"pandas", b"Series")?,
             polars: OptionalProvider::new(py, b"polars", b"Series")?,
             arrow,
@@ -292,10 +303,44 @@ impl ScalarTypes {
             &self.module_keys,
             &self.numpy,
             budget,
+            |_| Ok(true),
             |module, array, bindings| {
                 numpy::NumpyTypes::new(module, array, &self.arrow, budget, bindings).map(Some)
             },
         )
+    }
+
+    fn numpy_current(
+        &self,
+        modules: &Bound<'_, PyDict>,
+        numpy: &numpy::NumpyTypes,
+    ) -> PyResult<bool> {
+        let py = modules.py();
+        let module = numpy.module(py);
+        if let Some(first) = self.numpy.entry.get()
+            && std::ptr::eq(&first.types, numpy)
+        {
+            if !first.bindings.matches(modules, true)? {
+                return Ok(false);
+            }
+        } else {
+            let identity = std::ptr::from_ref(numpy).addr();
+            let proof = self.numpy.active.as_ref().and_then(|registry| {
+                let active = registry.lock().unwrap_or_else(|e| e.into_inner());
+                active
+                    .iter()
+                    .find(|(key, _)| *key == identity)
+                    .map(|(_, proof)| proof.clone_ref(py))
+            });
+            let Some(proof) = proof else { return Ok(false) };
+            if !proof.get().bindings.matches(modules, false)? {
+                return Ok(false);
+            }
+        }
+        Ok(modules
+            .get_item(self.numpy.name.bind(py))?
+            .is_some_and(|item| item.is(module))
+            && current_imports(modules))
     }
 
     /// Discover Pandas only after the caller imported it, and publish a fully
@@ -311,16 +356,23 @@ impl ScalarTypes {
             &self.module_keys,
             &self.pandas,
             budget,
+            |modules| self.numpy_current(modules, numpy),
             |module, series, bindings| {
                 let numpy = numpy.module(py);
                 if !bindings
                     .import(self.numpy.name.bind(py))?
                     .is_some_and(|current| current.is(numpy))
-                    || !bindings.ready(&self.module_keys, numpy)?
+                    || self.module_keys.initializing(numpy)?
                 {
                     return Ok(None);
                 }
-                pandas::PandasTypes::new(module, series, numpy, &self.module_keys, bindings)
+                let types =
+                    pandas::PandasTypes::new(module, series, numpy, &self.module_keys, bindings)?;
+                // Read NumPy readiness after the Pandas submodule descriptors.
+                if !bindings.ready(&self.module_keys, numpy)? {
+                    return Ok(None);
+                }
+                Ok(types)
             },
         )
     }
@@ -351,6 +403,7 @@ impl ScalarTypes {
             &self.module_keys,
             &self.polars,
             Some(budget),
+            |_| Ok(true),
             |module, series, bindings| {
                 // A cold lazy module may publish both anchors together. Only
                 // trust what it installs in the dictionary, never its return
@@ -578,6 +631,7 @@ struct OptionalProvider<T> {
     export: Py<PyString>,
     lazy_export: bool,
     entry: OnceLock<ProviderEntry<T>>,
+    active: Option<ActiveProofs>,
 }
 
 struct ProviderEntry<T> {
@@ -799,9 +853,38 @@ impl ProviderBindings {
     }
 }
 
+// pandas_types receives the bare NumPy reference. Keep successor proofs
+// discoverable for exactly the lifetime of their boxed catalog. The address
+// is an identity token only, never dereferenced. Reentrant and concurrent
+// calls can hold different catalogs even for the same module.
+type ActiveProofs = Mutex<Vec<(usize, Py<ExportProof>)>>;
+
+#[pyclass(frozen)]
+struct ExportProof {
+    bindings: ProviderBindings,
+}
+
+pub(crate) struct ActiveProof<'a> {
+    registry: &'a ActiveProofs,
+    identity: usize,
+}
+
+impl Drop for ActiveProof<'_> {
+    fn drop(&mut self) {
+        // Release Python owners only after unlocking.
+        let _removed = {
+            let mut active = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+            active
+                .iter()
+                .position(|(key, _)| *key == self.identity)
+                .map(|index| active.swap_remove(index))
+        };
+    }
+}
+
 pub(crate) enum ProviderTypes<'a, T> {
     Cached(&'a T),
-    Current(Box<T>),
+    Current(Option<ActiveProof<'a>>, Box<T>),
 }
 
 impl<T> Deref for ProviderTypes<'_, T> {
@@ -810,7 +893,7 @@ impl<T> Deref for ProviderTypes<'_, T> {
     fn deref(&self) -> &T {
         match self {
             Self::Cached(types) => types,
-            Self::Current(types) => types,
+            Self::Current(_proof, types) => types,
         }
     }
 }
@@ -822,7 +905,31 @@ impl<T> OptionalProvider<T> {
             export: provider_key(py, export)?,
             lazy_export: true,
             entry: OnceLock::new(),
+            active: None,
         })
+    }
+
+    fn temporary(
+        &self,
+        py: Python<'_>,
+        types: T,
+        bindings: ProviderBindings,
+    ) -> PyResult<ProviderTypes<'_, T>> {
+        let types = crate::py_util::boxed(py, types)?;
+        let proof = if let Some(registry) = &self.active {
+            let identity = std::ptr::from_ref(types.as_ref()).addr();
+            let proof = Py::new(py, ExportProof { bindings })?;
+            let mut active = registry.lock().unwrap_or_else(|e| e.into_inner());
+            if active.try_reserve(1).is_err() {
+                drop(active);
+                return Err(errors::memory_error(py));
+            }
+            active.push((identity, proof));
+            Some(ActiveProof { registry, identity })
+        } else {
+            None
+        };
+        Ok(ProviderTypes::Current(proof, types))
     }
 
     fn dictionary_export(py: Python<'_>, name: &[u8], export: &[u8]) -> PyResult<Self> {
@@ -846,6 +953,7 @@ fn load_optional_provider<'a, T>(
     keys: &ModuleKeys,
     provider: &'a OptionalProvider<T>,
     budget: Option<&dyn Checkpoint>,
+    validate_dependency: impl Fn(&Bound<'_, PyDict>) -> PyResult<bool>,
     mut prepare: impl FnMut(
         &Bound<'_, PyModule>,
         &Bound<'_, PyType>,
@@ -891,7 +999,9 @@ fn load_optional_provider<'a, T>(
             && module.is(entry.module.bind(py))
             && current(&entry.bindings, entry.export.bind(py), false)?
         {
-            return Ok(Some(ProviderTypes::Cached(&entry.types)));
+            return Ok(
+                validate_dependency(&modules)?.then_some(ProviderTypes::Cached(&entry.types))
+            );
         }
         if !current_imports(&modules) {
             return Ok(None);
@@ -904,6 +1014,13 @@ fn load_optional_provider<'a, T>(
             return Ok(None);
         }
         let mut bindings = ProviderBindings::default();
+        if provider.active.is_some() {
+            bindings.record(
+                Some(dictionary.clone().unbind()),
+                export_name,
+                binding.as_ref(),
+            )?;
+        }
         let prepared = callback(py, budget, || {
             let export = match &binding {
                 Some(value) => Some(value.clone()),
@@ -921,6 +1038,9 @@ fn load_optional_provider<'a, T>(
         checkpoint(py, budget)?;
         if keys.initializing(&module)? || !current(&bindings, &export, binding.is_none())? {
             continue;
+        }
+        if !validate_dependency(&modules)? {
+            return Ok(None);
         }
         if binding.is_some() && !bindings.used_lazy_attribute && provider.entry.get().is_none() {
             let entry = ProviderEntry {
@@ -940,16 +1060,13 @@ fn load_optional_provider<'a, T>(
                     return Ok(Some(ProviderTypes::Cached(&winner.types)));
                 }
                 Err(loser) => {
-                    return Ok(Some(ProviderTypes::Current(crate::py_util::boxed(
-                        py,
-                        loser.types,
-                    )?)));
+                    return provider
+                        .temporary(py, loser.types, loser.bindings)
+                        .map(Some);
                 }
             }
         }
-        return Ok(Some(ProviderTypes::Current(crate::py_util::boxed(
-            py, types,
-        )?)));
+        return provider.temporary(py, types, bindings).map(Some);
     }
     Ok(None)
 }
