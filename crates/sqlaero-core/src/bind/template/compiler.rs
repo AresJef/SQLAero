@@ -26,7 +26,7 @@ pub struct Compiler {
     finished: bool,
     diagnostic: Option<(PositionCursor, Diagnostic)>,
     tokens: Option<Tokens>,
-    merge_safe: bool,
+    load: Option<LoadPrefix>,
     context: ContextGuard,
     special_version: bool,
     hint: bool,
@@ -87,6 +87,40 @@ enum LocalGate {
     Load,
     Rejected,
 }
+
+/// Record the matched prefix and whether its terminal delimiter was seen.
+/// Any further significant token after that delimiter cancels the match.
+#[derive(Clone, Copy)]
+enum LoadPrefix {
+    Load,
+    Data,
+    Modifier,
+    Local,
+    Infile,
+    Delimited,
+}
+
+impl LoadPrefix {
+    fn observe(self, token: &[u8]) -> Option<Self> {
+        match self {
+            Self::Load if token.eq_ignore_ascii_case(b"DATA") => Some(Self::Data),
+            Self::Data
+                if token.eq_ignore_ascii_case(b"LOW_PRIORITY")
+                    || token.eq_ignore_ascii_case(b"CONCURRENT") =>
+            {
+                Some(Self::Modifier)
+            }
+            Self::Data | Self::Modifier if token.eq_ignore_ascii_case(b"LOCAL") => {
+                Some(Self::Local)
+            }
+            Self::Local if token.eq_ignore_ascii_case(b"INFILE") => Some(Self::Infile),
+            Self::Infile if token == b";" => Some(Self::Delimited),
+            Self::Infile => Some(Self::Infile),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Lex {
     Code,
@@ -139,7 +173,7 @@ impl Compiler {
             finished: false,
             diagnostic: None,
             tokens,
-            merge_safe: true,
+            load: None,
             context: ContextGuard::new(context_enabled),
             special_version: false,
             hint: false,
@@ -171,7 +205,7 @@ impl Compiler {
         boundaries: Vec<SpliceBoundary>,
         context: &Context,
     ) -> Result<Self, WireError> {
-        if request.first() != Some(&3) {
+        if request.first() != Some(&3) || boundaries.iter().any(|marker| marker.offset == 0) {
             return Err(WireError::Malformed("invalid SQL splice boundaries"));
         }
         let mut compiler = Self::with_mode(
@@ -219,7 +253,6 @@ impl Compiler {
             ansi_quotes,
             Mode::Local(local),
         );
-        compiler.merge_safe = valid;
         compiler.position = if valid { 1 } else { compiler.source.len() };
         compiler
     }
@@ -305,10 +338,15 @@ impl Compiler {
             Ok(template) => Ok(template),
             Err(ScanError::Immediate(error)) => Err(error),
             Err(ScanError::Located(byte, diagnostic)) => {
-                self.diagnostic = Some((PositionCursor::new(byte), diagnostic));
+                self.diagnostic = Some((self.position_cursor(byte), diagnostic));
                 self.advance_diagnostic(WORK_BYTES.saturating_sub(self.position - start))
             }
         }
+    }
+
+    fn position_cursor(&self, byte: usize) -> PositionCursor {
+        let start = usize::from(matches!(self.mode, Mode::Spliced(_)));
+        PositionCursor::new(start, byte)
     }
 
     #[cold]
@@ -333,7 +371,7 @@ impl Compiler {
                 },
                 Diagnostic::Context(change) => {
                     self.diagnostic = Some((
-                        PositionCursor::new(change.start),
+                        self.position_cursor(change.start),
                         Diagnostic::ContextTarget {
                             offset,
                             setting: change.setting,
@@ -508,7 +546,9 @@ impl Compiler {
     ) -> Result<(), ScanError> {
         if (CHECK_SPLICES
             || (!TEXT_ONLY
-                && (self.tokens.is_some() || matches!(self.mode, Mode::Local(LocalGate::Prefix))))
+                && (self.tokens.is_some()
+                    || self.load.is_some()
+                    || matches!(self.mode, Mode::Local(LocalGate::Prefix))))
             || self.context.needs_words()
             || self.hint)
             && word_byte(byte)
@@ -571,7 +611,7 @@ impl Compiler {
                         self.reject_local();
                         return Ok(());
                     }
-                    self.merge_safe = false;
+                    self.discard_metadata();
                     self.special = true;
                     self.special_version = self.source[position + 2] == b'!';
                     self.hint = self.source[position + 2] == b'+';
@@ -668,7 +708,7 @@ impl Compiler {
         if let Lex::Word { start } = self.state {
             self.word(start, self.position)?;
         } else if !matches!(self.state, Lex::Code | Lex::Line) {
-            self.merge_safe = false;
+            self.discard_metadata();
         }
         if self.copied < self.source.len()
             && !matches!(
@@ -693,11 +733,8 @@ impl Compiler {
             fragment_is_scalar: !matches!(
                 &self.mode, Mode::Fragment(fragment) if fragment.top_level_comma
             ),
-            merge_tokens: if self.merge_safe {
-                self.tokens.take()
-            } else {
-                None
-            },
+            merge_tokens: self.tokens.take(),
+            local_infile: matches!(self.load, Some(LoadPrefix::Infile | LoadPrefix::Delimited)),
         }))
     }
 
@@ -740,6 +777,7 @@ impl Compiler {
         // full path; only a token with no observable work can return here.
         if !self.hint
             && self.tokens.is_none()
+            && self.load.is_none()
             && self.context.statement == ContextStatement::Other
             && symbol != b';'
             && self.context.barrier.is_none()
@@ -773,13 +811,26 @@ impl Compiler {
             self.context.punctuation(symbol);
         }
         if self.context.barrier.is_some() {
-            self.merge_safe = false;
+            self.discard_metadata();
         }
-        if let Some(tokens) = &mut self.tokens {
-            tokens.push(batch::Token { symbol, start, end })?;
+        if let Some(prefix) = self.load {
+            self.load = prefix.observe(&self.source[start..end]);
+        } else if let Some(tokens) = &mut self.tokens {
+            if tokens.is_empty() && self.source[start..end].eq_ignore_ascii_case(b"LOAD") {
+                self.tokens = None;
+                self.load = Some(LoadPrefix::Load);
+            } else if !tokens.push(batch::Token { symbol, start, end })? {
+                self.tokens = None;
+            }
         }
         Ok(())
     }
+
+    fn discard_metadata(&mut self) {
+        self.tokens = None;
+        self.load = None;
+    }
+
     fn word(&mut self, start: usize, end: usize) -> Result<(), WireError> {
         if matches!(self.mode, Mode::Local(LocalGate::Prefix)) {
             if !self.source[start..end].eq_ignore_ascii_case(b"LOAD") {
@@ -787,7 +838,8 @@ impl Compiler {
                 return Ok(());
             }
             self.mode = Mode::Local(LocalGate::Load);
-            self.tokens = Some(Tokens::default());
+            self.load = Some(LoadPrefix::Load);
+            return Ok(());
         }
         let mut context_start = start;
         if self.special_version {
@@ -807,11 +859,10 @@ impl Compiler {
         }
         // Ordinary words cannot be delimiters. After observing the
         // context, only hints and token collectors need classification.
-        if self.tokens.is_none()
-            && !self.hint
-            && self.context.statement == ContextStatement::Other
-            && self.context.barrier.is_none()
-        {
+        if self.tokens.is_none() && !self.hint {
+            if let Some(prefix) = self.load {
+                self.load = prefix.observe(&self.source[start..end]);
+            }
             return Ok(());
         }
         let symbol = batch::word(&self.source[start..end]);
@@ -819,8 +870,7 @@ impl Compiler {
     }
     fn reject_local(&mut self) {
         self.mode = Mode::Local(LocalGate::Rejected);
-        self.merge_safe = false;
-        self.tokens = None;
+        self.discard_metadata();
         self.position = self.source.len();
         self.state = Lex::Code;
     }
@@ -843,5 +893,40 @@ impl Compiler {
         }
         self.copied = position + 2;
         Ok(())
+    }
+}
+
+#[test]
+fn batch_discards_storage_before_long_tails_and_still_checks_set_targets() {
+    let codec = Codec::new(crate::charset::resolve(None, None).unwrap().charset);
+    for head in [
+        "UPDATE t SET a=%s WHERE id IN (",
+        "SELECT (",
+        "INSERT t VALUES (%s); SELECT (",
+        "INSERT t VALUES (%s) /*+ hint */ ON DUPLICATE KEY UPDATE a=(",
+        "LOAD DATA LOCAL INFILE 'a;b' INTO TABLE t SET a=(",
+    ] {
+        let sql = format!(
+            "{head}{}1); SET SESSION sql_mode=''; SELECT %s",
+            "1,".repeat(WORK_BYTES)
+        );
+        let mut compiler = Compiler::for_batch(sql.as_bytes().to_vec(), codec, false, false);
+        assert!(compiler.advance().unwrap().is_none());
+        assert!(compiler.tokens.is_none(), "{head}");
+        loop {
+            match compiler.advance() {
+                Ok(None) => assert!(compiler.tokens.is_none()),
+                Err(TemplateError::ContextChange {
+                    offset,
+                    change_offset,
+                    setting: "sql_mode",
+                }) => {
+                    assert_eq!(offset, sql.rfind("%s").unwrap());
+                    assert_eq!(change_offset, sql.find("sql_mode").unwrap());
+                    break;
+                }
+                _ => panic!("missing SET diagnostic after {head}"),
+            }
+        }
     }
 }

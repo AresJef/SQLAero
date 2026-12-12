@@ -28,9 +28,6 @@ num-bigint.workspace = true
 thiserror.workspace = true
 memchr.workspace = true
 
-[dev-dependencies]
-regex = "=1.13.1"
-
 [target.'cfg(target_vendor = "apple")'.dependencies]
 security-framework.workspace = true
 core-foundation.workspace = true

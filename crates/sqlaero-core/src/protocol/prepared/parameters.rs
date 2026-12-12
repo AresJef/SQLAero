@@ -233,7 +233,7 @@ impl Parameters {
     }
 
     fn text(&mut self, value: &str, context: &Context) -> Result<(), ValueError> {
-        if lenenc::encoded_len(value.len() as u64) == 1 && context.codec.is_utf8() {
+        if context.codec.is_utf8() {
             return self.bytes(value.as_bytes());
         }
         self.begin_text(Some(value.len()), context)?;
@@ -905,6 +905,43 @@ mod tests {
     }
 
     #[test]
+    fn known_utf8_text_uses_minimal_lengths_and_rolls_back_at_packet_limits() {
+        let context = context();
+        for (length, header) in [
+            (250, &[250][..]),
+            (251, &[252, 251, 0]),
+            (65535, &[252, 255, 255]),
+            (65536, &[253, 0, 0, 1]),
+        ] {
+            let text = "a".repeat(length);
+            let full = 14 + header.len() + length;
+            let mut short = Parameters::new(1, 1, full - 1).unwrap();
+            let original = short.output.clone();
+            assert!(matches!(
+                short.write(ScalarRef::Text(&text), &context),
+                Err(ValueError::Wire(WireError::Limit { required, limit }))
+                    if required == full && limit == full - 1
+            ));
+            assert_eq!(short.output, original);
+            assert!(matches!(
+                short.write(ScalarRef::Text("ok"), &context),
+                Err(ValueError::Wire(WireError::Malformed(
+                    "failed prepared parameter writer"
+                )))
+            ));
+            assert!(short.finish().is_err());
+
+            let mut exact = Parameters::new(1, 1, full).unwrap();
+            exact.write(ScalarRef::Text(&text), &context).unwrap();
+            let packet = exact.finish().unwrap();
+            assert_eq!(packet.len(), full);
+            assert_eq!(&packet[12..14], &[253, 0]);
+            assert_eq!(&packet[14..14 + header.len()], header);
+            assert_eq!(&packet[14 + header.len()..], text.as_bytes());
+        }
+    }
+
+    #[test]
     fn full_parameter_limits_include_existing_payload_and_length_marker() {
         use sqlaero_transcode::decimal::Digits;
 
@@ -939,7 +976,7 @@ mod tests {
                 12,
             ),
             (ScalarRef::Text("é"), 3),
-            (ScalarRef::Text(&wide_text), 260),
+            (ScalarRef::Text(&wide_text), 254),
             (
                 ScalarRef::Decimal {
                     negative: false,
