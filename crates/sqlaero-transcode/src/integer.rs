@@ -1,8 +1,7 @@
-//! Bounded, fallible conversion of immutable native integer digits.
+//! Bounded, fallible conversion of borrowed native digits or owned words.
 //!
-//! The source owner and any interpreter export token stay with the adapter.
-//! This module borrows only native bytes and returns control after a specified
-//! number of digit operations, including the first source copy and reduction.
+//! Borrowed sources retain their original owner throughout conversion.
+//! Owned magnitudes double as the private arithmetic workspace.
 
 use std::collections::TryReserveError;
 
@@ -203,25 +202,60 @@ pub struct DecimalDigits<'a> {
     phase: Phase,
 }
 
+fn storage_bits(count: usize, radix_bits: u8) -> Result<usize, Error> {
+    count
+        .checked_mul(usize::from(radix_bits))
+        .ok_or(Error::Representation)
+}
+
+fn decimal_groups(bits: usize) -> Result<Vec<u32>, Error> {
+    // Each group holds more than 29 binary bits. Zero needs one group.
+    let mut groups = Vec::new();
+    groups.try_reserve_exact(bits.div_ceil(29).max(1))?;
+    Ok(groups)
+}
+
+impl DecimalDigits<'static> {
+    /// Convert least-significant-first binary words in place, ignoring high zeros.
+    /// # Errors
+    /// Rejects empty storage, unrepresentable bit widths and allocation failures.
+    pub fn from_words(mut words: Vec<u32>) -> Result<Self, Error> {
+        if words.is_empty() {
+            return Err(Error::Representation);
+        }
+        while words.last() == Some(&0) {
+            words.pop();
+        }
+        let active = words.len();
+        let bits = storage_bits(active, 32)?;
+        Ok(Self {
+            source: Digits::new(&[], 32, 4, true, true)?,
+            words,
+            groups: decimal_groups(bits)?,
+            active,
+            cursor: active,
+            carry: 0,
+            phase: if bits <= SMALL_MAGNITUDE_BITS {
+                Phase::ReadSmall
+            } else {
+                Phase::Divide
+            },
+        })
+    }
+}
+
 impl<'a> DecimalDigits<'a> {
     /// Prepare fallible private work space. The source is not yet copied.
     /// # Errors
     /// Propagates the actual working-storage allocation failure.
     pub fn new(source: Digits<'a>) -> Result<Self, Error> {
-        // Each decimal group holds more than 29 binary bits. Reserve a
-        // checked upper bound once, without scanning the source or growing
-        // this buffer during the bounded division steps. Zero needs one group.
-        let bits = source
-            .len()
-            .checked_mul(usize::from(source.bits))
-            .ok_or(Error::Representation)?;
+        let bits = storage_bits(source.len(), source.bits)?;
         let small = bits <= SMALL_MAGNITUDE_BITS;
         let mut words = Vec::new();
         if !small {
             words.try_reserve_exact(source.len())?;
         }
-        let mut groups = Vec::new();
-        groups.try_reserve_exact(bits.div_ceil(29).max(1))?;
+        let groups = decimal_groups(bits)?;
         Ok(Self {
             source,
             words,
@@ -248,7 +282,12 @@ impl<'a> DecimalDigits<'a> {
                         }
                         self.phase = Phase::Done;
                     } else {
-                        self.carry = u64::from(self.source.word(self.cursor - 1)?);
+                        let index = self.cursor - 1;
+                        self.carry = u64::from(if self.words.is_empty() {
+                            self.source.word(index)?
+                        } else {
+                            self.words[index]
+                        });
                         self.cursor -= 1;
                         self.active = 0;
                         self.phase = Phase::MultiplySmall;
@@ -341,6 +380,23 @@ impl<'a> DecimalDigits<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owned_words_reuse_storage_and_reject_unrepresentable_widths() {
+        // Exercise the constructor's width guard without forging an oversized Vec.
+        assert!(matches!(
+            storage_bits(usize::MAX / 32 + 1, 32),
+            Err(Error::Representation)
+        ));
+        for count in [1, 8, 9, 4096] {
+            let words = vec![u32::MAX; count];
+            let pointer = words.as_ptr();
+            let conversion = DecimalDigits::from_words(words).unwrap();
+            assert_eq!(conversion.words.as_ptr(), pointer);
+            assert!(conversion.source.bytes.is_empty());
+            assert!(conversion.phase != Phase::Copy);
+        }
+    }
 
     #[test]
     fn unsigned_native_width_checks_the_declared_bound_before_reading_words() {

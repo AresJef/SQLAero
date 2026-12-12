@@ -1,13 +1,13 @@
 //! Exact temporal tick decomposition without Python objects or floating point.
 
 use super::{
-    scalar::{FIXED_DATE_TIME_WIDTH, ScalarError, fixed_date_time},
+    scalar::{FIXED_DATE_TIME_WIDTH, ScalarError, fixed_clock_literal, fixed_date_time},
     writer,
 };
 use sqlaero_transcode::stack::{StackBuf, StackError};
 use sqlaero_transcode::temporal::{
-    TimeKind, TimeUnit, Value as Temporal, fixed_clock, month_days, shift_day, split_unsigned,
-    wide_clock, wide_date,
+    TimeKind, TimeUnit, Value as Temporal, month_days, shift_day, split_unsigned, wide_clock,
+    wide_date,
 };
 use std::num::NonZeroU32;
 
@@ -29,17 +29,10 @@ pub trait MysqlTemporal {
     /// # Errors
     /// Returns checked conversion, formatting or capacity failure.
     fn write_literal(self, output: &mut Vec<u8>, limit: usize) -> Result<(), ScalarError>;
-    /// Write a character parameter after the same microsecond policy.
-    /// # Errors
-    /// Returns checked conversion, formatting or capacity failure.
-    fn write_text(self, output: &mut Vec<u8>, limit: usize) -> Result<(), ScalarError>;
 }
 impl MysqlTemporal for Temporal {
     fn write_literal(self, output: &mut Vec<u8>, limit: usize) -> Result<(), ScalarError> {
         write_stamp(self, output, limit, true)
-    }
-    fn write_text(self, output: &mut Vec<u8>, limit: usize) -> Result<(), ScalarError> {
-        write_stamp(self, output, limit, false)
     }
 }
 
@@ -202,47 +195,23 @@ fn fixed_temporal(
             negative,
             second,
             nanosecond,
-        } => fixed_clock_literal(
-            text,
-            negative,
-            second,
-            mysql_microsecond(nanosecond)?,
-            quoted,
-        ),
+        } => {
+            let micros = mysql_microsecond(nanosecond)?;
+            let Ok(second) = u32::try_from(second) else {
+                return Ok(None);
+            };
+            fixed_clock_literal(
+                text,
+                negative,
+                u128::from(second / 3600),
+                (second / 60 % 60) as u8,
+                (second % 60) as u8,
+                micros,
+                quoted,
+            )
+        }
         _ => None,
     })
-}
-
-/// Format a common clock or duration once after target truncation.
-fn fixed_clock_literal(
-    text: &mut [u8; FIXED_DATE_TIME_WIDTH],
-    negative: bool,
-    second: u128,
-    microsecond: u32,
-    quoted: bool,
-) -> Option<usize> {
-    let second = u32::try_from(second).ok()?;
-    let hours = u128::from(second / 3600);
-    let mut end = usize::from(quoted);
-    if quoted {
-        text[0] = b'\'';
-    }
-    if negative && (second != 0 || microsecond != 0) {
-        text[end] = b'-';
-        end += 1;
-    }
-    end += fixed_clock(
-        hours,
-        (second / 60 % 60) as u8,
-        (second % 60) as u8,
-        microsecond,
-        text[end..].first_chunk_mut::<15>()?,
-    )?;
-    if quoted {
-        text[end] = b'\'';
-        end += 1;
-    }
-    Some(end)
 }
 
 pub(crate) fn stamp(value: Temporal, quoted: bool) -> Result<StackBuf<128>, ScalarError> {
@@ -344,20 +313,18 @@ pub fn write_components(
     parts: [&[u8]; 6],
     limit: usize,
 ) -> Result<(), ScalarError> {
-    components(output, parts, limit, true)
-}
-
-/// Write original calendar components as character-parameter content.
-/// This preserves server-owned calendar validation without parsing SQL text.
-///
-/// # Errors
-/// Returns malformed digits, checked overflow or destination failure.
-pub fn write_components_text(
-    output: &mut Vec<u8>,
-    parts: [&[u8]; 6],
-    limit: usize,
-) -> Result<(), ScalarError> {
-    components(output, parts, limit, false)
+    if parts
+        .iter()
+        .any(|value| value.is_empty() || !value.iter().all(u8::is_ascii_digit))
+    {
+        return Err(ScalarError::Range(
+            "calendar components must contain nonnegative integer digits",
+        ));
+    }
+    let size = components_width(parts, true).ok_or_else(range)?;
+    writer::reserve(output, size, limit)?;
+    append_components(output, parts, true);
+    Ok(())
 }
 
 /// Normalize an explicitly offset Gregorian calendar without Python's narrow
@@ -431,26 +398,6 @@ pub(crate) fn components_width(parts: [&[u8]; 6], quoted: bool) -> Option<usize>
         })
 }
 
-fn components(
-    output: &mut Vec<u8>,
-    parts: [&[u8]; 6],
-    limit: usize,
-    quoted: bool,
-) -> Result<(), ScalarError> {
-    if parts
-        .iter()
-        .any(|value| value.is_empty() || !value.iter().all(u8::is_ascii_digit))
-    {
-        return Err(ScalarError::Range(
-            "calendar components must contain nonnegative integer digits",
-        ));
-    }
-    let size = components_width(parts, quoted).ok_or_else(range)?;
-    writer::reserve(output, size, limit)?;
-    append_components(output, parts, quoted);
-    Ok(())
-}
-
 /// Append validated ASCII components after the caller reserves their full width.
 pub(crate) fn append_components(output: &mut Vec<u8>, parts: [&[u8]; 6], quoted: bool) {
     if quoted {
@@ -491,7 +438,8 @@ mod tests {
             }
         );
         let mut output = Vec::new();
-        value.write_text(&mut output, 128).unwrap();
+        let rendered = stamp(mysql_precision(value).unwrap(), false).unwrap();
+        writer::append(&mut output, rendered.as_bytes(), 128).unwrap();
         assert_eq!(output, b"1969-12-31 23:59:59.999999");
         assert_eq!(
             decompose_clock(123_456_789, TimeUnit::Nanosecond, 1).unwrap(),
@@ -542,10 +490,13 @@ mod tests {
     fn unquoted_calendar_components_keep_original_digits_and_atomic_limits() {
         let parts = [b"2024".as_slice(), b"13", b"31", b"25", b"59", b"61"];
         let mut output = Vec::new();
-        write_components_text(&mut output, parts, 19).unwrap();
+        let width = components_width(parts, false).unwrap();
+        assert_eq!(width, 19);
+        writer::reserve(&mut output, width, 19).unwrap();
+        append_components(&mut output, parts, false);
         assert_eq!(output, b"2024-13-31 25:59:61");
         let mut prefix = b"x".to_vec();
-        assert!(write_components_text(&mut prefix, parts, 19).is_err());
+        assert!(writer::reserve(&mut prefix, width, 19).is_err());
         assert_eq!(prefix, b"x");
     }
 
@@ -581,7 +532,8 @@ mod tests {
                 value.write_literal(&mut out, 6 + literal.len()).unwrap();
                 assert_eq!(&out[6..], literal.as_bytes());
                 out.clear();
-                value.write_text(&mut out, text.len()).unwrap();
+                let rendered = stamp(mysql_precision(value).unwrap(), false).unwrap();
+                writer::append(&mut out, rendered.as_bytes(), text.len()).unwrap();
                 assert_eq!(out, text.as_bytes());
             }
         }

@@ -6,6 +6,21 @@ use crate::protocol::framing::WireError;
 use mysql_common::constants::{SessionStateType, StatusFlags};
 use mysql_common::packets::{OkPacket, session_state_change::SessionStateChange};
 
+fn try_owned_bytes(bytes: &[u8]) -> Result<Vec<u8>, WireError> {
+    let mut owned = Vec::new();
+    owned.try_reserve_exact(bytes.len())?;
+    owned.extend_from_slice(bytes);
+    Ok(owned)
+}
+
+/// Copy validated session text with a fallible reservation.
+pub(super) fn try_owned_str(text: &str) -> Result<String, WireError> {
+    let mut owned = String::new();
+    owned.try_reserve_exact(text.len())?;
+    owned.push_str(text);
+    Ok(owned)
+}
+
 /// A completely confirmed native input/metadata context. Commands use current
 /// facts; auxiliary calls may independently copy the latest complete reference.
 #[derive(Debug, Clone, Copy)]
@@ -133,7 +148,7 @@ impl Facts {
                     self.database = Some(if schema.as_bytes().is_empty() {
                         None
                     } else {
-                        Some(schema.as_bytes().to_vec())
+                        Some(try_owned_bytes(schema.as_bytes())?)
                     });
                 }
                 _ => (),
@@ -146,9 +161,9 @@ impl Facts {
             if !value.is_ascii() {
                 return Err(WireError::Malformed("non-ASCII tracked system identity"));
             }
-            std::str::from_utf8(value)
-                .map(str::to_owned)
-                .map_err(|_| WireError::Malformed("invalid tracked system identity"))
+            let text = std::str::from_utf8(value)
+                .map_err(|_| WireError::Malformed("invalid tracked system identity"))?;
+            try_owned_str(text)
         };
         match name {
             b"time_zone" => self.time_zone = Some(text()?),
@@ -336,12 +351,7 @@ impl Facts {
             .map(|bytes| -> Result<Vec<u8>, WireError> {
                 std::str::from_utf8(bytes)
                     .map_err(|_| WireError::Malformed("invalid UTF-8 database confirmation"))?;
-                let mut owned = Vec::new();
-                owned
-                    .try_reserve_exact(bytes.len())
-                    .map_err(WireError::Allocation)?;
-                owned.extend_from_slice(bytes);
-                Ok(owned)
+                try_owned_bytes(bytes)
             })
             .transpose()?;
         self.confirm_context_row(rows)?;
