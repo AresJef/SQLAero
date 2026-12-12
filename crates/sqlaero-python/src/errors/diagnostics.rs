@@ -10,8 +10,9 @@ use pyo3::class::{PyTraverseError, PyVisit};
 use pyo3::exceptions::{PyAttributeError, PyBaseException, PyRuntimeError, PyTypeError};
 use pyo3::types::{PyBool, PyBoolMethods, PyDict, PyInt, PyList, PyString, PyTuple, PyType};
 use pyo3::{ffi, prelude::*};
-use std::cell::RefCell;
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::mem::ManuallyDrop;
 use std::sync::OnceLock;
 
 /// Native facts copied only on a real failure, before its Rust source is dropped.
@@ -160,71 +161,88 @@ pub(crate) struct ErrorInfo {
     code: Option<Py<PyInt>>,
     os_errno: Option<i32>,
     is_server_error: Option<bool>,
-    cause: Option<Py<Self>>,
-    context: Option<Py<Self>>,
+    edges: Option<Box<Edges>>,
     suppress_context: bool,
     stack: Option<Py<PyAny>>,
     notes: Py<PyTuple>,
-    additional: Vec<Py<Self>>,
     additional_tuple: OnceLock<Py<PyTuple>>,
     formatted: OnceLock<Option<Py<PyString>>>,
 }
 
-// A final DECREF can synchronously re-enter ErrorInfo::drop on the same
-// thread. Never hold a borrow across a DECREF, including on reserve failure.
-type PendingDrops = RefCell<Option<Vec<Py<ErrorInfo>>>>;
-thread_local! {
-    static PENDING_DROPS: PendingDrops = const { RefCell::new(None) };
+// Non-leaves own their edges in the same box that will later link them
+// into the drain. No child can be installed without this storage.
+#[derive(Default)]
+struct Edges {
+    cause: Option<Py<ErrorInfo>>,
+    context: Option<Py<ErrorInfo>>,
+    additional: Vec<Py<ErrorInfo>>,
+    next: Option<Box<Edges>>,
 }
 
-struct DrainGuard<'a>(&'a PendingDrops);
+impl ErrorInfo {
+    fn edges_mut(&mut self, py: Python<'_>) -> PyResult<&mut Edges> {
+        match &mut self.edges {
+            Some(edges) => Ok(edges),
+            slot @ None => Ok(slot.insert(py_util::boxed(py, Edges::default())?)),
+        }
+    }
+
+    fn release_edges(&mut self) {
+        // The vector still owns every tuple element during this DECREF.
+        self.additional_tuple.take();
+        if let Some(edges) = self.edges.take() {
+            DRAIN.with(|drain| drain.push(edges));
+        }
+    }
+}
+
+// This const TLS must remain available even inside a later TLS destructor.
+// ManuallyDrop prevents registration of a destructor. Only an active guard
+// can leave a nonempty head across a DECREF, and it drains on unwind too.
+struct Drain {
+    active: Cell<bool>,
+    head: Cell<ManuallyDrop<Option<Box<Edges>>>>,
+}
+
+thread_local! {
+    static DRAIN: Drain = const { Drain {
+        active: Cell::new(false),
+        head: Cell::new(ManuallyDrop::new(None)),
+    } };
+}
+
+impl Drain {
+    fn push(&self, mut edges: Box<Edges>) {
+        edges.next = ManuallyDrop::into_inner(self.head.take());
+        self.head.set(ManuallyDrop::new(Some(edges)));
+        if !self.active.replace(true) {
+            let _guard = DrainGuard(self);
+            self.empty();
+        }
+    }
+
+    fn empty(&self) {
+        while let Some(mut edges) = ManuallyDrop::into_inner(self.head.take()) {
+            // Detach the link before dropping any Py reference. A reentrant
+            // destructor only prepends its own box to the remaining list.
+            self.head.set(ManuallyDrop::new(edges.next.take()));
+            drop(edges);
+        }
+    }
+}
+
+struct DrainGuard<'a>(&'a Drain);
 
 impl Drop for DrainGuard<'_> {
     fn drop(&mut self) {
-        // Restore the idle state before releasing storage or unwinding.
-        drop(self.0.take());
+        self.0.empty();
+        self.0.active.set(false);
     }
 }
 
 impl Drop for ErrorInfo {
     fn drop(&mut self) {
-        // Each cached tuple element is still owned by the vector, so
-        // releasing the tuple here cannot destroy any child.
-        self.additional_tuple.take();
-        if self.cause.is_none() && self.context.is_none() && self.additional.is_empty() {
-            return;
-        }
-        // During TLS teardown leave the fields to ordinary Rust drop glue.
-        let _ = PENDING_DROPS.try_with(|pending| {
-            let outer = pending.borrow().is_none();
-            let _guard = outer.then(|| {
-                pending.replace(Some(Vec::new()));
-                DrainGuard(pending)
-            });
-            let children = self
-                .cause
-                .take()
-                .into_iter()
-                .chain(self.context.take())
-                .chain(std::mem::take(&mut self.additional));
-            for child in children {
-                if let Some(queue) = pending.borrow_mut().as_mut()
-                    && queue.try_reserve(1).is_ok()
-                {
-                    queue.push(child);
-                    continue;
-                }
-                // Allocation failed. Release only this edge directly.
-                drop(child);
-            }
-            if outer {
-                loop {
-                    let next = pending.borrow_mut().as_mut().and_then(Vec::pop);
-                    let Some(child) = next else { break };
-                    drop(child);
-                }
-            }
-        });
+        self.release_edges();
     }
 }
 
@@ -273,9 +291,10 @@ impl Drop for Construction<'_> {
             // cannot deallocate that node or run a Python callback here.
             // Previously published additional-error graphs are never modified.
             for value in &self.nodes {
-                let mut value = value.borrow_mut(self.py);
-                value.cause = None;
-                value.context = None;
+                if let Some(edges) = &mut value.borrow_mut(self.py).edges {
+                    edges.cause = None;
+                    edges.context = None;
+                }
             }
             // PyO3 deallocation accepts untracked objects. Failed partial
             // snapshots never become visible just to make them collectible.
@@ -465,8 +484,7 @@ fn fresh(
         code,
         os_errno,
         is_server_error,
-        cause: None,
-        context: None,
+        edges: None,
         suppress_context: attribute(value, c"__suppress_context__")?
             .cast::<PyBool>()
             .map_err(|_| {
@@ -478,13 +496,15 @@ fn fresh(
             .is_true(),
         stack: stack(py, value)?,
         notes: notes(value)?.unbind(),
-        additional,
         additional_tuple: OnceLock::new(),
         formatted: OnceLock::new(),
     })?;
+    if !additional.is_empty() {
+        result.borrow_mut(py).edges_mut(py)?.additional = additional;
+    }
     if let Some(cause) = native.as_ref().and_then(|native| native.cause.as_deref()) {
         let cause = from_native(py, cause, construction)?;
-        result.borrow_mut(py).cause = Some(cause);
+        result.borrow_mut(py).edges_mut(py)?.cause = Some(cause);
     }
     Ok(result)
 }
@@ -499,7 +519,7 @@ fn from_native(
         .as_deref()
         .map(|cause| from_native(py, cause, construction))
         .transpose()?;
-    construction.object(ErrorInfo {
+    let result = construction.object(ErrorInfo {
         stage: None,
         exception_type: None,
         native_type: native.name.map(|name| copy_text(py, name)).transpose()?,
@@ -508,15 +528,17 @@ fn from_native(
         code: None,
         os_errno: native.os_errno,
         is_server_error: None,
-        cause,
-        context: None,
+        edges: None,
         suppress_context: false,
         stack: None,
         notes: PyTuple::empty(py).unbind(),
-        additional: Vec::new(),
         additional_tuple: OnceLock::new(),
         formatted: OnceLock::new(),
-    })
+    })?;
+    if let Some(cause) = cause {
+        result.borrow_mut(py).edges_mut(py)?.cause = Some(cause);
+    }
+    Ok(result)
 }
 
 const RELATIONSHIPS: [&std::ffi::CStr; 2] = [c"__cause__", c"__context__"];
@@ -647,10 +669,12 @@ pub(super) fn capture(
                 pending.push_back((target, node.clone_ref(py)));
                 node
             };
+            let mut value = info.borrow_mut(py);
+            let edges = value.edges_mut(py)?;
             if index == 0 {
-                info.borrow_mut(py).cause = Some(node);
+                edges.cause = Some(node);
             } else {
-                info.borrow_mut(py).context = Some(node);
+                edges.context = Some(node);
             }
         }
         // Release this work item before advancing, as in the previous queue loop.
@@ -711,14 +735,16 @@ fn format_traceback(py: Python<'_>, root: &Bound<'_, ErrorInfo>) -> PyResult<Opt
             break;
         }
         let value = info.borrow(py);
-        let (next, relation) = if let Some(cause) = &value.cause {
+        let (next, relation) = if let Some(cause) = value.cause(py) {
             (
-                Some(cause.clone_ref(py)),
+                Some(cause),
                 "\nThe above exception was the direct cause of the following exception:\n\n",
             )
-        } else if !value.suppress_context && value.context.is_some() {
+        } else if !value.suppress_context
+            && let Some(context) = value.context(py)
+        {
             (
-                value.context.as_ref().map(|context| context.clone_ref(py)),
+                Some(context),
                 "\nDuring handling of the above exception, another exception occurred:\n\n",
             )
         } else {
@@ -864,12 +890,18 @@ impl ErrorInfo {
     /// Independent explicit cause; shared and cyclic relationships are retained.
     #[getter]
     fn cause(&self, py: Python<'_>) -> Option<Py<Self>> {
-        self.cause.as_ref().map(|value| value.clone_ref(py))
+        self.edges
+            .as_ref()
+            .and_then(|edges| edges.cause.as_ref())
+            .map(|value| value.clone_ref(py))
     }
     /// Actual implicit Python context, even when suppressed from display.
     #[getter]
     fn context(&self, py: Python<'_>) -> Option<Py<Self>> {
-        self.context.as_ref().map(|value| value.clone_ref(py))
+        self.edges
+            .as_ref()
+            .and_then(|edges| edges.context.as_ref())
+            .map(|value| value.clone_ref(py))
     }
     /// Original Python context-display suppression flag.
     #[getter]
@@ -889,12 +921,16 @@ impl ErrorInfo {
         if let Some(cached) = info.additional_tuple.get() {
             return Ok(cached.clone_ref(py));
         }
+        let additional = info
+            .edges
+            .as_ref()
+            .map_or(&[][..], |edges| edges.additional.as_slice());
         let mut values = Vec::new();
         values
-            .try_reserve_exact(info.additional.len())
+            .try_reserve_exact(additional.len())
             .map_err(|_| memory_error(py))?;
         values.extend(
-            info.additional
+            additional
                 .iter()
                 .map(|value| value.clone_ref(py).into_any()),
         );
@@ -992,8 +1028,13 @@ impl ErrorInfo {
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
         visit.call(&self.exception_type)?;
         visit.call(&self.message)?;
-        visit.call(&self.cause)?;
-        visit.call(&self.context)?;
+        if let Some(edges) = &self.edges {
+            visit.call(&edges.cause)?;
+            visit.call(&edges.context)?;
+            for error in &edges.additional {
+                visit.call(error)?;
+            }
+        }
         visit.call(&self.stack)?;
         visit.call(&self.notes)?;
         if let Some(value) = self.additional_tuple.get() {
@@ -1002,57 +1043,161 @@ impl ErrorInfo {
         if let Some(value) = self.formatted.get() {
             visit.call(value)?;
         }
-        for error in &self.additional {
-            visit.call(error)?;
-        }
         Ok(())
     }
     fn __clear__(&mut self) {
         self.exception_type = None;
-        self.cause = None;
-        self.context = None;
+        self.release_edges();
         self.stack = None;
-        self.additional.clear();
-        self.additional_tuple.take();
         self.formatted.take();
     }
 }
 
-#[test]
-fn cached_additional_chain_drops_on_a_small_stack() {
+#[cfg(test)]
+mod drain_tests {
+    use super::*;
     use pyo3::types::{PyWeakrefMethods, PyWeakrefReference};
 
-    Python::initialize();
-    std::thread::Builder::new()
-        .stack_size(512 * 1024)
-        .spawn(|| {
-            Python::attach(|py| {
-                // Build private nodes directly to avoid 16,000 wire rollbacks.
-                let native = Native {
-                    name: None,
-                    message: String::new(),
-                    os_errno: None,
-                    cause: None,
-                };
-                let mut construction = Construction::new(py);
-                let mut root = from_native(py, &native, &mut construction).unwrap();
-                for _ in 0..16_000 {
-                    let parent = from_native(py, &native, &mut construction).unwrap();
-                    parent.borrow_mut(py).additional.push(root);
-                    root = parent;
+    enum Shape {
+        Cause,
+        CachedAdditional,
+        Wide,
+    }
+
+    struct Graph {
+        root: Py<ErrorInfo>,
+        refs: Vec<Py<PyWeakrefReference>>,
+    }
+
+    impl Graph {
+        fn new(py: Python<'_>, shape: Shape) -> Self {
+            let native = Native {
+                name: None,
+                message: String::new(),
+                os_errno: None,
+                cause: None,
+            };
+            let mut construction = Construction::new(py);
+            let mut root = from_native(py, &native, &mut construction).unwrap();
+            assert!(root.borrow(py).edges.is_none());
+            for _ in 0..20_000 {
+                let parent = from_native(py, &native, &mut construction).unwrap();
+                let mut value = parent.borrow_mut(py);
+                let edges = value.edges_mut(py).unwrap();
+                match shape {
+                    Shape::Cause | Shape::Wide => edges.cause = Some(root),
+                    Shape::CachedAdditional => edges.additional.push(root),
                 }
-                construction.publish();
-                let mut refs = Vec::new();
-                for node in &construction.nodes {
+                drop(value);
+                root = parent;
+            }
+            if matches!(shape, Shape::Wide) {
+                let mut value = root.borrow_mut(py);
+                let edges = value.edges_mut(py).unwrap();
+                edges.context = Some(construction.nodes[10_000].clone_ref(py));
+                // Each sibling queues a separate box while the root is draining.
+                for _ in 0..512 {
+                    let child = from_native(py, &native, &mut construction).unwrap();
+                    let leaf = from_native(py, &native, &mut construction).unwrap();
+                    child.borrow_mut(py).edges_mut(py).unwrap().cause = Some(leaf);
+                    edges.additional.push(child);
+                }
+            }
+            construction.publish();
+            let mut refs = Vec::new();
+            for node in &construction.nodes {
+                if matches!(shape, Shape::CachedAdditional) {
                     ErrorInfo::additional_errors(node.bind(py)).unwrap();
-                    refs.push(PyWeakrefReference::new(node.bind(py)).unwrap());
                 }
-                drop(construction);
-                drop(root);
-                assert!(refs.iter().all(|reference| reference.upgrade().is_none()));
+                refs.push(PyWeakrefReference::new(node.bind(py)).unwrap().unbind());
+            }
+            Self { root, refs }
+        }
+
+        fn release(self, py: Python<'_>) {
+            drop(self.root);
+            assert!(self.refs.iter().all(|r| r.bind(py).upgrade().is_none()));
+            DRAIN.with(|drain| {
+                assert!(!drain.active.get());
+                assert!(ManuallyDrop::into_inner(drain.head.take()).is_none());
             });
-        })
-        .unwrap()
-        .join()
-        .unwrap();
+        }
+    }
+
+    fn small_stack(run: impl FnOnce() + Send + 'static) {
+        Python::initialize();
+        std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(run)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn cached_additional_chain_drops_on_a_small_stack() {
+        small_stack(|| Python::attach(|py| Graph::new(py, Shape::CachedAdditional).release(py)));
+    }
+
+    #[test]
+    fn drain_reuses_owned_storage_and_recovers_on_unwind() {
+        small_stack(|| {
+            Python::attach(|py| {
+                let graph = Graph::new(py, Shape::Wide);
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    DRAIN.with(|drain| {
+                        drain.active.set(true);
+                        let _guard = DrainGuard(drain);
+                        graph.root.borrow_mut(py).__clear__();
+                        panic!("unwind with pending edges");
+                    });
+                }));
+                assert!(result.is_err());
+                graph.release(py);
+                for shape in [
+                    Shape::Cause,
+                    Shape::CachedAdditional,
+                    Shape::Wide,
+                    Shape::Cause,
+                ] {
+                    Graph::new(py, shape).release(py);
+                }
+            })
+        });
+    }
+
+    #[test]
+    fn drain_survives_both_tls_registration_orders() {
+        use std::sync::mpsc;
+
+        struct Owner(Cell<Option<(Graph, mpsc::Sender<()>)>>);
+        impl Drop for Owner {
+            fn drop(&mut self) {
+                if let Some((graph, done)) = self.0.take() {
+                    Python::attach(|py| graph.release(py));
+                    done.send(()).unwrap();
+                }
+            }
+        }
+        thread_local! {
+            static OWNER: Owner = const { Owner(Cell::new(None)) };
+        }
+        assert!(!std::mem::needs_drop::<Drain>());
+        for owner_first in [true, false] {
+            let (done, released) = mpsc::channel();
+            small_stack(move || {
+                if owner_first {
+                    OWNER.with(|_| ());
+                }
+                Python::attach(|py| {
+                    Graph::new(py, Shape::Cause).release(py);
+                    OWNER.with(|owner| owner.0.set(Some((Graph::new(py, Shape::Cause), done))));
+                });
+            });
+            // Joining a Rust thread need not wait for its TLS destructors.
+            released
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .unwrap();
+        }
+    }
 }
