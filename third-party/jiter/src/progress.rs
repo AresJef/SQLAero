@@ -1,4 +1,4 @@
-//! Fallible, cooperative work checkpoints for strings and object keys.
+//! Fallible, cooperative work checkpoints for strings, object keys and whitespace.
 
 use std::collections::TryReserveError;
 
@@ -35,13 +35,17 @@ pub struct Progress<F> {
 }
 
 impl<F> Progress<F> {
-    /// Create a budget shared by every string/key in one document.
+    /// Create a budget shared by strings, keys and whitespace in one document.
     pub fn new(callback: F) -> Self {
         Self {
             callback,
             completed: 0,
             remaining: WORK_WINDOW,
         }
+    }
+
+    pub(crate) fn remaining(&self) -> usize {
+        self.remaining
     }
 
     /// Account for actual scanning, validation or copying work.

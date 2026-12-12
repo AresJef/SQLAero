@@ -1,8 +1,9 @@
 use std::fmt;
 use std::ops::Range;
 
-use crate::errors::{JsonResult, LinePosition, json_err};
+use crate::errors::{JsonError, JsonResult, LinePosition, json_err, json_error};
 use crate::number_decoder::AbstractNumberDecoder;
+use crate::progress::{CheckedError, Progress};
 use crate::string_decoder::{AbstractStringDecoder, Tape};
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -64,6 +65,31 @@ pub(crate) struct Parser<'j> {
     pub index: usize,
 }
 
+// Keep a single grammar. Ordinary calls use a zero-sized scanner with no budget.
+pub(crate) trait Whitespace {
+    type Error: From<JsonError>;
+
+    fn skip(&mut self, parser: &mut Parser<'_>) -> Result<Option<u8>, Self::Error>;
+}
+
+impl Whitespace for () {
+    type Error = JsonError;
+
+    #[inline]
+    fn skip(&mut self, parser: &mut Parser<'_>) -> JsonResult<Option<u8>> {
+        Ok(parser.eat_whitespace(parser.data.len()))
+    }
+}
+
+impl<E, F: FnMut(usize) -> Result<(), E>> Whitespace for Progress<F> {
+    type Error = CheckedError<E>;
+
+    #[inline]
+    fn skip(&mut self, parser: &mut Parser<'_>) -> Result<Option<u8>, Self::Error> {
+        parser.eat_whitespace_checked(self)
+    }
+}
+
 impl<'j> Parser<'j> {
     pub fn new(data: &'j [u8]) -> Self {
         Self { data, index: 0 }
@@ -79,16 +105,30 @@ impl<'j> Parser<'j> {
     }
 
     pub fn peek(&mut self) -> JsonResult<Peek> {
-        if let Some(next) = self.eat_whitespace() {
+        self.peek_with(&mut ())
+    }
+
+    pub(crate) fn peek_with<W: Whitespace>(
+        &mut self,
+        whitespace: &mut W,
+    ) -> Result<Peek, W::Error> {
+        if let Some(next) = whitespace.skip(self)? {
             Ok(Peek::new(next))
         } else {
-            json_err!(EofWhileParsingValue, self.index)
+            Err(json_error!(EofWhileParsingValue, self.index).into())
         }
     }
 
     pub fn array_first(&mut self) -> JsonResult<Option<Peek>> {
+        self.array_first_with(&mut ())
+    }
+
+    pub(crate) fn array_first_with<W: Whitespace>(
+        &mut self,
+        whitespace: &mut W,
+    ) -> Result<Option<Peek>, W::Error> {
         self.index += 1;
-        if let Some(next) = self.eat_whitespace() {
+        if let Some(next) = whitespace.skip(self)? {
             if next == b']' {
                 self.index += 1;
                 Ok(None)
@@ -96,18 +136,25 @@ impl<'j> Parser<'j> {
                 Ok(Some(Peek::new(next)))
             }
         } else {
-            json_err!(EofWhileParsingList, self.index)
+            Err(json_error!(EofWhileParsingList, self.index).into())
         }
     }
 
     pub fn array_step(&mut self) -> JsonResult<Option<Peek>> {
-        if let Some(next) = self.eat_whitespace() {
+        self.array_step_with(&mut ())
+    }
+
+    pub(crate) fn array_step_with<W: Whitespace>(
+        &mut self,
+        whitespace: &mut W,
+    ) -> Result<Option<Peek>, W::Error> {
+        if let Some(next) = whitespace.skip(self)? {
             match next {
                 b',' => {
                     self.index += 1;
-                    let next = self.array_peek()?;
+                    let next = self.array_peek(whitespace)?;
                     if next.is_none() {
-                        json_err!(TrailingComma, self.index)
+                        Err(json_error!(TrailingComma, self.index).into())
                     } else {
                         Ok(next)
                     }
@@ -116,12 +163,10 @@ impl<'j> Parser<'j> {
                     self.index += 1;
                     Ok(None)
                 }
-                _ => {
-                    json_err!(ExpectedListCommaOrEnd, self.index)
-                }
+                _ => Err(json_error!(ExpectedListCommaOrEnd, self.index).into()),
             }
         } else {
-            json_err!(EofWhileParsingList, self.index)
+            Err(json_error!(EofWhileParsingList, self.index).into())
         }
     }
 
@@ -132,26 +177,29 @@ impl<'j> Parser<'j> {
     where
         'j: 't,
     {
-        if self.object_first_start()? {
+        if self.object_first_start(&mut ())? {
             self.object_key::<D>(tape).map(Some)
         } else {
             Ok(None)
         }
     }
 
-    pub(crate) fn object_first_start(&mut self) -> JsonResult<bool> {
+    pub(crate) fn object_first_start<W: Whitespace>(
+        &mut self,
+        whitespace: &mut W,
+    ) -> Result<bool, W::Error> {
         self.index += 1;
-        if let Some(next) = self.eat_whitespace() {
+        if let Some(next) = whitespace.skip(self)? {
             match next {
                 b'"' => Ok(true),
                 b'}' => {
                     self.index += 1;
                     Ok(false)
                 }
-                _ => json_err!(KeyMustBeAString, self.index),
+                _ => Err(json_error!(KeyMustBeAString, self.index).into()),
             }
         } else {
-            json_err!(EofWhileParsingObject, self.index)
+            Err(json_error!(EofWhileParsingObject, self.index).into())
         }
     }
 
@@ -162,41 +210,51 @@ impl<'j> Parser<'j> {
     where
         'j: 't,
     {
-        if self.object_step_start()? {
+        if self.object_step_start(&mut ())? {
             self.object_key::<D>(tape).map(Some)
         } else {
             Ok(None)
         }
     }
 
-    pub(crate) fn object_step_start(&mut self) -> JsonResult<bool> {
-        if let Some(next) = self.eat_whitespace() {
+    pub(crate) fn object_step_start<W: Whitespace>(
+        &mut self,
+        whitespace: &mut W,
+    ) -> Result<bool, W::Error> {
+        if let Some(next) = whitespace.skip(self)? {
             match next {
                 b',' => {
                     self.index += 1;
-                    match self.eat_whitespace() {
+                    match whitespace.skip(self)? {
                         Some(b'"') => Ok(true),
-                        Some(b'}') => json_err!(TrailingComma, self.index),
-                        Some(_) => json_err!(KeyMustBeAString, self.index),
-                        None => json_err!(EofWhileParsingValue, self.index),
+                        Some(b'}') => Err(json_error!(TrailingComma, self.index).into()),
+                        Some(_) => Err(json_error!(KeyMustBeAString, self.index).into()),
+                        None => Err(json_error!(EofWhileParsingValue, self.index).into()),
                     }
                 }
                 b'}' => {
                     self.index += 1;
                     Ok(false)
                 }
-                _ => json_err!(ExpectedObjectCommaOrEnd, self.index),
+                _ => Err(json_error!(ExpectedObjectCommaOrEnd, self.index).into()),
             }
         } else {
-            json_err!(EofWhileParsingObject, self.index)
+            Err(json_error!(EofWhileParsingObject, self.index).into())
         }
     }
 
     pub fn finish(&mut self) -> JsonResult<()> {
-        if self.eat_whitespace().is_none() {
+        self.finish_with(&mut ())
+    }
+
+    pub(crate) fn finish_with<W: Whitespace>(
+        &mut self,
+        whitespace: &mut W,
+    ) -> Result<(), W::Error> {
+        if whitespace.skip(self)?.is_none() {
             Ok(())
         } else {
-            json_err!(TrailingCharacters, self.index)
+            Err(json_error!(TrailingCharacters, self.index).into())
         }
     }
 
@@ -245,20 +303,23 @@ impl<'j> Parser<'j> {
     {
         let (output, index) = D::decode(self.data, self.index, tape, false)?;
         self.index = index;
-        self.object_key_colon()?;
+        self.object_key_colon(&mut ())?;
         Ok(output)
     }
 
-    pub(crate) fn object_key_colon(&mut self) -> JsonResult<()> {
-        if let Some(next) = self.eat_whitespace() {
+    pub(crate) fn object_key_colon<W: Whitespace>(
+        &mut self,
+        whitespace: &mut W,
+    ) -> Result<(), W::Error> {
+        if let Some(next) = whitespace.skip(self)? {
             if next == b':' {
                 self.index += 1;
                 Ok(())
             } else {
-                json_err!(ExpectedColon, self.index)
+                Err(json_error!(ExpectedColon, self.index).into())
             }
         } else {
-            json_err!(EofWhileParsingObject, self.index)
+            Err(json_error!(EofWhileParsingObject, self.index).into())
         }
     }
 
@@ -267,19 +328,38 @@ impl<'j> Parser<'j> {
         Ok(())
     }
 
-    fn array_peek(&mut self) -> JsonResult<Option<Peek>> {
-        if let Some(next) = self.eat_whitespace() {
+    fn array_peek<W: Whitespace>(&mut self, whitespace: &mut W) -> Result<Option<Peek>, W::Error> {
+        if let Some(next) = whitespace.skip(self)? {
             match next {
                 b']' => Ok(None),
                 _ => Ok(Some(Peek::new(next))),
             }
         } else {
-            json_err!(EofWhileParsingValue, self.index)
+            Err(json_error!(EofWhileParsingValue, self.index).into())
         }
     }
 
-    fn eat_whitespace(&mut self) -> Option<u8> {
-        while let Some(next) = self.data.get(self.index) {
+    fn eat_whitespace_checked<E, F: FnMut(usize) -> Result<(), E>>(
+        &mut self,
+        progress: &mut Progress<F>,
+    ) -> Result<Option<u8>, CheckedError<E>> {
+        loop {
+            let start = self.index;
+            let end = start
+                .saturating_add(progress.remaining())
+                .min(self.data.len());
+            let next = self.eat_whitespace(end);
+            if self.index != start {
+                progress.charge(self.index - start)?;
+            }
+            if next.is_some() || end == self.data.len() {
+                return Ok(next);
+            }
+        }
+    }
+
+    fn eat_whitespace(&mut self, end: usize) -> Option<u8> {
+        while let Some(next) = self.data[..end].get(self.index) {
             match next {
                 b' ' | b'\r' | b'\t' | b'\n' => self.index += 1,
                 _ => return Some(*next),
