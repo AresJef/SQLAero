@@ -141,6 +141,21 @@ def test_json_invalid_key_surrogates_keep_syntax_before_long_whitespace(
     assert str(caught.value) == f'{message} at line 1 column {column + len(prefix) - 2}'
 
 
+@pytest.mark.parametrize("prefix", [b'{"', b'{"ok":0,"'])
+@pytest.mark.parametrize(("key", "message", "offset"), [
+    (b"\xff", "invalid unicode code point", 2),
+    (b"\xc3", "invalid unicode code point", 2),
+    (b"\x01", r"control character (\u0000-\u001F) found while parsing a string", 1),
+    (br"\q", "invalid escape", 2),
+])
+def test_json_invalid_key_before_long_colon_whitespace(
+    prefix: bytes, key: bytes, message: str, offset: int,
+) -> None:
+    with pytest.raises(ValueError) as caught:
+        decode(prefix + key + b'"' + b' ' * 65536 + b':1}')
+    assert str(caught.value) == f"{message} at line 1 column {len(prefix) + offset}"
+
+
 @pytest.mark.parametrize('bytes_before_window_end', range(1, 12))
 def test_json_key_surrogate_pair_at_each_interior_work_boundary(bytes_before_window_end: int) -> None:
     prefix_length = 65536 - bytes_before_window_end
@@ -275,14 +290,23 @@ def test_long_json_whitespace_keeps_values_and_original_error_positions() -> Non
         decode(b'{"\\\"escaped"' + padding + b'=1}')
 
 
-def test_json_checks_signals_inside_whitespace_before_an_object_colon() -> None:
+@pytest.mark.parametrize(("before", "after"), [
+    (b'{"key"', b':1}'),
+    (b'{"key":', b'1}'),
+    (b'{"a":0,', b'"key":1}'),
+    (b'[0,', b'1]'),
+])
+def test_json_checks_signals_inside_nested_whitespace(before: bytes, after: bytes) -> None:
     """Observe the original signal before a long whitespace segment is consumed."""
     import gc
+    import json
     from time import monotonic, sleep
     from types import FrameType
 
     marker = 8712394560229
-    payload = b'[' + str(marker).encode() + b',{"key"' + b' ' * (64 * 1024 * 1024) + b':1}]'
+    prefix = b'[' + str(marker).encode() + b',' + before
+    assert decode(prefix + b' ' * 65536 + after + b']') == [marker, json.loads(before + after)]
+    payload = prefix + b' ' * (64 * 1024 * 1024) + after + b']'
     original = ValueError('original whitespace signal')
     decode_calls = native_call_offsets(decode.__code__)
     deliveries = 0

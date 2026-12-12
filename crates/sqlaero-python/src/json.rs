@@ -4,7 +4,7 @@ use crate::control::{self, Checkpoint};
 use crate::errors;
 use crate::py_util::{bool_obj, dict_new, float_f64, int_from_magnitude, int_i64, list};
 use jiter::{
-    Jiter, JiterError, JsonError, JsonErrorType, LinePosition, NumberAny, NumberInt, Peek,
+    Jiter, JiterError, LinePosition, NumberAny, NumberInt, Peek,
     progress::{CheckedError, Progress, WORK_WINDOW},
 };
 use pyo3::exceptions::PyValueError;
@@ -67,46 +67,20 @@ fn decode_with<'py>(
     data: &[u8],
     check: impl Fn() -> PyResult<()>,
 ) -> Result<Bound<'py, PyAny>, DecodeFailure> {
-    if data.len() < WORK_WINDOW {
-        decode_document::<false, _>(py, data, check)
-    } else {
-        decode_document::<true, _>(py, data, check)
-    }
-}
-
-fn decode_document<'py, const PREFLIGHT: bool, C: Fn() -> PyResult<()>>(
-    py: Python<'py>,
-    data: &[u8],
-    check: C,
-) -> Result<Bound<'py, PyAny>, DecodeFailure> {
-    let input = if PREFLIGHT {
-        root_whitespace(data, &check)?
-    } else {
-        data
-    };
-    let leading = data.len() - input.len();
-    let mut parser = Jiter::new(input);
+    let mut parser = Jiter::new(data);
     let mut progress = Progress::new(|_work| check());
     let mut work = DecodeWork {
         data,
-        leading,
         until_check: SIGNAL_WORK,
         progress: &mut progress,
         check: &check,
     };
-    let peek = parser.peek().map_err(|error| work.syntax(py, error))?;
-    let value = read_value::<PREFLIGHT, _, _>(py, &mut parser, peek, 0, &mut work)?;
-    let tail = root_whitespace(&input[parser.current_index()..], &check)?;
-    if !tail.is_empty() {
-        return Err(work.syntax(
-            py,
-            JsonError {
-                error_type: JsonErrorType::TrailingCharacters,
-                index: input.len() - tail.len(),
-            }
-            .into(),
-        ));
-    }
+    let first = parser.peek_checked(work.progress);
+    let peek = work.root_result(py, first, parser.current_index())?;
+    let value = read_value(py, &mut parser, peek, 0, &mut work)?;
+    let start = parser.current_index();
+    let end = parser.finish_checked(work.progress);
+    work.root_result(py, end, parser.current_index() - start)?;
     Ok(value)
 }
 
@@ -136,7 +110,6 @@ fn error_position(
 
 struct DecodeWork<'a, F, C> {
     data: &'a [u8],
-    leading: usize,
     until_check: usize,
     progress: &'a mut Progress<F>,
     check: &'a C,
@@ -145,15 +118,11 @@ struct DecodeWork<'a, F, C> {
 impl<F, C: Fn() -> PyResult<()>> DecodeWork<'_, F, C> {
     #[cold]
     fn syntax(&self, py: Python<'_>, error: JiterError) -> DecodeFailure {
-        let message = error_position(
-            self.data,
-            self.leading.saturating_add(error.index),
-            self.check,
-        )
-        .and_then(|position| {
-            errors::message(py, format_args!("{} at {position}", error.error_type))
-        })
-        .and_then(|message| PyString::from_bytes(py, message.as_bytes()));
+        let message = error_position(self.data, error.index, self.check)
+            .and_then(|position| {
+                errors::message(py, format_args!("{} at {position}", error.error_type))
+            })
+            .and_then(|message| PyString::from_bytes(py, message.as_bytes()));
         match message {
             Ok(message) => DecodeFailure::Invalid(PyErr::from_type(
                 py.get_type::<PyValueError>(),
@@ -171,60 +140,18 @@ impl<F, C: Fn() -> PyResult<()>> DecodeWork<'_, F, C> {
         }
     }
 
-    /// Look ahead only through whitespace the next container call may skip.
-    /// Jiter still consumes that whitespace and validates the original tokens.
-    #[inline]
-    fn preflight<const PREFLIGHT: bool>(
+    fn root_result<T>(
         &self,
-        start: usize,
-        comma: bool,
-        key: bool,
-    ) -> PyResult<()> {
-        let start = self.leading + start;
-        if !PREFLIGHT || self.data.len().saturating_sub(start) < WORK_WINDOW {
-            return Ok(());
+        py: Python<'_>,
+        result: Result<T, CheckedError<PyErr>>,
+        skipped: usize,
+    ) -> Result<T, DecodeFailure> {
+        // A signal can become pending just after the last full root window.
+        // Never poll again after a caller interruption or allocation failure.
+        if skipped >= WORK_WINDOW && matches!(result, Ok(_) | Err(CheckedError::Json(_))) {
+            (self.check)()?;
         }
-        let mut rest = whitespace(&self.data[start..], self.check)?;
-        if comma {
-            let Some((b',', tail)) = rest.split_first() else {
-                return Ok(());
-            };
-            rest = whitespace(tail, self.check)?;
-        }
-        if key && let Some((b'"', tail)) = rest.split_first() {
-            // The checked key API also skips the whitespace before its colon.
-            // Locate the closing quote without decoding or allocating a key.
-            let mut offset = 0;
-            for (index, chunk) in tail.chunks(WORK_WINDOW).enumerate() {
-                let end = index * WORK_WINDOW + chunk.len();
-                while offset < end {
-                    match tail[offset] {
-                        0..=31 => return Ok(()),
-                        b'\\' => {
-                            let Some(len) = key_escape_len(&tail[offset..]) else {
-                                return Ok(());
-                            };
-                            // An escape can end inside the next window. Keep the
-                            // cursor there while still checking this boundary.
-                            offset += len;
-                        }
-                        b'"' => {
-                            let after_quote = offset + 1;
-                            if after_quote.is_multiple_of(WORK_WINDOW) {
-                                (self.check)()?;
-                            }
-                            whitespace(&tail[after_quote..], self.check)?;
-                            return Ok(());
-                        }
-                        _ => offset += 1,
-                    }
-                }
-                if chunk.len() == WORK_WINDOW {
-                    (self.check)()?;
-                }
-            }
-        }
-        Ok(())
+        result.map_err(|error| self.checked_error(py, error))
     }
 
     #[inline]
@@ -236,60 +163,6 @@ impl<F, C: Fn() -> PyResult<()>> DecodeWork<'_, F, C> {
         }
         Ok(())
     }
-}
-
-fn key_escape_len(data: &[u8]) -> Option<usize> {
-    match data {
-        [
-            b'\\',
-            b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't',
-            ..,
-        ] => Some(2),
-        [b'\\', b'u', ..] => match unicode_escape(data)? {
-            0xDC00..=0xDFFF => None,
-            0xD800..=0xDBFF => match unicode_escape(&data[6..])? {
-                0xDC00..=0xDFFF => Some(12),
-                _ => None,
-            },
-            _ => Some(6),
-        },
-        _ => None,
-    }
-}
-
-fn unicode_escape(data: &[u8]) -> Option<u16> {
-    let [b'\\', b'u', digits @ ..] = data else {
-        return None;
-    };
-    digits.get(..4)?.iter().try_fold(0, |value, &digit| {
-        let digit = char::from(digit).to_digit(16)? as u16;
-        Some(value << 4 | digit)
-    })
-}
-
-/// Consume root whitespace without feeding the scanned prefix back to jiter.
-fn root_whitespace<'a>(data: &'a [u8], check: &impl Fn() -> PyResult<()>) -> PyResult<&'a [u8]> {
-    let rest = whitespace(data, check)?;
-    if data.len() - rest.len() >= WORK_WINDOW {
-        // A signal can become pending just after the last full-window check.
-        check()?;
-    }
-    Ok(rest)
-}
-
-fn whitespace<'a>(data: &'a [u8], check: &impl Fn() -> PyResult<()>) -> PyResult<&'a [u8]> {
-    for (index, chunk) in data.chunks(WORK_WINDOW).enumerate() {
-        if let Some(offset) = chunk
-            .iter()
-            .position(|byte| !matches!(byte, b' ' | b'\n' | b'\r' | b'\t'))
-        {
-            return Ok(&data[index * WORK_WINDOW + offset..]);
-        }
-        if chunk.len() == WORK_WINDOW {
-            check()?;
-        }
-    }
-    Ok(&[])
 }
 
 /// Bound conversion and copying work as well as JSON token decoding.
@@ -401,7 +274,7 @@ where
     value.cast_into::<PyString>().map_err(Into::into)
 }
 
-fn read_value<'py, const PREFLIGHT: bool, F, C>(
+fn read_value<'py, F, C>(
     py: Python<'py>,
     parser: &mut Jiter<'_>,
     peek: Peek,
@@ -435,43 +308,31 @@ where
         Peek::Array => {
             check_depth(py, depth)?;
             let result = list(py, [])?;
-            work.preflight::<PREFLIGHT>(parser.current_index() + 1, false, false)?;
             let mut next = parser
-                .known_array()
-                .map_err(|error| work.syntax(py, error))?;
+                .known_array_checked(work.progress)
+                .map_err(|error| work.checked_error(py, error))?;
             while let Some(item) = next {
                 work.node()?;
-                result.append(read_value::<PREFLIGHT, _, _>(
-                    py,
-                    parser,
-                    item,
-                    depth + 1,
-                    work,
-                )?)?;
-                work.preflight::<PREFLIGHT>(parser.current_index(), true, false)?;
+                result.append(read_value(py, parser, item, depth + 1, work)?)?;
                 next = parser
-                    .array_step()
-                    .map_err(|error| work.syntax(py, error))?;
+                    .array_step_checked(work.progress)
+                    .map_err(|error| work.checked_error(py, error))?;
             }
             Ok(result.into_any())
         }
         Peek::Object => {
             check_depth(py, depth)?;
             let result = dict_new(py)?;
-            work.preflight::<PREFLIGHT>(parser.current_index() + 1, false, true)?;
             let mut next = match parser.known_object_checked(work.progress) {
                 Ok(key) => key.map(|key| string(py, key, work.progress)).transpose()?,
                 Err(error) => return Err(work.checked_error(py, error)),
             };
             while let Some(key) = next {
                 work.node()?;
-                work.preflight::<PREFLIGHT>(parser.current_index(), false, false)?;
-                let item = parser.peek().map_err(|error| work.syntax(py, error))?;
-                result.set_item(
-                    key,
-                    read_value::<PREFLIGHT, _, _>(py, parser, item, depth + 1, work)?,
-                )?;
-                work.preflight::<PREFLIGHT>(parser.current_index(), true, true)?;
+                let item = parser
+                    .peek_checked(work.progress)
+                    .map_err(|error| work.checked_error(py, error))?;
+                result.set_item(key, read_value(py, parser, item, depth + 1, work)?)?;
                 next = match parser.next_key_checked(work.progress) {
                     Ok(key) => key.map(|key| string(py, key, work.progress)).transpose()?,
                     Err(error) => return Err(work.checked_error(py, error)),
@@ -603,6 +464,83 @@ mod tests {
                 let expected = format!("invalid escape at line 1 column {column}");
                 assert_eq!(error.value(py).str().unwrap().to_str().unwrap(), expected);
                 assert_eq!(check.checked.get(), 0);
+            }
+        });
+    }
+
+    #[test]
+    fn invalid_key_byte_precedes_the_whitespace_checkpoint() {
+        Python::initialize();
+        Python::attach(|py| {
+            for (byte, message, offset) in [
+                (0xff, "invalid unicode code point", 2),
+                (0xc3, "invalid unicode code point", 2),
+                (
+                    0x01,
+                    r"control character (\u0000-\u001F) found while parsing a string",
+                    1,
+                ),
+            ] {
+                for prefix in [b"{\"".as_slice(), b"{\"a\":0,\""] {
+                    let mut data = prefix.to_vec();
+                    data.extend_from_slice(&[byte, b'"']);
+                    data.resize(data.len() + WORK_WINDOW, b' ');
+                    data.extend_from_slice(b":1}");
+                    let check = Windows::new(1);
+                    let Err(DecodeFailure::Invalid(error)) =
+                        decode_checked(py, &data, Some(&check))
+                    else {
+                        panic!("invalid key bytes must fail before scanning the colon");
+                    };
+                    assert_eq!(check.checked.get(), 0);
+                    let expected = format!("{message} at line 1 column {}", prefix.len() + offset);
+                    assert_eq!(error.value(py).str().unwrap().to_str().unwrap(), expected);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn colon_whitespace_stops_at_the_shared_window_boundary() {
+        let mut data = br#"{"k""#.to_vec();
+        let start = data.len();
+        data.resize(start + 2 * WORK_WINDOW, b' ');
+        data.extend_from_slice(b":1}");
+        let mut parser = Jiter::new(&data);
+        let mut progress = Progress::new(Err);
+        assert!(matches!(
+            parser.known_object_checked(&mut progress),
+            Err(CheckedError::Interrupted(WORK_WINDOW))
+        ));
+        // The one-byte key already consumed one byte of the first window.
+        assert_eq!(parser.current_index(), start + WORK_WINDOW - 1);
+    }
+
+    #[test]
+    fn nested_whitespace_checks_every_separator() {
+        Python::initialize();
+        Python::attach(|py| {
+            for (prefix, suffix) in [
+                ("[", "0]"),
+                ("[0", "]"),
+                ("[0,", "1]"),
+                ("[{", "\"a\":0}]"),
+                ("[{\"a\"", ":0}]"),
+                ("[{\"a\":", "0}]"),
+                ("[{\"a\":0", "}]"),
+                ("[{\"a\":0,", "\"b\":1}]"),
+                ("[{\"a\":0,\"b\"", ":1}]"),
+            ] {
+                let mut data = prefix.as_bytes().to_vec();
+                data.resize(data.len() + WORK_WINDOW, b' ');
+                data.extend_from_slice(suffix.as_bytes());
+                let check = Windows::new(1);
+                assert!(
+                    matches!(decode_checked(py, &data, Some(&check)),
+                    Err(DecodeFailure::Python(error)) if error.is_instance_of::<PyKeyboardInterrupt>(py)),
+                    "{prefix}"
+                );
+                assert_eq!(check.checked.get(), 1);
             }
         });
     }

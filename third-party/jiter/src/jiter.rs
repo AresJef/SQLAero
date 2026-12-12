@@ -84,6 +84,17 @@ impl<'j> Jiter<'j> {
         self.parser.peek().map_err(Into::into)
     }
 
+    /// Peek at the next value with bounded whitespace scanning.
+    pub fn peek_checked<E, F>(
+        &mut self,
+        progress: &mut crate::progress::Progress<F>,
+    ) -> Result<Peek, crate::progress::CheckedError<E>>
+    where
+        F: FnMut(usize) -> Result<(), E>,
+    {
+        self.parser.peek_with(progress)
+    }
+
     /// Assuming the next value is `null`, consume it. Error if it is not `null`, or is invalid JSON.
     pub fn next_null(&mut self) -> JiterResult<()> {
         let peek = self.peek()?;
@@ -236,7 +247,7 @@ impl<'j> Jiter<'j> {
     where
         F: FnMut(usize) -> Result<(), E>,
     {
-        if self.parser.object_first_start()? {
+        if self.parser.object_first_start(progress)? {
             self.key_checked(progress).map(Some)
         } else {
             Ok(None)
@@ -251,7 +262,7 @@ impl<'j> Jiter<'j> {
     where
         F: FnMut(usize) -> Result<(), E>,
     {
-        if self.parser.object_step_start()? {
+        if self.parser.object_step_start(progress)? {
             self.key_checked(progress).map(Some)
         } else {
             Ok(None)
@@ -273,7 +284,7 @@ impl<'j> Jiter<'j> {
             progress,
         )?;
         self.parser.index = index;
-        self.parser.object_key_colon()?;
+        self.parser.object_key_colon(progress)?;
         Ok(value.as_str())
     }
 
@@ -381,9 +392,31 @@ impl<'j> Jiter<'j> {
         self.parser.array_first().map_err(Into::into)
     }
 
+    /// Begin an array with bounded whitespace scanning.
+    pub fn known_array_checked<E, F>(
+        &mut self,
+        progress: &mut crate::progress::Progress<F>,
+    ) -> Result<Option<Peek>, crate::progress::CheckedError<E>>
+    where
+        F: FnMut(usize) -> Result<(), E>,
+    {
+        self.parser.array_first_with(progress)
+    }
+
     /// Peek at the next value in an array.
     pub fn array_step(&mut self) -> JiterResult<Option<Peek>> {
         self.parser.array_step().map_err(Into::into)
+    }
+
+    /// Advance past an array separator with bounded whitespace scanning.
+    pub fn array_step_checked<E, F>(
+        &mut self,
+        progress: &mut crate::progress::Progress<F>,
+    ) -> Result<Option<Peek>, crate::progress::CheckedError<E>>
+    where
+        F: FnMut(usize) -> Result<(), E>,
+    {
+        self.parser.array_step_with(progress)
     }
 
     /// Assuming the next value is an object, consume the first key.
@@ -436,6 +469,17 @@ impl<'j> Jiter<'j> {
     /// Finish parsing the JSON data. Error if there is more data to be parsed.
     pub fn finish(&mut self) -> JiterResult<()> {
         self.parser.finish().map_err(Into::into)
+    }
+
+    /// Check the end of the document with bounded whitespace scanning.
+    pub fn finish_checked<E, F>(
+        &mut self,
+        progress: &mut crate::progress::Progress<F>,
+    ) -> Result<(), crate::progress::CheckedError<E>>
+    where
+        F: FnMut(usize) -> Result<(), E>,
+    {
+        self.parser.finish_with(progress)
     }
 
     fn wrong_type(&self, expected: JsonType, peek: Peek) -> JiterError {
