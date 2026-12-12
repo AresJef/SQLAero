@@ -1,6 +1,6 @@
 //! Immutable result metadata with native unique keys and lazy Python values.
 
-use crate::py_util::{bool_obj, int_u64, int_usize, once_try_init};
+use crate::py_util::{bool_obj, int_u64, once_try_init};
 use crate::{errors, output};
 use pyo3::exceptions::{
     PyIndexError, PyKeyError, PyOverflowError, PyTypeError, PyUnicodeEncodeError,
@@ -9,18 +9,18 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyInt, PySlice, PyString, PyTuple};
 use sqlaero_core::charset::{self, output::OutputCodec};
 use sqlaero_core::error::ClientErrorCode;
-use sqlaero_core::memory::{Buffer, Reservation, Scope};
+use sqlaero_core::memory::{Buffer, MemoryError, Reservation, Scope};
 use sqlaero_core::result::{
     keys::{KeyError, Keys, Name},
     text::{Columns as NativeColumns, Label},
 };
+use std::hash::{BuildHasher, RandomState};
 use std::mem::size_of;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
 enum Attr {
-    // Only these per-column attributes retain Python objects.
     Key,
     Name,
     OriginalName,
@@ -55,8 +55,112 @@ enum Attr {
     Decimals,
 }
 
-type ColumnValues = [OnceLock<Py<PyAny>>; Attr::Catalog as usize + 1];
-type ColumnLabels = [OnceLock<Arc<NativeText>>; Label::OriginalName as usize + 1];
+// A column occupies more bytes than there are attribute or label tags.
+// A valid index into its contiguous native allocation therefore fits this key.
+fn cache_key(index: usize, tag: usize) -> usize {
+    const STRIDE: usize = 32;
+    const _: () = assert!(size_of::<sqlaero_core::result::text::Column>() >= STRIDE);
+    const _: () = assert!((Attr::Decimals as usize) < STRIDE);
+    const _: () = assert!((Label::OriginalName as usize) < STRIDE);
+    index * STRIDE + tag
+}
+
+// Append-only open addressing. No deletion or tombstones: every probe ends
+// at the key or an empty slot, including during a resize.
+struct Table<T> {
+    slots: Buffer<Option<(usize, T)>>,
+    used: usize,
+    hash: RandomState,
+}
+impl<T> Table<T> {
+    fn position(&self, key: usize) -> usize {
+        let mask = self.slots.len() - 1;
+        let mut pos = self.hash.hash_one(key) as usize & mask;
+        while let Some((stored, _)) = &self.slots[pos] {
+            if *stored == key {
+                break;
+            }
+            pos = (pos + 1) & mask;
+        }
+        pos
+    }
+    fn find(&self, key: usize) -> Option<&T> {
+        if self.used == 0 {
+            return None;
+        }
+        self.slots[self.position(key)]
+            .as_ref()
+            .map(|(_, value)| value)
+    }
+    fn reserve_one(&mut self, scope: Option<&Arc<Scope>>) -> Result<(), MemoryError> {
+        if self.used < self.slots.len() / 4 * 3 {
+            return Ok(());
+        }
+        // Charge both allocations until the replacement is complete. No
+        // fallible work remains when the first live entry is moved.
+        let length = (self.slots.len() * 2).max(8);
+        let mut slots = storage(scope);
+        slots.reserve(length)?;
+        for _ in 0..length {
+            slots.push(None)?;
+        }
+        let mut old = std::mem::replace(&mut self.slots, slots);
+        for slot in old.as_mut_slice() {
+            if let Some((key, value)) = slot.take() {
+                let pos = self.position(key);
+                self.slots.as_mut_slice()[pos] = Some((key, value));
+            }
+        }
+        Ok(())
+    }
+}
+
+struct Cache<T>(Mutex<Table<T>>);
+impl<T> Cache<T> {
+    fn new() -> Self {
+        Self(Mutex::new(Table {
+            slots: Buffer::new(),
+            used: 0,
+            hash: RandomState::new(),
+        }))
+    }
+    fn lock(&self, py: Python<'_>) -> PyResult<MutexGuard<'_, Table<T>>> {
+        self.0.lock().map_err(|error| {
+            drop(error.into_inner());
+            internal(
+                py,
+                "immutable metadata cache was invalidated by a native failure",
+            )
+        })
+    }
+    // Only reference increments and native table operations run under the
+    // guard. Construction, losing candidates and Python errors stay outside.
+    fn get_or_init(
+        &self,
+        py: Python<'_>,
+        scope: Option<&Arc<Scope>>,
+        key: usize,
+        copy: impl Fn(&T) -> T,
+        make: impl FnOnce() -> PyResult<T>,
+    ) -> PyResult<T> {
+        if let Some(value) = self.lock(py)?.find(key) {
+            return Ok(copy(value));
+        }
+        let value = make()?;
+        let mut table = self.lock(py)?;
+        if let Some(winner) = table.find(key) {
+            return Ok(copy(winner));
+        }
+        if let Err(error) = table.reserve_one(scope) {
+            drop(table);
+            return Err(output::memory(py, error));
+        }
+        let pos = table.position(key);
+        table.slots.as_mut_slice()[pos] = Some((key, copy(&value)));
+        table.used += 1;
+        Ok(value)
+    }
+}
 
 struct NativeText {
     bytes: Buffer<u8>,
@@ -75,8 +179,8 @@ pub(crate) struct Snapshot {
     codec: OutputCodec,
     strict: bool,
     scope: Option<Arc<Scope>>,
-    labels: OnceLock<Buffer<ColumnLabels>>,
-    values: OnceLock<Buffer<ColumnValues>>,
+    labels: Cache<Arc<NativeText>>,
+    values: Cache<Py<PyAny>>,
     names: OnceLock<Py<PyAny>>,
     key_tuple: OnceLock<Py<PyAny>>,
     description: OnceLock<Py<PyAny>>,
@@ -143,8 +247,8 @@ impl Snapshot {
             raw,
             codec,
             strict,
-            labels: OnceLock::new(),
-            values: OnceLock::new(),
+            labels: Cache::new(),
+            values: Cache::new(),
             names: OnceLock::new(),
             key_tuple: OnceLock::new(),
             description: OnceLock::new(),
@@ -155,30 +259,6 @@ impl Snapshot {
     }
     fn len(&self) -> usize {
         self.raw.as_ref().map_or(0, |raw| raw.len())
-    }
-    // Allocate each table lazily and publish only initialized slots. Reverse
-    // traversal and interleaved attribute reads never move existing entries.
-    fn slot<'a, T: Default>(
-        &self,
-        py: Python<'_>,
-        table: &'a OnceLock<Buffer<T>>,
-        index: usize,
-    ) -> PyResult<&'a T> {
-        let slots = once_try_init(table, || {
-            let mut slots = storage(self.scope.as_ref());
-            slots
-                .reserve(self.len())
-                .map_err(|error| output::memory(py, error))?;
-            for _ in 0..self.len() {
-                slots
-                    .push(T::default())
-                    .map_err(|error| output::memory(py, error))?;
-            }
-            Ok(slots)
-        })?;
-        slots
-            .get(index)
-            .ok_or_else(|| internal(py, "column cache index is out of range"))
     }
     fn label(
         &self,
@@ -194,9 +274,14 @@ impl Snapshot {
         if raw.is_empty() {
             return Ok(None);
         }
-        let slot = &self.slot(py, &self.labels, index)?[label as usize];
-        once_try_init(slot, || self.decode_label(py, raw))
-            .map(Arc::clone)
+        self.labels
+            .get_or_init(
+                py,
+                self.scope.as_ref(),
+                cache_key(index, label as usize),
+                Arc::clone,
+                || self.decode_label(py, raw),
+            )
             .map(Some)
     }
     fn decode_label(&self, py: Python<'_>, raw: &[u8]) -> PyResult<Arc<NativeText>> {
@@ -277,62 +362,84 @@ impl Snapshot {
                 KeyError::Invariant(message) => internal(py, message),
             })
     }
+    fn cached<'py>(
+        &self,
+        py: Python<'py>,
+        index: usize,
+        attr: Attr,
+        make: impl FnOnce() -> PyResult<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        self.values
+            .get_or_init(
+                py,
+                self.scope.as_ref(),
+                cache_key(index, attr as usize),
+                |value| value.clone_ref(py),
+                || make().map(Bound::unbind),
+            )
+            .map(|value| value.into_bound(py))
+    }
+    fn integer<'py>(
+        &self,
+        py: Python<'py>,
+        index: usize,
+        attr: Attr,
+        value: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let make = || int_u64(py, value).map(Bound::into_any);
+        // CPython shares nonnegative integers through 256 inclusive.
+        if value <= 256 {
+            make()
+        } else {
+            self.cached(py, index, attr, make)
+        }
+    }
     fn value<'py>(&self, py: Python<'py>, index: usize, attr: Attr) -> PyResult<Bound<'py, PyAny>> {
         let slot = match attr {
             Attr::Names => &self.names,
             Attr::Keys => &self.key_tuple,
             Attr::Description => &self.description,
-            Attr::Key
-            | Attr::Name
-            | Attr::OriginalName
-            | Attr::Table
-            | Attr::OriginalTable
-            | Attr::Database
-            | Attr::TypeName
-            | Attr::CollationName
-            | Attr::CharsetName
-            | Attr::Catalog => &self.slot(py, &self.values, index)?[attr as usize],
-            _ => return self.uncached(py, index, attr),
+            _ => return self.column_value(py, index, attr),
         };
-        let value = once_try_init(slot, || self.uncached(py, index, attr).map(Bound::unbind))?;
+        let value = once_try_init(slot, || self.aggregate(py, attr).map(Bound::unbind))?;
         Ok(value.clone_ref(py).into_bound(py))
     }
-    fn uncached<'py>(
+    fn aggregate<'py>(&self, py: Python<'py>, attr: Attr) -> PyResult<Bound<'py, PyAny>> {
+        if attr == Attr::Description && self.len() == 0 {
+            return Ok(py.None().into_bound(py));
+        }
+        let mut values = Vec::new();
+        values
+            .try_reserve(self.len())
+            .map_err(|_| errors::memory_error(py))?;
+        for index in 0..self.len() {
+            let value = match attr {
+                Attr::Names => self.value(py, index, Attr::Name)?,
+                Attr::Keys => self.value(py, index, Attr::Key)?,
+                _ => crate::py_util::tuple_from_ready(
+                    py,
+                    [
+                        self.value(py, index, Attr::Name)?,
+                        self.value(py, index, Attr::TypeCode)?,
+                        py.None().into_bound(py),
+                        py.None().into_bound(py),
+                        self.value(py, index, Attr::Precision)?,
+                        self.value(py, index, Attr::Scale)?,
+                        self.value(py, index, Attr::Nullable)?,
+                    ],
+                )?
+                .into_any(),
+            };
+            values.push(value.unbind());
+        }
+        Ok(crate::py_util::tuple_from_ready_vec(py, values)?.into_any())
+    }
+    fn column_value<'py>(
         &self,
         py: Python<'py>,
         index: usize,
         attr: Attr,
     ) -> PyResult<Bound<'py, PyAny>> {
-        if matches!(attr, Attr::Names | Attr::Keys | Attr::Description) {
-            if attr == Attr::Description && self.len() == 0 {
-                return Ok(py.None().into_bound(py));
-            }
-            let mut values = Vec::new();
-            values
-                .try_reserve(self.len())
-                .map_err(|_| errors::memory_error(py))?;
-            for index in 0..self.len() {
-                let value = match attr {
-                    Attr::Names => self.value(py, index, Attr::Name)?,
-                    Attr::Keys => self.value(py, index, Attr::Key)?,
-                    _ => crate::py_util::tuple_from_ready(
-                        py,
-                        [
-                            self.value(py, index, Attr::Name)?,
-                            self.value(py, index, Attr::TypeCode)?,
-                            py.None().into_bound(py),
-                            py.None().into_bound(py),
-                            self.value(py, index, Attr::Precision)?,
-                            self.value(py, index, Attr::Scale)?,
-                            self.value(py, index, Attr::Nullable)?,
-                        ],
-                    )?
-                    .into_any(),
-                };
-                values.push(value.unbind());
-            }
-            return Ok(crate::py_util::tuple_from_ready_vec(py, values)?.into_any());
-        }
         let column = self
             .raw
             .as_ref()
@@ -348,13 +455,21 @@ impl Snapshot {
             _ => None,
         };
         if let Some(label) = label {
-            let value = self.label(py, index, label)?;
-            if value.is_none() && attr != Attr::Name {
+            if attr != Attr::Name
+                && self
+                    .raw
+                    .as_ref()
+                    .and_then(|raw| raw.label(index, label))
+                    .is_some_and(<[u8]>::is_empty)
+            {
                 return Ok(py.None().into_bound(py));
             }
-            return wtf8(py, text_bytes(&value)).map(Bound::into_any);
+            return self.cached(py, index, attr, || {
+                let value = self.label(py, index, label)?;
+                wtf8(py, text_bytes(&value)).map(Bound::into_any)
+            });
         }
-        let integer = |value| int_u64(py, value).map(Bound::into_any);
+        let integer = |value| self.integer(py, index, attr, value);
         let boolean = |value| bool_obj(py, value).map(Bound::into_any);
         let optional = |value: Option<u32>| -> PyResult<Bound<'py, PyAny>> {
             match value {
@@ -364,19 +479,23 @@ impl Snapshot {
         };
         let literal = |value: Option<&str>| -> PyResult<Bound<'py, PyAny>> {
             match value {
-                Some(value) => PyString::from_bytes(py, value.as_bytes()).map(Bound::into_any),
+                Some(value) => self.cached(py, index, attr, || {
+                    PyString::from_bytes(py, value.as_bytes()).map(Bound::into_any)
+                }),
                 None => Ok(py.None().into_bound(py)),
             }
         };
         match attr {
-            Attr::Index => int_usize(py, index).map(Bound::into_any),
-            Attr::Key => wtf8(
-                py,
-                self.prepared_keys(py)?
-                    .get(index)
-                    .ok_or_else(|| internal(py, "column key is unavailable"))?,
-            )
-            .map(Bound::into_any),
+            Attr::Index => integer(index as u64),
+            Attr::Key => self.cached(py, index, attr, || {
+                wtf8(
+                    py,
+                    self.prepared_keys(py)?
+                        .get(index)
+                        .ok_or_else(|| internal(py, "column key is unavailable"))?,
+                )
+                .map(Bound::into_any)
+            }),
             Attr::TypeCode => integer(u64::from(column.type_code)),
             Attr::TypeName => literal(column.type_name()),
             Attr::ColumnLength => integer(u64::from(column.column_length)),
@@ -429,27 +548,31 @@ pub(crate) struct ColumnInfo {
 #[pyclass(frozen, module = "sqlaero")]
 pub(crate) struct Columns {
     snapshot: Arc<Snapshot>,
-    items: OnceLock<Buffer<OnceLock<Py<ColumnInfo>>>>,
+    items: Cache<Py<ColumnInfo>>,
 }
 impl Columns {
     pub(crate) fn new(snapshot: Arc<Snapshot>) -> Self {
         Self {
             snapshot,
-            items: OnceLock::new(),
+            items: Cache::new(),
         }
     }
     fn item(&self, py: Python<'_>, index: usize) -> PyResult<Py<ColumnInfo>> {
-        let slot = self.snapshot.slot(py, &self.items, index)?;
-        let value = once_try_init(slot, || {
-            Py::new(
-                py,
-                ColumnInfo {
-                    snapshot: Arc::clone(&self.snapshot),
-                    index,
-                },
-            )
-        })?;
-        Ok(value.clone_ref(py))
+        self.items.get_or_init(
+            py,
+            self.snapshot.scope.as_ref(),
+            index,
+            |value| value.clone_ref(py),
+            || {
+                Py::new(
+                    py,
+                    ColumnInfo {
+                        snapshot: Arc::clone(&self.snapshot),
+                        index,
+                    },
+                )
+            },
+        )
     }
 }
 #[pymethods]
@@ -599,27 +722,47 @@ mod tests {
     use sqlaero_core::protocol::CapabilityFlags;
     use sqlaero_core::result::text::{Receiver, Response};
 
+    const LIMIT: usize = 65536;
+
+    fn fixture(py: Python<'_>, scope: &Arc<Scope>) -> PyResult<Arc<Snapshot>> {
+        let mut receiver = Receiver::new(
+            CapabilityFlags::CLIENT_PROTOCOL_41 | CapabilityFlags::CLIENT_DEPRECATE_EOF,
+            Arc::clone(scope),
+            false,
+        )
+        .unwrap();
+        receiver.push(&[2]).unwrap();
+        for value in [256_u16, 514] {
+            let mut field = b"\x03def\x00\x00\x00\x01v\x01v\x0c".to_vec();
+            field.extend_from_slice(&value.to_le_bytes());
+            field.extend_from_slice(&u32::from(value).to_le_bytes());
+            field.push(3);
+            field.extend_from_slice(&value.to_le_bytes());
+            field.extend_from_slice(&[0, 0, 0]);
+            receiver.push(&field).unwrap();
+        }
+        let Some(Response::Rows(result)) = receiver.push(b"\xfe\x00\x00\x02\x00\x00\x00").unwrap()
+        else {
+            return Err(internal(py, "missing test metadata"));
+        };
+        Snapshot::new(py, Some(result.rows.columns), OutputCodec::utf8(), true)
+    }
+
+    fn assert_limit(py: Python<'_>, error: PyErr) -> PyResult<()> {
+        assert_eq!(
+            error.value(py).getattr("code")?.extract::<u32>()?,
+            ClientErrorCode::ResourceLimit as u32
+        );
+        Ok(())
+    }
+
     #[test]
-    fn scalar_reads_need_no_result_quota() -> PyResult<()> {
+    fn immortal_scalar_reads_need_no_result_quota() -> PyResult<()> {
         Python::initialize();
         Python::attach(|py| {
-            let limit = 65536;
-            let scope = Scope::new(Pool::new(limit), limit).unwrap();
-            let mut receiver = Receiver::new(
-                CapabilityFlags::CLIENT_PROTOCOL_41 | CapabilityFlags::CLIENT_DEPRECATE_EOF,
-                Arc::clone(&scope),
-                false,
-            )
-            .unwrap();
-            receiver.push(&[1]).unwrap();
-            receiver.push(b"\x03def\x00\x00\x00\x01v\x01v\x0c\x3f\x00\x0b\x00\x00\x00\x03\x02\x02\x00\x00\x00").unwrap();
-            let Some(Response::Rows(result)) =
-                receiver.push(b"\xfe\x00\x00\x02\x00\x00\x00").unwrap()
-            else {
-                return Err(internal(py, "missing test metadata"));
-            };
-            let snapshot = Snapshot::new(py, Some(result.rows.columns), OutputCodec::utf8(), true)?;
-            let exhausted = scope.charge(limit - scope.used()).unwrap();
+            let scope = Scope::new(Pool::new(LIMIT), LIMIT).unwrap();
+            let snapshot = fixture(py, &scope)?;
+            let exhausted = scope.charge(LIMIT - scope.used()).unwrap();
             for attr in [
                 Attr::Index,
                 Attr::TypeCode,
@@ -640,14 +783,87 @@ mod tests {
                 Attr::NonUniqueKey,
                 Attr::Flags,
                 Attr::Decimals,
+                Attr::Table,
+                Attr::Database,
             ] {
                 snapshot.value(py, 0, attr)?;
             }
-            assert_eq!(scope.used(), limit);
-            assert!(snapshot.value(py, 0, Attr::Name).is_err());
+            assert!(
+                snapshot
+                    .integer(py, 0, Attr::Precision, 256)?
+                    .is(snapshot.integer(py, 0, Attr::Precision, 256)?)
+            );
+            assert_eq!(scope.used(), LIMIT);
+            assert_limit(py, snapshot.value(py, 0, Attr::Name).unwrap_err())?;
             drop(exhausted);
             let name = snapshot.value(py, 0, Attr::Name)?;
             assert!(name.is(snapshot.value(py, 0, Attr::Name)?));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn large_integer_cache_retries_and_returns_quota() -> PyResult<()> {
+        Python::initialize();
+        let pool = Pool::new(LIMIT);
+        Python::attach(|py| -> PyResult<()> {
+            let scope = Scope::new(Arc::clone(&pool), LIMIT).unwrap();
+            let empty = scope.used();
+            let snapshot = fixture(py, &scope)?;
+            let before = scope.used();
+            let exhausted = scope.charge(LIMIT - before).unwrap();
+            for attr in [Attr::Flags, Attr::ColumnLength, Attr::CollationId] {
+                assert_limit(py, snapshot.value(py, 1, attr).unwrap_err())?;
+            }
+            // The core bounds actual DECIMAL precision at 65. Exercise the
+            // same dispatch explicitly for a hypothetical wider precision.
+            assert_limit(
+                py,
+                snapshot.integer(py, 1, Attr::Precision, 257).unwrap_err(),
+            )?;
+            drop(exhausted);
+            assert_eq!(scope.used(), before);
+            let flags = snapshot.value(py, 1, Attr::Flags)?;
+            assert_eq!(flags.extract::<u16>()?, 514);
+            let precision = snapshot.integer(py, 1, Attr::Precision, 257)?;
+            assert!(scope.used() > before);
+            let exhausted = scope.charge(LIMIT - scope.used()).unwrap();
+            assert!(flags.is(snapshot.value(py, 1, Attr::Flags)?));
+            assert!(precision.is(snapshot.integer(py, 1, Attr::Precision, 257)?));
+            drop(exhausted);
+            drop(snapshot);
+            assert_eq!(scope.used(), empty);
+            Ok(())
+        })?;
+        assert_eq!(pool.used(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_resize_preserves_all_live_entries() -> PyResult<()> {
+        Python::initialize();
+        Python::attach(|py| {
+            let scope = Scope::new(Pool::new(LIMIT), LIMIT).unwrap();
+            let before = scope.used();
+            let cache = Cache::new();
+            let read = |index| {
+                cache.get_or_init(py, Some(&scope), index, Arc::clone, || Ok(Arc::new(index)))
+            };
+            let first = read(0)?;
+            for index in 1..6 {
+                read(index)?;
+            }
+            let used = scope.used();
+            let exhausted = scope.charge(LIMIT - used).unwrap();
+            assert_limit(py, read(6).unwrap_err())?;
+            assert!(Arc::ptr_eq(&first, &read(0)?));
+            drop(exhausted);
+            assert_eq!(scope.used(), used);
+            let retried = read(6)?;
+            assert!(Arc::ptr_eq(&retried, &read(6)?));
+            assert!(Arc::ptr_eq(&first, &read(0)?));
+            drop(cache);
+            assert_eq!(scope.used(), before);
             Ok(())
         })
     }

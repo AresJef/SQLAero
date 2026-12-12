@@ -391,3 +391,82 @@ def zero_row_call_peer(outcome: Literal['ok', 'bad_width', 'call_error']) -> Gen
 
     with _connection(script) as connection:
         yield connection
+
+
+@pytest.mark.parametrize(("width", "kib"), [(128, 48), (128, 64), (1024, 320), (1024, 384), (1024, 512)])
+def test_sparse_metadata_under_result_limit(width: int, kib: int) -> None:
+    import socket
+    from test_streaming_state_machine import _connection, _request, _rows, _send
+
+    names = tuple(f"f{i}" for i in range(width))
+    sql = "SELECT " + ",".join(f"1 AS {name}" for name in names) + " WHERE 0"
+    fields = [
+        field(name.encode(), table=b"", database=b"", original_table=b"", original_name=b"",
+              column_length=1, flags=129)
+        for name in names
+    ]
+
+    def script(peer: socket.socket) -> None:
+        for _ in range(2):
+            assert _request(peer) == b"\x03" + sql.encode()
+            _send(peer, _rows(fields, []))
+        assert _request(peer) == b"\x01"
+
+    with _connection(script, limit=kib * 1024) as connection, connection.cursor() as cur:
+        assert cur.execute(sql) == 0
+        last = cur.columns[-1]
+        assert last.index == width - 1 and last.is_nullable is False
+        assert last.name == names[-1]
+        assert cur.columns.names == names
+        assert cur.columns.names[-1] is last.name
+        description = cur.description
+        assert description is not None and description[-1][0] is last.name
+        # Repeat with the same per-result quota and a cold item cache.
+        assert cur.execute(sql) == 0
+        reverse = cur.columns[::-1]
+        assert reverse[0] is cur.columns[-1] and reverse[-1] is cur.columns[0]
+        assert reverse[0].name == last.name and reverse[0] is not last
+        assert last.name is description[-1][0]
+
+
+@pytest.mark.parametrize("number", [256, 257])
+def test_metadata_integer_identity_boundary(number: int) -> None:
+    columns = result([field(type_code=253, flags=number, collation_id=number,
+                            column_length=number)] * (number + 1)).columns
+    item = columns[number]
+    for attr in ("index", "column_length", "collation_id", "flags"):
+        first = getattr(item, attr)
+        assert first == number and first is getattr(item, attr)
+    # DECIMAL precision is validated by the core and cannot exceed 65.
+    decimal = result([field(type_code=246, column_length=size) for size in (66, 257, 258)]).columns
+    assert decimal[0].precision == 65 and decimal[0].precision is decimal[0].precision
+    assert decimal[1].precision is None and decimal[2].precision is None
+
+
+def test_concurrent_cold_large_integer_and_metadata_identity() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    source = result([field(f"f{i}".encode(), type_code=253, flags=512,
+                           collation_id=309, column_length=4096) for i in range(1024)])
+    columns = source.columns
+    ready = Barrier(8)
+
+    def read(worker: int) -> tuple[object, ...]:
+        ready.wait(timeout=5)
+        if worker % 3 == 0:
+            item = columns[::-1][123]
+        elif worker % 3 == 1:
+            item = columns["f900"]
+        else:
+            item = columns[900]
+        ready.wait(timeout=5)
+        return (item.index, item.column_length, item.collation_id, item.flags, item.precision,
+                item, item.key, item.name, item.table, item.type_name, columns.keys,
+                columns.names, source.description)
+
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        results = list(executor.map(read, range(8)))
+    assert results[0][:5] == (900, 4096, 309, 512, None)
+    for group in zip(*results, strict=True):
+        assert all(value is group[0] for value in group)
