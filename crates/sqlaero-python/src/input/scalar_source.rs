@@ -194,6 +194,7 @@ fn provider_or_subclass<'a, 'py, const PROBE: bool>(
     // Probe callers only use presence. The marker never reaches a consumer.
     const QUALIFIED: Option<Source<'_, '_>> = Some(Source::Native(ScalarRef::Null));
     let py = value.py();
+    let mut pandas_available = false;
     if let Some(numpy) = types.numpy_types(py, budget)? {
         if PROBE {
             if numpy.recognizes_scalar(value) {
@@ -203,6 +204,7 @@ fn provider_or_subclass<'a, 'py, const PROBE: bool>(
             return Ok(Some(Source::Native(numpy_fact(py, facts)?)));
         }
         let current = types.pandas_types(py, &numpy, budget)?;
+        pandas_available = current.is_some();
         // Retained scalar identities still describe existing values after a
         // reload. Never use the first catalog to qualify a new class.
         let first = types
@@ -234,6 +236,18 @@ fn provider_or_subclass<'a, 'py, const PROBE: bool>(
                 )?)));
             }
         }
+    }
+    if !pandas_available
+        && let Some(first) = types.pandas.entry.get()
+        && (first.types.is_missing(value) || first.types.recognizes_temporal(value))
+    {
+        if PROBE {
+            return Ok(QUALIFIED);
+        }
+        return Err(errors::builtin_message::<PyTypeError>(
+            py,
+            "Pandas scalar requires a ready pandas and numpy provider",
+        ));
     }
     if let Some(kind) = Standard::subclass(types, value) {
         if PROBE {
