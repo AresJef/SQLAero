@@ -335,51 +335,13 @@ def test_confirmed_exit_deadline_defers_prepared_call_close(streaming: bool, rol
 
     case = f'streaming, rollback = {streaming}, {rollback}\n'
     run_with_gil(case + r"""
-import socket
-from test_buffered_reader import column
-from test_streaming_state_machine import _connection, _ok, _request, _send
-import select
-from threading import Event
-import time
 import pytest
+from test_streaming_state_machine import publication_connection, _read
 from sqlaero.errors import OperationalTimeoutError
 
-sys.setswitchinterval(2.0)
-statement = (17).to_bytes(4, 'little')
-exit_complete = Event()
-wire_checked = Event()
-
-def result(name, value, status):
-    row = b'\x00\x00' + value.to_bytes(4, 'little')
-    return [b'\x01', column(name), row, b'\xfe' + _ok(status)[1:]]
-
-def peer(channel):
-    assert _request(channel) == b'\x03START TRANSACTION'
-    _send(channel, [_ok(3)])
-    assert _request(channel) == b'\x16CALL `give`(?)'
-    _send(channel, [b'\x00' + statement + b'\x00\x00\x01\x00\x00\x00\x00', column('param')])
-    assert _request(channel).startswith(b'\x17' + statement)
-    _send(channel, [*result('business', 31, 11), *result('hidden', 7, 0x100b), _ok(3)])
-    action = b'ROLLBACK' if rollback else b'COMMIT'
-    assert _request(channel) == b'\x03' + action + b' AND NO CHAIN NO RELEASE'
-
-    # Let native code receive OK, then hold the GIL past the exit deadline.
-    channel.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    _send(channel, [_ok()])
-    until = time.monotonic() + 0.75
-    while time.monotonic() < until:
-        pass
-    assert exit_complete.wait(2)
-    if select.select([channel], [], [], 0.1)[0]:
-        assert channel.recv(1, socket.MSG_PEEK) == b'', 'packet sent after exit deadline'
-        raise EOFError('connection closed before the wire check')
-    wire_checked.set()
-    assert _request(channel) == b'\x19' + statement
-    assert _request(channel) == b'\x0e'
-    _send(channel, [_ok()])
-    assert _request(channel) == b'\x01'
-
-with _connection(peer, limit=1024 * 1024) as client:
+sys.setswitchinterval(5.0)
+command = 'rollback' if rollback else 'commit'
+with publication_connection(command, limit=1024 * 1024) as (client, control):
     original = RuntimeError('business')
     with pytest.raises(RuntimeError if rollback else OperationalTimeoutError) as caught:
         with client.transaction(streaming=streaming, prepared=True) as cursor:
@@ -389,7 +351,8 @@ with _connection(peer, limit=1024 * 1024) as client:
             client.operation_timeout = 0.6
             if rollback:
                 raise original
-    exit_complete.set()
+    control.settimeout(2)
+    control.sendall(b'EXIT')
     notes = '\n'.join(caught.value.__notes__)
     if rollback:
         assert caught.value is original
@@ -400,6 +363,6 @@ with _connection(peer, limit=1024 * 1024) as client:
         assert 'COMMIT was fully confirmed' in notes
     assert cursor.closed and cursor.columns is columns
     assert cursor.call_output_params == {0: 7}
-    assert wire_checked.wait(2)
+    assert _read(control, 4) == b'WIRE'
     assert client.ping()
 """)
