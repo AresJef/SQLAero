@@ -375,6 +375,9 @@ def test_ping_reports_availability_and_preserves_protocol_errors(disconnect: boo
 def _deferred_statement_closes(
     script: Callable[[socket.socket], None], *, count: int = 1,
 ) -> Generator[Connection]:
+    ready = Event()
+    prepared = False
+
     def prepared_peer(peer: socket.socket) -> None:
         peer.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         for number in range(count):
@@ -383,16 +386,23 @@ def _deferred_statement_closes(
             _send(peer, [b'\x00' + statement + b'\x00\x00\x01\x00\x00\x00\x00', column('param')])
             assert _request(peer).startswith(b'\x17' + statement)
             _send(peer, [_ok()])
-        script(peer)
+        # An abortive close can discard the last unread OK on Winsock.
+        ready.wait()
+        if prepared:
+            script(peer)
 
     with _connection(prepared_peer) as connection:
-        cursors = [connection.cursor(prepared=True) for _ in range(count)]
-        for number in range(count):
-            cursors[number].execute('DO %s', (7,))
-        # Releasing the cursor object defers CLOSE. Explicit close would
-        # flush the queue before ping can acquire it.
-        cursors.clear()
-        assert not connection.closed
+        try:
+            cursors = [connection.cursor(prepared=True) for _ in range(count)]
+            for number in range(count):
+                cursors[number].execute('DO %s', (7,))
+            # Releasing the cursor object defers CLOSE. Explicit close would
+            # flush the queue before ping can acquire it.
+            cursors.clear()
+            assert not connection.closed
+            prepared = True
+        finally:
+            ready.set()
         yield connection
 
 

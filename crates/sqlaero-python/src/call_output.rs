@@ -154,14 +154,52 @@ mod tests {
     };
 
     fn assert_gil_mode(py: Python<'_>) {
-        let enabled = py
-            .import("sys")
-            .unwrap()
-            .call_method0("_is_gil_enabled")
-            .unwrap()
-            .extract::<bool>()
-            .unwrap();
+        let enabled = if py.version_info() >= (3, 13) {
+            py.import("sys")
+                .unwrap()
+                .call_method0("_is_gil_enabled")
+                .unwrap()
+                .extract::<bool>()
+                .unwrap()
+        } else {
+            // CPython 3.12 always has the GIL and lacks the runtime probe.
+            true
+        };
         assert_eq!(enabled, !cfg!(Py_GIL_DISABLED));
+    }
+
+    struct RestoreDecimal<'py> {
+        module: Bound<'py, PyModule>,
+        original: Bound<'py, PyAny>,
+    }
+
+    impl Drop for RestoreDecimal<'_> {
+        fn drop(&mut self) {
+            self.module.setattr("Decimal", &self.original).unwrap();
+        }
+    }
+
+    #[test]
+    fn decimal_is_restored_during_unwind() {
+        Python::initialize();
+        Python::attach(|py| {
+            let module = PyModule::new(py, "decimal_probe").unwrap();
+            let original = py.import("decimal").unwrap().getattr("Decimal").unwrap();
+            module.setattr("Decimal", &original).unwrap();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _restore = RestoreDecimal {
+                    module: module.clone(),
+                    original: original.clone(),
+                };
+                module.setattr("Decimal", py.None()).unwrap();
+                panic!("interrupted type capture");
+            }));
+            assert_eq!(
+                result.unwrap_err().downcast_ref::<&str>(),
+                Some(&"interrupted type capture")
+            );
+            assert!(module.getattr("Decimal").unwrap().is(&original));
+        });
     }
 
     fn types(py: Python<'_>) -> Py<OutputTypes> {
@@ -525,11 +563,16 @@ mod tests {
             let context = PyDict::new(py);
             context.set_item("Original", &original_type).unwrap();
             py.run(c"failures = [RuntimeError('output callback primary'), KeyboardInterrupt('output interrupt')]\noriginals = tuple(failures)\nclass Decimal(Original):\n def __new__(cls, value):\n  if failures: raise failures.pop(0)\n  return Original.__new__(cls, value)", Some(&context), None).unwrap();
-            decimal
-                .setattr("Decimal", context.get_item("Decimal").unwrap().unwrap())
-                .unwrap();
-            let captured_types = types(py);
-            decimal.setattr("Decimal", original_type).unwrap();
+            let captured_types = {
+                let _restore = RestoreDecimal {
+                    module: decimal.clone(),
+                    original: original_type,
+                };
+                decimal
+                    .setattr("Decimal", context.get_item("Decimal").unwrap().unwrap())
+                    .unwrap();
+                types(py)
+            };
             let native = rows(RowEncoding::Text, &[(246, 63)], &[b"\x0512.50"]);
             let snapshot =
                 Snapshot::new(py, native, &[2], Options::default(), captured_types).unwrap();
