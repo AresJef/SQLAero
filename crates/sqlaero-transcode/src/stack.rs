@@ -52,6 +52,13 @@ impl<const N: usize> StackBuf<N> {
     }
 
     /// Borrow only the written prefix as bytes.
+    #[cfg_attr(
+        not(test),
+        expect(
+            unsafe_code,
+            reason = "Expose only the initialized prefix of the stack buffer."
+        )
+    )]
     pub fn as_bytes(&self) -> &[u8] {
         // SAFETY: Each append initializes its full destination before
         // increasing len. Failed appends leave len intact, and the backing
@@ -60,6 +67,13 @@ impl<const N: usize> StackBuf<N> {
     }
 
     /// Borrow the written prefix as UTF-8 text.
+    #[cfg_attr(
+        not(test),
+        expect(
+            unsafe_code,
+            reason = "The buffer accepts only complete UTF-8 strings."
+        )
+    )]
     pub fn as_str(&self) -> &str {
         // SAFETY: The prefix starts empty. Each append adds only complete UTF-8
         // text or ASCII digits, and the backing bytes are private.

@@ -1348,12 +1348,15 @@ fn provider_observation_rearms_and_drop_preserves_raised_exception() {
         let catalog = polars::PolarsTypes::new(&module, &series, &mut bindings)
             .unwrap()
             .unwrap();
-        let entry = types.polars.entry.get_or_init(|| ProviderEntry {
-            module: module.clone().unbind(),
-            export: series.unbind(),
-            types: catalog,
-            bindings,
-        });
+        let entry = crate::py_util::once_try_init(&types.polars.entry, || {
+            Ok(ProviderEntry {
+                module: module.clone().unbind(),
+                export: series.unbind(),
+                types: catalog,
+                bindings,
+            })
+        })
+        .unwrap();
         let bindings = &entry.bindings;
         bindings.observe(types.polars.name.bind(py)).unwrap();
         let modules = module_dict(py);

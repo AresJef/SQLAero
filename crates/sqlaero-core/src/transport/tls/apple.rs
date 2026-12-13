@@ -47,6 +47,13 @@ pub(super) fn trust_policy(
     })
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        unsafe_code,
+        reason = "Read the Core Foundation epoch constant exported by Apple."
+    )
+)]
 pub(super) fn verify_platform_trust(
     end: &CertificateDer<'_>,
     intermediates: &[CertificateDer<'_>],

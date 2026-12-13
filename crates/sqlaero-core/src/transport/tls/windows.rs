@@ -5,6 +5,14 @@
 //! path under APPEND. VERIFY_CA omits only hostname matching. Only the
 //! explicit root store is shared across calls.
 
+#![cfg_attr(
+    not(test),
+    expect(
+        unsafe_code,
+        reason = "Call Windows certificate APIs and share immutable root store handles across threads."
+    )
+)]
+
 use super::{CaMode, ConfigError, Policy, PreparedCaRoots};
 use rustls::{CertificateError, Error};
 use rustls_pki_types::{CertificateDer, ServerName, UnixTime};

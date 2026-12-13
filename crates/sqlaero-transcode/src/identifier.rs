@@ -22,6 +22,13 @@ impl UuidText {
     }
 
     /// Borrow the complete native text for immediate target consumption.
+    #[cfg_attr(
+        not(test),
+        expect(
+            unsafe_code,
+            reason = "The UUID formatter writes only ASCII hex digits and hyphens."
+        )
+    )]
     pub fn as_str(&self) -> &str {
         // SAFETY: the private array is fully initialized exclusively with the
         // fixed ASCII hexadecimal alphabet and hyphens in new(). No mutable

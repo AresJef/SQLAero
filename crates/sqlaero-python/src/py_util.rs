@@ -20,6 +20,10 @@ pub(crate) fn copy_str(py: Python<'_>, value: &str) -> PyResult<String> {
 }
 
 /// Run fallible work outside the publication lock, then reuse the first winner.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Only publish the completed value under the lock."
+)]
 pub(crate) fn once_try_init<T>(
     cell: &OnceLock<T>,
     make: impl FnOnce() -> PyResult<T>,

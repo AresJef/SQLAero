@@ -1,5 +1,10 @@
 //! Python input and output boundary for SQLAero's native MySQL core.
 
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
+
 mod call;
 mod call_output;
 mod compression;

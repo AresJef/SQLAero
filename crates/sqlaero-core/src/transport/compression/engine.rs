@@ -152,6 +152,13 @@ fn out_of_memory() -> WireError {
     WireError::Io(io::Error::from(io::ErrorKind::OutOfMemory))
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        unsafe_code,
+        reason = "Classify the native zstd status with ZSTD_getErrorCode."
+    )
+)]
 fn zstd_error(code: usize) -> WireError {
     // SAFETY: this status comes from the frozen Zstandard API. The read-only
     // conversion takes no pointers and does not access a compression context.

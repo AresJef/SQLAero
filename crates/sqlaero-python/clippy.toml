@@ -1,0 +1,6 @@
+disallowed-types = [
+    { path = "pyo3::sync::PyOnceLock", reason = "Use std::sync::OnceLock with py_util::once_try_init." },
+]
+disallowed-methods = [
+    { path = "std::sync::OnceLock::get_or_init", reason = "Use py_util::once_try_init to run fallible work outside the lock." },
+]

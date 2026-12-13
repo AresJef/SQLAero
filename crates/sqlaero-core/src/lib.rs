@@ -2,6 +2,12 @@
 //!
 //! Configuration parsing is shared by the binding boundary and native callers.
 
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
+#![cfg_attr(not(test), deny(unsafe_code))]
+
 pub mod bind;
 pub mod charset;
 pub mod config;

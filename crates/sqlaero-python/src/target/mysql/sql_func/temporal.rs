@@ -6,7 +6,7 @@ use super::{Kind, SqlFunction, dynamic, keyword};
 use crate::config::Argument;
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
-use sqlaero_core::bind::sql_func::{Form, Keyword, Part, Role, date_shift, extract};
+use sqlaero_core::bind::sql_func::{Form, Part, Role, date_shift, extract};
 
 use sqlaero_core::bind::sql_intv::EXTRACT_UNITS;
 
@@ -232,14 +232,13 @@ macro_rules! timestamp_units_calls {
                 ) -> PyResult<PyClassInitializer<Self>> {
                     let unit = keyword($name, "unit", unit, TIMESTAMP_UNITS)?;
                     let unit = if unit.as_str() == "SQL_TSI_MICROSECOND" {
-                        Keyword::select("MICROSECOND", TIMESTAMP_UNITS)
-                            .expect("MICROSECOND is a supported timestamp unit")
+                        Part::Syntax("MICROSECOND")
                     } else {
-                        unit
+                        Part::Option(unit)
                     };
                     let form = dynamic($from.py(), &[
                             Part::Syntax(concat!($name, "(")),
-                            Part::Option(unit),
+                            unit,
                             Part::Syntax(","),
                             Part::Operand(0, Role::Scalar),
                             Part::Syntax(","),

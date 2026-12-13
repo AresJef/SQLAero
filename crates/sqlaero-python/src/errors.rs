@@ -225,72 +225,81 @@ fn code_text(py: Python<'_>, code: &SignedInteger) -> PyResult<String> {
     Ok(text)
 }
 
-pyo3::create_exception!(
-    sqlaero.errors,
-    InterfaceError,
-    SQLAeroError,
-    "Invalid client interface or session state."
-);
-pyo3::create_exception!(
-    sqlaero.errors,
-    InterfaceBusyError,
-    InterfaceError,
-    "A conflicting operation already owns this connection or cursor."
-);
-pyo3::create_exception!(
-    sqlaero.errors,
-    DatabaseError,
-    SQLAeroError,
-    "Base class for database and data-processing failures."
-);
-pyo3::create_exception!(
-    sqlaero.errors,
-    DataError,
-    DatabaseError,
-    "A supported value cannot be represented under the data contract."
-);
-pyo3::create_exception!(
-    sqlaero.errors,
-    OperationalError,
-    DatabaseError,
-    "A network, server availability or operational failure."
-);
-pyo3::create_exception!(
-    sqlaero.errors,
-    OperationalTimeoutError,
-    OperationalError,
-    "An actual connection, operation or network deadline expired."
-);
-pyo3::create_exception!(
-    sqlaero.errors,
-    IntegrityError,
-    DatabaseError,
-    "A database integrity constraint was violated."
-);
-pyo3::create_exception!(
-    sqlaero.errors,
-    InternalError,
-    DatabaseError,
-    "A reliably identified internal driver or server condition failed."
-);
-pyo3::create_exception!(
-    sqlaero.errors,
-    ProgrammingError,
-    DatabaseError,
-    "An invalid SQL command or programming contract was rejected."
-);
-pyo3::create_exception!(
-    sqlaero.errors,
-    NotSupportedError,
-    DatabaseError,
-    "An explicitly unsupported capability was requested."
-);
-pyo3::create_exception!(
-    sqlaero.errors,
-    SQLAeroWarning,
-    PyWarning,
-    "A SQLAero warning category, separate from SQLAeroError."
-);
+#[expect(
+    clippy::disallowed_types,
+    reason = "pyo3::create_exception! internally expands PyOnceLock for static exception type objects"
+)]
+mod exception_types {
+    use super::{PyWarning, SQLAeroError};
+
+    pyo3::create_exception!(
+        sqlaero.errors,
+        InterfaceError,
+        SQLAeroError,
+        "Invalid client interface or session state."
+    );
+    pyo3::create_exception!(
+        sqlaero.errors,
+        InterfaceBusyError,
+        InterfaceError,
+        "A conflicting operation already owns this connection or cursor."
+    );
+    pyo3::create_exception!(
+        sqlaero.errors,
+        DatabaseError,
+        SQLAeroError,
+        "Base class for database and data-processing failures."
+    );
+    pyo3::create_exception!(
+        sqlaero.errors,
+        DataError,
+        DatabaseError,
+        "A supported value cannot be represented under the data contract."
+    );
+    pyo3::create_exception!(
+        sqlaero.errors,
+        OperationalError,
+        DatabaseError,
+        "A network, server availability or operational failure."
+    );
+    pyo3::create_exception!(
+        sqlaero.errors,
+        OperationalTimeoutError,
+        OperationalError,
+        "An actual connection, operation or network deadline expired."
+    );
+    pyo3::create_exception!(
+        sqlaero.errors,
+        IntegrityError,
+        DatabaseError,
+        "A database integrity constraint was violated."
+    );
+    pyo3::create_exception!(
+        sqlaero.errors,
+        InternalError,
+        DatabaseError,
+        "A reliably identified internal driver or server condition failed."
+    );
+    pyo3::create_exception!(
+        sqlaero.errors,
+        ProgrammingError,
+        DatabaseError,
+        "An invalid SQL command or programming contract was rejected."
+    );
+    pyo3::create_exception!(
+        sqlaero.errors,
+        NotSupportedError,
+        DatabaseError,
+        "An explicitly unsupported capability was requested."
+    );
+    pyo3::create_exception!(
+        sqlaero.errors,
+        SQLAeroWarning,
+        PyWarning,
+        "A SQLAero warning category, separate from SQLAeroError."
+    );
+}
+pub(crate) use exception_types::*;
 
 /// Construct a real driver exception with complete source metadata. User-made
 /// exceptions retain the independent, optional constructor semantics below.
