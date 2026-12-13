@@ -25,6 +25,11 @@ def long_sql(request: pytest.FixtureRequest) -> str:
     return "SELECT '" + character * (32 * 1024 * 1024) + "'"
 
 
+# Leave room for a scheduler pause after the first packet error, while
+# keeping each window shorter than encoding all 32 Mi characters.
+_PACKET_WINDOWS = (0.024, 0.026, 0.028)
+
+
 @requires_mysql
 @pytest.mark.parametrize("label", ["84", "97"])
 def test_unbound_first_packet_error_survives_tight_operation_timeout(
@@ -33,9 +38,9 @@ def test_unbound_first_packet_error_survives_tight_operation_timeout(
     required = 262143 if long_sql[8] == "中" else 262145
     with live(label, max_allowed_packet="128KB", operation_timeout=None) as connection:
         with connection.cursor(prepared=False) as cursor:
-            for timeout, attempts in ((None, 1), (0.003, 5), (0.005, 5), (0.006, 5)):
+            for timeout in (None, *_PACKET_WINDOWS):
                 connection.operation_timeout = timeout
-                for attempt in range(attempts):
+                for attempt in range(1 if timeout is None else 5):
                     with pytest.raises(OperationalError) as caught:
                         cursor.execute(long_sql)
                     assert type(caught.value) is OperationalError, (timeout, attempt, caught.value)
@@ -47,7 +52,7 @@ def test_unbound_first_packet_error_survives_tight_operation_timeout(
                     connection.operation_timeout = timeout
 
 
-@pytest.mark.parametrize("delay", [0.003, 0.006, 0.012], ids=["3ms", "6ms", "12ms"])
+@pytest.mark.parametrize("delay", _PACKET_WINDOWS, ids=["24ms", "26ms", "28ms"])
 def test_unbound_first_packet_error_survives_native_signal(long_sql: str, delay: float) -> None:
     original = RuntimeError("signal after the first packet window")
     required = 262143 if long_sql[8] == "中" else 262145

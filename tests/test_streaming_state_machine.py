@@ -497,8 +497,8 @@ def publication_connection(
     command: str, *, interrupt: bool = False, limit: int = 32 * 1024,
 ) -> Generator[tuple[Connection, socket.socket]]:
     """Send the final response from a separate interpreter only after the holder owns the GIL."""
-    # The CALL prefix takes at least 450 ms. Hold past its 1.5 s deadline.
-    hold_seconds = 1.3 if command == 'call' else 0.75
+    # Hold past the operation deadline even if the prefix arrives immediately.
+    hold_seconds = 1.9 if command == 'call' else 0.75
     wait_timeout = 10 if command == 'call' else 5
     setup = """
 import sys
@@ -606,12 +606,15 @@ def _publication_peer(
         # interval. Only the last byte can complete the public CALL terminator.
         ok = _ok()
         frame = len(ok).to_bytes(3, 'little') + bytes([5]) + ok
-        # Session tracking adds an empty info field. Send the first header
-        # byte now, then ten more bytes over the 450 ms handoff.
+        # Session tracking adds an empty info field. Schedule all ten gaps from
+        # one origin so a late wakeup never shifts the remaining deadlines.
         assert len(frame) == 12
+        start = perf_counter()
         peer.sendall(frame[:1])
         for index in range(1, len(frame) - 1):
-            sleep(0.045)
+            remaining = start + index * 0.010 - perf_counter()
+            if remaining > 0:
+                sleep(remaining)
             peer.sendall(frame[index:index + 1])
         with _client_holds_gil(control, holding):
             peer.sendall(frame[-1:])

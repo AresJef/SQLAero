@@ -235,7 +235,9 @@ def test_long_key_work_returns_to_signal_checks_without_publishing_a_prefix() ->
         import sys
         from _native_signal import NativeAlarm, native_call_offsets
         from sqlaero import json_dumps
-        source = {"é" * 3_000_000: 7}
+        # Allow many 1 ms ticks even on fast hosts. Bound the key to 24 MB
+        # and its UTF-8 payload to 48 MB in the time-limited subprocess.
+        source = {"é" * 24_000_000: 7}
         original = MemoryError('original long-key signal')
         count = 0
         def serialize():
