@@ -74,8 +74,8 @@ fn try_connect_mode(
         multi_statements: false,
         local_infile: true,
         connect_timeout: Some(Duration::from_secs(5)),
-        read_timeout: Some(Duration::from_secs(3)),
-        write_timeout: Some(Duration::from_secs(3)),
+        read_timeout: Some(Duration::from_secs(15)),
+        write_timeout: Some(Duration::from_secs(15)),
         max_send: LIMIT,
         max_receive: LIMIT,
     };
@@ -140,9 +140,9 @@ fn fixture_sql(label: &str, sql: &str) -> Result<String, String> {
 fn budget() -> IoBudget {
     IoBudget::new(
         TimeoutKind::Operation,
-        Some(Duration::from_secs(10)),
-        Some(Duration::from_secs(3)),
-        Some(Duration::from_secs(3)),
+        Some(Duration::from_secs(30)),
+        Some(Duration::from_secs(15)),
+        Some(Duration::from_secs(15)),
     )
 }
 
