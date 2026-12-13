@@ -5,14 +5,6 @@
 //! path under APPEND. VERIFY_CA omits only hostname matching. Only the
 //! explicit root store is shared across calls.
 
-#![cfg_attr(
-    not(test),
-    expect(
-        unsafe_code,
-        reason = "Call Windows certificate APIs and share immutable root store handles across threads."
-    )
-)]
-
 use super::{CaMode, ConfigError, Policy, PreparedCaRoots};
 use rustls::{CertificateError, Error};
 use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
@@ -42,6 +34,13 @@ use windows_sys::Win32::Security::Cryptography::{
 struct Store(HCERTSTORE);
 
 impl Store {
+    #[cfg_attr(
+        not(test),
+        expect(
+            unsafe_code,
+            reason = "Open a CryptoAPI memory store with deferred closure."
+        )
+    )]
     fn memory() -> Result<Self, Error> {
         // SAFETY: The memory-store provider takes no external configuration.
         // Deferred closure keeps individual certificate references valid.
@@ -60,6 +59,13 @@ impl Store {
         Ok(Self(handle))
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(
+            unsafe_code,
+            reason = "Import the borrowed DER bytes into the owned certificate store."
+        )
+    )]
     fn add(&self, data: &[u8]) -> Result<Certificate, Error> {
         let length = u32::try_from(data.len())
             .map_err(|_| Error::InvalidCertificate(CertificateError::BadEncoding))?;
@@ -84,6 +90,13 @@ impl Store {
 }
 
 impl Drop for Store {
+    #[cfg_attr(
+        not(test),
+        expect(
+            unsafe_code,
+            reason = "Close the store handle returned by CertOpenStore exactly once."
+        )
+    )]
     fn drop(&mut self) {
         // SAFETY: This is the one owned store handle returned by CertOpenStore.
         unsafe { CertCloseStore(self.0, 0) };
@@ -93,6 +106,13 @@ impl Drop for Store {
 struct Certificate(*mut CERT_CONTEXT);
 
 impl Drop for Certificate {
+    #[cfg_attr(
+        not(test),
+        expect(
+            unsafe_code,
+            reason = "Release the certificate context reference returned by the store."
+        )
+    )]
     fn drop(&mut self) {
         // SAFETY: The successful add operation returned one owned reference.
         unsafe { CertFreeCertificateContext(self.0) };
@@ -161,10 +181,24 @@ pub(super) fn trust_policy(
     })
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        unsafe_code,
+        reason = "The memory store has no thread affinity and can move with its owner."
+    )
+)]
 // SAFETY: This owns an in-memory CryptoAPI store without a thread-affine
 // provider. The handle may be used or closed by the thread owning the store.
 unsafe impl Send for PlatformRoots {}
 
+#[cfg_attr(
+    not(test),
+    expect(
+        unsafe_code,
+        reason = "CryptoAPI supports concurrent reads of the immutable root store."
+    )
+)]
 // SAFETY: CryptoAPI permits concurrent use of an unchanged memory store.
 // Adding certificates requires exclusive Rust access. CertGetCertificateChain
 // only consults these roots through a per-verification engine, which borrows
@@ -177,6 +211,13 @@ struct Engine<'a> {
 }
 
 impl<'a> Engine<'a> {
+    #[cfg_attr(
+        not(test),
+        expect(
+            unsafe_code,
+            reason = "Create a chain engine that borrows the exclusive root store."
+        )
+    )]
     fn exclusive(roots: &'a PlatformRoots) -> Result<Self, Error> {
         let configuration = CERT_CHAIN_ENGINE_CONFIG {
             cbSize: size_of::<CERT_CHAIN_ENGINE_CONFIG>() as u32,
@@ -199,6 +240,13 @@ impl<'a> Engine<'a> {
 }
 
 impl Drop for Engine<'_> {
+    #[cfg_attr(
+        not(test),
+        expect(
+            unsafe_code,
+            reason = "Free the chain engine before its borrowed root store expires."
+        )
+    )]
     fn drop(&mut self) {
         // SAFETY: The handle was created successfully and is freed once. The
         // borrowed root store remains live until after this method returns.
@@ -209,6 +257,13 @@ impl Drop for Engine<'_> {
 struct Chain(*mut CERT_CHAIN_CONTEXT);
 
 impl Drop for Chain {
+    #[cfg_attr(
+        not(test),
+        expect(
+            unsafe_code,
+            reason = "Release the chain context returned by CertGetCertificateChain."
+        )
+    )]
     fn drop(&mut self) {
         // SAFETY: This is the owned successful CertGetCertificateChain output.
         unsafe { CertFreeCertificateChain(self.0) };
@@ -242,6 +297,13 @@ fn policy_error(code: u32) -> Error {
 /// decisions. A missing name disables only identity matching, as VERIFY_CA
 /// requires. OS trust work is synchronous; the caller rechecks its original
 /// deadline after returning, just as for the existing Apple adapter.
+#[cfg_attr(
+    not(test),
+    expect(
+        unsafe_code,
+        reason = "Attach OCSP data, build and inspect the native chain, and verify its SSL policy."
+    )
+)]
 pub(super) fn verify_platform_trust(
     end: &CertificateDer<'_>,
     intermediates: &[CertificateDer<'_>],
