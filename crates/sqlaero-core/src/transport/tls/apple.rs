@@ -47,13 +47,6 @@ pub(super) fn trust_policy(
     })
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        unsafe_code,
-        reason = "Read the Core Foundation epoch constant exported by Apple."
-    )
-)]
 pub(super) fn verify_platform_trust(
     end: &CertificateDer<'_>,
     intermediates: &[CertificateDer<'_>],
@@ -73,6 +66,13 @@ pub(super) fn verify_platform_trust(
         .map(|certificate| SecCertificate::from_der(certificate.as_ref()))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
+    #[cfg_attr(
+        not(test),
+        expect(
+            unsafe_code,
+            reason = "Read the Core Foundation epoch constant exported by Apple."
+        )
+    )]
     // SAFETY: CoreFoundation owns this immutable, exported epoch constant.
     let epoch = unsafe { kCFAbsoluteTimeIntervalSince1970 };
     let date = CFDate::new(now.as_secs() as f64 - epoch);
