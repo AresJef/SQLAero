@@ -5,35 +5,20 @@ connection, parameter binding, result buffering and decoding core. Python values
 are adapted at the boundary; SQL literals are written into the current native
 request rather than generated as per-value Python SQL strings.
 
-The published 0.2.0b2 Beta targets regular-GIL CPython 3.12–3.15 on macOS arm64 / x86_64,
-Windows x86_64 / arm64, and glibc / musl Linux x86_64 / aarch64, with MySQL
-8.4 / 9.7. The release workflow builds and installs all 32 original wheels,
-independently rebuilds and tests the same source distribution in all 32
-combinations, then publishes the same 33 files. A further 32 jobs install
-the exact version from PyPI and repeat the
-applicable integration suite. Async remains future work.
+SQLAero 0.2.0b4 Beta supports MySQL 8.4 and 9.7 on regular CPython 3.12–3.15
+and free-threaded CPython 3.14t and 3.15t. Both builds share the same API and
+Rust core. The 48-way release matrix covers macOS arm64 / x86_64, Windows
+x86_64 / arm64 and Linux glibc / musl on x86_64 / aarch64. Each job tests an
+original wheel and an independent rebuild of the canonical source distribution.
+The workflow publishes 49 files (48 original wheels and one sdist). Another
+48 jobs download the exact version from PyPI, verify its identity and repeat
+the applicable integration tests.
 
-The development branch adds CPython 3.14t and 3.15t with the same API and Rust
-core. Historical R0 source `296f6e4` completed build and installation validation
-in all 48 platform/runtime
-combinations, including 96 actual wheel and independently rebuilt
-source-distribution installations. The [CI run](https://github.com/AresJef/SQLAero/actions/runs/41115846043)
-records that frozen source and its install checks; it does not validate later
-Escape input extensions or artifacts. Later checks use the existing
-[native build workflow](https://github.com/AresJef/SQLAero/actions/workflows/ci.yml),
-with each result bound to its recorded source. This work does not publish a new
-PyPI release. Local GIL performance costs and statistical uncertainty are
-recorded separately in the [execution plan](tasks/gil-nogil-support/plan.md)
-and its final reports; successful functional validation does not mean every
-performance guard passed.
-The [Python boundary contracts](docs/python-boundary-extension-contracts.md)
-define ownership, mutable input, GC and future Escape/Decode extension rules.
-
-The current feature candidate adds streaming and dictionary Cursors, ordered
+The synchronous API includes streaming and dictionary Cursors, ordered
 multiple results, native prepared execution, protocol compression, explicit
-LOCAL uploads, local SQL previews and expanded TLS configuration/diagnostics.
-Its own source, installed-package, platform and performance evidence is recorded
-separately; the historical run above does not validate these additions.
+LOCAL uploads, local SQL previews and TLS configuration and diagnostics.
+Async remains future work. The [Python boundary contracts](docs/python-boundary-extension-contracts.md)
+define ownership, mutable input, GC and future Escape/Decode extension rules.
 
 Use a matching free-threaded interpreter and wheel without forcing the GIL off
 to bypass an unsupported extension. `sysconfig.get_config_var('Py_GIL_DISABLED')`
@@ -65,11 +50,11 @@ x86_64 / ARM64 Ubuntu hosts; MySQL servers remain owned loopback processes.
 ## Install
 
 ```sh
-python -m pip install --pre 'sqlaero==0.2.0b2'
+python -m pip install --pre 'sqlaero==0.2.0b4'
 ```
 
 This Beta is a new Rust client. It is not an API-compatible update to the old
-Cython 0.1 alpha. See the [release notes](docs/releases/v0.2.0b2.md) for scope,
+Cython 0.1 alpha. See the [release notes](docs/releases/v0.2.0b4.md) for scope,
 validation boundaries and migration cautions.
 
 ## Build from source
@@ -442,7 +427,7 @@ hashes. These entries are specific to the local checkout. Use
 ### Historical measurements
 
 The following figures belong to the original alpha evidence and do not describe
-the later repair artifacts or this Beta. The [Beta release notes](docs/releases/v0.2.0b2.md)
+the later repair artifacts or this Beta. The [Beta release notes](docs/releases/v0.2.0b4.md)
 explain those boundaries. Native build, installed-package and source-rebuild
 checks are available in the [release workflow runs](https://github.com/AresJef/SQLAero/actions/workflows/release.yml);
 local formal performance measurements are kept separate from CI observations.

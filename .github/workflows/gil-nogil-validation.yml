@@ -12,6 +12,12 @@ on:
       packaging_only:
         type: boolean
         default: false
+      require_release_notes:
+        type: boolean
+        default: false
+    outputs:
+      version:
+        value: ${{ jobs.source.outputs.version }}
 
 permissions:
   contents: read
@@ -32,9 +38,28 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.13.17'
+      - name: Check the release version and required notes
+        id: metadata
+        env:
+          REQUIRE_RELEASE_NOTES: ${{ inputs.require_release_notes }}
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          import tomllib
+          version: str = tomllib.loads(Path('pyproject.toml').read_text(encoding='utf-8'))['project']['version']
+          if os.environ['GITHUB_REF_TYPE'] == 'tag':
+              assert os.environ['GITHUB_REF_NAME'] == 'v' + version
+          if os.environ['GITHUB_REF_TYPE'] == 'tag' or os.environ['REQUIRE_RELEASE_NOTES'] == 'true':
+              assert (Path('docs/releases') / f'v{version}.md').is_file()
+          with Path(os.environ['GITHUB_OUTPUT']).open('a', encoding='utf-8') as output:
+              print(f'version={version}', file=output)
+          PY
       - name: Create the single canonical sdist
         id: source
         env:
+          RELEASE_VERSION: ${{ steps.metadata.outputs.version }}
           VALIDATION_PLATFORM: ${{ inputs.platform }}
           VALIDATION_RUNTIME: ${{ inputs.runtime }}
           PACKAGING_ONLY: ${{ inputs.packaging_only }}
@@ -54,12 +79,8 @@ jobs:
           from pathlib import Path
           import subprocess
           import tarfile
-          import tomllib
           from tools.release_artifacts import sdist_record
-          version: str = tomllib.loads(Path('pyproject.toml').read_text(encoding='utf-8'))['project']['version']
-          if os.environ['GITHUB_REF_TYPE'] == 'tag':
-              assert os.environ['GITHUB_REF_NAME'] == 'v' + version
-              assert (Path('docs/releases') / f'v{version}.md').is_file()
+          version = os.environ['RELEASE_VERSION']
           packages: list[Path] = list(Path('source-dist').glob('*.tar.gz'))
           assert len(packages) == 1 and packages[0].name == f'sqlaero-{version}.tar.gz'
           package: Path = packages[0]
@@ -188,6 +209,54 @@ jobs:
           python -m pip install --no-deps dist/*.whl
           python tools/release_artifacts.py identity --kind original --wheel dist/*.whl --sdist source-dist/*.tar.gz --output validation-evidence/original-wheel-identity.json
           python tools/release_artifacts.py providers --identity validation-evidence/original-wheel-identity.json --output validation-evidence/original-providers.json
+      - name: Run sqlaero-python Rust unit tests
+        # Use the regular CPython import libraries exercised by the native probes.
+        if: runner.os != 'Linux' && matrix.python.flavor == 'gil'
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+          import sysconfig
+
+          # The extension build leaves CPython linkage to its host. This test
+          # executable embeds the same interpreter selected for compilation.
+          base = Path(sys.base_prefix)
+          if sys.platform == "win32":
+              version = f"{sys.version_info.major}{sys.version_info.minor}"
+              library = base / "libs" / f"python{version}.lib"
+          else:
+              directory = sysconfig.get_config_var("PYTHONFRAMEWORKPREFIX") or sysconfig.get_config_var("LIBDIR")
+              library = Path(directory) / sysconfig.get_config_var("LDLIBRARY")
+          if not library.is_file():
+              raise FileNotFoundError(library)
+
+          env = os.environ.copy()
+          env["PYO3_PYTHON"] = sys.executable
+          build = subprocess.run(
+              ["cargo", "rustc", "--locked", "-p", "sqlaero-python", "--profile", "test", "--lib",
+               "--message-format=json-render-diagnostics", "--", "-C", f"link-arg={library}"],
+              check=True, stdout=subprocess.PIPE, text=True, encoding="utf-8", env=env,
+          )
+          executables = [
+              artifact["executable"]
+              for line in build.stdout.splitlines()
+              if (artifact := json.loads(line))["reason"] == "compiler-artifact"
+              and artifact["target"]["name"] == "_sqlaero"
+              and artifact["profile"]["test"]
+              and artifact["executable"]
+          ]
+          executable, = executables
+          env["PYTHONHOME"] = str(base)
+          env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(
+              sysconfig.get_path(name) for name in ("purelib", "platlib")
+          ))
+          if sys.platform == "win32":
+              env["PATH"] = str(base) + os.pathsep + env["PATH"]
+          subprocess.run([executable, "--test-threads=1"], check=True, env=env)
+          PY
       - name: Prepare and verify the owned native servers
         if: runner.os != 'Linux'
         run: |
