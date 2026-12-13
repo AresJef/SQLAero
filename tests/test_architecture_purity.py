@@ -2,8 +2,10 @@
 
 from collections.abc import Iterator
 from html import unescape
+from io import BytesIO
 from pathlib import Path, PurePath, PureWindowsPath
 import re
+import tokenize
 from urllib.parse import unquote
 
 import pytest
@@ -44,6 +46,7 @@ type ForbiddenPaths = tuple[tuple[str, ...], ...]
 
 INPUT_PATHS: ForbiddenPaths = (("target",), ("output",))
 RESULT_PATHS: ForbiddenPaths = (("input",),)
+RESULT_FILES = ("output.rs", "reader.rs", "call_output.rs", "metadata.rs", "errors/diagnostics.rs")
 FFI_PATHS: ForbiddenPaths = (("pyo3", "ffi"),)
 JSON_WRITER_PATHS: ForbiddenPaths = (
     *FFI_PATHS, ("target", "mysql"), ("input", "numpy"),
@@ -374,12 +377,82 @@ def test_input_only_reads_sources() -> None:
 
 
 def test_results_and_output_do_not_import_input() -> None:
-    files = [
-        PYTHON / name for name in
-        ("output.rs", "reader.rs", "call_output.rs", "metadata.rs", "errors/diagnostics.rs")
-    ]
+    files = [PYTHON / name for name in RESULT_FILES]
     files.extend((PYTHON / "reader").rglob("*.rs"))
+    files.extend((PYTHON / "output").rglob("*.rs"))
     _reject(files, forbidden_paths=RESULT_PATHS)
+
+
+def test_nested_output_rejects_input(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(globals(), "ROOT", tmp_path)
+    monkeypatch.setitem(globals(), "PYTHON", tmp_path)
+    for name in RESULT_FILES:
+        (tmp_path / name).parent.mkdir(exist_ok=True)
+        (tmp_path / name).touch()
+    test_results_and_output_do_not_import_input()
+    probe = tmp_path / "output/nested/probe.rs"
+    probe.parent.mkdir(parents=True)
+    probe.write_text("use crate::input;", encoding="utf-8")
+    with pytest.raises(AssertionError, match=r"output/nested/probe\.rs:1: crate::input"):
+        test_results_and_output_do_not_import_input()
+
+
+def test_python_abi_cfg_stays_at_dedicated_boundaries() -> None:
+    boundaries = {PYTHON / "py_util.rs", PYTHON / "lib.rs"}
+    files = [path for path in PYTHON.rglob("*.rs") if path not in boundaries]
+    _reject(files, re.compile(r"Py_3_1[0-9]|PY_VERSION_HEX"), code_only=True)
+
+
+def test_abi_guard_masks_non_code(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(globals(), "ROOT", tmp_path)
+    monkeypatch.setitem(globals(), "PYTHON", tmp_path)
+    probe = tmp_path / "nested/lib.rs"
+    probe.parent.mkdir()
+    probe.write_text('#[cfg(all(unix, Py_GIL_DISABLED))] // Py_3_13\n'
+                     'const NOTE: &str = "PY_VERSION_HEX";', encoding="utf-8")
+    test_python_abi_cfg_stays_at_dedicated_boundaries()
+    for marker in ("Py_3_13", "PY_VERSION_HEX"):
+        probe.write_text(f"#[cfg({marker})]", encoding="utf-8")
+        with pytest.raises(AssertionError, match=rf"nested/lib\.rs:1: {marker}"):
+            test_python_abi_cfg_stays_at_dedicated_boundaries()
+
+
+def test_public_python_has_no_unapproved_type_ignores() -> None:
+    directive = re.compile(r"#\s*(?:type\s*:\s*ignore\b|pyright\s*:)")
+    for path in (ROOT / "python/sqlaero").rglob("*.py*"):
+        if path.suffix not in {".py", ".pyi"} or "__pycache__" in path.parts:
+            continue
+        for token in tokenize.tokenize(BytesIO(path.read_bytes()).readline):
+            if token.type != tokenize.COMMENT or not directive.match(token.string):
+                continue
+            line, column = token.start
+            if token.string == "# pyright: ignore[reportPrivateUsage]" and token.line[:column].strip():
+                continue
+            assert token.string == "# pyright: strict", (
+                f"{path.relative_to(ROOT).as_posix()}:{line}: {token.string}"
+            )
+
+
+@pytest.mark.parametrize("name", ["probe.py", "probe.pyi"])
+def test_type_ignore_guard_checks_only_comments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str,
+) -> None:
+    monkeypatch.setitem(globals(), "ROOT", tmp_path)
+    probe = tmp_path / "python/sqlaero" / name
+    probe.parent.mkdir(parents=True)
+    legal = 'text = "# type: ignore"\n' + "from .mod import _T  # pyright: ignore[reportPrivateUsage]\n" * 8
+    probe.write_text(legal, encoding="utf-8")
+    test_public_python_has_no_unapproved_type_ignores()
+    for source in (
+        "x = 1  # type: ignore", "x = 1  # type: ignore[arg-type]",
+        "x = 1  # pyright: ignore", "x = 1  # pyright: ignore[reportUnknownVariableType]",
+        "x = 1  # pyright: ignore[reportPrivateUsage, reportAny]",
+        "# pyright: reportPrivateUsage=false", "# pyright: basic",
+        "# pyright: ignore[reportPrivateUsage]",
+    ):
+        probe.write_text(source, encoding="utf-8")
+        with pytest.raises(AssertionError, match=re.escape(f"{name}:1: #")):
+            test_public_python_has_no_unapproved_type_ignores()
 
 
 def test_json_writer_has_no_ffi_or_mysql_coupling() -> None:

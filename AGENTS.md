@@ -21,14 +21,14 @@ SQLAero 是 Python 同步 MySQL 客户端（Rust 原生核心 + PyO3 / C shim �
 
 | 改动面 | 必读契约 / 必同步项 | 必跑命令 |
 |---|---|---|
-| Rust 核心（`core`/`transcode`） | 核对 `memory.rs` 限额与核心约束 #2/#6 | `cargo fmt --all --check`、`cargo clippy --workspace --locked -- -D warnings`、`cargo test -p sqlaero-core -p sqlaero-transcode --locked` |
-| Python 绑定 / 公开 API / C shim | 同步公开 API、`.pyi`、`__all__`、英文 docstring 与 Python↔Rust 命名对应（如 `sqlfunc`/`sqlintv` ↔ `sql_func`/`sql_intv`）；核对 `build.rs`（CPython 3.12–3.15、仅 3.14t/3.15t 自由线程、Windows `Py_GIL_DISABLED`）及多 ABI `#[cfg]`；读 [边界扩展契约](docs/python-boundary-extension-contracts.md) | 重编安装（见上）、`pyright`、`python -m pytest -q`（含 `tests/typechecking/`、`test_public_typing.py`） |
+| Rust 核心（`core`/`transcode`） | 核对 `memory.rs` 限额与核心约束 #2/#6 | `cargo fmt --all --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test -p sqlaero-core -p sqlaero-transcode --locked` |
+| Python 绑定 / 公开 API / C shim | 同步公开 API、`.pyi`、`__all__`、英文 docstring 与 Python↔Rust 命名对应（如 `sqlfunc`/`sqlintv` ↔ `sql_func`/`sql_intv`）；核对 `build.rs`（CPython 3.12–3.15、仅 3.14t/3.15t 自由线程、Windows `Py_GIL_DISABLED`）及多 ABI `#[cfg]`；读 [边界扩展契约](docs/python-boundary-extension-contracts.md) | 重编安装（见上）、`pyright`、`python -m pytest -q`（含 `tests/typechecking/`、`test_public_typing.py`）。删兼容或跨 ABI 改动按影响面验证下限 3.12 与自由线程 3.14t/3.15t，普通 3.13 smoke 不代签。远端跨平台、多运行时验证经授权走 `ci.yml` 的 `workflow_dispatch` |
 | Escape / Decode 扩展（含 DataFrame、Arrow、几何/向量） | 落实 E01–E12 / D01–D12、GIL/NoGIL 所有权，兼顾平台轮缺口（PyArrow 无 Win-ARM64 轮、Polars 无 NoGIL 轮） | 正/边界/负例测试 + 隔离双库 MySQL 实测 + `tests/test_architecture_purity.py` |
 | `sqlfunc` / `sqlintv` / `CustomEscape` | 守[七项硬条件](docs/后续功能扩展讨论稿-20261111.md#sqlfunction-escape-contract)与 [CustomEscape 契约](docs/后续功能扩展讨论稿-20261111.md#custom-escape-contract) | 对应表达式、区间、回调与 prepared 回归 |
 | 错误码 / 字符集 / 打包 | 同步 `data/error-catalog.json`、`tools/charset_tables.py`、`pyproject.toml`（`tool.maturin.include`）、`THIRD_PARTY_NOTICES.md`、`licenses/` | `python tools/error_catalog.py --check`、`pytest tests/test_error_catalog.py tests/test_release_artifacts.py` |
 | 性能优化 / 退步分析 | 不跳过必要工作、不特判基准或跨调用缓存答案；测量须遵循公平配对、统计稳定与独立复测口径 | `python tools/benchmark.py list` |
 
-- **编译、类型与自由线程门禁**：公开 Rust 项文档与 `unsafe` 块的 `// SAFETY:` 须用英文，Python 代码兼容 3.12 strict；严禁加 `#[allow]` / `# type: ignore` 绕过门禁；3.14t/3.15t 自由线程须核启动、导入、实算三次 `sys._is_gil_enabled()` 均为 `False`。
+- **编译、类型与自由线程门禁**：公开 Rust 项文档与 `unsafe` 块的 `// SAFETY:` 须用英文，Python 代码兼容 3.12 strict；严禁加 `#[allow]` / `# type: ignore` 绕过门禁。Rust 合法例外仅用 `#[expect(..., reason = "...")]`（跨平台或多 ABI 用 `#[cfg_attr(..., expect(...))]`）。3.14t/3.15t 自由线程须核启动、导入、实算三次 `sys._is_gil_enabled()` 均为 `False`。
 - **隔离数据库与信号**：真实 MySQL 必经 `tools/mysql_fixture.py prepare/stop` 启停双库（8.4 + 9.7，设 `SQLAERO_TEST_MYSQL_ROOT`、`SQLAERO_NATIVE_MYSQL=1`、`SQLAERO_TEST_CALLPROC_PREFIX`，全量 TLS 测试加 `environment` 导出）；信号测试用 `python tests/_native_signal.py --pytest -q tests`。行为断言须用独立预期，验具体错误码、回调/发送次数与真实结果。
 
 ## 跨模块核心约束
@@ -43,6 +43,10 @@ SQLAero 是 Python 同步 MySQL 客户端（Rust 原生核心 + PyO3 / C shim �
 8. **状态单一权威。** Rust 会话存已确认事实；新命令取当前上下文，已产结果保持执行时快照；严格区分未发送、已确认与未知。
 9. **接口契约严格可预期。** 本地配置用属性赋值、远端用显式方法，不改进行中操作或旧结果；严格区分未提供、`None`、空串、`0`、`False`，禁模糊兜底与任意 `str()`。
 10. **主因与真实执行事实。** 对外传播一个主异常，清理失败补诊断不覆盖主因；未确认≠未执行、执行≠已提交，绝不自动重连或重放未知请求。
+11. **简洁演进与反补丁。** 外严内简，保留外部输入、NoGIL、OOM、信号与热路径护栏，消除同层重复实现、死分支与过期兼容。
+    遇架构、上游或 `third-party/` 审批阻碍，先停报请示，严禁外挂进程哨兵或绕路补丁。
+    兼容分支以 `pyproject.toml`（CPython 3.12–3.15、3.14t/3.15t）与 MySQL 8.4/9.7 为界，写明退出条件。
+    手写实现或新增 `unsafe` 须集中于边界模块，说明安全 API 缺失的具体语义或相对通用路径的配对实测收益。
 
 ## 后续功能范围与讨论边界
 
