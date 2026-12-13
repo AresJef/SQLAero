@@ -418,19 +418,22 @@ def test_abi_guard_masks_non_code(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
 
 
 def test_public_python_has_no_unapproved_type_ignores() -> None:
-    directive = re.compile(r"#\s*(?:type\s*:\s*ignore\b|pyright\s*:)")
+    directive = re.compile(r"^#\s*pyright\s*:|#\s*(?:type|pyright)\s*:\s*ignore\b")
     for path in (ROOT / "python/sqlaero").rglob("*.py*"):
         if path.suffix not in {".py", ".pyi"} or "__pycache__" in path.parts:
             continue
         for token in tokenize.tokenize(BytesIO(path.read_bytes()).readline):
-            if token.type != tokenize.COMMENT or not directive.match(token.string):
+            if token.type != tokenize.COMMENT:
+                continue
+            match = directive.search(token.string)
+            if not match or re.fullmatch(r"#\s*pyright:\s*strict\s*", token.string):
                 continue
             line, column = token.start
-            if token.string == "# pyright: ignore[reportPrivateUsage]" and token.line[:column].strip():
-                continue
-            assert token.string == "# pyright: strict", (
-                f"{path.relative_to(ROOT).as_posix()}:{line}: {token.string}"
-            )
+            # Require the entire tail so a second directive cannot hide behind the first.
+            tail = token.string[match.start():].rstrip()
+            assert (
+                token.line[:column].strip() and tail == "# pyright: ignore[reportPrivateUsage]"
+            ), f"{path.relative_to(ROOT).as_posix()}:{line}: {token.string}"
 
 
 @pytest.mark.parametrize("name", ["probe.py", "probe.pyi"])
@@ -440,7 +443,14 @@ def test_type_ignore_guard_checks_only_comments(
     monkeypatch.setitem(globals(), "ROOT", tmp_path)
     probe = tmp_path / "python/sqlaero" / name
     probe.parent.mkdir(parents=True)
-    legal = 'text = "# type: ignore"\n' + "from .mod import _T  # pyright: ignore[reportPrivateUsage]\n" * 8
+    legal = (
+        "#pyright: strict\n# pyright: strict\n"
+        "# baseline pyright: ignore\n# mention type: ignore\n"
+        'text = "# type: ignore"\n'
+        'notes = """example\n# pyright: ignore\n# type: ignore"""\n'
+        "x = 1  # noqa  # pyright: ignore[reportPrivateUsage]\n"
+    )
+    legal += "from .mod import _T  # pyright: ignore[reportPrivateUsage]\n" * 8
     probe.write_text(legal, encoding="utf-8")
     test_public_python_has_no_unapproved_type_ignores()
     for source in (
@@ -449,9 +459,17 @@ def test_type_ignore_guard_checks_only_comments(
         "x = 1  # pyright: ignore[reportPrivateUsage, reportAny]",
         "# pyright: reportPrivateUsage=false", "# pyright: basic",
         "# pyright: ignore[reportPrivateUsage]",
+        "x = 1  # noqa: E501  # pyright: ignore[reportPrivateUsage, reportAssignmentType]",
+        "x = 1  # legacy  # type: ignore[assignment]",
+        "x = 1  # noqa: E501  # pyright: ignore",
+        "x = 1  # noqa  # type: ignore",
+        "x = 1  ## pyright: ignore",
+        "x = 1  # pyright: ignore[reportPrivateUsage]  # type: ignore",
+        "# pyright: strict  # type: ignore",
+        "# pyright: basic  # pyright: ignore[reportPrivateUsage]",
     ):
-        probe.write_text(source, encoding="utf-8")
-        with pytest.raises(AssertionError, match=re.escape(f"{name}:1: #")):
+        probe.write_text(f"# header\n{source}", encoding="utf-8")
+        with pytest.raises(AssertionError, match=re.escape(f"python/sqlaero/{name}:2: #")):
             test_public_python_has_no_unapproved_type_ignores()
 
 
