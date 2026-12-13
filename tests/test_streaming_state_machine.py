@@ -457,12 +457,20 @@ sys.path.insert(0, sys.argv[1])
 
 
 @contextmanager
-def _client_holds_gil(control: socket.socket, holding: mmap.mmap) -> Generator[None]:
+def _client_holds_gil(
+    control: socket.socket, holding: mmap.mmap, *, call: bool = False,
+) -> Generator[None]:
     control.sendall(b'HOLD')
-    limit = perf_counter() + 5
+    start = perf_counter()
     while not holding[0]:
-        assert perf_counter() < limit, 'client did not acquire the GIL'
-        sleep(0.001)
+        elapsed = perf_counter() - start
+        assert elapsed < 5, 'client did not acquire the GIL'
+        # CALL needs its last byte before the next 100 ms read checkpoint.
+        # Spin briefly in this separate process, then yield on a slow handoff.
+        if not call:
+            sleep(0.001)
+        elif elapsed >= 0.050:
+            sleep(0)
     assert holding[0] == 1
     yield
     assert holding[0] == 1, 'GIL hold ended during response send'
@@ -616,7 +624,7 @@ def _publication_peer(
             if remaining > 0:
                 sleep(remaining)
             peer.sendall(frame[index:index + 1])
-        with _client_holds_gil(control, holding):
+        with _client_holds_gil(control, holding, call=True):
             peer.sendall(frame[-1:])
 
     if command == 'call':

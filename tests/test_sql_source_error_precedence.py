@@ -1,7 +1,9 @@
 """Preserve the first SQL encoding failure and cooperative source checks."""
 
+from collections.abc import Callable
 from functools import partial
 from importlib import import_module
+from time import sleep
 from types import FrameType
 
 import pytest
@@ -30,6 +32,47 @@ def long_sql(request: pytest.FixtureRequest) -> str:
 _PACKET_WINDOWS = (0.024, 0.026, 0.028)
 
 
+def _probe_suffix(
+    operation: Callable[[], object], action: Callable[[], None], check: Callable[[], None],
+    *, marker: int | None = None,
+) -> None:
+    # A one-shot timer can expire before the native call starts or after the
+    # suffix finishes. Count only deliveries at the native CALL, and let two
+    # ticks pass before interrupting so a single descheduling cannot trigger it.
+    offsets = native_call_offsets(operation.__code__)
+    ticks = 0
+    interrupted = 0
+
+    def interrupt(_number: int, frame: FrameType | None) -> None:
+        nonlocal ticks, interrupted
+        if frame is None or frame.f_code is not operation.__code__ or frame.f_lasti not in offsets:
+            return
+        ticks += 1
+        if ticks == 3:
+            alarm.cancel()
+            interrupted += 1
+            action()
+
+    alarm = NativeAlarm(interrupt)
+    try:
+        # Sample a fixed batch. The sender can lose a whole time slice, but
+        # at least one sample must actually exercise the interruption.
+        for _ in range(5):
+            before = interrupted
+            ticks = 0
+            alarm.start(0.001, 0.001, wait_ready=True)
+            try:
+                check()
+            except UnicodeEncodeError as error:
+                # An uninterrupted scan must report the exact tail marker.
+                assert marker is not None and interrupted == before and error.start == marker
+            finally:
+                alarm.cancel()
+    finally:
+        alarm.close()
+    assert interrupted > 0, "wide SQL did not reach the interruption probe"
+
+
 @requires_mysql
 @pytest.mark.parametrize("label", ["84", "97"])
 def test_unbound_first_packet_error_survives_tight_operation_timeout(
@@ -50,6 +93,36 @@ def test_unbound_first_packet_error_survives_tight_operation_timeout(
                     cursor.execute("SELECT 17")
                     assert cursor.fetchone() == (17,)
                     connection.operation_timeout = timeout
+
+            if long_sql[8] != "é":
+                # A late surrogate wins only if the suffix scan reaches it.
+                marked = long_sql + "\ud800"
+
+                def execute() -> None:
+                    cursor.execute(marked)
+
+                connection.operation_timeout = None
+                with pytest.raises(UnicodeEncodeError) as tail:
+                    execute()
+                assert tail.value.start == len(long_sql)
+                # Drop traceback references to the wide string between cases.
+                del tail
+                budget = _PACKET_WINDOWS[-1]
+                connection.operation_timeout = budget
+
+                def check_packet() -> None:
+                    with pytest.raises(OperationalError) as packet:
+                        execute()
+                    assert type(packet.value) is OperationalError
+                    assert packet.value.code == 65538 and not packet.value.is_server_error
+                    assert f"requires {required} bytes, exceeding the 131072-byte limit" in str(packet.value)
+
+                # The signal handler returns normally after the real deadline.
+                _probe_suffix(execute, lambda: sleep(budget), check_packet, marker=len(long_sql))
+                del marked
+                connection.operation_timeout = None
+                cursor.execute("SELECT 17")
+                assert cursor.fetchone() == (17,)
 
 
 @pytest.mark.parametrize("delay", _PACKET_WINDOWS, ids=["24ms", "26ms", "28ms"])
@@ -86,6 +159,12 @@ def test_unbound_first_packet_error_survives_native_signal(long_sql: str, delay:
                 alarm.cancel()
     finally:
         alarm.close()
+
+    if long_sql[8] != "é":
+        def raise_original() -> None:
+            raise original
+
+        _probe_suffix(encode, raise_original, check_error)
 
 
 @pytest.mark.parametrize("character", ["中", "😀"], ids=["ucs2", "ucs4"])
