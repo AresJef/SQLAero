@@ -28,7 +28,7 @@ SQLAero 是 Python 同步 MySQL 客户端（Rust 原生核心 + PyO3 / C shim �
 | 错误码 / 字符集 / 打包 | 同步 `data/error-catalog.json`、`tools/charset_tables.py`、`pyproject.toml`（`tool.maturin.include`）、`THIRD_PARTY_NOTICES.md`、`licenses/` | `python tools/error_catalog.py --check`、`pytest tests/test_error_catalog.py tests/test_release_artifacts.py` |
 | 性能优化 / 退步分析 | 不跳过必要工作、不特判基准或跨调用缓存答案；测量须遵循公平配对、统计稳定与独立复测口径 | `python tools/benchmark.py list` |
 
-- **编译、类型与自由线程门禁**：公开 Rust 项文档与 `unsafe` 块的 `// SAFETY:` 须用英文，Python 代码兼容 3.12 strict；严禁加 `#[allow]` / `# type: ignore` 绕过门禁。Rust 合法例外仅用 `#[expect(..., reason = "...")]`（跨平台或多 ABI 用 `#[cfg_attr(..., expect(...))]`）。3.14t/3.15t 自由线程须核启动、导入、实算三次 `sys._is_gil_enabled()` 均为 `False`。
+- **编译、类型与自由线程门禁**：公开 Rust 项文档与 `unsafe` 块的 `// SAFETY:` 须用英文，Python 代码兼容 3.12 strict；严禁加 `#[allow]` / `# type: ignore` 绕过门禁。Rust 合法例外仅用 `#[expect(..., reason = "...")]`（跨平台或多 ABI 用 `#[cfg_attr(..., expect(...))]`）。人工复核须留意本地 `macro_rules!` 体内 panic 与模块内层 `#![allow(..., reason = "...")]` 的 Clippy 覆盖边界。3.14t/3.15t 自由线程须核启动、导入、实算三次 `sys._is_gil_enabled()` 均为 `False`。
 - **隔离数据库与信号**：真实 MySQL 必经 `tools/mysql_fixture.py prepare/stop` 启停双库（8.4 + 9.7，设 `SQLAERO_TEST_MYSQL_ROOT`、`SQLAERO_NATIVE_MYSQL=1`、`SQLAERO_TEST_CALLPROC_PREFIX`，全量 TLS 测试加 `environment` 导出）；信号测试用 `python tests/_native_signal.py --pytest -q tests`。行为断言须用独立预期，验具体错误码、回调/发送次数与真实结果。
 
 ## 跨模块核心约束
@@ -46,7 +46,7 @@ SQLAero 是 Python 同步 MySQL 客户端（Rust 原生核心 + PyO3 / C shim �
 11. **简洁演进与反补丁。** 外严内简，保留外部输入、NoGIL、OOM、信号与热路径护栏，消除同层重复实现、死分支与过期兼容。
     遇架构、上游或 `third-party/` 审批阻碍，先停报请示，严禁外挂进程哨兵或绕路补丁。
     兼容分支以 `pyproject.toml`（CPython 3.12–3.15、3.14t/3.15t）与 MySQL 8.4/9.7 为界，写明退出条件。
-    手写实现或新增 `unsafe` 须集中于边界模块，说明安全 API 缺失的具体语义或相对通用路径的配对实测收益。
+    替代现成安全 API 的手写特化或新增 `unsafe` 须集中于边界模块，说明安全 API 缺失的具体语义或相对通用路径的配对实测收益。
 
 ## 后续功能范围与讨论边界
 

@@ -7,6 +7,7 @@ import json
 
 import pytest
 from sqlaero import Connection, CustomEscape, sqlfunc, sqlintv
+from sqlaero import _sqlaero  # pyright: ignore[reportPrivateUsage]
 from sqlaero.typing import EscapeInput
 
 from test_custom_escape import text_command_count
@@ -104,6 +105,22 @@ def test_temporal_names_roles_and_fractional_precision() -> None:
     with pytest.raises(TypeError, match="unit"):
         sqlfunc.TIMESTAMPADD(CustomEscape(1, lambda v: seen.append(v) or "DAY"), 2, "2026-11-27")  # type: ignore[arg-type]
     assert not seen
+
+
+def test_timestamp_microsecond_alias_rendering() -> None:
+    bind = _sqlaero._bind_sql  # pyright: ignore[reportPrivateUsage]
+    start = "2024-01-01 00:00:00.000000"
+    end = "2024-01-02 00:00:00.000000"
+    for spelling in ("MICROSECOND", "sql_tsi_microsecond", "SQL_TSI_MICROSECOND"):
+        assert bind("SELECT %s", sqlfunc.TIMESTAMPADD(spelling, 1, end)) == [
+            b"\x03SELECT TIMESTAMPADD(MICROSECOND,1,'2024-01-02 00:00:00.000000')"
+        ]
+        assert bind("SELECT %s", sqlfunc.TIMESTAMPDIFF(spelling, start, end)) == [
+            b"\x03SELECT TIMESTAMPDIFF(MICROSECOND,'2024-01-01 00:00:00.000000','2024-01-02 00:00:00.000000')"
+        ]
+    assert bind("SELECT %s", sqlfunc.TIMESTAMPDIFF("SQL_TSI_DAY", start, end)) == [
+        b"\x03SELECT TIMESTAMPDIFF(SQL_TSI_DAY,'2024-01-01 00:00:00.000000','2024-01-02 00:00:00.000000')"
+    ]
 
 
 @requires_mysql
