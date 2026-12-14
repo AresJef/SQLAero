@@ -65,7 +65,11 @@ pub(crate) fn value_checked<'py>(
             binary_float(py, number)
         }
         FieldValue::Duration(microseconds) => match plan.kind {
-            Kind::Time { duration } => time_value(py, microseconds, duration),
+            Kind::Time { duration } => {
+                let value = decode::time_duration_microseconds(microseconds)
+                    .map_err(|error| content(py, error))?;
+                time_value(py, value, duration)
+            }
             _ => Err(inconsistent_binary(py)),
         },
         FieldValue::Date { year, month, day } => match plan.kind {
@@ -222,9 +226,8 @@ fn binary_integer<'py>(py: Python<'py>, value: Integer, kind: Kind) -> PyResult<
     integer_object(py, number.map_err(|error| content(py, error))?)
 }
 
-fn time_value<'py>(py: Python<'py>, value: i128, duration: bool) -> PyResult<Bound<'py, PyAny>> {
+fn time_value<'py>(py: Python<'py>, value: i64, duration: bool) -> PyResult<Bound<'py, PyAny>> {
     const DAY: i64 = 86_400_000_000;
-    let value = decode::time_duration_microseconds(value).map_err(|error| content(py, error))?;
     if duration {
         let days = value.div_euclid(DAY);
         let rest = value.rem_euclid(DAY);
@@ -498,6 +501,45 @@ pub(crate) fn field<'py>(
     field_checked(py, data, plan, types, scope, None)
 }
 
+#[inline(never)]
+fn geometry_field<'py>(
+    py: Python<'py>,
+    data: &[u8],
+    scope: Option<&Arc<Scope>>,
+    control: Option<&dyn Checkpoint>,
+) -> PyResult<Bound<'py, PyAny>> {
+    use sqlaero_core::result::geometry::{
+        GeometryError, MAX_GEOMETRY_DEPTH, validate_mysql_geometry,
+    };
+    let parsed =
+        validate_mysql_geometry(data, MAX_GEOMETRY_DEPTH).map_err(|error| match error {
+            GeometryError::NestingDepth => {
+                errors::container_nesting(py, "MySQL geometry exceeds the nesting limit")
+            }
+            GeometryError::Malformed => content(py, ContentError("malformed MySQL geometry")),
+        })?;
+    geometry::Geometry::from_validated(py, parsed, data, scope, control)
+}
+
+#[inline(never)]
+fn vector_field<'py>(
+    py: Python<'py>,
+    data: &[u8],
+    types: &OutputTypes,
+    control: Option<&dyn Checkpoint>,
+) -> PyResult<Bound<'py, PyAny>> {
+    sqlaero_core::result::vector::validate(data).map_err(|error| content(py, error))?;
+    let numpy = types
+        .numpy_vector()
+        .ok_or_else(|| errors::internal_state(py, "VECTOR requires a prepared NumPy output API"))?;
+    let raw = if control.is_some() {
+        crate::py_util::bytes_bounded(py, data, control)?
+    } else {
+        bytes(py, data)?
+    };
+    numpy.frombuffer.bind(py).call1((raw, numpy.dtype.bind(py)))
+}
+
 pub(crate) fn field_checked<'py>(
     py: Python<'py>,
     data: &[u8],
@@ -540,33 +582,8 @@ pub(crate) fn field_checked<'py>(
             }
         }
         Kind::Bytes => bytes(py, data),
-        Kind::Geometry => {
-            use sqlaero_core::result::geometry::{
-                GeometryError, MAX_GEOMETRY_DEPTH, validate_mysql_geometry,
-            };
-            let parsed =
-                validate_mysql_geometry(data, MAX_GEOMETRY_DEPTH).map_err(|error| match error {
-                    GeometryError::NestingDepth => {
-                        errors::container_nesting(py, "MySQL geometry exceeds the nesting limit")
-                    }
-                    GeometryError::Malformed => {
-                        content(py, ContentError("malformed MySQL geometry"))
-                    }
-                })?;
-            geometry::Geometry::from_validated(py, parsed, data, scope, control)
-        }
-        Kind::Vector => {
-            sqlaero_core::result::vector::validate(data).map_err(|error| content(py, error))?;
-            let numpy = types.numpy_vector().ok_or_else(|| {
-                errors::internal_state(py, "VECTOR requires a prepared NumPy output API")
-            })?;
-            let raw = if control.is_some() {
-                crate::py_util::bytes_bounded(py, data, control)?
-            } else {
-                bytes(py, data)?
-            };
-            numpy.frombuffer.bind(py).call1((raw, numpy.dtype.bind(py)))
-        }
+        Kind::Geometry => geometry_field(py, data, scope, control),
+        Kind::Vector => vector_field(py, data, types, control),
         Kind::Bit { width, integer } => {
             let value = decode::bit(data, width).map_err(|error| content(py, error))?;
             if !integer {
@@ -624,7 +641,7 @@ pub(crate) fn field_checked<'py>(
         },
         Kind::Time { duration } => {
             let value = decode::time(data).map_err(|error| content(py, error))?;
-            time_value(py, i128::from(value), duration)
+            time_value(py, value, duration)
         }
         Kind::Null => Err(content(
             py,

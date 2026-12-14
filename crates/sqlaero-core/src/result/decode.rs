@@ -672,6 +672,9 @@ fn clock_components(
     })
 }
 
+const MAX_TIME_HOURS: u32 = 838;
+const MAX_TIME_MICROSECONDS: i128 = (MAX_TIME_HOURS as i128 + 1) * 3_600_000_000 - 1;
+
 /// Exact signed TIME microseconds, including negative and cross-day durations.
 ///
 /// # Errors
@@ -690,12 +693,12 @@ pub fn time(data: &[u8]) -> Result<i64, ContentError> {
     let hours = digits(&data[..colon]).ok_or(error)?;
     let (minute, second) = minute_second(&data[colon + 1..colon + 6]).ok_or(error)?;
     let micro = fraction(&data[colon + 6..]).ok_or(error)?;
-    if minute > 59 || second > 59 {
+    if hours > MAX_TIME_HOURS || minute > 59 || second > 59 {
         return Err(error);
     }
     let seconds = (hours * 60 + u32::from(minute)) * 60 + u32::from(second);
     let value = i64::from(seconds) * 1_000_000 + i64::from(micro);
-    time_duration_microseconds(i128::from(if negative { -value } else { value }))
+    Ok(if negative { -value } else { value })
 }
 
 /// Validate the full signed MySQL TIME domain before narrowing.
@@ -703,8 +706,7 @@ pub fn time(data: &[u8]) -> Result<i64, ContentError> {
 /// # Errors
 /// Rejects durations beyond 838:59:59.999999 in either direction.
 pub fn time_duration_microseconds(microseconds: i128) -> Result<i64, ContentError> {
-    const MAX: i128 = 839 * 3_600_000_000 - 1;
-    (-MAX..=MAX)
+    (-MAX_TIME_MICROSECONDS..=MAX_TIME_MICROSECONDS)
         .contains(&microseconds)
         .then_some(microseconds as i64)
         .ok_or(ContentError("invalid or out-of-range MySQL TIME value"))
