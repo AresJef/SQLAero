@@ -81,7 +81,15 @@ pub(crate) fn build_column_plans(
     Ok(plans)
 }
 
+pub(crate) enum PrefixCredit {
+    Batch(Reservation, usize),
+    Single(Reservation),
+    Pause(MemoryError),
+    Impossible(MemoryError),
+}
+
 struct ColumnarResult {
+    header_bytes: usize,
     plan: ColumnarPlan,
     scope: Arc<sqlaero_core::memory::Scope>,
 }
@@ -217,6 +225,26 @@ impl StreamRows {
             front = 0;
         }
         Ok(slices)
+    }
+    /// A completed prefix can leave Python traceback owners or a pending
+    /// protocol message charged to this scope. Neither proves a hard limit.
+    fn sole_native_row(&self, header_bytes: usize) -> bool {
+        if self.available != 1 || self.front != 0 || self.is_complete() {
+            return false;
+        }
+        let Some(batch) = self.batches.get(self.head).and_then(Option::as_ref) else {
+            return false;
+        };
+        let native = header_bytes
+            .saturating_add(
+                self.batches
+                    .capacity()
+                    .saturating_mul(size_of::<Option<RowBatch>>()),
+            )
+            .saturating_add(size_of::<RowBatch>())
+            .saturating_add(batch.bytes.capacity())
+            .saturating_add(batch.fields.capacity().saturating_mul(size_of::<Cell>()));
+        batch.row_count == 1 && self.columns.scope().used() == native
     }
     pub(crate) fn available(&self) -> usize {
         self.available
@@ -417,27 +445,22 @@ impl Reader {
         };
         Ok(Some(Arc::new(ColumnarResult {
             plan: ColumnarPlan::freeze(py, metadata, columns, options, target)?,
+            header_bytes: columns.scope().used(),
             scope: Arc::clone(columns.scope()),
         })))
     }
-    /// Reserve the smallest deliverable prefix across further receives.
-    /// Count real child slots and transcoded bytes without allocating arrays.
-    /// Keep native quota errors separate from Python signals and deadlines.
-    pub(crate) fn reserve_prefix(
-        &self,
+    /// Size one possible next fetch, including real nested slots. The
+    /// batch owner cannot be released until its last row has been read.
+    fn row_credit(
         py: Python<'_>,
-        rows: &StreamRows,
+        layout: &ColumnarResult,
+        batch: &RowBatch,
+        index: usize,
         budget: &IoBudget,
-    ) -> PyResult<Result<Reservation, MemoryError>> {
+    ) -> PyResult<usize> {
         use arrow_schema::DataType as D;
-        let layout = self.layout(py)?;
-        let batch = rows
-            .batches
-            .get(rows.head)
-            .and_then(Option::as_ref)
-            .ok_or_else(|| errors::internal_state(py, "Missing streaming prefix batch"))?;
         let cells = batch
-            .row(rows.front)
+            .row(index)
             .ok_or_else(|| errors::internal_state(py, "Missing first streaming row"))?;
         let mut bytes = layout
             .plan
@@ -479,7 +502,7 @@ impl Reader {
                     while pos < payload.len() {
                         // The builder owns all content errors and row diagnostics.
                         let Ok((ch, end)) = codec.point(payload, pos) else {
-                            return Ok(layout.scope.charge(bytes));
+                            return Ok(bytes);
                         };
                         if set && ch == ',' {
                             children += 1;
@@ -507,7 +530,137 @@ impl Reader {
                 );
             }
         }
-        Ok(layout.scope.charge(bytes))
+        Ok(bytes)
+    }
+
+    /// Protect every possible new head, not just the first row. With ample
+    /// space a packet-wide upper bound covers even unseen rows, so ordinary
+    /// large fetches retain the protocol driver's native batch size.
+    pub(crate) fn prefix_credit(
+        &self,
+        py: Python<'_>,
+        rows: &StreamRows,
+        budget: &IoBudget,
+        packet: usize,
+        remaining: usize,
+    ) -> PyResult<PrefixCredit> {
+        use arrow_schema::DataType as D;
+        let layout = self.layout(py)?;
+        // reserve_batch compacts consumed slots before growing. Include
+        // the full replacement queue while its predecessor is still live.
+        let queue_growth = if rows.head == 0 && rows.batches.len() == rows.batches.capacity() {
+            rows.batches
+                .capacity()
+                .saturating_mul(2)
+                .max(8)
+                .saturating_mul(size_of::<Option<RowBatch>>())
+        } else {
+            0
+        };
+        let frame = packet.saturating_add(queue_growth);
+        if remaining > 0 {
+            let mut fixed = layout
+                .plan
+                .bridge_descriptor_bytes()
+                .unwrap_or(usize::MAX)
+                .saturating_add(size_of::<RowSlice<'_>>());
+            let mut expansion = 0usize;
+            for (i, (field, col)) in layout
+                .plan
+                .schema
+                .fields()
+                .iter()
+                .zip(rows.columns.iter())
+                .enumerate()
+            {
+                if i.is_multiple_of(64) {
+                    control::checkpoint(py, Some(budget))?;
+                }
+                let dtype = field.data_type();
+                let is_set = matches!(dtype,D::List(child) if child.data_type()==&D::Utf8);
+                // A MySQL SET has at most 64 members. Variable payloads
+                // share one message, including all nested child bytes.
+                let children = if is_set { 64 } else { 0 };
+                let width = match dtype {
+                    D::Utf8 | D::List(_) if is_set || *dtype == D::Utf8 => {
+                        let factor = match column_plan(col, Options::default()).text {
+                            OutputCodec::Utf8(_) | OutputCodec::Utf8mb3 | OutputCodec::Ascii(_) => {
+                                1
+                            }
+                            _ => 4,
+                        };
+                        expansion = expansion.max(factor);
+                        if is_set { 12 + 4 * children } else { 8 }
+                    }
+                    D::Binary | D::List(_) | D::Struct(_) => {
+                        expansion = expansion.max(1);
+                        12
+                    }
+                    _ => dtype.primitive_width().unwrap_or(0),
+                };
+                fixed = fixed.saturating_add(width).saturating_add(1);
+                if layout.plan.target == crate::providers::ColumnarProvider::Polars {
+                    fixed = fixed.saturating_add(
+                        columnar::estimate_polars_bridge_bytes(dtype, 1, children)
+                            .unwrap_or(usize::MAX),
+                    );
+                }
+            }
+            let upper = fixed.saturating_add(packet.saturating_mul(expansion));
+            if let Ok(guard) = layout.scope.charge(upper) {
+                // Query::advance_inner yields after 256 KiB of complete
+                // payloads or the requested count, whichever comes first.
+                // Budget the final in-flight message separately. Buffer
+                // growth may keep old and replacement capacities live.
+                const YIELD_BYTES: usize = 256 * 1024;
+                let mut limit = remaining.min(YIELD_BYTES + 1);
+                while limit > 1 {
+                    let preceding = (limit - 1).saturating_mul(packet).min(YIELD_BYTES);
+                    let old = preceding.saturating_mul(2).max(8);
+                    let payload = old.saturating_add(
+                        old.saturating_mul(2).max(preceding.saturating_add(packet)),
+                    );
+                    let fields = limit
+                        .saturating_mul(rows.columns.len())
+                        .max(8)
+                        .saturating_mul(size_of::<Cell>())
+                        .saturating_mul(3);
+                    let receive = frame
+                        .saturating_add(payload)
+                        .saturating_add(fields)
+                        .saturating_add(size_of::<RowBatch>());
+                    if layout.scope.charge(receive).is_ok() {
+                        return Ok(PrefixCredit::Batch(guard, limit));
+                    }
+                    limit /= 2;
+                }
+            }
+        }
+        let mut peak = 0;
+        let mut front = rows.front;
+        for batch in rows.batches.iter().skip(rows.head).flatten() {
+            for index in front..batch.row_count {
+                peak = peak.max(Self::row_credit(py, &layout, batch, index, budget)?);
+            }
+            front = 0;
+        }
+        let guard = match layout.scope.charge(peak) {
+            Ok(guard) => guard,
+            Err(error @ MemoryError::Result { .. })
+                if rows.sole_native_row(layout.header_bytes) =>
+            {
+                return Ok(PrefixCredit::Impossible(error));
+            }
+            Err(error) => return Ok(PrefixCredit::Pause(error)),
+        };
+        // Do not start a frame without room for the in-flight message.
+        // The guard stays charged through the parser's own row preflight.
+        if remaining != 0
+            && let Err(error) = layout.scope.charge(frame)
+        {
+            return Ok(PrefixCredit::Pause(error));
+        }
+        Ok(PrefixCredit::Single(guard))
     }
     fn layout(&self, py: Python<'_>) -> PyResult<Arc<ColumnarResult>> {
         let layout = self.lock(py)?.columnar.clone();
@@ -791,8 +944,8 @@ impl Reader {
             codec,
             options.decode_text_strict,
         )?;
-        let columnar = self.freeze(py, &metadata, &header.columns, options)?;
-        let rows = StreamRows::prepare(py, header, options, columnar.is_some())?;
+        let rows = StreamRows::prepare(py, header, options, self.format.provider().is_some())?;
+        let columnar = self.freeze(py, &metadata, &rows.columns, options)?;
         self.publish(
             py,
             PreparedResult {
@@ -1790,6 +1943,272 @@ mod columnar_tests {
             }
             send(&[254, 0, 0, if i + 1 == sets.len() { 2 } else { 10 }, 0]);
         }
+    }
+
+    fn blob_wire(peer: &mut std::net::TcpStream, set: bool, values: &[Vec<u8>]) {
+        let mut seq = 1;
+        let mut send = |payload: &[u8]| {
+            let mut header = (payload.len() as u32).to_le_bytes();
+            header[3] = seq;
+            peer.write_all(&header).unwrap();
+            peer.write_all(payload).unwrap();
+            seq += 1;
+        };
+        send(&[1]);
+        let mut field = column(b'x', if set { 254 } else { 252 });
+        let (collation, length, flags): (u16, u32, u16) = if set {
+            (45, 1020, 0x800)
+        } else {
+            (63, 65535, 144)
+        };
+        field[16..18].copy_from_slice(&collation.to_le_bytes());
+        field[18..22].copy_from_slice(&length.to_le_bytes());
+        field[23..25].copy_from_slice(&flags.to_le_bytes());
+        send(&field);
+        send(&[254, 0, 0, 2, 0]);
+        for raw in values {
+            let mut packet = if raw.len() < 251 {
+                vec![raw.len() as u8]
+            } else {
+                vec![252, raw.len() as u8, (raw.len() >> 8) as u8]
+            };
+            packet.extend_from_slice(raw);
+            send(&packet);
+        }
+        send(&[254, 0, 0, 2, 0]);
+    }
+
+    #[test]
+    fn r1_first_fetch_oom() -> PyResult<()> {
+        if !crate::in_fresh_process("reader::columnar_tests::r1_first_fetch_oom", "fetch") {
+            return Ok(());
+        }
+        Python::initialize();
+        Python::attach(|py| {
+            let module = PyModule::new(py, "native")?;
+            crate::_sqlaero(&module)?;
+            let (owner, mut peer) = connected_pair_with_limit(py, 1 << 20);
+            blob_wire(&mut peer, false, &[b"A".to_vec(), b"BB".to_vec()]);
+            let c = owner
+                .bind(py)
+                .call_method1("cursor", (module.getattr("ArrowCursor")?,))?;
+            c.call_method1("execute", ("SELECT 1",))?;
+            let one = c.getattr("fetchone")?;
+            let probe = crate::providers::AllocationProbe::new(py)?;
+            let pool = &owner.borrow(py).native.result_pool;
+            let base = pool.used();
+            let (result, ignored) = probe.run(0, || one.call0())?;
+            let error = result.unwrap_err();
+            assert!(
+                !ignored && error.is_instance_of::<pyo3::exceptions::PyMemoryError>(py),
+                "{error:?}"
+            );
+            assert_eq!(base, pool.used());
+            for expected in [b"A".as_slice(), b"BB"] {
+                let table = one.call0()?;
+                assert_eq!(
+                    table
+                        .get_item(0)?
+                        .call_method0("to_pylist")?
+                        .extract::<Vec<Vec<u8>>>()?,
+                    [expected]
+                );
+                assert_eq!(base, pool.used());
+            }
+            assert!(!module.hasattr("_ArrowStreamExport")?);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn r1_default_limits_preserve_large_native_reads() -> PyResult<()> {
+        use sqlaero_core::{
+            protocol::CapabilityFlags,
+            result::text::{Receiver, Response},
+            transport::deadline::TimeoutKind,
+        };
+        Python::initialize();
+        Python::attach(|py| {
+            let mut receiver = Receiver::isolated(
+                CapabilityFlags::CLIENT_PROTOCOL_41 | CapabilityFlags::CLIENT_DEPRECATE_EOF,
+                256 << 20,
+            )
+            .unwrap();
+            for packet in [b"\x01".as_slice(), &column(b'x', 252), b"\x01A"] {
+                receiver.push(packet).unwrap();
+            }
+            let Some(Response::Rows(batch)) = receiver.push(b"\xfe\0\0\x02\0\0\0").unwrap() else {
+                panic!("expected BLOB row")
+            };
+            let (owner, _peer) = connected_pair_with_limit(py, 256 << 20);
+            let reader = Reader::with_format(
+                owner.borrow(py).output_types().clone_ref(py),
+                CursorFormat::Polars,
+            );
+            let header = Header {
+                columns: batch.columns.clone(),
+                encoding: batch.encoding,
+                metadata_status: batch.metadata_status,
+            };
+            let mut rows =
+                reader.stream_header(py, header, Options::default(), OutputCodec::utf8())?;
+            rows.push(batch.rows).unwrap();
+            let budget = IoBudget::new(TimeoutKind::Operation, None, None, None);
+            assert!(matches!(
+                reader.prefix_credit(py, &rows, &budget, 64 << 20, 9999)?,
+                PrefixCredit::Batch(_, 9999)
+            ));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn r1_progress() -> PyResult<()> {
+        Python::initialize();
+        Python::attach(|py| {
+            let module = PyModule::new(py, "native")?;
+            crate::_sqlaero(&module)?;
+            for set in [false, true] {
+                for (limit, n) in [(12000, 6), (12250, 6), (12500, 6)]
+                    .into_iter()
+                    .chain((12000..=18000).step_by(250).map(|limit| (limit, 17)))
+                {
+                    let values: Vec<Vec<u8>> = (0..n)
+                        .map(|i| {
+                            if set {
+                                (0..if i == 0 { 1 } else { 64 })
+                                    .map(|v| format!("m{v:02}"))
+                                    .collect::<Vec<_>>()
+                                    .join(",")
+                                    .into_bytes()
+                            } else {
+                                vec![b'A' + i as u8; if i == 0 { 1 } else { 900 }]
+                            }
+                        })
+                        .collect();
+                    for entry in ["one", "fetchall", "fetchmany", "__next__"] {
+                        let (owner, mut peer) = connected_pair_with_limit(py, limit);
+                        let c = owner
+                            .bind(py)
+                            .call_method1("cursor", (module.getattr("SSPolarsCursor")?,))?;
+                        c.setattr("decode_set", set)?;
+                        blob_wire(&mut peer, set, &values);
+                        c.call_method1("execute", ("SELECT 1",))?;
+                        if entry != "one" {
+                            let result = if entry == "fetchmany" {
+                                c.call_method1(entry, (n,))
+                            } else {
+                                c.call_method0(entry)
+                            };
+                            let err = result.unwrap_err();
+                            assert_eq!(
+                                err.value(py).getattr("code")?.extract::<u32>()?,
+                                ClientErrorCode::ResourceLimit as u32
+                            );
+                        }
+                        for (i, expected) in values.iter().enumerate() {
+                            let row = c.call_method0("fetchone").unwrap_or_else(|e| {
+                                panic!("{entry} set={set} {limit} row={i}: {e}")
+                            });
+                            let value = row.call_method0("item")?;
+                            if set {
+                                let items =
+                                    value.call_method0("to_list")?.extract::<Vec<String>>()?;
+                                assert_eq!(items.join(",").as_bytes(), expected);
+                            } else {
+                                assert_eq!(&value.extract::<Vec<u8>>()?, expected);
+                            }
+                        }
+                        assert!(c.call_method0("fetchone")?.is_none());
+                        assert!(owner.borrow(py).native.try_command().is_ok());
+                        let mut sent = [0; 13];
+                        peer.read_exact(&mut sent).unwrap();
+                        assert_eq!(&sent[4..], b"\x03SELECT 1");
+                        peer.set_nonblocking(true).unwrap();
+                        assert_eq!(
+                            peer.read(&mut [0; 1]).unwrap_err().kind(),
+                            std::io::ErrorKind::WouldBlock
+                        );
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+    #[test]
+    fn r1_ss_traceback_pressure_is_recoverable() -> PyResult<()> {
+        Python::initialize();
+        Python::attach(|py| {
+            let (owner, mut peer) = connected_pair_with_limit(py, 12000);
+            blob_wire(&mut peer, false, &[vec![b'A'], vec![b'B'; 900]]);
+            let globals = PyDict::new(py);
+            globals.set_item("conn", owner.bind(py))?;
+            globals.set_item("cls", py.get_type::<SSArrowCursor>())?;
+            py.run(
+                cr#"
+import pyarrow as pa, gc
+real=pa.RecordBatchReader
+class Reader:
+    calls=0
+    @classmethod
+    def from_stream(cls,export):
+        self=cls()
+        self.reader=real.from_stream(export)
+        return self
+    def read_all(self):
+        table=self.reader.read_all()
+        Reader.calls+=1
+        if Reader.calls==2:
+            raise ValueError("keep B charged")
+        return table
+pa.RecordBatchReader=Reader
+try:
+    c=conn.cursor(cls)
+    c.execute('SELECT 1')
+finally:
+    pa.RecordBatchReader=real
+assert c.fetchone()[0].to_pylist()==[b'A']
+try: c.fetchone()
+except ValueError as e:
+    saved=e
+else: raise AssertionError()
+for _ in range(2):
+    try: c.fetchone()
+    except Exception as e:
+        assert e.code==65538 and not conn.closed,repr(e)
+    else: raise AssertionError()
+del saved
+gc.collect()
+assert c.fetchone()[0].to_pylist()==[b'B'*900]
+assert c.fetchone() is None
+"#,
+                Some(&globals),
+                None,
+            )?;
+            assert!(owner.borrow(py).native.try_command().is_ok());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn r1_later_hard_limit() -> PyResult<()> {
+        Python::initialize();
+        Python::attach(|py| {
+            let (owner, mut peer) = connected_pair_with_limit(py, 10500);
+            blob_wire(&mut peer, false, &[vec![b'A'], vec![b'B'; 900]]);
+            let c = owner
+                .bind(py)
+                .call_method1("cursor", (py.get_type::<SSPolarsCursor>(),))?;
+            c.call_method1("execute", ("SELECT 1",))?;
+            assert_eq!(c.call_method0("fetchone")?.len()?, 1);
+            let err = c.call_method0("fetchone").unwrap_err();
+            assert_eq!(
+                err.value(py).getattr("code")?.extract::<u32>()?,
+                ClientErrorCode::ResourceLimit as u32
+            );
+            assert!(owner.borrow(py).native.is_closed());
+            Ok(())
+        })
     }
 
     #[test]

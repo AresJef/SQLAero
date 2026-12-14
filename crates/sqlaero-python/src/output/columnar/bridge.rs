@@ -80,6 +80,9 @@ pub(super) fn export(
         row_count,
         bridge_charges: _bridge,
     } = built;
+    // Bound::new uses type_object_raw, which panics on cold initialization
+    // failure. Initialize privately and propagate the allocation error first.
+    crate::class_type::<_ArrowStreamExport>(py)?;
     let export = Bound::new(
         py,
         _ArrowStreamExport(Mutex::new(Some((plan.schema.clone(), batches)))),
@@ -297,4 +300,90 @@ fn validate_schema(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn r1_cold_export_oom() -> PyResult<()> {
+    use super::{RowSlice, builder};
+    use sqlaero_core::{
+        charset::output::OutputCodec,
+        protocol::CapabilityFlags,
+        result::{
+            decode::Options,
+            text::{Receiver, Response},
+        },
+    };
+    if !crate::in_fresh_process("output::columnar::bridge::r1_cold_export_oom", "bridge") {
+        return Ok(());
+    }
+    Python::initialize();
+    Python::attach(|py| {
+        let api = crate::providers::load_pyarrow_output(py)?;
+        let mut receiver = Receiver::isolated(
+            CapabilityFlags::CLIENT_PROTOCOL_41 | CapabilityFlags::CLIENT_DEPRECATE_EOF,
+            1 << 20,
+        )
+        .unwrap();
+        for packet in [
+            b"\x01".as_slice(),
+            b"\x03def\0\0\0\x01x\0\x0c?\0\xff\0\0\0\xfc\0\0\0\0\0",
+            b"\x01A",
+        ] {
+            receiver.push(packet).unwrap();
+        }
+        let Some(Response::Rows(rows)) = receiver.push(b"\xfe\0\0\x02\0\0\0").unwrap() else {
+            panic!("missing rows")
+        };
+        let snapshot = crate::metadata::Snapshot::new(
+            py,
+            Some(rows.columns.clone()),
+            OutputCodec::utf8(),
+            true,
+        )?;
+        let plan = ColumnarPlan::freeze(
+            py,
+            &snapshot,
+            &rows.columns,
+            Options::default(),
+            ColumnarProvider::Arrow,
+        )?;
+        let scope = rows.scope();
+        let base = scope.used();
+        let build = || {
+            builder::build(
+                py,
+                &plan,
+                &[RowSlice {
+                    batch: &rows,
+                    range: 0..1,
+                    first_row: 0,
+                }],
+                scope,
+                None,
+            )
+        };
+        let built = build()?;
+        let probe = crate::providers::AllocationProbe::new(py)?;
+        let (result, ignored) = probe.run(0, || {
+            export(py, &plan, built, ColumnarTarget::Arrow(&api), None)
+        })?;
+        let err = result.err().unwrap();
+        assert!(
+            !ignored && err.is_instance_of::<pyo3::exceptions::PyMemoryError>(py),
+            "{err:?}"
+        );
+        assert_eq!(scope.used(), base);
+        let table =
+            export(py, &plan, build()?, ColumnarTarget::Arrow(&api), None)?.into_committed(py);
+        assert_eq!(
+            table
+                .get_item(0)?
+                .call_method0("to_pylist")?
+                .extract::<Vec<Vec<u8>>>()?,
+            [b"A"]
+        );
+        assert_eq!(scope.used(), base);
+        Ok(())
+    })
 }

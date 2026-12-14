@@ -347,7 +347,7 @@ pub(crate) struct Connection {
     pub(crate) types: Py<ScalarTypes>,
     pub(crate) result_limit: usize,
     max_send: usize,
-    max_receive: usize,
+    pub(crate) max_receive: usize,
     total_result_limit: usize,
     tls_snapshot: Option<Arc<sqlaero_core::transport::tls::info::Snapshot>>,
     tls_info_value: OnceLock<Py<crate::tls_info::TlsInfo>>,

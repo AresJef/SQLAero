@@ -47,13 +47,52 @@ fn watcher_interpreter() -> Option<usize> {
     None
 }
 
+/// Resolve a cold PyClass without entering PyO3's infallible type_object_raw.
+/// PyO3 wraps a failed type allocation in a RuntimeError with the original cause.
+fn class_type<T: pyo3::PyClass>(py: Python<'_>) -> PyResult<&Bound<'_, pyo3::types::PyType>> {
+    T::lazy_type_object().get_or_try_init(py).map_err(|error| {
+        if error.is_instance_of::<pyo3::exceptions::PyRuntimeError>(py)
+            && let Some(cause) = error.cause(py)
+            && cause.is_instance_of::<pyo3::exceptions::PyMemoryError>(py)
+        {
+            return cause;
+        }
+        error
+    })
+}
+
+fn register_class<T: pyo3::PyClass>(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    use pyo3::types::PyString;
+    let py = module.py();
+    let class = class_type::<T>(py)?;
+    let name = PyString::from_bytes(py, <T as pyo3::PyClass>::NAME.as_bytes())?;
+    // module.index() creates a missing list with infallible PyList::empty.
+    // Prepare it fallibly for standalone registration as well.
+    let key = PyString::from_bytes(py, b"__all__")?;
+    let index = if module.dict().contains(&key)? {
+        module.index()?
+    } else {
+        let names = py_util::list(py, [])?;
+        module.setattr(&key, &names)?;
+        names
+    };
+    let position = index.len();
+    index.append(&name)?;
+    if let Err(error) = module.setattr(&name, class) {
+        // A failed publication must not leave duplicates on retry.
+        let _ = index.del_item(position);
+        return Err(error);
+    }
+    Ok(())
+}
+
 // CPython's generated slot wrappers replace Rust method documentation
 // with generic text. Install native method descriptors on the heap type
 // before publication so both explicit lookup and iteration use the same API.
 fn register_cursor<T: pyo3::PyClass>(module: &Bound<'_, PyModule>) -> PyResult<()> {
     use pyo3::types::PyString;
     let py = module.py();
-    let class = py.get_type::<T>();
+    let class = class_type::<T>(py)?;
     for (source, target) in [
         (b"_cursor_iter", b"__iter__"),
         (b"_cursor_next", b"__next__"),
@@ -65,7 +104,7 @@ fn register_cursor<T: pyo3::PyClass>(module: &Bound<'_, PyModule>) -> PyResult<(
             class.delattr(source)?;
         }
     }
-    module.add_class::<T>()
+    register_class::<T>(module)
 }
 
 #[pymodule(gil_used = false)]
@@ -125,7 +164,7 @@ fn _sqlaero(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<tls_info::TlsInfo>()?;
     module.add_class::<tls_info::TlsCertificate>()?;
     module.add_class::<connection::Connection>()?;
-    module.add_class::<output::geometry::Geometry>()?;
+    register_class::<output::geometry::Geometry>(module)?;
     register_cursor::<cursor::ArrowCursor>(module)?;
     register_cursor::<cursor::SSArrowCursor>(module)?;
     register_cursor::<cursor::PandasCursor>(module)?;
@@ -143,5 +182,106 @@ fn _sqlaero(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<retry::RetryIterator>()?;
     module.add_function(wrap_pyfunction!(connection::connect, module)?)?;
     module.add_function(wrap_pyfunction!(probe::_rows_from_packets, module)?)?;
+    Ok(())
+}
+
+#[cfg(test)]
+fn in_fresh_process(test: &str, case: &str) -> bool {
+    if let Ok(mode) = std::env::var("SQLAERO_S3A_COLD") {
+        return mode == case;
+    }
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--test-threads=1", "--nocapture"])
+        .env("SQLAERO_S3A_COLD", case)
+        .status()
+        .unwrap();
+    assert!(status.success(), "{case}: {status}");
+    false
+}
+
+#[cfg(test)]
+#[test]
+fn r1_registration_oom() -> PyResult<()> {
+    for case in ["cold_cursor", "cold_geometry", "warm"] {
+        if !in_fresh_process("r1_registration_oom", case) {
+            continue;
+        }
+        Python::initialize();
+        Python::attach(|py| -> PyResult<()> {
+            let probe = providers::AllocationProbe::new(py)?;
+            let warm = case == "warm";
+            if warm {
+                _sqlaero(&PyModule::new(py, "warm")?)?;
+            }
+            let mut failures = [0; 2];
+            for offset in 0..=if warm { 8 } else { 0 } {
+                for cursor in [true, false] {
+                    if !warm && cursor != (case == "cold_cursor") {
+                        continue;
+                    }
+                    let module = PyModule::new(py, "registration")?;
+                    let register = || {
+                        if cursor {
+                            register_cursor::<cursor::ArrowCursor>(&module)
+                        } else {
+                            register_class::<output::geometry::Geometry>(&module)
+                        }
+                    };
+                    let (result, ignored) = probe.run(offset, register)?;
+                    assert!(!ignored);
+                    if let Err(error) = result {
+                        failures[usize::from(cursor)] += 1;
+                        assert!(
+                            error.is_instance_of::<pyo3::exceptions::PyMemoryError>(py),
+                            "{case} {offset} {error:?}"
+                        );
+                        register()?;
+                    } else {
+                        assert!(warm);
+                    }
+                    let name = if cursor { "ArrowCursor" } else { "Geometry" };
+                    assert!(module.hasattr(name)?);
+                    assert_eq!(module.index()?.extract::<Vec<String>>()?, [name]);
+                }
+            }
+            if warm {
+                assert!(failures.iter().all(|&n| n > 0));
+            }
+            let module = PyModule::new(py, "retry")?;
+            _sqlaero(&module)?;
+            assert!(!module.hasattr("_ArrowStreamExport")?);
+            for suffix in [
+                "Cursor",
+                "DictCursor",
+                "ArrowCursor",
+                "PolarsCursor",
+                "PandasCursor",
+            ] {
+                for prefix in ["", "SS"] {
+                    let cls = module.getattr(format!("{prefix}{suffix}"))?;
+                    if !matches!(suffix, "Cursor" | "DictCursor") {
+                        assert!(
+                            cls.getattr("__doc__")?
+                                .extract::<String>()?
+                                .contains("10_000")
+                        );
+                    }
+                    for method in ["fetchmany", "arraysize", "__iter__", "__next__"] {
+                        assert!(
+                            cls.getattr(method)?
+                                .getattr("__doc__")?
+                                .extract::<String>()?
+                                .contains(if method == "arraysize" {
+                                    "total_result_memory_limit"
+                                } else {
+                                    "arraysize"
+                                })
+                        );
+                    }
+                }
+            }
+            Ok(())
+        })?;
+    }
     Ok(())
 }

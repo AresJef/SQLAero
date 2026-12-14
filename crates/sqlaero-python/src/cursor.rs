@@ -5,7 +5,7 @@ use crate::{
     connection::{CommandRole, Connection},
     errors, metadata, output,
     py_util::SignedInteger,
-    reader::Reader,
+    reader::{PrefixCredit, Reader},
     target::mysql::binding,
     types::OutputTypes,
 };
@@ -1107,8 +1107,6 @@ impl CursorCore {
         }
         let connection = self.connection.borrow(py);
         let columnar = self.reader.format.provider().is_some();
-        let mut prefix = None;
-        let mut received = false;
         loop {
             let rows = stream.rows.as_ref().ok_or_else(|| {
                 errors::client(
@@ -1124,37 +1122,51 @@ impl CursorCore {
                     "Cannot fetch an unfinished streaming result because its Connection is closed; cached partial rows are not a complete local result",
                 ));
             }
-            let enough = count.is_some_and(|count| rows.available() >= count);
-            if rows.is_complete() {
+            let enough = count.is_some_and(|n| rows.available() >= n);
+            if rows.is_complete()
+                || (enough && (!columnar || count == Some(0) || rows.available() != 1))
+            {
                 break;
             }
-            // The first row gets its own batch so a one-row retry releases
-            // its raw storage. Protect its delivery across further receives.
-            let fresh_first = received && rows.position() == 0 && rows.available() == 1;
-            if columnar && rows.available() != 0 && prefix.is_none() && (!enough || fresh_first) {
-                match self.reader.reserve_prefix(py, rows, &stream.budget) {
-                    Ok(Ok(guard)) => prefix = Some(guard),
-                    Ok(Err(failure)) => {
-                        let error = output::memory(py, &failure);
-                        // Only the first fresh row proves a per-result hard
-                        // failure. A traceback or another cursor can hold
-                        // releasable credit on later attempts.
-                        if fresh_first
-                            && matches!(failure, sqlaero_core::memory::MemoryError::Result { .. })
-                        {
-                            stream.abort(&connection);
-                            errors::note(
-                                py,
-                                &error,
-                                "The first row and minimum columnar output cannot fit the result memory limit. The unfinished Connection was retired.",
-                            );
-                        } else {
-                            errors::note(
-                                py,
-                                &error,
-                                "The streaming prefix was retained. Release other result owners or retry with a smaller fetch.",
-                            );
-                        }
+            let remaining = count.map_or(usize::MAX, |n| n.saturating_sub(rows.available()));
+            let available = rows.available();
+            let mut limit = remaining;
+            let mut prefix = None;
+            if columnar && available == 0 {
+                limit = 1;
+            } else if columnar {
+                match self.reader.prefix_credit(
+                    py,
+                    rows,
+                    &stream.budget,
+                    connection.max_receive,
+                    remaining,
+                ) {
+                    Ok(PrefixCredit::Batch(guard, rows)) => {
+                        prefix = Some(guard);
+                        limit = rows;
+                    }
+                    Ok(PrefixCredit::Single(guard)) => {
+                        prefix = Some(guard);
+                        limit = 1;
+                    }
+                    Ok(PrefixCredit::Impossible(failure)) => {
+                        let error = output::memory(py, failure);
+                        stream.abort(&connection);
+                        errors::note(
+                            py,
+                            &error,
+                            "The current row and minimum columnar output cannot fit the result memory limit. The unfinished Connection was retired.",
+                        );
+                        return Err(error);
+                    }
+                    Ok(PrefixCredit::Pause(failure)) => {
+                        let error = output::memory(py, failure);
+                        errors::note(
+                            py,
+                            &error,
+                            "The streaming prefix was retained. Release other result owners or retry with a smaller fetch.",
+                        );
                         return Err(error);
                     }
                     Err(error) => {
@@ -1168,17 +1180,9 @@ impl CursorCore {
             if enough {
                 break;
             }
-            let remaining =
-                count.map_or(usize::MAX, |count| count.saturating_sub(rows.available()));
-            let limit = if columnar && rows.available() == 0 {
-                1
-            } else {
-                remaining
-            };
             self.receive_stream_event(py, &connection, stream, limit)?;
-            received = true;
+            drop(prefix);
         }
-        drop(prefix);
         let rows = stream.rows.as_mut().ok_or_else(|| {
             errors::client(
                 py,
