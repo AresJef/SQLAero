@@ -2926,19 +2926,27 @@ mod tests {
             globals.set_item("m", module)?;
             globals.set_item("conn", owner.bind(py))?;
             globals.set_item("action", action)?;
+            globals.set_item("use_polars", crate::providers::skip_missing_pyarrow(py)?)?;
             assert!(owner.borrow(py).native.defer_statement(99));
             py.run(
                 cr#"
-import importlib.util, sys, time, pyarrow
-cur = conn.cursor(m.ArrowCursor)
-tx = conn.transaction(m.ArrowCursor)
+import importlib.util, sys, time
+if use_polars:
+    import polars as provider
+    cls = m.PolarsCursor
+else:
+    import pyarrow as provider
+    cls = m.ArrowCursor
+package = provider.__name__
+cur = conn.cursor(cls)
+tx = conn.transaction(cls)
 run = dict(transaction=tx.__enter__, execute=lambda: cur.execute('SELECT 1'),
            executemany=lambda: cur.executemany('SELECT %s', [(1,)]),
            callproc=lambda: cur.callproc('p'))[action]
 
-class SlowArrow:
+class SlowProvider:
     def find_spec(self, fullname, path, target=None):
-        if fullname == 'pyarrow':
+        if fullname == package:
             return importlib.util.spec_from_loader(fullname, self)
     def create_module(self, spec):
         return None
@@ -2946,18 +2954,21 @@ class SlowArrow:
         self.called = True
         time.sleep(0.05)
         if expected is ModuleNotFoundError:
-            raise ModuleNotFoundError(name='pyarrow')
-        module.__version__ = '14.0.0' if expected is m.NotSupportedError else '16.0.0'
-        module.Table = pyarrow.Table
-        module.RecordBatchReader = pyarrow.RecordBatchReader
+            raise ModuleNotFoundError(name=package)
+        module.__version__ = '0.1.0' if expected is m.NotSupportedError else provider.__version__
+        if use_polars:
+            module.DataFrame = provider.DataFrame
+        else:
+            module.Table = provider.Table
+            module.RecordBatchReader = provider.RecordBatchReader
 
-hook = SlowArrow()
+hook = SlowProvider()
 conn.operation_timeout = 0.02
 sys.meta_path.insert(0, hook)
 try:
     for expected in (ModuleNotFoundError, m.NotSupportedError, m.OperationalTimeoutError):
         hook.called = False
-        sys.modules.pop('pyarrow', None)
+        sys.modules.pop(package, None)
         try:
             run()
         except expected as error:
@@ -2969,7 +2980,7 @@ try:
         assert not conn.closed, (action, expected)
 finally:
     sys.meta_path.remove(hook)
-    sys.modules['pyarrow'] = pyarrow
+    sys.modules[package] = provider
 conn.operation_timeout = 2
 "#,
                 Some(&globals),
@@ -2984,11 +2995,7 @@ conn.operation_timeout = 2
             // Retry the same context. The deferred CLOSE must precede BEGIN.
             peer.write_all(b"\x07\0\0\x01\0\0\0\x03\0\0\0\x07\0\0\x01\0\0\0\x02\0\0\0")
                 .unwrap();
-            py.run(
-                c"with tx as c: assert type(c) is m.ArrowCursor",
-                Some(&globals),
-                None,
-            )?;
+            py.run(c"with tx as c: assert type(c) is cls", Some(&globals), None)?;
             let expected = b"\x05\0\0\0\x19\x63\0\0\0\x12\0\0\0\x03START TRANSACTION\x1f\0\0\0\x03COMMIT AND NO CHAIN NO RELEASE";
             let mut sent = [0; 66];
             peer.read_exact(&mut sent).unwrap();
@@ -3023,7 +3030,15 @@ conn.operation_timeout = 2
         Python::initialize();
         Python::attach(|py| {
             crate::_sqlaero(&PyModule::new(py, "iteration_native")?)?;
-            for class in [py.get_type::<ArrowCursor>(), py.get_type::<SSArrowCursor>()] {
+            let classes = if crate::providers::skip_missing_pyarrow(py)? {
+                [
+                    py.get_type::<PolarsCursor>(),
+                    py.get_type::<SSPolarsCursor>(),
+                ]
+            } else {
+                [py.get_type::<ArrowCursor>(), py.get_type::<SSArrowCursor>()]
+            };
+            for class in classes {
                 let (owner, mut peer) = connected_pair(py);
                 let c = owner.bind(py).call_method1("cursor", (class,))?;
                 let next = py.import("builtins")?.getattr("next")?;
@@ -3082,6 +3097,8 @@ conn.operation_timeout = 2
                 crate::connection::tests::connected_pair_with_limit(py, 1 << 20);
             let globals = pyo3::types::PyDict::new(py);
             globals.set_item("conn", owner.bind(py))?;
+            let skip_arrow = crate::providers::skip_missing_pyarrow(py)?;
+            globals.set_item("skip_arrow", skip_arrow)?;
             // One TIME(6) field and one value for each provider, mode and option.
             let packets: &[&[u8]] = &[
                 b"\x01",
@@ -3090,7 +3107,7 @@ conn.operation_timeout = 2
                 b"\x0f12:34:56.123456",
                 b"\xfe\0\0\x02\0",
             ];
-            for _ in 0..12 {
+            for _ in 0..if skip_arrow { 4 } else { 12 } {
                 for (index, payload) in packets.iter().enumerate() {
                     peer.write_all(&[payload.len() as u8, 0, 0, index as u8 + 1])
                         .unwrap();
@@ -3100,21 +3117,27 @@ conn.operation_timeout = 2
             py.run(
                 cr#"
 from datetime import time, timedelta
-import pandas as pd, polars as pl, pyarrow as pa
+import polars as pl
+if skip_arrow:
+    selectors = (pl.DataFrame,)
+else:
+    import pandas as pd, pyarrow as pa
+    selectors = (pa.Table, pd.DataFrame, pl.DataFrame)
 
 for streaming in (False, True):
     for duration in (False, True):
         expected = timedelta(microseconds=45_296_123_456) if duration else time(12, 34, 56, 123456)
-        arrow_type = pa.duration("us") if duration else pa.time64("us")
-        for selector in (pa.Table, pd.DataFrame, pl.DataFrame):
+        if not skip_arrow:
+            arrow_type = pa.duration("us") if duration else pa.time64("us")
+        for selector in selectors:
             with conn.cursor(selector, streaming=streaming) as cur:
                 cur.use_timedelta = duration
                 cur.execute("SELECT CAST('12:34:56.123456' AS TIME(6))")
                 batch = next(cur)
-                if selector is pa.Table:
+                if not skip_arrow and selector is pa.Table:
                     assert batch.schema.types[0] == arrow_type
                     assert batch.column(0)[0].as_py() == expected
-                elif selector is pd.DataFrame:
+                elif not skip_arrow and selector is pd.DataFrame:
                     assert batch.dtypes.iloc[0].pyarrow_dtype == arrow_type
                     assert batch.iloc[0, 0] == expected
                 else:
@@ -3123,9 +3146,10 @@ for streaming in (False, True):
                     assert batch.to_series().cast(pl.Int64).item() == (
                         45_296_123_456 if duration else 45_296_123_456_000
                     )
-                    assert batch.to_arrow().schema.types[0] == (
-                        pa.duration("us") if duration else pa.time64("ns")
-                    )
+                    if not skip_arrow:
+                        assert batch.to_arrow().schema.types[0] == (
+                            pa.duration("us") if duration else pa.time64("ns")
+                        )
 "#,
                 Some(&globals),
                 None,

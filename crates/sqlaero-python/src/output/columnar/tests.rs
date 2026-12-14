@@ -184,6 +184,9 @@ fn check_frame(py: Python<'_>, object: &Bound<'_, PyAny>, script: &std::ffi::CSt
 fn a_arrow_all_types_no_pandas_and_multiple_batches() -> PyResult<()> {
     Python::initialize();
     Python::attach(|py| {
+        if crate::providers::skip_missing_pyarrow(py)? {
+            return Ok(());
+        }
         let modules = py.import("sys")?.getattr("modules")?;
         assert!(!modules.contains("pandas")?);
         let api = providers::load_pyarrow_output(py)?;
@@ -330,6 +333,9 @@ if len(t):
 fn c_pandas_arrow_backed_and_range_index() -> PyResult<()> {
     Python::initialize();
     Python::attach(|py| {
+        if crate::providers::skip_missing_pyarrow(py)? {
+            return Ok(());
+        }
         let api = providers::load_pandas_output(py)?;
         let batch = all(true, false);
         let plan = plan(py, &batch, Provider::Pandas, options())?;
@@ -366,6 +372,9 @@ if len(t):
 fn traceback_retains_real_arrow_buffers_until_gc() -> PyResult<()> {
     Python::initialize();
     Python::attach(|py| {
+        if crate::providers::skip_missing_pyarrow(py)? {
+            return Ok(());
+        }
         let batch = one(spec(3), b"42", 128);
         let plan = plan(py, &batch, Provider::Pandas, options())?;
         let globals = PyDict::new(py);
@@ -448,6 +457,9 @@ fn stream_single_use_partial_read_and_committed_cross_thread_drop() -> PyResult<
         assert!(pool.used() > 0);
         drop(capsule);
         assert_eq!(pool.used(), 0);
+        if providers::skip_missing_pyarrow(py)? {
+            return Ok(());
+        }
         let api = providers::load_pyarrow_output(py)?;
         let reader = api
             .from_stream
@@ -617,6 +629,9 @@ fn strict_cell_failures_preserve_location_and_quota() -> PyResult<()> {
 fn mixed_wire_ranges_and_empty_set() -> PyResult<()> {
     Python::initialize();
     Python::attach(|py| {
+        if crate::providers::skip_missing_pyarrow(py)? {
+            return Ok(());
+        }
         let cols = [spec(9), spec(4), spec(10), spec(248)];
         let first = fixture(
             &cols,
@@ -731,6 +746,23 @@ fn raw_modes_flags_transcoding_and_nested_geometry_errors() -> PyResult<()> {
             Some(b"\xff"),
         ]);
         let batch = fixture(&cols, &[row], RowEncoding::Text);
+        let mut geo = vec![0; 4];
+        for _ in 0..65 {
+            geo.extend_from_slice(&[1, 7, 0, 0, 0, 1, 0, 0, 0]);
+        }
+        geo.extend_from_slice(&[1, 7, 0, 0, 0, 0, 0, 0, 0]);
+        let mut row = vec![252];
+        row.extend_from_slice(&(geo.len() as u16).to_le_bytes());
+        row.extend_from_slice(&geo);
+        let nested = fixture(&[spec(255)], &[row], RowEncoding::Text);
+        let p = plan(py, &nested, Provider::Arrow, options())?;
+        let e = builder::build(py, &p, &[slice(&nested, 0..1)], &scope(), None)
+            .err()
+            .unwrap();
+        assert_eq!(code(py, &e), Code::ContainerNesting as u32);
+        if providers::skip_missing_pyarrow(py)? {
+            return Ok(());
+        }
         let api = providers::load_pyarrow_output(py)?;
         for decode_set in [false, true] {
             let p = plan(
@@ -765,20 +797,6 @@ assert [c[0].as_py() for c in t.columns[4:]] == ['red','café',bytes([255])]
                 check_frame(py, &t, c"assert t[3][0].as_py()=='x,y'")?;
             }
         }
-        let mut geo = vec![0; 4];
-        for _ in 0..65 {
-            geo.extend_from_slice(&[1, 7, 0, 0, 0, 1, 0, 0, 0]);
-        }
-        geo.extend_from_slice(&[1, 7, 0, 0, 0, 0, 0, 0, 0]);
-        let mut row = vec![252];
-        row.extend_from_slice(&(geo.len() as u16).to_le_bytes());
-        row.extend_from_slice(&geo);
-        let nested = fixture(&[spec(255)], &[row], RowEncoding::Text);
-        let p = plan(py, &nested, Provider::Arrow, options())?;
-        let e = builder::build(py, &p, &[slice(&nested, 0..1)], &scope(), None)
-            .err()
-            .unwrap();
-        assert_eq!(code(py, &e), Code::ContainerNesting as u32);
         Ok(())
     })
 }
@@ -827,8 +845,14 @@ fn r1_strict_oom() -> PyResult<()> {
         let capi = py.import("_testcapi")?;
         let hook = capi.getattr("set_nomemory")?;
         let off = capi.getattr("remove_mem_hooks")?;
-        let api = providers::load_pyarrow_output(py)?;
-        let pandas = providers::load_pandas_output(py)?;
+        let arrow = if providers::skip_missing_pyarrow(py)? {
+            None
+        } else {
+            Some((
+                providers::load_pyarrow_output(py)?,
+                providers::load_pandas_output(py)?,
+            ))
+        };
         let polars = providers::load_polars_output(py)?;
         let pool = Pool::new(LIMIT);
         let s = Scope::new(pool.clone(), LIMIT).unwrap();
@@ -886,26 +910,31 @@ fn r1_strict_oom() -> PyResult<()> {
         hook.call1((0, 1))?;
         check_oom(&off, || export.__arrow_c_stream__(py, None))?;
         balanced();
-        let reader = api
-            .from_stream
-            .bind(py)
-            .call1((Bound::new(py, stream()?)?,))?;
-        let retained = s.used();
-        assert_eq!(retained, base + 6 * size_of::<i32>());
-        hook.call1((0, 1))?;
-        check_oom(&off, || bridge::read_all(&reader))?;
-        assert_eq!(pool.used(), retained);
-        let table = bridge::read_all(&reader)?;
-        check_frame(py, &table, c"assert t[0].to_pylist()==[123]*6")?;
-        drop(table);
-        drop(reader);
-        balanced();
+        if let Some((api, _)) = &arrow {
+            let reader = api
+                .from_stream
+                .bind(py)
+                .call1((Bound::new(py, stream()?)?,))?;
+            let retained = s.used();
+            assert_eq!(retained, base + 6 * size_of::<i32>());
+            hook.call1((0, 1))?;
+            check_oom(&off, || bridge::read_all(&reader))?;
+            assert_eq!(pool.used(), retained);
+            let table = bridge::read_all(&reader)?;
+            check_frame(py, &table, c"assert t[0].to_pylist()==[123]*6")?;
+            drop(table);
+            drop(reader);
+            balanced();
+        }
 
         for provider in [Provider::Arrow, Provider::Pandas, Provider::Polars] {
             let p = plan(py, &batch, provider, options())?;
+            if provider != Provider::Polars && arrow.is_none() {
+                continue;
+            }
             let target = || match provider {
-                Provider::Arrow => ColumnarTarget::Arrow(&api),
-                Provider::Pandas => ColumnarTarget::Pandas(&pandas),
+                Provider::Arrow => ColumnarTarget::Arrow(&arrow.as_ref().unwrap().0),
+                Provider::Pandas => ColumnarTarget::Pandas(&arrow.as_ref().unwrap().1),
                 Provider::Polars => ColumnarTarget::Polars(&polars),
             };
             let retry = || -> PyResult<()> {

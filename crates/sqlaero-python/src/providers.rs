@@ -463,8 +463,21 @@ impl Drop for AllocationProbe<'_> {
 }
 
 #[cfg(test)]
+pub(crate) use tests::skip_missing_pyarrow;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only Windows ARM64 lacks a fixed PyArrow wheel (NO_FIXED_PROVIDER_WHEEL_WINDOWS_ARM64
+    /// in tools/release_artifacts.py). All other targets must fail on a missing package.
+    pub(crate) fn skip_missing_pyarrow(py: Python<'_>) -> PyResult<bool> {
+        if !cfg!(all(target_os = "windows", target_arch = "aarch64")) {
+            return Ok(false);
+        }
+        let util = py.import("importlib.util")?;
+        Ok(util.call_method1("find_spec", ("pyarrow",))?.is_none())
+    }
 
     #[pyclass]
     struct Owner {
@@ -684,7 +697,7 @@ mod tests {
                 assert!(failures > 0 && completed > 0, "{label}");
                 Ok(())
             };
-            let table = py.import("pyarrow")?.getattr("Table")?;
+            let skip_arrow = skip_missing_pyarrow(py)?;
             type Loader = fn(Python<'_>) -> PyResult<()>;
             let loaders: [(&str, &str, &str, Loader); 4] = [
                 ("pyarrow", "RecordBatchReader", ">=15.0.0", |py| {
@@ -701,6 +714,9 @@ mod tests {
                 }),
             ];
             for (name, api, marker, load) in loaders {
+                if skip_arrow && matches!(name, "pyarrow" | "pandas") {
+                    continue;
+                }
                 load(py)?;
                 scan(name, &|| load(py), None)?;
                 {
@@ -722,6 +738,10 @@ mod tests {
                 }
                 load(py)?;
             }
+            if skip_arrow {
+                return Ok(());
+            }
+            let table = py.import("pyarrow")?.getattr("Table")?;
             let mut failures = 0;
             for offset in 0..64 {
                 let (result, ignored) =

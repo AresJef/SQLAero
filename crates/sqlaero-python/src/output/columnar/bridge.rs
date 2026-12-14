@@ -385,10 +385,13 @@ fn r1_cold_export_oom() -> PyResult<()> {
             text::{Receiver, Response},
         },
     };
+    Python::initialize();
+    if Python::attach(crate::providers::skip_missing_pyarrow)? {
+        return Ok(());
+    }
     if !crate::in_fresh_process("output::columnar::bridge::r1_cold_export_oom", "bridge") {
         return Ok(());
     }
-    Python::initialize();
     Python::attach(|py| {
         let api = crate::providers::load_pyarrow_output(py)?;
         let mut receiver = Receiver::isolated(

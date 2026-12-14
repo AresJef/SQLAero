@@ -84,6 +84,35 @@ jobs:
           cargo clippy --workspace --all-targets --locked -- -D warnings
           python tools/error_catalog.py --check
           pyright
+      - name: Build the native probe wheel
+        if: ${{ !inputs.published }}
+        run: |
+          maturin build --release --locked --interpreter python --out probe-wheels
+      - name: Download the exact published project version
+        if: inputs.published
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          gh release download "v$version" --repo "$GITHUB_REPOSITORY" --pattern release-manifest.json
+          python tools/release_artifacts.py download --version "$version" --manifest release-manifest.json --destination probe-wheels --output probe-evidence/pypi-download.json
+      - name: Install the actual probe wheel
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import subprocess
+          import sys
+          wheels: list[Path] = list(Path('probe-wheels').glob('*.whl'))
+          assert len(wheels) == 1, wheels
+          subprocess.run([sys.executable, '-m', 'pip', 'install', '--no-deps', str(wheels[0])], check=True)
+          PY
+      - name: Verify probe wheel identity and install providers
+        run: |
+          set -euo pipefail
+          mkdir -p probe-evidence
+          python tools/release_artifacts.py identity --kind "${{ inputs.published && 'pypi' || 'original' }}" --wheel probe-wheels/*.whl --output probe-evidence/installed-identity.json
+          python tools/release_artifacts.py providers --identity probe-evidence/installed-identity.json --output probe-evidence/providers.json
       - name: Run sqlaero-python Rust unit tests
         run: |
           python - <<'PY'
@@ -130,35 +159,9 @@ jobs:
               env["PATH"] = str(base) + os.pathsep + env["PATH"]
           subprocess.run([executable, "--test-threads=1"], check=True, env=env)
           PY
-      - name: Build the native probe wheel
-        if: ${{ !inputs.published }}
-        run: |
-          maturin build --release --locked --interpreter python --out probe-wheels
-      - name: Download the exact published project version
-        if: inputs.published
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          version=$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
-          gh release download "v$version" --repo "$GITHUB_REPOSITORY" --pattern release-manifest.json
-          python tools/release_artifacts.py download --version "$version" --manifest release-manifest.json --destination probe-wheels --output probe-evidence/pypi-download.json
-      - name: Install the actual probe wheel
-        run: |
-          python - <<'PY'
-          from pathlib import Path
-          import subprocess
-          import sys
-          wheels: list[Path] = list(Path('probe-wheels').glob('*.whl'))
-          assert len(wheels) == 1, wheels
-          subprocess.run([sys.executable, '-m', 'pip', 'install', '--no-deps', str(wheels[0])], check=True)
-          PY
       - name: Verify the installed wheel and real MySQL behavior
         run: |
           set -euo pipefail
-          mkdir -p probe-evidence
-          python tools/release_artifacts.py identity --kind "${{ inputs.published && 'pypi' || 'original' }}" --wheel probe-wheels/*.whl --output probe-evidence/installed-identity.json
-          python tools/release_artifacts.py providers --identity probe-evidence/installed-identity.json --output probe-evidence/providers.json
           python tools/mysql_fixture.py prepare > probe-evidence/mysql-instances.json
           cargo test -p sqlaero-core --lib explicit_roots_keep_platform_ssl_name_usage_and_time_policy --locked -- --ignored --test-threads=1
           cargo test -p sqlaero-core --test establish --locked -- --ignored --test-threads=1

@@ -2276,6 +2276,9 @@ mod columnar_tests {
             crate::_sqlaero(&module)?;
             let mut failures = Vec::new();
             for cls in ["SSArrowCursor", "SSPandasCursor", "SSPolarsCursor"] {
+                if cls != "SSPolarsCursor" && crate::providers::skip_missing_pyarrow(py)? {
+                    continue;
+                }
                 for (binary, width, pause) in [
                     (false, 16379, false),
                     (true, 16375, false),
@@ -2469,6 +2472,9 @@ mod columnar_tests {
                 (6 << 20, vec![1536 << 10; 5]),
             ] {
                 for cls in ["SSArrowCursor", "SSPandasCursor", "SSPolarsCursor"] {
+                    if cls != "SSPolarsCursor" && crate::providers::skip_missing_pyarrow(py)? {
+                        continue;
+                    }
                     for binary in [false, true] {
                         let (owner, peer) =
                             connected_pair_with_limits(py, limit, 512 << 20, DEFAULT_PACKET);
@@ -2638,6 +2644,9 @@ mod columnar_tests {
                 256 << 20,
             ] {
                 for cls in ["SSArrowCursor", "SSPandasCursor", "SSPolarsCursor"] {
+                    if cls != "SSPolarsCursor" && crate::providers::skip_missing_pyarrow(py)? {
+                        continue;
+                    }
                     for method in ["fetchmany", "fetchall", "__next__"] {
                         let (owner, mut peer) =
                             connected_pair_with_limits(py, limit, 512 << 20, DEFAULT_PACKET);
@@ -2738,10 +2747,13 @@ mod columnar_tests {
 
     #[test]
     fn r1_first_fetch_oom() -> PyResult<()> {
+        Python::initialize();
+        if Python::attach(crate::providers::skip_missing_pyarrow)? {
+            return Ok(());
+        }
         if !crate::in_fresh_process("reader::columnar_tests::r1_first_fetch_oom", "fetch") {
             return Ok(());
         }
-        Python::initialize();
         Python::attach(|py| {
             let module = PyModule::new(py, "native")?;
             crate::_sqlaero(&module)?;
@@ -2993,6 +3005,9 @@ mod columnar_tests {
     fn r1_ss_traceback_pressure_is_recoverable() -> PyResult<()> {
         Python::initialize();
         Python::attach(|py| {
+            if crate::providers::skip_missing_pyarrow(py)? {
+                return Ok(());
+            }
             for packet in [1024, DEFAULT_PACKET] {
                 for (metadata, limit) in [(false, 12000), (true, 12512)] {
                     let (owner, mut peer) = crate::connection::tests::connected_pair_with_limits(
@@ -3160,6 +3175,9 @@ else:
     fn reader_handover_survives_python_traceback() -> PyResult<()> {
         Python::initialize();
         Python::attach(|py| {
+            if crate::providers::skip_missing_pyarrow(py)? {
+                return Ok(());
+            }
             let (owner, mut peer) = connected_pair_with_limit(py, 1 << 20);
             let globals = PyDict::new(py);
             globals.set_item("conn", owner.bind(py))?;
@@ -3283,6 +3301,9 @@ else: raise AssertionError()
     fn ss_zero_fetch_needs_only_header_and_bad_headers_retire_unread_wire() -> PyResult<()> {
         Python::initialize();
         Python::attach(|py| {
+            if crate::providers::skip_missing_pyarrow(py)? {
+                return Ok(());
+            }
             for invalid in [false, true] {
                 let (owner, mut peer) = connected_pair_with_limit(py, 1 << 20);
                 let c = owner
@@ -3381,6 +3402,9 @@ else: raise AssertionError()
     fn segmented_tail(receive: bool) -> PyResult<()> {
         Python::initialize();
         Python::attach(|py| {
+            if crate::providers::skip_missing_pyarrow(py)? {
+                return Ok(());
+            }
             py.import("pyarrow")?;
             let (owner, mut peer) = crate::connection::tests::connected_pair_with_limits(
                 py,
@@ -3505,6 +3529,9 @@ else: raise AssertionError()
     ) -> PyResult<()> {
         Python::initialize();
         Python::attach(|py| {
+            if crate::providers::skip_missing_pyarrow(py)? {
+                return Ok(());
+            }
             let (owner, mut peer) = crate::connection::tests::connected_pair_with_limits(
                 py,
                 limit,
@@ -3605,6 +3632,9 @@ else: raise AssertionError()
     fn check_single_row_limit(limit: usize, streaming: bool, metadata: bool) -> PyResult<()> {
         Python::initialize();
         Python::attach(|py| {
+            if crate::providers::skip_missing_pyarrow(py)? {
+                return Ok(());
+            }
             let (owner, mut peer) = connected_pair_with_limit(py, limit);
             let class = if streaming {
                 py.get_type::<SSArrowCursor>()
@@ -3645,12 +3675,19 @@ else: raise AssertionError()
             let module = PyModule::new(py, "test_native")?;
             crate::_sqlaero(&module)?;
             globals.set_item("m", module)?;
+            globals.set_item("skip_arrow", crate::providers::skip_missing_pyarrow(py)?)?;
             py.run(cr#"
-import pandas as pd, polars as pl, pyarrow as pa
+import pandas as pd, polars as pl
+selectors = [('',tuple),('Dict',dict),('Pandas',pd.DataFrame),('Polars',pl.DataFrame)]
+invalid = [pd.DataFrame(),pl.DataFrame(),type('Child',(pd.DataFrame,),{}),type('DataFrame',(),{})]
+if not skip_arrow:
+    import pyarrow as pa
+    selectors.append(('Arrow',pa.Table))
+    invalid.append(pa.table({}))
 assert m.Geometry and not hasattr(m, '_ArrowStreamExport')
 assert not conn.decode_geometry and not conn.decode_vector
 conn.decode_geometry = conn.decode_vector = True
-for prefix, selector in [('',tuple),('Dict',dict),('Arrow',pa.Table),('Pandas',pd.DataFrame),('Polars',pl.DataFrame)]:
+for prefix, selector in selectors:
     classes = [getattr(m, ss+prefix+'Cursor') for ss in ('','SS')]
     for choice in [selector,*classes]:
         for ss in [None,False,True]:
@@ -3678,7 +3715,7 @@ for prefix, selector in [('',tuple),('Dict',dict),('Arrow',pa.Table),('Pandas',p
                     try: setattr(c,key,False)
                     except m.InterfaceError: pass
                     else: raise AssertionError(key)
-for bad in (pd.DataFrame(),pl.DataFrame(),pa.table({}),type('Child',(pd.DataFrame,),{}),type('DataFrame',(),{})):
+for bad in invalid:
     for fn in (conn.cursor,conn.transaction):
         try: fn(bad)
         except TypeError: pass
@@ -3697,9 +3734,13 @@ for key in ['decode_geometry','decode_vector']:
         Python::initialize();
         Python::attach(|py| {
             let (owner, mut peer) = connected_pair_with_limit(py, 1 << 20);
-            let c = owner
-                .bind(py)
-                .call_method1("cursor", (py.get_type::<ArrowCursor>(),))?;
+            let use_polars = crate::providers::skip_missing_pyarrow(py)?;
+            let class = if use_polars {
+                py.get_type::<PolarsCursor>()
+            } else {
+                py.get_type::<ArrowCursor>()
+            };
+            let c = owner.bind(py).call_method1("cursor", (class,))?;
             packets(&mut peer, &[(b'x', 3)]);
             c.call_method1("execute", ("SELECT 1",))?;
             c.call_method0("fetchone")?;
@@ -3712,13 +3753,15 @@ for key in ['decode_geometry','decode_vector']:
             let globals = PyDict::new(py);
             globals.set_item("conn", owner.bind(py))?;
             globals.set_item("c", &c)?;
+            globals.set_item("package", if use_polars { "polars" } else { "pyarrow" })?;
             py.run(cr#"
 import sys
+extra = 'arrow' if package == 'pyarrow' else 'polars'
 for reject_json in (True,False):
     c.decode_json = conn.decode_json = reject_json
     tx=conn.transaction(type(c))
-    old=sys.modules['pyarrow']
-    sys.modules['pyarrow']=None
+    old=sys.modules[package]
+    sys.modules[package]=None
     try:
         for action in [tx.__enter__,tx.__enter__,lambda: c.execute('select 2'),lambda: c.callproc('p')]:
             try: action()
@@ -3726,9 +3769,9 @@ for reject_json in (True,False):
                 if reject_json:
                     assert type(e).__name__=='NotSupportedError' and 'Use decode_json=False or a row cursor.' in str(e),repr(e)
                 else:
-                    assert isinstance(e,ModuleNotFoundError) and e.name=='pyarrow' and 'sqlaero[arrow]' in str(e),repr(e)
+                    assert isinstance(e,ModuleNotFoundError) and e.name==package and f'sqlaero[{extra}]' in str(e),repr(e)
             else: raise AssertionError()
-    finally: sys.modules['pyarrow']=old
+    finally: sys.modules[package]=old
 import types, numpy
 conn.decode_vector=True
 row=conn.cursor(dict,prepared=True)
@@ -3765,21 +3808,28 @@ for replacement in (None, types.ModuleType('numpy'), no_buffer):
         Python::initialize();
         Python::attach(|py| {
             crate::_sqlaero(&PyModule::new(py, "navigation_native")?)?;
+            let skip_arrow = crate::providers::skip_missing_pyarrow(py)?;
             for class in [
                 py.get_type::<ArrowCursor>(),
                 py.get_type::<PandasCursor>(),
                 py.get_type::<PolarsCursor>(),
             ] {
+                if skip_arrow && !class.is(py.get_type::<PolarsCursor>()) {
+                    continue;
+                }
                 for ss in [false, true] {
                     let (owner, mut peer) = connected_pair_with_limit(py, 1 << 20);
                     let globals = PyDict::new(py);
                     globals.set_item("conn", owner.bind(py))?;
                     globals.set_item("cls", &class)?;
                     globals.set_item("ss", ss)?;
+                    globals.set_item("skip_arrow", skip_arrow)?;
                     packets(&mut peer, &[(b'x', 7), (b'y', 0)]);
                     py.run(
                         cr#"
-import pandas as pd, pyarrow as pa
+import pandas as pd
+if not skip_arrow:
+    import pyarrow as pa
 c=conn.cursor(cls,streaming=ss)
 try: c.fetchall()
 except Exception as e: assert type(e).__name__=='InterfaceError', repr(e)
@@ -3787,7 +3837,7 @@ else: raise AssertionError()
 c.execute('SELECT 1')
 def check(t,n,name='x'):
     assert t.shape==(n,1),t
-    assert list(t.column_names if isinstance(t,pa.Table) else t.columns)==[name],t
+    assert list(t.column_names if not skip_arrow and isinstance(t,pa.Table) else t.columns)==[name],t
     if isinstance(t,pd.DataFrame):
         assert isinstance(t.index,pd.RangeIndex)
         assert (t.index.start,t.index.stop,t.index.step)==(0,n,1)
