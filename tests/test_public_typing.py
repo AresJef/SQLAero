@@ -4,6 +4,7 @@
 # pyright: reportPrivateUsage=false
 
 import ast
+from importlib import metadata
 import inspect
 import json
 from collections.abc import Callable
@@ -18,6 +19,12 @@ import sqlaero
 from sqlaero import Connection, Cursor, error_codes, retry, sqlfunc, sqlintv, sqltype
 
 
+COLUMNAR_EXPORTS = (
+    "ArrowCursor", "SSArrowCursor", "PandasCursor", "SSPandasCursor",
+    "PolarsCursor", "SSPolarsCursor", "Geometry",
+)
+
+
 def test_public_stub_modules_export_the_same_native_identities() -> None:
     from sqlaero import _sqlaero
     from sqlaero import errors
@@ -28,10 +35,92 @@ def test_public_stub_modules_export_the_same_native_identities() -> None:
     assert (package / 'errors.pyi').is_file()
     assert errors.MySQLErrorCode is MySQLErrorCode is _sqlaero.MySQLErrorCode
     assert errors.SQLAeroErrorCode is SQLAeroErrorCode is _sqlaero.SQLAeroErrorCode
+    for name in COLUMNAR_EXPORTS:
+        assert sqlaero.__all__.count(name) == 1
+        assert getattr(sqlaero, name) is getattr(_sqlaero, name)
+    for name in ("_ArrowStreamExport", "RecordBatchReader", "__arrow_c_stream__"):
+        assert name not in sqlaero.__all__
+        assert not hasattr(sqlaero, name)
+        assert not hasattr(_sqlaero, name)
     assert sqlaero.Connection is _sqlaero.Connection
     assert sqlaero.CustomEscape is _sqlaero.CustomEscape
     assert len(sqlintv.__all__) == len(set(sqlintv.__all__)) == 20
     assert len({getattr(sqltype, name) for name in sqltype.__all__}) == 21
+
+
+def test_connect_stub_matches_native_signature() -> None:
+    stub = Path(sqlaero.__file__).with_name("_sqlaero.pyi")
+    (function,) = [
+        node for node in ast.parse(stub.read_text(encoding="utf-8")).body
+        if isinstance(node, ast.FunctionDef) and node.name == "connect"
+    ]
+    args = function.args
+    assert not (args.posonlyargs or args.args or args.vararg or args.kwarg)
+    parameters = [
+        inspect.Parameter(arg.arg, inspect.Parameter.KEYWORD_ONLY,
+                          default=inspect.Parameter.empty if default is None else ast.literal_eval(default))
+        for arg, default in zip(args.kwonlyargs, args.kw_defaults, strict=True)
+    ]
+    # Signature equality alone disregards the order of keyword-only parameters.
+    runtime = list(inspect.signature(sqlaero.connect).parameters.values())
+    assert parameters == runtime
+    assert [type(p.default) for p in parameters] == [type(p.default) for p in runtime]
+
+
+def test_public_imports_leave_optional_providers_unloaded() -> None:
+    subprocess.run([sys.executable, "-I", "-B", "-c", """
+import sys
+import sqlaero
+import sqlaero.typing
+assert not {"pyarrow", "pandas", "polars", "numpy"}.intersection(sys.modules)
+"""], check=True)
+
+
+@pytest.mark.parametrize(("provider", "selector", "cursor"), [
+    ("pyarrow", "Table", "ArrowCursor"),
+    ("pandas", "DataFrame", "PandasCursor"),
+    ("polars", "DataFrame", "PolarsCursor"),
+])
+def test_installed_columnar_selector(
+    tmp_path: Path, provider: str, selector: str, cursor: str,
+) -> None:
+    pytest.importorskip(provider)
+    if provider == "pyarrow":
+        # The Cython Table class is Unknown without its separate stub distribution.
+        try:
+            metadata.version("pyarrow-stubs")
+        except metadata.PackageNotFoundError:
+            pytest.skip("Install pyarrow-stubs to check the pyarrow.Table selector")
+    template = Path(__file__).with_name("typechecking") / "columnar_provider.py.txt"
+    consumer = template.read_text(encoding="utf-8").format(
+        provider=provider, selector=selector, cursor=cursor,
+    )
+    (tmp_path / "provider.py").write_text(consumer, encoding="utf-8")
+    other_selectors = [
+        name + "Selector" for name in COLUMNAR_EXPORTS
+        if name.endswith("Cursor") and not name.startswith("SS") and name != cursor
+    ]
+    negative = [
+        f"import {provider} as provider",
+        "from sqlaero.typing import " + ", ".join(other_selectors),
+        *(f"wrong_{name}: {name} = provider.{selector}" for name in other_selectors),
+    ]
+    (tmp_path / "negative.py").write_text("\n".join(negative), encoding="utf-8")
+    configuration = tmp_path / "pyrightconfig.json"
+    configuration.write_text(json.dumps({
+        "include": ["provider.py", "negative.py"], "typeCheckingMode": "strict", "pythonVersion": "3.12",
+        "extraPaths": [str(Path(sqlaero.__file__).parent.parent)],
+    }))
+    result = subprocess.run(
+        ["pyright", "--outputjson", "--pythonpath", sys.executable, "--project", str(configuration)],
+        text=True, capture_output=True, timeout=30, check=False,
+    )
+    report: dict[str, Any] = json.loads(result.stdout)
+    diagnostics = report["generalDiagnostics"]
+    assert result.returncode == 1 and len(diagnostics) == 2, result.stdout + result.stderr
+    assert all(Path(entry["file"]).name == "negative.py"
+               and entry["rule"] == "reportAssignmentType" for entry in diagnostics), result.stdout
+    assert {entry["range"]["start"]["line"] for entry in diagnostics} == {2, 3}, result.stdout
 
 
 def test_installed_sqlfunc_stub_matches_runtime_aliases() -> None:
@@ -100,18 +189,21 @@ class ApplicationError(SQLAeroError):
     pass
 '''
     imports = [
+        'from sqlaero import ' + ', '.join(COLUMNAR_EXPORTS),
         'from sqlaero import Connection, Cursor, DictCursor, SSCursor, SSDictCursor, Columns, ColumnInfo, SSL, Compression, TLSInfo, TLSCertificate',
         'from sqlaero.errors import ErrorInfo',
         'from sqlaero.retry import Retry, RetryRule, RetryAttempt',
     ]
-    constructors = ['Connection', 'Cursor', 'DictCursor', 'SSCursor', 'SSDictCursor',
+    constructors = [*COLUMNAR_EXPORTS, 'Connection', 'Cursor', 'DictCursor', 'SSCursor', 'SSDictCursor',
                     'Columns', 'ColumnInfo', 'TLSInfo', 'TLSCertificate', 'ErrorInfo', 'RetryAttempt']
     final_classes = ['SSL', 'Compression', *constructors, 'Retry', 'RetryRule']
     negative = imports + [f'{name}()' for name in constructors]
     negative += [f'class Invalid{name}({name}): pass' for name in final_classes]
     (tmp_path / 'positive.py').write_text(positive)
+    sample = Path(__file__).with_name('typechecking') / 'columnar_positive.py'
+    (tmp_path / 'columnar.py').write_text(sample.read_text(encoding='utf-8'))
     (tmp_path / 'negative.py').write_text('\n'.join(negative) + '\n')
-    settings = {'include': ['positive.py', 'negative.py'], 'typeCheckingMode': 'strict',
+    settings = {'include': ['positive.py', 'columnar.py', 'negative.py'], 'typeCheckingMode': 'strict',
                 'pythonVersion': f'{sys.version_info.major}.{sys.version_info.minor}',
                 'extraPaths': [str(Path(sqlaero.__file__).parent.parent)]}
     configuration = tmp_path / 'pyrightconfig.json'
@@ -235,7 +327,7 @@ def test_installed_json_value_returning_matches_the_runtime_targets(
 
 
 def test_decode_and_close_docs_explain_both_values_and_deadline_boundaries() -> None:
-    options = ('decode_json', 'decode_set', 'decode_bit', 'use_decimal',
+    options = ('decode_geometry', 'decode_vector', 'decode_json', 'decode_set', 'decode_bit', 'use_decimal',
                'use_timedelta', 'decode_text_strict', 'decode_date_strict')
     for cls in (Connection, Cursor):
         for name in options:

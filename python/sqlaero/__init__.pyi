@@ -18,6 +18,13 @@ from ._sqlaero import (
     CustomEscape as CustomEscape,
     ColumnInfo as ColumnInfo,
     Columns as Columns,
+    ArrowCursor as ArrowCursor,
+    SSArrowCursor as SSArrowCursor,
+    PandasCursor as PandasCursor,
+    SSPandasCursor as SSPandasCursor,
+    PolarsCursor as PolarsCursor,
+    SSPolarsCursor as SSPolarsCursor,
+    Geometry as Geometry,
 )
 
 __all__: list[str]

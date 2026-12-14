@@ -410,6 +410,7 @@ def _rows_from_packets(packets: list[bytes], *, name_collation_id: int = 255,
     """Load complete protocol packets into the same native buffered reader."""
     ...
 
+from . import typing as _typing
 from .typing import EscapeInput as EscapeInput, PathInput as PathInput, ErrorTypesInput, ErrorCodesInput
 from types import TracebackType
 
@@ -631,13 +632,20 @@ class Compression:
     def __str__(self) -> str: ...
     def __repr__(self) -> str: ...
 
-_RowT = TypeVar("_RowT", covariant=True)
+_SingleT = TypeVar("_SingleT", covariant=True)
+_BatchT = TypeVar("_BatchT", covariant=True)
 _ExecutionCountT = TypeVar("_ExecutionCountT", bound=int | None, covariant=True)
-_CursorT = TypeVar("_CursorT", bound="_CursorCore[Any, Any]", covariant=True)
+_CursorT = TypeVar("_CursorT", bound="_CursorCore[Any, Any, Any]", covariant=True)
 _TupleFactory: TypeAlias = type[Cursor] | type[SSCursor] | type[tuple[Any, ...]] | None
 _TupleBufferedFactory: TypeAlias = type[Cursor] | type[tuple[Any, ...]] | None
 _DictFactory: TypeAlias = type[DictCursor] | type[SSDictCursor] | type[dict[Any, Any]]
 _DictBufferedFactory: TypeAlias = type[DictCursor] | type[dict[Any, Any]]
+_ArrowBufferedFactory: TypeAlias = type[ArrowCursor] | _typing.ArrowCursorSelector
+_ArrowFactory: TypeAlias = _ArrowBufferedFactory | type[SSArrowCursor]
+_PandasBufferedFactory: TypeAlias = type[PandasCursor] | _typing.PandasCursorSelector
+_PandasFactory: TypeAlias = _PandasBufferedFactory | type[SSPandasCursor]
+_PolarsBufferedFactory: TypeAlias = type[PolarsCursor] | _typing.PolarsCursorSelector
+_PolarsFactory: TypeAlias = _PolarsBufferedFactory | type[SSPolarsCursor]
 
 @final
 class Connection:
@@ -646,11 +654,12 @@ class Connection:
     @overload
     def cursor(self, cursor: _TupleFactory = None, *, streaming: Literal[True],
                    prepared: bool = False) -> SSCursor:
-        """Choose row family and reading mode; exact bool/None streaming only.
+        """Choose result format and reading mode; exact bool/None streaming only.
 
         None preserves a class choice; explicit True/False selects SS/buffered
-        within that tuple/dict family. Only the four native classes and exact
-        tuple/dict markers are accepted at runtime. prepared is exact bool and
+        within that format. Use native cursor classes or exact tuple, dict,
+        pyarrow.Table, pandas.DataFrame or polars.DataFrame classes.
+        prepared is an exact bool and
         fixes this Cursor protocol at creation. Creating a Cursor sends no SQL.
         """
         ...
@@ -689,6 +698,66 @@ class Connection:
     @overload
     def cursor(self, cursor: _DictFactory, *, streaming: bool | None = None,
                    prepared: bool = False) -> DictCursor | SSDictCursor:
+        ...
+    @overload
+    def cursor(self, cursor: _ArrowFactory, *, streaming: Literal[True],
+                   prepared: bool = False) -> SSArrowCursor:
+        ...
+    @overload
+    def cursor(self, cursor: _ArrowFactory, *, streaming: Literal[False],
+                   prepared: bool = False) -> ArrowCursor:
+        ...
+    @overload
+    def cursor(self, cursor: _ArrowBufferedFactory, *, streaming: None = None,
+                   prepared: bool = False) -> ArrowCursor:
+        ...
+    @overload
+    def cursor(self, cursor: type[SSArrowCursor], *, streaming: None = None,
+                   prepared: bool = False) -> SSArrowCursor:
+        ...
+    @overload
+    def cursor(self, cursor: _ArrowFactory, *, streaming: bool | None = None,
+                   prepared: bool = False) -> ArrowCursor | SSArrowCursor:
+        ...
+    @overload
+    def cursor(self, cursor: _PandasFactory, *, streaming: Literal[True],
+                   prepared: bool = False) -> SSPandasCursor:
+        ...
+    @overload
+    def cursor(self, cursor: _PandasFactory, *, streaming: Literal[False],
+                   prepared: bool = False) -> PandasCursor:
+        ...
+    @overload
+    def cursor(self, cursor: _PandasBufferedFactory, *, streaming: None = None,
+                   prepared: bool = False) -> PandasCursor:
+        ...
+    @overload
+    def cursor(self, cursor: type[SSPandasCursor], *, streaming: None = None,
+                   prepared: bool = False) -> SSPandasCursor:
+        ...
+    @overload
+    def cursor(self, cursor: _PandasFactory, *, streaming: bool | None = None,
+                   prepared: bool = False) -> PandasCursor | SSPandasCursor:
+        ...
+    @overload
+    def cursor(self, cursor: _PolarsFactory, *, streaming: Literal[True],
+                   prepared: bool = False) -> SSPolarsCursor:
+        ...
+    @overload
+    def cursor(self, cursor: _PolarsFactory, *, streaming: Literal[False],
+                   prepared: bool = False) -> PolarsCursor:
+        ...
+    @overload
+    def cursor(self, cursor: _PolarsBufferedFactory, *, streaming: None = None,
+                   prepared: bool = False) -> PolarsCursor:
+        ...
+    @overload
+    def cursor(self, cursor: type[SSPolarsCursor], *, streaming: None = None,
+                   prepared: bool = False) -> SSPolarsCursor:
+        ...
+    @overload
+    def cursor(self, cursor: _PolarsFactory, *, streaming: bool | None = None,
+                   prepared: bool = False) -> PolarsCursor | SSPolarsCursor:
         ...
     @overload
     def transaction(self, cursor: _TupleFactory = None, *, streaming: Literal[True],
@@ -735,6 +804,66 @@ class Connection:
     @overload
     def transaction(self, cursor: _DictFactory, *, streaming: bool | None = None,
                    prepared: bool = False) -> _Transaction[DictCursor | SSDictCursor]:
+        ...
+    @overload
+    def transaction(self, cursor: _ArrowFactory, *, streaming: Literal[True],
+                   prepared: bool = False) -> _Transaction[SSArrowCursor]:
+        ...
+    @overload
+    def transaction(self, cursor: _ArrowFactory, *, streaming: Literal[False],
+                   prepared: bool = False) -> _Transaction[ArrowCursor]:
+        ...
+    @overload
+    def transaction(self, cursor: _ArrowBufferedFactory, *, streaming: None = None,
+                   prepared: bool = False) -> _Transaction[ArrowCursor]:
+        ...
+    @overload
+    def transaction(self, cursor: type[SSArrowCursor], *, streaming: None = None,
+                   prepared: bool = False) -> _Transaction[SSArrowCursor]:
+        ...
+    @overload
+    def transaction(self, cursor: _ArrowFactory, *, streaming: bool | None = None,
+                   prepared: bool = False) -> _Transaction[ArrowCursor | SSArrowCursor]:
+        ...
+    @overload
+    def transaction(self, cursor: _PandasFactory, *, streaming: Literal[True],
+                   prepared: bool = False) -> _Transaction[SSPandasCursor]:
+        ...
+    @overload
+    def transaction(self, cursor: _PandasFactory, *, streaming: Literal[False],
+                   prepared: bool = False) -> _Transaction[PandasCursor]:
+        ...
+    @overload
+    def transaction(self, cursor: _PandasBufferedFactory, *, streaming: None = None,
+                   prepared: bool = False) -> _Transaction[PandasCursor]:
+        ...
+    @overload
+    def transaction(self, cursor: type[SSPandasCursor], *, streaming: None = None,
+                   prepared: bool = False) -> _Transaction[SSPandasCursor]:
+        ...
+    @overload
+    def transaction(self, cursor: _PandasFactory, *, streaming: bool | None = None,
+                   prepared: bool = False) -> _Transaction[PandasCursor | SSPandasCursor]:
+        ...
+    @overload
+    def transaction(self, cursor: _PolarsFactory, *, streaming: Literal[True],
+                   prepared: bool = False) -> _Transaction[SSPolarsCursor]:
+        ...
+    @overload
+    def transaction(self, cursor: _PolarsFactory, *, streaming: Literal[False],
+                   prepared: bool = False) -> _Transaction[PolarsCursor]:
+        ...
+    @overload
+    def transaction(self, cursor: _PolarsBufferedFactory, *, streaming: None = None,
+                   prepared: bool = False) -> _Transaction[PolarsCursor]:
+        ...
+    @overload
+    def transaction(self, cursor: type[SSPolarsCursor], *, streaming: None = None,
+                   prepared: bool = False) -> _Transaction[SSPolarsCursor]:
+        ...
+    @overload
+    def transaction(self, cursor: _PolarsFactory, *, streaming: bool | None = None,
+                   prepared: bool = False) -> _Transaction[PolarsCursor | SSPolarsCursor]:
         ...
     def close(self) -> None:
         """Permanently retire this connection. An unread SS response is abandoned
@@ -1007,6 +1136,34 @@ class Connection:
     @decode_json.setter
     def decode_json(self, value: bool) -> None: ...
     @property
+    def decode_geometry(self) -> bool:
+        """Default False returns GEOMETRY as bytes in rows and binary in columns. True returns a
+        read-only Geometry in rows and Arrow struct<srid: uint32, wkb: binary> in
+        columns.
+
+        This local default is copied only to new Cursors; existing Cursors and results do not
+        change. Exact bool assignment only; other types raise TypeError. Reads and
+        assignments send no SQL. Saved values remain readable after close, but
+        assignment after close raises InterfaceError.
+        """
+        ...
+    @decode_geometry.setter
+    def decode_geometry(self, value: bool) -> None: ...
+    @property
+    def decode_vector(self) -> bool:
+        """Default False returns VECTOR as bytes in rows and binary in columns. True returns a
+        read-only 1D numpy.ndarray[float32] in rows and checks NumPy before sending SQL.
+        Columnar output uses Arrow list<float32> without requiring NumPy.
+
+        This local default is copied only to new Cursors; existing Cursors and results do not
+        change. Exact bool assignment only; other types raise TypeError. Reads and
+        assignments send no SQL. Saved values remain readable after close, but
+        assignment after close raises InterfaceError.
+        """
+        ...
+    @decode_vector.setter
+    def decode_vector(self, value: bool) -> None: ...
+    @property
     def decode_set(self) -> bool:
         """Default False. False returns SET text as str. True returns an ordered
         tuple[str, ...]; the empty SET is (), and an empty member is preserved.
@@ -1100,8 +1257,8 @@ class Connection:
     @decode_date_strict.setter
     def decode_date_strict(self, value: bool) -> None: ...
 
-class _CursorCore(Generic[_RowT, _ExecutionCountT]):
-    """Private static common surface for four independent native Cursor classes."""
+class _CursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
+    """Private static common surface for all native Cursor classes."""
     def __new__(cls, _factory_only: Never, /) -> Self: ...
     def execute(self, sql: str, args: EscapeInput = ..., *, many: bool = False,
                 itemize: bool = True, local_file: PathInput | None = None) -> _ExecutionCountT:
@@ -1312,30 +1469,29 @@ class _CursorCore(Generic[_RowT, _ExecutionCountT]):
         before committing a new position; it cannot return a false success.
         """
         ...
-    def fetchone(self) -> _RowT | None:
-        """Return one independently owned row, or None at current-set exhaustion."""
-        ...
-    def fetchmany(self, size: int | None = None) -> tuple[_RowT, ...]:
-        """Return up to size rows; None uses arraysize, zero returns ().
-
-        A supplied size is an exact built-in nonnegative int; bool, subclasses
-        and index-only objects raise TypeError. Failed output does not publish
-        a partial batch or advance the successful-delivery position.
-
-        For SS, a resource error explicitly states whether the native response
-        is retained. Only that safe state permits an explicit smaller fetch or
-        releasing other result owners before continuing the same response.
-        No SQL is replayed and the original operation allowance is not reset.
-        A packet/minimum row which cannot fit, or an unsafe receive failure,
-        instead retires the incomplete Connection.
+    def fetchone(self) -> _SingleT | None:
+        """Return the next row in this Cursor format, or None when a valid result is exhausted.
+        Buffered fetching remains valid after its Connection is closed,
+        as long as this Cursor stays open, and needs no network access.
+        SS may continue its original response; no SQL is reissued.
         """
         ...
-    def fetchall(self) -> tuple[_RowT, ...]:
-        """Materialize every remaining row of this set; exhaustion returns ().
-
-        No partial batch is returned on failure. SS uses fetchmany's documented
-        resource-continuation rules; use an explicitly smaller fetch only when
-        the error confirms that the native response was safely retained.
+    def fetchmany(self, size: int | None = None) -> _BatchT:
+        """Return at most size rows atomically. size=None uses arraysize (row default 1, columnar default 10_000).
+        size=0 reads no packets and does not advance. At zero or EOF, row cursors return ()
+        and columnar cursors return zero rows with the full schema.
+        Zero preserves the position but still requires a current result.
+        Failed conversion leaves the complete original position unchanged.
+        An SS resource error states whether its native response was
+        safely retained for an explicit smaller fetch or release of
+        other result owners. No partial batch or fresh deadline is given.
+        Unsafe receive failures instead retire the incomplete Connection.
+        """
+        ...
+    def fetchall(self) -> _BatchT:
+        """Return all remaining rows in this Cursor format atomically.
+        No SQL is reissued. SS follows fetchmany's explicit safe-resource
+        continuation rule; failures never return a partial batch.
         """
         ...
     def close(self) -> None:
@@ -1346,8 +1502,14 @@ class _CursorCore(Generic[_RowT, _ExecutionCountT]):
         metadata/counts and confirmed call outputs remain locally readable.
         """
         ...
-    def __iter__(self) -> Self: ...
-    def __next__(self) -> _RowT: ...
+    def __iter__(self) -> Self:
+        """Iterate one row at a time or in columnar batches of up to arraysize rows until StopIteration.
+        """
+        ...
+    def __next__(self) -> _SingleT:
+        """Iterate one row at a time or in columnar batches of up to arraysize rows until StopIteration.
+        """
+        ...
     def __enter__(self) -> Self: ...
     def __exit__(self, typ: object, value: object, traceback: object) -> bool: ...
     @property
@@ -1388,7 +1550,11 @@ class _CursorCore(Generic[_RowT, _ExecutionCountT]):
         ...
     @property
     def arraysize(self) -> int:
-        """Exact built-in positive int local fetchmany default, initially 1."""
+        """Positive fetchmany(None) size. Row cursors default to 1 (PEP 249), columnar cursors to 10_000.
+        Reduce arraysize for wide rows to fit result_memory_limit and total_result_memory_limit.
+        Local assignment sends no SQL, never changes existing decode
+        policy, and fails after this Cursor is closed. Readable after close.
+        """
         ...
     @arraysize.setter
     def arraysize(self, value: int) -> None: ...
@@ -1440,6 +1606,36 @@ class _CursorCore(Generic[_RowT, _ExecutionCountT]):
         ...
     @decode_json.setter
     def decode_json(self, value: bool) -> None: ...
+    @property
+    def decode_geometry(self) -> bool:
+        """Default False returns GEOMETRY as bytes in rows and binary in columns. True returns a
+        read-only Geometry in rows and Arrow struct<srid: uint32, wkb: binary> in
+        columns.
+
+        The initial value is copied from Connection. Changes apply only to subsequent
+        executions; existing results keep their execution-time snapshot. Exact bool
+        assignment only; other types raise TypeError. Reads and assignments send no SQL.
+        Saved values remain readable after close, but assignment after close raises
+        InterfaceError.
+        """
+        ...
+    @decode_geometry.setter
+    def decode_geometry(self, value: bool) -> None: ...
+    @property
+    def decode_vector(self) -> bool:
+        """Default False returns VECTOR as bytes in rows and binary in columns. True returns a
+        read-only 1D numpy.ndarray[float32] in rows and checks NumPy before sending SQL.
+        Columnar output uses Arrow list<float32> without requiring NumPy.
+
+        The initial value is copied from Connection. Changes apply only to subsequent
+        executions; existing results keep their execution-time snapshot. Exact bool
+        assignment only; other types raise TypeError. Reads and assignments send no SQL.
+        Saved values remain readable after close, but assignment after close raises
+        InterfaceError.
+        """
+        ...
+    @decode_vector.setter
+    def decode_vector(self, value: bool) -> None: ...
     @property
     def decode_set(self) -> bool:
         """Default False. False returns SET text as str. True returns an ordered
@@ -1541,7 +1737,7 @@ class _CursorCore(Generic[_RowT, _ExecutionCountT]):
     def decode_date_strict(self, value: bool) -> None: ...
 
 @final
-class Cursor(_CursorCore[tuple[object, ...], int]):
+class Cursor(_CursorCore[tuple[object, ...], tuple[tuple[object, ...], ...], int]):
     """Independent buffered tuple rows; default Connection.cursor() result.
 
     Complete owned results remain locally fetchable after Connection close;
@@ -1550,7 +1746,7 @@ class Cursor(_CursorCore[tuple[object, ...], int]):
     """
 
 @final
-class DictCursor(_CursorCore[dict[str, object], int]):
+class DictCursor(_CursorCore[dict[str, object], tuple[dict[str, object], ...], int]):
     """Buffered rows are independent mutable dicts using unique Columns.keys.
 
     Batch fetch outer containers remain tuple. Immutable key strings can be
@@ -1559,7 +1755,7 @@ class DictCursor(_CursorCore[dict[str, object], int]):
     """
 
 @final
-class SSCursor(_CursorCore[tuple[object, ...], int | None]):
+class SSCursor(_CursorCore[tuple[object, ...], tuple[tuple[object, ...], ...], int | None]):
     """Forward-only tuple rows; a streaming request returns at complete metadata.
 
     No row is prefetched to learn its count. Prepared callproc with explicit
@@ -1572,7 +1768,7 @@ class SSCursor(_CursorCore[tuple[object, ...], int | None]):
     """
 
 @final
-class SSDictCursor(_CursorCore[dict[str, object], int | None]):
+class SSDictCursor(_CursorCore[dict[str, object], tuple[dict[str, object], ...], int | None]):
     """Forward-only independent dict rows; shares the SS lifetime/count contract.
 
     Per-row keys follow Columns.keys, batch fetch outer containers are tuple,
@@ -1580,12 +1776,100 @@ class SSDictCursor(_CursorCore[dict[str, object], int | None]):
     """
 
 
+@final
+class ArrowCursor(_CursorCore[Any, Any, int]):
+    """Buffered pyarrow.Table results. Default arraysize = 10_000.
+    fetchone() returns one row in this format or None at EOF.
+    fetchmany() and fetchall() preserve the full schema for zero rows.
+    Iteration yields batches of up to arraysize rows.
+    """
+
+@final
+class SSArrowCursor(_CursorCore[Any, Any, int | None]):
+    """Streaming pyarrow.Table results. Default arraysize = 10_000.
+    fetchone() returns one row in this format or None at EOF.
+    fetchmany() and fetchall() preserve the full schema for zero rows.
+    Iteration yields batches of up to arraysize rows.
+    """
+
+@final
+class PandasCursor(_CursorCore[Any, Any, int]):
+    """Buffered pandas.DataFrame results. Default arraysize = 10_000.
+    fetchone() returns one row in this format or None at EOF.
+    fetchmany() and fetchall() preserve the full schema for zero rows.
+    Iteration yields batches of up to arraysize rows.
+    """
+
+@final
+class SSPandasCursor(_CursorCore[Any, Any, int | None]):
+    """Streaming pandas.DataFrame results. Default arraysize = 10_000.
+    fetchone() returns one row in this format or None at EOF.
+    fetchmany() and fetchall() preserve the full schema for zero rows.
+    Iteration yields batches of up to arraysize rows.
+    """
+
+@final
+class PolarsCursor(_CursorCore[Any, Any, int]):
+    """Buffered polars.DataFrame results. Default arraysize = 10_000.
+    fetchone() returns one row in this format or None at EOF.
+    fetchmany() and fetchall() preserve the full schema for zero rows.
+    Iteration yields batches of up to arraysize rows.
+    """
+
+@final
+class SSPolarsCursor(_CursorCore[Any, Any, int | None]):
+    """Streaming polars.DataFrame results. Default arraysize = 10_000.
+    fetchone() returns one row in this format or None at EOF.
+    fetchmany() and fetchall() preserve the full schema for zero rows.
+    Iteration yields batches of up to arraysize rows.
+    """
+
+@final
+class Geometry:
+    """Immutable MySQL geometry. Child geometries share the underlying WKB buffer."""
+    def __new__(cls, _factory_only: Never, /) -> Self: ...
+    @property
+    def srid(self) -> int:
+        """Spatial reference identifier of the original field."""
+        ...
+    @property
+    def geometry_type(self) -> Literal[
+        "Point", "LineString", "Polygon", "MultiPoint", "MultiLineString",
+        "MultiPolygon", "GeometryCollection",
+    ]:
+        """OGC geometry type name."""
+        ...
+    @property
+    def wkb(self) -> bytes:
+        """Original WKB without the MySQL SRID prefix."""
+        ...
+    @property
+    def is_empty(self) -> bool:
+        """Whether the geometry contains no coordinate pairs."""
+        ...
+    @property
+    def coordinates(self) -> tuple[Any, ...] | None:
+        """Nested coordinates, or None for a GeometryCollection."""
+        ...
+    @property
+    def geometries(self) -> tuple[Geometry, ...]:
+        """Immediate children, or an empty tuple for a simple geometry."""
+        ...
+    def __eq__(self, other: object, /) -> bool: ...
+    def __ne__(self, other: object, /) -> bool: ...
+    def __hash__(self) -> int: ...
+    def __repr__(self) -> str: ...
+
 def connect(*, user: str, host: str = '127.0.0.1', port: int = 3306,
             unix_socket: PathInput | None = None, password: str | None = None,
             database: str | None = None, charset: str | None = None,
             collation: str | None = None, ssl: SSL | None = None,
+            compression: str | list[str] | tuple[str, ...] | Compression | None = None,
             server_public_key: PathInput | bytes | None = None, autocommit: bool = True,
-            sql_mode: str | None = None, connect_timeout: int | float | None = 10,
+            sql_mode: str | None = None,
+            init_sql: str | list[str] | tuple[str, ...] | None = None,
+            multi_statements: bool = True, local_infile: bool = False,
+            connect_timeout: int | float | None = 10,
             read_timeout: int | float | None = None, write_timeout: int | float | None = None,
             operation_timeout: int | float | None = None, net_read_timeout: int | None = None,
             net_write_timeout: int | None = None, wait_timeout: int | None = None,
@@ -1594,11 +1878,15 @@ def connect(*, user: str, host: str = '127.0.0.1', port: int = 3306,
             total_result_memory_limit: int | str = '512MB', decode_json: bool = False,
             decode_set: bool = False, decode_bit: bool = False, use_decimal: bool = True,
             use_timedelta: bool = True, decode_text_strict: bool = True,
-            decode_date_strict: bool = True,
-            compression: str | list[str] | tuple[str, ...] | Compression | None = None,
-            multi_statements: bool = True, local_infile: bool = False,
-            init_sql: str | list[str] | tuple[str, ...] | None = None) -> Connection:
+            decode_date_strict: bool = True, decode_geometry: bool = False,
+            decode_vector: bool = False) -> Connection:
     """Create and fully initialize a native sync MySQL connection.
+
+    decode_geometry and decode_vector default to False and require exact bools.
+    New cursors copy these defaults. In rows, True decodes GEOMETRY as Geometry
+    and VECTOR as a read-only 1D NumPy float32 array. Columnar output uses an
+    Arrow struct with srid and wkb fields and an Arrow list<float32>, respectively.
+    False keeps the original bytes in rows and binary values in columns.
 
     Client connect_timeout defaults to 10; read/write/operation_timeout to None.
     Values are exact built-in int/float seconds or None to disable the applicable

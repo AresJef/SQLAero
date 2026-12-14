@@ -1,4 +1,4 @@
-"""Public input aliases; runtime validation remains at the actual API boundary."""
+"""Public input and cursor selector aliases; runtime validation remains at the actual API boundary."""
 
 from os import PathLike
 from typing import TypeAlias
@@ -11,5 +11,11 @@ EscapeInput: TypeAlias = object
 PathInput: TypeAlias = str | PathLike[str] | PathLike[bytes]
 ErrorTypesInput: TypeAlias = type[Exception] | tuple[type[Exception], ...] | list[type[Exception]]
 ErrorCodesInput: TypeAlias = int | tuple[int, ...] | list[int]
+ArrowCursorSelector: TypeAlias = type[object]
+PandasCursorSelector: TypeAlias = type[object]
+PolarsCursorSelector: TypeAlias = type[object]
 
-__all__: list[str] = ['EscapeInput', 'PathInput', 'ErrorTypesInput', 'ErrorCodesInput']
+__all__: list[str] = [
+    'EscapeInput', 'PathInput', 'ErrorTypesInput', 'ErrorCodesInput',
+    'ArrowCursorSelector', 'PandasCursorSelector', 'PolarsCursorSelector',
+]

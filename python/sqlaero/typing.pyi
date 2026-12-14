@@ -1,4 +1,4 @@
-"""Static input families without importing optional providers at runtime.
+"""Static input families and cursor selectors without importing optional providers at runtime.
 
 The small protocols describe public surfaces shared by supported provider
 families. They do not authorize arbitrary duck types: Escape still checks real
@@ -17,6 +17,20 @@ from uuid import UUID
 from ._sqlaero import CustomEscape, JSON
 # Internal nominal marker for the built-in expression classes.
 from ._sqlaero import _SQLFunction  # pyright: ignore[reportPrivateUsage]
+
+# Distinguish provider classes by format-specific methods. The native
+# factories additionally require exact class identity at runtime.
+class _ArrowSelector(Protocol):
+    def combine_chunks(self) -> object: ...
+    def to_batches(self) -> object: ...
+
+class _PandasSelector(Protocol):
+    def to_records(self) -> object: ...
+    def itertuples(self) -> object: ...
+
+class _PolarsSelector(Protocol):
+    def get_columns(self) -> object: ...
+    def iter_rows(self) -> object: ...
 
 class _ArrayInput(Protocol):
     """NumPy values and Pandas one-dimensional public storage surfaces."""
@@ -82,5 +96,8 @@ EscapeInput: TypeAlias = (
 PathInput: TypeAlias = str | PathLike[str] | PathLike[bytes]
 ErrorTypesInput: TypeAlias = type[Exception] | tuple[type[Exception], ...] | list[type[Exception]]
 ErrorCodesInput: TypeAlias = int | tuple[int, ...] | list[int]
+ArrowCursorSelector: TypeAlias = type[_ArrowSelector]
+PandasCursorSelector: TypeAlias = type[_PandasSelector]
+PolarsCursorSelector: TypeAlias = type[_PolarsSelector]
 
 __all__: list[str]
