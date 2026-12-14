@@ -376,11 +376,81 @@ def test_input_only_reads_sources() -> None:
             re.compile(r"PyDict_Next"))
 
 
+def _reject_provider_path_overrides(path: Path) -> None:
+    """Keep module discovery inside the ordinary providers source tree."""
+    raw = path.read_bytes()
+    source = raw.decode("utf-8")
+    code = _rust_code(source)
+    # Reject the override itself, independent of the masked path literal.
+    # Track nested token groups so only cfg_attr's attribute arguments count.
+    path_attribute = re.compile(r"\s*(?:r#)?path\s*=")
+    groups: list[bool] = []
+    for token in re.finditer(r"#\s*!?\s*\[|\b(?:r#)?cfg_attr\s*[(\[{]|[(){}\[\],]", code):
+        value = token.group()
+        if value in (")", "]", "}"):
+            if groups:
+                groups.pop()
+            continue
+        if value != ",":
+            groups.append(value.startswith(("cfg_attr", "r#cfg_attr")))
+        if value.startswith("#") or (value == "," and groups and groups[-1]):
+            if path_attribute.match(code, token.end()):
+                offset = len(source[:token.start()].encode("utf-8"))
+                raise AssertionError(_site(path, raw, offset, "module path override"))
+
+
 def test_providers_stays_neutral() -> None:
     files = [PYTHON / "providers.rs", *(PYTHON / "providers").rglob("*.rs")]
     _reject(files, re.compile(r"\b(?:sqlaero_core|RefCell)\b"), code_only=True,
             forbidden_paths=(*INPUT_PATHS, *RESULT_PATHS, ("reader",), ("cursor",),
                               ("connection",), ("transaction",)))
+    for path in files:
+        _reject_provider_path_overrides(path)
+
+
+@pytest.mark.parametrize(
+    ("file", "attribute"),
+    [
+        ("providers.rs", '#[path = "input/selector_type.rs"]'),
+        ("providers/sub.rs", '#[path = "../../input/helper.rs"]'),
+        ("providers/sub.rs", '#[cfg_attr(all(), path = "../output.rs")]'),
+        ("providers/sub/deep.rs", '#[path = r#"../../reader.rs"#]'),
+        ("providers.rs", '# /* gap */ [ /* gap */ path\n/* gap */ = "input/helper.rs"]'),
+        ("providers.rs", '#[cfg_attr(all(), cfg_attr(all(), r#path = r"input/helper.rs"))]'),
+    ],
+)
+def test_providers_rejects_module_path_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, file: str, attribute: str,
+) -> None:
+    monkeypatch.setitem(globals(), "ROOT", tmp_path)
+    monkeypatch.setitem(globals(), "PYTHON", tmp_path)
+    (tmp_path / "providers.rs").touch()
+    probe = tmp_path / file
+    probe.parent.mkdir(parents=True, exist_ok=True)
+    probe.write_text(f"{attribute}\nmod selector_type;\n", encoding="utf-8")
+    with pytest.raises(AssertionError, match=rf"{re.escape(file)}:1: .*path"):
+        test_providers_stays_neutral()
+
+
+def test_providers_accepts_ordinary_modules_and_masked_attributes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(globals(), "ROOT", tmp_path)
+    monkeypatch.setitem(globals(), "PYTHON", tmp_path)
+    (tmp_path / "providers.rs").write_text("mod helper;\n", encoding="utf-8")
+    (tmp_path / "providers").mkdir()
+    (tmp_path / "providers/helper.rs").write_text(
+        r'''
+// #[path = "../input.rs"]
+/* nested /* #[cfg_attr(all(), path = "../output.rs")] */ comment */
+const TEXT: &str = "#[path = \"../reader.rs\"]";
+const RAW: &str = r##"#[path = r#"../cursor.rs"#]"##;
+#[cfg_attr(test, inline)]
+fn ordinary(path: &str) { let path = path.trim(); }
+''',
+        encoding="utf-8",
+    )
+    test_providers_stays_neutral()
 
 
 def test_results_and_output_do_not_import_input() -> None:
