@@ -1161,6 +1161,7 @@ impl CursorCore {
                             &error,
                             "The current row and minimum columnar output cannot fit the result memory limit. The unfinished Connection was retired.",
                         );
+                        self.save_stream_failure(py, &error, stream)?;
                         return Err(error);
                     }
                     Ok(PrefixCredit::Pause(failure)) => {

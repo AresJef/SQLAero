@@ -27,6 +27,11 @@ pub(crate) struct ColumnarPlan {
 }
 
 impl ColumnarPlan {
+    /// Use the same frozen text decoder for sizing and materialization.
+    pub(crate) fn text_codec(&self, index: usize) -> OutputCodec {
+        self.kinds[index].decode.text
+    }
+
     /// Fixed bridge allowance per batch, including one for an empty stream.
     /// Add the per-node Polars estimates for the actual prefix separately.
     pub(crate) fn bridge_descriptor_bytes(&self) -> Option<usize> {
