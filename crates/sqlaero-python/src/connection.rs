@@ -1953,6 +1953,8 @@ pub(crate) fn connect(
         server_timeout(innodb_lock_wait_timeout, "innodb_lock_wait_timeout")?,
     ];
     let options = Options {
+        decode_geometry: false,
+        decode_vector: false,
         decode_json: configured_bool(&decode_json, "decode_json", false)?,
         decode_set: configured_bool(&decode_set, "decode_set", false)?,
         decode_bit: configured_bool(&decode_bit, "decode_bit", false)?,

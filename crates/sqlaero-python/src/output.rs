@@ -55,14 +55,11 @@ pub(crate) fn value_checked<'py>(
         FieldValue::Bytes(data) => field_checked(py, data, plan, types, scope, control),
         FieldValue::Signed(number) => binary_integer(py, Integer::Signed(number), plan.kind),
         FieldValue::Unsigned(number) => binary_integer(py, Integer::Unsigned(number), plan.kind),
-        FieldValue::Float(number) if matches!(plan.kind, Kind::Float) => {
-            if !number.is_finite() {
-                return Err(content(
-                    py,
-                    ContentError("non-finite MySQL floating result"),
-                ));
-            }
-            float_f64(py, number).map(Bound::into_any)
+        FieldValue::Float32(number) if matches!(plan.kind, Kind::Float32) => {
+            binary_float(py, f64::from(number))
+        }
+        FieldValue::Float64(number) if matches!(plan.kind, Kind::Float64) => {
+            binary_float(py, number)
         }
         FieldValue::Duration(microseconds) => match plan.kind {
             Kind::Time { duration } => time_value(py, microseconds, duration),
@@ -201,6 +198,16 @@ fn integer_object<'py>(py: Python<'py>, value: Integer) -> PyResult<Bound<'py, P
         Integer::Unsigned(value) => int_u64(py, value),
     }
     .map(Bound::into_any)
+}
+
+fn binary_float(py: Python<'_>, number: f64) -> PyResult<Bound<'_, PyAny>> {
+    if !number.is_finite() {
+        return Err(content(
+            py,
+            ContentError("non-finite MySQL floating result"),
+        ));
+    }
+    float_f64(py, number).map(Bound::into_any)
 }
 
 fn binary_integer<'py>(py: Python<'py>, value: Integer, kind: Kind) -> PyResult<Bound<'py, PyAny>> {
@@ -563,7 +570,7 @@ pub(crate) fn field_checked<'py>(
                 decode::integer(data, unsigned, bits).map_err(|error| content(py, error))?;
             integer_object(py, value)
         }
-        Kind::Float => {
+        Kind::Float32 | Kind::Float64 => {
             let value = decode::float(data).map_err(|error| content(py, error))?;
             float_f64(py, value).map(Bound::into_any)
         }
@@ -595,7 +602,7 @@ pub(crate) fn field_checked<'py>(
                 convert()
             }
         }
-        Kind::Bytes => bytes(py, data),
+        Kind::Bytes | Kind::Geometry | Kind::Vector => bytes(py, data),
         Kind::Bit { width, integer } => {
             let value = decode::bit(data, width).map_err(|error| content(py, error))?;
             if !integer {

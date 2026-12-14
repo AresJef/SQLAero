@@ -297,6 +297,8 @@ mod tests {
                 rows,
                 &[1, 4, 7],
                 Options {
+                    decode_geometry: false,
+                    decode_vector: false,
                     decode_json: true,
                     ..Options::default()
                 },
@@ -353,6 +355,8 @@ mod tests {
                 native,
                 &[3],
                 Options {
+                    decode_geometry: false,
+                    decode_vector: false,
                     use_decimal: false,
                     ..Options::default()
                 },

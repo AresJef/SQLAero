@@ -285,6 +285,8 @@ pub(crate) fn _decode_field<'py>(
     let owner = scalar_types(module)?;
     let types = owner.get().output_types().clone_ref(py);
     let options = sqlaero_core::result::decode::Options {
+        decode_geometry: false,
+        decode_vector: false,
         decode_json,
         decode_set,
         decode_bit,
@@ -363,6 +365,8 @@ pub(crate) fn _decode_binary_field<'py>(
     let plan = reader::column_plan(
         column,
         Options {
+            decode_geometry: false,
+            decode_vector: false,
             decode_json,
             decode_set,
             decode_bit,
@@ -425,6 +429,8 @@ pub(crate) fn _warnings_from_packets<'py>(
     let owner = scalar_types(module)?;
     let types = owner.get().output_types().clone_ref(py);
     let options = Options {
+        decode_geometry: false,
+        decode_vector: false,
         decode_text_strict: strict,
         ..Options::default()
     };
@@ -471,6 +477,8 @@ pub(crate) fn _rows_from_packets(
     let types = scalar_types(module)?;
     let result = reader::Reader::empty(types.get().output_types().clone_ref(py));
     let options = sqlaero_core::result::decode::Options {
+        decode_geometry: false,
+        decode_vector: false,
         decode_json,
         decode_set,
         decode_bit,
