@@ -1,5 +1,7 @@
 //! Final Python values from prepared native fields; no Python decoder loops.
 
+pub(crate) mod geometry;
+
 use crate::control::{self, Checkpoint, WORK_BYTES};
 use crate::py_util::{
     bytes, codepoints, float_f64, int_i64, int_u64, int_u128, int_usize, tuple_from_ready_vec,
@@ -201,78 +203,27 @@ fn integer_object<'py>(py: Python<'py>, value: Integer) -> PyResult<Bound<'py, P
 }
 
 fn binary_float(py: Python<'_>, number: f64) -> PyResult<Bound<'_, PyAny>> {
-    if !number.is_finite() {
-        return Err(content(
-            py,
-            ContentError("non-finite MySQL floating result"),
-        ));
-    }
+    let number = decode::finite_f64(number).map_err(|error| content(py, error))?;
     float_f64(py, number).map(Bound::into_any)
 }
 
 fn binary_integer<'py>(py: Python<'py>, value: Integer, kind: Kind) -> PyResult<Bound<'py, PyAny>> {
-    match kind {
-        Kind::Year => {
-            let year = match value {
-                Integer::Signed(value) => u64::try_from(value).map_err(|_| {
-                    content(py, ContentError("YEAR result exceeds the MySQL YEAR range"))
-                })?,
-                Integer::Unsigned(value) => value,
-            };
-            if year != 0 && !(1901..=2155).contains(&year) {
-                return Err(content(
-                    py,
-                    ContentError("YEAR result exceeds the MySQL YEAR range"),
-                ));
-            }
-            return integer_object(py, Integer::Unsigned(year));
-        }
-        Kind::Integer { bits, .. } if bits == 0 || bits > 64 => {
-            return Err(inconsistent_binary(py));
-        }
+    let number = match kind {
+        Kind::Year => decode::year_value(value).map(|year| Integer::Unsigned(u64::from(year))),
         Kind::Integer {
-            unsigned: false,
-            bits,
-        } => match value {
-            Integer::Signed(number) => {
-                let bound = 1_i128 << (bits - 1);
-                if !(-bound..bound).contains(&i128::from(number)) {
-                    return Err(content(
-                        py,
-                        ContentError("signed MySQL integer exceeds its declared range"),
-                    ));
-                }
-            }
-            _ => return Err(inconsistent_binary(py)),
-        },
-        Kind::Integer {
-            unsigned: true,
-            bits,
-        } => match value {
-            Integer::Unsigned(number) => {
-                if bits < 64 && number >= 1_u64 << bits {
-                    return Err(content(
-                        py,
-                        ContentError("unsigned MySQL integer exceeds its declared range"),
-                    ));
-                }
-            }
-            _ => return Err(inconsistent_binary(py)),
-        },
+            unsigned,
+            bits: bits @ (8 | 16 | 24 | 32 | 64),
+        } if unsigned == matches!(value, Integer::Unsigned(_)) => {
+            decode::binary_integer(value, unsigned, bits)
+        }
         _ => return Err(inconsistent_binary(py)),
-    }
-    integer_object(py, value)
+    };
+    integer_object(py, number.map_err(|error| content(py, error))?)
 }
 
 fn time_value<'py>(py: Python<'py>, value: i128, duration: bool) -> PyResult<Bound<'py, PyAny>> {
-    const DAY: i128 = 86_400_000_000;
-    const MAX: i128 = ((838 * 60 + 59) * 60 + 59) * 1_000_000 + 999_999;
-    if !(-MAX..=MAX).contains(&value) {
-        return Err(content(
-            py,
-            ContentError("invalid or out-of-range MySQL TIME value"),
-        ));
-    }
+    const DAY: i64 = 86_400_000_000;
+    let value = decode::time_duration_microseconds(value).map_err(|error| content(py, error))?;
     if duration {
         let days = value.div_euclid(DAY);
         let rest = value.rem_euclid(DAY);
@@ -286,12 +237,7 @@ fn time_value<'py>(py: Python<'py>, value: i128, duration: bool) -> PyResult<Bou
         )
         .map(Bound::into_any)
     } else {
-        if !(0..DAY).contains(&value) {
-            return Err(content(
-                py,
-                ContentError("TIME cannot be represented as a nonnegative clock time"),
-            ));
-        }
+        let value = decode::time_clock_microseconds(value).map_err(|error| content(py, error))?;
         PyTime::new(
             py,
             (value / 3_600_000_000) as u8,
@@ -575,18 +521,8 @@ pub(crate) fn field_checked<'py>(
             float_f64(py, value).map(Bound::into_any)
         }
         Kind::Year => {
-            let Integer::Unsigned(value) =
-                decode::integer(data, true, 16).map_err(|error| content(py, error))?
-            else {
-                return Err(content(py, ContentError("invalid YEAR integer kind")));
-            };
-            if value != 0 && !(1901..=2155).contains(&value) {
-                return Err(content(
-                    py,
-                    ContentError("YEAR result exceeds the MySQL YEAR range"),
-                ));
-            }
-            int_u64(py, value).map(Bound::into_any)
+            let year = decode::year(data).map_err(|error| content(py, error))?;
+            int_u64(py, u64::from(year)).map(Bound::into_any)
         }
         Kind::Decimal { exact } => {
             decode::decimal(data).map_err(|error| content(py, error))?;
@@ -602,7 +538,34 @@ pub(crate) fn field_checked<'py>(
                 convert()
             }
         }
-        Kind::Bytes | Kind::Geometry | Kind::Vector => bytes(py, data),
+        Kind::Bytes => bytes(py, data),
+        Kind::Geometry => {
+            use sqlaero_core::result::geometry::{
+                GeometryError, MAX_GEOMETRY_DEPTH, validate_mysql_geometry,
+            };
+            let parsed =
+                validate_mysql_geometry(data, MAX_GEOMETRY_DEPTH).map_err(|error| match error {
+                    GeometryError::NestingDepth => {
+                        errors::container_nesting(py, "MySQL geometry exceeds the nesting limit")
+                    }
+                    GeometryError::Malformed => {
+                        content(py, ContentError("malformed MySQL geometry"))
+                    }
+                })?;
+            geometry::Geometry::from_validated(py, parsed, data, scope, control)
+        }
+        Kind::Vector => {
+            sqlaero_core::result::vector::validate(data).map_err(|error| content(py, error))?;
+            let numpy = types.numpy_vector().ok_or_else(|| {
+                errors::internal_state(py, "VECTOR requires a prepared NumPy output API")
+            })?;
+            let raw = if control.is_some() {
+                crate::py_util::bytes_bounded(py, data, control)?
+            } else {
+                bytes(py, data)?
+            };
+            numpy.frombuffer.bind(py).call1((raw, numpy.dtype.bind(py)))
+        }
         Kind::Bit { width, integer } => {
             let value = decode::bit(data, width).map_err(|error| content(py, error))?;
             if !integer {
@@ -666,5 +629,142 @@ pub(crate) fn field_checked<'py>(
             py,
             ContentError("NULL column contains a non-NULL field"),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pyo3::exceptions::PyMemoryError;
+    use pyo3::types::PyDict;
+    use sqlaero_core::result::decode::Options;
+
+    #[test]
+    fn default_rows_preserve_raw_special_fields_precision_and_error_domains() -> PyResult<()> {
+        use sqlaero_core::result::value::FieldValue;
+        Python::initialize();
+        Python::attach(|py| {
+            let types = OutputTypes::new(
+                py.import("decimal")?
+                    .getattr("Decimal")?
+                    .cast_into()?
+                    .unbind(),
+            );
+            let plan = |code| Plan::new(code, 0, 63, 0, Options::default());
+            for code in [242, 255] {
+                let raw = field(py, b"bad", plan(code), &types, None)?;
+                assert_eq!(raw.extract::<&[u8]>()?, b"bad");
+            }
+            let float = field(py, b"1.000000001", plan(4), &types, None)?;
+            assert_eq!(float.extract::<f64>()?, 1.000000001);
+            for (code, native, expected) in [
+                (13, FieldValue::Signed(1900), ClientErrorCode::DecodeContent),
+                (
+                    9,
+                    FieldValue::Signed(1 << 23),
+                    ClientErrorCode::DecodeContent,
+                ),
+                (1, FieldValue::Unsigned(0), ClientErrorCode::InternalState),
+                (
+                    4,
+                    FieldValue::Float32(f32::INFINITY),
+                    ClientErrorCode::DecodeContent,
+                ),
+                (
+                    11,
+                    FieldValue::Duration(839 * 3_600_000_000),
+                    ClientErrorCode::DecodeContent,
+                ),
+            ] {
+                let error = value(py, native, plan(code), &types, None).unwrap_err();
+                assert_eq!(
+                    error.value(py).getattr("code")?.extract::<u32>()?,
+                    expected as u32
+                );
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn vector_owns_readonly_little_endian_bytes_and_propagates_oom() -> PyResult<()> {
+        Python::initialize();
+        Python::attach(|py| {
+            let base = OutputTypes::new(
+                py.import("decimal")?
+                    .getattr("Decimal")?
+                    .cast_into()?
+                    .unbind(),
+            );
+            let types = base.with_numpy_vector(py, crate::providers::load_numpy_vector(py)?);
+            let plan = Plan::new(
+                242,
+                0,
+                63,
+                0,
+                Options {
+                    decode_vector: true,
+                    ..Options::default()
+                },
+            );
+            let raw = [-0.0_f32, 1.25].map(f32::to_le_bytes);
+            let globals = PyDict::new(py);
+            globals.set_item(
+                "v",
+                field_checked(
+                    py,
+                    raw.as_flattened(),
+                    plan,
+                    &types,
+                    None,
+                    Some(&control::Control::unlimited()),
+                )?,
+            )?;
+            globals.set_item("empty", field(py, &[], plan, &types, None)?)?;
+            py.run(
+                c"
+import numpy as np
+assert v.shape == (2,) and np.signbit(v[0]) and v[0] == 0 and v[1] == 1.25
+assert empty.shape == (0,)
+for a in (v, empty):
+    assert type(a) is np.ndarray and a.dtype == np.dtype('<f4')
+    assert type(a.base) is bytes and a.flags.writeable is False
+    try:
+        a.setflags(write=True)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('mutable vector')
+",
+                Some(&globals),
+                None,
+            )?;
+            for invalid in [
+                &[0_u8; 3][..],
+                &f32::NAN.to_le_bytes(),
+                &f32::INFINITY.to_le_bytes(),
+                &f32::NEG_INFINITY.to_le_bytes(),
+            ] {
+                let error = field(py, invalid, plan, &types, None).unwrap_err();
+                assert_eq!(
+                    error.value(py).getattr("code")?.extract::<u32>()?,
+                    ClientErrorCode::DecodeContent as u32
+                );
+            }
+            let capi = py.import("_testcapi")?;
+            let enable = capi.getattr("set_nomemory")?;
+            let disable = capi.getattr("remove_mem_hooks")?;
+            let data = vec![0_u8; WORK_BYTES + 4];
+            let budget = control::Control::unlimited();
+            for control in [None, Some(&budget as &dyn Checkpoint)] {
+                enable.call1((0, 1))?;
+                let result = field_checked(py, &data, plan, &types, None, control);
+                disable.call0()?;
+                assert!(result.unwrap_err().is_instance_of::<PyMemoryError>(py));
+                let array = field_checked(py, &data, plan, &types, None, control)?;
+                assert_eq!(array.len()?, data.len() / 4);
+            }
+            Ok(())
+        })
     }
 }

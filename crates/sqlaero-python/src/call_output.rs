@@ -1,12 +1,12 @@
 //! Local, independently owned managed-CALL outputs and atomic Python caching.
 
-use crate::{errors, output, reader, types::OutputTypes};
+use crate::{errors, output, providers, reader, types::OutputTypes};
 use pyo3::class::{PyTraverseError, PyVisit};
 use pyo3::prelude::*;
 use sqlaero_core::error::ClientErrorCode;
 use sqlaero_core::memory::{Buffer, Reservation};
 use sqlaero_core::result::{
-    decode::{Options, Plan},
+    decode::{Kind, Options, Plan},
     text::RowBatch,
 };
 use std::mem::size_of;
@@ -26,6 +26,38 @@ pub(crate) struct Snapshot {
     native: Option<Box<Native>>,
     types: Py<OutputTypes>,
     cache: OnceLock<Py<PyAny>>,
+}
+
+// Translate only the provider's two known missing-capability markers. Import
+// hooks and dtype constructors may raise unrelated NotImplementedError values.
+fn call_numpy_vector(py: Python<'_>) -> PyResult<providers::NumpyVectorApi> {
+    use pyo3::exceptions::PyNotImplementedError;
+    use pyo3::types::{PyString, PyTuple};
+    let error = match providers::load_numpy_vector(py) {
+        Err(error)
+            if error
+                .value(py)
+                .is_exact_instance_of::<PyNotImplementedError>() =>
+        {
+            error
+        }
+        result => return result,
+    };
+    let args = error.value(py).getattr("args")?;
+    if let Ok(args) = args.cast_exact::<PyTuple>()
+        && args.len() == 2
+        && let Ok(package) = args.get_item(0)?.cast_into_exact::<PyString>()
+        && let Ok(api) = args.get_item(1)?.cast_into_exact::<PyString>()
+        && package == "numpy"
+        && (api == "frombuffer" || api == "dtype")
+    {
+        return Err(errors::client(
+            py,
+            ClientErrorCode::OutputUnsupported,
+            "CALL VECTOR output requires NumPy with callable frombuffer and dtype APIs",
+        ));
+    }
+    Err(error)
 }
 
 impl Snapshot {
@@ -98,7 +130,21 @@ impl Snapshot {
                         crate::py_util::python_index(py, *position)
                     }),
                 )?;
-                reader::Reader::snapshot_dict(py, &native.rows, &native.plans, &self.types, &keys)
+                let saved = self.types.bind(py).get();
+                let local;
+                let types = if saved.numpy_vector().is_none()
+                    && native
+                        .plans
+                        .iter()
+                        .any(|plan| matches!(plan.kind, Kind::Vector))
+                {
+                    let api = call_numpy_vector(py)?;
+                    local = Py::new(py, saved.with_numpy_vector(py, api))?;
+                    &local
+                } else {
+                    &self.types
+                };
+                reader::Reader::snapshot_dict(py, &native.rows, &native.plans, types, &keys)
                     .inspect_err(|error| {
                         errors::note(
                             py,
@@ -241,6 +287,71 @@ mod tests {
         options: Options,
     ) -> Snapshot {
         Snapshot::new(py, rows, positions, options, types(py)).unwrap()
+    }
+
+    #[test]
+    fn private_vector_import_is_lazy_and_retryable() -> PyResult<()> {
+        Python::initialize();
+        Python::attach(|py| {
+            let options = Options {
+                decode_vector: true,
+                ..Options::default()
+            };
+            let vector = snapshot(
+                py,
+                rows(RowEncoding::Text, &[(242, 63)], &[b"\x04\x00\x00\x80\x3f"]),
+                &[1],
+                options,
+            );
+            let ordinary = snapshot(
+                py,
+                rows(RowEncoding::Text, &[(3, 63)], &[b"\x017"]),
+                &[1],
+                options,
+            );
+            let numpy = py.import("numpy")?;
+            let modules = py.import("sys")?.getattr("modules")?;
+            let incomplete = PyModule::new(py, "numpy")?;
+            modules.set_item("numpy", py.None())?;
+            let number = ordinary.get(py, &[1]);
+            let missing = vector.get(py, &[1]);
+            modules.set_item("numpy", &numpy)?;
+            assert_eq!(number?.get_item(1)?.extract::<i32>()?, 7);
+            let error = missing.unwrap_err();
+            assert!(error.is_instance_of::<pyo3::exceptions::PyModuleNotFoundError>(py));
+            assert!(error.to_string().contains("pip install 'sqlaero[vector]'"));
+            assert!(vector.cached(py).is_none() && vector.native.is_some());
+            modules.set_item("numpy", incomplete)?;
+            let unsupported = vector.get(py, &[1]);
+            modules.set_item("numpy", &numpy)?;
+            let error = unsupported.unwrap_err();
+            assert_eq!(
+                error.value(py).getattr("code")?.extract::<u32>()?,
+                ClientErrorCode::OutputUnsupported as u32
+            );
+            assert!(vector.cached(py).is_none() && vector.native.is_some());
+            let broken = PyModule::new(py, "numpy")?;
+            py.run(
+                c"
+failure = NotImplementedError('provider error')
+frombuffer = bytes
+def dtype(name):
+    raise failure
+",
+                Some(&broken.dict()),
+                None,
+            )?;
+            modules.set_item("numpy", &broken)?;
+            let failed = vector.get(py, &[1]);
+            modules.set_item("numpy", &numpy)?;
+            assert!(failed.unwrap_err().value(py).is(broken.getattr("failure")?));
+            assert!(vector.cached(py).is_none() && vector.native.is_some());
+            let mapping = vector.get(py, &[1])?;
+            assert_eq!(mapping.get_item(1)?.get_item(0)?.extract::<f32>()?, 1.0);
+            assert!(mapping.is(vector.get(py, &[1])?));
+            assert!(vector.types.bind(py).get().numpy_vector().is_none());
+            Ok(())
+        })
     }
 
     #[test]
