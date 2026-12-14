@@ -649,7 +649,7 @@ impl Reader {
         layout: &ColumnarResult,
         rows: &mut StreamRows,
         budget: &IoBudget,
-    ) -> PyResult<Result<BatchCost, MemoryError>> {
+    ) -> PyResult<(BatchCost, Result<(), MemoryError>)> {
         let batch = rows
             .batches
             .get(rows.head)
@@ -677,7 +677,7 @@ impl Reader {
                 .and_then(|()| fields.reserve_exact(cells.len()))
                 .and_then(|()| fields.extend_from_slice(cells));
             if let Err(error) = reserve {
-                return Ok(Err(error));
+                return Ok((cost, Err(error)));
             }
             let mut batch = rows.batches.as_mut_slice()[rows.head]
                 .take()
@@ -709,7 +709,7 @@ impl Reader {
             }
         }
         if batch.bytes.capacity() <= length {
-            return Ok(Ok(cost));
+            return Ok((cost, Ok(())));
         }
         let mut bytes = Buffer::tracked(batch.scope());
         let mut fields = Buffer::tracked(batch.scope());
@@ -717,7 +717,7 @@ impl Reader {
             .reserve_exact(cells.len())
             .and_then(|()| bytes.reserve_exact(length))
         {
-            return Ok(Err(error));
+            return Ok((cost, Err(error)));
         }
         let mut progress = FetchProgress::default();
         for cell in cells {
@@ -740,7 +740,7 @@ impl Reader {
 
         batch.bytes = bytes;
         batch.fields = fields;
-        Ok(Ok(cost))
+        Ok((cost, Ok(())))
     }
 
     /// A partial batch keeps its original maximum until its storage is
@@ -803,11 +803,11 @@ impl Reader {
             Err(MemoryError::Result { .. })
                 if rows.available == 1 && !rows.is_complete() && layout.live.live_count() == 0 =>
             {
-                // Temporary overlap cannot prove a hard delivery limit. Only
-                // reprice after both stages, then use normal receive headroom.
+                // A replacement can exceed the result limit even when delivery
+                // fits. Retry the exact tail charge against the last valid state.
                 cost = match Self::compact_tail(py, &layout, rows, budget)? {
-                    Ok(compact) => compact,
-                    Err(error) => return Ok(PrefixCredit::Pause(error)),
+                    (tail, Ok(()) | Err(MemoryError::Result { .. })) => tail,
+                    (_, Err(error)) => return Ok(PrefixCredit::Pause(error)),
                 };
                 match layout.scope.charge(cost.credit) {
                     Ok(guard) => guard,
@@ -3585,31 +3585,51 @@ else: raise AssertionError()
 
     #[test]
     fn only_unfinished_single_row_hard_limit_retires_wire() -> PyResult<()> {
+        for (streaming, metadata) in [(false, false), (true, true), (true, false)] {
+            check_single_row_limit(6000, streaming, metadata)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tight_single_row_limit_without_metadata() -> PyResult<()> {
+        check_single_row_limit(4749, true, false)
+    }
+
+    #[test]
+    fn tight_single_row_limit_with_metadata() -> PyResult<()> {
+        check_single_row_limit(5085, true, true)
+    }
+
+    // The tight limits leave only eight bytes for a replacement index.
+    fn check_single_row_limit(limit: usize, streaming: bool, metadata: bool) -> PyResult<()> {
         Python::initialize();
         Python::attach(|py| {
-            for (streaming, metadata) in [(false, false), (true, true), (true, false)] {
-                let (owner, mut peer) = connected_pair_with_limit(py, 6000);
-                let class = if streaming {
-                    py.get_type::<SSArrowCursor>()
-                } else {
-                    py.get_type::<ArrowCursor>()
-                };
-                let c = owner.bind(py).call_method1("cursor", (class,))?;
-                packets(&mut peer, &[(b'x', 1)]);
-                c.call_method1("execute", ("SELECT 1",))?;
-                if metadata {
-                    c.getattr("description")?;
-                    c.getattr("columns")?.get_item(0)?;
-                }
-                let e = c.call_method0("fetchone").unwrap_err();
-                assert_eq!(
-                    e.value(py).getattr("code")?.extract::<u32>()?,
-                    ClientErrorCode::ResourceLimit as u32
-                );
-                assert_eq!(owner.borrow(py).native.is_closed(), streaming);
-                if streaming {
-                    assert_retired(py, &c, e)?;
-                }
+            let (owner, mut peer) = connected_pair_with_limit(py, limit);
+            let class = if streaming {
+                py.get_type::<SSArrowCursor>()
+            } else {
+                py.get_type::<ArrowCursor>()
+            };
+            let c = owner.bind(py).call_method1("cursor", (class,))?;
+            packets(&mut peer, &[(b'x', 1)]);
+            c.call_method1("execute", ("SELECT 1",))?;
+            if metadata {
+                c.getattr("description")?;
+                c.getattr("columns")?.get_item(0)?;
+            }
+            let e = c.call_method0("fetchone").unwrap_err();
+            assert_eq!(
+                e.value(py).getattr("code")?.extract::<u32>()?,
+                ClientErrorCode::ResourceLimit as u32
+            );
+            assert_eq!(
+                owner.borrow(py).native.is_closed(),
+                streaming,
+                "limit={limit}, metadata={metadata}, {e}"
+            );
+            if streaming {
+                assert_retired(py, &c, e)?;
             }
             Ok(())
         })
