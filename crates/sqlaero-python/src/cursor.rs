@@ -334,7 +334,11 @@ fn capability<T>(py: Python<'_>, result: PyResult<T>) -> PyResult<T> {
     }
     Err(error)
 }
-/// Buffered tuple rows over the common native result implementation.
+/// Independent buffered tuple rows; default Connection.cursor() result.
+///
+/// Complete owned results remain locally fetchable after Connection close;
+/// this Cursor's own close forbids further fetch. Current-set rows remain
+/// available for backward scroll after EOF until abandoned or replaced.
 #[pyclass(frozen, module = "sqlaero")]
 pub(crate) struct Cursor {
     core: CursorCore,
@@ -360,6 +364,8 @@ pub(crate) struct SSDictCursor {
 /// fetchone() returns one row in this format or None at EOF.
 /// fetchmany() and fetchall() preserve the full schema for zero rows.
 /// Iteration yields batches of up to arraysize rows.
+/// Use decode_json=False for UTF-8 JSON strings. Text and calendar dates
+/// are always strict, even when row fallback options are enabled.
 #[pyclass(frozen, module = "sqlaero")]
 pub(crate) struct ArrowCursor {
     core: CursorCore,
@@ -368,6 +374,8 @@ pub(crate) struct ArrowCursor {
 /// fetchone() returns one row in this format or None at EOF.
 /// fetchmany() and fetchall() preserve the full schema for zero rows.
 /// Iteration yields batches of up to arraysize rows.
+/// Use decode_json=False for UTF-8 JSON strings. Text and calendar dates
+/// are always strict, even when row fallback options are enabled.
 #[pyclass(frozen, module = "sqlaero")]
 pub(crate) struct SSArrowCursor {
     core: CursorCore,
@@ -376,6 +384,8 @@ pub(crate) struct SSArrowCursor {
 /// fetchone() returns one row in this format or None at EOF.
 /// fetchmany() and fetchall() preserve the full schema for zero rows.
 /// Iteration yields batches of up to arraysize rows.
+/// Use decode_json=False for UTF-8 JSON strings. Text and calendar dates
+/// are always strict, even when row fallback options are enabled.
 #[pyclass(frozen, module = "sqlaero")]
 pub(crate) struct PandasCursor {
     core: CursorCore,
@@ -384,6 +394,8 @@ pub(crate) struct PandasCursor {
 /// fetchone() returns one row in this format or None at EOF.
 /// fetchmany() and fetchall() preserve the full schema for zero rows.
 /// Iteration yields batches of up to arraysize rows.
+/// Use decode_json=False for UTF-8 JSON strings. Text and calendar dates
+/// are always strict, even when row fallback options are enabled.
 #[pyclass(frozen, module = "sqlaero")]
 pub(crate) struct SSPandasCursor {
     core: CursorCore,
@@ -392,6 +404,8 @@ pub(crate) struct SSPandasCursor {
 /// fetchone() returns one row in this format or None at EOF.
 /// fetchmany() and fetchall() preserve the full schema for zero rows.
 /// Iteration yields batches of up to arraysize rows.
+/// Use decode_json=False for UTF-8 JSON strings. Text and calendar dates
+/// are always strict, even when row fallback options are enabled.
 #[pyclass(frozen, module = "sqlaero")]
 pub(crate) struct PolarsCursor {
     core: CursorCore,
@@ -400,6 +414,8 @@ pub(crate) struct PolarsCursor {
 /// fetchone() returns one row in this format or None at EOF.
 /// fetchmany() and fetchall() preserve the full schema for zero rows.
 /// Iteration yields batches of up to arraysize rows.
+/// Use decode_json=False for UTF-8 JSON strings. Text and calendar dates
+/// are always strict, even when row fallback options are enabled.
 #[pyclass(frozen, module = "sqlaero")]
 pub(crate) struct SSPolarsCursor {
     core: CursorCore,
@@ -1755,6 +1771,8 @@ impl CursorCore {
             .format
             .preflight(py, options, connection.output_types())?;
         self.reader.open(py)?;
+        connection.open(py)?;
+        crate::control::checkpoint(py, Some(&budget))?;
         let mut lease = connection.acquire(py, &mut budget)?;
         let types = connection.types.borrow(py);
         let mut statement = if self.prepared {
@@ -1943,6 +1961,8 @@ impl CursorCore {
             .format
             .preflight(py, options, connection.output_types())?;
         self.reader.open(py)?;
+        connection.open(py)?;
+        crate::control::checkpoint(py, Some(&budget))?;
         let mut lease = connection.acquire(py, &mut budget)?;
         connection.ensure_context(py, &mut lease, &mut budget)?;
         let (context, ansi, names_codec) = connection.context(py)?;
@@ -2574,12 +2594,16 @@ impl CursorCore {
 
     fn next_row<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let row = if self.reader.format.provider().is_some() {
-            let count = Some(self.reader.fetch_size(py, None)?);
-            if self.streaming {
-                self.stream_fetch(py, count, true)?
-            } else {
-                self.reader.read(py, count, true)?
-            }
+            self.reader
+                .fetch_size(py, None)
+                .and_then(|count| {
+                    if self.streaming {
+                        self.stream_fetch(py, Some(count), true)
+                    } else {
+                        self.reader.read(py, Some(count), true)
+                    }
+                })
+                .map_err(|error| errors::at(py, error, "cursor.__next__"))?
         } else {
             self.fetchone(py)?
         };
@@ -2869,15 +2893,15 @@ macro_rules! cursor_api {
     }
 }
 cursor_api! {
-    (decode_json,set_decode_json,"Default False. False returns the original JSON text as str. True parses the complete JSON into Python values; malformed, incomplete or out-of-range content raises DataError without text fallback. This applies to JSON fields, not JSON-looking TEXT. SQL NULL remains None.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
+    (decode_json,set_decode_json,"Default False. Row cursors return JSON text as str. True parses JSON fields into Python values. Malformed, incomplete or out-of-range JSON raises DataError without text fallback. TEXT is unaffected. All columnar cursors reject decode_json=True with NotSupportedError before sending SQL. Use decode_json=False for UTF-8 string columns or a row cursor for Python objects. SQL NULL remains None in rows and null in columns.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
     (decode_geometry,set_decode_geometry,"Default False returns GEOMETRY as bytes in rows and binary in columns. True returns a read-only Geometry in rows and Arrow struct<srid: uint32, wkb: binary> in columns.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
     (decode_vector,set_decode_vector,"Default False returns VECTOR as bytes in rows and binary in columns. True returns a read-only 1D numpy.ndarray[float32] in rows and checks NumPy before sending SQL. Columnar output uses Arrow list<float32> without requiring NumPy.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
-    (decode_set,set_decode_set,"Default False. False returns SET text as str. True returns an ordered tuple[str, ...]; the empty SET is (), and an empty member is preserved. SQL NULL remains None.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
-    (decode_bit,set_decode_bit,"Default False. False returns the exact BIT bytes, including leading zero bytes. True returns an unsigned big-endian int, never a bool. Invalid BIT contents raise DataError. SQL NULL remains None.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
-    (use_decimal,set_use_decimal,"Default True. True returns exact decimal.Decimal values for DECIMAL. False uses the native correctly rounded binary64 parser and returns float, potentially losing decimal precision; invalid or non-finite results raise DataError. SQL NULL remains None.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
-    (use_timedelta,set_use_timedelta,"Default True. True returns datetime.timedelta for MySQL TIME, including negative and multi-day durations. False returns datetime.time and raises DataError for negative values or durations at least 24 hours. SQL NULL remains None.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
-    (decode_text_strict,set_decode_text_strict,"Default True. True raises UnicodeDecodeError for invalid text bytes. False preserves undecodable bytes through surrogateescape, without replacement characters. Binary fields remain bytes and input encoding is unaffected. SQL NULL remains None.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
-    (decode_date_strict,set_decode_date_strict,"Default True. True raises DataError for zero or otherwise unrepresentable DATE/DATETIME values. False returns str for unrepresentable calendars: text protocol preserves the received calendar spelling using the result codec; binary protocol has no original text and formats the received components with trustworthy fractional-second precision. For example, a zero binary DATETIME with fsp=6 becomes '0000-00-00 00:00:00.000000'. Malformed wire values still raise protocol errors; components outside the canonical display format or an untrustworthy/inconsistent precision raise DataError. Valid values retain date/datetime output in both modes. SQL NULL remains None; TIME follows use_timedelta.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
+    (decode_set,set_decode_set,"Default False returns SET text. With True, row cursors return an ordered tuple[str, ...] and columnar cursors return ordered list[str] values (Arrow list<utf8>). An empty SET becomes () or [] respectively. Empty members are preserved. SQL NULL remains None in rows and null in columns.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
+    (decode_bit,set_decode_bit,"Default False preserves exact BIT bytes including leading zeros (bytes in rows, binary in columns). True interprets BIT as unsigned big-endian integers (int in rows, uint64 in columnar output), never bool. Invalid BIT contents raise DataError. SQL NULL remains None in rows and null in columns.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
+    (use_decimal,set_use_decimal,"Default True returns exact decimal.Decimal values in rows. Exact columnar output requires reliable precision and scale and uses Decimal128 up to precision 38 or Decimal256 up to 76. Polars cannot represent Decimal256. False uses correctly rounded binary64 (float in rows, float64 in columns), potentially losing precision. Invalid or non-finite values raise DataError. SQL NULL remains None in rows and null in columns.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
+    (use_timedelta,set_use_timedelta,"Default True returns MySQL TIME as datetime.timedelta in rows or duration[us] in columnar output, including negative and multi-day durations. False returns datetime.time or time64[us] respectively and raises DataError for negative values or durations of at least 24 hours. SQL NULL remains None in rows and null in columns.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
+    (decode_text_strict,set_decode_text_strict,"Default True raises UnicodeDecodeError for invalid text bytes in rows. False preserves undecodable bytes in rows through surrogateescape without replacement characters. All columnar text must be valid UTF-8 after decoding. Invalid text raises a decoding error even with False, with no surrogateescape fallback. Use CAST(... AS BINARY) for raw bytes. Binary fields and input encoding are unaffected. SQL NULL remains None in rows and null in columns.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
+    (decode_date_strict,set_decode_date_strict,"Default True raises DataError for zero or unrepresentable DATE/DATETIME values. With False, row cursors return str for these dates. Text protocol preserves the received spelling. Binary protocol formats the components using the reported fractional precision (e.g. '0000-00-00 00:00:00.000000' at precision 6). Inconsistent precision or components outside the canonical display format raise DataError. Malformed wire values still raise protocol errors. Valid row values retain date/datetime types. All columnar cursors strictly validate calendar dates and raise DataError for zero or unrepresentable dates without string fallback. Use CAST(... AS CHAR) for text or CAST(... AS BINARY) for bytes. TIME follows use_timedelta. SQL NULL remains None in rows and null in columns.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
 }
 
 #[cfg(test)]
@@ -2888,6 +2912,191 @@ mod tests {
         stream::{Job, Stream},
     };
     use pyo3::exceptions::PyValueError;
+
+    fn slow_preflight(action: &str) -> PyResult<()> {
+        use pyo3::types::PyDict;
+        use std::io::{Read, Write};
+
+        Python::initialize();
+        Python::attach(|py| {
+            let (owner, mut peer) = connected_pair(py);
+            let globals = PyDict::new(py);
+            let module = PyModule::new(py, "preflight_native")?;
+            crate::_sqlaero(&module)?;
+            globals.set_item("m", module)?;
+            globals.set_item("conn", owner.bind(py))?;
+            globals.set_item("action", action)?;
+            assert!(owner.borrow(py).native.defer_statement(99));
+            py.run(
+                cr#"
+import importlib.util, sys, time, pyarrow
+cur = conn.cursor(m.ArrowCursor)
+tx = conn.transaction(m.ArrowCursor)
+run = dict(transaction=tx.__enter__, execute=lambda: cur.execute('SELECT 1'),
+           executemany=lambda: cur.executemany('SELECT %s', [(1,)]),
+           callproc=lambda: cur.callproc('p'))[action]
+
+class SlowArrow:
+    def find_spec(self, fullname, path, target=None):
+        if fullname == 'pyarrow':
+            return importlib.util.spec_from_loader(fullname, self)
+    def create_module(self, spec):
+        return None
+    def exec_module(self, module):
+        self.called = True
+        time.sleep(0.05)
+        if expected is ModuleNotFoundError:
+            raise ModuleNotFoundError(name='pyarrow')
+        module.__version__ = '14.0.0' if expected is m.NotSupportedError else '16.0.0'
+        module.Table = pyarrow.Table
+        module.RecordBatchReader = pyarrow.RecordBatchReader
+
+hook = SlowArrow()
+conn.operation_timeout = 0.02
+sys.meta_path.insert(0, hook)
+try:
+    for expected in (ModuleNotFoundError, m.NotSupportedError, m.OperationalTimeoutError):
+        hook.called = False
+        sys.modules.pop('pyarrow', None)
+        try:
+            run()
+        except expected as error:
+            assert type(error) is expected and hook.called, repr(error)
+            if expected is m.OperationalTimeoutError:
+                assert error.code == 65544, repr(error)
+        else:
+            raise AssertionError(action)
+        assert not conn.closed, (action, expected)
+finally:
+    sys.meta_path.remove(hook)
+    sys.modules['pyarrow'] = pyarrow
+conn.operation_timeout = 2
+"#,
+                Some(&globals),
+                None,
+            )?;
+            peer.set_nonblocking(true).unwrap();
+            assert_eq!(
+                peer.read(&mut [0]).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            peer.set_nonblocking(false).unwrap();
+            // Retry the same context. The deferred CLOSE must precede BEGIN.
+            peer.write_all(b"\x07\0\0\x01\0\0\0\x03\0\0\0\x07\0\0\x01\0\0\0\x02\0\0\0")
+                .unwrap();
+            py.run(
+                c"with tx as c: assert type(c) is m.ArrowCursor",
+                Some(&globals),
+                None,
+            )?;
+            let expected = b"\x05\0\0\0\x19\x63\0\0\0\x12\0\0\0\x03START TRANSACTION\x1f\0\0\0\x03COMMIT AND NO CHAIN NO RELEASE";
+            let mut sent = [0; 66];
+            peer.read_exact(&mut sent).unwrap();
+            assert_eq!(&sent, expected);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn columnar_preflight_transaction() -> PyResult<()> {
+        slow_preflight("transaction")
+    }
+
+    #[test]
+    fn columnar_preflight_execute() -> PyResult<()> {
+        slow_preflight("execute")
+    }
+
+    #[test]
+    fn columnar_preflight_executemany() -> PyResult<()> {
+        slow_preflight("executemany")
+    }
+
+    #[test]
+    fn columnar_preflight_callproc() -> PyResult<()> {
+        slow_preflight("callproc")
+    }
+
+    #[test]
+    fn columnar_iteration_stage_and_eof() -> PyResult<()> {
+        use std::io::Write;
+        Python::initialize();
+        Python::attach(|py| {
+            crate::_sqlaero(&PyModule::new(py, "iteration_native")?)?;
+            for class in [py.get_type::<ArrowCursor>(), py.get_type::<SSArrowCursor>()] {
+                let (owner, mut peer) = connected_pair(py);
+                let c = owner.bind(py).call_method1("cursor", (class,))?;
+                let next = py.import("builtins")?.getattr("next")?;
+                for closed in [false, true] {
+                    if closed {
+                        // A complete, empty row set has metadata and two EOF packets.
+                        let packets: &[&[u8]] = &[
+                            b"\x01",
+                            b"\x03def\x02db\x01t\x01t\x01x\x01x\x0c?\x00\xff\x00\x00\x00\x03\x00\x00\x00\x00\x00",
+                            b"\xfe\0\0\x02\0",
+                            b"\xfe\0\0\x02\0",
+                        ];
+                        for (index, payload) in packets.iter().enumerate() {
+                            peer.write_all(&[payload.len() as u8, 0, 0, index as u8 + 1])
+                                .unwrap();
+                            peer.write_all(payload).unwrap();
+                        }
+                        c.call_method1("execute", ("SELECT 1 WHERE FALSE",))?;
+                        assert!(
+                            next.call1((&c,))
+                                .unwrap_err()
+                                .is_instance_of::<PyStopIteration>(py)
+                        );
+                        c.call_method0("close")?;
+                    }
+                    let error = next.call1((&c,)).unwrap_err();
+                    assert!(
+                        error
+                            .value(py)
+                            .getattr("error_info")?
+                            .getattr("stage")?
+                            .eq("cursor.__next__")?,
+                        "{error}"
+                    );
+                }
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn columnar_public_docs_match_stubs() -> PyResult<()> {
+        Python::initialize();
+        Python::attach(|py| {
+            let globals = pyo3::types::PyDict::new(py);
+            let module = PyModule::new(py, "docs_native")?;
+            crate::_sqlaero(&module)?;
+            globals.set_item("m", module)?;
+            globals.set_item("stub", include_str!("../../../python/sqlaero/_sqlaero.pyi"))?;
+            py.run(cr#"
+import ast
+classes = {n.name: n for n in ast.parse(stub).body if isinstance(n, ast.ClassDef)}
+def check(obj, node, words):
+    doc = ' '.join(obj.__doc__.split())
+    assert all(word in doc for word in words), (node.name, doc)
+    assert doc == ' '.join(ast.get_docstring(node).split()), (node.name, doc)
+for cls in (m.Connection, m.Cursor):
+    check(cls, classes[cls.__name__], ('Cursor',))
+for cls in (m.Connection, m.Cursor, m.ArrowCursor, m.SSArrowCursor):
+    base = classes['Connection' if cls is m.Connection else '_CursorCore']
+    for key in ('decode_json','decode_set','decode_bit','decode_date_strict',
+                'decode_text_strict','use_decimal','use_timedelta'):
+        check(getattr(cls, key), next(n for n in base.body if getattr(n,'name',None)==key),
+              ('Default', 'True', 'False', 'columnar'))
+for key in ('cursor','transaction'):
+    check(getattr(m.Connection,key), next(n for n in classes['Connection'].body if getattr(n,'name',None)==key),
+          ('pyarrow.Table','pandas.DataFrame','polars.DataFrame','streaming','prepared'))
+for name in ('ArrowCursor','PandasCursor','PolarsCursor'):
+    for prefix in ('','SS'):
+        check(getattr(m,prefix+name), classes[prefix+name], ('arraysize','schema','decode_json=False'))
+"#,Some(&globals),None)
+        })
+    }
 
     #[test]
     fn expired_ready_stream_event_only_retires_unsynchronized_wire() {

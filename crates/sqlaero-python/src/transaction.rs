@@ -168,11 +168,16 @@ impl Transaction {
         }
         let connection = self.connection.borrow(py);
         connection.open(py)?;
-        let options = connection.runtime(py)?.options;
+        let (options, timeouts) = {
+            let runtime = connection.runtime(py)?;
+            (runtime.options, runtime.timeouts)
+        };
+        let mut budget = timeouts.operation();
         let _preflight = self
             .format
             .preflight(py, options, connection.output_types())?;
         connection.open(py)?;
+        crate::control::checkpoint(py, Some(&budget))?;
         self.entered.store(true, Ordering::Release);
         if self
             .scope
@@ -187,7 +192,6 @@ impl Transaction {
         }
         self.owns.store(true, Ordering::Release);
         let result = (|| {
-            let mut budget = connection.runtime(py)?.timeouts.operation();
             let mut lease = connection.acquire(py, &mut budget)?;
             let mut status = connection.facts(py)?.status;
             if status.is_none() {

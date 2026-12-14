@@ -649,18 +649,22 @@ _PolarsFactory: TypeAlias = _PolarsBufferedFactory | type[SSPolarsCursor]
 
 @final
 class Connection:
-    """Fully initialized native sync connection, created by connect()."""
+    """Fully initialized synchronous MySQL connection. Commands share one native
+    wire owner; buffered Cursor reads retain independent local ownership."""
     def __new__(cls, _factory_only: Never, /) -> Self: ...
     @overload
     def cursor(self, cursor: _TupleFactory = None, *, streaming: Literal[True],
                    prepared: bool = False) -> SSCursor:
-        """Choose result format and reading mode; exact bool/None streaming only.
+        """Create a cursor without sending SQL. Decode defaults are copied now. Later
+        changes to the connection leave this cursor unchanged.
 
-        None preserves a class choice; explicit True/False selects SS/buffered
-        within that format. Use native cursor classes or exact tuple, dict,
-        pyarrow.Table, pandas.DataFrame or polars.DataFrame classes.
-        prepared is an exact bool and
-        fixes this Cursor protocol at creation. Creating a Cursor sends no SQL.
+        Choose None (tuple rows), tuple, dict, a built-in SQLAero cursor class or the
+        exact already imported pyarrow.Table, pandas.DataFrame or polars.DataFrame
+        class. Selection imports no packages. streaming=None preserves the class mode
+        (buffered by default). An exact bool selects streaming (True) or buffered
+        (False) within the format. prepared requires an exact bool and fixes the
+        cursor protocol to prepared (True) or text (False). Execution loads required
+        packages on demand and checks minimum versions before sending SQL.
         """
         ...
     @overload
@@ -762,11 +766,18 @@ class Connection:
     @overload
     def transaction(self, cursor: _TupleFactory = None, *, streaming: Literal[True],
                    prepared: bool = False) -> _Transaction[SSCursor]:
-        """Enter one managed transaction with the same Cursor selection rules.
+        """Return a managed transaction. Entry copies current decode defaults and checks
+        required packages and minimum versions on demand before BEGIN.
 
-        Entry starts the transaction. Exit finishes this Cursor response before
-        committing on success or rolling back on failure, then closes it under
-        the existing shared cleanup deadline. There is no nested-savepoint scope.
+        Choose None (tuple rows), tuple, dict, a built-in SQLAero cursor class or the
+        exact already imported pyarrow.Table, pandas.DataFrame or polars.DataFrame
+        class. Selection imports no packages. streaming=None preserves the class mode
+        (buffered by default). An exact bool selects streaming (True) or buffered
+        (False) within the format. prepared requires an exact bool and fixes the
+        cursor protocol to prepared (True) or text (False). Existing transactions and
+        managed scopes are rejected. Manual boundaries remain allowed. Exit drains the
+        cursor, commits on success or rolls back on failure, then closes the cursor
+        under the shared cleanup deadline. Only the current transaction is ended.
         """
         ...
     @overload
@@ -1122,15 +1133,17 @@ class Connection:
         ...
     @property
     def decode_json(self) -> bool:
-        """Default False. False returns the original JSON text as str. True parses
-        the complete JSON into Python values; malformed, incomplete or out-of-
-        range content raises DataError without text fallback. This applies to
-        JSON fields, not JSON-looking TEXT. SQL NULL remains None.
+        """Default False. Row cursors return JSON text as str. True parses JSON fields
+        into Python values. Malformed, incomplete or out-of-range JSON raises
+        DataError without text fallback. TEXT is unaffected. All columnar cursors
+        reject decode_json=True with NotSupportedError before sending SQL. Use
+        decode_json=False for UTF-8 string columns or a row cursor for Python objects.
+        SQL NULL remains None in rows and null in columns.
 
-        This local default is copied only to new Cursors; existing Cursors and
-        results do not change. Exact bool assignment only; other types raise
-        TypeError. Reads and assignments send no SQL. Saved values remain
-        readable after close, but assignment after close raises InterfaceError.
+        This local default is copied only to new Cursors; existing Cursors and results
+        do not change. Exact bool assignment only; other types raise TypeError. Reads
+        and assignments send no SQL. Saved values remain readable after close, but
+        assignment after close raises InterfaceError.
         """
         ...
     @decode_json.setter
@@ -1165,93 +1178,102 @@ class Connection:
     def decode_vector(self, value: bool) -> None: ...
     @property
     def decode_set(self) -> bool:
-        """Default False. False returns SET text as str. True returns an ordered
-        tuple[str, ...]; the empty SET is (), and an empty member is preserved.
-        SQL NULL remains None.
+        """Default False returns SET text. With True, row cursors return an ordered
+        tuple[str, ...] and columnar cursors return ordered list[str] values (Arrow
+        list<utf8>). An empty SET becomes () or [] respectively. Empty members are
+        preserved. SQL NULL remains None in rows and null in columns.
 
-        This local default is copied only to new Cursors; existing Cursors and
-        results do not change. Exact bool assignment only; other types raise
-        TypeError. Reads and assignments send no SQL. Saved values remain
-        readable after close, but assignment after close raises InterfaceError.
+        This local default is copied only to new Cursors; existing Cursors and results
+        do not change. Exact bool assignment only; other types raise TypeError. Reads
+        and assignments send no SQL. Saved values remain readable after close, but
+        assignment after close raises InterfaceError.
         """
         ...
     @decode_set.setter
     def decode_set(self, value: bool) -> None: ...
     @property
     def decode_bit(self) -> bool:
-        """Default False. False returns the exact BIT bytes, including leading zero
-        bytes. True returns an unsigned big-endian int, never a bool. Invalid
-        BIT contents raise DataError. SQL NULL remains None.
+        """Default False preserves exact BIT bytes including leading zeros (bytes in
+        rows, binary in columns). True interprets BIT as unsigned big-endian integers
+        (int in rows, uint64 in columnar output), never bool. Invalid BIT contents
+        raise DataError. SQL NULL remains None in rows and null in columns.
 
-        This local default is copied only to new Cursors; existing Cursors and
-        results do not change. Exact bool assignment only; other types raise
-        TypeError. Reads and assignments send no SQL. Saved values remain
-        readable after close, but assignment after close raises InterfaceError.
+        This local default is copied only to new Cursors; existing Cursors and results
+        do not change. Exact bool assignment only; other types raise TypeError. Reads
+        and assignments send no SQL. Saved values remain readable after close, but
+        assignment after close raises InterfaceError.
         """
         ...
     @decode_bit.setter
     def decode_bit(self, value: bool) -> None: ...
     @property
     def use_decimal(self) -> bool:
-        """Default True. True returns exact decimal.Decimal values for DECIMAL.
-        False uses the native correctly rounded binary64 parser and returns
-        float, potentially losing decimal precision; invalid or non-finite
-        results raise DataError. SQL NULL remains None.
+        """Default True returns exact decimal.Decimal values in rows. Exact columnar
+        output requires reliable precision and scale and uses Decimal128 up to
+        precision 38 or Decimal256 up to 76. Polars cannot represent Decimal256. False
+        uses correctly rounded binary64 (float in rows, float64 in columns),
+        potentially losing precision. Invalid or non-finite values raise DataError.
+        SQL NULL remains None in rows and null in columns.
 
-        This local default is copied only to new Cursors; existing Cursors and
-        results do not change. Exact bool assignment only; other types raise
-        TypeError. Reads and assignments send no SQL. Saved values remain
-        readable after close, but assignment after close raises InterfaceError.
+        This local default is copied only to new Cursors; existing Cursors and results
+        do not change. Exact bool assignment only; other types raise TypeError. Reads
+        and assignments send no SQL. Saved values remain readable after close, but
+        assignment after close raises InterfaceError.
         """
         ...
     @use_decimal.setter
     def use_decimal(self, value: bool) -> None: ...
     @property
     def use_timedelta(self) -> bool:
-        """Default True. True returns datetime.timedelta for MySQL TIME, including
-        negative and multi-day durations. False returns datetime.time and raises
-        DataError for negative values or durations at least 24 hours. SQL NULL
-        remains None.
+        """Default True returns MySQL TIME as datetime.timedelta in rows or duration[us]
+        in columnar output, including negative and multi-day durations. False returns
+        datetime.time or time64[us] respectively and raises DataError for negative
+        values or durations of at least 24 hours. SQL NULL remains None in rows and
+        null in columns.
 
-        This local default is copied only to new Cursors; existing Cursors and
-        results do not change. Exact bool assignment only; other types raise
-        TypeError. Reads and assignments send no SQL. Saved values remain
-        readable after close, but assignment after close raises InterfaceError.
+        This local default is copied only to new Cursors; existing Cursors and results
+        do not change. Exact bool assignment only; other types raise TypeError. Reads
+        and assignments send no SQL. Saved values remain readable after close, but
+        assignment after close raises InterfaceError.
         """
         ...
     @use_timedelta.setter
     def use_timedelta(self, value: bool) -> None: ...
     @property
     def decode_text_strict(self) -> bool:
-        """Default True. True raises UnicodeDecodeError for invalid text bytes.
-        False preserves undecodable bytes through surrogateescape, without
-        replacement characters. Binary fields remain bytes and input encoding is
-        unaffected. SQL NULL remains None.
+        """Default True raises UnicodeDecodeError for invalid text bytes in rows. False
+        preserves undecodable bytes in rows through surrogateescape without
+        replacement characters. All columnar text must be valid UTF-8 after decoding.
+        Invalid text raises a decoding error even with False, with no surrogateescape
+        fallback. Use CAST(... AS BINARY) for raw bytes. Binary fields and input
+        encoding are unaffected. SQL NULL remains None in rows and null in columns.
 
-        This local default is copied only to new Cursors; existing Cursors and
-        results do not change. Exact bool assignment only; other types raise
-        TypeError. Reads and assignments send no SQL. Saved values remain
-        readable after close, but assignment after close raises InterfaceError.
+        This local default is copied only to new Cursors; existing Cursors and results
+        do not change. Exact bool assignment only; other types raise TypeError. Reads
+        and assignments send no SQL. Saved values remain readable after close, but
+        assignment after close raises InterfaceError.
         """
         ...
     @decode_text_strict.setter
     def decode_text_strict(self, value: bool) -> None: ...
     @property
     def decode_date_strict(self) -> bool:
-        """Default True. True raises DataError for zero or otherwise
-        unrepresentable DATE/DATETIME values. False returns str for invalid
-        calendars. Text protocol preserves the received calendar spelling using
-        the result codec. Binary protocol has no original text: it formats the
-        received components with trustworthy fractional-second precision, e.g.
-        zero DATETIME with fsp=6 is '0000-00-00 00:00:00.000000'. Malformed wire
-        values still raise protocol errors; components outside canonical display
-        or untrustworthy/inconsistent precision raise DataError. Valid values retain date/datetime output
-        in both modes. SQL NULL remains None; TIME follows use_timedelta.
+        """Default True raises DataError for zero or unrepresentable DATE/DATETIME
+        values. With False, row cursors return str for these dates. Text protocol
+        preserves the received spelling. Binary protocol formats the components using
+        the reported fractional precision (e.g. '0000-00-00 00:00:00.000000' at
+        precision 6). Inconsistent precision or components outside the canonical
+        display format raise DataError. Malformed wire values still raise protocol
+        errors. Valid row values retain date/datetime types. All columnar cursors
+        strictly validate calendar dates and raise DataError for zero or
+        unrepresentable dates without string fallback. Use CAST(... AS CHAR) for text
+        or CAST(... AS BINARY) for bytes. TIME follows use_timedelta. SQL NULL remains
+        None in rows and null in columns.
 
-        This local default is copied only to new Cursors; existing Cursors and
-        results do not change. Exact bool assignment only; other types raise
-        TypeError. Reads and assignments send no SQL. Saved values remain
-        readable after close, but assignment after close raises InterfaceError.
+        This local default is copied only to new Cursors; existing Cursors and results
+        do not change. Exact bool assignment only; other types raise TypeError. Reads
+        and assignments send no SQL. Saved values remain readable after close, but
+        assignment after close raises InterfaceError.
         """
         ...
     @decode_date_strict.setter
@@ -1592,16 +1614,18 @@ class _CursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
         ...
     @property
     def decode_json(self) -> bool:
-        """Default False. False returns the original JSON text as str. True parses
-        the complete JSON into Python values; malformed, incomplete or out-of-
-        range content raises DataError without text fallback. This applies to
-        JSON fields, not JSON-looking TEXT. SQL NULL remains None.
+        """Default False. Row cursors return JSON text as str. True parses JSON fields
+        into Python values. Malformed, incomplete or out-of-range JSON raises
+        DataError without text fallback. TEXT is unaffected. All columnar cursors
+        reject decode_json=True with NotSupportedError before sending SQL. Use
+        decode_json=False for UTF-8 string columns or a row cursor for Python objects.
+        SQL NULL remains None in rows and null in columns.
 
-        The initial value is copied from Connection. Changes apply only to
-        subsequent executions; existing results keep their execution-time
-        snapshot. Exact bool assignment only; other types raise TypeError. Reads
-        and assignments send no SQL. Saved values remain readable after close,
-        but assignment after close raises InterfaceError.
+        The initial value is copied from Connection. Changes apply only to subsequent
+        executions; existing results keep their execution-time snapshot. Exact bool
+        assignment only; other types raise TypeError. Reads and assignments send no
+        SQL. Saved values remain readable after close, but assignment after close
+        raises InterfaceError.
         """
         ...
     @decode_json.setter
@@ -1638,99 +1662,108 @@ class _CursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
     def decode_vector(self, value: bool) -> None: ...
     @property
     def decode_set(self) -> bool:
-        """Default False. False returns SET text as str. True returns an ordered
-        tuple[str, ...]; the empty SET is (), and an empty member is preserved.
-        SQL NULL remains None.
+        """Default False returns SET text. With True, row cursors return an ordered
+        tuple[str, ...] and columnar cursors return ordered list[str] values (Arrow
+        list<utf8>). An empty SET becomes () or [] respectively. Empty members are
+        preserved. SQL NULL remains None in rows and null in columns.
 
-        The initial value is copied from Connection. Changes apply only to
-        subsequent executions; existing results keep their execution-time
-        snapshot. Exact bool assignment only; other types raise TypeError. Reads
-        and assignments send no SQL. Saved values remain readable after close,
-        but assignment after close raises InterfaceError.
+        The initial value is copied from Connection. Changes apply only to subsequent
+        executions; existing results keep their execution-time snapshot. Exact bool
+        assignment only; other types raise TypeError. Reads and assignments send no
+        SQL. Saved values remain readable after close, but assignment after close
+        raises InterfaceError.
         """
         ...
     @decode_set.setter
     def decode_set(self, value: bool) -> None: ...
     @property
     def decode_bit(self) -> bool:
-        """Default False. False returns the exact BIT bytes, including leading zero
-        bytes. True returns an unsigned big-endian int, never a bool. Invalid
-        BIT contents raise DataError. SQL NULL remains None.
+        """Default False preserves exact BIT bytes including leading zeros (bytes in
+        rows, binary in columns). True interprets BIT as unsigned big-endian integers
+        (int in rows, uint64 in columnar output), never bool. Invalid BIT contents
+        raise DataError. SQL NULL remains None in rows and null in columns.
 
-        The initial value is copied from Connection. Changes apply only to
-        subsequent executions; existing results keep their execution-time
-        snapshot. Exact bool assignment only; other types raise TypeError. Reads
-        and assignments send no SQL. Saved values remain readable after close,
-        but assignment after close raises InterfaceError.
+        The initial value is copied from Connection. Changes apply only to subsequent
+        executions; existing results keep their execution-time snapshot. Exact bool
+        assignment only; other types raise TypeError. Reads and assignments send no
+        SQL. Saved values remain readable after close, but assignment after close
+        raises InterfaceError.
         """
         ...
     @decode_bit.setter
     def decode_bit(self, value: bool) -> None: ...
     @property
     def use_decimal(self) -> bool:
-        """Default True. True returns exact decimal.Decimal values for DECIMAL.
-        False uses the native correctly rounded binary64 parser and returns
-        float, potentially losing decimal precision; invalid or non-finite
-        results raise DataError. SQL NULL remains None.
+        """Default True returns exact decimal.Decimal values in rows. Exact columnar
+        output requires reliable precision and scale and uses Decimal128 up to
+        precision 38 or Decimal256 up to 76. Polars cannot represent Decimal256. False
+        uses correctly rounded binary64 (float in rows, float64 in columns),
+        potentially losing precision. Invalid or non-finite values raise DataError.
+        SQL NULL remains None in rows and null in columns.
 
-        The initial value is copied from Connection. Changes apply only to
-        subsequent executions; existing results keep their execution-time
-        snapshot. Exact bool assignment only; other types raise TypeError. Reads
-        and assignments send no SQL. Saved values remain readable after close,
-        but assignment after close raises InterfaceError.
+        The initial value is copied from Connection. Changes apply only to subsequent
+        executions; existing results keep their execution-time snapshot. Exact bool
+        assignment only; other types raise TypeError. Reads and assignments send no
+        SQL. Saved values remain readable after close, but assignment after close
+        raises InterfaceError.
         """
         ...
     @use_decimal.setter
     def use_decimal(self, value: bool) -> None: ...
     @property
     def use_timedelta(self) -> bool:
-        """Default True. True returns datetime.timedelta for MySQL TIME, including
-        negative and multi-day durations. False returns datetime.time and raises
-        DataError for negative values or durations at least 24 hours. SQL NULL
-        remains None.
+        """Default True returns MySQL TIME as datetime.timedelta in rows or duration[us]
+        in columnar output, including negative and multi-day durations. False returns
+        datetime.time or time64[us] respectively and raises DataError for negative
+        values or durations of at least 24 hours. SQL NULL remains None in rows and
+        null in columns.
 
-        The initial value is copied from Connection. Changes apply only to
-        subsequent executions; existing results keep their execution-time
-        snapshot. Exact bool assignment only; other types raise TypeError. Reads
-        and assignments send no SQL. Saved values remain readable after close,
-        but assignment after close raises InterfaceError.
+        The initial value is copied from Connection. Changes apply only to subsequent
+        executions; existing results keep their execution-time snapshot. Exact bool
+        assignment only; other types raise TypeError. Reads and assignments send no
+        SQL. Saved values remain readable after close, but assignment after close
+        raises InterfaceError.
         """
         ...
     @use_timedelta.setter
     def use_timedelta(self, value: bool) -> None: ...
     @property
     def decode_text_strict(self) -> bool:
-        """Default True. True raises UnicodeDecodeError for invalid text bytes.
-        False preserves undecodable bytes through surrogateescape, without
-        replacement characters. Binary fields remain bytes and input encoding is
-        unaffected. SQL NULL remains None.
+        """Default True raises UnicodeDecodeError for invalid text bytes in rows. False
+        preserves undecodable bytes in rows through surrogateescape without
+        replacement characters. All columnar text must be valid UTF-8 after decoding.
+        Invalid text raises a decoding error even with False, with no surrogateescape
+        fallback. Use CAST(... AS BINARY) for raw bytes. Binary fields and input
+        encoding are unaffected. SQL NULL remains None in rows and null in columns.
 
-        The initial value is copied from Connection. Changes apply only to
-        subsequent executions; existing results keep their execution-time
-        snapshot. Exact bool assignment only; other types raise TypeError. Reads
-        and assignments send no SQL. Saved values remain readable after close,
-        but assignment after close raises InterfaceError.
+        The initial value is copied from Connection. Changes apply only to subsequent
+        executions; existing results keep their execution-time snapshot. Exact bool
+        assignment only; other types raise TypeError. Reads and assignments send no
+        SQL. Saved values remain readable after close, but assignment after close
+        raises InterfaceError.
         """
         ...
     @decode_text_strict.setter
     def decode_text_strict(self, value: bool) -> None: ...
     @property
     def decode_date_strict(self) -> bool:
-        """Default True. True raises DataError for zero or otherwise
-        unrepresentable DATE/DATETIME values. False returns str for invalid
-        calendars. Text protocol preserves the received calendar spelling using
-        the result codec. Binary protocol has no original text: it formats the
-        received components with trustworthy fractional-second precision, e.g.
-        zero DATETIME with fsp=6 is '0000-00-00 00:00:00.000000'. Malformed wire
-        values still raise protocol errors; components outside canonical display
-        or untrustworthy/inconsistent precision raise DataError. Valid values retain date/datetime output
-        in both modes. SQL NULL remains None; TIME follows use_timedelta.
+        """Default True raises DataError for zero or unrepresentable DATE/DATETIME
+        values. With False, row cursors return str for these dates. Text protocol
+        preserves the received spelling. Binary protocol formats the components using
+        the reported fractional precision (e.g. '0000-00-00 00:00:00.000000' at
+        precision 6). Inconsistent precision or components outside the canonical
+        display format raise DataError. Malformed wire values still raise protocol
+        errors. Valid row values retain date/datetime types. All columnar cursors
+        strictly validate calendar dates and raise DataError for zero or
+        unrepresentable dates without string fallback. Use CAST(... AS CHAR) for text
+        or CAST(... AS BINARY) for bytes. TIME follows use_timedelta. SQL NULL remains
+        None in rows and null in columns.
 
-        The initial value is copied from Connection. Changes apply only to
-        subsequent executions; existing results keep their execution-time
-        snapshot. Exact bool assignment only; other types raise TypeError. Reads
-        and assignments send no SQL. Saved values remain readable after close,
-        but assignment after close raises InterfaceError.
+        The initial value is copied from Connection. Changes apply only to subsequent
+        executions; existing results keep their execution-time snapshot. Exact bool
+        assignment only; other types raise TypeError. Reads and assignments send no
+        SQL. Saved values remain readable after close, but assignment after close
+        raises InterfaceError.
         """
         ...
     @decode_date_strict.setter
@@ -1782,6 +1815,8 @@ class ArrowCursor(_CursorCore[Any, Any, int]):
     fetchone() returns one row in this format or None at EOF.
     fetchmany() and fetchall() preserve the full schema for zero rows.
     Iteration yields batches of up to arraysize rows.
+    Use decode_json=False for UTF-8 JSON strings. Text and calendar dates
+    are always strict, even when row fallback options are enabled.
     """
 
 @final
@@ -1790,6 +1825,8 @@ class SSArrowCursor(_CursorCore[Any, Any, int | None]):
     fetchone() returns one row in this format or None at EOF.
     fetchmany() and fetchall() preserve the full schema for zero rows.
     Iteration yields batches of up to arraysize rows.
+    Use decode_json=False for UTF-8 JSON strings. Text and calendar dates
+    are always strict, even when row fallback options are enabled.
     """
 
 @final
@@ -1798,6 +1835,8 @@ class PandasCursor(_CursorCore[Any, Any, int]):
     fetchone() returns one row in this format or None at EOF.
     fetchmany() and fetchall() preserve the full schema for zero rows.
     Iteration yields batches of up to arraysize rows.
+    Use decode_json=False for UTF-8 JSON strings. Text and calendar dates
+    are always strict, even when row fallback options are enabled.
     """
 
 @final
@@ -1806,6 +1845,8 @@ class SSPandasCursor(_CursorCore[Any, Any, int | None]):
     fetchone() returns one row in this format or None at EOF.
     fetchmany() and fetchall() preserve the full schema for zero rows.
     Iteration yields batches of up to arraysize rows.
+    Use decode_json=False for UTF-8 JSON strings. Text and calendar dates
+    are always strict, even when row fallback options are enabled.
     """
 
 @final
@@ -1814,6 +1855,8 @@ class PolarsCursor(_CursorCore[Any, Any, int]):
     fetchone() returns one row in this format or None at EOF.
     fetchmany() and fetchall() preserve the full schema for zero rows.
     Iteration yields batches of up to arraysize rows.
+    Use decode_json=False for UTF-8 JSON strings. Text and calendar dates
+    are always strict, even when row fallback options are enabled.
     """
 
 @final
@@ -1822,6 +1865,8 @@ class SSPolarsCursor(_CursorCore[Any, Any, int | None]):
     fetchone() returns one row in this format or None at EOF.
     fetchmany() and fetchall() preserve the full schema for zero rows.
     Iteration yields batches of up to arraysize rows.
+    Use decode_json=False for UTF-8 JSON strings. Text and calendar dates
+    are always strict, even when row fallback options are enabled.
     """
 
 @final
