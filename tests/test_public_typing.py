@@ -437,6 +437,12 @@ def test_columnar_docs_match_installed_stub() -> None:
     options = {
         "decode_json": ("reject decode_json=True", "before sending SQL", "decode_json=False"),
         "decode_set": ("tuple[str, ...]", "ordered list[str]", "list<utf8>"),
+        "decode_bit": ("unsigned big-endian integers", "int in rows, uint64 in columnar output", "never bool"),
+        "use_decimal": ("decimal.Decimal values in rows", "Decimal128 up to precision 38 or Decimal256 up to 76",
+                        "Polars cannot represent Decimal256", "float in rows, float64 in columns"),
+        "decode_geometry": ("read-only Geometry in rows", "Arrow struct<srid: uint32, wkb: binary>"),
+        "decode_vector": ("read-only 1D numpy.ndarray[float32] in rows",
+                          "Arrow list<float32> without requiring NumPy"),
         "decode_text_strict": ("surrogateescape", "valid UTF-8", "CAST(... AS BINARY)"),
         "decode_date_strict": ("row cursors return str", "without string fallback", "CAST(... AS BINARY)"),
         "use_timedelta": ("datetime.time", "Arrow and pandas use time64[us]",
