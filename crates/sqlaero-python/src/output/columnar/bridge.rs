@@ -11,7 +11,7 @@ use arrow_array::{RecordBatch, RecordBatchIterator, ffi_stream::FFI_ArrowArraySt
 use arrow_schema::SchemaRef;
 use pyo3::{
     prelude::*,
-    types::{PyCapsule, PyString},
+    types::{PyCapsule, PyString, PyWeakrefMethods, PyWeakrefReference},
 };
 use std::sync::{Arc, Mutex};
 
@@ -44,8 +44,62 @@ pub(crate) enum ColumnarTarget<'a> {
     Pandas(&'a PandasOutputApi),
     Polars(&'a PolarsOutputApi),
 }
+struct PolarsRegistration {
+    reference: Py<PyWeakrefReference>,
+    _copies: Vec<Arc<ChargeToken>>,
+}
+
+#[pyclass(frozen)]
+pub(super) struct PolarsWatch(Mutex<Option<PolarsRegistration>>);
+
+impl PolarsWatch {
+    fn detach(&self, dead: Option<&Bound<'_, PyWeakrefReference>>) {
+        // The callback is accessible via weakref.__callback__. Only accept a
+        // death notification for our own reference, or an explicit commit.
+        let registration = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take_if(|entry| dead.is_none_or(|reference| entry.reference.is(reference)));
+        // Release Python ownership outside the lock.
+        drop(registration);
+    }
+}
+
+#[pymethods]
+impl PolarsWatch {
+    fn __call__(&self, reference: &Bound<'_, PyWeakrefReference>) {
+        if reference.upgrade().is_none() {
+            self.detach(Some(reference));
+        }
+    }
+}
+
+pub(super) fn watch_polars<'py>(
+    frame: &Bound<'py, PyAny>,
+    copies: Vec<Arc<ChargeToken>>,
+) -> PyResult<Bound<'py, PolarsWatch>> {
+    let py = frame.py();
+    crate::class_type::<PolarsWatch>(py)?;
+    let watch = Bound::new(py, PolarsWatch(Mutex::new(None)))?;
+    let reference = PyWeakrefReference::new_with(frame, &watch)?;
+    // CPython does not retain weakrefs. Keep this registration alive through
+    // its callback, never the frame. Commit or referent death breaks the link
+    // without a Python registry or a fallible call after reader commit.
+    *watch
+        .get()
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(PolarsRegistration {
+        reference: reference.unbind(),
+        _copies: copies,
+    });
+    Ok(watch)
+}
+
 pub(crate) struct ColumnarOutput {
     object: Py<PyAny>,
+    watch: Option<Py<PolarsWatch>>,
     charges: Vec<Arc<ChargeToken>>,
     pub(crate) row_count: usize,
 }
@@ -58,6 +112,9 @@ impl ColumnarOutput {
     pub(crate) fn into_committed(self, py: Python<'_>) -> Bound<'_, PyAny> {
         for token in self.charges {
             token.release_on_handover();
+        }
+        if let Some(watch) = self.watch {
+            watch.get().detach(None);
         }
         self.object.into_bound(py)
     }
@@ -76,10 +133,16 @@ pub(super) fn export(
 ) -> PyResult<ColumnarOutput> {
     let Built {
         batches,
-        charges,
+        mut charges,
         row_count,
-        bridge_charges: _bridge,
+        descriptors: _descriptors,
+        copies,
     } = built;
+    charges
+        .try_reserve(copies.len())
+        .map_err(|_| errors::memory_error(py))?;
+    charges.extend(copies.iter().cloned());
+    let mut watch = None;
     // Bound::new uses type_object_raw, which panics on cold initialization
     // failure. Initialize privately and propagate the allocation error first.
     crate::class_type::<_ArrowStreamExport>(py)?;
@@ -114,7 +177,14 @@ pub(super) fn export(
             errors::attribute(&table, c"to_pandas")?.call((), Some(&kwargs))
         }
         (ColumnarProvider::Polars, ColumnarTarget::Polars(api)) => {
-            api.data_frame.bind(py).call1((export,))
+            // Until the constructor returns a frame, only the stack can
+            // cover the conversion peak. Register before callback's trailing
+            // checkpoint or any validation that could retain a traceback.
+            let frame = api.data_frame.bind(py).call1((export,))?;
+            if !copies.is_empty() {
+                watch = Some(watch_polars(&frame, copies)?.unbind());
+            }
+            Ok(frame)
         }
         _ => Err(errors::client(
             py,
@@ -136,6 +206,7 @@ pub(super) fn export(
     control::checkpoint(py, control)?;
     Ok(ColumnarOutput {
         object: object.unbind(),
+        watch,
         charges,
         row_count,
     })

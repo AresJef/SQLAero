@@ -1,7 +1,7 @@
 //! Size each batch before allocating its final typed buffers.
 #![deny(unsafe_code)]
 use super::{
-    Code, ColumnarPlan,
+    Code, ColumnarPlan, LiveCharges,
     accounting::{ChargeToken, claim_buffer},
     estimate_polars_bridge_bytes, invalid, overflow, reserve,
     schema::ColumnarKind,
@@ -83,7 +83,8 @@ impl Row<'_> {
 pub(super) struct Built {
     pub(super) batches: Vec<RecordBatch>,
     pub(super) charges: Vec<Arc<ChargeToken>>,
-    pub(super) bridge_charges: Vec<Reservation>,
+    pub(super) descriptors: Vec<Reservation>,
+    pub(super) copies: Vec<Arc<ChargeToken>>,
     pub(super) row_count: usize,
 }
 #[derive(Default, Clone, Copy)]
@@ -96,6 +97,7 @@ struct Size {
 struct Context<'a> {
     py: Python<'a>,
     scope: &'a Arc<Scope>,
+    live: Option<&'a LiveCharges>,
     control: Option<&'a dyn Checkpoint>,
     cells: Cell<usize>,
     bytes: Cell<usize>,
@@ -223,6 +225,7 @@ impl Context<'_> {
         Ok(size)
     }
 }
+#[cfg(test)]
 pub(super) fn build(
     py: Python<'_>,
     plan: &ColumnarPlan,
@@ -230,7 +233,18 @@ pub(super) fn build(
     scope: &Arc<Scope>,
     control: Option<&dyn Checkpoint>,
 ) -> PyResult<Built> {
-    build_inner(py, plan, slices, scope, control, i32::MAX as usize)
+    build_tracked(py, plan, slices, scope, control, None)
+}
+
+pub(super) fn build_tracked(
+    py: Python<'_>,
+    plan: &ColumnarPlan,
+    slices: &[RowSlice<'_>],
+    scope: &Arc<Scope>,
+    control: Option<&dyn Checkpoint>,
+    live: Option<&LiveCharges>,
+) -> PyResult<Built> {
+    build_inner(py, plan, slices, scope, control, live, i32::MAX as usize)
 }
 
 #[cfg(test)]
@@ -248,6 +262,7 @@ pub(super) fn build_limited(
         slices,
         scope,
         control,
+        None,
         limit.min(i32::MAX as usize),
     )
 }
@@ -258,6 +273,7 @@ fn build_inner(
     slices: &[RowSlice<'_>],
     scope: &Arc<Scope>,
     control: Option<&dyn Checkpoint>,
+    live: Option<&LiveCharges>,
     limit: usize,
 ) -> PyResult<Built> {
     control::checkpoint(py, control)?;
@@ -265,6 +281,7 @@ fn build_inner(
         py,
         scope,
         control,
+        live,
         cells: Cell::new(0),
         bytes: Cell::new(0),
     };
@@ -290,12 +307,13 @@ fn build_inner(
     let mut built = Built {
         batches: Vec::new(),
         charges: Vec::new(),
-        bridge_charges: reserve(py, 1)?,
+        descriptors: reserve(py, 1)?,
+        copies: Vec::new(),
         row_count: 0,
     };
     // Cover the stream and schema even when the reader yields no batches.
     let descriptors = plan.bridge_descriptor_bytes().ok_or_else(|| overflow(py))?;
-    built.bridge_charges.push(cx.charge(descriptors)?);
+    built.descriptors.push(cx.charge(descriptors)?);
     let mut sizes = reserve(py, plan.kinds.len())?;
     let mut next = reserve(py, plan.kinds.len())?;
     while rows.peek().is_some() {
@@ -331,11 +349,14 @@ fn build_inner(
             count = count.checked_add(1).ok_or_else(|| overflow(py))?;
             rows.next();
         }
-        let mut extra = if built.batches.is_empty() {
-            0
-        } else {
-            descriptors
-        };
+        if !built.batches.is_empty() {
+            built
+                .descriptors
+                .try_reserve(1)
+                .map_err(|_| errors::memory_error(py))?;
+            built.descriptors.push(cx.charge(descriptors)?);
+        }
+        let mut extra = 0usize;
         if plan.target == ColumnarProvider::Polars {
             for (kind, size) in plan.kinds.iter().zip(&sizes) {
                 let bytes = estimate_polars_bridge_bytes(&kind.dtype, count, size.children)
@@ -345,10 +366,10 @@ fn build_inner(
         }
         if extra != 0 {
             built
-                .bridge_charges
+                .copies
                 .try_reserve(1)
                 .map_err(|_| errors::memory_error(py))?;
-            built.bridge_charges.push(cx.charge(extra)?);
+            built.copies.push(ChargeToken::new(cx.charge(extra)?, live));
         }
         built
             .charges
@@ -392,9 +413,13 @@ fn arrow_error(py: Python<'_>, e: arrow_schema::ArrowError) -> PyErr {
         format_args!("cannot construct Arrow array: {e}"),
     )
 }
-fn transfer<T: ArrowNativeType>(b: Buffer<T>, charges: &mut Vec<Arc<ChargeToken>>) -> ArrowBuffer {
+fn transfer<T: ArrowNativeType>(
+    b: Buffer<T>,
+    charges: &mut Vec<Arc<ChargeToken>>,
+    live: Option<&LiveCharges>,
+) -> ArrowBuffer {
     let (values, reservation) = b.into_vec_and_reservation();
-    let (buffer, token) = claim_buffer(values, reservation);
+    let (buffer, token) = claim_buffer(values, reservation, live);
     if let Some(token) = token {
         charges.push(token);
     }
@@ -531,7 +556,7 @@ impl Column<'_> {
                     };
                     values.push(n).map_err(|e| output::memory(py, e))
                 })?;
-                data.add_buffer(transfer(values, charges))
+                data.add_buffer(transfer(values, charges, self.cx.live))
             }};
         }
         macro_rules! int {
@@ -610,10 +635,10 @@ impl Column<'_> {
                 })?;
                 let child = ArrayData::builder(D::Float32)
                     .len(floats.len())
-                    .add_buffer(transfer(floats, charges))
+                    .add_buffer(transfer(floats, charges, self.cx.live))
                     .build()
                     .map_err(|e| arrow_error(py, e))?;
-                data.add_buffer(transfer(offsets, charges))
+                data.add_buffer(transfer(offsets, charges, self.cx.live))
                     .add_child_data(child)
             }
             D::Binary | D::Utf8 | D::Struct(_) | D::List(_) => {
@@ -685,8 +710,8 @@ impl Column<'_> {
                     }
                     .map_err(|e| output::memory(py, e))
                 })?;
-                let offsets = transfer(offsets, charges);
-                let payload = transfer(payload, charges);
+                let offsets = transfer(offsets, charges, self.cx.live);
+                let payload = transfer(payload, charges, self.cx.live);
                 if let Some(parent) = parents {
                     let child = ArrayData::builder(D::Utf8)
                         .len(slots)
@@ -694,12 +719,12 @@ impl Column<'_> {
                         .add_buffer(payload)
                         .build()
                         .map_err(|e| arrow_error(py, e))?;
-                    data.add_buffer(transfer(parent, charges))
+                    data.add_buffer(transfer(parent, charges, self.cx.live))
                         .add_child_data(child)
                 } else if let Some(values) = srids {
                     let srid = ArrayData::builder(D::UInt32)
                         .len(slots)
-                        .add_buffer(transfer(values, charges))
+                        .add_buffer(transfer(values, charges, self.cx.live))
                         .build()
                         .map_err(|e| arrow_error(py, e))?;
                     let wkb = ArrayData::builder(D::Binary)
@@ -715,7 +740,7 @@ impl Column<'_> {
             }
             _ => return Err(invalid(py, "unsupported frozen column type")),
         };
-        data.null_bit_buffer(validity.map(|b| transfer(b, charges)))
+        data.null_bit_buffer(validity.map(|b| transfer(b, charges, self.cx.live)))
             .build()
             .map_err(|e| arrow_error(py, e))
     }

@@ -1,19 +1,69 @@
-//! Bind the original quota reservation to the shared Arrow allocation.
+//! Keep quota with Arrow allocations and Polars copies until handover or final drop.
 #![deny(unsafe_code)]
 use arrow_buffer::{ArrowNativeType, Buffer, MemoryPool, MemoryReservation};
 use arrow_schema::DataType;
 use sqlaero_core::memory::Reservation;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
+
+/// Counts uncommitted reservations, independently of how many owners share them.
+#[derive(Clone, Debug)]
+pub(crate) struct LiveCharges(Arc<AtomicUsize>);
+
+impl LiveCharges {
+    pub(crate) fn new() -> Self {
+        Self(Arc::default())
+    }
+
+    pub(crate) fn live_count(&self) -> usize {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+impl Default for LiveCharges {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 pub(crate) struct ChargeToken {
     reservation: Mutex<Option<Reservation>>,
+    live: Option<Arc<AtomicUsize>>,
 }
+
 impl ChargeToken {
+    pub(super) fn new(reservation: Reservation, live: Option<&LiveCharges>) -> Arc<Self> {
+        let live = live.map(|counter| {
+            counter.0.fetch_add(1, Ordering::AcqRel);
+            debug_assert!(counter.live_count() > 0);
+            counter.0.clone()
+        });
+        Arc::new(Self {
+            reservation: Mutex::new(Some(reservation)),
+            live,
+        })
+    }
+
     pub(super) fn release_on_handover(&self) {
-        self.reservation
+        let mut slot = self
+            .reservation
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(reservation) = slot.take() {
+            // Publish the decrement only after both scope and pool have been refunded.
+            drop(reservation);
+            if let Some(live) = &self.live {
+                live.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+    }
+}
+
+impl Drop for ChargeToken {
+    fn drop(&mut self) {
+        self.release_on_handover();
     }
 }
 impl std::fmt::Debug for ChargeToken {
@@ -58,12 +108,11 @@ impl MemoryPool for SingleClaimPool {
 pub(super) fn claim_buffer<T: ArrowNativeType>(
     vec: Vec<T>,
     reservation: Option<Reservation>,
+    live: Option<&LiveCharges>,
 ) -> (Buffer, Option<Arc<ChargeToken>>) {
     let buffer = Buffer::from_vec(vec);
     let token = reservation.filter(|_| buffer.capacity() != 0).map(|r| {
-        let token = Arc::new(ChargeToken {
-            reservation: Mutex::new(Some(r)),
-        });
+        let token = ChargeToken::new(r, live);
         buffer.claim(&SingleClaimPool(token.clone()));
         token
     });

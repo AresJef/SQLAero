@@ -392,13 +392,15 @@ class Fail:
         let pool = Pool::new(LIMIT);
         let s = Scope::new(pool.clone(), LIMIT).unwrap();
         let base = pool.used();
-        let err = build_and_export(
+        let live = LiveCharges::new();
+        let err = build_and_export_tracked(
             py,
             &plan,
             &[slice(&batch, 0..128)],
             ColumnarTarget::Pandas(&api),
             &s,
             None,
+            Some(&live),
         )
         .err()
         .unwrap();
@@ -408,11 +410,13 @@ class Fail:
         );
         assert!(err.traceback(py).is_some());
         assert_eq!(s.used(), base + 512);
+        assert_eq!(live.live_count(), 1);
         drop(s);
         assert_eq!(pool.used(), base + 512);
         drop(err);
         py.import("gc")?.call_method0("collect")?;
         assert_eq!(pool.used(), 0);
+        assert_eq!(live.live_count(), 0);
         Ok(())
     })
 }
@@ -935,6 +939,204 @@ fn r1_strict_oom() -> PyResult<()> {
         }
         drop(s);
         assert_eq!(pool.used(), 0);
+        Ok(())
+    })
+}
+
+#[test]
+fn polars_traceback_keeps_views() -> PyResult<()> {
+    Python::initialize();
+    Python::attach(|py| {
+        let batch = one(spec(248), ["x"; 64].join(",").as_bytes(), 900);
+        let plan = plan(py, &batch, Provider::Polars, options())?;
+        let live = LiveCharges::new();
+        let api = providers::load_polars_output(py)?;
+        let pool = Pool::new(LIMIT);
+        let s = Scope::new(pool.clone(), LIMIT).unwrap();
+        let base = s.used();
+        let globals = PyDict::new(py);
+        py.run(
+            c"
+import polars as pl, sys
+target = pl.DataFrame.shape.fget.__code__
+def interrupt(frame, event, arg):
+    if event == 'call' and frame.f_code is target:
+        raise KeyboardInterrupt
+saved = []
+previous = sys.gettrace()
+",
+            Some(&globals),
+            None,
+        )?;
+        let mut limited = false;
+        for index in 0..10 {
+            py.run(c"sys.settrace(interrupt)", Some(&globals), None)?;
+            let result = build_and_export_tracked(
+                py,
+                &plan,
+                &[slice(&batch, 0..900)],
+                ColumnarTarget::Polars(&api),
+                &s,
+                None,
+                Some(&live),
+            );
+            py.run(c"sys.settrace(previous)", Some(&globals), None)?;
+            let err = result.err().unwrap();
+            if !err.is_instance_of::<pyo3::exceptions::PyKeyboardInterrupt>(py) {
+                assert_eq!(code(py, &err), Code::ResourceLimit as u32);
+                assert!(index > 1);
+                limited = true;
+                break;
+            }
+            globals.set_item("error", err.value(py))?;
+            py.run(
+                c"
+saved.append(error.__traceback__)
+del error
+def check(tb):
+    while tb.tb_frame.f_code is not target:
+        tb = tb.tb_next
+    assert tb.tb_frame.f_locals['self'].shape == (900, 1)
+check(saved[-1])
+",
+                Some(&globals),
+                None,
+            )?;
+            assert_eq!(pool.used(), s.used());
+            assert!(live.live_count() > 0);
+            assert!(
+                s.used() - base >= (index + 1) * (900 * 64 * 16 + 901 * 8),
+                "retained {}",
+                s.used() - base
+            );
+        }
+        assert!(limited);
+        py.run(c"del saved; import gc; gc.collect()", Some(&globals), None)?;
+        assert_eq!(s.used(), base);
+        assert_eq!(pool.used(), base);
+        assert_eq!(live.live_count(), 0);
+        Ok(())
+    })
+}
+
+#[test]
+fn polars_committed_frames_release_views() -> PyResult<()> {
+    Python::initialize();
+    Python::attach(|py| {
+        let batch = one(spec(248), b"a,b", 3);
+        let plan = plan(py, &batch, Provider::Polars, options())?;
+        let live = LiveCharges::new();
+        let api = providers::load_polars_output(py)?;
+        let s = scope();
+        let base = s.used();
+        let weakref = py.import("weakref")?;
+        let registry = weakref.getattr("finalize")?.getattr("_registry")?;
+        let mut frames = Vec::new();
+        let before = registry.len()?;
+        for _ in 0..1000 {
+            let output = build_and_export_tracked(
+                py,
+                &plan,
+                &[slice(&batch, 0..3)],
+                ColumnarTarget::Polars(&api),
+                &s,
+                None,
+                Some(&live),
+            )?;
+            assert!(s.used() - base >= 6 * 16 + 4 * 8);
+            assert!(live.live_count() > 0);
+            let frame = output.into_committed(py);
+            assert_eq!(live.live_count(), 0);
+            assert_eq!(s.used(), base);
+            assert_eq!(
+                weakref
+                    .call_method1("getweakrefcount", (&frame,))?
+                    .extract::<usize>()?,
+                0
+            );
+            frames.push(frame);
+        }
+        assert!(registry.len()? <= before);
+        Ok(())
+    })
+}
+
+#[test]
+fn live_charges_release_once() {
+    let s = scope();
+    let base = s.used();
+    let live = LiveCharges::new();
+    let token = || accounting::ChargeToken::new(s.charge(1024).unwrap(), Some(&live));
+    let committed = token();
+    let abandoned = token();
+    assert_eq!(live.live_count(), 2);
+    std::thread::scope(|threads| {
+        for _ in 0..8 {
+            let owner = committed.clone();
+            threads.spawn(move || {
+                owner.release_on_handover();
+                owner.release_on_handover();
+            });
+        }
+    });
+    assert_eq!(live.live_count(), 1);
+    assert_eq!(s.used(), base + 1024);
+    std::thread::spawn(move || drop((committed, abandoned)))
+        .join()
+        .unwrap();
+    assert_eq!(live.live_count(), 0);
+    assert_eq!(s.used(), base);
+}
+
+#[test]
+fn polars_weakref_oom() -> PyResult<()> {
+    if !crate::in_fresh_process(
+        "output::columnar::tests::polars_weakref_oom",
+        "polars_weakref",
+    ) {
+        return Ok(());
+    }
+    Python::initialize();
+    Python::attach(|py| {
+        let pool = Pool::new(LIMIT);
+        let s = Scope::new(pool.clone(), LIMIT).unwrap();
+        let base = s.used();
+        let live = LiveCharges::new();
+        let api = providers::load_polars_output(py)?;
+        let probe = providers::AllocationProbe::new(py)?;
+        // First fail cold type initialization. Each successful retry warms
+        // the class, leaving the callback and weakref allocations to probe.
+        for offset in [0, 0, 1] {
+            let frame = api.data_frame.bind(py).call0()?;
+            let tokens = vec![accounting::ChargeToken::new(
+                s.charge(128).unwrap(),
+                Some(&live),
+            )];
+            let (result, ignored) = probe.run(offset, || bridge::watch_polars(&frame, tokens))?;
+            let err = result.err().unwrap();
+            assert!(
+                !ignored && err.is_instance_of::<pyo3::exceptions::PyMemoryError>(py),
+                "{err}"
+            );
+            assert_eq!(s.used(), base);
+            assert_eq!(pool.used(), base);
+            assert_eq!(live.live_count(), 0);
+            let tokens = vec![accounting::ChargeToken::new(
+                s.charge(128).unwrap(),
+                Some(&live),
+            )];
+            let watch = bridge::watch_polars(&frame, tokens)?;
+            drop(watch);
+            assert_eq!(live.live_count(), 1);
+            let frame = frame.unbind();
+            py.detach(move || {
+                std::thread::spawn(move || Python::attach(|_| drop(frame)))
+                    .join()
+                    .unwrap();
+            });
+            assert_eq!(live.live_count(), 0);
+            assert_eq!(pool.used(), base);
+        }
         Ok(())
     })
 }

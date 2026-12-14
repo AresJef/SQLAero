@@ -1,6 +1,6 @@
 #![deny(unsafe_code)]
 
-//! Immutable row geometries backed by one independently charged WKB buffer.
+//! Immutable row geometries share independently owned WKB. Connection quota covers construction only.
 
 use crate::control::{self, Checkpoint, WORK_BYTES};
 use crate::errors;
@@ -25,14 +25,14 @@ pub(crate) struct Geometry {
     srid: u32,
     kind: GeometryKind,
     is_empty: bool,
-    raw: Arc<Buffer<u8>>,
+    raw: Arc<Vec<u8>>,
     span: Range<usize>,
     coords_cache: OnceLock<Py<PyAny>>,
     geoms_cache: OnceLock<Py<PyAny>>,
 }
 
 impl Geometry {
-    /// Copy only the validated WKB, keeping its reservation with the allocation.
+    /// Charge the validated WKB through Python construction, then hand it to the caller.
     pub(super) fn from_validated<'py>(
         py: Python<'py>,
         parsed: ParsedGeometry,
@@ -49,19 +49,21 @@ impl Geometry {
             raw.extend_from_slice(chunk)
                 .map_err(|error| super::memory(py, error))?;
         }
-        Bound::new(
+        let (bytes, reservation) = raw.into_vec_and_reservation();
+        let object = Bound::new(
             py,
             Self {
                 srid: parsed.srid,
                 kind: parsed.kind,
                 is_empty: parsed.is_empty,
-                raw: Arc::new(raw),
+                raw: Arc::new(bytes),
                 span: 0..wkb.len(),
                 coords_cache: OnceLock::new(),
                 geoms_cache: OnceLock::new(),
             },
-        )
-        .map(Bound::into_any)
+        )?;
+        drop(reservation);
+        Ok(object.into_any())
     }
 
     fn wkb_bytes(&self) -> &[u8] {
@@ -305,6 +307,60 @@ mod tests {
     #[pyfunction]
     fn shares_storage(parent: &Geometry, child: &Geometry) -> bool {
         Arc::ptr_eq(&parent.raw, &child.raw)
+    }
+
+    #[test]
+    fn geometry_handover_releases_quota() -> PyResult<()> {
+        Python::initialize();
+        let held = Python::attach(|py| -> PyResult<_> {
+            let pool = Pool::new(65536);
+            let scope = Scope::new(pool.clone(), 65536).unwrap();
+            let base = scope.used();
+            // A collection containing one 64-point line.
+            let mut data = vec![
+                0, 0, 0, 0, 1, 7, 0, 0, 0, 1, 0, 0, 0, 1, 2, 0, 0, 0, 64, 0, 0, 0,
+            ];
+            data.resize(data.len() + 64 * 16, 0);
+            let parsed =
+                sqlaero_core::result::geometry::validate_mysql_geometry(&data, MAX_GEOMETRY_DEPTH)
+                    .unwrap();
+            let make = || Geometry::from_validated(py, parsed, &data, Some(&scope), None);
+            let root = make()?;
+            let child = root.getattr("geometries")?.get_item(0)?;
+            assert_eq!(scope.used(), base);
+            assert_eq!(pool.used(), base);
+            let mut held = vec![root.unbind(), child.unbind()];
+            for _ in 0..100 {
+                held.push(make()?.unbind());
+                assert_eq!(scope.used(), base);
+            }
+            let small = Scope::new(pool.clone(), 1024).unwrap();
+            let e = Geometry::from_validated(py, parsed, &data, Some(&small), None).unwrap_err();
+            assert_eq!(
+                e.value(py).getattr("code")?.extract::<u32>()?,
+                ClientErrorCode::ResourceLimit as u32
+            );
+            drop(small);
+            let probe = crate::providers::AllocationProbe::new(py)?;
+            let (result, ignored) = probe.run(0, make)?;
+            assert!(
+                !ignored
+                    && result
+                        .unwrap_err()
+                        .is_instance_of::<pyo3::exceptions::PyMemoryError>(py)
+            );
+            assert_eq!(scope.used(), base);
+            assert_eq!(pool.used(), base);
+            drop(scope);
+            assert_eq!(pool.used(), 0);
+            Ok((held, pool))
+        })?;
+        let (objects, pool) = held;
+        std::thread::spawn(move || Python::attach(|_| drop(objects)))
+            .join()
+            .unwrap();
+        assert_eq!(pool.used(), 0);
+        Ok(())
     }
 
     #[test]

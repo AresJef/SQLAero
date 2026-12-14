@@ -8,7 +8,7 @@ mod schema;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use self::accounting::estimate_polars_bridge_bytes;
+pub(crate) use self::accounting::{LiveCharges, estimate_polars_bridge_bytes};
 pub(crate) use self::bridge::{ColumnarOutput, ColumnarTarget};
 pub(crate) use self::builder::RowSlice;
 pub(crate) use self::schema::ColumnarPlan;
@@ -45,6 +45,19 @@ pub(crate) fn build_and_export(
     scope: &Arc<Scope>,
     control: Option<&dyn Checkpoint>,
 ) -> PyResult<ColumnarOutput> {
-    let built = builder::build(py, plan, rows, scope, control)?;
+    build_and_export_tracked(py, plan, rows, target, scope, control, None)
+}
+
+/// Share a counter across attempts to observe buffers retained by failed exports.
+pub(crate) fn build_and_export_tracked(
+    py: Python<'_>,
+    plan: &ColumnarPlan,
+    rows: &[RowSlice<'_>],
+    target: ColumnarTarget<'_>,
+    scope: &Arc<Scope>,
+    control: Option<&dyn Checkpoint>,
+    live: Option<&LiveCharges>,
+) -> PyResult<ColumnarOutput> {
+    let built = builder::build_tracked(py, plan, rows, scope, control, live)?;
     bridge::export(py, plan, built, target, control)
 }
