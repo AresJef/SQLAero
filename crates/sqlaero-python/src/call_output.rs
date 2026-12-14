@@ -314,6 +314,7 @@ mod tests {
             let numpy = py.import("numpy")?;
             let modules = py.import("sys")?.getattr("modules")?;
             let incomplete = PyModule::new(py, "numpy")?;
+            incomplete.add("__version__", "1.26.0")?;
             modules.set_item("numpy", py.None())?;
             let number = ordinary.get(py, &[1]);
             let missing = vector.get(py, &[1]);
@@ -333,6 +334,7 @@ mod tests {
             );
             assert!(vector.cached(py).is_none() && vector.native.is_some());
             let broken = PyModule::new(py, "numpy")?;
+            broken.add("__version__", "1.26.0")?;
             py.run(
                 c"
 failure = NotImplementedError('provider error')
@@ -627,6 +629,7 @@ def dtype(name):
             let numpy = py.import("numpy")?;
             let modules = py.import("sys")?.getattr("modules")?;
             let incomplete = PyModule::new(py, "numpy")?;
+            incomplete.add("__version__", "1.26.0")?;
             incomplete.setattr("frombuffer", numpy.getattr("frombuffer")?)?;
             let native = rows(RowEncoding::Text, &[(242, 63)], &[b"\x04\x00\x00\x80\x3f"]);
             let options = Options {
@@ -692,7 +695,9 @@ assert failure is MemoryError, failure
         Python::attach(|py| {
             let numpy = py.import("numpy")?;
             let incomplete = PyModule::new(py, "numpy")?;
+            incomplete.add("__version__", "1.26.0")?;
             let no_dtype = PyModule::new(py, "numpy")?;
+            no_dtype.add("__version__", "1.26.0")?;
             no_dtype.add("frombuffer", numpy.getattr("frombuffer")?)?;
             let modules = providers::module_dict(py);
             let faults = providers::AllocationProbe::new(py)?;

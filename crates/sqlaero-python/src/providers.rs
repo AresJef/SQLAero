@@ -249,8 +249,111 @@ fn required<'py>(
     }
 }
 
-fn from_stream(py: Python<'_>, extra: &'static str) -> PyResult<Py<PyAny>> {
+type Release = (u32, u32, u32);
+
+fn component(text: &mut &str) -> Option<u32> {
+    let rest = text.trim_start_matches(|c: char| c.is_ascii_digit());
+    let value = text[..text.len() - rest.len()].parse().ok()?;
+    *text = rest;
+    Some(value)
+}
+
+// Consume a PEP 440 suffix label and its optional serial number.
+fn suffix(text: &mut &str, labels: &[&str]) -> bool {
+    let separator = ['.', '-', '_'];
+    let body = text.strip_prefix(separator).unwrap_or(text);
+    for label in labels {
+        if let Some(prefix) = body.get(..label.len())
+            && prefix.eq_ignore_ascii_case(label)
+        {
+            let rest = &body[label.len()..];
+            *text = rest
+                .strip_prefix(separator)
+                .unwrap_or(rest)
+                .trim_start_matches(|c: char| c.is_ascii_digit());
+            return true;
+        }
+    }
+    false
+}
+
+fn meets_minimum(version: &str, minimum: Release) -> bool {
+    let version = version.trim_ascii();
+    let mut text = version.strip_prefix(['v', 'V']).unwrap_or(version);
+    if let Some((public, local)) = text.split_once('+') {
+        if local
+            .split(['.', '-', '_'])
+            .any(|part| part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+        {
+            return false;
+        }
+        text = public;
+    }
+    let Some(major) = component(&mut text) else {
+        return false;
+    };
+    let Some(mut text) = text.strip_prefix('.') else {
+        return false;
+    };
+    let Some(minor) = component(&mut text) else {
+        return false;
+    };
+    let mut micro = 0;
+    if let Some(rest) = text.strip_prefix('.')
+        && rest.as_bytes().first().is_some_and(u8::is_ascii_digit)
+    {
+        text = rest;
+        let Some(value) = component(&mut text) else {
+            return false;
+        };
+        micro = value;
+    }
+    let pre = suffix(
+        &mut text,
+        &["alpha", "beta", "preview", "pre", "rc", "a", "b", "c"],
+    );
+    let post = suffix(&mut text, &["post", "rev", "r"]);
+    let dev = suffix(&mut text, &["dev"]);
+    let release = (major, minor, micro);
+    // A development build of a post-release is above the base release.
+    text.is_empty() && (release > minimum || (release == minimum && !pre && (!dev || post)))
+}
+
+fn require_version(
+    module: &Bound<'_, PyModule>,
+    package: &'static str,
+    api: &'static str,
+    minimum: Release,
+) -> PyResult<()> {
+    let py = module.py();
+    match module.getattr(PyString::from_bytes(py, b"__version__")?) {
+        Ok(value) => {
+            if let Ok(version) = value.cast::<PyString>()
+                && meets_minimum(version.to_str()?, minimum)
+            {
+                return Ok(());
+            }
+        }
+        Err(error) if error.is_instance_of::<PyAttributeError>(py) => {}
+        Err(error) => return Err(error),
+    }
+    // Both consumers recognize only exact (package, API) pairs.
+    let error = unsupported(py, package, api);
+    if error.is_instance_of::<PyNotImplementedError>(py) {
+        let (major, minor, micro) = minimum;
+        let note = errors::message(
+            py,
+            format_args!("Requires {package} >= {major}.{minor}.{micro}."),
+        )?;
+        errors::attribute(error.value(py), c"add_note")?
+            .call1((PyString::from_bytes(py, note.as_bytes())?,))?;
+    }
+    Err(error)
+}
+
+fn from_stream(py: Python<'_>, extra: &'static str, minimum: Release) -> PyResult<Py<PyAny>> {
     let arrow = package(py, c"pyarrow", extra)?;
+    require_version(&arrow, "pyarrow", "from_stream", minimum)?;
     let reader = required(&arrow, "pyarrow", "RecordBatchReader")?;
     Ok(required(&reader, "pyarrow", "from_stream")?.unbind())
 }
@@ -258,25 +361,27 @@ fn from_stream(py: Python<'_>, extra: &'static str) -> PyResult<Py<PyAny>> {
 /// Resolve the stream consumer for this execution.
 pub(crate) fn load_pyarrow_output(py: Python<'_>) -> PyResult<PyArrowOutputApi> {
     Ok(PyArrowOutputApi {
-        from_stream: from_stream(py, "arrow")?,
+        from_stream: from_stream(py, "arrow", (15, 0, 0))?,
     })
 }
 
 /// Pandas consumes the same Arrow stream, with its own installation extra.
 pub(crate) fn load_pandas_output(py: Python<'_>) -> PyResult<PandasOutputApi> {
     let pandas = package(py, c"pandas", "pandas")?;
+    require_version(&pandas, "pandas", "ArrowDtype", (2, 2, 2))?;
     let arrow_dtype = required(&pandas, "pandas", "ArrowDtype")?
         .cast_into::<PyType>()
         .map_err(|_| unsupported(py, "pandas", "ArrowDtype"))?;
     Ok(PandasOutputApi {
         arrow_dtype: arrow_dtype.unbind(),
-        from_stream: from_stream(py, "pandas")?,
+        from_stream: from_stream(py, "pandas", (16, 0, 0))?,
     })
 }
 
 /// Polars consumes the native stream without a PyArrow dependency.
 pub(crate) fn load_polars_output(py: Python<'_>) -> PyResult<PolarsOutputApi> {
     let polars = package(py, c"polars", "polars")?;
+    require_version(&polars, "polars", "DataFrame", (1, 10, 0))?;
     let data_frame = required(&polars, "polars", "DataFrame")?
         .cast_into::<PyType>()
         .map_err(|_| unsupported(py, "polars", "DataFrame"))?;
@@ -288,6 +393,7 @@ pub(crate) fn load_polars_output(py: Python<'_>) -> PyResult<PolarsOutputApi> {
 /// Retain both NumPy's buffer constructor and the explicit little-endian dtype.
 pub(crate) fn load_numpy_vector(py: Python<'_>) -> PyResult<NumpyVectorApi> {
     let numpy = package(py, c"numpy", "vector")?;
+    require_version(&numpy, "numpy", "frombuffer", (1, 26, 0))?;
     Ok(NumpyVectorApi {
         frombuffer: required(&numpy, "numpy", "frombuffer")?.unbind(),
         dtype: required(&numpy, "numpy", "dtype")?
@@ -419,6 +525,135 @@ mod tests {
     }
 
     #[test]
+    fn numeric_release_and_prerelease_boundaries() {
+        for (version, accepted) in [
+            ("0.20.31", false),
+            ("1.9.0", false),
+            ("1.9.9", false),
+            ("1.10", true),
+            ("1.10.0", true),
+            (" V1.10.0\t", true),
+            ("1.10.0rc1", false),
+            ("1.10.0a1", false),
+            ("1.10.0b2", false),
+            ("1.10.0.dev0", false),
+            ("1.10.0.post1", true),
+            ("1.10.0+local", true),
+            ("1.10.1rc1", true),
+            ("1.11.0.dev0", true),
+            ("26.0.0+g1234", true),
+            ("", false),
+            ("1", false),
+            ("1..0", false),
+            ("1.10.", false),
+            ("1.10.0?", false),
+            ("1.10.0+", false),
+            ("２.0", false),
+            ("x1.10", false),
+            ("99999999999999999999999999.10", false),
+            ("1.10.4294967296", false),
+        ] {
+            assert_eq!(meets_minimum(version, (1, 10, 0)), accepted, "{version:?}");
+        }
+        for (version, minimum, accepted) in [
+            ("14.0.2", (15, 0, 0), false),
+            ("15.0.0", (15, 0, 0), true),
+            ("15.0.2", (16, 0, 0), false),
+            ("16.0.0", (16, 0, 0), true),
+            ("2.2.1", (2, 2, 2), false),
+            ("2.2.2", (2, 2, 2), true),
+            ("2.3.0.dev0", (2, 2, 2), true),
+            ("1.25.2", (1, 26, 0), false),
+            ("1.26.0", (1, 26, 0), true),
+        ] {
+            assert_eq!(meets_minimum(version, minimum), accepted, "{version:?}");
+        }
+    }
+
+    #[test]
+    fn minimum_versions_apply_to_each_execution() -> PyResult<()> {
+        Python::initialize();
+        Python::attach(|py| {
+            let arrow = PyModule::new(py, "pyarrow")?;
+            let pandas = PyModule::new(py, "pandas")?;
+            let polars = PyModule::new(py, "polars")?;
+            let numpy = PyModule::new(py, "numpy")?;
+            let _slots = [
+                Slot::install(&arrow, "pyarrow"),
+                Slot::install(&pandas, "pandas"),
+                Slot::install(&polars, "polars"),
+                Slot::install(&numpy, "numpy"),
+            ];
+            py.run(
+                c"class RecordBatchReader: from_stream = staticmethod(int)",
+                Some(&arrow.dict()),
+                None,
+            )?;
+            pandas.add("ArrowDtype", py.get_type::<PyDict>())?;
+            polars.add("DataFrame", py.get_type::<PyDict>())?;
+            numpy.add("frombuffer", py.get_type::<PyString>())?;
+            numpy.add("dtype", py.get_type::<PyString>())?;
+            let reject = |result: PyResult<()>, name: &str, api: &str| -> PyResult<()> {
+                let error = result.expect_err("unsupported provider accepted");
+                assert!(error.is_instance_of::<PyNotImplementedError>(py));
+                assert!(error.value(py).getattr("args")?.eq((name, api))?);
+                Ok(())
+            };
+            arrow.add("__version__", "15.0.0")?;
+            pandas.add("__version__", "2.2.2")?;
+            load_pyarrow_output(py)?;
+            let error = load_pandas_output(py).err().unwrap();
+            assert!(
+                error
+                    .value(py)
+                    .getattr("__notes__")?
+                    .get_item(0)?
+                    .eq("Requires pyarrow >= 16.0.0.")?
+            );
+            reject(Err(error), "pyarrow", "RecordBatchReader.from_stream")?;
+            arrow.setattr("__version__", "16.0.0")?;
+            pandas.setattr("__version__", "2.2.1")?;
+            reject(load_pandas_output(py).map(drop), "pandas", "ArrowDtype")?;
+            pandas.setattr("__version__", "2.2.2")?;
+            load_pandas_output(py)?;
+            let reject_polars = || reject(load_polars_output(py).map(drop), "polars", "DataFrame");
+            reject_polars()?;
+            polars.add("__version__", 110)?;
+            reject_polars()?;
+            for version in ["0.20.31", "1.9.0", "1.10.0rc1", ""] {
+                polars.setattr("__version__", version)?;
+                reject_polars()?;
+            }
+            polars.setattr("__version__", "1.10.0")?;
+            load_polars_output(py)?;
+            polars.delattr("__version__")?;
+            py.run(
+                c"failure = MemoryError()\ndef __getattr__(name): raise failure",
+                Some(&polars.dict()),
+                None,
+            )?;
+            // The selector must work with imports disabled and a raising version hook.
+            let builtins = py.import("builtins")?;
+            let import = builtins.getattr("__import__")?;
+            builtins.setattr("__import__", py.None())?;
+            let selected = match_columnar_selector(py, &py.get_type::<PyDict>());
+            builtins.setattr("__import__", import)?;
+            assert_eq!(selected?, Some(ColumnarProvider::Polars));
+            let error = load_polars_output(py).err().unwrap();
+            assert!(error.value(py).is(polars.getattr("failure")?));
+            numpy.add("__version__", "1.25.2")?;
+            reject(load_numpy_vector(py).map(drop), "numpy", "frombuffer")?;
+            numpy.setattr("__version__", "1.26.0")?;
+            load_numpy_vector(py)?;
+            module_dict(py).set_item("numpy", py.None())?;
+            let error = load_numpy_vector(py).err().unwrap();
+            assert!(error.is_instance_of::<PyModuleNotFoundError>(py));
+            assert!(error.value(py).getattr("name")?.eq("numpy")?);
+            Ok(())
+        })
+    }
+
+    #[test]
     fn provider_allocation_failures_preserve_python_errors() -> PyResult<()> {
         Python::initialize();
         Python::attach(|py| {
@@ -483,6 +718,15 @@ mod tests {
                 {
                     let incomplete = PyModule::new(py, name)?;
                     let _slot = Slot::install(&incomplete, name);
+                    let marker = if name == "pyarrow" {
+                        "RecordBatchReader.from_stream"
+                    } else {
+                        api
+                    };
+                    scan(name, &|| load(py), Some((name, marker)))?;
+                    incomplete.add("__version__", "0.1.0")?;
+                    scan(name, &|| load(py), Some((name, marker)))?;
+                    incomplete.setattr("__version__", "26.0.0")?;
                     scan(name, &|| load(py), Some((name, api)))?;
                     if name == "pyarrow" {
                         incomplete.add("RecordBatchReader", py.get_type::<PyDict>())?;
@@ -589,6 +833,9 @@ def __getattr__(name):
             assert_eq!(select(&table), None);
             spec.setattr("_initializing", false).unwrap();
 
+            arrow.add("__version__", "16.0.0").unwrap();
+            pandas.add("__version__", "2.2.2").unwrap();
+            polars.setattr("__version__", "1.10.0").unwrap();
             let original = load_pyarrow_output(py).unwrap();
             let frame = load_pandas_output(py).unwrap();
             let modules = module_dict(py);
@@ -615,6 +862,7 @@ def __getattr__(name):
             let missing = load_pandas_output(py).err().unwrap();
             assert!(missing.to_string().contains("package 'pandas'"));
             let replacement = PyModule::new(py, "pyarrow").unwrap();
+            replacement.add("__version__", "15.0.0").unwrap();
             modules.set_item("pyarrow", &replacement).unwrap();
             assert_eq!(select(&table), None);
             let unsupported = load_pyarrow_output(py).err().unwrap();
