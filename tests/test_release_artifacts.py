@@ -1007,3 +1007,52 @@ def test_nested_arrow_out_skip_rejects_invalid_evidence(
     }[defect]
     with pytest.raises(AssertionError, match=expected):
         release_artifacts.test_totals(report, target, capabilities)
+
+
+@pytest.mark.parametrize('provider', ['pyarrow', 'polars'])
+def test_columnar_provider_gap_is_case_specific(tmp_path: Path, provider: str) -> None:
+    arrow = provider == 'pyarrow'
+    target = 'windows-arm64' if arrow else 'macos-arm64'
+    gap = ('NO_FIXED_PROVIDER_WHEEL_WINDOWS_ARM64' if arrow
+           else 'NO_FIXED_POLARS_RUNTIME_FREE_THREADED_ABI')
+    reason = f"could not import '{provider}': No module named '{provider}'"
+    memory = 'tests.test_columnar_memory_and_ss'
+    outputs = 'tests.test_columnar_outputs'
+    cases = [
+        ('tests.test_public_typing', 'test_installed_columnar_selector[pyarrow-Table-ArrowCursor]'),
+        (outputs, 'test_mapping[84-True-Pandas]'),
+        (memory, 'test_prefix[Arrow-False-97]'),
+        (memory, 'test_traceback'),
+        (memory, 'test_interrupted_bridge'),
+        (memory, 'test_unconsumed_capsule'),
+        ('tests.test_geometry_vector_decode', 'test_nested[Pandas-False-84]'),
+        ('tests.test_columnar_optional_deps', 'test_replaced[Arrow-97]'),
+    ] if arrow else [
+        ('tests.test_public_typing', 'test_installed_columnar_selector[polars-DataFrame-PolarsCursor]'),
+        (outputs, 'test_precision[97-True-Polars]'),
+        (memory, 'test_recursive_views[84]'),
+        (memory, 'test_set_prefix[Polars-True-97]'),
+        (memory, 'test_zero_does_not_read[Polars]'),
+        ('tests.test_geometry_vector_decode', 'test_vector_out[Polars-84]'),
+        ('tests.test_columnar_optional_deps', 'test_isolated[Polars-97]'),
+    ]
+    allowed = [(module, name, reason) for module, name in cases]
+    report, capabilities = feature_report(tmp_path, target, not arrow, allowed, {provider: gap})
+    baseline = len(PARALLEL_NAMES) if arrow else 1
+    assert release_artifacts.test_totals(report, target, capabilities)['skipped'] == baseline + len(cases)
+    report, capabilities = feature_report(tmp_path, target, not arrow, allowed)
+    with pytest.raises(AssertionError, match='Unexpected skipped requirement'):
+        release_artifacts.test_totals(report, target, capabilities)
+    other = 'Polars' if arrow else 'Arrow'
+    for forbidden in (
+        ('', outputs, 'collection skipped'),
+        ('', memory, 'collection skipped'),
+        (memory, 'test_questions[True-97]', reason),
+        (outputs, f'test_fetch[84-False-{other}]', reason),
+        ('tests.test_geometry_vector_decode', 'test_geometry[False-84]', reason),
+        ('tests.test_public_typing', 'test_installed_columnar_selector[pandas-DataFrame-PandasCursor]', reason),
+        (*cases[0], 'import failed: incompatible ABI'),
+    ):
+        report, capabilities = feature_report(tmp_path, target, not arrow, [forbidden], {provider: gap})
+        with pytest.raises(AssertionError, match='Unexpected skipped requirement'):
+            release_artifacts.test_totals(report, target, capabilities)

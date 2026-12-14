@@ -104,8 +104,36 @@ WINDOWS_TLS_UNIX_NA = frozenset({
       for mode in ('REQUIRED', 'VERIFY_CA', 'VERIFY_IDENTITY')),
     'test_default_plain_unix_connection_retains_no_tls_snapshot',
 })
+
+
+def columnar_cases(backend: str) -> set[tuple[str, str]]:
+    """Enumerate only cases that require the selected output implementation."""
+    memory = 'tests.test_columnar_memory_and_ss'
+    geometry = 'tests.test_geometry_vector_decode'
+    cases = {(memory, f'test_zero_does_not_read[{backend}]')}
+    for label in ('84', '97'):
+        cases.add((memory, f'test_hard_limit[{backend}-{label}]'))
+        cases.add((geometry, f'test_vector_out[{backend}-{label}]'))
+        for name in ('test_isolated', 'test_replaced'):
+            cases.add(('tests.test_columnar_optional_deps', f'{name}[{backend}-{label}]'))
+        for prepared in (False, True):
+            for name in ('test_fetch', 'test_nextset', 'test_mapping', 'test_precision',
+                         'test_invalid_content'):
+                cases.add(('tests.test_columnar_outputs', f'{name}[{label}-{prepared}-{backend}]'))
+            for name in ('test_prefix', 'test_shared_pool', 'test_set_prefix'):
+                cases.add((memory, f'{name}[{backend}-{prepared}-{label}]'))
+            cases.add((geometry, f'test_nested[{backend}-{prepared}-{label}]'))
+    return cases
+
+
 FEATURE_PROVIDER_NA = {
     'pyarrow': frozenset({
+        *columnar_cases('Arrow'),
+        *columnar_cases('Pandas'),
+        ('tests.test_public_typing', 'test_installed_columnar_selector[pyarrow-Table-ArrowCursor]'),
+        ('tests.test_columnar_memory_and_ss', 'test_traceback'),
+        ('tests.test_columnar_memory_and_ss', 'test_interrupted_bridge'),
+        ('tests.test_columnar_memory_and_ss', 'test_unconsumed_capsule'),
         ('tests.test_feature_expansion_a_planner', 'test_arrow_natural_table_keeps_the_shared_row_role'),
         ('tests.test_feature_expansion_a_planner', 'test_nested_arrow_cells_publish_actual_writer_roles'),
         ('tests.test_feature_expansion_a_planner', 'test_prepared_display_rejects_nested_arrow_parameters'),
@@ -145,6 +173,10 @@ FEATURE_PROVIDER_NA = {
           for kind in ('decimal', 'zero', 'int', 'string-chunks', 'binary', 'struct')),
     }),
     'polars': frozenset({
+        *columnar_cases('Polars'),
+        ('tests.test_public_typing', 'test_installed_columnar_selector[polars-DataFrame-PolarsCursor]'),
+        *(('tests.test_columnar_memory_and_ss', f'test_recursive_views[{label}]')
+          for label in ('84', '97')),
         ('tests.test_feature_expansion_a', 'test_native_rows_consume_provider_columns_directly[polars]'),
         *(('tests.test_binding_time_context_optional', f'{function}[{kind}-{prepared}-{label}]')
           for function in ('test_optional_aware_cells_reject_non_utc_hint_before_target_send',
@@ -166,6 +198,8 @@ FEATURE_PROVIDER_NA = {
 
 # Collection has no parametrized node when its actual optional provider is
 # absent. Keep exact module identities; this is not a wildcard test exemption.
+# Columnar output modules import providers per case. Their row, preflight and
+# other-backend checks must still collect on every supported wheel.
 PROVIDER_COLLECTION_NA = {
     'pyarrow': frozenset({
         'tests.test_arrow_input',
