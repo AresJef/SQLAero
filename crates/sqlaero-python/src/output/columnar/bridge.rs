@@ -9,7 +9,10 @@ use crate::{
 };
 use arrow_array::{RecordBatch, RecordBatchIterator, ffi_stream::FFI_ArrowArrayStream};
 use arrow_schema::SchemaRef;
-use pyo3::{prelude::*, types::PyCapsule};
+use pyo3::{
+    prelude::*,
+    types::{PyCapsule, PyString},
+};
 use std::sync::{Arc, Mutex};
 
 #[pyclass(frozen)]
@@ -56,6 +59,11 @@ impl ColumnarOutput {
         self.object.into_bound(py)
     }
 }
+
+pub(super) fn read_all<'py>(reader: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    errors::attribute(reader, c"read_all")?.call0()
+}
+
 pub(super) fn export(
     py: Python<'_>,
     plan: &ColumnarPlan,
@@ -74,25 +82,30 @@ pub(super) fn export(
         _ArrowStreamExport(Mutex::new(Some((plan.schema.clone(), batches)))),
     )?;
     let object = control::callback(py, control, || match (plan.target, target) {
-        (ColumnarProvider::Arrow, ColumnarTarget::Arrow(api)) => api
-            .from_stream
-            .bind(py)
-            .call1((export,))?
-            .call_method0("read_all"),
+        (ColumnarProvider::Arrow, ColumnarTarget::Arrow(api)) => {
+            let reader = api.from_stream.bind(py).call1((export,))?;
+            read_all(&reader)
+        }
         (ColumnarProvider::Pandas, ColumnarTarget::Pandas(api)) => {
-            let table = api
-                .from_stream
-                .bind(py)
-                .call1((export,))?
-                .call_method0("read_all")?;
+            let table = read_all(&api.from_stream.bind(py).call1((export,))?)?;
             control::checkpoint(py, control)?;
             let kwargs = py_util::dict_new(py)?;
-            kwargs.set_item("types_mapper", api.arrow_dtype.bind(py))?;
-            kwargs.set_item("ignore_metadata", true)?;
-            kwargs.set_item("split_blocks", true)?;
-            kwargs.set_item("zero_copy_only", true)?;
-            kwargs.set_item("use_threads", false)?;
-            table.call_method("to_pandas", (), Some(&kwargs))
+            kwargs.set_item(
+                PyString::from_bytes(py, b"types_mapper")?,
+                api.arrow_dtype.bind(py),
+            )?;
+            for (key, value) in [
+                (b"ignore_metadata".as_slice(), true),
+                (b"split_blocks", true),
+                (b"zero_copy_only", true),
+                (b"use_threads", false),
+            ] {
+                kwargs.set_item(
+                    PyString::from_bytes(py, key)?,
+                    py_util::bool_obj(py, value)?,
+                )?;
+            }
+            errors::attribute(&table, c"to_pandas")?.call((), Some(&kwargs))
         }
         (ColumnarProvider::Polars, ColumnarTarget::Polars(api)) => {
             api.data_frame.bind(py).call1((export,))
@@ -103,7 +116,9 @@ pub(super) fn export(
             "columnar target differs from frozen schema",
         )),
     })?;
-    if object.getattr("shape")?.extract::<(usize, usize)>()? != (row_count, plan.kinds.len()) {
+    if errors::attribute(&object, c"shape")?.extract::<(usize, usize)>()?
+        != (row_count, plan.kinds.len())
+    {
         return Err(errors::client(
             py,
             Code::InternalState,

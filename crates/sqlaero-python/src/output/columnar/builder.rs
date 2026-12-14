@@ -16,7 +16,7 @@ use arrow_array::{RecordBatch, make_array};
 use arrow_buffer::{ArrowNativeType, Buffer as ArrowBuffer, i256};
 use arrow_data::ArrayData;
 use arrow_schema::DataType as D;
-use pyo3::{exceptions::PyUnicodeDecodeError, prelude::*};
+use pyo3::{exceptions::PyUnicodeDecodeError, prelude::*, types::PyString};
 use sqlaero_core::{
     charset::{codec::CodecError, output::OutputCodec},
     memory::{Buffer, Reservation, Scope},
@@ -140,11 +140,11 @@ impl Context<'_> {
                 Err(CodecError::Decode { start, end }) => {
                     let py = self.py;
                     let error = py.get_type::<PyUnicodeDecodeError>().call1((
-                        codec.name(),
+                        PyString::from_bytes(py, codec.name().as_bytes())?,
                         py_util::bytes_bounded(py, raw, self.control)?,
-                        start,
-                        end,
-                        "invalid or incomplete byte sequence",
+                        py_util::int_usize(py, start)?,
+                        py_util::int_usize(py, end)?,
+                        PyString::from_bytes(py, b"invalid or incomplete byte sequence")?,
                     ))?;
                     return Err(PyErr::from_value(error));
                 }

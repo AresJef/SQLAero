@@ -778,3 +778,163 @@ assert [c[0].as_py() for c in t.columns[4:]] == ['red','café',bytes([255])]
         Ok(())
     })
 }
+
+/// Arm only around the production operation. Always remove CPython's process-wide
+/// hook before inspecting the result, including when a conversion unwinds.
+#[test]
+fn r1_strict_oom() -> PyResult<()> {
+    use pyo3::exceptions::PyMemoryError;
+    use std::{
+        cell::Cell,
+        panic::{AssertUnwindSafe, catch_unwind},
+    };
+
+    struct FailAt<'py> {
+        hook: Bound<'py, PyAny>,
+        calls: Cell<usize>,
+        checkpoint: usize,
+        offset: usize,
+    }
+    impl Checkpoint for FailAt<'_> {
+        fn checkpoint(&self, _py: Python<'_>) -> PyResult<()> {
+            self.calls.set(self.calls.get() + 1);
+            if self.calls.get() == self.checkpoint {
+                self.hook.call1((self.offset, self.offset + 1))?;
+            }
+            Ok(())
+        }
+    }
+    fn check_oom<T>(
+        off: &Bound<'_, PyAny>,
+        operation: impl FnOnce() -> PyResult<T>,
+    ) -> PyResult<()> {
+        let result = catch_unwind(AssertUnwindSafe(operation));
+        off.call0()?;
+        let error = result
+            .expect("Rust panic during Python allocation")
+            .err()
+            .expect("allocation failure was not propagated");
+        assert!(error.is_instance_of::<PyMemoryError>(off.py()), "{error}");
+        Ok(())
+    }
+
+    Python::initialize();
+    Python::attach(|py| {
+        let capi = py.import("_testcapi")?;
+        let hook = capi.getattr("set_nomemory")?;
+        let off = capi.getattr("remove_mem_hooks")?;
+        let api = providers::load_pyarrow_output(py)?;
+        let pandas = providers::load_pandas_output(py)?;
+        let polars = providers::load_polars_output(py)?;
+        let pool = Pool::new(LIMIT);
+        let s = Scope::new(pool.clone(), LIMIT).unwrap();
+        let base = s.used();
+        let balanced = || {
+            assert_eq!(s.used(), base);
+            assert_eq!(pool.used(), base);
+        };
+
+        // A one-byte bytes object and small integers can be cached. The long
+        // packet forces both UnicodeDecodeError indices outside that cache.
+        let mut packet = vec![252, 1, 4];
+        packet.resize(3 + 1024, b'a');
+        packet.push(0xff);
+        for (bad, start, allocations) in [
+            (one(spec(253), b"\xff", 1), 0, 2),
+            (fixture(&[spec(253)], &[packet], RowEncoding::Text), 1024, 5),
+        ] {
+            let p = plan(py, &bad, Provider::Arrow, options())?;
+            let run = || builder::build(py, &p, &[slice(&bad, 0..1)], &s, None);
+            let retry = || -> PyResult<()> {
+                let e = run().err().unwrap();
+                assert!(e.is_instance_of::<PyUnicodeDecodeError>(py));
+                assert_eq!(e.value(py).getattr("start")?.extract::<usize>()?, start);
+                assert_eq!(e.value(py).getattr("end")?.extract::<usize>()?, start + 1);
+                assert!(
+                    e.value(py)
+                        .getattr("__notes__")?
+                        .get_item(0)?
+                        .extract::<String>()?
+                        .contains("row 0, column 0")
+                );
+                Ok(())
+            };
+            retry()?;
+            for offset in 0..allocations {
+                hook.call1((offset, offset + 1))?;
+                check_oom(&off, run)?;
+                balanced();
+                retry()?;
+            }
+        }
+
+        let batch = one(spec(3), b"123", 6);
+        let input = [slice(&batch, 0..6)];
+        let arrow_plan = plan(py, &batch, Provider::Arrow, options())?;
+        let stream = || -> PyResult<_> {
+            let built = builder::build(py, &arrow_plan, &input, &s, None)?;
+            Ok(bridge::_ArrowStreamExport(Mutex::new(Some((
+                arrow_plan.schema.clone(),
+                built.batches,
+            )))))
+        };
+        let export = stream()?;
+        hook.call1((0, 1))?;
+        check_oom(&off, || export.__arrow_c_stream__(py, None))?;
+        balanced();
+        let reader = api
+            .from_stream
+            .bind(py)
+            .call1((Bound::new(py, stream()?)?,))?;
+        let retained = s.used();
+        assert_eq!(retained, base + 6 * size_of::<i32>());
+        hook.call1((0, 1))?;
+        check_oom(&off, || bridge::read_all(&reader))?;
+        assert_eq!(pool.used(), retained);
+        let table = bridge::read_all(&reader)?;
+        check_frame(py, &table, c"assert t[0].to_pylist()==[123]*6")?;
+        drop(table);
+        drop(reader);
+        balanced();
+
+        for provider in [Provider::Arrow, Provider::Pandas, Provider::Polars] {
+            let p = plan(py, &batch, provider, options())?;
+            let target = || match provider {
+                Provider::Arrow => ColumnarTarget::Arrow(&api),
+                Provider::Pandas => ColumnarTarget::Pandas(&pandas),
+                Provider::Polars => ColumnarTarget::Polars(&polars),
+            };
+            let retry = || -> PyResult<()> {
+                let output = build_and_export(py, &p, &input, target(), &s, None)?;
+                let frame = output.into_committed(py);
+                balanced();
+                check_frame(py, &frame, c"assert t.shape==(6,1)")
+            };
+            retry()?;
+            // Checkpoint two is before kwargs for Pandas. With a warmed
+            // dictionary, five key strings, its first insertion and the
+            // method lookup occupy the first seven allocations. The next
+            // checkpoint is immediately before shape for every provider.
+            let shape = if provider == Provider::Pandas { 3 } else { 2 };
+            for checkpoint in 2..=shape {
+                let allocations = if checkpoint == shape { 1 } else { 7 };
+                for offset in 0..allocations {
+                    let cx = FailAt {
+                        hook: hook.clone(),
+                        calls: Cell::new(0),
+                        checkpoint,
+                        offset,
+                    };
+                    let built = builder::build(py, &p, &input, &s, None)?;
+                    check_oom(&off, || bridge::export(py, &p, built, target(), Some(&cx)))?;
+                    assert_eq!(cx.calls.get(), checkpoint);
+                    balanced();
+                    retry()?;
+                }
+            }
+        }
+        drop(s);
+        assert_eq!(pool.used(), 0);
+        Ok(())
+    })
+}
