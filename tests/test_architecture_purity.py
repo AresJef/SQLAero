@@ -376,6 +376,13 @@ def test_input_only_reads_sources() -> None:
             re.compile(r"PyDict_Next"))
 
 
+def test_providers_stays_neutral() -> None:
+    files = [PYTHON / "providers.rs", *(PYTHON / "providers").rglob("*.rs")]
+    _reject(files, re.compile(r"\b(?:sqlaero_core|RefCell)\b"), code_only=True,
+            forbidden_paths=(*INPUT_PATHS, *RESULT_PATHS, ("reader",), ("cursor",),
+                              ("connection",), ("transaction",)))
+
+
 def test_results_and_output_do_not_import_input() -> None:
     files = [PYTHON / name for name in RESULT_FILES]
     files.extend((PYTHON / "reader").rglob("*.rs"))

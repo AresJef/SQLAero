@@ -20,6 +20,7 @@ mod local;
 mod metadata;
 mod output;
 mod probe;
+mod providers;
 mod py_util;
 mod reader;
 mod retry;

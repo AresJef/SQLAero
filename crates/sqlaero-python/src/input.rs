@@ -2,9 +2,10 @@
 
 use crate::control::{Checkpoint, callback, checkpoint};
 use crate::errors;
+use crate::providers::{ImportKeys, loaded_module, module_dict, provider_key};
 use crate::types::OutputTypes;
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDate, PyDateTime, PyDict, PyModule, PyString, PyTime, PyType};
+use pyo3::types::{PyDate, PyDateTime, PyDict, PyModule, PyString, PyTime, PyType};
 use std::ffi::CStr;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -258,9 +259,7 @@ impl ScalarTypes {
                 keys: ModuleKeys {
                     watch_exports: false,
                     imports: OnceLock::new(),
-                    modules: module_keys.modules.clone_ref(py),
-                    spec: module_keys.spec.clone_ref(py),
-                    initializing: module_keys.initializing.clone_ref(py),
+                    probe: module_keys.probe.clone_ref(py),
                 },
                 provider: OptionalProvider::dictionary_export(py, b"pyarrow", b"Array")?,
             },
@@ -325,7 +324,7 @@ impl ScalarTypes {
             && std::ptr::eq(&first.types, numpy)
         {
             if first.bindings.revisions(&self.module_keys).is_some() {
-                return public_imports(&self.module_keys, modules);
+                return self.module_keys.probe.public_imports(modules);
             }
             if !first.bindings.matches(modules, true)? {
                 return Ok(false);
@@ -347,7 +346,7 @@ impl ScalarTypes {
         Ok(modules
             .get_item(self.numpy.name.bind(py))?
             .is_some_and(|item| item.is(module))
-            && public_imports(&self.module_keys, modules)?)
+            && self.module_keys.probe.public_imports(modules)?)
     }
 
     /// Discover Pandas only after the caller imported it, and publish a fully
@@ -579,27 +578,10 @@ impl Drop for ScalarTypes {
     }
 }
 
-/// Intern only fixed provider vocabulary. Module dictionaries commonly
-/// already own these names, so identity can discharge key comparison.
-fn provider_key(py: Python<'_>, name: &[u8]) -> PyResult<Py<PyString>> {
-    let mut key = PyString::from_bytes(py, name)?.into_ptr();
-    // SAFETY: the interpreter is attached and key owns one exact Unicode
-    // reference. InternInPlace replaces it with another owned reference.
-    unsafe {
-        pyo3::ffi::PyUnicode_InternInPlace(&mut key);
-        Ok(Bound::from_owned_ptr_or_err(py, key)?
-            .cast_into_unchecked::<PyString>()
-            .unbind())
-    }
-}
-
-/// Read import readiness without invoking a module's lazy attribute hook.
 struct ModuleKeys {
     watch_exports: bool,
     imports: OnceLock<Registration>,
-    modules: Py<PyString>,
-    spec: Py<PyString>,
-    initializing: Py<PyString>,
+    probe: ImportKeys,
 }
 
 impl ModuleKeys {
@@ -607,10 +589,12 @@ impl ModuleKeys {
         Ok(Self {
             watch_exports: false,
             imports: OnceLock::new(),
-            modules: provider_key(py, b"modules")?,
-            spec: provider_key(py, b"__spec__")?,
-            initializing: provider_key(py, b"_initializing")?,
+            probe: ImportKeys::new(py)?,
         })
+    }
+
+    fn initializing(&self, module: &Bound<'_, PyModule>) -> PyResult<bool> {
+        self.probe.initializing(module)
     }
 
     fn watch_imports(&self, modules: &Bound<'_, PyDict>) {
@@ -624,42 +608,6 @@ impl ModuleKeys {
             } else {
                 registration.clear();
             }
-        }
-    }
-
-    #[inline]
-    fn initializing(&self, module: &Bound<'_, PyModule>) -> PyResult<bool> {
-        let py = module.py();
-        let Some(spec) = module.dict().get_item(self.spec.bind(py))? else {
-            return Ok(false);
-        };
-        self.spec_initializing(&spec)
-    }
-
-    #[inline]
-    fn spec_initializing(&self, spec: &Bound<'_, PyAny>) -> PyResult<bool> {
-        let py = spec.py();
-        if spec.is_none() {
-            return Ok(false);
-        }
-        match self.generic_flag(spec) {
-            Ok(value) => Ok(value.is(PyBool::new(py, true))),
-            Err(error) if error.is_instance_of::<pyo3::exceptions::PyAttributeError>(py) => {
-                Ok(false)
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    fn generic_flag<'py>(&self, spec: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
-        // SAFETY: both operands are live and attached. CPython's generic
-        // getter handles descriptor binding without calling custom
-        // __getattribute__ or __getattr__ on the spec.
-        unsafe {
-            Bound::from_owned_ptr_or_err(
-                spec.py(),
-                pyo3::ffi::PyObject_GenericGetAttr(spec.as_ptr(), self.initializing.as_ptr()),
-            )
         }
     }
 }
@@ -894,7 +842,7 @@ impl ProviderBindings {
             if !self.dictionaries().any(|item| item.is(&dict)) {
                 return Ok(());
             }
-            let Some(spec) = dict.get_item(keys.spec.bind(py))? else {
+            let Some(spec) = dict.get_item(keys.probe.spec.bind(py))? else {
                 return Ok(());
             };
             if spec.is(module_dict(py)) {
@@ -902,7 +850,7 @@ impl ProviderBindings {
             }
             specs.push(SpecBinding {
                 dict: dict.unbind(),
-                key: keys.spec.clone_ref(py),
+                key: keys.probe.spec.clone_ref(py),
                 spec: spec.unbind(),
             });
         }
@@ -1063,15 +1011,6 @@ impl<T> OptionalProvider<T> {
     }
 }
 
-fn loaded_module<'py>(
-    modules: &Bound<'py, PyDict>,
-    name: &Bound<'py, PyString>,
-) -> PyResult<Option<Bound<'py, PyModule>>> {
-    Ok(modules
-        .get_item(name)?
-        .and_then(|value| value.cast_into::<PyModule>().ok()))
-}
-
 fn load_optional_provider<'a, T>(
     py: Python<'_>,
     keys: &ModuleKeys,
@@ -1091,13 +1030,14 @@ fn load_optional_provider<'a, T>(
     {
         let module = entry.module.bind(py);
         let bindings = &entry.bindings;
-        if !public_imports(keys, &modules)? {
+        if !keys.probe.public_imports(&modules)? {
             return Ok(None);
         }
         let cached = !bindings.specs.is_empty()
             && bindings.specs_revision.load(Ordering::Acquire) == before.1;
         let initializing = if cached {
-            keys.spec_initializing(bindings.specs[0].spec.bind(py))?
+            keys.probe
+                .spec_initializing(bindings.specs[0].spec.bind(py))?
         } else {
             keys.initializing(module)?
         };
@@ -1107,7 +1047,8 @@ fn load_optional_provider<'a, T>(
         let mut ready = true;
         for (index, dependency) in bindings.ready_modules.iter().enumerate() {
             let pending = if cached && bindings.revisions(keys) == Some(before) {
-                keys.spec_initializing(bindings.specs[index + 1].spec.bind(py))?
+                keys.probe
+                    .spec_initializing(bindings.specs[index + 1].spec.bind(py))?
             } else {
                 keys.initializing(dependency.bind(py))?
             };
@@ -1122,7 +1063,7 @@ fn load_optional_provider<'a, T>(
                     && modules
                         .get_item(provider.name.bind(py))?
                         .is_some_and(|found| found.is(module))))
-            && public_imports(keys, &modules)?
+            && keys.probe.public_imports(&modules)?
         {
             return Ok(
                 validate_dependency(&modules)?.then_some(ProviderTypes::Cached(&entry.types))
@@ -1180,7 +1121,7 @@ fn prepare_provider<'a, 'py, T>(
         let module = if let Some(module) = checked.take() {
             module
         } else {
-            if !public_imports(keys, modules)? {
+            if !keys.probe.public_imports(modules)? {
                 return Ok(None);
             }
             let Some(module) = loaded_module(modules, name)? else {
@@ -1203,7 +1144,7 @@ fn prepare_provider<'a, 'py, T>(
                     .as_ref()
                     .map_or(lazy, |item| item.is(export))
                 && modules.get_item(name)?.is_some_and(|item| item.is(&module))
-                && public_imports(keys, modules)?)
+                && keys.probe.public_imports(modules)?)
         };
         if !recheck
             && let Some(entry) = provider.entry.get()
@@ -1219,7 +1160,7 @@ fn prepare_provider<'a, 'py, T>(
             }
             return Ok(validate_dependency(modules)?.then_some(ProviderTypes::Cached(&entry.types)));
         }
-        if !public_imports(keys, modules)? {
+        if !keys.probe.public_imports(modules)? {
             return Ok(None);
         }
         if !modules.get_item(name)?.is_some_and(|item| item.is(&module)) {
@@ -1301,38 +1242,11 @@ fn prepare_provider<'a, 'py, T>(
 }
 
 #[inline]
-fn public_imports(keys: &ModuleKeys, modules: &Bound<'_, PyDict>) -> PyResult<bool> {
-    unsafe extern "C" {
-        fn sqlaero_sys_attr_is(
-            name: *mut pyo3::ffi::PyObject,
-            expected: *mut pyo3::ffi::PyObject,
-        ) -> std::ffi::c_int;
-    }
-    // SAFETY: Python is attached, and the registry and caller retain both
-    // arguments. The shim releases its own temporary reference on success
-    // and leaves the original exception pending on failure.
-    let result = unsafe { sqlaero_sys_attr_is(keys.modules.as_ptr(), modules.as_ptr()) };
-    if result < 0 {
-        return Err(PyErr::fetch(modules.py()));
-    }
-    Ok(result != 0)
-}
-
-#[inline]
 fn current_imports(modules: &Bound<'_, PyDict>) -> bool {
     // SAFETY: PySys_GetObject reads the attached interpreter's sys dict.
     // Never dereference or retain the borrowed result: only compare its
     // address with the owned internal dictionary, also on free threads.
     unsafe { pyo3::ffi::PySys_GetObject(c"modules".as_ptr()) == modules.as_ptr() }
-}
-
-fn module_dict(py: Python<'_>) -> Bound<'_, PyDict> {
-    // SAFETY: an attached interpreter owns this permanent exact dictionary.
-    // Take an owned reference before performing owned dictionary lookups.
-    unsafe {
-        Bound::<PyAny>::from_borrowed_ptr(py, pyo3::ffi::PyImport_GetModuleDict())
-            .cast_into_unchecked::<PyDict>()
-    }
 }
 
 #[cfg(test)]

@@ -727,3 +727,180 @@ pub(crate) fn binary_diagnostic<'a>(
         maximum,
     }
 }
+
+/// Intern only fixed provider vocabulary. Module dictionaries commonly
+/// already own these names, so identity can discharge key comparison.
+pub(crate) fn provider_key(py: Python<'_>, name: &[u8]) -> PyResult<Py<PyString>> {
+    let mut key = PyString::from_bytes(py, name)?.into_ptr();
+    // SAFETY: the interpreter is attached and key owns one exact Unicode
+    // reference. InternInPlace replaces it with another owned reference.
+    unsafe {
+        pyo3::ffi::PyUnicode_InternInPlace(&mut key);
+        Ok(Bound::from_owned_ptr_or_err(py, key)?
+            .cast_into_unchecked::<PyString>()
+            .unbind())
+    }
+}
+
+pub(crate) fn generic_flag<'py>(
+    initializing: &Py<PyString>,
+    spec: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyAny>> {
+    // SAFETY: both operands are live and attached. CPython's generic
+    // getter handles descriptor binding without calling custom
+    // __getattribute__ or __getattr__ on the spec.
+    unsafe {
+        Bound::from_owned_ptr_or_err(
+            spec.py(),
+            pyo3::ffi::PyObject_GenericGetAttr(spec.as_ptr(), initializing.as_ptr()),
+        )
+    }
+}
+
+#[inline]
+pub(crate) fn public_imports(key: &Py<PyString>, modules: &Bound<'_, PyDict>) -> PyResult<bool> {
+    unsafe extern "C" {
+        fn sqlaero_sys_attr_is(
+            name: *mut pyo3::ffi::PyObject,
+            expected: *mut pyo3::ffi::PyObject,
+        ) -> std::ffi::c_int;
+    }
+    // SAFETY: Python is attached, and the registry and caller retain both
+    // arguments. The shim releases its own temporary reference on success
+    // and leaves the original exception pending on failure.
+    let result = unsafe { sqlaero_sys_attr_is(key.as_ptr(), modules.as_ptr()) };
+    if result < 0 {
+        return Err(PyErr::fetch(modules.py()));
+    }
+    Ok(result != 0)
+}
+
+pub(crate) fn module_dict(py: Python<'_>) -> Bound<'_, PyDict> {
+    // SAFETY: an attached interpreter owns this permanent exact dictionary.
+    // Take an owned reference before performing owned dictionary lookups.
+    unsafe {
+        Bound::<PyAny>::from_borrowed_ptr(py, pyo3::ffi::PyImport_GetModuleDict())
+            .cast_into_unchecked::<PyDict>()
+    }
+}
+
+/// Transfer a fallibly allocated value to a capsule. PyO3's value constructor
+/// loses the box on PyCapsule_New failure. Consumers may rename the capsule
+/// but must leave its original pointer and destructor paired.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "Wave 2 publishes Arrow streams through this boundary."
+    )
+)]
+pub(crate) fn capsule_from_value<'py, T: 'static + Send>(
+    py: Python<'py>,
+    value: T,
+    name: &'static std::ffi::CStr,
+) -> PyResult<Bound<'py, pyo3::types::PyCapsule>> {
+    let boxed = boxed(py, value)?;
+    transfer_capsule_box(boxed, |ptr| {
+        // SAFETY: the unique allocation holds T, which can be dropped on any
+        // attached thread. The name is static and the matching destructor
+        // takes ownership only when CPython returns a live capsule.
+        unsafe {
+            pyo3::types::PyCapsule::new_with_pointer_and_destructor(
+                py,
+                ptr.cast(),
+                name,
+                Some(capsule_box_destructor::<T>),
+            )
+        }
+    })
+}
+
+fn transfer_capsule_box<'py, T>(
+    boxed: Box<T>,
+    create: impl FnOnce(std::ptr::NonNull<T>) -> PyResult<Bound<'py, pyo3::types::PyCapsule>>,
+) -> PyResult<Bound<'py, pyo3::types::PyCapsule>> {
+    let ptr = Box::into_non_null(boxed);
+    create(ptr).inspect_err(|_| {
+        // SAFETY: a failed PyCapsule_New has no owner or registered destructor.
+        // Reconstitute the original Box exactly once with its original layout.
+        drop(unsafe { Box::from_raw(ptr.as_ptr()) });
+    })
+}
+
+unsafe extern "C" fn capsule_box_destructor<T>(capsule: *mut pyo3::ffi::PyObject) {
+    // SAFETY: CPython calls this once with the live capsule while attached.
+    // A consumer may rename it, so use its current name for the pointer lookup.
+    let ptr = unsafe {
+        let name = pyo3::ffi::PyCapsule_GetName(capsule);
+        pyo3::ffi::PyCapsule_GetPointer(capsule, name)
+    };
+    if !ptr.is_null() {
+        // SAFETY: this destructor is paired with the original Box<T> pointer.
+        // The capsule is dying and relinquishes its sole ownership here.
+        drop(unsafe { Box::<T>::from_raw(ptr.cast()) });
+    }
+}
+
+#[cfg(test)]
+mod capsule_tests {
+    use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct CountDrop(Arc<AtomicUsize>);
+
+    impl Drop for CountDrop {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn check_release(rename: bool) {
+        Python::initialize();
+        Python::attach(|py| {
+            let count = Arc::new(AtomicUsize::new(0));
+            let capsule =
+                capsule_from_value(py, CountDrop(count.clone()), c"arrow_array_stream").unwrap();
+            if rename {
+                // SAFETY: the capsule is alive, Python is attached and the new
+                // name has static lifetime. Pointer and destructor stay intact.
+                let status = unsafe {
+                    pyo3::ffi::PyCapsule_SetName(
+                        capsule.as_ptr(),
+                        c"used_arrow_array_stream".as_ptr(),
+                    )
+                };
+                assert_eq!(status, 0);
+            }
+            assert_eq!(count.load(Ordering::SeqCst), 0);
+            drop(capsule);
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+        });
+    }
+
+    #[test]
+    fn capsule_releases_value() {
+        check_release(false);
+    }
+
+    #[test]
+    fn renamed_capsule_releases_value() {
+        check_release(true);
+    }
+
+    #[test]
+    fn failed_capsule_creation_reclaims_value_and_preserves_error() {
+        Python::initialize();
+        Python::attach(|py| {
+            let count = Arc::new(AtomicUsize::new(0));
+            let boxed = boxed(py, CountDrop(count.clone())).unwrap();
+            let failure = pyo3::exceptions::PyMemoryError::new_err("capsule allocation");
+            let original = failure.value(py).clone();
+            let error = transfer_capsule_box(boxed, |_| Err(failure)).unwrap_err();
+            assert!(error.value(py).is(original));
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+        });
+    }
+}
