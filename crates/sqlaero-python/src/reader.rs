@@ -3414,7 +3414,7 @@ else: raise AssertionError()
                 3_035_000,
                 DEFAULT_PACKET,
             );
-            // Nine deliberate control yields leave little slack in the default 2 s budget.
+            // Deliberate control yields exceed the default 2 s budget.
             let timeout = Duration::from_secs(30);
             let connection = owner.bind(py);
             for name in ["operation_timeout", "read_timeout", "write_timeout"] {
@@ -3446,17 +3446,17 @@ else: raise AssertionError()
                     burst.extend_from_slice(&h);
                     burst.extend_from_slice(data);
                 };
-                let mut pause = |burst: &mut Vec<u8>| {
+                let mut pause = |burst: &mut Vec<u8>, millis| {
                     peer.write_all(burst).unwrap();
                     burst.clear();
                     // Cross the 100 ms CONTROL_INTERVAL between bursts.
-                    std::thread::sleep(Duration::from_millis(200));
+                    std::thread::sleep(Duration::from_millis(millis));
                 };
                 queue(&mut burst, &[1]);
                 queue(&mut burst, &field);
                 queue(&mut burst, &[254, 0, 0, 2, 0]);
                 queue(&mut burst, &[1, 97]);
-                pause(&mut burst);
+                pause(&mut burst, 250);
                 let large = |n: usize, byte: u8| {
                     let mut v = vec![253, n as u8, (n >> 8) as u8, (n >> 16) as u8];
                     v.resize(n + 4, byte);
@@ -3466,21 +3466,28 @@ else: raise AssertionError()
                 for _ in 0..4 {
                     queue(&mut burst, &prefix);
                     queue(&mut burst, &prefix);
-                    pause(&mut burst);
+                    pause(&mut burst, 250);
                 }
                 queue(&mut burst, &[0]);
                 for _ in 0..2 {
                     queue(&mut burst, &prefix);
                     queue(&mut burst, &prefix);
-                    pause(&mut burst);
+                    pause(&mut burst, 250);
                 }
                 queue(&mut burst, &prefix);
-                for _ in 0..17000 {
+                // Allow slow debug builds to drain the many small rows.
+                for _ in 0..16_000 {
                     queue(&mut burst, &[0]);
                 }
-                pause(&mut burst);
+                pause(&mut burst, 1_500);
+                // Even if the next two bursts coalesce, their combined payload
+                // (1,000 + 259,004 bytes) stays below the 256 KiB yield threshold.
+                for _ in 0..1_000 {
+                    queue(&mut burst, &[0]);
+                }
+                pause(&mut burst, 400);
                 queue(&mut burst, &large(259000, 0xe9));
-                pause(&mut burst);
+                pause(&mut burst, 400);
                 queue(&mut burst, &large(240000, 99));
                 queue(&mut burst, &[254, 0, 0, 2, 0]);
                 peer.write_all(&burst).unwrap();
