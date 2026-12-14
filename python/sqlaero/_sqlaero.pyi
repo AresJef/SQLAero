@@ -1226,10 +1226,11 @@ class Connection:
     @property
     def use_timedelta(self) -> bool:
         """Default True returns MySQL TIME as datetime.timedelta in rows or duration[us]
-        in columnar output, including negative and multi-day durations. False returns
-        datetime.time or time64[us] respectively and raises DataError for negative
-        values or durations of at least 24 hours. SQL NULL remains None in rows and
-        null in columns.
+        in columnar output, including negative and multi-day durations. With False,
+        rows return datetime.time, Arrow and pandas use time64[us], and Polars uses
+        Time (nanosecond storage, microsecond input precision). In this mode, negative
+        values and durations of at least 24 hours raise DataError. SQL NULL remains
+        None in rows and null in columns.
 
         This local default is copied only to new Cursors; existing Cursors and results
         do not change. Exact bool assignment only; other types raise TypeError. Reads
@@ -1713,10 +1714,11 @@ class _CursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
     @property
     def use_timedelta(self) -> bool:
         """Default True returns MySQL TIME as datetime.timedelta in rows or duration[us]
-        in columnar output, including negative and multi-day durations. False returns
-        datetime.time or time64[us] respectively and raises DataError for negative
-        values or durations of at least 24 hours. SQL NULL remains None in rows and
-        null in columns.
+        in columnar output, including negative and multi-day durations. With False,
+        rows return datetime.time, Arrow and pandas use time64[us], and Polars uses
+        Time (nanosecond storage, microsecond input precision). In this mode, negative
+        values and durations of at least 24 hours raise DataError. SQL NULL remains
+        None in rows and null in columns.
 
         The initial value is copied from Connection. Changes apply only to subsequent
         executions; existing results keep their execution-time snapshot. Exact bool

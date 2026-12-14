@@ -2899,7 +2899,7 @@ cursor_api! {
     (decode_set,set_decode_set,"Default False returns SET text. With True, row cursors return an ordered tuple[str, ...] and columnar cursors return ordered list[str] values (Arrow list<utf8>). An empty SET becomes () or [] respectively. Empty members are preserved. SQL NULL remains None in rows and null in columns.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
     (decode_bit,set_decode_bit,"Default False preserves exact BIT bytes including leading zeros (bytes in rows, binary in columns). True interprets BIT as unsigned big-endian integers (int in rows, uint64 in columnar output), never bool. Invalid BIT contents raise DataError. SQL NULL remains None in rows and null in columns.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
     (use_decimal,set_use_decimal,"Default True returns exact decimal.Decimal values in rows. Exact columnar output requires reliable precision and scale and uses Decimal128 up to precision 38 or Decimal256 up to 76. Polars cannot represent Decimal256. False uses correctly rounded binary64 (float in rows, float64 in columns), potentially losing precision. Invalid or non-finite values raise DataError. SQL NULL remains None in rows and null in columns.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
-    (use_timedelta,set_use_timedelta,"Default True returns MySQL TIME as datetime.timedelta in rows or duration[us] in columnar output, including negative and multi-day durations. False returns datetime.time or time64[us] respectively and raises DataError for negative values or durations of at least 24 hours. SQL NULL remains None in rows and null in columns.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
+    (use_timedelta,set_use_timedelta,"Default True returns MySQL TIME as datetime.timedelta in rows or duration[us] in columnar output, including negative and multi-day durations. With False, rows return datetime.time, Arrow and pandas use time64[us], and Polars uses Time (nanosecond storage, microsecond input precision). In this mode, negative values and durations of at least 24 hours raise DataError. SQL NULL remains None in rows and null in columns.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
     (decode_text_strict,set_decode_text_strict,"Default True raises UnicodeDecodeError for invalid text bytes in rows. False preserves undecodable bytes in rows through surrogateescape without replacement characters. All columnar text must be valid UTF-8 after decoding. Invalid text raises a decoding error even with False, with no surrogateescape fallback. Use CAST(... AS BINARY) for raw bytes. Binary fields and input encoding are unaffected. SQL NULL remains None in rows and null in columns.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
     (decode_date_strict,set_decode_date_strict,"Default True raises DataError for zero or unrepresentable DATE/DATETIME values. With False, row cursors return str for these dates. Text protocol preserves the received spelling. Binary protocol formats the components using the reported fractional precision (e.g. '0000-00-00 00:00:00.000000' at precision 6). Inconsistent precision or components outside the canonical display format raise DataError. Malformed wire values still raise protocol errors. Valid row values retain date/datetime types. All columnar cursors strictly validate calendar dates and raise DataError for zero or unrepresentable dates without string fallback. Use CAST(... AS CHAR) for text or CAST(... AS BINARY) for bytes. TIME follows use_timedelta. SQL NULL remains None in rows and null in columns.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
 }
@@ -3065,6 +3065,75 @@ conn.operation_timeout = 2
     }
 
     #[test]
+    fn columnar_time_units_match_provider_storage() -> PyResult<()> {
+        use std::io::Write;
+
+        // Keep pandas out of the parent interpreter for the Arrow cold-import tests.
+        if !crate::in_fresh_process(
+            "cursor::tests::columnar_time_units_match_provider_storage",
+            "columnar_time_units",
+        ) {
+            return Ok(());
+        }
+        Python::initialize();
+        Python::attach(|py| {
+            crate::_sqlaero(&PyModule::new(py, "time_native")?)?;
+            let (owner, mut peer) =
+                crate::connection::tests::connected_pair_with_limit(py, 1 << 20);
+            let globals = pyo3::types::PyDict::new(py);
+            globals.set_item("conn", owner.bind(py))?;
+            // One TIME(6) field and one value for each provider, mode and option.
+            let packets: &[&[u8]] = &[
+                b"\x01",
+                b"\x03def\x02db\x01t\x01t\x01x\x01x\x0c?\0\x11\0\0\0\x0b\0\0\x06\0\0",
+                b"\xfe\0\0\x02\0",
+                b"\x0f12:34:56.123456",
+                b"\xfe\0\0\x02\0",
+            ];
+            for _ in 0..12 {
+                for (index, payload) in packets.iter().enumerate() {
+                    peer.write_all(&[payload.len() as u8, 0, 0, index as u8 + 1])
+                        .unwrap();
+                    peer.write_all(payload).unwrap();
+                }
+            }
+            py.run(
+                cr#"
+from datetime import time, timedelta
+import pandas as pd, polars as pl, pyarrow as pa
+
+for streaming in (False, True):
+    for duration in (False, True):
+        expected = timedelta(microseconds=45_296_123_456) if duration else time(12, 34, 56, 123456)
+        arrow_type = pa.duration("us") if duration else pa.time64("us")
+        for selector in (pa.Table, pd.DataFrame, pl.DataFrame):
+            with conn.cursor(selector, streaming=streaming) as cur:
+                cur.use_timedelta = duration
+                cur.execute("SELECT CAST('12:34:56.123456' AS TIME(6))")
+                batch = next(cur)
+                if selector is pa.Table:
+                    assert batch.schema.types[0] == arrow_type
+                    assert batch.column(0)[0].as_py() == expected
+                elif selector is pd.DataFrame:
+                    assert batch.dtypes.iloc[0].pyarrow_dtype == arrow_type
+                    assert batch.iloc[0, 0] == expected
+                else:
+                    assert batch.item() == expected
+                    assert batch.dtypes[0] == (pl.Duration("us") if duration else pl.Time)
+                    assert batch.to_series().cast(pl.Int64).item() == (
+                        45_296_123_456 if duration else 45_296_123_456_000
+                    )
+                    assert batch.to_arrow().schema.types[0] == (
+                        pa.duration("us") if duration else pa.time64("ns")
+                    )
+"#,
+                Some(&globals),
+                None,
+            )
+        })
+    }
+
+    #[test]
     fn columnar_public_docs_match_stubs() -> PyResult<()> {
         Python::initialize();
         Python::attach(|py| {
@@ -3088,6 +3157,9 @@ for cls in (m.Connection, m.Cursor, m.ArrowCursor, m.SSArrowCursor):
                 'decode_text_strict','use_decimal','use_timedelta'):
         check(getattr(cls, key), next(n for n in base.body if getattr(n,'name',None)==key),
               ('Default', 'True', 'False', 'columnar'))
+    doc = ' '.join(cls.use_timedelta.__doc__.split())
+    assert 'Arrow and pandas use time64[us]' in doc, doc
+    assert 'Polars uses Time (nanosecond storage, microsecond input precision)' in doc, doc
 for key in ('cursor','transaction'):
     check(getattr(m.Connection,key), next(n for n in classes['Connection'].body if getattr(n,'name',None)==key),
           ('pyarrow.Table','pandas.DataFrame','polars.DataFrame','streaming','prepared'))
