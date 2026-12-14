@@ -9,10 +9,13 @@
     )
 )]
 
+use crate::errors;
 use crate::py_util::{generic_flag, public_imports};
 pub(crate) use crate::py_util::{module_dict, provider_key};
 use pyo3::class::{PyTraverseError, PyVisit};
-use pyo3::exceptions::{PyAttributeError, PyModuleNotFoundError, PyNotImplementedError};
+use pyo3::exceptions::{
+    PyAttributeError, PyImportError, PyModuleNotFoundError, PyNotImplementedError,
+};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyString, PyType};
 
@@ -109,9 +112,10 @@ pub(crate) fn match_columnar_selector(
         let Some(module) = loaded_module(&modules, name.bind(py))? else {
             continue;
         };
+        let export = PyString::from_bytes(py, export.as_bytes())?;
         if !module
             .dict()
-            .get_item(export)?
+            .get_item(&export)?
             .is_some_and(|class| selector.is(class))
         {
             continue;
@@ -131,7 +135,7 @@ pub(crate) fn match_columnar_selector(
             .is_some_and(|value| value.is(&module))
         && module
             .dict()
-            .get_item(export)?
+            .get_item(&export)?
             .is_some_and(|value| selector.is(value));
     Ok(current.then_some(provider))
 }
@@ -172,43 +176,45 @@ snapshot!(NumpyVectorApi {
 /// can raise ModuleNotFoundError for an unrelated dependency during import.
 fn package<'py>(
     py: Python<'py>,
-    name: &'static str,
+    name: &'static std::ffi::CStr,
     extra: &'static str,
 ) -> PyResult<Bound<'py, PyModule>> {
-    let module = match py.import(name) {
+    let module = match errors::module(py, name) {
         Ok(module) => module,
         Err(err) if err.is_instance_of::<PyModuleNotFoundError>(py) => {
-            let missing = err.value(py).getattr("name")?;
-            let Ok(missing) = missing.cast::<PyString>() else {
+            let key = PyString::from_bytes(py, b"name")?;
+            let missing = err.value(py).getattr(&key)?;
+            let Ok(missing_name) = missing.cast::<PyString>() else {
                 return Err(err);
             };
-            let missing = missing.to_str()?;
-            if missing != name && !(extra == "pandas" && missing == "pyarrow") {
+            let missing = missing_name.to_str()?;
+            if missing.as_bytes() != name.to_bytes() && !(extra == "pandas" && missing == "pyarrow")
+            {
                 return Err(err);
             }
-            let error = crate::errors::builtin_format::<PyModuleNotFoundError>(
+            let error = errors::builtin_format::<PyModuleNotFoundError>(
                 py,
                 format_args!(
                     "Missing optional package '{missing}'. Run pip install 'sqlaero[{extra}]'."
                 ),
             );
-            error.value(py).setattr("name", missing)?;
+            if error.is_instance_of::<PyModuleNotFoundError>(py) {
+                error.value(py).setattr(key, missing_name)?;
+            }
             return Err(error);
         }
         Err(err) => return Err(err),
     };
     let keys = ImportKeys::new(py)?;
     let modules = module_dict(py);
-    // An import hook can return an arbitrary object, and PyO3's import
-    // boundary casts it unchecked. Validate it before accessing module data.
-    if !module.as_any().is_instance_of::<PyModule>()
-        || keys.initializing(&module)?
+    if keys.initializing(&module)?
         || !keys.public_imports(&modules)?
         || !modules
-            .get_item(name)?
+            .get_item(PyString::from_bytes(py, name.to_bytes())?)?
             .is_some_and(|current| current.is(&module))
     {
-        return Err(pyo3::exceptions::PyImportError::new_err(
+        return Err(errors::builtin_message::<PyImportError>(
+            py,
             "Optional package changed or is still initializing",
         ));
     }
@@ -217,12 +223,21 @@ fn package<'py>(
 
 /// A missing capability is distinct from import and provider execution errors.
 /// The output boundary can map these two arguments to OutputUnsupported.
-fn unsupported(package: &'static str, required_api: &'static str) -> PyErr {
+fn unsupported(py: Python<'_>, package: &'static str, required_api: &'static str) -> PyErr {
     let path = match (package, required_api) {
         ("pyarrow", "from_stream") => "RecordBatchReader.from_stream",
         _ => required_api,
     };
-    PyNotImplementedError::new_err((package, path))
+    // Build both Python strings before the caller inspects the exception.
+    let marker = PyString::from_bytes(py, package.as_bytes()).and_then(|package| {
+        let path = PyString::from_bytes(py, path.as_bytes())?;
+        py.get_type::<PyNotImplementedError>()
+            .call1((package, path))
+    });
+    match marker {
+        Ok(value) => PyErr::from_value(value),
+        Err(error) => error,
+    }
 }
 
 fn required<'py>(
@@ -230,18 +245,19 @@ fn required<'py>(
     package: &'static str,
     name: &'static str,
 ) -> PyResult<Bound<'py, PyAny>> {
-    match owner.getattr(name) {
+    let py = owner.py();
+    match owner.getattr(PyString::from_bytes(py, name.as_bytes())?) {
         Ok(value) if value.is_callable() => Ok(value),
-        Ok(_) => Err(unsupported(package, name)),
-        Err(error) if error.is_instance_of::<PyAttributeError>(owner.py()) => {
-            Err(unsupported(package, name))
+        Ok(_) => Err(unsupported(py, package, name)),
+        Err(error) if error.is_instance_of::<PyAttributeError>(py) => {
+            Err(unsupported(py, package, name))
         }
         Err(error) => Err(error),
     }
 }
 
 fn from_stream(py: Python<'_>, extra: &'static str) -> PyResult<Py<PyAny>> {
-    let arrow = package(py, "pyarrow", extra)?;
+    let arrow = package(py, c"pyarrow", extra)?;
     let reader = required(&arrow, "pyarrow", "RecordBatchReader")?;
     Ok(required(&reader, "pyarrow", "from_stream")?.unbind())
 }
@@ -255,10 +271,10 @@ pub(crate) fn load_pyarrow_output(py: Python<'_>) -> PyResult<PyArrowOutputApi> 
 
 /// Pandas consumes the same Arrow stream, with its own installation extra.
 pub(crate) fn load_pandas_output(py: Python<'_>) -> PyResult<PandasOutputApi> {
-    let pandas = package(py, "pandas", "pandas")?;
+    let pandas = package(py, c"pandas", "pandas")?;
     let arrow_dtype = required(&pandas, "pandas", "ArrowDtype")?
         .cast_into::<PyType>()
-        .map_err(|_| unsupported("pandas", "ArrowDtype"))?;
+        .map_err(|_| unsupported(py, "pandas", "ArrowDtype"))?;
     Ok(PandasOutputApi {
         arrow_dtype: arrow_dtype.unbind(),
         from_stream: from_stream(py, "pandas")?,
@@ -267,10 +283,10 @@ pub(crate) fn load_pandas_output(py: Python<'_>) -> PyResult<PandasOutputApi> {
 
 /// Polars consumes the native stream without a PyArrow dependency.
 pub(crate) fn load_polars_output(py: Python<'_>) -> PyResult<PolarsOutputApi> {
-    let polars = package(py, "polars", "polars")?;
+    let polars = package(py, c"polars", "polars")?;
     let data_frame = required(&polars, "polars", "DataFrame")?
         .cast_into::<PyType>()
-        .map_err(|_| unsupported("polars", "DataFrame"))?;
+        .map_err(|_| unsupported(py, "polars", "DataFrame"))?;
     Ok(PolarsOutputApi {
         data_frame: data_frame.unbind(),
     })
@@ -278,13 +294,83 @@ pub(crate) fn load_polars_output(py: Python<'_>) -> PyResult<PolarsOutputApi> {
 
 /// Retain both NumPy's buffer constructor and the explicit little-endian dtype.
 pub(crate) fn load_numpy_vector(py: Python<'_>) -> PyResult<NumpyVectorApi> {
-    let numpy = package(py, "numpy", "vector")?;
+    let numpy = package(py, c"numpy", "vector")?;
     Ok(NumpyVectorApi {
         frombuffer: required(&numpy, "numpy", "frombuffer")?.unbind(),
         dtype: required(&numpy, "numpy", "dtype")?
-            .call1(("<f4",))?
+            .call1((PyString::from_bytes(py, b"<f4")?,))?
             .unbind(),
     })
+}
+
+// CPython's legacy PySys_GetObject reports allocation failures to
+// sys.unraisablehook and returns NULL without a pending exception. Require
+// direct evidence for that case before accepting a closed registry check.
+#[cfg(test)]
+pub(crate) struct AllocationProbe<'py> {
+    enable: Bound<'py, PyAny>,
+    disable: Bound<'py, PyAny>,
+    sys: Bound<'py, PyModule>,
+    original: Bound<'py, PyAny>,
+    ignored: Bound<'py, pyo3::types::PyList>,
+}
+
+#[cfg(test)]
+impl<'py> AllocationProbe<'py> {
+    pub(crate) fn new(py: Python<'py>) -> PyResult<Self> {
+        let capi = py.import("_testcapi")?;
+        let sys = py.import("sys")?;
+        let probe = Self {
+            enable: capi.getattr("set_nomemory")?,
+            disable: capi.getattr("remove_mem_hooks")?,
+            original: sys.getattr("unraisablehook")?,
+            sys,
+            ignored: pyo3::types::PyList::empty(py),
+        };
+        probe
+            .sys
+            .setattr("unraisablehook", probe.ignored.getattr("append")?)?;
+        Ok(probe)
+    }
+
+    pub(crate) fn run<T>(
+        &self,
+        offset: usize,
+        operation: impl FnOnce() -> PyResult<T>,
+    ) -> PyResult<(PyResult<T>, bool)> {
+        let py = self.sys.py();
+        self.enable.call1((offset, offset + 1))?;
+        let result = operation().inspect_err(|error| {
+            let _ = error.value(py);
+        });
+        self.disable.call0()?;
+        if self.ignored.is_empty() {
+            return Ok((result, false));
+        }
+        assert_eq!(self.ignored.len(), 1);
+        let report = self.ignored.get_item(0)?;
+        assert!(
+            report
+                .getattr("exc_type")?
+                .is(py.get_type::<pyo3::exceptions::PyMemoryError>())
+        );
+        assert!(
+            report
+                .getattr("err_msg")?
+                .extract::<String>()?
+                .contains("PySys_GetObject")
+        );
+        self.ignored.del_item(0)?;
+        Ok((result, true))
+    }
+}
+
+#[cfg(test)]
+impl Drop for AllocationProbe<'_> {
+    fn drop(&mut self) {
+        let _ = self.disable.call0();
+        let _ = self.sys.setattr("unraisablehook", &self.original);
+    }
 }
 
 #[cfg(test)]
@@ -337,6 +423,105 @@ mod tests {
                 self.modules.del_item(self.name).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn provider_allocation_failures_preserve_python_errors() -> PyResult<()> {
+        Python::initialize();
+        Python::attach(|py| {
+            let faults = AllocationProbe::new(py)?;
+            let scan = |label: &str,
+                        operation: &dyn Fn() -> PyResult<()>,
+                        missing: Option<(&str, &str)>|
+             -> PyResult<()> {
+                let mut failures = 0;
+                let mut completed = 0;
+                for offset in 0..64 {
+                    let (result, ignored) = faults.run(offset, operation)?;
+                    if ignored {
+                        let error = result.unwrap_err();
+                        assert!(error.is_instance_of::<PyImportError>(py));
+                        assert_eq!(
+                            error.value(py).str()?.to_str()?,
+                            "Optional package changed or is still initializing"
+                        );
+                        continue;
+                    }
+                    match result {
+                        Err(error)
+                            if error.is_instance_of::<pyo3::exceptions::PyMemoryError>(py) =>
+                        {
+                            failures += 1
+                        }
+                        Err(error) if error.is_instance_of::<PyNotImplementedError>(py) => {
+                            let (package, api) = missing.expect("unexpected missing API");
+                            assert_eq!(
+                                error
+                                    .value(py)
+                                    .getattr("args")?
+                                    .extract::<(String, String)>()?,
+                                (package.into(), api.into())
+                            );
+                            completed += 1;
+                        }
+                        Ok(()) if missing.is_none() => completed += 1,
+                        Err(error) => panic!("{label} offset {offset}: {error}"),
+                        Ok(()) => panic!("{label} accepted a missing API"),
+                    }
+                }
+                assert!(failures > 0 && completed > 0, "{label}");
+                Ok(())
+            };
+            let table = py.import("pyarrow")?.getattr("Table")?;
+            type Loader = fn(Python<'_>) -> PyResult<()>;
+            let loaders: [(&str, &str, Loader); 4] = [
+                ("pyarrow", "RecordBatchReader", |py| {
+                    load_pyarrow_output(py).map(drop)
+                }),
+                ("pandas", "ArrowDtype", |py| {
+                    load_pandas_output(py).map(drop)
+                }),
+                ("polars", "DataFrame", |py| load_polars_output(py).map(drop)),
+                ("numpy", "frombuffer", |py| load_numpy_vector(py).map(drop)),
+            ];
+            for (name, api, load) in loaders {
+                load(py)?;
+                scan(name, &|| load(py), None)?;
+                {
+                    let incomplete = PyModule::new(py, name)?;
+                    let _slot = Slot::install(&incomplete, name);
+                    scan(name, &|| load(py), Some((name, api)))?;
+                    if name == "pyarrow" {
+                        incomplete.add("RecordBatchReader", py.get_type::<PyDict>())?;
+                        scan(
+                            name,
+                            &|| load(py),
+                            Some((name, "RecordBatchReader.from_stream")),
+                        )?;
+                    }
+                }
+                load(py)?;
+            }
+            let mut failures = 0;
+            for offset in 0..64 {
+                let (result, ignored) =
+                    faults.run(offset, || match_columnar_selector(py, &table))?;
+                if ignored {
+                    assert_eq!(result?, None);
+                } else if let Err(error) = result {
+                    assert!(error.is_instance_of::<pyo3::exceptions::PyMemoryError>(py));
+                    failures += 1;
+                } else {
+                    assert_eq!(result?, Some(ColumnarProvider::Arrow));
+                }
+            }
+            assert!(failures > 0);
+            assert_eq!(
+                match_columnar_selector(py, &table)?,
+                Some(ColumnarProvider::Arrow)
+            );
+            Ok(())
+        })
     }
 
     #[test]

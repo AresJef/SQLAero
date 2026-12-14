@@ -687,6 +687,76 @@ assert failure is MemoryError, failure
     }
 
     #[test]
+    fn cold_vector_allocation_failures_retry_the_same_snapshot() -> PyResult<()> {
+        Python::initialize();
+        Python::attach(|py| {
+            let numpy = py.import("numpy")?;
+            let incomplete = PyModule::new(py, "numpy")?;
+            let no_dtype = PyModule::new(py, "numpy")?;
+            no_dtype.add("frombuffer", numpy.getattr("frombuffer")?)?;
+            let modules = providers::module_dict(py);
+            let faults = providers::AllocationProbe::new(py)?;
+            let native = rows(RowEncoding::Text, &[(242, 63)], &[b"\x04\x00\x00\x80\x3f"]);
+            let options = Options {
+                decode_vector: true,
+                ..Options::default()
+            };
+            // Initialize the driver's exception class before injecting faults.
+            let expected = errors::client(py, ClientErrorCode::OutputUnsupported, "missing API");
+            let unsupported = expected.get_type(py);
+            for replacement in [None, Some(&incomplete), Some(&no_dtype)] {
+                let mut failures = 0;
+                let mut completed = 0;
+                for offset in 0..64 {
+                    let probe = Bound::new(
+                        py,
+                        Probe {
+                            snapshot: snapshot(py, Arc::clone(&native), &[3], options),
+                        },
+                    )?;
+                    let operation = probe.getattr("get")?;
+                    if let Some(module) = replacement {
+                        modules.set_item("numpy", module)?;
+                    }
+                    let (result, ignored) = faults.run(offset, || operation.call0())?;
+                    modules.set_item("numpy", &numpy)?;
+                    if ignored {
+                        assert!(
+                            result
+                                .unwrap_err()
+                                .is_instance_of::<pyo3::exceptions::PyImportError>(py)
+                        );
+                        assert!(probe.borrow().snapshot.cached(py).is_none());
+                    } else if let Err(error) = result {
+                        assert!(probe.borrow().snapshot.cached(py).is_none());
+                        if error.is_instance_of::<PyMemoryError>(py) {
+                            failures += 1;
+                        } else {
+                            assert!(
+                                replacement.is_some() && error.get_type(py).is(&unsupported),
+                                "offset {offset}: {error}"
+                            );
+                            assert_eq!(
+                                error.value(py).getattr("code")?.extract::<u32>()?,
+                                ClientErrorCode::OutputUnsupported as u32
+                            );
+                            completed += 1;
+                        }
+                    } else {
+                        assert!(replacement.is_none());
+                        completed += 1;
+                    }
+                    let mapping = operation.call0()?;
+                    assert_eq!(mapping.get_item(3)?.get_item(0)?.extract::<f32>()?, 1.0);
+                    assert!(mapping.is(operation.call0()?));
+                }
+                assert!(failures > 0 && completed > 0);
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
     fn bounded_python_allocation_failures_retry_the_same_native_snapshot() {
         Python::initialize();
         Python::attach(|py| {
