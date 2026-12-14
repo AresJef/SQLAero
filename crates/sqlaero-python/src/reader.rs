@@ -3400,6 +3400,8 @@ else: raise AssertionError()
     }
 
     fn segmented_tail(receive: bool) -> PyResult<()> {
+        use std::time::Duration;
+
         Python::initialize();
         Python::attach(|py| {
             if crate::providers::skip_missing_pyarrow(py)? {
@@ -3412,29 +3414,49 @@ else: raise AssertionError()
                 3_035_000,
                 DEFAULT_PACKET,
             );
-            let c = owner
-                .bind(py)
-                .call_method1("cursor", (py.get_type::<SSArrowCursor>(),))?;
+            // Nine deliberate control yields leave little slack in the default 2 s budget.
+            let timeout = Duration::from_secs(30);
+            let connection = owner.bind(py);
+            for name in ["operation_timeout", "read_timeout", "write_timeout"] {
+                connection.setattr(name, timeout.as_secs_f64())?;
+            }
+            peer.set_read_timeout(Some(timeout)).unwrap();
+            peer.set_write_timeout(Some(timeout)).unwrap();
+            let c = connection.call_method1("cursor", (py.get_type::<SSArrowCursor>(),))?;
             // Keep a batch alive across control yields. The following packet
             // stays pending when its preflight cannot grow the raw batch.
             let sender = std::thread::spawn(move || {
+                // Start pacing only after execute has sent the complete COM_QUERY.
+                let mut header = [0; 4];
+                peer.read_exact(&mut header).unwrap();
+                assert_eq!(header[3], 0);
+                let mut query = vec![0; u32::from_le_bytes(header) as usize];
+                peer.read_exact(&mut query).unwrap();
+                assert_eq!(query, b"\x03SELECT x FROM t");
+
                 let mut field = column(b'x', 252);
                 field[16..18].copy_from_slice(&8u16.to_le_bytes());
                 field[18..22].copy_from_slice(&2_000_000u32.to_le_bytes());
                 let mut seq = 1u8;
-                let mut send = |data: &[u8]| {
+                let mut burst = Vec::new();
+                let mut queue = |burst: &mut Vec<u8>, data: &[u8]| {
                     let mut h = (data.len() as u32).to_le_bytes();
                     h[3] = seq;
                     seq = seq.wrapping_add(1);
-                    peer.write_all(&h).unwrap();
-                    peer.write_all(data).unwrap();
+                    burst.extend_from_slice(&h);
+                    burst.extend_from_slice(data);
                 };
-                send(&[1]);
-                send(&field);
-                send(&[254, 0, 0, 2, 0]);
-                send(&[1, 97]);
-                std::thread::sleep(std::time::Duration::from_millis(150));
-                let pause = || std::thread::sleep(std::time::Duration::from_millis(155));
+                let mut pause = |burst: &mut Vec<u8>| {
+                    peer.write_all(burst).unwrap();
+                    burst.clear();
+                    // Cross the 100 ms CONTROL_INTERVAL between bursts.
+                    std::thread::sleep(Duration::from_millis(200));
+                };
+                queue(&mut burst, &[1]);
+                queue(&mut burst, &field);
+                queue(&mut burst, &[254, 0, 0, 2, 0]);
+                queue(&mut burst, &[1, 97]);
+                pause(&mut burst);
                 let large = |n: usize, byte: u8| {
                     let mut v = vec![253, n as u8, (n >> 8) as u8, (n >> 16) as u8];
                     v.resize(n + 4, byte);
@@ -3442,25 +3464,26 @@ else: raise AssertionError()
                 };
                 let prefix = large(124996, 98);
                 for _ in 0..4 {
-                    send(&prefix);
-                    send(&prefix);
-                    pause();
+                    queue(&mut burst, &prefix);
+                    queue(&mut burst, &prefix);
+                    pause(&mut burst);
                 }
-                send(&[0]);
+                queue(&mut burst, &[0]);
                 for _ in 0..2 {
-                    send(&prefix);
-                    send(&prefix);
-                    pause();
+                    queue(&mut burst, &prefix);
+                    queue(&mut burst, &prefix);
+                    pause(&mut burst);
                 }
-                send(&prefix);
+                queue(&mut burst, &prefix);
                 for _ in 0..17000 {
-                    send(&[0]);
+                    queue(&mut burst, &[0]);
                 }
-                pause();
-                send(&large(259000, 0xe9));
-                pause();
-                send(&large(240000, 99));
-                send(&[254, 0, 0, 2, 0]);
+                pause(&mut burst);
+                queue(&mut burst, &large(259000, 0xe9));
+                pause(&mut burst);
+                queue(&mut burst, &large(240000, 99));
+                queue(&mut burst, &[254, 0, 0, 2, 0]);
+                peer.write_all(&burst).unwrap();
                 peer
             });
 
