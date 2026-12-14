@@ -565,9 +565,12 @@ impl Reader {
             }
             let dtype = field.data_type();
             let raw = cell.get(&batch.bytes).map_err(|e| errors::wire(py, e))?;
-            // Fixed-width binary fields also fit this length-prefixed bound.
             let wire = match raw {
                 None => usize::from(!binary),
+                // Binary scan_row retains the complete numeric or temporal
+                // span, including the temporal length byte. Only length-
+                // encoded fields need their stripped prefix restored.
+                Some(value) if binary && matches!(column.type_code, 1..=5 | 7..=14) => value.len(),
                 Some(value) => {
                     let prefix = match value.len() {
                         0..=250 => 1,
@@ -2088,9 +2091,23 @@ mod columnar_tests {
     }
 
     fn wide_rows(
-        mut peer: std::net::TcpStream,
+        peer: std::net::TcpStream,
         binary: bool,
         widths: Vec<usize>,
+    ) -> std::net::TcpStream {
+        let id = column(b'i', 3);
+        let mut blob = column(b'b', 252);
+        blob[18..22].copy_from_slice(&(2u32 << 20).to_le_bytes());
+        blob[23..25].copy_from_slice(&144u16.to_le_bytes());
+        send_wide_rows(peer, binary, &widths, &id, &blob)
+    }
+
+    fn send_wide_rows(
+        mut peer: std::net::TcpStream,
+        binary: bool,
+        widths: &[usize],
+        id: &[u8],
+        blob: &[u8],
     ) -> std::net::TcpStream {
         let mut wire = Vec::new();
         let mut send = |seq: u8, payload: &[u8]| {
@@ -2099,20 +2116,16 @@ mod columnar_tests {
             wire.extend_from_slice(&header);
             wire.extend_from_slice(payload);
         };
-        let id = column(b'i', 3);
-        let mut blob = column(b'b', 252);
-        blob[18..22].copy_from_slice(&(2u32 << 20).to_le_bytes());
-        blob[23..25].copy_from_slice(&144u16.to_le_bytes());
         let eof = [254, 0, 0, 2, 0];
         if binary {
             send(1, &[0, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0]);
-            send(2, &id);
-            send(3, &blob);
+            send(2, id);
+            send(3, blob);
             send(4, &eof);
         }
         send(1, &[2]);
-        send(2, &id);
-        send(3, &blob);
+        send(2, id);
+        send(3, blob);
         send(4, &eof);
         for (i, &width) in widths.iter().enumerate() {
             let mut row = Vec::new();
@@ -2136,6 +2149,191 @@ mod columnar_tests {
         send(5 + widths.len() as u8, &eof);
         peer.write_all(&wire).unwrap();
         peer
+    }
+
+    #[test]
+    fn s4_r1_single_frame_boundary() -> PyResult<()> {
+        use crate::connection::tests::connected_pair_with_limits;
+        Python::initialize();
+        Python::attach(|py| {
+            let module = PyModule::new(py, "native")?;
+            crate::_sqlaero(&module)?;
+            let mut failures = Vec::new();
+            for cls in ["SSArrowCursor", "SSPandasCursor", "SSPolarsCursor"] {
+                for (binary, width, pause) in [
+                    (false, 16379, false),
+                    (true, 16375, false),
+                    (true, 16376, true),
+                ] {
+                    let (owner, peer) =
+                        connected_pair_with_limits(py, 65536, 512 << 20, DEFAULT_PACKET);
+                    let pool = owner.borrow(py).native.result_pool.clone();
+                    let kwargs = PyDict::new(py);
+                    kwargs.set_item("prepared", binary)?;
+                    let c = owner.bind(py).call_method(
+                        "cursor",
+                        (module.getattr(cls)?,),
+                        Some(&kwargs),
+                    )?;
+                    let field = |name, code, length: u32, flags: u16| {
+                        let mut data = column(name, code);
+                        data[18..22].copy_from_slice(&length.to_le_bytes());
+                        data[23..25].copy_from_slice(&flags.to_le_bytes());
+                        // Match the one-byte database label in the 64 KiB fixture.
+                        data[4] = 1;
+                        data.remove(6);
+                        data
+                    };
+                    let _peer = send_wide_rows(
+                        peer,
+                        binary,
+                        &[width],
+                        &field(b'i', 3, 11, 0),
+                        &field(b'b', 252, 65535, 144),
+                    );
+                    c.call_method1("execute", ("SELECT i,b FROM t",))?;
+                    let result = c.call_method0("fetchall");
+                    assert!(!owner.borrow(py).native.is_closed());
+                    let row = if pause {
+                        let error = result.unwrap_err();
+                        assert_eq!(error.value(py).getattr("code")?.extract::<u32>()?, 65538);
+                        c.call_method1("fetchmany", (1,))?
+                    } else {
+                        match result {
+                            Ok(row) => row,
+                            Err(error) => {
+                                failures
+                                    .push(format!("{cls} binary={binary} width={width}: {error}"));
+                                continue;
+                            }
+                        }
+                    };
+                    let list = if cls == "SSArrowCursor" {
+                        "to_pylist"
+                    } else {
+                        "to_list"
+                    };
+                    assert_eq!(
+                        row.get_item("i")?
+                            .call_method0(list)?
+                            .extract::<Vec<usize>>()?,
+                        [1]
+                    );
+                    assert_eq!(
+                        row.get_item("b")?
+                            .call_method0(list)?
+                            .extract::<Vec<Vec<u8>>>()?,
+                        [vec![b'x'; width]]
+                    );
+                    drop(row);
+                    assert!(c.call_method0("fetchone")?.is_none());
+                    assert!(owner.borrow(py).native.try_command().is_ok());
+                    drop(c);
+                    assert_eq!(pool.used(), 0);
+                }
+            }
+            assert!(failures.is_empty(), "{failures:#?}");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn s4_r1_protocol_row_widths() -> PyResult<()> {
+        use sqlaero_core::{
+            memory::{Pool, Scope},
+            protocol::CapabilityFlags,
+            result::{
+                text::{Receiver, Response},
+                value::RowEncoding::{Binary, Text},
+            },
+            transport::deadline::TimeoutKind,
+        };
+        Python::initialize();
+        Python::attach(|py| {
+            let (owner, _peer) = connected_pair_with_limit(py, 8 << 20);
+            let reader = Reader::with_format(
+                owner.borrow(py).output_types().clone_ref(py),
+                CursorFormat::Arrow,
+            );
+            let budget = IoBudget::new(TimeoutKind::Operation, None, None, None);
+            let mut failures = Vec::new();
+            let mut check = |encoding, code, packet: &[u8]| -> PyResult<()> {
+                let mut receiver = Receiver::with_encoding(
+                    CapabilityFlags::CLIENT_PROTOCOL_41 | CapabilityFlags::CLIENT_DEPRECATE_EOF,
+                    Scope::new(Pool::new(8 << 20), 8 << 20).unwrap(),
+                    false,
+                    encoding,
+                )
+                .unwrap();
+                receiver.push(&[1]).unwrap();
+                receiver.push(&column(b'x', code)).unwrap();
+                receiver.push(packet).unwrap();
+                let Some(Response::Rows(result)) = receiver.push(b"\xfe\0\0\x02\0\0\0").unwrap()
+                else {
+                    panic!("expected a row")
+                };
+                let header = Header {
+                    columns: result.columns.clone(),
+                    encoding: result.encoding,
+                    metadata_status: result.metadata_status,
+                };
+                let options = Options {
+                    use_decimal: false,
+                    decode_json: false,
+                    ..Options::default()
+                };
+                let _rows = reader.stream_header(py, header, options, OutputCodec::utf8())?;
+                let layout = reader.layout(py)?;
+                let cost = Reader::row_credit(py, &layout, &result.rows, 0, &budget)?;
+                if cost.wire_bytes != packet.len() {
+                    failures.push((encoding, code, packet.len(), cost.wire_bytes));
+                }
+                Ok(())
+            };
+            for (code, n) in [
+                (1, 1),
+                (2, 2),
+                (3, 4),
+                (4, 4),
+                (5, 8),
+                (8, 8),
+                (9, 4),
+                (13, 2),
+            ] {
+                check(Binary, code, &vec![0; 2 + n])?;
+                check(Text, code, b"\x011")?;
+            }
+            for code in [7, 10, 12, 14] {
+                check(Binary, code, &[0, 0, 4, 0xe8, 7, 1, 2])?;
+                check(Text, code, b"\x0a2024-01-02")?;
+            }
+            check(Binary, 11, &[0, 0, 8, 0, 0, 0, 0, 0, 1, 2, 3])?;
+            check(Text, 11, b"\x0801:02:03")?;
+            for code in [0, 15, 16, 242].into_iter().chain(245..=255) {
+                check(Binary, code, b"\0\0\x011")?;
+                check(Text, code, b"\x011")?;
+            }
+            check(Binary, 6, &[0, 0])?;
+            check(Binary, 3, &[0, 4])?;
+            check(Text, 3, &[251])?;
+            for (width, prefix) in [
+                (0, &[0][..]),
+                (250, &[250]),
+                (251, &[252, 251, 0]),
+                (65535, &[252, 255, 255]),
+                (65536, &[253, 0, 0, 1]),
+            ] {
+                let mut data = prefix.to_vec();
+                data.resize(prefix.len() + width, b'x');
+                check(Text, 252, &data)?;
+                check(Binary, 252, &[&[0, 0][..], &data].concat())?;
+            }
+            assert!(
+                failures.is_empty(),
+                "(encoding, type, actual, measured): {failures:?}"
+            );
+            Ok(())
+        })
     }
 
     #[test]
