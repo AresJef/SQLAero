@@ -9,7 +9,7 @@ from uuid import uuid4
 
 import pytest
 import sqlaero
-from sqlaero.errors import InterfaceError
+from sqlaero.errors import InterfaceError, NotSupportedError, OperationalError, SQLAeroErrorCode
 from test_columnar_outputs import BACKENDS, kind, provider, rows, schema
 from test_public_connection import live, requires_mysql
 
@@ -228,6 +228,13 @@ def test_vector_out(label: str, backend: str, monkeypatch: pytest.MonkeyPatch) -
                     else:
                         assert dict(cur.call_output_params) == {0: RAW, 1: RAW}
                 assert rows(batch, backend) == [(7,)]
+                if label == "97":
+                    with monkeypatch.context() as patch:
+                        patch.setattr(importlib.import_module("numpy"), "__version__", "1.25.2")
+                        with pytest.raises(NotSupportedError) as old:
+                            _ = cur.call_output_params
+                        assert old.value.code == SQLAeroErrorCode.OUTPUT_UNSUPPORTED == 65556
+                        assert "NumPy >= 1.26.0" in str(old.value)
                 outputs = cur.call_output_params
                 assert outputs is cur.call_output_params
                 if label == "97":
@@ -237,3 +244,49 @@ def test_vector_out(label: str, backend: str, monkeypatch: pytest.MonkeyPatch) -
                     outputs[0] = None
         finally:
             ddl.execute(f"DROP PROCEDURE {name}")
+
+
+def test_geometry_handover(label: str) -> None:
+    limit = 128 << 10
+    coords = tuple((float(i), 2.) for i in range(128))
+    points = ",".join(f"({i} 2)" for i in range(128))
+    expr = f"ST_GeomFromText('MULTIPOINT({points})')"
+    sql = ("WITH RECURSIVE t(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM t WHERE i<200) "
+           f"SELECT i,{expr} FROM t ORDER BY i")
+    held: list[tuple[sqlaero.Geometry, sqlaero.Geometry]] = []
+    with live(label, decode_geometry=True, result_memory_limit=limit,
+              total_result_memory_limit=limit) as conn:
+        with conn.cursor(sqlaero.SSCursor) as stream:
+            stream.execute(sql)
+            for i, row in enumerate(stream, 1):
+                ordinal, root = row
+                assert ordinal == i and isinstance(root, sqlaero.Geometry)
+                assert root.coordinates == coords
+                held.append((root, root.geometries[0]))
+        assert len(held) == 200 and sum(len(g.wkb) for g, _ in held) > 4 * limit
+        with conn.cursor() as cur:
+            cur.execute(f"SELECT {expr}")
+            # Keep every delivery alive so refcounting cannot hide a retained charge.
+            repeated: list[sqlaero.Geometry] = []
+            for _ in range(100):
+                cur.scroll(0, mode="absolute")
+                fetched = cur.fetchone()
+                assert fetched and isinstance(fetched[0], sqlaero.Geometry)
+                repeated.append(fetched[0])
+            assert repeated == [held[0][0]] * 100
+            cur.execute("SELECT REPEAT('x',48000)")
+            assert cur.fetchone() == ("x" * 48000,)
+            assert all(g.coordinates == coords and child.coordinates == (0., 2.)
+                       for g, child in held)
+            # Keep the raw row buffered, then deny just the WKB copy during construction.
+            many = ",".join(["(1 2)"] * 2800)
+            cur.execute(f"SELECT ST_GeomFromText('MULTIPOINT({many})') AS g")
+            with conn.cursor() as owner:
+                owner.execute("SELECT REPEAT('x',20000)")
+                with pytest.raises(OperationalError) as failure:
+                    cur.fetchone()
+                assert failure.value.code == SQLAeroErrorCode.RESOURCE_LIMIT == 65538
+            retry = cur.fetchone()
+            assert retry and isinstance(retry[0], sqlaero.Geometry)
+            assert retry[0].coordinates == ((1., 2.),) * 2800
+            assert conn.ping()

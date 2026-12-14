@@ -3,6 +3,8 @@
 from concurrent.futures import ThreadPoolExecutor
 import gc
 from importlib import import_module
+from importlib.abc import Loader
+from importlib.util import spec_from_loader
 import select
 from socket import socket
 import sys
@@ -10,10 +12,14 @@ from threading import Event
 from time import monotonic, sleep
 from types import FrameType
 from typing import Any
+import weakref
 
 import pytest
 import sqlaero
-from sqlaero.errors import InterfaceBusyError, InterfaceError, NotSupportedError, OperationalError, SQLAeroErrorCode
+from sqlaero.errors import (
+    InterfaceBusyError, InterfaceError, NotSupportedError, OperationalError,
+    OperationalTimeoutError, SQLAeroErrorCode,
+)
 from _native_signal import NativeAlarm
 from test_buffered_reader import column
 from test_columnar_optional_deps import questions
@@ -42,6 +48,10 @@ def check_blobs(cur: Any, backend: str) -> list[Any]:
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_prefix(label: str, prepared: bool, backend: str) -> None:
     provider(backend)
+    if backend == "Arrow" and not prepared:
+        check_latin1_tail(extra=0)
+        check_latin1_tail(extra=100_000)
+        check_latin1_tail(extra=1, retire=True)
     deliveries: list[list[Any]] = []
     with live(label, result_memory_limit=524288) as conn:
         db: Any = conn
@@ -126,7 +136,8 @@ def test_set_prefix(label: str, prepared: bool, backend: str) -> None:
 @requires_mysql
 @pytest.mark.parametrize("label", ["84", "97"])
 def test_recursive_views(label: str) -> None:
-    provider("Polars")
+    pl = provider("Polars")
+    check_polars_handover(label, pl)
     # 900 * 64 child views alone require 921600 bytes, before strings,
     # offsets and retained rows. A parent-only estimate fits this limit.
     with live(label, decode_set=True, result_memory_limit=1 << 20) as conn:
@@ -150,12 +161,38 @@ def test_hard_limit(label: str, backend: str) -> None:
     provider(backend)
     with live(label, result_memory_limit=128 << 10) as conn:
         db: Any = conn
+        for streaming in (False, True):
+            with db.cursor(kind(backend, streaming)) as iterator:
+                with pytest.raises(InterfaceError) as empty:
+                    next(iterator)
+                assert empty.value.error_info.stage == "cursor.__next__"
+                iterator.execute("SELECT 42")
+                assert rows(next(iterator), backend) == [(42,)]
+                with pytest.raises(StopIteration):
+                    next(iterator)
+            with pytest.raises(InterfaceError) as closed:
+                next(iterator)
+            assert closed.value.error_info.stage == "cursor.__next__"
         cur = db.cursor(kind(backend, True))
         cur.execute("SELECT CAST(REPEAT('b',262144) AS BINARY)")
+        check_retired(conn, cur)
+
+    # A tiny row fits on the wire, but its columnar allocation cannot fit.
+    with live(label, result_memory_limit=6000) as conn:
+        db = conn
+        cur = db.cursor(kind(backend, True))
+        cur.execute("SELECT 1 AS x")
+        assert cur.description and cur.columns[0]
+        check_retired(conn, cur)
+
+
+def check_retired(conn: Any, cur: Any) -> None:
+    for fetch in (cur.fetchone, cur.fetchone, cur.fetchmany, cur.fetchall, lambda: next(cur)):
         with pytest.raises(OperationalError) as hard:
-            cur.fetchone()
-        assert hard.value.code == SQLAeroErrorCode.RESOURCE_LIMIT
+            fetch()
+        assert hard.value.code == SQLAeroErrorCode.RESOURCE_LIMIT == 65538
         assert conn.closed
+    assert hard.value.error_info.stage == "cursor.__next__"
 
 
 def invalid_operations(db: Any, missing: bool) -> None:
@@ -364,3 +401,145 @@ def test_zero_does_not_read(backend: str) -> None:
                 release.set()
             assert rows(cur.fetchone(), backend) == [(1,)]
             assert cur.fetchone() is None
+
+
+def check_latin1_tail(*, extra: int, retire: bool = False) -> None:
+    limit = 4_200_000 if retire else 2380 << 10
+    second = 1 if retire else 200 << 10
+    large = 1_500_000 if retire else 768 << 10
+
+    def script(peer: socket) -> None:
+        assert wire._request(peer) == b"\x03SELECT x"
+        values = [(b"a",), (b"b" * second,), (b"\xe9" * large,)]
+        if extra:
+            values.append((b"c" * extra,))
+        wire._send(peer, wire._rows([column("x", 252, collation_id=8)], values))
+        if retire:
+            try:
+                assert peer.recv(1) == b""
+            except ConnectionResetError:
+                pass
+        else:
+            assert wire._request(peer) == b"\x0e"
+            wire._send(peer, [wire._ok()])
+            assert wire._request(peer) == b"\x01"
+
+    with wire._connection(script, limit=limit) as conn:
+        with conn.cursor(sqlaero.SSArrowCursor) as cur:
+            cur.execute("SELECT x")
+            with pytest.raises(OperationalError) as pause:
+                cur.fetchmany(3)
+            assert pause.value.code == SQLAeroErrorCode.RESOURCE_LIMIT and not conn.closed
+            assert rows(cur.fetchone(), "Arrow") == [("a",)]
+            assert rows(cur.fetchone(), "Arrow") == [("b" * second,)]
+            if retire:
+                check_retired(conn, cur)
+                return
+            if extra:
+                with pytest.raises(OperationalError) as pressure:
+                    cur.fetchall()
+                assert pressure.value.code == SQLAeroErrorCode.RESOURCE_LIMIT and not conn.closed
+            assert rows(cur.fetchone(), "Arrow") == [("é" * large,)]
+            if extra:
+                assert rows(cur.fetchone(), "Arrow") == [("c" * extra,)]
+            assert cur.fetchone() is None and conn.ping()
+
+
+def check_polars_handover(label: str, pl: Any) -> None:
+    target = pl.DataFrame.shape.fget.__code__
+
+    def interrupt(frame: FrameType, event: str, arg: Any) -> None:
+        if event == "call" and frame.f_code is target:
+            raise ValueError("retained Polars frame")
+
+    with live(label, decode_set=True, result_memory_limit=6 << 20) as conn:
+        sql = set_table(conn)
+        with conn.cursor(sqlaero.PolarsCursor) as cur:
+            cur.execute(sql)
+            saved: list[ValueError] = []
+            previous = sys.gettrace()
+            for _ in range(10):
+                try:
+                    sys.settrace(interrupt)
+                    cur.fetchall()
+                except ValueError as error:
+                    assert error.args == ("retained Polars frame",)
+                    saved.append(error)
+                except OperationalError as error:
+                    assert error.code == SQLAeroErrorCode.RESOURCE_LIMIT
+                    break
+                finally:
+                    sys.settrace(previous)
+            else:
+                pytest.fail("retained Polars views escaped accounting")
+            assert saved and not conn.closed
+            saved.clear()
+            gc.collect()
+            assert rows(cur.fetchall(), "Polars") == [(i, MEMBERS) for i in range(1, 901)]
+            registry = getattr(weakref.finalize, "_registry")
+            before = set(registry)
+            cur.scroll(0, mode="absolute")
+            frames = [cur.fetchmany(9) for _ in range(100)]
+            assert all(frame.shape == (9, 2) for frame in frames)
+            assert set(registry) <= before
+
+
+@pytest.mark.parametrize("operation", ["transaction", "execute", "executemany", "callproc"])
+def test_slow_import_preserves_deferred_close(operation: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    finished = Event()
+    checked = Event()
+
+    def script(peer: socket) -> None:
+        assert finished.wait(10)
+        assert not select.select([peer], [], [], 0.1)[0], "preflight sent a command"
+        checked.set()
+        assert wire._request(peer) == b"\x19" + wire._STATEMENT
+        assert wire._request(peer) == b"\x03START TRANSACTION"
+        wire._send(peer, [wire._ok(wire._IN_TRANSACTION)])
+        assert wire._request(peer) == b"\x03COMMIT AND NO CHAIN NO RELEASE"
+        wire._send(peer, [wire._ok()])
+        assert wire._request(peer) == b"\x01"
+
+    class SlowArrow(Loader):
+        called = False
+
+        def find_spec(self, fullname: str, path: Any, target: Any = None) -> Any:
+            if fullname == "pyarrow":
+                return spec_from_loader(fullname, self)
+
+        def exec_module(self, module: Any) -> None:
+            self.called = True
+            sleep(0.6)
+            # No batch is consumed. Supply only the preflight API, even on Win-ARM64.
+            module.__version__ = "16.0.0"
+            module.Table = type("Table", (), {})
+            module.RecordBatchReader = type("Reader", (), {"from_stream": staticmethod(int)})
+
+    with wire._deferred_statement_closes(script) as conn:
+        cur = conn.cursor(sqlaero.ArrowCursor)
+        tx = conn.transaction(sqlaero.ArrowCursor)
+        action = {
+            "transaction": tx.__enter__,
+            "execute": lambda: cur.execute("SELECT 1"),
+            "executemany": lambda: cur.executemany("SELECT %s", [(1,), (2,)]),
+            "callproc": lambda: cur.callproc("never_sent"),
+        }[operation]
+        hook = SlowArrow()
+        try:
+            with monkeypatch.context() as patch:
+                # Record an absent entry too, so undo removes the synthetic import.
+                patch.setitem(sys.modules, "pyarrow", None)
+                del sys.modules["pyarrow"]
+                patch.setattr(sys, "meta_path", [hook, *sys.meta_path])
+                conn.operation_timeout = 0.25
+                with pytest.raises(OperationalTimeoutError) as timeout:
+                    action()
+                assert hook.called and timeout.value.code == 65544
+                assert not conn.closed
+                conn.operation_timeout = 3
+                finished.set()
+                assert checked.wait(5)
+                with tx as retry:
+                    assert type(retry) is sqlaero.ArrowCursor
+        finally:
+            finished.set()

@@ -412,3 +412,42 @@ def accepted(cursor: Cursor) -> None:
     )
     report: dict[str, Any] = json.loads(result.stdout)
     assert result.returncode == 0 and report["summary"]["errorCount"] == 0, result.stdout + result.stderr
+
+
+def test_columnar_docs_match_installed_stub() -> None:
+    stub = Path(sqlaero.__file__).with_name("_sqlaero.pyi")
+    tree = ast.parse(stub.read_text(encoding="utf-8"))
+    classes = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
+
+    def check(runtime: Any, node: ast.ClassDef | ast.FunctionDef, *phrases: str) -> None:
+        actual = " ".join((inspect.getdoc(runtime) or "").split())
+        expected = " ".join((ast.get_docstring(node) or "").split())
+        assert actual == expected, node.name
+        for phrase in phrases:
+            assert phrase in actual, (node.name, phrase)
+
+    check(Connection, classes["Connection"], "buffered Cursor reads retain independent local ownership")
+    for backend, output in (("Arrow", "pyarrow.Table"), ("Pandas", "pandas.DataFrame"),
+                            ("Polars", "polars.DataFrame")):
+        for prefix, mode in (("", "Buffered"), ("SS", "Streaming")):
+            name = f"{prefix}{backend}Cursor"
+            check(getattr(sqlaero, name), classes[name], f"{mode} {output}", "decode_json=False",
+                  "Text and calendar dates are always strict", "row fallback options")
+    selector = "exact already imported pyarrow.Table, pandas.DataFrame or polars.DataFrame class"
+    options = {
+        "decode_json": ("reject decode_json=True", "before sending SQL", "decode_json=False"),
+        "decode_set": ("tuple[str, ...]", "ordered list[str]", "list<utf8>"),
+        "decode_text_strict": ("surrogateescape", "valid UTF-8", "CAST(... AS BINARY)"),
+        "decode_date_strict": ("row cursors return str", "without string fallback", "CAST(... AS BINARY)"),
+        "use_timedelta": ("datetime.time", "Arrow and pandas use time64[us]",
+                          "Polars uses Time (nanosecond storage, microsecond input precision)"),
+    }
+    for cls, declaration in ((Connection, "Connection"), (Cursor, "_CursorCore")):
+        members = {fn.name: fn for fn in classes[declaration].body
+                   if isinstance(fn, ast.FunctionDef) and ast.get_docstring(fn)}
+        for name, phrases in options.items():
+            check(getattr(cls, name), members[name], *phrases)
+        if cls is Connection:
+            for name in ("cursor", "transaction"):
+                check(getattr(cls, name), members[name], selector, "Selection imports no packages",
+                      "minimum versions")

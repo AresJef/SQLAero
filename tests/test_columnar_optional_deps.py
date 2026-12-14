@@ -125,3 +125,43 @@ def test_replaced(label: str, backend: str, monkeypatch: pytest.MonkeyPatch) -> 
             assert rows(cur.fetchone(), backend) == [(17,)]
             cur.execute("SELECT 29")
             assert rows(cur.fetchone(), backend) == [(29,)]
+        for package, version, minimum in VERSION_CASES[backend]:
+            check_minimum(db, kind(backend, False), package, version, minimum, monkeypatch)
+
+
+VERSION_CASES = {
+    "Arrow": [("pyarrow", "14.9.0", "15.0.0")],
+    "Pandas": [("pyarrow", "15.0.0", "16.0.0"), ("pandas", "2.2.1", "2.2.2")],
+    "Polars": [("polars", version, "1.10.0") for version in ("1.9.0", "0.20.31", "1.10.0rc1")],
+}
+
+
+def check_minimum(db: Any, factory: Any, package: str, version: str | None,
+                  minimum: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    module = __import__(package)
+    before = questions(db)
+    with db.cursor(factory) as cur, monkeypatch.context() as patch:
+        if version is None:
+            patch.delattr(module, "__version__")
+        else:
+            patch.setattr(module, "__version__", version)
+        for action in (lambda: db.transaction(factory).__enter__(),
+                       lambda: cur.execute("SELECT 1"),
+                       lambda: cur.executemany("SELECT %s", [(1,), (2,)]),
+                       lambda: cur.callproc("never_sent")):
+            with pytest.raises(NotSupportedError) as error:
+                action()
+            assert error.value.code == SQLAeroErrorCode.OUTPUT_UNSUPPORTED == 65556
+            assert f"{package} >= {minimum}" in str(error.value)
+    assert questions(db) == before + 1
+    if package == "pyarrow" and version == "15.0.0":
+        with monkeypatch.context() as patch, db.cursor(sqlaero.ArrowCursor) as arrow:
+            patch.setattr(module, "__version__", version)
+            arrow.execute("SELECT 17")
+            assert rows(arrow.fetchall(), "Arrow") == [(17,)]
+
+
+@pytest.mark.parametrize("version", ["1.25.2", None])
+def test_vector_minimum(label: str, version: str | None, monkeypatch: pytest.MonkeyPatch) -> None:
+    with live(label, decode_vector=True) as conn:
+        check_minimum(conn, sqlaero.Cursor, "numpy", version, "1.26.0", monkeypatch)
