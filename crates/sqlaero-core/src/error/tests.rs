@@ -46,15 +46,20 @@ fn every_maintained_code_matches_the_independent_semantic_audit() {
     }
     assert_eq!(counts, [2046, 19]);
     assert_eq!(SERVER_CODES.len(), counts[0]);
-    // Keep the original audit oracle unchanged; this later diagnostic code is
-    // independently required by extension specification EX-083-Q13.
-    assert_eq!(CLIENT_CODES.len(), counts[1] + 1);
-    let certificate = CLIENT_CODES
-        .iter()
-        .find(|entry| entry.code as u32 == 65555)
-        .unwrap();
-    assert_eq!(certificate.name, "TLS_CERTIFICATE_CONTENT");
-    assert_eq!(certificate.class, C::Data);
+    // EX-083-Q13 and Item 18 extend the frozen audit independently.
+    let additions = [
+        (65555, "TLS_CERTIFICATE_CONTENT", C::Data),
+        (65556, "OUTPUT_UNSUPPORTED", C::NotSupported),
+    ];
+    assert_eq!(CLIENT_CODES.len(), counts[1] + additions.len());
+    for (code, name, class) in additions {
+        let entry = CLIENT_CODES
+            .iter()
+            .find(|entry| entry.code as u32 == code)
+            .unwrap();
+        assert_eq!(entry.name, name);
+        assert_eq!(entry.class, class);
+    }
 }
 
 #[test]

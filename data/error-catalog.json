@@ -191,6 +191,14 @@
       "class": "DataError",
       "meaning": "received TLS certificate content cannot satisfy the requested diagnostic property.",
       "basis": "Final extension specification EX-083-Q13: client-origin DataError, stage tls_certificate_details; independent field dependencies preserve valid exports and basic TLS facts."
+    },
+    {
+      "code": 65556,
+      "rust_name": "OutputUnsupported",
+      "name": "OUTPUT_UNSUPPORTED",
+      "class": "NotSupportedError",
+      "meaning": "a requested output backend, policy, or column dtype cannot be represented accurately.",
+      "basis": "Item 18 Candidate v2.1 (docs/后续未实现功能复盘-20261111.md#deferred-outputs-20261127) distinguishes unsupported output representations from protocol capabilities (65551)."
     }
   ],
   "server": [

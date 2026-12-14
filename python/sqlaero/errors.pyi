@@ -1,4 +1,4 @@
-"""Generated from data/error-catalog.json (SHA-256 01fec0d842fb05737fc8b067ad3d292c3cd8f6d45feb173627036bbfbd42e865); edit the registry and run tools/error_catalog.py."""
+"""Generated from data/error-catalog.json (SHA-256 9d8e188db8cc430a47d6e55dad8df319b0a14f8e19aad05bfb1f563de31b5ab7); edit the registry and run tools/error_catalog.py."""
 from enum import IntEnum
 from ._sqlaero import (
     SQLAeroError as SQLAeroError,
@@ -58,6 +58,8 @@ class SQLAeroErrorCode(IntEnum):
     "A write made no progress before its deadline. Code 65554; client origin (is_server_error=False); exact exception class OperationalTimeoutError."
     TLS_CERTIFICATE_CONTENT = 65555
     "Received tls certificate content cannot satisfy the requested diagnostic property. Code 65555; client origin (is_server_error=False); exact exception class DataError."
+    OUTPUT_UNSUPPORTED = 65556
+    "A requested output backend, policy, or column dtype cannot be represented accurately. Code 65556; client origin (is_server_error=False); exact exception class NotSupportedError."
 
 class MySQLErrorCode(IntEnum):
     """Known direct server ERR numbers; ordinary warnings are not automatically raised."""

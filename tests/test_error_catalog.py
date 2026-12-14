@@ -27,9 +27,9 @@ def reviewed_expectations() -> dict[str, dict[int, str]]:
 def test_complete_registry_matches_independent_reviewed_semantics() -> None:
     source: dict[str, Any] = json.loads((Path(__file__).resolve().parents[1] / 'data/error-catalog.json').read_text(encoding='utf-8'))
     expected = reviewed_expectations()
-    # A later explicit specification, independent of the product generator;
-    # the historical 2026-10-26 audit oracle remains frozen and unchanged.
+    # Later specifications extend the frozen 2026-10-26 audit independently.
     expected['client'][65555] = 'DataError'  # EX-083-Q13 TLS certificate content.
+    expected['client'][65556] = 'NotSupportedError'  # Item 18 output representation.
     for origin in ('client', 'server'):
         actual = {row['code']: row['class'] for row in source[origin]}
         assert actual == expected[origin]
@@ -128,6 +128,7 @@ def test_public_enums_match_all_frozen_values_aliases_and_individual_docs() -> N
             assert member.__doc__ and row['class'] in member.__doc__ and name in member.__doc__
     assert MySQLErrorCode.ER_DUP_ENTRY == 1062
     assert SQLAeroErrorCode.NUMERIC_RANGE > 65535
+    assert SQLAeroErrorCode(65556) is SQLAeroErrorCode.OUTPUT_UNSUPPORTED
     assert MySQLErrorCode.ER_LH_INFER_SCHEMA_MISMATCH is MySQLErrorCode.ER_LH_INFER_NUM_COL_MISMATCH
 
 

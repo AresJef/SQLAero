@@ -1,4 +1,4 @@
-//! Generated from data/error-catalog.json (SHA-256 01fec0d842fb05737fc8b067ad3d292c3cd8f6d45feb173627036bbfbd42e865); edit the registry and run tools/error_catalog.py.
+//! Generated from data/error-catalog.json (SHA-256 9d8e188db8cc430a47d6e55dad8df319b0a14f8e19aad05bfb1f563de31b5ab7); edit the registry and run tools/error_catalog.py.
 
 /// Exact native exception categories used by the maintained error registry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +69,8 @@ pub enum ClientErrorCode {
     WriteDeadline = 65554,
     /// DataError: received TLS certificate content cannot satisfy the requested diagnostic property.
     TlsCertificateContent = 65555,
+    /// NotSupportedError: a requested output backend, policy, or column dtype cannot be represented accurately.
+    OutputUnsupported = 65556,
 }
 
 /// One maintained client identity and its precise public behavior.
@@ -204,6 +206,12 @@ pub static CLIENT_CODES: &[ClientEntry] = &[
         class: ExceptionClass::Data,
         doc: "Received tls certificate content cannot satisfy the requested diagnostic property. Code 65555; client origin (is_server_error=False); exact exception class DataError.",
     },
+    ClientEntry {
+        code: ClientErrorCode::OutputUnsupported,
+        name: "OUTPUT_UNSUPPORTED",
+        class: ExceptionClass::NotSupported,
+        doc: "A requested output backend, policy, or column dtype cannot be represented accurately. Code 65556; client origin (is_server_error=False); exact exception class NotSupportedError.",
+    },
 ];
 impl ClientErrorCode {
     /// The one registered source for this client code's class and public name.
@@ -230,6 +238,7 @@ impl ClientErrorCode {
             Self::ReadDeadline => &CLIENT_CODES[17],
             Self::WriteDeadline => &CLIENT_CODES[18],
             Self::TlsCertificateContent => &CLIENT_CODES[19],
+            Self::OutputUnsupported => &CLIENT_CODES[20],
         }
     }
 }
