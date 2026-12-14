@@ -358,6 +358,10 @@ pub(crate) struct Connection {
     pub(crate) transaction_scope: Arc<AtomicBool>,
 }
 impl Connection {
+    pub(crate) fn compressed(&self) -> bool {
+        self.compression_snapshot.is_some()
+    }
+
     pub(crate) fn output_types(&self) -> &Py<crate::types::OutputTypes> {
         self.types.get().output_types()
     }

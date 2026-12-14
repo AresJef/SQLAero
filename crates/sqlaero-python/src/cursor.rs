@@ -1135,10 +1135,13 @@ impl CursorCore {
             if columnar && available == 0 {
                 limit = 1;
             } else if columnar {
-                match self
-                    .reader
-                    .prefix_credit(py, rows, &stream.budget, remaining)
-                {
+                match self.reader.prefix_credit(
+                    py,
+                    rows,
+                    &stream.budget,
+                    remaining,
+                    connection.compressed(),
+                ) {
                     Ok(PrefixCredit::Batch(guard, rows)) => {
                         prefix = Some(guard);
                         limit = rows;
