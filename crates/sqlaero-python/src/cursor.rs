@@ -306,26 +306,29 @@ fn capability<T>(py: Python<'_>, result: PyResult<T>) -> PyResult<T> {
         if let Ok(args) = args.cast_exact::<pyo3::types::PyTuple>()
             && args.len() == 2
             && let Ok(package) = args.get_item(0)?.cast_into_exact::<PyString>()
-            && let Ok(api) = args.get_item(1)?.cast_into_exact::<PyString>()
-            && matches!(
-                (package.to_str()?, api.to_str()?),
-                ("numpy", "dtype" | "frombuffer")
-                    | (
-                        "pyarrow",
-                        "RecordBatchReader" | "RecordBatchReader.from_stream"
-                    )
-                    | ("pandas", "ArrowDtype")
-                    | ("polars", "DataFrame")
-            )
+            && let Ok(requirement) = args.get_item(1)?.cast_into_exact::<PyString>()
+            && let Ok(package) = package.to_str()
+            && let Ok(requirement) = requirement.to_str()
         {
+            let message = match (package, requirement) {
+                ("numpy", "dtype" | "frombuffer")
+                | ("pyarrow", "RecordBatchReader" | "RecordBatchReader.from_stream")
+                | ("pandas", "ArrowDtype")
+                | ("polars", "DataFrame") => {
+                    format_args!("Output requires callable {package}.{requirement}")
+                }
+                ("pyarrow", ">=15.0.0" | ">=16.0.0")
+                | ("pandas", ">=2.2.2")
+                | ("polars", ">=1.10.0")
+                | ("numpy", ">=1.26.0") => {
+                    format_args!("Output requires {package} >= {}", &requirement[2..])
+                }
+                _ => return Err(error),
+            };
             return Err(errors::client_format(
                 py,
                 ClientErrorCode::OutputUnsupported,
-                format_args!(
-                    "Output requires callable {}.{}",
-                    package.to_str()?,
-                    api.to_str()?
-                ),
+                message,
             ));
         }
     }

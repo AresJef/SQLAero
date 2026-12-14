@@ -51,12 +51,18 @@ fn call_numpy_vector(py: Python<'_>) -> PyResult<providers::NumpyVectorApi> {
         && let Ok(package) = args.get_item(0)?.cast_into_exact::<PyString>()
         && let Ok(api) = args.get_item(1)?.cast_into_exact::<PyString>()
         && package == "numpy"
-        && (api == "frombuffer" || api == "dtype")
     {
+        let message = if api == "frombuffer" || api == "dtype" {
+            "CALL VECTOR output requires NumPy with callable frombuffer and dtype APIs"
+        } else if api == ">=1.26.0" {
+            "CALL VECTOR output requires NumPy >= 1.26.0"
+        } else {
+            return Err(error);
+        };
         return Err(errors::client(
             py,
             ClientErrorCode::OutputUnsupported,
-            "CALL VECTOR output requires NumPy with callable frombuffer and dtype APIs",
+            message,
         ));
     }
     Err(error)
@@ -314,7 +320,6 @@ mod tests {
             let numpy = py.import("numpy")?;
             let modules = py.import("sys")?.getattr("modules")?;
             let incomplete = PyModule::new(py, "numpy")?;
-            incomplete.add("__version__", "1.26.0")?;
             modules.set_item("numpy", py.None())?;
             let number = ordinary.get(py, &[1]);
             let missing = vector.get(py, &[1]);
@@ -324,15 +329,25 @@ mod tests {
             assert!(error.is_instance_of::<pyo3::exceptions::PyModuleNotFoundError>(py));
             assert!(error.to_string().contains("pip install 'sqlaero[vector]'"));
             assert!(vector.cached(py).is_none() && vector.native.is_some());
-            modules.set_item("numpy", incomplete)?;
-            let unsupported = vector.get(py, &[1]);
-            modules.set_item("numpy", &numpy)?;
-            let error = unsupported.unwrap_err();
-            assert_eq!(
-                error.value(py).getattr("code")?.extract::<u32>()?,
-                ClientErrorCode::OutputUnsupported as u32
-            );
-            assert!(vector.cached(py).is_none() && vector.native.is_some());
+            for (version, expected) in [
+                (None, "NumPy >= 1.26.0"),
+                (Some("1.25.2"), "NumPy >= 1.26.0"),
+                (Some("1.26.0"), "callable frombuffer and dtype APIs"),
+            ] {
+                if let Some(version) = version {
+                    incomplete.setattr("__version__", version)?;
+                }
+                modules.set_item("numpy", &incomplete)?;
+                let unsupported = vector.get(py, &[1]);
+                modules.set_item("numpy", &numpy)?;
+                let error = unsupported.unwrap_err();
+                assert_eq!(
+                    error.value(py).getattr("code")?.extract::<u32>()?,
+                    ClientErrorCode::OutputUnsupported as u32
+                );
+                assert!(error.to_string().contains(expected), "{error}");
+                assert!(vector.cached(py).is_none() && vector.native.is_some());
+            }
             let broken = PyModule::new(py, "numpy")?;
             broken.add("__version__", "1.26.0")?;
             py.run(
@@ -345,11 +360,18 @@ def dtype(name):
                 Some(&broken.dict()),
                 None,
             )?;
-            modules.set_item("numpy", &broken)?;
-            let failed = vector.get(py, &[1]);
-            modules.set_item("numpy", &numpy)?;
-            assert!(failed.unwrap_err().value(py).is(broken.getattr("failure")?));
-            assert!(vector.cached(py).is_none() && vector.native.is_some());
+            for failure in [
+                broken.getattr("failure")?,
+                py.get_type::<pyo3::exceptions::PyNotImplementedError>()
+                    .call1(("numpy", ">=1.25.0"))?,
+            ] {
+                broken.setattr("failure", &failure)?;
+                modules.set_item("numpy", &broken)?;
+                let failed = vector.get(py, &[1]);
+                modules.set_item("numpy", &numpy)?;
+                assert!(failed.unwrap_err().value(py).is(&failure));
+                assert!(vector.cached(py).is_none() && vector.native.is_some());
+            }
             let mapping = vector.get(py, &[1])?;
             assert_eq!(mapping.get_item(1)?.get_item(0)?.extract::<f32>()?, 1.0);
             assert!(mapping.is(vector.get(py, &[1])?));
@@ -647,12 +669,14 @@ def dtype(name):
             modules.set_item("numpy", &incomplete)?;
             let unsupported = operation.call0();
             modules.set_item("numpy", &numpy)?;
+            let error = unsupported.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("callable frombuffer and dtype APIs")
+            );
             assert_eq!(
-                unsupported
-                    .unwrap_err()
-                    .value(py)
-                    .getattr("code")?
-                    .extract::<u32>()?,
+                error.value(py).getattr("code")?.extract::<u32>()?,
                 ClientErrorCode::OutputUnsupported as u32
             );
             incomplete.setattr("dtype", wrap_pyfunction!(missing_dtype, py)?)?;

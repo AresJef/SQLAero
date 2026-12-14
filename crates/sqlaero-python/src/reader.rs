@@ -3326,7 +3326,9 @@ for reject_json in (True,False):
 import types, numpy
 conn.decode_vector=True
 row=conn.cursor(dict,prepared=True)
-for replacement in (None, types.ModuleType('numpy')):
+no_buffer=types.ModuleType('numpy')
+no_buffer.__version__='1.26.0'
+for replacement in (None, types.ModuleType('numpy'), no_buffer):
     sys.modules['numpy']=replacement
     try:
         for action in (conn.transaction(dict).__enter__,lambda: row.execute('select 3'),lambda: row.callproc('proc')):
@@ -3335,7 +3337,8 @@ for replacement in (None, types.ModuleType('numpy')):
                 if replacement is None:
                     assert isinstance(e,ModuleNotFoundError) and e.name=='numpy' and 'sqlaero[vector]' in str(e),repr(e)
                 else:
-                    assert type(e).__name__=='NotSupportedError' and 'numpy.frombuffer' in str(e),repr(e)
+                    expected='numpy.frombuffer' if replacement is no_buffer else 'numpy >= 1.26.0'
+                    assert type(e).__name__=='NotSupportedError' and e.code==65556 and expected in str(e),repr(e)
             else: raise AssertionError()
     finally: sys.modules['numpy']=numpy
 "#,Some(&globals),None)?;
