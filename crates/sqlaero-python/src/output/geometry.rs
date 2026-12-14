@@ -4,10 +4,12 @@
 
 use crate::control::{self, Checkpoint, WORK_BYTES};
 use crate::errors;
-use crate::py_util::{bytes, float_f64, once_try_init, tuple_from_ready_vec, tuple_from_values};
+use crate::py_util::{
+    bytes, float_f64, int_u64, once_try_init, tuple_from_ready_vec, tuple_from_values,
+};
 use pyo3::class::{PyTraverseError, PyVisit, basic::CompareOp};
 use pyo3::prelude::*;
-use pyo3::types::PyBool;
+use pyo3::types::{PyBool, PyInt, PyString};
 use sqlaero_core::memory::{Buffer, Scope};
 use sqlaero_core::result::geometry::{
     GeometryKind, ParsedGeometry, children, coordinate_sequences,
@@ -162,14 +164,14 @@ fn empty(py: Python<'_>, wkb: &[u8]) -> PyResult<bool> {
 impl Geometry {
     /// The spatial reference identifier of the original MySQL field.
     #[getter]
-    fn srid(&self) -> u32 {
-        self.srid
+    fn srid<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyInt>> {
+        int_u64(py, u64::from(self.srid))
     }
 
     /// The OGC geometry type name.
     #[getter]
-    fn geometry_type(&self) -> &'static str {
-        self.kind.as_str()
+    fn geometry_type<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyString>> {
+        PyString::from_bytes(py, self.kind.as_str().as_bytes())
     }
 
     /// The original WKB bytes without the MySQL SRID prefix.
@@ -240,16 +242,17 @@ impl Geometry {
         hash.finish() as isize
     }
 
-    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        errors::message(
+    fn __repr__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyString>> {
+        let rendered = errors::message(
             py,
             format_args!(
                 "Geometry(type='{}', srid={}, wkb_len={})",
-                self.geometry_type(),
+                self.kind.as_str(),
                 self.srid,
                 self.span.len()
             ),
-        )
+        )?;
+        PyString::from_bytes(py, rendered.as_bytes())
     }
 
     // Frozen instances can only retain exact tuples, floats, None and strictly
@@ -302,6 +305,39 @@ mod tests {
     #[pyfunction]
     fn shares_storage(parent: &Geometry, child: &Geometry) -> bool {
         Arc::ptr_eq(&parent.raw, &child.raw)
+    }
+
+    #[test]
+    fn oom_geometry_public_values_preserve_memory_error() -> PyResult<()> {
+        Python::initialize();
+        Python::attach(|py| {
+            let globals = PyDict::new(py);
+            globals.set_item("decode", wrap_pyfunction!(decode, py)?)?;
+            py.run(
+                c"
+import _testcapi, operator, struct
+g = decode(struct.pack('<IBIdd', 4326, 1, 1, 1., 2.), 100000)
+start, stop = _testcapi.set_nomemory, _testcapi.remove_mem_hooks
+failures = []
+for action in (operator.attrgetter('srid'), operator.attrgetter('geometry_type'),
+               repr, operator.attrgetter('wkb')):
+    expected = action(g)
+    failure = None
+    start(0, 1)
+    try:
+        action(g)
+    except BaseException as exc:
+        failure = type(exc)
+    finally:
+        stop()
+    assert action(g) == expected
+    failures.append(failure)
+assert failures == [MemoryError] * 4, failures
+",
+                Some(&globals),
+                None,
+            )
+        })
     }
 
     #[test]

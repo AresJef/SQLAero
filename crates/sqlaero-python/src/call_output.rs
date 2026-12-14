@@ -43,7 +43,9 @@ fn call_numpy_vector(py: Python<'_>) -> PyResult<providers::NumpyVectorApi> {
         }
         result => return result,
     };
-    let args = error.value(py).getattr("args")?;
+    let args = error
+        .value(py)
+        .getattr(PyString::from_bytes(py, b"args")?)?;
     if let Ok(args) = args.cast_exact::<PyTuple>()
         && args.len() == 2
         && let Ok(package) = args.get_item(0)?.cast_into_exact::<PyString>()
@@ -604,6 +606,84 @@ def dtype(name):
         fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
             self.snapshot.traverse(&visit)
         }
+    }
+
+    // Arm the allocator after normalizing the missing-API marker. This targets
+    // its consumer independent of the provider's import and lookup allocations.
+    #[pyfunction]
+    fn missing_dtype(py: Python<'_>, _name: &Bound<'_, PyAny>) -> PyResult<()> {
+        let marker = pyo3::exceptions::PyNotImplementedError::new_err(("numpy", "dtype"));
+        let _ = marker.value(py);
+        py.import("_testcapi")?
+            .getattr("set_nomemory")?
+            .call1((0, 1))?;
+        Err(marker)
+    }
+
+    #[test]
+    fn oom_vector_marker_lookup_keeps_snapshot_retryable() -> PyResult<()> {
+        Python::initialize();
+        Python::attach(|py| {
+            let numpy = py.import("numpy")?;
+            let modules = py.import("sys")?.getattr("modules")?;
+            let incomplete = PyModule::new(py, "numpy")?;
+            incomplete.setattr("frombuffer", numpy.getattr("frombuffer")?)?;
+            let native = rows(RowEncoding::Text, &[(242, 63)], &[b"\x04\x00\x00\x80\x3f"]);
+            let options = Options {
+                decode_vector: true,
+                ..Options::default()
+            };
+            let probe = Bound::new(
+                py,
+                Probe {
+                    snapshot: snapshot(py, native, &[3], options),
+                },
+            )?;
+            let operation = probe.getattr("get")?;
+            // Warm up PyO3 exception types outside the allocation fault window.
+            modules.set_item("numpy", &incomplete)?;
+            let unsupported = operation.call0();
+            modules.set_item("numpy", &numpy)?;
+            assert_eq!(
+                unsupported
+                    .unwrap_err()
+                    .value(py)
+                    .getattr("code")?
+                    .extract::<u32>()?,
+                ClientErrorCode::OutputUnsupported as u32
+            );
+            incomplete.setattr("dtype", wrap_pyfunction!(missing_dtype, py)?)?;
+            let globals = PyDict::new(py);
+            globals.set_item("operation", &operation)?;
+            globals.set_item("incomplete", &incomplete)?;
+            py.run(
+                c"
+import sys, _testcapi
+stop = _testcapi.remove_mem_hooks
+real = sys.modules['numpy']
+sys.modules['numpy'] = incomplete
+try:
+    operation()
+except BaseException as exc:
+    failure = type(exc)
+else:
+    failure = None
+finally:
+    stop()
+    sys.modules['numpy'] = real
+assert failure is MemoryError, failure
+",
+                Some(&globals),
+                None,
+            )?;
+            let saved = probe.borrow();
+            assert!(saved.snapshot.cached(py).is_none() && saved.snapshot.native.is_some());
+            drop(saved);
+            let mapping = operation.call0()?;
+            assert_eq!(mapping.get_item(3)?.get_item(0)?.extract::<f32>()?, 1.0);
+            assert!(mapping.is(operation.call0()?));
+            Ok(())
+        })
     }
 
     #[test]
