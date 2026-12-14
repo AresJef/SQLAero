@@ -1,5 +1,6 @@
 //! Final Python values from prepared native fields; no Python decoder loops.
 
+pub(crate) mod columnar;
 pub(crate) mod geometry;
 
 use crate::control::{self, Checkpoint, WORK_BYTES};
