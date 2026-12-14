@@ -7,6 +7,8 @@
 
 mod call;
 mod call_output;
+#[path = "output/columnar/mod.rs"]
+mod columnar;
 mod compression;
 mod config;
 mod connection;

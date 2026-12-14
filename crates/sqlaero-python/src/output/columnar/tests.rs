@@ -1,0 +1,780 @@
+//! Exercise actual consumers against protocol-owned inputs.
+#![deny(unsafe_code)]
+use super::*;
+use crate::{
+    metadata::Snapshot,
+    providers::{self, ColumnarProvider as Provider},
+};
+use pyo3::{
+    exceptions::PyUnicodeDecodeError,
+    types::{PyDict, PyString},
+};
+use sqlaero_core::{
+    charset::output::OutputCodec,
+    memory::Pool,
+    protocol::CapabilityFlags,
+    result::{
+        decode::Options,
+        text::{Receiver, Response, RowBatch},
+        value::RowEncoding,
+    },
+};
+use std::{ops::Range, sync::Mutex};
+
+const LIMIT: usize = 8 << 20;
+type Spec = (u8, u16, u32, u16, u8);
+fn spec(code: u8) -> Spec {
+    (code, 45, 8, 0, 0)
+}
+fn scope() -> Arc<Scope> {
+    Scope::new(Pool::new(LIMIT), LIMIT).unwrap()
+}
+fn fixture(cols: &[Spec], rows: &[Vec<u8>], encoding: RowEncoding) -> RowBatch {
+    let mut receiver = Receiver::with_encoding(
+        CapabilityFlags::CLIENT_PROTOCOL_41 | CapabilityFlags::CLIENT_DEPRECATE_EOF,
+        scope(),
+        false,
+        encoding,
+    )
+    .unwrap();
+    receiver.push(&[cols.len() as u8]).unwrap();
+    for (i, &(ty, collation, length, flags, decimals)) in cols.iter().enumerate() {
+        let mut field = b"\x03def\0\0\0".to_vec();
+        let name = if i == 0 {
+            String::new()
+        } else {
+            format!("c{i}")
+        };
+        field.push(name.len() as u8);
+        field.extend_from_slice(name.as_bytes());
+        field.extend_from_slice(&[0, 12]);
+        field.extend_from_slice(&collation.to_le_bytes());
+        field.extend_from_slice(&length.to_le_bytes());
+        field.push(ty);
+        field.extend_from_slice(&flags.to_le_bytes());
+        field.extend_from_slice(&[decimals, 0, 0]);
+        receiver.push(&field).unwrap();
+    }
+    for row in rows {
+        receiver.push(row).unwrap();
+    }
+    let Some(Response::Rows(result)) = receiver.push(b"\xfe\0\0\x02\0\0\0").unwrap() else {
+        panic!("missing fixture result")
+    };
+    result.rows
+}
+fn text(values: &[Option<&[u8]>]) -> Vec<u8> {
+    let mut row = vec![];
+    for v in values {
+        if let Some(raw) = v {
+            assert!(raw.len() < 251);
+            row.push(raw.len() as u8);
+            row.extend_from_slice(raw);
+        } else {
+            row.push(251);
+        }
+    }
+    row
+}
+fn one(col: Spec, raw: &[u8], n: usize) -> RowBatch {
+    fixture(&[col], &vec![text(&[Some(raw)]); n], RowEncoding::Text)
+}
+fn options() -> Options {
+    Options {
+        decode_geometry: true,
+        decode_vector: true,
+        decode_bit: true,
+        decode_set: true,
+        decode_text_strict: false,
+        decode_date_strict: false,
+        ..Options::default()
+    }
+}
+fn plan(
+    py: Python<'_>,
+    batch: &RowBatch,
+    target: Provider,
+    opts: Options,
+) -> PyResult<ColumnarPlan> {
+    let snapshot = Snapshot::new(py, Some(batch.columns.clone()), OutputCodec::utf8(), false)?;
+    ColumnarPlan::freeze(py, &snapshot, &batch.columns, opts, target)
+}
+fn slice(batch: &RowBatch, range: Range<usize>) -> RowSlice<'_> {
+    RowSlice {
+        batch,
+        first_row: range.start,
+        range,
+    }
+}
+fn code(py: Python<'_>, e: &PyErr) -> u32 {
+    e.value(py).getattr("code").unwrap().extract().unwrap()
+}
+fn all(wide: bool, clock: bool) -> RowBatch {
+    let mut cols = vec![
+        spec(1),
+        spec(2),
+        spec(9),
+        spec(3),
+        (8, 63, 20, 32, 0),
+        spec(13),
+        spec(4),
+        spec(5),
+        (246, 63, 12, 0, 2),
+        spec(10),
+        spec(7),
+        spec(12),
+        spec(11),
+        spec(16),
+        spec(248),
+        spec(247),
+        (245, 63, 80, 0, 0),
+        spec(255),
+        spec(242),
+        spec(6),
+        (252, 63, 50, 0, 0),
+        spec(253),
+    ];
+    let mut geo = 4326u32.to_le_bytes().to_vec();
+    geo.extend_from_slice(&[1, 1, 0, 0, 0]);
+    geo.extend_from_slice(&[0; 16]);
+    let vector = [1.25f32.to_le_bytes(), (-2.0f32).to_le_bytes()].concat();
+    let mut values: Vec<Option<&[u8]>> = vec![
+        Some(b"-128"),
+        Some(b"-32000"),
+        Some(b"8388607"),
+        Some(b"-123"),
+        Some(b"18446744073709551615"),
+        Some(b"2024"),
+        Some(b"-0.0"),
+        Some(b"1.5"),
+        Some(b"-12.34"),
+        Some(b"1970-01-02"),
+        Some(b"1969-12-31 23:59:59.999999"),
+        Some(b"2024-02-29 00:00:00"),
+        Some(if clock { b"01:02:03" } else { b"-25:00:00" }),
+        Some(b"\x81"),
+        Some(b"b,a"),
+        Some(b"x"),
+        Some(b"{}"),
+        Some(&geo),
+        Some(&vector),
+        None,
+        Some(b"\xff"),
+        Some("汉".as_bytes()),
+    ];
+    if wide {
+        cols.push((246, 63, 67, 0, 0));
+        values.push(Some(
+            b"123456789012345678901234567890123456789012345678901234567890123456",
+        ));
+    }
+    let row = text(&values);
+    fixture(
+        &cols,
+        &[row.clone(), row, vec![251; cols.len()]],
+        RowEncoding::Text,
+    )
+}
+fn check_frame(py: Python<'_>, object: &Bound<'_, PyAny>, script: &std::ffi::CStr) -> PyResult<()> {
+    let globals = PyDict::new(py);
+    globals.set_item("t", object)?;
+    py.run(script, Some(&globals), None)
+}
+#[test]
+fn a_arrow_all_types_no_pandas_and_multiple_batches() -> PyResult<()> {
+    Python::initialize();
+    Python::attach(|py| {
+        let modules = py.import("sys")?.getattr("modules")?;
+        assert!(!modules.contains("pandas")?);
+        let api = providers::load_pyarrow_output(py)?;
+        for clock in [false, true] {
+            let batch = all(true, clock);
+            let plan = plan(
+                py,
+                &batch,
+                Provider::Arrow,
+                Options {
+                    use_timedelta: !clock,
+                    ..options()
+                },
+            )?;
+            assert!(plan.schema.fields().iter().all(|f| f.is_nullable()));
+            for count in [0, 1, 3] {
+                let built = builder::build_limited(
+                    py,
+                    &plan,
+                    &[slice(&batch, 0..count)],
+                    &scope(),
+                    None,
+                    24,
+                )?;
+                assert_eq!(built.batches.len(), count.min(2));
+                let output = bridge::export(py, &plan, built, ColumnarTarget::Arrow(&api), None)?;
+                assert_eq!(output.row_count, count);
+                let table = output.into_committed(py);
+                assert!(!modules.contains("pandas")?);
+                check_frame(py,&table,cr#"
+import pyarrow as pa
+assert t.column_names[0] == ""
+assert list(t.schema.types[:12]) == [pa.int8(),pa.int16(),pa.int32(),pa.int32(),pa.uint64(),pa.uint16(),pa.float32(),pa.float64(),pa.decimal128(10,2),pa.date32(),pa.timestamp('us'),pa.timestamp('us')]
+assert t.schema.types[12] in [pa.duration('us'),pa.time64('us')]
+assert t.schema.types[13:] == [pa.uint64(),pa.list_(pa.field('item',pa.string(),False)),pa.string(),pa.string(),pa.struct([pa.field('srid',pa.uint32(),False),pa.field('wkb',pa.binary(),False)]),pa.list_(pa.field('item',pa.float32(),False)),pa.null(),pa.binary(),pa.string(),pa.decimal256(66,0)]
+if len(t):
+    import math
+    assert t[4][0].as_py() == 2**64 - 1
+    assert math.copysign(1,t[6][0].as_py()) == -1
+    assert str(t[8][0].as_py()) == '-12.34'
+    assert str(t[9][0].as_py()) == '1970-01-02'
+    assert str(t[10][0].as_py()) == '1969-12-31 23:59:59.999999'
+    assert str(t[12][0].as_py()) in ['-2 days, 23:00:00','01:02:03']
+    assert [t[i][0].as_py() for i in range(13,17)] == [129,['b','a'],'x','{}']
+    assert t[17][0].as_py() == {'srid':4326,'wkb':bytes([1,1])+bytes(19)}
+    assert t[18][0].as_py() == [1.25,-2]
+    assert t[20][0].as_py() == bytes([255]) and t[21][0].as_py() == '汉'
+    assert str(t[22][0].as_py()) == '123456789012345678901234567890123456789012345678901234567890123456'
+if len(t)==3:
+    assert t[0].num_chunks == 2
+    assert all(c[2].as_py() is None for c in t.columns)
+"#)?;
+            }
+        }
+        assert!(!modules.contains("pandas")?);
+        Ok(())
+    })
+}
+#[test]
+fn b_polars_without_pyarrow_and_recursive_set_budget() -> PyResult<()> {
+    Python::initialize();
+    Python::attach(|py| {
+        let modules = py.import("sys")?.getattr("modules")?;
+        let old = modules.get_item("pyarrow").ok();
+        modules.set_item("pyarrow", py.None())?;
+        let result = (|| -> PyResult<()> {
+            let api = providers::load_polars_output(py)?;
+            for clock in [false, true] {
+                let batch = all(false, clock);
+                let plan = plan(
+                    py,
+                    &batch,
+                    Provider::Polars,
+                    Options {
+                        use_timedelta: !clock,
+                        ..options()
+                    },
+                )?;
+                for count in [0, 3] {
+                    let built = builder::build_limited(
+                        py,
+                        &plan,
+                        &[slice(&batch, 0..count)],
+                        &scope(),
+                        None,
+                        24,
+                    )?;
+                    assert_eq!(built.batches.len(), count.min(2));
+                    let frame =
+                        bridge::export(py, &plan, built, ColumnarTarget::Polars(&api), None)?
+                            .into_committed(py);
+                    check_frame(
+                        py,
+                        &frame,
+                        cr#"
+import polars as pl
+assert t.dtypes[8] == pl.Decimal(10,2)
+assert t.dtypes[14] == pl.List(pl.String)
+assert t.dtypes[17] == pl.Struct({'srid':pl.UInt32,'wkb':pl.Binary})
+assert t.dtypes[18] == pl.List(pl.Float32)
+if len(t):
+    assert t.row(0)[14]==['b','a'] and t.row(0)[17]['srid']==4326
+    assert t.row(0)[18]==[1.25,-2] and t.row(2)[18] is None
+"#,
+                    )?;
+                }
+            }
+            let raw = ["x"; 64].join(",");
+            let batch = one(spec(248), raw.as_bytes(), 100);
+            let plan = plan(py, &batch, Provider::Polars, options())?;
+            let dtype = plan.schema.field(0).data_type();
+            assert_eq!(estimate_polars_bridge_bytes(dtype, 100, 6400), Some(103208));
+            assert_eq!(estimate_polars_bridge_bytes(dtype, usize::MAX, 1), None);
+            let pool = Pool::new(80_000);
+            let scope = Scope::new(pool.clone(), LIMIT).unwrap();
+            let run = |range| {
+                build_and_export(
+                    py,
+                    &plan,
+                    &[slice(&batch, range)],
+                    ColumnarTarget::Polars(&api),
+                    &scope,
+                    None,
+                )
+            };
+            let error = run(0..100).err().unwrap();
+            assert_eq!(code(py, &error), Code::ResourceLimit as u32);
+            for range in [0..50, 50..100] {
+                let frame = run(range)?.into_committed(py);
+                check_frame(py, &frame, c"assert len(t)==50 and len(t.row(49)[0])==64")?;
+            }
+            assert!(modules.get_item("pyarrow")?.is_none());
+            Ok(())
+        })();
+        if let Some(old) = old {
+            modules.set_item("pyarrow", old)?;
+        } else {
+            modules.del_item("pyarrow")?;
+        }
+        result
+    })
+}
+#[test]
+fn c_pandas_arrow_backed_and_range_index() -> PyResult<()> {
+    Python::initialize();
+    Python::attach(|py| {
+        let api = providers::load_pandas_output(py)?;
+        let batch = all(true, false);
+        let plan = plan(py, &batch, Provider::Pandas, options())?;
+        for count in [0, 3] {
+            let frame = build_and_export(
+                py,
+                &plan,
+                &[slice(&batch, 0..count)],
+                ColumnarTarget::Pandas(&api),
+                &scope(),
+                None,
+            )?
+            .into_committed(py);
+            check_frame(
+                py,
+                &frame,
+                cr#"
+import pandas as pd, pyarrow as pa
+assert isinstance(t.index,pd.RangeIndex) and (t.index.start,t.index.stop,t.index.step)==(0,len(t),1)
+assert all(isinstance(d,pd.ArrowDtype) for d in t.dtypes)
+assert t.dtypes.iloc[-1].pyarrow_dtype==pa.decimal256(66,0)
+assert t.dtypes.iloc[18].pyarrow_dtype.value_type==pa.float32()
+assert t.columns[0]==''
+if len(t):
+    assert t.iloc[0,4]==2**64-1
+"#,
+            )?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn traceback_retains_real_arrow_buffers_until_gc() -> PyResult<()> {
+    Python::initialize();
+    Python::attach(|py| {
+        let batch = one(spec(3), b"42", 128);
+        let plan = plan(py, &batch, Provider::Pandas, options())?;
+        let globals = PyDict::new(py);
+        py.run(cr#"
+import pyarrow as pa
+class Reader:
+    def __init__(self, export):
+        self.reader = pa.RecordBatchReader.from_stream(export)
+    def read_all(self):
+        self.tbl = self.reader.read_all()
+        return self
+    def to_pandas(self, **kwargs):
+        tbl = self.tbl
+        assert kwargs == dict(types_mapper=Fail, ignore_metadata=True, split_blocks=True, zero_copy_only=True, use_threads=False)
+        return tbl.to_pandas(**kwargs)
+class Fail:
+    def __new__(cls, dtype):
+        raise ValueError("retained Arrow table")
+"#,Some(&globals),None)?;
+        let api = providers::PandasOutputApi {
+            from_stream: globals.get_item("Reader")?.unwrap().unbind(),
+            arrow_dtype: globals.get_item("Fail")?.unwrap().cast_into()?.unbind(),
+        };
+        let pool = Pool::new(LIMIT);
+        let s = Scope::new(pool.clone(), LIMIT).unwrap();
+        let base = pool.used();
+        let err = build_and_export(
+            py,
+            &plan,
+            &[slice(&batch, 0..128)],
+            ColumnarTarget::Pandas(&api),
+            &s,
+            None,
+        )
+        .err()
+        .unwrap();
+        assert!(
+            err.is_instance_of::<pyo3::exceptions::PyValueError>(py),
+            "{err}"
+        );
+        assert!(err.traceback(py).is_some());
+        assert_eq!(s.used(), base + 512);
+        drop(s);
+        assert_eq!(pool.used(), base + 512);
+        drop(err);
+        py.import("gc")?.call_method0("collect")?;
+        assert_eq!(pool.used(), 0);
+        Ok(())
+    })
+}
+
+#[test]
+fn stream_single_use_partial_read_and_committed_cross_thread_drop() -> PyResult<()> {
+    Python::initialize();
+    Python::attach(|py| {
+        let batch = one(spec(253), b"abc", 2);
+        let plan = plan(py, &batch, Provider::Arrow, options())?;
+        let pool = Pool::new(LIMIT);
+        let input = [slice(&batch, 0..2)];
+        let new_export = || -> PyResult<_> {
+            let s = Scope::new(pool.clone(), LIMIT).unwrap();
+            let built = builder::build_limited(py, &plan, &input, &s, None, 3)?;
+            Ok(bridge::_ArrowStreamExport(Mutex::new(Some((
+                plan.schema.clone(),
+                built.batches,
+            )))))
+        };
+        let export = new_export()?;
+        assert!(pool.used() > 0);
+        drop(export);
+        assert_eq!(pool.used(), 0);
+        let export = new_export()?;
+        let capsule = export.__arrow_c_stream__(py, None)?;
+        let err = export.__arrow_c_stream__(py, None).unwrap_err();
+        assert_eq!(code(py, &err), Code::SessionState as u32);
+        assert!(pool.used() > 0);
+        drop(capsule);
+        assert_eq!(pool.used(), 0);
+        let api = providers::load_pyarrow_output(py)?;
+        let reader = api
+            .from_stream
+            .bind(py)
+            .call1((Bound::new(py, new_export()?)?,))?;
+        let first = reader.call_method0("read_next_batch")?;
+        let before = pool.used();
+        drop(reader);
+        assert!(pool.used() > 0 && pool.used() < before);
+        let first = first.unbind();
+        py.detach(move || {
+            std::thread::spawn(move || Python::attach(|py| first.drop_ref(py)))
+                .join()
+                .unwrap()
+        });
+        assert_eq!(pool.used(), 0);
+        let run = || {
+            build_and_export(
+                py,
+                &plan,
+                &input,
+                ColumnarTarget::Arrow(&api),
+                &Scope::new(pool.clone(), LIMIT).unwrap(),
+                None,
+            )
+        };
+        let pending = run()?;
+        assert!(pool.used() > 0);
+        drop(pending);
+        assert_eq!(pool.used(), 0);
+        let pending = run()?;
+        assert!(pool.used() > 0);
+        let table = pending.into_committed(py);
+        assert_eq!(pool.used(), 0);
+        check_frame(py, &table, c"assert t[0].to_pylist()==['abc','abc']")?;
+        let table = table.unbind();
+        py.detach(move || {
+            std::thread::spawn(move || Python::attach(|py| table.drop_ref(py)))
+                .join()
+                .unwrap()
+        });
+        assert_eq!(pool.used(), 0);
+        Ok(())
+    })
+}
+#[test]
+fn rejects_bad_names_and_unsupported_decimal_before_any_rows() -> PyResult<()> {
+    Python::initialize();
+    Python::attach(|py| {
+        for (length, scale) in [(42, 0), (67, 0), (78, 0), (65, 31)] {
+            let batch = one((246, 63, length, 0, scale), b"0", 0);
+            for provider in [Provider::Arrow, Provider::Pandas, Provider::Polars] {
+                if length <= 67 && scale == 0 && provider != Provider::Polars {
+                    continue;
+                }
+                let e = plan(py, &batch, provider, options()).err().unwrap();
+                assert_eq!(code(py, &e), 65556);
+                assert_eq!(
+                    e.value(py).get_type().name()?.to_str()?,
+                    "NotSupportedError"
+                );
+                let float = plan(
+                    py,
+                    &batch,
+                    provider,
+                    Options {
+                        use_decimal: false,
+                        ..options()
+                    },
+                )?;
+                assert_eq!(
+                    float.schema.field(0).data_type(),
+                    &arrow_schema::DataType::Float64
+                );
+            }
+        }
+        let batch = one(spec(3), b"1", 0);
+        for name in [
+            PyString::new(py, "a\0b"),
+            py.eval(c"chr(0xd800)", None, None)?.cast_into()?,
+        ] {
+            let e =
+                ColumnarPlan::with_names(py, &[name], &batch.columns, options(), Provider::Arrow)
+                    .err()
+                    .unwrap();
+            assert_eq!(code(py, &e), Code::DecodeContent as u32);
+            assert!(e.to_string().contains("column 0"));
+        }
+        Ok(())
+    })
+}
+#[test]
+fn strict_cell_failures_preserve_location_and_quota() -> PyResult<()> {
+    Python::initialize();
+    Python::attach(|py| {
+        let cases: &[(Spec, &[u8])] = &[
+            (spec(10), b"0000-00-00"),
+            (spec(12), b"2025-02-29 12:00:00"),
+            (spec(9), b"8388608"),
+            (spec(13), b"1900"),
+            (spec(4), b"NaN"),
+            (spec(6), b"x"),
+            (spec(255), b"abc"),
+            (spec(242), b"xyz"),
+            (spec(242), &f32::INFINITY.to_le_bytes()),
+            ((16, 63, 1, 0, 0), b"\x02"),
+            ((246, 63, 5, 0, 2), b"1.003"),
+            (spec(11), b"24:00:00"),
+            (spec(253), b"\xff"),
+            (spec(248), b"x,\xff"),
+            (spec(247), b"\xff"),
+            ((245, 63, 10, 0, 0), b"\xff"),
+        ];
+        let s = scope();
+        let base = s.used();
+        for &(col, raw) in cases {
+            let batch = one(col, raw, 1);
+            let plan = plan(
+                py,
+                &batch,
+                Provider::Arrow,
+                Options {
+                    use_timedelta: false,
+                    ..options()
+                },
+            )?;
+            let e = builder::build(
+                py,
+                &plan,
+                &[RowSlice {
+                    batch: &batch,
+                    range: 0..1,
+                    first_row: 42,
+                }],
+                &s,
+                None,
+            )
+            .err()
+            .unwrap();
+            if matches!(col.0, 253 | 248 | 247 | 245) {
+                assert!(e.is_instance_of::<PyUnicodeDecodeError>(py));
+            } else {
+                assert_eq!(code(py, &e), Code::DecodeContent as u32);
+            }
+            assert!(
+                e.value(py)
+                    .getattr("__notes__")?
+                    .get_item(0)?
+                    .extract::<String>()?
+                    .contains("row 42, column 0")
+            );
+            assert_eq!(s.used(), base);
+        }
+        let batch = one(spec(253), b"1234", 1);
+        let p = plan(py, &batch, Provider::Arrow, options())?;
+        let e = builder::build_limited(py, &p, &[slice(&batch, 0..1)], &s, None, 3)
+            .err()
+            .unwrap();
+        assert_eq!(code(py, &e), Code::DecodeContent as u32);
+        let batch = one((253, 65535, 5, 0, 0), b"", 0);
+        let e = plan(py, &batch, Provider::Arrow, options()).err().unwrap();
+        assert_eq!(code(py, &e), Code::UnsupportedCharset as u32);
+        Ok(())
+    })
+}
+#[test]
+fn mixed_wire_ranges_and_empty_set() -> PyResult<()> {
+    Python::initialize();
+    Python::attach(|py| {
+        let cols = [spec(9), spec(4), spec(10), spec(248)];
+        let first = fixture(
+            &cols,
+            &[text(&[
+                Some(b"1"),
+                Some(b"1.5"),
+                Some(b"1970-01-01"),
+                Some(b""),
+            ])],
+            RowEncoding::Text,
+        );
+        let mut row = vec![0, 0];
+        row.extend_from_slice(&(-8388608i32).to_le_bytes());
+        row.extend_from_slice(&(-2.5f32).to_le_bytes());
+        row.extend_from_slice(&[4, 0xb2, 7, 1, 2, 3, b'a', b',', b'b']);
+        let second = fixture(&cols, &[row], RowEncoding::Binary);
+        let plan = plan(py, &first, Provider::Arrow, options())?;
+        let api = providers::load_pyarrow_output(py)?;
+        let t = build_and_export(
+            py,
+            &plan,
+            &[
+                slice(&first, 0..1),
+                RowSlice {
+                    batch: &second,
+                    range: 0..1,
+                    first_row: 1,
+                },
+            ],
+            ColumnarTarget::Arrow(&api),
+            &scope(),
+            None,
+        )?
+        .into_committed(py);
+        check_frame(
+            py,
+            &t,
+            cr#"
+assert t[0].to_pylist()==[1,-8388608]
+assert t[1].to_pylist()==[1.5,-2.5]
+assert str(t[2][1].as_py())=='1970-01-02'
+assert t[3].to_pylist()==[[],['a','b']]
+"#,
+        )
+    })
+}
+
+#[test]
+fn long_field_checkpoint_preserves_interrupt_and_drops_partial_buffers() -> PyResult<()> {
+    use std::cell::Cell;
+    struct StopAt {
+        calls: Cell<usize>,
+        stop: usize,
+        err: PyErr,
+    }
+    impl Checkpoint for StopAt {
+        fn checkpoint(&self, py: Python<'_>) -> PyResult<()> {
+            self.calls.set(self.calls.get() + 1);
+            if self.calls.get() == self.stop {
+                Err(self.err.clone_ref(py))
+            } else {
+                Ok(())
+            }
+        }
+    }
+    Python::initialize();
+    Python::attach(|py| {
+        let mut packet = vec![253, 0, 0, 2];
+        packet.resize(4 + 131072, b'x');
+        let batch = fixture(&[spec(253)], &[packet], RowEncoding::Text);
+        let p = plan(py, &batch, Provider::Arrow, options())?;
+        let s = scope();
+        let before = s.used();
+        // The first checkpoint is at entry. The next four are in the pre-scan.
+        for stop in [2, 7] {
+            let check = StopAt {
+                calls: Cell::new(0),
+                stop,
+                err: pyo3::exceptions::PyKeyboardInterrupt::new_err("stop"),
+            };
+            let e = builder::build(py, &p, &[slice(&batch, 0..1)], &s, Some(&check))
+                .err()
+                .unwrap();
+            assert!(e.value(py).is(check.err.value(py)));
+            assert_eq!(check.calls.get(), stop);
+            assert_eq!(s.used(), before);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn raw_modes_flags_transcoding_and_nested_geometry_errors() -> PyResult<()> {
+    Python::initialize();
+    Python::attach(|py| {
+        let cols = [
+            spec(255),
+            spec(242),
+            spec(16),
+            (254, 45, 20, 2048, 0),
+            (254, 45, 20, 256, 0),
+            (253, 8, 20, 0, 0),
+            spec(200),
+        ];
+        let row = text(&[
+            Some(b"raw"),
+            Some(b"bad"),
+            Some(b"\x80"),
+            Some(b"x,y"),
+            Some(b"red"),
+            Some(b"caf\xe9"),
+            Some(b"\xff"),
+        ]);
+        let batch = fixture(&cols, &[row], RowEncoding::Text);
+        let api = providers::load_pyarrow_output(py)?;
+        for decode_set in [false, true] {
+            let p = plan(
+                py,
+                &batch,
+                Provider::Arrow,
+                Options {
+                    decode_set,
+                    ..Options::default()
+                },
+            )?;
+            let t = build_and_export(
+                py,
+                &p,
+                &[slice(&batch, 0..1)],
+                ColumnarTarget::Arrow(&api),
+                &scope(),
+                None,
+            )?
+            .into_committed(py);
+            check_frame(
+                py,
+                &t,
+                cr#"
+assert [c[0].as_py() for c in t.columns[:3]] == [b'raw', b'bad', bytes([128])]
+assert [c[0].as_py() for c in t.columns[4:]] == ['red','café',bytes([255])]
+"#,
+            )?;
+            if decode_set {
+                check_frame(py, &t, c"assert t[3][0].as_py()==['x','y']")?;
+            } else {
+                check_frame(py, &t, c"assert t[3][0].as_py()=='x,y'")?;
+            }
+        }
+        let mut geo = vec![0; 4];
+        for _ in 0..65 {
+            geo.extend_from_slice(&[1, 7, 0, 0, 0, 1, 0, 0, 0]);
+        }
+        geo.extend_from_slice(&[1, 7, 0, 0, 0, 0, 0, 0, 0]);
+        let mut row = vec![252];
+        row.extend_from_slice(&(geo.len() as u16).to_le_bytes());
+        row.extend_from_slice(&geo);
+        let nested = fixture(&[spec(255)], &[row], RowEncoding::Text);
+        let p = plan(py, &nested, Provider::Arrow, options())?;
+        let e = builder::build(py, &p, &[slice(&nested, 0..1)], &scope(), None)
+            .err()
+            .unwrap();
+        assert_eq!(code(py, &e), Code::ContainerNesting as u32);
+        Ok(())
+    })
+}
