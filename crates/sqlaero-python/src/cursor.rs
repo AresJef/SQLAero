@@ -1108,7 +1108,7 @@ impl CursorCore {
         let connection = self.connection.borrow(py);
         let columnar = self.reader.format.provider().is_some();
         loop {
-            let rows = stream.rows.as_ref().ok_or_else(|| {
+            let rows = stream.rows.as_mut().ok_or_else(|| {
                 errors::client(
                     py,
                     ClientErrorCode::InternalState,
@@ -1135,13 +1135,10 @@ impl CursorCore {
             if columnar && available == 0 {
                 limit = 1;
             } else if columnar {
-                match self.reader.prefix_credit(
-                    py,
-                    rows,
-                    &stream.budget,
-                    connection.max_receive,
-                    remaining,
-                ) {
+                match self
+                    .reader
+                    .prefix_credit(py, rows, &stream.budget, remaining)
+                {
                     Ok(PrefixCredit::Batch(guard, rows)) => {
                         prefix = Some(guard);
                         limit = rows;

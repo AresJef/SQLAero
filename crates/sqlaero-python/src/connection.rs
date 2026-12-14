@@ -347,7 +347,7 @@ pub(crate) struct Connection {
     pub(crate) types: Py<ScalarTypes>,
     pub(crate) result_limit: usize,
     max_send: usize,
-    pub(crate) max_receive: usize,
+    max_receive: usize,
     total_result_limit: usize,
     tls_snapshot: Option<Arc<sqlaero_core::transport::tls::info::Snapshot>>,
     tls_info_value: OnceLock<Py<crate::tls_info::TlsInfo>>,
@@ -2135,13 +2135,21 @@ pub(crate) mod tests {
         py: Python<'_>,
         result_limit: usize,
     ) -> (Py<Connection>, TcpStream) {
+        connected_pair_with_limits(py, result_limit, result_limit, 1024)
+    }
+
+    pub(crate) fn connected_pair_with_limits(
+        py: Python<'_>,
+        result_limit: usize,
+        total_result_limit: usize,
+        max_receive: usize,
+    ) -> (Py<Connection>, TcpStream) {
         let timeout = Some(Duration::from_secs(2));
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let transport = Transport::tcp(listener.local_addr().unwrap()).unwrap();
         let peer = listener.accept().unwrap().0;
         peer.set_read_timeout(timeout).unwrap();
         let max_send = 1024;
-        let max_receive = 1024;
         let ready = Ready {
             transport: Authenticated {
                 channel: Channel::new(transport, false),
@@ -2168,7 +2176,10 @@ pub(crate) mod tests {
             },
         };
         let connection = Connection {
-            native: Arc::new(NativeConnection::with_result_limit(ready, result_limit)),
+            native: Arc::new(NativeConnection::with_result_limit(
+                ready,
+                total_result_limit,
+            )),
             runtime: Mutex::new(Runtime {
                 timeouts: Timeouts {
                     connect: timeout,
@@ -2182,7 +2193,7 @@ pub(crate) mod tests {
             result_limit,
             max_send,
             max_receive,
-            total_result_limit: result_limit,
+            total_result_limit,
             tls_snapshot: None,
             tls_info_value: OnceLock::new(),
             compression_snapshot: None,
