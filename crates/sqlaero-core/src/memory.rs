@@ -196,7 +196,7 @@ impl Drop for Reservation {
     }
 }
 
-/// An owned Vec whose actual capacity is charged. Growth uses one explicitly
+/// An owned Vec whose actual capacity is charged. Geometric growth uses one explicitly
 /// allocated replacement, so old plus new capacities are both covered during
 /// the real transient. The old allocation is freed before its credit returns.
 pub struct Buffer<T> {
@@ -250,6 +250,42 @@ impl<T> Buffer<T> {
     /// Borrow initialized data for bounded protocol reads.
     pub fn as_mut_slice(&mut self) -> &mut [T] {
         &mut self.values
+    }
+
+    /// Reserve only the missing slots, charging the capacity delta before growth.
+    ///
+    /// # Errors
+    /// Quota, size or allocation failures preserve the previous data and credit.
+    pub fn reserve_exact(&mut self, additional: usize) -> Result<(), MemoryError> {
+        if additional <= self.values.capacity() - self.values.len() {
+            return Ok(());
+        }
+        let Some(charge) = &mut self.charge else {
+            return Ok(self.values.try_reserve_exact(additional)?);
+        };
+        let bytes = self
+            .values
+            .len()
+            .checked_add(additional)
+            .and_then(|n| n.checked_mul(size_of::<T>()))
+            .ok_or(MemoryError::Result {
+                required: usize::MAX,
+                limit: charge.scope.limit,
+            })?;
+        let previous = charge.bytes;
+        charge.resize(bytes)?;
+        if let Err(error) = self.values.try_reserve_exact(additional) {
+            charge.resize(previous)?;
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
+    /// Transfer the allocation and its credit. Keep the credit alive until the
+    /// final owner of the allocation releases it.
+    #[must_use]
+    pub fn into_vec_and_reservation(self) -> (Vec<T>, Option<Reservation>) {
+        (self.values, self.charge)
     }
 
     /// Reserve actual additional slots, with geometric growth when affordable.
@@ -359,6 +395,50 @@ impl<T: PartialEq> PartialEq<Vec<T>> for Buffer<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn exact_growth_and_transfer_hold_only_the_requested_credit() {
+        let pool = Pool::new(8192);
+        let base = size_of::<Scope>() + 2 * size_of::<usize>();
+        let scope = Scope::new(Arc::clone(&pool), base + 12).unwrap();
+        let mut buffer = Buffer::tracked(&scope);
+        buffer.reserve_exact(2).unwrap();
+        buffer.push(42_u32).unwrap();
+        buffer.reserve_exact(1).unwrap();
+        assert_eq!(scope.used(), base + 8);
+        buffer.reserve_exact(2).unwrap();
+        for count in [3, usize::MAX / 2, usize::MAX] {
+            assert!(buffer.reserve_exact(count).is_err());
+            assert_eq!(scope.used(), base + 12);
+            assert_eq!(buffer.capacity(), 3);
+        }
+        let address = buffer.as_ptr();
+        let (values, credit) = buffer.into_vec_and_reservation();
+        assert_eq!(address, values.as_ptr());
+        assert_eq!(values, [42]);
+        drop(values);
+        assert_eq!(scope.used(), base + 12);
+        drop(credit);
+        assert_eq!(scope.used(), base);
+        drop(scope);
+        assert_eq!(pool.used(), 0);
+        assert!(Buffer::<u8>::new().into_vec_and_reservation().1.is_none());
+    }
+
+    #[test]
+    fn exact_allocation_error_returns_precharged_bytes() {
+        let scope = Scope::new(Pool::new(usize::MAX), usize::MAX).unwrap();
+        let mut buffer = Buffer::tracked(&scope);
+        buffer.push(7_u8).unwrap();
+        let used = scope.used();
+        // One slot plus isize::MAX exceeds Vec's representable allocation.
+        assert!(matches!(
+            buffer.reserve_exact(isize::MAX as usize),
+            Err(MemoryError::Allocation(_))
+        ));
+        assert_eq!(scope.used(), used);
+        assert_eq!(buffer.as_slice(), [7]);
+    }
+
     #[test]
     fn reserve_overflow_respects_the_actual_buffer_accounting() {
         let scope = Scope::new(Pool::new(8192), 1234).unwrap();

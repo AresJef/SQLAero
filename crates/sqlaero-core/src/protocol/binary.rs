@@ -128,8 +128,8 @@ pub fn value<'a>(column: &Column, raw: &'a [u8]) -> Result<FieldValue<'a>, WireE
                 FieldValue::Signed(number as i64)
             }
         }
-        4 => FieldValue::Float(f64::from(f32::from_le_bytes(array(raw)?))),
-        5 => FieldValue::Float(f64::from_le_bytes(array(raw)?)),
+        4 => FieldValue::Float32(f32::from_le_bytes(array(raw)?)),
+        5 => FieldValue::Float64(f64::from_le_bytes(array(raw)?)),
         6 if raw.is_empty() => FieldValue::Null,
         7 | 10 | 12 | 14 => calendar(column.type_code, raw)?,
         11 => duration(raw)?,
@@ -317,7 +317,7 @@ mod tests {
         ] {
             assert_eq!(value(&column(kind, false), &bytes).unwrap(), expected);
         }
-        let FieldValue::Float(number) =
+        let FieldValue::Float64(number) =
             value(&column(5, false), &(-0.0_f64).to_le_bytes()).unwrap()
         else {
             panic!("expected native float");
@@ -325,7 +325,7 @@ mod tests {
         assert_eq!(number.to_bits(), (-0.0_f64).to_bits());
         assert_eq!(
             value(&column(4, false), &1.5_f32.to_le_bytes()).unwrap(),
-            FieldValue::Float(1.5)
+            FieldValue::Float32(1.5)
         );
     }
 

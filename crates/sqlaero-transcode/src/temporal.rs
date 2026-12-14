@@ -369,6 +369,27 @@ pub fn decompose_clock(ticks: i64, unit: TimeUnit, multiplier: u64) -> Result<Va
     })
 }
 
+/// Signed epoch day for a validated Gregorian date in years 1 through 9999.
+#[must_use]
+pub fn days_since_unix_epoch(date: Date) -> i32 {
+    // As in civil(), shift January and February to the end of the preceding year.
+    let month = i64::from(date.month);
+    let year = i64::from(date.year) - i64::from(month <= 2);
+    let march_month = if month <= 2 { month + 9 } else { month - 3 };
+    let days = year * 365 + year.div_euclid(4) - year.div_euclid(100)
+        + year.div_euclid(400)
+        + (153 * march_month + 2) / 5
+        + i64::from(date.day)
+        - 1;
+    (days - 719_468) as i32
+}
+
+/// Signed epoch microseconds for validated calendar and clock fields in years 1 through 9999.
+#[must_use]
+pub fn unix_microseconds(date: Date, clock: Clock) -> i64 {
+    (i128::from(days_since_unix_epoch(date)) * 86_400_000_000 + clock.micros()) as i64
+}
+
 /// Decompose Unix-epoch days without narrowing the calendar year.
 ///
 /// # Errors
@@ -576,6 +597,38 @@ mod utc_tests {
                     (value.div_euclid(divisor), remainder as u32, precision,)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn epoch_dates_round_trip_across_leap_days_and_calendar_limits() {
+        let clock = Clock {
+            hour: 23,
+            minute: 59,
+            second: 59,
+            microsecond: 999_999,
+        };
+        for (year, month, day, days) in [
+            (1, 1, 1, -719162),
+            (1969, 12, 31, -1),
+            (1970, 1, 1, 0),
+            (2024, 2, 29, 19782),
+            (9999, 12, 31, 2932896),
+        ] {
+            let date = Date { year, month, day };
+            assert_eq!(days_since_unix_epoch(date), days);
+            assert_eq!(
+                decompose_date(i64::from(days)).unwrap(),
+                Value::Date {
+                    year: i128::from(year),
+                    month,
+                    day
+                }
+            );
+            assert_eq!(
+                unix_microseconds(date, clock),
+                (i64::from(days) + 1) * 86_400_000_000 - 1
+            );
         }
     }
 

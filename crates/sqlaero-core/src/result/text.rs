@@ -213,6 +213,20 @@ impl Column {
             .checked_sub(u32::from(!self.is_unsigned()) + u32::from(scale != 0))?;
         (precision > 0 && precision <= 65 && scale <= precision).then_some(precision)
     }
+    /// Decimal schema for fixed-point columnar output, including wider expressions.
+    #[must_use]
+    pub fn arrow_decimal_precision_scale(&self) -> Option<(u8, i8)> {
+        let scale = self.decimals;
+        if !matches!(self.type_code, 0 | 246) || scale == 31 || scale > 76 {
+            return None;
+        }
+        let precision = self
+            .column_length
+            .checked_sub(u32::from(!self.is_unsigned()) + u32::from(scale != 0))?;
+        (precision > 0 && precision <= 76 && u32::from(scale) <= precision)
+            .then_some((precision as u8, scale as i8))
+    }
+
     /// Declared fractional-second precision, independent of current value text.
     #[must_use]
     pub fn fractional_seconds_precision(&self) -> Option<u8> {
@@ -1215,6 +1229,42 @@ pub fn has_more(response: &Response) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decimal_expression_metadata_preserves_legacy_precision() {
+        let mut c = Column {
+            labels: [Cell::null(); 6],
+            type_code: 246,
+            collation_id: 63,
+            column_length: 0,
+            flags: 0,
+            decimals: 0,
+        };
+        for p in [0, 38, 39, 65, 66, 76, 77] {
+            c.column_length = p + 1;
+            assert_eq!(c.precision(), (1..=65).contains(&p).then_some(p));
+            assert_eq!(
+                c.arrow_decimal_precision_scale(),
+                (1..=76).contains(&p).then_some((p as u8, 0))
+            );
+        }
+        c.type_code = 0;
+        c.flags = ColumnFlags::UNSIGNED_FLAG.bits();
+        c.decimals = 31;
+        c.column_length = 39;
+        assert_eq!(c.precision(), Some(38));
+        assert_eq!(c.arrow_decimal_precision_scale(), None);
+        c.decimals = 76;
+        c.column_length = 77;
+        assert_eq!(c.arrow_decimal_precision_scale(), Some((76, 76)));
+        for length in [0, 76, u32::MAX] {
+            c.column_length = length;
+            assert_eq!(c.arrow_decimal_precision_scale(), None);
+        }
+        c.column_length = 77;
+        c.type_code = 5;
+        assert_eq!(c.arrow_decimal_precision_scale(), None);
+    }
 
     #[test]
     fn validated_ack_facts_survive_completion_storage_failure_without_row_ownership() {

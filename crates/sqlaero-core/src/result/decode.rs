@@ -13,8 +13,14 @@ pub enum Kind {
         /// Actual storage width in bits.
         bits: u8,
     },
-    /// Correctly rounded received FLOAT/DOUBLE/decimal-as-float text.
-    Float,
+    /// MySQL FLOAT, stored as binary32 on the binary wire.
+    Float32,
+    /// MySQL DOUBLE, stored as binary64 on the binary wire.
+    Float64,
+    /// MySQL SRID-prefixed geometry.
+    Geometry,
+    /// Variable-length little-endian binary32 vector.
+    Vector,
     /// MySQL YEAR: zero or a stored year from 1901 through 2155.
     Year,
     /// Exact Decimal construction from original ASCII text.
@@ -89,7 +95,10 @@ impl Plan {
             8 => Kind::Integer { unsigned, bits: 64 },
             9 => Kind::Integer { unsigned, bits: 24 },
             13 => Kind::Year,
-            4 | 5 => Kind::Float,
+            4 => Kind::Float32,
+            5 => Kind::Float64,
+            255 if options.decode_geometry => Kind::Geometry,
+            242 if options.decode_vector => Kind::Vector,
             0 | 246 => Kind::Decimal {
                 exact: options.use_decimal,
             },
@@ -178,6 +187,10 @@ impl Plan {
 /// native field decoding never interprets Python truthiness or current state.
 #[derive(Debug, Clone, Copy)]
 pub struct Options {
+    /// Decode GEOMETRY fields instead of preserving raw bytes.
+    pub decode_geometry: bool,
+    /// Decode VECTOR fields instead of preserving raw bytes.
+    pub decode_vector: bool,
     /// Decode actual JSON fields into their final Python value.
     pub decode_json: bool,
     /// Split actual SET text into an ordered tuple, preserving empty members.
@@ -196,6 +209,8 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            decode_geometry: false,
+            decode_vector: false,
             decode_json: false,
             decode_set: false,
             decode_bit: false,
@@ -280,6 +295,93 @@ pub fn integer(data: &[u8], unsigned: bool, bits: u8) -> Result<Integer, Content
     }
 }
 
+/// Parse an ASCII YEAR field.
+///
+/// # Errors
+/// Rejects invalid integer text and years outside the stored domain.
+pub fn year(data: &[u8]) -> Result<u16, ContentError> {
+    year_value(integer(data, true, 16)?)
+}
+
+/// Check a native YEAR field with either signedness.
+///
+/// # Errors
+/// Only zero and 1901 through 2155 are representable.
+pub fn year_value(value: Integer) -> Result<u16, ContentError> {
+    let year = match value {
+        Integer::Signed(n) => i128::from(n),
+        Integer::Unsigned(n) => i128::from(n),
+    };
+    match year {
+        0 | 1901..=2155 => Ok(year as u16),
+        _ => Err(ContentError("YEAR result exceeds the MySQL YEAR range")),
+    }
+}
+
+/// Check the declared storage domain, including four-byte wire INT24 values.
+///
+/// # Errors
+/// Rejects mismatched signedness, unsupported widths and out-of-range values.
+pub fn binary_integer(value: Integer, unsigned: bool, bits: u8) -> Result<Integer, ContentError> {
+    if !matches!(bits, 8 | 16 | 24 | 32 | 64) {
+        return Err(ContentError("invalid integer column width"));
+    }
+    match (value, unsigned) {
+        (Integer::Signed(n), false) => {
+            let bound = 1_i128 << (bits - 1);
+            if !(-bound..bound).contains(&i128::from(n)) {
+                return Err(ContentError(
+                    "signed MySQL integer exceeds its declared range",
+                ));
+            }
+        }
+        (Integer::Unsigned(n), true) => {
+            if u128::from(n) >= 1_u128 << bits {
+                return Err(ContentError(
+                    "unsigned MySQL integer exceeds its declared range",
+                ));
+            }
+        }
+        _ => return Err(ContentError("inconsistent binary integer signedness")),
+    }
+    Ok(value)
+}
+
+/// Parse FLOAT text directly at binary32 precision.
+///
+/// # Errors
+/// Rejects invalid text and non-finite results.
+pub fn float32(data: &[u8]) -> Result<f32, ContentError> {
+    finite_f32(
+        std::str::from_utf8(data)
+            .map_err(|_| ContentError("non-ASCII MySQL floating text"))?
+            .parse()
+            .map_err(|_| ContentError("invalid MySQL floating text"))?,
+    )
+}
+
+/// Preserve finite binary32 values, including signed zero.
+///
+/// # Errors
+/// Rejects NaNs and infinities.
+pub fn finite_f32(value: f32) -> Result<f32, ContentError> {
+    value
+        .is_finite()
+        .then_some(value)
+        .ok_or(ContentError("non-finite MySQL floating result"))
+}
+
+/// Preserve finite binary64 values, including signed zero.
+///
+/// # Errors
+/// Rejects NaNs and infinities.
+pub fn finite_f64(value: f64) -> Result<f64, ContentError> {
+    value
+        .is_finite()
+        .then_some(value)
+        .ok_or(ContentError("non-finite MySQL floating result"))
+}
+
 /// Correctly rounded binary64 from the complete received numeric text.
 /// FLOAT is deliberately not quantized back to f32; signed underflow remains.
 ///
@@ -290,10 +392,7 @@ pub fn float(data: &[u8]) -> Result<f64, ContentError> {
         .map_err(|_| ContentError("non-ASCII MySQL floating text"))?
         .parse()
         .map_err(|_| ContentError("invalid MySQL floating text"))?;
-    if !value.is_finite() {
-        return Err(ContentError("non-finite MySQL floating result"));
-    }
-    Ok(value)
+    finite_f64(value)
 }
 
 /// Validate Decimal text while preserving its sign, trailing zeroes and scale.
@@ -358,6 +457,81 @@ fn decimal_text<const CHECK_PRECISION: bool>(data: &[u8]) -> Result<(), ContentE
         ));
     }
     Ok(())
+}
+
+// Bound the significant digits before accumulation. A 38-digit magnitude fits
+// in signed 128 bits and a 76-digit magnitude fits in signed 256 bits.
+fn scaled_digits(
+    data: &[u8],
+    precision: u8,
+    scale: u8,
+    limit: u8,
+) -> Result<impl Iterator<Item = u8>, ContentError> {
+    let data = match data {
+        [b'+' | b'-', rest @ ..] => rest,
+        _ => data,
+    };
+    decimal_text::<false>(data)?;
+    if precision == 0 || precision > limit || scale > precision {
+        return Err(ContentError("invalid fixed-point Decimal schema"));
+    }
+    let integer_len = data.iter().position(|&b| b == b'.').unwrap_or(data.len());
+    let fraction = data.len().saturating_sub(integer_len + 1);
+    let padding = usize::from(scale)
+        .checked_sub(fraction)
+        .ok_or(ContentError("Decimal exceeds declared scale"))?;
+    let integer = &data[..integer_len];
+    let leading = integer.iter().take_while(|&&b| b == b'0').count();
+    if integer_len - leading > usize::from(precision - scale) {
+        return Err(ContentError("Decimal exceeds declared precision"));
+    }
+    Ok(data[leading..]
+        .iter()
+        .copied()
+        .filter(|&b| b != b'.')
+        .map(|b| b - b'0')
+        .chain(std::iter::repeat_n(0, padding)))
+}
+
+/// Parse a fixed-point coefficient with up to 38 digits without rounding.
+///
+/// # Errors
+/// Rejects malformed text, excess fractional digits or precision overflow.
+pub fn decimal_i128(data: &[u8], precision: u8, scale: u8) -> Result<i128, ContentError> {
+    let value =
+        scaled_digits(data, precision, scale, 38)?.fold(0_i128, |n, d| n * 10 + i128::from(d));
+    Ok(if data.first() == Some(&b'-') {
+        -value
+    } else {
+        value
+    })
+}
+
+/// Parse up to 76 digits as a little-endian two's-complement coefficient.
+///
+/// # Errors
+/// Rejects malformed text, excess fractional digits or precision overflow.
+pub fn decimal_i256_le(data: &[u8], precision: u8, scale: u8) -> Result<[u8; 32], ContentError> {
+    let mut limbs = [0_u64; 4];
+    for digit in scaled_digits(data, precision, scale, 76)? {
+        let mut carry = u128::from(digit);
+        for limb in &mut limbs {
+            let product = u128::from(*limb) * 10 + carry;
+            *limb = product as u64;
+            carry = product >> 64;
+        }
+    }
+    if data.first() == Some(&b'-') {
+        let mut carry = true;
+        for limb in &mut limbs {
+            (*limb, carry) = (!*limb).overflowing_add(u64::from(carry));
+        }
+    }
+    let mut bytes = [0; 32];
+    for (target, limb) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(limbs) {
+        target.copy_from_slice(&limb.to_le_bytes());
+    }
+    Ok(bytes)
 }
 
 /// Read BIT bytes directly as their declared unsigned big-endian value.
@@ -516,17 +690,175 @@ pub fn time(data: &[u8]) -> Result<i64, ContentError> {
     let hours = digits(&data[..colon]).ok_or(error)?;
     let (minute, second) = minute_second(&data[colon + 1..colon + 6]).ok_or(error)?;
     let micro = fraction(&data[colon + 6..]).ok_or(error)?;
-    if hours > 838 || minute > 59 || second > 59 {
+    if minute > 59 || second > 59 {
         return Err(error);
     }
     let seconds = (hours * 60 + u32::from(minute)) * 60 + u32::from(second);
     let value = i64::from(seconds) * 1_000_000 + i64::from(micro);
-    Ok(if negative { -value } else { value })
+    time_duration_microseconds(i128::from(if negative { -value } else { value }))
+}
+
+/// Validate the full signed MySQL TIME domain before narrowing.
+///
+/// # Errors
+/// Rejects durations beyond 838:59:59.999999 in either direction.
+pub fn time_duration_microseconds(microseconds: i128) -> Result<i64, ContentError> {
+    const MAX: i128 = 839 * 3_600_000_000 - 1;
+    (-MAX..=MAX)
+        .contains(&microseconds)
+        .then_some(microseconds as i64)
+        .ok_or(ContentError("invalid or out-of-range MySQL TIME value"))
+}
+
+/// Convert TIME into a nonnegative time of day.
+///
+/// # Errors
+/// Rejects negative and cross-day values.
+pub fn time_clock_microseconds(microseconds: i64) -> Result<u64, ContentError> {
+    (0..86_400_000_000)
+        .contains(&microseconds)
+        .then_some(microseconds as u64)
+        .ok_or(ContentError(
+            "TIME cannot be represented as a nonnegative clock time",
+        ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn special_fields_are_opt_in_and_float_widths_are_distinct() {
+        let kind = |code, options| Plan::new(code, 0, 63, 0, options).kind;
+        let defaults = Options::default();
+        assert!(matches!(kind(4, defaults), Kind::Float32));
+        assert!(matches!(kind(5, defaults), Kind::Float64));
+        assert!(matches!(kind(242, defaults), Kind::Bytes));
+        assert!(matches!(kind(255, defaults), Kind::Bytes));
+        let geometry = Options {
+            decode_geometry: true,
+            ..defaults
+        };
+        let vector = Options {
+            decode_vector: true,
+            ..defaults
+        };
+        assert!(matches!(kind(255, geometry), Kind::Geometry));
+        assert!(matches!(kind(242, geometry), Kind::Bytes));
+        assert!(matches!(kind(242, vector), Kind::Vector));
+        assert!(matches!(kind(255, vector), Kind::Bytes));
+    }
+
+    #[test]
+    fn fixed_coefficients_are_scaled_without_rounding() {
+        use num_bigint::BigInt;
+        assert_eq!(decimal_i128(b"-00012.3", 5, 3).unwrap(), -12300);
+        assert_eq!(decimal_i128(b"+0.001", 3, 3).unwrap(), 1);
+        assert_eq!(decimal_i128(b"-0.0", 1, 1).unwrap(), 0);
+        assert_eq!(decimal_i256_le(b"-0", 76, 76).unwrap(), [0; 32]);
+        assert_eq!(decimal_i256_le(b"-1", 76, 0).unwrap(), [255; 32]);
+        assert_eq!(
+            BigInt::from_signed_bytes_le(&decimal_i256_le(b"-12.34", 76, 4).unwrap()),
+            BigInt::from(-123400)
+        );
+        for sign in ["", "-"] {
+            for n in [1, 38, 39, 65, 66, 76] {
+                let input = format!("{sign}{}", "9".repeat(n));
+                let actual = decimal_i256_le(input.as_bytes(), n as u8, 0).unwrap();
+                assert_eq!(BigInt::from_signed_bytes_le(&actual).to_string(), input);
+                if n <= 38 {
+                    assert_eq!(
+                        decimal_i128(input.as_bytes(), n as u8, 0)
+                            .unwrap()
+                            .to_string(),
+                        input
+                    );
+                }
+            }
+        }
+        assert!(decimal_i256_le(&[b'9'; 77], 76, 0).is_err());
+        assert!(decimal_i256_le(b"0", 77, 0).is_err());
+        assert!(decimal_i128(b"0", 39, 0).is_err());
+        for bad in [
+            b"".as_slice(),
+            b"+",
+            b".1",
+            b"1.",
+            b"1.2.",
+            b"1e2",
+            b"1.00",
+            b"100",
+            b" 1",
+            b"--1",
+            &[255],
+        ] {
+            assert!(decimal_i128(bad, 3, 1).is_err());
+            assert!(decimal_i256_le(bad, 3, 1).is_err());
+        }
+        for (p, s) in [(0, 0), (2, 3)] {
+            assert!(decimal_i128(b"1", p, s).is_err());
+            assert!(decimal_i256_le(b"1", p, s).is_err());
+        }
+    }
+
+    #[test]
+    fn native_domains_and_text_rounding() {
+        assert_eq!(float32(b"0.1").unwrap(), 0.1_f32);
+        assert_eq!(float32(b"-0.0").unwrap().to_bits(), (-0.0_f32).to_bits());
+        // Slightly above the halfway point; binary64 would lose the final digit.
+        let above = b"1.0000000596046447753906250001";
+        assert_eq!(float32(above).unwrap().to_bits(), 1.0_f32.to_bits() + 1);
+        assert_eq!(float(above).unwrap() as f32, 1.0);
+        for bad in [b"NaN".as_slice(), b"Inf", b"-Inf", b"1e39"] {
+            assert!(float32(bad).is_err());
+        }
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(finite_f64(bad).is_err());
+        }
+        for n in [0, 1901, 2155] {
+            assert_eq!(year(n.to_string().as_bytes()).unwrap(), n);
+            assert_eq!(year_value(Integer::Signed(i64::from(n))).unwrap(), n);
+        }
+        for n in [-1, 1, 1900, 2156, 65536] {
+            assert!(year(n.to_string().as_bytes()).is_err());
+            assert!(year_value(Integer::Signed(n)).is_err());
+        }
+        for bits in [8, 16, 24, 32, 64] {
+            let max = i64::MAX >> (64 - bits);
+            let unsigned = u64::MAX >> (64 - bits);
+            for n in [max, !max] {
+                assert_eq!(
+                    binary_integer(Integer::Signed(n), false, bits).unwrap(),
+                    Integer::Signed(n)
+                );
+            }
+            assert!(binary_integer(Integer::Unsigned(unsigned), true, bits).is_ok());
+            if bits < 64 {
+                assert!(binary_integer(Integer::Signed(max + 1), false, bits).is_err());
+                assert!(binary_integer(Integer::Signed(!max - 1), false, bits).is_err());
+                assert!(binary_integer(Integer::Unsigned(unsigned + 1), true, bits).is_err());
+            }
+        }
+        assert!(binary_integer(Integer::Signed(0), true, 8).is_err());
+        assert!(binary_integer(Integer::Unsigned(0), false, 8).is_err());
+        assert!(binary_integer(Integer::Signed(0), false, 23).is_err());
+    }
+
+    #[test]
+    fn clock_and_duration_limits_are_independent() {
+        for n in [0, 86_399_999_999] {
+            assert_eq!(time_clock_microseconds(n).unwrap(), n as u64);
+        }
+        for n in [-1, 86_400_000_000] {
+            assert!(time_clock_microseconds(n).is_err());
+        }
+        for sign in [-1, 1] {
+            let end = sign * 3_020_399_999_999;
+            assert_eq!(time_duration_microseconds(end).unwrap(), end as i64);
+            assert!(time_duration_microseconds(end + sign).is_err());
+        }
+        assert!(time_duration_microseconds(i128::MIN).is_err());
+    }
 
     #[test]
     fn direct_output_routes_match_catalog_and_preserve_protocol_overrides() {

@@ -28,8 +28,10 @@ pub enum FieldValue<'a> {
     Signed(i64),
     /// Unsigned native integer, including the entire u64 range.
     Unsigned(u64),
-    /// Native IEEE-754 number; final finite/range policy remains shared.
-    Float(f64),
+    /// Native binary32 FLOAT.
+    Float32(f32),
+    /// Native binary64 DOUBLE.
+    Float64(f64),
     /// Raw received DATE components, including a zero date.
     Date {
         /// Actual calendar year.

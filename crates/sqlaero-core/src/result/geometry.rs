@@ -1,0 +1,445 @@
+//! Structural validation and borrowed views of two-dimensional MySQL geometries.
+#![deny(unsafe_code)]
+
+use GeometryError::{Malformed, NestingDepth};
+use std::ops::Range;
+
+/// Maximum number of enclosing WKB containers, with the root at depth zero.
+pub const MAX_GEOMETRY_DEPTH: usize = 64;
+
+/// Standard two-dimensional WKB type codes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum GeometryKind {
+    /// A single XY pair.
+    Point = 1,
+    /// A sequence of XY pairs.
+    LineString = 2,
+    /// A sequence of rings.
+    Polygon = 3,
+    /// A collection of points.
+    MultiPoint = 4,
+    /// A collection of line strings.
+    MultiLineString = 5,
+    /// A collection of polygons.
+    MultiPolygon = 6,
+    /// A collection with unrestricted child kinds.
+    GeometryCollection = 7,
+}
+
+impl GeometryKind {
+    /// Return the standard geometry name.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Point => "Point",
+            Self::LineString => "LineString",
+            Self::Polygon => "Polygon",
+            Self::MultiPoint => "MultiPoint",
+            Self::MultiLineString => "MultiLineString",
+            Self::MultiPolygon => "MultiPolygon",
+            Self::GeometryCollection => "GeometryCollection",
+        }
+    }
+
+    fn child_kind(self) -> Option<Self> {
+        match self {
+            Self::MultiPoint => Some(Self::Point),
+            Self::MultiLineString => Some(Self::LineString),
+            Self::MultiPolygon => Some(Self::Polygon),
+            _ => None,
+        }
+    }
+}
+
+/// Metadata for one validated MySQL field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParsedGeometry {
+    /// Little-endian spatial reference identifier.
+    pub srid: u32,
+    /// Root WKB type.
+    pub kind: GeometryKind,
+    /// Start of the unmodified WKB after the four-byte SRID.
+    pub wkb_offset: usize,
+    /// True when no coordinate pairs occur anywhere in this geometry.
+    pub is_empty: bool,
+}
+
+/// Structural errors kept distinct for the output boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum GeometryError {
+    /// The configured nesting limit was exceeded.
+    #[error("MySQL geometry exceeds the nesting limit")]
+    NestingDepth,
+    /// Invalid framing, byte order, type, count or extent.
+    #[error("malformed MySQL geometry")]
+    Malformed,
+}
+
+#[derive(Clone, Copy)]
+enum Order {
+    Little,
+    Big,
+}
+
+impl Order {
+    fn word(self, input: &mut &[u8]) -> Result<u32, GeometryError> {
+        let (&bytes, rest) = input.split_first_chunk::<4>().ok_or(Malformed)?;
+        *input = rest;
+        Ok(match self {
+            Self::Little => u32::from_le_bytes(bytes),
+            Self::Big => u32::from_be_bytes(bytes),
+        })
+    }
+
+    fn count(self, input: &mut &[u8], minimum: usize) -> Result<usize, GeometryError> {
+        let n = self.word(input)? as usize;
+        if n > input.len() / minimum {
+            return Err(Malformed);
+        }
+        Ok(n)
+    }
+
+    fn number(self, bytes: [u8; 8]) -> f64 {
+        match self {
+            Self::Little => f64::from_le_bytes(bytes),
+            Self::Big => f64::from_be_bytes(bytes),
+        }
+    }
+}
+
+fn header(input: &mut &[u8]) -> Result<(Order, GeometryKind), GeometryError> {
+    let order = match input.split_off_first() {
+        Some(0) => Order::Big,
+        Some(1) => Order::Little,
+        _ => return Err(Malformed),
+    };
+    let kind = match order.word(input)? {
+        1 => GeometryKind::Point,
+        2 => GeometryKind::LineString,
+        3 => GeometryKind::Polygon,
+        4 => GeometryKind::MultiPoint,
+        5 => GeometryKind::MultiLineString,
+        6 => GeometryKind::MultiPolygon,
+        7 => GeometryKind::GeometryCollection,
+        _ => return Err(Malformed),
+    };
+    Ok((order, kind))
+}
+
+/// One borrowed point, line string or polygon ring in wire order.
+#[derive(Clone, Copy)]
+pub struct Coordinates<'a> {
+    order: Order,
+    bytes: &'a [u8],
+}
+
+impl Coordinates<'_> {
+    /// Iterate XY pairs without converting or normalizing coordinate values.
+    pub fn pairs(&self) -> impl ExactSizeIterator<Item = (f64, f64)> + '_ {
+        let (words, _) = self.bytes.as_chunks::<8>();
+        let (pairs, _) = words.as_chunks::<2>();
+        pairs
+            .iter()
+            .map(|[x, y]| (self.order.number(*x), self.order.number(*y)))
+    }
+}
+
+fn sequence<'a>(
+    input: &mut &'a [u8],
+    order: Order,
+    kind: GeometryKind,
+) -> Result<Coordinates<'a>, GeometryError> {
+    let count = if kind == GeometryKind::Point {
+        1
+    } else {
+        order.count(input, 16)?
+    };
+    let bytes = input
+        .split_off(..count.checked_mul(16).ok_or(Malformed)?)
+        .ok_or(Malformed)?;
+    Ok(Coordinates { order, bytes })
+}
+
+fn sequence_count(
+    input: &mut &[u8],
+    order: Order,
+    kind: GeometryKind,
+) -> Result<usize, GeometryError> {
+    match kind {
+        GeometryKind::Point | GeometryKind::LineString => Ok(1),
+        GeometryKind::Polygon => order.count(input, 4),
+        _ => Ok(0),
+    }
+}
+
+/// Iterate the coordinate sequences of validated pure WKB. A point or line
+/// yields one sequence, a polygon yields its rings, and containers use children.
+pub fn coordinate_sequences(mut wkb: &[u8]) -> impl Iterator<Item = Coordinates<'_>> {
+    header(&mut wkb).into_iter().flat_map(move |(order, kind)| {
+        let count = sequence_count(&mut wkb, order, kind).unwrap_or(0);
+        (0..count).map_while(move |_| sequence(&mut wkb, order, kind).ok())
+    })
+}
+
+// Consume one complete WKB tree, leaving siblings for the caller. Each frame
+// records only the number and allowed kind of children still to read.
+fn scan(input: &mut &[u8], max_depth: usize) -> Result<(GeometryKind, bool), GeometryError> {
+    let mut stack = [(0_usize, None); MAX_GEOMETRY_DEPTH];
+    let mut depth = 0;
+    let mut empty = true;
+    let (mut order, mut kind) = header(input)?;
+    let root = kind;
+    loop {
+        match kind {
+            GeometryKind::Point | GeometryKind::LineString | GeometryKind::Polygon => {
+                for _ in 0..sequence_count(input, order, kind)? {
+                    empty &= sequence(input, order, kind)?.bytes.is_empty();
+                }
+            }
+            _ => {
+                // Even an empty child needs a header and a count.
+                let count = order.count(input, 9)?;
+                if count != 0 {
+                    if depth >= max_depth {
+                        return Err(NestingDepth);
+                    }
+                    *stack.get_mut(depth).ok_or(NestingDepth)? = (count, kind.child_kind());
+                    depth += 1;
+                }
+            }
+        }
+        while depth != 0 && stack[depth - 1].0 == 0 {
+            depth -= 1;
+        }
+        if depth == 0 {
+            return Ok((root, empty));
+        }
+        let (remaining, expected) = &mut stack[depth - 1];
+        *remaining -= 1;
+        (order, kind) = header(input)?;
+        if expected.is_some_and(|required| required != kind) {
+            return Err(Malformed);
+        }
+    }
+}
+
+/// Validate an SRID and exactly one WKB tree. The caller may tighten the
+/// maximum depth below the fixed stack limit. Coordinates are opaque here.
+///
+/// # Errors
+/// Reports excessive nesting separately from malformed or trailing bytes.
+pub fn validate_mysql_geometry(
+    mut raw: &[u8],
+    max_depth: usize,
+) -> Result<ParsedGeometry, GeometryError> {
+    let srid = Order::Little.word(&mut raw)?;
+    let (kind, is_empty) = scan(&mut raw, max_depth)?;
+    if !raw.is_empty() {
+        return Err(Malformed);
+    }
+    Ok(ParsedGeometry {
+        srid,
+        kind,
+        wkb_offset: 4,
+        is_empty,
+    })
+}
+
+/// Iterate immediate children of validated pure WKB. Each range includes its
+/// own order and type and is relative to the supplied slice, without an SRID.
+pub fn children(mut wkb: &[u8]) -> impl Iterator<Item = (GeometryKind, Range<usize>)> {
+    let length = wkb.len();
+    let count = match header(&mut wkb) {
+        Ok((_, GeometryKind::Point | GeometryKind::LineString | GeometryKind::Polygon))
+        | Err(_) => 0,
+        Ok((order, _)) => order.count(&mut wkb, 9).unwrap_or(0),
+    };
+    (0..count).map_while(move |_| {
+        let start = length - wkb.len();
+        let (kind, _) = scan(&mut wkb, MAX_GEOMETRY_DEPTH).ok()?;
+        Some((kind, start..length - wkb.len()))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use GeometryKind::*;
+
+    fn word(n: u32, little: bool) -> [u8; 4] {
+        if little {
+            n.to_le_bytes()
+        } else {
+            n.to_be_bytes()
+        }
+    }
+
+    fn wkb(kind: GeometryKind, little: bool, parts: &[&[u8]]) -> Vec<u8> {
+        let mut bytes = vec![u8::from(little)];
+        bytes.extend(word(kind as u32, little));
+        if kind != Point {
+            bytes.extend(word(parts.len() as u32, little));
+        }
+        for part in parts {
+            bytes.extend_from_slice(part);
+        }
+        bytes
+    }
+
+    fn field(body: &[u8]) -> Vec<u8> {
+        [4326_u32.to_le_bytes().as_slice(), body].concat()
+    }
+
+    #[test]
+    fn all_kinds_preserve_local_order_and_child_ranges() {
+        for le in [false, true] {
+            let xy = [1.25_f64, -2.5].map(|n| if le { n.to_le_bytes() } else { n.to_be_bytes() });
+            let pair = xy.as_flattened();
+            let point = wkb(Point, le, &[pair]);
+            let line = wkb(LineString, le, &[pair, pair]);
+            // Deliberately short and unclosed rings are a topology concern.
+            let ring = [word(1, le).as_slice(), pair].concat();
+            let polygon = wkb(Polygon, le, &[&ring, &ring]);
+            for (kind, body, sizes) in [
+                (Point, &point, &[1][..]),
+                (LineString, &line, &[2][..]),
+                (Polygon, &polygon, &[1, 1][..]),
+            ] {
+                let parsed = validate_mysql_geometry(&field(body), 0).unwrap();
+                assert_eq!(
+                    parsed,
+                    ParsedGeometry {
+                        srid: 4326,
+                        kind,
+                        wkb_offset: 4,
+                        is_empty: false
+                    }
+                );
+                let mut sequences = coordinate_sequences(body);
+                for &size in sizes {
+                    let view = sequences.next().unwrap();
+                    assert_eq!(view.pairs().len(), size);
+                    assert!(view.pairs().all(|p| p == (1.25, -2.5)));
+                }
+                assert!(sequences.next().is_none());
+                assert!(children(body).next().is_none());
+            }
+            for (kind, child_kind, child, bad) in [
+                (MultiPoint, Point, &point, &line),
+                (MultiLineString, LineString, &line, &polygon),
+                (MultiPolygon, Polygon, &polygon, &point),
+                (GeometryCollection, Point, &point, &point),
+            ] {
+                let body = wkb(kind, !le, &[child, child]);
+                let raw = field(&body);
+                let parsed = validate_mysql_geometry(&raw, 1).unwrap();
+                assert_eq!(parsed.kind, kind);
+                assert!(!parsed.is_empty);
+                assert_eq!(
+                    children(&body).collect::<Vec<_>>(),
+                    [
+                        (child_kind, 9..9 + child.len()),
+                        (child_kind, 9 + child.len()..body.len())
+                    ]
+                );
+                for (_, range) in children(&body) {
+                    assert_eq!(&body[range], child);
+                }
+                for end in 0..raw.len() {
+                    assert_eq!(validate_mysql_geometry(&raw[..end], 64), Err(Malformed));
+                }
+                if kind != GeometryCollection {
+                    assert_eq!(
+                        validate_mysql_geometry(&field(&wkb(kind, le, &[child, bad])), 64),
+                        Err(Malformed)
+                    );
+                }
+            }
+            let multi = wkb(MultiPoint, !le, &[&point]);
+            let collection = wkb(GeometryCollection, le, &[&multi, &polygon]);
+            assert_eq!(
+                validate_mysql_geometry(&field(&collection), 2)
+                    .unwrap()
+                    .kind,
+                GeometryCollection
+            );
+            let mut iter = children(&collection);
+            let (_, range) = iter.next().unwrap();
+            assert_eq!(&collection[range], multi);
+            let (_, range) = iter.next().unwrap();
+            assert_eq!(&collection[range], polygon);
+            assert!(iter.next().is_none());
+        }
+    }
+
+    #[test]
+    fn empty_counts_and_nan_are_valid_without_topology_checks() {
+        for kind in [
+            LineString,
+            Polygon,
+            MultiPoint,
+            MultiLineString,
+            MultiPolygon,
+            GeometryCollection,
+        ] {
+            let body = wkb(kind, true, &[]);
+            assert!(validate_mysql_geometry(&field(&body), 0).unwrap().is_empty);
+            let nested = wkb(GeometryCollection, false, &[&body]);
+            assert!(
+                validate_mysql_geometry(&field(&nested), 1)
+                    .unwrap()
+                    .is_empty
+            );
+        }
+        let point = wkb(
+            Point,
+            true,
+            &[&f64::NAN.to_le_bytes(), &(-0.0_f64).to_le_bytes()],
+        );
+        assert!(!validate_mysql_geometry(&field(&point), 0).unwrap().is_empty);
+        let (x, y) = coordinate_sequences(&point)
+            .next()
+            .unwrap()
+            .pairs()
+            .next()
+            .unwrap();
+        assert!(x.is_nan());
+        assert_eq!(y.to_bits(), (-0.0_f64).to_bits());
+    }
+
+    #[test]
+    fn depth_is_bounded_and_malformed_framing_is_rejected() {
+        let mut nested = wkb(Point, true, &[&[0; 16]]);
+        for _ in 0..MAX_GEOMETRY_DEPTH {
+            nested = wkb(GeometryCollection, true, &[&nested]);
+        }
+        assert!(validate_mysql_geometry(&field(&nested), MAX_GEOMETRY_DEPTH).is_ok());
+        assert_eq!(
+            validate_mysql_geometry(&field(&nested), MAX_GEOMETRY_DEPTH - 1),
+            Err(NestingDepth)
+        );
+        let deep = wkb(GeometryCollection, true, &[&nested]);
+        assert_eq!(
+            validate_mysql_geometry(&field(&deep), MAX_GEOMETRY_DEPTH),
+            Err(NestingDepth)
+        );
+        let point = wkb(Point, true, &[&[0; 16]]);
+        for code in [0, 8, 1001, 0x8000_0001, 0x4000_0001, 0x2000_0001] {
+            let mut raw = field(&point);
+            raw[5..9].copy_from_slice(&word(code, true));
+            assert_eq!(validate_mysql_geometry(&raw, 64), Err(Malformed));
+        }
+        let mut raw = field(&point);
+        raw[4] = 2;
+        assert_eq!(validate_mysql_geometry(&raw, 64), Err(Malformed));
+        raw[4] = 1;
+        raw.push(0);
+        assert_eq!(validate_mysql_geometry(&raw, 64), Err(Malformed));
+        for kind in [LineString, Polygon, MultiPoint, GeometryCollection] {
+            let mut raw = field(&wkb(kind, true, &[]));
+            raw[9..].copy_from_slice(&u32::MAX.to_le_bytes());
+            assert_eq!(validate_mysql_geometry(&raw, 64), Err(Malformed));
+        }
+    }
+}
