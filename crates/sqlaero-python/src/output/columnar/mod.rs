@@ -1,12 +1,5 @@
 //! Frozen result layouts and single-use Arrow stream delivery.
 #![deny(unsafe_code)]
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "Wave 3 wires columnar execution into reader and cursors."
-    )
-)]
 
 mod accounting;
 mod bridge;

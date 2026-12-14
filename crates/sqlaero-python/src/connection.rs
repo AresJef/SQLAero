@@ -959,35 +959,55 @@ impl Connection {
         py: Python<'_>,
         selector: Option<&Bound<'_, PyAny>>,
         streaming: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<(bool, bool)> {
-        let (dictionary, selected_stream) = match selector.filter(|value| !value.is_none()) {
-            None => (false, false),
+    ) -> PyResult<(crate::cursor::CursorFormat, bool)> {
+        use crate::cursor::CursorFormat::*;
+        let (format, selected_stream) = match selector.filter(|value| !value.is_none()) {
+            None => (Tuple, false),
             Some(value)
                 if value.is(py.get_type::<Cursor>()) || value.is(py.get_type::<PyTuple>()) =>
             {
-                (false, false)
+                (Tuple, false)
             }
             Some(value)
                 if value.is(py.get_type::<crate::cursor::DictCursor>())
                     || value.is(py.get_type::<pyo3::types::PyDict>()) =>
             {
-                (true, false)
+                (Dict, false)
             }
-            Some(value) if value.is(py.get_type::<crate::cursor::SSCursor>()) => (false, true),
-            Some(value) if value.is(py.get_type::<crate::cursor::SSDictCursor>()) => (true, true),
-            _ => {
-                return Err(errors::builtin_message::<PyTypeError>(
-                    py,
-                    "cursor must be None, a SQLAero Cursor class, tuple, or dict; arbitrary cursor classes and formats are not supported",
-                ));
+            Some(value) if value.is(py.get_type::<crate::cursor::SSCursor>()) => (Tuple, true),
+            Some(value) if value.is(py.get_type::<crate::cursor::SSDictCursor>()) => (Dict, true),
+            Some(value) if value.is(py.get_type::<crate::cursor::ArrowCursor>()) => (Arrow, false),
+            Some(value) if value.is(py.get_type::<crate::cursor::SSArrowCursor>()) => (Arrow, true),
+            Some(value) if value.is(py.get_type::<crate::cursor::PandasCursor>()) => {
+                (Pandas, false)
             }
+            Some(value) if value.is(py.get_type::<crate::cursor::SSPandasCursor>()) => {
+                (Pandas, true)
+            }
+            Some(value) if value.is(py.get_type::<crate::cursor::PolarsCursor>()) => {
+                (Polars, false)
+            }
+            Some(value) if value.is(py.get_type::<crate::cursor::SSPolarsCursor>()) => {
+                (Polars, true)
+            }
+            Some(value) => match crate::providers::match_columnar_selector(py, value)? {
+                Some(crate::providers::ColumnarProvider::Arrow) => (Arrow, false),
+                Some(crate::providers::ColumnarProvider::Pandas) => (Pandas, false),
+                Some(crate::providers::ColumnarProvider::Polars) => (Polars, false),
+                None => {
+                    return Err(errors::builtin_message::<PyTypeError>(
+                        py,
+                        "cursor must be None, a SQLAero Cursor class, tuple, dict, pyarrow.Table, pandas.DataFrame or polars.DataFrame",
+                    ));
+                }
+            },
         };
         let streaming = streaming
             .filter(|value| !value.is_none())
             .map_or(Ok(selected_stream), |value| {
                 config::boolean(value, "streaming")
             })?;
-        Ok((dictionary, streaming))
+        Ok((format, streaming))
     }
     fn savepoint(
         &self,
@@ -1177,7 +1197,7 @@ impl Connection {
         prepared: Argument<'_>,
     ) -> PyResult<Py<PyAny>> {
         slf.open(py)?;
-        let (dictionary, streaming) = Self::selector(py, cursor, streaming)?;
+        let (format, streaming) = Self::selector(py, cursor, streaming)?;
         let prepared = prepared
             .0
             .as_ref()
@@ -1189,7 +1209,7 @@ impl Connection {
             slf.into(),
             types,
             options,
-            dictionary,
+            format,
             streaming,
             prepared,
         )
@@ -1204,7 +1224,7 @@ impl Connection {
         prepared: Argument<'_>,
     ) -> PyResult<crate::transaction::Transaction> {
         slf.open(py)?;
-        let (dictionary, streaming) = Self::selector(py, cursor, streaming)?;
+        let (format, streaming) = Self::selector(py, cursor, streaming)?;
         let prepared = prepared
             .0
             .as_ref()
@@ -1213,7 +1233,7 @@ impl Connection {
         Ok(crate::transaction::Transaction::new(
             slf.into(),
             scope,
-            dictionary,
+            format,
             streaming,
             prepared,
         ))
@@ -1715,6 +1735,8 @@ macro_rules! connection_api {
 }
 connection_api! {
     (decode_json,set_decode_json,"Default False. False returns the original JSON text as str. True parses the complete JSON into Python values; malformed, incomplete or out-of-range content raises DataError without text fallback. This applies to JSON fields, not JSON-looking TEXT. SQL NULL remains None.\n\nThis local default is copied only to new Cursors; existing Cursors and results do not change. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
+    (decode_geometry,set_decode_geometry,"Default False returns GEOMETRY as bytes in rows and binary in columns. True returns a read-only Geometry in rows and Arrow struct<srid: uint32, wkb: binary> in columns.\n\nThis local default is copied only to new Cursors; existing Cursors and results do not change. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
+    (decode_vector,set_decode_vector,"Default False returns VECTOR as bytes in rows and binary in columns. True returns a read-only 1D numpy.ndarray[float32] in rows and checks NumPy before sending SQL. Columnar output uses Arrow list<float32> without requiring NumPy.\n\nThis local default is copied only to new Cursors; existing Cursors and results do not change. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
     (decode_set,set_decode_set,"Default False. False returns SET text as str. True returns an ordered tuple[str, ...]; the empty SET is (), and an empty member is preserved. SQL NULL remains None.\n\nThis local default is copied only to new Cursors; existing Cursors and results do not change. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
     (decode_bit,set_decode_bit,"Default False. False returns the exact BIT bytes, including leading zero bytes. True returns an unsigned big-endian int, never a bool. Invalid BIT contents raise DataError. SQL NULL remains None.\n\nThis local default is copied only to new Cursors; existing Cursors and results do not change. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
     (use_decimal,set_use_decimal,"Default True. True returns exact decimal.Decimal values for DECIMAL. False uses the native correctly rounded binary64 parser and returns float, potentially losing decimal precision; invalid or non-finite results raise DataError. SQL NULL remains None.\n\nThis local default is copied only to new Cursors; existing Cursors and results do not change. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
@@ -1796,10 +1818,14 @@ fn configured_size(
 /// The old server_public_key_path keyword is no longer accepted; use
 /// server_public_key instead. See SSL and Compression for their configuration
 /// contracts, and Connection.tls_info for actual negotiated TLS facts.
+///
+/// decode_geometry and decode_vector accept exact bool values copied to new cursors.
+/// Default False returns GEOMETRY as bytes in rows and binary in columns. True returns a read-only Geometry in rows and Arrow struct<srid: uint32, wkb: binary> in columns.
+/// Default False returns VECTOR as bytes in rows and binary in columns. True returns a read-only 1D numpy.ndarray[float32] in rows and checks NumPy before sending SQL. Columnar output uses Arrow list<float32> without requiring NumPy.
 #[pyfunction]
-#[pyo3(pass_module,signature=(*,user,host=Argument::default(),port=Argument::default(),unix_socket=None,password=None,database=None,charset=None,collation=None,ssl=None,compression=None,server_public_key=None,autocommit=Argument::default(),sql_mode=None,init_sql=None,multi_statements=Argument::default(),local_infile=Argument::default(),connect_timeout=Argument::default(),read_timeout=None,write_timeout=None,operation_timeout=None,net_read_timeout=None,net_write_timeout=None,wait_timeout=None,innodb_lock_wait_timeout=None,max_allowed_packet=Argument::default(),max_received_packet=Argument::default(),result_memory_limit=Argument::default(),total_result_memory_limit=Argument::default(),decode_json=Argument::default(),decode_set=Argument::default(),decode_bit=Argument::default(),use_decimal=Argument::default(),use_timedelta=Argument::default(),decode_text_strict=Argument::default(),decode_date_strict=Argument::default()))]
+#[pyo3(pass_module,signature=(*,user,host=Argument::default(),port=Argument::default(),unix_socket=None,password=None,database=None,charset=None,collation=None,ssl=None,compression=None,server_public_key=None,autocommit=Argument::default(),sql_mode=None,init_sql=None,multi_statements=Argument::default(),local_infile=Argument::default(),connect_timeout=Argument::default(),read_timeout=None,write_timeout=None,operation_timeout=None,net_read_timeout=None,net_write_timeout=None,wait_timeout=None,innodb_lock_wait_timeout=None,max_allowed_packet=Argument::default(),max_received_packet=Argument::default(),result_memory_limit=Argument::default(),total_result_memory_limit=Argument::default(),decode_json=Argument::default(),decode_set=Argument::default(),decode_bit=Argument::default(),use_decimal=Argument::default(),use_timedelta=Argument::default(),decode_text_strict=Argument::default(),decode_date_strict=Argument::default(),decode_geometry=Argument::default(),decode_vector=Argument::default()))]
 #[pyo3(
-    text_signature = "(*, user, host='127.0.0.1', port=3306, unix_socket=None, password=None, database=None, charset=None, collation=None, ssl=None, compression=None, server_public_key=None, autocommit=True, sql_mode=None, init_sql=None, multi_statements=True, local_infile=False, connect_timeout=10, read_timeout=None, write_timeout=None, operation_timeout=None, net_read_timeout=None, net_write_timeout=None, wait_timeout=None, innodb_lock_wait_timeout=None, max_allowed_packet='64MB', max_received_packet='64MB', result_memory_limit='256MB', total_result_memory_limit='512MB', decode_json=False, decode_set=False, decode_bit=False, use_decimal=True, use_timedelta=True, decode_text_strict=True, decode_date_strict=True)"
+    text_signature = "(*, user, host='127.0.0.1', port=3306, unix_socket=None, password=None, database=None, charset=None, collation=None, ssl=None, compression=None, server_public_key=None, autocommit=True, sql_mode=None, init_sql=None, multi_statements=True, local_infile=False, connect_timeout=10, read_timeout=None, write_timeout=None, operation_timeout=None, net_read_timeout=None, net_write_timeout=None, wait_timeout=None, innodb_lock_wait_timeout=None, max_allowed_packet='64MB', max_received_packet='64MB', result_memory_limit='256MB', total_result_memory_limit='512MB', decode_json=False, decode_set=False, decode_bit=False, use_decimal=True, use_timedelta=True, decode_text_strict=True, decode_date_strict=True, decode_geometry=False, decode_vector=False)"
 )]
 #[expect(
     clippy::too_many_arguments,
@@ -1842,6 +1868,8 @@ pub(crate) fn connect(
     use_timedelta: Argument<'_>,
     decode_text_strict: Argument<'_>,
     decode_date_strict: Argument<'_>,
+    decode_geometry: Argument<'_>,
+    decode_vector: Argument<'_>,
 ) -> PyResult<Connection> {
     let py = module.py();
     let started = Instant::now();
@@ -1953,8 +1981,8 @@ pub(crate) fn connect(
         server_timeout(innodb_lock_wait_timeout, "innodb_lock_wait_timeout")?,
     ];
     let options = Options {
-        decode_geometry: false,
-        decode_vector: false,
+        decode_geometry: configured_bool(&decode_geometry, "decode_geometry", false)?,
+        decode_vector: configured_bool(&decode_vector, "decode_vector", false)?,
         decode_json: configured_bool(&decode_json, "decode_json", false)?,
         decode_set: configured_bool(&decode_set, "decode_set", false)?,
         decode_bit: configured_bool(&decode_bit, "decode_bit", false)?,
@@ -2101,6 +2129,12 @@ pub(crate) mod tests {
     use std::net::{TcpListener, TcpStream};
 
     pub(crate) fn connected_pair(py: Python<'_>) -> (Py<Connection>, TcpStream) {
+        connected_pair_with_limit(py, 4096)
+    }
+    pub(crate) fn connected_pair_with_limit(
+        py: Python<'_>,
+        result_limit: usize,
+    ) -> (Py<Connection>, TcpStream) {
         let timeout = Some(Duration::from_secs(2));
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let transport = Transport::tcp(listener.local_addr().unwrap()).unwrap();
@@ -2108,7 +2142,6 @@ pub(crate) mod tests {
         peer.set_read_timeout(timeout).unwrap();
         let max_send = 1024;
         let max_receive = 1024;
-        let result_limit = 4096;
         let ready = Ready {
             transport: Authenticated {
                 channel: Channel::new(transport, false),

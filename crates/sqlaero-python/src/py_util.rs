@@ -787,13 +787,6 @@ pub(crate) fn module_dict(py: Python<'_>) -> Bound<'_, PyDict> {
 /// Transfer a fallibly allocated value to a capsule. PyO3's value constructor
 /// loses the box on PyCapsule_New failure. Consumers may rename the capsule
 /// but must leave its original pointer and destructor paired.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "Wave 2 publishes Arrow streams through this boundary."
-    )
-)]
 pub(crate) fn capsule_from_value<'py, T: 'static + Send>(
     py: Python<'py>,
     value: T,

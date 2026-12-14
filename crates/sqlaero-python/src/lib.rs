@@ -47,6 +47,27 @@ fn watcher_interpreter() -> Option<usize> {
     None
 }
 
+// CPython's generated slot wrappers replace Rust method documentation
+// with generic text. Install native method descriptors on the heap type
+// before publication so both explicit lookup and iteration use the same API.
+fn register_cursor<T: pyo3::PyClass>(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    use pyo3::types::PyString;
+    let py = module.py();
+    let class = py.get_type::<T>();
+    for (source, target) in [
+        (b"_cursor_iter", b"__iter__"),
+        (b"_cursor_next", b"__next__"),
+    ] {
+        let source = PyString::from_bytes(py, source)?;
+        if class.hasattr(&source)? {
+            let method = class.getattr(&source)?;
+            class.setattr(PyString::from_bytes(py, target)?, method)?;
+            class.delattr(source)?;
+        }
+    }
+    module.add_class::<T>()
+}
+
 #[pymodule(gil_used = false)]
 fn _sqlaero(module: &Bound<'_, PyModule>) -> PyResult<()> {
     errors::register(module)?;
@@ -104,10 +125,17 @@ fn _sqlaero(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<tls_info::TlsInfo>()?;
     module.add_class::<tls_info::TlsCertificate>()?;
     module.add_class::<connection::Connection>()?;
-    module.add_class::<cursor::Cursor>()?;
-    module.add_class::<cursor::DictCursor>()?;
-    module.add_class::<cursor::SSCursor>()?;
-    module.add_class::<cursor::SSDictCursor>()?;
+    module.add_class::<output::geometry::Geometry>()?;
+    register_cursor::<cursor::ArrowCursor>(module)?;
+    register_cursor::<cursor::SSArrowCursor>(module)?;
+    register_cursor::<cursor::PandasCursor>(module)?;
+    register_cursor::<cursor::SSPandasCursor>(module)?;
+    register_cursor::<cursor::PolarsCursor>(module)?;
+    register_cursor::<cursor::SSPolarsCursor>(module)?;
+    register_cursor::<cursor::Cursor>(module)?;
+    register_cursor::<cursor::DictCursor>(module)?;
+    register_cursor::<cursor::SSCursor>(module)?;
+    register_cursor::<cursor::SSDictCursor>(module)?;
     module.add_class::<transaction::Transaction>()?;
     module.add_class::<retry::RetryRule>()?;
     module.add_class::<retry::Retry>()?;

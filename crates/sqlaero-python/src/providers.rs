@@ -1,13 +1,6 @@
 //! Interpreter-local optional package probes and execution-owned output APIs.
 
 #![deny(unsafe_code)]
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "Wave 2 and 3 wire the output snapshots and selector into execution."
-    )
-)]
 
 use crate::errors;
 use crate::py_util::{generic_flag, public_imports};

@@ -190,6 +190,147 @@ pub(crate) struct CursorCore {
     prepared: bool,
     statement: Mutex<Option<crate::statement::Cached>>,
 }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum CursorFormat {
+    Tuple,
+    Dict,
+    Arrow,
+    Pandas,
+    Polars,
+}
+pub(crate) struct ExecutionOutput {
+    pub(crate) types: Py<OutputTypes>,
+    pub(crate) class: Option<Py<pyo3::types::PyType>>,
+}
+impl CursorFormat {
+    pub(crate) fn provider(self) -> Option<crate::providers::ColumnarProvider> {
+        use crate::providers::ColumnarProvider;
+        match self {
+            Self::Tuple | Self::Dict => None,
+            Self::Arrow => Some(ColumnarProvider::Arrow),
+            Self::Pandas => Some(ColumnarProvider::Pandas),
+            Self::Polars => Some(ColumnarProvider::Polars),
+        }
+    }
+    pub(crate) fn arraysize(self) -> usize {
+        if self.provider().is_some() { 10_000 } else { 1 }
+    }
+    pub(crate) fn preflight(
+        self,
+        py: Python<'_>,
+        options: Options,
+        base: &Py<OutputTypes>,
+    ) -> PyResult<Option<ExecutionOutput>> {
+        use crate::{providers, types::ColumnarApi};
+        if self.provider().is_some() && options.decode_json {
+            return Err(errors::client(
+                py,
+                ClientErrorCode::OutputUnsupported,
+                "Columnar cursors cannot decode JSON into Python objects. Use decode_json=False or a row cursor.",
+            ));
+        }
+        let (vector, columnar) = match self {
+            Self::Tuple | Self::Dict if !options.decode_vector => return Ok(None),
+            Self::Tuple | Self::Dict => (
+                Some(capability(py, providers::load_numpy_vector(py))?),
+                None,
+            ),
+            Self::Arrow => (
+                None,
+                Some(ColumnarApi::Arrow(capability(
+                    py,
+                    providers::load_pyarrow_output(py),
+                )?)),
+            ),
+            Self::Pandas => (
+                None,
+                Some(ColumnarApi::Pandas(capability(
+                    py,
+                    providers::load_pandas_output(py),
+                )?)),
+            ),
+            Self::Polars => (
+                None,
+                Some(ColumnarApi::Polars(capability(
+                    py,
+                    providers::load_polars_output(py),
+                )?)),
+            ),
+        };
+        // Freeze the result class alongside the consumer. A later replacement
+        // in sys.modules must not change validation of an existing result.
+        let class = match &columnar {
+            None => None,
+            Some(ColumnarApi::Polars(api)) => Some(api.data_frame.clone_ref(py)),
+            Some(api) => {
+                let (package, export) = match api {
+                    ColumnarApi::Arrow(_) => (b"pyarrow".as_slice(), b"Table".as_slice()),
+                    _ => (b"pandas".as_slice(), b"DataFrame".as_slice()),
+                };
+                let missing = || {
+                    errors::client(
+                        py,
+                        ClientErrorCode::OutputUnsupported,
+                        "The selected output provider lacks its public result class",
+                    )
+                };
+                let module = providers::loaded_module(
+                    &providers::module_dict(py),
+                    &PyString::from_bytes(py, package)?,
+                )?
+                .ok_or_else(missing)?;
+                Some(
+                    module
+                        .dict()
+                        .get_item(PyString::from_bytes(py, export)?)?
+                        .ok_or_else(missing)?
+                        .cast_into::<pyo3::types::PyType>()
+                        .map_err(|_| missing())?
+                        .unbind(),
+                )
+            }
+        };
+        Ok(Some(ExecutionOutput {
+            types: Py::new(py, base.get().with_outputs(py, vector, columnar))?,
+            class,
+        }))
+    }
+}
+fn capability<T>(py: Python<'_>, result: PyResult<T>) -> PyResult<T> {
+    let Err(error) = result else { return result };
+    if error
+        .value(py)
+        .is_exact_instance_of::<pyo3::exceptions::PyNotImplementedError>()
+    {
+        let args = errors::attribute(error.value(py), c"args")?;
+        if let Ok(args) = args.cast_exact::<pyo3::types::PyTuple>()
+            && args.len() == 2
+            && let Ok(package) = args.get_item(0)?.cast_into_exact::<PyString>()
+            && let Ok(api) = args.get_item(1)?.cast_into_exact::<PyString>()
+            && matches!(
+                (package.to_str()?, api.to_str()?),
+                ("numpy", "dtype" | "frombuffer")
+                    | (
+                        "pyarrow",
+                        "RecordBatchReader" | "RecordBatchReader.from_stream"
+                    )
+                    | ("pandas", "ArrowDtype")
+                    | ("polars", "DataFrame")
+            )
+        {
+            return Err(errors::client_format(
+                py,
+                ClientErrorCode::OutputUnsupported,
+                format_args!(
+                    "Output requires callable {}.{}",
+                    package.to_str()?,
+                    api.to_str()?
+                ),
+            ));
+        }
+    }
+    Err(error)
+}
 /// Buffered tuple rows over the common native result implementation.
 #[pyclass(frozen, module = "sqlaero")]
 pub(crate) struct Cursor {
@@ -210,6 +351,54 @@ pub(crate) struct SSCursor {
 /// Dictionary rows received incrementally through the same native response.
 #[pyclass(frozen, module = "sqlaero")]
 pub(crate) struct SSDictCursor {
+    core: CursorCore,
+}
+/// Buffered pyarrow.Table results. Default arraysize = 10_000.
+/// fetchone() returns one row in this format or None at EOF.
+/// fetchmany() and fetchall() preserve the full schema for zero rows.
+/// Iteration yields batches of up to arraysize rows.
+#[pyclass(frozen, module = "sqlaero")]
+pub(crate) struct ArrowCursor {
+    core: CursorCore,
+}
+/// Streaming pyarrow.Table results. Default arraysize = 10_000.
+/// fetchone() returns one row in this format or None at EOF.
+/// fetchmany() and fetchall() preserve the full schema for zero rows.
+/// Iteration yields batches of up to arraysize rows.
+#[pyclass(frozen, module = "sqlaero")]
+pub(crate) struct SSArrowCursor {
+    core: CursorCore,
+}
+/// Buffered pandas.DataFrame results. Default arraysize = 10_000.
+/// fetchone() returns one row in this format or None at EOF.
+/// fetchmany() and fetchall() preserve the full schema for zero rows.
+/// Iteration yields batches of up to arraysize rows.
+#[pyclass(frozen, module = "sqlaero")]
+pub(crate) struct PandasCursor {
+    core: CursorCore,
+}
+/// Streaming pandas.DataFrame results. Default arraysize = 10_000.
+/// fetchone() returns one row in this format or None at EOF.
+/// fetchmany() and fetchall() preserve the full schema for zero rows.
+/// Iteration yields batches of up to arraysize rows.
+#[pyclass(frozen, module = "sqlaero")]
+pub(crate) struct SSPandasCursor {
+    core: CursorCore,
+}
+/// Buffered polars.DataFrame results. Default arraysize = 10_000.
+/// fetchone() returns one row in this format or None at EOF.
+/// fetchmany() and fetchall() preserve the full schema for zero rows.
+/// Iteration yields batches of up to arraysize rows.
+#[pyclass(frozen, module = "sqlaero")]
+pub(crate) struct PolarsCursor {
+    core: CursorCore,
+}
+/// Streaming polars.DataFrame results. Default arraysize = 10_000.
+/// fetchone() returns one row in this format or None at EOF.
+/// fetchmany() and fetchall() preserve the full schema for zero rows.
+/// Iteration yields batches of up to arraysize rows.
+#[pyclass(frozen, module = "sqlaero")]
+pub(crate) struct SSPolarsCursor {
     core: CursorCore,
 }
 impl std::ops::Deref for SSCursor {
@@ -245,6 +434,12 @@ enum CloseBudget<'a> {
 /// Typed owners let transaction cleanup use Rust dispatch rather than Python
 /// method lookup, arbitrary subclasses or a second result implementation.
 pub(crate) enum CursorHandle {
+    ArrowCursor(Py<ArrowCursor>),
+    SSArrowCursor(Py<SSArrowCursor>),
+    PandasCursor(Py<PandasCursor>),
+    SSPandasCursor(Py<SSPandasCursor>),
+    PolarsCursor(Py<PolarsCursor>),
+    SSPolarsCursor(Py<SSPolarsCursor>),
     Tuple(Py<Cursor>),
     Dictionary(Py<DictCursor>),
     StreamingTuple(Py<SSCursor>),
@@ -253,14 +448,26 @@ pub(crate) enum CursorHandle {
 impl CursorHandle {
     pub(crate) fn clone_ref(&self, py: Python<'_>) -> Self {
         match self {
+            Self::ArrowCursor(value) => Self::ArrowCursor(value.clone_ref(py)),
+            Self::SSArrowCursor(value) => Self::SSArrowCursor(value.clone_ref(py)),
+            Self::PandasCursor(value) => Self::PandasCursor(value.clone_ref(py)),
+            Self::SSPandasCursor(value) => Self::SSPandasCursor(value.clone_ref(py)),
+            Self::PolarsCursor(value) => Self::PolarsCursor(value.clone_ref(py)),
+            Self::SSPolarsCursor(value) => Self::SSPolarsCursor(value.clone_ref(py)),
             Self::Tuple(value) => Self::Tuple(value.clone_ref(py)),
             Self::Dictionary(value) => Self::Dictionary(value.clone_ref(py)),
             Self::StreamingTuple(value) => Self::StreamingTuple(value.clone_ref(py)),
             Self::StreamingDictionary(value) => Self::StreamingDictionary(value.clone_ref(py)),
         }
     }
-    fn with_core<T>(&self, action: impl FnOnce(&CursorCore, &Py<PyAny>) -> T) -> T {
+    pub(crate) fn with_core<T>(&self, action: impl FnOnce(&CursorCore, &Py<PyAny>) -> T) -> T {
         match self {
+            Self::ArrowCursor(value) => action(&value.get().core, value.as_any()),
+            Self::SSArrowCursor(value) => action(&value.get().core, value.as_any()),
+            Self::PandasCursor(value) => action(&value.get().core, value.as_any()),
+            Self::SSPandasCursor(value) => action(&value.get().core, value.as_any()),
+            Self::PolarsCursor(value) => action(&value.get().core, value.as_any()),
+            Self::SSPolarsCursor(value) => action(&value.get().core, value.as_any()),
             Self::Tuple(value) => action(&value.get().core, value.as_any()),
             Self::Dictionary(value) => action(&value.get().core, value.as_any()),
             Self::StreamingTuple(value) => action(&value.get().core, value.as_any()),
@@ -548,7 +755,12 @@ impl CursorCore {
                     "next result has rows without a column header",
                 ));
             }
-            self.stream_event(py, stream, event)?;
+            if let Err(error) = self.stream_event(py, stream, event) {
+                if stream.owns_wire() {
+                    stream.abort(&connection);
+                }
+                return Err(error);
+            }
             Ok(Some(true))
         })();
         if let Err(error) = &result {
@@ -894,6 +1106,9 @@ impl CursorCore {
             self.check_stream_failure(py)?;
         }
         let connection = self.connection.borrow(py);
+        let columnar = self.reader.format.provider().is_some();
+        let mut prefix = None;
+        let mut received = false;
         loop {
             let rows = stream.rows.as_ref().ok_or_else(|| {
                 errors::client(
@@ -909,13 +1124,61 @@ impl CursorCore {
                     "Cannot fetch an unfinished streaming result because its Connection is closed; cached partial rows are not a complete local result",
                 ));
             }
-            if rows.is_complete() || count.is_some_and(|count| rows.available() >= count) {
+            let enough = count.is_some_and(|count| rows.available() >= count);
+            if rows.is_complete() {
+                break;
+            }
+            // The first row gets its own batch so a one-row retry releases
+            // its raw storage. Protect its delivery across further receives.
+            let fresh_first = received && rows.position() == 0 && rows.available() == 1;
+            if columnar && rows.available() != 0 && prefix.is_none() && (!enough || fresh_first) {
+                match self.reader.reserve_prefix(py, rows, &stream.budget) {
+                    Ok(Ok(guard)) => prefix = Some(guard),
+                    Ok(Err(failure)) => {
+                        let error = output::memory(py, &failure);
+                        // Only the first fresh row proves a per-result hard
+                        // failure. A traceback or another cursor can hold
+                        // releasable credit on later attempts.
+                        if fresh_first
+                            && matches!(failure, sqlaero_core::memory::MemoryError::Result { .. })
+                        {
+                            stream.abort(&connection);
+                            errors::note(
+                                py,
+                                &error,
+                                "The first row and minimum columnar output cannot fit the result memory limit. The unfinished Connection was retired.",
+                            );
+                        } else {
+                            errors::note(
+                                py,
+                                &error,
+                                "The streaming prefix was retained. Release other result owners or retry with a smaller fetch.",
+                            );
+                        }
+                        return Err(error);
+                    }
+                    Err(error) => {
+                        if stream.owns_wire() && stream.budget.check().is_err() {
+                            stream.abort(&connection);
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+            if enough {
                 break;
             }
             let remaining =
                 count.map_or(usize::MAX, |count| count.saturating_sub(rows.available()));
-            self.receive_stream_event(py, &connection, stream, remaining)?;
+            let limit = if columnar && rows.available() == 0 {
+                1
+            } else {
+                remaining
+            };
+            self.receive_stream_event(py, &connection, stream, limit)?;
+            received = true;
         }
+        drop(prefix);
         let rows = stream.rows.as_mut().ok_or_else(|| {
             errors::client(
                 py,
@@ -970,16 +1233,16 @@ impl CursorCore {
         connection: Py<Connection>,
         types: Py<OutputTypes>,
         options: Options,
-        dictionary: bool,
+        format: CursorFormat,
         streaming: bool,
         prepared: bool,
     ) -> Self {
         Self {
             connection,
-            reader: Reader::with_format(types, dictionary),
+            reader: Reader::with_format(types, format),
             settings: Mutex::new(Settings {
                 options,
-                arraysize: SignedInteger::Small(1),
+                arraysize: SignedInteger::Small(format.arraysize() as i128),
             }),
             counts: Mutex::new(None),
             results: Mutex::new(Results::default()),
@@ -993,16 +1256,39 @@ impl CursorCore {
         connection: Py<Connection>,
         types: Py<OutputTypes>,
         options: Options,
-        dictionary: bool,
+        format: CursorFormat,
         streaming: bool,
         prepared: bool,
     ) -> PyResult<CursorHandle> {
-        let core = Self::with_format(connection, types, options, dictionary, streaming, prepared);
-        match (streaming, dictionary) {
-            (false, false) => Py::new(py, Cursor { core }).map(CursorHandle::Tuple),
-            (false, true) => Py::new(py, DictCursor { core }).map(CursorHandle::Dictionary),
-            (true, false) => Py::new(py, SSCursor { core }).map(CursorHandle::StreamingTuple),
-            (true, true) => {
+        let core = Self::with_format(connection, types, options, format, streaming, prepared);
+        match (streaming, format) {
+            (false, CursorFormat::Arrow) => {
+                Py::new(py, ArrowCursor { core }).map(CursorHandle::ArrowCursor)
+            }
+            (true, CursorFormat::Arrow) => {
+                Py::new(py, SSArrowCursor { core }).map(CursorHandle::SSArrowCursor)
+            }
+            (false, CursorFormat::Pandas) => {
+                Py::new(py, PandasCursor { core }).map(CursorHandle::PandasCursor)
+            }
+            (true, CursorFormat::Pandas) => {
+                Py::new(py, SSPandasCursor { core }).map(CursorHandle::SSPandasCursor)
+            }
+            (false, CursorFormat::Polars) => {
+                Py::new(py, PolarsCursor { core }).map(CursorHandle::PolarsCursor)
+            }
+            (true, CursorFormat::Polars) => {
+                Py::new(py, SSPolarsCursor { core }).map(CursorHandle::SSPolarsCursor)
+            }
+
+            (false, CursorFormat::Tuple) => Py::new(py, Cursor { core }).map(CursorHandle::Tuple),
+            (false, CursorFormat::Dict) => {
+                Py::new(py, DictCursor { core }).map(CursorHandle::Dictionary)
+            }
+            (true, CursorFormat::Tuple) => {
+                Py::new(py, SSCursor { core }).map(CursorHandle::StreamingTuple)
+            }
+            (true, CursorFormat::Dict) => {
                 Py::new(py, SSDictCursor { core }).map(CursorHandle::StreamingDictionary)
             }
         }
@@ -1351,10 +1637,16 @@ impl CursorCore {
         }
     }
 
-    fn handoff(&self, py: Python<'_>, begun: &mut bool) -> PyResult<()> {
+    fn handoff(
+        &self,
+        py: Python<'_>,
+        begun: &mut bool,
+        snapshot: &mut Option<ExecutionOutput>,
+    ) -> PyResult<()> {
         self.reader.open(py)?;
         if !*begun {
             self.reader.clear_result(py)?;
+            self.reader.set_snapshot(py, snapshot.take())?;
             *self.counters(py)? = None;
             let old = std::mem::take(&mut *self.results(py)?);
             drop(old);
@@ -1441,7 +1733,6 @@ impl CursorCore {
         // native opening, the upload and its actual final server response.
         let local_path = crate::local::path(py, local_file, &budget)?;
         self.reader.open(py)?;
-        connection.open(py)?;
         if local_path.is_some() && (many || self.prepared) {
             return Err(errors::client(
                 py,
@@ -1449,8 +1740,14 @@ impl CursorCore {
                 "local_file requires one ordinary text LOAD DATA LOCAL INFILE; many/executemany and prepared uploads are not supported",
             ));
         }
-        let mut lease = connection.acquire(py, &mut budget)?;
+        connection.open(py)?;
         let options = self.settings(py)?.options;
+        let mut snapshot = self
+            .reader
+            .format
+            .preflight(py, options, connection.output_types())?;
+        self.reader.open(py)?;
+        let mut lease = connection.acquire(py, &mut budget)?;
         let types = connection.types.borrow(py);
         let mut statement = if self.prepared {
             Some(self.hold_statement(py)?)
@@ -1547,7 +1844,7 @@ impl CursorCore {
                 } else {
                     job
                 };
-                self.handoff(py, &mut begun)?;
+                self.handoff(py, &mut begun, &mut snapshot)?;
                 if self.streaming && request.final_request {
                     let prefix = ConfirmedPrefix {
                         commands: collected.prefix.commands,
@@ -1631,10 +1928,16 @@ impl CursorCore {
         let proc_name = proc_name.cast::<PyString>().map_err(|_| {
             errors::builtin_message::<pyo3::exceptions::PyTypeError>(py, "proc_name must be str")
         })?;
+        connection.open(py)?;
+        let options = self.settings(py)?.options;
+        let mut snapshot = self
+            .reader
+            .format
+            .preflight(py, options, connection.output_types())?;
+        self.reader.open(py)?;
         let mut lease = connection.acquire(py, &mut budget)?;
         connection.ensure_context(py, &mut lease, &mut budget)?;
         let (context, ansi, names_codec) = connection.context(py)?;
-        let options = self.settings(py)?.options;
         let prefix = if self.prepared || parameter_modes.is_none_or(|value| value.is_none()) {
             ""
         } else {
@@ -1714,7 +2017,7 @@ impl CursorCore {
         )?;
         crate::control::check(py, &budget)?;
         let mut begun = false;
-        self.handoff(py, &mut begun)?;
+        self.handoff(py, &mut begun, &mut snapshot)?;
         let mut collected = Collected::default();
         let mut live = None;
         let result = if self.streaming {
@@ -2087,9 +2390,23 @@ impl CursorCore {
             return Ok(cached);
         }
         let _operation = self.reader.operation(py)?;
-        let connection = self.connection.borrow(py);
+        // Private CALL output only needs the row decoder. Do not pin the
+        // public columnar consumer in the separately cached mapping.
+        let snapshot = self.reader.snapshot(py)?;
+        let types = if let Some(api) = snapshot.get().numpy_vector() {
+            Py::new(
+                py,
+                self.connection
+                    .borrow(py)
+                    .output_types()
+                    .get()
+                    .with_numpy_vector(py, api.clone_ref(py)),
+            )?
+        } else {
+            self.connection.borrow(py).output_types().clone_ref(py)
+        };
         output
-            .get(py, connection.output_types())
+            .get(py, &types)
             .map_err(|error| errors::at(py, error, "cursor.call_output_params"))
     }
 
@@ -2217,6 +2534,7 @@ impl CursorCore {
         visit: pyo3::class::PyVisit<'_>,
     ) -> Result<(), pyo3::class::PyTraverseError> {
         visit.call(&self.connection)?;
+        self.reader.traverse(&visit)?;
         let state = self
             .results
             .lock()
@@ -2231,6 +2549,7 @@ impl CursorCore {
     }
 
     fn clear(&self) {
+        self.reader.clear_snapshot();
         let old = {
             let mut state = self
                 .results
@@ -2246,7 +2565,16 @@ impl CursorCore {
     }
 
     fn next_row<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let row = self.fetchone(py)?;
+        let row = if self.reader.format.provider().is_some() {
+            let count = Some(self.reader.fetch_size(py, None)?);
+            if self.streaming {
+                self.stream_fetch(py, count, true)?
+            } else {
+                self.reader.read(py, count, true)?
+            }
+        } else {
+            self.fetchone(py)?
+        };
         if row.is_none() {
             Err(PyStopIteration::new_err(()))
         } else {
@@ -2268,6 +2596,12 @@ impl CursorCore {
 
 macro_rules! cursor_api {
     ($(($name:ident,$set:ident,$doc:literal)),* $(,)?) => {
+        cursor_api!(@impl ArrowCursor; $(($name,$set,$doc)),*);
+        cursor_api!(@impl SSArrowCursor; $(($name,$set,$doc)),*);
+        cursor_api!(@impl PandasCursor; $(($name,$set,$doc)),*);
+        cursor_api!(@impl SSPandasCursor; $(($name,$set,$doc)),*);
+        cursor_api!(@impl PolarsCursor; $(($name,$set,$doc)),*);
+        cursor_api!(@impl SSPolarsCursor; $(($name,$set,$doc)),*);
         cursor_api!(@impl Cursor; $(($name,$set,$doc)),*);
         cursor_api!(@impl DictCursor; $(($name,$set,$doc)),*);
         cursor_api!(@impl SSCursor; $(($name,$set,$doc)),*);
@@ -2468,7 +2802,9 @@ macro_rules! cursor_api {
             /// as long as this Cursor stays open, and needs no network access.
             /// SS may continue its original response; no SQL is reissued.
             fn fetchone<'py>(&self,py:Python<'py>)->PyResult<Bound<'py,PyAny>> { self.core.fetchone(py) }
-            /// Return at most size rows in this Cursor format atomically; None uses arraysize.
+            /// Return at most size rows atomically. size=None uses arraysize (row default 1, columnar default 10_000).
+            /// size=0 reads no packets and does not advance. At zero or EOF, row cursors return ()
+            /// and columnar cursors return zero rows with the full schema.
             /// Zero preserves the position but still requires a current result.
             /// Failed conversion leaves the complete original position unchanged.
             /// An SS resource error states whether its native response was
@@ -2490,7 +2826,8 @@ macro_rules! cursor_api {
             /// Fixed native prepared-execution policy selected at creation.
             /// This is readable after close and does not imply an active handle.
             #[getter] fn prepared(&self)->bool { self.core.prepared() }
-            /// Positive default row count for fetchmany(None); initial value 1.
+            /// Positive fetchmany(None) size. Row cursors default to 1 (PEP 249), columnar cursors to 10_000.
+            /// Reduce arraysize for wide rows to fit result_memory_limit and total_result_memory_limit.
             /// Local assignment sends no SQL, never changes existing decode
             /// policy, and fails after this Cursor is closed. Readable after close.
             #[getter] fn arraysize(&self,py:Python<'_>)->PyResult<Py<PyInt>>{ self.core.arraysize(py) }
@@ -2514,15 +2851,19 @@ macro_rules! cursor_api {
             #[getter] fn description<'py>(&self,py:Python<'py>)->PyResult<Bound<'py,PyAny>>{ self.core.description(py) }
             fn __traverse__(&self,visit:pyo3::class::PyVisit<'_>)->Result<(),pyo3::class::PyTraverseError>{ self.core.traverse(visit) }
             fn __clear__(&self){ self.core.clear() }
-            fn __iter__(slf:PyRef<'_,Self>)->PyRef<'_,Self>{slf}
-            fn __next__<'py>(&self,py:Python<'py>)->PyResult<Bound<'py,PyAny>> { self.core.next_row(py) }
-            fn __enter__<'py>(slf:PyRef<'py,Self>,py:Python<'py>)->PyResult<PyRef<'py,Self>>{slf.reader.open(py)?;Ok(slf)}
+            /// Iterate one row at a time or in columnar batches of up to arraysize rows until StopIteration.
+            fn _cursor_iter(slf:PyRef<'_,Self>)->PyRef<'_,Self>{slf}
+            /// Iterate one row at a time or in columnar batches of up to arraysize rows until StopIteration.
+            fn _cursor_next<'py>(&self,py:Python<'py>)->PyResult<Bound<'py,PyAny>> { self.core.next_row(py) }
+            fn __enter__<'py>(slf:PyRef<'py,Self>,py:Python<'py>)->PyResult<PyRef<'py,Self>>{slf.core.reader.open(py)?;Ok(slf)}
             fn __exit__(&self,py:Python<'_>,_typ:&Bound<'_,PyAny>,value:&Bound<'_,PyAny>,_traceback:&Bound<'_,PyAny>)->PyResult<bool>{ self.core.exit(py, value) }
         }
     }
 }
 cursor_api! {
     (decode_json,set_decode_json,"Default False. False returns the original JSON text as str. True parses the complete JSON into Python values; malformed, incomplete or out-of-range content raises DataError without text fallback. This applies to JSON fields, not JSON-looking TEXT. SQL NULL remains None.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
+    (decode_geometry,set_decode_geometry,"Default False returns GEOMETRY as bytes in rows and binary in columns. True returns a read-only Geometry in rows and Arrow struct<srid: uint32, wkb: binary> in columns.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
+    (decode_vector,set_decode_vector,"Default False returns VECTOR as bytes in rows and binary in columns. True returns a read-only 1D numpy.ndarray[float32] in rows and checks NumPy before sending SQL. Columnar output uses Arrow list<float32> without requiring NumPy.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
     (decode_set,set_decode_set,"Default False. False returns SET text as str. True returns an ordered tuple[str, ...]; the empty SET is (), and an empty member is preserved. SQL NULL remains None.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
     (decode_bit,set_decode_bit,"Default False. False returns the exact BIT bytes, including leading zero bytes. True returns an unsigned big-endian int, never a bool. Invalid BIT contents raise DataError. SQL NULL remains None.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
     (use_decimal,set_use_decimal,"Default True. True returns exact decimal.Decimal values for DECIMAL. False uses the native correctly rounded binary64 parser and returns float, potentially losing decimal precision; invalid or non-finite results raise DataError. SQL NULL remains None.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
@@ -2554,7 +2895,7 @@ mod tests {
                     owner.clone_ref(py),
                     connection.output_types().clone_ref(py),
                     Options::default(),
-                    false,
+                    CursorFormat::Tuple,
                     true,
                     false,
                 );
@@ -2646,7 +2987,7 @@ mod tests {
                 owner.clone_ref(py),
                 connection.output_types().clone_ref(py),
                 Options::default(),
-                false,
+                CursorFormat::Tuple,
                 true,
                 false,
             );
@@ -2715,7 +3056,7 @@ mod tests {
                 owner.clone_ref(py),
                 connection.output_types().clone_ref(py),
                 Options::default(),
-                false,
+                CursorFormat::Tuple,
                 true,
                 false,
             );

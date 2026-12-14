@@ -1,6 +1,13 @@
 //! Buffered fetch ownership and one atomic position commit per output call.
 
-use crate::{control, errors, metadata, output, types::OutputTypes};
+use crate::{
+    control,
+    cursor::CursorFormat,
+    errors, metadata, output,
+    output::columnar::{self, ColumnarPlan, ColumnarTarget, RowSlice},
+    types::ColumnarApi,
+    types::OutputTypes,
+};
 use pyo3::exceptions::{
     PyOverflowError, PyStopIteration, PyTypeError, PyUnicodeDecodeError, PyValueError,
 };
@@ -74,14 +81,44 @@ pub(crate) fn build_column_plans(
     Ok(plans)
 }
 
+struct ColumnarResult {
+    plan: ColumnarPlan,
+    scope: Arc<sqlaero_core::memory::Scope>,
+}
+impl ColumnarResult {
+    fn build(
+        &self,
+        py: Python<'_>,
+        types: &OutputTypes,
+        slices: &[RowSlice<'_>],
+        control: Option<&dyn control::Checkpoint>,
+    ) -> PyResult<columnar::ColumnarOutput> {
+        let target = match types.columnar() {
+            Some(ColumnarApi::Arrow(api)) => ColumnarTarget::Arrow(api),
+            Some(ColumnarApi::Polars(api)) => ColumnarTarget::Polars(api),
+            Some(ColumnarApi::Pandas(api)) => ColumnarTarget::Pandas(api),
+            None => {
+                return Err(errors::client(
+                    py,
+                    ClientErrorCode::InternalState,
+                    "Missing columnar execution snapshot",
+                ));
+            }
+        };
+        columnar::build_and_export(py, &self.plan, slices, target, &self.scope, control)
+    }
+}
+
 struct ReadData {
     rows: Buffered,
     plans: Buffer<Plan>,
+    vector: bool,
     _owner: Reservation,
 }
 /// Fully prepared but unpublished result. All fallible native/Python output
 /// preparation finishes before Cursor exposes this execution's new snapshot.
 pub(crate) struct PreparedResult {
+    columnar: Option<Arc<ColumnarResult>>,
     metadata: Arc<metadata::Snapshot>,
     data: Option<Arc<ReadData>>,
     total: usize,
@@ -93,6 +130,7 @@ pub(crate) struct StreamRows {
     columns: Arc<sqlaero_core::result::text::Columns>,
     encoding: sqlaero_core::result::value::RowEncoding,
     plans: Buffer<Plan>,
+    vector: bool,
     batches: Buffer<Option<RowBatch>>,
     head: usize,
     front: usize,
@@ -102,15 +140,24 @@ pub(crate) struct StreamRows {
     _owner: Reservation,
 }
 impl StreamRows {
+    #[cfg(test)]
     fn new(py: Python<'_>, header: Header, options: Options) -> PyResult<Self> {
+        Self::prepare(py, header, options, false)
+    }
+    fn prepare(py: Python<'_>, header: Header, options: Options, columnar: bool) -> PyResult<Self> {
         let scope = header.columns.scope();
         let owner = scope
             .charge(size_of::<Self>())
             .map_err(|error| output::memory(py, error))?;
-        let plans = build_column_plans(py, &header.columns, options)?;
+        let plans = if columnar {
+            Buffer::new()
+        } else {
+            build_column_plans(py, &header.columns, options)?
+        };
         Ok(Self {
             batches: Buffer::tracked(scope),
             plans,
+            vector: options.decode_vector,
             columns: header.columns,
             encoding: header.encoding,
             head: 0,
@@ -146,6 +193,30 @@ impl StreamRows {
             self.available = available;
         }
         Ok(())
+    }
+    fn slices(&self, py: Python<'_>, count: usize) -> PyResult<Buffer<RowSlice<'_>>> {
+        let mut slices = Buffer::tracked(self.columns.scope());
+        slices
+            .reserve_exact(count.min(self.batches.len() - self.head))
+            .map_err(|e| output::memory(py, e))?;
+        let mut remaining = count;
+        let mut front = self.front;
+        for batch in self.batches.iter().skip(self.head).flatten() {
+            if remaining == 0 {
+                break;
+            }
+            let take = remaining.min(batch.row_count - front);
+            slices
+                .push(RowSlice {
+                    batch,
+                    range: front..front + take,
+                    first_row: self.position + (count - remaining),
+                })
+                .map_err(|e| output::memory(py, e))?;
+            remaining -= take;
+            front = 0;
+        }
+        Ok(slices)
     }
     pub(crate) fn available(&self) -> usize {
         self.available
@@ -222,6 +293,8 @@ struct RowSource<'a> {
     budget: Option<&'a IoBudget>,
 }
 struct State {
+    columnar: Option<Arc<ColumnarResult>>,
+    snapshot: Option<crate::cursor::ExecutionOutput>,
     data: Option<Arc<ReadData>>,
     metadata: Option<Arc<metadata::Snapshot>>,
     columns: Option<Py<metadata::Columns>>,
@@ -260,7 +333,192 @@ pub(crate) struct Reader {
     state: Mutex<State>,
     lifecycle: Lifecycle,
     types: Py<OutputTypes>,
-    dictionary: bool,
+    pub(crate) format: CursorFormat,
+}
+#[cfg(test)]
+impl From<bool> for CursorFormat {
+    fn from(dictionary: bool) -> Self {
+        if dictionary { Self::Dict } else { Self::Tuple }
+    }
+}
+impl Reader {
+    pub(crate) fn traverse(
+        &self,
+        visit: &pyo3::class::PyVisit<'_>,
+    ) -> Result<(), pyo3::class::PyTraverseError> {
+        visit.call(&self.types)?;
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(snapshot) = &state.snapshot {
+            visit.call(&snapshot.types)?;
+            if let Some(class) = &snapshot.class {
+                visit.call(class)?;
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn clear_snapshot(&self) {
+        let old = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .snapshot
+            .take();
+        drop(old);
+    }
+    pub(crate) fn set_snapshot(
+        &self,
+        py: Python<'_>,
+        snapshot: Option<crate::cursor::ExecutionOutput>,
+    ) -> PyResult<()> {
+        let old = std::mem::replace(&mut self.lock(py)?.snapshot, snapshot);
+        drop(old);
+        Ok(())
+    }
+    pub(crate) fn snapshot(&self, py: Python<'_>) -> PyResult<Py<OutputTypes>> {
+        Ok(self
+            .lock(py)?
+            .snapshot
+            .as_ref()
+            .map_or(&self.types, |snapshot| &snapshot.types)
+            .clone_ref(py))
+    }
+    fn validate_output(
+        &self,
+        py: Python<'_>,
+        output: &columnar::ColumnarOutput,
+        count: usize,
+    ) -> PyResult<()> {
+        let valid = self
+            .lock(py)?
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.class.as_ref())
+            .is_some_and(|class| output.has_class(py, class));
+        if !valid || output.row_count != count {
+            return Err(errors::internal_state(
+                py,
+                "Unexpected columnar result type or row count",
+            ));
+        }
+        Ok(())
+    }
+    fn freeze(
+        &self,
+        py: Python<'_>,
+        metadata: &metadata::Snapshot,
+        columns: &Columns,
+        options: Options,
+    ) -> PyResult<Option<Arc<ColumnarResult>>> {
+        let Some(target) = self.format.provider() else {
+            return Ok(None);
+        };
+        Ok(Some(Arc::new(ColumnarResult {
+            plan: ColumnarPlan::freeze(py, metadata, columns, options, target)?,
+            scope: Arc::clone(columns.scope()),
+        })))
+    }
+    /// Reserve the smallest deliverable prefix across further receives.
+    /// Count real child slots and transcoded bytes without allocating arrays.
+    /// Keep native quota errors separate from Python signals and deadlines.
+    pub(crate) fn reserve_prefix(
+        &self,
+        py: Python<'_>,
+        rows: &StreamRows,
+        budget: &IoBudget,
+    ) -> PyResult<Result<Reservation, MemoryError>> {
+        use arrow_schema::DataType as D;
+        let layout = self.layout(py)?;
+        let batch = rows
+            .batches
+            .get(rows.head)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| errors::internal_state(py, "Missing streaming prefix batch"))?;
+        let cells = batch
+            .row(rows.front)
+            .ok_or_else(|| errors::internal_state(py, "Missing first streaming row"))?;
+        let mut bytes = layout
+            .plan
+            .bridge_descriptor_bytes()
+            .unwrap_or(usize::MAX)
+            .saturating_add(size_of::<RowSlice<'_>>());
+        for (i, ((field, cell), column)) in layout
+            .plan
+            .schema
+            .fields()
+            .iter()
+            .zip(cells)
+            .zip(batch.columns.iter())
+            .enumerate()
+        {
+            if i.is_multiple_of(64) {
+                control::checkpoint(py, Some(budget))?;
+            }
+            let dtype = field.data_type();
+            let raw = cell.get(&batch.bytes).map_err(|e| errors::wire(py, e))?;
+            let mut children = 0usize;
+            let payload = raw.unwrap_or_default();
+            let width = match dtype {
+                D::Binary => 8usize.saturating_add(payload.len()),
+                D::Struct(_) => 12usize.saturating_add(payload.len().saturating_sub(4)),
+                D::List(child) if child.data_type() == &D::Float32 => {
+                    children = payload.len() / 4;
+                    8usize.saturating_add(payload.len())
+                }
+                D::Utf8 | D::List(_) => {
+                    let set = matches!(dtype, D::List(_));
+                    let codec = column_plan(column, Options::default()).text;
+                    let mut width = if set { 12usize } else { 8usize };
+                    let mut pos = 0;
+                    let mut checked = 0;
+                    if set && !payload.is_empty() {
+                        children = 1;
+                    }
+                    while pos < payload.len() {
+                        // The builder owns all content errors and row diagnostics.
+                        let Ok((ch, end)) = codec.point(payload, pos) else {
+                            return Ok(layout.scope.charge(bytes));
+                        };
+                        if set && ch == ',' {
+                            children += 1;
+                        } else {
+                            width = width.saturating_add(ch.len_utf8());
+                        }
+                        pos = end;
+                        if pos - checked >= 32768 {
+                            control::checkpoint(py, Some(budget))?;
+                            checked = pos;
+                        }
+                    }
+                    width.saturating_add(children.saturating_mul(4))
+                }
+                _ => dtype.primitive_width().unwrap_or(0),
+            };
+            bytes = bytes.saturating_add(width);
+            if raw.is_none() && !matches!(dtype, D::Null) {
+                bytes = bytes.saturating_add(1);
+            }
+            if layout.plan.target == crate::providers::ColumnarProvider::Polars {
+                bytes = bytes.saturating_add(
+                    columnar::estimate_polars_bridge_bytes(dtype, 1, children)
+                        .unwrap_or(usize::MAX),
+                );
+            }
+        }
+        Ok(layout.scope.charge(bytes))
+    }
+    fn layout(&self, py: Python<'_>) -> PyResult<Arc<ColumnarResult>> {
+        let layout = self.lock(py)?.columnar.clone();
+        layout.ok_or_else(|| {
+            errors::client(
+                py,
+                ClientErrorCode::InternalState,
+                "Missing frozen columnar layout",
+            )
+        })
+    }
 }
 impl Reader {
     /// Decode one confirmed output row directly into a private integer-keyed
@@ -353,22 +611,25 @@ impl Reader {
         self.lifecycle.is_retired()
     }
     pub(crate) fn empty(types: Py<OutputTypes>) -> Self {
-        Self::with_format(types, false)
+        Self::with_format(types, CursorFormat::Tuple)
     }
-    pub(crate) fn with_format(types: Py<OutputTypes>, dictionary: bool) -> Self {
+    pub(crate) fn with_format(types: Py<OutputTypes>, format: impl Into<CursorFormat>) -> Self {
+        let format = format.into();
         Self {
             state: Mutex::new(State {
+                columnar: None,
+                snapshot: None,
                 data: None,
                 metadata: None,
                 columns: None,
                 position: 0,
                 total: 0,
-                arraysize: 1,
+                arraysize: format.arraysize(),
                 abandoned: false,
             }),
             lifecycle: Lifecycle::default(),
             types,
-            dictionary,
+            format,
         }
     }
     pub(crate) fn operation(&self, py: Python<'_>) -> PyResult<Operation<'_>> {
@@ -382,9 +643,12 @@ impl Reader {
         Ok(Operation(self))
     }
     fn release_retired_rows(&self) {
-        let released = match self.state.lock() {
-            Ok(mut state) => state.data.take(),
-            Err(error) => error.into_inner().data.take(),
+        let released = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (state.data.take(), state.columnar.take())
         };
         drop(released);
     }
@@ -445,9 +709,10 @@ impl Reader {
         options: Options,
         codec: OutputCodec,
     ) -> PyResult<()> {
-        self.publish(py, Self::prepare(py, rows, options, codec)?)
+        self.publish(py, self.prepare(py, rows, options, codec)?)
     }
     pub(crate) fn prepare(
+        &self,
         py: Python<'_>,
         rows: Buffered,
         options: Options,
@@ -459,6 +724,7 @@ impl Reader {
             codec,
             options.decode_text_strict,
         )?;
+        let columnar = self.freeze(py, &metadata, &rows.columns, options)?;
         let total = rows.row_count;
         let data = if total == 0 {
             None
@@ -467,14 +733,20 @@ impl Reader {
                 .scope()
                 .charge(size_of::<ReadData>() + 2 * size_of::<usize>() - size_of::<Buffered>())
                 .map_err(|error| output::memory(py, error))?;
-            let plans = build_column_plans(py, &rows.columns, options)?;
+            let plans = if columnar.is_some() {
+                Buffer::new()
+            } else {
+                build_column_plans(py, &rows.columns, options)?
+            };
             Some(Arc::new(ReadData {
                 rows,
                 plans,
+                vector: options.decode_vector,
                 _owner: owner,
             }))
         };
         Ok(PreparedResult {
+            columnar,
             metadata,
             data,
             total,
@@ -482,12 +754,14 @@ impl Reader {
     }
     pub(crate) fn publish(&self, py: Python<'_>, prepared: PreparedResult) -> PyResult<()> {
         let PreparedResult {
+            columnar,
             metadata,
             data,
             total,
         } = prepared;
         let old = {
             let mut state = self.lock(py)?;
+            state.columnar = columnar;
             let old_metadata = state.metadata.replace(metadata);
             let old_columns = state.columns.take();
             state.position = 0;
@@ -517,10 +791,12 @@ impl Reader {
             codec,
             options.decode_text_strict,
         )?;
-        let rows = StreamRows::new(py, header, options)?;
+        let columnar = self.freeze(py, &metadata, &header.columns, options)?;
+        let rows = StreamRows::prepare(py, header, options, columnar.is_some())?;
         self.publish(
             py,
             PreparedResult {
+                columnar,
                 metadata,
                 data: None,
                 total: 0,
@@ -538,7 +814,13 @@ impl Reader {
         keys: Option<&Bound<'py, PyTuple>>,
         budget: Option<&IoBudget>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let types = self.types.borrow(py);
+        let snapshot;
+        let types = if cache.vector {
+            snapshot = self.snapshot(py)?;
+            snapshot.borrow(py)
+        } else {
+            self.types.borrow(py)
+        };
         let start = cache.position;
         let mut progress = FetchProgress::default();
         let mut index = start;
@@ -608,6 +890,22 @@ impl Reader {
         let budget = (!rows.is_complete()).then_some(budget);
         control::checkpoint(py, budget.map(|budget| budget as &dyn control::Checkpoint))?;
         let count = count.unwrap_or(rows.available).min(rows.available);
+        if self.format.provider().is_some() && (count != 0 || !one) {
+            let layout = self.layout(py)?;
+            let slices = rows.slices(py, count)?;
+            let control = budget.map(|budget| budget as &dyn control::Checkpoint);
+            let output = layout.build(py, self.snapshot(py)?.get(), slices.as_slice(), control)?;
+            self.validate_output(py, &output, count)?;
+            drop(slices);
+            control::checkpoint(py, control)?;
+            validate()?;
+            {
+                let mut state = self.lock(py)?;
+                rows.skip(count);
+                state.update_stream_position(rows);
+            }
+            return Ok(output.into_committed(py));
+        }
         let count = if one { count.min(1) } else { count };
         let output = if count == 0 {
             if one {
@@ -616,7 +914,7 @@ impl Reader {
                 PyTuple::empty(py).into_any()
             }
         } else {
-            let keys = if self.dictionary {
+            let keys = if self.format == CursorFormat::Dict {
                 let metadata = self.lock(py)?.metadata.clone().ok_or_else(|| {
                     errors::client(
                         py,
@@ -628,7 +926,11 @@ impl Reader {
             } else {
                 None
             };
-            match (rows.encoding, self.dictionary, rows.plans.len() <= 4) {
+            match (
+                rows.encoding,
+                self.format == CursorFormat::Dict,
+                rows.plans.len() <= 4,
+            ) {
                 (sqlaero_core::result::value::RowEncoding::Text, true, _) => self
                     .stream_materialize::<true, true, false>(
                         py,
@@ -705,6 +1007,7 @@ impl Reader {
     pub(crate) fn clear_result(&self, py: Python<'_>) -> PyResult<()> {
         let old = {
             let mut state = self.lock(py)?;
+            state.columnar = None;
             let old_metadata = state.metadata.take();
             let old_columns = state.columns.take();
             state.position = 0;
@@ -1116,10 +1419,16 @@ impl Reader {
         range: std::ops::Range<usize>,
         one: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let types = self.types.borrow(py);
+        let snapshot;
+        let types = if data.vector {
+            snapshot = self.snapshot(py)?;
+            snapshot.borrow(py)
+        } else {
+            self.types.borrow(py)
+        };
         // Select a monomorphized strategy once per fetch. Wide rows keep
         // the original field and result buffers, outside the narrow fast path.
-        if self.dictionary {
+        if self.format == CursorFormat::Dict {
             let metadata = { self.lock(py)?.metadata.clone() };
             let metadata = metadata.ok_or_else(|| {
                 errors::client(
@@ -1137,7 +1446,7 @@ impl Reader {
         }
     }
 
-    fn read<'py>(
+    pub(crate) fn read<'py>(
         &self,
         py: Python<'py>,
         count: Option<usize>,
@@ -1224,6 +1533,19 @@ impl Reader {
                 "Cursor has no current row result",
             ));
         };
+        if self.format.provider().is_some() && (start != end || !one) {
+            let layout = self.layout(py)?;
+            let slice = data.as_ref().map(|data| RowSlice {
+                batch: &data.rows,
+                range: start..end,
+                first_row: start,
+            });
+            let output = layout.build(py, self.snapshot(py)?.get(), slice.as_slice(), None)?;
+            self.validate_output(py, &output, end - start)?;
+            py.check_signals()?;
+            self.lock(py)?.position = end;
+            return Ok(output.into_committed(py));
+        }
         if start == end {
             return Ok(if one {
                 py.None().into_bound(py)
@@ -1284,8 +1606,7 @@ impl Reader {
     pub(crate) fn close(&self, py: Python<'_>) -> PyResult<()> {
         let _operation = self.operation(py)?;
         let _ = self.lifecycle.retire();
-        let released = self.lock(py)?.data.take();
-        drop(released);
+        self.release_retired_rows();
         Ok(())
     }
     #[getter]
@@ -1435,4 +1756,488 @@ fn unfinished_stream_deadline_stops_after_the_first_slow_decimal() {
         );
         assert_eq!((stream.available(), stream.position()), (0, 2));
     });
+}
+
+#[cfg(test)]
+mod columnar_tests {
+    use super::*;
+    use crate::{connection::tests::connected_pair_with_limit, cursor::*};
+    use pyo3::types::PyDict;
+    use std::io::{Read, Write};
+
+    fn column(name: u8, code: u8) -> Vec<u8> {
+        let mut field = b"\x03def\x02db\x01t\x01t".to_vec();
+        field.extend_from_slice(&[
+            1, name, 1, name, 12, 63, 0, 255, 0, 0, 0, code, 0, 0, 0, 0, 0,
+        ]);
+        field
+    }
+
+    fn packets(peer: &mut std::net::TcpStream, sets: &[(u8, usize)]) {
+        let mut seq = 1;
+        let mut send = |data: &[u8]| {
+            peer.write_all(&[data.len() as u8, 0, 0, seq]).unwrap();
+            peer.write_all(data).unwrap();
+            seq += 1;
+        };
+        for (i, &(name, count)) in sets.iter().enumerate() {
+            send(&[1]);
+            let field = column(name, 3);
+            send(&field);
+            send(&[254, 0, 0, 2, 0]);
+            for v in 0..count {
+                send(&[1, b'1' + v as u8]);
+            }
+            send(&[254, 0, 0, if i + 1 == sets.len() { 2 } else { 10 }, 0]);
+        }
+    }
+
+    #[test]
+    fn transaction_copies_enter_time_options_and_overrides_streaming() -> PyResult<()> {
+        Python::initialize();
+        Python::attach(|py| {
+            let (owner, mut peer) = connected_pair_with_limit(py, 1 << 20);
+            let globals = PyDict::new(py);
+            globals.set_item("conn", owner.bind(py))?;
+            globals.set_item("cls", py.get_type::<SSPolarsCursor>())?;
+            // START TRANSACTION and COMMIT confirmations.
+            peer.write_all(b"\x07\0\0\x01\0\0\0\x03\0\0\0\x07\0\0\x01\0\0\0\x02\0\0\0")
+                .unwrap();
+            py.run(
+                cr#"
+import polars as pl
+tx=conn.transaction(pl.DataFrame,streaming=True,prepared=True)
+conn.decode_geometry=True
+with tx as c:
+    assert type(c) is cls and c.prepared and c.decode_geometry
+    conn.decode_geometry=False
+    assert c.decode_geometry
+assert c.closed
+"#,
+                Some(&globals),
+                None,
+            )
+        })
+    }
+
+    #[test]
+    fn vector_and_geometry_row_execution_freezes_decoders() -> PyResult<()> {
+        Python::initialize();
+        Python::attach(|py| {
+            for enabled in [false, true] {
+                let (owner, mut peer) = connected_pair_with_limit(py, 1 << 20);
+                let mut geometry = vec![25, 0, 0, 0, 0, 1, 1, 0, 0, 0];
+                geometry.extend_from_slice(&[0; 16]);
+                let mut seq = 1;
+                for (name, code, row, flags) in [
+                    (b'v', 242, b"\x04\0\0\x80\x3f".as_slice(), 10),
+                    (b'g', 255, geometry.as_slice(), 2),
+                ] {
+                    let field = column(name, code);
+                    for packet in [
+                        b"\x01".as_slice(),
+                        &field,
+                        b"\xfe\0\0\x02\0",
+                        row,
+                        &[254, 0, 0, flags, 0],
+                    ] {
+                        peer.write_all(&[packet.len() as u8, 0, 0, seq]).unwrap();
+                        peer.write_all(packet).unwrap();
+                        seq += 1;
+                    }
+                }
+                let globals = PyDict::new(py);
+                globals.set_item("conn", owner.bind(py))?;
+                globals.set_item("enabled", enabled)?;
+                py.run(cr#"
+import sys, numpy as np
+conn.decode_vector=conn.decode_geometry=enabled
+c=conn.cursor(dict)
+c.execute('SELECT 1')
+c.decode_vector=c.decode_geometry=not enabled
+sys.modules['numpy']=None
+try:
+    v=c.fetchone()['v']
+    assert c.nextset()
+    g=c.fetchone()['g']
+finally:
+    sys.modules['numpy']=np
+if enabled:
+    assert type(v) is np.ndarray and not v.flags.writeable and v.dtype==np.dtype('float32') and v.tolist()==[1.]
+    assert g.geometry_type=='Point' and g.coordinates==(0.,0.) and g.srid==0
+else:
+    assert v==bytes([0,0,128,63]) and type(g) is bytes and len(g)==25
+"#,Some(&globals),None)?;
+            }
+            Ok(())
+        })
+    }
+    #[test]
+    fn reader_handover_survives_python_traceback() -> PyResult<()> {
+        Python::initialize();
+        Python::attach(|py| {
+            let (owner, mut peer) = connected_pair_with_limit(py, 1 << 20);
+            let globals = PyDict::new(py);
+            globals.set_item("conn", owner.bind(py))?;
+            globals.set_item("cls", py.get_type::<ArrowCursor>())?;
+            packets(&mut peer, &[(b'x', 4)]);
+            py.run(
+                cr#"
+import pyarrow as pa, gc
+real=pa.RecordBatchReader
+class Reader:
+    interrupt=True
+    @classmethod
+    def from_stream(cls,export):
+        self=cls()
+        self.reader=real.from_stream(export)
+        return self
+    def read_all(self):
+        table=self.reader.read_all()
+        if Reader.interrupt:
+            Reader.interrupt=False
+            raise KeyboardInterrupt('preserve this exception')
+        return table
+pa.RecordBatchReader=Reader
+try:
+    c=conn.cursor(cls)
+    c.execute('SELECT 1')
+finally:
+    pa.RecordBatchReader=real
+"#,
+                Some(&globals),
+                None,
+            )?;
+            let conn = owner.borrow(py);
+            let pool = &conn.native.result_pool;
+            let base = pool.used();
+            py.run(
+                cr#"
+try: c.fetchall()
+except KeyboardInterrupt as e:
+    assert e.args==('preserve this exception',)
+    saved=e
+else: raise AssertionError()
+"#,
+                Some(&globals),
+                None,
+            )?;
+            assert!(pool.used() > base);
+            py.run(c"del saved; gc.collect()", Some(&globals), None)?;
+            assert_eq!(pool.used(), base);
+            py.run(c"held=c.fetchall(); assert held[0].to_pylist()==[1,2,3,4] and c.fetchone() is None",Some(&globals),None)?;
+            assert_eq!(pool.used(), base);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn ss_prefix_remains_fetchable_when_large_packet_pauses() -> PyResult<()> {
+        use sqlaero_core::memory::Scope;
+        Python::initialize();
+        Python::attach(|py| {
+            let limit = 1 << 20;
+            let (owner, mut peer) = connected_pair_with_limit(py, limit);
+            let conn = owner.borrow(py);
+            let pool = &conn.native.result_pool;
+            let other = Scope::new(pool.clone(), limit).unwrap();
+            let c = owner
+                .bind(py)
+                .call_method1("cursor", (py.get_type::<SSPolarsCursor>(),))?;
+            let mut large = vec![252, 132, 3];
+            large.resize(903, b'v');
+            let wire:&[&[u8]]=&[b"\x01",b"\x03def\x02db\x01t\x01t\x01x\x01x\x0c?\x00\xff\x00\x00\x00\xfc\x00\x00\x00\x00\x00",b"\xfe\0\0\x02\0",b"\x01x",&large,b"\xfe\0\0\x02\0"];
+            for (i, payload) in wire.iter().enumerate() {
+                let mut header = (payload.len() as u32).to_le_bytes();
+                header[3] = (i + 1) as u8;
+                peer.write_all(&header).unwrap();
+                peer.write_all(payload).unwrap();
+            }
+            c.call_method1("execute", ("SELECT 1",))?;
+            // Leave space for one batch, its exact Polars delivery, and
+            // the complete second message, but not its raw batch copy.
+            let room = 8 * size_of::<Option<RowBatch>>()
+                + size_of::<RowBatch>()
+                + 8 * size_of::<Cell>()
+                + 8
+                + size_of::<RowSlice<'_>>()
+                + 5120
+                + 9
+                + 16
+                + 1200;
+            let pressure = other.charge(limit - pool.used() - room).unwrap();
+            let e = c.call_method0("fetchall").unwrap_err();
+            assert_eq!(
+                e.value(py).getattr("code")?.extract::<u32>()?,
+                ClientErrorCode::ResourceLimit as u32
+            );
+            assert!(!conn.native.is_closed(), "{e:?}");
+            let first = c.call_method0("fetchone")?;
+            assert_eq!(first.call_method0("item")?.extract::<Vec<u8>>()?, b"x");
+            drop(pressure);
+            let second = c.call_method0("fetchall")?;
+            assert_eq!(
+                second.call_method0("item")?.extract::<Vec<u8>>()?,
+                vec![b'v'; 900]
+            );
+            assert!(c.call_method0("fetchone")?.is_none());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn ss_zero_fetch_needs_only_header_and_bad_headers_retire_unread_wire() -> PyResult<()> {
+        Python::initialize();
+        Python::attach(|py| {
+            for invalid in [false, true] {
+                let (owner, mut peer) = connected_pair_with_limit(py, 1 << 20);
+                let c = owner
+                    .bind(py)
+                    .call_method1("cursor", (py.get_type::<SSArrowCursor>(),))?;
+                let field = column(if invalid { 0 } else { b'x' }, 3);
+                for (seq, data) in [b"\x01".as_slice(), &field, b"\xfe\0\0\x02\0"]
+                    .iter()
+                    .enumerate()
+                {
+                    peer.write_all(&[data.len() as u8, 0, 0, seq as u8 + 1])
+                        .unwrap();
+                    peer.write_all(data).unwrap();
+                }
+                let result = c.call_method1("execute", ("SELECT 1",));
+                if invalid {
+                    assert_eq!(
+                        result
+                            .unwrap_err()
+                            .value(py)
+                            .getattr("code")?
+                            .extract::<u32>()?,
+                        ClientErrorCode::DecodeContent as u32
+                    );
+                    assert!(owner.borrow(py).native.is_closed());
+                } else {
+                    result?;
+                    let empty = c.call_method1("fetchmany", (0,))?;
+                    assert_eq!(empty.len()?, 0);
+                    assert_eq!(
+                        empty.getattr("column_names")?.extract::<Vec<String>>()?,
+                        ["x"]
+                    );
+                    peer.write_all(b"\x02\0\0\x04\x017\x05\0\0\x05\xfe\0\0\x02\0")
+                        .unwrap();
+                    assert_eq!(c.call_method0("fetchall")?.len()?, 1);
+                }
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn only_unfinished_single_row_hard_limit_retires_wire() -> PyResult<()> {
+        Python::initialize();
+        Python::attach(|py| {
+            for streaming in [false, true] {
+                let (owner, mut peer) = connected_pair_with_limit(py, 6000);
+                let class = if streaming {
+                    py.get_type::<SSArrowCursor>()
+                } else {
+                    py.get_type::<ArrowCursor>()
+                };
+                let c = owner.bind(py).call_method1("cursor", (class,))?;
+                packets(&mut peer, &[(b'x', 1)]);
+                c.call_method1("execute", ("SELECT 1",))?;
+                let e = c.call_method0("fetchone").unwrap_err();
+                assert_eq!(
+                    e.value(py).getattr("code")?.extract::<u32>()?,
+                    ClientErrorCode::ResourceLimit as u32
+                );
+                assert_eq!(owner.borrow(py).native.is_closed(), streaming);
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn native_cursor_matrix_and_options() -> PyResult<()> {
+        Python::initialize();
+        Python::attach(|py| {
+            let (owner, _peer) = connected_pair_with_limit(py, 1 << 20);
+            let globals = PyDict::new(py);
+            globals.set_item("conn", owner.bind(py))?;
+            let module = PyModule::new(py, "test_native")?;
+            crate::_sqlaero(&module)?;
+            globals.set_item("m", module)?;
+            py.run(cr#"
+import pandas as pd, polars as pl, pyarrow as pa
+assert m.Geometry and not hasattr(m, '_ArrowStreamExport')
+assert not conn.decode_geometry and not conn.decode_vector
+conn.decode_geometry = conn.decode_vector = True
+for prefix, selector in [('',tuple),('Dict',dict),('Arrow',pa.Table),('Pandas',pd.DataFrame),('Polars',pl.DataFrame)]:
+    classes = [getattr(m, ss+prefix+'Cursor') for ss in ('','SS')]
+    for choice in [selector,*classes]:
+        for ss in [None,False,True]:
+            for prepared in [False,True]:
+                c = conn.cursor(choice,streaming=ss,prepared=prepared)
+                assert type(c) is classes[choice is classes[1] if ss is None else ss]
+                assert c.prepared is prepared
+                assert c.arraysize == (1 if selector in (tuple,dict) else 10000)
+                assert c.decode_geometry and c.decode_vector
+                if selector not in (tuple,dict):
+                    assert all(token in type(c).__doc__ for token in ('10_000','fetchone','fetchmany','fetchall','schema','arraysize'))
+                assert all(token in type(c).arraysize.__doc__ for token in ('10_000','PEP 249','result_memory_limit','total_result_memory_limit'))
+                assert all(token in type(c).fetchmany.__doc__ for token in ('size=None','size=0','EOF','schema'))
+                for f in (type(c).__iter__,type(c).__next__):
+                    assert 'arraysize' in f.__doc__ and 'StopIteration' in f.__doc__, f.__doc__
+                for key in ['decode_geometry','decode_vector']:
+                    for obj in (conn,c):
+                        for bad in [None,1,'True']:
+                            try: setattr(obj,key,bad)
+                            except TypeError: pass
+                            else: raise AssertionError(key)
+                c.close()
+                assert c.decode_geometry and c.decode_vector
+                for key in ['decode_geometry','decode_vector']:
+                    try: setattr(c,key,False)
+                    except m.InterfaceError: pass
+                    else: raise AssertionError(key)
+for bad in (pd.DataFrame(),pl.DataFrame(),pa.table({}),type('Child',(pd.DataFrame,),{}),type('DataFrame',(),{})):
+    for fn in (conn.cursor,conn.transaction):
+        try: fn(bad)
+        except TypeError: pass
+        else: raise AssertionError(bad)
+conn.close()
+for key in ['decode_geometry','decode_vector']:
+    assert getattr(conn,key)
+    try: setattr(conn,key,False)
+    except m.InterfaceError: pass
+    else: raise AssertionError(key)
+"#,Some(&globals),None)
+        })
+    }
+    #[test]
+    fn preflight_preserves_deferred_close_and_old_result() -> PyResult<()> {
+        Python::initialize();
+        Python::attach(|py| {
+            let (owner, mut peer) = connected_pair_with_limit(py, 1 << 20);
+            let c = owner
+                .bind(py)
+                .call_method1("cursor", (py.get_type::<ArrowCursor>(),))?;
+            packets(&mut peer, &[(b'x', 3)]);
+            c.call_method1("execute", ("SELECT 1",))?;
+            c.call_method0("fetchone")?;
+            let mut sent = [0; 13];
+            peer.read_exact(&mut sent).unwrap();
+            assert_eq!(&sent[4..], b"\x03SELECT 1");
+            let conn = owner.borrow(py);
+            let used = conn.native.result_pool.used();
+            assert!(conn.native.defer_statement(99));
+            let globals = PyDict::new(py);
+            globals.set_item("conn", owner.bind(py))?;
+            globals.set_item("c", &c)?;
+            py.run(cr#"
+import sys
+for reject_json in (True,False):
+    c.decode_json = conn.decode_json = reject_json
+    tx=conn.transaction(type(c))
+    old=sys.modules['pyarrow']
+    sys.modules['pyarrow']=None
+    try:
+        for action in [tx.__enter__,tx.__enter__,lambda: c.execute('select 2'),lambda: c.callproc('p')]:
+            try: action()
+            except Exception as e:
+                if reject_json:
+                    assert type(e).__name__=='NotSupportedError' and 'Use decode_json=False or a row cursor.' in str(e),repr(e)
+                else:
+                    assert isinstance(e,ModuleNotFoundError) and e.name=='pyarrow' and 'sqlaero[arrow]' in str(e),repr(e)
+            else: raise AssertionError()
+    finally: sys.modules['pyarrow']=old
+import types, numpy
+conn.decode_vector=True
+row=conn.cursor(dict,prepared=True)
+for replacement in (None, types.ModuleType('numpy')):
+    sys.modules['numpy']=replacement
+    try:
+        for action in (conn.transaction(dict).__enter__,lambda: row.execute('select 3'),lambda: row.callproc('proc')):
+            try: action()
+            except Exception as e:
+                if replacement is None:
+                    assert isinstance(e,ModuleNotFoundError) and e.name=='numpy' and 'sqlaero[vector]' in str(e),repr(e)
+                else:
+                    assert type(e).__name__=='NotSupportedError' and 'numpy.frombuffer' in str(e),repr(e)
+            else: raise AssertionError()
+    finally: sys.modules['numpy']=numpy
+"#,Some(&globals),None)?;
+            assert_eq!(used, conn.native.result_pool.used());
+            let lease = conn.native.try_command().unwrap();
+            assert_eq!(conn.native.take_deferred_statement(&lease), Ok(Some(99)));
+            peer.set_nonblocking(true).unwrap();
+            assert_eq!(
+                peer.read(&mut [0; 1]).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            assert_eq!(c.call_method0("fetchall")?.len()?, 2);
+            Ok(())
+        })
+    }
+    #[test]
+    fn columnar_buffered_and_ss_navigation() -> PyResult<()> {
+        Python::initialize();
+        Python::attach(|py| {
+            crate::_sqlaero(&PyModule::new(py, "navigation_native")?)?;
+            for class in [
+                py.get_type::<ArrowCursor>(),
+                py.get_type::<PandasCursor>(),
+                py.get_type::<PolarsCursor>(),
+            ] {
+                for ss in [false, true] {
+                    let (owner, mut peer) = connected_pair_with_limit(py, 1 << 20);
+                    let globals = PyDict::new(py);
+                    globals.set_item("conn", owner.bind(py))?;
+                    globals.set_item("cls", &class)?;
+                    globals.set_item("ss", ss)?;
+                    packets(&mut peer, &[(b'x', 7), (b'y', 0)]);
+                    py.run(
+                        cr#"
+import pandas as pd, pyarrow as pa
+c=conn.cursor(cls,streaming=ss)
+try: c.fetchall()
+except Exception as e: assert type(e).__name__=='InterfaceError', repr(e)
+else: raise AssertionError()
+c.execute('SELECT 1')
+def check(t,n,name='x'):
+    assert t.shape==(n,1),t
+    assert list(t.column_names if isinstance(t,pa.Table) else t.columns)==[name],t
+    if isinstance(t,pd.DataFrame):
+        assert isinstance(t.index,pd.RangeIndex)
+        assert (t.index.start,t.index.stop,t.index.step)==(0,n,1)
+check(c.fetchmany(0),0)
+check(c.fetchone(),1)
+c.arraysize=2
+check(c.fetchmany(None),2)
+c.scroll(1)
+check(next(c),2)
+check(next(c),1)
+try: next(c)
+except StopIteration: pass
+else: raise AssertionError()
+assert c.fetchone() is None
+check(c.fetchmany(5),0)
+check(c.fetchall(),0)
+if not ss:
+    c.scroll(0,'absolute')
+    check(c.fetchmany(3),3)
+    check(c.fetchall(),4)
+assert c.nextset() is True
+assert c.fetchone() is None
+check(c.fetchall(),0,'y')
+check(c.fetchmany(0),0,'y')
+assert c.nextset() is None
+"#,
+                        Some(&globals),
+                        None,
+                    )?;
+                }
+            }
+            Ok(())
+        })
+    }
 }

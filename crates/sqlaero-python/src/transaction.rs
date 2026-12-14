@@ -26,7 +26,7 @@ pub(crate) struct Transaction {
     finished: AtomicBool,
     active: AtomicBool,
     cursor: Mutex<Option<CursorHandle>>,
-    dictionary: bool,
+    format: crate::cursor::CursorFormat,
     streaming: bool,
     prepared: bool,
 }
@@ -40,7 +40,7 @@ impl Transaction {
     pub(crate) fn new(
         connection: Py<Connection>,
         scope: Arc<AtomicBool>,
-        dictionary: bool,
+        format: crate::cursor::CursorFormat,
         streaming: bool,
         prepared: bool,
     ) -> Self {
@@ -52,7 +52,7 @@ impl Transaction {
             finished: AtomicBool::new(false),
             active: AtomicBool::new(false),
             cursor: Mutex::new(None),
-            dictionary,
+            format,
             streaming,
             prepared,
         }
@@ -143,10 +143,7 @@ impl Transaction {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match cursor.as_ref() {
-            Some(CursorHandle::Tuple(value)) => visit.call(value),
-            Some(CursorHandle::Dictionary(value)) => visit.call(value),
-            Some(CursorHandle::StreamingTuple(value)) => visit.call(value),
-            Some(CursorHandle::StreamingDictionary(value)) => visit.call(value),
+            Some(handle) => handle.with_core(|_, object| visit.call(object)),
             None => Ok(()),
         }
     }
@@ -162,7 +159,7 @@ impl Transaction {
 
     fn __enter__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let _operation = self.operation(py)?;
-        if self.entered.swap(true, Ordering::AcqRel) {
+        if self.entered.load(Ordering::Acquire) {
             return Err(errors::client(
                 py,
                 ClientErrorCode::SessionState,
@@ -171,6 +168,12 @@ impl Transaction {
         }
         let connection = self.connection.borrow(py);
         connection.open(py)?;
+        let options = connection.runtime(py)?.options;
+        let _preflight = self
+            .format
+            .preflight(py, options, connection.output_types())?;
+        connection.open(py)?;
+        self.entered.store(true, Ordering::Release);
         if self
             .scope
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -217,13 +220,12 @@ impl Transaction {
                     &mut budget,
                     &mut begin,
                 )?;
-                let options = connection.runtime(py)?.options;
                 let cursor = CursorCore::create(
                     py,
                     self.connection.clone_ref(py),
                     connection.output_types().clone_ref(py),
                     options,
-                    self.dictionary,
+                    self.format,
                     self.streaming,
                     self.prepared,
                 )?;
