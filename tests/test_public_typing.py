@@ -76,6 +76,15 @@ assert not {"pyarrow", "pandas", "polars", "numpy"}.intersection(sys.modules)
 """], check=True)
 
 
+@pytest.mark.parametrize("cursor", ["ArrowCursor", "PandasCursor", "PolarsCursor"])
+def test_columnar_selector_protocol(tmp_path: Path, cursor: str) -> None:
+    """Exercise both factories and both wrong families even without provider stubs."""
+    _check_columnar_selector(
+        tmp_path, cursor, selector_import=f"from sqlaero.typing import {cursor}Selector",
+        selector="selector", parameter=f"selector: {cursor}Selector",
+    )
+
+
 @pytest.mark.parametrize(("provider", "selector", "cursor"), [
     ("pyarrow", "Table", "ArrowCursor"),
     ("pandas", "DataFrame", "PandasCursor"),
@@ -84,16 +93,34 @@ assert not {"pyarrow", "pandas", "polars", "numpy"}.intersection(sys.modules)
 def test_installed_columnar_selector(
     tmp_path: Path, provider: str, selector: str, cursor: str,
 ) -> None:
-    pytest.importorskip(provider)
+    module = pytest.importorskip(provider)
+    typed = True
     if provider == "pyarrow":
-        # The Cython Table class is Unknown without its separate stub distribution.
+        table = getattr(module, selector)
+        for method in ("combine_chunks", "to_batches"):
+            assert callable(getattr(table, method)), method
+        for method in ("to_records", "itertuples", "get_columns", "iter_rows"):
+            assert not hasattr(table, method), method
+        # PyArrow's Cython Table is Unknown without its separate stubs.
+        # The independent protocol cases above always run in that environment.
         try:
             metadata.version("pyarrow-stubs")
         except metadata.PackageNotFoundError:
-            pytest.skip("Install pyarrow-stubs to check the pyarrow.Table selector")
+            typed = False
+    if typed:
+        _check_columnar_selector(
+            tmp_path, cursor, selector_import=f"import {provider} as provider",
+            selector=f"provider.{selector}",
+        )
+
+
+def _check_columnar_selector(
+    tmp_path: Path, cursor: str, *, selector_import: str, selector: str, parameter: str = "",
+) -> None:
     template = Path(__file__).with_name("typechecking") / "columnar_provider.py.txt"
     consumer = template.read_text(encoding="utf-8").format(
-        provider=provider, selector=selector, cursor=cursor,
+        selector_import=selector_import, selector=selector, cursor=cursor,
+        parameter=f", {parameter}" if parameter else "",
     )
     (tmp_path / "provider.py").write_text(consumer, encoding="utf-8")
     other_selectors = [
@@ -101,9 +128,10 @@ def test_installed_columnar_selector(
         if name.endswith("Cursor") and not name.startswith("SS") and name != cursor
     ]
     negative = [
-        f"import {provider} as provider",
+        selector_import,
         "from sqlaero.typing import " + ", ".join(other_selectors),
-        *(f"wrong_{name}: {name} = provider.{selector}" for name in other_selectors),
+        f"def reject({parameter}) -> None:",
+        *(f"    _wrong_{name}: {name} = {selector}" for name in other_selectors),
     ]
     (tmp_path / "negative.py").write_text("\n".join(negative), encoding="utf-8")
     configuration = tmp_path / "pyrightconfig.json"
@@ -120,7 +148,7 @@ def test_installed_columnar_selector(
     assert result.returncode == 1 and len(diagnostics) == 2, result.stdout + result.stderr
     assert all(Path(entry["file"]).name == "negative.py"
                and entry["rule"] == "reportAssignmentType" for entry in diagnostics), result.stdout
-    assert {entry["range"]["start"]["line"] for entry in diagnostics} == {2, 3}, result.stdout
+    assert {entry["range"]["start"]["line"] for entry in diagnostics} == {3, 4}, result.stdout
 
 
 def test_installed_sqlfunc_stub_matches_runtime_aliases() -> None:

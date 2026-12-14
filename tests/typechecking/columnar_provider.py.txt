@@ -1,20 +1,20 @@
-"""Check one installed provider's class selector against both native factories."""
+"""Check a protocol parameter or installed provider class against both native factories."""
 
 from typing import assert_type
-import {provider} as provider
+{selector_import}
 from sqlaero import Connection, {cursor}, SS{cursor}
 
 
-def factories(connection: Connection, streaming: bool) -> None:
-    assert_type(connection.cursor(provider.{selector}), {cursor})
-    assert_type(connection.cursor(provider.{selector}, streaming=False, prepared=True), {cursor})
-    assert_type(connection.cursor(provider.{selector}, streaming=True, prepared=False), SS{cursor})
-    assert_type(connection.cursor(provider.{selector}, streaming=streaming), {cursor} | SS{cursor})
-    with connection.transaction(provider.{selector}) as default:
+def factories(connection: Connection, streaming: bool{parameter}) -> None:
+    assert_type(connection.cursor({selector}), {cursor})
+    assert_type(connection.cursor({selector}, streaming=False, prepared=True), {cursor})
+    assert_type(connection.cursor({selector}, streaming=True, prepared=False), SS{cursor})
+    assert_type(connection.cursor({selector}, streaming=streaming), {cursor} | SS{cursor})
+    with connection.transaction({selector}) as default:
         assert_type(default, {cursor})
-    with connection.transaction(provider.{selector}, streaming=False, prepared=False) as buffered:
+    with connection.transaction({selector}, streaming=False, prepared=False) as buffered:
         assert_type(buffered, {cursor})
-    with connection.transaction(provider.{selector}, streaming=True, prepared=True) as stream:
+    with connection.transaction({selector}, streaming=True, prepared=True) as stream:
         assert_type(stream, SS{cursor})
-    with connection.transaction(provider.{selector}, streaming=streaming) as dynamic:
+    with connection.transaction({selector}, streaming=streaming) as dynamic:
         assert_type(dynamic, {cursor} | SS{cursor})
