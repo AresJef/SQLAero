@@ -877,9 +877,9 @@ class Connection:
                    prepared: bool = False) -> _Transaction[PolarsCursor | SSPolarsCursor]:
         ...
     def close(self) -> None:
-        """Permanently retire this connection. An unread SS response is abandoned
-        by local transport retirement, without draining or sending a new command.
-        When already synchronized, COM_QUIT is sent without a response.
+        """Permanently retire this connection. An idle unread stream is
+        retired locally without draining or sending a new command. On
+        a synchronized idle channel, COM_QUIT is sent without a response.
         Only write_timeout and operation_timeout apply; read_timeout is not
         used. If both applicable limits are None, there is no library-imposed
         deadline. Sending failure still performs local transport cleanup and

@@ -264,7 +264,7 @@ rows and null in columns.
 
 | Field or option | Row Cursors | Arrow, Pandas and Polars |
 | --- | --- | --- |
-| Text and JSON | `str` by default. Only rows allow `surrogateescape` for invalid text or JSON parsing. | Valid UTF-8 text. JSON requires `decode_json=False`. |
+| Text and JSON | `str` by default. Only row cursors support `surrogateescape` for invalid text. They can also parse JSON with `decode_json=True`. Malformed JSON raises `DataError`. | Valid UTF-8 text. JSON requires `decode_json=False`. |
 | DATE and DATETIME | `date` and `datetime`, with optional string fallback for invalid dates | `date32` and `timestamp[us]`. Invalid dates always raise `DataError`. |
 | TIME | `timedelta` by default, or `time` with `use_timedelta=False` | `duration[us]` by default, or `time64[us]` for clock times only (Polars Time stores nanoseconds at microsecond input precision). |
 | SET | Text by default. With `decode_set=True`, an ordered tuple. | Text by default. With decoding enabled, an ordered `list<utf8>`. An empty raw field yields `()` in rows or `[]` in columns. Only comma-delimited empty members survive. |
