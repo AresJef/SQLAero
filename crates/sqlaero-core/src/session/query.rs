@@ -136,6 +136,11 @@ enum ReadMode<'a> {
     Skip(&'a mut usize),
 }
 
+enum PauseOrigin {
+    Deferred,
+    Current,
+}
+
 /// An owned complete request beginning with its actual MySQL command byte.
 pub struct Query {
     request: Vec<u8>,
@@ -143,7 +148,7 @@ pub struct Query {
     incoming: MessageReader,
     pending_message: Option<Buffer<u8>>,
     deferred_pause: Option<MemoryError>,
-    resource_paused: bool,
+    pause_origin: Option<PauseOrigin>,
     collector: Receiver,
     capabilities: CapabilityFlags,
     encoding: RowEncoding,
@@ -180,7 +185,14 @@ impl Query {
     /// row still owned. This is not an EOF, ACK or permission to replay SQL.
     #[must_use]
     pub const fn resource_paused(&self) -> bool {
-        self.resource_paused
+        self.pause_origin.is_some()
+    }
+
+    /// Whether the last pause reports a flushed batch's refusal. The pending
+    /// message has not yet been tried against the empty collector.
+    #[must_use]
+    pub const fn pause_was_deferred(&self) -> bool {
+        matches!(self.pause_origin, Some(PauseOrigin::Deferred))
     }
 
     fn can_pause_rows(&self) -> bool {
@@ -282,7 +294,7 @@ impl Query {
             incoming: MessageReader::tracked(max_receive, &scope),
             pending_message: None,
             deferred_pause: None,
-            resource_paused: false,
+            pause_origin: None,
             collector,
             capabilities,
             encoding,
@@ -382,7 +394,7 @@ impl Query {
         // Explicit discard may clear an unreported reservation failure, but
         // the complete row remains pending for normal validation/counting.
         self.deferred_pause = None;
-        self.resource_paused = false;
+        self.pause_origin = None;
         Ok(())
     }
 
@@ -462,7 +474,7 @@ impl Query {
         // The previously paused message is still pending. Waive only the
         // old batch reservation failure, and validate the message normally.
         self.deferred_pause = None;
-        self.resource_paused = false;
+        self.pause_origin = None;
         if let Some(managed) = self.managed.as_mut() {
             while let Some(event) = managed.pop() {
                 match event {
@@ -521,7 +533,7 @@ impl Query {
         self.phase = ResponsePhase::Finished;
         self.pending_message = None;
         self.deferred_pause = None;
-        self.resource_paused = false;
+        self.pause_origin = None;
     }
 
     fn advance_stream_raw(
@@ -614,10 +626,10 @@ impl Query {
             return Err(WireError::Malformed("command exchange already ended").into());
         }
         if let Some(error) = self.deferred_pause.take() {
-            self.resource_paused = true;
+            self.pause_origin = Some(PauseOrigin::Deferred);
             return Err(QueryError::Paused(error));
         }
-        self.resource_paused = false;
+        self.pause_origin = None;
         if self.pending_message.is_some() {
             budget.check().map_err(ChannelError::from)?;
         }
@@ -711,7 +723,7 @@ impl Query {
                                 StreamEvent::Rows(rows),
                             ))));
                         }
-                        self.resource_paused = true;
+                        self.pause_origin = Some(PauseOrigin::Current);
                         return Err(QueryError::Paused(error));
                     }
                     error => return Err(error.into()),

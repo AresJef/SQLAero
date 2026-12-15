@@ -380,6 +380,20 @@ pub(crate) struct ArrowCursor {
 pub(crate) struct SSArrowCursor {
     core: CursorCore,
 }
+
+#[cfg(test)]
+impl SSArrowCursor {
+    pub(crate) fn expire_stream_budget(&self, py: Python<'_>) -> PyResult<()> {
+        let mut held = self.core.hold_stream(py)?.unwrap();
+        held.get(py)?.budget = IoBudget::new(
+            sqlaero_core::transport::deadline::TimeoutKind::Operation,
+            Some(std::time::Duration::ZERO),
+            None,
+            None,
+        );
+        Ok(())
+    }
+}
 /// Buffered pandas.DataFrame results. Default arraysize = 10_000.
 /// fetchone() returns one row in this format or None at EOF.
 /// fetchmany() and fetchall() preserve the full schema for zero rows.
@@ -1104,6 +1118,21 @@ impl CursorCore {
         result
     }
 
+    fn abort_expired_fetch(
+        &self,
+        py: Python<'_>,
+        connection: &Connection,
+        stream: &mut crate::stream::Stream,
+        error: &PyErr,
+    ) {
+        if stream.owns_wire() && stream.budget.check().is_err() {
+            stream.abort(connection);
+            if let Err(recording) = self.save_stream_failure(py, error, stream) {
+                errors::additional(py, error, recording, "cursor.fetch.failure_boundary");
+            }
+        }
+    }
+
     fn stream_fetch<'py>(
         &self,
         py: Python<'py>,
@@ -1190,9 +1219,7 @@ impl CursorCore {
                         return Err(error);
                     }
                     Err(error) => {
-                        if stream.owns_wire() && stream.budget.check().is_err() {
-                            stream.abort(&connection);
-                        }
+                        self.abort_expired_fetch(py, &connection, stream, &error);
                         return Err(error);
                     }
                 }
@@ -1221,8 +1248,8 @@ impl CursorCore {
         let result=self.reader.stream_read(py,rows,count,one,budget,|| {
             if incomplete && connection.native.is_closed() {Err(errors::client(py,ClientErrorCode::SessionState,"The Connection closed during conversion of an unfinished streaming result; the fetch position was not advanced"))} else {Ok(())}
         });
-        if result.is_err() && incomplete && stream.owns_wire() && stream.budget.check().is_err() {
-            stream.abort(&connection);
+        if incomplete && let Err(error) = &result {
+            self.abort_expired_fetch(py, &connection, stream, error);
         }
         result
     }

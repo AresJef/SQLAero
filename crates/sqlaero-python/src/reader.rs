@@ -182,6 +182,13 @@ enum StreamLayout {
         tail: BatchCost,
     },
 }
+// Only an unfinished result needs to observe external charges. Reuse the
+// confirmed count's slot so the queue keeps its existing admission cost.
+enum StreamProgress {
+    Receiving(Option<columnar::LiveCharges>),
+    Complete(usize),
+}
+
 /// One immutable layout and received native batches, without transport or a
 /// manufactured completion. Full consumed batches release their actual storage;
 /// a partially consumed batch keeps only its necessary bounded owner alive.
@@ -195,7 +202,7 @@ pub(crate) struct StreamRows {
     front: usize,
     available: usize,
     position: usize,
-    total: Option<usize>,
+    progress: StreamProgress,
     _owner: Reservation,
 }
 impl StreamRows {
@@ -228,10 +235,14 @@ impl StreamRows {
             front: 0,
             available: 0,
             position: 0,
-            total: None,
+            progress: StreamProgress::Receiving(None),
             _owner: owner,
         })
     }
+    pub(crate) fn has_live_charges(&self) -> bool {
+        matches!(&self.progress, StreamProgress::Receiving(Some(live)) if live.live_count() > 0)
+    }
+
     /// Reserve before advancing the network parser. Compaction moves existing
     /// owners in place, so a subsequent push needs no allocation.
     pub(crate) fn reserve_batch(&mut self) -> Result<(), MemoryError> {
@@ -313,20 +324,20 @@ impl StreamRows {
         self.position = self
             .position
             .checked_add(count)
-            .filter(|_| self.available == 0 && self.total.is_none())
+            .filter(|_| self.available == 0 && !self.is_complete())
             .ok_or_else(|| errors::internal_state(py, "Invalid unbuffered stream position"))?;
         Ok(())
     }
 
     /// The outer protocol owner passes only an actually confirmed row total.
     pub(crate) fn finish(&mut self, total: usize) {
-        self.total = Some(total);
+        self.progress = StreamProgress::Complete(total);
         if self.available == 0 {
             self.release_queue();
         }
     }
     pub(crate) fn is_complete(&self) -> bool {
-        self.total.is_some()
+        matches!(self.progress, StreamProgress::Complete(_))
     }
     /// Discard only actually received rows; it never fabricates an EOF.
     pub(crate) fn discard(&mut self) {
@@ -409,7 +420,7 @@ struct State {
 impl State {
     fn update_stream_position(&mut self, rows: &StreamRows) {
         self.position = rows.position;
-        if let Some(total) = rows.total {
+        if let StreamProgress::Complete(total) = rows.progress {
             self.total = total;
         }
     }
@@ -1154,8 +1165,11 @@ impl Reader {
             codec,
             options.decode_text_strict,
         )?;
-        let rows = StreamRows::prepare(py, header, options, self.format.provider().is_some())?;
+        let mut rows = StreamRows::prepare(py, header, options, self.format.provider().is_some())?;
         let columnar = self.freeze(py, &metadata, &rows.columns, options)?;
+        if let Some(layout) = &columnar {
+            rows.progress = StreamProgress::Receiving(Some(layout.live.clone()));
+        }
         self.publish(
             py,
             PreparedResult {
@@ -3068,6 +3082,172 @@ assert c.fetchone() is None
     }
 
     #[test]
+    fn traceback_pressure_after_scroll() -> PyResult<()> {
+        Python::initialize();
+        Python::attach(|py| {
+            if crate::providers::skip_missing_pyarrow(py)? {
+                return Ok(());
+            }
+            let (owner, mut peer) = crate::connection::tests::connected_pair_with_limits(
+                py,
+                42_000,
+                100_000,
+                DEFAULT_PACKET,
+            );
+            blob_wire(
+                &mut peer,
+                false,
+                &[vec![b'A'], vec![b'B'; 12_000], vec![b'C'; 15_000]],
+            );
+            let globals = PyDict::new(py);
+            globals.set_item("conn", owner.bind(py))?;
+            globals.set_item("cls", py.get_type::<SSArrowCursor>())?;
+            py.run(
+                cr#"
+import gc, pyarrow as pa
+real = pa.RecordBatchReader
+class Reader:
+    @classmethod
+    def from_stream(cls, export):
+        self = cls()
+        self.reader = real.from_stream(export)
+        return self
+    def read_all(self):
+        table = self.reader.read_all()
+        if table[0].to_pylist() == [b'B' * 12000]:
+            raise ValueError("keep B charged")
+        return table
+pa.RecordBatchReader = Reader
+try:
+    c = conn.cursor(cls)
+    c.execute('SELECT 1')
+finally:
+    pa.RecordBatchReader = real
+assert c.fetchone()[0].to_pylist() == [b'A']
+try: c.fetchone()
+except ValueError as e:
+    assert e.args == ("keep B charged",)
+    saved = e
+else: raise AssertionError()
+c.scroll(1)
+"#,
+                Some(&globals),
+                None,
+            )?;
+            let c = globals.get_item("c")?.unwrap();
+            assert_pause(py, c.call_method0("fetchone").unwrap_err())?;
+            assert!(!owner.borrow(py).native.is_closed());
+            py.run(
+                c"del saved; gc.collect(); assert c.fetchone()[0].to_pylist() == [b'C' * 15000]",
+                Some(&globals),
+                None,
+            )?;
+            assert!(c.call_method0("fetchone")?.is_none());
+            assert!(owner.borrow(py).native.try_command().is_ok());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn local_timeout_prefix_credit() -> PyResult<()> {
+        local_timeout(3)
+    }
+
+    #[test]
+    fn local_timeout_stream_read() -> PyResult<()> {
+        local_timeout(2)
+    }
+
+    fn local_timeout(request: usize) -> PyResult<()> {
+        Python::initialize();
+        Python::attach(|py| {
+            if crate::providers::skip_missing_pyarrow(py)? {
+                return Ok(());
+            }
+            crate::_sqlaero(&PyModule::new(py, "timeout_native")?)?;
+            let (owner, mut peer) = crate::connection::tests::connected_pair_with_limits(
+                py,
+                1_000_000,
+                1_000_000,
+                DEFAULT_PACKET,
+            );
+            blob_wire(&mut peer, false, &[vec![b'A'], vec![b'B'], vec![b'C']]);
+            let globals = PyDict::new(py);
+            globals.set_item("conn", owner.bind(py))?;
+            globals.set_item("cls", py.get_type::<SSArrowCursor>())?;
+            py.run(
+                cr#"
+import pyarrow as pa
+real = pa.RecordBatchReader
+class Reader:
+    @classmethod
+    def from_stream(cls, export):
+        raise ValueError("retain two rows")
+pa.RecordBatchReader = Reader
+try:
+    c = conn.cursor(cls)
+    c.execute('SELECT 1')
+finally:
+    pa.RecordBatchReader = real
+try: c.fetchmany(2)
+except ValueError as e: assert e.args == ("retain two rows",)
+else: raise AssertionError()
+assert not conn.closed
+"#,
+                Some(&globals),
+                None,
+            )?;
+            let c = globals.get_item("c")?.unwrap();
+            c.cast::<SSArrowCursor>()?.get().expire_stream_budget(py)?;
+            // Two cached rows bypass credit. Asking for three scans the unmeasured second row.
+            CREDIT_SCANS.set(0);
+            let first = c.call_method1("fetchmany", (request,)).unwrap_err();
+            assert_eq!(CREDIT_SCANS.get(), usize::from(request == 3));
+            assert!(owner.borrow(py).native.is_closed());
+            let notes = |error: &PyErr| -> PyResult<Vec<String>> {
+                let value = error.value(py);
+                if value.hasattr("__notes__")? {
+                    value.getattr("__notes__")?.extract()
+                } else {
+                    Ok(Vec::new())
+                }
+            };
+            let original = notes(&first)?;
+            let check = |name: &str, error: PyErr| -> PyResult<()> {
+                assert_eq!(
+                    error.value(py).getattr("code")?.extract::<u32>()?,
+                    65544,
+                    "{name}: {error:?}"
+                );
+                assert!(error.is_instance_of::<errors::OperationalTimeoutError>(py));
+                assert_eq!(notes(&error)?, original);
+                assert_eq!(
+                    error
+                        .value(py)
+                        .getattr("error_info")?
+                        .getattr("stage")?
+                        .extract::<String>()?,
+                    format!("cursor.{name}")
+                );
+                Ok(())
+            };
+            check("fetchmany", first)?;
+            for name in [
+                "fetchone",
+                "fetchmany",
+                "fetchall",
+                "__next__",
+                "nextset",
+                "nextset",
+            ] {
+                check(name, c.call_method0(name).unwrap_err())?;
+            }
+            check("scroll", c.call_method1("scroll", (1,)).unwrap_err())?;
+            Ok(())
+        })
+    }
+
+    #[test]
     fn r1_later_hard_limit() -> PyResult<()> {
         Python::initialize();
         Python::attach(|py| {
@@ -3509,11 +3689,13 @@ else: raise AssertionError()
             }
             assert_eq!(next_text(&c)?, "é".repeat(259000));
             assert!(!owner.borrow(py).native.is_closed());
-            if receive {
-                assert_eq!(next_text(&c)?, "c".repeat(240000));
-                assert!(c.call_method0("fetchone")?.is_none());
-                assert!(owner.borrow(py).native.try_command().is_ok());
+            if !receive {
+                assert_pause(py, c.call_method0("fetchone").unwrap_err())?;
+                assert!(!owner.borrow(py).native.is_closed());
             }
+            assert_eq!(next_text(&c)?, "c".repeat(240000));
+            assert!(c.call_method0("fetchone")?.is_none());
+            assert!(owner.borrow(py).native.try_command().is_ok());
             Ok(())
         })
     }

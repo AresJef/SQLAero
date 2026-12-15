@@ -233,11 +233,12 @@ impl Stream {
     /// boundary intact for a smaller subsequent fetch to consume and release.
     pub(crate) fn reserve(&mut self, py: Python<'_>, connection: &Connection) -> PyResult<()> {
         self.resource_paused = false;
+        let had_live_charges = self.rows.as_ref().is_some_and(StreamRows::has_live_charges);
         let result = self.rows.as_mut().map_or(Ok(()), StreamRows::reserve_batch);
         if let Err(error) = result {
             let kind = ResourcePause::from_memory(&error);
             let error = crate::output::memory(py, &error);
-            self.resource_failure(py, connection, kind, &error);
+            self.resource_failure(py, connection, kind, had_live_charges, &error);
             errors::note(py, &error, self.prefix_diagnostic());
             return Err(error);
         }
@@ -249,9 +250,11 @@ impl Stream {
         py: Python<'_>,
         connection: &Connection,
         kind: ResourcePause,
+        had_live_charges: bool,
         error: &PyErr,
     ) {
         if kind == ResourcePause::Result
+            && !had_live_charges
             && self.rows.as_ref().is_none_or(|rows| rows.available() == 0)
             && !self
                 .pending
@@ -386,6 +389,9 @@ impl Stream {
         connection: &Connection,
         receive: Receive<'_>,
     ) -> PyResult<Option<Event>> {
+        // A traceback can release its buffers between refusal and classification.
+        // Snapshot before receiving so that race costs at most one extra pause.
+        let had_live_charges = self.rows.as_ref().is_some_and(StreamRows::has_live_charges);
         let skipping = matches!(receive, Receive::Skip(_));
         let owner = self.owner.as_ref().ok_or_else(|| {
             errors::client(
@@ -480,7 +486,7 @@ impl Stream {
                     errors::additional(py, &error, secondary, "stream.release_wire");
                 }
                 if let Some(kind) = resource_pause {
-                    self.resource_failure(py, connection, kind, &error);
+                    self.resource_failure(py, connection, kind, had_live_charges, &error);
                     return Err(error);
                 }
                 self.failed = true;

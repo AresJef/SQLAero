@@ -644,6 +644,7 @@ fn capacity_response(
 
 #[test]
 fn a_flushed_capacity_failure_is_reported_even_after_space_becomes_available() {
+    use sqlaero_core::memory::MemoryError;
     for binary in [false, true] {
         let (mut channel, mut budget, server) = capacity_response(binary, None);
         let mut query = Query::new(
@@ -689,6 +690,16 @@ fn a_flushed_capacity_failure_is_reported_even_after_space_becomes_available() {
             "the already encountered failure must not disappear"
         );
         assert!(query.resource_paused() && !query.is_finished());
+        assert!(query.pause_was_deferred());
+        // Force a fresh refusal of the same complete packet with an empty collector.
+        let scope = header.columns.scope();
+        let pressure = scope.charge(20_000 - scope.used()).unwrap();
+        assert!(matches!(
+            query.advance_stream(&mut channel, &mut budget, large),
+            Err(QueryError::Paused(MemoryError::Result { .. }))
+        ));
+        assert!(query.resource_paused() && !query.pause_was_deferred());
+        drop(pressure);
         let mut received = prefix;
         loop {
             match next(&mut query, &mut channel, &mut budget).unwrap() {

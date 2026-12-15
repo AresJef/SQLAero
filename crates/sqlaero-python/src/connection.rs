@@ -204,6 +204,7 @@ pub(crate) struct DriveFailure {
 /// These categories preserve the common resource error mapping at the host.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ResourcePause {
+    Deferred,
     Result,
     Total,
     Allocation,
@@ -768,7 +769,11 @@ impl Connection {
                         // This exact core state owns the complete unconsumed
                         // row packet. No transport/parser failure is forgiven,
                         // and no session facts or wire lease are invalidated.
-                        let kind = ResourcePause::from_memory(memory);
+                        let kind = if job.pause_was_deferred() {
+                            ResourcePause::Deferred
+                        } else {
+                            ResourcePause::from_memory(memory)
+                        };
                         let mapped = errors::query_with_codec(py, &error, error_codec);
                         let failure = DriveFailure::new(
                             py,
