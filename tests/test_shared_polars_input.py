@@ -602,3 +602,18 @@ def test_polars_member_is_cloned_once_per_reached_value(monkeypatch: pytest.Monk
     _check_provider_member(Frame.X, b'[{"a":73},{"a":74}]')
     # Five individual positions and two vector elements, each serialized twice.
     assert len(calls) == 14
+
+
+def test_geometry_vector_object_columns() -> None:
+    import struct
+    from sqlaero import Geometry, Vector
+
+    point = Geometry.from_wkb(struct.pack("<BIdd", 1, 1, 12., 34.))
+    vector = Vector([1, -0.0])
+    frame = pl.DataFrame({"g": [point], "v": [vector]},
+                         schema={"g": pl.Object, "v": pl.Object}, strict=False)
+    sql = "SELECT %s, %s"
+    assert _sqlaero._bind_sql(sql, frame) == _sqlaero._bind_sql(sql, (point, vector))
+    for value in (point, vector):
+        series = pl.Series([value], dtype=pl.Object)
+        assert _sqlaero._bind_sql("SELECT %s", series) == _sqlaero._bind_sql("SELECT %s", value)

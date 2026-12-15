@@ -1,0 +1,465 @@
+"""Exercise installed scalar writers against the owned MySQL fixtures."""
+
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import AbstractContextManager
+from enum import Enum
+from importlib import import_module
+import socket
+import struct
+import subprocess
+import sys
+from threading import Barrier
+from time import monotonic
+from types import FrameType
+from typing import Any
+from uuid import uuid4
+
+import pytest
+
+from _native_signal import NativeAlarm, native_call_offsets
+from sqlaero import Connection, Geometry, JSON, Vector, json_dumps, sqlfunc
+from sqlaero.errors import NotSupportedError, OperationalError
+from test_columnar_optional_deps import questions
+from test_prepared_cursor import statement_counts
+from test_public_connection import live, requires_mysql
+
+both = pytest.mark.parametrize("label", ["84", "97"])
+charsets = pytest.mark.parametrize("charset", ["utf8mb4", "latin1", "binary"])
+MODE = "ANSI_QUOTES,NO_BACKSLASH_ESCAPES,STRICT_ALL_TABLES"
+POINT = struct.pack("<BIdd", 1, 1, 120., 30.)
+SECOND = struct.pack("<BIdd", 1, 1, 10., 20.)
+EXTREMES = struct.pack("<III", 0x80000000, 0x00800000, 0x7F7FFFFF)
+TINY = b"\x01\x00\x00\x00"
+
+
+def line(count: int) -> bytes:
+    return struct.pack("<BII", 1, 2, count) + struct.pack("<dd", 1., 2.) * count
+
+
+def test_geometry_factories() -> None:
+    class Derived(bytes):
+        pass
+
+    raw = b"\xff" * 4 + POINT
+    assert Geometry.from_raw(raw) == Geometry.from_wkb(POINT, 2**32 - 1)
+    for factory, payload in ((Geometry.from_raw, raw), (Geometry.from_wkb, POINT)):
+        invalid: Any
+        for invalid in (Derived(payload), bytearray(payload), memoryview(payload), None):
+            with pytest.raises(TypeError):
+                factory(invalid)
+        for malformed in (payload[:-1], payload + b"x"):
+            with pytest.raises(ValueError):
+                factory(malformed)
+    with pytest.raises(TypeError):
+        Geometry.from_wkb(POINT, True)
+    for srid in (-1, 2**32):
+        with pytest.raises(ValueError):
+            Geometry.from_wkb(POINT, srid)
+    collection = struct.pack("<BII", 1, 7, 1)
+    nested = collection * 64 + POINT
+    assert Geometry.from_wkb(nested).wkb == nested
+    with pytest.raises(ValueError):
+        Geometry.from_wkb(collection + nested)
+
+
+def test_vector_conversion() -> None:
+    class Number(int):
+        def __int__(self) -> int:
+            raise AssertionError("int override")
+
+        def __float__(self) -> float:
+            raise AssertionError("float override")
+
+    for n, word in ((1 << 127, 0x7F000000), (-(1 << 127), 0xFF000000),
+                    ((1 << 128) - (1 << 104), 0x7F7FFFFF),
+                    ((1 << 63) + (1 << 39) + 1, 0x5F000001)):
+        value = Vector([n])
+        assert value.bytes == struct.pack("<I", word)
+        assert value == Vector((Number(n),)) == Vector(value)
+    for bad in ([], [1] * 16384, [(1 << 128) - (1 << 103)], [float("inf")], [float("nan")]):
+        with pytest.raises(ValueError):
+            Vector(bad)
+    with pytest.raises(TypeError):
+        Vector([True])
+    for raw in (b"", b"123", struct.pack("<I", 0x7F800000), bytes(100 * 1024**2)):
+        with pytest.raises(ValueError):
+            Vector.from_bytes(raw)
+    minus = Vector([-0.])
+    same = Vector.from_bytes(struct.pack("<I", 0x80000000))
+    assert minus != Vector([0.]) and minus == same and hash(minus) == hash(same)
+    assert len(minus) == minus.dimension == 1
+
+
+def test_no_implicit_imports() -> None:
+    subprocess.run([sys.executable, "-I", "-B", "-c", """
+import sys
+import sqlaero
+assert not {"array", "numpy"}.intersection(sys.modules)
+sqlaero.Vector([1])
+sqlaero.Vector.from_bytes(bytes(4))
+assert not {"array", "numpy"}.intersection(sys.modules)
+from array import array
+del sys.modules["array"]
+for obj in (array("f", [1]), array("d", [1]), array("i", [1]), bytearray(4), memoryview(bytes(4))):
+    for build in (sqlaero.Vector, sqlaero.Vector.from_bytes):
+        try:
+            build(obj)
+        except TypeError:
+            pass
+        else:
+            raise AssertionError(type(obj))
+    assert not {"array", "numpy"}.intersection(sys.modules)
+"""], check=True)
+
+
+def test_numpy_lifetime(monkeypatch: pytest.MonkeyPatch) -> None:
+    np = import_module("numpy")
+    data = np.array([1, 2, 3], dtype=">i4")
+    vector = Vector(data)
+    data[0] = 0
+    assert vector.values == (1., 2., 3.)
+    for bad in (np.array([True]), np.array([[1]]), np.array([1j])):
+        with pytest.raises(TypeError):
+            Vector(bad)
+    with monkeypatch.context() as patch:
+        patch.setitem(sys.modules, "numpy", None)
+        with pytest.raises(ModuleNotFoundError) as missing:
+            vector.to_numpy()
+        assert missing.value.name == "numpy"
+    with monkeypatch.context() as patch:
+        patch.setattr(np, "__version__", "1.25.2")
+        with pytest.raises(NotSupportedError) as old:
+            vector.to_numpy()
+        assert old.value.code == 65556 and "CALL" not in str(old.value)
+        assert "NumPy >= 1.26.0" in str(old.value)
+    array = vector.to_numpy()
+    del vector
+    assert array.dtype == np.dtype("<f4") and array.shape == (3,)
+    assert array.tobytes() == struct.pack("<fff", 1., 2., 3.)
+    assert not array.flags.writeable
+    with pytest.raises(ValueError):
+        array.setflags(write=True)
+
+
+def test_concurrent_lazy_caches() -> None:
+    vector = Vector([1.] * 16383)
+    multi = Geometry.from_wkb(struct.pack("<BII", 1, 4, 2) + POINT + SECOND)
+    ready = Barrier(8)
+
+    def read(_: int) -> tuple[Any, ...]:
+        ready.wait(timeout=10)
+        return vector.values, multi.coordinates, multi.geometries
+
+    with ThreadPoolExecutor(8) as pool:
+        results = list(pool.map(read, range(8)))
+    for values, coords, children in results:
+        assert values is vector.values and values == (1.,) * 16383
+        assert coords is multi.coordinates and coords == ((120., 30.), (10., 20.))
+        assert children is multi.geometries and tuple(g.wkb for g in children) == (POINT, SECOND)
+
+
+@requires_mysql
+@both
+@charsets
+def test_geometry_text(label: str, charset: str) -> None:
+    with live(label, charset=charset, sql_mode=MODE) as db, db.cursor() as cur:
+        cur.execute("CREATE TEMPORARY TABLE shapes (i INT, g GEOMETRY)")
+        big = struct.pack(">BIdd", 0, 1, 120., 30.)
+        srids = (0, 4326, 3857, 3035)
+        rows = [(i, Geometry.from_wkb(big, i)) for i in srids]
+        before = inserts(db)
+        cur.executemany("INSERT INTO shapes VALUES (%s,%s)", rows)
+        assert cur.warning_count == 0 and inserts(db) == before + 1
+        cur.execute("SELECT i,g,ST_AsWKB(g,'axis-order=long-lat') FROM shapes ORDER BY i")
+        assert cur.fetchall() == tuple((i, struct.pack("<I", i) + POINT, POINT) for i in sorted(srids))
+        for i, g in rows:
+            assert g.wkb == big and g.srid == i
+        g = Geometry.from_raw(bytes(4) + POINT)
+        cur.execute("SELECT %s,%s", (sqlfunc.ST_X(g), sqlfunc.ST_SRID(g)))
+        assert cur.fetchone() == (120., 0)
+
+
+@requires_mysql
+@both
+def test_ogc_and_retained_child(label: str) -> None:
+    ring = "0 0,1 0,1 1,0 0"
+    shapes = ("POINT(1 2)", "LINESTRING(1 2,3 4)", f"POLYGON(({ring}))",
+              "MULTIPOINT((1 2),(3 4))", "MULTILINESTRING((1 2,3 4))",
+              f"MULTIPOLYGON((({ring})))", "GEOMETRYCOLLECTION(POINT(1 2))",
+              "GEOMETRYCOLLECTION EMPTY")
+    with live(label) as db, db.cursor() as cur:
+        for wkt in shapes:
+            cur.execute("SELECT ST_GeomFromText(%s)", wkt)
+            row: Any = cur.fetchone()
+            cur.execute("SELECT %s", Geometry.from_raw(row[0]))
+            assert cur.fetchone() == row and cur.warning_count == 0
+        parent = Geometry.from_wkb(struct.pack("<BII", 1, 7, 2) + POINT + SECOND, 4326)
+        child = parent.geometries[1]
+        del parent
+        cur.execute("CREATE TEMPORARY TABLE children (g GEOMETRY)")
+        cur.execute("INSERT INTO children VALUES (%s)", child)
+        cur.execute("SELECT g FROM children")
+        assert cur.fetchone() == (struct.pack("<I", 4326) + SECOND,)
+
+
+@requires_mysql
+@pytest.mark.parametrize(("label", "value"), [
+    ("84", Geometry.from_wkb(POINT)), ("97", Geometry.from_wkb(POINT)), ("84", Vector([1])),
+])
+def test_prepared_rejection(label: str, value: Geometry | Vector) -> None:
+    with live(label) as db, db.cursor() as ddl, db.cursor(prepared=True) as cur:
+        ddl.execute("CREATE TEMPORARY TABLE prefix_rows (i INT)")
+        insert = "INSERT INTO prefix_rows VALUES (%s)"
+        for action in ("execute", "many", "call", "preview", "nested"):
+            if action == "nested" and not isinstance(value, Geometry):
+                continue
+            cur.execute("SELECT 42")
+            before = statement_counts(db)
+            sent = questions(db)
+            with pytest.raises(NotSupportedError) as caught:
+                if action == "execute":
+                    cur.execute("SELECT %s", value)
+                elif action == "many":
+                    cur.executemany(insert, [(value,), (1,)])
+                elif action == "call":
+                    cur.callproc("never_sent", (value,))
+                elif action == "preview":
+                    cur.mogrify("SELECT %s", value)
+                else:
+                    cur.mogrify("SELECT %s", sqlfunc.ST_X(value))
+            assert caught.value.code == 65551
+            assert questions(db) == sent + 1
+            assert cur.fetchone() == (42,)
+            assert statement_counts(db) == before
+        before = statement_counts(db)
+        with pytest.raises(NotSupportedError) as caught:
+            cur.executemany(insert, [(1,), (value,), (3,)])
+        assert caught.value.code == 65551
+        assert statement_counts(db)["Com_stmt_execute"] == before["Com_stmt_execute"] + 1
+        ddl.execute("SELECT i FROM prefix_rows")
+        assert ddl.fetchall() == ((1,),)
+    # The independent preview keeps the last confirmed version after close.
+    with pytest.raises(NotSupportedError) as closed:
+        cur.mogrify("SELECT %s", value)
+    assert closed.value.code == 65551
+
+
+def inserts(db: Any) -> int:
+    with db.cursor() as observer:
+        observer.execute("SHOW SESSION STATUS LIKE 'Com_insert'")
+        name, value = observer.fetchone()
+        assert name in ("Com_insert", b"Com_insert")
+        return int(value)
+
+
+@requires_mysql
+@charsets
+def test_vector_text(charset: str) -> None:
+    vector = Vector.from_bytes(EXTREMES)
+    tiny = Vector.from_bytes(TINY)
+    with live("97", charset=charset, sql_mode=MODE) as db, db.cursor() as cur:
+        cur.execute("CREATE TEMPORARY TABLE vectors (v VECTOR(3))")
+        cur.execute("INSERT INTO vectors VALUES (%s)", vector)
+        assert cur.warning_count == 0
+        before = inserts(db)
+        cur.executemany("INSERT INTO vectors VALUES (%s)", [(vector,), (vector,)])
+        assert cur.warning_count == 0 and inserts(db) == before + 1
+        cur.execute("SELECT v FROM vectors WHERE HEX(v)=HEX(%s)", vector)
+        assert cur.columns[0].type_code == 242 and cur.fetchall() == ((EXTREMES,),) * 3
+        cur.execute("SELECT %s UNION ALL SELECT %s", (vector, vector))
+        assert cur.fetchall() == ((EXTREMES,),) * 2
+        cur.execute("CREATE TEMPORARY TABLE copied AS SELECT %s AS v", vector)
+        assert cur.warning_count == 0
+        cur.execute("SELECT v FROM copied")
+        assert cur.columns[0].type_code == 242 and cur.fetchone() == (EXTREMES,)
+        sent = questions(db)
+        with pytest.raises(NotSupportedError) as rejected:
+            cur.execute("SELECT %s", tiny)
+        assert rejected.value.code == 65551 and questions(db) == sent + 1
+
+
+@requires_mysql
+def test_native_vector_bindings() -> None:
+    tiny = Vector.from_bytes(TINY)
+    with live("97") as db, db.cursor() as ddl, db.cursor(prepared=True) as cur:
+        ddl.execute("CREATE TEMPORARY TABLE vectors (id INT, v VECTOR(16383))")
+        assert cur.mogrify("SELECT %s", tiny) == "SELECT STRING_TO_VECTOR('[1e-45]')"
+        # A bare parameter inherits string metadata even with a native VECTOR bind.
+        cur.execute("SELECT %s", tiny)
+        assert cur.columns[0].type_code == 253 and cur.fetchone() == ("\x01\0\0\0",)
+        before = statement_counts(db)
+        payloads = (TINY * 8, EXTREMES, None, TINY * 62, TINY * 63, TINY * 16383)
+        for i, raw in enumerate(payloads):
+            value = None if raw is None else Vector.from_bytes(raw)
+            cur.execute("INSERT INTO vectors VALUES (%s,%s)", (i, value))
+            assert cur.warning_count == 0
+        after = statement_counts(db)
+        assert after["Client_stmt_prepare"] == before["Client_stmt_prepare"] + 1
+        assert after["Com_stmt_execute"] == before["Com_stmt_execute"] + len(payloads)
+        cur.execute("SELECT v FROM vectors ORDER BY id")
+        assert cur.columns[0].type_code == 242
+        assert cur.fetchall() == tuple((raw,) for raw in payloads)
+        cur.execute("SELECT v FROM vectors WHERE HEX(v)=HEX(%s)", Vector.from_bytes(EXTREMES))
+        assert cur.fetchone() == (EXTREMES,)
+    assert cur.mogrify("SELECT %s", tiny) == "SELECT STRING_TO_VECTOR('[1e-45]')"
+
+
+@requires_mysql
+@pytest.mark.parametrize(("label", "kind", "prepared"), [
+    ("84", "GEOMETRY", False), ("97", "GEOMETRY", False),
+    ("97", "VECTOR(3)", False), ("97", "VECTOR(3)", True),
+])
+def test_call_roundtrip(label: str, kind: str, prepared: bool) -> None:
+    name = "scalar_" + uuid4().hex
+    if kind == "GEOMETRY":
+        first = Geometry.from_wkb(POINT, 4326)
+        second = Geometry.from_wkb(SECOND, 4326)
+        a, b = struct.pack("<I", 4326) + POINT, struct.pack("<I", 4326) + SECOND
+        code = 255
+    else:
+        a, b = EXTREMES, TINY * 3 if prepared else struct.pack("<fff", 3., 4., 5.)
+        first, second = Vector.from_bytes(a), Vector.from_bytes(b)
+        code = 242
+    with live(label) as db, db.cursor() as ddl, db.cursor(prepared=prepared) as cur:
+        ddl.execute(f"CREATE PROCEDURE {name}(IN x {kind}, INOUT y {kind}) "
+                    "BEGIN SELECT x,y; SET y=x; END")
+        try:
+            cur.callproc(name, (first, second), parameter_modes=("IN", "INOUT"))
+            assert cur.columns[0].type_code == cur.columns[1].type_code == code
+            assert cur.fetchone() == (a, b)
+            while cur.nextset():
+                assert cur.description is None
+            assert cur.call_output_params == {1: a}
+            if not prepared:
+                # callproc clears its private slots. Observe the server's type
+                # conversion with a separate user variable on this same session.
+                ddl.execute("SET @writeback=%s", first)
+                ddl.execute("SELECT @writeback")
+                assert ddl.columns[0].type_code == 250 and ddl.fetchone() == (a,)
+        finally:
+            ddl.execute(f"DROP PROCEDURE {name}")
+
+
+@requires_mysql
+@both
+@pytest.mark.parametrize("mode", ["IN", "INOUT"])
+def test_call_packet_preflight(label: str, mode: str) -> None:
+    with live(label, max_allowed_packet="2KB") as db, db.cursor() as cur:
+        for value in (Geometry.from_wkb(line(90)), Vector([1.] * 700)):
+            before = questions(db)
+            with pytest.raises(OperationalError) as limit:
+                cur.callproc("never_sent", (value,), parameter_modes=(mode,))
+            assert limit.value.code == 65538 and questions(db) == before + 1
+
+
+@requires_mysql
+def test_scalar_interop(monkeypatch: pytest.MonkeyPatch) -> None:
+    g, v = Geometry.from_wkb(POINT), Vector.from_bytes(EXTREMES)
+    raw = bytes(4) + POINT
+
+    class Wrapped(Enum):
+        SHAPE = g
+        VECTOR = v
+
+    with live("97") as db, db.cursor() as cur:
+        for value in (JSON(g), JSON([v])):
+            with pytest.raises(TypeError):
+                db.escape(value)
+        for scalar in (g, v):
+            with pytest.raises(TypeError):
+                json_dumps(scalar)
+        cur.execute("SELECT %s,%s", (Wrapped.SHAPE, Wrapped.VECTOR))
+        assert cur.fetchone() == (raw, EXTREMES)
+        np = import_module("numpy")
+        assert db.escape(np.array([1, 2])) == db.escape([1, 2])
+        pd = import_module("pandas")
+        data = pd.DataFrame({"g": [g, g], "v": [v, v]}, dtype=object)
+        cur.execute("CREATE TEMPORARY TABLE objects (g GEOMETRY,v VECTOR(3))")
+        cur.executemany("INSERT INTO objects VALUES (%s,%s)", data)
+        cur.execute("SELECT g,v FROM objects")
+        assert cur.fetchall() == ((raw, EXTREMES),) * 2
+
+        class Broken:
+            def __getattr__(self, name: str) -> Any:
+                raise AssertionError(name)
+
+        with monkeypatch.context() as patch:
+            patch.setitem(sys.modules, "numpy", Broken())
+            for scalar, expected in ((g, raw), (v, EXTREMES)):
+                assert db.escape(scalar)
+                cur.execute("SELECT %s", scalar)
+                assert cur.fetchone() == (expected,)
+            cur.executemany("INSERT INTO objects VALUES (%s,%s)", [(g, v), (g, v)])
+        cur.execute("SELECT g,v FROM objects")
+        assert cur.fetchall() == ((raw, EXTREMES),) * 4
+
+
+@requires_mysql
+@both
+def test_large_geometry_interrupt(label: str) -> None:
+    # A LineString can skip all coordinate pairs in one step. Force a
+    # structural scan and require interruption before the invalid tail.
+    empty = struct.pack("<BII", 1, 7, 0)
+    malformed = struct.pack("<BII", 1, 7, 3_000_000) + empty * 3_000_000 + b"x"
+    geometry = Geometry.from_wkb(line(1_500_000))
+    with live(label) as db, db.cursor() as cur:
+        cur.execute("CREATE TEMPORARY TABLE interrupted (g GEOMETRY)")
+
+        def construct() -> None:
+            Geometry.from_wkb(malformed)
+
+        def write() -> None:
+            cur.execute("INSERT INTO interrupted VALUES (%s)", geometry)
+
+        def interrupt(number: int, frame: FrameType | None) -> None:
+            if (frame is not None and frame.f_code is operation.__code__
+                    and frame.f_lasti in offsets):
+                alarm.cancel()
+                raise original
+
+        alarm = NativeAlarm(interrupt, sigint=True)
+        try:
+            for operation in (construct, write):
+                original = KeyboardInterrupt(operation.__name__)
+                offsets = native_call_offsets(operation.__code__)
+                before = questions(db)
+                start = monotonic()
+                with pytest.raises(KeyboardInterrupt) as caught:
+                    alarm.start(0.001, 0.001, wait_ready=True)
+                    operation()
+                assert caught.value is original and monotonic() - start < 2
+                assert questions(db) == before + 1
+                cur.execute("SELECT COUNT(*) FROM interrupted")
+                assert cur.fetchone() == (0,)
+        finally:
+            alarm.close()
+
+
+@requires_mysql
+def test_vector_execute_wire_type(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A VECTOR column can coerce BLOB too. Check the actual parameter tag."""
+    relay = import_module("test_prepared_lifecycle_context")
+    lifecycle: Callable[[str, None], AbstractContextManager[
+        tuple[Connection, list[tuple[str, int]]]
+    ]] = relay._lifecycle_connection
+    receive: Callable[[socket.socket, int], bytes] = relay._receive
+    with lifecycle("97", None) as (db, events), db.cursor(prepared=True) as cur:
+        executions: list[bytes] = []
+
+        def observe(peer: socket.socket, size: int) -> bytes:
+            data = receive(peer, size)
+            if size > 10 and data[0] == 0x17:
+                executions.append(data)
+            return data
+
+        with monkeypatch.context() as patch:
+            patch.setattr(relay, "_receive", observe)
+            for dimension in (62, 63, 16383):
+                cur.execute("DO %s", Vector.from_bytes(TINY * dimension))
+        assert [kind for kind, _ in events].count("execute") == len(executions) == 3
+        for packet, dimension in zip(executions, (62, 63, 16383), strict=True):
+            size = 4 * dimension
+            length = bytes([size]) if size < 251 else b"\xfc" + struct.pack("<H", size)
+            # After the fixed header: NULL bitmap, new types, type and flags.
+            assert packet[10:] == b"\x00\x01\xf2\x00" + length + TINY * dimension

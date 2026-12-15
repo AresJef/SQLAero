@@ -4,7 +4,7 @@
 # pyright: reportPrivateUsage=false
 
 import ast
-from importlib import metadata
+from importlib import metadata, util
 import inspect
 import json
 from collections.abc import Callable
@@ -21,7 +21,7 @@ from sqlaero import Connection, Cursor, error_codes, retry, sqlfunc, sqlintv, sq
 
 COLUMNAR_EXPORTS = (
     "ArrowCursor", "SSArrowCursor", "PandasCursor", "SSPandasCursor",
-    "PolarsCursor", "SSPolarsCursor", "Geometry",
+    "PolarsCursor", "SSPolarsCursor", "Geometry", "Vector",
 )
 
 
@@ -93,6 +93,13 @@ def test_columnar_selector_protocol(tmp_path: Path, cursor: str) -> None:
 def test_installed_columnar_selector(
     tmp_path: Path, provider: str, selector: str, cursor: str,
 ) -> None:
+    if util.find_spec(provider) is None:
+        # An unavailable provider must leave its public protocol usable.
+        _check_columnar_selector(
+            tmp_path, cursor, selector_import=f"from sqlaero.typing import {cursor}Selector",
+            selector="selector", parameter=f"selector: {cursor}Selector",
+        )
+        return
     module = pytest.importorskip(provider)
     typed = True
     if provider == "pyarrow":
@@ -426,6 +433,17 @@ def test_columnar_docs_match_installed_stub() -> None:
         for phrase in phrases:
             assert phrase in actual, (node.name, phrase)
 
+    for cls in (sqlaero.Geometry, sqlaero.Vector):
+        declaration = classes[cls.__name__]
+        if cls is sqlaero.Vector:
+            assert inspect.getdoc(cls) == ast.get_docstring(declaration)
+        for member in declaration.body:
+            if isinstance(member, ast.FunctionDef) and (
+                cls is sqlaero.Vector or member.name in ("from_wkb", "from_raw")
+            ):
+                expected = ast.get_docstring(member)
+                assert expected and inspect.getdoc(getattr(cls, member.name)) == expected, member.name
+
     check(Connection, classes["Connection"], "buffered Cursor reads retain independent local ownership")
     for backend, output in (("Arrow", "pyarrow.Table"), ("Pandas", "pandas.DataFrame"),
                             ("Polars", "polars.DataFrame")):
@@ -472,3 +490,43 @@ def test_columnar_docs_match_installed_stub() -> None:
                            sqlaero.ArrowCursor, sqlaero.SSArrowCursor, sqlaero.PandasCursor,
                            sqlaero.SSPandasCursor, sqlaero.PolarsCursor, sqlaero.SSPolarsCursor):
                 check(cursor.call_output_params, members["call_output_params"], *vector_out)
+
+
+def test_scalar_types_without_providers(tmp_path: Path) -> None:
+    """Resolve only installed SQLAero declarations and the standard library."""
+    import shutil
+
+    shutil.copytree(Path(sqlaero.__file__).parent, tmp_path / "sqlaero",
+                    ignore=shutil.ignore_patterns("*.so", "*.pyd", "__pycache__"))
+    (tmp_path / "positive.py").write_text("""from typing import assert_type
+from sqlaero import Cursor, Geometry, Vector
+def bind(cur: Cursor, raw: bytes) -> None:
+    g = assert_type(Geometry.from_raw(raw), Geometry)
+    assert_type(Geometry.from_wkb(g.wkb, srid=g.srid), Geometry)
+    v = assert_type(Vector.from_bytes(raw), Vector)
+    assert_type(Vector(v), Vector)
+    assert_type(Vector([1, 2]).values, tuple[float, ...])
+    assert_type(Vector((1, 2)).dimension, int)
+    cur.execute("SELECT %s, %s", (g, v))
+""")
+    negative = ["from array import array", "from sqlaero import Geometry, Vector",
+                "Geometry()", "class Derived(Vector): pass", "Vector(array('f', [1.]))",
+                "Vector(bytearray(4))", "Vector(memoryview(bytes(4)))"]
+    (tmp_path / "negative.py").write_text("\n".join(negative))
+    configuration = tmp_path / "pyrightconfig.json"
+    configuration.write_text(json.dumps({
+        "include": ["positive.py", "negative.py"], "typeCheckingMode": "strict",
+        "venvPath": ".", "venv": "empty", "pythonVersion": "3.12",
+    }))
+    (tmp_path / "empty/lib/python3.12/site-packages").mkdir(parents=True)
+    result = subprocess.run(["pyright", "--outputjson", "--project", str(configuration)],
+                            text=True, capture_output=True, timeout=30)
+    diagnostics = json.loads(result.stdout)["generalDiagnostics"]
+    assert result.returncode == 1, result.stdout
+    assert all(Path(d["file"]).name == "negative.py" and d["severity"] == "error"
+               for d in diagnostics), result.stdout
+    assert {d["range"]["start"]["line"] for d in diagnostics} == set(range(2, 7))
+    with pytest.raises(TypeError):
+        getattr(sqlaero, "Geometry")()
+    with pytest.raises(TypeError):
+        type("Derived", (sqlaero.Vector,), {})

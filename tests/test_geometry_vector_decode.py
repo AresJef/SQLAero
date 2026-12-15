@@ -242,6 +242,14 @@ def test_vector_out(label: str, backend: str, monkeypatch: pytest.MonkeyPatch) -
                         check_array(outputs[index], RAW)
                 with pytest.raises(TypeError):
                     outputs[0] = None
+                if label == "97":
+                    initial = sqlaero.Vector([9, 8, 7])
+                    cur.callproc(name, (None, initial), parameter_modes=("OUT", "INOUT"))
+                    assert rows(cur.fetchall(), backend) == [(7,)]
+                    while cur.nextset():
+                        assert cur.description is None
+                    check_array(cur.call_output_params[1], RAW)
+                    assert initial.values == (9., 8., 7.)
         finally:
             ddl.execute(f"DROP PROCEDURE {name}")
 
