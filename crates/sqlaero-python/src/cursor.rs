@@ -395,6 +395,7 @@ impl SSArrowCursor {
     }
 }
 /// Buffered pandas.DataFrame results. Default arraysize = 10_000.
+/// Requires pyarrow at runtime and uses only Arrow-backed dtypes.
 /// fetchone() returns one row in this format or None at EOF.
 /// fetchmany() and fetchall() preserve the full schema for zero rows.
 /// Iteration yields batches of up to arraysize rows.
@@ -405,6 +406,7 @@ pub(crate) struct PandasCursor {
     core: CursorCore,
 }
 /// Streaming pandas.DataFrame results. Default arraysize = 10_000.
+/// Requires pyarrow at runtime and uses only Arrow-backed dtypes.
 /// fetchone() returns one row in this format or None at EOF.
 /// fetchmany() and fetchall() preserve the full schema for zero rows.
 /// Iteration yields batches of up to arraysize rows.
@@ -2839,10 +2841,18 @@ macro_rules! cursor_api {
             /// counts remain readable after Cursor/Connection close; unknown
             /// stays None. Keeping counts does not retain whole row buffers.
             #[getter] fn batch_row_count<'py>(&self,py:Python<'py>)->PyResult<Bound<'py,PyAny>> { self.core.batch_row_count(py) }
-            /// Confirmed callproc OUT/INOUT values by original argument index,
-            /// or None while unready. Reading sends no SQL. Successful values
-            /// are reused; output Decode follows this operation's frozen policy.
-            /// Confirmed output stays readable after close and failed cleanup.
+            /// Confirmed OUT/INOUT values by original callproc argument position; no I/O.
+            ///
+            /// None means not ready; a confirmed pure-IN call gives an empty read-only
+            /// mapping. A contained None is SQL NULL. Direct execute CALL does not infer
+            /// managed outputs. Decode errors retain actual policy failures; valid native
+            /// outputs can first materialize after close. Old returned mappings remain
+            /// independent after later calls, and reading this property never drains SS.
+            /// Successful reads reuse the mapping. Confirmed outputs retain their
+            /// execution-time settings and remain readable after failed cleanup.
+            /// Even for a columnar CALL, call_output_params uses row decoding and
+            /// requires NumPy on first access to a native VECTOR output with
+            /// decode_vector=True.
             #[getter] fn call_output_params<'py>(&self,py:Python<'py>)->PyResult<Bound<'py,PyAny>> { self.core.call_output_params(py) }
             /// Move within the current set; success returns None. value uses
             /// __index__ (bool excluded); mode is relative by default or absolute.
@@ -2922,8 +2932,8 @@ macro_rules! cursor_api {
 cursor_api! {
     (decode_json,set_decode_json,"Default False. Row cursors return JSON text as str. True parses JSON fields into Python values. Malformed, incomplete or out-of-range JSON raises DataError without text fallback. TEXT is unaffected. All columnar cursors reject decode_json=True with NotSupportedError before sending SQL. Use decode_json=False for UTF-8 string columns or a row cursor for Python objects. SQL NULL remains None in rows and null in columns.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
     (decode_geometry,set_decode_geometry,"Default False returns GEOMETRY as bytes in rows and binary in columns. True returns a read-only Geometry in rows and Arrow struct<srid: uint32, wkb: binary> in columns.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
-    (decode_vector,set_decode_vector,"Default False returns VECTOR as bytes in rows and binary in columns. True returns a read-only 1D numpy.ndarray[float32] in rows and checks NumPy before sending SQL. Columnar output uses Arrow list<float32> without requiring NumPy.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
-    (decode_set,set_decode_set,"Default False returns SET text. With True, row cursors return an ordered tuple[str, ...] and columnar cursors return ordered list[str] values (Arrow list<utf8>). An empty SET becomes () or [] respectively. Empty members are preserved. SQL NULL remains None in rows and null in columns.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
+    (decode_vector,set_decode_vector,"Default False returns VECTOR as bytes in rows and binary in columns. True returns a read-only 1D numpy.ndarray[float32] in rows and checks NumPy before sending SQL. Columnar output uses Arrow list<float32> without requiring NumPy. Even for a columnar CALL, call_output_params uses row decoding and requires NumPy on first access to a native VECTOR output with decode_vector=True.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
+    (decode_set,set_decode_set,"Default False returns SET text. With True, row cursors return an ordered tuple[str, ...] and columnar cursors return ordered list[str] values (Arrow list<utf8>). An empty raw SET field yields () in rows or [] in columns. Only comma-delimited empty members are preserved. SQL NULL remains None in rows and null in columns.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
     (decode_bit,set_decode_bit,"Default False preserves exact BIT bytes including leading zeros (bytes in rows, binary in columns). True interprets BIT as unsigned big-endian integers (int in rows, uint64 in columnar output), never bool. Invalid BIT contents raise DataError. SQL NULL remains None in rows and null in columns.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
     (use_decimal,set_use_decimal,"Default True returns exact decimal.Decimal values in rows. Exact columnar output requires reliable precision and scale and uses Decimal128 up to precision 38 or Decimal256 up to 76. Polars cannot represent Decimal256. False uses correctly rounded binary64 (float in rows, float64 in columns), potentially losing precision. Invalid or non-finite values raise DataError. SQL NULL remains None in rows and null in columns.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
     (use_timedelta,set_use_timedelta,"Default True returns MySQL TIME as datetime.timedelta in rows or duration[us] in columnar output, including negative and multi-day durations. With False, rows return datetime.time, Arrow and pandas use time64[us], and Polars uses Time (nanosecond storage, microsecond input precision). In this mode, negative values and durations of at least 24 hours raise DataError. SQL NULL remains None in rows and null in columns.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),

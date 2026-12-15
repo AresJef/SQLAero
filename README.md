@@ -212,7 +212,7 @@ JSON target precision; only the subsequent SQL text encoding uses connection
 settings. See the [JSON input guide](docs/shared-transcode-json.md) for value,
 structure, error, ownership and source-call boundaries.
 
-Rows default to tuples. `connection.cursor(dict)` selects `DictCursor`;
+Row Cursors default to tuples. `connection.cursor(dict)` selects `DictCursor`;
 `streaming=True` selects `SSCursor` or `SSDictCursor` for the chosen row format.
 The same selection is available on `connection.transaction()`. Buffered results
 are received into native storage, then converted lazily by fetch. Streaming
@@ -222,6 +222,65 @@ leaves its original position unchanged.
 `columns` is an immutable sequence with integer/slice/unique-key access;
 `names` preserves actual labels, while `keys` resolves duplicate labels once.
 Old column snapshots remain valid after another execution or Cursor close.
+
+### Columnar results and field decoding
+
+Pass a Cursor class to `connection.cursor()` or `connection.transaction()`.
+Choose `ArrowCursor`, `PandasCursor` or `PolarsCursor` for buffered results, or
+`SSArrowCursor`, `SSPandasCursor` or `SSPolarsCursor` for streaming. Both
+factories also accept the exact, already imported `pyarrow.Table`,
+`pandas.DataFrame` or `polars.DataFrame` class. Selection imports no packages.
+Before sending SQL (including BEGIN), SQLAero loads the required packages on
+demand and checks their versions and the Decode policy. Missing packages,
+unsupported versions and `decode_json=True` fail before any command is sent.
+
+Arrow requires pyarrow 15.0.0 or later. Pandas requires pandas 2.2.2 or later
+and pyarrow 16.0.0 or later at runtime. Its columns always use Arrow-backed
+dtypes, with no NumPy or object fallback. Polars requires polars 1.10.0 or later.
+
+Columnar Cursors default to `arraysize = 10_000` (row Cursors default to `1`).
+Iteration yields batches. `fetchone()` returns a one-row Table or DataFrame,
+or `None` at EOF. For an empty SELECT or at EOF, `fetchmany()` and `fetchall()`
+return a zero-row object with the full schema. The internal Arrow
+`RecordBatchReader` is never exposed.
+
+```python
+from sqlaero import ArrowCursor
+
+with connection.cursor(ArrowCursor) as cursor:
+    cursor.arraysize = 2
+    cursor.execute("SELECT CAST(NULL AS SIGNED) AS n")
+    batch = cursor.fetchmany()
+    assert batch.column("n").to_pylist() == [None]
+    assert cursor.fetchone() is None
+    cursor.execute("SELECT CAST(NULL AS SIGNED) AS n WHERE FALSE")
+    empty = cursor.fetchall()
+    assert empty.num_rows == 0 and empty.schema == batch.schema
+```
+
+The same mapping applies to text and prepared binary results. Column types
+below use Arrow notation for all three backends. SQL NULL becomes `None` in
+rows and null in columns.
+
+| Field or option | Row Cursors | Arrow, Pandas and Polars |
+| --- | --- | --- |
+| Text and JSON | `str` by default. Only rows allow `surrogateescape` for invalid text or JSON parsing. | Valid UTF-8 text. JSON requires `decode_json=False`. |
+| DATE and DATETIME | `date` and `datetime`, with optional string fallback for invalid dates | `date32` and `timestamp[us]`. Invalid dates always raise `DataError`. |
+| TIME | `timedelta` by default, or `time` with `use_timedelta=False` | `duration[us]` by default, or `time64[us]` for clock times only (Polars Time stores nanoseconds at microsecond input precision). |
+| SET | Text by default. With `decode_set=True`, an ordered tuple. | Text by default. With decoding enabled, an ordered `list<utf8>`. An empty raw field yields `()` in rows or `[]` in columns. Only comma-delimited empty members survive. |
+| DECIMAL | `Decimal` by default, or `float` with `use_decimal=False` | Exact output needs reliable precision and scale. Decimal128 up to precision 38, Decimal256 through 76. Polars rejects Decimal256 with `NotSupportedError`. Disabling exact output selects `float64`. |
+| GEOMETRY | Raw `bytes`, or SQLAero's read-only `Geometry` with `decode_geometry=True` | Raw `binary`, or `struct<srid: uint32, wkb: binary>` when decoded |
+| VECTOR (MySQL 9.7) | Raw `bytes`, or a read-only 1D `numpy.ndarray` of `float32` with `decode_vector=True` | Raw `binary`, or `list<float32>` when decoded. Vector decoding itself needs no NumPy. |
+
+GEOMETRY and VECTOR options affect query decoding only. They add no Escape
+support for writing values back. Even on a columnar Cursor, `call_output_params`
+uses row decoding. With `decode_vector=True`, reading that mapping for the first
+time requires NumPy if a CALL output has native VECTOR metadata.
+
+`result_memory_limit` applies per result and `total_result_memory_limit` across
+the connection. Both cover the native construction peak, retained `RowBatch`
+buffers and buffers kept alive by failed export tracebacks. Once successfully
+handed to the caller, independent output objects leave connection accounting.
 
 ### Execution and result options
 
@@ -333,7 +392,9 @@ boundary against deliberate access. Clearing a slot to NULL does not delete it
 or promise secure erasure. Internal cleanup shares the remaining deadline and
 never replaces the original primary exception or replays a CALL.
 
-`decode_date_strict=False` returns an invalid calendar as a string. Text protocol
+Only row Cursors support these fallbacks. With `decode_text_strict=False`,
+undecodable text bytes survive via `surrogateescape`. With
+`decode_date_strict=False`, invalid calendar dates become strings. Text protocol
 preserves the received calendar spelling using the result codec. Binary protocol
 has no original text: it formats actual components and trustworthy fractional
 precision, for example `0000-00-00 00:00:00.000000` for zero DATETIME with fsp 6.
@@ -385,7 +446,8 @@ units, defaults, None behavior, effects and closed-state rules.
 Decode options on Connection default new Cursors; Cursor settings apply to new
 executions. Existing results keep their execution-time settings. Options include
 `decode_json`, `decode_set`, `decode_bit`, `use_decimal`, `use_timedelta`,
-`decode_text_strict` and `decode_date_strict`.
+`decode_geometry`, `decode_vector`, `decode_text_strict` and `decode_date_strict`.
+Columnar Cursors always enforce strict text and calendar decoding.
 
 See [errors and diagnostic snapshots](docs/errors.md), the maintained
 [error-code catalog](docs/error-codes.md), and [explicit outer retry](docs/retry.md).

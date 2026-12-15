@@ -1125,11 +1125,19 @@ class Connection:
         ...
     @property
     def result_memory_limit(self) -> int:
-        """Per-result native capacity limit in bytes, readable after close."""
+        """Native per-result capacity limit in bytes, readable after close.
+        The limit covers the construction peak, retained RowBatch buffers and
+        buffers held by live failed-export tracebacks. Independent outputs leave
+        connection accounting on successful handover.
+        """
         ...
     @property
     def total_result_memory_limit(self) -> int:
-        """Connection aggregate native result limit in bytes, readable after close."""
+        """Aggregate native result capacity limit in bytes, readable after close.
+        The limit covers the construction peak, retained RowBatch buffers and
+        buffers held by live failed-export tracebacks. Independent outputs leave
+        connection accounting on successful handover.
+        """
         ...
     @property
     def decode_json(self) -> bool:
@@ -1167,6 +1175,9 @@ class Connection:
         """Default False returns VECTOR as bytes in rows and binary in columns. True returns a
         read-only 1D numpy.ndarray[float32] in rows and checks NumPy before sending SQL.
         Columnar output uses Arrow list<float32> without requiring NumPy.
+        Even for a columnar CALL, call_output_params uses row decoding and
+        requires NumPy on first access to a native VECTOR output with
+        decode_vector=True.
 
         This local default is copied only to new Cursors; existing Cursors and results do not
         change. Exact bool assignment only; other types raise TypeError. Reads and
@@ -1180,8 +1191,10 @@ class Connection:
     def decode_set(self) -> bool:
         """Default False returns SET text. With True, row cursors return an ordered
         tuple[str, ...] and columnar cursors return ordered list[str] values (Arrow
-        list<utf8>). An empty SET becomes () or [] respectively. Empty members are
-        preserved. SQL NULL remains None in rows and null in columns.
+        list<utf8>).
+        An empty raw SET field yields () in rows or [] in columns. Only
+        comma-delimited empty members are preserved. SQL NULL remains None in rows
+        and null in columns.
 
         This local default is copied only to new Cursors; existing Cursors and results
         do not change. Exact bool assignment only; other types raise TypeError. Reads
@@ -1565,6 +1578,11 @@ class _CursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
         managed outputs. Decode errors retain actual policy failures; valid native
         outputs can first materialize after close. Old returned mappings remain
         independent after later calls, and reading this property never drains SS.
+        Successful reads reuse the mapping. Confirmed outputs retain their
+        execution-time settings and remain readable after failed cleanup.
+        Even for a columnar CALL, call_output_params uses row decoding and
+        requires NumPy on first access to a native VECTOR output with
+        decode_vector=True.
         """
         ...
     @property
@@ -1651,6 +1669,9 @@ class _CursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
         """Default False returns VECTOR as bytes in rows and binary in columns. True returns a
         read-only 1D numpy.ndarray[float32] in rows and checks NumPy before sending SQL.
         Columnar output uses Arrow list<float32> without requiring NumPy.
+        Even for a columnar CALL, call_output_params uses row decoding and
+        requires NumPy on first access to a native VECTOR output with
+        decode_vector=True.
 
         The initial value is copied from Connection. Changes apply only to subsequent
         executions; existing results keep their execution-time snapshot. Exact bool
@@ -1665,8 +1686,10 @@ class _CursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
     def decode_set(self) -> bool:
         """Default False returns SET text. With True, row cursors return an ordered
         tuple[str, ...] and columnar cursors return ordered list[str] values (Arrow
-        list<utf8>). An empty SET becomes () or [] respectively. Empty members are
-        preserved. SQL NULL remains None in rows and null in columns.
+        list<utf8>).
+        An empty raw SET field yields () in rows or [] in columns. Only
+        comma-delimited empty members are preserved. SQL NULL remains None in rows
+        and null in columns.
 
         The initial value is copied from Connection. Changes apply only to subsequent
         executions; existing results keep their execution-time snapshot. Exact bool
@@ -1834,6 +1857,7 @@ class SSArrowCursor(_CursorCore[Any, Any, int | None]):
 @final
 class PandasCursor(_CursorCore[Any, Any, int]):
     """Buffered pandas.DataFrame results. Default arraysize = 10_000.
+    Requires pyarrow at runtime and uses only Arrow-backed dtypes.
     fetchone() returns one row in this format or None at EOF.
     fetchmany() and fetchall() preserve the full schema for zero rows.
     Iteration yields batches of up to arraysize rows.
@@ -1844,6 +1868,7 @@ class PandasCursor(_CursorCore[Any, Any, int]):
 @final
 class SSPandasCursor(_CursorCore[Any, Any, int | None]):
     """Streaming pandas.DataFrame results. Default arraysize = 10_000.
+    Requires pyarrow at runtime and uses only Arrow-backed dtypes.
     fetchone() returns one row in this format or None at EOF.
     fetchmany() and fetchall() preserve the full schema for zero rows.
     Iteration yields batches of up to arraysize rows.

@@ -173,11 +173,13 @@ impl Transaction {
             (runtime.options, runtime.timeouts)
         };
         let mut budget = timeouts.operation();
+        let enter_error = |error| errors::at(py, error, "transaction.enter");
         let _preflight = self
             .format
-            .preflight(py, options, connection.output_types())?;
-        connection.open(py)?;
-        crate::control::checkpoint(py, Some(&budget))?;
+            .preflight(py, options, connection.output_types())
+            .map_err(enter_error)?;
+        connection.open(py).map_err(enter_error)?;
+        crate::control::checkpoint(py, Some(&budget)).map_err(enter_error)?;
         self.entered.store(true, Ordering::Release);
         if self
             .scope
@@ -435,5 +437,114 @@ impl Transaction {
                 None => Ok(false),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connection::tests::connected_pair;
+    use pyo3::types::PyDict;
+    use std::io::Read;
+
+    #[test]
+    fn transaction_preflight_stages() -> PyResult<()> {
+        Python::initialize();
+        Python::attach(|py| {
+            let (owner, mut peer) = connected_pair(py);
+            let globals = PyDict::new(py);
+            let module = PyModule::new(py, "transaction_native")?;
+            crate::_sqlaero(&module)?;
+            globals.set_item("m", module)?;
+            globals.set_item("conn", owner.bind(py))?;
+            py.run(
+                cr#"
+import sys, time
+from importlib.util import spec_from_loader
+
+tx = conn.transaction(m.ArrowCursor)
+stages = []
+def reject(context, expected, code=None):
+    try:
+        context.__enter__()
+    except expected as error:
+        assert type(error) is expected
+        if code is not None:
+            assert error.code == code
+            stages.append(error.error_info.stage)
+        return error
+    raise AssertionError("unexpected transaction entry")
+
+class ArrowLoader:
+    def find_spec(self, fullname, path, target=None):
+        if fullname == "pyarrow":
+            return spec_from_loader(fullname, self)
+    def create_module(self, spec):
+        return None
+    def exec_module(self, module):
+        if failure is not None:
+            raise failure
+        module.__version__ = version
+        module.Table = type("Table", (), {})
+        module.RecordBatchReader = type("Reader", (), {"from_stream": staticmethod(int)})
+        if version == "16.0.0":
+            time.sleep(0.05)
+
+loader = ArrowLoader()
+saved = sys.modules.pop("pyarrow", None)
+sys.meta_path.insert(0, loader)
+try:
+    conn.decode_json = True
+    reject(tx, m.NotSupportedError, 65556)
+    conn.decode_json = False
+    failure = ModuleNotFoundError(name="pyarrow")
+    assert reject(tx, ModuleNotFoundError).name == "pyarrow"
+    for failure in (ModuleNotFoundError(name="dependency"), KeyboardInterrupt()):
+        assert reject(tx, type(failure)) is failure
+    failure = None
+    version = "0.1.0"
+    reject(tx, m.NotSupportedError, 65556)
+    sys.modules.pop("pyarrow")
+    version = "16.0.0"
+    conn.operation_timeout = 0.02
+    reject(tx, m.OperationalTimeoutError, 65544)
+    assert not conn.closed
+finally:
+    sys.meta_path.remove(loader)
+    sys.modules.pop("pyarrow", None)
+    if saved is not None:
+        sys.modules["pyarrow"] = saved
+"#,
+                Some(&globals),
+                None,
+            )?;
+            let tx = globals
+                .get_item("tx")?
+                .unwrap()
+                .cast_into::<Transaction>()?;
+            let state = tx.borrow();
+            assert!(!state.entered.load(Ordering::Acquire));
+            assert!(!state.owns.load(Ordering::Acquire));
+            assert!(!state.scope.swap(true, Ordering::AcqRel));
+            py.run(
+                cr#"
+conn.operation_timeout = 2
+other = conn.transaction()
+for reason in ("already owns", "more than once"):
+    error = reject(other, m.InterfaceError)
+    assert reason in str(error) and error.error_info.stage is None, repr(error)
+"#,
+                Some(&globals),
+                None,
+            )?;
+            peer.set_nonblocking(true).unwrap();
+            assert_eq!(
+                peer.read(&mut [0]).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            let stages: Vec<Option<String>> = globals.get_item("stages")?.unwrap().extract()?;
+            assert_eq!(stages, vec![Some("transaction.enter".to_owned()); 3]);
+            Ok(())
+        })
     }
 }
