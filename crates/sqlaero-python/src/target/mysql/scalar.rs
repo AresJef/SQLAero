@@ -98,8 +98,11 @@ pub(super) fn try_write_extended(
         &mut TextSink::new(output),
         context,
         budget,
-        true,
-        prepared_preview,
+        if prepared_preview {
+            Mode::PreparedPreview
+        } else {
+            Mode::Text
+        },
     )
 }
 
@@ -129,7 +132,7 @@ pub(crate) fn try_write_native(
         write_primitive(source, value.py(), output, context, budget, false)?;
         return Ok(true);
     }
-    write_extended(types, value, output, context, budget, false, false)
+    write_extended(types, value, output, context, budget, Mode::Native)
 }
 
 #[inline(always)]
@@ -156,6 +159,13 @@ fn write_primitive<D: Consumer<Context = Context, Error = ValueError> + ?Sized>(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Text,
+    Native,
+    PreparedPreview,
+}
+
 /// Read through the single extended registry, then consume source facts.
 #[inline(never)]
 fn write_extended<D: sink::ParameterSink + ?Sized>(
@@ -164,25 +174,79 @@ fn write_extended<D: sink::ParameterSink + ?Sized>(
     output: &mut D,
     context: &Context,
     budget: Option<&dyn Checkpoint>,
-    text_output: bool,
-    prepared_preview: bool,
+    mode: Mode,
 ) -> PyResult<bool> {
     let py = value.py();
-    if value.is_exact_instance_of::<json::Json>() {
-        super::json::write(
-            value.cast_exact()?,
-            types,
-            output,
-            context,
-            budget,
-            text_output,
-        )?;
+    // Exact standard types are disjoint from JSON and spatial wrappers.
+    if let Some(source) = scalar_source::read_standard(types, value, false, budget)? {
+        return consume_source(types, source, py, output, context, budget);
+    }
+    write_nonstandard(types, value, output, context, budget, mode)
+}
+
+// Keep provider discovery and wrapper dispatch out of the standard scalar frame.
+#[inline(never)]
+fn write_nonstandard(
+    types: &ScalarTypes,
+    value: &Bound<'_, PyAny>,
+    output: &mut (impl sink::ParameterSink + ?Sized),
+    context: &Context,
+    budget: Option<&dyn Checkpoint>,
+    mode: Mode,
+) -> PyResult<bool> {
+    let py = value.py();
+    if let Ok(json) = value.cast_exact::<json::Json>() {
+        super::json::write(json, types, output, context, budget, mode != Mode::Native)?;
         return Ok(true);
     }
+    if is_exact_spatial_scalar(value) {
+        return write_spatial(value, output, context, budget, mode);
+    }
+    if super::is_sql_structure(value) {
+        return Ok(false);
+    }
+    let Some(source) = scalar_source::read_provider_or_subclass(types, value, false, budget)?
+    else {
+        return Ok(false);
+    };
+    consume_source(types, source, py, output, context, budget)
+}
+
+#[inline(always)]
+fn consume_source(
+    types: &ScalarTypes,
+    source: scalar_source::Source<'_, '_>,
+    py: Python<'_>,
+    output: &mut (impl sink::ParameterSink + ?Sized),
+    context: &Context,
+    budget: Option<&dyn Checkpoint>,
+) -> PyResult<bool> {
+    match source {
+        scalar_source::Source::Native(value) => emit(output, py, value, context)?,
+        scalar_source::Source::Decimal(value) => {
+            write_decimal(types, value, output, context, budget)?;
+        }
+        scalar_source::Source::StructTime(value) => {
+            write_struct_time(types, value, output, context, budget)?;
+        }
+    }
+    Ok(true)
+}
+
+#[cold]
+#[inline(never)]
+fn write_spatial(
+    value: &Bound<'_, PyAny>,
+    output: &mut (impl sink::ParameterSink + ?Sized),
+    context: &Context,
+    budget: Option<&dyn Checkpoint>,
+    mode: Mode,
+) -> PyResult<bool> {
+    let py = value.py();
     let failure = |error| sink::failure(py, error);
     if let Ok(geometry) = value.cast_exact::<crate::output::geometry::Geometry>() {
         // Nested preview operands write text inside an already counted slot.
-        if prepared_preview {
+        if mode == Mode::PreparedPreview {
             return Err(failure(ValueError::UnsupportedCapability(concat!(
                 "GEOMETRY parameters are not supported in MySQL prepared statements; ",
                 "pass WKB bytes and SRID to ST_GeomFromWKB(%s, %s, 'axis-order=long-lat') ",
@@ -201,54 +265,31 @@ fn write_extended<D: sink::ParameterSink + ?Sized>(
         output.geometry_end(context).map_err(failure)?;
         return Ok(true);
     }
-    if let Ok(vector) = value.cast_exact::<crate::vector::Vector>() {
-        const CHUNK_BYTES: usize = 4096;
-        let raw = vector.get().raw_bytes();
-        control::bytes(py, budget, raw.len())?;
-        if output
-            .try_write_vector_native(raw, context)
-            .map_err(failure)?
-        {
-            return Ok(true);
-        }
-        for chunk in raw.chunks(CHUNK_BYTES) {
-            control::bytes(py, budget, chunk.len())?;
-            if sqlaero_core::result::vector::has_subnormal(chunk) {
-                return Err(failure(ValueError::UnsupportedCapability(concat!(
-                    "MySQL 9.7 text STRING_TO_VECTOR does not support subnormal float32 values; ",
-                    "use prepared=True for native binary VECTOR binding"
-                ))));
-            }
-        }
-        output.vector_start(raw.len(), context).map_err(failure)?;
-        for chunk in raw.chunks(CHUNK_BYTES) {
-            control::bytes(py, budget, chunk.len().saturating_mul(4))?;
-            output.vector_fragment(chunk, context).map_err(failure)?;
-        }
-        output.vector_end(context).map_err(failure)?;
+    let vector = value.cast_exact::<crate::vector::Vector>()?;
+    const CHUNK_BYTES: usize = 4096;
+    let raw = vector.get().raw_bytes();
+    control::bytes(py, budget, raw.len())?;
+    if output
+        .try_write_vector_native(raw, context)
+        .map_err(failure)?
+    {
         return Ok(true);
     }
-    let source = match scalar_source::read_standard(types, value, false, budget)? {
-        Some(source) => source,
-        None if super::is_sql_structure(value) => return Ok(false),
-        None => {
-            let Some(source) =
-                scalar_source::read_provider_or_subclass(types, value, false, budget)?
-            else {
-                return Ok(false);
-            };
-            source
-        }
-    };
-    match source {
-        scalar_source::Source::Native(value) => emit(output, py, value, context)?,
-        scalar_source::Source::Decimal(value) => {
-            write_decimal(types, value, output, context, budget)?;
-        }
-        scalar_source::Source::StructTime(value) => {
-            write_struct_time(types, value, output, context, budget)?;
+    for chunk in raw.chunks(CHUNK_BYTES) {
+        control::bytes(py, budget, chunk.len())?;
+        if sqlaero_core::result::vector::has_subnormal(chunk) {
+            return Err(failure(ValueError::UnsupportedCapability(concat!(
+                "MySQL 9.7 text STRING_TO_VECTOR does not support subnormal float32 values; ",
+                "use prepared=True for native binary VECTOR binding"
+            ))));
         }
     }
+    output.vector_start(raw.len(), context).map_err(failure)?;
+    for chunk in raw.chunks(CHUNK_BYTES) {
+        control::bytes(py, budget, chunk.len().saturating_mul(4))?;
+        output.vector_fragment(chunk, context).map_err(failure)?;
+    }
+    output.vector_end(context).map_err(failure)?;
     Ok(true)
 }
 

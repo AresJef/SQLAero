@@ -445,6 +445,24 @@ enum RowInput<'r, 'py> {
 type NativeInput<'a, 'py> = (Shape, &'a mut (dyn PreparedSource<'py> + 'a));
 
 impl<'r, 'py> RowInput<'r, 'py> {
+    // Keep provider discovery out of the sequence-row construction path.
+    #[inline(never)]
+    fn non_sequence(
+        value: &Bound<'py, PyAny>,
+        types: &ScalarTypes,
+        budget: &dyn Checkpoint,
+    ) -> PyResult<Self> {
+        if !scalar::is_exact_spatial_scalar(value)
+            && let Some(source) = mysql_source(value, types, budget)?
+        {
+            return Ok(Self::Native(NativeRow {
+                source: SourceRef::Owned(source),
+            }));
+        }
+        Ok(Self::Scalar)
+    }
+
+    #[inline(always)]
     fn open<'a>(
         &'a mut self,
         value: &Bound<'py, PyAny>,
@@ -454,20 +472,14 @@ impl<'r, 'py> RowInput<'r, 'py> {
         let py = value.py();
         // Keep Sequence's original local-drop lifetime and NativeRow's
         // original value-before-provider field-drop order.
-        let sequence = match std::mem::replace(self, RowInput::Scalar) {
-            RowInput::Sequence(sequence) => Some(sequence),
-            input => {
-                *self = input;
-                None
+        match std::mem::replace(self, RowInput::Scalar) {
+            RowInput::Sequence(sequence) => {
+                if itemize {
+                    visit.enter(py, sequence.sequence().identity())?;
+                }
+                return Ok((Some(sequence), None));
             }
-        };
-        let row = if itemize {
-            sequence.as_ref().map(SequenceRef::sequence)
-        } else {
-            None
-        };
-        if let Some(row) = row {
-            visit.enter(py, row.identity())?;
+            input => *self = input,
         }
         // The prepared logical shape belongs to this row. Resolve its
         // owner once, but still acquire each physical cell at its slot.
@@ -485,7 +497,7 @@ impl<'r, 'py> RowInput<'r, 'py> {
             None
         };
 
-        Ok((sequence, native))
+        Ok((None, native))
     }
 }
 
@@ -622,14 +634,8 @@ impl<'r, 'py> Row<'r, 'py> {
         let input =
             if let Some(sequence) = RolloverSequence::from(&value, types, &[], Some(budget))? {
                 RowInput::Sequence(SequenceRef::Owned(sequence))
-            } else if scalar::is_exact_spatial_scalar(&value) {
-                RowInput::Scalar
-            } else if let Some(source) = mysql_source(&value, types, budget)? {
-                RowInput::Native(NativeRow {
-                    source: SourceRef::Owned(source),
-                })
             } else {
-                RowInput::Scalar
+                RowInput::non_sequence(&value, types, budget)?
             };
         Ok(Self {
             value,
