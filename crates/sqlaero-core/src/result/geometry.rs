@@ -59,7 +59,7 @@ pub struct ParsedGeometry {
     pub srid: u32,
     /// Root WKB type.
     pub kind: GeometryKind,
-    /// Start of the unmodified WKB after the four-byte SRID.
+    /// Offset of the unmodified WKB, zero for pure WKB.
     pub wkb_offset: usize,
     /// True when no coordinate pairs occur anywhere in this geometry.
     pub is_empty: bool,
@@ -182,68 +182,157 @@ pub fn coordinate_sequences(mut wkb: &[u8]) -> impl Iterator<Item = Coordinates<
     })
 }
 
-// Consume one complete WKB tree, leaving siblings for the caller. Each frame
-// records only the number and allowed kind of children still to read.
-fn scan(input: &mut &[u8], max_depth: usize) -> Result<(GeometryKind, bool), GeometryError> {
-    let mut stack = [(0_usize, None); MAX_GEOMETRY_DEPTH];
-    let mut depth = 0;
-    let mut empty = true;
-    let (mut order, mut kind) = header(input)?;
-    let root = kind;
-    loop {
+/// Result of one bounded scan window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanProgress {
+    /// More structure remains to be checked.
+    Pending,
+    /// One complete geometry has been validated.
+    Complete(ParsedGeometry),
+}
+
+/// Allocation-free structural scanner. Discard the scanner after an error.
+pub struct WkbScanner<'a> {
+    input: &'a [u8],
+    parsed: ParsedGeometry,
+    stack: [(usize, Option<GeometryKind>); MAX_GEOMETRY_DEPTH],
+    max_depth: usize,
+    depth: usize,
+    rings: usize,
+    ring_order: Order,
+}
+
+impl<'a> WkbScanner<'a> {
+    /// Read the root header and count of one pure WKB geometry.
+    ///
+    /// # Errors
+    /// Rejects an invalid root or nesting beyond the configured limit.
+    pub fn new(mut wkb: &'a [u8], max_depth: usize) -> Result<Self, GeometryError> {
+        let (order, kind) = header(&mut wkb)?;
+        let mut scanner = Self {
+            input: wkb,
+            parsed: ParsedGeometry {
+                srid: 0,
+                kind,
+                wkb_offset: 0,
+                is_empty: true,
+            },
+            stack: [(0, None); MAX_GEOMETRY_DEPTH],
+            max_depth,
+            depth: 0,
+            rings: 0,
+            ring_order: order,
+        };
+        scanner.begin(order, kind)?;
+        Ok(scanner)
+    }
+
+    /// Read a little-endian SRID followed by the root WKB header.
+    ///
+    /// # Errors
+    /// Rejects a truncated SRID or invalid root.
+    pub fn new_mysql(mut raw: &'a [u8], max_depth: usize) -> Result<Self, GeometryError> {
+        let srid = Order::Little.word(&mut raw)?;
+        let mut scanner = Self::new(raw, max_depth)?;
+        scanner.parsed.srid = srid;
+        scanner.parsed.wkb_offset = 4;
+        Ok(scanner)
+    }
+
+    fn begin(&mut self, order: Order, kind: GeometryKind) -> Result<(), GeometryError> {
         match kind {
-            GeometryKind::Point | GeometryKind::LineString | GeometryKind::Polygon => {
-                for _ in 0..sequence_count(input, order, kind)? {
-                    empty &= sequence(input, order, kind)?.bytes.is_empty();
-                }
+            GeometryKind::Point | GeometryKind::LineString => {
+                self.parsed.is_empty &= sequence(&mut self.input, order, kind)?.bytes.is_empty();
+            }
+            GeometryKind::Polygon => {
+                self.rings = sequence_count(&mut self.input, order, kind)?;
+                self.ring_order = order;
             }
             _ => {
-                // Even an empty child needs a header and a count.
-                let count = order.count(input, 9)?;
+                let count = order.count(&mut self.input, 9)?;
                 if count != 0 {
-                    if depth >= max_depth {
+                    if self.depth >= self.max_depth {
                         return Err(NestingDepth);
                     }
-                    *stack.get_mut(depth).ok_or(NestingDepth)? = (count, kind.child_kind());
-                    depth += 1;
+                    *self.stack.get_mut(self.depth).ok_or(NestingDepth)? =
+                        (count, kind.child_kind());
+                    self.depth += 1;
                 }
             }
         }
-        while depth != 0 && stack[depth - 1].0 == 0 {
-            depth -= 1;
+        Ok(())
+    }
+
+    // Charge each ring, child and stack pop separately, even in empty trees.
+    fn advance(&mut self, max_steps: usize) -> Result<ScanProgress, GeometryError> {
+        for _ in 0..max_steps {
+            if self.rings != 0 {
+                self.parsed.is_empty &=
+                    sequence(&mut self.input, self.ring_order, GeometryKind::Polygon)?
+                        .bytes
+                        .is_empty();
+                self.rings -= 1;
+            } else if self.depth == 0 {
+                break;
+            } else {
+                let (remaining, expected) = &mut self.stack[self.depth - 1];
+                if *remaining == 0 {
+                    self.depth -= 1;
+                    continue;
+                }
+                *remaining -= 1;
+                let (order, kind) = header(&mut self.input)?;
+                if expected.is_some_and(|required| required != kind) {
+                    return Err(Malformed);
+                }
+                self.begin(order, kind)?;
+            }
         }
-        if depth == 0 {
-            return Ok((root, empty));
+        if self.depth == 0 && self.rings == 0 {
+            Ok(ScanProgress::Complete(self.parsed))
+        } else {
+            Ok(ScanProgress::Pending)
         }
-        let (remaining, expected) = &mut stack[depth - 1];
-        *remaining -= 1;
-        (order, kind) = header(input)?;
-        if expected.is_some_and(|required| required != kind) {
+    }
+
+    /// Consume at most max_steps rings, child nodes or stack pops.
+    ///
+    /// # Errors
+    /// Reports excessive nesting separately from malformed or trailing bytes.
+    pub fn step(&mut self, max_steps: usize) -> Result<ScanProgress, GeometryError> {
+        let progress = self.advance(max_steps)?;
+        if matches!(progress, ScanProgress::Complete(_)) && !self.input.is_empty() {
             return Err(Malformed);
+        }
+        Ok(progress)
+    }
+
+    fn finish(mut self) -> Result<ParsedGeometry, GeometryError> {
+        loop {
+            if let ScanProgress::Complete(parsed) = self.step(usize::MAX)? {
+                return Ok(parsed);
+            }
         }
     }
 }
 
-/// Validate an SRID and exactly one WKB tree. The caller may tighten the
-/// maximum depth below the fixed stack limit. Coordinates are opaque here.
+/// Validate exactly one pure WKB tree without interpreting coordinates.
+///
+/// # Errors
+/// Reports excessive nesting separately from malformed or trailing bytes.
+pub fn validate_wkb(wkb: &[u8], max_depth: usize) -> Result<ParsedGeometry, GeometryError> {
+    WkbScanner::new(wkb, max_depth)?.finish()
+}
+
+/// Validate an SRID and exactly one WKB tree. Coordinates are opaque here.
 ///
 /// # Errors
 /// Reports excessive nesting separately from malformed or trailing bytes.
 pub fn validate_mysql_geometry(
-    mut raw: &[u8],
+    raw: &[u8],
     max_depth: usize,
 ) -> Result<ParsedGeometry, GeometryError> {
-    let srid = Order::Little.word(&mut raw)?;
-    let (kind, is_empty) = scan(&mut raw, max_depth)?;
-    if !raw.is_empty() {
-        return Err(Malformed);
-    }
-    Ok(ParsedGeometry {
-        srid,
-        kind,
-        wkb_offset: 4,
-        is_empty,
-    })
+    WkbScanner::new_mysql(raw, max_depth)?.finish()
 }
 
 /// Iterate immediate children of validated pure WKB. Each range includes its
@@ -257,7 +346,12 @@ pub fn children(mut wkb: &[u8]) -> impl Iterator<Item = (GeometryKind, Range<usi
     };
     (0..count).map_while(move |_| {
         let start = length - wkb.len();
-        let (kind, _) = scan(&mut wkb, MAX_GEOMETRY_DEPTH).ok()?;
+        let mut scanner = WkbScanner::new(wkb, MAX_GEOMETRY_DEPTH).ok()?;
+        let ScanProgress::Complete(parsed) = scanner.advance(usize::MAX).ok()? else {
+            return None;
+        };
+        wkb = scanner.input;
+        let kind = parsed.kind;
         Some((kind, start..length - wkb.len()))
     })
 }
@@ -289,6 +383,41 @@ mod tests {
 
     fn field(body: &[u8]) -> Vec<u8> {
         [4326_u32.to_le_bytes().as_slice(), body].concat()
+    }
+
+    #[test]
+    fn windows_bound_empty_rings_and_deep_empty_collections() {
+        let empty = wkb(GeometryCollection, false, &[]);
+        let polygon = wkb(Polygon, true, &vec![&[0; 4][..]; 100_000]);
+        let mut tree = wkb(GeometryCollection, true, &vec![empty.as_slice(); 100_000]);
+        for _ in 1..64 {
+            tree = wkb(GeometryCollection, false, &[&tree]);
+        }
+        assert_eq!(
+            validate_wkb(&wkb(GeometryCollection, true, &[&tree]), 64),
+            Err(NestingDepth)
+        );
+        for body in [polygon, tree] {
+            let parsed = validate_wkb(&body, 64).unwrap();
+            assert_eq!(
+                (parsed.srid, parsed.wkb_offset, parsed.is_empty),
+                (0, 0, true)
+            );
+            let raw = field(&body);
+            let mut scanner = WkbScanner::new_mysql(&raw, 64).unwrap();
+            assert_eq!(scanner.step(0).unwrap(), ScanProgress::Pending);
+            for _ in 0..999 {
+                assert_eq!(scanner.step(100).unwrap(), ScanProgress::Pending);
+            }
+            assert_eq!(
+                scanner.step(300).unwrap(),
+                ScanProgress::Complete(ParsedGeometry {
+                    srid: 4326,
+                    wkb_offset: 4,
+                    ..parsed
+                })
+            );
+        }
     }
 
     #[test]

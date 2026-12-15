@@ -1,11 +1,11 @@
-//! Shared allocation-free numeric spelling, without a target's SQL/JSON policy.
+//! Shared allocation-free numeric spelling, without a target's rendering policy.
 
 /// The existing compact integer formatter; it borrows its fixed stack buffer.
 pub use itoa::Buffer as IntegerBuffer;
 /// Integer types admitted by the existing native formatter.
 pub use itoa::Integer;
 
-/// One stack-owned shortest-roundtrip binary64 formatter.
+/// One stack-owned shortest-roundtrip binary32 and binary64 formatter.
 pub struct FloatBuffer(zmij::Buffer);
 
 impl Default for FloatBuffer {
@@ -19,6 +19,12 @@ impl FloatBuffer {
     #[inline]
     pub fn new() -> Self {
         Self(zmij::Buffer::new())
+    }
+
+    /// Spell a finite binary32 value without widening it first.
+    #[inline]
+    pub fn format_f32(&mut self, value: f32) -> Option<&str> {
+        value.is_finite().then(|| self.0.format_finite(value))
     }
 
     /// Return the exact finite spelling or the source's nonfinite category.
@@ -36,6 +42,27 @@ impl FloatBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binary32_spelling_preserves_bits() {
+        let mut buffer = FloatBuffer::new();
+        for value in [
+            -0.0,
+            0.0,
+            f32::MIN_POSITIVE,
+            f32::MAX,
+            -f32::MAX,
+            1.0 + f32::EPSILON,
+            0.1_f32,
+        ] {
+            let text = buffer.format_f32(value).unwrap();
+            assert_eq!(text.parse::<f32>().unwrap().to_bits(), value.to_bits());
+        }
+        assert_eq!(buffer.format_f32(0.1), Some("0.1"));
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(buffer.format_f32(value), None);
+        }
+    }
 
     #[test]
     fn finite_values_roundtrip_original_binary64_bits_including_negative_zero() {

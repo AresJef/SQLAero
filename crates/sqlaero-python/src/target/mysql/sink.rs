@@ -198,6 +198,9 @@ pub(crate) fn emit(
 
 pub(crate) fn failure(py: Python<'_>, error: ValueError) -> PyErr {
     match error {
+        ValueError::UnsupportedCapability(message) => {
+            errors::client(py, ClientErrorCode::UnsupportedCapability, message)
+        }
         ValueError::UtcRequired => {
             errors::client(py, ClientErrorCode::SessionState, error.to_string())
         }

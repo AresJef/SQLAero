@@ -9,6 +9,7 @@ fn context(limit: usize) -> Context {
     Context {
         codec: Codec::new(resolve(None, None).unwrap().charset),
         no_backslash_escapes: false,
+        vector_supported: false,
         ansi_quotes: false,
         utc_confirmed: true,
         limit,

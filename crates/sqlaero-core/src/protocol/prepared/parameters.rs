@@ -108,6 +108,43 @@ impl Parameters {
         Ok(())
     }
 
+    /// Reject direct geometry parameters before writing any payload.
+    ///
+    /// # Errors
+    /// Returns a writer state error or the unsupported binding policy.
+    pub fn write_geometry(
+        &mut self,
+        _srid: u32,
+        _wkb: &[u8],
+        _context: &Context,
+    ) -> Result<(), ValueError> {
+        self.write_encoded(|_| {
+            Err(ValueError::UnsupportedCapability(concat!(
+                "GEOMETRY parameters are not supported in MySQL prepared statements; ",
+                "pass WKB bytes and SRID to ST_GeomFromWKB(%s, %s, 'axis-order=long-lat') ",
+                "or use a text cursor"
+            )))
+        })
+    }
+
+    /// Bind one native VECTOR without reformatting its little-endian words.
+    ///
+    /// # Errors
+    /// Rejects unsupported servers, invalid vectors and failed packet writes.
+    pub fn write_vector(&mut self, raw: &[u8], context: &Context) -> Result<(), ValueError> {
+        self.write_encoded(|parameters| {
+            if !context.vector_supported {
+                return Err(ValueError::UnsupportedCapability(
+                    "VECTOR prepared parameters require MySQL 9.7 or newer",
+                ));
+            }
+            crate::result::vector::validate_write_bytes(raw)
+                .map_err(|error| WireError::Malformed(error.0))?;
+            parameters.bytes(raw)?;
+            Ok((242, false))
+        })
+    }
+
     fn begin_text(
         &mut self,
         utf8_length: Option<usize>,
@@ -691,9 +728,63 @@ mod tests {
         Context {
             codec: Codec::new(crate::charset::resolve(None, None).unwrap().charset),
             no_backslash_escapes: false,
+            vector_supported: false,
             ansi_quotes: false,
             utc_confirmed: true,
             limit: 4096,
+        }
+    }
+
+    #[test]
+    fn spatial_capabilities_and_vector_wire_boundaries() {
+        let mut cx = context();
+        let mut old = Parameters::new(1, 1, 100).unwrap();
+        assert!(matches!(
+            old.write_vector(&[0; 4], &cx),
+            Err(ValueError::UnsupportedCapability(_))
+        ));
+        cx.vector_supported = true;
+        let mut geometry = Parameters::new(1, 1, 100).unwrap();
+        assert!(matches!(
+            geometry.write_geometry(4326, &[], &cx),
+            Err(ValueError::UnsupportedCapability(_))
+        ));
+        for invalid in [&[][..], &[0; 3], &f32::INFINITY.to_le_bytes()] {
+            let mut writer = Parameters::new(1, 1, 100).unwrap();
+            assert!(writer.write_vector(invalid, &cx).is_err());
+            assert!(writer.finish().is_err());
+        }
+        for (dimension, prefix) in [
+            (62, &[248][..]),
+            (63, &[252, 252, 0]),
+            (16383, &[252, 252, 255]),
+        ] {
+            let raw = f32::from_bits(1).to_le_bytes().repeat(dimension);
+            let mut writer = Parameters::new(1, 1, 65549).unwrap();
+            writer.write_vector(&raw, &cx).unwrap();
+            let packet = writer.finish().unwrap();
+            let expected = [
+                &[0x17, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0xf2, 0][..],
+                prefix,
+                &raw,
+            ]
+            .concat();
+            assert_eq!(packet, expected);
+            if dimension == 16383 {
+                assert_eq!(packet.len(), 65549);
+                let mut short = Parameters::new(1, 1, 65548).unwrap();
+                let original = short.output.clone();
+                assert!(matches!(
+                    short.write_vector(&raw, &cx),
+                    Err(ValueError::Wire(WireError::Limit {
+                        required: 65549,
+                        limit: 65548
+                    }))
+                ));
+                assert_eq!(short.output, original);
+                assert_eq!(short.position, 0);
+                assert!(short.finish().is_err());
+            }
         }
     }
 

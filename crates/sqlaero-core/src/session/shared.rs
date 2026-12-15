@@ -88,7 +88,7 @@ impl Connection {
             max_receive: authenticated.max_receive,
             owner: None,
         };
-        let mut facts: Facts = ready.confirmed.into();
+        let mut facts = Facts::from_handshake(ready.confirmed, &authenticated.metadata);
         facts.multi_statements = Some(
             authenticated
                 .capabilities
@@ -918,6 +918,68 @@ mod tests {
         }
         channel.enable_compression(algorithm, 3).unwrap();
         (connection_with_channel(channel), peer, budget)
+    }
+
+    #[test]
+    fn vector_support_follows_the_handshake_in_live_and_saved_contexts() {
+        use crate::session::connect::Authenticated;
+        use crate::transport::deadline::TimeoutKind;
+        for (version_tuple, supported) in [
+            ((8, 4, 0), false),
+            ((9, 6, 99), false),
+            ((9, 7, 0), true),
+            ((10, 0, 0), true),
+        ] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let channel = Channel::new(
+                Transport::tcp(listener.local_addr().unwrap()).unwrap(),
+                false,
+            );
+            let connection = Connection::new(Ready {
+                transport: Authenticated {
+                    channel,
+                    capabilities: CapabilityFlags::empty(),
+                    metadata: ServerMetadata {
+                        version: "unused".into(),
+                        version_tuple,
+                        connection_id: 1,
+                        status: StatusFlags::empty(),
+                        auth_path: AuthPath::Fast,
+                    },
+                    budget: IoBudget::new(TimeoutKind::Connect, None, None, None),
+                    max_send: 1024,
+                    max_receive: 1024,
+                },
+                confirmed: Confirmed {
+                    status: StatusFlags::empty(),
+                    database: None,
+                    time_zone: "+00:00".into(),
+                    sql_mode: String::new(),
+                    encoding: crate::charset::resolve(None, None).unwrap(),
+                    server_timeouts: [1; 4],
+                    server_packet_limit: 1024,
+                },
+            });
+            let mut facts = connection.facts.lock().unwrap();
+            assert_eq!(
+                facts
+                    .execution_context(1024)
+                    .unwrap()
+                    .binding
+                    .vector_supported,
+                supported
+            );
+            facts.invalidate_unconfirmed();
+            assert_eq!(
+                connection
+                    .auxiliary_reference()
+                    .unwrap()
+                    .unwrap()
+                    .binding
+                    .vector_supported,
+                supported
+            );
+        }
     }
 
     #[test]

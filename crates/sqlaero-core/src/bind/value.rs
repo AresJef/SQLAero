@@ -18,6 +18,9 @@ use sqlaero_transcode::value::{ChunkRef, Consumer, ScalarRef};
 /// Native text writing failure, retaining the original typed source.
 #[derive(Debug, thiserror::Error)]
 pub enum ValueError {
+    /// The requested binding is unavailable on this protocol or server.
+    #[error("{0}")]
+    UnsupportedCapability(&'static str),
     /// An aware source requires an authoritatively confirmed UTC session.
     #[error(
         "aware datetime requires a reliably confirmed UTC MySQL session; time_zone is non-UTC or unknown"
@@ -50,7 +53,31 @@ pub struct CalendarComponents<'a> {
 /// never creates a Python SQL object or retains a borrowed source value.
 pub struct TextSink<'a> {
     output: &'a mut Vec<u8>,
-    integer: Option<scalar::ExactInteger>,
+    active: Option<Active>,
+}
+
+enum Active {
+    Integer(scalar::ExactInteger),
+    Expression(Expression),
+}
+
+struct Expression {
+    start: usize,
+    remaining: usize,
+    kind: ExpressionKind,
+}
+
+enum ExpressionKind {
+    Geometry { srid: u32 },
+    Vector { reject_subnormal: bool, comma: bool },
+}
+
+fn geometry_suffix(srid: u32) -> &'static [u8] {
+    if srid == 0 {
+        b")"
+    } else {
+        b", 'axis-order=long-lat')"
+    }
 }
 
 impl<'a> TextSink<'a> {
@@ -58,16 +85,30 @@ impl<'a> TextSink<'a> {
     pub fn new(output: &'a mut Vec<u8>) -> Self {
         Self {
             output,
-            integer: None,
+            active: None,
         }
     }
 
     fn ready(&self) -> Result<(), ValueError> {
-        if self.integer.is_some() {
-            return Err(WireError::Malformed("integer is still active").into());
+        match self.active {
+            None => Ok(()),
+            Some(Active::Integer(_)) => Err(WireError::Malformed("integer is still active").into()),
+            Some(Active::Expression(_)) => {
+                Err(WireError::Malformed("SQL expression is still active").into())
+            }
         }
-        Ok(())
     }
+
+    fn take_integer(&mut self, message: &'static str) -> Result<scalar::ExactInteger, ValueError> {
+        match self.active.take() {
+            Some(Active::Integer(integer)) => Ok(integer),
+            other => {
+                self.active = other;
+                Err(WireError::Malformed(message).into())
+            }
+        }
+    }
+
     /// Write a complete scalar directly, with no active fragmented value.
     ///
     /// # Errors
@@ -151,6 +192,188 @@ impl<'a> TextSink<'a> {
 }
 
 impl TextSink<'_> {
+    // All fragment errors roll back to the caller's original SQL prefix.
+    fn update_expression(
+        &mut self,
+        finish: bool,
+        write: impl FnOnce(&mut Vec<u8>, &mut Expression) -> Result<(), ValueError>,
+    ) -> Result<(), ValueError> {
+        let Some(Active::Expression(expression)) = &mut self.active else {
+            return Err(WireError::Malformed("no active SQL expression").into());
+        };
+        let result = write(self.output, expression);
+        if result.is_err() {
+            self.output.truncate(expression.start);
+        }
+        if finish || result.is_err() {
+            self.active = None;
+        }
+        result
+    }
+
+    /// Reserve the entire geometry expression before appending its prefix.
+    ///
+    /// # Errors
+    /// Rejects an active value, width overflow, request limit or allocation failure.
+    pub fn geometry_start(
+        &mut self,
+        srid: u32,
+        wkb_len: usize,
+        context: &Context,
+    ) -> Result<(), ValueError> {
+        self.ready()?;
+        const PREFIX: &[u8] = b"ST_GeomFromWKB(X'";
+        let overhead = PREFIX.len()
+            + b"', ".len()
+            + IntegerBuffer::new().format(srid).len()
+            + geometry_suffix(srid).len();
+        let width = wkb_len
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(overhead))
+            .ok_or(WireError::Limit {
+                required: usize::MAX,
+                limit: context.limit,
+            })?;
+        writer::reserve(self.output, width, context.limit)?;
+        self.active = Some(Active::Expression(Expression {
+            start: self.output.len(),
+            remaining: wkb_len,
+            kind: ExpressionKind::Geometry { srid },
+        }));
+        self.output.extend_from_slice(PREFIX);
+        Ok(())
+    }
+
+    /// Append a bounded block of validated WKB as uppercase hex.
+    ///
+    /// # Errors
+    /// Rolls back the expression on a state, length or output error.
+    pub fn geometry_fragment(
+        &mut self,
+        wkb_chunk: &[u8],
+        context: &Context,
+    ) -> Result<(), ValueError> {
+        self.update_expression(false, |output, expression| {
+            if !matches!(expression.kind, ExpressionKind::Geometry { .. }) {
+                return Err(WireError::Malformed("expected a geometry expression").into());
+            }
+            expression.remaining = expression
+                .remaining
+                .checked_sub(wkb_chunk.len())
+                .ok_or(WireError::Malformed("too many WKB bytes"))?;
+            writer::hex_fragment(output, wkb_chunk, context.limit)?;
+            Ok(())
+        })
+    }
+
+    /// Close one complete geometry, preserving longitude-first axis order.
+    ///
+    /// # Errors
+    /// Rolls back an incomplete expression or failed suffix write.
+    pub fn geometry_end(&mut self, context: &Context) -> Result<(), ValueError> {
+        self.update_expression(true, |output, expression| {
+            let ExpressionKind::Geometry { srid } = expression.kind else {
+                return Err(WireError::Malformed("expected a geometry expression").into());
+            };
+            if expression.remaining != 0 {
+                return Err(WireError::Malformed("incomplete WKB").into());
+            }
+            writer::append(output, b"', ", context.limit)?;
+            scalar::integer(output, srid, context.limit)?;
+            writer::append(output, geometry_suffix(srid), context.limit)?;
+            Ok(())
+        })
+    }
+
+    /// Begin a VECTOR expression. Only prepared display may allow subnormals.
+    ///
+    /// # Errors
+    /// Rejects an active value, invalid extent or failed prefix write.
+    pub fn vector_start(
+        &mut self,
+        raw_len: usize,
+        reject_subnormal: bool,
+        context: &Context,
+    ) -> Result<(), ValueError> {
+        self.ready()?;
+        crate::result::vector::validate_write_length(raw_len)
+            .map_err(|error| WireError::Malformed(error.0))?;
+        let start = self.output.len();
+        writer::append(self.output, b"STRING_TO_VECTOR('[", context.limit)?;
+        self.active = Some(Active::Expression(Expression {
+            start,
+            remaining: raw_len,
+            kind: ExpressionKind::Vector {
+                reject_subnormal,
+                comma: false,
+            },
+        }));
+        Ok(())
+    }
+
+    /// Render a block of complete little-endian binary32 elements.
+    ///
+    /// # Errors
+    /// Rolls back the expression on invalid input, unsupported values or output failure.
+    pub fn vector_fragment(
+        &mut self,
+        f32_le_chunk: &[u8],
+        context: &Context,
+    ) -> Result<(), ValueError> {
+        self.update_expression(false, |output, expression| {
+            let ExpressionKind::Vector {
+                reject_subnormal,
+                comma,
+            } = &mut expression.kind
+            else {
+                return Err(WireError::Malformed("expected a vector expression").into());
+            };
+            expression.remaining = expression
+                .remaining
+                .checked_sub(f32_le_chunk.len())
+                .ok_or(WireError::Malformed("too many VECTOR bytes"))?;
+            let (words, tail) = f32_le_chunk.as_chunks::<4>();
+            if !tail.is_empty() {
+                return Err(WireError::Malformed("unaligned VECTOR fragment").into());
+            }
+            let mut buffer = FloatBuffer::new();
+            for word in words {
+                let value = f32::from_le_bytes(*word);
+                if *reject_subnormal && value.is_subnormal() {
+                    return Err(ValueError::UnsupportedCapability(concat!(
+                        "MySQL 9.7 text STRING_TO_VECTOR does not support subnormal float32 values; ",
+                        "use prepared=True for native binary VECTOR binding"
+                    )));
+                }
+                let text = buffer
+                    .format_f32(value)
+                    .ok_or(ScalarError::Range("non-finite VECTOR element"))?;
+                if *comma {
+                    writer::byte(output, b',', context.limit)?;
+                }
+                writer::append(output, text.as_bytes(), context.limit)?;
+                *comma = true;
+            }
+            Ok(())
+        })
+    }
+
+    /// Close a complete VECTOR expression.
+    ///
+    /// # Errors
+    /// Rolls back an incomplete expression or failed suffix write.
+    pub fn vector_end(&mut self, context: &Context) -> Result<(), ValueError> {
+        self.update_expression(true, |output, expression| {
+            if !matches!(expression.kind, ExpressionKind::Vector { .. })
+                || expression.remaining != 0
+            {
+                return Err(WireError::Malformed("incomplete VECTOR expression").into());
+            }
+            writer::append(output, b"]')", context.limit)?;
+            Ok(())
+        })
+    }
+
     /// Write the MySQL calendar projection into the current text request.
     ///
     /// # Errors
@@ -288,24 +511,21 @@ impl Consumer for TextSink<'_> {
         _: &Context,
     ) -> Result<(), ValueError> {
         self.ready()?;
-        self.integer = Some(scalar::ExactInteger::new(negative, bit_len)?);
+        self.active = Some(Active::Integer(scalar::ExactInteger::new(
+            negative, bit_len,
+        )?));
         Ok(())
     }
 
     fn integer_fragment(&mut self, ascii: &str, _: &Context) -> Result<(), ValueError> {
-        let mut integer = self.integer.take().ok_or(WireError::Malformed(
-            "integer fragment has no active integer",
-        ))?;
+        let mut integer = self.take_integer("integer fragment has no active integer")?;
         integer.push(ascii)?;
-        self.integer = Some(integer);
+        self.active = Some(Active::Integer(integer));
         Ok(())
     }
 
     fn integer_end(&mut self, context: &Context) -> Result<(), ValueError> {
-        let integer = self
-            .integer
-            .take()
-            .ok_or(WireError::Malformed("integer end has no active integer"))?;
+        let integer = self.take_integer("integer end has no active integer")?;
         writer::append(self.output, integer.finish()?.as_bytes(), context.limit)?;
         Ok(())
     }
@@ -414,10 +634,97 @@ mod tests {
         Context {
             codec: Codec::new(crate::charset::resolve(None, None).unwrap().charset),
             no_backslash_escapes: false,
+            vector_supported: false,
             ansi_quotes: false,
             utc_confirmed: true,
             limit: 4096,
         }
+    }
+
+    #[test]
+    fn geometry_fragments_preflight_the_exact_expression() {
+        for (srid, expected) in [
+            (0, "SELECT ST_GeomFromWKB(X'00ABFF', 0)"),
+            (
+                4326,
+                "SELECT ST_GeomFromWKB(X'00ABFF', 4326, 'axis-order=long-lat')",
+            ),
+        ] {
+            for limit in [expected.len() - 1, expected.len(), expected.len() + 1] {
+                let cx = Context { limit, ..context() };
+                let mut sql = b"SELECT ".to_vec();
+                let mut sink = TextSink::new(&mut sql);
+                let result = sink.geometry_start(srid, 3, &cx);
+                if limit < expected.len() {
+                    assert!(
+                        matches!(result,Err(ValueError::Wire(WireError::Limit {required,..})) if required == expected.len())
+                    );
+                    assert_eq!(sql, b"SELECT ");
+                } else {
+                    result.unwrap();
+                    assert!(sink.write(ScalarRef::Null, &cx).is_err());
+                    sink.geometry_fragment(&[0, 0xab], &cx).unwrap();
+                    sink.geometry_fragment(&[255], &cx).unwrap();
+                    sink.geometry_end(&cx).unwrap();
+                    assert_eq!(sql, expected.as_bytes());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn failed_fragments_restore_the_prefix_and_release_the_sink() {
+        let cx = context();
+        let mut sql = b"SELECT ".to_vec();
+        let mut sink = TextSink::new(&mut sql);
+        assert!(sink.geometry_start(0, usize::MAX, &cx).is_err());
+        sink.geometry_start(0, 1, &cx).unwrap();
+        assert!(sink.geometry_end(&cx).is_err());
+        sink.geometry_start(0, 1, &cx).unwrap();
+        assert!(sink.geometry_fragment(&[1, 2], &cx).is_err());
+        sink.vector_start(4, true, &cx).unwrap();
+        assert!(sink.vector_fragment(&[1, 2], &cx).is_err());
+        sink.vector_start(4, true, &cx).unwrap();
+        assert!(sink.vector_end(&cx).is_err());
+        sink.vector_start(4, true, &cx).unwrap();
+        sink.vector_fragment(&[0; 4], &cx).unwrap();
+        assert!(sink.vector_end(&Context { limit: 31, ..cx }).is_err());
+        sink.write(ScalarRef::Null, &cx).unwrap();
+        assert_eq!(sql, b"SELECT NULL");
+    }
+
+    #[test]
+    fn vector_fragments_preserve_binary32_and_display_only_subnormals() {
+        let cx = Context {
+            vector_supported: true,
+            ..context()
+        };
+        let mut sql = Vec::new();
+        let mut sink = TextSink::new(&mut sql);
+        let tiny = f32::from_bits(1).to_le_bytes();
+        for reject in [true, false] {
+            sink.vector_start(12, reject, &cx).unwrap();
+            sink.vector_fragment(&(-0.0_f32).to_le_bytes(), &cx)
+                .unwrap();
+            sink.vector_fragment(&0.1_f32.to_le_bytes(), &cx).unwrap();
+            let result = sink.vector_fragment(&tiny, &cx);
+            if reject {
+                assert!(matches!(result, Err(ValueError::UnsupportedCapability(_))));
+                assert!(sink.output.is_empty());
+            } else {
+                result.unwrap();
+                sink.vector_end(&cx).unwrap();
+                assert_eq!(sink.output, b"STRING_TO_VECTOR('[-0.0,0.1,1e-45]')");
+            }
+        }
+        sql.clear();
+        let mut sink = TextSink::new(&mut sql);
+        sink.vector_start(8, true, &cx).unwrap();
+        sink.vector_fragment(&1.25_f32.to_le_bytes(), &cx).unwrap();
+        sink.vector_fragment(&(-0.0_f32).to_le_bytes(), &cx)
+            .unwrap();
+        sink.vector_end(&cx).unwrap();
+        assert_eq!(sql, b"STRING_TO_VECTOR('[1.25,-0.0]')");
     }
 
     #[test]

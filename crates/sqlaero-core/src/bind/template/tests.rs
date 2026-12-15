@@ -508,6 +508,7 @@ fn context(codec: Codec) -> crate::bind::Context {
     crate::bind::Context {
         codec,
         no_backslash_escapes: false,
+        vector_supported: false,
         ansi_quotes: false,
         utc_confirmed: true,
         limit: usize::MAX,

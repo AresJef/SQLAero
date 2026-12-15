@@ -51,6 +51,8 @@ pub enum ContextError {
 /// a known NULL character_set_results is represented by Some(None).
 #[derive(Debug)]
 pub struct Facts {
+    // Immutable for the lifetime of this transport, including reconfirmation.
+    vector_supported: bool,
     /// Actual COM_QUERY multi-statement permission, confirmed by handshake or
     /// COM_SET_OPTION. SQL text cannot change this protocol option.
     pub multi_statements: Option<bool>,
@@ -79,6 +81,7 @@ impl From<Confirmed> for Facts {
     fn from(value: Confirmed) -> Self {
         let charset = value.encoding.charset.name;
         Self {
+            vector_supported: false,
             multi_statements: None,
             status: Some(value.status),
             database: Some(value.database.map(String::into_bytes)),
@@ -94,6 +97,16 @@ impl From<Confirmed> for Facts {
     }
 }
 impl Facts {
+    pub(super) fn from_handshake(
+        value: Confirmed,
+        metadata: &super::connect::ServerMetadata,
+    ) -> Self {
+        Self {
+            vector_supported: metadata.version_tuple >= (9, 7, 0),
+            ..value.into()
+        }
+    }
+
     /// Prepare the same authoritative context for all input/output consumers.
     /// No unknown fact is repaired from an older auxiliary reference.
     ///
@@ -106,6 +119,7 @@ impl Facts {
         Ok(ExecutionContext {
             binding: crate::bind::Context {
                 codec,
+                vector_supported: self.vector_supported,
                 no_backslash_escapes: contains("NO_BACKSLASH_ESCAPES"),
                 ansi_quotes: contains("ANSI_QUOTES"),
                 utc_confirmed: self.utc_confirmed(),

@@ -23,6 +23,8 @@ pub struct Context {
     /// Whether UTC is reliably confirmed for this value's execution context.
     /// Statement-local modifiers can invalidate the confirmed session snapshot.
     pub utc_confirmed: bool,
+    /// Whether the handshake confirmed MySQL 9.7 or newer.
+    pub vector_supported: bool,
     /// Effective native request bound, including command byte when present.
     pub limit: usize,
 }

@@ -329,6 +329,7 @@ fn pending_prefix_preserves_interrupt_and_releases_borrowed_owner_once() {
         let context = Context {
             codec: Codec::new(resolve(None, None).unwrap().charset),
             no_backslash_escapes: false,
+            vector_supported: false,
             ansi_quotes: false,
             utc_confirmed: true,
             limit: usize::MAX,
@@ -385,6 +386,7 @@ fn pending_display_preserves_decimal_text_and_native_capacity_priority() {
         let context = Context {
             codec: Codec::new(resolve(None, None).unwrap().charset),
             no_backslash_escapes: false,
+            vector_supported: false,
             ansi_quotes: false,
             utc_confirmed: true,
             limit: usize::MAX,

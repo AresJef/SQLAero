@@ -483,6 +483,7 @@ fn oversized_prepared_call_validates_modes_without_storing_directions() {
         let context = Context {
             codec: Codec::new(resolve(None, None).unwrap().charset),
             no_backslash_escapes: false,
+            vector_supported: false,
             ansi_quotes: false,
             utc_confirmed: true,
             limit: 4096,
@@ -538,6 +539,7 @@ fn out_errors_share_the_actual_row_path() {
         let context = Context {
             codec: Codec::new(resolve(None, None).unwrap().charset),
             no_backslash_escapes: false,
+            vector_supported: false,
             ansi_quotes: false,
             utc_confirmed: true,
             limit: 4096,
@@ -689,6 +691,7 @@ fn text_out_append_failure_retains_only_the_current_slot() {
             let context = Context {
                 codec: Codec::new(resolve(None, None).unwrap().charset),
                 no_backslash_escapes: false,
+                vector_supported: false,
                 ansi_quotes: false,
                 utc_confirmed: true,
                 limit,

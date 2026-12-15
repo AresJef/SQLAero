@@ -88,6 +88,14 @@ pub fn binary_width(output_len: usize, length: usize, limit: usize) -> Result<us
 /// # Errors
 /// Returns an actual request-bound or allocation failure.
 pub fn binary_fragment(output: &mut Vec<u8>, value: &[u8], limit: usize) -> Result<(), WireError> {
+    hex_fragment(output, value, limit)
+}
+
+/// Append uppercase hexadecimal digits without any SQL framing.
+///
+/// # Errors
+/// Returns an overflow, request-bound or allocation failure.
+pub fn hex_fragment(output: &mut Vec<u8>, value: &[u8], limit: usize) -> Result<(), WireError> {
     let length = value.len().checked_mul(2).ok_or(WireError::Limit {
         required: usize::MAX,
         limit,

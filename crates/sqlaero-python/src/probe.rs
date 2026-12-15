@@ -45,6 +45,7 @@ pub(crate) fn _encode_scalar<'py>(
     let context = sqlaero_core::bind::Context {
         codec: sqlaero_core::charset::codec::Codec::new(encoding.charset),
         no_backslash_escapes: no_backslash,
+        vector_supported: false,
         ansi_quotes: false,
         utc_confirmed,
         limit,
@@ -142,6 +143,7 @@ pub(crate) fn _prepare_encoder(
     let context = sqlaero_core::bind::Context {
         codec: sqlaero_core::charset::codec::Codec::new(encoding.charset),
         no_backslash_escapes: no_backslash,
+        vector_supported: false,
         ansi_quotes: false,
         utc_confirmed: true,
         limit: 67108864,
@@ -235,6 +237,7 @@ pub(crate) fn _bind_sql<'py>(
                 .charset,
         ),
         no_backslash_escapes: no_backslash,
+        vector_supported: false,
         ansi_quotes,
         utc_confirmed: true,
         limit,
