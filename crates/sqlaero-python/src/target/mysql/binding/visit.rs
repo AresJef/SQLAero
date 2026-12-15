@@ -67,6 +67,9 @@ pub(super) struct Visit<'a> {
     provider_operand: Option<Role>,
     escape_diagnosed: bool,
     pub(super) standalone: bool,
+    pub(super) prepared_preview: bool,
+    #[cfg(test)]
+    pub(super) preview_operand_depth: usize,
     guard_splices: bool,
     pub(super) splices: Option<Vec<SpliceBoundary>>,
     conversions: Option<&'a mut Conversions>,
@@ -103,6 +106,10 @@ pub(crate) fn encode_value(
 }
 
 impl<'a> Visit<'a> {
+    pub(super) fn prepared_preview(&self) -> bool {
+        self.prepared_preview
+    }
+
     #[inline]
     pub(super) fn new(
         dictionary: &'a mut Option<Box<dictionary::Cache>>,
@@ -125,6 +132,9 @@ impl<'a> Visit<'a> {
             provider_operand: None,
             escape_diagnosed: false,
             standalone: false,
+            prepared_preview: false,
+            #[cfg(test)]
+            preview_operand_depth: 0,
             guard_splices,
             splices: None,
             conversions,

@@ -73,6 +73,7 @@ impl Visit<'_> {
         if !value.is_instance_of::<SqlFunction>() {
             return Ok(false);
         }
+        let preview = matches!(output, Output::Parameter(_));
         let output = output.text(py, &self.context)?;
         let expression = SqlFunction::snapshot(value.cast::<SqlFunction>()?)?;
         let allowed = match operand {
@@ -92,6 +93,8 @@ impl Visit<'_> {
         }
         check(py, self.budget)?;
         self.enter(py, value.as_ptr() as usize)?;
+        let previous = self.prepared_preview();
+        self.prepared_preview |= preview;
         let result = (|| {
             for part in expression.form.parts(expression.operands.len()) {
                 match part {
@@ -135,6 +138,7 @@ impl Visit<'_> {
             }
             Ok(())
         })();
+        self.prepared_preview = previous;
         self.active.pop();
         self.active_depth -= 1;
         result?;
@@ -148,6 +152,10 @@ impl Visit<'_> {
         index: usize,
         role: Role,
     ) -> PyResult<()> {
+        #[cfg(test)]
+        if self.prepared_preview() {
+            self.preview_operand_depth = self.preview_operand_depth.max(self.active_depth);
+        }
         if role == Role::Identifier
             || (role == Role::Scalar && argument.is_exact_instance_of::<Column>())
         {

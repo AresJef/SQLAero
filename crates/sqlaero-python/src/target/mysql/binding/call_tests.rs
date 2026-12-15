@@ -1,8 +1,15 @@
 //! Expected CALL bytes come from the approved contract, not from the planner.
 
+use super::super::{out::DiscardValue, prepared_display::DisplaySink, visit::Visit};
 use super::*;
+use crate::target::mysql::{cell::CellWriter, sink::ParameterSink, sql_func};
 use pyo3::types::{PyDict, PyList, PyModule, PyTuple};
+use sqlaero_core::bind::{
+    template::Template,
+    value::{TextSink, ValueError},
+};
 use sqlaero_core::charset::{codec::Codec, resolve};
+use sqlaero_core::protocol::framing::WireError;
 use sqlaero_core::transport::deadline::{IoBudget, TimeoutKind};
 
 fn budget() -> IoBudget {
@@ -370,5 +377,253 @@ fn planner_batch_identity_uses_the_prepared_row_role() {
                 .unwrap()
                 .is_batch()
         );
+    });
+}
+
+#[test]
+fn text_call_preflights_each_binary_against_its_final_packet() {
+    Python::initialize();
+    Python::attach(|py| {
+        // The 619-byte literal fits the shared buffer, but neither packet.
+        // binary_width reports the complete width before try_reserve.
+        for (args, modes, index, required, effective) in [
+            (
+                c"(bytes(300),)",
+                c"['IN']",
+                0,
+                619,
+                512 - b"\x03CALL `adjust`()".len(),
+            ),
+            (
+                c"(bytes(300),)",
+                c"['INOUT']",
+                0,
+                619,
+                512 - b"\x03SET @_sqlaero_call_7_0=".len(),
+            ),
+            (
+                c"(1,None,2,bytes(300))",
+                c"['IN','OUT','INOUT','IN']",
+                3,
+                625,
+                512 - b"\x03CALL `adjust`(1,@_sqlaero_call_7_0,@_sqlaero_call_7_1,)".len() + 6,
+            ),
+            (
+                c"(1,None,2,bytes(300))",
+                c"['IN','OUT','INOUT','INOUT']",
+                3,
+                625,
+                512 - b"\x03SET @_sqlaero_call_7_0=NULL,@_sqlaero_call_7_1=2,@_sqlaero_call_7_2="
+                    .len()
+                    + 6,
+            ),
+        ] {
+            let args = py.eval(args, None, None).unwrap();
+            let modes = py.eval(modes, None, None).unwrap();
+            let error = call(py, Some(&args), Some(&modes), PlanMode::Text, 512)
+                .err()
+                .unwrap();
+            let value = error.value(py);
+            assert_eq!(
+                value.getattr("code").unwrap().extract::<u32>().unwrap(),
+                65538
+            );
+            assert!(
+                error.to_string().contains(&format!(
+                    "requires {required} bytes, exceeding the {effective}-byte limit"
+                )),
+                "{error}"
+            );
+            let notes: Vec<String> = value.getattr("__notes__").unwrap().extract().unwrap();
+            assert_eq!(notes.len(), 2);
+            assert!(notes[0].starts_with("failed escape input: bytes "));
+            assert_eq!(
+                notes[1],
+                format!("while binding args[{index}]; current request was not sent")
+            );
+        }
+        let args = py.eval(c"(False, bytes(300))", None, None).unwrap();
+        let modes = py.eval(c"['OUT','IN']", None, None).unwrap();
+        let error = call(py, Some(&args), Some(&modes), PlanMode::Text, 16)
+            .err()
+            .unwrap();
+        assert!(error.is_instance_of::<PyValueError>(py), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("args[0] is OUT and must be None")
+        );
+    });
+}
+
+fn reject_fragments(sink: &mut dyn ParameterSink, cx: &Context) {
+    for result in [
+        sink.geometry_fragment(&[0], cx),
+        sink.geometry_end(cx),
+        sink.vector_start(4, cx),
+        sink.vector_fragment(&[0; 4], cx),
+        sink.vector_end(cx),
+    ] {
+        assert!(matches!(
+            result,
+            Err(ValueError::Wire(WireError::Malformed(_)))
+        ));
+    }
+}
+
+#[test]
+fn parameter_sinks_distinguish_text_native_display_and_discard() {
+    Python::initialize();
+    Python::attach(|py| {
+        let cx = Context {
+            vector_supported: true,
+            ..context(usize::MAX)
+        };
+        let old = context(usize::MAX);
+        let raw = 1u32.to_le_bytes();
+        let mut output = Vec::new();
+        let text: &mut dyn ParameterSink = &mut TextSink::new(&mut output);
+        text.geometry_start(0, 2, &cx).unwrap();
+        text.geometry_fragment(&[0], &cx).unwrap();
+        text.geometry_fragment(&[255], &cx).unwrap();
+        text.geometry_end(&cx).unwrap();
+        assert!(!text.try_write_vector_native(&raw, &cx).unwrap());
+        text.vector_start(4, &cx).unwrap();
+        assert!(matches!(
+            text.vector_fragment(&raw, &cx),
+            Err(ValueError::UnsupportedCapability(_))
+        ));
+        text.vector_start(4, &cx).unwrap();
+        text.vector_fragment(&1.25f32.to_le_bytes(), &cx).unwrap();
+        text.vector_end(&cx).unwrap();
+        assert_eq!(
+            output,
+            b"ST_GeomFromWKB(X'00FF', 0)STRING_TO_VECTOR('[1.25]')"
+        );
+
+        let mut discard = DiscardValue;
+        discard.geometry_start(0, 1, &cx).unwrap();
+        discard.geometry_fragment(&[0], &cx).unwrap();
+        discard.geometry_end(&cx).unwrap();
+        assert!(discard.try_write_vector_native(&raw, &old).unwrap());
+        discard.vector_start(4, &cx).unwrap();
+        discard.vector_fragment(&raw, &cx).unwrap();
+        discard.vector_end(&cx).unwrap();
+
+        let template = Template::compile(b"SELECT %s".to_vec(), cx.codec, false, false).unwrap();
+        let budget = budget();
+        let display = || DisplaySink::new(&template, 1, 64, py, &budget).unwrap();
+        for geometry in [false, true] {
+            let mut native = Parameters::new(0, 1, 64).unwrap();
+            let mut preview = display();
+            for sink in [&mut native as &mut dyn ParameterSink, &mut preview] {
+                reject_fragments(sink, &cx);
+                let failure = if geometry {
+                    sink.geometry_start(0, 1, &cx)
+                } else {
+                    sink.try_write_vector_native(&raw, &old).map(|_| ())
+                };
+                assert!(matches!(failure, Err(ValueError::UnsupportedCapability(_))));
+            }
+        }
+        let mut native = Parameters::new(0, 1, 64).unwrap();
+        assert!(native.try_write_vector_native(&raw, &cx).unwrap());
+        assert_eq!(&native.finish().unwrap()[12..], &[242, 0, 4, 1, 0, 0, 0]);
+        let mut preview = display();
+        assert!(preview.try_write_vector_native(&raw, &cx).unwrap());
+        assert_eq!(
+            preview.finish().unwrap().0,
+            b"\x03SELECT STRING_TO_VECTOR('[1e-45]')"
+        );
+    });
+}
+
+#[test]
+fn vector_preview_restores_interrupt_and_discards_partial_literal() {
+    struct Interrupt(PyErr, Cell<usize>);
+    impl Checkpoint for Interrupt {
+        fn checkpoint(&self, py: Python<'_>) -> PyResult<()> {
+            self.1.set(self.1.get() + 1);
+            if self.1.get() == 2 {
+                return Err(self.0.clone_ref(py));
+            }
+            Ok(())
+        }
+    }
+    Python::initialize();
+    Python::attach(|py| {
+        let cx = Context {
+            vector_supported: true,
+            ..context(usize::MAX)
+        };
+        let template = Template::compile(b"SELECT %s".to_vec(), cx.codec, false, false).unwrap();
+        let interrupt = Interrupt(
+            pyo3::exceptions::PyKeyboardInterrupt::new_err("vector"),
+            Cell::new(0),
+        );
+        let raw = vec![0; 8192];
+        let mut small = DisplaySink::new(&template, 1, 64, py, &interrupt).unwrap();
+        assert!(matches!(
+            small.try_write_vector_native(&raw, &cx),
+            Err(ValueError::Wire(WireError::Limit { .. }))
+        ));
+        assert_eq!(interrupt.1.get(), 0);
+        let mut preview = DisplaySink::new(&template, 1, 16384, py, &interrupt).unwrap();
+        assert!(preview.try_write_vector_native(&raw, &cx).is_err());
+        assert_eq!(interrupt.1.get(), 2);
+        assert!(
+            preview
+                .take_display_error()
+                .unwrap()
+                .value(py)
+                .is(interrupt.0.value(py))
+        );
+        assert!(preview.take_display_error().is_none());
+        assert_eq!(preview.finish().unwrap().0, b"\x03SELECT ");
+    });
+}
+
+#[test]
+fn nested_preview_scopes_the_flag_to_one_parameter_even_on_failure() {
+    Python::initialize();
+    Python::attach(|py| {
+        let module = PyModule::new(py, "preview").unwrap();
+        sql_func::register(&module).unwrap();
+        let abs = module.getattr("_sqlfunc").unwrap().getattr("ABS").unwrap();
+        let types = ScalarTypes::new(py).unwrap();
+        let cx = context(usize::MAX);
+        let template = Template::compile(b"SELECT %s".to_vec(), cx.codec, false, false).unwrap();
+        let budget = budget();
+        for fail in [false, true] {
+            let leaf = py
+                .eval(if fail { c"chr(0xd800)" } else { c"1.25" }, None, None)
+                .unwrap();
+            let nested = abs.call1((abs.call1((leaf,)).unwrap(),)).unwrap();
+            let mut dictionary = None;
+            let mut visit = Visit::new(
+                &mut dictionary,
+                &types,
+                &cx,
+                &budget,
+                Default::default(),
+                false,
+                None,
+            );
+            let mut preview = DisplaySink::new(&template, 1, 64, py, &budget).unwrap();
+            assert!(!visit.prepared_preview());
+            let result = visit.native_python(&nested, &mut preview, None);
+            assert_eq!(result.is_err(), fail, "{result:?}");
+            assert_eq!(visit.preview_operand_depth, 2);
+            assert!(!visit.prepared_preview());
+            if fail {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .is_instance_of::<pyo3::exceptions::PyUnicodeEncodeError>(py)
+                );
+            } else {
+                assert_eq!(preview.finish().unwrap().0, b"\x03SELECT ABS(ABS(1.25e0))");
+            }
+        }
     });
 }

@@ -687,7 +687,7 @@ impl<'r, 'py> Row<'r, 'py> {
             encoded,
             positions,
             None,
-            |_, output| {
+            |_, output, _| {
                 output.clear();
                 Ok(false)
             },
@@ -1066,7 +1066,7 @@ impl<'r, 'py> Row<'r, 'py> {
                 template: Some(template),
             },
             conversions,
-            |_, output| {
+            |_, output, _| {
                 if append(output)?.is_none() {
                     return Err(errors::client(
                         py,
@@ -1104,7 +1104,7 @@ impl<'r, 'py> Row<'r, 'py> {
         output: &mut Vec<u8>,
         positions: Positions<'_>,
         conversions: Option<&mut Conversions>,
-        before: impl FnMut(usize, &mut Vec<u8>) -> PyResult<bool>,
+        before: impl FnMut(usize, &mut Vec<u8>, &mut usize) -> PyResult<bool>,
         after: impl FnMut(usize, &mut Vec<u8>, FragmentRole) -> PyResult<()>,
     ) -> PyResult<Walked> {
         // Completed template facts are immutable during this traversal. Keep
@@ -1146,7 +1146,7 @@ impl<'r, 'py> Row<'r, 'py> {
         output: &mut Vec<u8>,
         positions: Positions<'_>,
         conversions: Option<&mut Conversions>,
-        mut before: impl FnMut(usize, &mut Vec<u8>) -> PyResult<bool>,
+        mut before: impl FnMut(usize, &mut Vec<u8>, &mut usize) -> PyResult<bool>,
         mut after: impl FnMut(usize, &mut Vec<u8>, FragmentRole) -> PyResult<()>,
     ) -> PyResult<Walked> {
         let py = self.value.py();
@@ -1193,7 +1193,7 @@ impl<'r, 'py> Row<'r, 'py> {
                 }
                 None => &self.value,
             };
-            let out = before(index, output)?;
+            let out = before(index, output, &mut visit.context.limit)?;
             if let Some(splices) = &mut visit.splices {
                 custom_escape::boundary(py, splices, output.len(), false)?;
             }
@@ -1456,7 +1456,7 @@ mod tests {
                         &mut output,
                         positions,
                         None,
-                        |_, _| Ok(true),
+                        |_, _, _| Ok(true),
                         |_, _, _| Ok(()),
                     )
                     .err()

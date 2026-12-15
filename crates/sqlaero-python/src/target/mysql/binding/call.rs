@@ -102,6 +102,13 @@ impl NativeCall {
             None
         };
         let mut output_positions = Vec::new();
+        // Charge fixed bytes without rejecting here. Literal OUT validation
+        // and value errors must still occur in the original slot order.
+        let mut call_fixed = target
+            .len()
+            .saturating_add(3)
+            .saturating_add(width.saturating_sub(1));
+        let mut set_fixed = 5usize;
         for (position, direction) in directions.iter().enumerate() {
             if position.is_multiple_of(4096) {
                 crate::control::check(py, budget)?;
@@ -110,6 +117,18 @@ impl NativeCall {
                 output_positions
                     .try_reserve(1)
                     .map_err(|_| errors::memory_error(py))?;
+                if mode == PlanMode::Text {
+                    let slot = output_positions.len();
+                    let digits = slot.checked_ilog10().unwrap_or(0) as usize + 1;
+                    let name = slot_prefix.len().saturating_add(1 + digits);
+                    call_fixed = call_fixed.saturating_add(name);
+                    set_fixed = set_fixed
+                        .saturating_add(name)
+                        .saturating_add(1 + usize::from(slot != 0));
+                    if *direction == Direction::Out {
+                        set_fixed = set_fixed.saturating_add(4);
+                    }
+                }
                 output_positions.push(position);
             }
         }
@@ -178,6 +197,14 @@ impl NativeCall {
             .map_err(|_| errors::memory_error(py))?;
         if let Some(row) = row {
             let start = Cell::new(0);
+            let staging_limit = context.limit.saturating_mul(2);
+            let rem_in = Cell::new(context.limit.saturating_sub(call_fixed));
+            let rem_inout = Cell::new(context.limit.saturating_sub(set_fixed));
+            let remaining = |direction: Direction| match direction {
+                Direction::In => Some(&rem_in),
+                Direction::InOut => Some(&rem_inout),
+                Direction::Out => None,
+            };
             // This single native buffer stores stable text fragments, never
             // per-value Python SQL strings. IN and INOUT occupy different
             // final requests, so their combined capture may exceed one packet.
@@ -185,14 +212,14 @@ impl NativeCall {
             row.walk::<false>(
                 types,
                 &Context {
-                    limit: context.limit.saturating_mul(2),
+                    limit: staging_limit,
                     ..*context
                 },
                 budget,
                 &mut values,
                 positions,
                 None,
-                |index, output| {
+                |index, output, limit| {
                     start.set(output.len());
                     let direction = directions.get(index).ok_or_else(|| {
                         errors::client(
@@ -201,9 +228,15 @@ impl NativeCall {
                             "CALL parameter row changed width during preparation",
                         )
                     })?;
+                    *limit = remaining(*direction).map_or(staging_limit, |left| {
+                        staging_limit.min(output.len().saturating_add(left.get()))
+                    });
                     Ok(*direction == Direction::Out)
                 },
-                |_, output, _| {
+                |index, output, _| {
+                    if let Some(left) = remaining(directions[index]) {
+                        left.set(left.get().saturating_sub(output.len() - start.get()));
+                    }
                     ranges.push(start.get()..output.len());
                     Ok(())
                 },
@@ -683,11 +716,8 @@ fn text_out_append_failure_retains_only_the_current_slot() {
         let types = ScalarTypes::new(py).unwrap();
         let name = PyString::new(py, "p");
         let mut mismatches = Vec::new();
-        // The smaller case fills the staging buffer exactly after eleven
-        // successful OUTs. In the larger case only two bytes remain.
-        for (limit, length, outputs, required, index) in
-            [(1024, 1000, 12, 2052, 13), (131072, 131069, 1, 262146, 2)]
-        {
+        // Pure OUTs leave zero or two bytes for the last staged NULL.
+        for (limit, outputs, required, index) in [(32, 17, 68, 16), (33, 17, 68, 16)] {
             let context = Context {
                 codec: Codec::new(resolve(None, None).unwrap().charset),
                 no_backslash_escapes: false,
@@ -696,17 +726,10 @@ fn text_out_append_failure_retains_only_the_current_slot() {
                 utc_confirmed: true,
                 limit,
             };
-            scope.set_item("length", length).unwrap();
+
             scope.set_item("outputs", outputs).unwrap();
-            py.run(
-                c"row = ['x'*length, 'y'*length] + [None]*outputs",
-                Some(&scope),
-                None,
-            )
-            .unwrap();
-            let modes = py
-                .eval(c"['IN', 'INOUT'] + ['OUT']*outputs", Some(&scope), None)
-                .unwrap();
+            py.run(c"row = [None]*outputs", Some(&scope), None).unwrap();
+            let modes = py.eval(c"['OUT']*outputs", Some(&scope), None).unwrap();
             for (expression, parent) in [
                 (c"row", "args"),
                 (c"tuple(row)", "args"),

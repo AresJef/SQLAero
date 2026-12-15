@@ -16,7 +16,37 @@ use sqlaero_transcode::value::{Consumer, ScalarRef};
 
 /// A native scalar destination can optionally be a local SQL preview.
 /// Protocol parameters never expose a SQL buffer.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "W2-int connects the segmented scalar writers after the independent sink and input changes merge"
+    )
+)]
 pub(crate) trait ParameterSink: Consumer<Context = Context, Error = ValueError> {
+    fn geometry_start(
+        &mut self,
+        srid: u32,
+        wkb_len: usize,
+        context: &Context,
+    ) -> Result<(), ValueError>;
+    fn geometry_fragment(&mut self, wkb_chunk: &[u8], context: &Context) -> Result<(), ValueError>;
+    fn geometry_end(&mut self, context: &Context) -> Result<(), ValueError>;
+    /// Native and prepared-display sinks consume the bounded payload
+    /// (at most 65,532 bytes). Text binding drives checkpointed fragments
+    /// when this returns false.
+    fn try_write_vector_native(
+        &mut self,
+        _raw: &[u8],
+        _context: &Context,
+    ) -> Result<bool, ValueError> {
+        Ok(false)
+    }
+    fn vector_start(&mut self, raw_len: usize, context: &Context) -> Result<(), ValueError>;
+    fn vector_fragment(&mut self, f32_le_chunk: &[u8], context: &Context)
+    -> Result<(), ValueError>;
+    fn vector_end(&mut self, context: &Context) -> Result<(), ValueError>;
+
     fn write_calendar_components(
         &mut self,
         components: CalendarComponents<'_>,
@@ -41,6 +71,46 @@ pub(crate) trait ParameterSink: Consumer<Context = Context, Error = ValueError> 
 }
 
 impl ParameterSink for sqlaero_core::protocol::prepared::Parameters {
+    fn geometry_start(
+        &mut self,
+        srid: u32,
+        _wkb_len: usize,
+        context: &Context,
+    ) -> Result<(), ValueError> {
+        self.write_geometry(srid, &[], context)
+    }
+    fn geometry_fragment(
+        &mut self,
+        _wkb_chunk: &[u8],
+        _context: &Context,
+    ) -> Result<(), ValueError> {
+        Err(WireError::Malformed("unexpected prepared geometry fragment").into())
+    }
+    fn geometry_end(&mut self, _context: &Context) -> Result<(), ValueError> {
+        Err(WireError::Malformed("unexpected prepared geometry fragment").into())
+    }
+    fn try_write_vector_native(
+        &mut self,
+        raw: &[u8],
+        context: &Context,
+    ) -> Result<bool, ValueError> {
+        self.write_vector(raw, context).map(|()| true)
+    }
+
+    fn vector_start(&mut self, _raw_len: usize, _context: &Context) -> Result<(), ValueError> {
+        Err(WireError::Malformed("unexpected prepared vector fragment").into())
+    }
+    fn vector_fragment(
+        &mut self,
+        _f32_le_chunk: &[u8],
+        _context: &Context,
+    ) -> Result<(), ValueError> {
+        Err(WireError::Malformed("unexpected prepared vector fragment").into())
+    }
+    fn vector_end(&mut self, _context: &Context) -> Result<(), ValueError> {
+        Err(WireError::Malformed("unexpected prepared vector fragment").into())
+    }
+
     fn write_calendar_components(
         &mut self,
         components: CalendarComponents<'_>,
@@ -51,6 +121,34 @@ impl ParameterSink for sqlaero_core::protocol::prepared::Parameters {
 }
 
 impl ParameterSink for TextSink<'_> {
+    fn geometry_start(
+        &mut self,
+        srid: u32,
+        wkb_len: usize,
+        context: &Context,
+    ) -> Result<(), ValueError> {
+        Self::geometry_start(self, srid, wkb_len, context)
+    }
+    fn geometry_fragment(&mut self, wkb_chunk: &[u8], context: &Context) -> Result<(), ValueError> {
+        Self::geometry_fragment(self, wkb_chunk, context)
+    }
+    fn geometry_end(&mut self, context: &Context) -> Result<(), ValueError> {
+        Self::geometry_end(self, context)
+    }
+    fn vector_start(&mut self, raw_len: usize, context: &Context) -> Result<(), ValueError> {
+        Self::vector_start(self, raw_len, true, context)
+    }
+    fn vector_fragment(
+        &mut self,
+        f32_le_chunk: &[u8],
+        context: &Context,
+    ) -> Result<(), ValueError> {
+        Self::vector_fragment(self, f32_le_chunk, context)
+    }
+    fn vector_end(&mut self, context: &Context) -> Result<(), ValueError> {
+        Self::vector_end(self, context)
+    }
+
     fn write_calendar_components(
         &mut self,
         components: CalendarComponents<'_>,

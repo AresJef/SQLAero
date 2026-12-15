@@ -26,6 +26,62 @@ pub(super) struct DisplaySink<'template, 'py> {
 }
 
 impl ParameterSink for DisplaySink<'_, '_> {
+    fn geometry_start(
+        &mut self,
+        srid: u32,
+        _wkb_len: usize,
+        context: &Context,
+    ) -> Result<(), ValueError> {
+        self.native.write_geometry(srid, &[], context)
+    }
+    fn geometry_fragment(
+        &mut self,
+        _wkb_chunk: &[u8],
+        _context: &Context,
+    ) -> Result<(), ValueError> {
+        Err(WireError::Malformed("unexpected prepared geometry fragment").into())
+    }
+    fn geometry_end(&mut self, _context: &Context) -> Result<(), ValueError> {
+        Err(WireError::Malformed("unexpected prepared geometry fragment").into())
+    }
+    fn try_write_vector_native(
+        &mut self,
+        raw: &[u8],
+        context: &Context,
+    ) -> Result<bool, ValueError> {
+        self.native.write_vector(raw, context)?;
+        self.before()?;
+        let start = self.output.len();
+        // Native validation already accepted subnormals. This rendering is
+        // for inspection only and consumes no additional protocol position.
+        let mut text = TextSink::new(&mut self.output);
+        text.vector_start(raw.len(), false, context)?;
+        for chunk in raw.chunks(4096) {
+            if let Err(error) = crate::control::check(self.py, self.budget) {
+                self.error = Some(error);
+                self.output.truncate(start);
+                return Err(WireError::Malformed("prepared display text assembly failed").into());
+            }
+            text.vector_fragment(chunk, context)?;
+        }
+        text.vector_end(context)?;
+        Ok(true)
+    }
+
+    fn vector_start(&mut self, _raw_len: usize, _context: &Context) -> Result<(), ValueError> {
+        Err(WireError::Malformed("unexpected prepared vector fragment").into())
+    }
+    fn vector_fragment(
+        &mut self,
+        _f32_le_chunk: &[u8],
+        _context: &Context,
+    ) -> Result<(), ValueError> {
+        Err(WireError::Malformed("unexpected prepared vector fragment").into())
+    }
+    fn vector_end(&mut self, _context: &Context) -> Result<(), ValueError> {
+        Err(WireError::Malformed("unexpected prepared vector fragment").into())
+    }
+
     fn write_calendar_components(
         &mut self,
         components: CalendarComponents<'_>,

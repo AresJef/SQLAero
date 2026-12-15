@@ -261,6 +261,28 @@ mod out {
     /// existing cell read without formatting or treating an adapted NULL as proof.
     pub(super) struct DiscardValue;
     impl ParameterSink for DiscardValue {
+        fn geometry_start(&mut self, _: u32, _: usize, _: &Context) -> Result<(), ValueError> {
+            Ok(())
+        }
+        fn geometry_fragment(&mut self, _: &[u8], _: &Context) -> Result<(), ValueError> {
+            Ok(())
+        }
+        fn geometry_end(&mut self, _: &Context) -> Result<(), ValueError> {
+            Ok(())
+        }
+        fn try_write_vector_native(&mut self, _: &[u8], _: &Context) -> Result<bool, ValueError> {
+            Ok(true)
+        }
+        fn vector_start(&mut self, _: usize, _: &Context) -> Result<(), ValueError> {
+            Ok(())
+        }
+        fn vector_fragment(&mut self, _: &[u8], _: &Context) -> Result<(), ValueError> {
+            Ok(())
+        }
+        fn vector_end(&mut self, _: &Context) -> Result<(), ValueError> {
+            Ok(())
+        }
+
         fn write_calendar_components(
             &mut self,
             _: CalendarComponents<'_>,
