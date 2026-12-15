@@ -852,20 +852,24 @@ tiny = Vector.from_bytes(bytes([1,0,0,0]))
             Some(&env),
             None,
         )?;
-        let sql = PyString::new(py, "INSERT INTO shapes VALUES (%s,%s)");
+        let single = PyString::new(py, "INSERT INTO shapes VALUES (%s)");
+        let pair = PyString::new(py, "INSERT INTO shapes VALUES (%s,%s)");
+        let prefix = b"\x03INSERT INTO shapes VALUES ";
         for points in [62, 40000] {
             env.set_item("n", points)?;
             py.run(c"shape = line(n)", Some(&env), None)?;
             let limit = 2048 + 32 * (points - 62);
             let cx = context("utf8mb4", limit);
-            for (source, many, path) in [
-                (c"(shape,tiny)", false, "args[0]"),
-                (c"[(shape,tiny)]", true, "args[0][0]"),
-                (c"[(shape,custom)]", true, "args[0][0]"),
+            let mut rejected_capacity = 0;
+            for (sql, source, many, path) in [
+                (&single, c"[(shape,)]", true, "args[0][0]"),
+                (&pair, c"(shape,tiny)", false, "args[0]"),
+                (&pair, c"[(shape,tiny)]", true, "args[0][0]"),
+                (&pair, c"[(shape,custom)]", true, "args[0][0]"),
             ] {
                 let args = py.eval(source, Some(&env), None)?;
                 let mut planner = Planner::new(
-                    &sql,
+                    sql,
                     Some(&args),
                     many,
                     true,
@@ -873,12 +877,7 @@ tiny = Vector.from_bytes(bytes([1,0,0,0]))
                     &types,
                     &budget(),
                 )?;
-                let work = WorkLimit {
-                    error: pyo3::exceptions::PyKeyboardInterrupt::new_err("hex"),
-                    charged: Cell::new(0),
-                    limit: 1024,
-                };
-                let error = planner.next(py, &cx, &work).err().unwrap();
+                let error = planner.next(py, &cx, &budget()).err().unwrap();
                 assert_client(py, &error, "OperationalError", 65538)?;
                 assert_binding_path(py, &error, path)?;
                 assert!(
@@ -888,12 +887,125 @@ tiny = Vector.from_bytes(bytes([1,0,0,0]))
                     )),
                     "{error}"
                 );
-                assert_eq!(work.charged.get(), 0);
                 assert_eq!(
                     py.eval(c"len(calls)", Some(&env), None)?
                         .extract::<usize>()?,
                     0
                 );
+                if many {
+                    // Inspect the actual frame before resetting it to the fixed bytes.
+                    let blocks = planner.staged_blocks();
+                    assert_eq!(blocks.staged_row(), b"(");
+                    let frame = blocks.start_row();
+                    assert_eq!(frame, prefix);
+                    assert!(frame.capacity() < limit);
+                    rejected_capacity = rejected_capacity.max(frame.capacity());
+                }
+            }
+            // The same geometry at the exact limit must reserve and write its full WKB.
+            let hex = py
+                .eval(
+                    c"(struct.pack('<BII',1,2,n)+bytes(16*n)).hex().upper()",
+                    Some(&env),
+                    None,
+                )?
+                .extract::<String>()?;
+            for (sql, source, tail) in [
+                (&single, c"[(shape,)]", ")"),
+                (&pair, c"[(shape,7)]", ",7)"),
+            ] {
+                let expected = format!("(ST_GeomFromWKB(X'{hex}', 0){tail}");
+                let exact = prefix.len() + expected.len();
+                let args = py.eval(source, Some(&env), None)?;
+                let mut planner = Planner::new(
+                    sql,
+                    Some(&args),
+                    true,
+                    true,
+                    PlanMode::Text,
+                    &types,
+                    &budget(),
+                )?;
+                let request = planner
+                    .next(py, &context("utf8mb4", exact), &budget())?
+                    .unwrap();
+                assert_eq!(request.bytes.len(), exact);
+                assert_eq!(
+                    request.bytes.strip_prefix(prefix),
+                    Some(expected.as_bytes())
+                );
+                let blocks = planner.staged_blocks();
+                assert_eq!(blocks.staged_row().len(), exact - prefix.len());
+                assert_eq!(blocks.staged_row(), expected.as_bytes());
+                let frame = blocks.start_row();
+                assert_eq!(frame, prefix);
+                assert!(frame.capacity() > rejected_capacity);
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn nested_column_errors_only_include_operands_that_were_entered() -> PyResult<()> {
+    Python::initialize();
+    Python::attach(|py| {
+        let env = PyDict::new(py);
+        let module = PyModule::new(py, "column_paths")?;
+        crate::target::mysql::sql_func::register(&module)?;
+        env.set_item("f", module.getattr("_sqlfunc")?)?;
+        env.set_item(
+            "Column",
+            py.get_type::<crate::target::mysql::column::Column>(),
+        )?;
+        let types = ScalarTypes::new(py)?;
+        let sql = PyString::new(py, "SELECT %s,%s");
+        for name in ["ST_X", "VECTOR_DIM", "DEFAULT"] {
+            env.set_item("name", name)?;
+            py.run(
+                c"expr = f.COALESCE(1,2,getattr(f,name)(Column('坐标')))",
+                Some(&env),
+                None,
+            )?;
+            for (source, many, parent) in [
+                (c"(7,expr)", false, "args[1][2]"),
+                (c"[(1,2),(3,4),(5,6),(7,expr)]", true, "args[3][1][2]"),
+            ] {
+                let args = py.eval(source, Some(&env), None)?;
+                // Display text is unbounded by the native parameter packet limit.
+                let opening = format!("\x03SELECT 7,COALESCE(1,2,{name}(").len();
+                for (mode, charset, limit, entered) in [
+                    (PlanMode::Text, "latin1", 4096, true),
+                    (PlanMode::PreparedDisplay, "latin1", 4096, true),
+                    (PlanMode::Text, "utf8mb4", opening + 1, true),
+                    (PlanMode::Text, "utf8mb4", opening - 1, false),
+                ] {
+                    let mut planner =
+                        Planner::new(&sql, Some(&args), many, true, mode, &types, &budget())?;
+                    let cx = context(charset, limit);
+                    if many {
+                        for row in 0..3 {
+                            assert_eq!(
+                                planner.next(py, &cx, &budget())?.unwrap().source_rows,
+                                row..row + 1
+                            );
+                        }
+                    }
+                    let error = planner.next(py, &cx, &budget()).err().unwrap();
+                    if charset == "latin1" {
+                        assert!(error.is_instance_of::<pyo3::exceptions::PyUnicodeEncodeError>(py));
+                    } else {
+                        assert_client(py, &error, "OperationalError", 65538)?;
+                    }
+                    let notes: Vec<String> = error.value(py).getattr("__notes__")?.extract()?;
+                    assert!(notes.contains(&"while writing COALESCE argument 3".to_owned()));
+                    assert_eq!(
+                        notes.contains(&format!("while writing {name} argument 1")),
+                        entered
+                    );
+                    let leaf = if entered { "[0]" } else { "" };
+                    assert_binding_path(py, &error, &format!("{parent}{leaf}"))?;
+                }
             }
         }
         Ok(())
@@ -916,27 +1028,35 @@ fn spatial_nested_errors_keep_outer_slot_before_operand() -> PyResult<()> {
         let types = ScalarTypes::new(py)?;
         let cx = context("utf8mb4", 4096);
         let sql = PyString::new(py, "INSERT INTO shapes VALUES (%s,%s)");
-        for (mode, single, batch) in [
+        for (mode, single, batch, nested) in [
             (
                 PlanMode::Text,
                 c"(7,f.VECTOR_DIM(tiny))",
                 c"[(1,2),(7,f.COALESCE(1,tiny))]",
+                c"[(1,2)]*3+[(7,f.COALESCE(1,2,f.VECTOR_DIM(tiny)))]",
             ),
             (
                 PlanMode::PreparedDisplay,
                 c"(7,f.ST_X(g))",
                 c"[(1,2),(7,f.COALESCE(1,g))]",
+                c"[(1,2)]*3+[(7,f.COALESCE(1,2,f.ST_X(g)))]",
             ),
         ] {
-            for (source, many, path) in [
-                (single, false, "args[1][0]"),
-                (batch, true, "args[1][1][1]"),
+            for (source, many, prior, path) in [
+                (single, false, 0, "args[1][0]"),
+                (batch, true, 1, "args[1][1][1]"),
+                (nested, true, 3, "args[3][1][2][0]"),
             ] {
                 let args = py.eval(source, Some(&env), None)?;
                 let mut planner =
                     Planner::new(&sql, Some(&args), many, true, mode, &types, &budget())?;
-                if many && mode == PlanMode::PreparedDisplay {
-                    assert_eq!(planner.next(py, &cx, &budget())?.unwrap().source_rows, 0..1);
+                if mode == PlanMode::PreparedDisplay {
+                    for row in 0..prior {
+                        assert_eq!(
+                            planner.next(py, &cx, &budget())?.unwrap().source_rows,
+                            row..row + 1
+                        );
+                    }
                 }
                 let error = planner.next(py, &cx, &budget()).err().unwrap();
                 assert_client(py, &error, "NotSupportedError", 65551)?;

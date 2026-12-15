@@ -200,6 +200,11 @@ struct Pending {
     conversions: Conversions,
 }
 impl<'types, 'py> Planner<'types, 'py> {
+    #[cfg(test)]
+    pub(super) fn staged_blocks(&mut self) -> &mut Blocks {
+        self.prepared.as_mut().unwrap().blocks.as_mut().unwrap()
+    }
+
     pub(crate) fn is_batch(&self) -> bool {
         self.rows.as_ref().is_some_and(Rows::is_batch)
     }

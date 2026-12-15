@@ -119,9 +119,17 @@ impl Visit<'_> {
                         )?;
                     }
                     Part::Operand(index, role) => {
-                        let argument = expression.operands.get(index)?;
-                        let result = self.operand(&argument, output, index, role);
+                        let depth = self.path.len();
+                        let result = expression
+                            .operands
+                            .get(index)
+                            .and_then(|argument| self.operand(&argument, output, index, role));
                         if let Err(error) = result {
+                            // Normal traversal records its own child. Lookup and direct
+                            // column writes can fail before traversal takes ownership.
+                            if self.path.len() == depth {
+                                self.try_push_error_index(index);
+                            }
                             errors::note_format(
                                 py,
                                 &error,
