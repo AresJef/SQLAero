@@ -195,7 +195,6 @@ pub(crate) struct Planner<'types, 'py> {
 
 struct Pending {
     index: usize,
-    fragment: Vec<u8>,
     context: ContextKey,
     role: FragmentRole,
     conversions: Conversions,
@@ -331,7 +330,6 @@ impl<'types, 'py> Planner<'types, 'py> {
         let empty = rows.empty_root();
         let (bytes, end) =
             if let (Some(layout), Some(blocks)) = (&prepared.layout, &mut prepared.blocks) {
-                let mut fragment = Vec::new();
                 let mut end = start;
                 let mut ordinary = None;
                 let mut conversions = Conversions::default();
@@ -340,7 +338,6 @@ impl<'types, 'py> Planner<'types, 'py> {
                     let role;
                     if let Some(previous) = self.pending.take() {
                         index = previous.index;
-                        fragment = previous.fragment;
                         conversions = previous.conversions;
                         role = if previous.context != key {
                             conversions.begin_replay();
@@ -351,7 +348,7 @@ impl<'types, 'py> Planner<'types, 'py> {
                                 budget,
                                 layout,
                                 TextOutput {
-                                    bytes: &mut fragment,
+                                    bytes: blocks.start_row(),
                                     conversions: Some(&mut conversions),
                                 },
                             )?;
@@ -372,26 +369,25 @@ impl<'types, 'py> Planner<'types, 'py> {
                             budget,
                             layout,
                             TextOutput {
-                                bytes: &mut fragment,
+                                bytes: blocks.start_row(),
                                 conversions: Some(&mut conversions),
                             },
                         )?;
                     }
                     if role != FragmentRole::Row {
                         blocks
-                            .check_single(&fragment)
+                            .check_single(blocks.staged_row())
                             .map_err(|error| errors::wire(py, error))?;
                         if blocks.rows() != 0 {
                             self.pending = Some(Pending {
                                 index,
-                                fragment,
                                 context: key,
                                 role,
                                 conversions,
                             });
                         } else {
                             let mut writer = blocks
-                                .prepare_single(&fragment)
+                                .prepare_single(blocks.staged_row())
                                 .map_err(|error| errors::wire(py, error))?;
                             ordinary = Some(finish_steps(py, budget, || writer.advance())?);
                             end = if empty { 0 } else { index + 1 };
@@ -399,10 +395,9 @@ impl<'types, 'py> Planner<'types, 'py> {
                         }
                         break;
                     }
-                    if !push_row(py, budget, blocks, &fragment)? {
+                    if !push_row(py, budget, blocks)? {
                         self.pending = Some(Pending {
                             index,
-                            fragment,
                             context: key,
                             role,
                             conversions,
@@ -536,14 +531,9 @@ fn finish_steps<T>(
 }
 
 #[inline(always)]
-fn push_row(
-    py: Python<'_>,
-    budget: &dyn Checkpoint,
-    blocks: &mut Blocks,
-    row: &[u8],
-) -> PyResult<bool> {
+fn push_row(py: Python<'_>, budget: &dyn Checkpoint, blocks: &mut Blocks) -> PyResult<bool> {
     let Some(mut writer) = blocks
-        .prepare_push(row)
+        .prepare_staged_push()
         .map_err(|error| errors::wire(py, error))?
     else {
         return Ok(false);
@@ -738,6 +728,15 @@ mod tests {
 
     #[test]
     fn long_batch_row_interrupt_rolls_back_the_incomplete_push() {
+        fn push_row(
+            py: Python<'_>,
+            budget: &dyn Checkpoint,
+            blocks: &mut Blocks,
+            row: &[u8],
+        ) -> PyResult<bool> {
+            blocks.start_row().extend_from_slice(row);
+            super::push_row(py, budget, blocks)
+        }
         Python::initialize();
         Python::attach(|py| {
             let original = PyKeyboardInterrupt::new_err("interrupted during row copy");

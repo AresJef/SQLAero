@@ -370,10 +370,11 @@ impl<'a> Visit<'a> {
                 }
                 Ok(false) => (),
             }
+            let depth = self.path.len();
             match self.structured(value, expression::Output::Text(output), operand) {
                 Ok(true) => return Ok(project(FragmentRole::Scalar)),
                 Err(error) => {
-                    self.failed_value(value, child, &error);
+                    self.failed_at(value, child, depth, &error);
                     return Err(error);
                 }
                 Ok(false) => (),
@@ -883,11 +884,24 @@ impl<'a> Visit<'a> {
     #[cold]
     #[inline(never)]
     fn failed_value(&mut self, value: &Bound<'_, PyAny>, child: Option<usize>, error: &PyErr) {
+        self.failed_at(value, child, self.path.len(), error);
+    }
+
+    // Descendants may already have recorded their indices during unwinding.
+    #[cold]
+    fn failed_at(
+        &mut self,
+        value: &Bound<'_, PyAny>,
+        child: Option<usize>,
+        depth: usize,
+        error: &PyErr,
+    ) {
         self.escape_diagnosed = true;
-        if let Some(index) = child
-            && !self.try_push_error_index(index)
-        {
-            return;
+        if let Some(index) = child {
+            if self.path.try_reserve(1).is_err() {
+                return;
+            }
+            self.path.insert(depth, index);
         }
         if let Ok(summary) = self.types.diagnostic(value) {
             errors::note_format(
@@ -988,6 +1002,7 @@ impl CellWriter for Visit<'_> {
         child: Option<usize>,
     ) -> PyResult<()> {
         let py = value.py();
+        let depth = self.path.len();
         let mut delegated = false;
         let source = (|| {
             self.checkpoint(py, 1)?;
@@ -1045,7 +1060,7 @@ impl CellWriter for Visit<'_> {
         .map_err(|error| {
             let error = sink.take_display_error().unwrap_or(error);
             if !delegated {
-                self.failed_value(value, child, &error);
+                self.failed_at(value, child, depth, &error);
             }
             error
         })?;

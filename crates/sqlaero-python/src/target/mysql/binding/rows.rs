@@ -952,7 +952,6 @@ impl<'r, 'py> Row<'r, 'py> {
         layout: &Layout,
         output: TextOutput<'_>,
     ) -> PyResult<FragmentRole> {
-        output.bytes.clear();
         if layout.whole_row {
             self.fill::<true, false>(template, types, context, budget, layout.row.clone(), output)
         } else {
@@ -983,6 +982,7 @@ impl<'r, 'py> Row<'r, 'py> {
         } = output;
         let py = self.value.py();
         check(py, budget)?;
+        let row_start = output.len();
         // Select once per row. The short cursor also scans pieces outside
         // a repeated range, so its bound must cover the complete source.
         let target = TextOutput {
@@ -1010,7 +1010,7 @@ impl<'r, 'py> Row<'r, 'py> {
             )?
         };
         if let Some(splices) = walked.splices {
-            if FULL_TEMPLATE || (range.start == 0 && range.end == template.len()) {
+            if FULL_TEMPLATE {
                 *output = custom_escape::verify_splices(
                     py,
                     std::mem::take(output),
@@ -1019,7 +1019,20 @@ impl<'r, 'py> Row<'r, 'py> {
                     budget,
                 )?;
             } else {
-                verify_repeated_splices(py, template, range, output, splices, context, budget)?;
+                // Splice positions include the fixed bytes staged before the row.
+                let mut splices = splices;
+                for boundary in &mut splices {
+                    boundary.offset -= row_start;
+                }
+                verify_repeated_splices(
+                    py,
+                    template,
+                    range,
+                    &output[row_start..],
+                    splices,
+                    context,
+                    budget,
+                )?;
             }
         }
         check(py, budget)?;

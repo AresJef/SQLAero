@@ -380,12 +380,13 @@ impl Literal<'_> {
     }
 }
 
-/// Reusable, native complete-row request builder. An overflowing but legal
-/// encoded row remains owned by the caller, so normal rollover never converts
-/// the same input again. A real row error must discard this unsent builder.
+/// Reusable complete-row builder. A real row error discards this unsent builder.
 pub struct Blocks {
-    prefix: Vec<u8>,
-    suffix: Vec<u8>,
+    // [command + prefix | suffix | staged row]. Keeping the fixed bytes in
+    // the writer's buffer charges them once, including in native limit errors.
+    frame: Vec<u8>,
+    prefix_len: usize,
+    fixed_len: usize,
     current: Vec<u8>,
     rows: usize,
     limit: usize,
@@ -427,8 +428,9 @@ impl Blocks {
             prefix_cursor: Some(template.range_cursor(0..layout.row.start)),
             suffix_cursor: template.range_cursor(layout.row.end..template.len()),
             blocks: Some(Self {
-                prefix,
-                suffix: Vec::new(),
+                frame: prefix,
+                prefix_len: 0,
+                fixed_len: 0,
                 current: Vec::new(),
                 rows: 0,
                 limit,
@@ -437,16 +439,26 @@ impl Blocks {
         })
     }
 
+    /// Start a new row after the normalized fixed bytes. Append only, using
+    /// the full request limit. A rollover retains this row until the next call.
+    pub fn start_row(&mut self) -> &mut Vec<u8> {
+        self.frame.truncate(self.fixed_len);
+        &mut self.frame
+    }
+
+    /// Encoded row without the fixed bytes charged during binding.
+    #[must_use]
+    pub fn staged_row(&self) -> &[u8] {
+        &self.frame[self.fixed_len..]
+    }
+
     /// Validate one complete fragment without changing an unsent block.
     ///
     /// # Errors
     /// Returns the same hard-limit error as push, before any source is sent.
     #[inline]
     pub fn check_single(&self, row: &[u8]) -> Result<(), WireError> {
-        let fixed = self.prefix.len().checked_add(self.suffix.len());
-        let single = fixed
-            .and_then(|fixed| fixed.checked_add(row.len()))
-            .unwrap_or(usize::MAX);
+        let single = self.fixed_len.saturating_add(row.len());
         if single > self.limit {
             return Err(WireError::Limit {
                 required: single,
@@ -476,11 +488,15 @@ impl Blocks {
     ) -> Result<RequestWriter<'source>, WireError> {
         self.check_single(fragment)?;
         let mut output = Vec::new();
-        let length = self.prefix.len() + fragment.len() + self.suffix.len();
+        let length = self.fixed_len + fragment.len();
         writer::reserve(&mut output, length, self.limit)?;
         Ok(RequestWriter {
             output: Some(output),
-            remaining: [&self.prefix, fragment, &self.suffix],
+            remaining: [
+                &self.frame[..self.prefix_len],
+                fragment,
+                &self.frame[self.prefix_len..self.fixed_len],
+            ],
             unsent: None,
         })
     }
@@ -508,24 +524,42 @@ impl Blocks {
         &'builder mut self,
         row: &'row [u8],
     ) -> Result<Option<PushWriter<'builder, 'row>>, WireError> {
+        self.prepare_append(|_| row)
+    }
+
+    /// Append the staged fragment, retaining it on normal rollover.
+    ///
+    /// # Errors
+    /// Returns the same hard-limit and allocation errors as `prepare_push`.
+    pub fn prepare_staged_push(&mut self) -> Result<Option<PushWriter<'_, '_>>, WireError> {
+        self.prepare_append(|staged| staged)
+    }
+
+    #[inline]
+    fn prepare_append<'builder, 'row>(
+        &'builder mut self,
+        select: impl FnOnce(&'builder [u8]) -> &'row [u8],
+    ) -> Result<Option<PushWriter<'builder, 'row>>, WireError> {
+        let row = select(&self.frame[self.fixed_len..]);
         self.check_single(row)?;
+        let suffix_len = self.fixed_len - self.prefix_len;
         let required = self
             .current
             .len()
             .checked_add(usize::from(self.rows != 0))
             .and_then(|length| length.checked_add(row.len()))
-            .and_then(|length| length.checked_add(self.suffix.len()))
+            .and_then(|length| length.checked_add(suffix_len))
             .unwrap_or(usize::MAX);
         if self.rows != 0 && required > self.target {
             return Ok(None);
         }
         let prefix = if self.rows == 0 {
-            self.prefix.as_slice()
+            &self.frame[..self.prefix_len]
         } else {
             b","
         };
         let length = prefix.len() + row.len();
-        writer::reserve(&mut self.current, length, self.limit - self.suffix.len())?;
+        writer::reserve(&mut self.current, length, self.limit - suffix_len)?;
         Ok(Some(PushWriter {
             original_len: Some(self.current.len()),
             current: &mut self.current,
@@ -560,12 +594,13 @@ impl Blocks {
         if self.rows == 0 {
             return Ok(None);
         }
-        writer::reserve(&mut self.current, self.suffix.len(), self.limit)?;
+        let suffix = &self.frame[self.prefix_len..self.fixed_len];
+        writer::reserve(&mut self.current, suffix.len(), self.limit)?;
         let original_len = self.current.len();
         let original_rows = std::mem::take(&mut self.rows);
         Ok(Some(RequestWriter {
             output: Some(std::mem::take(&mut self.current)),
-            remaining: [&self.suffix, &[], &[]],
+            remaining: [suffix, &[], &[]],
             unsent: Some(UnsentBlock {
                 current: &mut self.current,
                 rows: &mut self.rows,
@@ -723,26 +758,32 @@ impl BlocksWriter<'_> {
             .ok_or(WireError::Malformed("VALUES writer already consumed"))?;
         let mut remaining = WORK_BYTES;
         if let Some(cursor) = &mut self.prefix_cursor {
-            let start = blocks.prefix.len();
-            match cursor.advance(&mut blocks.prefix, blocks.limit)? {
+            let start = blocks.frame.len();
+            match cursor.advance(&mut blocks.frame, blocks.limit)? {
                 TextStep::Pending => return Ok(None),
                 TextStep::Slot(_) => {
                     return Err(WireError::Malformed("VALUES prefix contains a binding"));
                 }
-                TextStep::Done => self.prefix_cursor = None,
+                TextStep::Done => {
+                    self.prefix_cursor = None;
+                    blocks.prefix_len = blocks.frame.len();
+                }
             }
-            remaining -= blocks.prefix.len() - start;
+            remaining -= blocks.frame.len() - start;
             if remaining == 0 {
                 return Ok(None);
             }
         }
         match self
             .suffix_cursor
-            .advance_with_budget(&mut blocks.suffix, blocks.limit, remaining)?
+            .advance_with_budget(&mut blocks.frame, blocks.limit, remaining)?
         {
             TextStep::Pending => Ok(None),
             TextStep::Slot(_) => Err(WireError::Malformed("VALUES suffix contains a binding")),
-            TextStep::Done => Ok(self.blocks.take()),
+            TextStep::Done => {
+                blocks.fixed_len = blocks.frame.len();
+                Ok(self.blocks.take())
+            }
         }
     }
 }
@@ -1022,13 +1063,13 @@ mod tests {
         let mut yields = 0;
         let mut blocks = loop {
             let before = writer.blocks.as_ref().unwrap();
-            let before = before.prefix.len() + before.suffix.len();
+            let before = before.frame.len();
             if let Some(blocks) = writer.advance().unwrap() {
-                assert!(blocks.prefix.len() + blocks.suffix.len() - before <= WORK_BYTES);
+                assert!(blocks.frame.len() - before <= WORK_BYTES);
                 break blocks;
             }
             let after = writer.blocks.as_ref().unwrap();
-            assert!(after.prefix.len() + after.suffix.len() - before <= WORK_BYTES);
+            assert!(after.frame.len() - before <= WORK_BYTES);
             yields += 1;
         };
         let normalized_suffix = suffix.replace("%%", "%");

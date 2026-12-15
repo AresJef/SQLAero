@@ -823,3 +823,275 @@ for value in (g, v):
         Ok(())
     })
 }
+
+fn assert_binding_path(py: Python<'_>, error: &PyErr, path: &str) -> PyResult<()> {
+    let notes: Vec<String> = error.value(py).getattr("__notes__")?.extract()?;
+    assert_eq!(
+        notes.last().unwrap(),
+        &format!("while binding {path}; current request was not sent")
+    );
+    Ok(())
+}
+
+#[test]
+fn spatial_values_preflight_before_hex_or_later_slots() -> PyResult<()> {
+    Python::initialize();
+    Python::attach(|py| {
+        let env = spatial(py)?;
+        let types = ScalarTypes::new(py)?;
+        env.set_item(
+            "CustomEscape",
+            py.get_type::<crate::target::mysql::custom_escape::CustomEscape>(),
+        )?;
+        py.run(
+            c"
+calls = []
+custom = CustomEscape(1, lambda x: calls.append(x) or '1')
+tiny = Vector.from_bytes(bytes([1,0,0,0]))
+",
+            Some(&env),
+            None,
+        )?;
+        let sql = PyString::new(py, "INSERT INTO shapes VALUES (%s,%s)");
+        for points in [62, 40000] {
+            env.set_item("n", points)?;
+            py.run(c"shape = line(n)", Some(&env), None)?;
+            let limit = 2048 + 32 * (points - 62);
+            let cx = context("utf8mb4", limit);
+            for (source, many, path) in [
+                (c"(shape,tiny)", false, "args[0]"),
+                (c"[(shape,tiny)]", true, "args[0][0]"),
+                (c"[(shape,custom)]", true, "args[0][0]"),
+            ] {
+                let args = py.eval(source, Some(&env), None)?;
+                let mut planner = Planner::new(
+                    &sql,
+                    Some(&args),
+                    many,
+                    true,
+                    PlanMode::Text,
+                    &types,
+                    &budget(),
+                )?;
+                let work = WorkLimit {
+                    error: pyo3::exceptions::PyKeyboardInterrupt::new_err("hex"),
+                    charged: Cell::new(0),
+                    limit: 1024,
+                };
+                let error = planner.next(py, &cx, &work).err().unwrap();
+                assert_client(py, &error, "OperationalError", 65538)?;
+                assert_binding_path(py, &error, path)?;
+                assert!(
+                    error.to_string().contains(&format!(
+                        "requires {} bytes, exceeding the {limit}-byte limit",
+                        limit + 4
+                    )),
+                    "{error}"
+                );
+                assert_eq!(work.charged.get(), 0);
+                assert_eq!(
+                    py.eval(c"len(calls)", Some(&env), None)?
+                        .extract::<usize>()?,
+                    0
+                );
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn spatial_nested_errors_keep_outer_slot_before_operand() -> PyResult<()> {
+    Python::initialize();
+    Python::attach(|py| {
+        let env = spatial(py)?;
+        let module = PyModule::new(py, "spatial_paths")?;
+        crate::target::mysql::sql_func::register(&module)?;
+        env.set_item("f", module.getattr("_sqlfunc")?)?;
+        py.run(
+            c"tiny = Vector.from_bytes(bytes([1,0,0,0]))",
+            Some(&env),
+            None,
+        )?;
+        let types = ScalarTypes::new(py)?;
+        let cx = context("utf8mb4", 4096);
+        let sql = PyString::new(py, "INSERT INTO shapes VALUES (%s,%s)");
+        for (mode, single, batch) in [
+            (
+                PlanMode::Text,
+                c"(7,f.VECTOR_DIM(tiny))",
+                c"[(1,2),(7,f.COALESCE(1,tiny))]",
+            ),
+            (
+                PlanMode::PreparedDisplay,
+                c"(7,f.ST_X(g))",
+                c"[(1,2),(7,f.COALESCE(1,g))]",
+            ),
+        ] {
+            for (source, many, path) in [
+                (single, false, "args[1][0]"),
+                (batch, true, "args[1][1][1]"),
+            ] {
+                let args = py.eval(source, Some(&env), None)?;
+                let mut planner =
+                    Planner::new(&sql, Some(&args), many, true, mode, &types, &budget())?;
+                if many && mode == PlanMode::PreparedDisplay {
+                    assert_eq!(planner.next(py, &cx, &budget())?.unwrap().source_rows, 0..1);
+                }
+                let error = planner.next(py, &cx, &budget()).err().unwrap();
+                assert_client(py, &error, "NotSupportedError", 65551)?;
+                assert_binding_path(py, &error, path)?;
+            }
+        }
+        env.set_item(
+            "CustomEscape",
+            py.get_type::<crate::target::mysql::custom_escape::CustomEscape>(),
+        )?;
+        py.run(
+            c"
+failure = RuntimeError('original')
+def fail(x):
+    raise failure
+bad = CustomEscape(3, fail)
+",
+            Some(&env),
+            None,
+        )?;
+        let original = py.eval(c"failure", Some(&env), None)?;
+        let args = py.eval(c"(7,f.COALESCE(f.VECTOR_DIM(bad),1))", Some(&env), None)?;
+        for mode in [PlanMode::Text, PlanMode::PreparedDisplay] {
+            let mut planner =
+                Planner::new(&sql, Some(&args), false, true, mode, &types, &budget())?;
+            let error = planner.next(py, &cx, &budget()).err().unwrap();
+            assert!(error.value(py).is(&original));
+            assert_binding_path(py, &error, "args[1][0][0]")?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn spatial_values_exact_limit_rollover_and_replay() -> PyResult<()> {
+    Python::initialize();
+    Python::attach(|py| {
+        let env = spatial(py)?;
+        let types = ScalarTypes::new(py)?;
+        env.set_item(
+            "CustomEscape",
+            py.get_type::<crate::target::mysql::custom_escape::CustomEscape>(),
+        )?;
+        py.run(
+            c"
+shape = line(62)
+calls = []
+custom = CustomEscape(1, lambda x: calls.append(x) or '1')
+",
+            Some(&env),
+            None,
+        )?;
+        let args = py.eval(c"[(shape,), (shape,)]", Some(&env), None)?;
+        for suffix in ["", " ON DUPLICATE KEY UPDATE a=10%%3"] {
+            let sql = PyString::new(py, &format!("INSERT INTO shapes VALUES (%s){suffix}"));
+            let normalized = suffix.replace("%%", "%");
+            let limit = 2053 + normalized.len();
+            let cx = context("utf8mb4", limit);
+            let mut planner = Planner::new(
+                &sql,
+                Some(&args),
+                true,
+                true,
+                PlanMode::Text,
+                &types,
+                &budget(),
+            )?;
+            for i in 0..2 {
+                let request = planner.next(py, &cx, &budget())?.unwrap();
+                assert_eq!(request.source_rows, i..i + 1);
+                assert_eq!(request.bytes.len(), limit);
+                assert!(request.bytes.ends_with(normalized.as_bytes()));
+            }
+            assert!(planner.next(py, &cx, &budget())?.is_none());
+            let mut planner = Planner::new(
+                &sql,
+                Some(&args),
+                true,
+                true,
+                PlanMode::Text,
+                &types,
+                &budget(),
+            )?;
+            let error = planner
+                .next(py, &context("utf8mb4", limit - 1), &budget())
+                .err()
+                .unwrap();
+            assert_client(py, &error, "OperationalError", 65538)?;
+            assert!(
+                error.to_string().contains(&format!(
+                    "requires {limit} bytes, exceeding the {}-byte limit",
+                    limit - 1
+                )),
+                "{error}"
+            );
+        }
+
+        let sql = PyString::new(
+            py,
+            "INSERT INTO shapes VALUES (%s,%s) ON DUPLICATE KEY UPDATE a=10%%3",
+        );
+        let args = py.eval(c"[(1,2),(shape,custom)]", Some(&env), None)?;
+        let limit = 2055 + b" ON DUPLICATE KEY UPDATE a=10%3".len();
+        for shrink in [false, true] {
+            let mut planner = Planner::new(
+                &sql,
+                Some(&args),
+                true,
+                true,
+                PlanMode::Text,
+                &types,
+                &budget(),
+            )?;
+            let mut cx = context("utf8mb4", limit);
+            assert_eq!(planner.next(py, &cx, &budget())?.unwrap().source_rows, 0..1);
+            cx.no_backslash_escapes = true;
+            if shrink {
+                cx.limit -= 7;
+                let error = planner.next(py, &cx, &budget()).err().unwrap();
+                assert_client(py, &error, "OperationalError", 65538)?;
+                assert_binding_path(py, &error, "args[1][0]")?;
+            } else {
+                let request = planner.next(py, &cx, &budget())?.unwrap();
+                assert_eq!(request.source_rows, 1..2);
+                assert_eq!(request.bytes.len(), limit);
+                assert!(
+                    request
+                        .bytes
+                        .ends_with(b",1) ON DUPLICATE KEY UPDATE a=10%3")
+                );
+            }
+            assert_eq!(
+                py.eval(c"calls", Some(&env), None)?.extract::<Vec<i32>>()?,
+                [1]
+            );
+            py.run(c"calls.clear()", Some(&env), None)?;
+        }
+        let proc = PyString::new(py, "adjust");
+        let args = py.eval(c"(shape,shape)", Some(&env), None)?;
+        let modes = PyList::new(py, ["IN", "INOUT"])?;
+        let call = call::NativeCall::new(
+            &proc,
+            Some(&args),
+            None,
+            Some(&modes),
+            "_sqlaero_call_7_",
+            PlanMode::Text,
+            &types,
+            &context("utf8mb4", 2100),
+            false,
+            &budget(),
+        )?;
+        assert!(call.call.bytes.len() <= 2100);
+        assert!(call.initialize.as_ref().unwrap().len() <= 2100);
+        assert!(call.combined(py, 2100, &budget())?.is_none());
+        Ok(())
+    })
+}
