@@ -8,11 +8,13 @@ use crate::py_util::{
     bytes, float_f64, int_u64, once_try_init, tuple_from_ready_vec, tuple_from_values,
 };
 use pyo3::class::{PyTraverseError, PyVisit, basic::CompareOp};
+use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyInt, PyString};
+use pyo3::types::{PyBool, PyBytes, PyInt, PyString, PyType};
 use sqlaero_core::memory::{Buffer, Scope};
 use sqlaero_core::result::geometry::{
-    GeometryKind, ParsedGeometry, children, coordinate_sequences,
+    GeometryError, GeometryKind, MAX_GEOMETRY_DEPTH, ParsedGeometry, ScanProgress, WkbScanner,
+    children, coordinate_sequences,
 };
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
@@ -50,20 +52,74 @@ impl Geometry {
                 .map_err(|error| super::memory(py, error))?;
         }
         let (bytes, reservation) = raw.into_vec_and_reservation();
-        let object = Bound::new(
+        let object = Self::root(py, parsed, bytes)?;
+        drop(reservation);
+        Ok(object.into_any())
+    }
+
+    fn root(py: Python<'_>, parsed: ParsedGeometry, bytes: Vec<u8>) -> PyResult<Bound<'_, Self>> {
+        Bound::new(
             py,
             Self {
                 srid: parsed.srid,
                 kind: parsed.kind,
                 is_empty: parsed.is_empty,
+                span: 0..bytes.len(),
                 raw: Arc::new(bytes),
-                span: 0..wkb.len(),
                 coords_cache: OnceLock::new(),
                 geoms_cache: OnceLock::new(),
             },
-        )?;
-        drop(reservation);
-        Ok(object.into_any())
+        )
+    }
+
+    fn from_input<'py>(data: &Bound<'py, PyAny>, srid: Option<u32>) -> PyResult<Bound<'py, Self>> {
+        let py = data.py();
+        let data = data
+            .cast_exact::<PyBytes>()
+            .map_err(|_| {
+                errors::builtin_message::<PyTypeError>(
+                    py,
+                    if srid.is_some() {
+                        "wkb must be exact bytes"
+                    } else {
+                        "raw must be exact bytes"
+                    },
+                )
+            })?
+            .as_bytes();
+        let invalid = |error: GeometryError| {
+            errors::builtin_format::<PyValueError>(py, format_args!("{error}"))
+        };
+        // Only pure WKB takes an external SRID. MySQL fields supply their own.
+        let mut scanner = match srid {
+            Some(_) => WkbScanner::new(data, MAX_GEOMETRY_DEPTH),
+            None => WkbScanner::new_mysql(data, MAX_GEOMETRY_DEPTH),
+        }
+        .map_err(invalid)?;
+        let mut parsed = loop {
+            match scanner.step(4096).map_err(invalid)? {
+                ScanProgress::Pending => py.check_signals()?,
+                ScanProgress::Complete(parsed) => break parsed,
+            }
+        };
+        if let Some(srid) = srid {
+            parsed.srid = srid;
+        }
+        let wkb = &data[parsed.wkb_offset..];
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(wkb.len())
+            .map_err(|_| errors::memory_error(py))?;
+        for chunk in wkb.chunks(WORK_BYTES) {
+            py.check_signals()?;
+            bytes.extend_from_slice(chunk);
+        }
+        Self::root(py, parsed, bytes)
+    }
+
+    /// Borrow only this geometry's WKB, including for a view into a larger collection.
+    pub(crate) fn srid_and_wkb(&self) -> (u32, &[u8]) {
+        (self.srid, self.wkb_bytes())
     }
 
     fn wkb_bytes(&self) -> &[u8] {
@@ -162,8 +218,49 @@ fn empty(py: Python<'_>, wkb: &[u8]) -> PyResult<bool> {
     Ok(true)
 }
 
+fn extract_srid(value: &Bound<'_, PyAny>) -> PyResult<u32> {
+    let py = value.py();
+    if !value.is_instance_of::<PyInt>() || value.is_instance_of::<PyBool>() {
+        return Err(errors::builtin_message::<PyTypeError>(
+            py,
+            "srid must be an int other than bool",
+        ));
+    }
+    value.extract::<u32>().map_err(|error| {
+        if error.is_instance_of::<PyOverflowError>(py) {
+            errors::builtin_message::<PyValueError>(py, "srid must be between 0 and 4294967295")
+        } else {
+            error
+        }
+    })
+}
+
 #[pymethods]
 impl Geometry {
+    /// Create a geometry from exact bytes containing two-dimensional OGC WKB.
+    /// The SRID defaults to zero and must be a non-boolean int in 0..=4294967295.
+    /// Validation checks structure only, preserving byte order and non-finite coordinates.
+    #[classmethod]
+    #[pyo3(signature = (wkb, srid = 0))]
+    fn from_wkb<'py>(
+        _cls: &Bound<'py, PyType>,
+        wkb: &Bound<'py, PyAny>,
+        #[pyo3(from_py_with = extract_srid)] srid: u32,
+    ) -> PyResult<Bound<'py, Self>> {
+        Self::from_input(wkb, Some(srid))
+    }
+
+    /// Create a geometry from exact bytes containing a MySQL geometry field.
+    /// Read one four-byte little-endian SRID followed by two-dimensional OGC WKB.
+    /// Validation checks structure only, preserving byte order and non-finite coordinates.
+    #[classmethod]
+    fn from_raw<'py>(
+        _cls: &Bound<'py, PyType>,
+        raw: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, Self>> {
+        Self::from_input(raw, None)
+    }
+
     /// The spatial reference identifier of the original MySQL field.
     #[getter]
     fn srid<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyInt>> {
@@ -240,7 +337,7 @@ impl Geometry {
 
     fn __hash__(&self) -> isize {
         let mut hash = DefaultHasher::new();
-        (self.srid, self.wkb_bytes()).hash(&mut hash);
+        self.srid_and_wkb().hash(&mut hash);
         hash.finish() as isize
     }
 
@@ -402,6 +499,7 @@ assert failures == [MemoryError] * 4, failures
         Python::attach(|py| {
             let globals = PyDict::new(py);
             globals.set_item("decode", wrap_pyfunction!(decode, py)?)?;
+            globals.set_item("Geometry", py.get_type::<Geometry>())?;
             globals.set_item("shares_storage", wrap_pyfunction!(shares_storage, py)?)?;
             globals.set_item("depth", MAX_GEOMETRY_DEPTH)?;
             globals.set_item("content", ClientErrorCode::DecodeContent as u32)?;
@@ -442,6 +540,8 @@ for order in ('<', '>'):
         (body(7,multi,line), 'GeometryCollection', None, (multi,line)),
     ]:
         g = field(wkb)
+        assert Geometry.from_wkb(wkb, 4326) == g
+        assert Geometry.from_raw(struct.pack('<I', 4326) + wkb) == g
         assert g.geometry_type == name and g.srid == 4326 and g.wkb == wkb
         assert g.is_empty is False and not gc.get_referents(g)
         assert g.coordinates == coords and g.coordinates is g.coordinates
@@ -481,6 +581,175 @@ for order in ('<', '>'):
     assert not field(deep).is_empty
     fails(body(7,deep), nesting)
 ", Some(&globals), None)
+        })
+    }
+
+    #[test]
+    fn factory_contract_and_child_borrow() -> PyResult<()> {
+        Python::initialize();
+        Python::attach(|py| {
+            let globals = PyDict::new(py);
+            globals.set_item("Geometry", py.get_type::<Geometry>())?;
+            py.run(
+                c"
+import inspect, math, struct
+def raises(expected, action, *args, **kwargs):
+    try:
+        action(*args, **kwargs)
+    except expected:
+        return
+    raise AssertionError((action, expected))
+
+class Bytes(bytes): pass
+class Index:
+    def __index__(self):
+        raise AssertionError('unexpected index conversion')
+class Int(int):
+    __index__ = __int__ = Index.__index__
+
+wkb, raw = Geometry.from_wkb, Geometry.from_raw
+assert str(inspect.signature(wkb)) == '(wkb, srid=0)'
+assert str(inspect.signature(raw)) == '(raw)'
+point = struct.pack('>BIdd', 0, 1, math.nan, math.inf)
+empty = struct.pack('<BII', 1, 7, 0)
+assert wkb(point).srid == 0 and wkb(empty).is_empty
+for srid in (4326, 3857, 3035, 2**32-1):
+    data = struct.pack('<I', srid) + point
+    g = raw(raw=data)
+    assert g == wkb(wkb=point, srid=Int(srid))
+    assert g.srid == srid and g.wkb == point
+    assert g.srid.to_bytes(4, 'little') + g.wkb == data
+    assert math.isnan(g.coordinates[0]) and g.coordinates[1] == math.inf
+raises(TypeError, Geometry)
+raises(TypeError, type, 'Derived', (Geometry,), {})
+for value in (None, True, False, 1., Index()):
+    raises(TypeError, wkb, point, value)
+    raises(TypeError, wkb, point, srid=value)
+for value in (-1, 2**32, 2**1024):
+    raises(ValueError, wkb, point, value)
+for build, valid in ((wkb, point), (raw, data)):
+    for value in (None, Bytes(valid), bytearray(valid), memoryview(valid), Index()):
+        raises(TypeError, build, value)
+    for value in (b'', valid[:3], valid[:-1], valid+b'!'):
+        raises(ValueError, build, value)
+    prefix = b'' if build is wkb else data[:4]
+    level = struct.pack('<BII', 1, 7, 1)
+    assert build(prefix + level*64 + empty).is_empty
+    raises(ValueError, build, prefix + level*65 + empty)
+parent = wkb(struct.pack('<BII', 1, 7, 2) + empty + point, 3035)
+child = parent.geometries[1]
+del parent
+",
+                Some(&globals),
+                None,
+            )?;
+            let child = globals
+                .get_item("child")?
+                .unwrap()
+                .cast_into::<Geometry>()?;
+            let point = globals.get_item("point")?.unwrap().cast_into::<PyBytes>()?;
+            assert_eq!(child.get().srid_and_wkb(), (3035, point.as_bytes()));
+            assert_eq!(Arc::strong_count(&child.get().raw), 1);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn factory_allocation_failure_preserves_memory_error() -> PyResult<()> {
+        Python::initialize();
+        Python::attach(|py| {
+            let globals = PyDict::new(py);
+            globals.set_item("Geometry", py.get_type::<Geometry>())?;
+            py.run(
+                c"
+import _testcapi, struct
+start, stop = _testcapi.set_nomemory, _testcapi.remove_mem_hooks
+point = struct.pack('<BIdd', 1, 1, 2., 3.)
+for build, data in ((Geometry.from_wkb, point), (Geometry.from_raw, bytes(4)+point)):
+    expected = build(data)
+    failure = None
+    start(0, 1)
+    try:
+        build(data)
+    except BaseException as exc:
+        failure = type(exc)
+    finally:
+        stop()
+    assert failure is MemoryError, failure
+    assert build(data) == expected
+",
+                Some(&globals),
+                None,
+            )
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pending_scan_checks_sigint_before_invalid_tail() -> PyResult<()> {
+        use std::process::Command;
+        // Initialize Python on this test thread and isolate the process signal handler.
+        const CHILD: &str = "SQLAERO_GEOMETRY_SIGNAL_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "output::geometry::tests::pending_scan_checks_sigint_before_invalid_tail",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()?;
+            assert!(output.status.success(), "{output:?}");
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return Ok(());
+        }
+        Python::initialize();
+        Python::attach(|py| {
+            py.run(
+                c"import signal; signal.signal(signal.SIGINT, signal.default_int_handler)",
+                None,
+                None,
+            )?;
+            let mut rings = vec![1, 3, 0, 0, 0];
+            rings.extend_from_slice(&65536_u32.to_le_bytes());
+            rings.resize(rings.len() + 65536 * 4, 0);
+
+            let mut tree = vec![0; 4]; // MySQL SRID
+            let collection = |count: u32| {
+                let mut header = [1, 7, 0, 0, 0, 0, 0, 0, 0];
+                header[5..].copy_from_slice(&count.to_le_bytes());
+                header
+            };
+            tree.extend_from_slice(&collection(1024));
+            for _ in 0..1024 {
+                for _ in 1..MAX_GEOMETRY_DEPTH {
+                    tree.extend_from_slice(&collection(1));
+                }
+                tree.extend_from_slice(&collection(0));
+            }
+            for (mut data, srid) in [(rings, Some(0)), (tree, None)] {
+                assert!(
+                    Geometry::from_input(PyBytes::new(py, &data).as_any(), srid)?
+                        .get()
+                        .is_empty
+                );
+                // A check delayed until copying would see ValueError first.
+                data.push(255);
+                let input = PyBytes::new(py, &data);
+                assert!(
+                    Command::new("/bin/kill")
+                        .arg("-INT")
+                        .arg(std::process::id().to_string())
+                        .status()?
+                        .success()
+                );
+                let err = Geometry::from_input(input.as_any(), srid).err().unwrap();
+                assert!(
+                    err.is_instance_of::<pyo3::exceptions::PyKeyboardInterrupt>(py),
+                    "{err}"
+                );
+            }
+            Ok(())
         })
     }
 }
