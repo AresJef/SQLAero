@@ -47,8 +47,12 @@ def check_blobs(cur: Any, backend: str) -> list[Any]:
 @pytest.mark.parametrize("prepared", [False, True])
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_prefix(label: str, prepared: bool, backend: str) -> None:
-    provider(backend)
+    module = provider(backend)
     if backend == "Arrow" and not prepared:
+        for reject_json in (True, False):
+            check_transaction_preflight_retry(label, module, reject_json=reject_json)
+        if label == "84":
+            check_latin1_tail(extra=240_000, segmented=True)
         check_latin1_tail(extra=0)
         check_latin1_tail(extra=100_000)
         check_latin1_tail(extra=1, retire=True)
@@ -225,17 +229,11 @@ def test_questions(label: str, missing: bool, monkeypatch: pytest.MonkeyPatch) -
         assert questions(conn) == before + 1
 
 
-@requires_mysql
-@pytest.mark.parametrize("label", ["84", "97"])
-@pytest.mark.parametrize("reject_json", [True, False])
-def test_transaction_preflight_retry(
-    label: str, reject_json: bool, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    pa = provider("Arrow")
+def check_transaction_preflight_retry(label: str, pa: Any, *, reject_json: bool) -> None:
     with live(label, decode_json=reject_json) as conn:
         tx = conn.transaction(sqlaero.ArrowCursor)
         before = questions(conn)
-        with monkeypatch.context() as patch:
+        with pytest.MonkeyPatch.context() as patch:
             if not reject_json:
                 patch.setattr(pa, "__version__", "14.9.0")
             with pytest.raises(NotSupportedError) as rejected:
@@ -282,6 +280,7 @@ def blob_peer(peer: socket) -> None:
 
 def test_traceback(monkeypatch: pytest.MonkeyPatch) -> None:
     pa = provider("Arrow")
+    check_stream_traceback_after_scroll(pa, monkeypatch)
     reader = pa.RecordBatchReader
     retained: list[ValueError] = []
     failing = True
@@ -324,8 +323,7 @@ def test_traceback(monkeypatch: pytest.MonkeyPatch) -> None:
             assert cur.fetchone() is None
 
 
-def test_stream_traceback_after_scroll(monkeypatch: pytest.MonkeyPatch) -> None:
-    pa = provider("Arrow")
+def check_stream_traceback_after_scroll(pa: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     reader = pa.RecordBatchReader
 
     class RetainingReader:
@@ -356,6 +354,7 @@ def test_stream_traceback_after_scroll(monkeypatch: pytest.MonkeyPatch) -> None:
             with pytest.raises(OperationalError) as pause:
                 cur.fetchone()
             assert pause.value.code == 65538 and not conn.closed
+            assert any("while receiving streaming request" in note for note in pause.value.__notes__)
             del retained
             gc.collect()
             assert rows(cur.fetchone(), "Arrow") == [(b"C" * 15_000,)]
@@ -394,8 +393,7 @@ def test_empty_queue_receive_limit() -> None:
             assert tuple(repeated.value.__notes__) == notes
 
 
-def test_unfinished_local_fetch_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
-    pa = provider("Arrow")
+def check_unfinished_local_fetch_timeout(pa: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     reader = pa.RecordBatchReader
     calls = 0
 
@@ -444,6 +442,7 @@ def test_unfinished_local_fetch_timeout(monkeypatch: pytest.MonkeyPatch) -> None
 
 def test_interrupted_bridge(monkeypatch: pytest.MonkeyPatch) -> None:
     pa = provider("Arrow")
+    check_unfinished_local_fetch_timeout(pa, monkeypatch)
     reader = pa.RecordBatchReader
     interruption = KeyboardInterrupt("during Arrow handover")
     calls = 0
@@ -543,11 +542,6 @@ def test_zero_does_not_read(backend: str) -> None:
                 release.set()
             assert rows(cur.fetchone(), backend) == [(1,)]
             assert cur.fetchone() is None
-
-
-def test_segmented_latin1_tail() -> None:
-    provider("Arrow")
-    check_latin1_tail(extra=240_000, segmented=True)
 
 
 def send_segmented_rows(peer: socket, large: int, extra: int) -> None:
