@@ -1386,26 +1386,40 @@ class _CursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
         ...
     def mogrify(self, sql: str, args: EscapeInput = ..., *, many: bool = False,
                 itemize: bool = True) -> str | list[str]:
-        """Preview every complete planned request without executing target SQL.
+        """Preview every complete planned request without sending SQL or advancing results.
 
-        One actual request returns str; multiple requests return an ordered
-        list[str], including automatic VALUES chunks or repeated full templates.
-        many alone does not determine the shape. Ordinary prepared parameters
-        use native parameter validation and wire limits. A prepared preview can
-        render SQL functions, intervals and CustomEscape as text. It invokes
-        the CustomEscape converter once per visited position. Actual prepared
+        One request returns str. Multiple requests return list[str] in send order,
+        including automatic VALUES chunks or repeated full templates. The many
+        flag alone does not determine the shape. Output is never truncated or
+        joined into extra SQL. Omitted args and explicit None have their usual
+        execute meanings. Unrepresentable lossless text raises ValueError.
+
+        With prepared=True on the cursor, ordinary parameters use
+        native parameter validation and wire limits. Displayed SQL length can
+        differ from the native payload length. Both mogrify() and execute()
+        reject Geometry locally with NotSupportedError (65551), even inside
+        an expression.
+        On MySQL 9.7, mogrify() renders a Vector containing subnormal float32
+        values as STRING_TO_VECTOR(...) for display only. Do not replay it as
+        text SQL. execute() sends the Vector as a binary MYSQL_TYPE_VECTOR
+        parameter. On MySQL 8.4, both methods reject prepared Vector parameters
+        locally with NotSupportedError (65551).
+
+        Prepared previews can render SQL functions, intervals and CustomEscape
+        as text, calling the converter once per visited position. Actual prepared
         execution rejects a row with structural parameters locally, before
         sending that row or invoking any converter for it. With executemany,
         earlier rows may already have executed. The transaction determines
-        whether those rows have been committed. Displayed SQL is not the native
-        payload length. Output is not truncated or concatenated into extra SQL.
-        The latest complete confirmed Connection reference is captured once.
-        Busy, unread-stream, close and unknown current facts do not alone block
-        this independent local helper. It does not occupy execution/fetch state,
-        inherit SQL deadlines or use database result quotas. Actual later sends
-        may differ after facts change; the preview is not execution confirmation.
-        Unsafe in-request text-binding context changes use execute's same local
-        rejection rule, including readable prepared previews.
+        whether those rows have been committed.
+
+        The preview captures the latest complete confirmed Connection state
+        once, including encoding, SQL mode and logical send limit. Busy state,
+        unread streams, closure and unknown current facts alone do not block it.
+        It occupies no execution or fetch state and uses no SQL deadlines or
+        result-memory quotas. Unsafe text-binding context changes within a
+        request trigger the same local rejection as execute(), including in
+        readable prepared previews. Later sends may differ if facts change.
+        A preview does not confirm execution.
         """
         ...
     def callproc(self, proc_name: str, args: object = (), *, database: str | None = None,
@@ -1951,8 +1965,11 @@ class Geometry:
 class Vector:
     """Immutable vector of 1 to 16,383 finite float32 values.
 
-    Pass a Vector, a list or tuple of real numbers, or a one-dimensional
-    real numpy.ndarray from an already loaded NumPy module. Booleans are excluded.
+    Pass a Vector or an exact built-in list or tuple (no subclasses such as
+    namedtuple). Elements must be finite ints or floats, excluding bool,
+    Decimal and Fraction. If NumPy is already loaded, real NumPy scalars
+    are also accepted as elements, and a one-dimensional real numeric
+    ndarray can be passed directly.
     Vector(data) rejects array.array, bytearray and memoryview. Synchronize
     access to mutable buffers and convert their values to immutable bytes
     in little-endian float32 format before calling Vector.from_bytes(raw).

@@ -296,9 +296,12 @@ both `execute()` and `mogrify()` raise `NotSupportedError` (65551) locally,
 even for a `Geometry` nested in an expression.
 
 `Vector(data)` freezes 1 to 16,383 finite `float32` values into one parameter.
-Pass a `Vector`, a list or tuple of real numbers, or a 1D real numeric
-`numpy.ndarray` from an already loaded NumPy module. Conversion rounds once
-to IEEE 754 binary32 (nearest, ties to even). Booleans, `array.array`,
+Pass a `Vector` or an exact built-in `list` or `tuple`. Convert subclasses
+such as `namedtuple` to a plain tuple or list first. Elements must be finite
+`int` or `float` values, excluding `bool`, `Decimal` and `Fraction`. If NumPy
+is already loaded, elements can also be real NumPy scalars, and you can
+pass a 1D real numeric `numpy.ndarray` directly. Conversion rounds once
+to IEEE 754 binary32 (nearest, ties to even). `array.array`,
 `bytearray` and `memoryview` are rejected. For mutable buffers, synchronize
 access yourself and copy the little-endian float32 data into immutable
 `bytes` before calling `Vector.from_bytes(raw)`. Equality and hashing use the
@@ -312,9 +315,10 @@ bind one scalar. A bare 1D array keeps its usual row or sequence semantics.
 - Text binding emits `STRING_TO_VECTOR('[...]')`. A subnormal float32 raises
   `NotSupportedError` (65551) locally. Use `prepared=True` on MySQL 9.7.
 - Prepared binding sends native binary `MYSQL_TYPE_VECTOR` (242) on MySQL 9.7,
-  including subnormals and up to 16,383 dimensions. On MySQL 8.4 it raises
-  `NotSupportedError` (65551) locally. A prepared `mogrify()` preview containing
-  subnormals is for display only and cannot be replayed as text SQL.
+  including subnormals and up to 16,383 dimensions. On a prepared cursor,
+  `mogrify()` renders subnormals as `STRING_TO_VECTOR(...)` for display only.
+  Do not replay the preview as text SQL. On MySQL 8.4, both prepared
+  `execute()` and `mogrify()` raise `NotSupportedError` (65551) locally.
 - Both `JSON(...)` (when serialized) and `json_dumps(...)` raise `TypeError`
   for either scalar.
 

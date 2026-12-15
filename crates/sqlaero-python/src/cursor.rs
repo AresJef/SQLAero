@@ -2671,22 +2671,40 @@ macro_rules! cursor_api {
     (@impl $class:ident; $(($name:ident,$set:ident,$doc:literal)),* $(,)?) => {
         #[pymethods]
         impl $class {
-            /// Preview every actual text request without sending SQL, advancing
-            /// results or claiming execution. One request returns str; multiple
-            /// requests return list[str] in send order. The last confirmed
-            /// encoding/mode and logical send limit are used even while busy or
-            /// closed. No operation timeout or result-memory quota is consumed.
-            /// Unrepresentable lossless text raises ValueError; omitted args
-            /// and an explicit None retain their normal execute meanings.
+            /// Preview every complete planned request without sending SQL or advancing results.
             ///
-            /// Ordinary prepared parameters use native parameter validation
-            /// and wire limits. Prepared previews can render SQL functions,
-            /// intervals and CustomEscape as text, calling the converter once
-            /// per visited position. Actual prepared execution rejects a row
-            /// with structural parameters locally, before sending that row
-            /// or invoking any converter for it. With executemany, earlier
-            /// rows may already have executed. The transaction determines
+            /// One request returns str. Multiple requests return list[str] in send order,
+            /// including automatic VALUES chunks or repeated full templates. The many
+            /// flag alone does not determine the shape. Output is never truncated or
+            /// joined into extra SQL. Omitted args and explicit None have their usual
+            /// execute meanings. Unrepresentable lossless text raises ValueError.
+            ///
+            /// With prepared=True on the cursor, ordinary parameters use
+            /// native parameter validation and wire limits. Displayed SQL length can
+            /// differ from the native payload length. Both mogrify() and execute()
+            /// reject Geometry locally with NotSupportedError (65551), even inside
+            /// an expression.
+            /// On MySQL 9.7, mogrify() renders a Vector containing subnormal float32
+            /// values as STRING_TO_VECTOR(...) for display only. Do not replay it as
+            /// text SQL. execute() sends the Vector as a binary MYSQL_TYPE_VECTOR
+            /// parameter. On MySQL 8.4, both methods reject prepared Vector parameters
+            /// locally with NotSupportedError (65551).
+            ///
+            /// Prepared previews can render SQL functions, intervals and CustomEscape
+            /// as text, calling the converter once per visited position. Actual prepared
+            /// execution rejects a row with structural parameters locally, before
+            /// sending that row or invoking any converter for it. With executemany,
+            /// earlier rows may already have executed. The transaction determines
             /// whether those rows have been committed.
+            ///
+            /// The preview captures the latest complete confirmed Connection state
+            /// once, including encoding, SQL mode and logical send limit. Busy state,
+            /// unread streams, closure and unknown current facts alone do not block it.
+            /// It occupies no execution or fetch state and uses no SQL deadlines or
+            /// result-memory quotas. Unsafe text-binding context changes within a
+            /// request trigger the same local rejection as execute(), including in
+            /// readable prepared previews. Later sends may differ if facts change.
+            /// A preview does not confirm execution.
             #[pyo3(signature=(sql,args=Argument::default(),*,many=Argument::default(),itemize=Argument::default()))]
             #[pyo3(text_signature="($self, sql, args=..., *, many=False, itemize=True)")]
             fn mogrify<'py>(&self,py:Python<'py>,sql:&Bound<'py,PyAny>,args:Argument<'py>,many:Argument<'_>,itemize:Argument<'_>)->PyResult<Bound<'py,PyAny>> { self.core.mogrify(py, sql, args, many, itemize) }

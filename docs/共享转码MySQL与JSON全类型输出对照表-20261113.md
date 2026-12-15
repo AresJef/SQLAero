@@ -50,8 +50,8 @@
 | Vector，含次正规 float32 | 本地拒绝，65551，提示改用 `prepared=True` | 9.7 原样发送 242，8.4 本地拒绝，65551 | TypeError |
 
 - **Geometry**。可直接绑定解码对象，也可用 `Geometry.from_wkb(wkb, srid=0)` 或 `Geometry.from_raw(raw)`。输入须为精确 bytes，后者在二维 OGC WKB 前带四字节小端 SRID。SRID 为非 bool 的 uint32 范围整数。仅校验结构，保留字节序与非有限坐标，不判断拓扑。预处理执行和预览均拒绝直接或表达式内嵌的 Geometry。
-- **Vector**。`Vector(data)` 接受 Vector、list、tuple 或已加载 NumPy 的一维实数 ndarray。按 IEEE 754 最近偶数规则单次舍入，冻结为 1 至 16,383 个有限 float32。拒绝 bool。按 e1340 排除 array.array，与 bytearray、memoryview 一致，调用方自行同步并转成不可变小端 float32 bytes 后用 `Vector.from_bytes(raw)`。比较和哈希依据原始字节，正负零不相等。`to_numpy()` 显式加载 NumPy，返回独立只读一维 float32 数组。行解码 `decode_vector=True` 仍返回只读一维 float32 数组。
-- **错误与回读**。65551 对应 `NotSupportedError`。9.7 原生向量的预处理 `mogrify()` 预览含次正规数时仅供展示，不能按文本重放。文本 `callproc` 经用户变量 `@_sqlaero_call_*` 回读 INOUT 时列码为 MEDIUM_BLOB（250）。9.7 裸预处理 `SELECT ?` 没有列上下文，即使发 242 也返回 VAR_STRING（253），VECTOR 列与预处理 CALL 原生向量输出才保留 242。按服务端实际列码解码。
+- **Vector**。`Vector(data)` 接受已有的 Vector。序列只接受精确内置类型 `list` 或 `tuple`，不接受子类（如 `namedtuple` 实例）。元素须为有限的 `int` 或 `float`，排除 `bool`、`Decimal` 和 `Fraction`。若已加载 NumPy，元素还可为 NumPy 实数标量，也可直接传入一维实数值 `ndarray`。按 IEEE 754 最近偶数规则单次舍入，冻结为 1 至 16,383 个有限 float32。按 e1340 排除 array.array，与 bytearray、memoryview 一致，调用方自行同步并转成不可变小端 float32 bytes 后用 `Vector.from_bytes(raw)`。比较和哈希依据原始字节，正负零不相等。`to_numpy()` 显式加载 NumPy，返回独立只读一维 float32 数组。行解码 `decode_vector=True` 仍返回只读一维 float32 数组。
+- **错误与回读**。65551 对应 `NotSupportedError`。游标设为 `prepared=True` 时，`mogrify()` 和 `execute()` 均在本地拒绝 Geometry（含表达式内嵌）及 8.4 上的 Vector，错误码为 65551。9.7 上，含次正规 float32 的 Vector 在 `mogrify()` 中显示为 `STRING_TO_VECTOR(...)`，仅供展示，不能按文本重放。实际 `execute()` 发送二进制 `MYSQL_TYPE_VECTOR` 参数。文本 `callproc` 经用户变量 `@_sqlaero_call_*` 回读 INOUT 时列码为 MEDIUM_BLOB（250）。9.7 裸预处理 `SELECT ?` 没有列上下文，即使发 242 也返回 VAR_STRING（253），VECTOR 列与预处理 CALL 原生向量输出才保留 242。按服务端实际列码解码。
 
 ## 查找目录
 
