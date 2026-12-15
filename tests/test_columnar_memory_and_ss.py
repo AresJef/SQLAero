@@ -21,7 +21,7 @@ from sqlaero.errors import (
     OperationalTimeoutError, SQLAeroErrorCode,
 )
 from _native_signal import NativeAlarm
-from test_buffered_reader import column
+from test_buffered_reader import column, length
 from test_columnar_optional_deps import questions
 from test_columnar_outputs import BACKENDS, kind, provider, rows
 from test_public_connection import live, requires_mysql
@@ -225,6 +225,30 @@ def test_questions(label: str, missing: bool, monkeypatch: pytest.MonkeyPatch) -
         assert questions(conn) == before + 1
 
 
+@requires_mysql
+@pytest.mark.parametrize("label", ["84", "97"])
+@pytest.mark.parametrize("reject_json", [True, False])
+def test_transaction_preflight_retry(
+    label: str, reject_json: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pa = provider("Arrow")
+    with live(label, decode_json=reject_json) as conn:
+        tx = conn.transaction(sqlaero.ArrowCursor)
+        before = questions(conn)
+        with monkeypatch.context() as patch:
+            if not reject_json:
+                patch.setattr(pa, "__version__", "14.9.0")
+            with pytest.raises(NotSupportedError) as rejected:
+                tx.__enter__()
+            assert rejected.value.code == 65556
+            assert rejected.value.error_info.stage == "transaction.enter"
+            assert ("decode_json=False" if reject_json else "pyarrow >= 15.0.0") in str(rejected.value)
+        assert not conn.closed and questions(conn) == before + 1
+        conn.decode_json = False
+        with tx as retry:
+            assert type(retry) is sqlaero.ArrowCursor
+
+
 @pytest.mark.parametrize("missing", [False, True])
 def test_deferred_close(missing: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     checked = Event()
@@ -298,6 +322,124 @@ def test_traceback(monkeypatch: pytest.MonkeyPatch) -> None:
             failing = False
             assert rows(cur.fetchone(), "Arrow") == [(b"x" * 16384,)]
             assert cur.fetchone() is None
+
+
+def test_stream_traceback_after_scroll(monkeypatch: pytest.MonkeyPatch) -> None:
+    pa = provider("Arrow")
+    reader = pa.RecordBatchReader
+
+    class RetainingReader:
+        @staticmethod
+        def from_stream(export: Any) -> Any:
+            table = reader.from_stream(export).read_all()
+            if table[0].to_pylist() == [b"B" * 12_000]:
+                raise ValueError("keep B charged")
+            return reader.from_batches(table.schema, table.to_batches())
+
+    def script(peer: socket) -> None:
+        assert wire._request(peer) == b"\x03SELECT x"
+        values = [(b"A",), (b"B" * 12_000,), (b"C" * 15_000,)]
+        wire._send(peer, wire._rows([column("x", 252)], values))
+        assert wire._request(peer) == b"\x03SELECT 1"
+        wire._send(peer, wire._rows([column("n")], [(b"1",)]))
+        assert wire._request(peer) == b"\x01"
+
+    with wire._connection(script, limit=42_000) as conn:
+        with conn.cursor(sqlaero.SSArrowCursor) as cur:
+            with monkeypatch.context() as patch:
+                patch.setattr(pa, "RecordBatchReader", RetainingReader)
+                cur.execute("SELECT x")
+            assert rows(cur.fetchone(), "Arrow") == [(b"A",)]
+            with pytest.raises(ValueError, match="keep B charged") as retained:
+                cur.fetchone()
+            cur.scroll(1)
+            with pytest.raises(OperationalError) as pause:
+                cur.fetchone()
+            assert pause.value.code == 65538 and not conn.closed
+            del retained
+            gc.collect()
+            assert rows(cur.fetchone(), "Arrow") == [(b"C" * 15_000,)]
+            assert cur.fetchone() is None
+            cur.execute("SELECT 1")
+            assert rows(cur.fetchall(), "Arrow") == [(1,)]
+
+
+def expect_disconnect(peer: socket) -> None:
+    try:
+        assert peer.recv(1) == b""
+    except ConnectionResetError:
+        pass
+
+
+def test_empty_queue_receive_limit() -> None:
+    def script(peer: socket) -> None:
+        assert wire._request(peer) == b"\x03SELECT x"
+        wire._send(peer, wire._rows([column("x", 252)], [(b"A",), (b"B" * 15_000,)]))
+        expect_disconnect(peer)
+
+    # The 15,003-byte packet fits, but its RowBatch copy cannot coexist with it.
+    with wire._connection(script, limit=24_000) as conn:
+        cur = conn.cursor(sqlaero.SSCursor)
+        cur.execute("SELECT x")
+        assert cur.fetchone() == (b"A",) and not conn.closed
+        with pytest.raises(OperationalError) as first:
+            cur.fetchone()
+        assert first.value.code == 65538 and conn.closed is True
+        notes = tuple(first.value.__notes__)
+        assert any("minimum current row" in note for note in notes)
+        for action in (cur.fetchone, cur.fetchmany, cur.fetchall, cur.nextset):
+            with pytest.raises(OperationalError) as repeated:
+                action()
+            assert repeated.value.code == 65538 and repeated.value.message == first.value.message
+            assert tuple(repeated.value.__notes__) == notes
+
+
+def test_unfinished_local_fetch_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    pa = provider("Arrow")
+    reader = pa.RecordBatchReader
+    calls = 0
+
+    class SlowReader:
+        @staticmethod
+        def from_stream(export: Any) -> Any:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise ValueError("retain two rows")
+            consumer = reader.from_stream(export)
+            sleep(0.75)
+            return consumer
+
+    def script(peer: socket) -> None:
+        assert wire._request(peer) == b"\x03SELECT x"
+        wire._send(peer, wire._rows([column("x", 252)], [(b"A",), (b"B",), (b"C",)]))
+        expect_disconnect(peer)
+
+    with wire._connection(script, limit=1_000_000) as conn:
+        conn.operation_timeout = 0.5
+        cur = conn.cursor(sqlaero.SSArrowCursor)
+        with monkeypatch.context() as patch:
+            patch.setattr(pa, "RecordBatchReader", SlowReader)
+            cur.execute("SELECT x")
+        with pytest.raises(ValueError, match="retain two rows"):
+            cur.fetchmany(2)
+        assert not conn.closed
+        # Both rows are cached. Only the local Arrow conversion consumes the budget.
+        with pytest.raises(OperationalTimeoutError) as first:
+            cur.fetchmany(2)
+        assert calls == 2 and first.value.code == 65544 and conn.closed
+        assert first.value.error_info.stage == "cursor.fetchmany"
+        notes = tuple(getattr(first.value, "__notes__", ()))
+        for name in ("fetchone", "fetchmany", "fetchall", "__next__", "nextset", "scroll"):
+            with pytest.raises(OperationalTimeoutError) as repeated:
+                if name == "scroll":
+                    cur.scroll(1)
+                else:
+                    getattr(cur, name)()
+            assert repeated.value.code == 65544 and repeated.value.message == first.value.message
+            assert repeated.value.error_info.stage == f"cursor.{name}"
+            assert tuple(getattr(repeated.value, "__notes__", ())) == notes
+        assert calls == 2
 
 
 def test_interrupted_bridge(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -403,46 +545,96 @@ def test_zero_does_not_read(backend: str) -> None:
             assert cur.fetchone() is None
 
 
-def check_latin1_tail(*, extra: int, retire: bool = False) -> None:
+def test_segmented_latin1_tail() -> None:
+    provider("Arrow")
+    check_latin1_tail(extra=240_000, segmented=True)
+
+
+def send_segmented_rows(peer: socket, large: int, extra: int) -> None:
+    # Match the native segmented_tail fixture. Stay below the 256 KiB
+    # control threshold per burst and cross the 100 ms interval between them.
+    prefix = length(b"b" * 124_996)
+    empty = length(b"")
+    sequence = 1
+
+    def burst(packets: list[bytes], delay: float = 0.25) -> None:
+        nonlocal sequence
+        wire._send(peer, packets, first=sequence)
+        sequence += len(packets)
+        sleep(delay)
+
+    burst([b"\x01", column("x", 252, collation_id=8), length(b"a")])
+    for _ in range(4):
+        burst([prefix, prefix])
+    burst([empty, prefix, prefix])
+    burst([prefix, prefix])
+    burst([prefix] + [empty] * 16_000, 1.5)
+    burst([empty] * 1_000, 0.4)
+    burst([length(b"\xe9" * large)], 0.4)
+    last = wire._rows([column("x", 252, collation_id=8)], [(b"c" * extra,)])
+    wire._send(peer, last[2:], first=sequence)
+
+
+def check_latin1_tail(*, extra: int, retire: bool = False, segmented: bool = False) -> None:
     limit = 4_200_000 if retire else 2380 << 10
     second = 1 if retire else 200 << 10
     large = 1_500_000 if retire else 768 << 10
 
+    if segmented:
+        limit, large = 3_035_000, 259_000
+
     def script(peer: socket) -> None:
         assert wire._request(peer) == b"\x03SELECT x"
-        values = [(b"a",), (b"b" * second,), (b"\xe9" * large,)]
-        if extra:
-            values.append((b"c" * extra,))
-        wire._send(peer, wire._rows([column("x", 252, collation_id=8)], values))
+        if segmented:
+            send_segmented_rows(peer, large, extra)
+        else:
+            values = [(b"a",), (b"b" * second,), (b"\xe9" * large,)]
+            if extra:
+                values.append((b"c" * extra,))
+            wire._send(peer, wire._rows([column("x", 252, collation_id=8)], values))
         if retire:
-            try:
-                assert peer.recv(1) == b""
-            except ConnectionResetError:
-                pass
+            expect_disconnect(peer)
         else:
             assert wire._request(peer) == b"\x0e"
             wire._send(peer, [wire._ok()])
+            assert wire._request(peer) == b"\x03SELECT 1"
+            wire._send(peer, wire._rows([column("n")], [(b"1",)]))
             assert wire._request(peer) == b"\x01"
 
     with wire._connection(script, limit=limit) as conn:
+        if segmented:
+            conn.operation_timeout = 30
+            conn.read_timeout = 30
         with conn.cursor(sqlaero.SSArrowCursor) as cur:
             cur.execute("SELECT x")
             with pytest.raises(OperationalError) as pause:
-                cur.fetchmany(3)
+                cur.fetchmany(17_017 if segmented else 3)
             assert pause.value.code == SQLAeroErrorCode.RESOURCE_LIMIT and not conn.closed
-            assert rows(cur.fetchone(), "Arrow") == [("a",)]
-            assert rows(cur.fetchone(), "Arrow") == [("b" * second,)]
+            if segmented:
+                # Consume only the prefix. Reading the tail directly can leave
+                # its batch's deferred pause pending against an empty queue.
+                cur.scroll(17_015)
+            else:
+                assert rows(cur.fetchone(), "Arrow") == [("a",)]
+                assert rows(cur.fetchone(), "Arrow") == [("b" * second,)]
             if retire:
                 check_retired(conn, cur)
                 return
-            if extra:
+            if extra and not segmented:
                 with pytest.raises(OperationalError) as pressure:
                     cur.fetchall()
                 assert pressure.value.code == SQLAeroErrorCode.RESOURCE_LIMIT and not conn.closed
             assert rows(cur.fetchone(), "Arrow") == [("é" * large,)]
             if extra:
-                assert rows(cur.fetchone(), "Arrow") == [("c" * extra,)]
+                try:
+                    following = cur.fetchone()
+                except OperationalError as deferred:
+                    assert segmented and deferred.code == 65538 and not conn.closed
+                    following = cur.fetchone()
+                assert rows(following, "Arrow") == [("c" * extra,)]
             assert cur.fetchone() is None and conn.ping()
+            cur.execute("SELECT 1")
+            assert rows(cur.fetchall(), "Arrow") == [(1,)]
 
 
 def check_polars_handover(label: str, pl: Any) -> None:
@@ -535,6 +727,8 @@ def test_slow_import_preserves_deferred_close(operation: str, monkeypatch: pytes
                 with pytest.raises(OperationalTimeoutError) as timeout:
                     action()
                 assert hook.called and timeout.value.code == 65544
+                if operation == "transaction":
+                    assert timeout.value.error_info.stage == "transaction.enter"
                 assert not conn.closed
                 conn.operation_timeout = 3
                 finished.set()

@@ -431,18 +431,23 @@ def test_columnar_docs_match_installed_stub() -> None:
                             ("Polars", "polars.DataFrame")):
         for prefix, mode in (("", "Buffered"), ("SS", "Streaming")):
             name = f"{prefix}{backend}Cursor"
+            provider = ("Requires pyarrow at runtime", "Arrow-backed dtypes") if backend == "Pandas" else ()
             check(getattr(sqlaero, name), classes[name], f"{mode} {output}", "decode_json=False",
-                  "Text and calendar dates are always strict", "row fallback options")
+                  "Text and calendar dates are always strict", "row fallback options", *provider)
     selector = "exact already imported pyarrow.Table, pandas.DataFrame or polars.DataFrame class"
+    vector_out = ("Even for a columnar CALL, call_output_params uses row decoding",
+                  "requires NumPy on first access to a native VECTOR output with decode_vector=True")
     options = {
         "decode_json": ("reject decode_json=True", "before sending SQL", "decode_json=False"),
-        "decode_set": ("tuple[str, ...]", "ordered list[str]", "list<utf8>"),
+        "decode_set": ("tuple[str, ...]", "ordered list[str]", "list<utf8>",
+                       "An empty raw SET field yields () in rows or [] in columns",
+                       "Only comma-delimited empty members are preserved"),
         "decode_bit": ("unsigned big-endian integers", "int in rows, uint64 in columnar output", "never bool"),
         "use_decimal": ("decimal.Decimal values in rows", "Decimal128 up to precision 38 or Decimal256 up to 76",
                         "Polars cannot represent Decimal256", "float in rows, float64 in columns"),
         "decode_geometry": ("read-only Geometry in rows", "Arrow struct<srid: uint32, wkb: binary>"),
         "decode_vector": ("read-only 1D numpy.ndarray[float32] in rows",
-                          "Arrow list<float32> without requiring NumPy"),
+                          "Arrow list<float32> without requiring NumPy", *vector_out),
         "decode_text_strict": ("surrogateescape", "valid UTF-8", "CAST(... AS BINARY)"),
         "decode_date_strict": ("row cursors return str", "without string fallback", "CAST(... AS BINARY)"),
         "use_timedelta": ("datetime.time", "Arrow and pandas use time64[us]",
@@ -457,3 +462,13 @@ def test_columnar_docs_match_installed_stub() -> None:
             for name in ("cursor", "transaction"):
                 check(getattr(cls, name), members[name], selector, "Selection imports no packages",
                       "minimum versions")
+
+            for name in ("result_memory_limit", "total_result_memory_limit"):
+                check(getattr(cls, name), members[name], "construction peak", "retained RowBatch buffers",
+                      "live failed-export tracebacks", "leave connection accounting on successful handover")
+            check(Connection.close, members["close"], "synchronized idle channel", "COM_QUIT")
+        else:
+            for cursor in (Cursor, sqlaero.DictCursor, sqlaero.SSCursor, sqlaero.SSDictCursor,
+                           sqlaero.ArrowCursor, sqlaero.SSArrowCursor, sqlaero.PandasCursor,
+                           sqlaero.SSPandasCursor, sqlaero.PolarsCursor, sqlaero.SSPolarsCursor):
+                check(cursor.call_output_params, members["call_output_params"], *vector_out)
