@@ -3149,6 +3149,58 @@ c.scroll(1)
     }
 
     #[test]
+    fn empty_queue_retires_on_current_row_receive_limit() -> PyResult<()> {
+        Python::initialize();
+        Python::attach(|py| {
+            for class in [py.get_type::<SSCursor>(), py.get_type::<SSPolarsCursor>()] {
+                let (owner, mut peer) = crate::connection::tests::connected_pair_with_limits(
+                    py,
+                    24_000,
+                    100_000,
+                    DEFAULT_PACKET,
+                );
+                // One 15,003-byte message fits in a framing block. Its RowBatch
+                // copy cannot coexist with it even after the first row drains.
+                blob_wire(&mut peer, false, &[vec![b'A'], vec![b'B'; 15_000]]);
+                let c = owner.bind(py).call_method1("cursor", (class,))?;
+                c.call_method1("execute", ("SELECT 1",))?;
+                c.getattr("description")?;
+                c.getattr("columns")?.get_item(0)?;
+                assert_eq!(c.call_method0("fetchone")?.len()?, 1);
+                assert!(!owner.borrow(py).native.is_closed());
+
+                let first = c.call_method0("fetchone").unwrap_err();
+                let notes = first
+                    .value(py)
+                    .getattr("__notes__")?
+                    .extract::<Vec<String>>()?;
+                assert!(
+                    notes
+                        .iter()
+                        .any(|note| note.contains("minimum current row")),
+                    "{notes:?}"
+                );
+                assert!(owner.borrow(py).native.is_closed());
+                for error in std::iter::once(first).chain(
+                    ["fetchone", "fetchmany", "fetchall", "nextset"]
+                        .map(|method| c.call_method0(method).unwrap_err()),
+                ) {
+                    assert!(error.is_instance_of::<errors::OperationalError>(py));
+                    assert_eq!(error.value(py).getattr("code")?.extract::<u32>()?, 65538);
+                    assert_eq!(
+                        error
+                            .value(py)
+                            .getattr("__notes__")?
+                            .extract::<Vec<String>>()?,
+                        notes
+                    );
+                }
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
     fn local_timeout_prefix_credit() -> PyResult<()> {
         local_timeout(3)
     }
