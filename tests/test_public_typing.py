@@ -4,7 +4,7 @@
 # pyright: reportPrivateUsage=false
 
 import ast
-from importlib import metadata, util
+from importlib import metadata
 import inspect
 import json
 from collections.abc import Callable
@@ -93,13 +93,6 @@ def test_columnar_selector_protocol(tmp_path: Path, cursor: str) -> None:
 def test_installed_columnar_selector(
     tmp_path: Path, provider: str, selector: str, cursor: str,
 ) -> None:
-    if util.find_spec(provider) is None:
-        # An unavailable provider must leave its public protocol usable.
-        _check_columnar_selector(
-            tmp_path, cursor, selector_import=f"from sqlaero.typing import {cursor}Selector",
-            selector="selector", parameter=f"selector: {cursor}Selector",
-        )
-        return
     module = pytest.importorskip(provider)
     typed = True
     if provider == "pyarrow":

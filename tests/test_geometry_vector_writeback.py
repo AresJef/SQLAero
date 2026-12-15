@@ -10,7 +10,7 @@ import struct
 import subprocess
 import sys
 from threading import Barrier
-from time import monotonic
+from time import monotonic, sleep
 from types import FrameType
 from typing import Any
 from uuid import uuid4
@@ -18,8 +18,8 @@ from uuid import uuid4
 import pytest
 
 from _native_signal import NativeAlarm, native_call_offsets
-from sqlaero import Connection, Geometry, JSON, Vector, json_dumps, sqlfunc
-from sqlaero.errors import NotSupportedError, OperationalError
+from sqlaero import Column, Connection, CustomEscape, Geometry, JSON, Vector, json_dumps, sqlfunc
+from sqlaero.errors import InterfaceBusyError, NotSupportedError, OperationalError, OperationalTimeoutError
 from test_columnar_optional_deps import questions
 from test_prepared_cursor import statement_counts
 from test_public_connection import live, requires_mysql
@@ -51,10 +51,21 @@ def test_geometry_factories() -> None:
         for malformed in (payload[:-1], payload + b"x"):
             with pytest.raises(ValueError):
                 factory(malformed)
-    with pytest.raises(TypeError):
-        Geometry.from_wkb(POINT, True)
-    for srid in (-1, 2**32):
-        with pytest.raises(ValueError):
+
+    class IndexOnly:
+        def __index__(self) -> int:
+            return 1
+
+    class Srid(int):
+        def __int__(self) -> int:
+            raise AssertionError("int override")
+
+    assert Geometry.from_wkb(POINT, Srid(4326)).srid == 4326
+    for invalid in (None, True, False, IndexOnly()):
+        with pytest.raises(TypeError, match="^srid must be an int other than bool$"):
+            Geometry.from_wkb(POINT, srid=invalid)
+    for srid in (-1, 2**32, 2**64 - 1, 2**100):
+        with pytest.raises(ValueError, match="^srid must be between 0 and 4294967295$"):
             Geometry.from_wkb(POINT, srid)
     collection = struct.pack("<BII", 1, 7, 1)
     nested = collection * 64 + POINT
@@ -85,6 +96,14 @@ def test_vector_conversion() -> None:
     for raw in (b"", b"123", struct.pack("<I", 0x7F800000), bytes(100 * 1024**2)):
         with pytest.raises(ValueError):
             Vector.from_bytes(raw)
+
+    class Derived(bytes):
+        pass
+
+    invalid: Any
+    for invalid in (bytearray(TINY), Derived(TINY)):
+        with pytest.raises(TypeError, match="^raw must be exact bytes$"):
+            Vector.from_bytes(invalid)
     minus = Vector([-0.])
     same = Vector.from_bytes(struct.pack("<I", 0x80000000))
     assert minus != Vector([0.]) and minus == same and hash(minus) == hash(same)
@@ -463,3 +482,170 @@ def test_vector_execute_wire_type(monkeypatch: pytest.MonkeyPatch) -> None:
             length = bytes([size]) if size < 251 else b"\xfc" + struct.pack("<H", size)
             # After the fixed header: NULL bitmap, new types, type and flags.
             assert packet[10:] == b"\x00\x01\xf2\x00" + length + TINY * dimension
+
+
+@requires_mysql
+@both
+def test_decoded_geometry_writeback(label: str) -> None:
+    with live(label, decode_geometry=True) as db, db.cursor() as cur:
+        cur.execute("CREATE TEMPORARY TABLE shapes (id INT, g GEOMETRY)")
+        cur.execute("SELECT ST_GeomFromText("
+                    "'GEOMETRYCOLLECTION(MULTIPOINT((120 30),(10 20)))',3857)")
+        row: Any = cur.fetchone()
+        root = row[0]
+        multi = root.geometries[0]
+        point = multi.geometries[1]
+        multi_wkb = struct.pack("<BII", 1, 4, 2) + POINT + SECOND
+        expected = (struct.pack("<BII", 1, 7, 1) + multi_wkb, multi_wkb, SECOND)
+        for i, value in enumerate((root, multi, point)):
+            assert type(value) is Geometry and value.srid == 3857 and value.wkb == expected[i]
+            cur.execute("INSERT INTO shapes VALUES (%s,%s)", (i, value))
+        cur.decode_geometry = False
+        cur.execute("SELECT g,ST_SRID(g),ST_AsWKB(g) FROM shapes ORDER BY id")
+        assert cur.fetchall() == tuple((struct.pack("<I", 3857) + wkb, 3857, wkb) for wkb in expected)
+
+
+@requires_mysql
+def test_decoded_vector_writeback() -> None:
+    np = import_module("numpy")
+    with live("97", decode_vector=True) as db, db.cursor() as cur, db.cursor(prepared=True) as writer:
+        cur.execute("CREATE TEMPORARY TABLE vectors (id INT, v VECTOR(3))")
+        insert = "INSERT INTO vectors VALUES (%s,%s)"
+        for i, raw in enumerate((struct.pack("<fff", 1., -2., 3.), TINY * 3)):
+            writer.execute(insert, (i, Vector.from_bytes(raw)))
+            cur.execute("SELECT v FROM vectors WHERE id=%s", i)
+            row: Any = cur.fetchone()
+            arr = row[0]
+            assert type(arr) is np.ndarray and arr.dtype == np.dtype("<f4")
+            assert arr.shape == (3,) and not arr.flags.writeable and arr.tobytes() == raw
+            assert db.escape(arr) == db.escape(list(arr))
+            wrapped = Vector(arr)
+            if raw == TINY * 3:
+                before = questions(db)
+                with pytest.raises(NotSupportedError) as caught:
+                    cur.execute(insert, (4, wrapped))
+                assert caught.value.code == 65551 and questions(db) == before + 1
+            writer.execute(insert, (i + 2, wrapped))
+            cur.execute("SELECT v FROM vectors WHERE id=%s", i + 2)
+            copied: Any = cur.fetchone()
+            assert copied[0].tobytes() == raw
+            np.testing.assert_array_equal(copied[0], np.frombuffer(raw, dtype="<f4"))
+
+
+@requires_mysql
+@both
+def test_values_geometry_budget(label: str) -> None:
+    calls: list[int] = []
+
+    def convert(value: int) -> str:
+        calls.append(value)
+        return str(value)
+
+    insert = "INSERT INTO shapes VALUES (%s,%s)"
+    with live(label, max_allowed_packet=2048) as db, db.cursor() as cur:
+        cur.execute("CREATE TEMPORARY TABLE shapes (g GEOMETRY, i INT PRIMARY KEY)")
+        shape = Geometry.from_wkb(line(62))
+        before = questions(db)
+        for later in (CustomEscape(1, convert), Vector.from_bytes(TINY)):
+            with pytest.raises(OperationalError) as caught:
+                cur.executemany(insert, [(shape, later)])
+            assert caught.value.code == 65538
+            assert "while binding args[0][0]; current request was not sent" in caught.value.__notes__
+        assert not calls and questions(db) == before + 1
+
+    wkb = line(40_000)
+    shape = Geometry.from_wkb(wkb)
+    # Include COM_QUERY and the complete single-row SQL frame in the packet limit.
+    exact = 1 + len(f"INSERT INTO shapes VALUES (ST_GeomFromWKB(X'{wkb.hex()}', 0),1)")
+    with live(label, max_allowed_packet=exact) as db, db.cursor() as cur:
+        cur.execute("CREATE TEMPORARY TABLE shapes (g GEOMETRY, i INT PRIMARY KEY)")
+        assert db.max_allowed_packet == exact
+        before = inserts(db)
+        with pytest.raises(OperationalError) as over:
+            cur.executemany(insert, [(shape, 10)])
+        assert over.value.code == 65538
+        cur.executemany(insert, [(shape, 1), (shape, 2)])
+        assert inserts(db) == before + 2
+        for i in (1, 2):
+            cur.execute("SELECT g FROM shapes WHERE i=%s", i)
+            assert cur.fetchone() == (bytes(4) + wkb,)
+
+
+@requires_mysql
+@pytest.mark.parametrize("prepared", [False, True])
+def test_nested_scalar_paths(prepared: bool) -> None:
+    bad = Geometry.from_wkb(POINT) if prepared else Vector.from_bytes(TINY)
+    expr = sqlfunc.COALESCE(bad, Column("i"))
+    nested = sqlfunc.COALESCE(Column("i"), 2, expr)
+    sql = "INSERT INTO shapes VALUES (%s,%s)"
+    with live("97") as db, db.cursor(prepared=prepared) as cur:
+        for many, args, path in (
+            (False, (7, expr), "args[1][0]"),
+            (True, [(1, 2)] * 3 + [(7, nested)], "args[3][1][2][0]"),
+        ):
+            with pytest.raises(NotSupportedError) as caught:
+                cur.mogrify(sql, args, many=many)
+            assert caught.value.code == 65551
+            assert f"while binding {path}; current request was not sent" in caught.value.__notes__
+
+
+@requires_mysql
+@pytest.mark.parametrize(("label", "kind"), [("84", "GEOMETRY"), ("97", "GEOMETRY"), ("97", "VECTOR(16383)")])
+@pytest.mark.parametrize("deadline", [False, True], ids=["close", "deadline"])
+def test_scalar_write_interrupt(label: str, kind: str, deadline: bool) -> None:
+    if kind == "GEOMETRY":
+        value = Geometry.from_wkb(line(1_500_000))
+    else:
+        # A single VECTOR is capped at 16383 elements. Repeat operands in one
+        # expression to keep the binder busy without sending a prefix request.
+        vector = Vector([1.234567] * 16383)
+        value = sqlfunc.COALESCE(*([vector] * 160))
+    with live(label) as db, db.cursor() as cur:
+        cur.execute(f"CREATE TEMPORARY TABLE interrupted (i INT, v {kind})")
+        cur.execute("SELECT 42")
+        before = questions(db)
+        hits: list[float] = []
+        conflicts: list[InterfaceBusyError] = []
+
+        def write() -> None:
+            cur.execute("INSERT INTO interrupted VALUES (%s,%s)", (1, value))
+
+        offsets = native_call_offsets(write.__code__)
+
+        def interrupt(number: int, frame: FrameType | None) -> None:
+            if frame is None or frame.f_code is not write.__code__ or frame.f_lasti not in offsets:
+                return
+            alarm.cancel()
+            hits.append(monotonic())
+            if deadline:
+                # Cross the original operation deadline inside native binding.
+                sleep(0.3)
+                return
+            try:
+                cur.close()
+            except InterfaceBusyError as error:
+                conflicts.append(error)
+                raise
+
+        db.operation_timeout = 0.2 if deadline else 5
+        alarm = NativeAlarm(interrupt, sigint=True)
+        try:
+            alarm.start(0.001, 0.001, wait_ready=True)
+            start = monotonic()
+            with pytest.raises(OperationalTimeoutError if deadline else InterfaceBusyError) as caught:
+                write()
+            assert len(hits) == 1
+            if deadline:
+                assert hits[0] < start + 0.2 <= monotonic()
+                assert caught.value.code == 65544
+            else:
+                assert len(conflicts) == 1 and caught.value is conflicts[0]
+            prefix = "while binding args[1];" if kind == "GEOMETRY" else "while binding args[1]["
+            assert any(note.startswith(prefix) for note in caught.value.__notes__)
+        finally:
+            alarm.close()
+            db.operation_timeout = 5
+        assert not cur.closed and not db.closed and questions(db) == before + 1
+        assert cur.fetchone() == (42,)
+        cur.execute("SELECT COUNT(*) FROM interrupted")
+        assert cur.fetchone() == (0,)
