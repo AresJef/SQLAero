@@ -30,7 +30,7 @@ pub(crate) struct Snapshot {
 
 // Translate only the provider's two known missing-capability markers. Import
 // hooks and dtype constructors may raise unrelated NotImplementedError values.
-fn call_numpy_vector(py: Python<'_>) -> PyResult<providers::NumpyVectorApi> {
+pub(crate) fn call_numpy_vector(py: Python<'_>) -> PyResult<providers::NumpyVectorApi> {
     use pyo3::exceptions::PyNotImplementedError;
     use pyo3::types::{PyString, PyTuple};
     let error = match providers::load_numpy_vector(py) {

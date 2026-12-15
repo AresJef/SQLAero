@@ -30,6 +30,7 @@ mod target;
 mod tls_info;
 mod transaction;
 mod types;
+mod vector;
 
 use pyo3::prelude::*;
 
@@ -165,6 +166,7 @@ fn _sqlaero(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<tls_info::TlsCertificate>()?;
     module.add_class::<connection::Connection>()?;
     register_class::<output::geometry::Geometry>(module)?;
+    register_class::<vector::Vector>(module)?;
     register_cursor::<cursor::ArrowCursor>(module)?;
     register_cursor::<cursor::SSArrowCursor>(module)?;
     register_cursor::<cursor::PandasCursor>(module)?;
@@ -202,7 +204,7 @@ fn in_fresh_process(test: &str, case: &str) -> bool {
 #[cfg(test)]
 #[test]
 fn r1_registration_oom() -> PyResult<()> {
-    for case in ["cold_cursor", "cold_geometry", "warm"] {
+    for case in ["cold_cursor", "cold_geometry", "cold_vector", "warm"] {
         if !in_fresh_process("r1_registration_oom", case) {
             continue;
         }
@@ -213,24 +215,29 @@ fn r1_registration_oom() -> PyResult<()> {
             if warm {
                 _sqlaero(&PyModule::new(py, "warm")?)?;
             }
-            let mut failures = [0; 2];
+            let mut failures = [0; 3];
             for offset in 0..=if warm { 8 } else { 0 } {
-                for cursor in [true, false] {
-                    if !warm && cursor != (case == "cold_cursor") {
+                for (index, (cold, name)) in [
+                    ("cold_cursor", "ArrowCursor"),
+                    ("cold_geometry", "Geometry"),
+                    ("cold_vector", "Vector"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    if !warm && case != cold {
                         continue;
                     }
                     let module = PyModule::new(py, "registration")?;
-                    let register = || {
-                        if cursor {
-                            register_cursor::<cursor::ArrowCursor>(&module)
-                        } else {
-                            register_class::<output::geometry::Geometry>(&module)
-                        }
+                    let register = || match name {
+                        "ArrowCursor" => register_cursor::<cursor::ArrowCursor>(&module),
+                        "Geometry" => register_class::<output::geometry::Geometry>(&module),
+                        _ => register_class::<vector::Vector>(&module),
                     };
                     let (result, ignored) = probe.run(offset, register)?;
                     assert!(!ignored);
                     if let Err(error) = result {
-                        failures[usize::from(cursor)] += 1;
+                        failures[index] += 1;
                         assert!(
                             error.is_instance_of::<pyo3::exceptions::PyMemoryError>(py),
                             "{case} {offset} {error:?}"
@@ -239,7 +246,6 @@ fn r1_registration_oom() -> PyResult<()> {
                     } else {
                         assert!(warm);
                     }
-                    let name = if cursor { "ArrowCursor" } else { "Geometry" };
                     assert!(module.hasattr(name)?);
                     assert_eq!(module.index()?.extract::<Vec<String>>()?, [name]);
                 }

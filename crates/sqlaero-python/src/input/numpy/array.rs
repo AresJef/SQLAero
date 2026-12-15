@@ -528,6 +528,11 @@ impl<'py> NumpySource<'py> {
         )
     }
 
+    /// Whether every cell has an integer or real floating-point representation.
+    pub(crate) fn is_real_numeric(&self) -> bool {
+        matches!(self.kind, ArrayKind::Scalar(kind) if !matches!(kind, Kind::Bool | Kind::Duration | Kind::DateTime))
+    }
+
     pub(super) fn is_boolean(&self) -> bool {
         matches!(self.kind, ArrayKind::Scalar(Kind::Bool))
     }

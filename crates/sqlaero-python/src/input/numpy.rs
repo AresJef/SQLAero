@@ -42,7 +42,7 @@ pub(crate) enum NumpyScalar {
 }
 
 impl NumpyScalar {
-    fn fact(&self) -> ScalarRef<'static> {
+    pub(crate) fn fact(&self) -> ScalarRef<'static> {
         match *self {
             Self::Signed(value) => ScalarRef::Signed(value),
             Self::Unsigned(value) => ScalarRef::Unsigned(value),
