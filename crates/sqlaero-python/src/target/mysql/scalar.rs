@@ -46,7 +46,7 @@ pub(crate) fn try_write(
     if try_write_primitive(value, output, context, budget)? {
         return Ok(true);
     }
-    try_write_extended(types, value, output, context, budget)
+    try_write_extended(types, value, output, context, budget, false)
 }
 
 /// Probe the shared primitive registry before testing structural types.
@@ -78,12 +78,19 @@ pub(super) fn try_write_primitive(
     Ok(true)
 }
 
+#[inline]
+pub(super) fn is_exact_spatial_scalar(value: &Bound<'_, PyAny>) -> bool {
+    value.is_exact_instance_of::<crate::output::geometry::Geometry>()
+        || value.is_exact_instance_of::<crate::vector::Vector>()
+}
+
 pub(super) fn try_write_extended(
     types: &ScalarTypes,
     value: &Bound<'_, PyAny>,
     output: &mut Vec<u8>,
     context: &Context,
     budget: Option<&dyn Checkpoint>,
+    prepared_preview: bool,
 ) -> PyResult<bool> {
     write_extended(
         types,
@@ -92,6 +99,7 @@ pub(super) fn try_write_extended(
         context,
         budget,
         true,
+        prepared_preview,
     )
 }
 
@@ -121,7 +129,7 @@ pub(crate) fn try_write_native(
         write_primitive(source, value.py(), output, context, budget, false)?;
         return Ok(true);
     }
-    write_extended(types, value, output, context, budget, false)
+    write_extended(types, value, output, context, budget, false, false)
 }
 
 #[inline(always)]
@@ -157,6 +165,7 @@ fn write_extended<D: sink::ParameterSink + ?Sized>(
     context: &Context,
     budget: Option<&dyn Checkpoint>,
     text_output: bool,
+    prepared_preview: bool,
 ) -> PyResult<bool> {
     let py = value.py();
     if value.is_exact_instance_of::<json::Json>() {
@@ -168,6 +177,55 @@ fn write_extended<D: sink::ParameterSink + ?Sized>(
             budget,
             text_output,
         )?;
+        return Ok(true);
+    }
+    let failure = |error| sink::failure(py, error);
+    if let Ok(geometry) = value.cast_exact::<crate::output::geometry::Geometry>() {
+        // Nested preview operands write text inside an already counted slot.
+        if prepared_preview {
+            return Err(failure(ValueError::UnsupportedCapability(concat!(
+                "GEOMETRY parameters are not supported in MySQL prepared statements; ",
+                "pass WKB bytes and SRID to ST_GeomFromWKB(%s, %s, 'axis-order=long-lat') ",
+                "or use a text cursor"
+            ))));
+        }
+        let (srid, wkb) = geometry.get().srid_and_wkb();
+        checkpoint(py, budget)?;
+        output
+            .geometry_start(srid, wkb.len(), context)
+            .map_err(failure)?;
+        for chunk in wkb.chunks(WORK_BYTES) {
+            control::bytes(py, budget, chunk.len().saturating_mul(2))?;
+            output.geometry_fragment(chunk, context).map_err(failure)?;
+        }
+        output.geometry_end(context).map_err(failure)?;
+        return Ok(true);
+    }
+    if let Ok(vector) = value.cast_exact::<crate::vector::Vector>() {
+        const CHUNK_BYTES: usize = 4096;
+        let raw = vector.get().raw_bytes();
+        control::bytes(py, budget, raw.len())?;
+        if output
+            .try_write_vector_native(raw, context)
+            .map_err(failure)?
+        {
+            return Ok(true);
+        }
+        for chunk in raw.chunks(CHUNK_BYTES) {
+            control::bytes(py, budget, chunk.len())?;
+            if sqlaero_core::result::vector::has_subnormal(chunk) {
+                return Err(failure(ValueError::UnsupportedCapability(concat!(
+                    "MySQL 9.7 text STRING_TO_VECTOR does not support subnormal float32 values; ",
+                    "use prepared=True for native binary VECTOR binding"
+                ))));
+            }
+        }
+        output.vector_start(raw.len(), context).map_err(failure)?;
+        for chunk in raw.chunks(CHUNK_BYTES) {
+            control::bytes(py, budget, chunk.len().saturating_mul(4))?;
+            output.vector_fragment(chunk, context).map_err(failure)?;
+        }
+        output.vector_end(context).map_err(failure)?;
         return Ok(true);
     }
     let source = match scalar_source::read_standard(types, value, false, budget)? {

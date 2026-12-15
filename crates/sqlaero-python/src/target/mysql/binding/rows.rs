@@ -5,6 +5,7 @@ use super::super::{
     custom_escape::{self, Conversions},
     cycle_error, is_sql_structure,
     rollover::RolloverSequence,
+    scalar,
     sink::{self, ParameterSink},
 };
 use super::visit::{Visit, mysql_source, path_text, tensor_error};
@@ -211,11 +212,12 @@ impl<'py> Rows<'py> {
         // A single SQL structure is already a scalar binding. Its original
         // owner still goes to the visitor for role checks and conversion.
         let structured_root = !many && sequence.is_none() && is_sql_structure(root);
-        let native = if sequence.is_none() && !structured_root {
-            mysql_source(root, types, budget)?
-        } else {
-            None
-        };
+        let native =
+            if sequence.is_none() && !structured_root && !scalar::is_exact_spatial_scalar(root) {
+                mysql_source(root, types, budget)?
+            } else {
+                None
+            };
         let (outer, single) = if many {
             (sequence, None)
         } else {
@@ -620,6 +622,8 @@ impl<'r, 'py> Row<'r, 'py> {
         let input =
             if let Some(sequence) = RolloverSequence::from(&value, types, &[], Some(budget))? {
                 RowInput::Sequence(SequenceRef::Owned(sequence))
+            } else if scalar::is_exact_spatial_scalar(&value) {
+                RowInput::Scalar
             } else if let Some(source) = mysql_source(&value, types, budget)? {
                 RowInput::Native(NativeRow {
                     source: SourceRef::Owned(source),

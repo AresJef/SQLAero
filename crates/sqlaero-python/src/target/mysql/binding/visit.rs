@@ -361,6 +361,7 @@ impl<'a> Visit<'a> {
                 output,
                 &self.context,
                 Some(self.budget),
+                self.prepared_preview(),
             ) {
                 Ok(true) => return self.scalar_role(value, child, operand, project),
                 Err(error) => {

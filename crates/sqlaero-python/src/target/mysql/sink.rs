@@ -16,13 +16,6 @@ use sqlaero_transcode::value::{Consumer, ScalarRef};
 
 /// A native scalar destination can optionally be a local SQL preview.
 /// Protocol parameters never expose a SQL buffer.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "W2-int connects the segmented scalar writers after the independent sink and input changes merge"
-    )
-)]
 pub(crate) trait ParameterSink: Consumer<Context = Context, Error = ValueError> {
     fn geometry_start(
         &mut self,
