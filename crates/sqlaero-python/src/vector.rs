@@ -9,10 +9,7 @@ use pyo3::class::{PyTraverseError, PyVisit};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::pyclass::CompareOp;
-use pyo3::sync::critical_section::with_critical_section;
-use pyo3::types::{
-    PyBool, PyBytes, PyCFunction, PyFloat, PyInt, PyList, PyString, PyTuple, PyType,
-};
+use pyo3::types::{PyBool, PyBytes, PyFloat, PyInt, PyList, PyString, PyTuple, PyType};
 use sqlaero_core::result::vector::{
     MAX_VECTOR_DIMENSION, validate_write_bytes, validate_write_length,
 };
@@ -22,8 +19,11 @@ use std::sync::{Arc, OnceLock};
 
 /// Immutable vector of 1 to 16,383 finite float32 values.
 ///
-/// Pass a Vector, a list or tuple of real numbers, an array.array of type
-/// 'f' or 'd', or a one-dimensional real NumPy array. Booleans are excluded.
+/// Pass a Vector, a list or tuple of real numbers, or a one-dimensional
+/// real numpy.ndarray from an already loaded NumPy module. Booleans are excluded.
+/// Vector(data) rejects array.array, bytearray and memoryview. Synchronize
+/// access to mutable buffers and convert their values to immutable bytes
+/// in little-endian float32 format before calling Vector.from_bytes(raw).
 /// Equality and hashing use the little-endian bytes, including signed zero.
 #[pyclass(frozen, module = "sqlaero")]
 pub(crate) struct Vector {
@@ -150,40 +150,6 @@ fn element(value: &Bound<'_, PyAny>) -> PyResult<f32> {
     numpy_word(py, scalar.fact())
 }
 
-// Qualify the immutable native class before looking up any instance attribute.
-// Recheck the import table after the spec probe, which may execute Python.
-fn standard_array(value: &Bound<'_, PyAny>) -> PyResult<bool> {
-    let py = value.py();
-    let modules = providers::module_dict(py);
-    let name = PyString::from_bytes(py, b"array")?;
-    let Some(module) = providers::loaded_module(&modules, &name)? else {
-        return Ok(false);
-    };
-    let typ = value.get_type();
-    if !module.dict().get_item(&name)?.is_some_and(|t| t.is(&typ)) || !immutable_native(&typ)? {
-        return Ok(false);
-    }
-    // A copied module dictionary can re-export the genuine class. The native
-    // reconstruction function remains bound to its defining module.
-    let key = PyString::from_bytes(py, b"_array_reconstructor")?;
-    let Some(reconstructor) = module.dict().get_item(key)? else {
-        return Ok(false);
-    };
-    let keys = providers::ImportKeys::new(py)?;
-    Ok(reconstructor.is_exact_instance_of::<PyCFunction>()
-        && errors::attribute(&reconstructor, c"__self__")?.is(&module)
-        && typ.module()? == "array"
-        && typ.name()? == "array"
-        && keys.public_imports(&modules)?
-        && !keys.initializing(&module)?
-        && keys.public_imports(&modules)?
-        && providers::loaded_module(&modules, &name)?.is_some_and(|current| current.is(&module))
-        && module
-            .dict()
-            .get_item(&name)?
-            .is_some_and(|current| current.is(&typ)))
-}
-
 impl Vector {
     /// Borrow the validated payload for the lifetime of this value.
     pub(crate) fn raw_bytes(&self) -> &[u8] {
@@ -218,29 +184,6 @@ impl Vector {
             raw.extend_from_slice(&word.to_le_bytes());
         }
         Ok(Self::owned(raw))
-    }
-
-    fn from_array(data: &Bound<'_, PyAny>) -> PyResult<Self> {
-        let py = data.py();
-        let code = errors::attribute(data, c"typecode")?.cast_into_exact::<PyString>()?;
-        if code != "f" && code != "d" {
-            return Err(unsupported(py));
-        }
-        // Only the exact built-in method runs here. No mutable buffer escapes
-        // the short length check and copy, even when signals run during conversion.
-        let copy = errors::attribute(data, c"tobytes")?;
-        let snapshot = with_critical_section(data, || {
-            check_dimension(py, data.len()?)?;
-            copy.call0()
-        })?
-        .cast_into_exact::<PyBytes>()?;
-        if code == "f" {
-            let words = snapshot.as_bytes().as_chunks::<4>().0;
-            Self::collect(py, words.len(), |i| Ok(f32::from_ne_bytes(words[i])))
-        } else {
-            let words = snapshot.as_bytes().as_chunks::<8>().0;
-            Self::collect(py, words.len(), |i| Ok(f64::from_ne_bytes(words[i]) as f32))
-        }
     }
 
     fn from_numpy(data: &Bound<'_, PyAny>) -> PyResult<Self> {
@@ -286,9 +229,6 @@ impl Vector {
         }
         if let Ok(tuple) = data.cast_exact::<PyTuple>() {
             return Self::collect(py, tuple.len(), |i| element(&tuple.get_item(i)?));
-        }
-        if standard_array(data)? {
-            return Self::from_array(data);
         }
         Self::from_numpy(data)
     }
@@ -346,7 +286,7 @@ impl Vector {
 
     /// Return a read-only one-dimensional NumPy float32 array backed by owned bytes.
     fn to_numpy(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let api = call_output::call_numpy_vector(py)?;
+        let api = call_output::numpy_vector_api(py, "Vector.to_numpy()")?;
         let raw = py_util::bytes(py, self.raw_bytes())?;
         api.frombuffer
             .bind(py)
@@ -517,16 +457,13 @@ rejects(AttributeError, setattr, a, 'dimension', 3)
             "standard_arrays_and_imports",
             c"
 assert 'numpy' not in sys.modules and 'array' not in sys.modules
-assert Vector([1,2]).values == (1.,2.)
+assert Vector([1.0, 2.0]).values == (1.,2.)
 rejects(TypeError, Vector, object())
 assert 'numpy' not in sys.modules and 'array' not in sys.modules
 import array
 for code in 'fd':
-    assert Vector(array.array(code, [-0., 2])).bytes == struct.pack('<ff', -0., 2.)
-    for data in ([], [float('nan')], [float('inf')], [0]*16384):
-        rejects(ValueError, Vector, array.array(code, data))
-for code in 'bBhil':
-    rejects(TypeError, Vector, array.array(code, [1]))
+    rejects(TypeError, Vector, array.array(code, [1.0, 2.0]))
+rejects(TypeError, Vector, array.array('i', [1, 2]))
 class Sub(array.array):
     def __buffer__(self, flags):
         raise AssertionError
@@ -539,16 +476,6 @@ class Fake:
         raise AssertionError
 rejects(TypeError, Vector, Sub('d',[1]))
 rejects(TypeError, Vector, Fake())
-real = array.array('f', [1])
-array.__spec__._initializing = True
-rejects(TypeError, Vector, real)
-array.__spec__._initializing = False
-fake = sys.modules['array'] = types.ModuleType('array')
-fake.array = type('array', (Fake,), {'__module__':'array'})
-rejects(TypeError, Vector, fake.array())
-rejects(TypeError, Vector, real)
-fake.__dict__.update(array.__dict__)
-rejects(TypeError, Vector, real)
 assert 'numpy' not in sys.modules
 ",
         )
@@ -614,12 +541,16 @@ v = Vector([1])
 sys.modules['numpy'] = None
 assert rejects(ModuleNotFoundError, v.to_numpy).name == 'numpy'
 np = sys.modules['numpy'] = types.ModuleType('numpy')
+def unsupported(message):
+    error = rejects(NotSupportedError, v.to_numpy)
+    assert error.code == 65556 and error.message == message
+    assert 'CALL VECTOR' not in str(error)
 np.__version__ = '1.25.2'
-assert rejects(NotSupportedError, v.to_numpy).code == 65556
+unsupported('Vector.to_numpy() requires NumPy >= 1.26.0')
 np.__version__ = '1.26.0'
-assert rejects(NotSupportedError, v.to_numpy).code == 65556
+unsupported('Vector.to_numpy() requires NumPy with callable frombuffer and dtype APIs')
 np.frombuffer = bytes
-assert rejects(NotSupportedError, v.to_numpy).code == 65556
+unsupported('Vector.to_numpy() requires NumPy with callable frombuffer and dtype APIs')
 error = NotImplementedError('numpy','other')
 def broken(dtype):
     raise error

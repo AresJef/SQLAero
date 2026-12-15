@@ -30,7 +30,10 @@ pub(crate) struct Snapshot {
 
 // Translate only the provider's two known missing-capability markers. Import
 // hooks and dtype constructors may raise unrelated NotImplementedError values.
-pub(crate) fn call_numpy_vector(py: Python<'_>) -> PyResult<providers::NumpyVectorApi> {
+pub(crate) fn numpy_vector_api(
+    py: Python<'_>,
+    context: &str,
+) -> PyResult<providers::NumpyVectorApi> {
     use pyo3::exceptions::PyNotImplementedError;
     use pyo3::types::{PyString, PyTuple};
     let error = match providers::load_numpy_vector(py) {
@@ -52,17 +55,17 @@ pub(crate) fn call_numpy_vector(py: Python<'_>) -> PyResult<providers::NumpyVect
         && let Ok(api) = args.get_item(1)?.cast_into_exact::<PyString>()
         && package == "numpy"
     {
-        let message = if api == "frombuffer" || api == "dtype" {
-            "CALL VECTOR output requires NumPy with callable frombuffer and dtype APIs"
+        let requirement = if api == "frombuffer" || api == "dtype" {
+            "with callable frombuffer and dtype APIs"
         } else if api == ">=1.26.0" {
-            "CALL VECTOR output requires NumPy >= 1.26.0"
+            ">= 1.26.0"
         } else {
             return Err(error);
         };
-        return Err(errors::client(
+        return Err(errors::client_format(
             py,
             ClientErrorCode::OutputUnsupported,
-            message,
+            format_args!("{context} requires NumPy {requirement}"),
         ));
     }
     Err(error)
@@ -146,7 +149,7 @@ impl Snapshot {
                         .iter()
                         .any(|plan| matches!(plan.kind, Kind::Vector))
                 {
-                    let api = call_numpy_vector(py)?;
+                    let api = numpy_vector_api(py, "CALL VECTOR output")?;
                     local = Py::new(py, saved.with_numpy_vector(py, api))?;
                     &local
                 } else {
@@ -330,9 +333,15 @@ mod tests {
             assert!(error.to_string().contains("pip install 'sqlaero[vector]'"));
             assert!(vector.cached(py).is_none() && vector.native.is_some());
             for (version, expected) in [
-                (None, "NumPy >= 1.26.0"),
-                (Some("1.25.2"), "NumPy >= 1.26.0"),
-                (Some("1.26.0"), "callable frombuffer and dtype APIs"),
+                (None, "CALL VECTOR output requires NumPy >= 1.26.0"),
+                (
+                    Some("1.25.2"),
+                    "CALL VECTOR output requires NumPy >= 1.26.0",
+                ),
+                (
+                    Some("1.26.0"),
+                    "CALL VECTOR output requires NumPy with callable frombuffer and dtype APIs",
+                ),
             ] {
                 if let Some(version) = version {
                     incomplete.setattr("__version__", version)?;
@@ -345,7 +354,10 @@ mod tests {
                     error.value(py).getattr("code")?.extract::<u32>()?,
                     ClientErrorCode::OutputUnsupported as u32
                 );
-                assert!(error.to_string().contains(expected), "{error}");
+                assert_eq!(
+                    error.value(py).getattr("message")?.extract::<String>()?,
+                    expected
+                );
                 assert!(vector.cached(py).is_none() && vector.native.is_some());
             }
             let broken = PyModule::new(py, "numpy")?;
