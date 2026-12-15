@@ -390,7 +390,8 @@ pub struct Blocks {
     current: Vec<u8>,
     rows: usize,
     limit: usize,
-    target: usize,
+    // Excludes the normalized suffix once fixed fragments are complete.
+    body_target: usize,
 }
 impl Blocks {
     /// Prepare fixed fragments once. The target is only a soft batching goal;
@@ -434,7 +435,7 @@ impl Blocks {
                 current: Vec::new(),
                 rows: 0,
                 limit,
-                target: target.min(limit),
+                body_target: target.min(limit),
             }),
         })
     }
@@ -531,6 +532,7 @@ impl Blocks {
     ///
     /// # Errors
     /// Returns the same hard-limit and allocation errors as `prepare_push`.
+    #[inline]
     pub fn prepare_staged_push(&mut self) -> Result<Option<PushWriter<'_, '_>>, WireError> {
         self.prepare_append(|staged| staged)
     }
@@ -543,19 +545,14 @@ impl Blocks {
         let row = select(&self.frame[self.fixed_len..]);
         self.check_single(row)?;
         let suffix_len = self.fixed_len - self.prefix_len;
-        let required = self
-            .current
-            .len()
-            .checked_add(usize::from(self.rows != 0))
-            .and_then(|length| length.checked_add(row.len()))
-            .and_then(|length| length.checked_add(suffix_len))
-            .unwrap_or(usize::MAX);
-        if self.rows != 0 && required > self.target {
-            return Ok(None);
-        }
         let prefix = if self.rows == 0 {
             &self.frame[..self.prefix_len]
         } else {
+            // Both byte slices are bounded by isize::MAX, so even with
+            // the comma their combined length fits in usize.
+            if self.current.len() + 1 + row.len() > self.body_target {
+                return Ok(None);
+            }
             b","
         };
         let length = prefix.len() + row.len();
@@ -782,6 +779,8 @@ impl BlocksWriter<'_> {
             TextStep::Slot(_) => Err(WireError::Malformed("VALUES suffix contains a binding")),
             TextStep::Done => {
                 blocks.fixed_len = blocks.frame.len();
+                let suffix_len = blocks.fixed_len - blocks.prefix_len;
+                blocks.body_target = blocks.body_target.saturating_sub(suffix_len);
                 Ok(self.blocks.take())
             }
         }
