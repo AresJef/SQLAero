@@ -25,6 +25,7 @@ from ._sqlaero import (
     PolarsCursor as PolarsCursor,
     SSPolarsCursor as SSPolarsCursor,
     Geometry as Geometry,
+    Vector as Vector,
 )
 
 __all__: list[str]

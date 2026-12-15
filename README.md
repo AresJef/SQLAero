@@ -272,8 +272,9 @@ rows and null in columns.
 | GEOMETRY | Raw `bytes`, or SQLAero's read-only `Geometry` with `decode_geometry=True` | Raw `binary`, or `struct<srid: uint32, wkb: binary>` when decoded |
 | VECTOR (MySQL 9.7) | Raw `bytes`, or a read-only 1D `numpy.ndarray` of `float32` with `decode_vector=True` | Raw `binary`, or `list<float32>` when decoded. Vector decoding itself needs no NumPy. |
 
-GEOMETRY and VECTOR options affect query decoding only. They add no Escape
-support for writing values back. Even on a columnar Cursor, `call_output_params`
+GEOMETRY and VECTOR options affect query decoding only. They leave Escape
+behavior for ordinary `bytes` and `ndarray` inputs unchanged. Use explicit
+`Geometry` and `Vector` objects for scalar write-back. Even on a columnar Cursor, `call_output_params`
 uses row decoding. With `decode_vector=True`, reading that mapping for the first
 time requires NumPy if a CALL output has native VECTOR metadata.
 
@@ -281,6 +282,47 @@ time requires NumPy if a CALL output has native VECTOR metadata.
 the connection. Both cover the native construction peak, retained `RowBatch`
 buffers and buffers kept alive by failed export tracebacks. Once successfully
 handed to the caller, independent output objects leave connection accounting.
+
+### Explicit GEOMETRY and VECTOR write-back
+
+Pass a decoded `Geometry` directly as a parameter, or construct one with
+`Geometry.from_wkb(wkb, srid=0)` or `Geometry.from_raw(raw)`. Both take exact
+`bytes` containing 2D OGC WKB. The raw MySQL field starts with a four-byte
+little-endian SRID. SQLAero checks structure only, preserves WKB byte order
+and leaves topology checks to the server. Text binding emits
+`ST_GeomFromWKB(X'...', 0)` or, for a nonzero SRID,
+`ST_GeomFromWKB(X'...', <srid>, 'axis-order=long-lat')`. With `prepared=True`,
+both `execute()` and `mogrify()` raise `NotSupportedError` (65551) locally,
+even for a `Geometry` nested in an expression.
+
+`Vector(data)` freezes 1 to 16,383 finite `float32` values into one parameter.
+Pass a `Vector`, a list or tuple of real numbers, or a 1D real numeric
+`numpy.ndarray` from an already loaded NumPy module. Conversion rounds once
+to IEEE 754 binary32 (nearest, ties to even). Booleans, `array.array`,
+`bytearray` and `memoryview` are rejected. For mutable buffers, synchronize
+access yourself and copy the little-endian float32 data into immutable
+`bytes` before calling `Vector.from_bytes(raw)`. Equality and hashing use the
+raw bytes, so `Vector([-0.0]) != Vector([0.0])`.
+
+`vector.to_numpy()` explicitly loads NumPy and returns an independent,
+read-only 1D `float32` array. Row decoding with `decode_vector=True` still
+returns a read-only 1D `numpy.ndarray` of `float32`. Wrap it in `Vector` to
+bind one scalar. A bare 1D array keeps its usual row or sequence semantics.
+
+- Text binding emits `STRING_TO_VECTOR('[...]')`. A subnormal float32 raises
+  `NotSupportedError` (65551) locally. Use `prepared=True` on MySQL 9.7.
+- Prepared binding sends native binary `MYSQL_TYPE_VECTOR` (242) on MySQL 9.7,
+  including subnormals and up to 16,383 dimensions. On MySQL 8.4 it raises
+  `NotSupportedError` (65551) locally. A prepared `mogrify()` preview containing
+  subnormals is for display only and cannot be replayed as text SQL.
+- Both `JSON(...)` (when serialized) and `json_dumps(...)` raise `TypeError`
+  for either scalar.
+
+Decode follows the metadata MySQL returns. Text `callproc()` reads `INOUT`
+values through `@_sqlaero_call_*` user variables as `MEDIUM_BLOB` (250).
+On MySQL 9.7, a bare prepared `SELECT ?` without column context returns
+`VAR_STRING` (253) even for input type 242. Native VECTOR columns and
+prepared CALL outputs retain type 242.
 
 ### Execution and result options
 

@@ -255,6 +255,17 @@ MySQL 按实际 `tm_gmtoff is None` 分支：
 
 复用原生 checked 日历与既有 UTC 能力，不调用 mktime／本机时区、不按 isdst 再调一次、不增查询。两目标只共享来源事实，不把 MySQL UTC 结果覆盖 JSON 原始十一字段。
 
+<a id="spatial-scalars"></a>
+### 7.4 显式 Geometry 与 Vector 标量写回
+
+`Geometry` 和 `Vector` 各占一个 MySQL 值槽。解码选项不改变普通 `bytes` 或裸 `ndarray` 的结构角色。构造、协议及回读差异见[显式标量对照表](共享转码MySQL与JSON全类型输出对照表-20261113.md#spatial-scalars)。JSON 包装到实际序列化时才检查，两个 JSON 出口都拒绝这两类值并抛出 `TypeError`。
+
+- **分派与冷准备（N4）**。[行绑定](../crates/sqlaero-python/src/target/mysql/binding/rows.rs)在根和行形状探测时复用[标量分派](../crates/sqlaero-python/src/target/mysql/scalar.rs)的精确类型判断，跳过无关 provider 的 `mysql_source` 冷准备。两者均为值，不能当作 SQL 结构。[Geometry](../crates/sqlaero-python/src/output/geometry.rs)提供 SRID 和原序 WKB，[中性 Vector 模块](../crates/sqlaero-python/src/vector.rs)持有有限小端 binary32 数据。只有 MySQL 的 `write_extended` 分派其写法，`sqlaero-transcode` 的 `ScalarRef` 不引入这两个类型、协议或 Python 依赖。
+- **输入所有权（e1340）**。`Vector(data)` 接受 Vector、list、tuple 或已加载 NumPy 的一维实数数组。整数直接按完整幅值舍入到 float32，避免经 float64 二次舍入。排除 bool、`array.array`、`bytearray` 和 `memoryview`。可变缓冲由调用方同步访问并转成不可变的小端 float32 `bytes`，再传给 `Vector.from_bytes`。
+- **四个写入端与预览（N1）**。[ParameterSink](../crates/sqlaero-python/src/target/mysql/sink.rs)由文本 TextSink、原生预处理 Parameters、[预览 DisplaySink](../crates/sqlaero-python/src/target/mysql/binding/prepared_display.rs) 和 [OUT 槽 DiscardValue](../crates/sqlaero-python/src/target/mysql/binding.rs) 实现。OUT 仍校验来源并丢弃读值。预览直接槽先走原生能力与容量校验，表达式内嵌保持预处理上下文且不重复占槽。两路都拒绝 Geometry。9.7 原生 Vector 槽允许次正规数，其预览仅供展示，不能作为文本 SQL 重放。
+- **分段与中断（H1）**。绑定层沿用原预算，WKB 先核对展开总宽度，再按 `WORK_BYTES` 分段写十六进制并按展开量累计计账。文本 Vector 按 4096 字节分段预检次正规数，再分段格式化。原生 Vector 最多 65,532 字节，计账后有界整片写入。检查点覆盖连续中等值，纯 Rust 核心只负责校验与编码。
+- **文本 CALL 单包限额（H2）**。[CALL 绑定](../crates/sqlaero-python/src/target/mysql/binding/call.rs)保留两包共用的 `2L` 暂存上限。IN 计入 CALL，INOUT 计入 SET，各自从单包上限 `L` 扣除固定开销和已写值。逐槽以 `min(2L, 已暂存长度 + 目标命令剩余额度)` 限制写入，超单包在大额预分配前报 `OperationalError`（65538），允许两个合法命令合计超过 `L`。
+
 <a id="json-boundary"></a>
 ## 8. JSON 的两个出口和 SQL 接合
 

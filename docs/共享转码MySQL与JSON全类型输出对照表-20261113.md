@@ -37,6 +37,22 @@
 
 **完整字段名的来源边界（2026-11-14 用户确认 A）。** 每个实际需要的 PyArrow 字段名及 Polars 表格列名允许通过公开接口取得一次完整快照；这一次来源内部复制／解码不能由本库分段中断。前后原期限／生命周期检查、随后有界校验／判重／写出保持；稳定schema内复用；PyArrow零行或父null不为JSON读取名称，MySQL位置路径不增加JSON名称处理；Polars必要导出安全预检另计。`"a\0x"`／`"a\0y"` 仍是两个不同完整名称，不能用 C Data 的 NUL 结尾内容替代。详见[核心规范](共享转码与Escape核心开发规范.md#arrow-name-source-boundary)。Polars 例外另由用户于2026-11-14确认A：JSON所需表格列名每列一次，嵌套Struct已有Python字段名直接复用，不额外复制；必要导出安全预检按下条执行。这是来源 API 的有限边界，不是新产品运行或性能已经通过。
 
+<a id="spatial-scalars"></a>
+## 显式 Geometry 与 Vector 标量写回
+
+下表补充原 114 项归档。每个对象占一个参数槽。解码选项仅控制查询结果，普通 `bytes` 仍按二进制写出，裸一维 `ndarray` 仍按行／序列规则处理。分派、四个写入端、中断与单包限额见[核心规范 7.4](共享转码与Escape核心开发规范.md#spatial-scalars)。
+
+| 输入 | MySQL 文本 | MySQL 预处理 | JSON 包装实际序列化／json_dumps |
+| --- | --- | --- | --- |
+| Geometry，SRID 为 0 | `ST_GeomFromWKB(X'...', 0)` | 本地拒绝，65551 | TypeError |
+| Geometry，SRID 非 0 | `ST_GeomFromWKB(X'...', <srid>, 'axis-order=long-lat')` | 本地拒绝，65551 | TypeError |
+| Vector，无次正规数 | `STRING_TO_VECTOR('[...]')` | 9.7 发原生二进制 `MYSQL_TYPE_VECTOR`（242），8.4 本地拒绝，65551 | TypeError |
+| Vector，含次正规 float32 | 本地拒绝，65551，提示改用 `prepared=True` | 9.7 原样发送 242，8.4 本地拒绝，65551 | TypeError |
+
+- **Geometry**。可直接绑定解码对象，也可用 `Geometry.from_wkb(wkb, srid=0)` 或 `Geometry.from_raw(raw)`。输入须为精确 bytes，后者在二维 OGC WKB 前带四字节小端 SRID。SRID 为非 bool 的 uint32 范围整数。仅校验结构，保留字节序与非有限坐标，不判断拓扑。预处理执行和预览均拒绝直接或表达式内嵌的 Geometry。
+- **Vector**。`Vector(data)` 接受 Vector、list、tuple 或已加载 NumPy 的一维实数 ndarray。按 IEEE 754 最近偶数规则单次舍入，冻结为 1 至 16,383 个有限 float32。拒绝 bool。按 e1340 排除 array.array，与 bytearray、memoryview 一致，调用方自行同步并转成不可变小端 float32 bytes 后用 `Vector.from_bytes(raw)`。比较和哈希依据原始字节，正负零不相等。`to_numpy()` 显式加载 NumPy，返回独立只读一维 float32 数组。行解码 `decode_vector=True` 仍返回只读一维 float32 数组。
+- **错误与回读**。65551 对应 `NotSupportedError`。9.7 原生向量的预处理 `mogrify()` 预览含次正规数时仅供展示，不能按文本重放。文本 `callproc` 经用户变量 `@_sqlaero_call_*` 回读 INOUT 时列码为 MEDIUM_BLOB（250）。9.7 裸预处理 `SELECT ?` 没有列上下文，即使发 242 也返回 VAR_STRING（253），VECTOR 列与预处理 CALL 原生向量输出才保留 242。按服务端实际列码解码。
+
 ## 查找目录
 
 下方先按来源分组，再为每个类型分别列表。相同实际类型的不同别名沿其对应表；例如NumPy平台别名实际对应哪一个类型，以实际类型身份为准，不把名字相似当作已准类型。Arrow按标准具体Array类展开，同类dtype的单位等特殊情况放在自己的表里。

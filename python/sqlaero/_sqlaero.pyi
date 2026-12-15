@@ -411,6 +411,7 @@ def _rows_from_packets(packets: list[bytes], *, name_collation_id: int = 255,
     ...
 
 from . import typing as _typing
+from .typing import _ArrayInput  # pyright: ignore[reportPrivateUsage]
 from .typing import EscapeInput as EscapeInput, PathInput as PathInput, ErrorTypesInput, ErrorCodesInput
 from types import TracebackType
 
@@ -1900,6 +1901,20 @@ class SSPolarsCursor(_CursorCore[Any, Any, int | None]):
 class Geometry:
     """Immutable MySQL geometry. Child geometries share the underlying WKB buffer."""
     def __new__(cls, _factory_only: Never, /) -> Self: ...
+    @classmethod
+    def from_wkb(cls, wkb: bytes, srid: int = 0) -> Self:
+        """Create a geometry from exact bytes containing two-dimensional OGC WKB.
+        The SRID defaults to zero and must be a non-boolean int in 0..=4294967295.
+        Validation checks structure only, preserving byte order and non-finite coordinates.
+        """
+        ...
+    @classmethod
+    def from_raw(cls, raw: bytes) -> Self:
+        """Create a geometry from exact bytes containing a MySQL geometry field.
+        Read one four-byte little-endian SRID followed by two-dimensional OGC WKB.
+        Validation checks structure only, preserving byte order and non-finite coordinates.
+        """
+        ...
     @property
     def srid(self) -> int:
         """Spatial reference identifier of the original field."""
@@ -1931,6 +1946,55 @@ class Geometry:
     def __ne__(self, other: object, /) -> bool: ...
     def __hash__(self) -> int: ...
     def __repr__(self) -> str: ...
+
+@final
+class Vector:
+    """Immutable vector of 1 to 16,383 finite float32 values.
+
+    Pass a Vector, a list or tuple of real numbers, or a one-dimensional
+    real numpy.ndarray from an already loaded NumPy module. Booleans are excluded.
+    Vector(data) rejects array.array, bytearray and memoryview. Synchronize
+    access to mutable buffers and convert their values to immutable bytes
+    in little-endian float32 format before calling Vector.from_bytes(raw).
+    Equality and hashing use the little-endian bytes, including signed zero.
+    """
+    def __new__(cls, data: Vector | list[Any] | tuple[object, ...] | _ArrayInput, /) -> Self:
+        """Create and return a new object.  See help(type) for accurate signature."""
+        ...
+    @classmethod
+    def from_bytes(cls, raw: bytes) -> Self:
+        """Copy exact bytes containing finite little-endian float32 elements."""
+        ...
+    @property
+    def dimension(self) -> int:
+        """Number of float32 elements."""
+        ...
+    @property
+    def bytes(self) -> bytes:
+        """A copy of the little-endian float32 payload."""
+        ...
+    @property
+    def values(self) -> tuple[float, ...]:
+        """The float32 values as a lazily cached tuple of Python floats."""
+        ...
+    def to_numpy(self) -> Any:
+        """Return a read-only one-dimensional NumPy float32 array backed by owned bytes."""
+        ...
+    def __len__(self) -> int:
+        """Return len(self)."""
+        ...
+    def __eq__(self, other: object, /) -> bool:
+        """Return self==value."""
+        ...
+    def __ne__(self, other: object, /) -> bool:
+        """Return self!=value."""
+        ...
+    def __hash__(self) -> int:
+        """Return hash(self)."""
+        ...
+    def __repr__(self) -> str:
+        """Return repr(self)."""
+        ...
 
 def connect(*, user: str, host: str = '127.0.0.1', port: int = 3306,
             unix_socket: PathInput | None = None, password: str | None = None,

@@ -4,7 +4,7 @@ from ._sqlaero import ColumnInfo, Columns, Compression, Connection, Cursor, Dict
 from ._sqlaero import Column, CustomEscape, JSON, json_dumps
 from ._sqlaero import (
     ArrowCursor, SSArrowCursor, PandasCursor, SSPandasCursor,
-    PolarsCursor, SSPolarsCursor, Geometry,
+    PolarsCursor, SSPolarsCursor, Geometry, Vector,
 )
 from . import sqlfunc, sqlintv, sqltype
 
@@ -13,5 +13,5 @@ __all__: list[str] = [
     'SSL', 'Compression', 'Column', 'ColumnInfo', 'Columns', 'TLSInfo', 'TLSCertificate',
     'JSON', 'json_dumps', 'sqlfunc', 'sqlintv', 'sqltype', 'CustomEscape',
     'ArrowCursor', 'SSArrowCursor', 'PandasCursor', 'SSPandasCursor',
-    'PolarsCursor', 'SSPolarsCursor', 'Geometry',
+    'PolarsCursor', 'SSPolarsCursor', 'Geometry', 'Vector',
 ]
