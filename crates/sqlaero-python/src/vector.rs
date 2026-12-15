@@ -19,8 +19,11 @@ use std::sync::{Arc, OnceLock};
 
 /// Immutable vector of 1 to 16,383 finite float32 values.
 ///
-/// Pass a Vector, a list or tuple of real numbers, or a one-dimensional
-/// real numpy.ndarray from an already loaded NumPy module. Booleans are excluded.
+/// Pass a Vector or an exact built-in list or tuple (no subclasses such as
+/// namedtuple). Elements must be finite ints or floats, excluding bool,
+/// Decimal and Fraction. If NumPy is already loaded, real NumPy scalars
+/// are also accepted as elements, and a one-dimensional real numeric
+/// ndarray can be passed directly.
 /// Vector(data) rejects array.array, bytearray and memoryview. Synchronize
 /// access to mutable buffers and convert their values to immutable bytes
 /// in little-endian float32 format before calling Vector.from_bytes(raw).
@@ -96,7 +99,9 @@ fn registry(py: Python<'_>) -> PyResult<Bound<'_, ScalarTypes>> {
         .dict()
         .get_item(PyString::from_bytes(py, b"_scalar_types")?)?
         .ok_or_else(|| unsupported(py))?;
-    Ok(types.cast_into::<ScalarTypes>()?)
+    types
+        .cast_into::<ScalarTypes>()
+        .map_err(|_| unsupported(py))
 }
 
 fn immutable_native(typ: &Bound<'_, PyType>) -> PyResult<bool> {
@@ -116,12 +121,19 @@ fn numpy_float_base(value: &Bound<'_, PyFloat>) -> PyResult<bool> {
     let descriptor = errors::attribute(&value.py().get_type::<PyType>(), c"__dict__")?
         .get_item(PyString::from_bytes(value.py(), b"__mro__")?)?;
     let mro = errors::attribute(&descriptor, c"__get__")?.call1((value.get_type(),))?;
-    for base in mro.cast_exact::<PyTuple>()?.iter() {
-        let typ = base.cast::<PyType>()?;
+    let py = value.py();
+    let mro = mro.cast_exact::<PyTuple>().map_err(|_| unsupported(py))?;
+    for base in mro.iter() {
+        let typ = base.cast::<PyType>().map_err(|_| unsupported(py))?;
         if typ.is(value.py().get_type::<PyFloat>()) {
             break;
         }
-        if immutable_native(typ)? && typ.module()? == "numpy" {
+        if immutable_native(typ)?
+            && errors::attribute(typ, c"__module__")?
+                .cast::<PyString>()
+                .map_err(|_| unsupported(py))?
+                == "numpy"
+        {
             return Ok(true);
         }
     }
@@ -237,7 +249,10 @@ impl Vector {
     #[classmethod]
     fn from_bytes(_cls: &Bound<'_, PyType>, raw: &Bound<'_, PyAny>) -> PyResult<Self> {
         let py = raw.py();
-        let bytes = raw.cast_exact::<PyBytes>()?.as_bytes();
+        let bytes = raw
+            .cast_exact::<PyBytes>()
+            .map_err(|_| errors::builtin_message::<PyTypeError>(py, "raw must be exact bytes"))?
+            .as_bytes();
         validate_write_length(bytes.len()).map_err(|_| {
             errors::builtin_message::<PyValueError>(
                 py,
@@ -556,6 +571,37 @@ def broken(dtype):
     raise error
 np.dtype = broken
 assert rejects(NotImplementedError, v.to_numpy) is error
+",
+        )
+    }
+
+    #[test]
+    fn invalid_bytes_under_allocation_failure() -> PyResult<()> {
+        run(
+            "invalid_bytes_under_allocation_failure",
+            c"
+import _testcapi
+class Derived(bytes): pass
+build = Vector.from_bytes
+start, stop = _testcapi.set_nomemory, _testcapi.remove_mem_hooks
+for raw in (bytearray(4), Derived(4)):
+    for offset in (*range(7), None):
+        failure = None
+        if offset is None:
+            start(0)
+        else:
+            # The stop argument is an exclusive allocation index.
+            start(offset, offset + 1)
+        try:
+            build(raw)
+        except BaseException as exc:
+            failure = exc
+        finally:
+            stop()
+        if type(failure) is not MemoryError:
+            assert type(failure) is TypeError, failure
+            assert str(failure) == 'raw must be exact bytes', failure
+    assert str(rejects(TypeError, build, raw)) == 'raw must be exact bytes'
 ",
         )
     }

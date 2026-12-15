@@ -2,6 +2,7 @@
 
 //! Immutable row geometries share independently owned WKB. Connection quota covers construction only.
 
+use crate::config::Argument;
 use crate::control::{self, Checkpoint, WORK_BYTES};
 use crate::errors;
 use crate::py_util::{
@@ -226,13 +227,16 @@ fn extract_srid(value: &Bound<'_, PyAny>) -> PyResult<u32> {
             "srid must be an int other than bool",
         ));
     }
-    value.extract::<u32>().map_err(|error| {
+    let out_of_range =
+        || errors::builtin_message::<PyValueError>(py, "srid must be between 0 and 4294967295");
+    let raw = value.extract::<u64>().map_err(|error| {
         if error.is_instance_of::<PyOverflowError>(py) {
-            errors::builtin_message::<PyValueError>(py, "srid must be between 0 and 4294967295")
+            out_of_range()
         } else {
             error
         }
-    })
+    })?;
+    u32::try_from(raw).map_err(|_| out_of_range())
 }
 
 #[pymethods]
@@ -241,12 +245,14 @@ impl Geometry {
     /// The SRID defaults to zero and must be a non-boolean int in 0..=4294967295.
     /// Validation checks structure only, preserving byte order and non-finite coordinates.
     #[classmethod]
-    #[pyo3(signature = (wkb, srid = 0))]
+    #[pyo3(signature = (wkb, srid = Argument::default()), text_signature = "($cls, /, wkb, srid=0)")]
     fn from_wkb<'py>(
         _cls: &Bound<'py, PyType>,
         wkb: &Bound<'py, PyAny>,
-        #[pyo3(from_py_with = extract_srid)] srid: u32,
+        srid: Argument<'py>,
     ) -> PyResult<Bound<'py, Self>> {
+        // Validate here to avoid PyO3 interning diagnostic names on extraction failure.
+        let srid = srid.0.as_ref().map(extract_srid).transpose()?.unwrap_or(0);
         Self::from_input(wkb, Some(srid))
     }
 
@@ -652,6 +658,61 @@ del parent
             assert_eq!(Arc::strong_count(&child.get().raw), 1);
             Ok(())
         })
+    }
+
+    #[test]
+    fn invalid_srid_under_allocation_failure() -> PyResult<()> {
+        // The first extraction error can initialize PyO3's cached diagnostic names.
+        // Keep every input and allocation offset cold.
+        for index in 0..7 {
+            for offset in -1..=8 {
+                if !crate::in_fresh_process(
+                    "output::geometry::tests::invalid_srid_under_allocation_failure",
+                    &format!("srid-{index}-{offset}"),
+                ) {
+                    continue;
+                }
+                Python::initialize();
+                return Python::attach(|py| {
+                    let module = PyModule::new(py, "sqlaero._sqlaero")?;
+                    crate::_sqlaero(&module)?;
+                    let globals = PyDict::new(py);
+                    globals.set_item("Geometry", module.getattr("Geometry")?)?;
+                    globals.set_item("index", index)?;
+                    globals.set_item("offset", offset)?;
+                    py.run(
+                        c"
+import _testcapi, struct
+build = Geometry.from_wkb
+point = struct.pack('<BIdd', 1, 1, 2., 3.)
+srid = (-1, 2**32, 2**64 - 1, 2**100, None, True, '0')[index]
+if index < 4:
+    expected, message = ValueError, 'srid must be between 0 and 4294967295'
+else:
+    expected, message = TypeError, 'srid must be an int other than bool'
+start, stop = _testcapi.set_nomemory, _testcapi.remove_mem_hooks
+failure = None
+if offset < 0:
+    start(0)
+else:
+    start(offset, offset + 1)
+try:
+    build(point, srid)
+except BaseException as exc:
+    failure = exc
+finally:
+    stop()
+if type(failure) is not MemoryError:
+    assert type(failure) is expected, failure
+    assert str(failure) == message, failure
+",
+                        Some(&globals),
+                        None,
+                    )
+                });
+            }
+        }
+        Ok(())
     }
 
     #[test]
