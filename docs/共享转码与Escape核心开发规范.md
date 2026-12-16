@@ -1,6 +1,6 @@
 # SQLAero 共享转码与 Escape 核心开发规范
 
-创建于 2026-11-14，最近维护于 2026-12-11（Asia/Shanghai）。本文是**本板块的核心开发规范与扩展契约**。源码、安装包与运行验收状态见项目台账和对应产物的报告。
+创建于 2026-11-14，最近维护于 2026-12-16（Asia/Shanghai）。本文是**本板块的核心开发规范与扩展契约**。源码、安装包与运行验收状态见项目台账和对应产物的报告。
 
 <a id="paired-specs"></a>
 ## 1. 本文件与全类型表必须成对使用
@@ -14,7 +14,7 @@
 
 架构与共同规则沿用已批准的共享转码与 JSON 输入定稿，逐类型决定见配套的全类型表。整理时对照表包含 **114 个目录条目、985 条类型示例**；数字用于核对本次文档身份，不是永久限制，未来增补必须按真实内容更新。
 
-**共同权威规则：** 用户最新明确决定优先；随后核对最终讨论稿、已批准修订和有效项目契约。本文与对照表是相互补充的规格，不能机械规定“某份文件永远压过另一份”。发现冲突时追查决定来源，不能用现有代码、旧测试或历史“已通过”反向修改要求。新增真正的行为选择须先确认；能由既定规则明确推导的纠错直接原位同步。
+**共同权威规则：** 用户最新明确决定优先；随后核对已批准修订和有效项目契约。最终讨论稿仅作历史出处，下文对应章节号用于追溯。本文与对照表是相互补充的规格，不能机械规定“某份文件永远压过另一份”。发现冲突时追查决定来源，不能用现有代码、旧测试或历史“已通过”反向修改要求。新增真正的行为选择须先确认；能由既定规则明确推导的纠错直接原位同步。
 
 本文区分两类内容：第2–4、9–11节主要规定长期架构与工程原则；第5–8、12节同时记录**当前版本**的结构、格式、范围及门槛。深度数字、类型目录和阶段排除项可经明确决定修改，不把它们误写成永远不可改变的架构规律。细项定位见第13节。
 
@@ -69,14 +69,14 @@ flowchart TD
 
 **当前物理模块落位与硬边界（三板块单向依赖）**
 
-- **顶层共享基础设施**位于 `crates/sqlaero-python/src/`，包括执行与回调控制 `control.rs`、Python 通用操作 `py_util.rs`、共享类型 `types.rs` 和集中构造内部状态错误（`internal_state`）的 `errors.rs`。结果与输出层的 `output.rs`、`reader.rs`／`reader/`、`call_output.rs`、`metadata.rs` 和 `errors/diagnostics.rs` 零依赖 `input/`。
-- **左翼只读工具箱**位于 `crates/sqlaero-python/src/input/`，通过 `cpython_shim.c` 和 `integer.rs`、`unicode.rs`、`temporal.rs`、`decimal.rs`、`dict.rs`、`sequence.rs` 读取 Python 值。通用来源、标量和记录读取由 `scalar_source.rs`、`primitive.rs`、`record.rs` 等承接。`numpy/`、`pandas/`、`arrow/`、`polars/` 的适配器通过 `cell.rs` 的 `ProviderSink` 与 `NativeError` 交付数据与错误，包括适用的 `ChunkRef` 和 `TextReference`。换包时的当前行保留已迁到 MySQL 写端的 `rollover.rs`。输入层零 `sqlaero_core`、零 `target::`、零 `crate::output`、零 `RefCell`、零目标包装器，零单小版本 `#[cfg(Py_3_1x)]`／`PY_VERSION_HEX`，`PyDict_Next` 只允许出现在 C shim 中。
+- **顶层共享基础设施**位于 `crates/sqlaero-python/src/`，包括执行与回调控制 `control.rs`、Python 通用操作 `py_util.rs`、共享类型 `types.rs` 和集中构造内部状态错误（`internal_state`）的 `errors.rs`。`providers.rs` 负责可选包探测与执行期输出 API 快照，`vector.rs` 持有显式 Vector 标量。结果与输出层的 `output.rs`、`output/columnar/`（列构造与桥接）、`output/geometry.rs`、`reader.rs`／`reader/`、`call_output.rs`、`metadata.rs` 和 `errors/diagnostics.rs` 零依赖 `input/`。
+- **左翼只读工具箱**位于 `crates/sqlaero-python/src/input/`，通过 `cpython_shim.c` 和 `integer.rs`、`unicode.rs`、`temporal.rs`、`decimal.rs`、`dict.rs`、`sequence.rs` 读取 Python 值。通用来源、标量和记录读取由 `scalar_source.rs`、`primitive.rs`、`record.rs` 等承接。`numpy/`、`pandas/`、`arrow/`、`polars.rs` 的适配器通过 `cell.rs` 的 `ProviderSink` 与 `NativeError` 交付数据与错误，包括适用的 `ChunkRef` 和 `TextReference`。换包时的当前行保留已迁到 MySQL 写端的 `rollover.rs`。输入层零 `sqlaero_core`、零 `target::`、零 `crate::output`、零 `RefCell`、零目标包装器，零单小版本 `#[cfg(Py_3_1x)]`／`PY_VERSION_HEX`，`PyDict_Next` 只允许出现在 C shim 中。
 - **中枢格式无关转码核心**位于 `crates/sqlaero-transcode/`，提供 `ScalarRef`、`ChunkRef`、`Validity`、`DecimalDigits`、`Consumer`、`StackBuf`、`scan.rs` 的通用便携 `u64` SWAR 扫描原语，以及共享数字和日期原语。中枢零 Python／PyO3 依赖、零 MySQL／JSON 规则或目标专用投影。`scan_mysql_text` 和 `scan_json_text` 已分别迁回 `sqlaero-core` 的 `charset/codec.rs` 与 `json.rs`。
 - **右翼 MySQL 写端**以 `crates/sqlaero-python/src/target/mysql.rs` 为入口，按 `mysql/` 下的 `binding.rs`、`rollover.rs`、`command.rs`、`text.rs`、`json.rs`、`column.rs`、`sql_func/`、`sql_intv.rs`、`sql_type.rs`、`custom_escape.rs`、`scalar.rs`、`sink.rs`、`cell.rs`、`probe.rs` 等模块处理 MySQL text／prepared 准入、编码与换包。连接字符集与 `NO_BACKSLASH_ESCAPES` 属于 MySQL 写端。
 - **右翼 JSON 写端**以 `crates/sqlaero-python/src/target/json.rs` 为入口，与 `json/` 下的 `keys.rs`、`output.rs`、`source.rs` 和 `wrapper.rs` 共同负责 JSON 准入、键处理及 UTF-8 写出，零 MySQL 依赖。两个写端各自持有目标策略及缓存，均零 `unsafe`、零 `pyo3::ffi`、零 `Py_GIL_DISABLED`、零 `with_critical_section`。`JSON(...)` 显式取得原生 UTF-8 文本，再交给 MySQL 参数编码。
 - **纯 Rust 写出支撑**位于 `crates/sqlaero-core/src/`。`json.rs`／`json/` 零 `crate::` 引用，`charset/` 零 `crate::bind` 依赖。
 
-[架构纯洁门禁](../tests/test_architecture_purity.py)守卫中枢、左翼、结果与输出层、JSON 写端、MySQL 写端和纯 Rust 写出支撑六条边界，并检查文档路径和 C shim 同步。
+[架构纯洁门禁](../tests/test_architecture_purity.py)检查共享转码、输入读取与透明解包、可选包探测、结果与输出、JSON 和 MySQL 写端的依赖边界，以及核心 JSON 与字符集解耦。检查还覆盖 Python ABI 条件分支、公开 Python 代码的类型忽略注释和开发文档源码路径。
 
 ### 3.2 共同核心交付事实，目标决定含义
 
@@ -260,11 +260,11 @@ MySQL 按实际 `tm_gmtoff is None` 分支：
 
 `Geometry` 和 `Vector` 各占一个 MySQL 值槽。解码选项不改变普通 `bytes` 或裸 `ndarray` 的结构角色。构造、协议及回读差异见[显式标量对照表](共享转码MySQL与JSON全类型输出对照表-20261113.md#spatial-scalars)。JSON 包装到实际序列化时才检查，两个 JSON 出口都拒绝这两类值并抛出 `TypeError`。
 
-- **分派与冷准备（N4）**。[行绑定](../crates/sqlaero-python/src/target/mysql/binding/rows.rs)在根和行形状探测时复用[标量分派](../crates/sqlaero-python/src/target/mysql/scalar.rs)的精确类型判断，跳过无关 provider 的 `mysql_source` 冷准备。两者均为值，不能当作 SQL 结构。[Geometry](../crates/sqlaero-python/src/output/geometry.rs)提供 SRID 和原序 WKB，[中性 Vector 模块](../crates/sqlaero-python/src/vector.rs)持有有限小端 binary32 数据。只有 MySQL 的 `write_extended` 分派其写法，`sqlaero-transcode` 的 `ScalarRef` 不引入这两个类型、协议或 Python 依赖。
-- **输入所有权（e1340）**。`Vector(data)` 接受 Vector、list、tuple 或已加载 NumPy 的一维实数数组。整数直接按完整幅值舍入到 float32，避免经 float64 二次舍入。排除 bool、`array.array`、`bytearray` 和 `memoryview`。可变缓冲由调用方同步访问并转成不可变的小端 float32 `bytes`，再传给 `Vector.from_bytes`。
-- **四个写入端与预览（N1）**。[ParameterSink](../crates/sqlaero-python/src/target/mysql/sink.rs)由文本 TextSink、原生预处理 Parameters、[预览 DisplaySink](../crates/sqlaero-python/src/target/mysql/binding/prepared_display.rs) 和 [OUT 槽 DiscardValue](../crates/sqlaero-python/src/target/mysql/binding.rs) 实现。OUT 仍校验来源并丢弃读值。预览直接槽先走原生能力与容量校验，表达式内嵌保持预处理上下文且不重复占槽。两路都拒绝 Geometry。9.7 原生 Vector 槽允许次正规数，其预览仅供展示，不能作为文本 SQL 重放。
-- **分段与中断（H1）**。绑定层沿用原预算，WKB 先核对展开总宽度，再按 `WORK_BYTES` 分段写十六进制并按展开量累计计账。文本 Vector 按 4096 字节分段预检次正规数，再分段格式化。原生 Vector 最多 65,532 字节，计账后有界整片写入。检查点覆盖连续中等值，纯 Rust 核心只负责校验与编码。
-- **文本 CALL 单包限额（H2）**。[CALL 绑定](../crates/sqlaero-python/src/target/mysql/binding/call.rs)保留两包共用的 `2L` 暂存上限。IN 计入 CALL，INOUT 计入 SET，各自从单包上限 `L` 扣除固定开销和已写值。逐槽以 `min(2L, 已暂存长度 + 目标命令剩余额度)` 限制写入，超单包在大额预分配前报 `OperationalError`（65538），允许两个合法命令合计超过 `L`。
+- **分派与冷准备**。[行绑定](../crates/sqlaero-python/src/target/mysql/binding/rows.rs)在根和行形状探测时复用[标量分派](../crates/sqlaero-python/src/target/mysql/scalar.rs)的精确类型判断，跳过无关 provider 的 `mysql_source` 冷准备。两者均为值，不能当作 SQL 结构。[Geometry](../crates/sqlaero-python/src/output/geometry.rs)提供 SRID 和原序 WKB，[中性 Vector 模块](../crates/sqlaero-python/src/vector.rs)持有有限小端 binary32 数据。只有 MySQL 的 `write_extended` 分派其写法，`sqlaero-transcode` 的 `ScalarRef` 不引入这两个类型、协议或 Python 依赖。
+- **输入所有权**。`Vector(data)` 接受已有的 Vector、精确内置 `list` 或 `tuple`（不接受子类，包括 namedtuple 实例），也接受已加载 NumPy 的一维实数数组。整数直接按完整幅值舍入到 float32，避免经 float64 二次舍入。排除 bool、`array.array`、`bytearray` 和 `memoryview`。可变缓冲由调用方同步访问并转成不可变的小端 float32 `bytes`，再传给 `Vector.from_bytes`。
+- **四个写入端与预览**。[ParameterSink](../crates/sqlaero-python/src/target/mysql/sink.rs)由文本 TextSink、原生预处理 Parameters、[预览 DisplaySink](../crates/sqlaero-python/src/target/mysql/binding/prepared_display.rs) 和 [OUT 槽 DiscardValue](../crates/sqlaero-python/src/target/mysql/binding.rs) 实现。OUT 仍校验来源并丢弃读值。预览直接槽先走原生能力与容量校验，表达式内嵌保持预处理上下文且不重复占槽。两路都拒绝 Geometry。9.7 原生 Vector 槽允许次正规数，其预览仅供展示，不能作为文本 SQL 重放。
+- **分段与中断**。绑定层沿用原预算，WKB 先核对展开总宽度，再按 `WORK_BYTES` 分段写十六进制并按展开量累计计账。文本 Vector 按 4096 字节分段预检次正规数，再分段格式化。原生 Vector 最多 65,532 字节，计账后有界整片写入。检查点覆盖连续中等值，纯 Rust 核心只负责校验与编码。
+- **文本 CALL 单包限额**。[CALL 绑定](../crates/sqlaero-python/src/target/mysql/binding/call.rs)保留两包共用的 `2L` 暂存上限。IN 计入 CALL，INOUT 计入 SET，各自从单包上限 `L` 扣除固定开销和已写值。逐槽以 `min(2L, 已暂存长度 + 目标命令剩余额度)` 限制写入，超单包在大额预分配前报 `OperationalError`（65538），允许两个合法命令合计超过 `L`。
 
 <a id="json-boundary"></a>
 ## 8. JSON 的两个出口和 SQL 接合
@@ -332,7 +332,7 @@ wrapper 不把任意 SQL 位置变成 MySQL 原生 JSON 表达式：JSON 列／�
 **Arrow 完整字段名公开读取的有限例外（2026-11-14 用户确认 A）。** 每个实际需要的 PyArrow 字段名及 Polars 表格列名允许通过公开接口取得一次完整快照；该次来源调用内部的完整复制／解码无法由 SQLAero 分段中断。调用前后检查原期限和生命周期；之后的名称校验、判重、写出及发布继续分段检查。稳定 schema 在本次调用内复用完整名称，保留内嵌 NUL；PyArrow零行或父null不为JSON读取名称，MySQL位置路径不增加JSON名称工作；Polars另有下述必要导出安全预检。Polars 例外另由用户于2026-11-14确认A：JSON所需表格列名每列快照一次，嵌套Struct已有Python字段名直接复用，不额外复制；必要导出安全预检按下条执行。不读取私有布局，不截断、覆盖或错误判重，不把此例外扩成其他长算法或整份数据转换的许可。
 
 <a id="cdata-source-boundary"></a>
-**必要C Data来源交接的有限例外（2026-11-14 用户确认A）。** 仅针对已准标准CPU provider及合格基类实际存储路径中必要的C Data capsule／owner／schema／下一原生chunk／释放交接调用，允许外部实现内部是一次无法由SQLAero分段的来源调用；不宣称可即时抢占。可抛错入口前后仍检查原期限和生命周期，源失败保留原异常，释放不覆盖主因。不扩展到任意自定义producer／回调、to_pylist／tolist／to_numpy整份数值物化，也不豁免本库能控制的Rust schema遍历、原生复制／对齐、大整数、文本／JSON写出及最终发布。原Polars NUL限制、外部稳定／共同同步契约、预算与1%／5%门槛保持。源码、单次来源诊断及适用边界见本轮s5-cdata-source-boundary-proposal.md；批准来源边界不表示内部Rust长工作或产品验收已经完成。
+**必要C Data来源交接的有限例外（2026-11-14 用户确认A）。** 仅针对已准标准CPU provider及合格基类实际存储路径中必要的C Data capsule／owner／schema／下一原生chunk／释放交接调用，允许外部实现内部是一次无法由SQLAero分段的来源调用；不宣称可即时抢占。可抛错入口前后仍检查原期限和生命周期，源失败保留原异常，释放不覆盖主因。不扩展到任意自定义producer／回调、to_pylist／tolist／to_numpy整份数值物化，也不豁免本库能控制的Rust schema遍历、原生复制／对齐、大整数、文本／JSON写出及最终发布。原Polars NUL限制、外部稳定／共同同步契约、预算与1%／5%门槛保持。批准来源边界不表示内部Rust长工作或产品验收已经完成。
 
 <a id="polars-nul-export-boundary"></a>
 **Polars原生导出的NUL名称来源限制（2026-11-14 用户确认A）。** 已核实Polars2.1.0的C Data导出会因Series名称、表格列名或嵌套Struct字段名中的NUL触发不可展开的Rust panic并中止进程；requested_schema不能规避，cast改名会改变字段值，不能采用。本轮在调用这种导出前明确抛TypeError，说明来源位置与上游原因；不截断名称、不改值、不执行危险导出。此必要来源安全预检也覆盖MySQL、零行及父null，优先于JSON是否实际输出名称；名称快照仍前后检查原期限／生命周期，随后NUL扫描等工作分段检查，JSON复用已取得名称。纯Object来源如果不调用该原生导出，不因无关NUL名称被拒绝；文本值里的NUL正常处理。PyArrow完整NUL名称、判重和原值政策保持。这是当前Polars原生通路的获批支持限制，不把源构造成功等同于安全导出成功，也不扩成其他provider的拒绝规则；未来改变该限制需重新核实来源能力。
@@ -374,7 +374,7 @@ wrapper 不把任意 SQL 位置变成 MySQL 原生 JSON 表达式：JSON 列／�
 
 已有功能优先保护；明确批准的新规则才改变对应旧行为。未覆盖但能从最终设计**确定**推导的冲突由主 agent 核对后处理；真正不确定、会改变范围／安全／兼容保证的事项集中询问，不能把一般 approve 扩大为子 agent 自行决定语义。
 
-每次优化先找具体根因和一个可验证假设，小步开发、定向验证，合格收益及时保留，失败有限撤回／换路。局部失败／统计未明只隔离其影响，不自动停止整个项目；在已批预算内评估有依据的最小续接，同时保留最终验收和交付时间。不得无限补测、默降门槛或消耗余额开展无关功能。实施按有效项目计划每30分钟自查、纠偏、简报和唯一台账；本核心文件不是另一份执行计划或新增授权。
+每次优化先找具体根因和一个可验证假设，小步开发、定向验证，合格收益及时保留，失败有限撤回／换路。局部失败／统计未明只隔离其影响，不自动停止整个项目；在已批预算内评估有依据的最小续接，同时保留最终验收和交付时间。不得无限补测、默降门槛或消耗余额开展无关功能。执行安排以有效项目计划为准，本文不新增授权。
 
 组合优化时优先保留已验证的收益。发现新增代价，先根据同包证据定位受影响的共用路径，修正后同时复验收益与代价。需要拆分时保留可独立成立的改进，并在最终组合工件上直接核对共同效果。明确记录无法同时成立的切片、原判定及其取舍依据。
 
@@ -417,18 +417,18 @@ wrapper 不把任意 SQL 位置变成 MySQL 原生 JSON 表达式：JSON 列／�
 | V07 | 两 JSON 出口、严格选项、wrapper 拒绝、两层编码／非UTF8、深度／循环、失败原子性 | 第8–9节 |
 | V08 | 有效 B0／B*／候选身份、同义负载与计时边界、全部受影响保护及原 R／U | 第10节 |
 
-当前仅完成规格与部分来源 fixture 核对。源实例构造、文档 JSON 能解析、静态语法正确，均不能替代上述新 reader／writer、数据库执行、并发或性能验证。具体待验收输入及真实来源版本见讨论稿第10节、类型表补充五；不因本文归纳而改为“已通过”。
+2026-11-14 的规格校对仅覆盖文档与部分来源 fixture。源实例构造、文档 JSON 能解析、静态语法正确，均不能替代 reader／writer、数据库执行、并发或性能验证。输入与来源版本见类型表补充五，验收结论须对应实际构建。
 
 <a id="current-scope"></a>
 ## 12. 当前范围与保留边界
 
-当前是**共同转码架构重构＋MySQL迁移与已准政策修订＋JSON wrapper／json_dumps 接入**。输入来源覆盖标准 Python、NumPy、Pandas、CPU Arrow、Polars 的已准家族、dtype、结构及真实子类，完整目录只在对照表维护。支持目标不能从114条目录标题直接推断，每条的拒绝行、版本／存储条件同样属于契约。
+本规范覆盖共享转码架构、MySQL 写入策略与 JSON wrapper／json_dumps。输入来源覆盖标准 Python、NumPy、Pandas、CPU Arrow、Polars 的已准家族、dtype、结构及真实子类，完整目录只在对照表维护。支持目标不能从114条目录标题直接推断，每条的拒绝行、版本／存储条件同样属于契约。
 
 - bytearray、memoryview 已明确不支持，不重新列为本轮候选。
 - 不接受任意 iterable／iterator／generator、未知对象的自动转换、无资格的协议伪装；没有通用 JSON default／序列化回调。
 - dataclass／Pydantic BaseModel 本轮不接入；不因装饰或模型名取消一个对象本来已经合格的受支持基类路径，也不由此增加模型字段导出。
-- longdouble／float128 精度族、Polars Int128 等按当前暂缓范围保留；complex、无字段 void、未准物理 nested Object、独立 Arrow Scalar、未知／未准 Arrow schema、GPU 等不暗中放开。精确清单和目标维度按对照表及讨论稿7.4、8.4、9.76确定，不能以本概括替代许可表。
-- CustomEscape、RawText、SQLFunction／SQLInterval、DataFrame／Arrow结果输出、几何／向量decoder及其他驱动属于已存档的别项，不因共享架构顺手加入。JSON 内输入 DataFrame 不等于 DataFrame 结果输出。
+- longdouble／float128 精度族、Polars Int128 等按当前暂缓范围保留；complex、无字段 void、未准物理 nested Object、独立 Arrow Scalar、未知／未准 Arrow schema、GPU 等不暗中放开。精确清单和目标维度按对照表确定，最终讨论稿 7.4、8.4、9.76 仅作历史出处，不能以本概括替代许可表。
+- 当前源码已支持 [CustomEscape、SQLFunction 和 SQLInterval](后续功能扩展讨论稿-20261111.md)、[列式输出与几何／向量解码](python-boundary-extension-contracts.md#result-delivery)及[显式标量写回](#spatial-scalars)。JSON 内输入 DataFrame 与查询结果输出各守对应契约。RawText 仍暂缓，其他驱动不在本规范扩展范围内。
 - 不新增 JSON parser／反序列化公开入口、排版／排序／编码配置，不替换既有 jiter decoder。具体新增能力须另按相应范围确认。
 
 这些是当前项目选择，除明确取消项外不作为永远禁止扩展的架构原则；只有新明确决定才能修改。讨论收口与文档维护不等于产品实施、安装依赖、运行数据库／测量／CI、创建子agent或发布已获授权。后续按当时批准的实施计划、总预算与权限推进，不继承已结束项目余额或发行授权。
@@ -470,7 +470,7 @@ wrapper 不把任意 SQL 位置变成 MySQL 原生 JSON 表达式：JSON 列／�
 
 主目录33项 C／M／J／G，加36组 T，是69主项；附件36项、六板块及子题是交叉细化，不能机械相加充当互不重叠的新要求数。CON01／AR02是说明，不把它们算作未确认问题。全类型表的114目录和各归档组继续按原ID维护，别名／存储家族不无据拆成新类型。
 
-**维护时同步三件事：** 共同原则或目标政策变化，修改本文对应规则；输入输出或边界变化，原位更新唯一类型表及其fixture／交叉引用；新决定必要时更新讨论稿来源。既有审查报告、原服务器实测及冻结源码／产物身份保留原样，规格修正不把历史失败变成通过。
+**维护时同步三件事：** 共同原则或目标政策变化，修改本文对应规则；输入输出或边界变化，原位更新唯一类型表及其fixture／交叉引用；新决定补记批准依据，最终讨论稿仅作历史出处。既有审查报告、原服务器实测及冻结源码／产物身份保留原样，规格修正不把历史失败变成通过。
 
 本节的历史提炼基于 2026-11-14 整改后的两份规格，依据为当日的共享转码与 JSON 规格独立审查报告及规格整改验证记录。旧记录对应当时的文件哈希和文档级验证，当前源码、安装包与运行验收以对应版本的报告为准。
 

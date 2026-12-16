@@ -57,6 +57,11 @@ This Beta is a new Rust client. It is not an API-compatible update to the old
 Cython 0.1 alpha. See the [release notes](docs/releases/v0.2.0b4.md) for scope,
 validation boundaries and migration cautions.
 
+The published Beta includes `JSON`, `json_dumps`, `CustomEscape`, `sqlfunc` and
+`sqlintv`. The six columnar cursors, `Geometry`, `Vector` and the `arrow`,
+`pandas`, `polars` and `vector` extras require a build from the current checkout.
+The published wheel and this checkout can share the same version number.
+
 ## Build from source
 
 Use a virtual environment, the locked Rust toolchain and the development
@@ -156,9 +161,7 @@ before execution handoff retain the old result and counters.
 
 ### Optional typed Escape inputs
 
-These packages remain optional: ordinary SQLAero import and execution do not
-import them. The shared-transcode development candidate is still undergoing its
-own acceptance checks; historical Beta evidence does not validate this candidate.
+Importing SQLAero and inspecting inputs do not load optional providers.
 Use qualified provider storage and keep it stable until the call returns,
 including external buffer aliases.
 
@@ -205,7 +208,7 @@ qualified PyArrow complete NUL-containing field names remain supported.
 
 ### JSON serialization and SQL text parameters
 
-The shared-transcode candidate provides `json_dumps(data, *, allow_nan=True)`,
+SQLAero provides `json_dumps(data, *, allow_nan=True)`,
 returning compact UTF-8 `bytes` independently of a Connection, and lazy
 `JSON(data, *, allow_nan=True)` for one SQL text parameter. The serializer retains
 JSON target precision; only the subsequent SQL text encoding uses connection
@@ -224,6 +227,10 @@ leaves its original position unchanged.
 Old column snapshots remain valid after another execution or Cursor close.
 
 ### Columnar results and field decoding
+
+For a source build, choose the `arrow`, `pandas` or `polars` extra for columnar
+results, or the `vector` extra for NumPy row decoding. These extras and the
+GEOMETRY and VECTOR decoding options are unavailable in the published Beta.
 
 Pass a Cursor class to `connection.cursor()` or `connection.transaction()`.
 Choose `ArrowCursor`, `PandasCursor` or `PolarsCursor` for buffered results, or
@@ -284,6 +291,8 @@ buffers and buffers kept alive by failed export tracebacks. Once successfully
 handed to the caller, independent output objects leave connection accounting.
 
 ### Explicit GEOMETRY and VECTOR write-back
+
+The `Geometry` and `Vector` parameter types require the current source build.
 
 Pass a decoded `Geometry` directly as a parameter, or construct one with
 `Geometry.from_wkb(wkb, srid=0)` or `Geometry.from_raw(raw)`. Both take exact
@@ -519,10 +528,8 @@ Use these paths in a Git checkout:
   The workspace contains the protocol core, shared transcoder, and Python binding.
 - [Tests and fixtures](tests/) and the [benchmark entry point](tools/benchmark.py).
   Run `python tools/benchmark.py list` to see the available measurements.
-- [Python input contracts](docs/python-boundary-extension-contracts.md) and the
-  [shared transcode and JSON guide](docs/shared-transcode-json.md). The
-  [task directory](tasks/) holds work plans, with local handoffs and evidence
-  where available.
+- [Python input and result contracts](docs/python-boundary-extension-contracts.md) and the
+  [shared transcode and JSON guide](docs/shared-transcode-json.md).
 
 On the local development checkout, `AGENTS.md` points to the active
 specifications, development rules, and validation gates. Activate `.venv` from

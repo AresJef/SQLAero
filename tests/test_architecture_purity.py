@@ -32,11 +32,12 @@ RUST_PATH = re.compile(
     rf"|(?P<path>{IDENTIFIER}(?:\s*::\s*(?:{IDENTIFIER}|\*))+)"
 )
 SOURCE_LINK = re.compile(
-    r"<(?P<angle>\.\./crates/[^>#\n]+)(?:#[^>\n]*)?>"
+    r"<(?P<angle>\.\./crates/[^>#\n]*)(?:#[^>\n]*)?>"
     r"|(?:\]\(\s*|^[ \t]{0,3}\[[^\]\n]+\]:[ \t]*)"
-    r"(?P<bare>\.\./crates/[^\s)#>]+)"
-    r"""|(?i:<a\b[^>]*?\shref)\s*=\s*(?P<quote>["'])"""
-    r"""(?P<html>\.\./crates/[^#"'<>]+)(?:#[^"'<>]*)?(?P=quote)""",
+    r"(?P<bare>\.\./crates/[^\s)#>]*)"
+    r"""|(?i:<a\b[^>]*?\shref)\s*=\s*(?:(?P<quote>["'])"""
+    r"""(?P<html>\.\./crates/[^#"'<>]*)(?:#[^"'<>]*)?(?P=quote)"""
+    r"|(?P<unquoted>\.\./crates/[^\s>#]*))",
     re.MULTILINE,
 )
 
@@ -582,7 +583,9 @@ def _broken_source_links(path: Path) -> Iterator[str]:
     raw = path.read_bytes()
     source = raw.decode("utf-8")
     for match in SOURCE_LINK.finditer(source):
-        group = next(name for name in ("angle", "bare", "html") if match.group(name) is not None)
+        group = next(
+            name for name in ("angle", "bare", "html", "unquoted") if match.group(name) is not None
+        )
         target = match.group(group)
         resolved = (path.parent / unquote(unescape(target))).resolve()
         if not resolved.is_relative_to(CRATES) or not resolved.is_file():
@@ -601,3 +604,191 @@ def test_input_transparency_has_no_target_dispatch() -> None:
     forbidden = re.compile(r"\b(?:ObjectDispatch|MysqlText|MysqlPrepared|Json)\b")
     for source in (PYTHON / "input").rglob("*.rs"):
         assert not forbidden.search(_rust_code(source.read_text(encoding="utf-8"))), source
+
+
+ACTIVE_DOCS = (
+    ROOT / "AGENTS.md", ROOT / "README.md", SPEC, DISCUSSION,
+    ROOT / "docs/python-boundary-extension-contracts.md",
+    ROOT / "docs/共享转码MySQL与JSON全类型输出对照表-20261113.md",
+    ROOT / "docs/后续未实现功能复盘-20261111.md",
+    ROOT / "docs/charset-implementation-routes.md",
+    ROOT / "docs/shared-transcode-json.md",
+    ROOT / "docs/errors.md", ROOT / "docs/retry.md",
+    ROOT / "docs/connection-reconstruction-research.md",
+)
+DOC_LINK = re.compile(
+    r"(?:\]\(\s*|^ {0,3}\[[^\]\n]+\]:[ \t]*)"
+    r"""(?:<([^>\n]+)>|["']([^"'\n]+)["']|([^\s)]+))"""
+    r"""|(?i:<a\b[^>]*?\shref)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))""",
+    re.MULTILINE,
+)
+DRIVE = r"[A-Za-z]:[\\/]"
+EXTERNAL_URL = re.compile(
+    r"""(?<![\w+.-])(?!file://)[a-z][a-z0-9+.-]+://[^\s<>`"')\]\x80-\U0010ffff]+""",
+    re.ASCII | re.IGNORECASE,
+)
+LOCAL_PATH = re.compile(
+    rf"(?:(?<![a-zA-Z0-9_./\\-])|(?<=(?i:file://)))(?:/(?:Users|opt/homebrew|private/tmp)/|{DRIVE})"
+)
+
+
+def _doc_prose(source: str) -> str:
+    # Mask code without changing character offsets used for diagnostics.
+    code = re.compile(
+        r"^ {0,3}(?:(`{3,})[^\n]*\n.*?(?:^ {0,3}\1`* *$|\Z)"
+        r"|(~{3,})[^\n]*\n.*?(?:^ {0,3}\2~* *$|\Z))|(?<!`)(`+)(?!`).+?\3(?!`)",
+        re.MULTILINE | re.DOTALL,
+    )
+    return code.sub(lambda match: " " * len(match[0]), source)
+
+
+def _doc_anchors(path: Path) -> set[str]:
+    source = path.read_text(encoding="utf-8")
+    prose = _doc_prose(source)
+    anchors = set(re.findall(r"""(?i:<a\s+id=)["']([^"']+)["']""", prose))
+    for heading in re.finditer(r"^#{1,6} (.+)$", prose, re.MULTILINE):
+        # Use the original title so inline code contributes to the slug.
+        title = source[heading.start(1):heading.end(1)]
+        anchors.add(re.sub(r"[^\w -]", "", title.strip().lower()).replace(" ", "-"))
+    return anchors
+
+
+def _doc_violations(path: Path) -> Iterator[str]:
+    raw = path.read_bytes()
+    source = raw.decode("utf-8")
+
+    def site(index: int, hit: str) -> str:
+        return _site(path, raw, len(source[:index].encode("utf-8")), hit)
+
+    # Machine paths are forbidden even in examples. Ignore paths inside URLs.
+    local = EXTERNAL_URL.sub(lambda m: " " * len(m[0]), source)
+    for match in LOCAL_PATH.finditer(local):
+        yield site(match.start(), match[0])
+
+    for link in DOC_LINK.finditer(_doc_prose(source)):
+        destination = next(value for value in link.groups() if value is not None)
+        name, _, fragment = destination.partition("#")
+        name = unquote(unescape(name))
+        if re.match(DRIVE, name):
+            yield site(link.start(), destination)
+            continue
+        if re.match(r"[a-zA-Z][\w+.-]*:", name):
+            continue
+        target = (path.parent / name).resolve() if name else path
+        if Path(name).is_absolute() or not target.is_relative_to(ROOT) or not target.exists():
+            yield site(link.start(), destination)
+        elif path == ROOT / "AGENTS.md" and fragment:
+            if not target.is_file() or unquote(unescape(fragment)) not in _doc_anchors(target):
+                yield site(link.start(), destination)
+
+
+def test_active_documentation() -> None:
+    violations = [hit for path in ACTIVE_DOCS for hit in _doc_violations(path)]
+    assert not violations, "\n".join(violations)
+
+
+def test_document_links(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(globals(), "ROOT", tmp_path)
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    guide = docs / "中文 #1.md"
+    guide.write_text('## Build from Source\n<a id="explicit"></a>\n', encoding="utf-8")
+    page = tmp_path / "AGENTS.md"
+    page.write_text(
+        '## Local\n[here](#local) [directory](docs/) [relative](docs/Users/file.md)\n'
+        '[title](<docs/%E4%B8%AD%E6%96%87 %231.md#build-from-source> "Title")\n'
+        '<A class="doc"\n HrEf="docs/中文 %231.md#explicit">文档</A>\n'
+        '[site](https://example.org/Users/name) [email](mailto:test@example.org)\n'
+        '`[missing](bad)` ``<a href="bad">`` \\\\ud83d\\\\\n'
+        '```md\n[missing](bad)\n```\n~~~\n<a href="bad">\n~~~\n',
+        encoding="utf-8",
+    )
+    (docs / "Users").mkdir()
+    (docs / "Users/file.md").touch()
+    assert not list(_doc_violations(page))
+    page.write_text(
+        '中文[bad](<docs/中文 %231.md#missing>)\n[escape](../)\n'
+        '<a\n HREF="missing.md">bad</a>\n[escape](docs/../../)\n'
+        '[bad](C%3A%5Ctemp)\n[bad](D:/temp)\n',
+        encoding="utf-8",
+    )
+    hits = list(_doc_violations(page))
+    for target in (
+        "docs/中文 %231.md#missing", "../", "missing.md", "docs/../../", "C%3A%5Ctemp", "D:/temp",
+    ):
+        assert any(hit.endswith(": " + target) for hit in hits)
+
+
+@pytest.mark.parametrize("example", [
+    "在/opt/homebrew/bin/brew安装", "存于/private/tmp/sqlaero-mysql-501/下",
+    "`/Users/name/file`", r"在C:\temp", "D:/temp",
+])
+def test_local_machine_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, example: str) -> None:
+    monkeypatch.setitem(globals(), "ROOT", tmp_path)
+    page = tmp_path / "guide.md"
+    page.write_text(example, encoding="utf-8")
+    assert list(_doc_violations(page))
+
+
+def test_source_directory_is_not_a_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(globals(), "ROOT", tmp_path)
+    monkeypatch.setitem(globals(), "CRATES", tmp_path / "crates")
+    (tmp_path / "crates/src").mkdir(parents=True)
+    (tmp_path / "docs").mkdir()
+    for doc in (SPEC, DISCUSSION):
+        page = tmp_path / "docs" / doc.name
+        page.write_text("[root](../crates/) [directory](../crates/src/)", encoding="utf-8")
+        assert not list(_doc_violations(page))
+        assert len(list(_broken_source_links(page))) == 2
+
+
+def test_machine_paths_after_urls(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(globals(), "ROOT", tmp_path)
+    page = tmp_path / "guide.md"
+    page.write_text(
+        "[Homebrew](https://brew.sh/)安装在/opt/homebrew/bin/brew，数据存于/private/tmp/sqlaero-mysql-501/下。\n"
+        "见 [说明](https://example.org/)（保存在/private/tmp/sqlaero-mysql-501/下）\n"
+        "https://example.org/安装在/opt/homebrew/bin/brew\n"
+        "[外链](https://example.org/Users/alice/a) ./Users/test \\\\ud83d\\\\\n"
+        "file:///Users/alice/a FILE:///private/tmp/example\n",
+        encoding="utf-8",
+    )
+    assert list(_doc_violations(page)) == [
+        "guide.md:1: /opt/homebrew/", "guide.md:1: /private/tmp/",
+        "guide.md:2: /private/tmp/", "guide.md:3: /opt/homebrew/",
+        "guide.md:5: /Users/", "guide.md:5: /private/tmp/",
+    ]
+
+
+@pytest.mark.parametrize("quote", ["", "'", '"'])
+def test_html_source_file_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, quote: str,
+) -> None:
+    monkeypatch.setitem(globals(), "ROOT", tmp_path)
+    monkeypatch.setitem(globals(), "CRATES", tmp_path / "crates")
+    (tmp_path / "crates/sqlaero-core/src").mkdir(parents=True)
+    (tmp_path / "crates/sqlaero-core/src/lib.rs").touch()
+    (tmp_path / "docs").mkdir()
+    readme = tmp_path / "README.md"
+    readme.write_text("[core](crates/sqlaero-core/)", encoding="utf-8")
+    assert not list(_doc_violations(readme))
+    for doc in (SPEC, DISCUSSION):
+        page = tmp_path / "docs" / doc.name
+        page.write_text(
+            f'中文<a href={quote}../crates/sqlaero-core/{quote}>核心</a>\n'
+            f'<a\n HrEf={quote}../crates/../README.md{quote}>源码</a>\n'
+            f'<a\n HREF={quote}../crates/sqlaero-core/src/lib.rs#L1{quote}>文件</a>',
+            encoding="utf-8",
+        )
+        assert list(_broken_source_links(page)) == [
+            f"docs/{doc.name}:1: ../crates/sqlaero-core/",
+            f"docs/{doc.name}:3: ../crates/../README.md",
+        ]
+
+
+def test_heading_with_inline_code(tmp_path: Path) -> None:
+    page = tmp_path / "guide.md"
+    page.write_text(
+        "## Using `JSON` input\n## `JSON` output\n~~~\n## Example\n~~~\n", encoding="utf-8",
+    )
+    assert _doc_anchors(page) == {"using-json-input", "json-output"}
