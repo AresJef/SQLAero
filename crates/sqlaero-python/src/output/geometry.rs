@@ -486,7 +486,8 @@ mod tests {
             py.run(
                 c"
 import _testcapi, operator, struct
-g = decode(struct.pack('<IBIdd', 4326, 1, 1, 1., 2.), 100000)
+# Use two digits to bypass the CPython 3.14+ single-digit PyLong freelist.
+g = decode(struct.pack('<IBIdd', 1 << 30, 1, 1, 1., 2.), 100000)
 start, stop = _testcapi.set_nomemory, _testcapi.remove_mem_hooks
 failures = []
 for action in (operator.attrgetter('srid'), operator.attrgetter('geometry_type'),

@@ -595,11 +595,14 @@ def test_nested_scalar_paths(prepared: bool) -> None:
 def test_scalar_write_interrupt(label: str, kind: str, deadline: bool) -> None:
     if kind == "GEOMETRY":
         value = Geometry.from_wkb(line(1_500_000))
+        watched = value
     else:
         # A single VECTOR is capped at 16383 elements. Repeat operands in one
         # expression to keep the binder busy without sending a prefix request.
         vector = Vector([1.234567] * 16383)
-        value = sqlfunc.COALESCE(*([vector] * 160))
+        pair = sqlfunc.COALESCE(vector, vector)
+        value = sqlfunc.COALESCE(*([pair] * 80))
+        watched = vector
     with live(label) as db, db.cursor() as cur:
         cur.execute(f"CREATE TEMPORARY TABLE interrupted (i INT, v {kind})")
         cur.execute("SELECT 42")
@@ -607,13 +610,20 @@ def test_scalar_write_interrupt(label: str, kind: str, deadline: bool) -> None:
         hits: list[float] = []
         conflicts: list[InterfaceBusyError] = []
 
+        # The binder owns a list item only while visiting its slot. For VECTOR,
+        # each nested pair snapshot owns its operands inside args[1][i].
+        args = [1, value]
+        idle_refs = sys.getrefcount(watched)
+
         def write() -> None:
-            cur.execute("INSERT INTO interrupted VALUES (%s,%s)", (1, value))
+            cur.execute("INSERT INTO interrupted VALUES (%s,%s)", args)
 
         offsets = native_call_offsets(write.__code__)
 
         def interrupt(number: int, frame: FrameType | None) -> None:
             if frame is None or frame.f_code is not write.__code__ or frame.f_lasti not in offsets:
+                return
+            if sys.getrefcount(watched) <= idle_refs:
                 return
             alarm.cancel()
             hits.append(monotonic())
