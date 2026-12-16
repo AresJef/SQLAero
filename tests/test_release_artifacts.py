@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tarfile
 from zipfile import ZipFile
 
@@ -382,6 +383,20 @@ def test_provider_gap_cannot_relax_a_gil_runtime_or_baseline_requirement(tmp_pat
     write_skips(report, (), 'tests.test_public_connection', UNIX_REASON)
     with pytest.raises(AssertionError):
         release_artifacts.test_totals(report, 'macos-arm64', capabilities)
+
+
+def test_columnar_release_cases_are_collected() -> None:
+    expected = {
+        f"{module.replace('.', '/')}.py::{node}"
+        for backend in ('Arrow', 'Pandas', 'Polars')
+        for module, node in release_artifacts.columnar_cases(backend)
+    }
+    paths = sorted({case.split('::')[0] for case in expected})
+    result = subprocess.run(
+        [sys.executable, '-m', 'pytest', '--collect-only', '-q', *paths],
+        cwd=Path(__file__).resolve().parents[1], check=True, capture_output=True, text=True,
+    )
+    assert not expected.difference(result.stdout.splitlines())
 
 
 def test_joint_provider_observation_gap_is_limited_to_its_five_real_cases(tmp_path: Path) -> None:

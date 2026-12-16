@@ -109,17 +109,17 @@ def test_missing(label: str) -> None:
     isolated(label, "missing")
 
 
-@pytest.mark.parametrize("backend", BACKENDS)
 @requires_mysql
 @mysql_labels
+@pytest.mark.parametrize("backend", BACKENDS)
 def test_isolated(label: str, backend: str) -> None:
     provider(backend)
     isolated(label, backend)
 
 
-@pytest.mark.parametrize("backend", BACKENDS)
 @requires_mysql
 @mysql_labels
+@pytest.mark.parametrize("backend", BACKENDS)
 def test_replaced(label: str, backend: str, monkeypatch: pytest.MonkeyPatch) -> None:
     module = provider(backend)
     with live(label) as conn:
@@ -172,9 +172,9 @@ def check_minimum(db: Any, factory: Any, package: str, version: str | None,
             assert rows(arrow.fetchall(), "Arrow") == [(17,)]
 
 
-@pytest.mark.parametrize("version", ["1.25.2", None])
 @requires_mysql
 @mysql_labels
+@pytest.mark.parametrize("version", ["1.25.2", None])
 def test_vector_minimum(label: str, version: str | None, monkeypatch: pytest.MonkeyPatch) -> None:
     with live(label, decode_vector=True) as conn:
         check_minimum(conn, sqlaero.Cursor, "numpy", version, "1.26.0", monkeypatch)

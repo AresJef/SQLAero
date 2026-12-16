@@ -10,7 +10,7 @@ from socket import socket
 import sys
 from threading import Event
 from time import monotonic, sleep
-from types import FrameType
+from types import FrameType, ModuleType
 from typing import Any
 import weakref
 
@@ -748,7 +748,10 @@ def test_unfinished_vector_stops_at_expired_first_callback(monkeypatch: pytest.M
 
     def script(peer: socket) -> None:
         assert wire._request(peer) == b"\x03SELECT v"
-        wire._send(peer, wire._rows([column("v", 242)], [(first,), (bytes(4),), (b"",)]))
+        wire._send(peer, wire._rows(
+            [column("v", 242), column("n", 3)],
+            [(first, b"bad"), (bytes(4), b"1"), (b"", b"2")],
+        ))
         expect_disconnect(peer)
 
     with wire._connection(script, limit=1_000_000) as conn:
@@ -764,15 +767,33 @@ def test_unfinished_vector_stops_at_expired_first_callback(monkeypatch: pytest.M
         with pytest.raises(OperationalTimeoutError) as caught:
             cur.fetchmany(2)
         assert caught.value.code == 65544 and conn.closed
+        assert any("row 0" in note and "column 0" in note for note in caught.value.__notes__)
         with pytest.raises(OperationalTimeoutError):
             cur.fetchone()
         assert seen == [first, first]
 
 
 @pytest.mark.parametrize("target", ["children", "row", "column"])
-def test_geometry_scan_interruption(target: str) -> None:
+def test_geometry_scan_interruption(target: str, monkeypatch: pytest.MonkeyPatch) -> None:
     if target == "column":
-        provider("Arrow")
+        try:
+            import_module("pyarrow")
+        except ModuleNotFoundError as err:
+            if err.name != "pyarrow":
+                raise
+
+            class Reader:
+                @staticmethod
+                def from_stream(export: Any) -> None:
+                    pytest.fail("unexpected bridge export")
+
+            # Both scans must fail in the builder before Arrow export.
+            module: Any = ModuleType("pyarrow")
+            module.__version__ = "16.0.0"
+            module.Table = tuple
+            module.RecordBatchReader = Reader
+            monkeypatch.setitem(sys.modules, "pyarrow", module)
+
     rings = 3_000_000
     polygon = b"\x01\x03\0\0\0" + rings.to_bytes(4, "little") + bytes(4 * rings)
     original = KeyboardInterrupt(target)
@@ -806,6 +827,7 @@ def test_geometry_scan_interruption(target: str) -> None:
         parent = sqlaero.Geometry.from_wkb(b"\x01\x07\0\0\0\x01\0\0\0" + polygon)
         alarm = NativeAlarm(interrupt)
         check()
+        assert not gc.get_referents(parent)
         children = parent.geometries
         assert children is parent.geometries and len(children) == 1 and children[0].is_empty
         assert children[0].wkb == polygon
