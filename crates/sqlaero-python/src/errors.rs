@@ -1,6 +1,8 @@
 //! Native exception identity and immutable public constructor values.
 
+use crate::providers::{self, ProviderError};
 use crate::py_util;
+use py_util::dict_new as dictionary;
 use pyo3::exceptions::{PyException, PyRuntimeError, PyTypeError, PyWarning};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyInt, PyString, PyTuple, PyType};
@@ -146,9 +148,51 @@ pub(crate) fn note_format(py: Python<'_>, primary: &PyErr, arguments: std::fmt::
     }
 }
 
-/// Allocate a keyword dictionary with its actual Python failure preserved.
-pub(crate) fn dictionary(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
-    py_util::dict_new(py)
+pub(crate) fn output_capability<T>(
+    py: Python<'_>,
+    result: Result<T, ProviderError>,
+) -> PyResult<T> {
+    result.map_err(|error| match error {
+        ProviderError::Py(error) => error,
+        ProviderError::MissingCallable {
+            package,
+            requirement,
+        } => client_format(
+            py,
+            ClientErrorCode::OutputUnsupported,
+            format_args!("Output requires callable {package}.{requirement}"),
+        ),
+        ProviderError::VersionTooOld {
+            package,
+            minimum: (major, minor, micro),
+        } => client_format(
+            py,
+            ClientErrorCode::OutputUnsupported,
+            format_args!("Output requires {package} >= {major}.{minor}.{micro}"),
+        ),
+    })
+}
+
+pub(crate) fn numpy_vector_api(
+    py: Python<'_>,
+    context: &str,
+) -> PyResult<providers::NumpyVectorApi> {
+    providers::load_numpy_vector(py).map_err(|error| match error {
+        ProviderError::Py(error) => error,
+        ProviderError::MissingCallable { .. } => client_format(
+            py,
+            ClientErrorCode::OutputUnsupported,
+            format_args!("{context} requires NumPy with callable frombuffer and dtype APIs"),
+        ),
+        ProviderError::VersionTooOld {
+            minimum: (major, minor, micro),
+            ..
+        } => client_format(
+            py,
+            ClientErrorCode::OutputUnsupported,
+            format_args!("{context} requires NumPy >= {major}.{minor}.{micro}"),
+        ),
+    })
 }
 
 /// Import through CPython's fallible C boundary, without a Rust-name conversion.

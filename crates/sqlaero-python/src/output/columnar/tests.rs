@@ -189,7 +189,7 @@ fn a_arrow_all_types_no_pandas_and_multiple_batches() -> PyResult<()> {
         }
         let modules = py.import("sys")?.getattr("modules")?;
         assert!(!modules.contains("pandas")?);
-        let api = providers::load_pyarrow_output(py)?;
+        let api = crate::errors::output_capability(py, providers::load_pyarrow_output(py))?;
         for clock in [false, true] {
             let batch = all(true, clock);
             let plan = plan(
@@ -253,7 +253,7 @@ fn b_polars_without_pyarrow_and_recursive_set_budget() -> PyResult<()> {
         let old = modules.get_item("pyarrow").ok();
         modules.set_item("pyarrow", py.None())?;
         let result = (|| -> PyResult<()> {
-            let api = providers::load_polars_output(py)?;
+            let api = crate::errors::output_capability(py, providers::load_polars_output(py))?;
             for clock in [false, true] {
                 let batch = all(false, clock);
                 let plan = plan(
@@ -336,7 +336,7 @@ fn c_pandas_arrow_backed_and_range_index() -> PyResult<()> {
         if crate::providers::skip_missing_pyarrow(py)? {
             return Ok(());
         }
-        let api = providers::load_pandas_output(py)?;
+        let api = crate::errors::output_capability(py, providers::load_pandas_output(py))?;
         let batch = all(true, false);
         let plan = plan(py, &batch, Provider::Pandas, options())?;
         for count in [0, 3] {
@@ -460,7 +460,7 @@ fn stream_single_use_partial_read_and_committed_cross_thread_drop() -> PyResult<
         if providers::skip_missing_pyarrow(py)? {
             return Ok(());
         }
-        let api = providers::load_pyarrow_output(py)?;
+        let api = crate::errors::output_capability(py, providers::load_pyarrow_output(py))?;
         let reader = api
             .from_stream
             .bind(py)
@@ -649,7 +649,7 @@ fn mixed_wire_ranges_and_empty_set() -> PyResult<()> {
         row.extend_from_slice(&[4, 0xb2, 7, 1, 2, 3, b'a', b',', b'b']);
         let second = fixture(&cols, &[row], RowEncoding::Binary);
         let plan = plan(py, &first, Provider::Arrow, options())?;
-        let api = providers::load_pyarrow_output(py)?;
+        let api = crate::errors::output_capability(py, providers::load_pyarrow_output(py))?;
         let t = build_and_export(
             py,
             &plan,
@@ -763,7 +763,7 @@ fn raw_modes_flags_transcoding_and_nested_geometry_errors() -> PyResult<()> {
         if providers::skip_missing_pyarrow(py)? {
             return Ok(());
         }
-        let api = providers::load_pyarrow_output(py)?;
+        let api = crate::errors::output_capability(py, providers::load_pyarrow_output(py))?;
         for decode_set in [false, true] {
             let p = plan(
                 py,
@@ -849,11 +849,11 @@ fn r1_strict_oom() -> PyResult<()> {
             None
         } else {
             Some((
-                providers::load_pyarrow_output(py)?,
-                providers::load_pandas_output(py)?,
+                crate::errors::output_capability(py, providers::load_pyarrow_output(py))?,
+                crate::errors::output_capability(py, providers::load_pandas_output(py))?,
             ))
         };
-        let polars = providers::load_polars_output(py)?;
+        let polars = crate::errors::output_capability(py, providers::load_polars_output(py))?;
         let pool = Pool::new(LIMIT);
         let s = Scope::new(pool.clone(), LIMIT).unwrap();
         let base = s.used();
@@ -979,7 +979,7 @@ fn polars_traceback_keeps_views() -> PyResult<()> {
         let batch = one(spec(248), ["x"; 64].join(",").as_bytes(), 900);
         let plan = plan(py, &batch, Provider::Polars, options())?;
         let live = LiveCharges::new();
-        let api = providers::load_polars_output(py)?;
+        let api = crate::errors::output_capability(py, providers::load_polars_output(py))?;
         let pool = Pool::new(LIMIT);
         let s = Scope::new(pool.clone(), LIMIT).unwrap();
         let base = s.used();
@@ -1055,7 +1055,7 @@ fn polars_committed_frames_release_views() -> PyResult<()> {
         let batch = one(spec(248), b"a,b", 3);
         let plan = plan(py, &batch, Provider::Polars, options())?;
         let live = LiveCharges::new();
-        let api = providers::load_polars_output(py)?;
+        let api = crate::errors::output_capability(py, providers::load_polars_output(py))?;
         let s = scope();
         let base = s.used();
         let weakref = py.import("weakref")?;
@@ -1131,7 +1131,7 @@ fn polars_weakref_oom() -> PyResult<()> {
         let s = Scope::new(pool.clone(), LIMIT).unwrap();
         let base = s.used();
         let live = LiveCharges::new();
-        let api = providers::load_polars_output(py)?;
+        let api = crate::errors::output_capability(py, providers::load_polars_output(py))?;
         let probe = providers::AllocationProbe::new(py)?;
         // First fail cold type initialization. Each successful retry warms
         // the class, leaving the callback and weakref allocations to probe.

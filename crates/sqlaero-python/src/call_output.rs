@@ -1,6 +1,6 @@
 //! Local, independently owned managed-CALL outputs and atomic Python caching.
 
-use crate::{errors, output, providers, reader, types::OutputTypes};
+use crate::{errors, output, reader, types::OutputTypes};
 use pyo3::class::{PyTraverseError, PyVisit};
 use pyo3::prelude::*;
 use sqlaero_core::error::ClientErrorCode;
@@ -26,49 +26,6 @@ pub(crate) struct Snapshot {
     native: Option<Box<Native>>,
     types: Py<OutputTypes>,
     cache: OnceLock<Py<PyAny>>,
-}
-
-// Translate only the provider's two known missing-capability markers. Import
-// hooks and dtype constructors may raise unrelated NotImplementedError values.
-pub(crate) fn numpy_vector_api(
-    py: Python<'_>,
-    context: &str,
-) -> PyResult<providers::NumpyVectorApi> {
-    use pyo3::exceptions::PyNotImplementedError;
-    use pyo3::types::{PyString, PyTuple};
-    let error = match providers::load_numpy_vector(py) {
-        Err(error)
-            if error
-                .value(py)
-                .is_exact_instance_of::<PyNotImplementedError>() =>
-        {
-            error
-        }
-        result => return result,
-    };
-    let args = error
-        .value(py)
-        .getattr(PyString::from_bytes(py, b"args")?)?;
-    if let Ok(args) = args.cast_exact::<PyTuple>()
-        && args.len() == 2
-        && let Ok(package) = args.get_item(0)?.cast_into_exact::<PyString>()
-        && let Ok(api) = args.get_item(1)?.cast_into_exact::<PyString>()
-        && package == "numpy"
-    {
-        let requirement = if api == "frombuffer" || api == "dtype" {
-            "with callable frombuffer and dtype APIs"
-        } else if api == ">=1.26.0" {
-            ">= 1.26.0"
-        } else {
-            return Err(error);
-        };
-        return Err(errors::client_format(
-            py,
-            ClientErrorCode::OutputUnsupported,
-            format_args!("{context} requires NumPy {requirement}"),
-        ));
-    }
-    Err(error)
 }
 
 impl Snapshot {
@@ -149,7 +106,7 @@ impl Snapshot {
                         .iter()
                         .any(|plan| matches!(plan.kind, Kind::Vector))
                 {
-                    let api = numpy_vector_api(py, "CALL VECTOR output")?;
+                    let api = errors::numpy_vector_api(py, "CALL VECTOR output")?;
                     local = Py::new(py, saved.with_numpy_vector(py, api))?;
                     &local
                 } else {
@@ -164,7 +121,7 @@ impl Snapshot {
                         );
                     })?
             } else {
-                errors::dictionary(py)?
+                crate::py_util::dict_new(py)?
             };
             // SAFETY: this attached constructor owns a reference to the exact dict.
             // The dict is private and never mutated after its proxy is published.
@@ -201,6 +158,7 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers;
     use pyo3::exceptions::{PyKeyboardInterrupt, PyMemoryError, PyRuntimeError, PyTypeError};
     use pyo3::types::{PyDict, PyTuple};
     use sqlaero_core::memory::{Pool, Scope};
@@ -375,7 +333,7 @@ def dtype(name):
             for failure in [
                 broken.getattr("failure")?,
                 py.get_type::<pyo3::exceptions::PyNotImplementedError>()
-                    .call1(("numpy", ">=1.25.0"))?,
+                    .call1(("numpy", ">=1.26.0"))?,
             ] {
                 broken.setattr("failure", &failure)?;
                 modules.set_item("numpy", &broken)?;
@@ -644,20 +602,17 @@ def dtype(name):
         }
     }
 
-    // Arm the allocator after normalizing the missing-API marker. This targets
-    // its consumer independent of the provider's import and lookup allocations.
+    // Return a non-callable dtype and fail the next allocation in error conversion.
     #[pyfunction]
     fn missing_dtype(py: Python<'_>, _name: &Bound<'_, PyAny>) -> PyResult<()> {
-        let marker = pyo3::exceptions::PyNotImplementedError::new_err(("numpy", "dtype"));
-        let _ = marker.value(py);
         py.import("_testcapi")?
             .getattr("set_nomemory")?
             .call1((0, 1))?;
-        Err(marker)
+        Ok(())
     }
 
     #[test]
-    fn oom_vector_marker_lookup_keeps_snapshot_retryable() -> PyResult<()> {
+    fn oom_vector_capability_conversion_keeps_snapshot_retryable() -> PyResult<()> {
         Python::initialize();
         Python::attach(|py| {
             let numpy = py.import("numpy")?;
@@ -691,7 +646,7 @@ def dtype(name):
                 error.value(py).getattr("code")?.extract::<u32>()?,
                 ClientErrorCode::OutputUnsupported as u32
             );
-            incomplete.setattr("dtype", wrap_pyfunction!(missing_dtype, py)?)?;
+            incomplete.setattr("__getattr__", wrap_pyfunction!(missing_dtype, py)?)?;
             let globals = PyDict::new(py);
             globals.set_item("operation", &operation)?;
             globals.set_item("incomplete", &incomplete)?;

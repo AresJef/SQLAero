@@ -714,7 +714,10 @@ mod tests {
                     .cast_into()?
                     .unbind(),
             );
-            let types = base.with_numpy_vector(py, crate::providers::load_numpy_vector(py)?);
+            let types = base.with_numpy_vector(
+                py,
+                crate::errors::output_capability(py, crate::providers::load_numpy_vector(py))?,
+            );
             let plan = Plan::new(
                 242,
                 0,

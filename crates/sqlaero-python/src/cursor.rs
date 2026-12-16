@@ -232,26 +232,29 @@ impl CursorFormat {
         let (vector, columnar) = match self {
             Self::Tuple | Self::Dict if !options.decode_vector => return Ok(None),
             Self::Tuple | Self::Dict => (
-                Some(capability(py, providers::load_numpy_vector(py))?),
+                Some(errors::output_capability(
+                    py,
+                    providers::load_numpy_vector(py),
+                )?),
                 None,
             ),
             Self::Arrow => (
                 None,
-                Some(ColumnarApi::Arrow(capability(
+                Some(ColumnarApi::Arrow(errors::output_capability(
                     py,
                     providers::load_pyarrow_output(py),
                 )?)),
             ),
             Self::Pandas => (
                 None,
-                Some(ColumnarApi::Pandas(capability(
+                Some(ColumnarApi::Pandas(errors::output_capability(
                     py,
                     providers::load_pandas_output(py),
                 )?)),
             ),
             Self::Polars => (
                 None,
-                Some(ColumnarApi::Polars(capability(
+                Some(ColumnarApi::Polars(errors::output_capability(
                     py,
                     providers::load_polars_output(py),
                 )?)),
@@ -296,44 +299,7 @@ impl CursorFormat {
         }))
     }
 }
-fn capability<T>(py: Python<'_>, result: PyResult<T>) -> PyResult<T> {
-    let Err(error) = result else { return result };
-    if error
-        .value(py)
-        .is_exact_instance_of::<pyo3::exceptions::PyNotImplementedError>()
-    {
-        let args = errors::attribute(error.value(py), c"args")?;
-        if let Ok(args) = args.cast_exact::<pyo3::types::PyTuple>()
-            && args.len() == 2
-            && let Ok(package) = args.get_item(0)?.cast_into_exact::<PyString>()
-            && let Ok(requirement) = args.get_item(1)?.cast_into_exact::<PyString>()
-            && let Ok(package) = package.to_str()
-            && let Ok(requirement) = requirement.to_str()
-        {
-            let message = match (package, requirement) {
-                ("numpy", "dtype" | "frombuffer")
-                | ("pyarrow", "RecordBatchReader" | "RecordBatchReader.from_stream")
-                | ("pandas", "ArrowDtype")
-                | ("polars", "DataFrame") => {
-                    format_args!("Output requires callable {package}.{requirement}")
-                }
-                ("pyarrow", ">=15.0.0" | ">=16.0.0")
-                | ("pandas", ">=2.2.2")
-                | ("polars", ">=1.10.0")
-                | ("numpy", ">=1.26.0") => {
-                    format_args!("Output requires {package} >= {}", &requirement[2..])
-                }
-                _ => return Err(error),
-            };
-            return Err(errors::client_format(
-                py,
-                ClientErrorCode::OutputUnsupported,
-                message,
-            ));
-        }
-    }
-    Err(error)
-}
+
 /// Independent buffered tuple rows; default Connection.cursor() result.
 ///
 /// Complete owned results remain locally fetchable after Connection close;

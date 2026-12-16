@@ -113,7 +113,8 @@ mod tests {
                     from_stream: from_stream.clone().unbind(),
                 })),
             );
-            let vector = crate::providers::load_numpy_vector(py)?;
+            let vector =
+                crate::errors::output_capability(py, crate::providers::load_numpy_vector(py))?;
             let local = Bound::new(py, original.with_numpy_vector(py, vector.clone_ref(py)))?;
             assert!(original.numpy_vector().is_none());
             let refs = py.import("gc")?.call_method1("get_referents", (&local,))?;

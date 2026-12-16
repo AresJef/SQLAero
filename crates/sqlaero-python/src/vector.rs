@@ -4,7 +4,7 @@
 use crate::control::Control;
 use crate::input::source::{PreparedSource, Shape};
 use crate::input::{ScalarTypes, integer};
-use crate::{call_output, errors, providers, py_util};
+use crate::{errors, providers, py_util};
 use pyo3::class::{PyTraverseError, PyVisit};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -301,7 +301,7 @@ impl Vector {
 
     /// Return a read-only one-dimensional NumPy float32 array backed by owned bytes.
     fn to_numpy(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let api = call_output::numpy_vector_api(py, "Vector.to_numpy()")?;
+        let api = errors::numpy_vector_api(py, "Vector.to_numpy()")?;
         let raw = py_util::bytes(py, self.raw_bytes())?;
         api.frombuffer
             .bind(py)

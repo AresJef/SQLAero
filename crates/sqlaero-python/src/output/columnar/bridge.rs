@@ -393,7 +393,7 @@ fn r1_cold_export_oom() -> PyResult<()> {
         return Ok(());
     }
     Python::attach(|py| {
-        let api = crate::providers::load_pyarrow_output(py)?;
+        let api = crate::errors::output_capability(py, crate::providers::load_pyarrow_output(py))?;
         let mut receiver = Receiver::isolated(
             CapabilityFlags::CLIENT_PROTOCOL_41 | CapabilityFlags::CLIENT_DEPRECATE_EOF,
             1 << 20,
