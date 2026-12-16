@@ -1,6 +1,6 @@
 # SQLAero 项目核心开发指令
 
-SQLAero 是 Python 同步 MySQL 客户端（Rust 原生核心 + PyO3 / C shim 边界），支持常规 GIL（CPython 3.12–3.15）与自由线程（3.14t/3.15t），目标服务器 MySQL 8.4 / 9.7。用户最新明确指令优先。
+SQLAero 是 Python 同步 MySQL 客户端（Rust 原生核心 + PyO3 / C shim 边界），支持常规 GIL（CPython 3.13–3.15）与自由线程（3.14t/3.15t），目标服务器 MySQL 8.4 / 9.7。用户最新明确指令优先。
 
 ## 本机开发入口
 
@@ -15,7 +15,7 @@ SQLAero 是 Python 同步 MySQL 客户端（Rust 原生核心 + PyO3 / C shim �
 | `python/sqlaero/` | 公开 Python API 与 `.pyi` 类型存根 |
 | `crates/sqlaero-core/` | 纯 Rust 协议、认证、TLS/压缩、词法、会话与执行。共享 `memory.rs`（`Pool`/`Scope`/`Buffer` 限额）、`error.rs`（主因与错误码）、`charset/`、`bind/`、`result::{decode,geometry,vector}`、`json.rs`、`transport::deadline` |
 | `crates/sqlaero-transcode/` | 格式无关的纯 Rust 原语，包括 `buffer` 检容写入、`scan` 便携 SWAR、`stack`、数值、十进制、日期与 UTF-8 处理 |
-| `crates/sqlaero-python/` | PyO3 绑定。Rust 小版本 `Py_3_1x` 分支只在 `py_util.rs`（可失败 CPython 构造、`once_try_init`）与模块初始化边界 `lib.rs`，C 兼容逻辑留在 `input/cpython_shim.c` |
+| `crates/sqlaero-python/` | PyO3 绑定。全体 `crates/sqlaero-python/src/**/*.rs` 均无小版本 `Py_3_1x` 分支，C 兼容逻辑留在 `input/cpython_shim.c` |
 | 绑定共享模块 | `providers.rs`（探测可选包时不隐式导入，保存执行期快照）、`control.rs`（信号、期限与回调重检）、`errors.rs`（`memory_error` 不另构诊断消息，`ErrorInfo` 提供错误快照）、`config.rs`（`Argument<'py>` 严格解析） |
 | 输入与写端 | `input/` 适配输入，`target/{mysql,json}/` 禁用 `unsafe` 和 `ffi`，MySQL 经 `ParameterSink` 统一四个写端 |
 | 输出与读取 | `output/`（含 `columnar/`、`geometry.rs`）与 `reader.rs` 不依赖 `input/`。新纯逻辑、中性与输出模块默认 `#![deny(unsafe_code)]` |
@@ -31,14 +31,14 @@ SQLAero 是 Python 同步 MySQL 客户端（Rust 原生核心 + PyO3 / C shim �
 | 改动面 | 必读契约 / 必同步项 | 必跑命令 |
 |---|---|---|
 | Rust 核心（`core`/`transcode`） | 核对 `memory.rs` 限额与核心约束 #2/#6 | `cargo fmt --all --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test -p sqlaero-core -p sqlaero-transcode --locked` |
-| Python 绑定 / 公开 API / C shim | 同步公开 API、`.pyi`、`__all__`、英文 docstring 与 Python↔Rust 命名对应（如 `sqlfunc`/`sqlintv`/`sqltype` ↔ `sql_func`/`sql_intv`/`sql_type`）。优先复用 `py_util.rs`、`config.rs`、`providers.rs`，新纯逻辑、中性与输出模块默认 `#![deny(unsafe_code)]`。核对 `build.rs`（CPython 3.12–3.15、仅 3.14t/3.15t 自由线程、Windows `Py_GIL_DISABLED`）及多 ABI `#[cfg]`；读 [边界扩展契约](docs/python-boundary-extension-contracts.md) | 重编安装（见上）、`pyright`、`python -m pytest -q`（含 `tests/typechecking/`、`test_public_typing.py`）。删兼容或跨 ABI 改动按影响面验证下限 3.12 与自由线程 3.14t/3.15t，普通 3.13 smoke 不代签。远端跨平台、多运行时验证经授权走 `ci.yml` 的 `workflow_dispatch` |
+| Python 绑定 / 公开 API / C shim | 同步公开 API、`.pyi`、`__all__`、英文 docstring 与 Python↔Rust 命名对应（如 `sqlfunc`/`sqlintv`/`sqltype` ↔ `sql_func`/`sql_intv`/`sql_type`）。优先复用 `py_util.rs`、`config.rs`、`providers.rs`，新纯逻辑、中性与输出模块默认 `#![deny(unsafe_code)]`。核对 `build.rs`（CPython 3.13–3.15、仅 3.14t/3.15t 自由线程、Windows `Py_GIL_DISABLED`）及多 ABI `#[cfg]`；读 [边界扩展契约](docs/python-boundary-extension-contracts.md) | 重编安装（见上）、`pyright`、`python -m pytest -q`（含 `tests/typechecking/`、`test_public_typing.py`）。删兼容或跨 ABI 改动按影响面验证下限 3.13、上限 3.15 与自由线程 3.14t/3.15t，单一普通 3.13 GIL smoke 不能替代多 ABI 与自由线程验证。远端跨平台、多运行时验证经授权走 `ci.yml` 的 `workflow_dispatch` |
 | Escape / Decode 扩展（含 DataFrame、Arrow、几何/向量） | Escape 写回守 E01–E12、[共享转码规范](docs/共享转码与Escape核心开发规范.md)与[全类型对照表](docs/共享转码MySQL与JSON全类型输出对照表-20261113.md)。解码与列式输出守 Decode D01–D12、[查询交付契约](docs/python-boundary-extension-contracts.md#result-delivery)、[README 列式/解码说明](README.md#columnar-results-and-field-decoding)与 [`_sqlaero.pyi`](python/sqlaero/_sqlaero.pyi)。两者均落实 GIL/NoGIL 所有权，兼顾平台轮缺口（PyArrow 无 Win-ARM64 轮、Polars 无 NoGIL 轮） | 正/边界/负例测试 + 隔离双库 MySQL 实测 + `python -m pytest -q tests/test_architecture_purity.py` |
 | `sqlfunc` / `sqlintv` / `CustomEscape` | 守[七项硬条件](docs/后续功能扩展讨论稿-20261111.md#sqlfunction-escape-contract)与 [CustomEscape 契约](docs/后续功能扩展讨论稿-20261111.md#custom-escape-contract) | 对应表达式、区间、回调与 prepared 回归 |
 | 错误码 / 字符集 / 打包 | 核对[字符集实现路线](docs/charset-implementation-routes.md)，同步 `data/error-catalog.json`、`tools/charset_tables.py`、`pyproject.toml`（`tool.maturin.include`）、`THIRD_PARTY_NOTICES.md`、`licenses/` | `python tools/error_catalog.py --check`、`python -m pytest -q tests/test_error_catalog.py tests/test_release_artifacts.py` |
 | 性能优化 / 退步分析 | 不跳过必要工作、不特判基准或跨调用缓存答案；测量须遵循公平配对、统计稳定与独立复测口径 | `python tools/benchmark.py list` |
 | 文档与规范改动 | 保持单一权威来源、零死链，保留 `README.md` 中唯一的 [JSON input guide](docs/shared-transcode-json.md) 链接与唯一可执行表达式示例 | `python -m pytest -q tests/test_architecture_purity.py tests/test_release_artifacts.py` |
 
-- **编译、类型与自由线程门禁**：公开 Rust 项文档与 `unsafe` 块的 `// SAFETY:` 须用英文，Python 代码兼容 3.12 strict；严禁加 `#[allow]` / `# type: ignore` 绕过门禁。Rust 合法例外仅用 `#[expect(..., reason = "...")]`（跨平台或多 ABI 用 `#[cfg_attr(..., expect(...))]`）。人工复核须留意本地 `macro_rules!` 体内 panic 与模块内层 `#![allow(..., reason = "...")]` 的 Clippy 覆盖边界。3.14t/3.15t 自由线程须核启动、导入、实算三次 `sys._is_gil_enabled()` 均为 `False`。
+- **编译、类型与自由线程门禁**：公开 Rust 项文档与 `unsafe` 块的 `// SAFETY:` 须用英文，Python 代码兼容 3.13 strict；严禁加 `#[allow]` / `# type: ignore` 绕过门禁。Rust 合法例外仅用 `#[expect(..., reason = "...")]`（跨平台或多 ABI 用 `#[cfg_attr(..., expect(...))]`）。人工复核须留意本地 `macro_rules!` 体内 panic 与模块内层 `#![allow(..., reason = "...")]` 的 Clippy 覆盖边界。3.14t/3.15t 自由线程须核启动、导入、实算三次 `sys._is_gil_enabled()` 均为 `False`。
 - **隔离数据库与信号**：真实 MySQL 必经 `tools/mysql_fixture.py prepare/stop` 启停双库（8.4 + 9.7，设 `SQLAERO_TEST_MYSQL_ROOT`、`SQLAERO_NATIVE_MYSQL=1`、`SQLAERO_TEST_CALLPROC_PREFIX`，全量 TLS 测试加 `environment` 导出）；信号测试用 `python tests/_native_signal.py --pytest -q tests`。行为断言须用独立预期，验具体错误码、回调/发送次数与真实结果。
 
 ## 跨模块核心约束
@@ -58,7 +58,7 @@ SQLAero 是 Python 同步 MySQL 客户端（Rust 原生核心 + PyO3 / C shim �
     - **共享优先、删除冗余。** 改动前先查共享底座地图与已有实现。语义、所有权、错误顺序与依赖方向相同时，优先提取紧凑共享原语或类型化 Rust 枚举。禁跨模块复制微调、传字符串化异常哨兵或堆叠无实质转发层。
     - **外严内简。** 守住外部输入、第三方回调前后重检、NoGIL 所有权、OOM/`try_reserve`、信号、期限与实测热路护栏。边界已验证并冻结为 `Geometry`、`Vector`、`ColumnarPlan`、`Context` 等强类型 Rust 不变量的事实，只在同一有效期内免重复判断。仍检查写端目标能力、动态限额、回调与期限，禁层间冗余兜底或新旧双轨并存。
     - **克制手写特化。** 优先用标准库、已有 crate 与 `py_util.rs` 可失败构造，生产路径禁绕过 `py_util` 调用会因 OOM panic 的 PyO3 构造器。手写特化、C shim 或新增 `unsafe` 必须集中于边界模块，并说明安全 API 缺失的具体语义或提供相对通用路径的配对实测收益。
-    - **清除包袱、不打补丁。** 兼容分支以 `pyproject.toml`（CPython 3.12–3.15、3.14t/3.15t）与 MySQL 8.4/9.7 为界，写明退出条件。遇架构、上游或 `third-party/` 阻碍先停报请示，严禁外挂进程哨兵或绕路补丁。特性交付或重构须同批删净被替代路径、过时状态声明与死链接，文档禁写一次性工单编号。
+    - **清除包袱、不打补丁。** 兼容分支以 `pyproject.toml`（CPython 3.13–3.15、3.14t/3.15t）与 MySQL 8.4/9.7 为界，写明退出条件。遇架构、上游或 `third-party/` 阻碍先停报请示，严禁外挂进程哨兵或绕路补丁。特性交付或重构须同批删净被替代路径、过时状态声明与死链接，文档禁写一次性工单编号。
 
 ## 后续功能范围与讨论边界
 

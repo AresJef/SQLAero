@@ -36,7 +36,9 @@ def test_frozen_sampler_and_original_case_inputs_are_preserved(runner: Any) -> N
         # Six approved adjacent string controls were added during the shared
         # transcode project. The original 490 inputs remain checked below.
         "cases": "6d9aea50016597f1bbe9a759eeb2155536aa114c4298e46359ce425f721ddc28",
-        "typed_cases": "3d294e7de8028743ad1d0e0f1faead4eef4dad2707732ea6ae4569a6783eeaeb",
+        # Removing the CPython 3.12 lambda: True fallback changed the source
+        # hash of typed_cases without changing any generated inputs.
+        "typed_cases": "83aac4b9aa7d87307ae9bf0a9bc6be4ca919fc3928b392621a3093efe837a600",
         "network_target": "b67d30c957b8dc3bfd6ae3f9235a17cbfa8ddaf605bc0784e5bbb2898afe6198",
         "clock_calibration": "4b5380cf4fe535e03e7df62ce0de893baf8615b7ad5e37265be588e5ce922565",
         "measure": "b877a7159d2fcd2f4dd25c397bf610e3500d53798447e6b5439b35ccba1fe025",

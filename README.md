@@ -5,14 +5,15 @@ connection, parameter binding, result buffering and decoding core. Python values
 are adapted at the boundary; SQL literals are written into the current native
 request rather than generated as per-value Python SQL strings.
 
-SQLAero 0.2.0b4 Beta supports MySQL 8.4 and 9.7 on regular CPython 3.12–3.15
-and free-threaded CPython 3.14t and 3.15t. Both builds share the same API and
-Rust core. The 48-way release matrix covers macOS arm64 / x86_64, Windows
+This unreleased SQLAero 0.2.0b5 checkout targets MySQL 8.4 and 9.7
+on regular CPython 3.13–3.15 and free-threaded CPython 3.14t and 3.15t.
+Both builds share the same API and
+Rust core. The 40-way release matrix covers macOS arm64 / x86_64, Windows
 x86_64 / arm64 and Linux glibc / musl on x86_64 / aarch64. Each job tests an
 original wheel and an independent rebuild of the canonical source distribution.
-The workflow publishes 49 files (48 original wheels and one sdist). Another
-48 jobs download the exact version from PyPI, verify its identity and repeat
-the applicable integration tests.
+The workflow publishes 41 files (40 original wheels and one sdist). Another
+40 post-publish verification jobs download the exact version from PyPI,
+verify its identity and repeat the applicable integration tests.
 
 The synchronous API includes streaming and dictionary Cursors, ordered
 multiple results, native prepared execution, protocol compression, explicit
@@ -58,9 +59,11 @@ Cython 0.1 alpha. See the [release notes](docs/releases/v0.2.0b4.md) for scope,
 validation boundaries and migration cautions.
 
 The published Beta includes `JSON`, `json_dumps`, `CustomEscape`, `sqlfunc` and
-`sqlintv`. The six columnar cursors, `Geometry`, `Vector` and the `arrow`,
-`pandas`, `polars` and `vector` extras require a build from the current checkout.
-The published wheel and this checkout can share the same version number.
+`sqlintv`.
+
+The current checkout (0.2.0b5) requires CPython 3.13 or later and is not yet
+on PyPI. [Build from source](#build-from-source) to use the six columnar
+cursors, `Geometry`, `Vector` and the `arrow`, `pandas`, `polars` and `vector` extras.
 
 ## Build from source
 
@@ -200,7 +203,7 @@ Polars LazyFrame/Expr/nested Object, bytearray and memoryview remain outside thi
 input contract. Ordinary SQL arrays are limited to their approved 0D/1D/2D
 roles; structured 2D+ arrays are rejected by MySQL, while JSON retains their axes.
 Provider wheel availability is
-separate from the kernel's 48 GIL/NoGIL platform/runtime combinations: fixed
+separate from the kernel's 40 GIL/NoGIL platform/runtime combinations: fixed
 PyArrow 26.0.0 has no official Windows ARM64 wheel, and the fixed Polars 2.1.0
 runtime has no free-threaded wheel. Polars sources with NUL-containing names
 which its native exporter cannot safely export are rejected before export;
@@ -241,9 +244,10 @@ Before sending SQL (including BEGIN), SQLAero loads the required packages on
 demand and checks their versions and the Decode policy. Missing packages,
 unsupported versions and `decode_json=True` fail before any command is sent.
 
-Arrow requires pyarrow 15.0.0 or later. Pandas requires pandas 2.2.2 or later
-and pyarrow 16.0.0 or later at runtime. Its columns always use Arrow-backed
-dtypes, with no NumPy or object fallback. Polars requires polars 1.10.0 or later.
+The `arrow` extra requires `pyarrow>=18.0.0`. The `pandas` extra requires
+`pandas>=2.2.3` and `pyarrow>=18.0.0`. Pandas columns always use Arrow-backed
+dtypes, with no NumPy or object fallback. The `polars` extra requires
+`polars>=1.10.0`, and the `vector` extra requires `numpy>=2.1.0`.
 
 Columnar Cursors default to `arraysize = 10_000` (row Cursors default to `1`).
 Iteration yields batches. `fetchone()` returns a one-row Table or DataFrame,

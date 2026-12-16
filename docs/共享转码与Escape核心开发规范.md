@@ -70,7 +70,7 @@ flowchart TD
 **当前物理模块落位与硬边界（三板块单向依赖）**
 
 - **顶层共享基础设施**位于 `crates/sqlaero-python/src/`，包括执行与回调控制 `control.rs`、Python 通用操作 `py_util.rs`、共享类型 `types.rs` 和集中构造内部状态错误（`internal_state`）的 `errors.rs`。`providers.rs` 负责可选包探测与执行期输出 API 快照，`vector.rs` 持有显式 Vector 标量。结果与输出层的 `output.rs`、`output/columnar/`（列构造与桥接）、`output/geometry.rs`、`reader.rs`／`reader/`、`call_output.rs`、`metadata.rs` 和 `errors/diagnostics.rs` 零依赖 `input/`。
-- **左翼只读工具箱**位于 `crates/sqlaero-python/src/input/`，通过 `cpython_shim.c` 和 `integer.rs`、`unicode.rs`、`temporal.rs`、`decimal.rs`、`dict.rs`、`sequence.rs` 读取 Python 值。通用来源、标量和记录读取由 `scalar_source.rs`、`primitive.rs`、`record.rs` 等承接。`numpy/`、`pandas/`、`arrow/`、`polars.rs` 的适配器通过 `cell.rs` 的 `ProviderSink` 与 `NativeError` 交付数据与错误，包括适用的 `ChunkRef` 和 `TextReference`。换包时的当前行保留已迁到 MySQL 写端的 `rollover.rs`。输入层零 `sqlaero_core`、零 `target::`、零 `crate::output`、零 `RefCell`、零目标包装器，零单小版本 `#[cfg(Py_3_1x)]`／`PY_VERSION_HEX`，`PyDict_Next` 只允许出现在 C shim 中。
+- **左翼只读工具箱**位于 `crates/sqlaero-python/src/input/`，通过 `cpython_shim.c` 和 `integer.rs`、`unicode.rs`、`temporal.rs`、`decimal.rs`、`dict.rs`、`sequence.rs` 读取 Python 值。通用来源、标量和记录读取由 `scalar_source.rs`、`primitive.rs`、`record.rs` 等承接。`numpy/`、`pandas/`、`arrow/`、`polars.rs` 的适配器通过 `cell.rs` 的 `ProviderSink` 与 `NativeError` 交付数据与错误，包括适用的 `ChunkRef` 和 `TextReference`。换包时的当前行保留已迁到 MySQL 写端的 `rollover.rs`。输入层零 `sqlaero_core`、零 `target::`、零 `crate::output`、零 `RefCell`、零目标包装器，Rust 源码无小版本 `#[cfg(Py_3_1x)]` 分支，`PY_VERSION_HEX` 仅用于 C shim 中的 3.14t 兼容分支，`PyDict_Next` 只允许出现在 C shim 中。
 - **中枢格式无关转码核心**位于 `crates/sqlaero-transcode/`，提供 `ScalarRef`、`ChunkRef`、`Validity`、`DecimalDigits`、`Consumer`、`StackBuf`、`scan.rs` 的通用便携 `u64` SWAR 扫描原语，以及共享数字和日期原语。中枢零 Python／PyO3 依赖、零 MySQL／JSON 规则或目标专用投影。`scan_mysql_text` 和 `scan_json_text` 已分别迁回 `sqlaero-core` 的 `charset/codec.rs` 与 `json.rs`。
 - **右翼 MySQL 写端**以 `crates/sqlaero-python/src/target/mysql.rs` 为入口，按 `mysql/` 下的 `binding.rs`、`rollover.rs`、`command.rs`、`text.rs`、`json.rs`、`column.rs`、`sql_func/`、`sql_intv.rs`、`sql_type.rs`、`custom_escape.rs`、`scalar.rs`、`sink.rs`、`cell.rs`、`probe.rs` 等模块处理 MySQL text／prepared 准入、编码与换包。连接字符集与 `NO_BACKSLASH_ESCAPES` 属于 MySQL 写端。
 - **右翼 JSON 写端**以 `crates/sqlaero-python/src/target/json.rs` 为入口，与 `json/` 下的 `keys.rs`、`output.rs`、`source.rs` 和 `wrapper.rs` 共同负责 JSON 准入、键处理及 UTF-8 写出，零 MySQL 依赖。两个写端各自持有目标策略及缓存，均零 `unsafe`、零 `pyo3::ffi`、零 `Py_GIL_DISABLED`、零 `with_critical_section`。`JSON(...)` 显式取得原生 UTF-8 文本，再交给 MySQL 参数编码。
@@ -364,7 +364,7 @@ wrapper 不把任意 SQL 位置变成 MySQL 原生 JSON 表达式：JSON 列／�
 
 **双锚点与三级漏斗验收口径**
 
-日常性能配对以 CPython 3.15（GIL）和 3.15t（NoGIL）为双锚点，优先维护跨版本共用实现，避免为单个小版本堆叠条件编译补丁。兼容与功能回归继续覆盖 CPython 3.12–3.15 GIL 和 3.14t／3.15t NoGIL 的完整支持矩阵。
+日常性能配对以 CPython 3.15（GIL）和 3.15t（NoGIL）为双锚点，优先维护跨版本共用实现，避免为单个小版本堆叠条件编译补丁。兼容与功能回归继续覆盖 CPython 3.13–3.15 GIL 和 3.14t／3.15t NoGIL 的完整支持矩阵。
 
 性能验证依次进行单板块局部定向配对、集成协同验证、全家族双锚点终考。每场景初测后最多额外补测 2 次，仍未决的场景保留 `U`。双锚点的目标保护线是保护场景中经两轮确认的 `>1%` 退步为零。维护者可书面签收经证据确认属于非缺陷的跨层结构常数或代码布局权衡。每项例外须绑定具体提交、场景、ABI、比较基线和两轮证据，原始测量、统计判定和保护线结论照实保留。仅在有简洁且无需增加维护负担的候选方案时，对剩余差距做定点诊断和单因素隔离筛优。
 
