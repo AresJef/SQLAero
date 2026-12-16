@@ -10,20 +10,18 @@ use crate::{
     control::{self, Checkpoint},
     errors, output,
     providers::ColumnarProvider,
-    py_util,
 };
 use arrow_array::{RecordBatch, make_array};
 use arrow_buffer::{ArrowNativeType, Buffer as ArrowBuffer, i256};
 use arrow_data::ArrayData;
 use arrow_schema::DataType as D;
-use pyo3::{exceptions::PyUnicodeDecodeError, prelude::*, types::PyString};
+use pyo3::prelude::*;
 use sqlaero_core::{
     charset::{codec::CodecError, output::OutputCodec},
     memory::{Buffer, Reservation, Scope},
     protocol::binary,
     result::{
         decode::{self, ContentError, Integer, Kind},
-        geometry::{self, GeometryError},
         text::RowBatch,
         value::{FieldValue as V, RowEncoding},
         vector,
@@ -140,15 +138,15 @@ impl Context<'_> {
             let (ch, end) = match codec.point(raw, pos) {
                 Ok(pair) => pair,
                 Err(CodecError::Decode { start, end }) => {
-                    let py = self.py;
-                    let error = py.get_type::<PyUnicodeDecodeError>().call1((
-                        PyString::from_bytes(py, codec.name().as_bytes())?,
-                        py_util::bytes_bounded(py, raw, self.control)?,
-                        py_util::int_usize(py, start)?,
-                        py_util::int_usize(py, end)?,
-                        PyString::from_bytes(py, b"invalid or incomplete byte sequence")?,
-                    ))?;
-                    return Err(PyErr::from_value(error));
+                    return Err(output::unicode_decode_error(
+                        self.py,
+                        raw,
+                        codec,
+                        start,
+                        end,
+                        b"invalid or incomplete byte sequence",
+                        self.control,
+                    ));
                 }
                 Err(CodecError::Wire(e)) => return Err(errors::wire(self.py, e)),
                 Err(_) => {
@@ -673,20 +671,11 @@ impl Column<'_> {
                                 })?;
                         } else {
                             if geometry {
-                                let parsed = geometry::validate_mysql_geometry(
+                                let parsed = output::geometry::validate_mysql_field(
+                                    py,
                                     raw,
-                                    geometry::MAX_GEOMETRY_DEPTH,
-                                )
-                                .map_err(|e| match e {
-                                    GeometryError::NestingDepth => errors::client(
-                                        py,
-                                        Code::ContainerNesting,
-                                        "MySQL geometry exceeds the nesting limit",
-                                    ),
-                                    GeometryError::Malformed => {
-                                        invalid(py, "malformed MySQL geometry")
-                                    }
-                                })?;
+                                    self.cx.control,
+                                )?;
                                 srid = parsed.srid;
                                 raw = &raw[parsed.wkb_offset..];
                             } else if let Kind::Bit { width, .. } = kind {

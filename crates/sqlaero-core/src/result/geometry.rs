@@ -207,14 +207,23 @@ impl<'a> WkbScanner<'a> {
     ///
     /// # Errors
     /// Rejects an invalid root or nesting beyond the configured limit.
-    pub fn new(mut wkb: &'a [u8], max_depth: usize) -> Result<Self, GeometryError> {
+    pub fn new(wkb: &'a [u8], max_depth: usize) -> Result<Self, GeometryError> {
+        Self::from_body(wkb, max_depth, 0, 0)
+    }
+
+    fn from_body(
+        mut wkb: &'a [u8],
+        max_depth: usize,
+        srid: u32,
+        wkb_offset: usize,
+    ) -> Result<Self, GeometryError> {
         let (order, kind) = header(&mut wkb)?;
         let mut scanner = Self {
             input: wkb,
             parsed: ParsedGeometry {
-                srid: 0,
+                srid,
                 kind,
-                wkb_offset: 0,
+                wkb_offset,
                 is_empty: true,
             },
             stack: [(0, None); MAX_GEOMETRY_DEPTH],
@@ -233,10 +242,7 @@ impl<'a> WkbScanner<'a> {
     /// Rejects a truncated SRID or invalid root.
     pub fn new_mysql(mut raw: &'a [u8], max_depth: usize) -> Result<Self, GeometryError> {
         let srid = Order::Little.word(&mut raw)?;
-        let mut scanner = Self::new(raw, max_depth)?;
-        scanner.parsed.srid = srid;
-        scanner.parsed.wkb_offset = 4;
-        Ok(scanner)
+        Self::from_body(raw, max_depth, srid, 4)
     }
 
     fn begin(&mut self, order: Order, kind: GeometryKind) -> Result<(), GeometryError> {
@@ -264,16 +270,15 @@ impl<'a> WkbScanner<'a> {
     }
 
     // Charge each ring, child and stack pop separately, even in empty trees.
-    fn advance(&mut self, max_steps: usize) -> Result<ScanProgress, GeometryError> {
-        for _ in 0..max_steps {
+    fn advance(&mut self, budget: &mut usize) -> Result<ScanProgress, GeometryError> {
+        while *budget != 0 && (self.rings != 0 || self.depth != 0) {
+            *budget -= 1;
             if self.rings != 0 {
                 self.parsed.is_empty &=
                     sequence(&mut self.input, self.ring_order, GeometryKind::Polygon)?
                         .bytes
                         .is_empty();
                 self.rings -= 1;
-            } else if self.depth == 0 {
-                break;
             } else {
                 let (remaining, expected) = &mut self.stack[self.depth - 1];
                 if *remaining == 0 {
@@ -299,8 +304,8 @@ impl<'a> WkbScanner<'a> {
     ///
     /// # Errors
     /// Reports excessive nesting separately from malformed or trailing bytes.
-    pub fn step(&mut self, max_steps: usize) -> Result<ScanProgress, GeometryError> {
-        let progress = self.advance(max_steps)?;
+    pub fn step(&mut self, mut max_steps: usize) -> Result<ScanProgress, GeometryError> {
+        let progress = self.advance(&mut max_steps)?;
         if matches!(progress, ScanProgress::Complete(_)) && !self.input.is_empty() {
             return Err(Malformed);
         }
@@ -335,24 +340,67 @@ pub fn validate_mysql_geometry(
     WkbScanner::new_mysql(raw, max_depth)?.finish()
 }
 
-/// Iterate immediate children of validated pure WKB. Each range includes its
-/// own order and type and is relative to the supplied slice, without an SRID.
-pub fn children(mut wkb: &[u8]) -> impl Iterator<Item = (GeometryKind, Range<usize>)> {
+/// Events from a bounded walk over a validated parent's direct children.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ChildProgress {
+    /// A full work window elapsed, even if its last step finished a child.
+    Pending,
+    /// Kind, parent-relative WKB span and emptiness of one complete child.
+    Child(GeometryKind, Range<usize>, bool),
+}
+
+/// Scan validated pure WKB in windows shared across siblings. Iterator
+/// exhaustion marks completion. A zero window is treated as one step.
+pub fn scan_children(mut wkb: &[u8], window: usize) -> impl Iterator<Item = ChildProgress> {
     let length = wkb.len();
-    let count = match header(&mut wkb) {
+    let mut count = match header(&mut wkb) {
         Ok((_, GeometryKind::Point | GeometryKind::LineString | GeometryKind::Polygon))
         | Err(_) => 0,
         Ok((order, _)) => order.count(&mut wkb, 9).unwrap_or(0),
     };
-    (0..count).map_while(move |_| {
-        let start = length - wkb.len();
-        let mut scanner = WkbScanner::new(wkb, MAX_GEOMETRY_DEPTH).ok()?;
-        let ScanProgress::Complete(parsed) = scanner.advance(usize::MAX).ok()? else {
+    let window = window.max(1);
+    let mut budget = window;
+    let mut current = None;
+    std::iter::from_fn(move || {
+        if budget == 0 {
+            budget = window;
+            return Some(ChildProgress::Pending);
+        }
+        if count == 0 {
             return None;
-        };
-        wkb = scanner.input;
-        let kind = parsed.kind;
-        Some((kind, start..length - wkb.len()))
+        }
+        if current.is_none() {
+            // The parent already occupies one enclosing container.
+            current = Some(WkbScanner::new(wkb, MAX_GEOMETRY_DEPTH - 1).ok()?);
+            budget -= 1;
+        }
+        let scanner = current.as_mut()?;
+        match scanner.advance(&mut budget).ok()? {
+            ScanProgress::Pending => {
+                budget = window;
+                Some(ChildProgress::Pending)
+            }
+            ScanProgress::Complete(parsed) => {
+                let start = length - wkb.len();
+                wkb = scanner.input;
+                current = None;
+                count -= 1;
+                Some(ChildProgress::Child(
+                    parsed.kind,
+                    start..length - wkb.len(),
+                    parsed.is_empty,
+                ))
+            }
+        }
+    })
+}
+
+/// Iterate immediate children of validated pure WKB. Each range includes its
+/// own order and type and is relative to the supplied slice, without an SRID.
+pub fn children(wkb: &[u8]) -> impl Iterator<Item = (GeometryKind, Range<usize>)> {
+    scan_children(wkb, usize::MAX).filter_map(|event| match event {
+        ChildProgress::Child(kind, span, _) => Some((kind, span)),
+        ChildProgress::Pending => None,
     })
 }
 
@@ -383,6 +431,73 @@ mod tests {
 
     fn field(body: &[u8]) -> Vec<u8> {
         [4326_u32.to_le_bytes().as_slice(), body].concat()
+    }
+
+    #[test]
+    fn sibling_windows_charge_headers_rings_and_pops() {
+        use ChildProgress::{Child, Pending};
+        let polygon = wkb(Polygon, false, &[&[0; 4][..]; 3]);
+        let point = wkb(Point, true, &[&[0; 16]]);
+        let nested = wkb(GeometryCollection, true, &[&polygon]);
+        let root = wkb(
+            GeometryCollection,
+            false,
+            &[&polygon, &point, &polygon, &nested],
+        );
+        let events = scan_children(&root, 5).collect::<Vec<_>>();
+        assert_eq!(
+            events,
+            [
+                Child(Polygon, 9..30, true),
+                Child(Point, 30..51, false),
+                Pending,
+                Child(Polygon, 51..72, true),
+                Pending,
+                Child(GeometryCollection, 72..102, true),
+                Pending,
+            ]
+        );
+        assert_eq!(
+            children(&root).collect::<Vec<_>>(),
+            [
+                (Polygon, 9..30),
+                (Point, 30..51),
+                (Polygon, 51..72),
+                (GeometryCollection, 72..102),
+            ]
+        );
+        let full = wkb(Polygon, true, &[&[0; 4][..]; 255]);
+        let siblings = wkb(MultiPolygon, false, &[full.as_slice(); 256]);
+        assert_eq!(
+            scan_children(&siblings, 256)
+                .filter(|e| *e == Pending)
+                .count(),
+            256
+        );
+    }
+
+    #[test]
+    fn child_prefix_counts_the_parent_but_not_an_empty_leaf() {
+        for mut body in [
+            wkb(Point, true, &[&[0; 16]]),
+            wkb(GeometryCollection, false, &[]),
+        ] {
+            for _ in 0..64 {
+                body = wkb(GeometryCollection, true, &[&body]);
+            }
+            let parsed = validate_wkb(&body, 64).unwrap();
+            assert_eq!(
+                scan_children(&body, 1).find(|e| *e != ChildProgress::Pending),
+                Some(ChildProgress::Child(
+                    GeometryCollection,
+                    9..body.len(),
+                    parsed.is_empty
+                ))
+            );
+            let deep = wkb(GeometryCollection, true, &[&body]);
+            assert_eq!(validate_wkb(&deep, 64), Err(NestingDepth));
+            assert_eq!(children(&deep).next(), None);
+        }
     }
 
     #[test]

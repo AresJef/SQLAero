@@ -14,8 +14,8 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyInt, PyString, PyType};
 use sqlaero_core::memory::{Buffer, Scope};
 use sqlaero_core::result::geometry::{
-    GeometryError, GeometryKind, MAX_GEOMETRY_DEPTH, ParsedGeometry, ScanProgress, WkbScanner,
-    children, coordinate_sequences,
+    ChildProgress, GeometryError, GeometryKind, MAX_GEOMETRY_DEPTH, ParsedGeometry, ScanProgress,
+    WkbScanner, children, coordinate_sequences, scan_children,
 };
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
@@ -32,6 +32,40 @@ pub(crate) struct Geometry {
     span: Range<usize>,
     coords_cache: OnceLock<Py<PyAny>>,
     geoms_cache: OnceLock<Py<PyAny>>,
+}
+
+fn scan_wkb(
+    py: Python<'_>,
+    mut scanner: Result<WkbScanner<'_>, GeometryError>,
+    control: Option<&dyn Checkpoint>,
+    map_err: impl Fn(GeometryError) -> PyErr,
+) -> PyResult<ParsedGeometry> {
+    // Borrow the inline depth stack in place, including across checkpoints.
+    let scanner = scanner.as_mut().map_err(|error| map_err(*error))?;
+    loop {
+        match scanner.step(4096).map_err(&map_err)? {
+            ScanProgress::Pending => control::checkpoint(py, control)?,
+            ScanProgress::Complete(parsed) => return Ok(parsed),
+        }
+    }
+}
+
+pub(super) fn validate_mysql_field(
+    py: Python<'_>,
+    data: &[u8],
+    control: Option<&dyn Checkpoint>,
+) -> PyResult<ParsedGeometry> {
+    let invalid = |error| match error {
+        GeometryError::NestingDepth => {
+            errors::container_nesting(py, "MySQL geometry exceeds the nesting limit")
+        }
+        GeometryError::Malformed => super::content(
+            py,
+            sqlaero_core::result::decode::ContentError("malformed MySQL geometry"),
+        ),
+    };
+    let scanner = WkbScanner::new_mysql(data, MAX_GEOMETRY_DEPTH);
+    scan_wkb(py, scanner, control, invalid)
 }
 
 impl Geometry {
@@ -92,17 +126,11 @@ impl Geometry {
             errors::builtin_format::<PyValueError>(py, format_args!("{error}"))
         };
         // Only pure WKB takes an external SRID. MySQL fields supply their own.
-        let mut scanner = match srid {
+        let scanner = match srid {
             Some(_) => WkbScanner::new(data, MAX_GEOMETRY_DEPTH),
             None => WkbScanner::new_mysql(data, MAX_GEOMETRY_DEPTH),
-        }
-        .map_err(invalid)?;
-        let mut parsed = loop {
-            match scanner.step(4096).map_err(invalid)? {
-                ScanProgress::Pending => py.check_signals()?,
-                ScanProgress::Complete(parsed) => break parsed,
-            }
         };
+        let mut parsed = scan_wkb(py, scanner, None, invalid)?;
         if let Some(srid) = srid {
             parsed.srid = srid;
         }
@@ -132,11 +160,12 @@ impl Geometry {
 // final references so a count pass never has to rescan a whole subtree.
 fn collect_tuple<'py, T>(
     py: Python<'py>,
-    items: impl Iterator<Item = T>,
+    items: impl Iterator<Item = PyResult<T>>,
     mut make: impl FnMut(T) -> PyResult<Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let mut values = Vec::new();
     for (index, item) in items.enumerate() {
+        let item = item?;
         if index.is_multiple_of(256) {
             py.check_signals()?;
         }
@@ -187,36 +216,14 @@ fn coordinates_for<'py>(
                 .ok_or_else(missing)?,
         ),
         LineString => line(sequences.next().ok_or_else(missing)?),
-        Polygon => collect_tuple(py, sequences, line),
+        Polygon => collect_tuple(py, sequences.map(Ok), line),
         MultiPoint | MultiLineString | MultiPolygon => {
-            collect_tuple(py, children(wkb), |(child, range)| {
+            collect_tuple(py, children(wkb).map(Ok), |(child, range)| {
                 coordinates_for(py, child, &wkb[range])
             })
         }
         GeometryCollection => Ok(py.None().into_bound(py)),
     }
-}
-
-// Only validated trees reach this walk, so recursion is bounded by the core
-// depth limit. A polygon with rings or a collection with children can be empty.
-fn empty(py: Python<'_>, wkb: &[u8]) -> PyResult<bool> {
-    for (index, sequence) in coordinate_sequences(wkb).enumerate() {
-        if index != 0 && index.is_multiple_of(256) {
-            py.check_signals()?;
-        }
-        if sequence.pairs().len() != 0 {
-            return Ok(false);
-        }
-    }
-    for (index, (_, range)) in children(wkb).enumerate() {
-        if index.is_multiple_of(256) {
-            py.check_signals()?;
-        }
-        if !empty(py, &wkb[range])? {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }
 
 fn extract_srid(value: &Bound<'_, PyAny>) -> PyResult<u32> {
@@ -305,13 +312,17 @@ impl Geometry {
     fn geometries<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let wkb = self.wkb_bytes();
         let value = once_try_init(&self.geoms_cache, || {
-            collect_tuple(py, children(wkb), |(kind, range)| {
+            let children = scan_children(wkb, 256).filter_map(|event| match event {
+                ChildProgress::Pending => py.check_signals().err().map(Err),
+                ChildProgress::Child(kind, range, empty) => Some(Ok((kind, range, empty))),
+            });
+            collect_tuple(py, children, |(kind, range, is_empty)| {
                 Bound::new(
                     py,
                     Self {
                         srid: self.srid,
                         kind,
-                        is_empty: empty(py, &wkb[range.clone()])?,
+                        is_empty,
                         raw: Arc::clone(&self.raw),
                         span: self.span.start + range.start..self.span.start + range.end,
                         coords_cache: OnceLock::new(),

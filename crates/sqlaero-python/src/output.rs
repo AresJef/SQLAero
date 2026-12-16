@@ -274,18 +274,19 @@ pub(crate) fn unknown_collation(py: Python<'_>, id: u16) -> PyErr {
     )
 }
 
-fn unicode(
+pub(crate) fn unicode_decode_error(
     py: Python<'_>,
     data: &[u8],
     codec: OutputCodec,
     start: usize,
     end: usize,
     reason: &[u8],
+    control: Option<&dyn Checkpoint>,
 ) -> PyErr {
     let build = || -> PyResult<PyErr> {
         let error = py.get_type::<PyUnicodeDecodeError>().call1((
             PyString::from_bytes(py, codec.name().as_bytes())?,
-            bytes(py, data)?,
+            crate::py_util::bytes_bounded(py, data, control)?,
             int_usize(py, start)?,
             int_usize(py, end)?,
             PyString::from_bytes(py, reason)?,
@@ -336,13 +337,14 @@ fn points_checked(
                 position = start + 1;
             }
             Err(CodecError::Decode { start, end }) => {
-                return Err(unicode(
+                return Err(unicode_decode_error(
                     py,
                     data,
                     codec,
                     start,
                     end,
                     b"invalid or incomplete byte sequence",
+                    control,
                 ));
             }
             Err(CodecError::Wire(error)) => return Err(errors::wire(py, error)),
@@ -422,13 +424,14 @@ fn json_value<'py>(
                 && let Some(offset) = chunk.iter().position(|byte| !byte.is_ascii())
             {
                 let start = index * WORK_BYTES + offset;
-                return Err(unicode(
+                return Err(unicode_decode_error(
                     py,
                     data,
                     codec,
                     start,
                     start + 1,
                     b"ordinal not in range(128)",
+                    control,
                 ));
             }
             if chunk.len() == WORK_BYTES {
@@ -490,16 +493,7 @@ fn geometry_field<'py>(
     scope: Option<&Arc<Scope>>,
     control: Option<&dyn Checkpoint>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    use sqlaero_core::result::geometry::{
-        GeometryError, MAX_GEOMETRY_DEPTH, validate_mysql_geometry,
-    };
-    let parsed =
-        validate_mysql_geometry(data, MAX_GEOMETRY_DEPTH).map_err(|error| match error {
-            GeometryError::NestingDepth => {
-                errors::container_nesting(py, "MySQL geometry exceeds the nesting limit")
-            }
-            GeometryError::Malformed => content(py, ContentError("malformed MySQL geometry")),
-        })?;
+    let parsed = geometry::validate_mysql_field(py, data, control)?;
     geometry::Geometry::from_validated(py, parsed, data, scope, control)
 }
 
@@ -510,7 +504,17 @@ fn vector_field<'py>(
     types: &OutputTypes,
     control: Option<&dyn Checkpoint>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    sqlaero_core::result::vector::validate(data).map_err(|error| content(py, error))?;
+    use sqlaero_core::result::vector;
+    const CHUNK: usize = 32 * 1024;
+    // Whole-field validation rejects partial words before reading any value.
+    if !data.len().is_multiple_of(4) || data.len() <= CHUNK {
+        vector::validate(data).map_err(|error| content(py, error))?;
+    } else {
+        for chunk in data.chunks(CHUNK) {
+            vector::validate(chunk).map_err(|error| content(py, error))?;
+            control::checkpoint(py, control)?;
+        }
+    }
     let numpy = types
         .numpy_vector()
         .ok_or_else(|| errors::internal_state(py, "VECTOR requires a prepared NumPy output API"))?;
@@ -519,7 +523,12 @@ fn vector_field<'py>(
     } else {
         bytes(py, data)?
     };
-    numpy.frombuffer.bind(py).call1((raw, numpy.dtype.bind(py)))
+    let invoke = || numpy.frombuffer.bind(py).call1((raw, numpy.dtype.bind(py)));
+    if control.is_some() {
+        control::callback(py, control, invoke)
+    } else {
+        invoke()
+    }
 }
 
 pub(crate) fn field_checked<'py>(
@@ -638,6 +647,46 @@ mod tests {
     use pyo3::exceptions::PyMemoryError;
     use pyo3::types::PyDict;
     use sqlaero_core::result::decode::Options;
+
+    #[test]
+    fn decode_error_copy_preserves_checkpoint_exception_identity() -> PyResult<()> {
+        use pyo3::exceptions::{PyKeyboardInterrupt, PyTimeoutError};
+        use std::cell::Cell;
+
+        struct Interrupt {
+            calls: Cell<usize>,
+            error: PyErr,
+        }
+        impl Checkpoint for Interrupt {
+            fn checkpoint(&self, py: Python<'_>) -> PyResult<()> {
+                self.calls.set(self.calls.get() + 1);
+                if self.calls.get() == 3 {
+                    return Err(self.error.clone_ref(py));
+                }
+                Ok(())
+            }
+        }
+        Python::initialize();
+        Python::attach(|py| {
+            let data = vec![0xff; WORK_BYTES * 2];
+            for error in [
+                PyKeyboardInterrupt::new_err(()),
+                PyTimeoutError::new_err(()),
+                errors::memory_error(py),
+            ] {
+                let stop = Interrupt {
+                    calls: Cell::new(0),
+                    error,
+                };
+                let caught =
+                    points_checked(py, &data, OutputCodec::utf8(), true, None, Some(&stop))
+                        .expect_err("invalid UTF-8");
+                assert!(caught.value(py).is(stop.error.value(py)));
+                assert_eq!(stop.calls.get(), 3);
+            }
+            Ok(())
+        })
+    }
 
     #[test]
     fn default_rows_preserve_raw_special_fields_precision_and_error_domains() -> PyResult<()> {

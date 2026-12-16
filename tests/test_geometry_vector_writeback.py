@@ -649,3 +649,21 @@ def test_scalar_write_interrupt(label: str, kind: str, deadline: bool) -> None:
         assert cur.fetchone() == (42,)
         cur.execute("SELECT COUNT(*) FROM interrupted")
         assert cur.fetchone() == (0,)
+
+
+def test_deep_mixed_children_survive_parent() -> None:
+    empty = struct.pack(">BIII", 0, 3, 1, 0)
+    nested = struct.pack(">BII", 0, 7, 3) + empty + POINT + empty
+    wrapper = struct.pack("<BII", 1, 7, 1)
+    root = Geometry.from_wkb(wrapper * 63 + nested, 4326)
+    child = root.geometries[0]
+    del root
+    for _ in range(62):
+        (child,) = child.geometries
+    assert child.coordinates is None and child.wkb == nested
+    left, point, right = child.geometries
+    assert left.is_empty and right.is_empty and not point.is_empty
+    assert left.coordinates == right.coordinates == ((),)
+    assert point.srid == 4326 and point.coordinates == (120., 30.)
+    with pytest.raises(ValueError, match="nesting"):
+        Geometry.from_wkb(wrapper * 64 + nested)

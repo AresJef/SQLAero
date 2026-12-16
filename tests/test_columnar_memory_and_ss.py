@@ -17,10 +17,10 @@ import weakref
 import pytest
 import sqlaero
 from sqlaero.errors import (
-    InterfaceBusyError, InterfaceError, NotSupportedError, OperationalError,
+    DataError, InterfaceBusyError, InterfaceError, NotSupportedError, OperationalError,
     OperationalTimeoutError, SQLAeroErrorCode,
 )
-from _native_signal import NativeAlarm
+from _native_signal import NativeAlarm, native_call_offsets
 from test_buffered_reader import column, length
 from test_columnar_optional_deps import questions
 from test_columnar_outputs import BACKENDS, kind, provider, rows
@@ -731,3 +731,91 @@ def test_slow_import_preserves_deferred_close(operation: str, monkeypatch: pytes
                     assert type(retry) is sqlaero.ArrowCursor
         finally:
             finished.set()
+
+
+def test_unfinished_vector_stops_at_expired_first_callback(monkeypatch: pytest.MonkeyPatch) -> None:
+    np = pytest.importorskip("numpy")
+    original = np.frombuffer
+    seen: list[bytes] = []
+    first = b"\0\0\0\x80"
+
+    def slow(raw: bytes, dtype: Any) -> Any:
+        seen.append(raw)
+        if len(seen) == 1:
+            raise ValueError("retain the first two rows")
+        sleep(0.5)
+        return original(raw, dtype)
+
+    def script(peer: socket) -> None:
+        assert wire._request(peer) == b"\x03SELECT v"
+        wire._send(peer, wire._rows([column("v", 242)], [(first,), (bytes(4),), (b"",)]))
+        expect_disconnect(peer)
+
+    with wire._connection(script, limit=1_000_000) as conn:
+        conn.operation_timeout = 0.25
+        cur = conn.cursor(sqlaero.SSCursor)
+        cur.decode_vector = True
+        with monkeypatch.context() as patch:
+            patch.setattr(np, "frombuffer", slow)
+            cur.execute("SELECT v")
+        with pytest.raises(ValueError, match="retain"):
+            cur.fetchmany(2)
+        assert cur.row_count is None and not conn.closed
+        with pytest.raises(OperationalTimeoutError) as caught:
+            cur.fetchmany(2)
+        assert caught.value.code == 65544 and conn.closed
+        with pytest.raises(OperationalTimeoutError):
+            cur.fetchone()
+        assert seen == [first, first]
+
+
+@pytest.mark.parametrize("target", ["children", "row", "column"])
+def test_geometry_scan_interruption(target: str) -> None:
+    if target == "column":
+        provider("Arrow")
+    rings = 3_000_000
+    polygon = b"\x01\x03\0\0\0" + rings.to_bytes(4, "little") + bytes(4 * rings)
+    original = KeyboardInterrupt(target)
+
+    def interrupt(number: int, frame: FrameType | None) -> None:
+        if frame is not None and frame.f_code is scan.__code__ and frame.f_lasti in offsets:
+            alarm.cancel()
+            raise original
+
+    def scan() -> Any:
+        if target == "children":
+            return getattr(parent, "geometries")
+        return cur.fetchone()
+
+    def script(peer: socket) -> None:
+        assert wire._request(peer) == b"\x03SELECT g"
+        wire._send(peer, wire._rows([column("g", 255)], [(bytes(4) + polygon + b"x",)]))
+        assert wire._request(peer) == b"\x01"
+
+    def check() -> None:
+        try:
+            with pytest.raises(KeyboardInterrupt) as caught:
+                alarm.start(0.001, 0.001, wait_ready=True)
+                scan()
+            assert caught.value is original
+        finally:
+            alarm.close()
+
+    offsets = native_call_offsets(scan.__code__)
+    if target == "children":
+        parent = sqlaero.Geometry.from_wkb(b"\x01\x07\0\0\0\x01\0\0\0" + polygon)
+        alarm = NativeAlarm(interrupt)
+        check()
+        children = parent.geometries
+        assert children is parent.geometries and len(children) == 1 and children[0].is_empty
+        assert children[0].wkb == polygon
+    else:
+        with wire._connection(script, limit=96 << 20) as conn:
+            cur = conn.cursor(sqlaero.ArrowCursor if target == "column" else sqlaero.Cursor)
+            cur.decode_geometry = True
+            cur.execute("SELECT g")
+            alarm = NativeAlarm(interrupt)
+            check()
+            with pytest.raises(DataError) as malformed:
+                cur.fetchone()
+            assert malformed.value.code == SQLAeroErrorCode.DECODE_CONTENT
