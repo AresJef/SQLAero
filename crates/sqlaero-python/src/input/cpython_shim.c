@@ -1,6 +1,6 @@
-/* Narrow attached-Python ownership boundary for immutable integer storage.
- * CPython >=3.14 provides this API; the pinned upstream compatibility header
- * supplies the same contract on 3.12/3.13. Rust never duplicates PyLong layout.
+/* Use pythoncapi-compat for PyLong_Export on 3.13 until the floor is 3.14,
+ * and for PySys_GetOptionalAttr on 3.13/3.14 until the floor is 3.15.
+ * Rust never duplicates PyLong layout.
  */
 #include "pythoncapi_compat.h"
 
@@ -163,9 +163,9 @@ Py_ssize_t sqlaero_unicode_window(
 int sqlaero_sys_attr_is(PyObject *name, PyObject *expected)
 {
 #if defined(Py_GIL_DISABLED) && PY_VERSION_HEX < 0x030F0000
-    /* The compatibility getter promotes a borrowed PySys_GetObject result.
-     * On free-threaded 3.14 a concurrent replacement can invalidate it before
-     * promotion. Compare addresses only, without touching the borrowed object. */
+    /* Remove this branch when support for 3.14t ends. Its compatibility
+     * getter promotes a borrowed reference that concurrent replacement can
+     * invalidate. Compare addresses without touching the borrowed object. */
     const char *key = PyUnicode_AsUTF8(name);
     if (key == NULL) {
         return -1;

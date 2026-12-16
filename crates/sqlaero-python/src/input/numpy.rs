@@ -5,7 +5,7 @@
 //! not accepted by the fixed-width reader.
 
 use super::buffer::{Canonical, Export};
-use super::{ModuleKeys, ProviderBindings, loaded_module, module_dict};
+use super::{ImportKeys, ProviderBindings, loaded_module, module_dict};
 use crate::control::Checkpoint;
 use crate::errors;
 use pyo3::exceptions::{PyBufferError, PyTypeError};
@@ -158,7 +158,7 @@ pub(crate) struct NumpyArrayApi {
 #[pyclass(frozen)]
 struct MaskedType {
     numpy: Py<PyModule>,
-    keys: ModuleKeys,
+    keys: ImportKeys,
     parent_binding: Py<PyString>,
     package: Py<PyString>,
     core: Py<PyString>,
@@ -171,7 +171,7 @@ impl MaskedType {
         let py = numpy.py();
         Ok(Self {
             numpy: numpy.clone().unbind(),
-            keys: ModuleKeys::new(py)?,
+            keys: ImportKeys::new(py)?,
             parent_binding: PyString::from_bytes(py, b"ma")?.unbind(),
             package: PyString::from_bytes(py, b"numpy.ma")?.unbind(),
             core: PyString::from_bytes(py, b"numpy.ma.core")?.unbind(),
@@ -188,7 +188,7 @@ impl MaskedType {
         let py = value.py();
         let modules = module_dict(py);
         let check_imports = || {
-            if super::current_imports(&modules) {
+            if self.keys.public_imports(&modules)? {
                 Ok(())
             } else {
                 Err(errors::builtin_message::<PyTypeError>(

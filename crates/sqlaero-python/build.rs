@@ -7,8 +7,8 @@ fn main() {
     assert!(
         config.implementation() == pyo3_build_config::PythonImplementation::CPython
             && version.major == 3
-            && (12..=15).contains(&version.minor),
-        "SQLAero requires CPython 3.12 through 3.15"
+            && (13..=15).contains(&version.minor),
+        "SQLAero requires CPython 3.13 through 3.15"
     );
     assert!(
         !config.is_free_threaded() || version.minor >= 14,

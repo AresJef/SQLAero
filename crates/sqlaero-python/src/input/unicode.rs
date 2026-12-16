@@ -488,7 +488,7 @@ pub(crate) fn read_text<E, S>(
 fn base_storage<'a>(source: &'a Bound<'_, PyString>) -> PyResult<PyStringData<'a>> {
     // SAFETY: this is an owned true str or subclass; its canonical codepoint
     // storage is immutable and remains owned for every borrowed slice and
-    // signal checkpoint. Supported CPython >=3.12 needs no legacy readiness
+    // signal checkpoint. Supported CPython >=3.13 needs no legacy readiness
     // conversion. PyO3 handles each pinned ABI's layout; all eight supported
     // targets are little-endian x86_64/aarch64 and must be covered by CI. No raw
     // view is detached, stored globally or retained by the native consumer.

@@ -164,17 +164,13 @@ mod tests {
     };
 
     fn assert_gil_mode(py: Python<'_>) {
-        let enabled = if py.version_info() >= (3, 13) {
-            py.import("sys")
-                .unwrap()
-                .call_method0("_is_gil_enabled")
-                .unwrap()
-                .extract::<bool>()
-                .unwrap()
-        } else {
-            // CPython 3.12 always has the GIL and lacks the runtime probe.
-            true
-        };
+        let enabled = py
+            .import("sys")
+            .unwrap()
+            .call_method0("_is_gil_enabled")
+            .unwrap()
+            .extract::<bool>()
+            .unwrap();
         assert_eq!(enabled, !cfg!(Py_GIL_DISABLED));
     }
 

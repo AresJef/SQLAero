@@ -34,10 +34,8 @@ mod vector;
 
 use pyo3::prelude::*;
 
-/// Only register interpreter resources when shutdown can be checked through
-/// public APIs. Earlier runtimes retain the ordinary dictionary scan.
+/// Identify the current interpreter only while attached and outside shutdown.
 fn watcher_interpreter() -> Option<usize> {
-    #[cfg(Py_3_13)]
     // SAFETY: the unchecked getter also works when detached. The interpreter
     // getter is used only after establishing a live, attached thread state.
     unsafe {

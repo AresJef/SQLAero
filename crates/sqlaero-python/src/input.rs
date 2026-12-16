@@ -1264,14 +1264,6 @@ fn prepare_provider<'a, 'py, T>(
     Ok(None)
 }
 
-#[inline]
-fn current_imports(modules: &Bound<'_, PyDict>) -> bool {
-    // SAFETY: PySys_GetObject reads the attached interpreter's sys dict.
-    // Never dereference or retain the borrowed result: only compare its
-    // address with the owned internal dictionary, also on free threads.
-    unsafe { pyo3::ffi::PySys_GetObject(c"modules".as_ptr()) == modules.as_ptr() }
-}
-
 #[cfg(test)]
 #[test]
 fn provider_observation_rearms_and_drop_preserves_raised_exception() {
@@ -1298,38 +1290,36 @@ fn provider_observation_rearms_and_drop_preserves_raised_exception() {
         bindings.observe(types.polars.name.bind(py)).unwrap();
         let modules = module_dict(py);
         assert!(bindings.matches(&modules, true).unwrap());
-        if crate::watcher_interpreter().is_some() {
-            let registration = bindings.registration.get().unwrap();
-            let revision = || registration.watch.revision.load(Ordering::Acquire);
-            let initial = revision();
-            let numpy = PyModule::new(py, "numpy").unwrap();
-            numpy.add("ndarray", py.get_type::<PyDict>()).unwrap();
-            let mut other = ProviderBindings::default();
-            other.export(&numpy, c"ndarray").unwrap();
-            other.observe(types.numpy.name.bind(py)).unwrap();
-            let numpy_watch = other.registration.get().unwrap();
-            assert!(other.matches(&modules, true).unwrap());
-            let before = numpy_watch.validated.load(Ordering::Acquire);
-            py.run(
-                c"import sys, contextlib, io\nwith contextlib.redirect_stdout(io.StringIO()):\n    sys._sqlaero_probe = True\n    del sys._sqlaero_probe",
-                Some(&PyDict::new(py)),
-                None,
-            ).unwrap();
-            assert_eq!(numpy_watch.watch.revision.load(Ordering::Acquire), before);
-            numpy.add("linalg", true).unwrap();
-            let after = numpy_watch.watch.revision.load(Ordering::Acquire);
-            assert_ne!(after, before);
-            assert!(other.matches(&modules, true).unwrap());
-            assert_eq!(numpy_watch.validated.load(Ordering::Acquire), after);
-            numpy_watch.release(py, &other);
-            assert_eq!(revision(), initial);
-            module.add("testing", true).unwrap();
-            assert_ne!(revision(), initial);
-            assert!(bindings.matches(&modules, true).unwrap());
-            assert_eq!(registration.validated.load(Ordering::Acquire), revision());
-            module.add("DataFrame", py.None()).unwrap();
-            assert!(!bindings.matches(&modules, true).unwrap());
-        }
+        let registration = bindings.registration.get().unwrap();
+        let revision = || registration.watch.revision.load(Ordering::Acquire);
+        let initial = revision();
+        let numpy = PyModule::new(py, "numpy").unwrap();
+        numpy.add("ndarray", py.get_type::<PyDict>()).unwrap();
+        let mut other = ProviderBindings::default();
+        other.export(&numpy, c"ndarray").unwrap();
+        other.observe(types.numpy.name.bind(py)).unwrap();
+        let numpy_watch = other.registration.get().unwrap();
+        assert!(other.matches(&modules, true).unwrap());
+        let before = numpy_watch.validated.load(Ordering::Acquire);
+        py.run(
+            c"import sys, contextlib, io\nwith contextlib.redirect_stdout(io.StringIO()):\n    sys._sqlaero_probe = True\n    del sys._sqlaero_probe",
+            Some(&PyDict::new(py)),
+            None,
+        ).unwrap();
+        assert_eq!(numpy_watch.watch.revision.load(Ordering::Acquire), before);
+        numpy.add("linalg", true).unwrap();
+        let after = numpy_watch.watch.revision.load(Ordering::Acquire);
+        assert_ne!(after, before);
+        assert!(other.matches(&modules, true).unwrap());
+        assert_eq!(numpy_watch.validated.load(Ordering::Acquire), after);
+        numpy_watch.release(py, &other);
+        assert_eq!(revision(), initial);
+        module.add("testing", true).unwrap();
+        assert_ne!(revision(), initial);
+        assert!(bindings.matches(&modules, true).unwrap());
+        assert_eq!(registration.validated.load(Ordering::Acquire), revision());
+        module.add("DataFrame", py.None()).unwrap();
+        assert!(!bindings.matches(&modules, true).unwrap());
         let error = pyo3::exceptions::PyValueError::new_err("pending");
         let original = error.value(py).clone();
         error.restore(py);
