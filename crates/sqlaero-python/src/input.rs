@@ -125,22 +125,21 @@ impl ScalarTypes {
         Ok(errors::attribute(module.as_any(), Self::ATTRIBUTE)?.cast_into()?)
     }
 
-    pub(crate) fn try_loaded(py: Python<'_>) -> PyResult<Option<Bound<'_, Self>>> {
+    pub(crate) fn try_loaded<'py>(
+        py: Python<'py>,
+        on_mismatch: impl Fn(pyo3::CastIntoError<'py>) -> PyErr,
+    ) -> PyResult<Option<Bound<'py, Self>>> {
         let modules = module_dict(py);
         let name = PyString::from_bytes(py, b"sqlaero._sqlaero")?;
-        let Some(module) = loaded_module(&modules, &name)? else {
-            // Provider discovery treats non-modules as absent. Preserve the registry's cast error.
-            if let Some(value) = modules.get_item(&name)? {
-                value.cast::<PyModule>()?;
-            }
+        let Some(value) = modules.get_item(&name)? else {
             return Ok(None);
         };
+        let module = value.cast_into::<PyModule>().map_err(&on_mismatch)?;
         let key = PyString::from_bytes(py, Self::ATTRIBUTE.to_bytes())?;
-        Ok(module
-            .dict()
-            .get_item(key)?
-            .map(Bound::cast_into)
-            .transpose()?)
+        let Some(registry) = module.dict().get_item(key)? else {
+            return Ok(None);
+        };
+        registry.cast_into::<Self>().map(Some).map_err(on_mismatch)
     }
 
     fn enum_type<'py>(

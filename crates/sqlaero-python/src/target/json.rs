@@ -559,7 +559,7 @@ pub(crate) fn json_dumps<'py>(
 ) -> PyResult<Bound<'py, PyBytes>> {
     let py = module.py();
     let owner = ScalarTypes::from_module(module)?;
-    let types = owner.extract::<PyRef<'_, ScalarTypes>>()?;
-    let text = serialize(data, &types, option(allow_nan)?, None)?;
+    let types = owner.get();
+    let text = serialize(data, types, option(allow_nan)?, None)?;
     Ok(crate::py_util::bytes_bounded(py, text.as_bytes(), None)?.cast_into::<PyBytes>()?)
 }

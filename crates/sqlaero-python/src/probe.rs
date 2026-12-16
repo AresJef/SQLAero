@@ -34,7 +34,7 @@ pub(crate) fn _encode_scalar<'py>(
 ) -> PyResult<Bound<'py, PyBytes>> {
     let py = module.py();
     let owner = input::ScalarTypes::from_module(module)?;
-    let types = owner.extract::<PyRef<'_, input::ScalarTypes>>()?;
+    let types = owner.get();
     let mut request = Vec::new();
     let encoding = sqlaero_core::charset::resolve(charset, None)
         .map_err(|error| errors::builtin_format::<PyValueError>(py, format_args!("{error}")))?;
@@ -46,7 +46,7 @@ pub(crate) fn _encode_scalar<'py>(
         utc_confirmed,
         limit,
     };
-    target::mysql::scalar::write(&types, data, &mut request, &context, None)?;
+    target::mysql::scalar::write(types, data, &mut request, &context, None)?;
     Ok(py_util::bytes(module.py(), &request)?.cast_into()?)
 }
 
@@ -223,7 +223,7 @@ pub(crate) fn _bind_sql<'py>(
     let budget = crate::control::Control::local(&origin);
     crate::control::check(py, &budget)?;
     let owner = input::ScalarTypes::from_module(module)?;
-    let types = owner.extract::<PyRef<'_, input::ScalarTypes>>()?;
+    let types = owner.get();
     let context = Context {
         codec: Codec::new(
             resolve(charset, None)
@@ -244,7 +244,7 @@ pub(crate) fn _bind_sql<'py>(
         many,
         itemize,
         target::mysql::binding::PlanMode::Text,
-        &types,
+        types,
         &budget,
     )?;
     let output = py_util::list(py, [])?;

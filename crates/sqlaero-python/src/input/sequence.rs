@@ -37,8 +37,8 @@ pub(crate) fn is_known_container(value: &Bound<'_, PyAny>) -> PyResult<bool> {
         None => Ok(false),
         Some(Kind::Tuple) if !value.is_exact_instance_of::<PyTuple>() => {
             let py = value.py();
-            let registry =
-                ScalarTypes::try_loaded(py)?.ok_or_else(|| missing_scalar_registry(py))?;
+            let registry = ScalarTypes::try_loaded(py, PyErr::from)?
+                .ok_or_else(|| missing_scalar_registry(py))?;
             Ok(!is_struct_time(value, registry.get()))
         }
         Some(_) => Ok(true),

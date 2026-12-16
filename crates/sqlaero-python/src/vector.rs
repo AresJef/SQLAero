@@ -92,12 +92,7 @@ fn numpy_word(py: Python<'_>, value: ScalarRef<'_>) -> PyResult<f32> {
 }
 
 fn registry(py: Python<'_>) -> PyResult<Bound<'_, ScalarTypes>> {
-    match ScalarTypes::try_loaded(py) {
-        Ok(Some(types)) => Ok(types),
-        Ok(None) => Err(unsupported(py)),
-        Err(error) if error.is_instance_of::<PyTypeError>(py) => Err(unsupported(py)),
-        Err(error) => Err(error),
-    }
+    ScalarTypes::try_loaded(py, |_| unsupported(py))?.ok_or_else(|| unsupported(py))
 }
 
 // NumPy float64 inherits float. Check its native base even when the provider
@@ -365,6 +360,120 @@ def bits(data):
             py.run(script, Some(&globals), None)
                 .inspect_err(|err| err.print(py))
         })
+    }
+
+    #[pyfunction]
+    fn known_container(value: &Bound<'_, PyAny>) -> PyResult<bool> {
+        crate::input::sequence::is_known_container(value)
+    }
+
+    fn registry_probe(name: &str, script: &CStr) -> PyResult<()> {
+        if !crate::in_fresh_process(&format!("vector::tests::{name}"), name) {
+            return Ok(());
+        }
+        Python::initialize();
+        Python::attach(|py| {
+            let globals = PyDict::new(py);
+            globals.set_item("Vector", py.get_type::<Vector>())?;
+            globals.set_item("known_container", wrap_pyfunction!(known_container, py)?)?;
+            py.run(
+                c"
+import sys, time, types
+from contextlib import contextmanager
+name = 'sqlaero._sqlaero'
+missing = object()
+sample = time.gmtime(0)
+
+@contextmanager
+def installed(value, key=name):
+    original = sys.modules.pop(name, missing)
+    try:
+        if value is not missing:
+            sys.modules[key] = value
+        yield
+    finally:
+        sys.modules.pop(key, None)
+        if original is not missing:
+            sys.modules[name] = original
+
+def failure(action):
+    try:
+        action(sample)
+    except Exception as exc:
+        return exc
+    raise AssertionError(action)
+",
+                Some(&globals),
+                None,
+            )?;
+            py.run(script, Some(&globals), None)
+                .inspect_err(|err| err.print(py))
+        })
+    }
+
+    #[test]
+    fn registry_missing_and_wrong_types() -> PyResult<()> {
+        registry_probe(
+            "registry_missing_and_wrong_types",
+            c"
+unavailable = 'SQLAero scalar type registry is unavailable'
+wrong = types.ModuleType(name)
+wrong._scalar_types = 42
+for value, expected, message in [
+    (missing, RuntimeError, unavailable),
+    (None, TypeError, \"'None' is not an instance of 'module'\"),
+    (types.ModuleType(name), RuntimeError, unavailable),
+    (wrong, TypeError, \"'int' object is not an instance of 'ScalarTypes'\"),
+]:
+    with installed(value):
+        error = failure(known_container)
+        assert type(error) is expected and str(error) == message, repr(error)
+        error = failure(Vector)
+        assert type(error) is TypeError, repr(error)
+        assert str(error) == 'expected real integer or floating-point Vector data', repr(error)
+",
+        )
+    }
+
+    #[test]
+    fn registry_nonmodule_compares_once() -> PyResult<()> {
+        registry_probe(
+            "registry_nonmodule_compares_once",
+            c"
+class Key(str):
+    __hash__ = str.__hash__
+    def __eq__(self, other):
+        self.calls += 1
+        return super().__eq__(other)
+
+key = Key(name)
+with installed(None, key):
+    for action in (known_container, Vector):
+        key.calls = 0
+        assert type(failure(action)) is TypeError
+        assert key.calls == 1, key.calls
+",
+        )
+    }
+
+    #[test]
+    fn registry_lookup_preserves_type_error_identity() -> PyResult<()> {
+        registry_probe(
+            "registry_lookup_preserves_type_error_identity",
+            c"
+marker = TypeError('registry key comparison')
+class Key(str):
+    __hash__ = str.__hash__
+    def __eq__(self, other):
+        raise marker
+
+module = types.ModuleType(name)
+module.__dict__[Key('_scalar_types')] = 42
+with installed(module):
+    for action in (known_container, Vector):
+        assert failure(action) is marker
+",
+        )
     }
 
     #[test]
