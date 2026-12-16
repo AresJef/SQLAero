@@ -9,6 +9,7 @@ import csv
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -393,7 +394,8 @@ def test_columnar_release_cases_are_collected() -> None:
     }
     paths = sorted({case.split('::')[0] for case in expected})
     result = subprocess.run(
-        [sys.executable, '-m', 'pytest', '--collect-only', '-q', *paths],
+        [sys.executable, '-m', 'pytest', '--collect-only', '-q', '-o', 'addopts=', '--color=no', *paths],
+        env={**os.environ, 'PYTEST_ADDOPTS': ''},
         cwd=Path(__file__).resolve().parents[1], check=True, capture_output=True, text=True,
     )
     assert not expected.difference(result.stdout.splitlines())
