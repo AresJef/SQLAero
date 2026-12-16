@@ -2112,10 +2112,7 @@ pub(crate) fn connect(
             })
         })
         .transpose()?;
-    let types = module
-        .getattr("_scalar_types")?
-        .cast_into::<ScalarTypes>()?
-        .unbind();
+    let types = ScalarTypes::from_module(module)?.unbind();
     let (native, mut budget) = NativeConnection::with_retained_budget(ready, total_limit);
     let connection = Connection {
         native: Arc::new(native),

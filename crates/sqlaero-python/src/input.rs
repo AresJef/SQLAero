@@ -119,6 +119,30 @@ struct UuidBinding {
 }
 
 impl ScalarTypes {
+    const ATTRIBUTE: &'static CStr = c"_scalar_types";
+
+    pub(crate) fn from_module<'py>(module: &Bound<'py, PyModule>) -> PyResult<Bound<'py, Self>> {
+        Ok(errors::attribute(module.as_any(), Self::ATTRIBUTE)?.cast_into()?)
+    }
+
+    pub(crate) fn try_loaded(py: Python<'_>) -> PyResult<Option<Bound<'_, Self>>> {
+        let modules = module_dict(py);
+        let name = PyString::from_bytes(py, b"sqlaero._sqlaero")?;
+        let Some(module) = loaded_module(&modules, &name)? else {
+            // Provider discovery treats non-modules as absent. Preserve the registry's cast error.
+            if let Some(value) = modules.get_item(&name)? {
+                value.cast::<PyModule>()?;
+            }
+            return Ok(None);
+        };
+        let key = PyString::from_bytes(py, Self::ATTRIBUTE.to_bytes())?;
+        Ok(module
+            .dict()
+            .get_item(key)?
+            .map(Bound::cast_into)
+            .transpose()?)
+    }
+
     fn enum_type<'py>(
         &self,
         value: &Bound<'py, PyAny>,

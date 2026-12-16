@@ -5,9 +5,7 @@ use crate::control::{Checkpoint, callback};
 use crate::errors;
 use pyo3::exceptions::{PyOverflowError, PyRuntimeError};
 use pyo3::prelude::*;
-use pyo3::types::{
-    PyDict, PyFrozenSet, PyInt, PyIterator, PyList, PyModule, PySet, PyString, PyTuple,
-};
+use pyo3::types::{PyDict, PyFrozenSet, PyInt, PyIterator, PyList, PySet, PyTuple};
 
 use sqlaero_transcode::value::{ChunkRange, ChunkRef};
 
@@ -39,18 +37,9 @@ pub(crate) fn is_known_container(value: &Bound<'_, PyAny>) -> PyResult<bool> {
         None => Ok(false),
         Some(Kind::Tuple) if !value.is_exact_instance_of::<PyTuple>() => {
             let py = value.py();
-            let modules = super::module_dict(py);
-            let Some(module) = modules.get_item(PyString::from_bytes(py, b"sqlaero._sqlaero")?)?
-            else {
-                return Err(missing_scalar_registry(py));
-            };
-            let registry = module
-                .cast::<PyModule>()?
-                .dict()
-                .get_item(PyString::from_bytes(py, b"_scalar_types")?)?
-                .ok_or_else(|| missing_scalar_registry(py))?;
-            let types = registry.extract::<PyRef<'_, ScalarTypes>>()?;
-            Ok(!is_struct_time(value, &types))
+            let registry =
+                ScalarTypes::try_loaded(py)?.ok_or_else(|| missing_scalar_registry(py))?;
+            Ok(!is_struct_time(value, registry.get()))
         }
         Some(_) => Ok(true),
     }

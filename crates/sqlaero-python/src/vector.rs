@@ -4,7 +4,7 @@
 use crate::control::Control;
 use crate::input::source::{PreparedSource, Shape};
 use crate::input::{ScalarTypes, integer};
-use crate::{errors, providers, py_util};
+use crate::{errors, py_util};
 use pyo3::class::{PyTraverseError, PyVisit};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -92,16 +92,12 @@ fn numpy_word(py: Python<'_>, value: ScalarRef<'_>) -> PyResult<f32> {
 }
 
 fn registry(py: Python<'_>) -> PyResult<Bound<'_, ScalarTypes>> {
-    let modules = providers::module_dict(py);
-    let name = PyString::from_bytes(py, b"sqlaero._sqlaero")?;
-    let module = providers::loaded_module(&modules, &name)?.ok_or_else(|| unsupported(py))?;
-    let types = module
-        .dict()
-        .get_item(PyString::from_bytes(py, b"_scalar_types")?)?
-        .ok_or_else(|| unsupported(py))?;
-    types
-        .cast_into::<ScalarTypes>()
-        .map_err(|_| unsupported(py))
+    match ScalarTypes::try_loaded(py) {
+        Ok(Some(types)) => Ok(types),
+        Ok(None) => Err(unsupported(py)),
+        Err(error) if error.is_instance_of::<PyTypeError>(py) => Err(unsupported(py)),
+        Err(error) => Err(error),
+    }
 }
 
 // NumPy float64 inherits float. Check its native base even when the provider
@@ -347,7 +343,7 @@ mod tests {
         Python::attach(|py| {
             let module = PyModule::new(py, "sqlaero._sqlaero")?;
             crate::_sqlaero(&module)?;
-            providers::module_dict(py).set_item("sqlaero._sqlaero", &module)?;
+            crate::providers::module_dict(py).set_item("sqlaero._sqlaero", &module)?;
             let globals = PyDict::new(py);
             globals.set_item("Vector", module.getattr("Vector")?)?;
             globals.set_item("NotSupportedError", module.getattr("NotSupportedError")?)?;

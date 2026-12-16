@@ -22,7 +22,7 @@ pub(crate) fn _encode_native_scalar<'py>(
     no_backslash: bool,
 ) -> PyResult<Bound<'py, PyBytes>> {
     let py = module.py();
-    let owner = module.getattr(PyString::from_bytes(py, b"_scalar_types")?)?;
+    let owner = ScalarTypes::from_module(module)?;
     let types = owner.extract::<PyRef<'_, ScalarTypes>>()?;
     let encoding = sqlaero_core::charset::resolve(charset, None)
         .map_err(|error| crate::errors::builtin_message::<PyValueError>(py, error.to_string()))?;
@@ -42,7 +42,7 @@ pub(crate) fn _encode_native_scalar<'py>(
         &context,
         None,
     )?;
-    Ok(PyBytes::new(py, &request))
+    Ok(crate::py_util::bytes(py, &request)?.cast_into::<PyBytes>()?)
 }
 
 /// Materialize final diagnostic bytes from the real native row adapter.
@@ -58,7 +58,7 @@ pub(crate) fn _encode_native_rows<'py>(
     no_backslash: bool,
 ) -> PyResult<Vec<Py<PyBytes>>> {
     let py = module.py();
-    let owner = module.getattr(PyString::from_bytes(py, b"_scalar_types")?)?;
+    let owner = ScalarTypes::from_module(module)?;
     let types = owner.extract::<PyRef<'_, ScalarTypes>>()?;
     let encoding = sqlaero_core::charset::resolve(charset, None)
         .map_err(|error| crate::errors::builtin_message::<PyValueError>(py, error.to_string()))?;
@@ -79,7 +79,11 @@ pub(crate) fn _encode_native_rows<'py>(
         result
             .try_reserve(1)
             .map_err(|_| crate::errors::memory_error(py))?;
-        result.push(PyBytes::new(py, &encoded).unbind());
+        result.push(
+            crate::py_util::bytes(py, &encoded)?
+                .cast_into::<PyBytes>()?
+                .unbind(),
+        );
     }
     Ok(result)
 }
@@ -106,7 +110,7 @@ pub(crate) fn _plan_sql<'py>(
     change_charset: Option<&str>,
 ) -> PyResult<Vec<PlannedRequest>> {
     let py = module.py();
-    let owner = module.getattr(PyString::from_bytes(py, b"_scalar_types")?)?;
+    let owner = ScalarTypes::from_module(module)?;
     let types = owner.extract::<PyRef<'_, ScalarTypes>>()?;
     let mut context = Context {
         codec: Codec::new(
@@ -145,7 +149,9 @@ pub(crate) fn _plan_sql<'py>(
             .try_reserve(1)
             .map_err(|_| crate::errors::memory_error(py))?;
         result.push((
-            PyBytes::new(py, &request.bytes).unbind(),
+            crate::py_util::bytes(py, &request.bytes)?
+                .cast_into::<PyBytes>()?
+                .unbind(),
             request.source_rows.start,
             request.source_rows.end,
             request.final_request,
@@ -170,7 +176,7 @@ pub(crate) fn _escape_projection<'py>(
     no_backslash: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
     let py = module.py();
-    let owner = module.getattr(PyString::from_bytes(py, b"_scalar_types")?)?;
+    let owner = ScalarTypes::from_module(module)?;
     let types = owner.extract::<PyRef<'_, ScalarTypes>>()?;
     let encoding = sqlaero_core::charset::resolve(charset, None)
         .map_err(|error| crate::errors::builtin_message::<PyValueError>(py, error.to_string()))?;

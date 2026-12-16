@@ -300,10 +300,8 @@ pub(crate) fn _savepoint_request<'py>(
         None,
         None,
     );
-    Ok(PyBytes::new(
-        py,
-        &savepoint(name, action, &context, &budget)?,
-    ))
+    let request = savepoint(name, action, &context, &budget)?;
+    Ok(crate::py_util::bytes(py, &request)?.cast_into::<PyBytes>()?)
 }
 
 /// Observe entry preparation, not initialization command execution.
@@ -346,5 +344,5 @@ pub(crate) fn _sql_utf8<'py>(
         None,
     );
     text::sql_utf8(py, source, &mut request, &context, &budget)?;
-    Ok(PyBytes::new(py, &request))
+    Ok(crate::py_util::bytes(py, &request)?.cast_into::<PyBytes>()?)
 }

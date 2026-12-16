@@ -5,10 +5,6 @@ use pyo3::exceptions::{PyUnicodeDecodeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyString};
 
-fn scalar_types<'py>(module: &Bound<'py, PyModule>) -> PyResult<Bound<'py, input::ScalarTypes>> {
-    Ok(errors::attribute(module.as_any(), c"_scalar_types")?.cast_into()?)
-}
-
 /// Exercise the shared native size parser through the installed extension.
 ///
 /// This private installation probe is not a public configuration API.
@@ -37,7 +33,7 @@ pub(crate) fn _encode_scalar<'py>(
     no_backslash: bool,
 ) -> PyResult<Bound<'py, PyBytes>> {
     let py = module.py();
-    let owner = scalar_types(module)?;
+    let owner = input::ScalarTypes::from_module(module)?;
     let types = owner.extract::<PyRef<'_, input::ScalarTypes>>()?;
     let mut request = Vec::new();
     let encoding = sqlaero_core::charset::resolve(charset, None)
@@ -137,7 +133,7 @@ pub(crate) fn _prepare_encoder(
     no_backslash: bool,
 ) -> PyResult<_ValueEncoder> {
     let py = module.py();
-    let types = scalar_types(module)?.unbind();
+    let types = input::ScalarTypes::from_module(module)?.unbind();
     let encoding = sqlaero_core::charset::resolve(None, None)
         .map_err(|error| errors::builtin_format::<PyValueError>(py, format_args!("{error}")))?;
     let context = sqlaero_core::bind::Context {
@@ -226,7 +222,7 @@ pub(crate) fn _bind_sql<'py>(
     );
     let budget = crate::control::Control::local(&origin);
     crate::control::check(py, &budget)?;
-    let owner = scalar_types(module)?;
+    let owner = input::ScalarTypes::from_module(module)?;
     let types = owner.extract::<PyRef<'_, input::ScalarTypes>>()?;
     let context = Context {
         codec: Codec::new(
@@ -285,7 +281,7 @@ pub(crate) fn _decode_field<'py>(
     let Some(data) = data else {
         return Ok(py.None().into_bound(py));
     };
-    let owner = scalar_types(module)?;
+    let owner = input::ScalarTypes::from_module(module)?;
     let types = owner.get().output_types().clone_ref(py);
     let options = sqlaero_core::result::decode::Options {
         decode_geometry: false,
@@ -363,7 +359,7 @@ pub(crate) fn _decode_binary_field<'py>(
     let column = &rows.columns[0];
     let native = sqlaero_core::protocol::binary::value(column, data.as_bytes())
         .map_err(|error| errors::wire(py, error))?;
-    let owner = scalar_types(module)?;
+    let owner = input::ScalarTypes::from_module(module)?;
     let types = owner.get().output_types().clone_ref(py);
     let plan = reader::column_plan(
         column,
@@ -429,7 +425,7 @@ pub(crate) fn _warnings_from_packets<'py>(
             "packet fixture has no complete diagnostic row response",
         ));
     };
-    let owner = scalar_types(module)?;
+    let owner = input::ScalarTypes::from_module(module)?;
     let types = owner.get().output_types().clone_ref(py);
     let options = Options {
         decode_geometry: false,
@@ -477,7 +473,7 @@ pub(crate) fn _rows_from_packets(
             "packet fixture has no complete response",
         )
     })?;
-    let types = scalar_types(module)?;
+    let types = input::ScalarTypes::from_module(module)?;
     let result = reader::Reader::empty(types.get().output_types().clone_ref(py));
     let options = sqlaero_core::result::decode::Options {
         decode_geometry: false,
