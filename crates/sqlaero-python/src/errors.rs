@@ -1210,6 +1210,87 @@ mod tests {
     use std::io;
 
     #[test]
+    fn output_capability_reports_callable_and_version_requirements() -> PyResult<()> {
+        Python::initialize();
+        Python::attach(|py| {
+            let check = |failure, expected: &str| -> PyResult<()> {
+                let error = output_capability::<()>(py, Err(failure)).unwrap_err();
+                let value = error.value(py);
+                assert!(value.get_type().is(py.get_type::<NotSupportedError>()));
+                assert_eq!(value.getattr("code")?.extract::<u32>()?, 65556);
+                assert!(!value.getattr("is_server_error")?.extract::<bool>()?);
+                assert_eq!(value.getattr("message")?.extract::<String>()?, expected);
+                Ok(())
+            };
+            for (package, requirement, expected) in [
+                (
+                    "numpy",
+                    "frombuffer",
+                    "Output requires callable numpy.frombuffer",
+                ),
+                ("numpy", "dtype", "Output requires callable numpy.dtype"),
+                (
+                    "pyarrow",
+                    "RecordBatchReader",
+                    "Output requires callable pyarrow.RecordBatchReader",
+                ),
+                (
+                    "pyarrow",
+                    "RecordBatchReader.from_stream",
+                    "Output requires callable pyarrow.RecordBatchReader.from_stream",
+                ),
+                (
+                    "pandas",
+                    "ArrowDtype",
+                    "Output requires callable pandas.ArrowDtype",
+                ),
+                (
+                    "polars",
+                    "DataFrame",
+                    "Output requires callable polars.DataFrame",
+                ),
+            ] {
+                check(
+                    ProviderError::MissingCallable {
+                        package,
+                        requirement,
+                    },
+                    expected,
+                )?;
+            }
+            for (package, minimum, expected) in [
+                ("numpy", (1, 26, 0), "Output requires numpy >= 1.26.0"),
+                ("pyarrow", (15, 0, 0), "Output requires pyarrow >= 15.0.0"),
+                ("pyarrow", (16, 0, 0), "Output requires pyarrow >= 16.0.0"),
+                ("pandas", (2, 2, 2), "Output requires pandas >= 2.2.2"),
+                ("polars", (1, 10, 0), "Output requires polars >= 1.10.0"),
+            ] {
+                check(ProviderError::VersionTooOld { package, minimum }, expected)?;
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn output_capability_preserves_third_party_exception_identity() -> PyResult<()> {
+        Python::initialize();
+        Python::attach(|py| {
+            let exception = py.get_type::<pyo3::exceptions::PyNotImplementedError>();
+            for original in [
+                exception.call1((("pyarrow", "RecordBatchReader"),))?,
+                exception.call1((("numpy", ">=1.26.0"),))?,
+                exception.call1(("pyarrow", "RecordBatchReader"))?,
+                exception.call0()?,
+            ] {
+                let failure = ProviderError::Py(PyErr::from_value(original.clone()));
+                let error = output_capability::<()>(py, Err(failure)).unwrap_err();
+                assert!(error.value(py).is(&original));
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
     fn code_normalization_is_unique_and_exact_across_signed_boundaries() {
         Python::initialize();
         Python::attach(|py| {

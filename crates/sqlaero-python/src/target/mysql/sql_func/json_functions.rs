@@ -5,6 +5,7 @@ use super::calls::{fixed_calls, optional_calls, prefix_arguments, variadic_calls
 use super::{Kind, Operands, SqlFunction, is_literal};
 use crate::config::Argument;
 use crate::errors;
+use crate::py_util::tuple_from_ready;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyString, PyTuple};
@@ -181,7 +182,7 @@ impl JsonSearch {
             }
             (
                 call,
-                Operands::Tuple(PyTuple::new(py, [document, mode, search])?),
+                Operands::Tuple(tuple_from_ready(py, [document, mode, search])?),
             )
         };
         let expression =

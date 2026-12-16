@@ -3,7 +3,6 @@
 use super::calls::{fixed_calls, optional_calls};
 use super::{Kind, SqlFunction};
 use pyo3::prelude::*;
-use pyo3::types::PyTuple;
 use sqlaero_core::bind::sql_func::Form;
 
 fixed_calls! {
@@ -72,7 +71,7 @@ impl FailoverAddManaged {
         primary_weight: Bound<'py, PyAny>,
         secondary_weight: Bound<'py, PyAny>,
     ) -> PyResult<PyClassInitializer<Self>> {
-        let operands = PyTuple::new(
+        let operands = crate::py_util::tuple_from_ready(
             channel.py(),
             [
                 channel,

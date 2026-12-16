@@ -78,7 +78,7 @@ macro_rules! compound_units {
                     for (index, operand) in operands.iter().enumerate() {
                         validate_integer(operand, $unit, index)?;
                     }
-                    let operands = PyTuple::new(py, operands)?;
+                    let operands = crate::py_util::tuple_from_ready(py, operands)?;
                     let expression = SqlFunction::new($unit, Kind::Interval, FORM, operands)?;
                     Ok(PyClassInitializer::from(expression)
                         .add_subclass(SqlInterval)
