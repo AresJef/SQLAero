@@ -4,7 +4,61 @@ use super::framing::WireError;
 use super::lenenc;
 use crate::memory::Buffer;
 use crate::result::text::{Cell, Column, ResultError};
-use crate::result::value::FieldValue;
+use crate::result::value::{FieldValue, RowEncoding};
+
+/// Return the binary row bitmap width, including the two reserved bits.
+///
+/// # Errors
+/// Rejects column counts whose rounded bit count overflows.
+pub fn null_bitmap_len(columns: usize) -> Result<usize, WireError> {
+    Ok(columns
+        .checked_add(9)
+        .ok_or(WireError::Malformed("binary NULL bitmap overflow"))?
+        / 8)
+}
+
+enum Layout {
+    Null,
+    Fixed(usize),
+    Temporal,
+    LengthEncoded,
+}
+
+fn layout(code: u8) -> Option<Layout> {
+    Some(match code {
+        1 => Layout::Fixed(1),
+        2 | 13 => Layout::Fixed(2),
+        3 | 4 | 9 => Layout::Fixed(4),
+        5 | 8 => Layout::Fixed(8),
+        6 => Layout::Null,
+        7 | 10..=12 | 14 => Layout::Temporal,
+        0 | 15 | 16 | 242 | 245..=255 => Layout::LengthEncoded,
+        _ => return None,
+    })
+}
+
+/// Restore the canonical wire width of a scanned field. Temporal spans
+/// retain their length byte. Binary NULLs are charged in the row bitmap.
+///
+/// # Errors
+/// Rejects unknown non-NULL binary column types.
+pub fn field_wire_len(
+    encoding: RowEncoding,
+    code: u8,
+    span: Option<usize>,
+) -> Result<usize, WireError> {
+    let Some(len) = span else {
+        return Ok(usize::from(matches!(encoding, RowEncoding::Text)));
+    };
+    if matches!(encoding, RowEncoding::Binary) {
+        match layout(code).ok_or(WireError::Malformed("unknown binary column type"))? {
+            Layout::Null => return Ok(0),
+            Layout::Fixed(_) | Layout::Temporal => return Ok(len),
+            Layout::LengthEncoded => {}
+        }
+    }
+    Ok(len.saturating_add(lenenc::encoded_len(len as u64)))
+}
 
 /// Validate one binary row and optionally store spans in its actual byte owner.
 /// `base` is the row's absolute offset in that owner. Discarded rows undergo
@@ -25,11 +79,7 @@ pub fn scan_row(
         if data.first() != Some(&0) {
             return Err(WireError::Malformed("expected binary row marker").into());
         }
-        let bitmap_length = columns
-            .len()
-            .checked_add(9)
-            .ok_or(WireError::Malformed("binary NULL bitmap overflow"))?
-            / 8;
+        let bitmap_length = null_bitmap_len(columns.len())?;
         let mut position = 1 + bitmap_length;
         let bitmap = data
             .get(1..position)
@@ -39,36 +89,37 @@ pub fn scan_row(
         }
         for (index, column) in columns.iter().enumerate() {
             let bit = index + 2;
-            let null = bitmap[bit / 8] & (1 << (bit % 8)) != 0 || column.type_code == 6;
-            let field = if null {
-                Cell::null()
+            let kind = if bitmap[bit / 8] & (1 << (bit % 8)) != 0 {
+                Layout::Null
             } else {
-                let start = position;
-                let (start, end) = match column.type_code {
-                    1 => (start, advance(data, &mut position, 1)?),
-                    2 | 13 => (start, advance(data, &mut position, 2)?),
-                    3 | 4 | 9 => (start, advance(data, &mut position, 4)?),
-                    5 | 8 => (start, advance(data, &mut position, 8)?),
-                    7 | 10..=12 | 14 => {
-                        let length = *data
-                            .get(position)
-                            .ok_or(WireError::Malformed("missing binary temporal length"))?;
-                        (
-                            start,
-                            advance(data, &mut position, usize::from(length) + 1)?,
-                        )
-                    }
-                    0 | 15 | 16 | 242 | 245..=255 => {
-                        let length = length(data, &mut position)?;
-                        let start = position;
-                        (start, advance(data, &mut position, length)?)
-                    }
-                    _ => return Err(ResultError::Unsupported("unknown binary column type")),
-                };
+                layout(column.type_code)
+                    .ok_or(ResultError::Unsupported("unknown binary column type"))?
+            };
+            let start = position;
+            let span = match kind {
+                Layout::Null => None,
+                Layout::Fixed(width) => Some((start, advance(data, &mut position, width)?)),
+                Layout::Temporal => {
+                    let length = *data
+                        .get(position)
+                        .ok_or(WireError::Malformed("missing binary temporal length"))?;
+                    Some((
+                        start,
+                        advance(data, &mut position, usize::from(length) + 1)?,
+                    ))
+                }
+                Layout::LengthEncoded => {
+                    let width = length(data, &mut position)?;
+                    Some((position, advance(data, &mut position, width)?))
+                }
+            };
+            let field = if let Some((start, end)) = span {
                 // This also validates temporal lengths/components when the row
                 // is discarded instead of retained for a later Decode call.
                 value(column, &data[start..end])?;
                 Cell::range(base + start, base + end)?
+            } else {
+                Cell::null()
             };
             if let Some(fields) = &mut fields {
                 fields.push(field)?;
@@ -282,6 +333,80 @@ mod tests {
             panic!("expected columns");
         };
         rows.columns[0]
+    }
+
+    #[test]
+    fn wire_lengths_follow_scanned_spans_for_every_type() {
+        for code in 0..=u8::MAX {
+            let columns = [column(code, false)];
+            let mut fields = Buffer::new();
+            scan_row(&[0, 4], &columns, 0, Some(&mut fields)).unwrap();
+            assert!(fields[0].get(&[]).unwrap().is_none());
+            assert_eq!(field_wire_len(RowEncoding::Binary, code, None).unwrap(), 0);
+            assert_eq!(field_wire_len(RowEncoding::Text, code, None).unwrap(), 1);
+            let mut row = vec![0, 0];
+            match code {
+                1 | 7 | 10..=12 | 14 => row.push(0),
+                2 | 13 => row.extend([0; 2]),
+                3 | 4 | 9 => row.extend([0; 4]),
+                5 | 8 => row.extend([0; 8]),
+                6 => {}
+                0 | 15 | 16 | 242 | 245..=255 => row.extend([2, 1, 2]),
+                _ => {
+                    assert!(matches!(
+                        scan_row(&row, &columns, 0, None),
+                        Err(ResultError::Unsupported(_))
+                    ));
+                    assert!(field_wire_len(RowEncoding::Binary, code, Some(0)).is_err());
+                    continue;
+                }
+            }
+            scan_row(&row, &columns, 0, Some(&mut fields)).unwrap();
+            let span = fields[1].get(&row).unwrap().map(<[u8]>::len);
+            assert_eq!(span.is_none(), code == 6);
+            assert_eq!(
+                field_wire_len(RowEncoding::Binary, code, span).unwrap(),
+                row.len() - 2,
+                "code {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_prefix_widths_at_length_boundaries() {
+        for (len, prefix) in [
+            (250, 1),
+            (251, 3),
+            (65535, 3),
+            (65536, 4),
+            (16777215, 4),
+            (16777216, 9),
+        ] {
+            for encoding in [RowEncoding::Text, RowEncoding::Binary] {
+                assert_eq!(
+                    field_wire_len(encoding, 253, Some(len)).unwrap(),
+                    len + prefix
+                );
+            }
+        }
+        assert_eq!(
+            field_wire_len(RowEncoding::Text, 1, Some(usize::MAX)).unwrap(),
+            usize::MAX
+        );
+    }
+
+    #[test]
+    fn bitmap_rounding_matches_scan_and_rejects_overflow() {
+        for (count, width) in [(0, 1), (6, 1), (7, 2), (14, 2), (15, 3)] {
+            assert_eq!(null_bitmap_len(count).unwrap(), width);
+            let columns = vec![column(6, false); count];
+            let row = vec![0; 1 + width];
+            scan_row(&row, &columns, 0, None).unwrap();
+            assert!(scan_row(&row[..width], &columns, 0, None).is_err());
+        }
+        assert_eq!(null_bitmap_len(usize::MAX - 9).unwrap(), usize::MAX / 8);
+        assert!(null_bitmap_len(usize::MAX - 8).is_err());
+        assert!(null_bitmap_len(usize::MAX).is_err());
     }
 
     #[test]

@@ -20,7 +20,7 @@ pub(super) struct ColumnarKind {
 }
 
 pub(crate) struct ColumnarPlan {
-    pub(crate) schema: SchemaRef,
+    pub(super) schema: SchemaRef,
     pub(crate) target: ColumnarProvider,
     pub(super) kinds: Vec<ColumnarKind>,
     _charge: Reservation,
@@ -28,13 +28,13 @@ pub(crate) struct ColumnarPlan {
 
 impl ColumnarPlan {
     /// Use the same frozen text decoder for sizing and materialization.
-    pub(crate) fn text_codec(&self, index: usize) -> OutputCodec {
+    pub(super) fn text_codec(&self, index: usize) -> OutputCodec {
         self.kinds[index].decode.text
     }
 
     /// Fixed bridge allowance per batch, including one for an empty stream.
     /// Add the per-node Polars estimates for the actual prefix separately.
-    pub(crate) fn bridge_descriptor_bytes(&self) -> Option<usize> {
+    pub(super) fn bridge_descriptor_bytes(&self) -> Option<usize> {
         // Include the stream header and room for nested array/schema pairs,
         // their release state, and batch-local layout and token vectors.
         self.kinds.len().checked_mul(4096)?.checked_add(1024)

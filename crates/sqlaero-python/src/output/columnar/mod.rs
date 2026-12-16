@@ -8,7 +8,8 @@ mod schema;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use self::accounting::{LiveCharges, estimate_polars_bridge_bytes};
+use self::accounting::estimate_polars_bridge_bytes;
+pub(crate) use self::accounting::{LiveCharges, RowCost, estimate_row_cost};
 pub(crate) use self::bridge::{ColumnarOutput, ColumnarTarget};
 pub(crate) use self::builder::RowSlice;
 pub(crate) use self::schema::ColumnarPlan;
@@ -17,6 +18,8 @@ use crate::{control::Checkpoint, errors, py_util::vec_exact as reserve};
 use pyo3::prelude::*;
 use sqlaero_core::{error::ClientErrorCode as Code, memory::Scope};
 use std::sync::Arc;
+
+const CHUNK_BYTES: usize = 32 * 1024;
 
 fn invalid(py: Python<'_>, message: &str) -> PyErr {
     errors::client(py, Code::DecodeContent, message)

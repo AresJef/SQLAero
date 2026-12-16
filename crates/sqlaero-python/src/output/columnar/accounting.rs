@@ -1,8 +1,16 @@
 //! Keep quota with Arrow allocations and Polars copies until handover or final drop.
 #![deny(unsafe_code)]
+use super::{ColumnarPlan, RowSlice};
+use crate::{control, errors};
 use arrow_buffer::{ArrowNativeType, Buffer, MemoryPool, MemoryReservation};
 use arrow_schema::DataType;
+use pyo3::prelude::*;
 use sqlaero_core::memory::Reservation;
+use sqlaero_core::{
+    protocol::binary,
+    result::{text::RowBatch, value::RowEncoding},
+    transport::deadline::IoBudget,
+};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
@@ -121,7 +129,7 @@ pub(super) fn claim_buffer<T: ArrowNativeType>(
 
 /// Extra Polars conversion bytes for one column of one batch. The supported
 /// lists have scalar children. Pass the actual flattened member count.
-pub(crate) fn estimate_polars_bridge_bytes(
+pub(super) fn estimate_polars_bridge_bytes(
     dtype: &DataType,
     slots: usize,
     child_slots: usize,
@@ -148,4 +156,110 @@ pub(crate) fn estimate_polars_bridge_bytes(
         }),
         _ => Some(0),
     }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RowCost {
+    pub(crate) credit: usize,
+    pub(crate) wire_bytes: usize,
+}
+
+/// Estimate delivery and framing independently. After invalid text, keep
+/// scanning wire spans and leave content diagnostics to materialization.
+pub(crate) fn estimate_row_cost(
+    py: Python<'_>,
+    plan: &ColumnarPlan,
+    batch: &RowBatch,
+    index: usize,
+    budget: &IoBudget,
+) -> PyResult<RowCost> {
+    let cells = batch
+        .row(index)
+        .ok_or_else(|| errors::internal_state(py, "Missing first streaming row"))?;
+    let mut wire_bytes = match batch.encoding {
+        RowEncoding::Binary => {
+            1 + binary::null_bitmap_len(cells.len()).map_err(|e| errors::wire(py, e))?
+        }
+        RowEncoding::Text => 0,
+    };
+    let mut invalid = false;
+    let mut bytes = plan
+        .bridge_descriptor_bytes()
+        .unwrap_or(usize::MAX)
+        .saturating_add(size_of::<RowSlice<'_>>());
+    for (i, ((field, cell), column)) in plan
+        .schema
+        .fields()
+        .iter()
+        .zip(cells)
+        .zip(batch.columns.iter())
+        .enumerate()
+    {
+        if i.is_multiple_of(64) {
+            control::checkpoint(py, Some(budget))?;
+        }
+        let dtype = field.data_type();
+        let raw = cell.get(&batch.bytes).map_err(|e| errors::wire(py, e))?;
+        let wire = binary::field_wire_len(batch.encoding, column.type_code, raw.map(<[u8]>::len))
+            .map_err(|e| errors::wire(py, e))?;
+        wire_bytes = wire_bytes.saturating_add(wire);
+        if invalid {
+            continue;
+        }
+        let mut children = 0usize;
+        let payload = raw.unwrap_or_default();
+        let width = match dtype {
+            DataType::Binary => 8usize.saturating_add(payload.len()),
+            DataType::Struct(_) => 12usize.saturating_add(payload.len().saturating_sub(4)),
+            DataType::List(child) if child.data_type() == &DataType::Float32 => {
+                children = payload.len() / 4;
+                8usize.saturating_add(payload.len())
+            }
+            DataType::Utf8 | DataType::List(_) => {
+                let set = matches!(dtype, DataType::List(_));
+                let codec = plan.text_codec(i);
+                let mut width = if set { 12usize } else { 8usize };
+                let mut pos = 0;
+                let mut checked = 0;
+                if set && !payload.is_empty() {
+                    children = 1;
+                }
+                while pos < payload.len() {
+                    // The builder owns all content errors and row diagnostics.
+                    let Ok((ch, end)) = codec.point(payload, pos) else {
+                        invalid = true;
+                        break;
+                    };
+                    if set && ch == ',' {
+                        children += 1;
+                    } else {
+                        width = width.saturating_add(ch.len_utf8());
+                    }
+                    pos = end;
+                    if pos - checked >= super::CHUNK_BYTES {
+                        control::checkpoint(py, Some(budget))?;
+                        checked = pos;
+                    }
+                }
+                width.saturating_add(children.saturating_mul(4))
+            }
+            _ => dtype.primitive_width().unwrap_or(0),
+        };
+        if invalid {
+            continue;
+        }
+        bytes = bytes.saturating_add(width);
+        if raw.is_none() && !matches!(dtype, DataType::Null) {
+            bytes = bytes.saturating_add(1);
+        }
+        if plan.target == crate::providers::ColumnarProvider::Polars {
+            bytes = bytes.saturating_add(
+                estimate_polars_bridge_bytes(dtype, 1, children).unwrap_or(usize::MAX),
+            );
+        }
+    }
+    Ok(RowCost {
+        credit: bytes,
+        wire_bytes,
+    })
 }

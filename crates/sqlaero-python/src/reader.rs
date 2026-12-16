@@ -6,7 +6,7 @@ use crate::{
     control,
     cursor::CursorFormat,
     errors, metadata, output,
-    output::columnar::{self, ColumnarPlan, ColumnarTarget, RowSlice},
+    output::columnar::{self, ColumnarPlan, ColumnarTarget, RowCost as BatchCost, RowSlice},
     types::ColumnarApi,
     types::OutputTypes,
 };
@@ -161,12 +161,6 @@ pub(crate) struct PreparedResult {
     data: Option<Arc<ReadData>>,
     total: usize,
 }
-#[derive(Clone, Copy, Default)]
-struct BatchCost {
-    credit: usize,
-    wire_bytes: usize,
-}
-
 impl BatchCost {
     fn include(&mut self, other: Self) {
         self.credit = self.credit.max(other.credit);
@@ -545,114 +539,9 @@ impl Reader {
         index: usize,
         budget: &IoBudget,
     ) -> PyResult<BatchCost> {
-        use arrow_schema::DataType as D;
         #[cfg(test)]
         CREDIT_SCANS.set(CREDIT_SCANS.get() + 1);
-        let cells = batch
-            .row(index)
-            .ok_or_else(|| errors::internal_state(py, "Missing first streaming row"))?;
-        let binary = matches!(
-            batch.encoding,
-            sqlaero_core::result::value::RowEncoding::Binary
-        );
-        let mut wire_bytes = if binary { 1 + (cells.len() + 9) / 8 } else { 0 };
-        let mut invalid = false;
-        let mut bytes = layout
-            .plan
-            .bridge_descriptor_bytes()
-            .unwrap_or(usize::MAX)
-            .saturating_add(size_of::<RowSlice<'_>>());
-        for (i, ((field, cell), column)) in layout
-            .plan
-            .schema
-            .fields()
-            .iter()
-            .zip(cells)
-            .zip(batch.columns.iter())
-            .enumerate()
-        {
-            if i.is_multiple_of(64) {
-                control::checkpoint(py, Some(budget))?;
-            }
-            let dtype = field.data_type();
-            let raw = cell.get(&batch.bytes).map_err(|e| errors::wire(py, e))?;
-            let wire = match raw {
-                None => usize::from(!binary),
-                // Binary scan_row retains the complete numeric or temporal
-                // span, including the temporal length byte. Only length-
-                // encoded fields need their stripped prefix restored.
-                Some(value) if binary && matches!(column.type_code, 1..=5 | 7..=14) => value.len(),
-                Some(value) => {
-                    let prefix = match value.len() {
-                        0..=250 => 1,
-                        251..=65535 => 3,
-                        65536..=16777215 => 4,
-                        _ => 9,
-                    };
-                    value.len().saturating_add(prefix)
-                }
-            };
-            wire_bytes = wire_bytes.saturating_add(wire);
-            if invalid {
-                continue;
-            }
-            let mut children = 0usize;
-            let payload = raw.unwrap_or_default();
-            let width = match dtype {
-                D::Binary => 8usize.saturating_add(payload.len()),
-                D::Struct(_) => 12usize.saturating_add(payload.len().saturating_sub(4)),
-                D::List(child) if child.data_type() == &D::Float32 => {
-                    children = payload.len() / 4;
-                    8usize.saturating_add(payload.len())
-                }
-                D::Utf8 | D::List(_) => {
-                    let set = matches!(dtype, D::List(_));
-                    let codec = layout.plan.text_codec(i);
-                    let mut width = if set { 12usize } else { 8usize };
-                    let mut pos = 0;
-                    let mut checked = 0;
-                    if set && !payload.is_empty() {
-                        children = 1;
-                    }
-                    while pos < payload.len() {
-                        // The builder owns all content errors and row diagnostics.
-                        let Ok((ch, end)) = codec.point(payload, pos) else {
-                            invalid = true;
-                            break;
-                        };
-                        if set && ch == ',' {
-                            children += 1;
-                        } else {
-                            width = width.saturating_add(ch.len_utf8());
-                        }
-                        pos = end;
-                        if pos - checked >= 32768 {
-                            control::checkpoint(py, Some(budget))?;
-                            checked = pos;
-                        }
-                    }
-                    width.saturating_add(children.saturating_mul(4))
-                }
-                _ => dtype.primitive_width().unwrap_or(0),
-            };
-            if invalid {
-                continue;
-            }
-            bytes = bytes.saturating_add(width);
-            if raw.is_none() && !matches!(dtype, D::Null) {
-                bytes = bytes.saturating_add(1);
-            }
-            if layout.plan.target == crate::providers::ColumnarProvider::Polars {
-                bytes = bytes.saturating_add(
-                    columnar::estimate_polars_bridge_bytes(dtype, 1, children)
-                        .unwrap_or(usize::MAX),
-                );
-            }
-        }
-        Ok(BatchCost {
-            credit: bytes,
-            wire_bytes,
-        })
+        columnar::estimate_row_cost(py, &layout.plan, batch, index, budget)
     }
 
     /// Publish a smaller index first. Its cells still address the original

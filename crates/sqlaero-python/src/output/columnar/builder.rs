@@ -1,7 +1,7 @@
 //! Size each batch before allocating its final typed buffers.
 #![deny(unsafe_code)]
 use super::{
-    Code, ColumnarPlan, LiveCharges,
+    CHUNK_BYTES, Code, ColumnarPlan, LiveCharges,
     accounting::{ChargeToken, claim_buffer},
     estimate_polars_bridge_bytes, invalid, overflow, reserve,
     schema::ColumnarKind,
@@ -108,7 +108,7 @@ impl Context<'_> {
     fn work(&self, bytes: usize) -> PyResult<()> {
         let used = self.bytes.get().saturating_add(bytes);
         let cells = self.cells.get() + usize::from(bytes == 0);
-        if used >= 32764 || cells >= 64 {
+        if used >= CHUNK_BYTES - 4 || cells >= 64 {
             self.bytes.set(0);
             self.cells.set(0);
             control::checkpoint(self.py, self.control)
@@ -172,7 +172,7 @@ impl Context<'_> {
                 emit(Some(bytes))?;
             }
             pos = end;
-            if pos - progress >= 32768 {
+            if pos - progress >= CHUNK_BYTES {
                 self.work(pos - progress)?;
                 progress = pos;
             }
@@ -207,7 +207,7 @@ impl Context<'_> {
             }
             Kind::Geometry => size.bytes = raw.len().saturating_sub(4),
             Kind::Vector => {
-                for chunk in raw.chunks(32768) {
+                for chunk in raw.chunks(CHUNK_BYTES) {
                     size.children += vector::validate(chunk).map_err(|e| invalid(self.py, e.0))?;
                     self.work(chunk.len())?;
                 }
@@ -619,7 +619,7 @@ impl Column<'_> {
                 visit(&mut |value| {
                     if let Some(v) = value {
                         let raw = bytes(v).map_err(|e| invalid(py, e.0))?;
-                        for chunk in raw.chunks(32768) {
+                        for chunk in raw.chunks(CHUNK_BYTES) {
                             let elements = vector::elements(chunk).map_err(|e| invalid(py, e.0))?;
                             for n in elements {
                                 floats
@@ -692,7 +692,7 @@ impl Column<'_> {
                             } else if let Kind::Bit { width, .. } = kind {
                                 decode::bit(raw, width).map_err(|e| invalid(py, e.0))?;
                             }
-                            for chunk in raw.chunks(32768) {
+                            for chunk in raw.chunks(CHUNK_BYTES) {
                                 payload
                                     .extend_from_slice(chunk)
                                     .map_err(|e| output::memory(py, e))?;
