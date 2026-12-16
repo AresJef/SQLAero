@@ -48,14 +48,7 @@ fn integer<'a, 'py>(
         return Ok(Cow::Borrowed(integer));
     }
     let py = value.py();
-    crate::control::callback(py, budget, || {
-        // SAFETY: attached and owned input; the approved integer protocol
-        // returns a new exact integer or preserves its actual exception.
-        unsafe {
-            Ok(Bound::<PyAny>::from_owned_ptr_or_err(py, pyo3::ffi::PyNumber_Index(value.as_ptr()))?
-                .cast_into_unchecked::<PyInt>())
-        }
-    }).inspect_err(|error| {
+    crate::control::callback(py, budget, || crate::py_util::number_index(value)).inspect_err(|error| {
         errors::note_format(py, error, format_args!(
             "while reading struct_time {} [{index}]; an integer or __index__ result is required",
             STRUCT_FIELDS[index],

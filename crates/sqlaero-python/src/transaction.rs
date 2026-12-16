@@ -1,5 +1,7 @@
 //! One managed transaction scope without holding the wire during user code.
 
+#![deny(unsafe_code)]
+
 use crate::{
     connection::{Connection, ControlAttempt},
     cursor::{CursorCore, CursorHandle},

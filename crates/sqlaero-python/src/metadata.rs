@@ -1,6 +1,6 @@
 //! Immutable result metadata with native unique keys and lazy Python values.
 
-use crate::py_util::{bool_obj, int_u64, once_try_init};
+use crate::py_util::{DirectUnicode, bool_obj, int_u64, once_try_init};
 use crate::{errors, output};
 use pyo3::exceptions::{
     PyIndexError, PyKeyError, PyOverflowError, PyTypeError, PyUnicodeEncodeError,
@@ -208,20 +208,7 @@ fn internal(py: Python<'_>, message: &'static str) -> PyErr {
     errors::client(py, ClientErrorCode::InternalState, message)
 }
 fn wtf8<'py>(py: Python<'py>, data: &[u8]) -> PyResult<Bound<'py, PyString>> {
-    // SAFETY: the initialized lossless UTF-8/WTF-8 slice stays alive for the
-    // copying decoder. surrogatepass preserves recovered metadata bytes.
-    unsafe {
-        Bound::<PyAny>::from_owned_ptr_or_err(
-            py,
-            pyo3::ffi::PyUnicode_DecodeUTF8(
-                data.as_ptr().cast(),
-                data.len() as isize,
-                c"surrogatepass".as_ptr(),
-            ),
-        )?
-        .cast_into()
-        .map_err(Into::into)
-    }
+    crate::py_util::decode_unicode(py, data, DirectUnicode::Utf8, c"surrogatepass")
 }
 fn text_bytes(value: &Option<Arc<NativeText>>) -> &[u8] {
     value.as_ref().map_or(b"", |value| value.bytes.as_slice())

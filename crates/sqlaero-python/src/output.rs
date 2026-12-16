@@ -1,11 +1,14 @@
 //! Final Python values from prepared native fields; no Python decoder loops.
 
+#![deny(unsafe_code)]
+
 pub(crate) mod columnar;
 pub(crate) mod geometry;
 
 use crate::control::{self, Checkpoint, WORK_BYTES};
 use crate::py_util::{
-    bytes, codepoints, float_f64, int_i64, int_u64, int_u128, int_usize, tuple_from_ready_vec,
+    DirectUnicode, bytes, codepoints, float_f64, int_i64, int_u64, int_u128, int_usize,
+    tuple_from_ready_vec,
 };
 use crate::{errors, json, types::OutputTypes};
 use pyo3::exceptions::PyUnicodeDecodeError;
@@ -380,35 +383,10 @@ fn text_checked<'py>(
     scope: Option<&Arc<Scope>>,
     control: Option<&dyn Checkpoint>,
 ) -> PyResult<Bound<'py, PyString>> {
-    let handler = if strict {
-        c"strict".as_ptr()
-    } else {
-        c"surrogateescape".as_ptr()
-    };
-    let pointer = match codec {
-        OutputCodec::Utf8(_) => {
-            // SAFETY: attached copying decoder; the initialized slice remains
-            // valid and the static error-handler C string is NUL-terminated.
-            unsafe {
-                pyo3::ffi::PyUnicode_DecodeUTF8(data.as_ptr().cast(), data.len() as isize, handler)
-            }
-        }
-        OutputCodec::Ascii(_) => {
-            // SAFETY: same lifetime and attached-decoder conditions as above.
-            unsafe {
-                pyo3::ffi::PyUnicode_DecodeASCII(data.as_ptr().cast(), data.len() as isize, handler)
-            }
-        }
-        OutputCodec::ByteValues(_) => {
-            // SAFETY: every input byte has one Latin-1-valued Unicode scalar.
-            unsafe {
-                pyo3::ffi::PyUnicode_DecodeLatin1(
-                    data.as_ptr().cast(),
-                    data.len() as isize,
-                    handler,
-                )
-            }
-        }
+    let encoding = match codec {
+        OutputCodec::Utf8(_) => DirectUnicode::Utf8,
+        OutputCodec::Ascii(_) => DirectUnicode::Ascii,
+        OutputCodec::ByteValues(_) => DirectUnicode::Latin1,
         _ => {
             return codepoints(
                 py,
@@ -416,12 +394,16 @@ fn text_checked<'py>(
             );
         }
     };
-    // SAFETY: each documented Unicode decoder above returns a new Unicode
-    // reference or NULL with the original exception set. The same constructor
-    // contract used by codepoints makes a second dynamic type check redundant.
-    unsafe {
-        Ok(Bound::<PyAny>::from_owned_ptr_or_err(py, pointer)?.cast_into_unchecked::<PyString>())
-    }
+    crate::py_util::decode_unicode(
+        py,
+        data,
+        encoding,
+        if strict {
+            c"strict"
+        } else {
+            c"surrogateescape"
+        },
+    )
 }
 
 fn json_value<'py>(

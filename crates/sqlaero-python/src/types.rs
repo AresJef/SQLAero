@@ -1,5 +1,7 @@
 //! Interpreter-owned Python types shared with result materialization.
 
+#![deny(unsafe_code)]
+
 use crate::providers::{NumpyVectorApi, PandasOutputApi, PolarsOutputApi, PyArrowOutputApi};
 use pyo3::class::{PyTraverseError, PyVisit};
 use pyo3::prelude::*;

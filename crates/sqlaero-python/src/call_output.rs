@@ -1,5 +1,7 @@
 //! Local, independently owned managed-CALL outputs and atomic Python caching.
 
+#![deny(unsafe_code)]
+
 use crate::{errors, output, reader, types::OutputTypes};
 use pyo3::class::{PyTraverseError, PyVisit};
 use pyo3::prelude::*;
@@ -123,15 +125,8 @@ impl Snapshot {
             } else {
                 crate::py_util::dict_new(py)?
             };
-            // SAFETY: this attached constructor owns a reference to the exact dict.
-            // The dict is private and never mutated after its proxy is published.
-            // NULL preserves the actual Python allocation exception.
-            let mapping = unsafe {
-                Bound::<PyAny>::from_owned_ptr_or_err(
-                    py,
-                    pyo3::ffi::PyDictProxy_New(dictionary.as_ptr()),
-                )?
-            };
+            // The dict stays private and is never mutated after publication.
+            let mapping = crate::py_util::dict_proxy(py, &dictionary)?;
             py.check_signals()?;
             Ok(mapping.unbind())
         })?;

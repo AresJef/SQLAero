@@ -685,6 +685,58 @@ pub(crate) fn dict_new(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
 }
 
 #[inline]
+pub(crate) fn dict_proxy<'py>(
+    py: Python<'py>,
+    dict: &Bound<'py, PyDict>,
+) -> PyResult<Bound<'py, PyAny>> {
+    // SAFETY: the attached dict stays alive through construction. The proxy
+    // retains its own reference, or CPython returns NULL with an exception.
+    unsafe { Bound::from_owned_ptr_or_err(py, pyo3::ffi::PyDictProxy_New(dict.as_ptr())) }
+}
+
+#[inline]
+pub(crate) fn number_index<'py>(value: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyInt>> {
+    // SAFETY: the bound input remains alive across __index__. CPython returns
+    // a new exact int reference or NULL with the original exception.
+    unsafe {
+        Ok(Bound::<PyAny>::from_owned_ptr_or_err(
+            value.py(),
+            pyo3::ffi::PyNumber_Index(value.as_ptr()),
+        )?
+        .cast_into_unchecked::<PyInt>())
+    }
+}
+
+pub(crate) enum DirectUnicode {
+    Utf8,
+    Ascii,
+    Latin1,
+}
+
+#[inline]
+pub(crate) fn decode_unicode<'py>(
+    py: Python<'py>,
+    data: &[u8],
+    encoding: DirectUnicode,
+    errors: &std::ffi::CStr,
+) -> PyResult<Bound<'py, PyString>> {
+    let length = isize::try_from(data.len()).map_err(|_| errors::memory_error(py))?;
+    let bytes = data.as_ptr().cast();
+    let handler = errors.as_ptr();
+    // SAFETY: the initialized slice and NUL-terminated handler remain live
+    // through decoding. Each decoder returns a new Unicode reference or
+    // NULL with an exception set while the thread is attached.
+    unsafe {
+        let pointer = match encoding {
+            DirectUnicode::Utf8 => pyo3::ffi::PyUnicode_DecodeUTF8(bytes, length, handler),
+            DirectUnicode::Ascii => pyo3::ffi::PyUnicode_DecodeASCII(bytes, length, handler),
+            DirectUnicode::Latin1 => pyo3::ffi::PyUnicode_DecodeLatin1(bytes, length, handler),
+        };
+        Ok(Bound::<PyAny>::from_owned_ptr_or_err(py, pointer)?.cast_into_unchecked::<PyString>())
+    }
+}
+
+#[inline]
 pub(crate) fn unicode_from_object<'py>(
     value: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyString>> {

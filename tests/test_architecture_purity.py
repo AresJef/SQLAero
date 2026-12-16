@@ -551,6 +551,15 @@ def test_type_ignore_guard_checks_only_comments(
             test_public_python_has_no_unapproved_type_ignores()
 
 
+def test_result_modules_deny_unsafe_code() -> None:
+    modules = ("output", "reader", "call_output", "cursor", "transaction", "types")
+    files = [PYTHON / f"{module}.rs" for module in modules]
+    for path in files:
+        code = _rust_code(path.read_text(encoding="utf-8"))
+        assert code.lstrip().startswith("#![deny(unsafe_code)]"), path
+    _reject(files, re.compile(r"\bunsafe\b"), code_only=True)
+
+
 def test_json_writer_has_no_ffi_or_mysql_coupling() -> None:
     files = [PYTHON / "target/json.rs", *(PYTHON / "target/json").rglob("*.rs")]
     _reject(files, WRITER_FFI, code_only=True, forbidden_paths=JSON_WRITER_PATHS)

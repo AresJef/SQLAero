@@ -1,5 +1,7 @@
 //! Thin public Cursor over one native incremental request and buffered Reader.
 
+#![deny(unsafe_code)]
+
 use crate::{
     config::{self, Argument},
     connection::{CommandRole, Connection},

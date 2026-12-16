@@ -1,5 +1,7 @@
 //! Buffered fetch ownership and one atomic position commit per output call.
 
+#![deny(unsafe_code)]
+
 use crate::{
     control,
     cursor::CursorFormat,
@@ -1448,12 +1450,8 @@ impl Reader {
         value: &Bound<'_, PyAny>,
         overflow_message: &'static str,
     ) -> PyResult<i128> {
-        // SAFETY: attached Python owns value. The public integer protocol
-        // returns a new owning exact integer or the original callback error.
         // Callers hold only the operation permit, with no locked state.
-        let index = unsafe {
-            Bound::<PyAny>::from_owned_ptr_or_err(py, pyo3::ffi::PyNumber_Index(value.as_ptr()))?
-        };
+        let index = crate::py_util::number_index(value)?;
         self.open(py)?;
         match index.extract::<i128>() {
             Err(error) if error.is_instance_of::<PyOverflowError>(py) => Err(
