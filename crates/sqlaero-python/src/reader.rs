@@ -3924,7 +3924,7 @@ import types, numpy
 conn.decode_vector=True
 row=conn.cursor(dict,prepared=True)
 no_buffer=types.ModuleType('numpy')
-no_buffer.__version__='1.26.0'
+no_buffer.__version__='2.1.0'
 for replacement in (None, types.ModuleType('numpy'), no_buffer):
     sys.modules['numpy']=replacement
     try:
@@ -3934,7 +3934,7 @@ for replacement in (None, types.ModuleType('numpy'), no_buffer):
                 if replacement is None:
                     assert isinstance(e,ModuleNotFoundError) and e.name=='numpy' and 'sqlaero[vector]' in str(e),repr(e)
                 else:
-                    expected='numpy.frombuffer' if replacement is no_buffer else 'numpy >= 1.26.0'
+                    expected='numpy.frombuffer' if replacement is no_buffer else 'numpy >= 2.1.0'
                     assert type(e).__name__=='NotSupportedError' and e.code==65556 and expected in str(e),repr(e)
             else: raise AssertionError()
     finally: sys.modules['numpy']=numpy

@@ -282,13 +282,10 @@ mod tests {
             assert!(error.to_string().contains("pip install 'sqlaero[vector]'"));
             assert!(vector.cached(py).is_none() && vector.native.is_some());
             for (version, expected) in [
-                (None, "CALL VECTOR output requires NumPy >= 1.26.0"),
+                (None, "CALL VECTOR output requires NumPy >= 2.1.0"),
+                (Some("2.0.2"), "CALL VECTOR output requires NumPy >= 2.1.0"),
                 (
-                    Some("1.25.2"),
-                    "CALL VECTOR output requires NumPy >= 1.26.0",
-                ),
-                (
-                    Some("1.26.0"),
+                    Some("2.1.0"),
                     "CALL VECTOR output requires NumPy with callable frombuffer and dtype APIs",
                 ),
             ] {
@@ -310,7 +307,7 @@ mod tests {
                 assert!(vector.cached(py).is_none() && vector.native.is_some());
             }
             let broken = PyModule::new(py, "numpy")?;
-            broken.add("__version__", "1.26.0")?;
+            broken.add("__version__", "2.1.0")?;
             py.run(
                 c"
 failure = NotImplementedError('provider error')
@@ -324,7 +321,7 @@ def dtype(name):
             for failure in [
                 broken.getattr("failure")?,
                 py.get_type::<pyo3::exceptions::PyNotImplementedError>()
-                    .call1(("numpy", ">=1.26.0"))?,
+                    .call1(("numpy", ">=2.1.0"))?,
             ] {
                 broken.setattr("failure", &failure)?;
                 modules.set_item("numpy", &broken)?;
@@ -609,7 +606,7 @@ def dtype(name):
             let numpy = py.import("numpy")?;
             let modules = py.import("sys")?.getattr("modules")?;
             let incomplete = PyModule::new(py, "numpy")?;
-            incomplete.add("__version__", "1.26.0")?;
+            incomplete.add("__version__", "2.1.0")?;
             incomplete.setattr("frombuffer", numpy.getattr("frombuffer")?)?;
             let native = rows(RowEncoding::Text, &[(242, 63)], &[b"\x04\x00\x00\x80\x3f"]);
             let options = Options {
@@ -677,9 +674,9 @@ assert failure is MemoryError, failure
         Python::attach(|py| {
             let numpy = py.import("numpy")?;
             let incomplete = PyModule::new(py, "numpy")?;
-            incomplete.add("__version__", "1.26.0")?;
+            incomplete.add("__version__", "2.1.0")?;
             let no_dtype = PyModule::new(py, "numpy")?;
-            no_dtype.add("__version__", "1.26.0")?;
+            no_dtype.add("__version__", "2.1.0")?;
             no_dtype.add("frombuffer", numpy.getattr("frombuffer")?)?;
             let modules = providers::module_dict(py);
             let faults = providers::AllocationProbe::new(py)?;

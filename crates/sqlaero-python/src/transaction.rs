@@ -489,7 +489,7 @@ class ArrowLoader:
         module.__version__ = version
         module.Table = type("Table", (), {})
         module.RecordBatchReader = type("Reader", (), {"from_stream": staticmethod(int)})
-        if version == "16.0.0":
+        if delay_import:
             time.sleep(0.05)
 
 loader = ArrowLoader()
@@ -504,10 +504,12 @@ try:
     for failure in (ModuleNotFoundError(name="dependency"), KeyboardInterrupt()):
         assert reject(tx, type(failure)) is failure
     failure = None
-    version = "0.1.0"
+    delay_import = False
+    version = "17.0.0"
     reject(tx, m.NotSupportedError, 65556)
     sys.modules.pop("pyarrow")
-    version = "16.0.0"
+    delay_import = True
+    version = "18.0.0"
     conn.operation_timeout = 0.02
     reject(tx, m.OperationalTimeoutError, 65544)
     assert not conn.closed

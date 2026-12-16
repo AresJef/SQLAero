@@ -1273,10 +1273,9 @@ mod tests {
                 )?;
             }
             for (package, minimum, expected) in [
-                ("numpy", (1, 26, 0), "Output requires numpy >= 1.26.0"),
-                ("pyarrow", (15, 0, 0), "Output requires pyarrow >= 15.0.0"),
-                ("pyarrow", (16, 0, 0), "Output requires pyarrow >= 16.0.0"),
-                ("pandas", (2, 2, 2), "Output requires pandas >= 2.2.2"),
+                ("numpy", (2, 1, 0), "Output requires numpy >= 2.1.0"),
+                ("pyarrow", (18, 0, 0), "Output requires pyarrow >= 18.0.0"),
+                ("pandas", (2, 2, 3), "Output requires pandas >= 2.2.3"),
                 ("polars", (1, 10, 0), "Output requires polars >= 1.10.0"),
             ] {
                 check(ProviderError::VersionTooOld { package, minimum }, expected)?;
@@ -1292,7 +1291,7 @@ mod tests {
             let exception = py.get_type::<pyo3::exceptions::PyNotImplementedError>();
             for original in [
                 exception.call1((("pyarrow", "RecordBatchReader"),))?,
-                exception.call1((("numpy", ">=1.26.0"),))?,
+                exception.call1((("numpy", ">=2.1.0"),))?,
                 exception.call1(("pyarrow", "RecordBatchReader"))?,
                 exception.call0()?,
             ] {

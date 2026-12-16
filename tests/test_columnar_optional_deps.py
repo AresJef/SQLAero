@@ -137,18 +137,25 @@ def test_replaced(label: str, backend: str, monkeypatch: pytest.MonkeyPatch) -> 
             cur.execute("SELECT 29")
             assert rows(cur.fetchone(), backend) == [(29,)]
         for package, version, minimum in VERSION_CASES[backend]:
-            check_minimum(db, kind(backend, False), package, version, minimum, monkeypatch)
+            check_minimum(db, backend, package, version, minimum, monkeypatch)
 
 
+PYARROW_CASE = ("pyarrow", "17.0.0", "18.0.0")
+PANDAS_MINIMUM = (2, 2, 3)
+PANDAS_PREVIOUS = (*PANDAS_MINIMUM[:2], PANDAS_MINIMUM[2] - 1)
 VERSION_CASES = {
-    "Arrow": [("pyarrow", "14.9.0", "15.0.0")],
-    "Pandas": [("pyarrow", "15.0.0", "16.0.0"), ("pandas", "2.2.1", "2.2.2")],
+    "Arrow": [PYARROW_CASE],
+    "Pandas": [
+        PYARROW_CASE,
+        ("pandas", ".".join(map(str, PANDAS_PREVIOUS)), ".".join(map(str, PANDAS_MINIMUM))),
+    ],
     "Polars": [("polars", version, "1.10.0") for version in ("1.9.0", "0.20.31", "1.10.0rc1")],
 }
 
 
-def check_minimum(db: Any, factory: Any, package: str, version: str | None,
+def check_minimum(db: Any, backend: str | None, package: str, version: str | None,
                   minimum: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    factory = sqlaero.Cursor if backend is None else kind(backend, False)
     module = __import__(package)
     before = questions(db)
     with db.cursor(factory) as cur, monkeypatch.context() as patch:
@@ -165,19 +172,21 @@ def check_minimum(db: Any, factory: Any, package: str, version: str | None,
             assert error.value.code == SQLAeroErrorCode.OUTPUT_UNSUPPORTED == 65556
             assert f"{package} >= {minimum}" in str(error.value)
     assert questions(db) == before + 1
-    if package == "pyarrow" and version == "15.0.0":
-        with monkeypatch.context() as patch, db.cursor(sqlaero.ArrowCursor) as arrow:
-            patch.setattr(module, "__version__", version)
-            arrow.execute("SELECT 17")
-            assert rows(arrow.fetchall(), "Arrow") == [(17,)]
+    with monkeypatch.context() as patch, db.cursor(factory) as cur:
+        patch.setattr(module, "__version__", minimum)
+        cur.execute("SELECT 17")
+        if backend is None:
+            assert cur.fetchone() == (17,)
+        else:
+            assert rows(cur.fetchall(), backend) == [(17,)]
 
 
 @requires_mysql
 @mysql_labels
-@pytest.mark.parametrize("version", ["1.25.2", None])
+@pytest.mark.parametrize("version", ["2.0.2", None])
 def test_vector_minimum(label: str, version: str | None, monkeypatch: pytest.MonkeyPatch) -> None:
     with live(label, decode_vector=True) as conn:
-        check_minimum(conn, sqlaero.Cursor, "numpy", version, "1.26.0", monkeypatch)
+        check_minimum(conn, None, "numpy", version, "2.1.0", monkeypatch)
 
 
 @pytest.mark.parametrize("package", ["pandas", "pyarrow"])
@@ -197,7 +206,8 @@ def test_provider_changed_before_publication(package: str, replace: bool) -> Non
 
     modules: dict[str, Any] = sys.modules
     original = ModuleType(package)
-    original.__dict__.update(__version__="16.0.0", Table=tuple, DataFrame=dict, ArrowDtype=str)
+    version = "2.2.3" if package == "pandas" else "18.0.0"
+    original.__dict__.update(__version__=version, Table=tuple, DataFrame=dict, ArrowDtype=str)
     replacement = ModuleType(package)
     replacement.__dict__.update(Table=list, DataFrame=list)
 
@@ -213,7 +223,7 @@ def test_provider_changed_before_publication(package: str, replace: bool) -> Non
 
         def exec_module(self, module: ModuleType) -> None:
             change_provider()
-            module.__dict__.update(__version__="16.0.0", RecordBatchReader=Reader)
+            module.__dict__.update(__version__="18.0.0", RecordBatchReader=Reader)
 
     class Reader:
         @staticmethod

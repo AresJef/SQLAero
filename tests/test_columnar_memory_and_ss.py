@@ -235,12 +235,12 @@ def check_transaction_preflight_retry(label: str, pa: Any, *, reject_json: bool)
         before = questions(conn)
         with pytest.MonkeyPatch.context() as patch:
             if not reject_json:
-                patch.setattr(pa, "__version__", "14.9.0")
+                patch.setattr(pa, "__version__", "17.0.0")
             with pytest.raises(NotSupportedError) as rejected:
                 tx.__enter__()
             assert rejected.value.code == 65556
             assert rejected.value.error_info.stage == "transaction.enter"
-            assert ("decode_json=False" if reject_json else "pyarrow >= 15.0.0") in str(rejected.value)
+            assert ("decode_json=False" if reject_json else "pyarrow >= 18.0.0") in str(rejected.value)
         assert not conn.closed and questions(conn) == before + 1
         conn.decode_json = False
         with tx as retry:
@@ -697,7 +697,7 @@ def test_slow_import_preserves_deferred_close(operation: str, monkeypatch: pytes
             self.called = True
             sleep(0.6)
             # No batch is consumed. Supply only the preflight API, even on Win-ARM64.
-            module.__version__ = "16.0.0"
+            module.__version__ = "18.0.0"
             module.Table = type("Table", (), {})
             module.RecordBatchReader = type("Reader", (), {"from_stream": staticmethod(int)})
 
@@ -789,7 +789,7 @@ def test_geometry_scan_interruption(target: str, monkeypatch: pytest.MonkeyPatch
 
             # Both scans must fail in the builder before Arrow export.
             module: Any = ModuleType("pyarrow")
-            module.__version__ = "16.0.0"
+            module.__version__ = "18.0.0"
             module.Table = tuple
             module.RecordBatchReader = Reader
             monkeypatch.setitem(sys.modules, "pyarrow", module)

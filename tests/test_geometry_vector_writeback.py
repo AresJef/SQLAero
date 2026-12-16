@@ -147,11 +147,11 @@ def test_numpy_lifetime(monkeypatch: pytest.MonkeyPatch) -> None:
             vector.to_numpy()
         assert missing.value.name == "numpy"
     with monkeypatch.context() as patch:
-        patch.setattr(np, "__version__", "1.25.2")
+        patch.setattr(np, "__version__", "2.0.2")
         with pytest.raises(NotSupportedError) as old:
             vector.to_numpy()
         assert old.value.code == 65556 and "CALL" not in str(old.value)
-        assert "NumPy >= 1.26.0" in str(old.value)
+        assert "NumPy >= 2.1.0" in str(old.value)
     array = vector.to_numpy()
     del vector
     assert array.dtype == np.dtype("<f4") and array.shape == (3,)

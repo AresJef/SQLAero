@@ -230,11 +230,11 @@ def test_vector_out(label: str, backend: str, monkeypatch: pytest.MonkeyPatch) -
                 assert rows(batch, backend) == [(7,)]
                 if label == "97":
                     with monkeypatch.context() as patch:
-                        patch.setattr(importlib.import_module("numpy"), "__version__", "1.25.2")
+                        patch.setattr(importlib.import_module("numpy"), "__version__", "2.0.2")
                         with pytest.raises(NotSupportedError) as old:
                             _ = cur.call_output_params
                         assert old.value.code == SQLAeroErrorCode.OUTPUT_UNSUPPORTED == 65556
-                        assert "NumPy >= 1.26.0" in str(old.value)
+                        assert "NumPy >= 2.1.0" in str(old.value)
                 outputs = cur.call_output_params
                 assert outputs is cur.call_output_params
                 if label == "97":

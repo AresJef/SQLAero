@@ -387,8 +387,8 @@ fn result_class(
         .ok_or(ProviderError::MissingResultClass)
 }
 
-fn from_stream(arrow: &Bound<'_, PyModule>, minimum: Release) -> Result<Py<PyAny>, ProviderError> {
-    require_version(arrow, "pyarrow", minimum)?;
+fn from_stream(arrow: &Bound<'_, PyModule>) -> Result<Py<PyAny>, ProviderError> {
+    require_version(arrow, "pyarrow", (18, 0, 0))?;
     let reader = required(arrow, "pyarrow", "RecordBatchReader")?;
     Ok(required(&reader, "pyarrow", "from_stream")?.unbind())
 }
@@ -397,7 +397,7 @@ fn from_stream(arrow: &Bound<'_, PyModule>, minimum: Release) -> Result<Py<PyAny
 pub(crate) fn load_pyarrow_output(py: Python<'_>) -> Result<PyArrowOutputApi, ProviderError> {
     let arrow = package(py, c"pyarrow", "arrow")?;
     Ok(PyArrowOutputApi {
-        from_stream: from_stream(&arrow, (15, 0, 0))?,
+        from_stream: from_stream(&arrow)?,
         table: result_class(&arrow, b"pyarrow", b"Table")?,
     })
 }
@@ -405,14 +405,14 @@ pub(crate) fn load_pyarrow_output(py: Python<'_>) -> Result<PyArrowOutputApi, Pr
 /// Pandas consumes the same Arrow stream, with its own installation extra.
 pub(crate) fn load_pandas_output(py: Python<'_>) -> Result<PandasOutputApi, ProviderError> {
     let pandas = package(py, c"pandas", "pandas")?;
-    require_version(&pandas, "pandas", (2, 2, 2))?;
+    require_version(&pandas, "pandas", (2, 2, 3))?;
     let arrow_dtype = required(&pandas, "pandas", "ArrowDtype")?
         .cast_into::<PyType>()
         .map_err(|_| missing_callable("pandas", "ArrowDtype"))?;
     let arrow = package(py, c"pyarrow", "pandas")?;
     Ok(PandasOutputApi {
         arrow_dtype: arrow_dtype.unbind(),
-        from_stream: from_stream(&arrow, (16, 0, 0))?,
+        from_stream: from_stream(&arrow)?,
         data_frame: result_class(&pandas, b"pandas", b"DataFrame")?,
     })
 }
@@ -432,7 +432,7 @@ pub(crate) fn load_polars_output(py: Python<'_>) -> Result<PolarsOutputApi, Prov
 /// Retain both NumPy's buffer constructor and the explicit little-endian dtype.
 pub(crate) fn load_numpy_vector(py: Python<'_>) -> Result<NumpyVectorApi, ProviderError> {
     let numpy = package(py, c"numpy", "vector")?;
-    require_version(&numpy, "numpy", (1, 26, 0))?;
+    require_version(&numpy, "numpy", (2, 1, 0))?;
     Ok(NumpyVectorApi {
         frombuffer: required(&numpy, "numpy", "frombuffer")?.unbind(),
         dtype: required(&numpy, "numpy", "dtype")?
@@ -608,15 +608,13 @@ mod tests {
             assert_eq!(meets_minimum(version, (1, 10, 0)), accepted, "{version:?}");
         }
         for (version, minimum, accepted) in [
-            ("14.0.2", (15, 0, 0), false),
-            ("15.0.0", (15, 0, 0), true),
-            ("15.0.2", (16, 0, 0), false),
-            ("16.0.0", (16, 0, 0), true),
-            ("2.2.1", (2, 2, 2), false),
-            ("2.2.2", (2, 2, 2), true),
-            ("2.3.0.dev0", (2, 2, 2), true),
-            ("1.25.2", (1, 26, 0), false),
-            ("1.26.0", (1, 26, 0), true),
+            ("17.0.0", (18, 0, 0), false),
+            ("18.0.0", (18, 0, 0), true),
+            ("2.2.3rc1", (2, 2, 3), false),
+            ("2.2.3", (2, 2, 3), true),
+            ("2.3.0.dev0", (2, 2, 3), true),
+            ("2.0.2", (2, 1, 0), false),
+            ("2.1.0", (2, 1, 0), true),
         ] {
             assert_eq!(meets_minimum(version, minimum), accepted, "{version:?}");
         }
@@ -653,16 +651,15 @@ mod tests {
                     matches!(error, ProviderError::VersionTooOld { package, minimum } if package == name && minimum == expected)
                 );
             };
-            arrow.add("__version__", "15.0.0")?;
-            pandas.add("__version__", "2.2.2")?;
+            arrow.add("__version__", "17.0.0")?;
+            pandas.add("__version__", "2.2.3")?;
+            reject(load_pandas_output(py).map(drop), "pyarrow", (18, 0, 0));
+            reject(load_pyarrow_output(py).map(drop), "pyarrow", (18, 0, 0));
+            arrow.setattr("__version__", "18.0.0")?;
             load_pyarrow_output(py).unwrap();
-            reject(load_pandas_output(py).map(drop), "pyarrow", (16, 0, 0));
-            arrow.setattr("__version__", "14.0.2")?;
-            reject(load_pyarrow_output(py).map(drop), "pyarrow", (15, 0, 0));
-            arrow.setattr("__version__", "16.0.0")?;
-            pandas.setattr("__version__", "2.2.1")?;
-            reject(load_pandas_output(py).map(drop), "pandas", (2, 2, 2));
-            pandas.setattr("__version__", "2.2.2")?;
+            pandas.setattr("__version__", "2.2.3rc1")?;
+            reject(load_pandas_output(py).map(drop), "pandas", (2, 2, 3));
+            pandas.setattr("__version__", "2.2.3")?;
             load_pandas_output(py).unwrap();
             let reject_polars = || reject(load_polars_output(py).map(drop), "polars", (1, 10, 0));
             reject_polars();
@@ -691,9 +688,9 @@ mod tests {
                 .err()
                 .unwrap();
             assert!(error.value(py).is(polars.getattr("failure")?));
-            numpy.add("__version__", "1.25.2")?;
-            reject(load_numpy_vector(py).map(drop), "numpy", (1, 26, 0));
-            numpy.setattr("__version__", "1.26.0")?;
+            numpy.add("__version__", "2.0.2")?;
+            reject(load_numpy_vector(py).map(drop), "numpy", (2, 1, 0));
+            numpy.setattr("__version__", "2.1.0")?;
             load_numpy_vector(py).unwrap();
             module_dict(py).set_item("numpy", py.None())?;
             let error = errors::output_capability(py, load_numpy_vector(py))
@@ -762,16 +759,16 @@ mod tests {
             let skip_arrow = skip_missing_pyarrow(py)?;
             type Loader = fn(Python<'_>) -> Result<(), ProviderError>;
             let loaders: [(&str, &str, &str, Loader); 4] = [
-                ("pyarrow", "RecordBatchReader", ">=15.0.0", |py| {
+                ("pyarrow", "RecordBatchReader", ">=18.0.0", |py| {
                     load_pyarrow_output(py).map(drop)
                 }),
-                ("pandas", "ArrowDtype", ">=2.2.2", |py| {
+                ("pandas", "ArrowDtype", ">=2.2.3", |py| {
                     load_pandas_output(py).map(drop)
                 }),
                 ("polars", "DataFrame", ">=1.10.0", |py| {
                     load_polars_output(py).map(drop)
                 }),
-                ("numpy", "frombuffer", ">=1.26.0", |py| {
+                ("numpy", "frombuffer", ">=2.1.0", |py| {
                     load_numpy_vector(py).map(drop)
                 }),
             ];
@@ -898,8 +895,8 @@ def __getattr__(name):
             assert_eq!(select(&table), None);
             spec.setattr("_initializing", false).unwrap();
 
-            arrow.add("__version__", "16.0.0").unwrap();
-            pandas.add("__version__", "2.2.2").unwrap();
+            arrow.add("__version__", "18.0.0").unwrap();
+            pandas.add("__version__", "2.2.3").unwrap();
             polars.setattr("__version__", "1.10.0").unwrap();
             let original = load_pyarrow_output(py).unwrap();
             arrow.delattr("Table").unwrap();
@@ -946,7 +943,7 @@ def __getattr__(name):
                 .unwrap();
             assert!(missing.to_string().contains("package 'pandas'"));
             let replacement = PyModule::new(py, "pyarrow").unwrap();
-            replacement.add("__version__", "15.0.0").unwrap();
+            replacement.add("__version__", "18.0.0").unwrap();
             modules.set_item("pyarrow", &replacement).unwrap();
             assert_eq!(select(&table), None);
             let unsupported = load_pyarrow_output(py).err().unwrap();

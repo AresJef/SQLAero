@@ -665,9 +665,9 @@ def unsupported(message):
     error = rejects(NotSupportedError, v.to_numpy)
     assert error.code == 65556 and error.message == message
     assert 'CALL VECTOR' not in str(error)
-np.__version__ = '1.25.2'
-unsupported('Vector.to_numpy() requires NumPy >= 1.26.0')
-np.__version__ = '1.26.0'
+np.__version__ = '2.0.2'
+unsupported('Vector.to_numpy() requires NumPy >= 2.1.0')
+np.__version__ = '2.1.0'
 unsupported('Vector.to_numpy() requires NumPy with callable frombuffer and dtype APIs')
 np.frombuffer = bytes
 unsupported('Vector.to_numpy() requires NumPy with callable frombuffer and dtype APIs')
