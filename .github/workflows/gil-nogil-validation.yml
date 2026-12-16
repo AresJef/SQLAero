@@ -94,7 +94,6 @@ jobs:
           with Path(os.environ['GITHUB_OUTPUT']).open('a', encoding='utf-8') as output:
               output.write(f'version={version}\nsha256={digest}\n')
               runtimes = [
-                  {'version': '3.12.10', 'minor': '3.12', 'runtime': '3.12', 'flavor': 'gil'},
                   {'version': '3.13.17', 'minor': '3.13', 'runtime': '3.13', 'flavor': 'gil'},
                   {'version': '3.14.9', 'minor': '3.14', 'runtime': '3.14', 'flavor': 'gil'},
                   {'version': '3.15.1', 'minor': '3.15', 'runtime': '3.15', 'flavor': 'gil'},
@@ -287,18 +286,27 @@ jobs:
         timeout-minutes: 3
         run: python tools/benchmark.py smoke --seconds 180 --output validation-evidence
       - name: Verify positional columns with Pandas 2.2.3
-        if: matrix.platform.name == 'macos-arm64' && matrix.python.runtime == '3.12' && !inputs.packaging_only
+        if: matrix.platform.name == 'macos-arm64' && matrix.python.runtime == '3.13' && !inputs.packaging_only
         run: |
           set -euo pipefail
-          python -m venv .pandas-compat
-          .pandas-compat/bin/python -m pip install --only-binary=:all: --report validation-evidence/pandas223-pip.json \
+          python -m venv "$RUNNER_TEMP/pandas-compat"
+          compat="$RUNNER_TEMP/pandas-compat/bin/python"
+          mkdir -p validation-evidence/pandas223
+          "$compat" -m pip install --only-binary=:all: --report validation-evidence/pandas223/pandas223-pip.json \
             numpy==2.3.5 pandas==2.2.3 pytest==9.1.1
-          .pandas-compat/bin/python -m pip install --no-deps dist/*.whl
-          .pandas-compat/bin/python tools/release_artifacts.py identity --kind original \
-            --wheel dist/*.whl --sdist source-dist/*.tar.gz --output validation-evidence/pandas223-wheel.json
-          .pandas-compat/bin/python -m pytest -q -rA tests/test_pandas_input.py \
+          "$compat" -m pip install --no-deps dist/*.whl
+          "$compat" tools/release_artifacts.py identity --kind original \
+            --wheel dist/*.whl --sdist source-dist/*.tar.gz --output validation-evidence/pandas223/pandas223-wheel.json
+          "$compat" -m pytest -q -rA tests/test_pandas_input.py \
             -k test_pandas_python_string_columns_keep_positional_access \
-            --junitxml=validation-evidence/pandas223-tests.xml
+            --junitxml=validation-evidence/pandas223/pandas223-tests.xml
+          "$compat" - <<'PY'
+          from pathlib import Path
+          from tools.release_artifacts import test_totals
+
+          totals = test_totals(Path("validation-evidence/pandas223/pandas223-tests.xml"))
+          assert totals == {"tests": 3, "skipped": 0, "failures": 0, "errors": 0}, totals
+          PY
       - name: Unpack the exact independent sdist source
         if: runner.os != 'Linux'
         run: |
@@ -378,7 +386,7 @@ jobs:
 
   bundle:
     if: inputs.platform == 'all' && inputs.runtime == 'all' && !inputs.packaging_only
-    name: Validate the complete 48-runtime artifact bundle
+    name: Validate the complete 40-runtime artifact bundle
     needs: [source, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 10

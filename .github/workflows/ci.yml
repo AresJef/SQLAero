@@ -15,7 +15,7 @@ on:
         description: Ordinary-GIL CPython minor for the selected native check.
         type: choice
         default: '3.13'
-        options: ['3.12', '3.13', '3.14', '3.15']
+        options: ['3.13', '3.14', '3.15']
       published:
         description: Verify the current project version from PyPI instead of building its wheel.
         type: boolean
@@ -25,10 +25,10 @@ on:
         type: boolean
         default: false
       validation_runtime:
-        description: Runtime for full artifact validation; all includes the six approved runtimes.
+        description: Runtime for full artifact validation; all includes the five approved runtimes.
         type: choice
         default: all
-        options: [all, '3.12', '3.13', '3.14', '3.15', '3.14t', '3.15t']
+        options: [all, '3.13', '3.14', '3.15', '3.14t', '3.15t']
       packaging_only:
         description: With full validation, build and check only the selected musllinux packaging artifacts.
         type: boolean
@@ -68,7 +68,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
-          python-version: ${{ fromJSON('{"3.12":"3.12.10","3.13":"3.13.17","3.14":"3.14.9","3.15":"3.15.1"}')[inputs.python || '3.13'] }}
+          python-version: ${{ fromJSON('{"3.13":"3.13.17","3.14":"3.14.9","3.15":"3.15.1"}')[inputs.python || '3.13'] }}
           architecture: ${{ (matrix.platform == 'macos-arm64' || matrix.platform == 'windows-arm64') && 'arm64' || 'x64' }}
       - name: Prepare the shared native test environment
         uses: ./.github/actions/native-environment
@@ -211,7 +211,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
-          python-version: ${{ fromJSON('{"3.12":"3.12.10","3.13":"3.13.17","3.14":"3.14.9","3.15":"3.15.1"}')[inputs.python || '3.13'] }}
+          python-version: ${{ fromJSON('{"3.13":"3.13.17","3.14":"3.14.9","3.15":"3.15.1"}')[inputs.python || '3.13'] }}
           architecture: ${{ endsWith(matrix.platform, 'aarch64') && 'arm64' || 'x64' }}
       - name: Prepare the shared native server environment
         uses: ./.github/actions/native-environment

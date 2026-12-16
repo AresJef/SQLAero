@@ -14,7 +14,7 @@ esac
 if [[ "$mode" == packaging ]]; then [[ "$LINUX_LIBC" == musl ]]; fi
 architecture=$(uname -m)
 case "$architecture" in x86_64|aarch64) ;; *) exit 2 ;; esac
-case "${PYTHON_MINOR:?normal CPython minor}" in 3.12|3.13|3.14|3.15) ;; *) exit 2 ;; esac
+case "${PYTHON_MINOR:?normal CPython minor}" in 3.13|3.14|3.15) ;; *) exit 2 ;; esac
 PYTHON_FLAVOR=${PYTHON_FLAVOR:-gil}
 case "$PYTHON_FLAVOR" in
   gil) abi_suffix= ;;
@@ -135,7 +135,7 @@ import os
 from pathlib import Path
 import subprocess
 versions = {}
-for minor, suffix in [('312', ''), ('313', ''), ('314', ''), ('315', ''), ('314', 't'), ('315', 't')]:
+for minor, suffix in [('313', ''), ('314', ''), ('315', ''), ('314', 't'), ('315', 't')]:
     executable = f'/opt/python/cp{minor}-cp{minor}{suffix}/bin/python'
     versions[minor + suffix] = subprocess.check_output([executable, '-c', 'import sys; print(sys.version)'], text=True).strip()
 Path(os.environ['EVIDENCE_DIR'], 'python-toolchains.json').write_text(json.dumps(versions, indent=2))

@@ -320,7 +320,7 @@ def typed_cases() -> list[Case]:
     def optional(name: str) -> Any:
         if importlib.util.find_spec(name) is None:
             return None
-        enabled = getattr(sys, '_is_gil_enabled', lambda: True)
+        enabled = cast(Callable[[], bool], getattr(sys, '_is_gil_enabled'))
         before = bool(enabled())
         module = importlib.import_module(name)
         if bool(enabled()) != before:
@@ -1839,11 +1839,9 @@ def smoke(directory: Path, seconds: float) -> None:
 def gil_state() -> dict[str, object]:
     """Read the build flag and actual runtime state without forcing either."""
     free_threaded = bool(int(sysconfig.get_config_var('Py_GIL_DISABLED') or 0))
-    enabled = getattr(sys, '_is_gil_enabled', None)
-    if free_threaded and enabled is None:
-        raise RuntimeError('The free-threaded interpreter cannot report its GIL state')
+    enabled = cast(Callable[[], bool], getattr(sys, '_is_gil_enabled'))
     return {'free_threaded_build': free_threaded,
-            'gil_enabled': bool(enabled()) if enabled is not None else True}
+            'gil_enabled': enabled()}
 
 
 def parallel_trial(case: Case, native: Any, threads: int, calls: int, python_work: int,

@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import base64
 import csv
+from email.message import Message
 from email.parser import BytesParser
 import hashlib
 from importlib import import_module
@@ -28,7 +29,7 @@ import tarfile
 from tempfile import TemporaryDirectory
 import time
 import tomllib
-from typing import Any, cast
+from typing import Any, Callable, cast
 from xml.etree import ElementTree
 import zipfile
 
@@ -56,7 +57,7 @@ RUST_TARGETS = (
 PLATFORMS = tuple(PLATFORM_TAGS)
 RUST_TARGET_FOR_PLATFORM = dict(zip(PLATFORMS, RUST_TARGETS, strict=True))
 TAG_PLATFORMS = {tag: target for target, tag in PLATFORM_TAGS.items()}
-PYTHONS = ('cp312', 'cp313', 'cp314', 'cp315')
+PYTHONS = ('cp313', 'cp314', 'cp315')
 RUNTIMES = tuple((python, python) for python in PYTHONS) + (
     ('cp314', 'cp314t'), ('cp315', 'cp315t'),
 )
@@ -222,9 +223,14 @@ def digest(path: Path) -> str:
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
+def release_project() -> dict[str, Any]:
+    """Read the distribution contract from the frozen checkout."""
+    return tomllib.loads((ROOT / 'pyproject.toml').read_text(encoding='utf-8'))['project']
+
+
 def release_version() -> str:
     """Read the sole Python distribution version from the frozen checkout."""
-    return str(tomllib.loads((ROOT / 'pyproject.toml').read_text(encoding='utf-8'))['project']['version'])
+    return str(release_project()['version'])
 
 
 def license_materials() -> dict[str, str]:
@@ -324,11 +330,51 @@ def source_notices(targets: list[str], output: Path, *, quiet: bool = False) -> 
         print(f'Validated {len(union)} production dependencies across {len(graphs)} targets')
 
 
+def python_bounds(value: str) -> list[str]:
+    """Compare the two release bounds independently of order and spacing."""
+    return sorted(re.sub(r'^(>=|<)\s+', r'\1', part.strip()) for part in value.split(','))
+
+
+def verify_metadata(parsed: Message, project: dict[str, Any]) -> None:
+    """Check the exact metadata emitted for this project's four optional groups."""
+    assert parsed.get_all('Name') == [project['name']] == ['sqlaero']
+    assert parsed.get_all('Version') == [project['version']]
+    bounds = parsed.get_all('Requires-Python', [])
+    assert len(bounds) == 1 and python_bounds(bounds[0]) == python_bounds(project['requires-python']) == [
+        '<3.16', '>=3.13'], bounds
+    classifiers = sorted(parsed.get_all('Classifier', []))
+    assert classifiers == sorted(project['classifiers']), classifiers
+    prefix = 'Programming Language :: Python :: '
+    minors = [item.removeprefix(prefix) for item in classifiers if item.startswith(prefix + '3.')]
+    assert minors == ['3.13', '3.14', '3.15'], minors
+    extras: dict[str, list[str]] = project['optional-dependencies']
+    assert sorted(parsed.get_all('Provides-Extra', [])) == sorted(extras) == [
+        'arrow', 'pandas', 'polars', 'vector']
+    expected = sorted((group, requirement) for group, requirements in extras.items()
+                      for requirement in requirements)
+    actual: list[tuple[str, str]] = []
+    for requirement in parsed.get_all('Requires-Dist', []):
+        package, _, marker = requirement.partition(';')
+        match = re.fullmatch(r"""extra\s*==\s*(['"])(\w+)\1""", marker.strip())
+        assert match, requirement
+        actual.append((match[2], package.strip()))
+    assert sorted(actual) == expected, actual
+
+
 def sdist_record(path: Path) -> dict[str, Any]:
     """Check the README guide and license bytes in the canonical source archive."""
     expected = license_materials()
     with tarfile.open(path) as archive:
         prefix = f'sqlaero-{release_version()}/'
+        for name in ('pyproject.toml', 'PKG-INFO', 'Cargo.lock'):
+            assert archive.getmember(prefix + name).isfile(), name
+        config = archive.extractfile(prefix + 'pyproject.toml')
+        metadata = archive.extractfile(prefix + 'PKG-INFO')
+        assert config is not None and metadata is not None
+        with config, metadata:
+            parsed = BytesParser().parse(metadata)
+            verify_metadata(parsed, release_project())
+            verify_metadata(parsed, tomllib.load(config)['project'])
         readme = archive.extractfile(prefix + 'README.md')
         assert readme is not None
         with readme:
@@ -463,7 +509,7 @@ def wheel_record(path: Path) -> dict[str, Any]:
         metadata = [entry for entry in archive.namelist() if entry.endswith('.dist-info/METADATA')]
         assert len(native) == len(metadata) == 1, (native, metadata)
         parsed = BytesParser().parsebytes(archive.read(metadata[0]))
-        assert parsed['Name'] == 'sqlaero' and parsed['Version'] == package_version
+        verify_metadata(parsed, release_project())
         materials = license_materials()
         libgcc: dict[str, Any] | None = None
         if target.startswith('linux-musl-'):
@@ -509,7 +555,7 @@ def installed(wheel: Path, output: Path, kind: str, sdist: Path | None) -> None:
                PLATFORM_TAGS[str(record['platform'])]) in sys_tags(), wheel.name
     free_threaded = bool(sysconfig.get_config_var('Py_GIL_DISABLED'))
     assert str(record['abi']).endswith('t') == free_threaded, record
-    gil_enabled = getattr(sys, '_is_gil_enabled', lambda: True)
+    gil_enabled = cast(Callable[[], bool], getattr(sys, '_is_gil_enabled'))
     before_import = bool(gil_enabled())
     assert before_import is not free_threaded, 'Interpreter has an unexpected GIL mode'
     package = import_module('sqlaero')
@@ -618,7 +664,7 @@ def prepare_providers(identity: Path, output: Path) -> None:
     target = str(record['platform'])
     free = bool(sysconfig.get_config_var('Py_GIL_DISABLED'))
     assert target in PLATFORM_TAGS and free == bool(record['free_threaded'])
-    gil = getattr(sys, '_is_gil_enabled', lambda: True)
+    gil = cast(Callable[[], bool], getattr(sys, '_is_gil_enabled'))
     assert bool(gil()) is not free
     packages = {'numpy': '2.5.4', 'pandas': '3.1.0', 'pyarrow': '26.0.0', 'polars': '2.1.0'}
     unavailable: dict[str, str] = {}
@@ -783,16 +829,20 @@ def manifest(directory: Path, identities: Path, output: Path, free_threaded: boo
                 match = next(row for row in wheels if (row['platform'], row['python'], row['abi']) == key)
                 assert match['sha256'] == record['sha256'] and match['native_sha256'] == record['native_sha256']
             provider_path = path.with_name(f'{kind}-providers.json')
-            assert not free_threaded or provider_path.is_file(), ('48-runtime validation requires actual provider evidence', provider_path)
+            assert not free_threaded or provider_path.is_file(), ('40-runtime validation requires actual provider evidence', provider_path)
             provider_evidence = provider_path if provider_path.is_file() else None
             totals = test_totals(path.with_name(f'python-{kind}.xml'), target=key[0], providers=provider_evidence)
             if provider_evidence is None:
                 assert totals['skipped'] == (len(WINDOWS_PARALLEL_NA) if key[0].startswith('windows-') else 1), (path, totals)
-            assert bool(record['free_threaded']) == key[2].endswith('t')
-            assert bool(record['gil_enabled']) is not bool(record['free_threaded'])
+            free = key[2].endswith('t')
+            assert record['free_threaded'] is free and record['gil_enabled'] is (not free), path
+            providers = None
+            if provider_evidence is not None:
+                providers = json.loads(provider_evidence.read_text(encoding='utf-8'))
+                assert providers['free_threaded'] is free, provider_evidence
             evidence.append({'kind': kind, 'platform': key[0], 'python': key[1], 'abi': key[2],
                              'wheel_sha256': record['sha256'],
-                             'tests': totals, 'providers': json.loads(provider_path.read_text(encoding='utf-8')) if provider_evidence is not None else None})
+                             'tests': totals, 'providers': providers})
     assert len(commits) == 1, commits
     result = {'version': release_version(), 'source_commit': next(iter(commits)),
               'wheels': wheels, 'sdist': source_record, 'evidence': evidence}

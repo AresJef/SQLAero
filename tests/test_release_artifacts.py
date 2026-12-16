@@ -5,6 +5,7 @@ architecture/libc compatibility are checked by each installed CI interpreter.
 """
 
 import base64
+from collections.abc import Mapping
 import csv
 import hashlib
 import io
@@ -15,6 +16,7 @@ import re
 import subprocess
 import sys
 import tarfile
+import tomllib
 from zipfile import ZipFile
 
 import pytest
@@ -52,6 +54,18 @@ PARALLEL_REASON = ('Parallel performance observations require POSIX resource sna
                    'and are measured on macOS')
 UNIX_NAME = 'test_windows_unix_socket_is_rejected_without_tcp_fallback'
 UNIX_REASON = 'Windows explicitly rejects the Unix-only transport'
+
+
+def distribution_metadata() -> str:
+    """Use reordered bounds and double-quoted markers to exercise normalization."""
+    project = tomllib.loads((release_artifacts.ROOT / 'pyproject.toml').read_text())['project']
+    lines = ['Metadata-Version: 2.4', 'Name: sqlaero', f"Version: {project['version']}",
+             'Requires-Python: < 3.16, >= 3.13']
+    lines.extend(f'Classifier: {item}' for item in project['classifiers'])
+    for group, requirements in project['optional-dependencies'].items():
+        lines.append(f'Provides-Extra: {group}')
+        lines.extend(f'Requires-Dist: {requirement}; extra == "{group}"' for requirement in requirements)
+    return '\n'.join(lines) + '\n'
 
 
 @pytest.fixture
@@ -113,8 +127,75 @@ def write_skips(path: Path, names: tuple[str, ...], classname: str, reason: str)
     ElementTree.ElementTree(suite).write(path, encoding='utf-8')
 
 
+@pytest.mark.parametrize('kind', ['wheel', 'sdist'])
+@pytest.mark.parametrize(('before', 'after'), [
+    (f'Version: {release_artifacts.release_version()}', 'Version: 0.0.0'),
+    ('>= 3.13', '>=3.12'),
+    ('< 3.16', '<3.17'),
+    ('Python :: 3.13', 'Python :: 3.13\nClassifier: Programming Language :: Python :: 3.12'),
+    *[(f'Classifier: Programming Language :: Python :: {minor}\n', '') for minor in ('3.13', '3.14', '3.15')],
+    ('Provides-Extra: arrow\n', ''),
+    ('Provides-Extra: vector', 'Provides-Extra: other'),
+    ('Provides-Extra: pandas', 'Provides-Extra: pandas\nProvides-Extra: unexpected'),
+    ('Requires-Dist: pyarrow>=18.0.0; extra == "pandas"\n', ''),
+    ('numpy>=2.1.0', 'numpy>=2.0.0'),
+    ('extra == "arrow"', 'extra == "pandas"'),
+    ('Provides-Extra: arrow', 'Provides-Extra: arrow\nRequires-Dist: other; extra == "arrow"'),
+])
+def test_distribution_metadata_drift(
+    tmp_path: Path, kind: str, before: str, after: str, synthetic_license_materials: dict[str, bytes],
+) -> None:
+    metadata = distribution_metadata()
+    assert before in metadata
+    damaged = metadata.replace(before, after)
+    version = release_artifacts.release_version()
+    if kind == 'wheel':
+        wheel = tmp_path / f'sqlaero-{version}-cp313-cp313-macosx_11_0_arm64.whl'
+        directory = f'sqlaero-{version}.dist-info'
+        with ZipFile(wheel, 'w') as archive:
+            archive.writestr('sqlaero/_sqlaero.so', b'fixture')
+            archive.writestr(f'{directory}/METADATA', damaged + ''.join(
+                f'License-File: {name}\n' for name in synthetic_license_materials))
+            for name, raw in synthetic_license_materials.items():
+                archive.writestr(f'{directory}/licenses/{name}', raw)
+        with pytest.raises(AssertionError):
+            release_artifacts.wheel_record(wheel)
+    else:
+        package = write_source_fixture(tmp_path, {'PKG-INFO': damaged.encode()})
+        with pytest.raises(AssertionError):
+            release_artifacts.sdist_record(package)
+
+
+def write_source_fixture(tmp_path: Path, overrides: Mapping[str, bytes | None]) -> Path:
+    version = release_artifacts.release_version()
+    package = tmp_path / f'sqlaero-{version}.tar.gz'
+    members = {'PKG-INFO': distribution_metadata().encode(), 'Cargo.lock': b'lock',
+               'pyproject.toml': (release_artifacts.ROOT / 'pyproject.toml').read_bytes(), **overrides}
+    with tarfile.open(package, 'w:gz') as archive:
+        for name, data in members.items():
+            if data is not None:
+                member = tarfile.TarInfo(f'sqlaero-{version}/{name}')
+                member.size = len(data)
+                archive.addfile(member, io.BytesIO(data))
+    return package
+
+
+@pytest.mark.parametrize('name', ['PKG-INFO', 'pyproject.toml', 'Cargo.lock'])
+def test_missing_source_metadata(tmp_path: Path, name: str) -> None:
+    package = write_source_fixture(tmp_path, {name: None})
+    with pytest.raises(KeyError, match=re.escape(name)):
+        release_artifacts.sdist_record(package)
+
+
+def test_archived_project_drift(tmp_path: Path) -> None:
+    config = (release_artifacts.ROOT / 'pyproject.toml').read_bytes()
+    package = write_source_fixture(tmp_path, {'pyproject.toml': config.replace(b'numpy>=2.1.0', b'numpy>=2.0.0')})
+    with pytest.raises(AssertionError):
+        release_artifacts.sdist_record(package)
+
+
 @pytest.mark.parametrize(('python', 'abi'), [
-    ('cp312', 'cp312'), ('cp313', 'cp313'), ('cp314', 'cp314'), ('cp315', 'cp315'),
+    ('cp313', 'cp313'), ('cp314', 'cp314'), ('cp315', 'cp315'),
     ('cp314', 'cp314t'), ('cp315', 'cp315t'),
 ])
 @pytest.mark.parametrize(('tag', 'platform'), [
@@ -139,8 +220,8 @@ def test_requested_wheel_tag_maps_to_one_platform(
         archive.writestr('sqlaero/_sqlaero.pyd' if tag.startswith('win_')
                          else 'sqlaero/_sqlaero.so', b'metadata fixture, not executable code')
         archive.writestr(f'{dist_info}/METADATA',
-                         f'Metadata-Version: 2.4\nName: sqlaero\nVersion: {version}\n'
-                         'License-Expression: MIT\n'
+                         distribution_metadata()
+                         + 'License-Expression: MIT\n'
                          + ''.join(f'License-File: {name}\n' for name in synthetic_license_materials) + '\n')
         for name, raw in synthetic_license_materials.items():
             archive.writestr(f'{dist_info}/licenses/{name}', raw)
@@ -154,7 +235,7 @@ def test_requested_wheel_tag_maps_to_one_platform(
 
 
 @pytest.mark.parametrize(('python', 'abi'), [
-    ('cp313', 'cp313t'), ('cp314', 'cp315t'), ('cp315t', 'cp315t'),
+    ('cp312', 'cp312'), ('cp313', 'cp313t'), ('cp314', 'cp315t'), ('cp315t', 'cp315t'),
     ('cp314', 'abi3t'), ('cp315', 'cp315td'),
 ])
 def test_unapproved_or_mismatched_python_abis_are_rejected(
@@ -262,17 +343,10 @@ def test_exact_unix_socket_na_remains_accepted(tmp_path: Path, target: str | Non
     assert release_artifacts.test_totals(junit, target=target)['skipped'] == 1
 
 
-@pytest.mark.parametrize(('windows_count', 'unix_count', 'accepted'), [
-    (24, 1, True), (23, 1, False), (24, 0, False),
-])
-@pytest.mark.parametrize('native_evidence', [
-    'valid', 'missing', 'wrong-target', 'wrong-material', 'wrong-lock', 'changed-after-recording',
-])
-def test_manifest_requires_platform_specific_na_counts(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    windows_count: int, unix_count: int, accepted: bool,
-    native_evidence: str,
-) -> None:
+def prepare_manifest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, windows_count: int, unix_count: int,
+    native_evidence: str, python: str = 'cp313', abi: str = 'cp313', providers: bool = False,
+) -> tuple[Path, Path]:
     version = release_artifacts.release_version()
     distribution = tmp_path / 'dist'
     distribution.mkdir()
@@ -282,18 +356,20 @@ def test_manifest_requires_platform_specific_na_counts(
     records: dict[str, dict[str, object]] = {}
     monkeypatch.setattr(release_artifacts, 'PLATFORMS', ('windows-x86_64', 'macos-arm64'))
     monkeypatch.setattr(release_artifacts, 'PYTHONS', ('cp313',))
+    monkeypatch.setattr(release_artifacts, 'RUNTIMES', ((python, abi),))
+    free = abi.endswith('t')
     for target in ('windows-x86_64', 'macos-arm64'):
         filename = f'{target}.whl'
         (distribution / filename).write_bytes(b'wheel fixture')
-        row: dict[str, object] = {'file': filename, 'platform': target, 'python': 'cp313',
-                                  'abi': 'cp313', 'sha256': 'wheel', 'native_sha256': 'native'}
+        row: dict[str, object] = {'file': filename, 'platform': target, 'python': python,
+                                  'abi': abi, 'sha256': 'wheel', 'native_sha256': 'native'}
         records[filename] = row
         folder = identities / target
         folder.mkdir(parents=True)
         for kind in ('original', 'sdist'):
             identity = {**row, 'kind': kind, 'source_commit': 'frozen-source',
                         'sdist_sha256': release_artifacts.digest(sdist),
-                        'free_threaded': False, 'gil_enabled': True}
+                        'free_threaded': free, 'gil_enabled': not free}
             native_notices = folder / f'{kind}-notices.json'
             # This test independently fixes the two native targets, not a
             # production-table lookup used to generate its own expectation.
@@ -320,6 +396,9 @@ def test_manifest_requires_platform_specific_na_counts(
                     with native_notices.open('a') as stream:
                         stream.write(' ')
             (folder / f'{kind}-wheel-identity.json').write_text(json.dumps(identity))
+            if providers:
+                report: dict[str, object] = {'platform': target, 'free_threaded': free, 'unavailable': {}}
+                (folder / f'{kind}-providers.json').write_text(json.dumps(report))
             names = PARALLEL_NAMES[:windows_count] if target.startswith('windows-') else (UNIX_NAME,)[:unix_count]
             write_skips(folder / f'python-{kind}.xml', names,
                         'tests.test_benchmark_parallel' if target.startswith('windows-')
@@ -335,6 +414,46 @@ def test_manifest_requires_platform_specific_na_counts(
 
     monkeypatch.setattr(release_artifacts, 'wheel_record', wheel_record)
     monkeypatch.setattr(release_artifacts, 'sdist_record', sdist_record)
+    return distribution, identities
+
+
+@pytest.mark.parametrize('abi', ['cp314', 'cp314t'])
+@pytest.mark.parametrize('kind', ['original', 'sdist'])
+@pytest.mark.parametrize('damage', ['provider', 'identity', 'both'])
+def test_manifest_rejects_inconsistent_abi_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, abi: str, kind: str, damage: str,
+) -> None:
+    distribution, identities = prepare_manifest(tmp_path, monkeypatch, 24, 1, 'valid', 'cp314', abi, providers=True)
+    output = tmp_path / 'manifest.json'
+    release_artifacts.manifest(distribution, identities, output, free_threaded=True)
+    folder = identities / 'macos-arm64'
+    if damage in ('provider', 'both'):
+        provider = folder / f'{kind}-providers.json'
+        report = json.loads(provider.read_text())
+        report['free_threaded'] = not report['free_threaded']
+        provider.write_text(json.dumps(report))
+    if damage in ('identity', 'both'):
+        path = folder / f'{kind}-wheel-identity.json'
+        identity = json.loads(path.read_text())
+        identity['free_threaded'] = not identity['free_threaded']
+        identity['gil_enabled'] = not identity['gil_enabled']
+        path.write_text(json.dumps(identity))
+    with pytest.raises(AssertionError):
+        release_artifacts.manifest(distribution, identities, output, free_threaded=True)
+
+
+@pytest.mark.parametrize(('windows_count', 'unix_count', 'accepted'), [
+    (24, 1, True), (23, 1, False), (24, 0, False),
+])
+@pytest.mark.parametrize('native_evidence', [
+    'valid', 'missing', 'wrong-target', 'wrong-material', 'wrong-lock', 'changed-after-recording',
+])
+def test_manifest_requires_platform_specific_na_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    windows_count: int, unix_count: int, accepted: bool,
+    native_evidence: str,
+) -> None:
+    distribution, identities = prepare_manifest(tmp_path, monkeypatch, windows_count, unix_count, native_evidence)
     output = tmp_path / 'manifest.json'
     if accepted and native_evidence == 'valid':
         release_artifacts.manifest(distribution, identities, output)
@@ -800,7 +919,7 @@ def test_actual_wheel_members_cannot_omit_change_or_hide_license_material(
     with ZipFile(wheel, 'w') as archive:
         archive.writestr('sqlaero/_sqlaero.so', b'non-executable format fixture')
         archive.writestr(f'sqlaero-{version}.dist-info/METADATA',
-            f'Metadata-Version: 2.4\nName: sqlaero\nVersion: {version}\n'
+            distribution_metadata()
             + ''.join(f'License-File: {name}\n' for name in synthetic_license_materials
                       if not (damage == 'undeclared' and name == missing)))
         for name, raw in synthetic_license_materials.items():
@@ -817,7 +936,6 @@ def test_canonical_sdist_contains_the_same_original_license_bytes(
     tmp_path: Path, synthetic_license_materials: dict[str, bytes], damage: str,
 ) -> None:
     version = release_artifacts.release_version()
-    package = tmp_path / f'sqlaero-{version}.tar.gz'
     missing = 'licenses/third-party/example-1.0.0/LICENSE'
     root = release_artifacts.ROOT
     guide = 'docs/shared-transcode-json.md'
@@ -825,14 +943,11 @@ def test_canonical_sdist_contains_the_same_original_license_bytes(
                guide: (root / guide).read_bytes()}
     kit = root / 'licenses/musllinux/libgcc-14.2.0-r6'
     members.update({path.relative_to(root).as_posix(): path.read_bytes() for path in kit.iterdir() if path.is_file()})
-    with tarfile.open(package, 'w:gz') as archive:
-        for name, raw in members.items():
-            if damage == 'missing' and name == missing:
-                continue
-            payload = b'changed copyright' if damage == 'changed' and name == missing else raw
-            member = tarfile.TarInfo(f'sqlaero-{version}/{name}')
-            member.size = len(payload)
-            archive.addfile(member, io.BytesIO(payload))
+    if damage == 'missing':
+        del members[missing]
+    elif damage == 'changed':
+        members[missing] = b'changed copyright'
+    package = write_source_fixture(tmp_path, members)
     if damage == 'none':
         record = release_artifacts.sdist_record(package)
         assert record['license_file_count'] == len(synthetic_license_materials)
