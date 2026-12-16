@@ -66,7 +66,7 @@ unsupported: EscapeInput = object()  # error:
     config.write_text(json.dumps({
         "include":[str(positive),str(negative)],
         "extraPaths":[str(Path(sqlaero.__file__).parent.parent)],
-        "typeCheckingMode":"strict","pythonVersion":"3.12",
+        "typeCheckingMode":"strict","pythonVersion":"3.13",
     }))
     result = subprocess.run(
         ["pyright","--outputjson","--pythonpath",sys.executable,"--project",str(config)],

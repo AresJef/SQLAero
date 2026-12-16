@@ -475,24 +475,24 @@ def test_nested_output_rejects_input(tmp_path: Path, monkeypatch: pytest.MonkeyP
         test_results_and_output_do_not_import_input()
 
 
-def test_python_abi_cfg_stays_at_dedicated_boundaries() -> None:
-    boundaries = {PYTHON / "py_util.rs", PYTHON / "lib.rs"}
-    files = [path for path in PYTHON.rglob("*.rs") if path not in boundaries]
+def test_python_bindings_reject_minor_version_checks() -> None:
+    files = list(PYTHON.rglob("*.rs"))
     _reject(files, re.compile(r"Py_3_1[0-9]|PY_VERSION_HEX"), code_only=True)
 
 
-def test_abi_guard_masks_non_code(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("filename", ("lib.rs", "py_util.rs", "nested/lib.rs"))
+def test_abi_guard_masks_non_code(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, filename: str) -> None:
     monkeypatch.setitem(globals(), "ROOT", tmp_path)
     monkeypatch.setitem(globals(), "PYTHON", tmp_path)
-    probe = tmp_path / "nested/lib.rs"
-    probe.parent.mkdir()
+    probe = tmp_path / filename
+    probe.parent.mkdir(exist_ok=True)
     probe.write_text('#[cfg(all(unix, Py_GIL_DISABLED))] // Py_3_13\n'
                      'const NOTE: &str = "PY_VERSION_HEX";', encoding="utf-8")
-    test_python_abi_cfg_stays_at_dedicated_boundaries()
+    test_python_bindings_reject_minor_version_checks()
     for marker in ("Py_3_13", "PY_VERSION_HEX"):
         probe.write_text(f"#[cfg({marker})]", encoding="utf-8")
-        with pytest.raises(AssertionError, match=rf"nested/lib\.rs:1: {marker}"):
-            test_python_abi_cfg_stays_at_dedicated_boundaries()
+        with pytest.raises(AssertionError, match=rf"{re.escape(filename)}:1: {marker}"):
+            test_python_bindings_reject_minor_version_checks()
 
 
 def test_public_python_has_no_unapproved_type_ignores() -> None:

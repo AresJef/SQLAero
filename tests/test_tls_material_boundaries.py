@@ -341,16 +341,12 @@ def test_real_signal_during_cold_tls_names_preserves_original_exception_and_retr
 
     reads: set[int] = set()
     getter_lines: set[int] = set()
-    reading = False
-    for instruction in dis.get_instructions(read_names, show_caches=True):
-        if instruction.opname != 'CACHE':
-            reading = instruction.opname == 'LOAD_ATTR' and instruction.argval == 'dns_names'
-            if reading:
-                positions = instruction.positions
-                assert positions is not None and positions.lineno is not None
-                getter_lines.add(positions.lineno)
-        if reading:
-            reads.add(instruction.offset)
+    for instruction in dis.get_instructions(read_names):
+        if instruction.opname == 'LOAD_ATTR' and instruction.argval == 'dns_names':
+            positions = instruction.positions
+            assert positions is not None and positions.lineno is not None
+            getter_lines.add(positions.lineno)
+            reads.update(range(instruction.offset, instruction.end_offset, 2))
     assert len(getter_lines) == 1
     getter_line = next(iter(getter_lines))
     getter_file = read_names.__code__.co_filename

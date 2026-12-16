@@ -198,12 +198,9 @@ def test_cold_key_preparation_survives_signal_reentry_or_interruption(interrupt:
     original = KeyboardInterrupt('original metadata preparation interruption')
     code = test_cold_key_preparation_survives_signal_reentry_or_interruption.__code__
     key_reads: set[int] = set()
-    reading_keys = False
-    for instruction in dis.get_instructions(code, show_caches=True):
-        if instruction.opname != 'CACHE':
-            reading_keys = instruction.opname == 'LOAD_ATTR' and instruction.argval == 'keys'
-        if reading_keys:
-            key_reads.add(instruction.offset)
+    for instruction in dis.get_instructions(code):
+        if instruction.opname == 'LOAD_ATTR' and instruction.argval == 'keys':
+            key_reads.update(range(instruction.offset, instruction.end_offset, 2))
 
     def on_signal(_number: int, frame: FrameType | None) -> None:
         nonlocal entered

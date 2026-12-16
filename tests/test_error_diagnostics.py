@@ -682,8 +682,7 @@ def test_integer_inputs_keep_signed_precision_and_intenum_normalization(number: 
 
 
 @pytest.mark.parametrize('boundary', ['error-code', 'retry-rule'])
-def test_integer_subclass_method_errors_keep_the_existing_version_semantics(boundary: str) -> None:
-    import sys
+def test_integer_subclass_bit_length_errors_are_ignored(boundary: str) -> None:
     from sqlaero.retry import RetryRule
 
     original = MemoryError('original integer method failure')
@@ -694,26 +693,15 @@ def test_integer_subclass_method_errors_keep_the_existing_version_semantics(boun
 
     value = Code(-(1 << 200))
 
-    def construct() -> object:
-        return SQLAeroError(code=value) if boundary == 'error-code' else RetryRule(error_codes=value)
-
-    if sys.version_info < (3, 13):
-        with pytest.raises(MemoryError) as caught:
-            construct()
-        assert caught.value is original
+    if boundary == 'error-code':
+        assert SQLAeroError(code=value).code == int(value)
     else:
-        # The existing native-byte extraction does not call this method.
-        result = construct()
-        if isinstance(result, SQLAeroError):
-            assert result.code == int(value)
-        else:
-            assert isinstance(result, RetryRule) and result.error_codes == (int(value),)
+        assert RetryRule(error_codes=value).error_codes == (int(value),)
 
 
 @pytest.mark.parametrize('number', [0, 123, -123, 1 << 200, -(1 << 200)])
 @pytest.mark.parametrize('reported', ['zero', 'short', 'actual'])
 def test_integer_subclass_width_cannot_change_the_actual_error_code(number: int, reported: str) -> None:
-    import sys
     from sqlaero.retry import Retry, RetryRule
 
     calls: list[int] = []
@@ -730,7 +718,7 @@ def test_integer_subclass_width_cannot_change_the_actual_error_code(number: int,
     assert error.code == number and type(error.code) is int
     rule = RetryRule(error_codes=Code(number))
     assert rule.error_codes == (number,)
-    assert len(calls) == (2 if sys.version_info < (3, 13) else 0)
+    assert not calls
     count = 0
     primary = SQLAeroError(code=number)
     with pytest.raises(SQLAeroError) as caught:
@@ -764,13 +752,12 @@ def test_integer_subclass_signed_attempt_preserves_capacity_boundaries() -> None
                 error = SQLAeroError(code=Code(number))
                 rule = RetryRule(error_codes=Code(number))
                 assert error.code == number and rule.error_codes == (number,)
-                assert len(calls) == (2 if sys.version_info < (3, 13) else 0)
+                assert not calls
 
 
 @pytest.mark.parametrize('returned', [None, 'not-an-integer', -1])
 @pytest.mark.parametrize('boundary', ['error-code', 'retry-rule'])
-def test_invalid_subclass_width_results_keep_existing_version_errors(returned: object, boundary: str) -> None:
-    import sys
+def test_invalid_subclass_width_results_are_ignored(returned: object, boundary: str) -> None:
     from sqlaero.retry import RetryRule
 
     class Code(int):
@@ -778,14 +765,10 @@ def test_invalid_subclass_width_results_keep_existing_version_errors(returned: o
             return returned
 
     value = Code(123)
-    construct = (lambda: SQLAeroError(code=value)) if boundary == 'error-code' else (
-        lambda: RetryRule(error_codes=value))
-    if sys.version_info < (3, 13):
-        with pytest.raises(OverflowError if returned == -1 else TypeError):
-            construct()
+    if boundary == 'error-code':
+        assert SQLAeroError(code=value).code == 123
     else:
-        result = construct()
-        assert result.code == 123 if isinstance(result, SQLAeroError) else result.error_codes == (123,)
+        assert RetryRule(error_codes=value).error_codes == (123,)
 
 
 def test_snapshot_graph_stays_private_until_all_relationships_are_complete() -> None:

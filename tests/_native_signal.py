@@ -55,12 +55,9 @@ def private_console_options(environment: Mapping[str, str] | None = None) -> Pri
 def native_call_offsets(code: CodeType) -> frozenset[int]:
     """Locate CALL and its inline caches for a fixed native-work probe frame."""
     offsets: set[int] = set()
-    reading = False
-    for instruction in dis.get_instructions(code, show_caches=True):
-        if instruction.opname != 'CACHE':
-            reading = instruction.opname == 'CALL'
-        if reading:
-            offsets.add(instruction.offset)
+    for instruction in dis.get_instructions(code):
+        if instruction.opname == 'CALL':
+            offsets.update(range(instruction.offset, instruction.end_offset, 2))
     assert offsets, 'native-work probe has no CALL instruction'
     return frozenset(offsets)
 
@@ -228,7 +225,6 @@ def _send(parent: int, event: int) -> None:
 
     Thread(target=read_commands, daemon=True).start()
     print('ready', flush=True)
-    # Keep deadlines high resolution on Windows Python 3.12 as well.
     deadline: float | None = None
     repeat = 0.0
     while True:

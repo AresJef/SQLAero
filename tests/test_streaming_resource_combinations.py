@@ -3,14 +3,14 @@
 # Native artifact identity is checked without adding a public diagnostic API.
 # pyright: reportPrivateUsage=false
 
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 import hashlib
 import json
 from pathlib import Path
 import subprocess
 import sys
-from typing import Any
+from typing import Any, cast
 from uuid import uuid4
 
 import pytest
@@ -296,7 +296,7 @@ print(json.dumps({'label':label,'gil_before':before,'gil_after':sys._is_gil_enab
 
 
 @requires_mysql
-@pytest.mark.skipif(getattr(sys, "_is_gil_enabled", lambda: True)(),
+@pytest.mark.skipif(cast(Callable[[], bool], getattr(sys, "_is_gil_enabled"))(),
                     reason="requires a verified GIL-disabled package")
 @pytest.mark.parametrize("label", ["84", "97"])
 def test_nogil_paused_prepared_rows_keep_atomic_ownership_during_concurrent_gc(label: str) -> None:

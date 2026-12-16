@@ -841,7 +841,7 @@ def test_provider_watcher_is_optional_and_released(exhaust: str) -> None:
                     assert json_dumps(value) == b"[7]"
                 expected = 1 + len(loaded_providers)
             slots = reserve_all()
-            used = min(expected, len(free)) if not held and sys.version_info >= (3, 13) else 0
+            used = min(expected, len(free)) if not held else 0
             assert len(slots) == len(free) - len(held) - used
             release(slots)
             sys.modules["unrelated_probe"] = ModuleType("unrelated_probe")
@@ -1110,6 +1110,7 @@ def test_numpy_first_catalog_publication_races_first_write() -> None:
         from threading import Barrier
         import numpy as np
         import sys
+        import sysconfig
         from sqlaero import json_dumps
 
         source = np.datetime64(1, "s")
@@ -1134,7 +1135,7 @@ def test_numpy_first_catalog_publication_races_first_write() -> None:
             futures = [pool.submit(run, i == 0) for i in range(5)]
             for future in futures:
                 future.result()
-        if "free-threading" in sys.version:
+        if sysconfig.get_config_var("Py_GIL_DISABLED"):
             assert not sys._is_gil_enabled()
     """)
 

@@ -3,12 +3,13 @@
 # Native identity is read only to verify the exact installed artifact.
 # pyright: reportPrivateUsage=false
 
+from collections.abc import Callable
 import hashlib
 import json
 from pathlib import Path
 import subprocess
 import sys
-from typing import Any
+from typing import Any, cast
 
 import pytest
 import sqlaero
@@ -17,8 +18,7 @@ from test_public_connection import live, requires_mysql
 
 
 def gil_enabled() -> bool:
-    check = getattr(sys, "_is_gil_enabled", None)
-    return True if check is None else bool(check())
+    return cast(Callable[[], bool], getattr(sys, "_is_gil_enabled"))()
 
 
 pytestmark = [requires_mysql, pytest.mark.skipif(gil_enabled(), reason="requires a verified GIL-disabled package")]

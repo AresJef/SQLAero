@@ -25,10 +25,7 @@ pytestmark = requires_mysql
 
 def gil_state() -> bool:
     free_threaded = bool(sysconfig.get_config_var('Py_GIL_DISABLED'))
-    check = cast(Callable[[], bool] | None, getattr(sys, '_is_gil_enabled', None))
-    if check is None:
-        assert not free_threaded, 'free-threaded builds must expose actual GIL state'
-        return True  # CPython 3.12 has no optional-GIL runtime.
+    check = cast(Callable[[], bool], getattr(sys, "_is_gil_enabled"))
     enabled = check()
     if free_threaded:
         assert enabled is False, 'the free-threaded acceptance run requires GIL disabled'

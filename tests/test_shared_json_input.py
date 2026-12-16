@@ -15,7 +15,7 @@ import textwrap
 import weakref
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 
 import pytest
@@ -569,10 +569,10 @@ def test_large_integer_returns_to_signal_control_during_native_work() -> None:
                 raise AssertionError('large integer never observed growing-work signals')
         finally:
             alarm.close()
-        assert not hasattr(sys, '_is_gil_enabled') or sys._is_gil_enabled() == (not sysconfig_free)
+        assert sys._is_gil_enabled() == (not sysconfig_free)
     """)
     # Import mode must stay unchanged; do not turn the GIL on to pass the probe.
-    free = hasattr(sys, "_is_gil_enabled") and not getattr(sys, "_is_gil_enabled")()
+    free = not cast(Callable[[], bool], getattr(sys, "_is_gil_enabled"))()
     script = "sysconfig_free = " + repr(free) + "\n" + script
     env = dict(os.environ)
     env["PYTHONPATH"] = str(Path(__file__).parent) + os.pathsep + env.get("PYTHONPATH", "")

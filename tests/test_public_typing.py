@@ -136,7 +136,7 @@ def _check_columnar_selector(
     (tmp_path / "negative.py").write_text("\n".join(negative), encoding="utf-8")
     configuration = tmp_path / "pyrightconfig.json"
     configuration.write_text(json.dumps({
-        "include": ["provider.py", "negative.py"], "typeCheckingMode": "strict", "pythonVersion": "3.12",
+        "include": ["provider.py", "negative.py"], "typeCheckingMode": "strict", "pythonVersion": "3.13",
         "extraPaths": [str(Path(sqlaero.__file__).parent.parent)],
     }))
     result = subprocess.run(
@@ -509,9 +509,9 @@ def bind(cur: Cursor, raw: bytes) -> None:
     configuration = tmp_path / "pyrightconfig.json"
     configuration.write_text(json.dumps({
         "include": ["positive.py", "negative.py"], "typeCheckingMode": "strict",
-        "venvPath": ".", "venv": "empty", "pythonVersion": "3.12",
+        "venvPath": ".", "venv": "empty", "pythonVersion": "3.13",
     }))
-    (tmp_path / "empty/lib/python3.12/site-packages").mkdir(parents=True)
+    (tmp_path / "empty/lib/python3.13/site-packages").mkdir(parents=True)
     result = subprocess.run(["pyright", "--outputjson", "--project", str(configuration)],
                             text=True, capture_output=True, timeout=30)
     diagnostics = json.loads(result.stdout)["generalDiagnostics"]

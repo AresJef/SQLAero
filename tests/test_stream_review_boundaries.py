@@ -34,8 +34,7 @@ class _SlowIndex:
 
     def __index__(self) -> int:
         self.calls += 1
-        # Windows CPython 3.12's monotonic clock can have coarse ticks. Observe
-        # the callback with the high-resolution duration clock on every host.
+        # Measure callback duration with the high-resolution clock.
         start = time.perf_counter()
         time.sleep(_INDEX_SECONDS)
         self.elapsed += time.perf_counter() - start

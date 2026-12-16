@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
-from _native_signal import NativeAlarm
+from _native_signal import NativeAlarm, native_call_offsets
 from sqlaero import Connection, Cursor, SSL, connect
 from sqlaero.errors import InterfaceError, ProgrammingError
 
@@ -1140,7 +1140,6 @@ def test_public_columns_allow_concurrent_cold_reads(
 def test_confirmed_transaction_cleanup_retires_cursor_without_breaking_active_fetch(
     connection: Connection, result_rows: int, fetch_method: str,
 ) -> None:
-    import dis
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
     from types import FrameType
@@ -1169,19 +1168,13 @@ def test_confirmed_transaction_cleanup_retires_cursor_without_breaking_active_fe
             exited.set()
 
     current: Cursor
-    fetch_calls: set[int] = set()
 
     def fetch() -> tuple[object, ...] | None:
         if fetch_method == 'fetchone':
             return current.fetchone()
         return current.fetchmany(1)[0]
 
-    reading = False
-    for instruction in dis.get_instructions(fetch, show_caches=True):
-        if instruction.opname != 'CACHE':
-            reading = instruction.opname == 'CALL'
-        if reading:
-            fetch_calls.add(instruction.offset)
+    fetch_calls = native_call_offsets(fetch.__code__)
 
     def overlap(_signum: int, frame: FrameType | None) -> None:
         # A one-shot timer need not run before a fast fetch ends. Repeated
