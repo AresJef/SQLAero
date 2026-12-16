@@ -491,10 +491,7 @@ impl NumpyTypes {
                     // use this rejection shortcut while that common ancestry is proven.
                     numeric.iter().all(|(registered, _)| {
                         let candidate = registered.typ(py);
-                        // SAFETY: the registered canonical type is retained and live.
-                        let flags = unsafe { pyo3::ffi::PyType_GetFlags(candidate.as_type_ptr()) };
-                        flags & pyo3::ffi::Py_TPFLAGS_HEAPTYPE == 0
-                            && flags & pyo3::ffi::Py_TPFLAGS_IMMUTABLETYPE != 0
+                        crate::py_util::is_static_immutable_type(candidate)
                             && super::actual_type_is_subtype(candidate, base)
                     })
                 })

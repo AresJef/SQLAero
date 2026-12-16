@@ -5,9 +5,33 @@ use crate::errors;
 use num_bigint::{BigInt, Sign};
 use pyo3::exceptions::{PyOverflowError, PyTypeError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
+use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple, PyType};
 use std::fmt::{self, Write};
 use std::sync::OnceLock;
+
+/// Read type flags without Python attribute lookup or integer allocation.
+pub(crate) fn type_flags(typ: &Bound<'_, PyType>) -> std::ffi::c_ulong {
+    // SAFETY: The bound reference keeps the type alive on this attached thread.
+    unsafe { pyo3::ffi::PyType_GetFlags(typ.as_type_ptr()) }
+}
+
+pub(crate) fn is_immutable_type(typ: &Bound<'_, PyType>) -> bool {
+    type_flags(typ) & pyo3::ffi::Py_TPFLAGS_IMMUTABLETYPE != 0
+}
+
+pub(crate) fn is_static_immutable_type(typ: &Bound<'_, PyType>) -> bool {
+    let flags = type_flags(typ);
+    flags & pyo3::ffi::Py_TPFLAGS_HEAPTYPE == 0 && flags & pyo3::ffi::Py_TPFLAGS_IMMUTABLETYPE != 0
+}
+
+/// Reserve space for a known element count and report allocation failure to Python.
+pub(crate) fn vec_exact<T>(py: Python<'_>, capacity: usize) -> PyResult<Vec<T>> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(capacity)
+        .map_err(|_| errors::memory_error(py))?;
+    Ok(values)
+}
 
 /// Copy boundary text without an infallible heap allocation.
 pub(crate) fn copy_str(py: Python<'_>, value: &str) -> PyResult<String> {
@@ -371,7 +395,7 @@ impl SignedInteger {
         match self {
             Self::Small(value) => Ok(Self::Small(*value)),
             Self::Large { negative, digits } => {
-                let mut copy = reserve_signed_words(py, digits.len())?;
+                let mut copy = vec_exact(py, digits.len())?;
                 copy.extend_from_slice(digits);
                 Ok(Self::Large {
                     negative: *negative,
@@ -436,7 +460,7 @@ fn read_signed_integer(value: &Bound<'_, PyInt>) -> PyResult<SignedInteger> {
         return signed_integer_from_stack(py, &mut stack);
     }
     let words = (required as usize).div_ceil(size_of::<u32>());
-    let mut digits = reserve_signed_words(py, words)?;
+    let mut digits = vec_exact::<u32>(py, words)?;
     let capacity = words * size_of::<u32>();
     // SAFETY: the checked reservation proves the writable byte range fits
     // the Vec and Py_ssize_t. Only a successful, non-truncated call gives
@@ -498,7 +522,7 @@ fn read_signed_integer(value: &Bound<'_, PyInt>) -> PyResult<SignedInteger> {
         write_signed_words_312(value, &mut stack[..words])?;
         return signed_integer_from_stack(py, &mut stack[..words]);
     }
-    let mut digits = reserve_signed_words(py, words)?;
+    let mut digits = vec_exact::<u32>(py, words)?;
     digits.resize(words, 0);
     write_signed_words_312(value, &mut digits)?;
     Ok(signed_integer_from_vec(digits))
@@ -521,14 +545,6 @@ fn write_signed_words_312(value: &Bound<'_, PyInt>, words: &mut [u32]) -> PyResu
         return Err(PyErr::fetch(value.py()));
     }
     Ok(())
-}
-
-fn reserve_signed_words(py: Python<'_>, words: usize) -> PyResult<Vec<u32>> {
-    let mut digits = Vec::new();
-    digits
-        .try_reserve_exact(words)
-        .map_err(|_| errors::memory_error(py))?;
-    Ok(digits)
 }
 
 /// Normalize signed little-endian bytes in their existing allocation.
@@ -575,7 +591,7 @@ fn signed_integer_from_stack(py: Python<'_>, words: &mut [u32]) -> PyResult<Sign
     if let Some(small) = small_integer(negative, words) {
         return Ok(small);
     }
-    let mut digits = reserve_signed_words(py, length)?;
+    let mut digits = vec_exact(py, length)?;
     digits.extend_from_slice(words);
     Ok(SignedInteger::Large { negative, digits })
 }
@@ -597,10 +613,7 @@ pub(crate) fn int_from_magnitude(
         .checked_mul(size_of::<u32>())
         .and_then(|length| length.checked_add(1))
         .ok_or_else(|| errors::memory_error(py))?;
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(capacity)
-        .map_err(|_| errors::memory_error(py))?;
+    let mut bytes = vec_exact(py, capacity)?;
     for digit in digits {
         bytes.extend_from_slice(&digit.to_le_bytes());
     }

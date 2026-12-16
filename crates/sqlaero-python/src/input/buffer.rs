@@ -41,9 +41,7 @@ impl Canonical {
     pub(super) fn new(typ: Py<PyType>, py: Python<'_>) -> PyResult<Self> {
         // Slot caching is only valid for a native immutable base, never a
         // Python heap type whose public slots can be replaced after preparation.
-        // SAFETY: typ is retained and denotes a live actual type.
-        let flags = unsafe { pyo3::ffi::PyType_GetFlags(typ.bind(py).as_ptr().cast()) };
-        if flags & pyo3::ffi::Py_TPFLAGS_IMMUTABLETYPE == 0 {
+        if !crate::py_util::is_immutable_type(typ.bind(py)) {
             return Err(errors::builtin_message::<PyBufferError>(
                 py,
                 "canonical numeric buffer base must be an immutable native type",

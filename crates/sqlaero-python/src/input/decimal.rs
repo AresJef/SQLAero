@@ -18,11 +18,7 @@ use std::ffi::CStr;
 /// objects. Mutable and pure-Python providers retain their original hooks.
 pub(super) fn native_type(typ: &Bound<'_, PyType>) -> PyResult<bool> {
     let py = typ.py();
-    if !typ.get_type().is(py.get_type::<PyType>()) {
-        return Ok(false);
-    }
-    let flags: std::ffi::c_ulong = errors::attribute(typ.as_any(), c"__flags__")?.extract()?;
-    if flags & pyo3::ffi::Py_TPFLAGS_IMMUTABLETYPE == 0 {
+    if !typ.get_type().is(py.get_type::<PyType>()) || !crate::py_util::is_immutable_type(typ) {
         return Ok(false);
     }
     let native_str = errors::attribute(py.get_type::<PyAny>().as_any(), c"__str__")?;

@@ -13,7 +13,7 @@ pub(crate) use self::bridge::{ColumnarOutput, ColumnarTarget};
 pub(crate) use self::builder::RowSlice;
 pub(crate) use self::schema::ColumnarPlan;
 
-use crate::{control::Checkpoint, errors};
+use crate::{control::Checkpoint, errors, py_util::vec_exact as reserve};
 use pyo3::prelude::*;
 use sqlaero_core::{error::ClientErrorCode as Code, memory::Scope};
 use std::sync::Arc;
@@ -28,14 +28,6 @@ fn overflow(py: Python<'_>) -> PyErr {
         "columnar size exceeds the address space",
     )
 }
-fn reserve<T>(py: Python<'_>, n: usize) -> PyResult<Vec<T>> {
-    let mut values = Vec::new();
-    values
-        .try_reserve_exact(n)
-        .map_err(|_| errors::memory_error(py))?;
-    Ok(values)
-}
-
 /// Build without advancing any cursor. Commit the position before releasing charges.
 pub(crate) fn build_and_export(
     py: Python<'_>,

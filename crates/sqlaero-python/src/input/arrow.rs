@@ -432,12 +432,7 @@ fn native_arrow_class(typ: &Bound<'_, PyType>, name: &Bound<'_, PyString>) -> Py
 
 impl ArrowTypes {
     fn native_name<'py>(typ: &Bound<'py, PyType>) -> PyResult<Option<Bound<'py, PyString>>> {
-        // SAFETY: the strong type reference is live on this attached thread.
-        let flags = unsafe { pyo3::ffi::PyType_GetFlags(typ.as_type_ptr()) };
-        if flags & pyo3::ffi::Py_TPFLAGS_HEAPTYPE != 0
-            || flags & pyo3::ffi::Py_TPFLAGS_IMMUTABLETYPE == 0
-            || !typ.is_exact_instance_of::<PyType>()
-        {
+        if !crate::py_util::is_static_immutable_type(typ) || !typ.is_exact_instance_of::<PyType>() {
             return Ok(None);
         }
         if typ.module()?.to_str()? != "pyarrow.lib" {

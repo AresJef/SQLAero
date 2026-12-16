@@ -104,14 +104,6 @@ fn registry(py: Python<'_>) -> PyResult<Bound<'_, ScalarTypes>> {
         .map_err(|_| unsupported(py))
 }
 
-fn immutable_native(typ: &Bound<'_, PyType>) -> PyResult<bool> {
-    if !typ.is_exact_instance_of::<PyType>() {
-        return Ok(false);
-    }
-    let flags: std::ffi::c_ulong = errors::attribute(typ, c"__flags__")?.extract()?;
-    Ok(flags & pyo3::ffi::Py_TPFLAGS_IMMUTABLETYPE != 0)
-}
-
 // NumPy float64 inherits float. Check its native base even when the provider
 // has been removed, without invoking a subclass's metaclass or conversion hooks.
 fn numpy_float_base(value: &Bound<'_, PyFloat>) -> PyResult<bool> {
@@ -128,7 +120,8 @@ fn numpy_float_base(value: &Bound<'_, PyFloat>) -> PyResult<bool> {
         if typ.is(value.py().get_type::<PyFloat>()) {
             break;
         }
-        if immutable_native(typ)?
+        if typ.is_exact_instance_of::<PyType>()
+            && py_util::is_immutable_type(typ)
             && errors::attribute(typ, c"__module__")?
                 .cast::<PyString>()
                 .map_err(|_| unsupported(py))?
@@ -182,9 +175,7 @@ impl Vector {
         mut read: impl FnMut(usize) -> PyResult<f32>,
     ) -> PyResult<Self> {
         check_dimension(py, length)?;
-        let mut raw = Vec::new();
-        raw.try_reserve_exact(length * 4)
-            .map_err(|_| errors::memory_error(py))?;
+        let mut raw = py_util::vec_exact(py, length * 4)?;
         for index in 0..length {
             if index.is_multiple_of(1024) {
                 py.check_signals()?;
@@ -260,9 +251,7 @@ impl Vector {
             )
         })?;
         validate_write_bytes(bytes).map_err(|_| nonfinite(py))?;
-        let mut copy = Vec::new();
-        copy.try_reserve_exact(bytes.len())
-            .map_err(|_| errors::memory_error(py))?;
+        let mut copy = py_util::vec_exact(py, bytes.len())?;
         copy.extend_from_slice(bytes);
         Ok(Self::owned(copy))
     }
