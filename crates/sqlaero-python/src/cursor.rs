@@ -200,10 +200,6 @@ pub(crate) enum CursorFormat {
     Pandas,
     Polars,
 }
-pub(crate) struct ExecutionOutput {
-    pub(crate) types: Py<OutputTypes>,
-    pub(crate) class: Option<Py<pyo3::types::PyType>>,
-}
 impl CursorFormat {
     pub(crate) fn provider(self) -> Option<crate::providers::ColumnarProvider> {
         use crate::providers::ColumnarProvider;
@@ -222,7 +218,7 @@ impl CursorFormat {
         py: Python<'_>,
         options: Options,
         base: &Py<OutputTypes>,
-    ) -> PyResult<Option<ExecutionOutput>> {
+    ) -> PyResult<Option<Py<OutputTypes>>> {
         use crate::{providers, types::ColumnarApi};
         if self.provider().is_some() && options.decode_json {
             return Err(errors::client(
@@ -262,43 +258,10 @@ impl CursorFormat {
                 )?)),
             ),
         };
-        // Freeze the result class alongside the consumer. A later replacement
-        // in sys.modules must not change validation of an existing result.
-        let class = match &columnar {
-            None => None,
-            Some(ColumnarApi::Polars(api)) => Some(api.data_frame.clone_ref(py)),
-            Some(api) => {
-                let (package, export) = match api {
-                    ColumnarApi::Arrow(_) => (b"pyarrow".as_slice(), b"Table".as_slice()),
-                    _ => (b"pandas".as_slice(), b"DataFrame".as_slice()),
-                };
-                let missing = || {
-                    errors::client(
-                        py,
-                        ClientErrorCode::OutputUnsupported,
-                        "The selected output provider lacks its public result class",
-                    )
-                };
-                let module = providers::loaded_module(
-                    &providers::module_dict(py),
-                    &PyString::from_bytes(py, package)?,
-                )?
-                .ok_or_else(missing)?;
-                Some(
-                    module
-                        .dict()
-                        .get_item(PyString::from_bytes(py, export)?)?
-                        .ok_or_else(missing)?
-                        .cast_into::<pyo3::types::PyType>()
-                        .map_err(|_| missing())?
-                        .unbind(),
-                )
-            }
-        };
-        Ok(Some(ExecutionOutput {
-            types: Py::new(py, base.get().with_outputs(py, vector, columnar))?,
-            class,
-        }))
+        Ok(Some(Py::new(
+            py,
+            base.get().with_outputs(py, vector, columnar),
+        )?))
     }
 }
 
@@ -1662,7 +1625,7 @@ impl CursorCore {
         &self,
         py: Python<'_>,
         begun: &mut bool,
-        snapshot: &mut Option<ExecutionOutput>,
+        snapshot: &mut Option<Py<OutputTypes>>,
     ) -> PyResult<()> {
         self.reader.open(py)?;
         if !*begun {
@@ -2418,17 +2381,10 @@ impl CursorCore {
         // Private CALL output only needs the row decoder. Do not pin the
         // public columnar consumer in the separately cached mapping.
         let snapshot = self.reader.snapshot(py)?;
-        let types = if let Some(api) = snapshot.get().numpy_vector() {
-            Py::new(
-                py,
-                self.connection
-                    .borrow(py)
-                    .output_types()
-                    .get()
-                    .with_numpy_vector(py, api.clone_ref(py)),
-            )?
-        } else {
+        let types = if snapshot.get().columnar().is_some() {
             self.connection.borrow(py).output_types().clone_ref(py)
+        } else {
+            snapshot
         };
         output
             .get(py, &types)

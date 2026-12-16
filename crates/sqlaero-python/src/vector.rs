@@ -124,7 +124,10 @@ fn numpy_float_base(value: &Bound<'_, PyFloat>) -> PyResult<bool> {
     Ok(false)
 }
 
-fn element(value: &Bound<'_, PyAny>) -> PyResult<f32> {
+fn element<'py>(
+    value: &Bound<'py, PyAny>,
+    registry_cache: &mut Option<Bound<'py, ScalarTypes>>,
+) -> PyResult<f32> {
     let py = value.py();
     if value.is_instance_of::<PyBool>() {
         return Err(unsupported(py));
@@ -137,7 +140,10 @@ fn element(value: &Bound<'_, PyAny>) -> PyResult<f32> {
     {
         return Ok(n.value() as f32);
     }
-    let types = registry(py)?;
+    let types = match registry_cache {
+        Some(types) => types,
+        None => registry_cache.insert(registry(py)?),
+    };
     let numpy = types
         .get()
         .numpy_types(py, None)?
@@ -218,11 +224,16 @@ impl Vector {
                 values_cache: OnceLock::new(),
             });
         }
+        let mut registry_cache = None;
         if let Ok(list) = data.cast_exact::<PyList>() {
-            return Self::collect(py, list.len(), |i| element(&list.get_item(i)?));
+            return Self::collect(py, list.len(), |i| {
+                element(&list.get_item(i)?, &mut registry_cache)
+            });
         }
         if let Ok(tuple) = data.cast_exact::<PyTuple>() {
-            return Self::collect(py, tuple.len(), |i| element(&tuple.get_item(i)?));
+            return Self::collect(py, tuple.len(), |i| {
+                element(&tuple.get_item(i)?, &mut registry_cache)
+            });
         }
         Self::from_numpy(data)
     }

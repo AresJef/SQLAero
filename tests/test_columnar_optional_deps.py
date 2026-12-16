@@ -1,6 +1,11 @@
 """Isolate provider imports in a fresh installed interpreter for each scenario."""
 
+from collections.abc import Callable
+from contextlib import AbstractContextManager
+from importlib.abc import Loader, MetaPathFinder
+from importlib.machinery import ModuleSpec
 from pathlib import Path
+import socket
 import subprocess
 import sys
 from types import ModuleType
@@ -12,7 +17,7 @@ from sqlaero.errors import NotSupportedError, SQLAeroErrorCode
 from test_columnar_outputs import BACKENDS, kind, provider, rows
 from test_public_connection import live, requires_mysql
 
-pytestmark = [requires_mysql, pytest.mark.parametrize("label", ["84", "97"])]
+mysql_labels = pytest.mark.parametrize("label", ["84", "97"])
 
 
 def isolated(label: str, scenario: str) -> None:
@@ -98,17 +103,23 @@ def exercise(label: str, scenario: str, optional: set[str]) -> None:
                 assert rows(batch, scenario) == [(1,)]
 
 
+@requires_mysql
+@mysql_labels
 def test_missing(label: str) -> None:
     isolated(label, "missing")
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
+@requires_mysql
+@mysql_labels
 def test_isolated(label: str, backend: str) -> None:
     provider(backend)
     isolated(label, backend)
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
+@requires_mysql
+@mysql_labels
 def test_replaced(label: str, backend: str, monkeypatch: pytest.MonkeyPatch) -> None:
     module = provider(backend)
     with live(label) as conn:
@@ -162,6 +173,86 @@ def check_minimum(db: Any, factory: Any, package: str, version: str | None,
 
 
 @pytest.mark.parametrize("version", ["1.25.2", None])
+@requires_mysql
+@mysql_labels
 def test_vector_minimum(label: str, version: str | None, monkeypatch: pytest.MonkeyPatch) -> None:
     with live(label, decode_vector=True) as conn:
         check_minimum(conn, sqlaero.Cursor, "numpy", version, "1.26.0", monkeypatch)
+
+
+@pytest.mark.parametrize("package", ["pandas", "pyarrow"])
+@pytest.mark.parametrize("replace", [False, True])
+def test_provider_changed_before_publication(package: str, replace: bool) -> None:
+    import test_streaming_state_machine as peer_helpers
+
+    connection: Callable[[Callable[[socket.socket], None]], AbstractContextManager[sqlaero.Connection]] = (
+        getattr(peer_helpers, "_connection")
+    )
+    request: Callable[[socket.socket], bytes] = getattr(peer_helpers, "_request")
+
+    requests: list[bytes] = []
+
+    def script(peer: socket.socket) -> None:
+        requests.append(request(peer))
+
+    modules: dict[str, Any] = sys.modules
+    original = ModuleType(package)
+    original.__dict__.update(__version__="16.0.0", Table=tuple, DataFrame=dict, ArrowDtype=str)
+    replacement = ModuleType(package)
+    replacement.__dict__.update(Table=list, DataFrame=list)
+
+    def change_provider() -> None:
+        modules[package] = replacement if replace else None
+
+    class ArrowImport(MetaPathFinder, Loader):
+        def find_spec(self, fullname: str, path: Any, target: Any = None) -> ModuleSpec | None:
+            return ModuleSpec(fullname, self) if fullname == "pyarrow" else None
+
+        def create_module(self, spec: ModuleSpec) -> None:
+            return None
+
+        def exec_module(self, module: ModuleType) -> None:
+            change_provider()
+            module.__dict__.update(__version__="16.0.0", RecordBatchReader=Reader)
+
+    class Reader:
+        @staticmethod
+        def from_stream() -> None:
+            pytest.fail("unexpected stream consumption")
+
+    class ReaderMeta(type):
+        @property
+        def from_stream(cls) -> Any:
+            change_provider()
+            return Reader.from_stream
+
+    class ChangingReader(metaclass=ReaderMeta):
+        pass
+
+    saved = {name: modules[name] for name in ("pandas", "pyarrow") if name in modules}
+    finders = sys.meta_path[:]
+    with connection(script) as conn:
+        try:
+            modules[package] = original
+            if package == "pandas":
+                modules.pop("pyarrow", None)
+                sys.meta_path.insert(0, ArrowImport())
+            else:
+                original.__dict__["RecordBatchReader"] = ChangingReader
+            factory = sqlaero.PandasCursor if package == "pandas" else sqlaero.ArrowCursor
+            with conn.cursor(factory) as cur:
+                if replace:
+                    with pytest.raises(ImportError, match="^Optional package changed or is still initializing$"):
+                        cur.execute("SELECT 17")
+                else:
+                    with pytest.raises(NotSupportedError) as error:
+                        cur.execute("SELECT 17")
+                    assert error.value.code == 65556
+                    assert error.value.message == "The selected output provider lacks its public result class"
+                assert modules[package] is (replacement if replace else None)
+        finally:
+            sys.meta_path[:] = finders
+            for name in ("pandas", "pyarrow"):
+                modules.pop(name, None)
+            modules.update(saved)
+    assert requests == [b"\x01"]

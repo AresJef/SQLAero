@@ -395,6 +395,7 @@ class Fail:
         raise ValueError("retained Arrow table")
 "#,Some(&globals),None)?;
         let api = providers::PandasOutputApi {
+            data_frame: py.get_type::<PyDict>().unbind(),
             from_stream: globals.get_item("Reader")?.unwrap().unbind(),
             arrow_dtype: globals.get_item("Fail")?.unwrap().cast_into()?.unbind(),
         };

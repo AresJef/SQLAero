@@ -148,12 +148,21 @@ pub(crate) fn note_format(py: Python<'_>, primary: &PyErr, arguments: std::fmt::
     }
 }
 
+fn missing_result_class(py: Python<'_>) -> PyErr {
+    client(
+        py,
+        ClientErrorCode::OutputUnsupported,
+        "The selected output provider lacks its public result class",
+    )
+}
+
 pub(crate) fn output_capability<T>(
     py: Python<'_>,
     result: Result<T, ProviderError>,
 ) -> PyResult<T> {
     result.map_err(|error| match error {
         ProviderError::Py(error) => error,
+        ProviderError::MissingResultClass => missing_result_class(py),
         ProviderError::MissingCallable {
             package,
             requirement,
@@ -179,6 +188,7 @@ pub(crate) fn numpy_vector_api(
 ) -> PyResult<providers::NumpyVectorApi> {
     providers::load_numpy_vector(py).map_err(|error| match error {
         ProviderError::Py(error) => error,
+        ProviderError::MissingResultClass => missing_result_class(py),
         ProviderError::MissingCallable { .. } => client_format(
             py,
             ClientErrorCode::OutputUnsupported,
@@ -1222,6 +1232,10 @@ mod tests {
                 assert_eq!(value.getattr("message")?.extract::<String>()?, expected);
                 Ok(())
             };
+            check(
+                ProviderError::MissingResultClass,
+                "The selected output provider lacks its public result class",
+            )?;
             for (package, requirement, expected) in [
                 (
                     "numpy",

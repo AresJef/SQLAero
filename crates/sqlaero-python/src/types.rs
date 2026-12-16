@@ -15,6 +15,14 @@ pub(crate) enum ColumnarApi {
 }
 
 impl ColumnarApi {
+    pub(crate) fn result_class(&self) -> &Py<PyType> {
+        match self {
+            Self::Arrow(api) => &api.table,
+            Self::Pandas(api) => &api.data_frame,
+            Self::Polars(api) => &api.data_frame,
+        }
+    }
+
     pub(crate) fn clone_ref(&self, py: Python<'_>) -> Self {
         match self {
             Self::Arrow(api) => Self::Arrow(api.clone_ref(py)),
@@ -108,10 +116,12 @@ mod tests {
                 .getattr("Decimal")?
                 .cast_into::<PyType>()?;
             let from_stream = py.import("builtins")?.getattr("tuple")?;
+            let table = py.get_type::<pyo3::types::PyDict>();
             let original = OutputTypes::new(decimal.clone().unbind()).with_outputs(
                 py,
                 None,
                 Some(ColumnarApi::Arrow(PyArrowOutputApi {
+                    table: table.clone().unbind(),
                     from_stream: from_stream.clone().unbind(),
                 })),
             );
@@ -120,10 +130,11 @@ mod tests {
             let local = Bound::new(py, original.with_numpy_vector(py, vector.clone_ref(py)))?;
             assert!(original.numpy_vector().is_none());
             let refs = py.import("gc")?.call_method1("get_referents", (&local,))?;
-            assert_eq!(refs.len()?, 4);
+            assert_eq!(refs.len()?, 5);
             for expected in [
                 decimal.as_any(),
                 &from_stream,
+                table.as_any(),
                 vector.frombuffer.bind(py),
                 vector.dtype.bind(py),
             ] {

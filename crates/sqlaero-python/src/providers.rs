@@ -134,12 +134,13 @@ pub(crate) fn match_columnar_selector(
 /// Every field is an owned Python reference. Keep cloning and GC traversal
 /// tied to the same field list when a downstream consumer needs another API.
 macro_rules! snapshot {
-    ($name:ident { $($field:ident: $ty:ty),+ $(,)? }) => {
+    ($name:ident { $($field:ident: $ty:ty),+ $(,)? } $(, clone_ref: #[$clone_attr:meta])?) => {
         pub(crate) struct $name {
             $(pub(crate) $field: Py<$ty>,)+
         }
 
         impl $name {
+            $(#[$clone_attr])?
             pub(crate) fn clone_ref(&self, py: Python<'_>) -> Self {
                 Self { $($field: self.$field.clone_ref(py),)+ }
             }
@@ -152,16 +153,23 @@ macro_rules! snapshot {
     };
 }
 
-snapshot!(PyArrowOutputApi { from_stream: PyAny });
+snapshot!(PyArrowOutputApi {
+    from_stream: PyAny,
+    table: PyType
+});
 snapshot!(PandasOutputApi {
     arrow_dtype: PyType,
-    from_stream: PyAny
+    from_stream: PyAny,
+    data_frame: PyType,
 });
 snapshot!(PolarsOutputApi { data_frame: PyType });
-snapshot!(NumpyVectorApi {
-    frombuffer: PyAny,
-    dtype: PyAny
-});
+snapshot!(
+    NumpyVectorApi {
+        frombuffer: PyAny,
+        dtype: PyAny
+    },
+    clone_ref: #[cfg(test)]
+);
 
 /// Only translate absence of the requested package. A broken installation
 /// can raise ModuleNotFoundError for an unrelated dependency during import.
@@ -204,18 +212,23 @@ fn package<'py>(
             .get_item(PyString::from_bytes(py, name.to_bytes())?)?
             .is_some_and(|current| current.is(&module))
     {
-        return Err(errors::builtin_message::<PyImportError>(
-            py,
-            "Optional package changed or is still initializing",
-        ));
+        return Err(package_changed(py));
     }
     Ok(module)
+}
+
+fn package_changed(py: Python<'_>) -> PyErr {
+    errors::builtin_message::<PyImportError>(
+        py,
+        "Optional package changed or is still initializing",
+    )
 }
 
 /// Only local capability checks produce structured errors. Python failures retain identity.
 #[derive(Debug)]
 pub(crate) enum ProviderError {
     Py(PyErr),
+    MissingResultClass,
     MissingCallable {
         package: &'static str,
         requirement: &'static str,
@@ -349,21 +362,43 @@ fn require_version(
     Err(ProviderError::VersionTooOld { package, minimum })
 }
 
-fn from_stream(
-    py: Python<'_>,
-    extra: &'static str,
-    minimum: Release,
-) -> Result<Py<PyAny>, ProviderError> {
-    let arrow = package(py, c"pyarrow", extra)?;
-    require_version(&arrow, "pyarrow", minimum)?;
-    let reader = required(&arrow, "pyarrow", "RecordBatchReader")?;
+/// Dependency resolution may run Python and replace the original provider.
+fn result_class(
+    module: &Bound<'_, PyModule>,
+    name: &[u8],
+    export: &[u8],
+) -> Result<Py<PyType>, ProviderError> {
+    let py = module.py();
+    let keys = ImportKeys::new(py)?;
+    let modules = module_dict(py);
+    if keys.initializing(module)? || !keys.public_imports(&modules)? {
+        return Err(package_changed(py).into());
+    }
+    let current = loaded_module(&modules, &PyString::from_bytes(py, name)?)?
+        .ok_or(ProviderError::MissingResultClass)?;
+    if !current.is(module) {
+        return Err(package_changed(py).into());
+    }
+    module
+        .dict()
+        .get_item(PyString::from_bytes(py, export)?)?
+        .and_then(|value| value.cast_into::<PyType>().ok())
+        .map(Bound::unbind)
+        .ok_or(ProviderError::MissingResultClass)
+}
+
+fn from_stream(arrow: &Bound<'_, PyModule>, minimum: Release) -> Result<Py<PyAny>, ProviderError> {
+    require_version(arrow, "pyarrow", minimum)?;
+    let reader = required(arrow, "pyarrow", "RecordBatchReader")?;
     Ok(required(&reader, "pyarrow", "from_stream")?.unbind())
 }
 
 /// Resolve the stream consumer for this execution.
 pub(crate) fn load_pyarrow_output(py: Python<'_>) -> Result<PyArrowOutputApi, ProviderError> {
+    let arrow = package(py, c"pyarrow", "arrow")?;
     Ok(PyArrowOutputApi {
-        from_stream: from_stream(py, "arrow", (15, 0, 0))?,
+        from_stream: from_stream(&arrow, (15, 0, 0))?,
+        table: result_class(&arrow, b"pyarrow", b"Table")?,
     })
 }
 
@@ -374,9 +409,11 @@ pub(crate) fn load_pandas_output(py: Python<'_>) -> Result<PandasOutputApi, Prov
     let arrow_dtype = required(&pandas, "pandas", "ArrowDtype")?
         .cast_into::<PyType>()
         .map_err(|_| missing_callable("pandas", "ArrowDtype"))?;
+    let arrow = package(py, c"pyarrow", "pandas")?;
     Ok(PandasOutputApi {
         arrow_dtype: arrow_dtype.unbind(),
-        from_stream: from_stream(py, "pandas", (16, 0, 0))?,
+        from_stream: from_stream(&arrow, (16, 0, 0))?,
+        data_frame: result_class(&pandas, b"pandas", b"DataFrame")?,
     })
 }
 
@@ -604,6 +641,8 @@ mod tests {
                 Some(&arrow.dict()),
                 None,
             )?;
+            arrow.add("Table", py.get_type::<PyString>())?;
+            pandas.add("DataFrame", py.get_type::<PyType>())?;
             pandas.add("ArrowDtype", py.get_type::<PyDict>())?;
             polars.add("DataFrame", py.get_type::<PyDict>())?;
             numpy.add("frombuffer", py.get_type::<PyString>())?;
@@ -863,9 +902,20 @@ def __getattr__(name):
             pandas.add("__version__", "2.2.2").unwrap();
             polars.setattr("__version__", "1.10.0").unwrap();
             let original = load_pyarrow_output(py).unwrap();
+            arrow.delattr("Table").unwrap();
             let frame = load_pandas_output(py).unwrap();
+            arrow.add("Table", &table).unwrap();
             let modules = module_dict(py);
             modules.set_item("pyarrow", py.None()).unwrap();
+            pandas.delattr("ArrowDtype").unwrap();
+            assert!(matches!(
+                load_pandas_output(py),
+                Err(ProviderError::MissingCallable {
+                    package: "pandas",
+                    requirement: "ArrowDtype"
+                })
+            ));
+            pandas.add("ArrowDtype", py.get_type::<PyString>()).unwrap();
             let missing = errors::output_capability(py, load_pandas_output(py))
                 .err()
                 .unwrap();
@@ -924,7 +974,21 @@ def __getattr__(name):
                 None,
             )
             .unwrap();
+            assert!(matches!(
+                load_pyarrow_output(py),
+                Err(ProviderError::MissingResultClass)
+            ));
+            replacement.add("Table", py.None()).unwrap();
+            assert!(matches!(
+                load_pyarrow_output(py),
+                Err(ProviderError::MissingResultClass)
+            ));
+            replacement
+                .setattr("Table", py.get_type::<PyString>())
+                .unwrap();
             let current = load_pyarrow_output(py).unwrap();
+            assert!(original.table.is(&table));
+            assert!(!current.table.is(&original.table));
             assert!(!current.from_stream.is(&original.from_stream));
             assert!(original.from_stream.is(&frame.from_stream));
             let owner = Py::new(
@@ -943,6 +1007,8 @@ def __getattr__(name):
                 .call_method1("get_referents", (owner,))
                 .unwrap();
             for expected in [
+                original.table.bind(py).as_any(),
+                frame.data_frame.bind(py).as_any(),
                 original.from_stream.bind(py),
                 frame.arrow_dtype.bind(py).as_any(),
                 polars_api.data_frame.bind(py).as_any(),

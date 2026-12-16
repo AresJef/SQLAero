@@ -403,7 +403,7 @@ struct RowSource<'a> {
 }
 struct State {
     columnar: Option<Arc<ColumnarResult>>,
-    snapshot: Option<crate::cursor::ExecutionOutput>,
+    snapshot: Option<Py<OutputTypes>>,
     data: Option<Arc<ReadData>>,
     metadata: Option<Arc<metadata::Snapshot>>,
     columns: Option<Py<metadata::Columns>>,
@@ -461,10 +461,7 @@ impl Reader {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(snapshot) = &state.snapshot {
-            visit.call(&snapshot.types)?;
-            if let Some(class) = &snapshot.class {
-                visit.call(class)?;
-            }
+            visit.call(snapshot)?;
         }
         Ok(())
     }
@@ -480,7 +477,7 @@ impl Reader {
     pub(crate) fn set_snapshot(
         &self,
         py: Python<'_>,
-        snapshot: Option<crate::cursor::ExecutionOutput>,
+        snapshot: Option<Py<OutputTypes>>,
     ) -> PyResult<()> {
         let old = std::mem::replace(&mut self.lock(py)?.snapshot, snapshot);
         drop(old);
@@ -491,7 +488,7 @@ impl Reader {
             .lock(py)?
             .snapshot
             .as_ref()
-            .map_or(&self.types, |snapshot| &snapshot.types)
+            .unwrap_or(&self.types)
             .clone_ref(py))
     }
     fn validate_output(
@@ -504,8 +501,8 @@ impl Reader {
             .lock(py)?
             .snapshot
             .as_ref()
-            .and_then(|s| s.class.as_ref())
-            .is_some_and(|class| output.has_class(py, class));
+            .and_then(|snapshot| snapshot.get().columnar())
+            .is_some_and(|api| output.has_class(py, api.result_class()));
         if !valid || output.row_count != count {
             return Err(errors::internal_state(
                 py,
