@@ -533,3 +533,38 @@ def bind(cur: Cursor, raw: bytes) -> None:
         getattr(sqlaero, "Geometry")()
     with pytest.raises(TypeError):
         type("Derived", (sqlaero.Vector,), {})
+
+
+def test_connect_options_stub_matches_native_signatures() -> None:
+    from sqlaero import ConnectOptions, _sqlaero
+
+    assert ConnectOptions is _sqlaero.ConnectOptions
+    assert sqlaero.__all__.count("ConnectOptions") == 1
+    stub = Path(sqlaero.__file__).with_name("_sqlaero.pyi")
+    (options,) = [node for node in ast.parse(stub.read_text(encoding="utf-8")).body
+                  if isinstance(node, ast.ClassDef) and node.name == "ConnectOptions"]
+    assert [ast.unparse(item) for item in options.decorator_list] == ["final"]
+    methods = {node.name: node for node in options.body if isinstance(node, ast.FunctionDef)}
+    instance = ConnectOptions(user="u")
+    for name in ("__init__", "replace", "__replace__", "from_url"):
+        method = methods[name]
+        args = method.args
+        assert not (args.vararg or args.kwarg or args.defaults)
+        assert method.returns and ast.unparse(method.returns) == ("None" if name == "__init__" else "Self")
+        # Native construction is exposed on the class through tp_new.
+        target = ConnectOptions if name == "__init__" else getattr(instance, name)
+        actual = list(inspect.signature(target).parameters.values())
+        if name == "from_url":
+            assert [ast.unparse(item) for item in method.decorator_list] == ["classmethod"]
+            assert [arg.arg for arg in args.args] == ["cls", "url"]
+            assert not (args.posonlyargs or args.kwonlyargs)
+            assert actual == [inspect.Parameter("url", inspect.Parameter.POSITIONAL_OR_KEYWORD)]
+            continue
+        assert [arg.arg for arg in args.posonlyargs + args.args] == ["self"]
+        expected = [
+            inspect.Parameter(arg.arg, inspect.Parameter.KEYWORD_ONLY,
+                              default=inspect.Parameter.empty if value is None else ast.literal_eval(value))
+            for arg, value in zip(args.kwonlyargs, args.kw_defaults, strict=True)
+        ]
+        assert actual == expected
+        assert [type(p.default) for p in actual] == [type(p.default) for p in expected]

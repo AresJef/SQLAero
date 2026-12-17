@@ -1,0 +1,547 @@
+"""Immutable connection settings, native failure boundaries and owned live sessions."""
+
+from concurrent.futures import ThreadPoolExecutor
+import copy
+from functools import partial
+import inspect
+import json
+import os
+from pathlib import Path
+import pickle
+import subprocess
+import sys
+import sysconfig
+from threading import Barrier
+import time
+from typing import Any
+from urllib.parse import quote
+
+import pytest
+from _native_signal import private_console_options
+from test_public_connection import ROOT, fixture_port, requires_mysql
+
+from sqlaero import Compression, ConnectOptions, Connection, SSL, connect
+from sqlaero.errors import NotSupportedError, OperationalError, OperationalTimeoutError, SQLAeroErrorCode
+
+
+DEFAULTS: dict[str, Any] = dict(
+    user=inspect.Parameter.empty, password=None, host="127.0.0.1", port=3306,
+    database=None, unix_socket=None,
+    ssl=None, server_public_key=None, compression=None, multi_statements=True, local_infile=False,
+    charset=None, collation=None, autocommit=True, sql_mode=None, init_sql=None,
+    connect_timeout=10, read_timeout=None, write_timeout=None, operation_timeout=None,
+    net_read_timeout=None, net_write_timeout=None, wait_timeout=None, innodb_lock_wait_timeout=None,
+    decode_json=False, decode_geometry=False, decode_vector=False, decode_set=False, decode_bit=False,
+    use_decimal=True, use_timedelta=True, decode_text_strict=True, decode_date_strict=True,
+    max_allowed_packet="64MB", max_received_packet="64MB",
+    result_memory_limit="256MB", total_result_memory_limit="512MB",
+)
+PROPERTIES = dict(DEFAULTS, user="u", charset="utf8mb4", collation="utf8mb4_0900_ai_ci",
+                  init_sql=(), max_allowed_packet=64 << 20, max_received_packet=64 << 20,
+                  result_memory_limit=256 << 20, total_result_memory_limit=512 << 20,
+                  has_password=False, has_server_public_key=False)
+del PROPERTIES["password"], PROPERTIES["server_public_key"]
+TIMEOUTS: dict[str, Any] = dict(net_read_timeout=1, net_write_timeout=2, wait_timeout=3, innodb_lock_wait_timeout=4)
+SECRET = "S4_Synthetic_Private_7346"
+PUBLIC_KEY = b"""\
+-----BEGIN PUBLIC KEY-----
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAq/bGHppqgjaUz0VEKgpZ
+lMdpG+0Lz+QvQY5B0vdNYYD/wMNrj1R4nP+EULRaymIPZue7c+dwsCkbQYwAqSLe
+1/Jl+GjkLT+PiQBFh8nmJ8gdVr/0GMbpvNzGZ2q/sWpJqZUDSrG1edgtTdm36Pbo
+HEAP3z4SzXwBo1wd1dR4jv7j0ickTM1b7IVYo/EMHbvwnVlSOZHK0pIIv4E5s5Go
+q+EvWzQSma2ahg3GAiGu6rE+g344VhuuFW77FMBoR3tHufCIc6UjHdA/C4gNy+Cw
+t3C8Is6YVqkomW144BuzBVcZ1udph7WBAyEctKfzCA2CZ3eGXT+VCFrw23vzP4Fy
+/wIDAQAB
+-----END PUBLIC KEY-----
+"""
+
+
+def test_signatures_and_normalized_defaults() -> None:
+    options = ConnectOptions(user="u")
+    assert len(DEFAULTS) == len(PROPERTIES) == 37
+    for target in (ConnectOptions, connect, options.replace, options.__replace__):
+        params = list(inspect.signature(target).parameters.values())
+        if target is connect:
+            assert params.pop(0) == inspect.Parameter("options", inspect.Parameter.POSITIONAL_ONLY, default=...)
+        for param, (name, default) in zip(params, DEFAULTS.items(), strict=True):
+            if target not in (ConnectOptions, connect) or (target is connect and name == "user"):
+                default = ...
+            assert param == inspect.Parameter(name, inspect.Parameter.KEYWORD_ONLY, default=default)
+            assert type(param.default) is type(default)
+    for name, expected in PROPERTIES.items():
+        value = getattr(options, name)
+        assert value == expected and type(value) is type(expected)
+        with pytest.raises(AttributeError):
+            setattr(options, name, value)
+    for name in ("password", "server_public_key", "connect"):
+        assert not hasattr(options, name)
+    assert not hasattr(Connection, "options")
+    with pytest.raises(TypeError):
+        type("Derived", (ConnectOptions,), {})
+    assert options != ConnectOptions(user="u") and hash(options) == object.__hash__(options)
+    for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+        with pytest.raises(TypeError):
+            pickle.dumps(options, protocol)
+    compression = Compression(algorithms=("uncompressed",))
+    assert options.replace(compression=compression).compression is compression
+
+
+@pytest.mark.parametrize("via_copy", [False, True])
+def test_inheritance_and_pinned_key(tmp_path: Path, via_copy: bool) -> None:
+    path = tmp_path / "private-source-name.pem"
+
+    class Key:
+        calls = 0
+
+        def __fspath__(self) -> str:
+            self.calls += 1
+            return str(path)
+
+    with pytest.raises(OSError):
+        ConnectOptions(user="u", server_public_key=path)
+    path.write_bytes(b"broken")
+    with pytest.raises(ValueError):
+        ConnectOptions(user="u", server_public_key=path)
+    path.write_bytes(PUBLIC_KEY)
+    key = Key()
+    statements = ["SELECT 1"]
+    tls = SSL(mode="REQUIRED")
+    compression = Compression(algorithms="zlib")
+    options = ConnectOptions(user="u", password=SECRET, server_public_key=key, ssl=tls,
+                             init_sql=statements, compression=compression)
+    statements.clear()
+    path.unlink()
+    change = partial(copy.replace, options) if via_copy else options.replace
+    inherited = change()
+    assert inherited is not options
+    for name in PROPERTIES:
+        assert getattr(inherited, name) == getattr(options, name)
+    assert inherited.has_password and inherited.has_server_public_key and key.calls == 1
+    assert inherited.ssl is tls and inherited.compression is compression
+    assert inherited.init_sql == ("SELECT 1",)
+    for display in (str(inherited), repr(inherited)):
+        assert all(token not in display for token in (SECRET, path.name, PUBLIC_KEY.splitlines()[1].decode()))
+    cleared = change(password=None, server_public_key=None, ssl=None, init_sql=None)
+    assert not cleared.has_password and not cleared.has_server_public_key
+    assert cleared.ssl is None and cleared.init_sql == () and key.calls == 1
+
+
+def test_secret_errors() -> None:
+    options = ConnectOptions(user="u")
+    for call in (partial(ConnectOptions, user="u", password=SECRET + "\ud800"),
+                 partial(options.replace, password=SECRET + "\ud800"),
+                 partial(ConnectOptions.from_url, f"mysql://u:{SECRET}@host?bad=x"),
+                 partial(ConnectOptions.from_url, f"mysql://u:{SECRET}%FF@host")):
+        with pytest.raises(ValueError) as caught:
+            call()
+        error = caught.value
+        assert SECRET not in str(error) and SECRET not in repr(error)
+        assert not hasattr(error, "object") and error.__cause__ is error.__context__ is None
+
+
+@pytest.mark.parametrize("via_copy", [False, True])
+def test_endpoint_and_encoding_transitions(via_copy: bool) -> None:
+    def change(options: ConnectOptions, **kwargs: Any) -> ConnectOptions:
+        return copy.replace(options, **kwargs) if via_copy else options.replace(**kwargs)
+
+    tcp = ConnectOptions(user="u", host="example.org", port=1234, collation="latin1_bin")
+    same = change(tcp, unix_socket=None)
+    assert (same.host, same.port) == ("example.org", 1234)
+    for name in ("host", "port"):
+        with pytest.raises(TypeError):
+            change(tcp, **{name: None})
+        with pytest.raises(ValueError):
+            change(tcp, unix_socket="s", **{name: getattr(tcp, name)})
+    for updates, pair in [
+        (dict(charset="ascii"), ("ascii", "ascii_general_ci")),
+        (dict(collation="utf8mb4_bin"), ("utf8mb4", "utf8mb4_bin")),
+        (dict(collation=None), ("latin1", "latin1_swedish_ci")),
+        (dict(charset=None), ("utf8mb4", "utf8mb4_0900_ai_ci")),
+        (dict(charset=None, collation=None), ("utf8mb4", "utf8mb4_0900_ai_ci")),
+    ]:
+        updated = change(tcp, **updates)
+        assert (updated.charset, updated.collation) == pair
+    with pytest.raises(ValueError):
+        change(tcp, charset="ascii", collation="latin1_bin")
+    if os.name == "nt":
+        for call in (partial(ConnectOptions, user="u", unix_socket="s"),
+                     partial(change, tcp, unix_socket="s"),
+                     partial(ConnectOptions.from_url, "mysql://u@?unix_socket=s")):
+            with pytest.raises(NotSupportedError) as caught:
+                call()
+            assert caught.value.code == SQLAeroErrorCode.UNSUPPORTED_CAPABILITY
+    else:
+        path = os.fsdecode(b"/tmp/\xff.sock")
+        unix = change(tcp, unix_socket=path)
+        assert (unix.host, unix.port, unix.unix_socket) == (None, None, path)
+        assert unix.unix_socket and os.fsencode(unix.unix_socket) == b"/tmp/\xff.sock"
+        assert ConnectOptions.from_url("mysql://u@?unix_socket=%2Fs").unix_socket == "/s"
+        for updates, host, port in [(dict(host="h"), "h", 3306), (dict(port=42), "127.0.0.1", 42),
+                                    (dict(unix_socket=None), "127.0.0.1", 3306)]:
+            new = change(unix, **updates)
+            assert (new.host, new.port, new.unix_socket) == (host, port, None)
+        with pytest.raises(ValueError):
+            change(tcp.replace(ssl=SSL(mode="VERIFY_IDENTITY")), unix_socket="s")
+
+
+QUERY: dict[str, Any] = dict(
+    unix_socket="/tmp/s", ssl_mode="REQUIRED", compression="zlib",
+    multi_statements=False, local_infile=True, charset="latin1", collation="latin1_bin",
+    autocommit=False, sql_mode="ANSI", connect_timeout=0.5, read_timeout=1, write_timeout=2,
+    operation_timeout=3, **TIMEOUTS, decode_json=True, decode_geometry=True, decode_vector=True,
+    decode_set=True, decode_bit=True, use_decimal=False, use_timedelta=False,
+    decode_text_strict=False, decode_date_strict=False, max_allowed_packet=1024,
+    max_received_packet=2048, result_memory_limit=4096, total_result_memory_limit=805306368,
+)
+
+
+@pytest.mark.parametrize("key,value", QUERY.items())
+def test_query_keys(key: str, value: Any) -> None:
+    assert len(QUERY) == 30
+    base = "mysql://u@" if key == "unix_socket" else "mysql://u@h"
+    prefix = f"{base}?{key}="
+    if key == "sql_mode":
+        assert ConnectOptions.from_url(prefix).sql_mode == ""
+    else:
+        with pytest.raises(ValueError):
+            ConnectOptions.from_url(prefix)
+    url = prefix + quote(str(value), safe="")
+    if key == "unix_socket" and os.name == "nt":
+        with pytest.raises(NotSupportedError):
+            ConnectOptions.from_url(url)
+    else:
+        options = ConnectOptions.from_url(url)
+        if key == "ssl_mode":
+            assert options.ssl is not None and str(options.ssl) == "SSL(mode=REQUIRED)"
+            assert options.replace().ssl is options.ssl and options.replace(ssl=None).ssl is None
+        elif key == "compression":
+            assert options.compression and options.compression.algorithms == ("zlib",)
+        else:
+            actual = getattr(options, key)
+            assert actual == value and type(actual) is type(value)
+    if type(value) is bool:
+        with pytest.raises(ValueError):
+            ConnectOptions.from_url(prefix + "1")
+
+
+def test_url_components() -> None:
+    default = ConnectOptions.from_url("mysql://u@127.0.0.1/")
+    for key, value in PROPERTIES.items():
+        assert getattr(default, key) == value
+    parse: Any = ConnectOptions.from_url
+    with pytest.raises(TypeError):
+        parse(123)
+    for suffix, port in (("", 3306), (":3307", 3307)):
+        options = ConnectOptions.from_url(f"MySQL://a+b%2Bc:p:q@[::1]{suffix}/a%2Fb%252F?sql_mode=+%2B")
+        assert (options.user, options.host, options.port) == ("a+b+c", "::1", port)
+        assert options.has_password and options.database == "a/b%2F" and options.sql_mode == "++"
+
+
+@pytest.mark.parametrize("suffix", [
+    "u@[::%31]", "u@[::1%25lo]", "u@a%3Ab", "u@::1", "u@h:0", "u@h:65536", "u@h:+1",
+    "u@h/a/b", "u@h/db/", "u@h//", "u@h?", "u@h#", "u@h#x", "u@h?&charset=ascii",
+    "u@h?charset=ascii&", "u@h?charset=ascii&&autocommit=true", "u@h?charset", "user:@host",
+    "host", "u@@h", "@h", "u@", "u@h?charset=ascii&char%73et=ascii", "u@h?unix_socket=s",
+    "u@:3307?unix_socket=s", "u@h/%", "u@h/%FF", "u@h/%00", "u@h?wait_timeout=0.5",
+    *[f"u@h?{key}=x" for key in ("unknown", "user", "password", "host", "port", "database",
+                                "ssl", "init_sql", "server_public_key", "ssl_ca_file", "ssl_ca_dir",
+                                "ssl_cert_file", "ssl_key_file", "ssl_server_name", "Charset")],
+    *[f"u@h?{key}_timeout={value}" for key in ("connect", "read", "write", "operation")
+      for value in ("1e-3", "1E2", "none", "+1", "nan", "inf")],
+])
+def test_invalid_url(suffix: str) -> None:
+    with pytest.raises(ValueError):
+        ConnectOptions.from_url("mysql://" + suffix)
+
+
+def test_cold_import_and_deferred_trust(tmp_path: Path) -> None:
+    subprocess.run([sys.executable, "-I", "-B", "-c", """
+import sys, os
+import sqlaero
+o = sqlaero.ConnectOptions.from_url("mysql://u@h?ssl_mode=VERIFY_CA")
+tls = sqlaero.SSL(mode="REQUIRED")
+assert o.replace(ssl=tls).ssl is tls
+if os.name != "nt":
+    assert o.replace(unix_socket="s").unix_socket == "s"
+for key in dir(o):
+    if not key.startswith("_"):
+        getattr(o, key)
+assert not {"pathlib", "pyarrow", "pandas", "polars", "numpy"}.intersection(sys.modules)
+"""], env=dict(os.environ, SSL_CERT_FILE=str(tmp_path / "missing"), SSL_CERT_DIR=str(tmp_path)), check=True)
+
+
+def test_direct_error_order(tmp_path: Path) -> None:
+    direct: Any = connect
+    options = ConnectOptions(user="u")
+    for args, kwargs in [((options,), dict(user="x")), ((), dict(options=options)), ((None,), {}),
+                         ((None,), dict(user="u")), (("root",), {}), ((), {})]:
+        with pytest.raises(TypeError):
+            direct(*args, **kwargs)
+    if os.name != "nt":
+        with pytest.raises(ValueError, match="server_name"):
+            direct(user="u", unix_socket="u.sock", ssl=SSL(server_name="localhost"), multi_statements=0)
+
+    class SlowPath:
+        def __fspath__(self) -> str:
+            time.sleep(1.05)
+            return str(tmp_path / "missing")
+
+    with pytest.raises(OperationalTimeoutError) as caught:
+        direct(user="u", server_public_key=SlowPath(), connect_timeout=1, local_infile=1)
+    assert caught.value.code == SQLAeroErrorCode.CONNECT_DEADLINE
+    assert caught.value.error_info.stage == "connect"
+
+
+@pytest.mark.parametrize("extra,width", [({}, 882), (dict(sql_mode="ANSI"), 919),
+                                         (dict(collation="utf8mb4_bin"), 868)])
+def test_merged_settings_packet(extra: dict[str, Any], width: int) -> None:
+    settings = {**TIMEOUTS, **extra}
+    query = "&".join(f"{key}={value}" for key, value in settings.items())
+    original = ConnectOptions(user="u", **TIMEOUTS)
+
+    def parse(max_allowed_packet: int) -> ConnectOptions:
+        return ConnectOptions.from_url(f"mysql://u@h?{query}&max_allowed_packet={max_allowed_packet}")
+
+    for build in (partial(ConnectOptions, user="u", **settings), parse, partial(original.replace, **extra)):
+        with pytest.raises(OperationalError) as caught:
+            build(max_allowed_packet=width - 1)
+        assert caught.value.code == SQLAeroErrorCode.RESOURCE_LIMIT
+        assert build(max_allowed_packet=width).max_allowed_packet == width
+    assert original.replace(max_allowed_packet=881, innodb_lock_wait_timeout=None).innodb_lock_wait_timeout is None
+    cleared = original.replace(max_allowed_packet=1, net_read_timeout=None, net_write_timeout=None,
+                               wait_timeout=None, innodb_lock_wait_timeout=None)
+    assert cleared.max_allowed_packet == 1
+
+
+@pytest.mark.parametrize("kind", ["url", "integer"])
+def test_interrupt_inside_native_call(kind: str) -> None:
+    source = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from _native_signal import NativeAlarm, native_call_offsets
+from functools import partial
+from sqlaero import ConnectOptions
+
+url = "mysql://u@h/" + "x" * 32_000_000
+value = 1 << 20_000_000
+
+def run_url():
+    return ConnectOptions.from_url(url)
+
+construct = partial(ConnectOptions, user="u", wait_timeout=value, max_allowed_packet=6_021_415)
+def run_integer():
+    # 6,020,600 digits plus 815 bytes. The upper bound is one digit larger.
+    return construct()
+
+run = run_url if sys.argv[2] == "url" else run_integer
+offsets = native_call_offsets(run.__code__)
+marker = KeyboardInterrupt()
+
+def interrupt(number, frame):
+    if frame and frame.f_code is run.__code__ and frame.f_lasti in offsets:
+        raise marker
+
+alarm = NativeAlarm(interrupt)
+try:
+    alarm.start(0.005, 0.005)
+    try:
+        run()
+    except KeyboardInterrupt as error:
+        assert error is marker
+    else:
+        raise AssertionError("native call was not interrupted")
+finally:
+    alarm.close()
+"""
+    subprocess.run([sys.executable, "-I", "-B", "-c", source, str(Path(__file__).parent), kind],
+                   timeout=30, check=True, **private_console_options())
+
+
+def test_single_allocation_failures() -> None:
+    source = """
+import _testcapi as api
+from functools import partial
+import gc
+import sys, sysconfig
+from sqlaero import ConnectOptions, connect
+
+o = ConnectOptions(user="u", password="secret", init_sql="SELECT 1")
+parse = ConnectOptions.from_url
+invalid = [
+    partial(connect, None), partial(connect, "x"), partial(connect, options=o),
+    partial(connect, o, user="u"), partial(ConnectOptions, "u"),
+    partial(ConnectOptions, user="u", ssl=5), partial(o.replace, "u"),
+    partial(o.__replace__, "u"), partial(o.replace, ssl=5), partial(parse, 3),
+    partial(parse), partial(parse, "a", "b"), partial(parse, other="no"), partial(parse, "a", url="b"),
+]
+valid = [partial(ConnectOptions, user="u"), partial(parse, "mysql://u@h"), partial(o.replace)]
+inject = getattr(api, "call_with_nomemory", None)
+enable = api.set_nomemory
+disable = api.remove_mem_hooks
+for operation in invalid + valid:
+    failures = completed = 0
+    gc.collect()
+    for offset in range(64):
+        try:
+            if inject is not None:
+                result = inject(offset, offset + 1, operation)
+            else:
+                enable(offset, offset + 1)
+                try:
+                    result = operation()
+                finally:
+                    disable()
+        except MemoryError:
+            failures += 1
+        except TypeError:
+            assert operation in invalid
+            completed += 1
+        else:
+            assert operation in valid and type(result) is ConnectOptions and result.user == "u"
+            completed += 1
+        retry = o.replace()
+        assert retry.user == "u" and retry.has_password and retry.init_sql == ("SELECT 1",)
+    assert failures and completed, (operation, failures, completed)
+if sysconfig.get_config_var("Py_GIL_DISABLED"):
+    assert not sys._is_gil_enabled()
+"""
+    subprocess.run([sys.executable, "-I", "-B", "-c", source], check=True, timeout=45)
+
+
+def check_thread_mode() -> None:
+    if sysconfig.get_config_var("Py_GIL_DISABLED"):
+        assert not getattr(sys, "_is_gil_enabled")()
+
+
+def test_concurrent_cold_properties() -> None:
+    check_thread_mode()
+    options = ConnectOptions.from_url("mysql://u@h?ssl_mode=VERIFY_CA&compression=zlib").replace(
+        init_sql=["SELECT 1"], wait_timeout=1 << 300)
+    barrier = Barrier(8)
+
+    def read(_: int) -> tuple[Any, ...]:
+        barrier.wait(timeout=10)
+        check_thread_mode()
+        return tuple(getattr(options, key) for key in PROPERTIES)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(read, range(8)))
+    assert all(row == results[0] for row in results)
+    assert options.wait_timeout == 1 << 300 and options.init_sql == ("SELECT 1",)
+    check_thread_mode()
+
+
+def fixture_options(label: str) -> ConnectOptions:
+    state = json.loads((ROOT / label / "state.json").read_text())
+    return ConnectOptions(user="sqlaero", password=state["test_password"], database="sqlaero_test",
+                          port=fixture_port(label), operation_timeout=10,
+                          ssl=SSL(mode="VERIFY_CA", ca_file=ROOT / "tls/ca.pem"))
+
+
+@requires_mysql
+@pytest.mark.parametrize("label", ["84", "97"])
+def test_live_reuse(label: str, tmp_path: Path) -> None:
+    key = tmp_path / "public.pem"
+    key.write_bytes((ROOT / label / "data/public_key.pem").read_bytes())
+    options = fixture_options(label).replace(
+        server_public_key=key, charset="utf8mb4", collation="utf8mb4_bin", autocommit=False,
+        sql_mode="STRICT_TRANS_TABLES", init_sql=["SET @a=41", "SET @a=@a+1"], compression="zlib",
+        net_read_timeout=31, net_write_timeout=32, wait_timeout=90, innodb_lock_wait_timeout=34,
+        decode_json=True, use_decimal=False)
+    key.unlink()
+    ids: set[int] = set()
+    with connect(options) as first, connect(options) as second:
+        for connection in (first, second):
+            assert not hasattr(connection, "options")
+            assert connection.compression and connection.compression.algorithms == ("zlib",)
+            assert connection.tls_info and connection.tls_info.mode == "VERIFY_CA"
+            assert connection.decode_json and not connection.use_decimal
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT CONNECTION_ID(), DATABASE(), @@character_set_connection, "
+                               "@@collation_connection, @@autocommit, @@sql_mode, @a, @@net_read_timeout, "
+                               "@@net_write_timeout, @@wait_timeout, @@innodb_lock_wait_timeout, "
+                               "JSON_OBJECT('x', 2), CAST(1.25 AS DECIMAL(4,2))")
+                row = cursor.fetchone()
+                assert row and row[1:] == ("sqlaero_test", "utf8mb4", "utf8mb4_bin", 0,
+                                           "STRICT_TRANS_TABLES", 42, 31, 32, 90, 34, {"x": 2}, 1.25)
+                assert isinstance(row[0], int)
+                ids.add(row[0])
+    assert len(ids) == 2 and first.closed and second.closed
+    with connect(options.replace(ssl=SSL(mode="DISABLED"))) as plain:
+        assert plain.tls_info is None and plain.ping()
+
+
+@requires_mysql
+@pytest.mark.parametrize("label", ["84", "97"])
+def test_live_url_and_anonymous_tls(label: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    password = json.loads((ROOT / label / "state.json").read_text())["test_password"]
+    base = ConnectOptions.from_url(
+        f"mysql://sqlaero@127.0.0.1:{fixture_port(label)}/sqlaero_test?ssl_mode=REQUIRED"
+    ).replace(password=password, operation_timeout=10)
+    with connect(base) as tcp:
+        assert tcp.tls_info and tcp.tls_info.server_name == "127.0.0.1"
+    path = ROOT / f"{label}.sock"
+    url = f"mysql://sqlaero@/sqlaero_test?unix_socket={quote(str(path), safe='')}"
+    if os.name == "nt":
+        with pytest.raises(NotSupportedError):
+            ConnectOptions.from_url(url)
+        return
+    unix = ConnectOptions.from_url(url).replace(password=password, ssl=base.ssl)
+    with connect(unix) as client:
+        assert client.tls_info and client.tls_info.mode == "REQUIRED"
+        assert client.tls_info.server_name is None and "sqlaero.invalid" not in str(client.tls_info)
+    ca = ROOT / "tls/ca.pem"
+    monkeypatch.setenv("SSL_CERT_FILE", str(ca))
+    monkeypatch.setenv("SSL_CERT_DIR", str(ROOT / "empty-trust-directory"))
+    system = SSL(mode="VERIFY_CA")
+    appended = SSL(mode="VERIFY_CA", ca_mode="append", ca_file=ca)
+    if sys.platform == "darwin":
+        # Security.framework ignores SSL_CERT_FILE. The private fixture root
+        # must remain untrusted by the system on both transports.
+        for endpoint in (base, unix):
+            with pytest.raises(OperationalError) as caught:
+                connect(endpoint.replace(ssl=system))
+            assert caught.value.code == SQLAeroErrorCode.TLS
+        policies = [appended]
+    else:
+        policies = [system, appended]
+    def verify(endpoint: ConnectOptions) -> None:
+        barrier.wait(timeout=10)
+        with connect(endpoint) as client:
+            info = client.tls_info
+            assert info and info.mode == "VERIFY_CA" and info.server_name == endpoint.host
+            assert "sqlaero.invalid" not in str(info) + repr(info)
+            check_thread_mode()
+
+    for tls in policies:
+        options = base.replace(ssl=tls)
+        anonymous = options.replace(unix_socket=path)
+        assert anonymous.ssl is options.ssl is tls
+        barrier = Barrier(8)
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(verify, [options, anonymous] * 4))
+        with connect(anonymous) as client:
+            assert client.tls_info and client.tls_info.server_name is None
+
+
+@requires_mysql
+@pytest.mark.parametrize("label", ["84", "97"])
+def test_concurrent_connections(label: str) -> None:
+    check_thread_mode()
+    options = fixture_options(label)
+    barrier = Barrier(8)
+
+    def query(_: int) -> int:
+        barrier.wait(timeout=10)
+        with connect(options) as client, client.cursor() as cursor:
+            cursor.execute("SELECT CONNECTION_ID(), DATABASE()")
+            row = cursor.fetchone()
+            assert row and row[1] == "sqlaero_test"
+            check_thread_mode()
+            assert isinstance(row[0], int)
+            return row[0]
+        raise AssertionError("query did not complete")
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        assert len(set(pool.map(query, range(8)))) == 8
+    check_thread_mode()

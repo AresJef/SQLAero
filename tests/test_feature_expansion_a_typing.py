@@ -10,12 +10,13 @@ import sqlaero
 import pytest
 
 
-@pytest.mark.parametrize(("stem", "diagnostic_count"), [("feature_config", 27), ("feature_cursor", 42)])
+@pytest.mark.parametrize(("stem", "diagnostic_count"), [("feature_config", 45), ("feature_cursor", 42)])
 def test_installed_final_types_match_the_contract(
     tmp_path: Path, stem: str, diagnostic_count: int,
 ) -> None:
     samples = Path(__file__).with_name("typechecking")
-    positive = samples / f"{stem}_positive.py"
+    positive = tmp_path / f"{stem}_positive.py"
+    positive.write_text((samples / positive.name).read_text())
     # Negative fixtures are text so the repository-wide strict Pyright gate
     # does not treat deliberately invalid consumers as production source.
     negative = tmp_path / f"{stem}_negative.py"
@@ -23,7 +24,7 @@ def test_installed_final_types_match_the_contract(
     expected = {index for index, line in enumerate(negative.read_text().splitlines()) if "# error:" in line}
     configuration = tmp_path / "pyrightconfig.json"
     configuration.write_text(json.dumps({
-        "include": [str(positive.resolve()), str(negative.resolve())],
+        "include": [positive.name, negative.name],
         "extraPaths": [str(Path(sqlaero.__file__).parent.parent)],
         "typeCheckingMode": "strict", "pythonVersion": "3.13",
     }))

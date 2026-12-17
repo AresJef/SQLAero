@@ -1,6 +1,6 @@
 """Removed names and invalid public types remain static errors."""
 
-from sqlaero import Compression, Connection, SSL, TLSCertificate, TLSInfo, connect
+from sqlaero import Compression, Connection, ConnectOptions, SSL, TLSCertificate, TLSInfo, connect
 
 
 def rejected(connection: Connection, info: TLSInfo, certificate: TLSCertificate) -> None:
@@ -30,3 +30,21 @@ def rejected(connection: Connection, info: TLSInfo, certificate: TLSCertificate)
     certificate.subject = "changed"  # error: read only
     TLSInfo()  # error: factory only
     TLSCertificate()  # error: factory only
+    options = ConnectOptions(user="u")
+    ConnectOptions()  # error: required user
+    ConnectOptions("u")  # error: keyword only
+    options.password  # error: secret
+    options.server_public_key  # error: secret
+    options.connect()  # error: no bound connector
+    connection.options  # error: no retained options
+    options.port = 3307  # error: read only
+    options.replace(host=None)  # error: required TCP host
+    options.replace(unknown=True)  # error: unknown keyword
+    options.__replace__("u")  # error: keyword only
+    connect(options, user="u")  # error: mixed overloads
+    connect(options=options)  # error: positional only
+    ConnectOptions.from_url(123)  # error: string only
+
+
+class Derived(ConnectOptions):  # error: final class
+    pass
