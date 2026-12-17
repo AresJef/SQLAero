@@ -2,7 +2,7 @@ name: Native build checks
 
 on:
   push:
-    branches: [main, codex/rust-sync-kernel]
+    branches: [main]
   pull_request:
   workflow_dispatch:
     inputs:
