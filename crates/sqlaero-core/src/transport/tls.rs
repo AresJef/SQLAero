@@ -591,10 +591,10 @@ mod policy {
         ) -> Result<Self, ConfigError> {
             validate_range(minimum, maximum)?;
             if let Some(mode) = mode {
-                validate_combination(mode, roots.is_some(), identity.is_some())?;
                 if mode == Mode::Disabled && server_name.is_some() {
                     return Err(ConfigError::Invalid(DISABLED_NAME));
                 }
+                validate_combination(mode, roots.is_some(), identity.is_some())?;
             }
             Ok(Self {
                 mode,
@@ -638,7 +638,6 @@ mod policy {
 
         fn check_mode(&self, unix: bool) -> Result<Mode, ConfigError> {
             let mode = self.resolved_mode(unix);
-            validate_combination(mode, self.roots.is_some(), self.identity.is_some())?;
             if mode == Mode::Disabled && self.server_name.is_some() {
                 return Err(ConfigError::Invalid(DISABLED_NAME));
             }
@@ -647,6 +646,7 @@ mod policy {
                     "Unix VERIFY_IDENTITY requires an explicit SSL server_name",
                 ));
             }
+            validate_combination(mode, self.roots.is_some(), self.identity.is_some())?;
             Ok(mode)
         }
 
@@ -769,6 +769,82 @@ mod policy {
         }
     }
     const DISABLED_NAME: &str = "SSL server_name conflicts with DISABLED transport";
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::sync::atomic::Ordering::Relaxed;
+
+        // Conflict checks only inspect presence and must never request a signature.
+        #[derive(Debug)]
+        struct UnusedKey;
+
+        impl rustls::sign::SigningKey for UnusedKey {
+            fn choose_scheme(
+                &self,
+                _: &[rustls::SignatureScheme],
+            ) -> Option<Box<dyn rustls::sign::Signer>> {
+                panic!("disabled TLS must not select a signature scheme")
+            }
+
+            fn algorithm(&self) -> rustls::SignatureAlgorithm {
+                rustls::SignatureAlgorithm::RSA
+            }
+        }
+
+        #[test]
+        fn disabled_name_precedes_material_without_publishing_config() {
+            let pem = include_bytes!("../../tests/fixtures/tls-diagnostics/anchors.pem");
+            let roots = prepare_roots(ca_certificates(pem).unwrap()).unwrap();
+            let identity = Arc::new(CertifiedKey::new(Vec::new(), Arc::new(UnusedKey)));
+            let unix = Endpoint::Unix("u.sock".into());
+            let name_error = "SSL server_name conflicts with DISABLED transport";
+            let material_error = "DISABLED conflicts with CA or client certificate material";
+
+            for (ca, client, named, expected) in [
+                (true, false, true, name_error),
+                (false, true, true, name_error),
+                (true, true, true, name_error),
+                (false, false, true, name_error),
+                (true, false, false, material_error),
+                (false, true, false, material_error),
+                (true, true, false, material_error),
+            ] {
+                let policy = |mode| {
+                    TlsPolicy::new(
+                        mode,
+                        Version::Tls12,
+                        None,
+                        CaMode::Replace,
+                        ca.then(|| roots.clone()),
+                        client.then(|| identity.clone()),
+                        named.then(|| ServerName::try_from("localhost").unwrap()),
+                    )
+                };
+                let explicit = policy(Some(Mode::Disabled)).err().unwrap();
+                let auto = policy(None).unwrap();
+                auto.prebuild().unwrap();
+                let endpoint = auto.validate_endpoint(&unix).unwrap_err();
+                let resolve = auto.resolve_client_config(true).unwrap_err();
+                let retry = auto.resolve_client_config(true).unwrap_err();
+                assert_eq!(
+                    [
+                        explicit.to_string(),
+                        endpoint.to_string(),
+                        resolve.to_string(),
+                        retry.to_string()
+                    ],
+                    [expected; 4],
+                    "ca={ca}, client={client}, named={named}"
+                );
+                assert!(auto.prepared.get().is_none());
+                assert!(auto.unix.get().is_none());
+                assert!(auto.tcp.get().is_none());
+                assert_eq!(auto.preparations.load(Relaxed), 0);
+                assert_eq!(auto.builds.load(Relaxed), 0);
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
