@@ -183,7 +183,7 @@ if [[ "$mode" != packaging ]]; then
   cargo test -p sqlaero-core -p sqlaero-transcode --locked
   cargo clippy --workspace --all-targets --locked -- -D warnings
   python tools/error_catalog.py --check
-  pyright --pythonpath "$PYO3_PYTHON"
+  pyright --pythonpath "$PYO3_PYTHON" --pythonversion "$PYTHON_MINOR"
 fi
 phase original-build maturin build --release --locked --target "$target" \
   --compatibility "$compatibility" --interpreter python --out "$wheels"

@@ -83,7 +83,7 @@ jobs:
           cargo test -p sqlaero-core -p sqlaero-transcode --locked
           cargo clippy --workspace --all-targets --locked -- -D warnings
           python tools/error_catalog.py --check
-          pyright
+          pyright --pythonversion "${{ inputs.python || '3.13' }}"
       - name: Build the native probe wheel
         if: ${{ !inputs.published }}
         run: |

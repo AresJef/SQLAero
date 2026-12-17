@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 import ctypes
 from decimal import Decimal
 from datetime import datetime, timedelta, tzinfo
+from functools import partial
 import gc
 import math
 import struct
@@ -18,7 +19,7 @@ from typing import Any, cast
 import weakref
 
 import pytest
-from _native_signal import NativeAlarm
+from _native_signal import NativeAlarm, native_call_offsets
 from test_callproc_cursor import Routines, routines as routines, target_command_counts
 from test_public_connection import live, requires_mysql
 from test_shared_optional_provider_input import (
@@ -235,22 +236,28 @@ def test_arrow_medium_leaves_check_signals_during_one_native_chunk(kind: str) ->
                      type=pa.binary() if kind == "binary" else pa.string())
     original = RuntimeError("signal during medium Arrow leaves")
 
+    args = [1, array]
+    idle_refs = sys.getrefcount(array)
+    bind_sql = partial(_sqlaero._bind_sql, limit=128 * 1024 * 1024)
+
     def bind() -> list[bytes]:
-        return _sqlaero._bind_sql("SELECT %s,%s", (datetime(2024, 1, 1, tzinfo=Arm()), array),
-                                  limit=128 * 1024 * 1024)
+        return bind_sql("SELECT %s,%s", args)
+
+    offsets = native_call_offsets(bind.__code__)
 
     def interrupt(number: int, frame: FrameType | None) -> None:
-        if frame is not None and frame.f_code is bind.__code__:
-            alarm.cancel()
-            raise original
-
-    class Arm(tzinfo):
-        def utcoffset(self, value: datetime | None) -> timedelta:
-            alarm.start(0.002, 0.002, wait_ready=True)
-            return timedelta(0)
+        if frame is None or frame.f_code is not bind.__code__ or frame.f_lasti not in offsets:
+            return
+        # The list item and Arrow name source already own references during
+        # export. Prepared.owner adds the third only after import and validation.
+        if sys.getrefcount(array) != idle_refs + 3:
+            return
+        alarm.cancel()
+        raise original
 
     alarm = NativeAlarm(interrupt)
     try:
+        alarm.start(0.001, 0.001, wait_ready=True)
         with pytest.raises(RuntimeError) as caught:
             bind()
         assert caught.value is original

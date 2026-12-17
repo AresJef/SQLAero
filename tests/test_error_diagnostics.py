@@ -1102,7 +1102,6 @@ def test_five_thousand_preexisting_causes_survive_the_dynamic_limit() -> None:
 @pytest.mark.parametrize('phase', ['capture', 'traceback'])
 def test_native_diagnostic_signal_checkpoint_interrupts_and_allows_retry(phase: str) -> None:
     from contextlib import closing
-    from types import FrameType
     from _native_signal import NativeAlarm, native_call_offsets
 
     target: object
