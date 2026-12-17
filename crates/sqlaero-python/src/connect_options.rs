@@ -58,7 +58,10 @@ macro_rules! define_raw_connect_args {
                 if let Some(kwargs) = kwargs {
                     for key in kwargs.as_any().try_iter()? {
                         let key = key?;
-                        let name = key.cast::<PyString>()?.to_str().map_err(|error| {
+                        let key_name = key.cast::<PyString>().map_err(|_| {
+                            errors::builtin_message::<PyTypeError>(py, "keyword names must be strings")
+                        })?;
+                        let name = key_name.to_str().map_err(|error| {
                             if error.is_instance_of::<pyo3::exceptions::PyUnicodeEncodeError>(py) {
                                 errors::builtin_message::<PyTypeError>(py, "invalid keyword name")
                             } else {
@@ -461,7 +464,15 @@ impl RawConnectArgs<'_> {
         let ssl = match self.ssl.as_ref() {
             None => base.and_then(|v| v.ssl.as_ref().map(|s| s.clone_ref(py))),
             Some(v) if v.is_none() => None,
-            Some(v) => Some(v.extract::<Py<Ssl>>()?),
+            Some(v) => {
+                let ssl = v.cast::<Ssl>().map_err(|_| {
+                    errors::builtin_message::<PyTypeError>(
+                        py,
+                        "ssl must be an SSL instance or None",
+                    )
+                })?;
+                Some(ssl.clone().unbind())
+            }
         };
         let tls_policy = match (self.ssl.as_ref(), old) {
             (None, Some(v)) => v.tls_policy.clone(),
@@ -562,11 +573,20 @@ impl ConnectOptions {
             repr_cache: OnceLock::new(),
         }
     }
+    // Check call shapes here so allocation failures during TypeError construction
+    // propagate through the same fallible path as configuration errors.
     fn build<'py>(
-        py: Python<'py>,
+        args: &Bound<'py, PyTuple>,
         kwargs: Option<&Bound<'py, PyDict>>,
         base: Option<&Self>,
     ) -> PyResult<Self> {
+        let py = args.py();
+        if !args.is_empty() {
+            return Err(errors::builtin_message::<PyTypeError>(
+                py,
+                "connection settings must be passed by keyword",
+            ));
+        }
         if let Some(base) = base
             && kwargs.is_none_or(|kw| kw.is_empty())
         {
@@ -616,15 +636,37 @@ fn url_error(py: Python<'_>, e: UrlError<PyErr>) -> PyErr {
 #[pymethods]
 impl ConnectOptions {
     #[new]
-    #[pyo3(signature=(**kwargs),text_signature="(*, user, password=None, host='127.0.0.1', port=3306, database=None, unix_socket=None, ssl=None, server_public_key=None, compression=None, multi_statements=True, local_infile=False, charset=None, collation=None, autocommit=True, sql_mode=None, init_sql=None, connect_timeout=10, read_timeout=None, write_timeout=None, operation_timeout=None, net_read_timeout=None, net_write_timeout=None, wait_timeout=None, innodb_lock_wait_timeout=None, decode_json=False, decode_geometry=False, decode_vector=False, decode_set=False, decode_bit=False, use_decimal=True, use_timedelta=True, decode_text_strict=True, decode_date_strict=True, max_allowed_packet='64MB', max_received_packet='64MB', result_memory_limit='256MB', total_result_memory_limit='512MB')")]
-    fn new<'py>(py: Python<'py>, kwargs: Option<&Bound<'py, PyDict>>) -> PyResult<Self> {
-        Self::build(py, kwargs, None)
+    #[pyo3(signature=(*args, **kwargs),text_signature="(*, user, password=None, host='127.0.0.1', port=3306, database=None, unix_socket=None, ssl=None, server_public_key=None, compression=None, multi_statements=True, local_infile=False, charset=None, collation=None, autocommit=True, sql_mode=None, init_sql=None, connect_timeout=10, read_timeout=None, write_timeout=None, operation_timeout=None, net_read_timeout=None, net_write_timeout=None, wait_timeout=None, innodb_lock_wait_timeout=None, decode_json=False, decode_geometry=False, decode_vector=False, decode_set=False, decode_bit=False, use_decimal=True, use_timedelta=True, decode_text_strict=True, decode_date_strict=True, max_allowed_packet='64MB', max_received_packet='64MB', result_memory_limit='256MB', total_result_memory_limit='512MB')")]
+    fn new<'py>(args: &Bound<'py, PyTuple>, kwargs: Option<&Bound<'py, PyDict>>) -> PyResult<Self> {
+        Self::build(args, kwargs, None)
     }
 
     /// Parse a mysql:// URL without contacting the server or loading system trust.
     #[classmethod]
-    fn from_url(_cls: &Bound<'_, PyType>, url: &Bound<'_, PyString>) -> PyResult<Self> {
-        let py = url.py();
+    #[pyo3(signature = (*args, **kwargs), text_signature = "($cls, url)")]
+    fn from_url<'py>(
+        _cls: &Bound<'py, PyType>,
+        args: &Bound<'py, PyTuple>,
+        kwargs: Option<&Bound<'py, PyDict>>,
+    ) -> PyResult<Self> {
+        let py = args.py();
+        let invalid_shape = || {
+            errors::builtin_message::<PyTypeError>(
+                py,
+                "from_url() requires exactly one argument named 'url'",
+            )
+        };
+        let value = match (args.len(), kwargs) {
+            (1, kw) if kw.is_none_or(|kw| kw.is_empty()) => args.get_item(0)?,
+            (0, Some(kw)) if kw.len() == 1 => {
+                let key = PyString::from_bytes(py, b"url")?;
+                kw.get_item(key)?.ok_or_else(invalid_shape)?
+            }
+            _ => return Err(invalid_shape()),
+        };
+        let url = value
+            .cast::<PyString>()
+            .map_err(|_| errors::builtin_message::<PyTypeError>(py, "url must be str"))?;
         let mut parser = UrlParser::new();
         let budget = IoBudget::new(TimeoutKind::Connect, None, None, None);
         let check = || control::check(py, &budget);
@@ -651,18 +693,22 @@ impl ConnectOptions {
     }
 
     /// Return independent settings, retaining every omitted field.
-    #[pyo3(signature=(**kwargs),text_signature="($self, /, *, user=..., password=..., host=..., port=..., database=..., unix_socket=..., ssl=..., server_public_key=..., compression=..., multi_statements=..., local_infile=..., charset=..., collation=..., autocommit=..., sql_mode=..., init_sql=..., connect_timeout=..., read_timeout=..., write_timeout=..., operation_timeout=..., net_read_timeout=..., net_write_timeout=..., wait_timeout=..., innodb_lock_wait_timeout=..., decode_json=..., decode_geometry=..., decode_vector=..., decode_set=..., decode_bit=..., use_decimal=..., use_timedelta=..., decode_text_strict=..., decode_date_strict=..., max_allowed_packet=..., max_received_packet=..., result_memory_limit=..., total_result_memory_limit=...)")]
-    fn replace<'py>(&self, py: Python<'py>, kwargs: Option<&Bound<'py, PyDict>>) -> PyResult<Self> {
-        Self::build(py, kwargs, Some(self))
-    }
-    /// Implement copy.replace with the same field rules as replace.
-    #[pyo3(signature=(**kwargs),text_signature="($self, /, *, user=..., password=..., host=..., port=..., database=..., unix_socket=..., ssl=..., server_public_key=..., compression=..., multi_statements=..., local_infile=..., charset=..., collation=..., autocommit=..., sql_mode=..., init_sql=..., connect_timeout=..., read_timeout=..., write_timeout=..., operation_timeout=..., net_read_timeout=..., net_write_timeout=..., wait_timeout=..., innodb_lock_wait_timeout=..., decode_json=..., decode_geometry=..., decode_vector=..., decode_set=..., decode_bit=..., use_decimal=..., use_timedelta=..., decode_text_strict=..., decode_date_strict=..., max_allowed_packet=..., max_received_packet=..., result_memory_limit=..., total_result_memory_limit=...)")]
-    fn __replace__<'py>(
+    #[pyo3(signature=(*args, **kwargs),text_signature="($self, /, *, user=..., password=..., host=..., port=..., database=..., unix_socket=..., ssl=..., server_public_key=..., compression=..., multi_statements=..., local_infile=..., charset=..., collation=..., autocommit=..., sql_mode=..., init_sql=..., connect_timeout=..., read_timeout=..., write_timeout=..., operation_timeout=..., net_read_timeout=..., net_write_timeout=..., wait_timeout=..., innodb_lock_wait_timeout=..., decode_json=..., decode_geometry=..., decode_vector=..., decode_set=..., decode_bit=..., use_decimal=..., use_timedelta=..., decode_text_strict=..., decode_date_strict=..., max_allowed_packet=..., max_received_packet=..., result_memory_limit=..., total_result_memory_limit=...)")]
+    fn replace<'py>(
         &self,
-        py: Python<'py>,
+        args: &Bound<'py, PyTuple>,
         kwargs: Option<&Bound<'py, PyDict>>,
     ) -> PyResult<Self> {
-        self.replace(py, kwargs)
+        Self::build(args, kwargs, Some(self))
+    }
+    /// Implement copy.replace with the same field rules as replace.
+    #[pyo3(signature=(*args, **kwargs),text_signature="($self, /, *, user=..., password=..., host=..., port=..., database=..., unix_socket=..., ssl=..., server_public_key=..., compression=..., multi_statements=..., local_infile=..., charset=..., collation=..., autocommit=..., sql_mode=..., init_sql=..., connect_timeout=..., read_timeout=..., write_timeout=..., operation_timeout=..., net_read_timeout=..., net_write_timeout=..., wait_timeout=..., innodb_lock_wait_timeout=..., decode_json=..., decode_geometry=..., decode_vector=..., decode_set=..., decode_bit=..., use_decimal=..., use_timedelta=..., decode_text_strict=..., decode_date_strict=..., max_allowed_packet=..., max_received_packet=..., result_memory_limit=..., total_result_memory_limit=...)")]
+    fn __replace__<'py>(
+        &self,
+        args: &Bound<'py, PyTuple>,
+        kwargs: Option<&Bound<'py, PyDict>>,
+    ) -> PyResult<Self> {
+        self.replace(args, kwargs)
     }
 
     #[getter]
@@ -879,6 +925,12 @@ mod tests {
         Python::initialize();
         Python::attach(|py| {
             let class = py.get_type::<ConnectOptions>();
+            let from_url = class.getattr("from_url").unwrap();
+            let signature = from_url.getattr("__text_signature__").unwrap();
+            assert_eq!(
+                signature.cast::<PyString>().unwrap().to_str().unwrap(),
+                "($cls, url)"
+            );
             let module = PyModule::new(py, "_sqlaero").unwrap();
             let connect = wrap_pyfunction!(crate::connection::connect, &module).unwrap();
             for callable in [
@@ -887,11 +939,8 @@ mod tests {
                 class.getattr("__replace__").unwrap(),
                 connect.into_any(),
             ] {
-                let signature: String = callable
-                    .getattr("__text_signature__")
-                    .unwrap()
-                    .extract()
-                    .unwrap();
+                let text = callable.getattr("__text_signature__").unwrap();
+                let signature = text.cast::<PyString>().unwrap().to_str().unwrap();
                 let (_, args) = signature.split_once("*, ").unwrap();
                 let names: Vec<_> = args
                     .trim_end_matches(')')

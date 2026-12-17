@@ -1852,7 +1852,15 @@ pub(crate) fn connect<'py>(
             ));
         }
         let value = args.get_item(0)?;
-        let options = value.cast::<ConnectOptions>()?.get();
+        let options = value
+            .cast::<ConnectOptions>()
+            .map_err(|_| {
+                errors::builtin_message::<PyTypeError>(
+                    py,
+                    "connect() requires a positional ConnectOptions instance",
+                )
+            })?
+            .get();
         let config = &options.config;
         let input = config.inputs();
         let timeouts = input.timeouts;
