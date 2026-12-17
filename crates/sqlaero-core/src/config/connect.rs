@@ -7,6 +7,7 @@ use crate::result::decode;
 use crate::session::connect::{Endpoint, PreparedServerKey};
 use crate::session::initialize::ServerTimeout;
 use crate::transport::compression::Options as CompressionOptions;
+use crate::transport::deadline::{IoBudget, TimeoutKind};
 use crate::transport::tls::{TlsEndpointError, TlsPolicy, TlsTarget};
 use std::{fmt, sync::Arc, time::Duration};
 use zeroize::Zeroizing;
@@ -22,6 +23,18 @@ pub struct ClientTimeouts {
     pub write: Option<Duration>,
     /// Complete operation.
     pub operation: Option<Duration>,
+}
+
+impl ClientTimeouts {
+    /// Start a fresh operation budget with the configured read and write limits.
+    pub fn operation(&self) -> IoBudget {
+        IoBudget::new(
+            TimeoutKind::Operation,
+            self.operation,
+            self.read,
+            self.write,
+        )
+    }
 }
 
 /// Validated byte limits.
@@ -138,6 +151,35 @@ impl fmt::Debug for ConnectConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transport::deadline::Direction;
+
+    #[test]
+    fn operation_uses_only_operation_and_directional_timeouts() {
+        let mut timeouts = ClientTimeouts {
+            connect: Some(Duration::ZERO),
+            read: Some(Duration::ZERO),
+            ..ClientTimeouts::default()
+        };
+        let mut budget = timeouts.operation();
+        assert_eq!(
+            budget.wait_duration(Direction::Read),
+            Err(TimeoutKind::Read)
+        );
+        assert!(budget.wait_duration(Direction::Write).is_ok());
+
+        timeouts.read = None;
+        timeouts.write = Some(Duration::ZERO);
+        let mut budget = timeouts.operation();
+        assert!(budget.wait_duration(Direction::Read).is_ok());
+        assert_eq!(
+            budget.wait_duration(Direction::Write),
+            Err(TimeoutKind::Write)
+        );
+
+        timeouts.operation = Some(Duration::ZERO);
+        assert_eq!(timeouts.operation().check(), Err(TimeoutKind::Operation));
+    }
+
     #[test]
     fn host_and_endpoint_boundaries() {
         for host in ["localhost", "127.0.0.1", "::1", "2001:db8::1", "db_name"] {

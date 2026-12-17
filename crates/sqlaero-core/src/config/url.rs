@@ -547,9 +547,8 @@ impl UrlParser {
         let limits = self.limits;
         if !(1..=1024 * MIB).contains(&limits.max_allowed_packet)
             || !(1..=1024 * MIB).contains(&limits.max_received_packet)
-            || limits.result_memory_limit == 0
-            || limits.total_result_memory_limit < limits.result_memory_limit
-            || limits.total_result_memory_limit > isize::MAX as usize
+            || !(1..=isize::MAX as usize).contains(&limits.result_memory_limit)
+            || !(1..=isize::MAX as usize).contains(&limits.total_result_memory_limit)
         {
             return Err(Invalid("invalid packet or memory limits"));
         }
@@ -836,7 +835,7 @@ mod tests {
             "max_allowed_packet=0",
             "max_received_packet=1073741825",
             "result_memory_limit=0",
-            "total_result_memory_limit=1",
+            "total_result_memory_limit=0",
             "max_allowed_packet=2GB",
         ] {
             reject(&format!("mysql://u@h?{option}"));
@@ -871,29 +870,37 @@ mod tests {
     #[test]
     fn result_memory_platform_bounds() {
         let max = isize::MAX as usize;
-        let over = max + 1;
-        let umax = usize::MAX;
+        let result = "result_memory_limit";
+        let total = "total_result_memory_limit";
+        for (query, expected_result, expected_total) in [
+            (format!("{result}=1"), 1, 512 * MIB),
+            (format!("{total}=1"), 256 * MIB, 1),
+            (format!("{total}=64MB"), 256 * MIB, 64 * MIB),
+            (format!("{result}=600MB"), 600 * MIB, 512 * MIB),
+            (format!("{result}=4MB&{total}=2MB"), 4 * MIB, 2 * MIB),
+            (format!("{total}=2MB&{result}=4MB"), 4 * MIB, 2 * MIB),
+            (format!("{result}={max}"), max, 512 * MIB),
+            (format!("{total}={max}"), 256 * MIB, max),
+            (format!("{result}={max}&{total}={max}"), max, max),
+            (format!("{total}={max}&{result}={max}"), max, max),
+        ] {
+            let parsed = parse_url(&format!("mysql://app@host?{query}")).unwrap();
+            let limits = parsed.inputs().limits;
+            assert_eq!(limits.result_memory_limit, expected_result, "{query}");
+            assert_eq!(limits.total_result_memory_limit, expected_total, "{query}");
+        }
+
         let secret = "LIMIT_TEST_SECRET_7349";
-        for value in [max, over, umax] {
-            let result = format!("result_memory_limit={value}");
-            let total = format!("total_result_memory_limit={value}");
-            for (query, has_result, has_total) in [
-                (total.clone(), false, true),
-                (format!("{result}&{total}"), true, true),
-                (format!("{total}&{result}"), true, true),
-                (result, true, false),
-            ] {
-                let url = format!("mysql://app:{secret}@host?{query}");
-                let parsed = parse_url(&url);
-                if value == max && has_total {
-                    let limits = parsed.unwrap().inputs().limits;
-                    assert_eq!(limits.total_result_memory_limit, max);
-                    assert_eq!(
-                        limits.result_memory_limit,
-                        if has_result { max } else { 256 * MIB }
-                    );
-                } else {
-                    let error = parsed.unwrap_err();
+        for value in [0, max + 1, usize::MAX] {
+            for (field, other) in [(result, total), (total, result)] {
+                for query in [
+                    format!("{field}={value}"),
+                    format!("{field}={value}&{other}=1"),
+                    format!("{other}=1&{field}={value}"),
+                    format!("{field}={value}&{other}={value}"),
+                ] {
+                    let url = format!("mysql://app:{secret}@host?{query}");
+                    let error = parse_url(&url).unwrap_err();
                     assert!(matches!(error, UrlError::Invalid(_)));
                     assert!(!format!("{error} {error:?}").contains(secret));
                 }
