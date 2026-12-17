@@ -904,8 +904,12 @@ impl ConnectOptions {
                 py,
                 format_args!(
                     "ConnectOptions(has_password={}, has_server_public_key={})",
-                    self.has_password(),
-                    self.has_server_public_key()
+                    if self.has_password() { "True" } else { "False" },
+                    if self.has_server_public_key() {
+                        "True"
+                    } else {
+                        "False"
+                    }
                 ),
             )?;
             PyString::from_bytes(py, summary.as_bytes()).map(Bound::unbind)
@@ -920,6 +924,20 @@ impl ConnectOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn summary_uses_python_booleans_and_redacts_password() -> PyResult<()> {
+        Python::initialize();
+        Python::attach(|py| {
+            let class = py.get_type::<ConnectOptions>();
+            let options = class.call_method1("from_url", ("mysql://u:secret@host",))?;
+            let expected = "ConnectOptions(has_password=True, has_server_public_key=False)";
+            assert_eq!(options.repr()?.to_str()?, expected);
+            assert_eq!(options.str()?.to_str()?, expected);
+            Ok(())
+        })
+    }
+
     #[test]
     fn keyword_signatures_follow_registry() {
         Python::initialize();

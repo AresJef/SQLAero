@@ -1,7 +1,7 @@
 //! Public connection ownership over the shared native protocol and session facts.
 
 use crate::{
-    config::{self, Argument, Timeouts},
+    config::{self, Argument},
     connect_options::{ConnectOptions, ParseMode, RawConnectArgs, copy_timeout},
     cursor::Cursor,
     errors,
@@ -14,6 +14,7 @@ use pyo3::types::PyTuple;
 use sqlaero_core::{
     bind::{Context, writer},
     charset::output::OutputCodec,
+    config::connect::ClientTimeouts,
     error::ClientErrorCode,
     result::{
         decode::Options,
@@ -83,7 +84,7 @@ fn close_error(py: Python<'_>, error: CloseError) -> PyErr {
 }
 
 pub(crate) struct Runtime {
-    pub(crate) timeouts: Timeouts,
+    pub(crate) timeouts: ClientTimeouts,
     pub(crate) options: Options,
 }
 /// Facts for one concrete internal command, not a guess from transaction flags.
@@ -2014,7 +2015,7 @@ pub(crate) fn connect<'py>(
 /// Borrow only the facts needed after the handshake takes ownership of credentials.
 struct SessionSettings<'a> {
     policy: &'a sqlaero_core::transport::tls::TlsPolicy,
-    timeouts: sqlaero_core::config::connect::ClientTimeouts,
+    timeouts: ClientTimeouts,
     decode: Options,
     limits: sqlaero_core::config::connect::PacketAndMemoryLimits,
     init_sql: &'a [String],
@@ -2031,12 +2032,6 @@ fn establish_connection(
     let py = module.py();
     let selected = input.policy;
     let options = input.decode;
-    let timeout_config = Timeouts {
-        connect: input.timeouts.connect,
-        read: input.timeouts.read,
-        write: input.timeouts.write,
-        operation: input.timeouts.operation,
-    };
     let max_send = input.limits.max_allowed_packet;
     let max_receive = input.limits.max_received_packet;
     let result_limit = input.limits.result_memory_limit;
@@ -2088,7 +2083,7 @@ fn establish_connection(
     let connection = Connection {
         native: Arc::new(native),
         runtime: Mutex::new(Runtime {
-            timeouts: timeout_config,
+            timeouts: input.timeouts,
             options,
         }),
         types,
@@ -2181,7 +2176,7 @@ pub(crate) mod tests {
                 total_result_limit,
             )),
             runtime: Mutex::new(Runtime {
-                timeouts: Timeouts {
+                timeouts: ClientTimeouts {
                     connect: timeout,
                     read: timeout,
                     write: timeout,

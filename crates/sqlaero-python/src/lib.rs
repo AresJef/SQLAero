@@ -159,7 +159,7 @@ fn _sqlaero(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<metadata::Columns>()?;
     module.add_class::<metadata::ColumnInfo>()?;
     module.add_class::<config::Ssl>()?;
-    module.add_class::<connect_options::ConnectOptions>()?;
+    register_class::<connect_options::ConnectOptions>(module)?;
     module.add_class::<compression::Compression>()?;
     module.add_function(wrap_pyfunction!(compression::_parse_compression, module)?)?;
     module.add_class::<tls_info::TlsInfo>()?;
@@ -204,7 +204,13 @@ fn in_fresh_process(test: &str, case: &str) -> bool {
 #[cfg(test)]
 #[test]
 fn r1_registration_oom() -> PyResult<()> {
-    for case in ["cold_cursor", "cold_geometry", "cold_vector", "warm"] {
+    for case in [
+        "cold_cursor",
+        "cold_geometry",
+        "cold_vector",
+        "cold_connect_options",
+        "warm",
+    ] {
         if !in_fresh_process("r1_registration_oom", case) {
             continue;
         }
@@ -215,12 +221,13 @@ fn r1_registration_oom() -> PyResult<()> {
             if warm {
                 _sqlaero(&PyModule::new(py, "warm")?)?;
             }
-            let mut failures = [0; 3];
+            let mut failures = [0; 4];
             for offset in 0..=if warm { 8 } else { 0 } {
                 for (index, (cold, name)) in [
                     ("cold_cursor", "ArrowCursor"),
                     ("cold_geometry", "Geometry"),
                     ("cold_vector", "Vector"),
+                    ("cold_connect_options", "ConnectOptions"),
                 ]
                 .into_iter()
                 .enumerate()
@@ -232,6 +239,9 @@ fn r1_registration_oom() -> PyResult<()> {
                     let register = || match name {
                         "ArrowCursor" => register_cursor::<cursor::ArrowCursor>(&module),
                         "Geometry" => register_class::<output::geometry::Geometry>(&module),
+                        "ConnectOptions" => {
+                            register_class::<connect_options::ConnectOptions>(&module)
+                        }
                         _ => register_class::<vector::Vector>(&module),
                     };
                     let (result, ignored) = probe.run(offset, register)?;
@@ -239,7 +249,9 @@ fn r1_registration_oom() -> PyResult<()> {
                     if let Err(error) = result {
                         failures[index] += 1;
                         assert!(
-                            error.is_instance_of::<pyo3::exceptions::PyMemoryError>(py),
+                            error
+                                .get_type(py)
+                                .is(py.get_type::<pyo3::exceptions::PyMemoryError>()),
                             "{case} {offset} {error:?}"
                         );
                         register()?;

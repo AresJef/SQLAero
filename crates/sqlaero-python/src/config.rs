@@ -8,10 +8,7 @@ use pyo3::types::{PyBool, PyBytes, PyFloat, PyInt, PyString};
 use rustls_pki_types::ServerName;
 use sqlaero_core::{
     config::size,
-    transport::{
-        deadline::{IoBudget, TimeoutKind},
-        tls::{self, Mode, TlsEndpointError, TlsPolicy, Version},
-    },
+    transport::tls::{self, Mode, TlsEndpointError, TlsPolicy, Version},
 };
 use std::{
     path::PathBuf,
@@ -752,25 +749,6 @@ impl Ssl {
             Some(Mode::VerifyIdentity) => b"SSL(mode=VERIFY_IDENTITY)",
         };
         PyString::from_bytes(py, text)
-    }
-}
-
-/// The immutable client timeout snapshot used by one whole command operation.
-#[derive(Clone, Copy)]
-pub(crate) struct Timeouts {
-    pub(crate) connect: Option<Duration>,
-    pub(crate) read: Option<Duration>,
-    pub(crate) write: Option<Duration>,
-    pub(crate) operation: Option<Duration>,
-}
-impl Timeouts {
-    pub(crate) fn operation(&self) -> IoBudget {
-        IoBudget::new(
-            TimeoutKind::Operation,
-            self.operation,
-            self.read,
-            self.write,
-        )
     }
 }
 
