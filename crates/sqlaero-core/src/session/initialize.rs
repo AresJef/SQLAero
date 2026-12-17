@@ -1,5 +1,7 @@
 //! Session initialization under the original connection deadline.
 
+#![deny(unsafe_code)]
+
 use super::connect::{Authenticated, ConnectError, Establish};
 use super::query::{Query, QueryError};
 use super::state::try_owned_str;
@@ -58,7 +60,72 @@ enum TimeoutMagnitude {
     Large(Vec<u32>),
 }
 
+/// Borrowed, positive magnitude in native or little-endian word form.
+pub enum TimeoutView<'a> {
+    /// A native positive integer.
+    Small(NonZeroU128),
+    /// Least significant word first, with a nonzero final word.
+    Large(&'a [u32]),
+}
+
+fn word_bits(words: &[u32]) -> Result<usize, WireError> {
+    let (high, rest) = words
+        .split_last()
+        .ok_or(WireError::Malformed("missing timeout words"))?;
+    rest.len()
+        .checked_mul(32)
+        .and_then(|bits| bits.checked_add((32 - high.leading_zeros()) as usize))
+        .ok_or(WireError::Malformed("invalid server timeout width"))
+}
+
+fn minimum_digits(bits: usize) -> usize {
+    // Round log2(10) upward so the lower bound never rejects a fitting value.
+    let digits = bits.saturating_sub(1) as u128 * 1_000_000_000_000_000 / 3_321_928_094_887_363 + 1;
+    usize::try_from(digits).unwrap_or(usize::MAX)
+}
+
 impl ServerTimeout {
+    /// Inspect the original magnitude without copying it.
+    #[must_use]
+    pub fn view(&self) -> TimeoutView<'_> {
+        match &self.0 {
+            TimeoutMagnitude::Small(n) => TimeoutView::Small(*n),
+            TimeoutMagnitude::Large(words) => TimeoutView::Large(words),
+        }
+    }
+    /// Duplicate the magnitude for an independent initialization.
+    ///
+    /// # Errors
+    /// Returns a reservation failure for wide integers.
+    pub fn try_clone(&self) -> Result<Self, WireError> {
+        match self.view() {
+            TimeoutView::Small(n) => Ok(Self::new(n)),
+            TimeoutView::Large(words) => {
+                let mut copy = Vec::new();
+                copy.try_reserve_exact(words.len())?;
+                copy.extend_from_slice(words);
+                Self::from_words(copy)
+            }
+        }
+    }
+    fn bounds(&self) -> Result<(usize, usize), WireError> {
+        match self.view() {
+            TimeoutView::Small(n) => {
+                let width = IntegerBuffer::new().format(n.get()).len();
+                Ok((width, width))
+            }
+            TimeoutView::Large(words) => {
+                let bits = word_bits(words)?;
+                // Round log2(10) downward for the upper bound.
+                let upper = (bits as u128 * 1_000_000_000_000_000).div_ceil(3_321_928_094_887_362);
+                Ok((
+                    minimum_digits(bits),
+                    usize::try_from(upper).unwrap_or(usize::MAX),
+                ))
+            }
+        }
+    }
+
     /// Store a positive native-width timeout without allocating.
     #[must_use]
     pub fn new(value: NonZeroU128) -> Self {
@@ -83,11 +150,7 @@ impl ServerTimeout {
     /// # Errors
     /// Returns a logical request limit error if the value cannot fit.
     pub fn check_width(bits: usize, prefix: usize, limit: usize) -> Result<(), WireError> {
-        // 2^(b - 1) is a lower bound. Round log2(10) upward so a
-        // boundary value is never rejected by the estimate alone.
-        let digits =
-            bits.saturating_sub(1) as u128 * 1_000_000_000_000_000 / 3_321_928_094_887_363 + 1;
-        check_timeout_length(prefix, usize::try_from(digits).unwrap_or(usize::MAX), limit)
+        check_timeout_length(prefix, minimum_digits(bits), limit)
     }
 }
 
@@ -380,46 +443,169 @@ impl Initialize {
     }
 }
 
-fn settings_prefix(options: &Options, limit: usize) -> Result<Vec<u8>, WireError> {
-    let mut sql = Vec::new();
-    writer::append(
-        &mut sql,
-        b"\x03SET SESSION session_track_system_variables=",
-        limit,
-    )?;
-    writer::binary(&mut sql, TRACKED.as_bytes(), limit)?;
-    writer::append(
-        &mut sql,
+enum Field<'a> {
+    Literal(&'a [u8]),
+    Binary(&'a [u8]),
+    StreamingMode(usize),
+}
+
+fn assignment(name: &str) -> [&[u8]; 3] {
+    [b",", name.as_bytes(), b"="]
+}
+
+// Keep sizing and emission on the same sequence, including the command byte.
+fn settings_fields(
+    encoding: Resolved,
+    autocommit: bool,
+    mode: Option<&str>,
+    mut emit: impl FnMut(Field<'_>) -> Result<(), WireError>,
+) -> Result<(), WireError> {
+    use Field::{Binary, Literal, StreamingMode};
+    emit(Literal(b"\x03SET SESSION session_track_system_variables="))?;
+    emit(Binary(TRACKED.as_bytes()))?;
+    emit(Literal(
         b",session_track_schema=ON,session_track_state_change=ON,time_zone=",
-        limit,
-    )?;
-    writer::binary(&mut sql, b"+00:00", limit)?;
-    writer::append(
-        &mut sql,
-        if options.autocommit {
-            b",autocommit=1"
-        } else {
-            b",autocommit=0"
-        },
-        limit,
-    )?;
+    ))?;
+    emit(Binary(b"+00:00"))?;
+    emit(Literal(if autocommit {
+        b",autocommit=1"
+    } else {
+        b",autocommit=0"
+    }))?;
     for name in [
         "character_set_client",
         "character_set_connection",
         "character_set_results",
     ] {
-        writer::append(&mut sql, b",", limit)?;
-        writer::append(&mut sql, name.as_bytes(), limit)?;
-        writer::append(&mut sql, b"=", limit)?;
-        writer::binary(&mut sql, options.encoding.charset.name.as_bytes(), limit)?;
+        for part in assignment(name) {
+            emit(Literal(part))?;
+        }
+        emit(Binary(encoding.charset.name.as_bytes()))?;
     }
-    writer::append(&mut sql, b",collation_connection=", limit)?;
-    writer::binary(&mut sql, options.encoding.collation.name.as_bytes(), limit)?;
-    if let Some(mode) = &options.sql_mode {
-        writer::append(&mut sql, b",sql_mode=", limit)?;
-        writer::binary_start(&mut sql, mode.len(), limit)?;
+    emit(Literal(b",collation_connection="))?;
+    emit(Binary(encoding.collation.name.as_bytes()))?;
+    if let Some(mode) = mode {
+        emit(Literal(b",sql_mode="))?;
+        emit(StreamingMode(mode.len()))?;
     }
+    Ok(())
+}
+
+fn settings_prefix(options: &Options, limit: usize) -> Result<Vec<u8>, WireError> {
+    let mut sql = Vec::new();
+    settings_fields(
+        options.encoding,
+        options.autocommit,
+        options.sql_mode.as_deref(),
+        |field| match field {
+            Field::Literal(bytes) => writer::append(&mut sql, bytes, limit),
+            Field::Binary(bytes) => writer::binary(&mut sql, bytes, limit),
+            Field::StreamingMode(len) => writer::binary_start(&mut sql, len, limit),
+        },
+    )?;
     Ok(sql)
+}
+
+/// Distinguish local request failures from caller interruptions.
+#[derive(Debug)]
+pub enum SettingsError<E> {
+    /// Request size, representation or allocation error.
+    Wire(WireError),
+    /// Original caller error, preserved without translation.
+    Interrupted(E),
+}
+
+impl<E> From<WireError> for SettingsError<E> {
+    fn from(error: WireError) -> Self {
+        Self::Wire(error)
+    }
+}
+
+fn exact_digits<E>(
+    words: &[u32],
+    check: &mut impl FnMut() -> Result<(), E>,
+) -> Result<usize, SettingsError<E>> {
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(words.len())
+        .map_err(WireError::from)?;
+    for chunk in words.chunks(TIMEOUT_WORK) {
+        check().map_err(SettingsError::Interrupted)?;
+        copy.extend_from_slice(chunk);
+    }
+    let mut conversion = DecimalDigits::from_words(copy).map_err(integer_error)?;
+    loop {
+        check().map_err(SettingsError::Interrupted)?;
+        if conversion.step(TIMEOUT_WORK).map_err(integer_error)? {
+            break;
+        }
+    }
+    let (first, rest) = conversion
+        .groups()
+        .and_then(|groups| groups.split_last())
+        .ok_or(WireError::Malformed("missing server timeout digits"))?;
+    Ok(IntegerBuffer::new()
+        .format(*first)
+        .len()
+        .saturating_add(rest.len().saturating_mul(9)))
+}
+
+/// Check the merged initialization COM_QUERY without materializing SQL.
+/// Without timeout assignments the normal send-time check remains authoritative.
+/// Only ambiguous aggregate bounds require cooperative decimal conversion.
+///
+/// # Errors
+/// Reports an oversized request, allocation failure or the original interruption.
+pub fn check_settings_limit<E>(
+    encoding: Resolved,
+    autocommit: bool,
+    sql_mode: Option<&str>,
+    timeouts: &[Option<ServerTimeout>; 4],
+    limit: usize,
+    mut check: impl FnMut() -> Result<(), E>,
+) -> Result<(), SettingsError<E>> {
+    if timeouts.iter().all(Option::is_none) {
+        return Ok(());
+    }
+    let mut lower = 0usize;
+    settings_fields(encoding, autocommit, sql_mode, |field| {
+        let width = match field {
+            Field::Literal(bytes) => bytes.len(),
+            Field::Binary(bytes) => writer::binary_width(lower, bytes.len(), limit)?,
+            Field::StreamingMode(len) => writer::binary_width(lower, len, limit)?,
+        };
+        lower = lower.saturating_add(width);
+        Ok(())
+    })?;
+    let mut uncertainty = 0;
+    for (name, value) in TIMEOUT_NAMES.iter().zip(timeouts) {
+        if let Some(value) = value {
+            for part in assignment(name) {
+                lower = lower.saturating_add(part.len());
+            }
+            let (min, max) = value.bounds()?;
+            lower = lower.saturating_add(min);
+            uncertainty += max - min;
+        }
+    }
+    check_timeout_length(lower, 0, limit)?;
+    if lower.saturating_add(uncertainty) <= limit {
+        return Ok(());
+    }
+    for value in timeouts.iter().flatten() {
+        if let TimeoutView::Large(words) = value.view() {
+            let (min, max) = value.bounds()?;
+            if min != max {
+                let width = exact_digits(words, &mut check)?;
+                lower = lower.saturating_add(width - min);
+                uncertainty -= max - min;
+                check_timeout_length(lower, 0, limit)?;
+                if lower.saturating_add(uncertainty) <= limit {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 const MODE_WINDOW: usize = 16_384;
@@ -472,9 +658,9 @@ impl SettingsBuilder {
             let Some(ServerTimeout(value)) = value else {
                 continue;
             };
-            writer::append(&mut self.sql, b",", limit)?;
-            writer::append(&mut self.sql, name.as_bytes(), limit)?;
-            writer::append(&mut self.sql, b"=", limit)?;
+            for part in assignment(name) {
+                writer::append(&mut self.sql, part, limit)?;
+            }
             match value {
                 TimeoutMagnitude::Small(value) => {
                     let mut buffer = IntegerBuffer::new();
@@ -500,14 +686,7 @@ struct WideTimeout {
 
 impl WideTimeout {
     fn new(words: Vec<u32>, prefix: usize, limit: usize) -> Result<Self, WireError> {
-        let (high, rest) = words
-            .split_last()
-            .ok_or(WireError::Malformed("missing timeout words"))?;
-        let bits = rest
-            .len()
-            .checked_mul(32)
-            .and_then(|bits| bits.checked_add((32 - high.leading_zeros()) as usize))
-            .ok_or(WireError::Malformed("invalid server timeout width"))?;
+        let bits = word_bits(&words)?;
         ServerTimeout::check_width(bits, prefix, limit)?;
         Ok(Self {
             conversion: DecimalDigits::from_words(words).map_err(integer_error)?,
@@ -762,6 +941,106 @@ mod tests {
                 RequestProgress::NotSent
             );
         }
+    }
+
+    fn check_packet(options: &Options, limit: usize) -> Result<(), SettingsError<()>> {
+        check_settings_limit(
+            options.encoding,
+            options.autocommit,
+            options.sql_mode.as_deref(),
+            &options.server_timeouts,
+            limit,
+            || Ok(()),
+        )
+    }
+
+    #[test]
+    fn merged_settings_match_wire_bytes() {
+        check_packet(&options(), 1).unwrap();
+        for (mode, collation, clear, expected) in [
+            (None, None, false, 882),
+            (None, None, true, 855),
+            (Some("ANSI"), None, false, 919),
+            (None, Some("utf8mb4_bin"), false, 868),
+        ] {
+            let mut opts = options();
+            opts.sql_mode = mode.map(String::from);
+            opts.encoding = charset::resolve(None, collation).unwrap();
+            opts.autocommit = mode.is_none();
+            opts.server_timeouts =
+                [1, 2, 3, 4].map(|n| Some(ServerTimeout::new(NonZeroU128::new(n).unwrap())));
+            if clear {
+                opts.server_timeouts[3] = None;
+                check_packet(&opts, 881).unwrap();
+            }
+            assert!(matches!(
+                check_packet(&opts, expected - 1),
+                Err(SettingsError::Wire(WireError::Limit { .. }))
+            ));
+            check_packet(&opts, expected).unwrap();
+            let mut builder = SettingsBuilder::new(&opts, expected).unwrap();
+            assert!(
+                matches!(builder.step(&mut opts,expected).unwrap(),ControlStep::Ready(sql) if sql.len()==expected)
+            );
+        }
+    }
+
+    #[test]
+    fn timeout_views_and_ambiguous_decimal_widths() {
+        let n = ServerTimeout::new(NonZeroU128::MAX);
+        assert!(
+            matches!(n.try_clone().unwrap().view(),TimeoutView::Small(value) if value==NonZeroU128::MAX)
+        );
+        for words in [vec![], vec![1, 0]] {
+            assert!(ServerTimeout::from_words(words).is_err());
+        }
+        for value in [9, 10] {
+            let mut opts = options();
+            let n = ServerTimeout::from_words(vec![value]).unwrap();
+            let copy = n.try_clone().unwrap();
+            assert!(matches!(copy.view(),TimeoutView::Large(words) if words==[value]));
+            opts.server_timeouts[0] = Some(copy);
+            assert_eq!(
+                check_packet(&opts, 801 + b",net_read_timeout=9".len()).is_ok(),
+                value == 9
+            );
+        }
+    }
+
+    #[test]
+    fn ambiguous_wide_timeout_preserves_interrupt() {
+        let mut opts = options();
+        let mut words = vec![u32::MAX; 4096];
+        let high = (1..=32)
+            .find(|high| {
+                let bits = 4095 * 32 + high;
+                minimum_digits(bits) != minimum_digits(bits + 1)
+            })
+            .unwrap();
+        words[4095] = 1 << (high - 1);
+        let limit = 801 + b",net_read_timeout=".len() + minimum_digits(word_bits(&words).unwrap());
+        opts.server_timeouts[0] = Some(ServerTimeout::from_words(words).unwrap());
+        let mut calls = 0;
+        let result = check_settings_limit(
+            opts.encoding,
+            true,
+            None,
+            &opts.server_timeouts,
+            limit,
+            || {
+                calls += 1;
+                if calls == 4 {
+                    Err("caller interrupt")
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(SettingsError::Interrupted("caller interrupt"))
+        ));
+        assert_eq!(calls, 4);
     }
 
     #[test]

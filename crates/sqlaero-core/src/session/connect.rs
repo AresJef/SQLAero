@@ -1,5 +1,7 @@
 //! Concrete synchronous establishment steps sharing native protocol primitives.
 
+#![deny(unsafe_code)]
+
 use crate::memory::Buffer;
 use crate::protocol::auth::{self, AuthError, AuthPath, AuthResponse, CachingSha2};
 use crate::protocol::framing::{MAX_MESSAGE_PAYLOAD, MessageReader, MessageWriter, WireError};
@@ -32,6 +34,49 @@ pub enum Endpoint {
     },
     /// A normalized, lossless native path.
     Unix(PathBuf),
+}
+
+impl Endpoint {
+    /// Copy the original host or native path without normalizing it.
+    ///
+    /// # Errors
+    /// Returns a reservation failure before copying.
+    pub fn try_clone(&self) -> Result<Self, std::collections::TryReserveError> {
+        match self {
+            Self::Tcp { host, port } => {
+                let mut copy = String::new();
+                copy.try_reserve_exact(host.len())?;
+                copy.push_str(host);
+                Ok(Self::Tcp {
+                    host: copy,
+                    port: *port,
+                })
+            }
+            Self::Unix(path) => {
+                let mut copy = PathBuf::new();
+                copy.try_reserve_exact(path.as_os_str().len())?;
+                copy.push(path);
+                Ok(Self::Unix(copy))
+            }
+        }
+    }
+}
+
+/// A reusable, parsed RSA key for full authentication.
+#[derive(Clone)]
+pub struct PreparedServerKey(Arc<aws_lc_rs::rsa::OaepPublicEncryptingKey>);
+
+/// Read and validate a pinned server key once.
+///
+/// # Errors
+/// Preserves the original file path or key parsing error.
+pub fn prepare_server_key(source: PublicKeySource) -> Result<PreparedServerKey, ConnectError> {
+    let bytes = match source {
+        PublicKeySource::Path(path) => crate::transport::tls::materials::regular_file(&path)
+            .map_err(|source| ConnectError::PublicKeyFile { path, source })?,
+        PublicKeySource::Pem(bytes) => bytes,
+    };
+    Ok(PreparedServerKey(auth::server_key(&bytes)?))
 }
 
 /// Prepared TLS configuration and an already validated expected identity.
@@ -225,6 +270,31 @@ impl Establish {
     /// # Errors
     /// Returns the same validation/preparation failures as [`Self::new`].
     pub fn with_budget(params: ConnectParams, budget: IoBudget) -> Result<Self, ConnectError> {
+        Self::start(params, budget, None)
+    }
+
+    /// Use an already parsed key without reopening its source.
+    ///
+    /// # Errors
+    /// Rejects raw sources and reports the same setup errors as [`Self::with_budget`].
+    pub fn with_prepared_key(
+        params: ConnectParams,
+        budget: IoBudget,
+        key: Option<PreparedServerKey>,
+    ) -> Result<Self, ConnectError> {
+        if params.server_public_key.is_some() {
+            return Err(ConnectError::Configuration(
+                "prepared connection cannot include a raw key source",
+            ));
+        }
+        Self::start(params, budget, key)
+    }
+
+    fn start(
+        mut params: ConnectParams,
+        budget: IoBudget,
+        prepared: Option<PreparedServerKey>,
+    ) -> Result<Self, ConnectError> {
         if params.user.is_empty()
             || params.user.contains('\0')
             || params.password.contains(&0)
@@ -248,17 +318,11 @@ impl Establish {
         }
         let key = params
             .server_public_key
-            .as_ref()
-            .map(|source| match source {
-                PublicKeySource::Path(path) => crate::transport::tls::materials::regular_file(path)
-                    .map_err(|source| ConnectError::PublicKeyFile {
-                        path: path.clone(),
-                        source,
-                    })
-                    .and_then(|bytes| auth::server_key(&bytes).map_err(ConnectError::from)),
-                PublicKeySource::Pem(bytes) => auth::server_key(bytes).map_err(ConnectError::from),
-            })
-            .transpose()?;
+            .take()
+            .map(prepare_server_key)
+            .transpose()?
+            .or(prepared)
+            .map(|key| key.0);
         let addresses = match &params.endpoint {
             Endpoint::Tcp { host, port } => (host.as_str(), *port).to_socket_addrs()?.collect(),
             Endpoint::Unix(_) => VecDeque::new(),
@@ -718,5 +782,26 @@ impl Establish {
         });
         self.auth = Some(auth);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_key_preparation_preserves_source_errors() {
+        let path = PathBuf::from(".");
+        let original = path.as_os_str().as_encoded_bytes().as_ptr();
+        assert!(matches!(
+            prepare_server_key(PublicKeySource::Path(path)),
+            Err(ConnectError::PublicKeyFile { path, source })
+                if path.as_os_str().as_encoded_bytes().as_ptr() == original
+                    && source.kind() == std::io::ErrorKind::InvalidInput
+        ));
+        assert!(matches!(
+            prepare_server_key(PublicKeySource::Pem(Vec::new())),
+            Err(ConnectError::Auth(_))
+        ));
     }
 }

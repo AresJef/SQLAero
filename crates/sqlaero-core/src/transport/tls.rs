@@ -424,55 +424,351 @@ pub fn client_config_with_prepared_roots(
     )
 }
 
-fn build_client_config(
-    mode: Mode,
-    minimum: Version,
-    maximum: Option<Version>,
-    ca_mode: CaMode,
-    roots: Option<impl FnOnce() -> Result<PreparedCaRoots, ConfigError>>,
-    identity: Option<Arc<CertifiedKey>>,
-) -> Result<Option<Arc<rustls::ClientConfig>>, ConfigError> {
-    use rustls::client::danger::ServerCertVerifier;
-    let versions = protocol_versions(minimum, maximum)?;
-    let provider = provider();
-    let verifier: Arc<dyn ServerCertVerifier> = match (mode, roots) {
-        (Mode::Disabled, None) if identity.is_none() => return Ok(None),
-        (Mode::Disabled, _) => {
-            return Err(ConfigError::Invalid(
+use policy::build_client_config;
+pub use policy::{TlsEndpointError, TlsPolicy, TlsTarget, validate_combination};
+
+mod policy {
+    #![deny(unsafe_code)]
+    use super::*;
+    use crate::session::connect::Endpoint;
+    use rustls_pki_types::ServerName;
+    use std::sync::Mutex;
+
+    pub(super) fn build_client_config(
+        mode: Mode,
+        minimum: Version,
+        maximum: Option<Version>,
+        ca_mode: CaMode,
+        roots: Option<impl FnOnce() -> Result<PreparedCaRoots, ConfigError>>,
+        identity: Option<Arc<CertifiedKey>>,
+    ) -> Result<Option<Arc<rustls::ClientConfig>>, ConfigError> {
+        Ok(
+            prepare_builder(mode, minimum, maximum, ca_mode, roots, identity.is_some())?
+                .map(|builder| finish_config(builder, identity, true)),
+        )
+    }
+
+    /// Check material compatibility without loading any trust sources.
+    ///
+    /// # Errors
+    /// Rejects unused material for disabled or encryption-only transport.
+    pub fn validate_combination(
+        mode: Mode,
+        has_roots: bool,
+        has_identity: bool,
+    ) -> Result<(), ConfigError> {
+        match mode {
+            Mode::Disabled if has_roots || has_identity => Err(ConfigError::Invalid(
                 "DISABLED conflicts with CA or client certificate material",
-            ));
-        }
-        (Mode::Required, Some(_)) => {
-            return Err(ConfigError::Invalid(
+            )),
+            Mode::Required if has_roots => Err(ConfigError::Invalid(
                 "REQUIRED does not accept custom CA material",
-            ));
+            )),
+            _ => Ok(()),
         }
-        (Mode::VerifyIdentity, None) => Arc::new(rustls_platform_verifier::Verifier::new(
-            Arc::clone(&provider),
-        )?),
-        (Mode::Required, None) => Arc::new(PolicyVerifier {
-            provider: Arc::clone(&provider),
-            policy: Policy::Required,
-        }),
-        (Mode::VerifyCa, None) => Arc::new(PolicyVerifier {
-            provider: Arc::clone(&provider),
-            policy: trust_policy(None, false, ca_mode)?,
-        }),
-        (Mode::VerifyIdentity | Mode::VerifyCa, Some(prepare)) => Arc::new(PolicyVerifier {
-            provider: Arc::clone(&provider),
-            policy: trust_policy(Some(prepare()?), mode == Mode::VerifyIdentity, ca_mode)?,
-        }),
-    };
-    let builder = rustls::ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(versions)?
-        .dangerous()
-        .with_custom_certificate_verifier(verifier);
-    let config = match identity {
-        Some(identity) => builder
-            .with_client_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(identity))),
-        None => builder.with_no_client_auth(),
-    };
-    Ok(Some(Arc::new(config)))
+    }
+
+    // This rustls state owns the enabled versions and the shared verifier.
+    type PreparedBuilder =
+        rustls::ConfigBuilder<rustls::ClientConfig, rustls::client::WantsClientCert>;
+
+    fn prepare_builder(
+        mode: Mode,
+        minimum: Version,
+        maximum: Option<Version>,
+        ca_mode: CaMode,
+        roots: Option<impl FnOnce() -> Result<PreparedCaRoots, ConfigError>>,
+        has_identity: bool,
+    ) -> Result<Option<PreparedBuilder>, ConfigError> {
+        use rustls::client::danger::ServerCertVerifier;
+        let versions = protocol_versions(minimum, maximum)?;
+        validate_combination(mode, roots.is_some(), has_identity)?;
+        let provider = provider();
+        let verifier: Arc<dyn ServerCertVerifier> = match (mode, roots) {
+            (Mode::Disabled, _) => return Ok(None),
+            (Mode::VerifyIdentity, None) => Arc::new(rustls_platform_verifier::Verifier::new(
+                Arc::clone(&provider),
+            )?),
+            (Mode::Required, _) => Arc::new(PolicyVerifier {
+                provider: Arc::clone(&provider),
+                policy: Policy::Required,
+            }),
+            (Mode::VerifyCa, None) => Arc::new(PolicyVerifier {
+                provider: Arc::clone(&provider),
+                policy: trust_policy(None, false, ca_mode)?,
+            }),
+            (Mode::VerifyIdentity | Mode::VerifyCa, Some(prepare)) => Arc::new(PolicyVerifier {
+                provider: Arc::clone(&provider),
+                policy: trust_policy(Some(prepare()?), mode == Mode::VerifyIdentity, ca_mode)?,
+            }),
+        };
+        let builder = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(versions)?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier);
+        Ok(Some(builder))
+    }
+
+    fn finish_config(
+        builder: PreparedBuilder,
+        identity: Option<Arc<CertifiedKey>>,
+        enable_sni: bool,
+    ) -> Arc<rustls::ClientConfig> {
+        let mut config = match identity {
+            Some(identity) => builder.with_client_cert_resolver(Arc::new(
+                rustls::sign::SingleCertAndKey::from(identity),
+            )),
+            None => builder.with_no_client_auth(),
+        };
+        config.enable_sni = enable_sni;
+        Arc::new(config)
+    }
+
+    /// The peer identity and its safe diagnostic representation.
+    #[derive(Debug)]
+    pub struct TlsTarget {
+        /// Identity supplied to rustls.
+        pub name: ServerName<'static>,
+        /// Absent for anonymous Unix sockets.
+        pub diagnostic_name: Option<String>,
+    }
+
+    /// Endpoint validation failures before trust initialization.
+    #[derive(Debug, thiserror::Error)]
+    pub enum TlsEndpointError {
+        /// Incompatible TLS material.
+        #[error(transparent)]
+        Config(#[from] ConfigError),
+        /// Invalid peer identity.
+        #[error("{0}")]
+        Invalid(&'static str),
+        /// Insufficient space to own the peer name.
+        #[error(transparent)]
+        Allocation(#[from] TryReserveError),
+    }
+
+    type ConfigSlot = OnceLock<Option<Arc<rustls::ClientConfig>>>;
+
+    /// Immutable TLS inputs with per-policy, retryable initialization.
+    #[derive(Default)]
+    pub struct TlsPolicy {
+        mode: Option<Mode>,
+        minimum: Version,
+        maximum: Option<Version>,
+        ca_mode: CaMode,
+        roots: Option<PreparedCaRoots>,
+        identity: Option<Arc<CertifiedKey>>,
+        server_name: Option<ServerName<'static>>,
+        cold: Mutex<()>,
+        pub(super) prepared: OnceLock<PreparedBuilder>,
+        tcp: ConfigSlot,
+        pub(super) unix: ConfigSlot,
+        #[cfg(test)]
+        pub(super) preparations: std::sync::atomic::AtomicUsize,
+        #[cfg(test)]
+        pub(super) builds: std::sync::atomic::AtomicUsize,
+    }
+
+    impl TlsPolicy {
+        /// Select authenticated TCP or plaintext Unix transport by default.
+        #[must_use]
+        pub fn default_auto() -> Self {
+            Self::default()
+        }
+
+        /// Capture prepared inputs without consulting system trust.
+        ///
+        /// # Errors
+        /// Rejects invalid version ranges or incompatible explicit policies.
+        pub fn new(
+            mode: Option<Mode>,
+            minimum: Version,
+            maximum: Option<Version>,
+            ca_mode: CaMode,
+            roots: Option<PreparedCaRoots>,
+            identity: Option<Arc<CertifiedKey>>,
+            server_name: Option<ServerName<'static>>,
+        ) -> Result<Self, ConfigError> {
+            validate_range(minimum, maximum)?;
+            if let Some(mode) = mode {
+                validate_combination(mode, roots.is_some(), identity.is_some())?;
+                if mode == Mode::Disabled && server_name.is_some() {
+                    return Err(ConfigError::Invalid(DISABLED_NAME));
+                }
+            }
+            Ok(Self {
+                mode,
+                minimum,
+                maximum,
+                ca_mode,
+                roots,
+                identity,
+                server_name,
+                ..Self::default()
+            })
+        }
+
+        /// Configured mode before endpoint defaults.
+        #[must_use]
+        pub fn mode(&self) -> Option<Mode> {
+            self.mode
+        }
+
+        /// Configured protocol bounds for connection diagnostics.
+        #[must_use]
+        pub fn versions(&self) -> (Version, Option<Version>) {
+            (self.minimum, self.maximum)
+        }
+
+        /// Configured trust composition.
+        #[must_use]
+        pub fn ca_mode(&self) -> CaMode {
+            self.ca_mode
+        }
+
+        /// Resolve the endpoint-specific default.
+        #[must_use]
+        pub fn resolved_mode(&self, unix: bool) -> Mode {
+            self.mode.unwrap_or(if unix {
+                Mode::Disabled
+            } else {
+                Mode::VerifyIdentity
+            })
+        }
+
+        fn check_mode(&self, unix: bool) -> Result<Mode, ConfigError> {
+            let mode = self.resolved_mode(unix);
+            validate_combination(mode, self.roots.is_some(), self.identity.is_some())?;
+            if mode == Mode::Disabled && self.server_name.is_some() {
+                return Err(ConfigError::Invalid(DISABLED_NAME));
+            }
+            if unix && mode == Mode::VerifyIdentity && self.server_name.is_none() {
+                return Err(ConfigError::Invalid(
+                    "Unix VERIFY_IDENTITY requires an explicit SSL server_name",
+                ));
+            }
+            Ok(mode)
+        }
+
+        /// Validate the endpoint and freeze its identity without I/O.
+        ///
+        /// # Errors
+        /// Reports incompatible policy, invalid name or allocation failure.
+        pub fn validate_endpoint(
+            &self,
+            endpoint: &Endpoint,
+        ) -> Result<Option<TlsTarget>, TlsEndpointError> {
+            if self.check_mode(matches!(endpoint, Endpoint::Unix(_)))? == Mode::Disabled {
+                return Ok(None);
+            }
+            let peer = match (&self.server_name,endpoint) {
+                (Some(name),_)=>name,
+                (None,Endpoint::Unix(_))=>return Ok(Some(TlsTarget{
+                    name:ServerName::try_from("sqlaero.invalid").map_err(|_|TlsEndpointError::Invalid("invalid internal Unix TLS identity"))?,
+                    diagnostic_name:None,
+                })),
+                (None,Endpoint::Tcp{host,..})=>&ServerName::try_from(host.as_str()).map_err(|_| {
+                    TlsEndpointError::Invalid(
+                        "host is not a valid TLS DNS/IP identity; use SSL.server_name when appropriate",
+                    )
+                })?,
+            };
+            let mut diagnostic = String::new();
+            let name = match peer {
+                ServerName::IpAddress(ip) => {
+                    use std::fmt::Write;
+                    diagnostic.try_reserve_exact(45)?;
+                    write!(diagnostic, "{}", std::net::IpAddr::from(*ip))
+                        .map_err(|_| TlsEndpointError::Invalid("invalid IP address"))?;
+                    ServerName::IpAddress(*ip)
+                }
+                ServerName::DnsName(dns) => {
+                    let host = dns.as_ref();
+                    diagnostic.try_reserve_exact(host.len())?;
+                    diagnostic.push_str(host);
+                    let mut owned = String::new();
+                    owned.try_reserve_exact(host.len())?;
+                    owned.push_str(host);
+                    ServerName::try_from(owned)
+                        .map_err(|_| TlsEndpointError::Invalid("invalid TLS DNS identity"))?
+                }
+                _ => return Err(TlsEndpointError::Invalid("unsupported TLS identity")),
+            };
+            Ok(Some(TlsTarget {
+                name,
+                diagnostic_name: Some(diagnostic),
+            }))
+        }
+
+        /// Warm explicit modes during construction. Automatic modes remain lazy.
+        ///
+        /// # Errors
+        /// Returns trust or provider initialization failures.
+        pub fn prebuild(&self) -> Result<(), ConfigError> {
+            if self.mode.is_some() {
+                self.resolve_client_config(false)?;
+            }
+            Ok(())
+        }
+
+        /// Resolve transport configuration after endpoint validation.
+        ///
+        /// # Errors
+        /// Returns incompatible policy or retryable trust/provider errors.
+        pub fn resolve_client_config(
+            &self,
+            unix: bool,
+        ) -> Result<Option<Arc<rustls::ClientConfig>>, ConfigError> {
+            let anonymous = unix && self.server_name.is_none();
+            let slot = if unix
+                && (self.mode.is_none() || (anonymous && self.mode != Some(Mode::Disabled)))
+            {
+                &self.unix
+            } else {
+                &self.tcp
+            };
+            if let Some(config) = slot.get() {
+                return Ok(config.clone());
+            }
+            let _guard = self
+                .cold
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(config) = slot.get() {
+                return Ok(config.clone());
+            }
+            let mode = self.check_mode(unix)?;
+            let config = if mode == Mode::Disabled {
+                None
+            } else {
+                let builder = if let Some(builder) = self.prepared.get() {
+                    builder.clone()
+                } else {
+                    #[cfg(test)]
+                    self.preparations
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let builder = prepare_builder(
+                        mode,
+                        self.minimum,
+                        self.maximum,
+                        self.ca_mode,
+                        self.roots.clone().map(|roots| move || Ok(roots)),
+                        self.identity.is_some(),
+                    )?
+                    .ok_or(ConfigError::Invalid("missing TLS verifier"))?;
+                    let _ = self.prepared.set(builder.clone());
+                    builder
+                };
+                #[cfg(test)]
+                self.builds
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Some(finish_config(builder, self.identity.clone(), !anonymous))
+            };
+            let _ = slot.set(config.clone());
+            Ok(config)
+        }
+    }
+    const DISABLED_NAME: &str = "SSL server_name conflicts with DISABLED transport";
 }
 
 #[derive(Debug)]
@@ -556,6 +852,146 @@ impl rustls::client::danger::ServerCertVerifier for PolicyVerifier {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::connect::Endpoint;
+    use rustls_pki_types::ServerName;
+
+    fn concurrent_config(policy: &TlsPolicy, unix: bool) -> Arc<rustls::ClientConfig> {
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        policy.resolve_client_config(unix).unwrap().unwrap()
+                    })
+                })
+                .collect();
+            let mut configs = handles.into_iter().map(|handle| handle.join().unwrap());
+            let first = configs.next().unwrap();
+            assert!(configs.all(|config| Arc::ptr_eq(&config, &first)));
+            first
+        })
+    }
+
+    #[test]
+    fn endpoint_validation_never_prepares_trust() {
+        let tcp = Endpoint::Tcp {
+            host: "db.example".into(),
+            port: 3306,
+        };
+        let unix = Endpoint::Unix("/missing/socket".into());
+        let auto = TlsPolicy::default_auto();
+        assert_eq!(auto.resolved_mode(false), Mode::VerifyIdentity);
+        assert_eq!(
+            auto.validate_endpoint(&tcp)
+                .unwrap()
+                .unwrap()
+                .diagnostic_name
+                .as_deref(),
+            Some("db.example")
+        );
+        let ip = Endpoint::Tcp {
+            host: "0:0:0:0:0:0:0:1".into(),
+            port: 3306,
+        };
+        assert_eq!(
+            auto.validate_endpoint(&ip)
+                .unwrap()
+                .unwrap()
+                .diagnostic_name
+                .as_deref(),
+            Some("::1")
+        );
+        assert!(auto.validate_endpoint(&unix).unwrap().is_none());
+        assert!(
+            auto.validate_endpoint(&Endpoint::Tcp {
+                host: "invalid host".into(),
+                port: 1
+            })
+            .is_err()
+        );
+        assert_eq!(
+            auto.preparations.load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        let explicit = ServerName::try_from("db.example").unwrap();
+        let named = TlsPolicy::new(
+            None,
+            Version::Tls12,
+            None,
+            CaMode::Replace,
+            None,
+            None,
+            Some(explicit),
+        )
+        .unwrap();
+        assert!(named.validate_endpoint(&unix).is_err());
+        for _ in 0..2 {
+            assert!(named.resolve_client_config(true).is_err());
+            assert!(named.unix.get().is_none());
+            assert!(named.prepared.get().is_none());
+        }
+        let verified = TlsPolicy::new(
+            Some(Mode::VerifyIdentity),
+            Version::Tls12,
+            None,
+            CaMode::Replace,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(verified.validate_endpoint(&unix).is_err());
+        let required = TlsPolicy::new(
+            Some(Mode::Required),
+            Version::Tls12,
+            None,
+            CaMode::Replace,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let target = required.validate_endpoint(&unix).unwrap().unwrap();
+        assert_eq!(target.name.to_str(), "sqlaero.invalid");
+        assert!(target.diagnostic_name.is_none());
+        assert!(validate_combination(Mode::Disabled, false, true).is_err());
+        assert!(validate_combination(Mode::Required, true, false).is_err());
+    }
+
+    #[test]
+    fn concurrent_cold_build_is_unique() {
+        let policy = TlsPolicy::default_auto();
+        assert!(concurrent_config(&policy, false).enable_sni);
+        assert_eq!(policy.builds.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn anonymous_unix_reuses_prebuilt_trust() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let pem = include_bytes!("../../tests/fixtures/tls-diagnostics/anchors.pem");
+        let roots = prepare_roots(ca_certificates(pem).unwrap()).unwrap();
+        for (ca_mode, roots) in [(CaMode::Replace, None), (CaMode::Append, Some(roots))] {
+            let policy = TlsPolicy::new(
+                Some(Mode::VerifyCa),
+                Version::Tls12,
+                None,
+                ca_mode,
+                roots,
+                None,
+                None,
+            )
+            .unwrap();
+            policy.prebuild().unwrap();
+            let tcp = policy.resolve_client_config(false).unwrap().unwrap();
+            let unix = concurrent_config(&policy, true);
+            assert!(tcp.enable_sni);
+            assert!(!unix.enable_sni);
+            assert!(!Arc::ptr_eq(&tcp, &unix));
+            assert_eq!(policy.preparations.load(Relaxed), 1);
+            assert_eq!(policy.builds.load(Relaxed), 2);
+        }
+    }
 
     #[test]
     fn corrupt_plaintext_der_is_rejected_after_pem_decoding() {
