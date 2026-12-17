@@ -5,7 +5,7 @@ connection, parameter binding, result buffering and decoding core. Python values
 are adapted at the boundary; SQL literals are written into the current native
 request rather than generated as per-value Python SQL strings.
 
-This unreleased SQLAero 0.2.0b5 checkout targets MySQL 8.4 and 9.7
+SQLAero 0.2.0b5 targets MySQL 8.4 and 9.7
 on regular CPython 3.13–3.15 and free-threaded CPython 3.14t and 3.15t.
 Both builds share the same API and
 Rust core. The 40-way release matrix covers macOS arm64 / x86_64, Windows
@@ -51,19 +51,17 @@ x86_64 / ARM64 Ubuntu hosts; MySQL servers remain owned loopback processes.
 ## Install
 
 ```sh
-python -m pip install --pre 'sqlaero==0.2.0b4'
+python -m pip install --pre 'sqlaero==0.2.0b5'
 ```
 
 This Beta is a new Rust client. It is not an API-compatible update to the old
-Cython 0.1 alpha. See the [release notes](docs/releases/v0.2.0b4.md) for scope,
+Cython 0.1 alpha. See the [release notes](docs/releases/v0.2.0b5.md) for scope,
 validation boundaries and migration cautions.
 
-The published Beta includes `JSON`, `json_dumps`, `CustomEscape`, `sqlfunc` and
-`sqlintv`.
-
-The current checkout (0.2.0b5) requires CPython 3.13 or later and is not yet
-on PyPI. [Build from source](#build-from-source) to use the six columnar
-cursors, `Geometry`, `Vector` and the `arrow`, `pandas`, `polars` and `vector` extras.
+SQLAero 0.2.0b5 requires CPython 3.13 or later (`>=3.13,<3.16`). It includes
+`JSON`, `json_dumps`, `CustomEscape`, `sqlfunc` and `sqlintv`, six columnar
+cursors, and the `Geometry` and `Vector` parameter types. The optional extras
+are `arrow`, `pandas`, `polars` and `vector`.
 
 ## Build from source
 
@@ -231,9 +229,8 @@ Old column snapshots remain valid after another execution or Cursor close.
 
 ### Columnar results and field decoding
 
-For a source build, choose the `arrow`, `pandas` or `polars` extra for columnar
-results, or the `vector` extra for NumPy row decoding. These extras and the
-GEOMETRY and VECTOR decoding options are unavailable in the published Beta.
+Choose the `arrow`, `pandas` or `polars` extra for columnar results, or the
+`vector` extra for NumPy row decoding.
 
 Pass a Cursor class to `connection.cursor()` or `connection.transaction()`.
 Choose `ArrowCursor`, `PandasCursor` or `PolarsCursor` for buffered results, or
@@ -295,8 +292,6 @@ buffers and buffers kept alive by failed export tracebacks. Once successfully
 handed to the caller, independent output objects leave connection accounting.
 
 ### Explicit GEOMETRY and VECTOR write-back
-
-The `Geometry` and `Vector` parameter types require the current source build.
 
 Pass a decoded `Geometry` directly as a parameter, or construct one with
 `Geometry.from_wkb(wkb, srid=0)` or `Geometry.from_raw(raw)`. Both take exact
@@ -546,7 +541,7 @@ hashes. These entries are specific to the local checkout. Use
 ### Historical measurements
 
 The following figures belong to the original alpha evidence and do not describe
-the later repair artifacts or this Beta. The [Beta release notes](docs/releases/v0.2.0b4.md)
+the later repair artifacts or this Beta. The [Beta release notes](docs/releases/v0.2.0b5.md)
 explain those boundaries. Native build, installed-package and source-rebuild
 checks are available in the [release workflow runs](https://github.com/AresJef/SQLAero/actions/workflows/release.yml);
 local formal performance measurements are kept separate from CI observations.
