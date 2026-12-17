@@ -86,6 +86,52 @@ def test_signatures_and_normalized_defaults() -> None:
     assert options.replace(compression=compression).compression is compression
 
 
+@pytest.mark.parametrize("limits, expected", [
+    (dict(result_memory_limit="4MB", total_result_memory_limit="2MB"), (4 << 20, 2 << 20)),
+    (dict(total_result_memory_limit="2MB", result_memory_limit="4MB"), (4 << 20, 2 << 20)),
+    (dict(total_result_memory_limit="64MB"), (256 << 20, 64 << 20)),
+    (dict(result_memory_limit="600MB"), (600 << 20, 512 << 20)),
+    (dict(total_result_memory_limit=1), (256 << 20, 1)),
+    (dict(result_memory_limit=1), (1, 512 << 20)),
+    (dict(result_memory_limit=sys.maxsize), (sys.maxsize, 512 << 20)),
+    (dict(total_result_memory_limit=sys.maxsize), (256 << 20, sys.maxsize)),
+    (dict(result_memory_limit=sys.maxsize, total_result_memory_limit=sys.maxsize),
+     (sys.maxsize, sys.maxsize)),
+])
+def test_independent_memory_limits(limits: dict[str, Any], expected: tuple[int, int]) -> None:
+    query = "&".join(f"{name}={value}" for name, value in limits.items())
+    for options in (ConnectOptions.from_url(f"mysql://u@h?{query}"),
+                    ConnectOptions(user="u", **limits), ConnectOptions(user="u").replace(**limits)):
+        assert (options.result_memory_limit, options.total_result_memory_limit) == expected
+
+
+@pytest.mark.parametrize("invalid", [0, sys.maxsize + 1])
+@pytest.mark.parametrize("name", ["result_memory_limit", "total_result_memory_limit"])
+def test_invalid_memory_limits(name: str, invalid: int) -> None:
+    other = "total_result_memory_limit" if name == "result_memory_limit" else "result_memory_limit"
+    limits: dict[str, Any]
+    for limits in ({name: invalid}, {name: invalid, other: 1}, {other: 1, name: invalid},
+                   {name: invalid, other: invalid}):
+        with pytest.raises(ValueError):
+            ConnectOptions(user="u", **limits)
+        with pytest.raises(ValueError):
+            ConnectOptions(user="u").replace(**limits)
+        query = "&".join(f"{key}={value}" for key, value in limits.items())
+        with pytest.raises(ValueError) as caught:
+            ConnectOptions.from_url(f"mysql://u:{SECRET}@h?{query}")
+        assert SECRET not in str(caught.value) and SECRET not in repr(caught.value)
+
+
+@pytest.mark.parametrize("password", [None, SECRET])
+@pytest.mark.parametrize("has_key", [False, True])
+def test_redacted_display(tmp_path: Path, password: str | None, has_key: bool) -> None:
+    path = tmp_path / "private-source-name.pem"
+    path.write_bytes(PUBLIC_KEY)
+    options = ConnectOptions(user="u", password=password, server_public_key=path if has_key else None)
+    expected = f"ConnectOptions(has_password={password is not None}, has_server_public_key={has_key})"
+    assert repr(options) == str(options) == expected
+
+
 @pytest.mark.parametrize("via_copy", [False, True])
 def test_inheritance_and_pinned_key(tmp_path: Path, via_copy: bool) -> None:
     path = tmp_path / "private-source-name.pem"
@@ -131,6 +177,8 @@ def test_secret_errors() -> None:
     for call in (partial(ConnectOptions, user="u", password=SECRET + "\ud800"),
                  partial(options.replace, password=SECRET + "\ud800"),
                  partial(ConnectOptions.from_url, f"mysql://u:{SECRET}@host?bad=x"),
+                 partial(ConnectOptions.from_url, f"mysql://u:{SECRET}\ud800@host"),
+                 partial(ConnectOptions.from_url, f"mysql://u:{SECRET}{'密码🌐' * 65536}\ud800@host"),
                  partial(ConnectOptions.from_url, f"mysql://u:{SECRET}%FF@host")):
         with pytest.raises(ValueError) as caught:
             call()
@@ -339,11 +387,12 @@ marker = KeyboardInterrupt()
 
 def interrupt(number, frame):
     if frame and frame.f_code is run.__code__ and frame.f_lasti in offsets:
+        alarm.cancel()
         raise marker
 
 alarm = NativeAlarm(interrupt)
 try:
-    alarm.start(0.005, 0.005)
+    alarm.start(0.005, 0.005, wait_ready=True)
     try:
         run()
     except KeyboardInterrupt as error:
@@ -360,6 +409,7 @@ finally:
 def test_single_allocation_failures() -> None:
     source = """
 import _testcapi as api
+import os
 from functools import partial
 import gc
 import sys, sysconfig
@@ -378,19 +428,22 @@ valid = [partial(ConnectOptions, user="u"), partial(parse, "mysql://u@h"), parti
 inject = getattr(api, "call_with_nomemory", None)
 enable = api.set_nomemory
 disable = api.remove_mem_hooks
+
+def attempt(operation, offset):
+    if inject is not None:
+        return inject(offset, offset + 1, operation)
+    enable(offset, offset + 1)
+    try:
+        return operation()
+    finally:
+        disable()
+
 for operation in invalid + valid:
     failures = completed = 0
     gc.collect()
     for offset in range(64):
         try:
-            if inject is not None:
-                result = inject(offset, offset + 1, operation)
-            else:
-                enable(offset, offset + 1)
-                try:
-                    result = operation()
-                finally:
-                    disable()
+            result = attempt(operation, offset)
         except MemoryError:
             failures += 1
         except TypeError:
@@ -402,6 +455,39 @@ for operation in invalid + valid:
         retry = o.replace()
         assert retry.user == "u" and retry.has_password and retry.init_sql == ("SELECT 1",)
     assert failures and completed, (operation, failures, completed)
+
+expected = {
+    "compression": ("zlib",),
+    "init_sql": ("SELECT 1",),
+    "repr": "ConnectOptions(has_password=False, has_server_public_key=False)",
+    "wait_timeout": 1 << 300,
+    "connect_timeout": 0.5,
+}
+if os.name != "nt":
+    expected["unix_socket"] = "/tmp/数据库.sock"
+
+for name, value in expected.items():
+    failures = completed = 0
+    for offset in range(64):
+        if name == "unix_socket":
+            options = ConnectOptions(user="u", unix_socket=value)
+        else:
+            options = parse("mysql://u@h?compression=zlib").replace(
+                init_sql="SELECT 1", wait_timeout=1 << 300, connect_timeout=0.5)
+        read = partial(repr, options) if name == "repr" else partial(getattr, options, name)
+        if name == "connect_timeout":
+            gc.collect()  # Clear the float free list before injecting.
+        try:
+            result = attempt(read, offset)
+        except MemoryError:
+            failures += 1
+        else:
+            assert (result.algorithms if name == "compression" else result) == value
+            completed += 1
+        retry = read()
+        assert (retry.algorithms if name == "compression" else retry) == value
+        assert options.user == "u"
+    assert failures and completed, (name, failures, completed)
 if sysconfig.get_config_var("Py_GIL_DISABLED"):
     assert not sys._is_gil_enabled()
 """
@@ -504,6 +590,7 @@ def test_live_url_and_anonymous_tls(label: str, monkeypatch: pytest.MonkeyPatch)
             assert caught.value.code == SQLAeroErrorCode.TLS
         policies = [appended]
     else:
+        monkeypatch.setenv("SSL_CERT_FILE", str(ROOT / "missing-ca.pem"))
         policies = [system, appended]
     def verify(endpoint: ConnectOptions) -> None:
         barrier.wait(timeout=10)
