@@ -94,15 +94,19 @@ impl Compression {
 
 /// Share the class and shorthand boundary without constructing a Python
 /// Compression wrapper for shorthand or reparsing a prepared class instance.
-pub(crate) fn parse(
+type Selection = (Options, Option<Py<Compression>>);
+pub(crate) fn parse_optional(
     value: Option<&Bound<'_, PyAny>>,
     budget: Option<&IoBudget>,
-) -> PyResult<Options> {
+) -> PyResult<Option<Selection>> {
     let Some(value) = value.filter(|value| !value.is_none()) else {
-        return Ok(Options::default());
+        return Ok(None);
     };
     if let Ok(config) = value.cast::<Compression>() {
-        return Ok(config.get().options());
+        return Ok(Some((
+            config.get().options(),
+            Some(config.clone().unbind()),
+        )));
     }
     Options::new(
         parse_algorithms(
@@ -112,6 +116,7 @@ pub(crate) fn parse(
         )?,
         3,
     )
+    .map(|options| Some((options, None)))
     .map_err(|message| errors::builtin_message::<PyValueError>(value.py(), message))
 }
 
@@ -265,7 +270,9 @@ pub(crate) fn _parse_compression<'py>(
     py: Python<'py>,
     value: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<(Py<PyTuple>, u8)> {
-    let options = parse(value, None)?;
+    let options = parse_optional(value, None)?
+        .map(|v| v.0)
+        .unwrap_or_default();
     Ok((
         names_object(py, options.algorithms())?,
         options.zstd_level(),

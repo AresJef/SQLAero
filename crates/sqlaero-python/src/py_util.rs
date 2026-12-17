@@ -823,6 +823,34 @@ unsafe extern "C" fn capsule_box_destructor<T>(capsule: *mut pyo3::ffi::PyObject
     }
 }
 
+/// Decode a native socket path with the interpreter's filesystem semantics.
+pub(crate) fn os_path_str<'py>(
+    py: Python<'py>,
+    path: &std::path::Path,
+) -> PyResult<Bound<'py, PyString>> {
+    #[cfg(unix)]
+    let raw = {
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = path.as_os_str().as_bytes();
+        // SAFETY: the path owns this readable byte slice throughout decoding.
+        // CPython copies exactly its length and returns a new str or NULL.
+        unsafe {
+            pyo3::ffi::PyUnicode_DecodeFSDefaultAndSize(bytes.as_ptr().cast(), bytes.len() as isize)
+        }
+    };
+    #[cfg(windows)]
+    let raw = {
+        use std::os::windows::ffi::OsStrExt;
+        let mut wide = vec_exact(py, path.as_os_str().len())?;
+        wide.extend(path.as_os_str().encode_wide());
+        // SAFETY: Windows wchar_t is u16. All units are initialized and live
+        // until CPython copies them into a new str or signals failure.
+        unsafe { pyo3::ffi::PyUnicode_FromWideChar(wide.as_ptr(), wide.len() as isize) }
+    };
+    // SAFETY: both Unicode constructors return an owned exact str or NULL.
+    unsafe { Ok(Bound::<PyAny>::from_owned_ptr_or_err(py, raw)?.cast_into_unchecked()) }
+}
+
 #[cfg(test)]
 mod capsule_tests {
     use super::*;

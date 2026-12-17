@@ -1,20 +1,20 @@
 //! Public connection ownership over the shared native protocol and session facts.
 
 use crate::{
-    config::{self, Argument, Ssl, Timeouts},
+    config::{self, Argument, Timeouts},
+    connect_options::{ConnectOptions, ParseMode, RawConnectArgs, copy_timeout},
     cursor::Cursor,
     errors,
     input::ScalarTypes,
     target::mysql::{command, text},
 };
-use pyo3::exceptions::{PyMemoryError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyMemoryError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 use sqlaero_core::{
     bind::{Context, writer},
-    charset::{self, output::OutputCodec},
+    charset::output::OutputCodec,
     error::ClientErrorCode,
-    protocol::framing::MAX_MESSAGE_PAYLOAD,
     result::{
         decode::Options,
         text::{Response, ResultError},
@@ -34,13 +34,13 @@ use sqlaero_core::{
 use std::{
     num::NonZeroU128,
     sync::{Arc, Mutex, MutexGuard, OnceLock, atomic::AtomicBool},
-    time::{Duration, Instant},
+    time::Instant,
 };
 use zeroize::Zeroizing;
 
 // Preserve validation precedence: check the input before acquiring a command,
 // then use the negotiated limit before materializing any integer digits.
-fn parse_server_timeout<T>(
+pub(crate) fn parse_server_timeout<T>(
     value: &Bound<'_, PyAny>,
     name: &str,
     limit: impl FnOnce() -> PyResult<(usize, T)>,
@@ -54,7 +54,7 @@ fn parse_server_timeout<T>(
     Ok((errors::SignedInteger::from_python(value)?, limit, owner))
 }
 
-fn server_timeout_magnitude(
+pub(crate) fn server_timeout_magnitude(
     py: Python<'_>,
     value: errors::SignedInteger,
 ) -> PyResult<ServerTimeout> {
@@ -1775,25 +1775,8 @@ connection_api! {
     (decode_date_strict,set_decode_date_strict,"Default True raises DataError for zero or unrepresentable DATE/DATETIME values. With False, row cursors return str for these dates. Text protocol preserves the received spelling. Binary protocol formats the components using the reported fractional precision (e.g. '0000-00-00 00:00:00.000000' at precision 6). Inconsistent precision or components outside the canonical display format raise DataError. Malformed wire values still raise protocol errors. Valid row values retain date/datetime types. All columnar cursors strictly validate calendar dates and raise DataError for zero or unrepresentable dates without string fallback. Use CAST(... AS CHAR) for text or CAST(... AS BINARY) for bytes. TIME follows use_timedelta. SQL NULL remains None in rows and null in columns.\n\nThis local default is copied only to new Cursors; existing Cursors and results do not change. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
 }
 
-fn configured_bool(value: &Argument<'_>, name: &str, default: bool) -> PyResult<bool> {
-    value
-        .0
-        .as_ref()
-        .map_or(Ok(default), |value| config::boolean(value, name))
-}
-fn configured_size(
-    value: &Argument<'_>,
-    name: &str,
-    default: usize,
-    maximum: usize,
-) -> PyResult<usize> {
-    value.0.as_ref().map_or(Ok(default), |value| {
-        config::bytes_limit(value, name, maximum)
-    })
-}
-
-/// Connect synchronously after strict boundary validation. All configuration is
-/// keyword-only; default TCP is 127.0.0.1:3306 with VERIFY_IDENTITY, while an
+/// Connect synchronously after strict boundary validation. Pass one ConnectOptions
+/// positionally or configure by keyword; default TCP is 127.0.0.1:3306 with VERIFY_IDENTITY, while an
 /// explicit Unix socket defaults to plain local transport. Initialization
 /// confirms UTC, encoding, autocommit and server timeout values before return.
 ///
@@ -1853,226 +1836,206 @@ fn configured_size(
 /// Default False returns GEOMETRY as bytes in rows and binary in columns. True returns a read-only Geometry in rows and Arrow struct<srid: uint32, wkb: binary> in columns.
 /// Default False returns VECTOR as bytes in rows and binary in columns. True returns a read-only 1D numpy.ndarray[float32] in rows and checks NumPy before sending SQL. Columnar output uses Arrow list<float32> without requiring NumPy.
 #[pyfunction]
-#[pyo3(pass_module,signature=(*,user,host=Argument::default(),port=Argument::default(),unix_socket=None,password=None,database=None,charset=None,collation=None,ssl=None,compression=None,server_public_key=None,autocommit=Argument::default(),sql_mode=None,init_sql=None,multi_statements=Argument::default(),local_infile=Argument::default(),connect_timeout=Argument::default(),read_timeout=None,write_timeout=None,operation_timeout=None,net_read_timeout=None,net_write_timeout=None,wait_timeout=None,innodb_lock_wait_timeout=None,max_allowed_packet=Argument::default(),max_received_packet=Argument::default(),result_memory_limit=Argument::default(),total_result_memory_limit=Argument::default(),decode_json=Argument::default(),decode_set=Argument::default(),decode_bit=Argument::default(),use_decimal=Argument::default(),use_timedelta=Argument::default(),decode_text_strict=Argument::default(),decode_date_strict=Argument::default(),decode_geometry=Argument::default(),decode_vector=Argument::default()))]
-#[pyo3(
-    text_signature = "(*, user, host='127.0.0.1', port=3306, unix_socket=None, password=None, database=None, charset=None, collation=None, ssl=None, compression=None, server_public_key=None, autocommit=True, sql_mode=None, init_sql=None, multi_statements=True, local_infile=False, connect_timeout=10, read_timeout=None, write_timeout=None, operation_timeout=None, net_read_timeout=None, net_write_timeout=None, wait_timeout=None, innodb_lock_wait_timeout=None, max_allowed_packet='64MB', max_received_packet='64MB', result_memory_limit='256MB', total_result_memory_limit='512MB', decode_json=False, decode_set=False, decode_bit=False, use_decimal=True, use_timedelta=True, decode_text_strict=True, decode_date_strict=True, decode_geometry=False, decode_vector=False)"
-)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the final approved connect API has explicit keyword-only configuration"
-)]
-pub(crate) fn connect(
-    module: &Bound<'_, PyModule>,
-    user: &Bound<'_, PyAny>,
-    host: Argument<'_>,
-    port: Argument<'_>,
-    unix_socket: Option<&Bound<'_, PyAny>>,
-    password: Option<&Bound<'_, PyAny>>,
-    database: Option<&Bound<'_, PyAny>>,
-    charset: Option<&Bound<'_, PyAny>>,
-    collation: Option<&Bound<'_, PyAny>>,
-    ssl: Option<&Bound<'_, PyAny>>,
-    compression: Option<&Bound<'_, PyAny>>,
-    server_public_key: Option<&Bound<'_, PyAny>>,
-    autocommit: Argument<'_>,
-    sql_mode: Option<&Bound<'_, PyAny>>,
-    init_sql: Option<&Bound<'_, PyAny>>,
-    multi_statements: Argument<'_>,
-    local_infile: Argument<'_>,
-    connect_timeout: Argument<'_>,
-    read_timeout: Option<&Bound<'_, PyAny>>,
-    write_timeout: Option<&Bound<'_, PyAny>>,
-    operation_timeout: Option<&Bound<'_, PyAny>>,
-    net_read_timeout: Option<&Bound<'_, PyAny>>,
-    net_write_timeout: Option<&Bound<'_, PyAny>>,
-    wait_timeout: Option<&Bound<'_, PyAny>>,
-    innodb_lock_wait_timeout: Option<&Bound<'_, PyAny>>,
-    max_allowed_packet: Argument<'_>,
-    max_received_packet: Argument<'_>,
-    result_memory_limit: Argument<'_>,
-    total_result_memory_limit: Argument<'_>,
-    decode_json: Argument<'_>,
-    decode_set: Argument<'_>,
-    decode_bit: Argument<'_>,
-    use_decimal: Argument<'_>,
-    use_timedelta: Argument<'_>,
-    decode_text_strict: Argument<'_>,
-    decode_date_strict: Argument<'_>,
-    decode_geometry: Argument<'_>,
-    decode_vector: Argument<'_>,
+#[pyo3(pass_module,signature=(*args, **kwargs),text_signature="(options=..., /, *, user=..., password=None, host='127.0.0.1', port=3306, database=None, unix_socket=None, ssl=None, server_public_key=None, compression=None, multi_statements=True, local_infile=False, charset=None, collation=None, autocommit=True, sql_mode=None, init_sql=None, connect_timeout=10, read_timeout=None, write_timeout=None, operation_timeout=None, net_read_timeout=None, net_write_timeout=None, wait_timeout=None, innodb_lock_wait_timeout=None, decode_json=False, decode_geometry=False, decode_vector=False, decode_set=False, decode_bit=False, use_decimal=True, use_timedelta=True, decode_text_strict=True, decode_date_strict=True, max_allowed_packet='64MB', max_received_packet='64MB', result_memory_limit='256MB', total_result_memory_limit='512MB')")]
+pub(crate) fn connect<'py>(
+    module: &Bound<'py, PyModule>,
+    args: &Bound<'py, PyTuple>,
+    kwargs: Option<&Bound<'py, pyo3::types::PyDict>>,
 ) -> PyResult<Connection> {
     let py = module.py();
     let started = Instant::now();
-    let timeout_config = Timeouts {
-        connect: match &connect_timeout.0 {
-            None => Some(Duration::from_secs(10)),
-            Some(value) => config::timeout(Some(value), "connect_timeout")?,
-        },
-        read: config::timeout(read_timeout, "read_timeout")?,
-        write: config::timeout(write_timeout, "write_timeout")?,
-        operation: config::timeout(operation_timeout, "operation_timeout")?,
-    };
-    let budget = IoBudget::starting_at(
-        started,
-        TimeoutKind::Connect,
-        timeout_config.connect,
-        timeout_config.read,
-        timeout_config.write,
-    );
-    let user_initialization =
-        command::init_sql(init_sql, &budget).map_err(|error| errors::at(py, error, "connect"))?;
-    let compression = crate::compression::parse(compression, Some(&budget))
-        .map_err(|error| errors::at(py, error, "connect"))?;
-    let user = config::text(user, "user", false)?;
-    let host_provided = host.0.is_some();
-    let port_provided = port.0.is_some();
-    let host = host.0.as_ref().map_or_else(
-        || crate::py_util::copy_str(py, "127.0.0.1"),
-        |value| config::text(value, "host", false),
-    )?;
-    if host.contains(['\0', '/', '\\', '[', ']'])
-        || host.bytes().any(|byte| byte.is_ascii_whitespace())
-        || (host.contains(':') && host.parse::<std::net::Ipv6Addr>().is_err())
-    {
-        return Err(crate::errors::builtin_message::<PyValueError>(
-            py,
-            "host must be a DNS name or unbracketed IP, without URL, port, path, NUL or whitespace",
-        ));
-    }
-    let port = match &port.0 {
-        None => 3306,
-        Some(value) => config::bounded_positive(value, "port", || {
-            errors::builtin_message::<PyValueError>(py, "port must be an integer in 1..=65535")
-        })?,
-    };
-    let socket = config::optional_path(unix_socket, "unix_socket")?;
-    if socket.is_some() && (host_provided || port_provided) {
-        return Err(crate::errors::builtin_message::<PyValueError>(
-            py,
-            "unix_socket conflicts with explicitly provided host or port; omit both TCP fields",
-        ));
-    }
-    let unix = socket.is_some();
-    let password = Zeroizing::new(
-        config::secret_utf8(
-            py,
-            "password",
-            config::optional_text(password, "password", false),
-        )?
-        .unwrap_or_default()
-        .into_bytes(),
-    );
-    let database = config::optional_text(database, "database", false)?;
-    let encoding = charset::resolve(
-        config::optional_text(charset, "charset", false)?.as_deref(),
-        config::optional_text(collation, "collation", false)?.as_deref(),
-    )
-    .map_err(|error| errors::builtin_format::<PyValueError>(py, format_args!("{error}")))?;
-    let sql_mode = config::optional_text(sql_mode, "sql_mode", true)?;
-    let autocommit = configured_bool(&autocommit, "autocommit", true)?;
-    let max_send = configured_size(
-        &max_allowed_packet,
-        "max_allowed_packet",
-        64 * 1024 * 1024,
-        MAX_MESSAGE_PAYLOAD,
-    )?;
-    let max_receive = configured_size(
-        &max_received_packet,
-        "max_received_packet",
-        64 * 1024 * 1024,
-        MAX_MESSAGE_PAYLOAD,
-    )?;
-    let result_limit = configured_size(
-        &result_memory_limit,
-        "result_memory_limit",
-        256 * 1024 * 1024,
-        isize::MAX as usize,
-    )?;
-    let total_limit = configured_size(
-        &total_result_memory_limit,
-        "total_result_memory_limit",
-        512 * 1024 * 1024,
-        isize::MAX as usize,
-    )?;
-    let server_public_key = config::public_key(server_public_key)?;
-    let server_timeout = |value: Option<&Bound<'_, PyAny>>, name| {
-        value
-            .filter(|value| !value.is_none())
-            .map(|value| {
-                let (number, _, ()) = parse_server_timeout(value, name, || Ok((max_send, ())))?;
-                server_timeout_magnitude(py, number)
+    if !args.is_empty() {
+        if args.len() != 1 || kwargs.is_some_and(|kw| !kw.is_empty()) {
+            return Err(errors::builtin_message::<PyTypeError>(
+                py,
+                "connect() accepts one positional ConnectOptions or keyword arguments",
+            ));
+        }
+        let value = args.get_item(0)?;
+        let options = value.cast::<ConnectOptions>()?.get();
+        let config = &options.config;
+        let input = config.inputs();
+        let timeouts = input.timeouts;
+        let budget = IoBudget::starting_at(
+            started,
+            TimeoutKind::Connect,
+            timeouts.connect,
+            timeouts.read,
+            timeouts.write,
+        );
+        let unix = matches!(input.endpoint, Endpoint::Unix(_));
+        let client = py
+            .detach(|| input.tls_policy.resolve_client_config(unix))
+            .map_err(|e| config::tls_config_error(py, e))?;
+        let (minimum, maximum) = input.tls_policy.versions();
+        let tls = if let Some(target) = config.tls_target() {
+            let name = match &target.name {
+                rustls_pki_types::ServerName::IpAddress(ip) => {
+                    rustls_pki_types::ServerName::IpAddress(*ip)
+                }
+                name => rustls_pki_types::ServerName::try_from(crate::py_util::copy_str(
+                    py,
+                    &name.to_str(),
+                )?)
+                .map_err(|_| errors::internal_state(py, "invalid frozen TLS identity"))?,
+            };
+            Some(sqlaero_core::session::connect::ConnectTls {
+                minimum,
+                maximum,
+                name,
+                config: client
+                    .ok_or_else(|| errors::internal_state(py, "missing TLS configuration"))?,
             })
-            .transpose()
-    };
-    let server_timeouts = [
-        server_timeout(net_read_timeout, "net_read_timeout")?,
-        server_timeout(net_write_timeout, "net_write_timeout")?,
-        server_timeout(wait_timeout, "wait_timeout")?,
-        server_timeout(innodb_lock_wait_timeout, "innodb_lock_wait_timeout")?,
-    ];
-    let options = Options {
-        decode_geometry: configured_bool(&decode_geometry, "decode_geometry", false)?,
-        decode_vector: configured_bool(&decode_vector, "decode_vector", false)?,
-        decode_json: configured_bool(&decode_json, "decode_json", false)?,
-        decode_set: configured_bool(&decode_set, "decode_set", false)?,
-        decode_bit: configured_bool(&decode_bit, "decode_bit", false)?,
-        use_decimal: configured_bool(&use_decimal, "use_decimal", true)?,
-        use_timedelta: configured_bool(&use_timedelta, "use_timedelta", true)?,
-        decode_text_strict: configured_bool(&decode_text_strict, "decode_text_strict", true)?,
-        decode_date_strict: configured_bool(&decode_date_strict, "decode_date_strict", true)?,
-    };
-    let default_ssl = Ssl::default_config();
-    let ssl = ssl
-        .filter(|value| !value.is_none())
-        .map(|value| value.extract::<PyRef<'_, Ssl>>())
-        .transpose()?;
-    let selected = ssl.as_deref().unwrap_or(&default_ssl);
-    let tls = selected.prepare(py, unix, &host)?;
-    let diagnostic_name = tls
-        .as_ref()
-        .filter(|_| !unix || selected.has_explicit_server_name())
-        .map(|tls| match &tls.name {
-            rustls_pki_types::ServerName::IpAddress(ip) => {
-                errors::message(py, format_args!("{}", std::net::IpAddr::from(*ip)))
-            }
-            name => crate::py_util::copy_str(py, &name.to_str()),
-        })
-        .transpose()?;
-    crate::control::check(py, &budget).map_err(|error| errors::at(py, error, "connect"))?;
-    let multi_statements = configured_bool(&multi_statements, "multi_statements", true)?;
-    let local_infile = configured_bool(&local_infile, "local_infile", false)?;
-    let params = ConnectParams {
-        endpoint: match socket {
-            Some(socket) => Endpoint::Unix(socket),
-            None => Endpoint::Tcp { host, port },
-        },
-        user,
-        password,
-        database,
-        tls,
-        server_public_key,
-        compression,
-        multi_statements,
-        local_infile,
-        connect_timeout: timeout_config.connect,
-        read_timeout: timeout_config.read,
-        write_timeout: timeout_config.write,
-        max_send,
-        max_receive,
-    };
-    let establish = py
-        .detach(|| Establish::with_budget(params, budget))
-        .map_err(|error| errors::at(py, errors::establish(py, error), "connect"))?;
-    let mut initialize = Initialize::new(
-        establish,
-        InitOptions {
-            encoding,
-            autocommit,
-            sql_mode,
+        } else {
+            None
+        };
+        crate::control::check(py, &budget).map_err(|e| errors::at(py, e, "connect"))?;
+        let mut password = Zeroizing::new(Vec::new());
+        if let Some(secret) = &input.password {
+            password
+                .try_reserve_exact(secret.len() + 1)
+                .map_err(|_| errors::memory_error(py))?;
+            password.extend_from_slice(secret);
+        }
+        let params = ConnectParams {
+            endpoint: input
+                .endpoint
+                .try_clone()
+                .map_err(|_| errors::memory_error(py))?,
+            user: crate::py_util::copy_str(py, &input.user)?,
+            password,
+            database: input
+                .database
+                .as_deref()
+                .map(|s| crate::py_util::copy_str(py, s))
+                .transpose()?,
+            tls,
+            server_public_key: None,
+            compression: input.compression.unwrap_or_default(),
+            multi_statements: input.multi_statements,
+            local_infile: input.local_infile,
+            connect_timeout: timeouts.connect,
+            read_timeout: timeouts.read,
+            write_timeout: timeouts.write,
+            max_send: input.limits.max_allowed_packet,
+            max_receive: input.limits.max_received_packet,
+        };
+        let mut server_timeouts = [None, None, None, None];
+        for (dest, source) in server_timeouts.iter_mut().zip(&input.server_timeouts) {
+            *dest = copy_timeout(py, source.as_ref())?;
+        }
+        let init = InitOptions {
+            encoding: input.encoding,
+            autocommit: input.autocommit,
+            sql_mode: input
+                .sql_mode
+                .as_deref()
+                .map(|s| crate::py_util::copy_str(py, s))
+                .transpose()?,
             server_timeouts,
-            result_memory_limit: result_limit,
+            result_memory_limit: input.limits.result_memory_limit,
+        };
+        let key = input.server_public_key.clone();
+        let establish = py.detach(|| Establish::with_prepared_key(params, budget, key));
+        return establish_connection(
+            module,
+            establish,
+            init,
+            SessionSettings {
+                policy: &input.tls_policy,
+                timeouts: input.timeouts,
+                decode: input.decode,
+                limits: input.limits,
+                init_sql: &input.init_sql,
+            },
+            config
+                .tls_target()
+                .and_then(|v| v.diagnostic_name.as_deref()),
+            unix,
+        );
+    }
+    let parsed = RawConnectArgs::from_kwargs(py, kwargs, "connect")?
+        .parse(py, ParseMode::DirectConnect(started))?;
+    let input = parsed.inputs;
+    let password = match input.password {
+        Some(secret) => Arc::try_unwrap(secret)
+            .map_err(|_| errors::internal_state(py, "shared direct credentials"))?,
+        None => Zeroizing::new(Vec::new()),
+    };
+    let params = ConnectParams {
+        endpoint: input.endpoint,
+        user: input.user,
+        password,
+        database: input.database,
+        tls: parsed.direct_tls,
+        server_public_key: parsed.raw_key,
+        compression: input.compression.unwrap_or_default(),
+        multi_statements: input.multi_statements,
+        local_infile: input.local_infile,
+        connect_timeout: input.timeouts.connect,
+        read_timeout: input.timeouts.read,
+        write_timeout: input.timeouts.write,
+        max_send: input.limits.max_allowed_packet,
+        max_receive: input.limits.max_received_packet,
+    };
+    let init = InitOptions {
+        encoding: input.encoding,
+        autocommit: input.autocommit,
+        sql_mode: input.sql_mode,
+        server_timeouts: input.server_timeouts,
+        result_memory_limit: input.limits.result_memory_limit,
+    };
+    let unix = matches!(params.endpoint, Endpoint::Unix(_));
+    let establish = py.detach(|| Establish::with_budget(params, parsed.budget));
+    establish_connection(
+        module,
+        establish,
+        init,
+        SessionSettings {
+            policy: &input.tls_policy,
+            timeouts: input.timeouts,
+            decode: input.decode,
+            limits: input.limits,
+            init_sql: &input.init_sql,
         },
-    );
+        parsed.diagnostic_name.as_deref(),
+        unix,
+    )
+}
+
+/// Borrow only the facts needed after the handshake takes ownership of credentials.
+struct SessionSettings<'a> {
+    policy: &'a sqlaero_core::transport::tls::TlsPolicy,
+    timeouts: sqlaero_core::config::connect::ClientTimeouts,
+    decode: Options,
+    limits: sqlaero_core::config::connect::PacketAndMemoryLimits,
+    init_sql: &'a [String],
+}
+
+fn establish_connection(
+    module: &Bound<'_, PyModule>,
+    establish: Result<Establish, sqlaero_core::session::connect::ConnectError>,
+    init: InitOptions,
+    input: SessionSettings<'_>,
+    diagnostic_name: Option<&str>,
+    unix: bool,
+) -> PyResult<Connection> {
+    let py = module.py();
+    let selected = input.policy;
+    let options = input.decode;
+    let timeout_config = Timeouts {
+        connect: input.timeouts.connect,
+        read: input.timeouts.read,
+        write: input.timeouts.write,
+        operation: input.timeouts.operation,
+    };
+    let max_send = input.limits.max_allowed_packet;
+    let max_receive = input.limits.max_received_packet;
+    let result_limit = input.limits.result_memory_limit;
+    let total_limit = input.limits.total_result_memory_limit;
+    let user_initialization = input.init_sql;
+    let establish = establish.map_err(|e| errors::at(py, errors::establish(py, e), "connect"))?;
+    let mut initialize = Initialize::new(establish, init);
     let ready = loop {
         match py
             .detach(|| initialize.advance())
@@ -2095,9 +2058,9 @@ pub(crate) fn connect(
             sqlaero_core::transport::tls::info::Snapshot::capture(
                 session,
                 selected.resolved_mode(unix),
-                selected.minimum(),
-                selected.maximum(),
-                diagnostic_name.as_deref(),
+                selected.versions().0,
+                selected.versions().1,
+                diagnostic_name,
             )
             .map(Arc::new)
             .map_err(|error| match error {
@@ -2134,7 +2097,7 @@ pub(crate) fn connect(
         transaction_scope: Arc::new(AtomicBool::new(false)),
     };
     if !user_initialization.is_empty()
-        && let Err(primary) = connection.initialize_sql(py, &user_initialization, &mut budget)
+        && let Err(primary) = connection.initialize_sql(py, user_initialization, &mut budget)
     {
         connection.native.retire();
         return Err(errors::at(py, primary, "connect"));
@@ -2145,6 +2108,7 @@ pub(crate) fn connect(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use sqlaero_core::charset;
     use sqlaero_core::{
         protocol::{CapabilityFlags, StatusFlags, auth::AuthPath},
         session::{
@@ -2154,6 +2118,7 @@ pub(crate) mod tests {
         transport::{channel::Channel, socket::Transport},
     };
     use std::net::{TcpListener, TcpStream};
+    use std::time::Duration;
 
     pub(crate) fn connected_pair(py: Python<'_>) -> (Py<Connection>, TcpStream) {
         connected_pair_with_limit(py, 4096)

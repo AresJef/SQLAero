@@ -5,6 +5,7 @@ from ._sqlaero import (
     JSON as JSON,
     json_dumps as json_dumps,
     connect as connect,
+    ConnectOptions as ConnectOptions,
     Connection as Connection,
     Cursor as Cursor,
     DictCursor as DictCursor,

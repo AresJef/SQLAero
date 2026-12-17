@@ -2013,26 +2013,250 @@ class Vector:
         """Return repr(self)."""
         ...
 
-def connect(*, user: str, host: str = '127.0.0.1', port: int = 3306,
-            unix_socket: PathInput | None = None, password: str | None = None,
-            database: str | None = None, charset: str | None = None,
-            collation: str | None = None, ssl: SSL | None = None,
-            compression: str | list[str] | tuple[str, ...] | Compression | None = None,
-            server_public_key: PathInput | bytes | None = None, autocommit: bool = True,
-            sql_mode: str | None = None,
-            init_sql: str | list[str] | tuple[str, ...] | None = None,
-            multi_statements: bool = True, local_infile: bool = False,
-            connect_timeout: int | float | None = 10,
-            read_timeout: int | float | None = None, write_timeout: int | float | None = None,
-            operation_timeout: int | float | None = None, net_read_timeout: int | None = None,
-            net_write_timeout: int | None = None, wait_timeout: int | None = None,
-            innodb_lock_wait_timeout: int | None = None, max_allowed_packet: int | str = '64MB',
-            max_received_packet: int | str = '64MB', result_memory_limit: int | str = '256MB',
-            total_result_memory_limit: int | str = '512MB', decode_json: bool = False,
-            decode_set: bool = False, decode_bit: bool = False, use_decimal: bool = True,
-            use_timedelta: bool = True, decode_text_strict: bool = True,
-            decode_date_strict: bool = True, decode_geometry: bool = False,
-            decode_vector: bool = False) -> Connection:
+@final
+class ConnectOptions:
+    """Immutable connection settings with reusable TLS and pinned key material."""
+    def __init__(self, *,
+        user: str,
+        password: str | None = None,
+        host: str = '127.0.0.1',
+        port: int = 3306,
+        database: str | None = None,
+        unix_socket: PathInput | None = None,
+        ssl: SSL | None = None,
+        server_public_key: PathInput | bytes | None = None,
+        compression: str | list[str] | tuple[str, ...] | Compression | None = None,
+        multi_statements: bool = True,
+        local_infile: bool = False,
+        charset: str | None = None,
+        collation: str | None = None,
+        autocommit: bool = True,
+        sql_mode: str | None = None,
+        init_sql: str | list[str] | tuple[str, ...] | None = None,
+        connect_timeout: int | float | None = 10,
+        read_timeout: int | float | None = None,
+        write_timeout: int | float | None = None,
+        operation_timeout: int | float | None = None,
+        net_read_timeout: int | None = None,
+        net_write_timeout: int | None = None,
+        wait_timeout: int | None = None,
+        innodb_lock_wait_timeout: int | None = None,
+        decode_json: bool = False,
+        decode_geometry: bool = False,
+        decode_vector: bool = False,
+        decode_set: bool = False,
+        decode_bit: bool = False,
+        use_decimal: bool = True,
+        use_timedelta: bool = True,
+        decode_text_strict: bool = True,
+        decode_date_strict: bool = True,
+        max_allowed_packet: int | str = '64MB',
+        max_received_packet: int | str = '64MB',
+        result_memory_limit: int | str = '256MB',
+        total_result_memory_limit: int | str = '512MB',
+    ) -> None:
+        """Validate settings without opening a connection."""
+    @classmethod
+    def from_url(cls, url: str) -> Self:
+        """Parse a mysql:// URL without connecting."""
+    def replace(self, /, *,
+        user: str = ...,
+        password: str | None = ...,
+        host: str = ...,
+        port: int = ...,
+        database: str | None = ...,
+        unix_socket: PathInput | None = ...,
+        ssl: SSL | None = ...,
+        server_public_key: PathInput | bytes | None = ...,
+        compression: str | list[str] | tuple[str, ...] | Compression | None = ...,
+        multi_statements: bool = ...,
+        local_infile: bool = ...,
+        charset: str | None = ...,
+        collation: str | None = ...,
+        autocommit: bool = ...,
+        sql_mode: str | None = ...,
+        init_sql: str | list[str] | tuple[str, ...] | None = ...,
+        connect_timeout: int | float | None = ...,
+        read_timeout: int | float | None = ...,
+        write_timeout: int | float | None = ...,
+        operation_timeout: int | float | None = ...,
+        net_read_timeout: int | None = ...,
+        net_write_timeout: int | None = ...,
+        wait_timeout: int | None = ...,
+        innodb_lock_wait_timeout: int | None = ...,
+        decode_json: bool = ...,
+        decode_geometry: bool = ...,
+        decode_vector: bool = ...,
+        decode_set: bool = ...,
+        decode_bit: bool = ...,
+        use_decimal: bool = ...,
+        use_timedelta: bool = ...,
+        decode_text_strict: bool = ...,
+        decode_date_strict: bool = ...,
+        max_allowed_packet: int | str = ...,
+        max_received_packet: int | str = ...,
+        result_memory_limit: int | str = ...,
+        total_result_memory_limit: int | str = ...,
+    ) -> Self:
+        """Return independent options, retaining omitted fields."""
+    def __replace__(self, /, *,
+        user: str = ...,
+        password: str | None = ...,
+        host: str = ...,
+        port: int = ...,
+        database: str | None = ...,
+        unix_socket: PathInput | None = ...,
+        ssl: SSL | None = ...,
+        server_public_key: PathInput | bytes | None = ...,
+        compression: str | list[str] | tuple[str, ...] | Compression | None = ...,
+        multi_statements: bool = ...,
+        local_infile: bool = ...,
+        charset: str | None = ...,
+        collation: str | None = ...,
+        autocommit: bool = ...,
+        sql_mode: str | None = ...,
+        init_sql: str | list[str] | tuple[str, ...] | None = ...,
+        connect_timeout: int | float | None = ...,
+        read_timeout: int | float | None = ...,
+        write_timeout: int | float | None = ...,
+        operation_timeout: int | float | None = ...,
+        net_read_timeout: int | None = ...,
+        net_write_timeout: int | None = ...,
+        wait_timeout: int | None = ...,
+        innodb_lock_wait_timeout: int | None = ...,
+        decode_json: bool = ...,
+        decode_geometry: bool = ...,
+        decode_vector: bool = ...,
+        decode_set: bool = ...,
+        decode_bit: bool = ...,
+        use_decimal: bool = ...,
+        use_timedelta: bool = ...,
+        decode_text_strict: bool = ...,
+        decode_date_strict: bool = ...,
+        max_allowed_packet: int | str = ...,
+        max_received_packet: int | str = ...,
+        result_memory_limit: int | str = ...,
+        total_result_memory_limit: int | str = ...,
+    ) -> Self:
+        """Return independent options, retaining omitted fields."""
+    @property
+    def user(self) -> str: ...
+    @property
+    def has_password(self) -> bool: ...
+    @property
+    def host(self) -> str | None: ...
+    @property
+    def port(self) -> int | None: ...
+    @property
+    def database(self) -> str | None: ...
+    @property
+    def unix_socket(self) -> str | None: ...
+    @property
+    def ssl(self) -> SSL | None: ...
+    @property
+    def has_server_public_key(self) -> bool: ...
+    @property
+    def compression(self) -> Compression | None: ...
+    @property
+    def multi_statements(self) -> bool: ...
+    @property
+    def local_infile(self) -> bool: ...
+    @property
+    def charset(self) -> str: ...
+    @property
+    def collation(self) -> str: ...
+    @property
+    def autocommit(self) -> bool: ...
+    @property
+    def sql_mode(self) -> str | None: ...
+    @property
+    def init_sql(self) -> tuple[str, ...]: ...
+    @property
+    def connect_timeout(self) -> int | float | None: ...
+    @property
+    def read_timeout(self) -> int | float | None: ...
+    @property
+    def write_timeout(self) -> int | float | None: ...
+    @property
+    def operation_timeout(self) -> int | float | None: ...
+    @property
+    def net_read_timeout(self) -> int | None: ...
+    @property
+    def net_write_timeout(self) -> int | None: ...
+    @property
+    def wait_timeout(self) -> int | None: ...
+    @property
+    def innodb_lock_wait_timeout(self) -> int | None: ...
+    @property
+    def decode_json(self) -> bool: ...
+    @property
+    def decode_geometry(self) -> bool: ...
+    @property
+    def decode_vector(self) -> bool: ...
+    @property
+    def decode_set(self) -> bool: ...
+    @property
+    def decode_bit(self) -> bool: ...
+    @property
+    def use_decimal(self) -> bool: ...
+    @property
+    def use_timedelta(self) -> bool: ...
+    @property
+    def decode_text_strict(self) -> bool: ...
+    @property
+    def decode_date_strict(self) -> bool: ...
+    @property
+    def max_allowed_packet(self) -> int: ...
+    @property
+    def max_received_packet(self) -> int: ...
+    @property
+    def result_memory_limit(self) -> int: ...
+    @property
+    def total_result_memory_limit(self) -> int: ...
+
+@overload
+def connect(options: ConnectOptions, /) -> Connection:
+    """Open a connection using only the supplied immutable options."""
+@overload
+def connect(*,
+    user: str,
+    password: str | None = None,
+    host: str = '127.0.0.1',
+    port: int = 3306,
+    database: str | None = None,
+    unix_socket: PathInput | None = None,
+    ssl: SSL | None = None,
+    server_public_key: PathInput | bytes | None = None,
+    compression: str | list[str] | tuple[str, ...] | Compression | None = None,
+    multi_statements: bool = True,
+    local_infile: bool = False,
+    charset: str | None = None,
+    collation: str | None = None,
+    autocommit: bool = True,
+    sql_mode: str | None = None,
+    init_sql: str | list[str] | tuple[str, ...] | None = None,
+    connect_timeout: int | float | None = 10,
+    read_timeout: int | float | None = None,
+    write_timeout: int | float | None = None,
+    operation_timeout: int | float | None = None,
+    net_read_timeout: int | None = None,
+    net_write_timeout: int | None = None,
+    wait_timeout: int | None = None,
+    innodb_lock_wait_timeout: int | None = None,
+    decode_json: bool = False,
+    decode_geometry: bool = False,
+    decode_vector: bool = False,
+    decode_set: bool = False,
+    decode_bit: bool = False,
+    use_decimal: bool = True,
+    use_timedelta: bool = True,
+    decode_text_strict: bool = True,
+    decode_date_strict: bool = True,
+    max_allowed_packet: int | str = '64MB',
+    max_received_packet: int | str = '64MB',
+    result_memory_limit: int | str = '256MB',
+    total_result_memory_limit: int | str = '512MB',
+) -> Connection:
     """Create and fully initialize a native sync MySQL connection.
 
     decode_geometry and decode_vector default to False and require exact bools.

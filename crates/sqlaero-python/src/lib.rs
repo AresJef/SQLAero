@@ -9,6 +9,7 @@ mod call;
 mod call_output;
 mod compression;
 mod config;
+mod connect_options;
 mod connection;
 mod control;
 mod cursor;
@@ -158,6 +159,7 @@ fn _sqlaero(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<metadata::Columns>()?;
     module.add_class::<metadata::ColumnInfo>()?;
     module.add_class::<config::Ssl>()?;
+    module.add_class::<connect_options::ConnectOptions>()?;
     module.add_class::<compression::Compression>()?;
     module.add_function(wrap_pyfunction!(compression::_parse_compression, module)?)?;
     module.add_class::<tls_info::TlsInfo>()?;

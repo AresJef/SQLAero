@@ -4,13 +4,13 @@ use crate::py_util::{self, SignedInteger};
 use pyo3::exceptions::{PyTypeError, PyUnicodeEncodeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyFloat, PyInt, PyString};
-use rustls::sign::CertifiedKey;
+
 use rustls_pki_types::ServerName;
 use sqlaero_core::{
     config::size,
     transport::{
         deadline::{IoBudget, TimeoutKind},
-        tls::{self, Mode, Version, materials::PreparedCaRoots},
+        tls::{self, Mode, TlsEndpointError, TlsPolicy, Version},
     },
 };
 use std::{
@@ -353,18 +353,20 @@ fn provided(value: Option<&Bound<'_, PyAny>>) -> bool {
 
 /// Protect secret text only where Unicode errors come from native extraction.
 pub(crate) fn secret_utf8<T>(py: Python<'_>, name: &str, result: PyResult<T>) -> PyResult<T> {
-    result.map_err(|error| {
-        if error.is_instance_of::<PyUnicodeEncodeError>(py) {
-            // UnicodeEncodeError owns the original string. Do not retain it as
-            // a cause: even its repr/args would expose the secret input.
-            crate::errors::builtin_format::<PyValueError>(
-                py,
-                format_args!("{name} must contain valid UTF-8 text"),
-            )
-        } else {
-            error
-        }
-    })
+    result.map_err(|error| secret_encoding_error(py, name, error))
+}
+
+pub(crate) fn secret_encoding_error(py: Python<'_>, name: &str, error: PyErr) -> PyErr {
+    if error.is_instance_of::<PyUnicodeEncodeError>(py) {
+        // UnicodeEncodeError owns the original string. Do not retain it as
+        // a cause: even its repr/args would expose the secret input.
+        crate::errors::builtin_format::<PyValueError>(
+            py,
+            format_args!("{name} must contain valid UTF-8 text"),
+        )
+    } else {
+        error
+    }
 }
 
 fn pem_data(value: Option<&Bound<'_, PyAny>>, name: &str) -> PyResult<Option<Zeroizing<Vec<u8>>>> {
@@ -402,7 +404,7 @@ fn tls_material_error(py: Python<'_>, name: &str, error: tls::MaterialError) -> 
         error => crate::errors::builtin_format::<PyValueError>(py, format_args!("{name}: {error}")),
     }
 }
-fn tls_config_error(py: Python<'_>, error: tls::ConfigError) -> PyErr {
+pub(crate) fn tls_config_error(py: Python<'_>, error: tls::ConfigError) -> PyErr {
     match error {
         tls::ConfigError::Allocation(_) => crate::errors::memory_error(py),
         error => crate::errors::builtin_format::<PyValueError>(py, format_args!("{error}")),
@@ -490,65 +492,34 @@ fn material_bytes(
 /// once at construction, and native contexts are shared across connections.
 #[pyclass(frozen, name = "SSL", module = "sqlaero")]
 pub(crate) struct Ssl {
-    mode: Option<Mode>,
-    minimum: Version,
-    maximum: Option<Version>,
-    ca_mode: tls::CaMode,
+    pub(crate) policy: Arc<TlsPolicy>,
     minimum_value: OnceLock<Py<PyString>>,
     maximum_value: OnceLock<Py<PyString>>,
-    roots: Option<PreparedCaRoots>,
-    identity: Option<Arc<CertifiedKey>>,
-    server_name: Option<ServerName<'static>>,
-    tcp: OnceLock<Option<Arc<rustls::ClientConfig>>>,
-    unix: OnceLock<Option<Arc<rustls::ClientConfig>>>,
 }
+
+pub(crate) fn endpoint_error(py: Python<'_>, error: TlsEndpointError) -> PyErr {
+    match error {
+        TlsEndpointError::Config(error) => tls_config_error(py, error),
+        TlsEndpointError::Allocation(_) => crate::errors::memory_error(py),
+        TlsEndpointError::Invalid(message) => {
+            crate::errors::builtin_message::<PyValueError>(py, message)
+        }
+    }
+}
+
 impl Ssl {
-    pub(crate) fn resolved_mode(&self, unix: bool) -> Mode {
-        self.mode.unwrap_or(if unix {
-            Mode::Disabled
-        } else {
-            Mode::VerifyIdentity
-        })
+    pub(crate) fn from_policy(policy: Arc<TlsPolicy>) -> Self {
+        Self {
+            policy,
+            minimum_value: OnceLock::new(),
+            maximum_value: OnceLock::new(),
+        }
     }
-    pub(crate) fn minimum(&self) -> Version {
-        self.minimum
-    }
-    pub(crate) fn maximum(&self) -> Option<Version> {
-        self.maximum
-    }
-    pub(crate) fn has_explicit_server_name(&self) -> bool {
-        self.server_name.is_some()
-    }
-
-    fn native_config(
-        &self,
-        py: Python<'_>,
-        mode: Mode,
-        unix: bool,
-    ) -> PyResult<Option<Arc<rustls::ClientConfig>>> {
-        let roots = self.roots.clone();
-        let minimum = self.minimum;
-        let maximum = self.maximum;
-        let ca_mode = self.ca_mode;
-        let identity = self.identity.clone();
-        let unnamed_unix = unix && self.server_name.is_none();
-        py.detach(|| {
-            let mut config = tls::client_config_with_prepared_roots(
-                mode, minimum, maximum, ca_mode, roots, identity,
-            )?;
-            if unnamed_unix && let Some(config) = config.as_mut() {
-                Arc::make_mut(config).enable_sni = false;
-            }
-            Ok(config)
-        })
-        .map_err(|error| tls_config_error(py, error))
-    }
-
     fn version_value<'py>(&self, py: Python<'py>, maximum: bool) -> PyResult<Bound<'py, PyAny>> {
         let (version, cache) = if maximum {
-            (self.maximum, &self.maximum_value)
+            (self.policy.versions().1, &self.maximum_value)
         } else {
-            (Some(self.minimum), &self.minimum_value)
+            (Some(self.policy.versions().0), &self.minimum_value)
         };
         let Some(version) = version else {
             return Ok(py.None().into_bound(py));
@@ -557,69 +528,6 @@ impl Ssl {
             PyString::from_bytes(py, version.as_str().as_bytes()).map(Bound::unbind)
         })?;
         Ok(value.clone_ref(py).into_bound(py).into_any())
-    }
-    pub(crate) fn prepare(
-        &self,
-        py: Python<'_>,
-        unix: bool,
-        host: &str,
-    ) -> PyResult<Option<sqlaero_core::session::connect::ConnectTls>> {
-        let mode = self.resolved_mode(unix);
-        if mode == Mode::Disabled && self.server_name.is_some() {
-            return Err(crate::errors::builtin_message::<PyValueError>(
-                py,
-                "SSL server_name conflicts with DISABLED transport",
-            ));
-        }
-        if unix && mode == Mode::VerifyIdentity && self.server_name.is_none() {
-            return Err(crate::errors::builtin_message::<PyValueError>(
-                py,
-                "Unix VERIFY_IDENTITY requires an explicit SSL server_name",
-            ));
-        }
-        let cached = if unix { &self.unix } else { &self.tcp };
-        let config = py_util::once_try_init(cached, || self.native_config(py, mode, unix))?.clone();
-        let Some(config) = config else {
-            return Ok(None);
-        };
-        let name = match &self.server_name {
-            Some(name) => name.clone(),
-            None if unix => ServerName::try_from("sqlaero.invalid")
-                .map_err(|_| {
-                    crate::errors::builtin_message::<PyValueError>(
-                        py,
-                        "invalid internal Unix TLS identity",
-                    )
-                })?
-                .to_owned(),
-            None => ServerName::try_from(py_util::copy_str(py, host)?).map_err(|_| {
-                crate::errors::builtin_message::<PyValueError>(
-                    py,
-                    "host is not a valid TLS DNS/IP identity; use SSL.server_name when appropriate",
-                )
-            })?,
-        };
-        Ok(Some(sqlaero_core::session::connect::ConnectTls {
-            minimum: self.minimum,
-            maximum: self.maximum,
-            config,
-            name,
-        }))
-    }
-    pub(crate) fn default_config() -> Self {
-        Self {
-            mode: None,
-            minimum: Version::Tls12,
-            maximum: None,
-            ca_mode: tls::CaMode::Replace,
-            minimum_value: OnceLock::new(),
-            maximum_value: OnceLock::new(),
-            roots: None,
-            identity: None,
-            server_name: None,
-            tcp: OnceLock::new(),
-            unix: OnceLock::new(),
-        }
     }
 }
 #[pymethods]
@@ -817,33 +725,13 @@ impl Ssl {
         };
         let name = optional_text(server_name, "server_name", false)?.map(|name| ServerName::try_from(name)
             .map_err(|_| crate::errors::builtin_message::<PyValueError>(py, "server_name must be a valid DNS name or IP without URL, port, path or wildcard"))).transpose()?;
-        let value = Self {
-            mode,
-            minimum,
-            maximum,
-            ca_mode,
-            minimum_value: OnceLock::new(),
-            maximum_value: OnceLock::new(),
-            roots,
-            identity,
-            server_name: name,
-            tcp: OnceLock::new(),
-            unix: OnceLock::new(),
-        };
-        if let Some(mode) = mode {
-            if mode == Mode::Disabled && value.server_name.is_some() {
-                return Err(crate::errors::builtin_message::<PyValueError>(
-                    py,
-                    "SSL server_name conflicts with DISABLED transport",
-                ));
-            }
-            let config =
-                py_util::once_try_init(&value.tcp, || value.native_config(py, mode, false))?;
-            if value.server_name.is_some() || config.is_none() {
-                py_util::once_try_init(&value.unix, || Ok(config.clone()))?;
-            }
+        let policy = TlsPolicy::new(mode, minimum, maximum, ca_mode, roots, identity, name)
+            .map_err(|e| tls_config_error(py, e))?;
+        if mode.is_some() {
+            py.detach(|| policy.prebuild())
+                .map_err(|e| tls_config_error(py, e))?;
         }
-        Ok(value)
+        Ok(Self::from_policy(Arc::new(policy)))
     }
     /// The normalized configured minimum TLS version; limits apply only with TLS.
     #[getter]
@@ -856,7 +744,7 @@ impl Ssl {
         self.version_value(py, true)
     }
     fn __repr__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyString>> {
-        let text: &[u8] = match self.mode {
+        let text: &[u8] = match self.policy.mode() {
             None => b"SSL(mode=AUTO)",
             Some(Mode::Disabled) => b"SSL(mode=DISABLED)",
             Some(Mode::Required) => b"SSL(mode=REQUIRED)",
@@ -938,10 +826,18 @@ mod tests {
             "../../sqlaero-core/tests/fixtures/tls-diagnostics/anchors.pem"
         ))
         .unwrap();
-        let ssl = Ssl {
-            roots: Some(tls::materials::prepare_roots(roots).unwrap()),
-            ..Ssl::default_config()
-        };
+        let ssl = Ssl::from_policy(Arc::new(
+            TlsPolicy::new(
+                None,
+                Version::Tls12,
+                None,
+                tls::CaMode::Replace,
+                Some(tls::materials::prepare_roots(roots).unwrap()),
+                None,
+                None,
+            )
+            .unwrap(),
+        ));
         let start = Barrier::new(8);
         thread::scope(|scope| {
             let workers: Vec<_> = (0..8)
@@ -952,20 +848,28 @@ mod tests {
                         let host = format!("host{index}.example.invalid");
                         start.wait();
                         Python::attach(|py| {
-                            let prepared = ssl.prepare(py, false, &host).unwrap().unwrap();
-                            assert_eq!(prepared.name, ServerName::try_from(host).unwrap());
-                            prepared.config
+                            let endpoint = sqlaero_core::session::connect::Endpoint::Tcp {
+                                host: host.clone(),
+                                port: 3306,
+                            };
+                            let target = ssl.policy.validate_endpoint(&endpoint).unwrap().unwrap();
+                            assert_eq!(target.name, ServerName::try_from(host).unwrap());
+                            py.detach(|| ssl.policy.resolve_client_config(false))
+                                .unwrap()
+                                .unwrap()
                         })
                     })
                 })
                 .collect();
+            // Core's concurrent_cold_build_is_unique also counts unpublished builds.
+            let mut published = Vec::new();
             for worker in workers {
                 let config = worker.join().unwrap();
-                assert!(Arc::ptr_eq(
-                    &config,
-                    ssl.tcp.get().unwrap().as_ref().unwrap(),
-                ));
+                if !published.iter().any(|seen| Arc::ptr_eq(seen, &config)) {
+                    published.push(config);
+                }
             }
+            assert_eq!(published.len(), 1);
         });
     }
 }

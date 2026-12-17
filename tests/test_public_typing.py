@@ -50,10 +50,17 @@ def test_public_stub_modules_export_the_same_native_identities() -> None:
 
 def test_connect_stub_matches_native_signature() -> None:
     stub = Path(sqlaero.__file__).with_name("_sqlaero.pyi")
-    (function,) = [
+    positional, function = [
         node for node in ast.parse(stub.read_text(encoding="utf-8")).body
         if isinstance(node, ast.FunctionDef) and node.name == "connect"
     ]
+    for overload in (positional, function):
+        assert [ast.unparse(item) for item in overload.decorator_list] == ["overload"]
+        assert overload.returns and ast.unparse(overload.returns) == "Connection"
+    first = positional.args
+    assert not (first.args or first.kwonlyargs or first.vararg or first.kwarg or first.defaults)
+    (option,) = first.posonlyargs
+    assert option.arg == "options" and option.annotation and ast.unparse(option.annotation) == "ConnectOptions"
     args = function.args
     assert not (args.posonlyargs or args.args or args.vararg or args.kwarg)
     parameters = [
@@ -63,6 +70,9 @@ def test_connect_stub_matches_native_signature() -> None:
     ]
     # Signature equality alone disregards the order of keyword-only parameters.
     runtime = list(inspect.signature(sqlaero.connect).parameters.values())
+    assert parameters[0] == inspect.Parameter("user", inspect.Parameter.KEYWORD_ONLY)
+    parameters[0] = parameters[0].replace(default=...)
+    parameters.insert(0, inspect.Parameter("options", inspect.Parameter.POSITIONAL_ONLY, default=...))
     assert parameters == runtime
     assert [type(p.default) for p in parameters] == [type(p.default) for p in runtime]
 

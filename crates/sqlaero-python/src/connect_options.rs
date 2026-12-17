@@ -1,0 +1,905 @@
+//! Strict keyword parsing and immutable, reusable connection settings.
+#![deny(unsafe_code)]
+
+use crate::{
+    compression::{self, Compression},
+    config::{self, Ssl},
+    connection::{parse_server_timeout, server_timeout_magnitude},
+    control, errors, py_util,
+    target::mysql::command,
+};
+use pyo3::{
+    exceptions::{PyTypeError, PyValueError},
+    prelude::*,
+    types::{PyDict, PyInt, PyString, PyTuple, PyType},
+};
+use sqlaero_core::{
+    charset,
+    config::{
+        connect::{
+            ClientTimeouts, ConnectConfig, ConnectInputs, PacketAndMemoryLimits, validate_host,
+        },
+        url::{UrlError, UrlParser},
+    },
+    protocol::framing::MAX_MESSAGE_PAYLOAD,
+    result::decode::Options,
+    session::{
+        connect::{ConnectError, Endpoint, PublicKeySource, prepare_server_key},
+        initialize::{self, ServerTimeout, SettingsError, TimeoutView},
+    },
+    transport::{
+        deadline::{IoBudget, TimeoutKind},
+        tls::TlsPolicy,
+    },
+};
+use std::{
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
+};
+use zeroize::Zeroizing;
+
+macro_rules! define_raw_connect_args {
+    ($($name:ident),+ $(,)?) => {
+        #[cfg(test)]
+        const CANONICAL_PARAM_NAMES: [&str; 37] = [$(stringify!($name)),+];
+
+        #[derive(Default)]
+        pub(crate) struct RawConnectArgs<'py> {
+            $($name: Option<Bound<'py, PyAny>>,)+
+        }
+
+        impl<'py> RawConnectArgs<'py> {
+            pub(crate) fn from_kwargs(
+                py: Python<'py>,
+                kwargs: Option<&Bound<'py, PyDict>>,
+                caller: &str,
+            ) -> PyResult<Self> {
+                let mut args = Self::default();
+                if let Some(kwargs) = kwargs {
+                    for key in kwargs.as_any().try_iter()? {
+                        let key = key?;
+                        let name = key.cast::<PyString>()?.to_str().map_err(|error| {
+                            if error.is_instance_of::<pyo3::exceptions::PyUnicodeEncodeError>(py) {
+                                errors::builtin_message::<PyTypeError>(py, "invalid keyword name")
+                            } else {
+                                error
+                            }
+                        })?;
+                        let slot = match name {
+                            $(stringify!($name) => &mut args.$name,)+
+                            _ => return Err(errors::builtin_format::<PyTypeError>(
+                                py, format_args!("{caller}() got an unexpected keyword argument '{name}'"),
+                            )),
+                        };
+                        *slot = Some(kwargs.as_any().get_item(&key)?);
+                    }
+                }
+                Ok(args)
+            }
+        }
+    }
+}
+define_raw_connect_args!(
+    user,
+    password,
+    host,
+    port,
+    database,
+    unix_socket,
+    ssl,
+    server_public_key,
+    compression,
+    multi_statements,
+    local_infile,
+    charset,
+    collation,
+    autocommit,
+    sql_mode,
+    init_sql,
+    connect_timeout,
+    read_timeout,
+    write_timeout,
+    operation_timeout,
+    net_read_timeout,
+    net_write_timeout,
+    wait_timeout,
+    innodb_lock_wait_timeout,
+    decode_json,
+    decode_geometry,
+    decode_vector,
+    decode_set,
+    decode_bit,
+    use_decimal,
+    use_timedelta,
+    decode_text_strict,
+    decode_date_strict,
+    max_allowed_packet,
+    max_received_packet,
+    result_memory_limit,
+    total_result_memory_limit
+);
+
+pub(crate) enum ParseMode<'a> {
+    Options(Option<&'a ConnectOptions>),
+    DirectConnect(Instant),
+}
+
+pub(crate) struct Parsed {
+    pub(crate) inputs: ConnectInputs,
+    pub(crate) budget: IoBudget,
+    pub(crate) direct_tls: Option<sqlaero_core::session::connect::ConnectTls>,
+    pub(crate) diagnostic_name: Option<String>,
+    pub(crate) raw_key: Option<PublicKeySource>,
+    ssl: Option<Py<Ssl>>,
+    compression: Option<Py<Compression>>,
+}
+
+fn check_platform(_py: Python<'_>, _endpoint: &Endpoint) -> PyResult<()> {
+    #[cfg(windows)]
+    if matches!(_endpoint, Endpoint::Unix(_)) {
+        return Err(errors::client(
+            _py,
+            sqlaero_core::error::ClientErrorCode::UnsupportedCapability,
+            "Unix sockets are unsupported on Windows",
+        ));
+    }
+    Ok(())
+}
+
+fn key_error(py: Python<'_>, error: ConnectError) -> PyErr {
+    match error {
+        ConnectError::PublicKeyFile { path, source } => {
+            if source.kind() == std::io::ErrorKind::OutOfMemory {
+                return errors::memory_error(py);
+            }
+            let primary = errors::io_error(py, &source);
+            errors::note_format(py, &primary, format_args!("server_public_key: {path:?}"));
+            primary
+        }
+        _ => errors::builtin_message::<PyValueError>(
+            py,
+            "server_public_key must contain a valid RSA SPKI public key",
+        ),
+    }
+}
+
+pub(crate) fn copy_timeout(
+    py: Python<'_>,
+    value: Option<&ServerTimeout>,
+) -> PyResult<Option<ServerTimeout>> {
+    value
+        .map(ServerTimeout::try_clone)
+        .transpose()
+        .map_err(|e| errors::wire(py, e))
+}
+
+impl RawConnectArgs<'_> {
+    fn endpoint(&self, py: Python<'_>, old: Option<&Endpoint>) -> PyResult<Endpoint> {
+        let (host, port) = match old {
+            Some(Endpoint::Tcp { host, port }) => (host.as_str(), *port),
+            Some(endpoint @ Endpoint::Unix(_))
+                if self.unix_socket.is_none() && self.host.is_none() && self.port.is_none() =>
+            {
+                return endpoint.try_clone().map_err(|_| errors::memory_error(py));
+            }
+            _ => ("127.0.0.1", 3306),
+        };
+        let host = self.host.as_ref().map_or_else(
+            || py_util::copy_str(py, host),
+            |v| config::text(v, "host", false),
+        )?;
+        validate_host(&host)
+            .map_err(|e| errors::builtin_format::<PyValueError>(py, format_args!("{e}")))?;
+        let port = self.port.as_ref().map_or(Ok(port), |v| {
+            config::bounded_positive(v, "port", || {
+                errors::builtin_message::<PyValueError>(py, "port must be an integer in 1..=65535")
+            })
+        })?;
+        match config::optional_path(self.unix_socket.as_ref(), "unix_socket")? {
+            Some(_) if self.host.is_some() || self.port.is_some() => {
+                Err(errors::builtin_message::<PyValueError>(
+                    py,
+                    "unix_socket conflicts with explicitly provided host or port; omit both TCP fields",
+                ))
+            }
+            Some(path) => Ok(Endpoint::Unix(path)),
+            None => Ok(Endpoint::Tcp { host, port }),
+        }
+    }
+
+    fn encoding(&self, py: Python<'_>, old: Option<&ConnectInputs>) -> PyResult<charset::Resolved> {
+        if self.charset.is_none()
+            && self.collation.is_none()
+            && let Some(old) = old
+        {
+            return Ok(old.encoding);
+        }
+        let charset = config::optional_text(self.charset.as_ref(), "charset", false)?;
+        let collation = config::optional_text(self.collation.as_ref(), "collation", false)?;
+        let name = if self.charset.is_none() && collation.is_none() {
+            old.map(|v| v.encoding.charset.name)
+        } else {
+            charset.as_deref()
+        };
+        charset::resolve(name, collation.as_deref())
+            .map_err(|e| errors::builtin_format::<PyValueError>(py, format_args!("{e}")))
+    }
+
+    pub(crate) fn parse(&self, py: Python<'_>, mode: ParseMode<'_>) -> PyResult<Parsed> {
+        let (base, started) = match mode {
+            ParseMode::Options(base) => (base, None),
+            ParseMode::DirectConnect(start) => (None, Some(start)),
+        };
+        let old = base.map(ConnectOptions::inputs);
+        if self.user.is_none() && old.is_none() {
+            return Err(errors::builtin_message::<PyTypeError>(
+                py,
+                "missing required keyword-only argument: 'user'",
+            ));
+        }
+        let timeout = |value: Option<&Bound<'_, PyAny>>, name, default| match value {
+            Some(v) => config::timeout(Some(v), name),
+            None => Ok(default),
+        };
+        let timeouts = ClientTimeouts {
+            connect: timeout(
+                self.connect_timeout.as_ref(),
+                "connect_timeout",
+                old.map_or(Some(Duration::from_secs(10)), |v| v.timeouts.connect),
+            )?,
+            read: timeout(
+                self.read_timeout.as_ref(),
+                "read_timeout",
+                old.and_then(|v| v.timeouts.read),
+            )?,
+            write: timeout(
+                self.write_timeout.as_ref(),
+                "write_timeout",
+                old.and_then(|v| v.timeouts.write),
+            )?,
+            operation: timeout(
+                self.operation_timeout.as_ref(),
+                "operation_timeout",
+                old.and_then(|v| v.timeouts.operation),
+            )?,
+        };
+        let budget = match started {
+            Some(start) => IoBudget::starting_at(
+                start,
+                TimeoutKind::Connect,
+                timeouts.connect,
+                timeouts.read,
+                timeouts.write,
+            ),
+            None => IoBudget::new(TimeoutKind::Connect, None, None, None),
+        };
+        let stage = |e| {
+            if started.is_some() {
+                errors::at(py, e, "connect")
+            } else {
+                e
+            }
+        };
+        let init_sql = match (self.init_sql.as_ref(), old) {
+            (None, Some(old)) => old.init_sql.clone(),
+            (value, _) => Arc::new(command::init_sql(value, &budget).map_err(stage)?),
+        };
+        let (compression, cache) = match (self.compression.as_ref(), base) {
+            (None, Some(base)) => (
+                base.inputs().compression,
+                base.compression_cache.get().map(|v| v.clone_ref(py)),
+            ),
+            (value, _) => compression::parse_optional(value, Some(&budget))
+                .map_err(stage)?
+                .map_or((None, None), |(v, c)| (Some(v), c)),
+        };
+        let user = match self.user.as_ref() {
+            Some(value) => config::text(value, "user", false)?,
+            None => py_util::copy_str(
+                py,
+                &old.ok_or_else(|| errors::internal_state(py, "missing options base"))?
+                    .user,
+            )?,
+        };
+        let endpoint = self.endpoint(py, old.map(|v| &v.endpoint))?;
+        if started.is_none() {
+            check_platform(py, &endpoint)?;
+        }
+        let password = match self.password.as_ref() {
+            None => old.and_then(|v| v.password.clone()),
+            Some(v) => config::secret_utf8(
+                py,
+                "password",
+                config::optional_text(Some(v), "password", false),
+            )?
+            .map(|s| Arc::new(Zeroizing::new(s.into_bytes()))),
+        };
+        let optional =
+            |value: Option<&Bound<'_, PyAny>>, name, empty, previous: Option<&str>| match value {
+                None => previous.map(|s| py_util::copy_str(py, s)).transpose(),
+                Some(v) => config::optional_text(Some(v), name, empty),
+            };
+        let database = optional(
+            self.database.as_ref(),
+            "database",
+            false,
+            old.and_then(|v| v.database.as_deref()),
+        )?;
+        let encoding = self.encoding(py, old)?;
+        let sql_mode = optional(
+            self.sql_mode.as_ref(),
+            "sql_mode",
+            true,
+            old.and_then(|v| v.sql_mode.as_deref()),
+        )?;
+        let boolean = |value: Option<&Bound<'_, PyAny>>, name, default| {
+            value.map_or(Ok(default), |v| config::boolean(v, name))
+        };
+        let autocommit = boolean(
+            self.autocommit.as_ref(),
+            "autocommit",
+            old.is_none_or(|v| v.autocommit),
+        )?;
+        let size = |value: Option<&Bound<'_, PyAny>>, name, default, max| {
+            value.map_or(Ok(default), |v| config::bytes_limit(v, name, max))
+        };
+        let limits = PacketAndMemoryLimits {
+            max_allowed_packet: size(
+                self.max_allowed_packet.as_ref(),
+                "max_allowed_packet",
+                old.map_or(64 * 1024 * 1024, |v| v.limits.max_allowed_packet),
+                MAX_MESSAGE_PAYLOAD,
+            )?,
+            max_received_packet: size(
+                self.max_received_packet.as_ref(),
+                "max_received_packet",
+                old.map_or(64 * 1024 * 1024, |v| v.limits.max_received_packet),
+                MAX_MESSAGE_PAYLOAD,
+            )?,
+            result_memory_limit: size(
+                self.result_memory_limit.as_ref(),
+                "result_memory_limit",
+                old.map_or(256 * 1024 * 1024, |v| v.limits.result_memory_limit),
+                isize::MAX as usize,
+            )?,
+            total_result_memory_limit: size(
+                self.total_result_memory_limit.as_ref(),
+                "total_result_memory_limit",
+                old.map_or(512 * 1024 * 1024, |v| v.limits.total_result_memory_limit),
+                isize::MAX as usize,
+            )?,
+        };
+        let mut raw_key = config::public_key(self.server_public_key.as_ref())?;
+        let server_public_key = if self.server_public_key.is_none() {
+            old.and_then(|v| v.server_public_key.clone())
+        } else if started.is_none() {
+            raw_key
+                .take()
+                .map(|source| {
+                    py.detach(|| prepare_server_key(source))
+                        .map_err(|e| key_error(py, e))
+                })
+                .transpose()?
+        } else {
+            None
+        };
+        let server_timeout = |value: Option<&Bound<'_, PyAny>>, name, index: usize| {
+            let Some(value) = value else {
+                return copy_timeout(py, old.and_then(|v| v.server_timeouts[index].as_ref()));
+            };
+            if value.is_none() {
+                return Ok(None);
+            }
+            let (number, _, ()) =
+                parse_server_timeout(value, name, || Ok((limits.max_allowed_packet, ())))?;
+            server_timeout_magnitude(py, number).map(Some)
+        };
+        let server_timeouts = [
+            server_timeout(self.net_read_timeout.as_ref(), "net_read_timeout", 0)?,
+            server_timeout(self.net_write_timeout.as_ref(), "net_write_timeout", 1)?,
+            server_timeout(self.wait_timeout.as_ref(), "wait_timeout", 2)?,
+            server_timeout(
+                self.innodb_lock_wait_timeout.as_ref(),
+                "innodb_lock_wait_timeout",
+                3,
+            )?,
+        ];
+        if started.is_none() {
+            initialize::check_settings_limit(
+                encoding,
+                autocommit,
+                sql_mode.as_deref(),
+                &server_timeouts,
+                limits.max_allowed_packet,
+                || control::check(py, &budget),
+            )
+            .map_err(|e| match e {
+                SettingsError::Wire(e) => errors::wire(py, e),
+                SettingsError::Interrupted(e) => e,
+            })?;
+        }
+        let defaults = old.map(|v| v.decode).unwrap_or_default();
+        let decode = Options {
+            decode_geometry: boolean(
+                self.decode_geometry.as_ref(),
+                "decode_geometry",
+                defaults.decode_geometry,
+            )?,
+            decode_vector: boolean(
+                self.decode_vector.as_ref(),
+                "decode_vector",
+                defaults.decode_vector,
+            )?,
+            decode_json: boolean(
+                self.decode_json.as_ref(),
+                "decode_json",
+                defaults.decode_json,
+            )?,
+            decode_set: boolean(self.decode_set.as_ref(), "decode_set", defaults.decode_set)?,
+            decode_bit: boolean(self.decode_bit.as_ref(), "decode_bit", defaults.decode_bit)?,
+            use_decimal: boolean(
+                self.use_decimal.as_ref(),
+                "use_decimal",
+                defaults.use_decimal,
+            )?,
+            use_timedelta: boolean(
+                self.use_timedelta.as_ref(),
+                "use_timedelta",
+                defaults.use_timedelta,
+            )?,
+            decode_text_strict: boolean(
+                self.decode_text_strict.as_ref(),
+                "decode_text_strict",
+                defaults.decode_text_strict,
+            )?,
+            decode_date_strict: boolean(
+                self.decode_date_strict.as_ref(),
+                "decode_date_strict",
+                defaults.decode_date_strict,
+            )?,
+        };
+        let ssl = match self.ssl.as_ref() {
+            None => base.and_then(|v| v.ssl.as_ref().map(|s| s.clone_ref(py))),
+            Some(v) if v.is_none() => None,
+            Some(v) => Some(v.extract::<Py<Ssl>>()?),
+        };
+        let tls_policy = match (self.ssl.as_ref(), old) {
+            (None, Some(v)) => v.tls_policy.clone(),
+            _ => ssl.as_ref().map_or_else(
+                || Arc::new(TlsPolicy::default_auto()),
+                |s| s.get().policy.clone(),
+            ),
+        };
+        // Direct calls historically load trust before DNS identity validation,
+        // and check their deadline before either capability flag.
+        let mut direct_tls = None;
+        let mut diagnostic_name = None;
+        if started.is_some() {
+            let unix = matches!(endpoint, Endpoint::Unix(_));
+            let client = py
+                .detach(|| tls_policy.resolve_client_config(unix))
+                .map_err(|e| config::tls_config_error(py, e))?;
+            let target = tls_policy
+                .validate_endpoint(&endpoint)
+                .map_err(|e| config::endpoint_error(py, e))?;
+            if let Some(target) = target {
+                diagnostic_name = target.diagnostic_name;
+                let (minimum, maximum) = tls_policy.versions();
+                direct_tls = Some(sqlaero_core::session::connect::ConnectTls {
+                    minimum,
+                    maximum,
+                    name: target.name,
+                    config: client
+                        .ok_or_else(|| errors::internal_state(py, "missing TLS configuration"))?,
+                });
+            }
+            control::check(py, &budget).map_err(stage)?;
+        }
+        let multi_statements = boolean(
+            self.multi_statements.as_ref(),
+            "multi_statements",
+            old.is_none_or(|v| v.multi_statements),
+        )?;
+        let local_infile = boolean(
+            self.local_infile.as_ref(),
+            "local_infile",
+            old.is_some_and(|v| v.local_infile),
+        )?;
+        Ok(Parsed {
+            direct_tls,
+            diagnostic_name,
+            inputs: ConnectInputs {
+                user,
+                password,
+                endpoint,
+                database,
+                tls_policy,
+                server_public_key,
+                compression,
+                multi_statements,
+                local_infile,
+                encoding,
+                autocommit,
+                sql_mode,
+                init_sql,
+                timeouts,
+                server_timeouts,
+                decode,
+                limits,
+            },
+            budget,
+            raw_key,
+            ssl,
+            compression: cache,
+        })
+    }
+}
+
+/// Immutable connection settings. Only explicit key material is prepared here.
+/// Connecting starts a new timeout budget and never mutates these settings.
+#[pyclass(frozen, module = "sqlaero")]
+pub(crate) struct ConnectOptions {
+    pub(crate) config: Arc<ConnectConfig>,
+    ssl: Option<Py<Ssl>>,
+    compression_cache: OnceLock<Py<Compression>>,
+    init_sql_cache: OnceLock<Py<PyTuple>>,
+    repr_cache: OnceLock<Py<PyString>>,
+}
+impl ConnectOptions {
+    fn inputs(&self) -> &ConnectInputs {
+        self.config.inputs()
+    }
+    fn wrap(
+        config: Arc<ConnectConfig>,
+        ssl: Option<Py<Ssl>>,
+        compression: Option<Py<Compression>>,
+    ) -> Self {
+        Self {
+            config,
+            ssl,
+            compression_cache: compression.map(OnceLock::from).unwrap_or_default(),
+            init_sql_cache: OnceLock::new(),
+            repr_cache: OnceLock::new(),
+        }
+    }
+    fn build<'py>(
+        py: Python<'py>,
+        kwargs: Option<&Bound<'py, PyDict>>,
+        base: Option<&Self>,
+    ) -> PyResult<Self> {
+        if let Some(base) = base
+            && kwargs.is_none_or(|kw| kw.is_empty())
+        {
+            return Ok(Self::wrap(
+                base.config.clone(),
+                base.ssl.as_ref().map(|v| v.clone_ref(py)),
+                base.compression_cache.get().map(|v| v.clone_ref(py)),
+            ));
+        }
+        let caller = if base.is_some() {
+            "replace"
+        } else {
+            "ConnectOptions"
+        };
+        let parsed =
+            RawConnectArgs::from_kwargs(py, kwargs, caller)?.parse(py, ParseMode::Options(base))?;
+        let config =
+            ConnectConfig::new(parsed.inputs).map_err(|e| config::endpoint_error(py, e))?;
+        Ok(Self::wrap(Arc::new(config), parsed.ssl, parsed.compression))
+    }
+    fn server_timeout<'py>(
+        &self,
+        py: Python<'py>,
+        index: usize,
+    ) -> PyResult<Option<Bound<'py, PyInt>>> {
+        self.inputs().server_timeouts[index]
+            .as_ref()
+            .map(|v| match v.view() {
+                TimeoutView::Small(n) => py_util::int_u128(py, n.get()),
+                TimeoutView::Large(words) => {
+                    py_util::int_from_magnitude(py, false, words.iter().copied())
+                }
+            })
+            .transpose()
+    }
+}
+fn url_error(py: Python<'_>, e: UrlError<PyErr>) -> PyErr {
+    match e {
+        UrlError::Invalid(msg) => errors::builtin_message::<PyValueError>(py, msg),
+        UrlError::Wire(e) => errors::wire(py, e),
+        UrlError::Tls(e) => config::endpoint_error(py, e),
+        UrlError::Allocation(_) => errors::memory_error(py),
+        UrlError::Interrupted(e) => e,
+    }
+}
+
+#[pymethods]
+impl ConnectOptions {
+    #[new]
+    #[pyo3(signature=(**kwargs),text_signature="(*, user, password=None, host='127.0.0.1', port=3306, database=None, unix_socket=None, ssl=None, server_public_key=None, compression=None, multi_statements=True, local_infile=False, charset=None, collation=None, autocommit=True, sql_mode=None, init_sql=None, connect_timeout=10, read_timeout=None, write_timeout=None, operation_timeout=None, net_read_timeout=None, net_write_timeout=None, wait_timeout=None, innodb_lock_wait_timeout=None, decode_json=False, decode_geometry=False, decode_vector=False, decode_set=False, decode_bit=False, use_decimal=True, use_timedelta=True, decode_text_strict=True, decode_date_strict=True, max_allowed_packet='64MB', max_received_packet='64MB', result_memory_limit='256MB', total_result_memory_limit='512MB')")]
+    fn new<'py>(py: Python<'py>, kwargs: Option<&Bound<'py, PyDict>>) -> PyResult<Self> {
+        Self::build(py, kwargs, None)
+    }
+
+    /// Parse a mysql:// URL without contacting the server or loading system trust.
+    #[classmethod]
+    fn from_url(_cls: &Bound<'_, PyType>, url: &Bound<'_, PyString>) -> PyResult<Self> {
+        let py = url.py();
+        let mut parser = UrlParser::new();
+        let budget = IoBudget::new(TimeoutKind::Connect, None, None, None);
+        let check = || control::check(py, &budget);
+        let mut scratch = Zeroizing::new(String::new());
+        crate::input::unicode::secret_fragments(
+            url,
+            &mut scratch,
+            |py, error| config::secret_encoding_error(py, "url", error),
+            |text| {
+                parser
+                    .push(text.as_bytes(), check)
+                    .map_err(|e| url_error(py, e))
+            },
+        )?;
+        drop(scratch);
+        let config = Arc::new(parser.finish(check).map_err(|e| url_error(py, e))?);
+        check_platform(py, &config.inputs().endpoint)?;
+        let policy = &config.inputs().tls_policy;
+        let ssl = policy
+            .mode()
+            .map(|_| Py::new(py, Ssl::from_policy(policy.clone())))
+            .transpose()?;
+        Ok(Self::wrap(config, ssl, None))
+    }
+
+    /// Return independent settings, retaining every omitted field.
+    #[pyo3(signature=(**kwargs),text_signature="($self, /, *, user=..., password=..., host=..., port=..., database=..., unix_socket=..., ssl=..., server_public_key=..., compression=..., multi_statements=..., local_infile=..., charset=..., collation=..., autocommit=..., sql_mode=..., init_sql=..., connect_timeout=..., read_timeout=..., write_timeout=..., operation_timeout=..., net_read_timeout=..., net_write_timeout=..., wait_timeout=..., innodb_lock_wait_timeout=..., decode_json=..., decode_geometry=..., decode_vector=..., decode_set=..., decode_bit=..., use_decimal=..., use_timedelta=..., decode_text_strict=..., decode_date_strict=..., max_allowed_packet=..., max_received_packet=..., result_memory_limit=..., total_result_memory_limit=...)")]
+    fn replace<'py>(&self, py: Python<'py>, kwargs: Option<&Bound<'py, PyDict>>) -> PyResult<Self> {
+        Self::build(py, kwargs, Some(self))
+    }
+    /// Implement copy.replace with the same field rules as replace.
+    #[pyo3(signature=(**kwargs),text_signature="($self, /, *, user=..., password=..., host=..., port=..., database=..., unix_socket=..., ssl=..., server_public_key=..., compression=..., multi_statements=..., local_infile=..., charset=..., collation=..., autocommit=..., sql_mode=..., init_sql=..., connect_timeout=..., read_timeout=..., write_timeout=..., operation_timeout=..., net_read_timeout=..., net_write_timeout=..., wait_timeout=..., innodb_lock_wait_timeout=..., decode_json=..., decode_geometry=..., decode_vector=..., decode_set=..., decode_bit=..., use_decimal=..., use_timedelta=..., decode_text_strict=..., decode_date_strict=..., max_allowed_packet=..., max_received_packet=..., result_memory_limit=..., total_result_memory_limit=...)")]
+    fn __replace__<'py>(
+        &self,
+        py: Python<'py>,
+        kwargs: Option<&Bound<'py, PyDict>>,
+    ) -> PyResult<Self> {
+        self.replace(py, kwargs)
+    }
+
+    #[getter]
+    fn user<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyString>> {
+        PyString::from_bytes(py, self.inputs().user.as_bytes())
+    }
+    #[getter]
+    fn has_password(&self) -> bool {
+        self.inputs().password.is_some()
+    }
+    #[getter]
+    fn host<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyString>>> {
+        match &self.inputs().endpoint {
+            Endpoint::Tcp { host, .. } => PyString::from_bytes(py, host.as_bytes()).map(Some),
+            _ => Ok(None),
+        }
+    }
+    #[getter]
+    fn port<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyInt>>> {
+        match self.inputs().endpoint {
+            Endpoint::Tcp { port, .. } => py_util::int_u64(py, port.into()).map(Some),
+            _ => Ok(None),
+        }
+    }
+    #[getter]
+    fn database<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyString>>> {
+        self.inputs()
+            .database
+            .as_ref()
+            .map(|s| PyString::from_bytes(py, s.as_bytes()))
+            .transpose()
+    }
+    #[getter]
+    fn unix_socket<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyString>>> {
+        match &self.inputs().endpoint {
+            Endpoint::Unix(path) => py_util::os_path_str(py, path).map(Some),
+            _ => Ok(None),
+        }
+    }
+    #[getter]
+    fn ssl(&self, py: Python<'_>) -> Option<Py<Ssl>> {
+        self.ssl.as_ref().map(|v| v.clone_ref(py))
+    }
+    #[getter]
+    fn has_server_public_key(&self) -> bool {
+        self.inputs().server_public_key.is_some()
+    }
+    #[getter]
+    fn compression(&self, py: Python<'_>) -> PyResult<Option<Py<Compression>>> {
+        self.inputs()
+            .compression
+            .map(|options| {
+                py_util::once_try_init(&self.compression_cache, || {
+                    Py::new(py, Compression::from_options(py, options)?)
+                })
+                .map(|v| v.clone_ref(py))
+            })
+            .transpose()
+    }
+    #[getter]
+    fn charset<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyString>> {
+        PyString::from_bytes(py, self.inputs().encoding.charset.name.as_bytes())
+    }
+    #[getter]
+    fn collation<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyString>> {
+        PyString::from_bytes(py, self.inputs().encoding.collation.name.as_bytes())
+    }
+    #[getter]
+    fn sql_mode<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyString>>> {
+        self.inputs()
+            .sql_mode
+            .as_ref()
+            .map(|s| PyString::from_bytes(py, s.as_bytes()))
+            .transpose()
+    }
+    #[getter]
+    fn init_sql(&self, py: Python<'_>) -> PyResult<Py<PyTuple>> {
+        py_util::once_try_init(&self.init_sql_cache, || {
+            py_util::tuple_from_values(
+                py,
+                self.inputs()
+                    .init_sql
+                    .iter()
+                    .map(|s| PyString::from_bytes(py, s.as_bytes()).map(Bound::into_any)),
+            )
+            .map(Bound::unbind)
+        })
+        .map(|v| v.clone_ref(py))
+    }
+    #[getter]
+    fn multi_statements(&self) -> bool {
+        self.inputs().multi_statements
+    }
+    #[getter]
+    fn local_infile(&self) -> bool {
+        self.inputs().local_infile
+    }
+    #[getter]
+    fn autocommit(&self) -> bool {
+        self.inputs().autocommit
+    }
+    #[getter]
+    fn connect_timeout<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        config::timeout_object(py, self.inputs().timeouts.connect)
+    }
+    #[getter]
+    fn read_timeout<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        config::timeout_object(py, self.inputs().timeouts.read)
+    }
+    #[getter]
+    fn write_timeout<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        config::timeout_object(py, self.inputs().timeouts.write)
+    }
+    #[getter]
+    fn operation_timeout<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        config::timeout_object(py, self.inputs().timeouts.operation)
+    }
+    #[getter]
+    fn net_read_timeout<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyInt>>> {
+        self.server_timeout(py, 0)
+    }
+    #[getter]
+    fn net_write_timeout<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyInt>>> {
+        self.server_timeout(py, 1)
+    }
+    #[getter]
+    fn wait_timeout<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyInt>>> {
+        self.server_timeout(py, 2)
+    }
+    #[getter]
+    fn innodb_lock_wait_timeout<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<Option<Bound<'py, PyInt>>> {
+        self.server_timeout(py, 3)
+    }
+    #[getter]
+    fn decode_json(&self) -> bool {
+        self.inputs().decode.decode_json
+    }
+    #[getter]
+    fn decode_geometry(&self) -> bool {
+        self.inputs().decode.decode_geometry
+    }
+    #[getter]
+    fn decode_vector(&self) -> bool {
+        self.inputs().decode.decode_vector
+    }
+    #[getter]
+    fn decode_set(&self) -> bool {
+        self.inputs().decode.decode_set
+    }
+    #[getter]
+    fn decode_bit(&self) -> bool {
+        self.inputs().decode.decode_bit
+    }
+    #[getter]
+    fn use_decimal(&self) -> bool {
+        self.inputs().decode.use_decimal
+    }
+    #[getter]
+    fn use_timedelta(&self) -> bool {
+        self.inputs().decode.use_timedelta
+    }
+    #[getter]
+    fn decode_text_strict(&self) -> bool {
+        self.inputs().decode.decode_text_strict
+    }
+    #[getter]
+    fn decode_date_strict(&self) -> bool {
+        self.inputs().decode.decode_date_strict
+    }
+    #[getter]
+    fn max_allowed_packet<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyInt>> {
+        py_util::int_usize(py, self.inputs().limits.max_allowed_packet)
+    }
+    #[getter]
+    fn max_received_packet<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyInt>> {
+        py_util::int_usize(py, self.inputs().limits.max_received_packet)
+    }
+    #[getter]
+    fn result_memory_limit<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyInt>> {
+        py_util::int_usize(py, self.inputs().limits.result_memory_limit)
+    }
+    #[getter]
+    fn total_result_memory_limit<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyInt>> {
+        py_util::int_usize(py, self.inputs().limits.total_result_memory_limit)
+    }
+
+    fn __repr__(&self, py: Python<'_>) -> PyResult<Py<PyString>> {
+        py_util::once_try_init(&self.repr_cache, || {
+            let summary = errors::message(
+                py,
+                format_args!(
+                    "ConnectOptions(has_password={}, has_server_public_key={})",
+                    self.has_password(),
+                    self.has_server_public_key()
+                ),
+            )?;
+            PyString::from_bytes(py, summary.as_bytes()).map(Bound::unbind)
+        })
+        .map(|v| v.clone_ref(py))
+    }
+    fn __str__(&self, py: Python<'_>) -> PyResult<Py<PyString>> {
+        self.__repr__(py)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn keyword_signatures_follow_registry() {
+        Python::initialize();
+        Python::attach(|py| {
+            let class = py.get_type::<ConnectOptions>();
+            let module = PyModule::new(py, "_sqlaero").unwrap();
+            let connect = wrap_pyfunction!(crate::connection::connect, &module).unwrap();
+            for callable in [
+                class.clone().into_any(),
+                class.getattr("replace").unwrap(),
+                class.getattr("__replace__").unwrap(),
+                connect.into_any(),
+            ] {
+                let signature: String = callable
+                    .getattr("__text_signature__")
+                    .unwrap()
+                    .extract()
+                    .unwrap();
+                let (_, args) = signature.split_once("*, ").unwrap();
+                let names: Vec<_> = args
+                    .trim_end_matches(')')
+                    .split(',')
+                    .map(|p| p.trim().split('=').next().unwrap())
+                    .collect();
+                assert_eq!(names, CANONICAL_PARAM_NAMES);
+            }
+        });
+    }
+}

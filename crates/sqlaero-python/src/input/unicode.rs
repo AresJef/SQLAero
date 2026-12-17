@@ -423,10 +423,10 @@ fn read_write_text<S>(
     }
     read_long_text(
         source,
-        base_storage(source)?,
+        (base_storage(source)?, &mut String::new()),
         budget,
         encoding_label,
-        false,
+        InvalidScalar::Single,
         |part| on_part(state, part).map_err(TextFailure::Python),
         std::convert::identity,
     )
@@ -476,10 +476,10 @@ pub(crate) fn read_text<E, S>(
 
     read_long_text(
         source,
-        data,
+        (data, &mut String::new()),
         Some(budget),
         encoding_label,
-        true,
+        InvalidScalar::Run,
         |part| on_long_part(state, part),
         on_error,
     )
@@ -500,13 +500,54 @@ fn is_ascii(source: &Bound<'_, PyString>) -> bool {
     unsafe { sqlaero_unicode_is_ascii(source.as_ptr()) != 0 }
 }
 
+/// Stream confidential text without caching a full UTF-8 copy. Reserve the
+/// largest window before writing any secret so growth cannot leave old bytes.
+pub(crate) fn secret_fragments(
+    source: &Bound<'_, PyString>,
+    scratch: &mut zeroize::Zeroizing<String>,
+    redact: fn(Python<'_>, PyErr) -> PyErr,
+    mut consume: impl FnMut(&str) -> PyResult<()>,
+) -> PyResult<()> {
+    let py = source.py();
+    let data = base_storage(source)?;
+    let size = match data {
+        PyStringData::Ucs1(_) if is_ascii(source) => 0,
+        PyStringData::Ucs1(v) => v.len(),
+        PyStringData::Ucs2(v) => v.len(),
+        PyStringData::Ucs4(v) => v.len(),
+    };
+    scratch
+        .try_reserve_exact(size.min(CHARACTERS) * 4)
+        .map_err(|_| errors::memory_error(py))?;
+    read_long_text(
+        source,
+        (data, scratch),
+        None,
+        "utf-8",
+        InvalidScalar::Secret(redact),
+        |part| {
+            if let TextPart::Fragment(_, text) = part {
+                consume(text).map_err(TextFailure::Python)?;
+            }
+            Ok(())
+        },
+        std::convert::identity,
+    )
+}
+
+enum InvalidScalar {
+    Single,
+    Run,
+    Secret(fn(Python<'_>, PyErr) -> PyErr),
+}
+
 #[inline(never)]
 fn read_long_text<E>(
     source: &Bound<'_, PyString>,
-    data: PyStringData<'_>,
+    (data, buffer): (PyStringData<'_>, &mut String),
     budget: Option<&dyn Checkpoint>,
     encoding_label: &str,
-    report_surrogate_run: bool,
+    invalid: InvalidScalar,
     mut consume: impl FnMut(TextPart<'_>) -> Result<(), TextFailure<E>>,
     mut on_error: impl FnMut(E) -> PyErr,
 ) -> PyResult<()> {
@@ -517,7 +558,7 @@ fn read_long_text<E>(
     };
     crate::control::checkpoint(py, budget)?;
     consume(TextPart::Start).map_err(&mut python_error)?;
-    let mut buffer = String::new();
+
     let mut position = 0;
     // Four UTF-8 bytes per source codepoint prove the bounded scratch size.
     macro_rules! chunks {
@@ -525,22 +566,30 @@ fn read_long_text<E>(
             let points = $values;
             for values in points.chunks(CHARACTERS) {
                 checkpoint(py, budget)?;
-                utf8::codepoints(values, &mut buffer).map_err(|error| match error {
-                    EncodeError::CodePoint { index, .. } if report_surrogate_run => {
+                utf8::codepoints(values, buffer).map_err(|error| match error {
+                    EncodeError::CodePoint { index, .. } if matches!(invalid, InvalidScalar::Run) => {
                         let start = position + index;
                         surrogate_error(source, encoding_label, start, &points[start..], budget)
                             .unwrap_or_else(std::convert::identity)
                     }
-                    EncodeError::CodePoint { index, .. } => encode_error(
-                        source,
-                        encoding_label,
-                        position + index,
-                        position + index + 1,
-                        "surrogates and invalid Unicode codepoints are not valid input characters",
-                    ),
+                    EncodeError::CodePoint { index, .. } => {
+                        let error = encode_error(
+                            source,
+                            encoding_label,
+                            position + index,
+                            position + index + 1,
+                            "surrogates and invalid Unicode codepoints are not valid input characters",
+                        );
+                        // Only native encoding failures own the secret input. A
+                        // signal handler can raise the same exception class.
+                        match invalid {
+                            InvalidScalar::Secret(redact) => redact(py, error),
+                            _ => error,
+                        }
+                    }
                     EncodeError::Capacity(_) => errors::memory_error(py),
                 })?;
-                let result = consume(TextPart::Fragment(position, &buffer));
+                let result = consume(TextPart::Fragment(position, buffer));
                 position += values.len();
                 if let Err(failure) = result {
                     if matches!(failure, TextFailure::CheckSurrogateFirst(_)) {
@@ -567,8 +616,8 @@ fn read_long_text<E>(
                     // the header flag or is_ascii. Its owner stays live.
                     unsafe { std::str::from_utf8_unchecked(values) }
                 } else {
-                    utf8::latin1(values, &mut buffer).map_err(|_| errors::memory_error(py))?;
-                    &buffer
+                    utf8::latin1(values, buffer).map_err(|_| errors::memory_error(py))?;
+                    buffer.as_str()
                 };
                 consume(TextPart::Fragment(position, text)).map_err(&mut python_error)?;
                 position += values.len();
