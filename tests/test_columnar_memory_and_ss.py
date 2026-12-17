@@ -794,7 +794,9 @@ def test_geometry_scan_interruption(target: str, monkeypatch: pytest.MonkeyPatch
             module.RecordBatchReader = Reader
             monkeypatch.setitem(sys.modules, "pyarrow", module)
 
-    rings = 3_000_000
+    # Keep the scan long enough for the external sender while fitting the
+    # entire row in one MySQL packet (three-byte payload length).
+    rings = 4_000_000
     polygon = b"\x01\x03\0\0\0" + rings.to_bytes(4, "little") + bytes(4 * rings)
     original = KeyboardInterrupt(target)
 
@@ -816,7 +818,7 @@ def test_geometry_scan_interruption(target: str, monkeypatch: pytest.MonkeyPatch
     def check() -> None:
         try:
             with pytest.raises(KeyboardInterrupt) as caught:
-                alarm.start(0.001, 0.001, wait_ready=True)
+                alarm.start(0.0001, 0.0001, wait_ready=True)
                 scan()
             assert caught.value is original
         finally:
