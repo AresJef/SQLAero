@@ -119,14 +119,18 @@ Both `options.replace(**kwargs)` and `copy.replace(options, **kwargs)` validate
 the new configuration. Omitted settings carry over. Use `password=None` to
 clear a password. Setting `unix_socket` switches from TCP to a local socket.
 Setting `host` or `port` switches back to TCP. Each connection starts its own
-connect timeout.
+connect timeout. Changing either `charset` or `collation` re-resolves the pair.
+Setting only `collation` to `None` restores the current character set's default
+collation.
 
 Read normalized settings through read-only attributes. A pinned server public
 key is read and parsed when you build the options. Only `has_password` and
-`has_server_public_key` indicate whether these secrets are set. The password,
-key bytes and key path are unavailable as attributes and redacted from the
-options representation and configuration errors. Equality and hashing use
-object identity. Options cannot be pickled.
+`has_server_public_key` indicate whether these secrets are set. The options
+object exposes no password, public key bytes or key file path through
+attributes, `repr()` or `str()`. Configuration errors omit the password and
+key bytes. If a public key file cannot be read, the exception notes
+(`__notes__`) may include its path. Equality and hashing use object identity.
+Options cannot be pickled.
 
 ### Connection parameters
 
