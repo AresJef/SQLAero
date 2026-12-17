@@ -93,6 +93,79 @@ tests`; the launcher creates a private console before Python starts so real
 control events cannot reach the shell or Actions runner. On POSIX this same
 launcher executes the ordinary pytest command.
 
+## Connection options
+
+The existing keyword-only `connect(user=..., ...)` API remains fully backward
+compatible. To reuse settings across connections, build an immutable
+`ConnectOptions(*, user, ...)`. It validates the settings without connecting.
+Pass it as the sole positional argument to `connect(options)`. Using
+`options=` or mixing the object with keyword arguments raises `TypeError`.
+
+```python
+import copy
+import os
+from sqlaero import ConnectOptions, connect
+
+base = ConnectOptions(user='app', host='db.example.com', database='shop')
+options = base.replace(password=os.environ['DB_PASSWORD'])
+reporting = copy.replace(options, read_timeout=30)
+with connect(reporting) as connection:
+    with connection.cursor() as cursor:
+        cursor.execute('SELECT DATABASE()')
+        assert cursor.fetchone() == ('shop',)
+```
+
+Both `options.replace(**kwargs)` and `copy.replace(options, **kwargs)` validate
+the new configuration. Omitted settings carry over. Use `password=None` to
+clear a password. Setting `unix_socket` switches from TCP to a local socket.
+Setting `host` or `port` switches back to TCP. Each connection starts its own
+connect timeout.
+
+Read normalized settings through read-only attributes. A pinned server public
+key is read and parsed when you build the options. Only `has_password` and
+`has_server_public_key` indicate whether these secrets are set. The password,
+key bytes and key path are unavailable as attributes and redacted from the
+options representation and configuration errors. Equality and hashing use
+object identity. Options cannot be pickled.
+
+### Connection parameters
+
+The constructor, `replace` and keyword form of `connect` share these settings
+in order. Only `user` is required when building options or connecting directly.
+
+| Group | Keyword arguments |
+| --- | --- |
+| Credentials and target | `user`, `password`, `host`, `port`, `database`, `unix_socket` |
+| Transport security and protocol | `ssl`, `server_public_key`, `compression`, `multi_statements`, `local_infile` |
+| Session encoding and initialization | `charset`, `collation`, `autocommit`, `sql_mode`, `init_sql` |
+| Timeouts | `connect_timeout`, `read_timeout`, `write_timeout`, `operation_timeout`, `net_read_timeout`, `net_write_timeout`, `wait_timeout`, `innodb_lock_wait_timeout` |
+| Result decoding | `decode_json`, `decode_geometry`, `decode_vector`, `decode_set`, `decode_bit`, `use_decimal`, `use_timedelta`, `decode_text_strict`, `decode_date_strict` |
+| Packet and memory limits | `max_allowed_packet`, `max_received_packet`, `result_memory_limit`, `total_result_memory_limit` |
+
+### Connection URLs
+
+`ConnectOptions.from_url(url)` accepts only `mysql://` URLs. Supply the user
+and optional password before `@`, the TCP host and optional port after it,
+and the database as a single path segment. For a Unix socket, leave the host
+and port empty and set `unix_socket` in the query. Percent-encode reserved
+characters in values. A literal `+` stays a plus sign.
+
+```python
+import os
+from sqlaero import ConnectOptions
+
+options = ConnectOptions.from_url(
+    'mysql://app@db.example.com/shop?ssl_mode=VERIFY_IDENTITY&read_timeout=30'
+).replace(password=os.environ['DB_PASSWORD'], init_sql='SET @app_id = 7')
+```
+
+The query allows exactly 30 keys from the table above. Start with
+`unix_socket`, include all subsequent settings except `server_public_key` and
+`init_sql`, and use `ssl_mode` in place of `ssl`. This is the only TLS key.
+Unknown or duplicate keys and fragments are rejected. Use `true` or `false`
+for booleans. Keep secrets out of URLs and chain `.replace(...)` to supply a
+password, pinned key, custom `SSL` object or initialization SQL.
+
 ## Query and fetch
 
 ```python
@@ -499,8 +572,8 @@ units, defaults, None behavior, effects and closed-state rules.
 
 Decode options on Connection default new Cursors; Cursor settings apply to new
 executions. Existing results keep their execution-time settings. Options include
-`decode_json`, `decode_set`, `decode_bit`, `use_decimal`, `use_timedelta`,
-`decode_geometry`, `decode_vector`, `decode_text_strict` and `decode_date_strict`.
+`decode_json`, `decode_geometry`, `decode_vector`, `decode_set`, `decode_bit`,
+`use_decimal`, `use_timedelta`, `decode_text_strict` and `decode_date_strict`.
 Columnar Cursors always enforce strict text and calendar decoding.
 
 See [errors and diagnostic snapshots](docs/errors.md), the maintained
@@ -528,7 +601,7 @@ Use these paths in a Git checkout:
 - [Tests and fixtures](tests/) and the [benchmark entry point](tools/benchmark.py).
   Run `python tools/benchmark.py list` to see the available measurements.
 - [Python input and result contracts](docs/python-boundary-extension-contracts.md) and the
-  [shared transcode and JSON guide](docs/shared-transcode-json.md).
+  [JSON examples](#json-serialization-and-sql-text-parameters).
 
 On the local development checkout, `AGENTS.md` points to the active
 specifications, development rules, and validation gates. Activate `.venv` from
