@@ -1,5 +1,6 @@
 """Physical SQL cache boundaries on the isolated servers."""
 
+import time
 from typing import Any, cast
 
 import pytest
@@ -99,7 +100,13 @@ def test_pool_reset_and_clean_handoff(label: str) -> None:
             assert pool.stats().resets == int(index >= 1)
             assert handles(observer) == initial + int(index != 1)
         pool.close()
-        assert handles(observer) == initial
+        # COM_QUIT has no reply, so the observer may see the session before server cleanup.
+        deadline = time.monotonic() + 2
+        remaining = handles(observer)
+        while remaining != initial and time.monotonic() < deadline:
+            time.sleep(0.005)
+            remaining = handles(observer)
+        assert remaining == initial
 
 
 @requires_mysql

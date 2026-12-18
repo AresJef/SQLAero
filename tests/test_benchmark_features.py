@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import base64
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import hashlib
 import importlib.util
 import inspect
@@ -157,6 +157,8 @@ def test_feature_upload_and_first_prepare_on_owned_mysql(runner: Any, local_serv
     import sqlaero
 
     case = next(case for case in runner.feature_cases() if case.id == f"feature/{local_server}/{recipe}")
+    if sys.platform == "win32":
+        case = replace(case, value={**case.value, "transport": "tcp", "tls": "verified"})
     sessions: dict[str, Any] = {}
     try:
         # Constructing the task executes its independent result oracle once.

@@ -32,7 +32,7 @@ def options(label: str, **changes: Any) -> ConnectOptions:
     settings: dict[str, Any] = dict(user="sqlaero", password=state["test_password"],
                                     database="sqlaero_test", operation_timeout=5)
     if sys.platform == "win32":
-        settings.update(port=state["port"], ssl=SSL(ca_file=ROOT / "tls/ca.pem"))
+        settings.update(port=int(state["port"]), ssl=SSL(ca_file=ROOT / "tls/ca.pem"))
     else:
         settings.update(unix_socket=ROOT / f"{label}.sock")
     settings.update(changes)
