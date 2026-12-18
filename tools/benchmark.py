@@ -27,6 +27,7 @@ from pathlib import Path
 import pickle
 import platform
 import statistics
+import struct
 import subprocess
 import sys
 import sysconfig
@@ -303,7 +304,8 @@ def json_cases(existing: list[Case] | None = None) -> list[Case]:
 def catalog() -> list[Case]:
     """Prepare each provider pool once; keep the original cases() contract."""
     existing = cases()
-    return existing + json_cases(existing) + feature_cases() + tls_cases()
+    features = feature_cases()
+    return existing + json_cases(existing) + features + tls_cases() + wave_cases(features)
 
 
 def typed_cases() -> list[Case]:
@@ -589,7 +591,212 @@ def load_legacy() -> Any:
     return module
 
 
+WAVE_FAMILIES = {"columnar", "spatial", "cache", "pool", "local-memory", "concurrent"}
+COLUMNS = {
+    "numeric": {"n": "n", "amount": "n*1.25", "square_n": "n*n"},
+    "text": {"label": "CONCAT('item-',n)", "detail": "REPEAT('abc',12)"},
+    "temporal": {"day_n": "DATE '2024-01-01'+INTERVAL n DAY",
+                 "stamp": "TIMESTAMP '2024-01-01 00:00:00'+INTERVAL n SECOND"},
+}
+COLUMNS["mixed"] = {**COLUMNS["numeric"], **COLUMNS["text"], **COLUMNS["temporal"],
+                    "bucket": "MOD(n,17)", "nullable_n": "NULLIF(n,10)"}
+
+
+def wave_cases(features: list[Case] | None = None) -> list[Case]:
+    """Use one fixed size per workload and the fixture's verified Windows transport."""
+    result: list[Case] = []
+    providers: list[str] = []
+    for package, name in (("pyarrow", "Arrow"), ("pandas", "Pandas"), ("polars", "Polars")):
+        if importlib.util.find_spec(package) is None or (name == "Pandas" and "Arrow" not in providers):
+            continue
+        before = gil_state()
+        importlib.import_module(package)
+        if gil_state() != before:
+            raise RuntimeError(f"{package} changed the actual GIL mode")
+        providers.append(name)
+
+    for local in features if features is not None else feature_cases():
+        common = cast(dict[str, Any], local.value)
+        if common["recipe"] != "local":
+            continue
+        server = common["server"]
+        options = {key: common[key] for key in ("server", "transport", "tls", "compression")}
+        if sys.platform == "win32":
+            options.update(transport="tcp", tls="verified")
+
+        def add(family: str, name: str, sql: str = "", **fields: Any) -> None:
+            result.append(Case(f"{family}/{server}/{name}", {**options, "local_infile": False,
+                               **fields}, family, sql))
+
+        for provider in providers:
+            for prefix in ("", "SS"):
+                factory = f"{prefix}{provider}Cursor"
+                for kind, columns in COLUMNS.items():
+                    projection = ",".join(f"{expr} AS {key}" for key, expr in columns.items())
+                    add("columnar", f"{factory}/{kind}/R1000",
+                        "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<1000) "
+                        f"SELECT {projection} FROM seq ORDER BY n", factory=factory, columns=tuple(columns))
+        for kind in ("geometry", "vector"):
+            if kind == "vector" and server == "84":
+                continue
+            for mode in ("decoded", "raw", "write"):
+                if kind == "vector" and mode == "decoded" and importlib.util.find_spec("numpy") is None:
+                    continue
+                add("spatial", f"{kind}/{mode}", "SELECT %s" if mode == "write" else
+                    f"SELECT v FROM bench_{kind} ORDER BY id", kind=kind, mode=mode)
+        for mode in ("clean-checkout", "rollback-return", "reset-return", "acquire-select"):
+            add("pool", mode, mode=mode)
+        for mode in ("pool-select", "dedicated-select"):
+            add("concurrent", mode, "SELECT 1", mode=mode)
+        for protocol in ("text", "prepared"):
+            for size in (0, 64):
+                for churn in ((False, True) if protocol == "prepared" else (False,)):
+                    name = "churn" if churn else "cache"
+                    add("cache", f"{protocol}/{name}{size}", "SELECT %s AS v",
+                        prepared=protocol == "prepared", statement_cache_size=size, churn=churn)
+        for mode in ("bytes", "file"):
+            boundary = ("immutable bytes upload+final ACK; source creation, TRUNCATE and cleanup untimed"
+                        if mode == "bytes" else common["boundary"])
+            result.append(Case(f"local-memory/{server}/{mode}/N10000",
+                               {**common, **options, "mode": mode, "boundary": boundary},
+                               "local-memory", local.sql))
+    return result
+
+
+def wave_pool(spec: dict[str, Any], native: Any, size: int) -> Any:
+    fixture = Path(os.environ["SQLAERO_TEST_MYSQL_ROOT"])
+    pool = native.Pool(native.ConnectOptions(**feature_settings(spec, native, fixture)),
+                       min_size=size, max_size=size)
+    pool.open()
+    return pool
+
+
+def short_select(connection: Any) -> object:
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT 1")
+        return cursor.fetchone()
+
+
+def pooled_task(pool: Any, mode: str) -> Task:
+    def checkout() -> object:
+        with pool.acquire() as connection:
+            if mode == "rollback-return":
+                connection.begin()
+            elif mode == "reset-return":
+                with connection.cursor() as cursor:
+                    cursor.execute("SET @bench_dirty=1")
+            elif mode.endswith("-select"):
+                return short_select(connection)
+        return None
+
+    task = feature_verified(Task(checkout), (1,) if mode.endswith("-select") else None)
+    if mode != "pool-select":
+        stats = pool.stats()
+        if stats.discards or stats.resets != int(mode in ("rollback-return", "reset-return")):
+            raise AssertionError("Unexpected pool return tier")
+        if mode == "reset-return":
+            with pool.acquire() as connection, connection.cursor() as cursor:
+                cursor.execute("SELECT @bench_dirty")
+                if cursor.fetchone() != (None,):
+                    raise AssertionError("Pool retained dirty session")
+    return task
+
+
+def spatial_task(case: Case, cursor: Any, native: Any) -> Task:
+    spec = cast(dict[str, Any], case.value)
+    kind, mode = spec["kind"], spec["mode"]
+    if kind == "geometry":
+        payloads = (struct.pack("<BIdd", 1, 1, 1, 2),
+                    struct.pack("<BII4d", 1, 2, 2, 0, 0, 1, 1),
+                    struct.pack("<BIII8d", 1, 3, 1, 4, 0, 0, 1, 0, 1, 1, 0, 0))
+        values = tuple(native.Geometry.from_wkb(data) for data in payloads)
+        raw = tuple(bytes(4) + data for data in payloads)
+        column = "GEOMETRY"
+    else:
+        raw = (struct.pack("<64f", *range(64)),)
+        values = (native.Vector.from_bytes(raw[0]),)
+        column = "VECTOR(64)"
+    # Verify scalar writes against raw bytes without timing the read decoder.
+    setattr(cursor, f"decode_{kind}", mode == "decoded")
+    if mode == "write":
+        def echo() -> Any:
+            cursor.execute(case.sql, values[0])
+            return cursor.fetchone()[0]
+        if echo() != raw[0]:
+            raise AssertionError("Spatial echo differs")
+        return Task(echo)
+
+    cursor.execute(f"CREATE TEMPORARY TABLE bench_{kind}(id INT PRIMARY KEY,v {column})")
+    cursor.executemany(f"INSERT INTO bench_{kind} VALUES (%s,%s)",
+                       [(i, values[i % len(values)]) for i in range(200)])
+
+    def read() -> Any:
+        cursor.execute(case.sql)
+        return cursor.fetchall()
+
+    expected = raw if mode == "raw" else values
+    rows = read()
+    if kind == "vector" and mode == "decoded":
+        rows = tuple((row[0].tobytes(),) for row in rows)
+        expected = raw
+    if rows != tuple((expected[i % len(expected)],) for i in range(200)):
+        raise AssertionError("Spatial rows differ")
+    return Task(lambda: len(read()))
+
+
+def wave_target(case: Case, native: Any, sessions: dict[str, Any]) -> Task:
+    spec = cast(dict[str, Any], case.value)
+    if case.family == "pool" or spec.get("mode") == "pool-select":
+        pool = wave_pool(spec, native, 1)
+        sessions[case.id] = pool
+        return pooled_task(pool, spec["mode"])
+    # Each task owns its temporary tables and statement cache.
+    spec = {**spec, "session_key": case.id}
+    if case.family == "local-memory":
+        return feature_target(replace(case, value=spec), native, sessions)
+    connection = feature_connection(spec, native, sessions)
+    if case.family == "concurrent":
+        return feature_verified(Task(lambda: short_select(connection)), (1,))
+    if case.family == "columnar":
+        factory = spec["factory"]
+        cursor = connection.cursor(getattr(native, factory))
+        cursor.arraysize = 256
+        streaming = factory.startswith("SS")
+
+        def consume(check: bool = False) -> int:
+            cursor.execute(case.sql)
+            count = 0
+            while True:
+                batch = cursor.fetchmany() if streaming else cursor.fetchall()
+                if check:
+                    names = batch.column_names if "Arrow" in factory else batch.columns
+                    if tuple(names) != spec["columns"]:
+                        raise AssertionError("Column signature differs")
+                count += len(batch)
+                if not streaming or not len(batch):
+                    return count
+
+        if consume(True) != 1000:
+            raise AssertionError("Columnar row count differs")
+        return Task(consume)
+    if case.family == "spatial":
+        return spatial_task(case, connection.cursor(), native)
+    cursor = connection.cursor(prepared=spec["prepared"])
+    statements = tuple(f"{case.sql}{i}" for i in range(80)) if spec["churn"] else (case.sql,)
+
+    def execute() -> object:
+        row = None
+        for sql in statements:
+            cursor.execute(sql, (7,))
+            row = cursor.fetchone()
+        return row
+
+    return feature_verified(Task(execute), (7,))
+
+
 def target(case: Case, native: Any, legacy: Any | None, sessions: dict[str, Any]) -> Task:
+    if case.family in WAVE_FAMILIES and legacy is None:
+        return wave_target(case, native, sessions)
     if case.family in {"feature", "tls"}:
         if legacy is not None:
             raise ValueError("Feature observations require two implementations of the actual feature, never a legacy no-op")
@@ -958,28 +1165,33 @@ def feature_session_key(spec: dict[str, Any], fixture: Path) -> str:
          spec["compression"], spec["local_infile"], spec.get("statement_cache_size", 64)], separators=(",", ":"))
 
 
+def feature_settings(spec: dict[str, Any], native: Any, fixture: Path) -> dict[str, Any]:
+    label = str(spec["server"])
+    secret = json.loads((fixture / label / "state.json").read_text())
+    settings: dict[str, Any] = {
+        "user": "sqlaero", "password": secret["test_password"], "database": "sqlaero_test",
+        "operation_timeout": 10, "charset": "utf8mb4", "autocommit": True,
+        "compression": spec["compression"], "local_infile": spec["local_infile"],
+        "multi_statements": True,
+    }
+    if "statement_cache_size" in spec:
+        settings["statement_cache_size"] = spec["statement_cache_size"]
+    if spec["transport"] == "unix":
+        settings["unix_socket"] = fixture / f"{label}.sock"
+    else:
+        settings.update(host="127.0.0.1", port=int(secret["port"]),
+                        server_public_key=fixture / label / "data/public_key.pem")
+        settings["ssl"] = (native.SSL(mode="VERIFY_IDENTITY", ca_file=fixture / "tls/ca.pem",
+                                       server_name="localhost") if spec["tls"] == "verified"
+                           else native.SSL(mode="DISABLED"))
+    return settings
+
+
 def feature_connection(spec: dict[str, Any], native: Any, sessions: dict[str, Any]) -> Any:
     fixture = Path(os.environ.get("SQLAERO_TEST_MYSQL_ROOT", "/private/tmp/sqlaero-mysql-501"))
-    key = feature_session_key(spec, fixture)
+    key = spec.get("session_key") or feature_session_key(spec, fixture)
     if key not in sessions:
-        label = str(spec["server"])
-        secret = json.loads((fixture / label / "state.json").read_text())
-        settings: dict[str, Any] = {
-            "user": "sqlaero", "password": secret["test_password"], "database": "sqlaero_test",
-            "operation_timeout": 10, "charset": "utf8mb4", "autocommit": True,
-            "compression": spec["compression"], "local_infile": spec["local_infile"],
-            "multi_statements": True,
-        }
-        if "statement_cache_size" in spec:
-            settings["statement_cache_size"] = spec["statement_cache_size"]
-        if spec["transport"] == "unix":
-            settings["unix_socket"] = fixture / f"{label}.sock"
-        else:
-            settings.update(host="127.0.0.1", port=int(secret["port"]),
-                            server_public_key=fixture / label / "data/public_key.pem")
-            settings["ssl"] = (native.SSL(mode="VERIFY_IDENTITY", ca_file=fixture / "tls/ca.pem",
-                                           server_name="localhost") if spec["tls"] == "verified"
-                               else native.SSL(mode="DISABLED"))
+        settings = feature_settings(spec, native, fixture)
         connection = native.connect(**settings)
         actual = connection.compression
         expected = spec["compression"]
@@ -1094,7 +1306,7 @@ def feature_target(case: Case, native: Any, sessions: dict[str, Any]) -> Task:
     if recipe == "local":
         current: list[Any] = []
         directory: tempfile.TemporaryDirectory[str] | None = None
-        source: Path | None = None
+        source: Path | bytes | None = None
         with connection.cursor() as cursor:
             cursor.execute("CREATE TEMPORARY TABLE sqlaero_feature_local(n INT,s VARCHAR(64))")
 
@@ -1118,6 +1330,8 @@ def feature_target(case: Case, native: Any, sessions: dict[str, Any]) -> Task:
             directory = tempfile.TemporaryDirectory(prefix="sqlaero-feature-")
             source = Path(directory.name) / "source.tsv"
             source.write_bytes(spec["payload"])
+            if spec.get("mode") == "bytes":
+                source = spec["payload"]
             cursor = connection.cursor()
             cursor.execute("TRUNCATE sqlaero_feature_local")
             current.append(cursor)
@@ -1860,6 +2074,16 @@ def parallel_trial(case: Case, native: Any, threads: int, calls: int, python_wor
     errors: list[list[dict[str, object]]] = [[] for _ in range(threads)]
     bounds: dict[str, int] = {}
     release_cleanup = threading.Event()
+    pool_snapshots: list[dict[str, int | float]] = []
+    shared = None
+    if case.family == "concurrent" and case.id.endswith("/pool-select"):
+        shared = wave_pool(cast(dict[str, Any], case.value), native, threads)
+
+    def snapshot() -> None:
+        if shared is not None:
+            stats = shared.stats()
+            pool_snapshots.append({key: getattr(stats, key) for key in
+                                   ("acquires", "waits", "wait_seconds", "resets", "discards", "timeouts")})
 
     def remaining() -> float:
         return max(0.0, deadline - time.monotonic())
@@ -1868,12 +2092,14 @@ def parallel_trial(case: Case, native: Any, threads: int, calls: int, python_wor
         expected = samples[0]['output_before']
         if any(sample['output_before'] != expected for sample in samples):
             raise AssertionError('Independent threads produced different outputs before timing')
+        snapshot()
         bounds['process_cpu_start_ns'] = time.process_time_ns()
         bounds['wall_start_ns'] = time.perf_counter_ns()
 
     def stop() -> None:
         bounds['wall_end_ns'] = time.perf_counter_ns()
         bounds['process_cpu_end_ns'] = time.process_time_ns()
+        snapshot()
         bounds['process_maxrss_raw'] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
 
     ready = threading.Barrier(threads + 1, action=start)
@@ -1886,7 +2112,8 @@ def parallel_trial(case: Case, native: Any, threads: int, calls: int, python_wor
         sample = samples[index]
         sample.update(index=index, ident=threading.get_ident(), input_root_id=id(current_case.value))
         try:
-            task = target(current_case, native, None, sessions)
+            task = (pooled_task(shared, "pool-select") if shared is not None
+                    else target(current_case, native, None, sessions))
 
             def checked(current: Task) -> dict[str, object]:
                 if current.prepare:
@@ -1995,6 +2222,13 @@ def parallel_trial(case: Case, native: Any, threads: int, calls: int, python_wor
         'rss_scope': 'cumulative process high-water since process start, including untimed preparation; not a trial peak',
         'process_maxrss_unit': 'bytes' if sys.platform == 'darwin' else 'KiB',
     }
+    if shared is not None:
+        shared.close()
+        if len(pool_snapshots) == 2:
+            before, after = pool_snapshots
+            result["pool_stats_before"] = before
+            result["pool_stats"] = after
+            result["pool_stats_delta"] = {key: value - before[key] for key, value in after.items()}
     if 'wall_end_ns' in bounds:
         wall = bounds['wall_end_ns'] - bounds['wall_start_ns']
         cpu = bounds['process_cpu_end_ns'] - bounds['process_cpu_start_ns']
@@ -2011,8 +2245,8 @@ def parallel(args: argparse.Namespace) -> None:
         raise ValueError('Parallel requires exactly one existing --case and no --prefix')
     if args.legacy or args.reference or args.candidate or args.config:
         raise ValueError('Parallel uses one --package; legacy, reference, candidate and config are inapplicable')
-    if type(args.threads) is not int or args.threads not in (1, 2, 4):
-        raise ValueError('Parallel requires --threads=1, 2 or 4')
+    if type(args.threads) is not int or args.threads not in (1, 2, 4, 8):
+        raise ValueError('Parallel requires --threads=1, 2, 4 or 8')
     if (type(args.calls) is not int or args.calls <= 0 or type(args.cycles) is not int
             or args.cycles <= 0 or type(args.python_work) is not int or args.python_work < 0
             or not math.isfinite(args.seconds) or args.seconds <= 0):
@@ -2024,7 +2258,7 @@ def parallel(args: argparse.Namespace) -> None:
     if args.case[0] not in collection:
         raise ValueError(f'Unknown case ID: {args.case[0]}')
     case = collection[args.case[0]]
-    if case.family not in {'escape', 'bind', 'fetch', 'batch', 'roundtrip', *JSON_BOUNDARIES}:
+    if case.family not in {'escape', 'bind', 'fetch', 'batch', 'roundtrip', *WAVE_FAMILIES, *JSON_BOUNDARIES}:
         raise ValueError(f'Parallel does not support task family {case.family}')
     thread_cases: list[Case] | None = None
     if args.independent_inputs:
@@ -2111,7 +2345,7 @@ def main() -> None:
     parser.add_argument("--minimum-ms", type=float, default=1)
     parser.add_argument("--warmup-calls", type=int, choices=range(1, 17), default=16,
                         help="Maximum warmup calls per scene; use 1 for equal fixed work before timed GC")
-    parser.add_argument("--threads", type=int, choices=(1, 2, 4))
+    parser.add_argument("--threads", type=int, choices=(1, 2, 4, 8))
     parser.add_argument("--calls", type=int, help="Fixed calls per thread for parallel")
     parser.add_argument("--python-work", type=int, default=0,
                         help="Pure Python integer additions before each parallel task call")
