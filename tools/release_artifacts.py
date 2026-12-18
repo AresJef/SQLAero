@@ -106,6 +106,19 @@ WINDOWS_TLS_UNIX_NA = frozenset({
     'test_default_plain_unix_connection_retains_no_tls_snapshot',
 })
 
+WINDOWS_POOL_NA = frozenset({
+    *((f'test_fork[{label}-{first}]', 'requires fork')
+      for label in ('84', '97') for first in ('command', 'ping', 'stream', 'stats')),
+    *((f'test_delivery_packets[{label}-{database}-{init}-{multi}]', 'uses the owned Unix fixture socket')
+      for label in ('84', '97') for database in ('None', 'sqlaero_test')
+      for init in ('None', 'SET @seed=73') for multi in (False, True)),
+    *((f'test_wire_cleanup_and_probe_interrupt[{label}-{mode}]', 'uses the owned Unix fixture socket')
+      for label in ('84', '97') for mode in ('probe', 'custom', 'exit', 'rollback_custom',
+                                            'rollback_exit', 'pool_gc', 'checkout_gc', 'clean_close')),
+    *((f'test_interrupt_idle_close[{label}-{kind}]', 'requires POSIX interval timers')
+      for label in ('84', '97') for kind in ('custom', 'exit')),
+})
+
 
 def columnar_cases(backend: str) -> set[tuple[str, str]]:
     """Enumerate only cases that require the selected output implementation."""
@@ -113,6 +126,9 @@ def columnar_cases(backend: str) -> set[tuple[str, str]]:
     geometry = 'tests.test_geometry_vector_decode'
     cases = {(memory, f'test_zero_does_not_read[{backend}]')}
     for label in ('84', '97'):
+        for factory in (f'{backend}Cursor', f'SS{backend}Cursor'):
+            cases.add(('tests.test_local_infile',
+                       f'test_every_cursor_completes_file_and_memory_uploads[{label}-{factory}]'))
         cases.add((memory, f'test_hard_limit[{backend}-{label}]'))
         cases.add((geometry, f'test_vector_out[{backend}-{label}]'))
         for name in ('test_isolated', 'test_replaced'):
@@ -131,6 +147,8 @@ FEATURE_PROVIDER_NA = {
     'pyarrow': frozenset({
         *columnar_cases('Arrow'),
         *columnar_cases('Pandas'),
+        *(('tests.test_local_infile', f'test_optional_source_types[{label}-pyarrow]')
+          for label in ('84', '97')),
         ('tests.test_public_typing', 'test_installed_columnar_selector[pyarrow-Table-ArrowCursor]'),
         ('tests.test_columnar_memory_and_ss', 'test_traceback'),
         ('tests.test_columnar_memory_and_ss', 'test_interrupted_bridge'),
@@ -175,6 +193,8 @@ FEATURE_PROVIDER_NA = {
     }),
     'polars': frozenset({
         *columnar_cases('Polars'),
+        *(('tests.test_local_infile', f'test_optional_source_types[{label}-polars]')
+          for label in ('84', '97')),
         ('tests.test_public_typing', 'test_installed_columnar_selector[polars-DataFrame-PolarsCursor]'),
         *(('tests.test_columnar_memory_and_ss', f'test_recursive_views[{label}]')
           for label in ('84', '97')),
@@ -787,6 +807,8 @@ def test_totals(path: Path, target: str | None = None, providers: Path | None = 
                     'test_special_ca_object_is_rejected_without_waiting_for_stream_contents[socket-file]',
                     'test_special_ca_object_is_rejected_without_waiting_for_stream_contents[socket-dir]',
                 } and skipped.get('message') == 'CPython does not expose socket.AF_UNIX')))
+            pool_primitive = (free is not None and windows and identity[0] == 'tests.test_pool'
+                              and (identity[1], skipped.get('message')) in WINDOWS_POOL_NA)
             feature_provider = any(
                 provider in unavailable and identity in cases
                 and skipped.get('message') == f"could not import '{provider}': No module named '{provider}'"
@@ -794,7 +816,7 @@ def test_totals(path: Path, target: str | None = None, providers: Path | None = 
             )
             baseline_skips += int(unix_socket or parallel)
             assert (unix_socket or parallel or module_skip or arrow_case or polars_case
-                    or joint_release or nogil_only or tls_unix or tls_primitive or feature_provider), (
+                    or joint_release or nogil_only or tls_unix or tls_primitive or pool_primitive or feature_provider), (
                         'Unexpected skipped requirement', path, case.attrib, skipped.attrib)
             assert identity not in seen, ('Duplicate skipped requirement', path, identity)
             seen.add(identity)

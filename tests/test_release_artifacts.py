@@ -1210,3 +1210,92 @@ def test_columnar_provider_gap_is_case_specific(tmp_path: Path, provider: str) -
         report, capabilities = feature_report(tmp_path, target, not arrow, [forbidden], {provider: gap})
         with pytest.raises(AssertionError, match='Unexpected skipped requirement'):
             release_artifacts.test_totals(report, target, capabilities)
+
+
+@pytest.mark.parametrize('provider', ['pyarrow', 'polars'])
+def test_local_infile_skips_require_the_exact_provider_gap(tmp_path: Path, provider: str) -> None:
+    module = 'tests.test_local_infile'
+    arrow = provider == 'pyarrow'
+    target = 'windows-arm64' if arrow else 'linux-glibc-x86_64'
+    gap = ('NO_FIXED_PROVIDER_WHEEL_WINDOWS_ARM64' if arrow
+           else 'NO_FIXED_POLARS_RUNTIME_FREE_THREADED_ABI')
+    reason = f"could not import '{provider}': No module named '{provider}'"
+    upload = 'test_every_cursor_completes_file_and_memory_uploads'
+    factories = (('ArrowCursor', 'SSArrowCursor', 'PandasCursor', 'SSPandasCursor') if arrow
+                 else ('PolarsCursor', 'SSPolarsCursor'))
+    cases = [(module, f'{upload}[{label}-{factory}]', reason)
+             for label in ('84', '97') for factory in factories]
+    cases.extend((module, f'test_optional_source_types[{label}-{provider}]', reason)
+                 for label in ('84', '97'))
+    report, capabilities = feature_report(tmp_path, target, not arrow, cases, {provider: gap})
+    assert release_artifacts.test_totals(report, target, capabilities)['skipped'] == (34 if arrow else 7)
+
+    for platform in (target, 'windows-x86_64'):
+        report, capabilities = feature_report(tmp_path, platform, False, cases)
+        with pytest.raises(AssertionError, match='Unexpected skipped requirement'):
+            release_artifacts.test_totals(report, platform, capabilities)
+    invalid_target = 'windows-x86_64' if arrow else target
+    report, capabilities = feature_report(tmp_path, invalid_target, False, cases, {provider: gap})
+    with pytest.raises(AssertionError):
+        release_artifacts.test_totals(report, invalid_target, capabilities)
+
+    other = 'PolarsCursor' if arrow else 'ArrowCursor'
+    for name, message in (
+        *((f'{upload}[84-{factory}]', reason)
+          for factory in ('Cursor', 'DictCursor', 'SSCursor', 'SSDictCursor', other)),
+        ('test_optional_source_types[84-numpy]', reason),
+        ('test_optional_source_types[97-pandas]', reason),
+        (cases[0][1], reason + ' changed'),
+        (cases[-1][1], "could not import 'pandas': No module named 'pandas'"),
+    ):
+        report, capabilities = feature_report(tmp_path, target, not arrow, [(module, name, message)], {provider: gap})
+        with pytest.raises(AssertionError, match='Unexpected skipped requirement'):
+            release_artifacts.test_totals(report, target, capabilities)
+
+
+@pytest.mark.parametrize('target', ['windows-x86_64', 'windows-arm64'])
+@pytest.mark.parametrize('free', [False, True])
+def test_windows_pool_skips_are_exact_on_both_abis(tmp_path: Path, target: str, free: bool) -> None:
+    socket_reason = 'uses the owned Unix fixture socket'
+    groups = [
+        ('test_fork', 'requires fork', ('command', 'ping', 'stream', 'stats')),
+        ('test_delivery_packets', socket_reason, (
+            'None-None-False', 'None-None-True', 'None-SET @seed=73-False', 'None-SET @seed=73-True',
+            'sqlaero_test-None-False', 'sqlaero_test-None-True',
+            'sqlaero_test-SET @seed=73-False', 'sqlaero_test-SET @seed=73-True')),
+        ('test_wire_cleanup_and_probe_interrupt', socket_reason, (
+            'probe', 'custom', 'exit', 'rollback_custom', 'rollback_exit', 'pool_gc', 'checkout_gc', 'clean_close')),
+        ('test_interrupt_idle_close', 'requires POSIX interval timers', ('custom', 'exit')),
+    ]
+    cases = [('tests.test_pool', f'{name}[{label}-{suffix}]', reason)
+             for name, reason, suffixes in groups for label in ('84', '97') for suffix in suffixes]
+    report, capabilities = feature_report(tmp_path, target, free, cases)
+    assert release_artifacts.test_totals(report, target, capabilities)['skipped'] == 24 + 44
+    with pytest.raises(AssertionError, match='Unexpected skipped requirement'):
+        release_artifacts.test_totals(report, target)
+
+
+@pytest.mark.parametrize('target', ['macos-arm64', 'linux-glibc-x86_64', 'linux-musl-aarch64'])
+def test_pool_skips_require_windows(tmp_path: Path, target: str) -> None:
+    cases = [('tests.test_pool', 'test_fork[84-command]', 'requires fork')]
+    report, capabilities = feature_report(tmp_path, target, False, cases)
+    with pytest.raises(AssertionError, match='Unexpected skipped requirement'):
+        release_artifacts.test_totals(report, target, capabilities)
+
+
+def test_windows_pool_skips_reject_mismatches_and_duplicates(tmp_path: Path) -> None:
+    target = 'windows-arm64'
+    for case in (
+        ('tests.test_other', 'test_fork[84-command]', 'requires fork'),
+        ('tests.test_pool', 'test_fork[84-unknown]', 'requires fork'),
+        ('tests.test_pool', 'test_fork[84-command]', 'requires POSIX interval timers'),
+        ('tests.test_pool', 'test_interrupt_idle_close[97-exit]', 'requires POSIX interval timers changed'),
+        ('tests.test_pool', 'test_pool_configuration', 'uses the owned Unix fixture socket'),
+    ):
+        report, capabilities = feature_report(tmp_path, target, False, [case])
+        with pytest.raises(AssertionError, match='Unexpected skipped requirement'):
+            release_artifacts.test_totals(report, target, capabilities)
+    repeated = [('tests.test_pool', 'test_fork[84-command]', 'requires fork')] * 2
+    report, capabilities = feature_report(tmp_path, target, False, repeated)
+    with pytest.raises(AssertionError, match='Duplicate skipped requirement'):
+        release_artifacts.test_totals(report, target, capabilities)
