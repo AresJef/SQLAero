@@ -273,7 +273,10 @@ fn fork_rejects_late_tickets_and_detaches_inherited_idle() {
     let (mut child, inherited) = pool.enter(2);
     assert_eq!(inherited.len(), 1);
     assert_eq!(child.epoch(), 1);
-    child.leave_queue(waiter, now, true);
+    assert!(matches!(
+        child.acquire_queued(now, &mut Vec::new(), &mut Some(waiter)),
+        Ok(Acquire::Closed)
+    ));
     assert!(child.connected(dial, Some(entry(3, now))).is_err());
     assert!(
         child
@@ -347,7 +350,10 @@ fn zero_warmup_bounds_and_late_completions_after_close() {
     let (mut turn, _) = pool.enter(1);
     assert!(turn.close().is_empty());
     assert!(turn.take_notify_all());
-    turn.leave_queue(waiter, now, false);
+    assert!(matches!(
+        turn.acquire_queued(now, &mut Vec::new(), &mut Some(waiter)),
+        Ok(Acquire::Closed)
+    ));
     assert!(turn.connected(dial, Some(entry(2, now))).is_err());
     assert!(
         turn.release(slot, Return::Idle(item, false), now, &mut Vec::new())
@@ -396,4 +402,55 @@ fn pending_dial_does_not_replace_the_last_live_session() {
     assert!(pool.enter(1).0.connected(dial, None).is_ok());
     assert_eq!(pool.stats().total, 1);
     assert_eq!(pool.stats().expirations, 0);
+}
+
+#[test]
+fn broadcasts_preserve_queue_admission_and_elapsed_time() {
+    let now = Instant::now();
+    let mut pool = Pool::new(
+        PoolConfig {
+            max_size: 1,
+            max_waiting: Some(1),
+            ..PoolConfig::default()
+        },
+        1,
+    )
+    .unwrap();
+    let (slot, item) = checkout(&mut pool, now, 1);
+    let Acquire::Wait(mut waiter) = acquire(&mut pool, now) else {
+        panic!()
+    };
+    let mut expired = Vec::new();
+    for tick in 1..5 {
+        let retry = pool
+            .enter(1)
+            .0
+            .acquire_queued(
+                now + Duration::from_millis(tick),
+                &mut expired,
+                &mut Some(waiter),
+            )
+            .unwrap();
+        let Acquire::Wait(original) = retry else {
+            panic!()
+        };
+        waiter = original;
+        assert_eq!(pool.stats().waiting, 1);
+        assert_eq!(pool.stats().waits, 1);
+        assert_eq!(pool.stats().rejections, 0);
+    }
+    pool.enter(1)
+        .0
+        .release(slot, Return::Idle(item, false), now, &mut expired)
+        .unwrap();
+    assert!(matches!(
+        pool.enter(1).0.acquire_queued(
+            now + Duration::from_millis(250),
+            &mut expired,
+            &mut Some(waiter)
+        ),
+        Ok(Acquire::Candidate(..))
+    ));
+    assert_eq!(pool.stats().waiting, 0);
+    assert_eq!(pool.stats().wait_seconds, 0.25);
 }

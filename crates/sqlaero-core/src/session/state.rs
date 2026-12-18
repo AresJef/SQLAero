@@ -561,6 +561,12 @@ impl Facts {
         Ok(())
     }
 
+    /// Whether setup has frozen a delivery baseline for this physical session.
+    #[must_use]
+    pub fn has_delivery_baseline(&self) -> bool {
+        self.baseline.is_some()
+    }
+
     /// Last observed change classification.
     #[must_use]
     pub fn checkout_change(&self) -> CheckoutChange {

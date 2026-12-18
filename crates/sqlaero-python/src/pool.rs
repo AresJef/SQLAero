@@ -93,6 +93,20 @@ impl StateLock {
     }
 }
 
+struct QueueGuard<'a> {
+    pool: &'a Shared,
+    waiter: Option<pool::Waiter>,
+}
+
+impl Drop for QueueGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(waiter) = self.waiter.take() {
+            self.pool
+                .transition(|turn, _, _| turn.leave_queue(waiter, Instant::now(), false));
+        }
+    }
+}
+
 impl Shared {
     fn transition<R>(
         &self,
@@ -114,8 +128,14 @@ impl Shared {
     }
 
     fn wait(&self, py: Python<'_>, generation: u64, deadline: Option<Instant>) -> PyResult<()> {
+        let pid = process::id();
         loop {
             py.check_signals()?;
+            // A signal handler can fork. The child cannot receive broadcasts
+            // from the parent, so re-enter the pool to retire the old epoch.
+            if process::id() != pid {
+                return Ok(());
+            }
             let slice = sqlaero_core::transport::deadline::CONTROL_INTERVAL;
             let duration = deadline.map_or(slice, |end| {
                 slice.min(end.saturating_duration_since(Instant::now()))
@@ -211,7 +231,11 @@ impl Shared {
         )?;
         let mut physical = detach(py, &conn)?;
         physical.timing = timing;
-        self.exchange(py, &mut physical, &mut budget, true)?;
+        if physical.value.facts.has_delivery_baseline() {
+            OpError::check(py, &budget)?;
+        } else {
+            self.exchange(py, &mut physical, &mut budget, true)?;
+        }
         physical.timing.last_used = Instant::now();
         Ok(physical)
     }
@@ -289,12 +313,19 @@ impl Shared {
         deadline: Option<Instant>,
         budget: &mut IoBudget,
     ) -> Result<Py<Connection>, OpError> {
+        let mut queue = QueueGuard {
+            pool: self,
+            waiter: None,
+        };
         loop {
             py.check_signals().map_err(OpError::Signal)?;
             let mut expired = Vec::new();
             // Observe the wake generation in the same critical section as queue admission.
             let (choice, generation) = self.transition(|turn, _, generation| {
-                (turn.acquire(Instant::now(), &mut expired), generation)
+                (
+                    turn.acquire_queued(Instant::now(), &mut expired, &mut queue.waiter),
+                    generation,
+                )
             });
             let choice = choice.map_err(|_| errors::memory_error(py))?;
             drop(expired);
@@ -309,9 +340,9 @@ impl Shared {
                     .into());
                 }
                 Acquire::Wait(waiter) => {
-                    let result = self.wait(py, generation, deadline);
-                    self.transition(|turn, _, _| turn.leave_queue(waiter, Instant::now(), false));
-                    result.map_err(OpError::Signal)?;
+                    queue.waiter = Some(waiter);
+                    self.wait(py, generation, deadline)
+                        .map_err(OpError::Signal)?;
                     OpError::check(py, budget)?;
                     continue;
                 }
@@ -488,11 +519,9 @@ impl Checkout {
 }
 impl Connection {
     pub(crate) fn retire_inherited(&self) {
-        let pool = lock(&self.checkout)
-            .as_ref()
-            .map(|ticket| Arc::clone(&ticket.pool));
-        if let Some(pool) = pool {
-            pool.transition(|_, _, _| ());
+        let ticket = lock(&self.checkout).take();
+        if let Some(ticket) = ticket {
+            ticket.pool.transition(|_, _, _| ());
         }
         self.native.retire();
     }
@@ -527,6 +556,10 @@ impl Drop for Connection {
             .take()
         {
             self.native.retire();
+            if self.inherited() {
+                ticket.pool.transition(|_, _, _| ());
+                return;
+            }
             ticket.settle(Return::Leak);
             warn(c"Unreturned pooled Connection was discarded");
         }
@@ -828,9 +861,20 @@ impl PoolTransaction {
         let result = scope.finish_scope(py, value, true);
         let conn = scope.connection.get();
         if let Err(error) = conn.close_impl(py) {
+            // A failed command claim already retired the pooled checkout and
+            // recorded the busy exit. The same permit can still be in flight.
+            let retired_busy = error.is_instance_of::<errors::InterfaceBusyError>(py)
+                && lock(&conn.checkout).is_none();
             conn.force_discard();
-            if result.is_ok() && value.is_none() {
+            if value.is_none() && result.is_ok() {
                 return Err(error);
+            }
+            if !retired_busy {
+                let primary = match &result {
+                    Err(primary) => primary.clone_ref(py),
+                    Ok(_) => PyErr::from_value(value.clone()),
+                };
+                errors::additional(py, &primary, error, "connection.close");
             }
         }
         result

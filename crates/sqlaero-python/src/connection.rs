@@ -425,8 +425,12 @@ pub(crate) struct Connection {
     pub(crate) transaction_scope: Arc<AtomicBool>,
 }
 impl Connection {
+    pub(crate) fn inherited(&self) -> bool {
+        self.origin_pid != std::process::id()
+    }
+
     pub(crate) fn check_pid(&self, py: Python<'_>) -> PyResult<()> {
-        if self.origin_pid != std::process::id() {
+        if self.inherited() {
             self.retire_inherited();
             return Err(errors::client(
                 py,
@@ -2092,7 +2096,6 @@ pub(crate) fn connect<'py>(
             init,
         ),
         SessionSettings {
-            restoring: false,
             tcp_keepalive,
             policy: &input.tls_policy,
             timeouts: input.timeouts,
@@ -2114,7 +2117,6 @@ pub(crate) fn configured(
     reset: Option<sqlaero_core::session::shared::Physical>,
 ) -> Result<(Connection, IoBudget), OpError> {
     let py = module.py();
-    let restoring = reset.is_some();
     let config = &options.config;
     let input = config.inputs();
     let timeouts = input.timeouts;
@@ -2222,7 +2224,6 @@ pub(crate) fn configured(
         module,
         setup,
         SessionSettings {
-            restoring,
             tcp_keepalive: input.endpoint.tcp_keepalive(),
             policy: &input.tls_policy,
             timeouts: input.timeouts,
@@ -2238,7 +2239,6 @@ pub(crate) fn configured(
 }
 /// Borrow only the facts needed after the handshake takes ownership of credentials.
 struct SessionSettings<'a> {
-    restoring: bool,
     tcp_keepalive: Option<u16>,
     policy: &'a sqlaero_core::transport::tls::TlsPolicy,
     timeouts: ClientTimeouts,
@@ -2268,11 +2268,6 @@ fn establish_connection(
     };
     let (native, mut budget) = NativeConnection::with_retained_budget(ready, total_limit);
     let connection = wrap(module, native, &input, diagnostic_name, unix)?;
-    if input.restoring {
-        let enabled = connection.facts(py)?.multi_statements == Some(true);
-        let mut lease = connection.acquire(py, &mut budget)?;
-        connection.send_multi_option(py, &mut lease, &mut budget, enabled)?;
-    }
     if !user_initialization.is_empty()
         && let Err(primary) = connection.initialize_sql(py, user_initialization, &mut budget)
     {
@@ -2293,7 +2288,6 @@ pub(crate) fn checkout(
         module,
         NativeConnection::from_physical(physical, input.limits.total_result_memory_limit),
         &SessionSettings {
-            restoring: false,
             tcp_keepalive: input.endpoint.tcp_keepalive(),
             policy: &input.tls_policy,
             timeouts: input.timeouts,

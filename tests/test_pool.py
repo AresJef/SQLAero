@@ -6,6 +6,8 @@ import json
 import os
 import pickle
 import signal
+import socket
+from threading import Event
 import stat
 import subprocess
 import sys
@@ -221,12 +223,52 @@ def test_wait_close_and_gc(label: str) -> None:
             with pytest.raises(InterfaceError) as stopped:
                 waiter.result(timeout=1)
             assert stopped.value.code == 65559 and held.ping()
-        assert pool.stats().total == 0
+        assert pool.stats().total == pool.stats().waiting == 0
     abandoned = Pool(options(label))
     abandoned.open()
     with pytest.warns(ResourceWarning, match="Open Pool"):
         del abandoned
         gc.collect()
+
+
+@requires_mysql
+def test_broadcast_admission(label: str) -> None:
+    with Pool(options(label), max_size=1, max_waiting=5) as pool, ThreadPoolExecutor(5) as executor:
+        def borrow() -> None:
+            with pool.acquire():
+                time.sleep(0.02)
+
+        workers = None
+        with pool.acquire():
+            workers = [executor.submit(borrow) for _ in range(5)]
+            deadline = time.monotonic() + 3
+            while pool.stats().waiting != 5:
+                assert time.monotonic() < deadline
+                time.sleep(0.005)
+        assert workers is not None
+        for worker in workers:
+            worker.result(timeout=3)
+        stats = pool.stats()
+        assert stats.acquires == 6 and stats.waits == 5
+        assert stats.waiting == stats.rejections == 0
+
+
+@requires_mysql
+def test_transaction_return_interrupted(label: str) -> None:
+    original = LookupError("business failure")
+    timer = alarm_for(SystemExit(23))
+    with Pool(options(label, init_sql="SELECT SLEEP(0.6)"), max_size=1) as pool:
+        try:
+            with pytest.raises(LookupError) as caught:
+                with pool.transaction() as conn:
+                    conn.cursor().execute("SET @dirty=1")
+                    timer.start(0.2)
+                    raise original
+            assert caught.value is original
+            assert any("Additional failure at connection.close" in note for note in original.__notes__)
+            assert pool.stats().discards == 1
+        finally:
+            timer.close()
 
 
 @requires_mysql
@@ -254,6 +296,8 @@ def test_busy_exit(label: str) -> None:
                         with pytest.raises(InterfaceBusyError):
                             conn.close()
                 assert busy.value.code == 65546
+                assert len(busy.value.__notes__) == 1
+                assert "COMMIT was not attempted" in busy.value.__notes__[0]
                 assert conn is not None and conn.closed and work is not None
                 try:
                     work.result(timeout=2)
@@ -312,14 +356,12 @@ def open_sockets() -> set[int]:
 
 
 def fork_in_fresh_process(label: str, first: str) -> None:
-    import socket
-
     parent, child = socket.socketpair()
     before = open_sockets()
-    with parent, child, Pool(options(label), min_size=4) as pool:
+    with parent, child, Pool(options(label), min_size=5) as pool:
         with pool.acquire() as untouched, pool.acquire() as old, pool.acquire() as streaming:
             inherited = open_sockets() - before
-            assert len(inherited) == 4
+            assert len(inherited) == 5
             lock = untouched.cursor()
             lock.execute("SELECT GET_LOCK('s3_fork_lock',0)")
             assert lock.fetchone() == (1,)
@@ -328,6 +370,7 @@ def fork_in_fresh_process(label: str, first: str) -> None:
             stream = streaming.cursor(streaming=True)
             stream.execute("SELECT 7 UNION ALL SELECT 8")
             assert stream.fetchone() == (7,)
+            explicit = pool.acquire()
             pid = os.fork()
             if pid == 0:
                 parent.close()
@@ -345,6 +388,14 @@ def fork_in_fresh_process(label: str, first: str) -> None:
                     # No second pool call may perform the missing retirement.
                     assert not inherited.intersection(open_sockets())
                     assert untouched.closed and old.closed and streaming.closed
+                    with warnings.catch_warnings(record=True) as recorded:
+                        warnings.simplefilter("always", ResourceWarning)
+                        with pytest.raises(InterfaceError):
+                            explicit.close()
+                        del explicit
+                        gc.collect()
+                    assert not any(w.category is ResourceWarning for w in recorded)
+                    assert pool.stats().leaks == 0
                     child.sendall(b"1")
                     assert child.recv(1) == b"2"
                     with pool.acquire() as new:
@@ -356,6 +407,7 @@ def fork_in_fresh_process(label: str, first: str) -> None:
                     os._exit(1)
                 os._exit(0)
             child.close()
+            explicit.close()
             try:
                 assert parent.recv(1) == b"1"
                 assert old.ping() and untouched.ping()
@@ -487,48 +539,122 @@ def test_call_and_lazy_transaction(label: str) -> None:
             cur.execute("DROP PROCEDURE pool_dirty")
 
 
+def relay(
+    listener: socket.socket, label: str, sent: bytearray, warmed: Event,
+    interrupt: bool, seen: Event,
+) -> None:
+    import select
+
+    with listener.accept()[0] as client, socket.socket(socket.AF_UNIX) as server:
+        server.connect(str(ROOT / f"{label}.sock"))
+        while True:
+            ready, _, _ = select.select([client, server], [], [], 3)
+            if not ready:
+                return
+            for source in ready:
+                data = source.recv(65536)
+                if not data:
+                    return
+                if source is client and warmed.is_set():
+                    sent.extend(data)
+                if source is server and warmed.is_set() and interrupt:
+                    seen.set()
+                    continue
+                (server if source is client else client).sendall(data)
+
+
+@requires_mysql
+@pytest.mark.skipif(os.name == "nt", reason="uses the owned Unix fixture socket")
+@pytest.mark.parametrize("multi", [False, True])
+@pytest.mark.parametrize("init", [None, "SET @seed=73"])
+@pytest.mark.parametrize("database", [None, "sqlaero_test"])
+def test_delivery_packets(
+    label: str, multi: bool, init: str | None, database: str | None,
+) -> None:
+    from uuid import uuid4
+
+    endpoint = ROOT / f"{uuid4().hex}.sock"
+    sent = bytearray()
+    capture = Event()
+    capture.set()
+    try:
+        with socket.socket(socket.AF_UNIX) as listener, ThreadPoolExecutor(1) as executor:
+            listener.bind(str(endpoint))
+            listener.listen(1)
+            listener.settimeout(3)
+            worker = executor.submit(relay, listener, label, sent, capture, False, Event())
+            opts = options(
+                label, unix_socket=endpoint, multi_statements=multi, init_sql=init, database=database,
+            )
+            identity = 0
+            with Pool(opts, max_size=1) as pool:
+                with pool.acquire() as clean:
+                    identity = clean.connection_id
+                assert pool.stats().resets == 0
+                with pool.acquire() as conn:
+                    assert conn.connection_id == identity
+                    conn.cursor().execute("SET @dirty=1")
+                if database is None:
+                    # Dirty SQL invalidates the proof that DATABASE() is NULL.
+                    assert pool.stats().discards == 1 and pool.stats().resets == 0
+                else:
+                    assert pool.stats().resets == 1
+                    with pool.acquire() as restored:
+                        assert restored.connection_id == identity
+                        assert restored.multi_statements is multi
+                    assert pool.stats().resets == 1
+            worker.result(timeout=4)
+    finally:
+        endpoint.unlink(missing_ok=True)
+
+    commands: list[bytes] = []
+    offset = 0
+    while offset < len(sent):
+        size = int.from_bytes(sent[offset:offset + 3], "little")
+        if sent[offset + 3] == 0:
+            commands.append(bytes(sent[offset + 4:offset + 4 + size]))
+        offset += size + 4
+    assert offset == len(sent)
+    options_sent = [cmd for cmd in commands if cmd.startswith(b"\x1b")]
+    if database is None:
+        assert b"\x1f" not in commands and not options_sent
+        phases = [commands]
+    else:
+        reset = commands.index(b"\x1f")
+        restore = commands[reset + 1:]
+        option = bytes((0x1B, int(not multi), 0))
+        assert options_sent == [option] and option in restore
+        if init is not None:
+            assert restore.index(option) < restore.index(b"\x03SET @seed=73")
+        phases = [commands[:reset], restore]
+    for phase in phases:
+        assert sum(cmd.startswith(b"\x03SELECT @@SESSION.autocommit,") for cmd in phase) == 1
+        facts = [cmd for cmd in phase if cmd.startswith(b"\x03SELECT @@SESSION.character_set_client,")]
+        assert len(facts) == int(init is not None)
+        if init is not None:
+            assert phase.index(b"\x03SET @seed=73") < phase.index(facts[0])
+
+
 @requires_mysql
 @pytest.mark.skipif(os.name == "nt", reason="uses the owned Unix fixture socket")
 @pytest.mark.parametrize("mode", ["probe", "custom", "exit", "rollback_custom", "rollback_exit", "pool_gc", "checkout_gc", "clean_close"])
 def test_wire_cleanup_and_probe_interrupt(label: str, mode: str) -> None:
     """Count bytes after warmup or pause just the probe reply on a real session."""
-    import select
-    import socket
-    from threading import Event
     from uuid import uuid4
 
     endpoint = ROOT / f"{uuid4().hex}.sock"
     rollback = mode.startswith("rollback_")
     interrupt = rollback or mode in ("probe", "custom", "exit")
     warmed = Event()
-    sent = 0
+    sent = bytearray()
     seen = Event()
-
-    def relay(listener: socket.socket) -> None:
-        nonlocal sent
-        with listener.accept()[0] as client, socket.socket(socket.AF_UNIX) as server:
-            server.connect(str(ROOT / f"{label}.sock"))
-            while True:
-                ready, _, _ = select.select([client, server], [], [], 3)
-                if not ready:
-                    return
-                for source in ready:
-                    data = source.recv(65536)
-                    if not data:
-                        return
-                    if source is client and warmed.is_set():
-                        sent += len(data)
-                    if source is server and warmed.is_set() and interrupt:
-                        seen.set()
-                        continue
-                    (server if source is client else client).sendall(data)
 
     try:
         with socket.socket(socket.AF_UNIX) as listener, ThreadPoolExecutor(1) as executor:
             listener.bind(str(endpoint))
             listener.listen(1)
             listener.settimeout(3)
-            worker = executor.submit(relay, listener)
+            worker = executor.submit(relay, listener, label, sent, warmed, interrupt, seen)
             pool = Pool(options(label, unix_socket=endpoint), acquire_timeout=2)
             pool.open()
             held = pool.acquire() if rollback else None
@@ -573,9 +699,9 @@ def test_wire_cleanup_and_probe_interrupt(label: str, mode: str) -> None:
             worker.result(timeout=4)
             # COM_QUIT and COM_PING are each a four-byte header and one byte.
             if rollback:
-                assert sent == 5 + len("ROLLBACK AND NO CHAIN NO RELEASE")
+                assert len(sent) == 5 + len("ROLLBACK AND NO CHAIN NO RELEASE")
             else:
-                assert sent == (5 if interrupt or mode == "clean_close" else 0)
+                assert len(sent) == (5 if interrupt or mode == "clean_close" else 0)
     finally:
         endpoint.unlink(missing_ok=True)
 

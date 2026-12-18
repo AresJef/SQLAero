@@ -391,6 +391,39 @@ impl<T> Turn<'_, T> {
         now: Instant,
         expired: &mut Vec<Entry<T>>,
     ) -> Result<Acquire<T>, TryReserveError> {
+        self.acquire_queued(now, expired, &mut None)
+    }
+
+    /// Retry under the admission lock, retaining the original queue interval
+    /// across broadcasts. On error the caller still owns the waiter.
+    /// # Errors
+    /// Returns reservation failure before taking any new slot.
+    pub fn acquire_queued(
+        &mut self,
+        now: Instant,
+        expired: &mut Vec<Entry<T>>,
+        waiter: &mut Option<Waiter>,
+    ) -> Result<Acquire<T>, TryReserveError> {
+        if waiter
+            .as_ref()
+            .is_some_and(|ticket| ticket.0 != self.epoch())
+        {
+            *waiter = None;
+            return Ok(Acquire::Closed);
+        }
+        let choice = self.select(now, expired, waiter)?;
+        if let Some(ticket) = waiter.take() {
+            self.leave_queue(ticket, now, false);
+        }
+        Ok(choice)
+    }
+
+    fn select(
+        &mut self,
+        now: Instant,
+        expired: &mut Vec<Entry<T>>,
+        waiter: &mut Option<Waiter>,
+    ) -> Result<Acquire<T>, TryReserveError> {
         self.ensure_open_for_acquire();
         self.sweep(now, expired)?;
         let pool = &mut self.0;
@@ -410,6 +443,9 @@ impl<T> Turn<'_, T> {
                 return Ok(Acquire::Connect(Dial(pool.epoch)));
             }
         }
+        if let Some(ticket) = waiter.take() {
+            return Ok(Acquire::Wait(ticket));
+        }
         if pool
             .config
             .max_waiting
@@ -422,7 +458,7 @@ impl<T> Turn<'_, T> {
         pool.counts.waits += 1;
         Ok(Acquire::Wait(Waiter(pool.epoch, now)))
     }
-    /// Finish an interval on wake, interruption or timeout.
+    /// Finish an interval on admission, interruption or timeout.
     pub fn leave_queue(&mut self, waiter: Waiter, now: Instant, timed_out: bool) {
         if waiter.0 == self.epoch() {
             self.0.counts.waiting -= 1;
