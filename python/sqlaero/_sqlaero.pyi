@@ -1384,7 +1384,7 @@ class _CursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
     """Private static common surface for all native Cursor classes."""
     def __new__(cls, _factory_only: Never, /) -> Self: ...
     def execute(self, sql: str, args: EscapeInput = ..., *, many: bool = False,
-                itemize: bool = True, local_file: PathInput | None = None) -> _ExecutionCountT:
+                itemize: bool = True) -> _ExecutionCountT:
         """Execute SQL using the native value encoder and positional binding.
 
         Escape validates supported built-in values, real approved subclasses,
@@ -1454,10 +1454,15 @@ class _CursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
         A prepared Cursor sends native scalar parameters at active %s positions,
         does not expand structural fragments or auto-merge VALUES, and does not
         enable public raw ? markers or split multiple SQL into prepared calls.
-        Local-file upload requires ordinary text, one LOAD DATA LOCAL statement,
-        local_infile capability and this call's local_file path. The server's
-        INFILE name never selects an arbitrary client file. No automatic retry
-        or replay occurs after execution may have begun.
+        Use load_local for an authorized LOAD DATA LOCAL INFILE.
+        No automatic retry or replay occurs after execution may have begun.
+        """
+        ...
+    def load_local(self, sql: str, source: PathInput | bytes, args: EscapeInput = ...) -> int:
+        """Upload one regular file or immutable bytes with a single text
+        LOAD DATA LOCAL INFILE and return the affected row count.
+        Requires local_infile=True. The SQL label never selects the source.
+        Keep file contents stable until return. PathLike always means a path.
         """
         ...
     def executemany(self, sql: str, args: EscapeInput) -> _ExecutionCountT:
@@ -2389,7 +2394,7 @@ def connect(*,
 
     multi_statements defaults to True and accepts exact bool; switching later uses
     set_multi_statements(). local_infile defaults to False and accepts exact bool;
-    an upload additionally needs this execution's explicit local_file path.
+    an upload additionally needs an explicit load_local source.
     compression accepts strict algorithm CSV/list/tuple or reusable Compression.
     None disables compression; only explicit uncompressed permission allows raw
     fallback. A shorthand zstd connection uses level 3. Actual negotiated facts

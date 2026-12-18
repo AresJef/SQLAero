@@ -650,9 +650,21 @@ effective time zone to remain reliably UTC.
 Optional connection features include `init_sql`, explicit `show_warnings()` and
 `create_savepoint()`/`rollback_to_savepoint()`/`release_savepoint()`. Protocol
 compression is selected only from the supplied `compression` permissions;
-advanced zstd levels use the immutable `Compression` class. LOCAL upload needs
-both `local_infile=True` and the current execute's `local_file` path; the server's
-INFILE label never authorizes opening a different client file.
+advanced zstd levels use the immutable `Compression` class. To upload data, connect with
+`local_infile=True` and call `cursor.load_local(sql, source, args=...)` with one
+ordinary text `LOAD DATA LOCAL INFILE` statement. For example,
+`cursor.load_local("LOAD DATA LOCAL INFILE %s INTO TABLE orders", b"1\tAda\n", ("orders",))`
+imports one row. The SQL filename is only a label. Only the explicit source
+authorizes an upload. Batches, executable comments and prepared mode are rejected.
+
+Pass immutable `bytes` (including subclasses) for content. Empty bytes import
+zero rows. A string or `os.PathLike` always names a regular file, even when
+`__fspath__` returns bytes. Keep its contents stable until return. SQLAero
+opens it once and reads up to its initial length. Blocking filesystem calls
+can delay cancellation. Uploads use chunks bounded by 64 KiB and
+`max_allowed_packet`. All cursors, including streaming cursors, wait for
+completion and return the affected row count. Client diagnostics omit byte
+content. MySQL error messages pass through and may contain imported values.
 
 SSL supports version bounds, CA directories or memory PEM, and explicit append
 or replace trust policy. `connection.tls_info` is an immutable snapshot of actual

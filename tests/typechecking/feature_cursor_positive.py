@@ -120,4 +120,5 @@ def rows(buffered: Cursor, mapping: DictCursor, stream: SSCursor, mapped_stream:
     assert_type(stream.callproc("report"), int | None)
     assert_type(mapped_stream.callproc("report"), int | None)
     assert_type(stream.call_output_params, Mapping[int, Any] | None)
-    assert_type(mapped_stream.execute("LOAD DATA LOCAL INFILE 'label' INTO TABLE t", local_file="data.csv"), int | None)
+    assert_type(mapped_stream.load_local("LOAD DATA LOCAL INFILE 'label' INTO TABLE t", "data.csv"), int)
+    assert_type(buffered.load_local("LOAD DATA LOCAL INFILE %s INTO TABLE t", b"", args=("label",)), int)

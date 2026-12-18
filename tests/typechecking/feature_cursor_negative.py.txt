@@ -18,9 +18,9 @@ def rejected(connection: Connection, cursor: Cursor, mapping: DictCursor, stream
     connection.transaction(dict, True)  # error: streaming keyword only
     cursor = mapping  # error: distinct runtime classes, not Python inheritance
     cursor = stream  # error: distinct runtime classes, not Python inheritance
-    cursor.execute("SELECT 1", local_file=b"filename")  # error: bare bytes not a path
+    cursor.load_local("SELECT 1", None)  # error: source is required
     cursor.executemany("SELECT %s", [1], itemize=False)  # error: no extra executemany switch
-    cursor.mogrify("SELECT 1", local_file="data.csv")  # error: local_file only on execute
+    cursor.load_local("SELECT 1", memoryview(b""))  # error: mutable buffer
     cursor.mogrify("SELECT 1", timeout=1)  # error: no helper timeout
     cursor.callproc("report", many=True)  # error: one call only
     cursor.callproc("report", parameter_modes="IN")  # error: finite sequence of mode strings

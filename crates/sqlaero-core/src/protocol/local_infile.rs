@@ -24,12 +24,23 @@ pub enum LocalError {
     Channel(#[from] ChannelError),
 }
 
+/// Authorized input category, independent of the server label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceKind {
+    /// An opened regular file.
+    File,
+    /// Caller-owned immutable data.
+    Data,
+}
+
 /// Native upload transfer observations, never an SQL/transaction confirmation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UploadProgress {
-    /// Fixed length observed on the actual opened file.
-    pub opening_length: u64,
-    /// Bytes actually read from that same file.
+    /// Origin of the transfer.
+    pub source: SourceKind,
+    /// Fixed length authorized before sending SQL.
+    pub source_length: u64,
+    /// Bytes made available to the channel.
     pub read_bytes: u64,
     /// Complete data payload bytes flushed through the selected channel.
     pub flushed_bytes: u64,
@@ -67,6 +78,9 @@ impl Upload {
     ) -> Result<Self, LocalError> {
         // Even an empty file uses an empty packet, but a non-empty file must
         // make progress under the configured logical-message bound.
+        if source.read_bytes() != 0 {
+            return Err(WireError::Malformed("LOCAL source already consumed").into());
+        }
         if max_send == 0 && source.remaining() != 0 {
             return Err(WireError::Limit {
                 required: 1,
@@ -81,8 +95,10 @@ impl Upload {
             .min(max_send)
             .min(usize::try_from(source.remaining()).unwrap_or(usize::MAX));
         let mut buffer = Buffer::tracked(&work_scope);
-        buffer.resize(chunk_size, 0).map_err(WireError::from)?;
-        buffer.clear();
+        if source.kind() == SourceKind::File {
+            buffer.resize(chunk_size, 0).map_err(WireError::from)?;
+            buffer.clear();
+        }
         Ok(Self {
             source,
             buffer,
@@ -123,7 +139,8 @@ impl Upload {
     #[must_use]
     pub fn progress(&self) -> UploadProgress {
         UploadProgress {
-            opening_length: self.source.length(),
+            source: self.source.kind(),
+            source_length: self.source.length(),
             read_bytes: self.source.read_bytes(),
             flushed_bytes: self.flushed,
             eof_flushed: self.eof_flushed,
@@ -142,7 +159,19 @@ impl Upload {
         channel: &mut Channel,
         budget: &mut IoBudget,
     ) -> Result<ControlStep<UploadProgress>, LocalError> {
-        let result = self.advance_inner(channel, budget);
+        self.advance_with_data(channel, budget, &[])
+    }
+
+    /// Resume with the same immutable slice on every checkpoint.
+    /// # Errors
+    /// Rejects a length mismatch or a failed transfer.
+    pub fn advance_with_data(
+        &mut self,
+        channel: &mut Channel,
+        budget: &mut IoBudget,
+        data: &[u8],
+    ) -> Result<ControlStep<UploadProgress>, LocalError> {
+        let result = self.advance_inner(data, channel, budget);
         if result.is_err() {
             self.finished = true;
         }
@@ -151,6 +180,7 @@ impl Upload {
 
     fn advance_inner(
         &mut self,
+        data: &[u8],
         channel: &mut Channel,
         budget: &mut IoBudget,
     ) -> Result<ControlStep<UploadProgress>, LocalError> {
@@ -158,10 +188,18 @@ impl Upload {
             return Err(WireError::Malformed("LOCAL upload is not active").into());
         }
         budget.check().map_err(ChannelError::from)?;
+        if let Source::Memory { length, offset } = &mut self.source {
+            if *length != data.len() || *offset > *length {
+                return Err(WireError::Malformed("invalid LOCAL data extent").into());
+            }
+            if self.sender.is_none() {
+                *offset += self.chunk_size.min(*length - *offset);
+            }
+        }
         if self.sender.is_none() {
-            self.eof = self.source.remaining() == 0;
+            self.eof = self.flushed == self.source.length();
             self.buffer.clear();
-            if !self.eof {
+            if !self.eof && self.source.kind() == SourceKind::File {
                 self.buffer
                     .resize(self.chunk_size, 0)
                     .map_err(WireError::from)?;
@@ -177,13 +215,23 @@ impl Upload {
                 // elapsed work belongs to the same operation deadline.
                 budget.check().map_err(ChannelError::from)?;
             }
-            self.sender = Some(MessageWriter::new(self.buffer.len(), self.max_send)?);
+        }
+        let payload = match self.source {
+            Source::Memory { offset, .. } => {
+                &data[usize::try_from(self.flushed)
+                    .map_err(|_| WireError::Malformed("invalid LOCAL offset"))?
+                    ..offset]
+            }
+            Source::File(_) => self.buffer.as_slice(),
+        };
+        if self.sender.is_none() {
+            self.sender = Some(MessageWriter::new(payload.len(), self.max_send)?);
         }
         let sender = match &mut self.sender {
             Some(sender) => sender,
             None => return Err(WireError::Malformed("LOCAL upload has no prepared message").into()),
         };
-        match channel.send_until_control(sender, &self.buffer, budget, Some(&self.work_scope))? {
+        match channel.send_until_control(sender, payload, budget, Some(&self.work_scope))? {
             ControlStep::Ready(()) => {
                 self.sender = None;
                 if self.eof {
@@ -191,7 +239,7 @@ impl Upload {
                     self.finished = true;
                     return Ok(ControlStep::Ready(self.progress()));
                 }
-                self.flushed += self.buffer.len() as u64;
+                self.flushed += payload.len() as u64;
                 // At most one bounded file read and complete data packet
                 // per host signal checkpoint. No sequence/deadline reset.
                 Ok(ControlStep::Control)
@@ -203,13 +251,44 @@ impl Upload {
 
 /// The one actual opened regular-file object authorized for this operation.
 /// Its opening length is fixed; no server filename enters this type's API.
-pub struct Source {
+pub struct FileSource {
     file: File,
     length: u64,
     read: u64,
 }
 
+/// An authorized file or the extent of a borrowed immutable source.
+pub enum Source {
+    /// A regular file held open for this operation.
+    File(FileSource),
+    /// Data stays with the caller across control checkpoints.
+    Memory {
+        /// Total authorized byte count.
+        length: usize,
+        /// End of the current chunk.
+        offset: usize,
+    },
+}
+
 impl Source {
+    /// Authorize the full extent of caller-owned bytes.
+    #[must_use]
+    pub const fn memory(data: &[u8]) -> Self {
+        Self::Memory {
+            length: data.len(),
+            offset: 0,
+        }
+    }
+
+    /// Source category for diagnostics.
+    #[must_use]
+    pub const fn kind(&self) -> SourceKind {
+        match self {
+            Self::File(_) => SourceKind::File,
+            Self::Memory { .. } => SourceKind::Data,
+        }
+    }
+
     /// Open one ordinary file once and retain that same object after path changes.
     /// The caller owns the existing operation deadline before entering this
     /// blocking filesystem call and checks it again immediately afterwards.
@@ -218,29 +297,35 @@ impl Source {
     /// Preserves actual open/metadata failures or rejects a non-regular object.
     pub fn open(path: &Path) -> io::Result<Self> {
         let (file, metadata) = open_regular_file(path, "LOCAL source must be a regular file")?;
-        Ok(Self {
+        Ok(Self::File(FileSource {
             file,
             length: metadata.len(),
             read: 0,
-        })
+        }))
     }
 
     /// Actual length captured from the opened file, without a new path lookup.
     #[must_use]
     pub const fn length(&self) -> u64 {
-        self.length
+        match self {
+            Self::File(file) => file.length,
+            Self::Memory { length, .. } => *length as u64,
+        }
     }
 
     /// Bytes actually read from the same file, independent of network receipt.
     #[must_use]
     pub const fn read_bytes(&self) -> u64 {
-        self.read
+        match self {
+            Self::File(file) => file.read,
+            Self::Memory { offset, .. } => *offset as u64,
+        }
     }
 
     /// Remaining bytes under the original fixed-length authorization.
     #[must_use]
     pub const fn remaining(&self) -> u64 {
-        self.length - self.read
+        self.length().saturating_sub(self.read_bytes())
     }
 
     /// Read at most one caller-bounded chunk and never follow later appends.
@@ -262,14 +347,20 @@ impl Source {
         let length = output
             .len()
             .min(usize::try_from(self.remaining()).unwrap_or(usize::MAX));
-        let read = self.file.read(&mut output[..length])?;
+        let Self::File(file) = self else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "LOCAL data requires a borrowed slice",
+            ));
+        };
+        let read = file.file.read(&mut output[..length])?;
         if read == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "LOCAL source ended before its opening length",
             ));
         }
-        self.read += read as u64;
+        file.read += read as u64;
         Ok(read)
     }
 }
@@ -530,7 +621,8 @@ mod tests {
             assert_eq!(
                 progress,
                 UploadProgress {
-                    opening_length: bytes.len() as u64,
+                    source: SourceKind::File,
+                    source_length: bytes.len() as u64,
                     read_bytes: bytes.len() as u64,
                     flushed_bytes: bytes.len() as u64,
                     eof_flushed: true
@@ -588,7 +680,8 @@ mod tests {
         assert_eq!(
             upload.progress(),
             UploadProgress {
-                opening_length: 100_000,
+                source: SourceKind::File,
+                source_length: 100_000,
                 read_bytes: 50_000,
                 flushed_bytes: 50_000,
                 eof_flushed: false,

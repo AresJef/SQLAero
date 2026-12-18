@@ -20,13 +20,15 @@ from typing import TYPE_CHECKING
 from uuid import uuid4
 
 import pytest
-from sqlaero import Connection
-from sqlaero.errors import InterfaceError, SQLAeroError
+from sqlaero import (
+    ArrowCursor, Connection, Cursor, DictCursor, PandasCursor, PolarsCursor,
+    SSArrowCursor, SSCursor, SSDictCursor, SSPandasCursor, SSPolarsCursor,
+)
+from sqlaero.errors import InterfaceError, NotSupportedError, SQLAeroError
 from test_public_connection import live, requires_mysql
 from tools.mysql_fixture import mysql_command, run as fixture_command
 
 if TYPE_CHECKING:
-    from sqlaero import Cursor, DictCursor, SSCursor, SSDictCursor
     from sqlaero.typing import PathInput
 
 
@@ -93,7 +95,7 @@ class OncePath(os.PathLike[str]):
 
     def __fspath__(self) -> str:
         self.calls += 1
-        assert self.calls == 1, 'local_file must not reopen or reconvert the Python path'
+        assert self.calls == 1, 'load_local must not reopen or reconvert the Python path'
         return str(self.path)
 
 
@@ -184,8 +186,7 @@ def test_only_the_explicit_source_is_imported_and_all_four_cursors_publish_nonro
     with live(local_server, local_infile=True) as connection:
         make_table(connection)
         with cursor_for(connection, kind) as current:
-            assert current.execute(load_sql() + '; /* ; ? %s protected */',
-                                   (str(decoy),), local_file=authorized) == 2
+            assert current.load_local(load_sql() + '; /* ; ? %s protected */', authorized, (str(decoy),)) == 2
             assert current.row_count == current.rowcount == current.affected_rows == 2
             assert current.batch_row_count == 2
             assert current.warning_count == 0
@@ -220,7 +221,7 @@ def test_empty_file_and_unrelated_legal_sql_label_use_the_actual_final_ok(
     with live(local_server, local_infile=True) as connection:
         make_table(connection)
         with connection.cursor() as current:
-            assert current.execute(load_sql(), ('orders; ? %s 中文.csv',), local_file=source) == 0
+            assert current.load_local(load_sql(), source, ('orders; ? %s 中文.csv',)) == 0
             assert current.row_count == current.rowcount == current.batch_row_count == 0
             assert current.warning_count == 0
             assert current.description is None
@@ -240,7 +241,7 @@ def test_actual_server_counts_and_warnings_are_not_inferred_from_file_lines(
         make_table(connection)
         with connection.cursor() as current:
             sql = load_sql().replace(' INTO TABLE ', ' IGNORE INTO TABLE ')
-            assert current.execute(sql, ('duplicate-rows',), local_file=source) == 2
+            assert current.load_local(sql, source, ('duplicate-rows',)) == 2
             assert current.row_count == current.batch_row_count == 2
             assert current.warning_count == 1
             current.execute('SELECT id,txt FROM local_rows ORDER BY id')
@@ -259,7 +260,7 @@ def test_ordinary_symlink_resolution_is_allowed(local_server: str, tmp_path: Pat
     with live(local_server, local_infile=True) as connection:
         make_table(connection)
         with connection.cursor() as current:
-            assert current.execute(load_sql(), ('not-the-link',), local_file=link) == 1
+            assert current.load_local(load_sql(), link, ('not-the-link',)) == 1
             current.execute('SELECT id,txt FROM local_rows')
             assert current.fetchall() == ((1, 'linked-source'),)
 
@@ -289,10 +290,10 @@ def test_upload_work_storage_is_independent_of_result_memory_limits(
         with connection.cursor() as current:
             # Calibrate the real final LOCAL ACK under these exact quotas and
             # transport, before requiring a full 64 KiB file-work block.
-            assert current.execute(load_sql(), ('small-control',), local_file=small) == 1
+            assert current.load_local(load_sql(), small, ('small-control',)) == 1
             assert current.row_count == current.batch_row_count == 1
             assert current.warning_count == 0
-            assert current.execute(load_sql(), ('bounded-work',), local_file=large) == rows
+            assert current.load_local(load_sql(), large, ('bounded-work',)) == rows
             assert current.row_count == current.batch_row_count == rows
             assert current.warning_count == 0
             current.execute('SELECT COUNT(*),MIN(id),MAX(id) FROM local_rows')
@@ -300,8 +301,9 @@ def test_upload_work_storage_is_independent_of_result_memory_limits(
 
 
 @requires_mysql
-def test_large_file_is_chunked_beyond_message_and_result_limits(
-    local_server: str, tmp_path: Path,
+@pytest.mark.parametrize('memory', [False, True])
+def test_large_source_is_chunked_beyond_message_and_result_limits(
+    local_server: str, tmp_path: Path, memory: bool,
 ) -> None:
     source = tmp_path / 'large.tsv'
     source.write_bytes(''.join(f'{index}\trow-{index}-中文🙂\n'
@@ -311,7 +313,7 @@ def test_large_file_is_chunked_beyond_message_and_result_limits(
               result_memory_limit=64 * 1024, total_result_memory_limit=256 * 1024) as connection:
         make_table(connection)
         with connection.cursor() as current:
-            assert current.execute(load_sql(), ('chunked-label',), local_file=source) == 20_000
+            assert current.load_local(load_sql(), source.read_bytes() if memory else source, ('chunked-label',)) == 20_000
             assert current.row_count == current.batch_row_count == 20_000
             assert current.warning_count == 0
             current.execute('SELECT COUNT(*),MIN(id),MAX(id),SUM(txt=CONCAT(\'row-\',id,\'-中文🙂\')) FROM local_rows')
@@ -331,8 +333,10 @@ def test_missing_authority_is_a_local_preflight_failure_preserving_old_results(
         with connection.cursor(dict if dictionary else tuple) as current:
             columns = saved_result(current)
             with pytest.raises(SQLAeroError) as caught:
-                current.execute(load_sql(), ('no-implicit-source',),
-                                local_file=source if provide_source else None)
+                if provide_source:
+                    current.load_local(load_sql(), source, ('no-implicit-source',))
+                else:
+                    current.execute(load_sql(), ('no-implicit-source',))
             assert caught.value.is_server_error is False
             assert 'local' in str(caught.value).lower()
             assert_saved(current, columns, dictionary)
@@ -357,28 +361,28 @@ def test_source_preparation_errors_preserve_old_result_and_original_python_excep
             columns = saved_result(current)
             if bad_source == 'protocol-error':
                 with pytest.raises(RuntimeError) as caught:
-                    current.execute(load_sql(), ('source-error',), local_file=source)
+                    current.load_local(load_sql(), source, ('source-error',))
                 assert caught.value is original
                 assert isinstance(source, BrokenPath) and source.calls == 1
             else:
                 # Local source preparation shares the existing standard-I/O
                 # boundary, including errno-specific OSError subclasses.
                 with pytest.raises(OSError) as caught_native:
-                    current.execute(load_sql(), ('source-error',), local_file=source)
-                assert any('local_file' in note and 'not been sent' in note
+                    current.load_local(load_sql(), source, ('source-error',))
+                assert any('LOCAL' in note and 'not been sent' in note
                            for note in caught_native.value.__notes__)
             assert_saved(current, columns, dictionary)
             assert not connection.closed
 
 
 @requires_mysql
-def test_local_file_rejects_nonpaths_and_never_accepts_python_file_readers(
+def test_local_source_rejects_nonpaths_and_never_accepts_python_file_readers(
     local_server: str, tmp_path: Path,
 ) -> None:
     source = tmp_path / 'valid.tsv'
     source.write_bytes(b'1\tvalid\n')
     with source.open('rb') as file_object, io.BytesIO(b'1\tin-memory\n') as memory_source:
-        invalid_sources: tuple[object, ...] = (True, False, os.fsencode(source), 0, 1.5,
+        invalid_sources: tuple[object, ...] = (True, False, None, bytearray(), memoryview(b"x"), lambda: b"x", 0, 1.5,
                                              memory_source, file_object, iter([b'contents']))
         with live(local_server, local_infile=True) as connection:
             make_table(connection)
@@ -386,7 +390,7 @@ def test_local_file_rejects_nonpaths_and_never_accepts_python_file_readers(
                 for invalid in invalid_sources:
                     columns = saved_result(current)
                     with pytest.raises(TypeError):
-                        getattr(current, 'execute')(load_sql(), ('invalid-source',), local_file=invalid)
+                        getattr(current, 'load_local')(load_sql(), invalid, ('invalid-source',))
                     assert_saved(current, columns, False)
                     assert not connection.closed
 
@@ -413,9 +417,9 @@ def test_upload_is_only_one_plain_text_local_load(
             elif combination == 'special-comment':
                 sql, args = "/*!80000 LOAD DATA LOCAL INFILE 'hidden-label' INTO TABLE local_rows */", ()
             elif combination == 'many':
-                args = [('disallowed-combination',), ('disallowed-combination',)]
-            with pytest.raises(SQLAeroError) as caught:
-                current.execute(sql, args, many=combination == 'many', local_file=source)
+                args = pytest.importorskip('numpy').array([['one'], ['two']])
+            with pytest.raises(NotSupportedError) as caught:
+                current.load_local(sql, source, args)
             assert caught.value.is_server_error is False
             assert any(word in str(caught.value).lower() for word in ('local', 'upload', 'file'))
             assert_saved(current, columns, False)
@@ -426,7 +430,7 @@ def test_upload_is_only_one_plain_text_local_load(
 
 
 @requires_mysql
-def test_source_keyword_is_execute_only_and_not_inherited_by_the_next_call(
+def test_source_authority_is_load_local_only_and_not_inherited_by_the_next_call(
     local_server: str, tmp_path: Path,
 ) -> None:
     source = tmp_path / 'valid.tsv'
@@ -435,11 +439,11 @@ def test_source_keyword_is_execute_only_and_not_inherited_by_the_next_call(
         make_table(connection)
         with connection.cursor() as current:
             unopened = OncePath(source)
-            for method in ('executemany', 'mogrify'):
+            for method in ('execute', 'executemany', 'mogrify'):
                 with pytest.raises(TypeError):
-                    getattr(current, method)(load_sql(), [('label',)], local_file=unopened)
+                    getattr(current, method)(load_sql(), [('label',)], **{'local_' + 'file': unopened})
                 assert unopened.calls == 0
-            assert current.execute(load_sql(), ('first-label',), local_file=source) == 1
+            assert current.load_local(load_sql(), source, ('first-label',)) == 1
             columns = saved_result(current)
             with pytest.raises(SQLAeroError) as caught:
                 current.execute(load_sql(), ('second-label',))
@@ -464,7 +468,7 @@ def test_server_global_refusal_is_a_real_server_error_and_keeps_a_synchronized_c
             assert admin(local_server, 'SELECT @@GLOBAL.local_infile') == '0'
             with connection.cursor() as current:
                 with pytest.raises(SQLAeroError) as caught:
-                    current.execute(load_sql(), ('server-refusal',), local_file=source)
+                    current.load_local(load_sql(), source, ('server-refusal',))
                 assert caught.value.is_server_error is True
                 code = caught.value.code
                 assert code is not None and 0 < code < 65536
@@ -487,7 +491,7 @@ def test_unsolicited_real_request_cannot_read_even_an_existing_test_canary(
         with connection.cursor() as setup:
             setup.execute(f'CREATE TABLE {table}(id INT, txt VARCHAR(80))')
         try:
-            # No local_file is supplied. The existing no-args text path leaves
+            # No source is supplied. The existing no-args text path leaves
             # executable comments to MySQL; a real 0xfb must never authorize IO.
             label = canary.as_posix().replace("'", "''")
             sql = f"/*!80000 LOAD DATA LOCAL INFILE '{label}' INTO TABLE {table} */"
@@ -506,11 +510,12 @@ def test_unsolicited_real_request_cannot_read_even_an_existing_test_canary(
 
 
 @requires_mysql
+@pytest.mark.parametrize('memory', [False, True])
 def test_post_upload_trigger_error_is_not_relabelled_as_a_local_read_failure(
-    local_server: str, tmp_path: Path,
+    local_server: str, tmp_path: Path, memory: bool,
 ) -> None:
     source = tmp_path / 'trigger.tsv'
-    source.write_bytes(b'1\tone\n2\ttwo\n')
+    source.write_bytes(b'1\tsecret_canary\n2\ttwo\n')
     table = 'local_trigger_' + uuid4().hex
     with live(local_server, local_infile=True) as connection:
         with connection.cursor() as setup:
@@ -521,12 +526,107 @@ def test_post_upload_trigger_error_is_not_relabelled_as_a_local_read_failure(
                   "SET MESSAGE_TEXT='actual public LOCAL trigger failure'")
             with connection.cursor() as current:
                 with pytest.raises(SQLAeroError) as caught:
-                    current.execute(load_sql(table), ('trigger-label',), local_file=source)
+                    current.load_local(load_sql(table), source.read_bytes() if memory else source, ('trigger-label',))
                 assert caught.value.is_server_error is True and caught.value.code == 1644
                 assert 'actual public LOCAL trigger failure' in caught.value.message
+                diagnostic = '\n'.join([str(caught.value), *caught.value.__notes__])
+                assert 'secret_canary' not in diagnostic
+                assert f'source_length={source.stat().st_size}' in diagnostic
+                assert ('source=data' if memory else 'source=file') in diagnostic
                 assert not connection.closed
                 assert current.execute('SELECT 9') == 1
                 assert current.fetchone() == (9,)
         finally:
             with live(local_server) as cleanup_connection, cleanup_connection.cursor() as cleanup:
                 cleanup.execute(f'DROP TABLE IF EXISTS {table}')
+
+
+type CursorClass = type[
+    Cursor | DictCursor | SSCursor | SSDictCursor | ArrowCursor | SSArrowCursor |
+    PandasCursor | SSPandasCursor | PolarsCursor | SSPolarsCursor
+]
+
+
+@requires_mysql
+@pytest.mark.parametrize('factory', [
+    Cursor, DictCursor, SSCursor, SSDictCursor, ArrowCursor, SSArrowCursor,
+    PandasCursor, SSPandasCursor, PolarsCursor, SSPolarsCursor,
+])
+def test_every_cursor_completes_file_and_memory_uploads(
+    local_server: str, tmp_path: Path, factory: CursorClass,
+) -> None:
+    name = factory.__name__
+    if 'Arrow' in name or 'Pandas' in name:
+        pytest.importorskip('pyarrow')
+    if 'Pandas' in name:
+        pytest.importorskip('pandas')
+    if 'Polars' in name:
+        pytest.importorskip('polars')
+
+    class Content(bytes):
+        pass
+
+    path = tmp_path / 'one.tsv'
+    path.write_bytes(b'1\tfile\n')
+    with live(local_server, local_infile=True) as connection:
+        make_table(connection)
+        with connection.cursor(factory) as current:
+            assert type(current) is factory
+            cases: list[tuple[Path | bytes, int]] = [
+                (path, 1), (b'2\tbytes\n', 1), (Content(b'3\tsubclass\n'), 1), (b'', 0),
+            ]
+            for source, count in cases:
+                assert current.load_local(load_sql(), source, args=('label',)) == count
+                assert current.rowcount == current.batch_row_count == count
+                assert current.warning_count == 0 and current.description is None
+            with connection.cursor() as check:
+                check.execute('SELECT * FROM local_rows ORDER BY id')
+                assert check.fetchall() == ((1, 'file'), (2, 'bytes'), (3, 'subclass'))
+            for invalid in ('', 'a\0b'):
+                with pytest.raises(ValueError):
+                    current.load_local(load_sql(), invalid, ('label',))
+
+
+@requires_mysql
+@pytest.mark.parametrize('provider', ['numpy', 'pandas', 'polars', 'pyarrow'])
+def test_optional_source_types(local_server: str, provider: str) -> None:
+    module = pytest.importorskip(provider)
+    with live(local_server, local_infile=True) as connection, connection.cursor() as current:
+        make_table(connection)
+        if provider == 'numpy':
+            assert current.load_local(load_sql(), module.bytes_(b'1\tnumpy\n'), ('label',)) == 1
+            current.execute('SELECT * FROM local_rows')
+            assert current.fetchone() == (1, 'numpy')
+            invalid = module.array([1])
+        elif provider == 'pyarrow':
+            invalid = module.py_buffer(b'1\tarrow\n')
+        else:
+            invalid = module.DataFrame({'id': [1]})
+        with pytest.raises(TypeError):
+            current.load_local(load_sql(), invalid, ('label',))
+
+
+@requires_mysql
+def test_load_user_variables_are_reset_on_pool_return(local_server: str) -> None:
+    from sqlaero import Pool
+    from test_pool import options
+
+    table = 'local_pool_' + uuid4().hex
+    with live(local_server) as owner, owner.cursor() as setup:
+        setup.execute(f'CREATE TABLE {table}(id INT)')
+        try:
+            with Pool(options(local_server, local_infile=True), max_size=1) as pool:
+                with pool.acquire() as connection, connection.cursor() as current:
+                    assert current.load_local(load_sql(table), b'1\n', ('plain',)) == 1
+                assert pool.stats().resets == 0
+                with pool.acquire() as connection, connection.cursor() as current:
+                    sql = load_sql(table) + ' (@loaded) SET id=@loaded'
+                    assert current.load_local(sql, b'2\n', ('variable',)) == 1
+                assert pool.stats().resets == 1
+                with pool.acquire() as connection, connection.cursor() as current:
+                    current.execute('SELECT @loaded')
+                    assert current.fetchone() == (None,)
+            setup.execute(f'SELECT id FROM {table} ORDER BY id')
+            assert setup.fetchall() == ((1,), (2,))
+        finally:
+            setup.execute(f'DROP TABLE {table}')

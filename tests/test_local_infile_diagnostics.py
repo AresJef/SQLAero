@@ -15,6 +15,10 @@ import select
 import socket
 from threading import Event
 from typing import cast
+from types import FrameType
+
+from _native_signal import NativeAlarm
+from sqlaero.errors import OperationalTimeoutError
 
 import pytest
 from sqlaero import Connection, SSL
@@ -39,7 +43,7 @@ class _Trace:
 
 @contextmanager
 def _upload_connection(
-    label: str, source: Path, *, truncate: bool,
+    label: str, source: Path, *, truncate: bool, stall: bool = False,
 ) -> Generator[tuple[Connection, _Trace], None, None]:
     """Intercept only one fixed LOAD, without guessing a file from its label."""
     trace = _Trace()
@@ -76,6 +80,9 @@ def _upload_connection(
                                     trace.boundary.set()
                                 else:
                                     trace.bytes += size
+                                    if stall:
+                                        stop.wait(6)
+                                        return
                             elif header[3] == 0 and payload.startswith(b'\x03LOAD DATA LOCAL INFILE '):
                                 assert not trace.query, 'this peer controls exactly one LOAD'
                                 trace.query = True
@@ -133,8 +140,7 @@ def test_local_short_read_preserves_source_and_known_transfer_facts(
         _table(connection)
         with connection.cursor() as current:
             with pytest.raises(OSError) as caught:
-                current.execute(load_sql('local_diagnostic_rows'), ('unrelated-label',),
-                                local_file=source)
+                current.load_local(load_sql('local_diagnostic_rows'), source, ('unrelated-label',))
             assert 'opening length' in str(caught.value)
             assert connection.closed
             assert trace.boundary.wait(5), 'the retired upload did not reach the peer boundary'
@@ -144,11 +150,11 @@ def test_local_short_read_preserves_source_and_known_transfer_facts(
             diagnostic = '\n'.join([str(caught.value), *notes])
             assert 'outcome is unknown' in diagnostic
             compact = diagnostic.lower().replace(' ', '')
-            expected = ('opening_length=100000', 'read_bytes=50000',
+            expected = ('source=file', 'source_length=100000', 'read_bytes=50000',
                         'flushed_bytes=50000', 'eof_flushed=false')
             missing = [fact for fact in expected if fact not in compact]
             if str(source) not in diagnostic and str(source).replace('\\', '\\\\') not in diagnostic:
-                missing.append('actual local_file source path')
+                missing.append('actual LOCAL source path')
             assert not missing, f'missing known LOCAL failure facts: {missing}'
             assert CANARY not in diagnostic
 
@@ -161,8 +167,7 @@ def test_local_success_keeps_real_ack_and_complete_eof_with_the_same_peer(
     with _upload_connection(local_server, source, truncate=False) as (connection, trace):
         _table(connection)
         with connection.cursor() as current:
-            assert current.execute(load_sql('local_diagnostic_rows'), ('unrelated-label',),
-                                   local_file=source) == 5_000
+            assert current.load_local(load_sql('local_diagnostic_rows'), source, ('unrelated-label',)) == 5_000
             assert current.row_count == current.batch_row_count == 5_000
             assert current.warning_count == 0
             assert trace.boundary.wait(5)
@@ -171,3 +176,42 @@ def test_local_success_keeps_real_ack_and_complete_eof_with_the_same_peer(
             assert not connection.closed
             current.execute('SELECT COUNT(*) FROM local_diagnostic_rows')
             assert current.fetchone() == (5_000,)
+
+
+@requires_mysql
+@pytest.mark.parametrize('interruption', ['write', 'operation', 'sigint'])
+def test_interrupted_memory_upload_retires_connection_without_exposing_data(
+    local_server: str, tmp_path: Path, interruption: str,
+) -> None:
+    payload = ROW * 1_000_000
+    with _upload_connection(local_server, tmp_path, truncate=False, stall=True) as (connection, trace):
+        _table(connection)
+
+        def interrupt(number: int, frame: FrameType | None) -> None:
+            if trace.bytes:
+                raise KeyboardInterrupt
+
+        with connection.cursor() as current:
+            if interruption == 'sigint':
+                alarm = NativeAlarm(interrupt, sigint=True)
+                try:
+                    alarm.start(0.05, 0.05)
+                    with pytest.raises(KeyboardInterrupt) as signal_error:
+                        current.load_local(load_sql('local_diagnostic_rows'), payload, ('label',))
+                finally:
+                    alarm.close()
+                error = signal_error.value
+            else:
+                if interruption == 'operation':
+                    connection.operation_timeout = 0.5
+                else:
+                    connection.write_timeout = 0.5
+                with pytest.raises(OperationalTimeoutError) as timeout:
+                    current.load_local(load_sql('local_diagnostic_rows'), payload, ('label',))
+                assert timeout.value.code == (65544 if interruption == 'operation' else 65554)
+                error = timeout.value
+            assert connection.closed and trace.requested and trace.bytes == 65536 and not trace.eof
+            diagnostic = '\n'.join([str(error), *error.__notes__])
+            assert CANARY not in diagnostic
+            assert 'source=data' in diagnostic and f'source_length={len(payload)}' in diagnostic
+            assert 'eof_flushed=false' in diagnostic

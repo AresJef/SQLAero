@@ -131,7 +131,7 @@ impl ResponsePhase {
 }
 
 enum ReadMode<'a> {
-    Buffered,
+    Buffered(&'a [u8]),
     Stream(NonZeroUsize),
     Skip(&'a mut usize),
 }
@@ -627,10 +627,7 @@ impl Query {
         channel: &mut Channel,
         budget: &mut IoBudget,
     ) -> Result<ControlStep<Response>, QueryError> {
-        if self.managed.is_some() {
-            return Err(WireError::Malformed("managed query needs managed delivery").into());
-        }
-        self.advance_buffered_raw(channel, budget)
+        self.advance_with_data(channel, budget, &[])
     }
 
     fn advance_buffered_raw(
@@ -638,10 +635,34 @@ impl Query {
         channel: &mut Channel,
         budget: &mut IoBudget,
     ) -> Result<ControlStep<Response>, QueryError> {
+        self.advance_buffered(channel, budget, &[])
+    }
+
+    /// Advance a buffered text upload with the original caller-owned bytes.
+    /// # Errors
+    /// Rejects managed delivery or propagates the command failure.
+    pub fn advance_with_data(
+        &mut self,
+        channel: &mut Channel,
+        budget: &mut IoBudget,
+        data: &[u8],
+    ) -> Result<ControlStep<Response>, QueryError> {
+        if self.managed.is_some() {
+            return Err(WireError::Malformed("managed query needs managed delivery").into());
+        }
+        self.advance_buffered(channel, budget, data)
+    }
+
+    fn advance_buffered(
+        &mut self,
+        channel: &mut Channel,
+        budget: &mut IoBudget,
+        data: &[u8],
+    ) -> Result<ControlStep<Response>, QueryError> {
         let result = if self.streaming {
             Err(WireError::Malformed("streaming query needs stream delivery").into())
         } else {
-            self.advance_inner(channel, budget, ReadMode::Buffered)
+            self.advance_inner(channel, budget, ReadMode::Buffered(data))
                 .and_then(|step| match step {
                     ControlStep::Ready(Some(Delivery::Buffered(response))) => {
                         Ok(ControlStep::Ready(response))
@@ -723,7 +744,11 @@ impl Query {
             if let Some(upload) = self.local_upload.as_mut()
                 && upload.is_requested()
             {
-                match upload.advance(channel, budget)? {
+                let data = match mode {
+                    ReadMode::Buffered(data) => data,
+                    _ => &[],
+                };
+                match upload.advance_with_data(channel, budget, data)? {
                     ControlStep::Ready(progress) => {
                         self.local_progress = Some(progress);
                         self.local_upload = None;
@@ -783,7 +808,7 @@ impl Query {
                     .collector
                     .push_stream(&data, limit.get())
                     .map(|event| event.map(Delivery::Streaming)),
-                ReadMode::Buffered => self
+                ReadMode::Buffered(_) => self
                     .collector
                     .push(&data)
                     .map(|response| response.map(Delivery::Buffered)),

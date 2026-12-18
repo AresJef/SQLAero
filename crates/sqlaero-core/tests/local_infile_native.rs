@@ -2,7 +2,7 @@
 
 use sqlaero_core::charset;
 use sqlaero_core::protocol::CapabilityFlags;
-use sqlaero_core::protocol::local_infile::{Source, UploadProgress};
+use sqlaero_core::protocol::local_infile::{Source, SourceKind, UploadProgress};
 use sqlaero_core::result::text::{Response, ResultError, StreamEvent};
 use sqlaero_core::session::connect::{
     Authenticated, ConnectParams, ConnectTls, Endpoint, Establish,
@@ -212,6 +212,7 @@ impl Drop for LocalFile {
 fn load(
     connection: &mut Authenticated,
     source: Source,
+    data: &[u8],
     sql: &str,
     mut budget: IoBudget,
 ) -> (Result<Response, QueryError>, UploadProgress, bool) {
@@ -222,7 +223,7 @@ fn load(
         .with_local_infile(source)
         .unwrap();
     let result = loop {
-        match job.advance(&mut connection.channel, &mut budget) {
+        match job.advance_with_data(&mut connection.channel, &mut budget, data) {
             Ok(ControlStep::Ready(response)) => break Ok(response),
             Ok(ControlStep::Control) => (),
             Err(error) => break Err(error),
@@ -266,16 +267,18 @@ fn local_cases(label: &str) {
         let (result, progress, server_error) = load(
             &mut connection,
             source,
+            &[],
             "LOAD DATA LOCAL INFILE '/this/server/label/does/not/select/a/local/path/🙂' INTO TABLE c_local_data CHARACTER SET utf8mb4",
             operation,
         );
         assert!(!server_error);
         assert_eq!(result.unwrap().completion().affected_rows(), 10_000);
-        assert!(progress.opening_length > 4096);
+        assert!(progress.source_length > 4096);
         assert_eq!(
             progress,
             UploadProgress {
-                opening_length: text.len() as u64,
+                source: SourceKind::File,
+                source_length: text.len() as u64,
                 read_bytes: text.len() as u64,
                 flushed_bytes: text.len() as u64,
                 eof_flushed: true
@@ -296,6 +299,20 @@ fn local_cases(label: &str) {
             .collect();
         assert_eq!(values, [b"10000".as_slice(), b"1", b"10000", b"10000"]);
         sql(&mut connection, "TRUNCATE TABLE c_local_data").unwrap();
+        let (result, progress, server_error) = load(
+            &mut connection,
+            Source::memory(text.as_bytes()),
+            text.as_bytes(),
+            "LOAD DATA LOCAL INFILE 'memory' INTO TABLE c_local_data CHARACTER SET utf8mb4",
+            budget(),
+        );
+        assert!(!server_error);
+        assert_eq!(result.unwrap().completion().affected_rows(), 10_000);
+        assert_eq!(progress.source, SourceKind::Data);
+        assert_eq!(progress.source_length, text.len() as u64);
+        assert_eq!(progress.flushed_bytes, progress.source_length);
+        assert!(progress.eof_flushed);
+        sql(&mut connection, "TRUNCATE TABLE c_local_data").unwrap();
         let empty = LocalFile::new(b"");
         let operation = budget();
         let source = Source::open(&empty.path).unwrap();
@@ -303,6 +320,7 @@ fn local_cases(label: &str) {
         let (result, progress, _) = load(
             &mut connection,
             source,
+            &[],
             "LOAD DATA LOCAL INFILE 'any-empty-label' INTO TABLE c_local_data CHARACTER SET utf8mb4",
             operation,
         );
@@ -310,7 +328,8 @@ fn local_cases(label: &str) {
         assert_eq!(
             progress,
             UploadProgress {
-                opening_length: 0,
+                source: SourceKind::File,
+                source_length: 0,
                 read_bytes: 0,
                 flushed_bytes: 0,
                 eof_flushed: true
@@ -379,6 +398,7 @@ fn local_server_errors(label: &str) {
     let (result, progress, server_error) = load(
         &mut connection,
         source,
+        &[],
         "LOAD DATA LOCAL INFILE 'server-disabled' INTO TABLE c_local_disabled",
         operation,
     );
@@ -409,6 +429,7 @@ fn local_server_errors(label: &str) {
     let (result, progress, server_error) = load(
         &mut connection,
         source,
+        &[],
         "LOAD DATA LOCAL INFILE 'error-after-upload' INTO TABLE c_local_trigger_error",
         operation,
     );

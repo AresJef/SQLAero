@@ -1,9 +1,9 @@
 //! One-operation LOCAL path attachment and read-only statement preparation.
 
 use crate::{config, errors};
-use pyo3::prelude::*;
+use pyo3::{prelude::*, pybacked::PyBackedBytes, types::PyBytes};
 use sqlaero_core::bind::{Context, template::Compiler};
-use sqlaero_core::protocol::local_infile::Source;
+use sqlaero_core::protocol::local_infile::{Source, SourceKind};
 use sqlaero_core::{session::query::Query, transport::deadline::IoBudget};
 use std::path::{Path, PathBuf};
 
@@ -16,8 +16,12 @@ pub(crate) fn failure(py: Python<'_>, job: &Query, primary: &PyErr) {
             py,
             primary,
             format_args!(
-                "LOCAL upload observations: opening_length={}, read_bytes={}, flushed_bytes={}, eof_flushed={}. Flushed bytes describe this client's completed channel writes, not proof of server receipt, SQL success or transaction commit.",
-                progress.opening_length,
+                "LOCAL upload observations: source={}, source_length={}, read_bytes={}, flushed_bytes={}, eof_flushed={}. Flushed bytes describe this client's completed channel writes, not proof of server receipt, SQL success or transaction commit.",
+                match progress.source {
+                    SourceKind::File => "file",
+                    SourceKind::Data => "data",
+                },
+                progress.source_length,
                 progress.read_bytes,
                 progress.flushed_bytes,
                 progress.eof_flushed,
@@ -26,18 +30,34 @@ pub(crate) fn failure(py: Python<'_>, job: &Query, primary: &PyErr) {
     }
 }
 
-/// Resolve one optional Python path before entering native wire protection.
-/// The caller already protects this Cursor, and retains its original operation
-/// budget across the path protocol, file opening, upload and final response.
-pub(crate) fn path(
-    py: Python<'_>,
-    value: Option<&Bound<'_, PyAny>>,
-    budget: &IoBudget,
-) -> PyResult<Option<PathBuf>> {
-    crate::control::check(py, budget)?;
-    let path = config::optional_path(value, "local_file")?;
-    crate::control::check(py, budget)?;
-    Ok(path)
+/// Keep the Python owner alive across every detached write and checkpoint.
+pub(crate) enum Input {
+    File(PathBuf),
+    Data(PyBackedBytes),
+}
+
+impl Input {
+    pub(crate) fn resolve(
+        py: Python<'_>,
+        value: &Bound<'_, PyAny>,
+        budget: &IoBudget,
+    ) -> PyResult<Self> {
+        crate::control::check(py, budget)?;
+        let input = if let Ok(bytes) = value.cast::<PyBytes>() {
+            Self::Data(PyBackedBytes::from(bytes.clone()))
+        } else {
+            Self::File(config::path(value, "source")?)
+        };
+        crate::control::check(py, budget)?;
+        Ok(input)
+    }
+
+    pub(crate) fn prepare(&self, py: Python<'_>, budget: &IoBudget) -> PyResult<Source> {
+        match self {
+            Self::File(path) => open(py, path, budget),
+            Self::Data(bytes) => Ok(Source::memory(bytes)),
+        }
+    }
 }
 
 /// Open exactly one actual regular-file source after the caller has validated
@@ -51,9 +71,9 @@ pub(crate) fn open(py: Python<'_>, path: &Path, budget: &IoBudget) -> PyResult<S
         errors::note_format(
             py,
             &primary,
-            format_args!("while preparing local_file source {path:?}; SQL has not been sent"),
+            format_args!("while preparing LOCAL source {path:?}; SQL has not been sent"),
         );
-        errors::at(py, primary, "local_file preparation")
+        errors::at(py, primary, "LOCAL preparation")
     })?;
     crate::control::check(py, budget)?;
     Ok(source)
@@ -145,16 +165,14 @@ mod tests {
     fn none_and_nonpaths_follow_the_existing_path_boundary() {
         Python::initialize();
         Python::attach(|py| {
-            assert!(path(py, None, &budget()).unwrap().is_none());
             assert!(
-                path(py, Some(py.None().bind(py)), &budget())
-                    .unwrap()
-                    .is_none()
+                matches!(Input::resolve(py, py.None().bind(py), &budget()), Err(error) if error.is_instance_of::<PyTypeError>(py))
             );
             for source in [
                 c"True",
                 c"False",
-                c"b'file'",
+                c"bytearray()",
+                c"memoryview(b'file')",
                 c"1",
                 c"1.5",
                 c"iter([b'contents'])",
@@ -162,16 +180,18 @@ mod tests {
             ] {
                 let value = py.eval(source, None, None).unwrap();
                 assert!(
-                    path(py, Some(&value), &budget())
-                        .unwrap_err()
+                    Input::resolve(py, &value, &budget())
+                        .err()
+                        .unwrap()
                         .is_instance_of::<PyTypeError>(py)
                 );
             }
             for source in [c"''", c"'a'+chr(0)+'b'"] {
                 let value = py.eval(source, None, None).unwrap();
                 assert!(
-                    path(py, Some(&value), &budget())
-                        .unwrap_err()
+                    Input::resolve(py, &value, &budget())
+                        .err()
+                        .unwrap()
                         .is_instance_of::<PyValueError>(py)
                 );
             }
@@ -192,7 +212,9 @@ mod tests {
                     .into_any(),
             ] {
                 let value = module.getattr("Once").unwrap().call1((source,)).unwrap();
-                let native = path(py, Some(&value), &budget()).unwrap().unwrap();
+                let Input::File(native) = Input::resolve(py, &value, &budget()).unwrap() else {
+                    panic!("expected file")
+                };
                 assert_eq!(native, PathBuf::from("授权-🙂.tsv"));
                 assert_eq!(
                     value.getattr("calls").unwrap().extract::<usize>().unwrap(),
@@ -200,7 +222,7 @@ mod tests {
                 );
             }
             let value = module.getattr("Broken").unwrap().call0().unwrap();
-            let error = path(py, Some(&value), &budget()).unwrap_err();
+            let error = Input::resolve(py, &value, &budget()).err().unwrap();
             assert!(error.is_instance_of::<PyRuntimeError>(py));
             assert!(error.value(py).is(module.getattr("original").unwrap()));
             assert_eq!(
@@ -211,14 +233,16 @@ mod tests {
     }
 
     #[test]
-    fn opened_source_stays_on_the_same_file_and_fixed_opening_length() {
+    fn opened_source_stays_on_the_same_file_and_fixed_source_length() {
         Python::initialize();
         Python::attach(|py| {
             let directory = Directory::new();
             let source_path = directory.0.join("授权-🙂.tsv");
             fs::write(&source_path, b"original").unwrap();
             let value = source_path.clone().into_pyobject(py).unwrap();
-            let native = path(py, Some(&value), &budget()).unwrap().unwrap();
+            let Input::File(native) = Input::resolve(py, &value, &budget()).unwrap() else {
+                panic!("expected file")
+            };
             let mut source = open(py, &native, &budget()).unwrap();
             assert_eq!(source.length(), 8);
             let renamed = directory.0.join("renamed.tsv");
@@ -287,7 +311,7 @@ mod tests {
         Python::initialize();
         Python::attach(|py| {
             let trap = py.eval(c"type('Trap', (), {'__fspath__': lambda self: (_ for _ in ()).throw(AssertionError('must not call'))})()", None, None).unwrap();
-            let error = path(py, Some(&trap), &expired()).unwrap_err();
+            let error = Input::resolve(py, &trap, &expired()).err().unwrap();
             assert!(error.to_string().contains("operation deadline"));
             let error = open(py, Path::new("/does-not-exist/a-local-file"), &expired())
                 .err()
@@ -310,7 +334,7 @@ mod tests {
                 None,
                 None,
             );
-            let error = path(py, Some(&slow), &limited).unwrap_err();
+            let error = Input::resolve(py, &slow, &limited).err().unwrap();
             assert!(error.to_string().contains("operation deadline"));
         });
     }

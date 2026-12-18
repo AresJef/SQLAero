@@ -724,6 +724,23 @@ impl Connection {
     ) -> Result<Response, DriveFailure> {
         self.drive_next(py, lease, job, budget, role, Query::advance)
     }
+    pub(crate) fn drive_user_set(
+        &self,
+        py: Python<'_>,
+        lease: &mut CommandLease<'_>,
+        job: &mut Query,
+        budget: &mut IoBudget,
+        data: &[u8],
+    ) -> Result<Response, DriveFailure> {
+        self.drive_next(
+            py,
+            lease,
+            job,
+            budget,
+            CommandRole::UserSql,
+            |job, channel, budget| job.advance_with_data(channel, budget, data),
+        )
+    }
     pub(crate) fn drive_stream(
         &self,
         py: Python<'_>,
@@ -803,8 +820,8 @@ impl Connection {
             None
         };
         loop {
-            // Only the native session reference crosses detach. The !Send wire
-            // MutexGuard remains on this thread, and no Python input is borrowed.
+            // The wire guard stays on this thread. A LOCAL byte slice is
+            // immutable and its owner stays on the calling stack.
             let mut io = match lease.query_io() {
                 Ok(session) => session,
                 Err(error) => {
@@ -1757,7 +1774,7 @@ macro_rules! connection_api {
             #[getter] fn connection_id(&self) -> u32 { self.native.metadata.connection_id }
             /// Actual negotiated LOCAL upload capability; strict opt-in at
             /// connect, default False. Each upload also requires its own
-            /// execute(local_file=...) path. Reading performs no I/O and remains
+            /// load_local source. Reading performs no I/O and remains
             /// valid after close; this grants no server-selected file access.
             #[getter] fn local_infile(&self) -> bool { self.local_infile}
             /// Actual negotiated compression as an immutable cached snapshot,
@@ -1969,8 +1986,7 @@ connection_api! {
 ///
 /// multi_statements defaults to True and requires an exact bool; later changes
 /// use set_multi_statements(). local_infile defaults to False and requires an
-/// exact bool. An upload also needs that execute() call's explicit local_file
-/// path; a server-supplied filename never authorizes a local file by itself.
+/// exact bool. An upload also needs an explicit load_local source; a server-supplied filename never authorizes a local file by itself.
 ///
 /// compression accepts an algorithm CSV str, list[str], tuple[str, ...], a
 /// reusable Compression configuration, or None to disable compression. Shorthand

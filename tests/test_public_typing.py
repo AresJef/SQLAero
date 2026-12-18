@@ -271,6 +271,8 @@ def accepted(cursor: Cursor, integers: list[int], mapping: dict[str, int]) -> No
     cursor.execute("SELECT %s", b"binary")
     cursor.execute("SELECT %s", Decimal("1.2"))
     cursor.execute("SELECT %s", datetime(2024, 1, 1))
+    count: int = cursor.load_local("LOAD DATA LOCAL INFILE %s INTO TABLE t", b"", ("label",))
+    assert count >= 0
     cursor.execute("SELECT %s", integers)
     cursor.execute("SELECT %s", mapping)
     cursor.execute("SELECT %s", mapping.items())

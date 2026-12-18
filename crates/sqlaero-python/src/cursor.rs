@@ -4,7 +4,7 @@
 
 use crate::{
     config::{self, Argument},
-    connection::{CommandRole, Connection},
+    connection::Connection,
     errors, metadata, output,
     py_util::SignedInteger,
     reader::{PrefixCredit, Reader},
@@ -1276,6 +1276,7 @@ impl CursorCore {
         connection: &Connection,
         lease: &mut CommandLease<'_>,
         mut job: Query,
+        upload_data: &[u8],
         budget: &mut IoBudget,
         source_rows: std::ops::Range<usize>,
         final_request: bool,
@@ -1288,13 +1289,8 @@ impl CursorCore {
         let mut set_index = 0;
         let mut current_codec = Some(codec);
         loop {
-            let response = match connection.drive_set(
-                py,
-                lease,
-                &mut job,
-                budget,
-                CommandRole::UserSql,
-            ) {
+            let response = match connection.drive_user_set(py, lease, &mut job, budget, upload_data)
+            {
                 Ok(response) => response,
                 Err(failure) => {
                     let recovery_error = match (first, failure.confirmation()) {
@@ -1584,7 +1580,7 @@ impl CursorCore {
         args: Argument<'_>,
         many: &Argument<'_>,
         itemize: &Argument<'_>,
-        local_file: Option<&Bound<'_, PyAny>>,
+        upload: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let _operation = self.reader.operation(py)?;
         self.reader.open(py)?;
@@ -1608,13 +1604,16 @@ impl CursorCore {
         // The Cursor operation is already protected, but user __fspath__ runs
         // before acquiring the wire. The same original budget then covers
         // native opening, the upload and its actual final server response.
-        let local_path = crate::local::path(py, local_file, &budget)?;
+        let input = upload
+            .map(|value| crate::local::Input::resolve(py, value, &budget))
+            .transpose()?;
+        let streaming = self.streaming && input.is_none();
         self.reader.open(py)?;
-        if local_path.is_some() && (many || self.prepared) {
+        if input.is_some() && (many || self.prepared) {
             return Err(errors::client(
                 py,
                 ClientErrorCode::UnsupportedCapability,
-                "local_file requires one ordinary text LOAD DATA LOCAL INFILE; many/executemany and prepared uploads are not supported",
+                "load_local requires one ordinary text LOAD DATA LOCAL INFILE; many/executemany and prepared uploads are not supported",
             ));
         }
         connection.open(py)?;
@@ -1650,11 +1649,11 @@ impl CursorCore {
                 &types,
                 &crate::control::Control::new(&budget, &validate),
             )?;
-            if local_path.is_some() && planner.is_batch() {
+            if input.is_some() && planner.is_batch() {
                 return Err(errors::client(
                     py,
                     ClientErrorCode::UnsupportedCapability,
-                    "local_file cannot be shared across a batch of logical input rows; use a single text LOAD operation",
+                    "load_local cannot be shared across a batch of logical input rows; use a single text LOAD operation",
                 ));
             }
             loop {
@@ -1702,22 +1701,24 @@ impl CursorCore {
                     let (bytes, is_local) =
                         crate::local::statement(py, request.bytes, &context, ansi, &budget)?;
                     request.bytes = bytes;
-                    match (is_local, local_path.as_ref()) {
-                        (true, Some(path)) if connection.local_infile && request.final_request => {
-                            Some(crate::local::open(py, path, &budget)?)
+                    match (is_local, input.as_ref()) {
+                        (true, Some(source))
+                            if connection.local_infile && request.final_request =>
+                        {
+                            Some(source.prepare(py, &budget)?)
                         }
                         (true, _) => {
                             return Err(errors::client(
                                 py,
                                 ClientErrorCode::UnsupportedCapability,
-                                "LOAD DATA LOCAL INFILE requires connect(local_infile=True) and this single execute call's local_file path; no source was opened and SQL was not sent",
+                                "LOAD DATA LOCAL INFILE requires connect(local_infile=True) and an explicit load_local source; no source was opened and SQL was not sent",
                             ));
                         }
                         (false, Some(_)) => {
                             return Err(errors::client(
                                 py,
                                 ClientErrorCode::UnsupportedCapability,
-                                "local_file is accepted only for one reliably recognized ordinary text LOAD DATA LOCAL INFILE; multi-SQL, special executable comments and other statements are not upload authorizations",
+                                "load_local is accepted only for one reliably recognized ordinary text LOAD DATA LOCAL INFILE; multi-SQL, special executable comments and other statements are not upload authorizations",
                             ));
                         }
                         (false, None) => None,
@@ -1731,14 +1732,14 @@ impl CursorCore {
                     None => job,
                 };
                 crate::control::check(py, &budget)?;
-                let job = if self.streaming && request.final_request {
+                let job = if streaming && request.final_request {
                     job.with_streaming()
                         .map_err(|error| errors::query(py, error))?
                 } else {
                     job
                 };
                 self.handoff(py, &mut begun, &mut snapshot)?;
-                if self.streaming && request.final_request {
+                if streaming && request.final_request {
                     let prefix = ConfirmedPrefix {
                         commands: collected.prefix.commands,
                         source_rows: collected.prefix.source_rows,
@@ -1764,6 +1765,10 @@ impl CursorCore {
                     &connection,
                     &mut lease,
                     job,
+                    match &input {
+                        Some(crate::local::Input::Data(bytes)) => bytes,
+                        _ => &[],
+                    },
                     &mut budget,
                     request.source_rows,
                     request.final_request,
@@ -1793,13 +1798,13 @@ impl CursorCore {
             )
         };
         if let Err(error) = &result
-            && let Some(path) = &local_path
+            && let Some(crate::local::Input::File(path)) = &input
         {
             errors::note_format(
                 py,
                 error,
                 format_args!(
-                    "while executing with authorized local_file source {path:?}; no file contents are included in this diagnostic"
+                    "while executing with authorized source=file {path:?}; no file contents are included in this diagnostic"
                 ),
             );
         }
@@ -2171,9 +2176,8 @@ impl CursorCore {
         args: Argument<'_>,
         many: Argument<'_>,
         itemize: Argument<'_>,
-        local_file: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        self.run(py, sql, args, &many, &itemize, local_file)
+        self.run(py, sql, args, &many, &itemize, None)
             .map_err(|error| errors::at(py, error, "cursor.execute"))
     }
 
@@ -2572,19 +2576,21 @@ macro_rules! cursor_api {
             /// Keep args and all nested mutable values unchanged until this
             /// call returns. Each constructed Rust request owns stable bytes;
             /// batch construction does not provide an atomic snapshot of all inputs.
-            /// local_file optionally selects one regular local source through
-            /// str/Path/PathLike. Upload requires connect(local_infile=True) and
-            /// one ordinary text LOAD DATA LOCAL INFILE, without a batch or
-            /// prepared mode. The SQL filename is only a protocol label and
-            /// never selects the actual file. Rust opens the explicit source
-            /// once and uploads only its opening length in bounded chunks.
-            /// Keep its contents stable through return. Filesystem calls are
-            /// cooperatively checked against the original operation budget;
-            /// blocking OS I/O cannot promise a hard interruption deadline.
-            /// Native opening errors preserve standard OSError/errno details.
-            #[pyo3(signature=(sql,args=Argument::default(),*,many=Argument::default(),itemize=Argument::default(),local_file=None))]
-            #[pyo3(text_signature="($self, sql, args=..., *, many=False, itemize=True, local_file=None)")]
-            fn execute<'py>(&self,py:Python<'py>,sql:&Bound<'_,PyAny>,args:Argument<'_>,many:Argument<'_>,itemize:Argument<'_>,local_file:Option<&Bound<'_,PyAny>>)->PyResult<Bound<'py,PyAny>> { self.core.execute(py, sql, args, many, itemize, local_file) }
+            /// Use load_local for an authorized LOAD DATA LOCAL INFILE.
+            #[pyo3(signature=(sql,args=Argument::default(),*,many=Argument::default(),itemize=Argument::default()))]
+            #[pyo3(text_signature="($self, sql, args=..., *, many=False, itemize=True)")]
+            fn execute<'py>(&self,py:Python<'py>,sql:&Bound<'_,PyAny>,args:Argument<'_>,many:Argument<'_>,itemize:Argument<'_>)->PyResult<Bound<'py,PyAny>> { self.core.execute(py, sql, args, many, itemize) }
+
+            /// Upload one regular file or immutable bytes with a single text
+            /// LOAD DATA LOCAL INFILE and return the affected row count.
+            /// Requires local_infile=True. The SQL label never selects the source.
+            /// Keep file contents stable until return. PathLike always means a path.
+            #[pyo3(signature=(sql,source,args=Argument::default()))]
+            #[pyo3(text_signature="($self, sql, source, args=...)")]
+            fn load_local<'py>(&self, py: Python<'py>, sql: &Bound<'_, PyAny>, source: &Bound<'_, PyAny>, args: Argument<'_>) -> PyResult<Bound<'py, PyAny>> {
+                self.core.run(py, sql, args, &Argument::default(), &Argument::default(), Some(source))
+                    .map_err(|error| errors::at(py, error, "cursor.load_local"))
+            }
             /// Call one stored procedure using one shared-Escape parameter row.
             /// proc_name and optional database are nonempty raw str identifiers,
             /// quoted separately; NUL is invalid and a dot is not a separator.

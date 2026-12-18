@@ -3,7 +3,7 @@
 use mysql_common::constants::{CapabilityFlags, ColumnType};
 use mysql_common::proto::MySerialize;
 use sqlaero_core::protocol::framing::{self, Sequence};
-use sqlaero_core::protocol::local_infile::{LocalError, Source};
+use sqlaero_core::protocol::local_infile::{LocalError, Source, SourceKind};
 use sqlaero_core::result::text::Response;
 use sqlaero_core::session::query::{Query, QueryError, RequestProgress};
 use sqlaero_core::transport::channel::{Channel, ControlStep};
@@ -102,12 +102,16 @@ fn response_peer(responses: Vec<Vec<u8>>, expected: &'static [u8]) -> (Channel, 
 }
 
 fn authorized_query(source: Source) -> Query {
+    authorized_with_limit(source, 4096)
+}
+
+fn authorized_with_limit(source: Source, limit: usize) -> Query {
     Query::new(
         LOAD.to_vec(),
         CapabilityFlags::CLIENT_PROTOCOL_41
             | CapabilityFlags::CLIENT_DEPRECATE_EOF
             | CapabilityFlags::CLIENT_LOCAL_FILES,
-        4096,
+        limit,
         4096,
         256 * 1024,
     )
@@ -116,7 +120,7 @@ fn authorized_query(source: Source) -> Query {
     .unwrap()
 }
 
-fn upload_peer(expected: Vec<u8>, normal_eof: bool) -> (Channel, JoinHandle<()>) {
+fn upload_peer(expected: Vec<u8>, normal_eof: bool, limit: usize) -> (Channel, JoinHandle<()>) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let address = listener.local_addr().unwrap();
     let server = std::thread::spawn(move || {
@@ -134,12 +138,18 @@ fn upload_peer(expected: Vec<u8>, normal_eof: bool) -> (Channel, JoinHandle<()>)
         framing::write_message(&mut socket, b"\xfb/first/request", &mut sequence, 4096).unwrap();
         let mut received = Vec::new();
         loop {
-            match framing::read_message(&mut socket, &mut sequence, 4096) {
+            match framing::read_message(&mut socket, &mut sequence, limit) {
                 Ok(bytes) if bytes.is_empty() => {
                     assert!(normal_eof, "truncated source cannot send a normal EOF");
                     break;
                 }
-                Ok(bytes) => received.extend_from_slice(&bytes),
+                Ok(bytes) => {
+                    assert_eq!(
+                        bytes.len(),
+                        (expected.len() - received.len()).min(limit).min(65536)
+                    );
+                    received.extend_from_slice(&bytes);
+                }
                 Err(framing::WireError::Io(error))
                     if !normal_eof && error.kind() == std::io::ErrorKind::UnexpectedEof =>
                 {
@@ -166,6 +176,14 @@ fn upload_peer(expected: Vec<u8>, normal_eof: bool) -> (Channel, JoinHandle<()>)
 }
 
 fn advance(query: &mut Query, channel: &mut Channel) -> Result<Response, QueryError> {
+    advance_with_data(query, channel, &[])
+}
+
+fn advance_with_data(
+    query: &mut Query,
+    channel: &mut Channel,
+    data: &[u8],
+) -> Result<Response, QueryError> {
     let mut budget = IoBudget::new(
         TimeoutKind::Operation,
         Some(Duration::from_secs(2)),
@@ -176,7 +194,7 @@ fn advance(query: &mut Query, channel: &mut Channel) -> Result<Response, QueryEr
         channel.wait(Direction::Write, &mut budget)?;
     }
     loop {
-        match query.advance(channel, &mut budget)? {
+        match query.advance_with_data(channel, &mut budget, data)? {
             ControlStep::Ready(response) => return Ok(response),
             ControlStep::Control => (),
         }
@@ -269,7 +287,7 @@ fn second_request_after_eof_is_rejected_without_extending_the_permission() {
     let data = b"one authorized file";
     let (_file, source) = LocalFile::open(data);
     let mut query = authorized_query(source);
-    let (mut channel, server) = upload_peer(data.to_vec(), true);
+    let (mut channel, server) = upload_peer(data.to_vec(), true, 4096);
     let error = advance(&mut query, &mut channel).err().unwrap();
     assert!(!matches!(error, QueryError::Channel(_)));
     assert!(query.is_finished());
@@ -291,7 +309,7 @@ fn mid_upload_read_error_keeps_query_facts_and_never_sends_normal_eof() {
         .set_len(50_000)
         .unwrap();
     let mut query = authorized_query(source);
-    let (mut channel, server) = upload_peer(vec![b'x'; 50_000], false);
+    let (mut channel, server) = upload_peer(vec![b'x'; 50_000], false, 4096);
     assert!(
         matches!(advance(&mut query, &mut channel), Err(QueryError::Local(LocalError::Source(error))) if error.kind() == std::io::ErrorKind::UnexpectedEof)
     );
@@ -299,10 +317,32 @@ fn mid_upload_read_error_keeps_query_facts_and_never_sends_normal_eof() {
     assert!(!query.received_server_err());
     assert_eq!(query.progress(), RequestProgress::AwaitingResponse);
     let progress = query.local_progress().unwrap();
-    assert_eq!(progress.opening_length, 100_000);
+    assert_eq!(progress.source_length, 100_000);
     assert_eq!(progress.read_bytes, 50_000);
     assert_eq!(progress.flushed_bytes, 50_000);
     assert!(!progress.eof_flushed);
     channel.shutdown().unwrap();
     server.join().unwrap();
+}
+
+#[test]
+fn borrowed_bytes_resume_at_packet_boundaries_and_end_exactly_once() {
+    for (length, limit) in [(0, 4096), (150_001, 4096), (150_001, 131_072)] {
+        let data: Vec<u8> = (0..=250).cycle().take(length).collect();
+        let mut query = authorized_with_limit(Source::memory(&data), limit);
+        let (mut channel, server) = upload_peer(data.clone(), true, limit);
+        // The peer asks again after EOF. No data or second EOF may follow.
+        let error = advance_with_data(&mut query, &mut channel, &data)
+            .err()
+            .unwrap();
+        assert!(!matches!(error, QueryError::Channel(_)));
+        let progress = query.local_progress().unwrap();
+        assert_eq!(progress.source, SourceKind::Data);
+        assert_eq!(progress.source_length, length as u64);
+        assert_eq!(progress.read_bytes, length as u64);
+        assert_eq!(progress.flushed_bytes, length as u64);
+        assert!(progress.eof_flushed);
+        channel.shutdown().unwrap();
+        server.join().unwrap();
+    }
 }
