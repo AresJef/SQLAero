@@ -320,12 +320,11 @@ impl Connection {
         if self.is_closed() {
             return true;
         }
-        if statements.pending.try_reserve(1).is_err() {
+        if super::cache::enqueue_release(&mut statements.pending, id).is_err() {
             self.retire();
             return false;
         }
 
-        statements.pending.push(id);
         self.releases_pending.store(true, Ordering::Release);
         true
     }

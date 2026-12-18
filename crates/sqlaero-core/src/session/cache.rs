@@ -132,6 +132,17 @@ pub struct Cache {
     fail_reservation: bool,
 }
 
+pub(super) fn enqueue_release(
+    pending: &mut Vec<u32>,
+    id: u32,
+) -> Result<(), std::collections::TryReserveError> {
+    if !pending.contains(&id) {
+        pending.try_reserve(1)?;
+        pending.push(id);
+    }
+    Ok(())
+}
+
 impl Cache {
     fn unlink(&mut self, i: usize) {
         let (prev, next) = (self.entries[i].prev, self.entries[i].next);
@@ -356,18 +367,24 @@ impl Cache {
         self.current = None;
     }
     pub(super) fn closed(&mut self, id: u32) {
+        if self.release == Some(id) {
+            self.release = None;
+        }
+        if self.invalidated == Some(id) {
+            self.invalidated = None;
+        }
         if self.active().is_some_and(|(current, _)| current == id) {
             self.current = None;
         }
     }
     pub(super) fn handoff(&mut self, pending: &mut Vec<u32>) {
         self.current = None;
-        let count = usize::from(self.release.is_some()) + usize::from(self.invalidated.is_some());
-        // Under allocation pressure the inline slots travel with the wire.
-        // The next owner drains them before sending any user command.
-        if count != 0 && pending.try_reserve(count).is_ok() {
-            while let Some(id) = self.release() {
-                pending.push(id);
+        // Only IDs that could not be queued travel inline with the wire.
+        for slot in [&mut self.release, &mut self.invalidated] {
+            if let Some(id) = *slot
+                && enqueue_release(pending, id).is_ok()
+            {
+                *slot = None;
             }
         }
     }
@@ -526,6 +543,35 @@ mod tests {
         cache.invalidate(stale);
         assert_eq!(cache.release(), None);
         assert_eq!(cache.resolve(&key(b"c"), b"c", 1), Some(4));
+    }
+
+    #[test]
+    fn handoff_keeps_one_copy_of_an_externally_deferred_statement() {
+        let mut cache = Cache::default();
+        cache.prepared(7, false);
+        let mut pending = vec![7, 8];
+        cache.handoff(&mut pending);
+        assert_eq!(pending, [7, 8]);
+        assert_eq!(cache.release(), None);
+        assert_eq!(cache.active(), None);
+    }
+
+    #[test]
+    fn external_close_clears_only_matching_inline_releases() {
+        let mut cache = Cache::default();
+        cache.prepared(7, false);
+        cache.closed(7);
+        assert_eq!(cache.active(), None);
+        assert_eq!(cache.release(), None);
+
+        prepare(&mut cache, b"a", 8, b"a");
+        prepare(&mut cache, b"a", 9, b"b");
+        cache.invalidate(cache.execution().unwrap());
+        cache.closed(9);
+        let mut pending = Vec::new();
+        cache.handoff(&mut pending);
+        assert_eq!(pending, [8]);
+        assert_eq!(cache.release(), None);
     }
 
     #[test]

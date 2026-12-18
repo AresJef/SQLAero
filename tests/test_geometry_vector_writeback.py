@@ -461,7 +461,7 @@ def test_vector_execute_wire_type(monkeypatch: pytest.MonkeyPatch) -> None:
     relay = import_module("test_prepared_lifecycle_context")
     lifecycle: Callable[[str, None], AbstractContextManager[
         tuple[Connection, list[tuple[str, int]]]
-    ]] = relay._lifecycle_connection
+    ]] = relay.lifecycle_connection
     receive: Callable[[socket.socket, int], bytes] = relay._receive
     with lifecycle("97", None) as (db, events), db.cursor(prepared=True) as cur:
         executions: list[bytes] = []
