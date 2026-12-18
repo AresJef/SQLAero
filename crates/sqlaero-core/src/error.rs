@@ -1,4 +1,4 @@
-//! Generated from data/error-catalog.json (SHA-256 9d8e188db8cc430a47d6e55dad8df319b0a14f8e19aad05bfb1f563de31b5ab7); edit the registry and run tools/error_catalog.py.
+//! Generated from data/error-catalog.json (SHA-256 55d5526a61b3cd02c63f1d2dfd2acacc045bcec6d6145a0f2ec0ff7943e41f01); edit the registry and run tools/error_catalog.py.
 
 /// Exact native exception categories used by the maintained error registry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +71,12 @@ pub enum ClientErrorCode {
     TlsCertificateContent = 65555,
     /// NotSupportedError: a requested output backend, policy, or column dtype cannot be represented accurately.
     OutputUnsupported = 65556,
+    /// OperationalTimeoutError: the total deadline for acquiring a pooled connection expired.
+    PoolAcquireDeadline = 65557,
+    /// OperationalError: the pool cannot admit another waiter because max_waiting has been reached.
+    PoolWaitLimit = 65558,
+    /// InterfaceError: the pool is closed or its state does not permit the requested operation.
+    PoolState = 65559,
 }
 
 /// One maintained client identity and its precise public behavior.
@@ -212,6 +218,24 @@ pub static CLIENT_CODES: &[ClientEntry] = &[
         class: ExceptionClass::NotSupported,
         doc: "A requested output backend, policy, or column dtype cannot be represented accurately. Code 65556; client origin (is_server_error=False); exact exception class NotSupportedError.",
     },
+    ClientEntry {
+        code: ClientErrorCode::PoolAcquireDeadline,
+        name: "POOL_ACQUIRE_DEADLINE",
+        class: ExceptionClass::OperationalTimeout,
+        doc: "The total deadline for acquiring a pooled connection expired. Code 65557; client origin (is_server_error=False); exact exception class OperationalTimeoutError.",
+    },
+    ClientEntry {
+        code: ClientErrorCode::PoolWaitLimit,
+        name: "POOL_WAIT_LIMIT",
+        class: ExceptionClass::Operational,
+        doc: "The pool cannot admit another waiter because max_waiting has been reached. Code 65558; client origin (is_server_error=False); exact exception class OperationalError.",
+    },
+    ClientEntry {
+        code: ClientErrorCode::PoolState,
+        name: "POOL_STATE",
+        class: ExceptionClass::Interface,
+        doc: "The pool is closed or its state does not permit the requested operation. Code 65559; client origin (is_server_error=False); exact exception class InterfaceError.",
+    },
 ];
 impl ClientErrorCode {
     /// The one registered source for this client code's class and public name.
@@ -239,6 +263,9 @@ impl ClientErrorCode {
             Self::WriteDeadline => &CLIENT_CODES[18],
             Self::TlsCertificateContent => &CLIENT_CODES[19],
             Self::OutputUnsupported => &CLIENT_CODES[20],
+            Self::PoolAcquireDeadline => &CLIENT_CODES[21],
+            Self::PoolWaitLimit => &CLIENT_CODES[22],
+            Self::PoolState => &CLIENT_CODES[23],
         }
     }
 }

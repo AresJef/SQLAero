@@ -952,6 +952,7 @@ mod tests {
     #[test]
     fn endpoint_validation_never_prepares_trust() {
         let tcp = Endpoint::Tcp {
+            keepalive: Some(60),
             host: "db.example".into(),
             port: 3306,
         };
@@ -967,6 +968,7 @@ mod tests {
             Some("db.example")
         );
         let ip = Endpoint::Tcp {
+            keepalive: Some(60),
             host: "0:0:0:0:0:0:0:1".into(),
             port: 3306,
         };
@@ -981,6 +983,7 @@ mod tests {
         assert!(auto.validate_endpoint(&unix).unwrap().is_none());
         assert!(
             auto.validate_endpoint(&Endpoint::Tcp {
+                keepalive: Some(60),
                 host: "invalid host".into(),
                 port: 1
             })

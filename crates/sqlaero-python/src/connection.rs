@@ -348,6 +348,7 @@ pub(crate) struct Connection {
     runtime: Mutex<Runtime>,
     pub(crate) types: Py<ScalarTypes>,
     pub(crate) result_limit: usize,
+    tcp_keepalive: Option<u16>,
     max_send: usize,
     max_receive: usize,
     total_result_limit: usize,
@@ -1622,6 +1623,12 @@ macro_rules! connection_api {
             /// raises TypeError/ValueError. Covers configuration, authentication
             /// and required initialization, without an extra network cleanup grace.
             #[getter] fn connect_timeout<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> { self.connect_timeout_impl(py) }
+            /// TCP idle seconds before probing, or None for Unix or disabled probes.
+            /// Read-only and available after close.
+            #[getter]
+            fn tcp_keepalive<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, pyo3::types::PyInt>>> {
+                self.tcp_keepalive.map(|n| crate::py_util::int_u64(py,n.into())).transpose()
+            }
             /// Client-side read wait without progress, in seconds. None
             /// disables it. Local assignment affects only subsequent operations,
             /// sends no SQL, and is rejected after this connection is retired.
@@ -1781,6 +1788,10 @@ connection_api! {
 /// explicit Unix socket defaults to plain local transport. Initialization
 /// confirms UTC, encoding, autocommit and server timeout values before return.
 ///
+/// tcp_keepalive accepts exact int seconds from 1 through 32767 (default 60)
+/// or None to disable TCP probes. The interval is 10 seconds with the OS retry count.
+/// Omit tcp_keepalive for Unix sockets.
+///
 /// The four client timeouts accept exact positive int/float seconds or None,
 /// excluding bool and numeric subclasses, with nearest nanosecond rounding
 /// (ties-to-even) and a 1ns minimum. Server timeouts accept exact positive int
@@ -1837,7 +1848,7 @@ connection_api! {
 /// Default False returns GEOMETRY as bytes in rows and binary in columns. True returns a read-only Geometry in rows and Arrow struct<srid: uint32, wkb: binary> in columns.
 /// Default False returns VECTOR as bytes in rows and binary in columns. True returns a read-only 1D numpy.ndarray[float32] in rows and checks NumPy before sending SQL. Columnar output uses Arrow list<float32> without requiring NumPy.
 #[pyfunction]
-#[pyo3(pass_module,signature=(*args, **kwargs),text_signature="(options=..., /, *, user=..., password=None, host='127.0.0.1', port=3306, database=None, unix_socket=None, ssl=None, server_public_key=None, compression=None, multi_statements=True, local_infile=False, charset=None, collation=None, autocommit=True, sql_mode=None, init_sql=None, connect_timeout=10, read_timeout=None, write_timeout=None, operation_timeout=None, net_read_timeout=None, net_write_timeout=None, wait_timeout=None, innodb_lock_wait_timeout=None, decode_json=False, decode_geometry=False, decode_vector=False, decode_set=False, decode_bit=False, use_decimal=True, use_timedelta=True, decode_text_strict=True, decode_date_strict=True, max_allowed_packet='64MB', max_received_packet='64MB', result_memory_limit='256MB', total_result_memory_limit='512MB')")]
+#[pyo3(pass_module,signature=(*args, **kwargs),text_signature="(options=..., /, *, user=..., password=None, host='127.0.0.1', port=3306, database=None, unix_socket=None, ssl=None, server_public_key=None, compression=None, multi_statements=True, local_infile=False, charset=None, collation=None, autocommit=True, sql_mode=None, init_sql=None, connect_timeout=10, read_timeout=None, write_timeout=None, operation_timeout=None, tcp_keepalive=60, net_read_timeout=None, net_write_timeout=None, wait_timeout=None, innodb_lock_wait_timeout=None, decode_json=False, decode_geometry=False, decode_vector=False, decode_set=False, decode_bit=False, use_decimal=True, use_timedelta=True, decode_text_strict=True, decode_date_strict=True, max_allowed_packet='64MB', max_received_packet='64MB', result_memory_limit='256MB', total_result_memory_limit='512MB')")]
 pub(crate) fn connect<'py>(
     module: &Bound<'py, PyModule>,
     args: &Bound<'py, PyTuple>,
@@ -1951,6 +1962,7 @@ pub(crate) fn connect<'py>(
             establish,
             init,
             SessionSettings {
+                tcp_keepalive: input.endpoint.tcp_keepalive(),
                 policy: &input.tls_policy,
                 timeouts: input.timeouts,
                 decode: input.decode,
@@ -1994,6 +2006,7 @@ pub(crate) fn connect<'py>(
         server_timeouts: input.server_timeouts,
         result_memory_limit: input.limits.result_memory_limit,
     };
+    let tcp_keepalive = params.endpoint.tcp_keepalive();
     let unix = matches!(params.endpoint, Endpoint::Unix(_));
     let establish = py.detach(|| Establish::with_budget(params, parsed.budget));
     establish_connection(
@@ -2001,6 +2014,7 @@ pub(crate) fn connect<'py>(
         establish,
         init,
         SessionSettings {
+            tcp_keepalive,
             policy: &input.tls_policy,
             timeouts: input.timeouts,
             decode: input.decode,
@@ -2014,6 +2028,7 @@ pub(crate) fn connect<'py>(
 
 /// Borrow only the facts needed after the handshake takes ownership of credentials.
 struct SessionSettings<'a> {
+    tcp_keepalive: Option<u16>,
     policy: &'a sqlaero_core::transport::tls::TlsPolicy,
     timeouts: ClientTimeouts,
     decode: Options,
@@ -2082,6 +2097,7 @@ fn establish_connection(
     let (native, mut budget) = NativeConnection::with_retained_budget(ready, total_limit);
     let connection = Connection {
         native: Arc::new(native),
+        tcp_keepalive: input.tcp_keepalive,
         runtime: Mutex::new(Runtime {
             timeouts: input.timeouts,
             options,
@@ -2189,6 +2205,7 @@ pub(crate) mod tests {
             max_send,
             max_receive,
             total_result_limit,
+            tcp_keepalive: None,
             tls_snapshot: None,
             tls_info_value: OnceLock::new(),
             compression_snapshot: None,

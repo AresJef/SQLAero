@@ -3,11 +3,15 @@
 use super::deadline::{Direction, IoBudget, TimeoutKind};
 use mio::event::Source;
 use mio::{Events, Interest, Poll, Registry, Token};
-use socket2::SockRef;
+use socket2::{SockRef, TcpKeepalive};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr};
 #[cfg(unix)]
 use std::path::Path;
+use std::time::Duration;
+
+/// Default TCP idle time before sending the first keepalive probe.
+pub const DEFAULT_TCP_KEEPALIVE_SECS: u16 = 60;
 
 /// Native socket or timeout failure, without a Python exception dependency.
 #[derive(Debug, thiserror::Error)]
@@ -31,7 +35,7 @@ pub enum WaitStatus {
 
 #[derive(Debug)]
 enum Socket {
-    Tcp(mio::net::TcpStream),
+    Tcp(mio::net::TcpStream, Option<u16>),
     #[cfg(unix)]
     Unix(mio::net::UnixStream),
 }
@@ -44,7 +48,7 @@ impl Source for Socket {
         interests: Interest,
     ) -> io::Result<()> {
         match self {
-            Self::Tcp(stream) => stream.register(registry, token, interests),
+            Self::Tcp(stream, _) => stream.register(registry, token, interests),
             #[cfg(unix)]
             Self::Unix(stream) => stream.register(registry, token, interests),
         }
@@ -56,14 +60,14 @@ impl Source for Socket {
         interests: Interest,
     ) -> io::Result<()> {
         match self {
-            Self::Tcp(stream) => stream.reregister(registry, token, interests),
+            Self::Tcp(stream, _) => stream.reregister(registry, token, interests),
             #[cfg(unix)]
             Self::Unix(stream) => stream.reregister(registry, token, interests),
         }
     }
     fn deregister(&mut self, registry: &Registry) -> io::Result<()> {
         match self {
-            Self::Tcp(stream) => stream.deregister(registry),
+            Self::Tcp(stream, _) => stream.deregister(registry),
             #[cfg(unix)]
             Self::Unix(stream) => stream.deregister(registry),
         }
@@ -87,8 +91,15 @@ impl Transport {
     /// # Errors
     /// Returns actual socket-option, connection-start or registration failures.
     pub fn tcp(address: SocketAddr) -> Result<Self, TransportError> {
+        Self::tcp_with_keepalive(address, Some(DEFAULT_TCP_KEEPALIVE_SECS))
+    }
+
+    pub(crate) fn tcp_with_keepalive(
+        address: SocketAddr,
+        keepalive: Option<u16>,
+    ) -> Result<Self, TransportError> {
         let socket = mio::net::TcpStream::connect(address)?;
-        Self::new(Socket::Tcp(socket))
+        Self::new(Socket::Tcp(socket, keepalive))
     }
 
     /// Start a Unix-domain connection using a normalized native path.
@@ -122,7 +133,7 @@ impl Transport {
             return Ok(true);
         }
         let (failure, peer) = match &self.socket {
-            Socket::Tcp(socket) => (socket.take_error()?, socket.peer_addr().map(|_| ())),
+            Socket::Tcp(socket, _) => (socket.take_error()?, socket.peer_addr().map(|_| ())),
             #[cfg(unix)]
             Socket::Unix(socket) => (socket.take_error()?, socket.peer_addr().map(|_| ())),
         };
@@ -132,9 +143,17 @@ impl Transport {
         match peer {
             Ok(()) => {
                 match &self.socket {
-                    Socket::Tcp(socket) => {
+                    Socket::Tcp(socket, keepalive) => {
                         socket.set_nodelay(true)?;
-                        SockRef::from(socket).set_keepalive(true)?;
+                        let sock = SockRef::from(socket);
+                        match keepalive {
+                            Some(seconds) => sock.set_tcp_keepalive(
+                                &TcpKeepalive::new()
+                                    .with_time(Duration::from_secs(u64::from(*seconds)))
+                                    .with_interval(Duration::from_secs(10)),
+                            )?,
+                            None => sock.set_keepalive(false)?,
+                        }
                     }
                     #[cfg(unix)]
                     Socket::Unix(_) => {}
@@ -204,7 +223,7 @@ impl Transport {
     /// Returns the actual local shutdown error.
     pub fn shutdown(&self) -> Result<(), TransportError> {
         match &self.socket {
-            Socket::Tcp(socket) => socket.shutdown(Shutdown::Both)?,
+            Socket::Tcp(socket, _) => socket.shutdown(Shutdown::Both)?,
             #[cfg(unix)]
             Socket::Unix(socket) => socket.shutdown(Shutdown::Both)?,
         }
@@ -240,7 +259,7 @@ impl Read for SocketIo<'_> {
             .check_io(Direction::Read)
             .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))?;
         let length = match self.socket {
-            Socket::Tcp(socket) => socket.read(bytes),
+            Socket::Tcp(socket, _) => socket.read(bytes),
             #[cfg(unix)]
             Socket::Unix(socket) => socket.read(bytes),
         }?;
@@ -257,7 +276,7 @@ impl Write for SocketIo<'_> {
             .check_io(Direction::Write)
             .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))?;
         let length = match self.socket {
-            Socket::Tcp(socket) => socket.write(bytes),
+            Socket::Tcp(socket, _) => socket.write(bytes),
             #[cfg(unix)]
             Socket::Unix(socket) => socket.write(bytes),
         }?;
@@ -268,5 +287,22 @@ impl Write for SocketIo<'_> {
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+#[test]
+fn connected_applies_tcp_keepalive_to_the_socket() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    for seconds in [Some(120), None] {
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let _peer = listener.accept().unwrap();
+        client.set_nonblocking(true).unwrap();
+        let probe = SockRef::from(&client);
+        probe.set_keepalive(seconds.is_none()).unwrap();
+        let stream = mio::net::TcpStream::from_std(client.try_clone().unwrap());
+        let mut transport = Transport::new(Socket::Tcp(stream, seconds)).unwrap();
+        assert!(transport.connected().unwrap());
+        assert!(client.nodelay().unwrap());
+        assert_eq!(probe.keepalive().unwrap(), seconds.is_some());
     }
 }

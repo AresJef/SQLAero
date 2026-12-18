@@ -545,6 +545,9 @@ def test_connect_options_stub_matches_native_signatures() -> None:
                   if isinstance(node, ast.ClassDef) and node.name == "ConnectOptions"]
     assert [ast.unparse(item) for item in options.decorator_list] == ["final"]
     methods = {node.name: node for node in options.body if isinstance(node, ast.FunctionDef)}
+    getter = methods["tcp_keepalive"]
+    assert getter.returns and ast.unparse(getter.returns) == "int | None"
+    assert [ast.unparse(item) for item in getter.decorator_list] == ["property"]
     instance = ConnectOptions(user="u")
     for name in ("__init__", "replace", "__replace__", "from_url"):
         method = methods[name]

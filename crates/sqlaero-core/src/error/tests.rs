@@ -46,10 +46,13 @@ fn every_maintained_code_matches_the_independent_semantic_audit() {
     }
     assert_eq!(counts, [2046, 19]);
     assert_eq!(SERVER_CODES.len(), counts[0]);
-    // EX-083-Q13 and Item 18 extend the frozen audit independently.
+    // Later specifications extend the frozen audit independently.
     let additions = [
         (65555, "TLS_CERTIFICATE_CONTENT", C::Data),
         (65556, "OUTPUT_UNSUPPORTED", C::NotSupported),
+        (65557, "POOL_ACQUIRE_DEADLINE", C::OperationalTimeout),
+        (65558, "POOL_WAIT_LIMIT", C::Operational),
+        (65559, "POOL_STATE", C::Interface),
     ];
     assert_eq!(CLIENT_CODES.len(), counts[1] + additions.len());
     for (code, name, class) in additions {

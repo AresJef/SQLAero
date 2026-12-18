@@ -827,6 +827,7 @@ mod tests {
                         start.wait();
                         Python::attach(|py| {
                             let endpoint = sqlaero_core::session::connect::Endpoint::Tcp {
+                                keepalive: Some(60),
                                 host: host.clone(),
                                 port: 3306,
                             };

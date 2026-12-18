@@ -29,7 +29,7 @@ DEFAULTS: dict[str, Any] = dict(
     database=None, unix_socket=None,
     ssl=None, server_public_key=None, compression=None, multi_statements=True, local_infile=False,
     charset=None, collation=None, autocommit=True, sql_mode=None, init_sql=None,
-    connect_timeout=10, read_timeout=None, write_timeout=None, operation_timeout=None,
+    connect_timeout=10, read_timeout=None, write_timeout=None, operation_timeout=None, tcp_keepalive=60,
     net_read_timeout=None, net_write_timeout=None, wait_timeout=None, innodb_lock_wait_timeout=None,
     decode_json=False, decode_geometry=False, decode_vector=False, decode_set=False, decode_bit=False,
     use_decimal=True, use_timedelta=True, decode_text_strict=True, decode_date_strict=True,
@@ -58,7 +58,7 @@ t3C8Is6YVqkomW144BuzBVcZ1udph7WBAyEctKfzCA2CZ3eGXT+VCFrw23vzP4Fy
 
 def test_signatures_and_normalized_defaults() -> None:
     options = ConnectOptions(user="u")
-    assert len(DEFAULTS) == len(PROPERTIES) == 37
+    assert len(DEFAULTS) == len(PROPERTIES) == 38
     for target in (ConnectOptions, connect, options.replace, options.__replace__):
         params = list(inspect.signature(target).parameters.values())
         if target is connect:
@@ -222,11 +222,19 @@ def test_endpoint_and_encoding_transitions(via_copy: bool) -> None:
         path = os.fsdecode(b"/tmp/\xff.sock")
         unix = change(tcp, unix_socket=path)
         assert (unix.host, unix.port, unix.unix_socket) == (None, None, path)
+        assert unix.tcp_keepalive is None
+        assert change(unix, database="d").unix_socket == path
+        for seconds in (None, 120):
+            with pytest.raises(ValueError):
+                change(unix, unix_socket=path, tcp_keepalive=seconds)
+            switched = change(unix, tcp_keepalive=seconds)
+            assert switched.unix_socket is None and switched.tcp_keepalive == seconds
         assert unix.unix_socket and os.fsencode(unix.unix_socket) == b"/tmp/\xff.sock"
         assert ConnectOptions.from_url("mysql://u@?unix_socket=%2Fs").unix_socket == "/s"
         for updates, host, port in [(dict(host="h"), "h", 3306), (dict(port=42), "127.0.0.1", 42),
                                     (dict(unix_socket=None), "127.0.0.1", 3306)]:
             new = change(unix, **updates)
+            assert new.tcp_keepalive == 60
             assert (new.host, new.port, new.unix_socket) == (host, port, None)
         with pytest.raises(ValueError):
             change(tcp.replace(ssl=SSL(mode="VERIFY_IDENTITY")), unix_socket="s")
@@ -236,7 +244,7 @@ QUERY: dict[str, Any] = dict(
     unix_socket="/tmp/s", ssl_mode="REQUIRED", compression="zlib",
     multi_statements=False, local_infile=True, charset="latin1", collation="latin1_bin",
     autocommit=False, sql_mode="ANSI", connect_timeout=0.5, read_timeout=1, write_timeout=2,
-    operation_timeout=3, **TIMEOUTS, decode_json=True, decode_geometry=True, decode_vector=True,
+    operation_timeout=3, tcp_keepalive=120, **TIMEOUTS, decode_json=True, decode_geometry=True, decode_vector=True,
     decode_set=True, decode_bit=True, use_decimal=False, use_timedelta=False,
     decode_text_strict=False, decode_date_strict=False, max_allowed_packet=1024,
     max_received_packet=2048, result_memory_limit=4096, total_result_memory_limit=805306368,
@@ -245,7 +253,7 @@ QUERY: dict[str, Any] = dict(
 
 @pytest.mark.parametrize("key,value", QUERY.items())
 def test_query_keys(key: str, value: Any) -> None:
-    assert len(QUERY) == 30
+    assert len(QUERY) == 31
     base = "mysql://u@" if key == "unix_socket" else "mysql://u@h"
     prefix = f"{base}?{key}="
     if key == "sql_mode":
@@ -270,6 +278,27 @@ def test_query_keys(key: str, value: Any) -> None:
     if type(value) is bool:
         with pytest.raises(ValueError):
             ConnectOptions.from_url(prefix + "1")
+
+
+def test_keepalive_boundaries_and_conflicts() -> None:
+    class Integer(int):
+        pass
+
+    for value in (1, 32767, None):
+        options = ConnectOptions(user="u", tcp_keepalive=value)
+        assert options.replace(host="localhost").tcp_keepalive == value
+        with pytest.raises(ValueError):
+            ConnectOptions(user="u", unix_socket="s", tcp_keepalive=value)
+        with pytest.raises(ValueError):
+            options.replace(unix_socket="s", tcp_keepalive=value)
+    for invalid in (True, 1.0, Integer(1), "60", 0, -1, 32768, 2**100):
+        kwargs: dict[str, Any] = {"tcp_keepalive": invalid}
+        with pytest.raises(ValueError if type(invalid) is int else TypeError, match="tcp_keepalive"):
+            ConnectOptions(user="u", **kwargs)
+    for suffix in ("h?tcp_keepalive=none", "h?tcp_keepalive=0", "h?tcp_keepalive=32768",
+                   "h?tcp_keepalive=1&tcp_keepalive=2", "?unix_socket=s&tcp_keepalive=60"):
+        with pytest.raises(ValueError):
+            ConnectOptions.from_url("mysql://u@" + suffix)
 
 
 def test_url_components() -> None:
@@ -522,6 +551,17 @@ def fixture_options(label: str) -> ConnectOptions:
     return ConnectOptions(user="sqlaero", password=state["test_password"], database="sqlaero_test",
                           port=fixture_port(label), operation_timeout=10,
                           ssl=SSL(mode="VERIFY_CA", ca_file=ROOT / "tls/ca.pem"))
+
+
+@requires_mysql
+@pytest.mark.parametrize("label", ["84", "97"])
+@pytest.mark.parametrize("seconds", [None, 120])
+def test_live_keepalive(label: str, seconds: int | None) -> None:
+    with connect(fixture_options(label).replace(tcp_keepalive=seconds)) as connection:
+        assert connection.tcp_keepalive == seconds
+        with pytest.raises(AttributeError):
+            setattr(connection, "tcp_keepalive", 1)
+    assert connection.tcp_keepalive == seconds
 
 
 @requires_mysql

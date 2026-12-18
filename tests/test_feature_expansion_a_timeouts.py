@@ -75,6 +75,12 @@ def test_client_timeout_rejects_invalid_values_before_transport(name: str, value
         connect(user="unopened", unix_socket=StopPath(), **settings)
 
 
+@pytest.mark.parametrize("value", [1.0, True, IntSubclass(1), Code.VALUE, NumberProtocol()])
+def test_keepalive_rejects_nonexact_types_before_transport(value: Any) -> None:
+    with pytest.raises(TypeError, match="tcp_keepalive"):
+        connect(user="unopened", unix_socket=StopPath(), tcp_keepalive=value)
+
+
 @pytest.mark.parametrize("name", SERVER_TIMEOUTS)
 @pytest.mark.parametrize("value", [1.0, 0.25, True, IntSubclass(1), Code.VALUE, NumberProtocol()])
 def test_server_timeout_remains_an_exact_integer_configuration(

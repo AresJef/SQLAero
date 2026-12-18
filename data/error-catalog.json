@@ -199,6 +199,30 @@
       "class": "NotSupportedError",
       "meaning": "a requested output backend, policy, or column dtype cannot be represented accurately.",
       "basis": "Item 18 Candidate v2.1 (docs/后续未实现功能复盘-20261111.md#deferred-outputs-20261127) distinguishes unsupported output representations from protocol capabilities (65551)."
+    },
+    {
+      "code": 65557,
+      "rust_name": "PoolAcquireDeadline",
+      "name": "POOL_ACQUIRE_DEADLINE",
+      "class": "OperationalTimeoutError",
+      "meaning": "the total deadline for acquiring a pooled connection expired.",
+      "basis": "The acquisition deadline covers the entire checkout operation."
+    },
+    {
+      "code": 65558,
+      "rust_name": "PoolWaitLimit",
+      "name": "POOL_WAIT_LIMIT",
+      "class": "OperationalError",
+      "meaning": "the pool cannot admit another waiter because max_waiting has been reached.",
+      "basis": "The wait queue is full before the acquisition deadline expires."
+    },
+    {
+      "code": 65559,
+      "rust_name": "PoolState",
+      "name": "POOL_STATE",
+      "class": "InterfaceError",
+      "meaning": "the pool is closed or its state does not permit the requested operation.",
+      "basis": "The requested operation is invalid for the current pool lifecycle state."
     }
   ],
   "server": [

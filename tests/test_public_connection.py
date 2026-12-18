@@ -456,6 +456,7 @@ def test_public_tcp_and_unix_tls_share_prepared_materials(label: str) -> None:
                         min_tls_version='TLS 1.3', server_name='localhost')
     with live(label, unix_socket=None, host='127.0.0.1',
               port=fixture_port(label), ssl=configuration) as tcp:
+        assert tcp.tcp_keepalive == 60
         info = tcp.tls_info
         assert info is not None and info.mode == 'VERIFY_IDENTITY' and info.version == 'TLSv1.3'
         with tcp.cursor() as cursor:
@@ -465,6 +466,8 @@ def test_public_tcp_and_unix_tls_share_prepared_materials(label: str) -> None:
         unix_info = unix.tls_info
         assert unix_info is not None and unix_info.mode == 'VERIFY_IDENTITY' and unix.ping()
     assert tcp.closed and unix.closed
+    assert tcp.tcp_keepalive == 60
+    assert unix.tcp_keepalive == (60 if os.name == "nt" else None)
 
 
 @requires_mysql

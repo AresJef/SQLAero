@@ -26,12 +26,13 @@ def configured(path: PathLike[bytes], connection: Connection) -> None:
     assert_type(connection.show_warnings(), tuple[tuple[str, int, str], ...])
     assert_type(connection.escape([1, 2]), str | tuple[str, ...] | list[str | tuple[str, ...]])
     assert_type(connection.connect_timeout, int | float | None)
+    assert_type(connection.tcp_keepalive, int | None)
     connection.operation_timeout = 0.000_001
     connection.read_timeout = None
     connection.write_timeout = 0.25
     assert_type(connect(user="check only", server_public_key=path, compression=config,
                         init_sql=("SET @v=1", "SELECT @v"), local_infile=True,
-                        multi_statements=False, connect_timeout=0.5), Connection)
+                        multi_statements=False, connect_timeout=0.5, tcp_keepalive=120), Connection)
     assert_type(connect(user="check only", server_public_key=b"SPKI PEM", compression="zstd"), Connection)
 
 
@@ -87,6 +88,7 @@ def reusable(path: PathLike[bytes]) -> None:
     assert_type(options.connect_timeout, int | float | None)
     assert_type(options.read_timeout, int | float | None)
     assert_type(options.write_timeout, int | float | None)
+    assert_type(options.replace(tcp_keepalive=None).tcp_keepalive, int | None)
     assert_type(options.operation_timeout, int | float | None)
     assert_type(options.net_read_timeout, int | None)
     assert_type(options.net_write_timeout, int | None)

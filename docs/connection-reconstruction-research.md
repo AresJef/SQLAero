@@ -310,6 +310,7 @@ def connect(
     read_timeout: int | None = None,
     write_timeout: int | None = None,
     operation_timeout: int | None = None,
+    tcp_keepalive: int | None = 60,
     net_read_timeout: int | None = None,
     net_write_timeout: int | None = None,
     wait_timeout: int | None = None,
@@ -774,7 +775,9 @@ IP直接处理，主机名用成熟系统解析，按返回顺序在同次connec
 <a id="d05-q06"></a>
 ### D05-Q06 首版需要哪些TCP选项，哪些保持系统默认？
 
-TCP建连时启用TCP_NODELAY和SO_KEEPALIVE，后者沿系统默认时长／间隔／次数；Unix不套用TCP选项。首版无调节开关、后台心跳或SQL保活。仍按完整请求／协议块收发，不逐字段系统调用；keepalive不替代ping、超时或服务器空闲超时，也不保证快速断线检测。
+TCP 建连时启用 TCP_NODELAY。`tcp_keepalive` 接受 1–32767 的内置整数，默认空闲 60 秒后首次探测，间隔固定 10 秒，次数沿用系统默认；传 `None` 关闭探测。Unix 路径与显式 TCP 参数互斥，Unix 连接读回 `None`。连接关闭后仍可读取该只读属性。没有后台心跳或 SQL 保活。仍按完整请求／协议块收发，不逐字段系统调用；keepalive不替代ping、超时或服务器空闲超时，也不保证快速断线检测。
+
+系统管理员通过 `sysctl` 调整探测次数会改变检测时间。对端崩溃或重启后若返回 TCP RST，连接可立即报错。发送中的数据未获确认时由 TCP 重传计时器处理，应用可用 `write_timeout` 限制无进展的写等待。
 
 <a id="d05-q07"></a>
 ### D05-Q07 user和password哪些必填，缺省与空值怎样解释？

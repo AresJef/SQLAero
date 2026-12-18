@@ -1,4 +1,4 @@
-"""Generated from data/error-catalog.json (SHA-256 9d8e188db8cc430a47d6e55dad8df319b0a14f8e19aad05bfb1f563de31b5ab7); edit the registry and run tools/error_catalog.py."""
+"""Generated from data/error-catalog.json (SHA-256 55d5526a61b3cd02c63f1d2dfd2acacc045bcec6d6145a0f2ec0ff7943e41f01); edit the registry and run tools/error_catalog.py."""
 from enum import IntEnum
 from ._sqlaero import (
     SQLAeroError as SQLAeroError,
@@ -60,6 +60,12 @@ class SQLAeroErrorCode(IntEnum):
     "Received tls certificate content cannot satisfy the requested diagnostic property. Code 65555; client origin (is_server_error=False); exact exception class DataError."
     OUTPUT_UNSUPPORTED = 65556
     "A requested output backend, policy, or column dtype cannot be represented accurately. Code 65556; client origin (is_server_error=False); exact exception class NotSupportedError."
+    POOL_ACQUIRE_DEADLINE = 65557
+    "The total deadline for acquiring a pooled connection expired. Code 65557; client origin (is_server_error=False); exact exception class OperationalTimeoutError."
+    POOL_WAIT_LIMIT = 65558
+    "The pool cannot admit another waiter because max_waiting has been reached. Code 65558; client origin (is_server_error=False); exact exception class OperationalError."
+    POOL_STATE = 65559
+    "The pool is closed or its state does not permit the requested operation. Code 65559; client origin (is_server_error=False); exact exception class InterfaceError."
 
 class MySQLErrorCode(IntEnum):
     """Known direct server ERR numbers; ordinary warnings are not automatically raised."""

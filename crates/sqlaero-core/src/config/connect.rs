@@ -185,11 +185,12 @@ mod tests {
         for host in ["localhost", "127.0.0.1", "::1", "2001:db8::1", "db_name"] {
             validate_host(host).unwrap();
             let endpoint = Endpoint::Tcp {
+                keepalive: Some(60),
                 host: host.into(),
                 port: u16::MAX,
             };
             assert!(
-                matches!(endpoint.try_clone().unwrap(),Endpoint::Tcp{host:copy,port:u16::MAX} if copy==host)
+                matches!(endpoint.try_clone().unwrap(),Endpoint::Tcp{host:copy,port:u16::MAX,keepalive:Some(60)} if copy==host)
             );
         }
         for host in [
@@ -218,6 +219,7 @@ mod tests {
             user: "app".into(),
             password: Some(Arc::new(Zeroizing::new(secret.as_bytes().to_vec()))),
             endpoint: Endpoint::Tcp {
+                keepalive: Some(60),
                 host: "db".into(),
                 port: 3306,
             },

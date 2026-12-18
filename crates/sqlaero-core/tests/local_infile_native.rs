@@ -41,6 +41,7 @@ fn try_connect_mode(
     let parameters = ConnectParams {
         endpoint: if secure || cfg!(windows) {
             Endpoint::Tcp {
+                keepalive: Some(60),
                 host: "127.0.0.1".to_owned(),
                 port: state["port"].as_str().unwrap().parse().unwrap(),
             }

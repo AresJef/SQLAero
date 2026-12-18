@@ -1117,6 +1117,8 @@ class Connection:
     @operation_timeout.setter
     def operation_timeout(self, value: int | float | None) -> None: ...
     @property
+    def tcp_keepalive(self) -> int | None: ...
+    @property
     def max_allowed_packet(self) -> int:
         """Configured client logical-send byte limit, readable after close."""
         ...
@@ -2037,6 +2039,7 @@ class ConnectOptions:
         read_timeout: int | float | None = None,
         write_timeout: int | float | None = None,
         operation_timeout: int | float | None = None,
+        tcp_keepalive: int | None = 60,
         net_read_timeout: int | None = None,
         net_write_timeout: int | None = None,
         wait_timeout: int | None = None,
@@ -2080,6 +2083,7 @@ class ConnectOptions:
         read_timeout: int | float | None = ...,
         write_timeout: int | float | None = ...,
         operation_timeout: int | float | None = ...,
+        tcp_keepalive: int | None = ...,
         net_read_timeout: int | None = ...,
         net_write_timeout: int | None = ...,
         wait_timeout: int | None = ...,
@@ -2120,6 +2124,7 @@ class ConnectOptions:
         read_timeout: int | float | None = ...,
         write_timeout: int | float | None = ...,
         operation_timeout: int | float | None = ...,
+        tcp_keepalive: int | None = ...,
         net_read_timeout: int | None = ...,
         net_write_timeout: int | None = ...,
         wait_timeout: int | None = ...,
@@ -2180,6 +2185,8 @@ class ConnectOptions:
     @property
     def operation_timeout(self) -> int | float | None: ...
     @property
+    def tcp_keepalive(self) -> int | None: ...
+    @property
     def net_read_timeout(self) -> int | None: ...
     @property
     def net_write_timeout(self) -> int | None: ...
@@ -2239,6 +2246,7 @@ def connect(*,
     read_timeout: int | float | None = None,
     write_timeout: int | float | None = None,
     operation_timeout: int | float | None = None,
+    tcp_keepalive: int | None = 60,
     net_read_timeout: int | None = None,
     net_write_timeout: int | None = None,
     wait_timeout: int | None = None,
@@ -2264,6 +2272,10 @@ def connect(*,
     and VECTOR as a read-only 1D NumPy float32 array. Columnar output uses an
     Arrow struct with srid and wkb fields and an Arrow list<float32>, respectively.
     False keeps the original bytes in rows and binary values in columns.
+
+    tcp_keepalive accepts exact int seconds from 1 through 32767 (default 60)
+    or None to disable probes. The interval is 10 seconds with the OS retry count.
+    Omit tcp_keepalive for Unix sockets.
 
     Client connect_timeout defaults to 10; read/write/operation_timeout to None.
     Values are exact built-in int/float seconds or None to disable the applicable

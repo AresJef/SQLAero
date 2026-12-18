@@ -30,6 +30,9 @@ def test_complete_registry_matches_independent_reviewed_semantics() -> None:
     # Later specifications extend the frozen 2026-10-26 audit independently.
     expected['client'][65555] = 'DataError'  # EX-083-Q13 TLS certificate content.
     expected['client'][65556] = 'NotSupportedError'  # Item 18 output representation.
+    expected['client'][65557] = 'OperationalTimeoutError'
+    expected['client'][65558] = 'OperationalError'
+    expected['client'][65559] = 'InterfaceError'
     for origin in ('client', 'server'):
         actual = {row['code']: row['class'] for row in source[origin]}
         assert actual == expected[origin]
@@ -129,6 +132,9 @@ def test_public_enums_match_all_frozen_values_aliases_and_individual_docs() -> N
     assert MySQLErrorCode.ER_DUP_ENTRY == 1062
     assert SQLAeroErrorCode.NUMERIC_RANGE > 65535
     assert SQLAeroErrorCode(65556) is SQLAeroErrorCode.OUTPUT_UNSUPPORTED
+    assert SQLAeroErrorCode(65557) is SQLAeroErrorCode.POOL_ACQUIRE_DEADLINE
+    assert SQLAeroErrorCode(65558) is SQLAeroErrorCode.POOL_WAIT_LIMIT
+    assert SQLAeroErrorCode(65559) is SQLAeroErrorCode.POOL_STATE
     assert MySQLErrorCode.ER_LH_INFER_SCHEMA_MISMATCH is MySQLErrorCode.ER_LH_INFER_NUM_COL_MISMATCH
 
 

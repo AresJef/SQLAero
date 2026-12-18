@@ -12,6 +12,7 @@ use crate::session::{
 };
 use crate::transport::{
     compression,
+    socket::DEFAULT_TCP_KEEPALIVE_SECS,
     tls::{CaMode, Mode, TlsEndpointError, TlsPolicy, Version},
 };
 use crate::{charset, protocol::framing::WireError, result::decode};
@@ -56,7 +57,7 @@ use UrlError::Invalid;
 const BATCH: usize = 4096;
 const SCHEME: &[u8] = b"mysql://";
 const MIB: usize = 1 << 20;
-const KEYS: [&str; 30] = [
+const KEYS: [&str; 31] = [
     "unix_socket",
     "ssl_mode",
     "compression",
@@ -70,6 +71,7 @@ const KEYS: [&str; 30] = [
     "read_timeout",
     "write_timeout",
     "operation_timeout",
+    "tcp_keepalive",
     TIMEOUT_NAMES[0],
     TIMEOUT_NAMES[1],
     TIMEOUT_NAMES[2],
@@ -218,7 +220,8 @@ pub struct UrlParser {
     host: String,
     port: Option<u16>,
     database: Option<String>,
-    seen: u32,
+    seen: u64,
+    keepalive: Option<u16>,
     key: &'static str,
     socket: Option<String>,
     mode: Option<Mode>,
@@ -262,6 +265,7 @@ impl UrlParser {
             port: None,
             database: None,
             seen: 0,
+            keepalive: None,
             key: "",
             socket: None,
             mode: None,
@@ -498,6 +502,18 @@ impl UrlParser {
             "read_timeout" => self.timeouts.read = Some(duration(&value)?),
             "write_timeout" => self.timeouts.write = Some(duration(&value)?),
             "operation_timeout" => self.timeouts.operation = Some(duration(&value)?),
+            "tcp_keepalive" => {
+                if !value.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(Invalid("invalid tcp_keepalive"));
+                }
+                self.keepalive = Some(
+                    value
+                        .parse::<u16>()
+                        .ok()
+                        .filter(|seconds| (1..=32767).contains(seconds))
+                        .ok_or(Invalid("tcp_keepalive must be in 1..=32767"))?,
+                );
+            }
             "decode_json" => self.decode.decode_json = boolean()?,
             "decode_geometry" => self.decode.decode_geometry = boolean()?,
             "decode_vector" => self.decode.decode_vector = boolean()?,
@@ -535,12 +551,16 @@ impl UrlParser {
             _ => return Err(Invalid("incomplete URL")),
         }
         let endpoint = match self.socket {
+            Some(_) if self.keepalive.is_some() => {
+                return Err(Invalid("unix_socket conflicts with tcp_keepalive"));
+            }
             Some(path) if self.host.is_empty() && self.port.is_none() => {
                 Endpoint::Unix(path.into())
             }
             None if !self.host.is_empty() => Endpoint::Tcp {
                 host: self.host,
                 port: self.port.unwrap_or(3306),
+                keepalive: Some(self.keepalive.unwrap_or(DEFAULT_TCP_KEEPALIVE_SECS)),
             },
             _ => return Err(Invalid("expected either a host or a Unix socket")),
         };
@@ -651,12 +671,38 @@ mod tests {
     }
 
     #[test]
+    fn tcp_keepalive_is_a_unique_tcp_only_integer() {
+        for seconds in [1, 120, 32767] {
+            let config = parse_url(&format!("mysql://u@h?tcp_keepalive={seconds}")).unwrap();
+            assert_eq!(config.inputs().endpoint.tcp_keepalive(), Some(seconds));
+        }
+        for value in [
+            "",
+            "none",
+            "true",
+            "1.0",
+            "+1",
+            "-1",
+            "0",
+            "32768",
+            "65536",
+            "1&tcp_keepalive=1",
+        ] {
+            reject(&format!("mysql://u@h?tcp_keepalive={value}"));
+        }
+        reject("mysql://u@?unix_socket=/tmp/m&tcp_keepalive=1");
+        reject("mysql://u@?tcp_keepalive=1&unix_socket=/tmp/m");
+    }
+
+    #[test]
     fn defaults() {
         let cfg = parse_url("MySQL://app@host/").unwrap();
         let c = cfg.inputs();
         assert_eq!(c.user, "app");
         assert!(c.database.is_none() && c.password.is_none() && c.server_public_key.is_none());
-        assert!(matches!(&c.endpoint,Endpoint::Tcp{host,port:3306} if host=="host"));
+        assert!(
+            matches!(&c.endpoint,Endpoint::Tcp{host,port:3306,keepalive:Some(60)} if host=="host")
+        );
         assert!(c.tls_policy.mode().is_none() && c.compression.is_none());
         assert!(c.multi_statements && !c.local_infile && c.autocommit);
         assert!(c.sql_mode.is_none() && c.init_sql.is_empty());
@@ -913,7 +959,7 @@ mod tests {
         for (suffix, expected) in [("", 3306), (":3307", 3307)] {
             let cfg = parse_url(&format!("mysql://u@[::1]{suffix}")).unwrap();
             assert!(
-                matches!(&cfg.inputs().endpoint,Endpoint::Tcp{host,port} if host=="::1"&&*port==expected)
+                matches!(&cfg.inputs().endpoint,Endpoint::Tcp{host,port,..} if host=="::1"&&*port==expected)
             );
         }
         for bad in [
@@ -1028,7 +1074,7 @@ mod tests {
                             c.password.as_ref().map(|p| p.to_vec()),
                             c.database.clone(),
                             c.sql_mode.clone(),
-                            matches!(&c.endpoint,Endpoint::Tcp{host,port:3307} if host=="::1"),
+                            matches!(&c.endpoint,Endpoint::Tcp{host,port:3307,..} if host=="::1"),
                             c.server_timeouts[2].is_some(),
                         )
                     })

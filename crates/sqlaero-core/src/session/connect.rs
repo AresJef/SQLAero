@@ -31,25 +31,40 @@ pub enum Endpoint {
         host: String,
         /// TCP port already validated at the binding boundary.
         port: u16,
+        /// Idle seconds before the first probe, or None to disable keepalive.
+        keepalive: Option<u16>,
     },
     /// A normalized, lossless native path.
     Unix(PathBuf),
 }
 
 impl Endpoint {
+    /// Return the configured TCP idle time, absent for Unix or disabled probes.
+    pub fn tcp_keepalive(&self) -> Option<u16> {
+        match self {
+            Self::Tcp { keepalive, .. } => *keepalive,
+            Self::Unix(_) => None,
+        }
+    }
+
     /// Copy the original host or native path without normalizing it.
     ///
     /// # Errors
     /// Returns a reservation failure before copying.
     pub fn try_clone(&self) -> Result<Self, std::collections::TryReserveError> {
         match self {
-            Self::Tcp { host, port } => {
+            Self::Tcp {
+                host,
+                port,
+                keepalive,
+            } => {
                 let mut copy = String::new();
                 copy.try_reserve_exact(host.len())?;
                 copy.push_str(host);
                 Ok(Self::Tcp {
                     host: copy,
                     port: *port,
+                    keepalive: *keepalive,
                 })
             }
             Self::Unix(path) => {
@@ -324,7 +339,7 @@ impl Establish {
             .or(prepared)
             .map(|key| key.0);
         let addresses = match &params.endpoint {
-            Endpoint::Tcp { host, port } => (host.as_str(), *port).to_socket_addrs()?.collect(),
+            Endpoint::Tcp { host, port, .. } => (host.as_str(), *port).to_socket_addrs()?.collect(),
             Endpoint::Unix(_) => VecDeque::new(),
         };
         budget.check()?;
@@ -409,14 +424,14 @@ impl Establish {
                         "unix_socket is not supported on this platform; use host and port for TCP",
                     ));
                 }
-                Endpoint::Tcp { .. } => {
+                Endpoint::Tcp { keepalive, .. } => {
                     let address = self
                         .addresses
                         .pop_front()
                         .ok_or(ConnectError::Configuration(
                             "host resolved to no usable address",
                         ))?;
-                    match Transport::tcp(address) {
+                    match Transport::tcp_with_keepalive(address, *keepalive) {
                         Ok(transport) => Ok(transport),
                         Err(_) if !self.addresses.is_empty() => return Ok(ControlStep::Ready(())),
                         Err(error) => Err(error),

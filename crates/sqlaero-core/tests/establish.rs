@@ -100,6 +100,7 @@ fn configuration(
             Endpoint::Unix(root.join(format!("{label}.sock")))
         } else {
             Endpoint::Tcp {
+                keepalive: Some(60),
                 host: "127.0.0.1".to_owned(),
                 port: values["port"].as_str().unwrap().parse().unwrap(),
             }

@@ -118,7 +118,7 @@ with connect(reporting) as connection:
 Both `options.replace(**kwargs)` and `copy.replace(options, **kwargs)` validate
 the new configuration. Omitted settings carry over. Use `password=None` to
 clear a password. Setting `unix_socket` switches from TCP to a local socket.
-Setting `host` or `port` switches back to TCP. Each connection starts its own
+Setting `host`, `port` or `tcp_keepalive` switches back to TCP. Each connection starts its own
 connect timeout. Changing either `charset` or `collation` re-resolves the pair.
 Setting only `collation` to `None` restores the current character set's default
 collation.
@@ -142,9 +142,17 @@ in order. Only `user` is required when building options or connecting directly.
 | Credentials and target | `user`, `password`, `host`, `port`, `database`, `unix_socket` |
 | Transport security and protocol | `ssl`, `server_public_key`, `compression`, `multi_statements`, `local_infile` |
 | Session encoding and initialization | `charset`, `collation`, `autocommit`, `sql_mode`, `init_sql` |
-| Timeouts | `connect_timeout`, `read_timeout`, `write_timeout`, `operation_timeout`, `net_read_timeout`, `net_write_timeout`, `wait_timeout`, `innodb_lock_wait_timeout` |
+| Timeouts | `connect_timeout`, `read_timeout`, `write_timeout`, `operation_timeout`, `tcp_keepalive`, `net_read_timeout`, `net_write_timeout`, `wait_timeout`, `innodb_lock_wait_timeout` |
 | Result decoding | `decode_json`, `decode_geometry`, `decode_vector`, `decode_set`, `decode_bit`, `use_decimal`, `use_timedelta`, `decode_text_strict`, `decode_date_strict` |
 | Packet and memory limits | `max_allowed_packet`, `max_received_packet`, `result_memory_limit`, `total_result_memory_limit` |
+
+TCP connections enable `TCP_NODELAY`. By default the first keepalive probe
+follows 60 idle seconds. Set `tcp_keepalive` to an exact integer from 1 to
+32767 seconds or `None` to disable probes. The interval is 10 seconds and
+the operating system controls the retry count. Omit all three TCP settings
+when supplying a Unix socket path. On Unix sockets, `tcp_keepalive` reads
+as `None`. Switching back to TCP restores the 60-second default unless
+overridden. The read-only connection property remains available after close.
 
 ### Connection URLs
 
@@ -163,9 +171,11 @@ options = ConnectOptions.from_url(
 ).replace(password=os.environ['DB_PASSWORD'], init_sql='SET @app_id = 7')
 ```
 
-The query allows exactly 30 keys from the table above. Start with
+The query allows exactly 31 keys from the table above. Start with
 `unix_socket`, include all subsequent settings except `server_public_key` and
 `init_sql`, and use `ssl_mode` in place of `ssl`. This is the only TLS key.
+Use `tcp_keepalive=120` only with a TCP host. To disable probes, use
+`.replace(tcp_keepalive=None)` after parsing. URLs reject `none`.
 Unknown or duplicate keys and fragments are rejected. Use `true` or `false`
 for booleans. Keep secrets out of URLs and chain `.replace(...)` to supply a
 password, pinned key, custom `SSL` object or initialization SQL.
