@@ -344,6 +344,9 @@ pub(crate) fn unavailable(error: &QueryError) -> bool {
 /// wire owner; buffered Cursor reads retain independent local ownership.
 #[pyclass(frozen, module = "sqlaero")]
 pub(crate) struct Connection {
+    origin_pid: u32,
+    pub(crate) checkout: Mutex<Option<crate::pool::Checkout>>,
+    scheduled: AtomicBool,
     pub(crate) native: Arc<NativeConnection>,
     runtime: Mutex<Runtime>,
     pub(crate) types: Py<ScalarTypes>,
@@ -361,6 +364,17 @@ pub(crate) struct Connection {
     pub(crate) transaction_scope: Arc<AtomicBool>,
 }
 impl Connection {
+    pub(crate) fn check_pid(&self, py: Python<'_>) -> PyResult<()> {
+        if self.origin_pid != std::process::id() {
+            self.native.retire();
+            return Err(errors::client(
+                py,
+                ClientErrorCode::SessionState,
+                "Connection belongs to another process",
+            ));
+        }
+        Ok(())
+    }
     pub(crate) fn compressed(&self) -> bool {
         self.compression_snapshot.is_some()
     }
@@ -376,6 +390,7 @@ impl Connection {
         py: Python<'_>,
         budget: &mut IoBudget,
     ) -> PyResult<CommandLease<'a>> {
+        self.check_pid(py)?;
         let mut lease = self
             .native
             .try_command()
@@ -384,6 +399,7 @@ impl Connection {
         Ok(lease)
     }
     pub(crate) fn runtime(&self, py: Python<'_>) -> PyResult<MutexGuard<'_, Runtime>> {
+        self.check_pid(py)?;
         self.runtime.lock().map_err(|error| {
             drop(error.into_inner());
             errors::client(
@@ -394,6 +410,7 @@ impl Connection {
         })
     }
     pub(crate) fn open(&self, py: Python<'_>) -> PyResult<()> {
+        self.check_pid(py)?;
         if self.native.is_closed() {
             Err(errors::client(
                 py,
@@ -1258,11 +1275,21 @@ impl Connection {
         ))
     }
 
-    fn close_impl(&self, py: Python<'_>) -> PyResult<()> {
+    pub(crate) fn close_impl(&self, py: Python<'_>) -> PyResult<()> {
+        self.check_pid(py)?;
+        let mut ticket = self.checkout.lock().unwrap_or_else(|e| e.into_inner());
         let mut lease = match self.native.try_close_command() {
             Ok(lease) => lease,
-            Err(sqlaero_core::session::shared::AccessError::Closed) => return Ok(()),
+            Err(sqlaero_core::session::shared::AccessError::Closed) => {
+                let lost = ticket.take();
+                drop(ticket);
+                if let Some(checkout) = lost {
+                    checkout.discard();
+                }
+                return Ok(());
+            }
             Err(error) => {
+                drop(ticket);
                 return Err(errors::at(
                     py,
                     errors::access(py, error),
@@ -1270,6 +1297,13 @@ impl Connection {
                 ));
             }
         };
+        if let Some(checkout) = ticket.take() {
+            let scheduled = self.scheduled.load(std::sync::atomic::Ordering::Acquire);
+            let physical = lease.take_physical().ok();
+            drop(ticket);
+            return checkout.give_back(py, physical, scheduled);
+        }
+        drop(ticket);
         if lease.has_owned_response() {
             lease.invalidate();
             return Ok(());
@@ -1401,33 +1435,36 @@ impl Connection {
             if self.facts(py)?.multi_statements == Some(enabled) {
                 return Ok(());
             }
-            let mut bytes = Vec::new();
-            writer::append(&mut bytes, &[0x1b, u8::from(!enabled), 0], self.max_send)
-                .map_err(|error| errors::wire(py, error))?;
-            let job = self.query_job(py, &mut lease, bytes, false)?;
-            let result = self.drive(
-                py,
-                &mut lease,
-                job,
-                &mut budget,
-                CommandRole::InternalControl,
-            );
-            let confirmed = result
-                .as_ref()
-                .map_or_else(|failure| failure.confirmation().is_some(), |_| true);
-            let unknown = result
-                .as_ref()
-                .err()
-                .is_some_and(|failure| failure.outcome.unknown());
-            if confirmed || unknown {
-                self.facts(py)?.multi_statements = confirmed.then_some(enabled);
-            }
-            result?;
-            crate::control::check(py, &budget)
+            self.send_multi_option(py, &mut lease, &mut budget, enabled)
         })()
         .map_err(|error| errors::at(py, error, "connection.set_multi_statements"))
     }
 
+    fn send_multi_option(
+        &self,
+        py: Python<'_>,
+        lease: &mut CommandLease<'_>,
+        budget: &mut IoBudget,
+        enabled: bool,
+    ) -> PyResult<()> {
+        let mut bytes = Vec::new();
+        writer::append(&mut bytes, &[0x1b, u8::from(!enabled), 0], self.max_send)
+            .map_err(|error| errors::wire(py, error))?;
+        let job = self.query_job(py, lease, bytes, false)?;
+        let result = self.drive(py, lease, job, budget, CommandRole::InternalControl);
+        let confirmed = result
+            .as_ref()
+            .map_or_else(|failure| failure.confirmation().is_some(), |_| true);
+        let unknown = result
+            .as_ref()
+            .err()
+            .is_some_and(|failure| failure.outcome.unknown());
+        if confirmed || unknown {
+            self.facts(py)?.multi_statements = confirmed.then_some(enabled);
+        }
+        result?;
+        crate::control::check(py, budget)
+    }
     fn set_autocommit_impl(&self, py: Python<'_>, enabled: &Bound<'_, PyAny>) -> PyResult<()> {
         (|| {
             let mut budget = self.runtime(py)?.timeouts.operation();
@@ -1470,6 +1507,7 @@ impl Connection {
     }
 
     fn ping_impl(&self, py: Python<'_>) -> PyResult<bool> {
+        self.check_pid(py)?;
         let result = (|| {
             let mut budget = self.runtime(py)?.timeouts.operation();
             let mut lease = match self.native.try_command() {
@@ -1592,7 +1630,8 @@ macro_rules! connection_api {
             #[pyo3(signature=(cursor=None,*,streaming=None,prepared=Argument::default()))]
             #[pyo3(text_signature="($self, cursor=None, *, streaming=None, prepared=False)")]
             fn transaction(slf: PyRef<'_, Self>, py: Python<'_>, cursor: Option<&Bound<'_, PyAny>>, streaming: Option<&Bound<'_, PyAny>>, prepared: Argument<'_>) -> PyResult<crate::transaction::Transaction> { Self::transaction_impl(slf, py, cursor, streaming, prepared) }
-            /// Permanently retire this connection. An idle unread stream is
+            /// Return a pooled connection or retire a standalone connection.
+            /// Pool cleanup uses connect_timeout. For standalone connections, an idle unread stream is
             /// retired locally without draining or sending a new command. On
             /// a synchronized idle channel, COM_QUIT is sent without a response.
             /// Only write_timeout and operation_timeout apply; read_timeout is not used.
@@ -1601,6 +1640,18 @@ macro_rules! connection_api {
             /// Timeout or interruption grants no fresh network budget or cleanup grace.
             /// Repeated completed close returns None; overlapping operations raise InterfaceBusyError.
             fn close(&self, py: Python<'_>) -> PyResult<()> { self.close_impl(py) }
+            /// Whether disposal was requested before close.
+            #[getter]
+            fn close_scheduled(&self) -> bool {
+                self.scheduled.load(std::sync::atomic::Ordering::Acquire)
+            }
+            /// Mark this connection for disposal when returned. Closed connections are unchanged.
+            fn schedule_close(&self) {
+                let _guard = self.checkout.lock().unwrap_or_else(|e| e.into_inner());
+                if !self.native.is_closed() {
+                    self.scheduled.store(true, std::sync::atomic::Ordering::Release);
+                }
+            }
             /// True after irreversible local retirement begins. This does not
             /// confirm server transaction completion or finished cleanup.
             #[getter] fn closed(&self) -> bool { self.native.is_closed() }
@@ -1881,17 +1932,111 @@ pub(crate) fn connect<'py>(
                 )
             })?
             .get();
-        let config = &options.config;
-        let input = config.inputs();
-        let timeouts = input.timeouts;
-        let budget = IoBudget::starting_at(
-            started,
-            TimeoutKind::Connect,
-            timeouts.connect,
-            timeouts.read,
-            timeouts.write,
-        );
-        let unix = matches!(input.endpoint, Endpoint::Unix(_));
+        return configured(module, options, started, None, None).map(|v| v.0);
+    }
+    let parsed = RawConnectArgs::from_kwargs(py, kwargs, "connect")?
+        .parse(py, ParseMode::DirectConnect(started))?;
+    let input = parsed.inputs;
+    let password = match input.password {
+        Some(secret) => Arc::try_unwrap(secret)
+            .map_err(|_| errors::internal_state(py, "shared direct credentials"))?,
+        None => Zeroizing::new(Vec::new()),
+    };
+    let params = ConnectParams {
+        endpoint: input.endpoint,
+        user: input.user,
+        password,
+        database: input.database,
+        tls: parsed.direct_tls,
+        server_public_key: parsed.raw_key,
+        compression: input.compression.unwrap_or_default(),
+        multi_statements: input.multi_statements,
+        local_infile: input.local_infile,
+        connect_timeout: input.timeouts.connect,
+        read_timeout: input.timeouts.read,
+        write_timeout: input.timeouts.write,
+        max_send: input.limits.max_allowed_packet,
+        max_receive: input.limits.max_received_packet,
+    };
+    let init = InitOptions {
+        encoding: input.encoding,
+        autocommit: input.autocommit,
+        sql_mode: input.sql_mode,
+        server_timeouts: input.server_timeouts,
+        result_memory_limit: input.limits.result_memory_limit,
+    };
+    let tcp_keepalive = params.endpoint.tcp_keepalive();
+    let unix = matches!(params.endpoint, Endpoint::Unix(_));
+    let establish = py.detach(|| Establish::with_budget(params, parsed.budget));
+    establish_connection(
+        module,
+        Initialize::new(
+            establish.map_err(|e| errors::at(py, errors::establish(py, e), "connect"))?,
+            init,
+        ),
+        SessionSettings {
+            restoring: false,
+            tcp_keepalive,
+            policy: &input.tls_policy,
+            timeouts: input.timeouts,
+            decode: input.decode,
+            limits: input.limits,
+            init_sql: &input.init_sql,
+        },
+        parsed.diagnostic_name.as_deref(),
+        unix,
+    )
+    .map(|v| v.0)
+}
+pub(crate) fn configured(
+    module: &Bound<'_, PyModule>,
+    options: &ConnectOptions,
+    started: Instant,
+    outer: Option<&IoBudget>,
+    reset: Option<sqlaero_core::session::shared::Physical>,
+) -> PyResult<(Connection, IoBudget)> {
+    let py = module.py();
+    let restoring = reset.is_some();
+    let config = &options.config;
+    let input = config.inputs();
+    let timeouts = input.timeouts;
+    let mut budget = IoBudget::starting_at(
+        started,
+        TimeoutKind::Connect,
+        timeouts.connect,
+        timeouts.read,
+        timeouts.write,
+    );
+    if let Some(limit) = outer {
+        budget
+            .cap_total(limit)
+            .map_err(|e| errors::timeout(py, e))?;
+    }
+    let unix = matches!(input.endpoint, Endpoint::Unix(_));
+    let mut server_timeouts = [None, None, None, None];
+    for (dest, source) in server_timeouts.iter_mut().zip(&input.server_timeouts) {
+        *dest = copy_timeout(py, source.as_ref())?;
+    }
+    let init = InitOptions {
+        encoding: input.encoding,
+        autocommit: input.autocommit,
+        sql_mode: input
+            .sql_mode
+            .as_deref()
+            .map(|s| crate::py_util::copy_str(py, s))
+            .transpose()?,
+        server_timeouts,
+        result_memory_limit: input.limits.result_memory_limit,
+    };
+    let setup = if let Some(physical) = reset {
+        Initialize::reset(
+            physical,
+            init,
+            input.database.as_deref().map(str::as_bytes),
+            budget,
+        )
+        .map_err(|e| errors::initialize(py, e))?
+    } else {
         let client = py
             .detach(|| input.tls_policy.resolve_client_config(unix))
             .map_err(|e| config::tls_config_error(py, e))?;
@@ -1948,94 +2093,34 @@ pub(crate) fn connect<'py>(
             max_send: input.limits.max_allowed_packet,
             max_receive: input.limits.max_received_packet,
         };
-        let mut server_timeouts = [None, None, None, None];
-        for (dest, source) in server_timeouts.iter_mut().zip(&input.server_timeouts) {
-            *dest = copy_timeout(py, source.as_ref())?;
-        }
-        let init = InitOptions {
-            encoding: input.encoding,
-            autocommit: input.autocommit,
-            sql_mode: input
-                .sql_mode
-                .as_deref()
-                .map(|s| crate::py_util::copy_str(py, s))
-                .transpose()?,
-            server_timeouts,
-            result_memory_limit: input.limits.result_memory_limit,
-        };
         let key = input.server_public_key.clone();
         let establish = py.detach(|| Establish::with_prepared_key(params, budget, key));
-        return establish_connection(
-            module,
-            establish,
+        Initialize::new(
+            establish.map_err(|e| errors::at(py, errors::establish(py, e), "connect"))?,
             init,
-            SessionSettings {
-                tcp_keepalive: input.endpoint.tcp_keepalive(),
-                policy: &input.tls_policy,
-                timeouts: input.timeouts,
-                decode: input.decode,
-                limits: input.limits,
-                init_sql: &input.init_sql,
-            },
-            config
-                .tls_target()
-                .and_then(|v| v.diagnostic_name.as_deref()),
-            unix,
-        );
-    }
-    let parsed = RawConnectArgs::from_kwargs(py, kwargs, "connect")?
-        .parse(py, ParseMode::DirectConnect(started))?;
-    let input = parsed.inputs;
-    let password = match input.password {
-        Some(secret) => Arc::try_unwrap(secret)
-            .map_err(|_| errors::internal_state(py, "shared direct credentials"))?,
-        None => Zeroizing::new(Vec::new()),
+        )
     };
-    let params = ConnectParams {
-        endpoint: input.endpoint,
-        user: input.user,
-        password,
-        database: input.database,
-        tls: parsed.direct_tls,
-        server_public_key: parsed.raw_key,
-        compression: input.compression.unwrap_or_default(),
-        multi_statements: input.multi_statements,
-        local_infile: input.local_infile,
-        connect_timeout: input.timeouts.connect,
-        read_timeout: input.timeouts.read,
-        write_timeout: input.timeouts.write,
-        max_send: input.limits.max_allowed_packet,
-        max_receive: input.limits.max_received_packet,
-    };
-    let init = InitOptions {
-        encoding: input.encoding,
-        autocommit: input.autocommit,
-        sql_mode: input.sql_mode,
-        server_timeouts: input.server_timeouts,
-        result_memory_limit: input.limits.result_memory_limit,
-    };
-    let tcp_keepalive = params.endpoint.tcp_keepalive();
-    let unix = matches!(params.endpoint, Endpoint::Unix(_));
-    let establish = py.detach(|| Establish::with_budget(params, parsed.budget));
     establish_connection(
         module,
-        establish,
-        init,
+        setup,
         SessionSettings {
-            tcp_keepalive,
+            restoring,
+            tcp_keepalive: input.endpoint.tcp_keepalive(),
             policy: &input.tls_policy,
             timeouts: input.timeouts,
             decode: input.decode,
             limits: input.limits,
             init_sql: &input.init_sql,
         },
-        parsed.diagnostic_name.as_deref(),
+        config
+            .tls_target()
+            .and_then(|v| v.diagnostic_name.as_deref()),
         unix,
     )
 }
-
 /// Borrow only the facts needed after the handshake takes ownership of credentials.
 struct SessionSettings<'a> {
+    restoring: bool,
     tcp_keepalive: Option<u16>,
     policy: &'a sqlaero_core::transport::tls::TlsPolicy,
     timeouts: ClientTimeouts,
@@ -2046,22 +2131,14 @@ struct SessionSettings<'a> {
 
 fn establish_connection(
     module: &Bound<'_, PyModule>,
-    establish: Result<Establish, sqlaero_core::session::connect::ConnectError>,
-    init: InitOptions,
+    mut initialize: Initialize,
     input: SessionSettings<'_>,
     diagnostic_name: Option<&str>,
     unix: bool,
-) -> PyResult<Connection> {
+) -> PyResult<(Connection, IoBudget)> {
     let py = module.py();
-    let selected = input.policy;
-    let options = input.decode;
-    let max_send = input.limits.max_allowed_packet;
-    let max_receive = input.limits.max_received_packet;
-    let result_limit = input.limits.result_memory_limit;
-    let total_limit = input.limits.total_result_memory_limit;
     let user_initialization = input.init_sql;
-    let establish = establish.map_err(|e| errors::at(py, errors::establish(py, e), "connect"))?;
-    let mut initialize = Initialize::new(establish, init);
+    let total_limit = input.limits.total_result_memory_limit;
     let ready = loop {
         match py
             .detach(|| initialize.advance())
@@ -2071,13 +2148,69 @@ fn establish_connection(
             ControlStep::Control => py.check_signals()?,
         }
     };
-    let compression_snapshot = ready.transport.channel.compression_options();
-    let local_infile = ready
-        .transport
+    let (native, mut budget) = NativeConnection::with_retained_budget(ready, total_limit);
+    let connection = wrap(module, native, &input, diagnostic_name, unix)?;
+    if input.restoring {
+        let enabled = connection.facts(py)?.multi_statements == Some(true);
+        let mut lease = connection.acquire(py, &mut budget)?;
+        connection.send_multi_option(py, &mut lease, &mut budget, enabled)?;
+    }
+    if !user_initialization.is_empty()
+        && let Err(primary) = connection.initialize_sql(py, user_initialization, &mut budget)
+    {
+        connection.native.retire();
+        return Err(errors::at(py, primary, "connect"));
+    }
+    Ok((connection, budget))
+}
+
+pub(crate) fn checkout(
+    module: &Bound<'_, PyModule>,
+    options: &ConnectOptions,
+    physical: sqlaero_core::session::shared::PhysicalSession,
+) -> PyResult<Connection> {
+    let config = &options.config;
+    let input = config.inputs();
+    wrap(
+        module,
+        NativeConnection::from_physical(physical, input.limits.total_result_memory_limit),
+        &SessionSettings {
+            restoring: false,
+            tcp_keepalive: input.endpoint.tcp_keepalive(),
+            policy: &input.tls_policy,
+            timeouts: input.timeouts,
+            decode: input.decode,
+            limits: input.limits,
+            init_sql: &input.init_sql,
+        },
+        config
+            .tls_target()
+            .and_then(|v| v.diagnostic_name.as_deref()),
+        matches!(input.endpoint, Endpoint::Unix(_)),
+    )
+}
+fn wrap(
+    module: &Bound<'_, PyModule>,
+    native: NativeConnection,
+    input: &SessionSettings<'_>,
+    diagnostic_name: Option<&str>,
+    unix: bool,
+) -> PyResult<Connection> {
+    let py = module.py();
+    let lease = native.try_command().map_err(|e| errors::access(py, e))?;
+    let wire = lease.info().map_err(|e| errors::access(py, e))?;
+    let selected = input.policy;
+    let options = input.decode;
+    let max_send = input.limits.max_allowed_packet;
+    let max_receive = input.limits.max_received_packet;
+    let result_limit = input.limits.result_memory_limit;
+    let total_limit = input.limits.total_result_memory_limit;
+
+    let compression_snapshot = wire.channel.compression_options();
+    let local_infile = wire
         .capabilities
         .contains(sqlaero_core::protocol::CapabilityFlags::CLIENT_LOCAL_FILES);
-    let tls_snapshot = ready
-        .transport
+    let tls_snapshot = wire
         .channel
         .tls_session()
         .map(|session| {
@@ -2102,8 +2235,11 @@ fn establish_connection(
         })
         .transpose()?;
     let types = ScalarTypes::from_module(module)?.unbind();
-    let (native, mut budget) = NativeConnection::with_retained_budget(ready, total_limit);
+    drop(lease);
     let connection = Connection {
+        origin_pid: std::process::id(),
+        checkout: Mutex::new(None),
+        scheduled: AtomicBool::new(false),
         native: Arc::new(native),
         tcp_keepalive: input.tcp_keepalive,
         runtime: Mutex::new(Runtime {
@@ -2123,15 +2259,8 @@ fn establish_connection(
         call_slots: OnceLock::new(),
         transaction_scope: Arc::new(AtomicBool::new(false)),
     };
-    if !user_initialization.is_empty()
-        && let Err(primary) = connection.initialize_sql(py, user_initialization, &mut budget)
-    {
-        connection.native.retire();
-        return Err(errors::at(py, primary, "connect"));
-    }
     Ok(connection)
 }
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -2196,6 +2325,9 @@ pub(crate) mod tests {
             },
         };
         let connection = Connection {
+            origin_pid: std::process::id(),
+            checkout: Mutex::new(None),
+            scheduled: AtomicBool::new(false),
             native: Arc::new(NativeConnection::with_result_limit(
                 ready,
                 total_result_limit,

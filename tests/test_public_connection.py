@@ -1957,3 +1957,16 @@ with _connection(peer) as client:
     finally:
         InterfaceError.__init__ = original
 """)
+
+
+@requires_mysql
+@pytest.mark.parametrize("scheduled", [False, True])
+def test_standalone_schedule_close(connection: Connection, scheduled: bool) -> None:
+    assert not connection.close_scheduled
+    if scheduled:
+        connection.schedule_close()
+        connection.schedule_close()
+        assert connection.ping()
+    connection.close()
+    connection.schedule_close()
+    assert connection.closed and connection.close_scheduled is scheduled

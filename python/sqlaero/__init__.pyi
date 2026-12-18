@@ -7,6 +7,8 @@ from ._sqlaero import (
     connect as connect,
     ConnectOptions as ConnectOptions,
     Connection as Connection,
+    Pool as Pool,
+    PoolStats as PoolStats,
     Cursor as Cursor,
     DictCursor as DictCursor,
     SSCursor as SSCursor,

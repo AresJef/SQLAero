@@ -21,7 +21,7 @@ use std::sync::{
 /// its local scope and newly created Cursor, never the user's other Cursors.
 #[pyclass(frozen, name = "_Transaction", module = "sqlaero._sqlaero")]
 pub(crate) struct Transaction {
-    connection: Py<Connection>,
+    pub(crate) connection: Py<Connection>,
     scope: Arc<AtomicBool>,
     owns: AtomicBool,
     entered: AtomicBool,
@@ -160,6 +160,20 @@ impl Transaction {
     }
 
     fn __enter__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.begin_scope(py, false)
+    }
+    fn __exit__(
+        &self,
+        py: Python<'_>,
+        _typ: &Bound<'_, PyAny>,
+        value: &Bound<'_, PyAny>,
+        _traceback: &Bound<'_, PyAny>,
+    ) -> PyResult<bool> {
+        self.finish_scope(py, value, false)
+    }
+}
+impl Transaction {
+    pub(crate) fn begin_scope(&self, py: Python<'_>, pooled: bool) -> PyResult<Py<PyAny>> {
         let _operation = self.operation(py)?;
         if self.entered.load(Ordering::Acquire) {
             return Err(errors::client(
@@ -228,6 +242,10 @@ impl Transaction {
                     &mut budget,
                     &mut begin,
                 )?;
+                if pooled {
+                    crate::control::check(py, &budget)?;
+                    return Ok(self.connection.clone_ref(py).into_any());
+                }
                 let cursor = CursorCore::create(
                     py,
                     self.connection.clone_ref(py),
@@ -265,12 +283,11 @@ impl Transaction {
         }
         result.map_err(|error| errors::at(py, error, "transaction.enter"))
     }
-    fn __exit__(
+    pub(crate) fn finish_scope(
         &self,
         py: Python<'_>,
-        _typ: &Bound<'_, PyAny>,
         value: &Bound<'_, PyAny>,
-        _traceback: &Bound<'_, PyAny>,
+        pooled: bool,
     ) -> PyResult<bool> {
         let _operation = self.operation(py)?;
         if !self.owns.load(Ordering::Acquire) || self.finished.swap(true, Ordering::AcqRel) {
@@ -370,6 +387,9 @@ impl Transaction {
         })();
         if let Err(error) = finish {
             if !acquired {
+                if pooled {
+                    connection.force_discard();
+                }
                 unattempted = Some(error.clone_ref(py));
             }
             if let Some(existing) = &primary {

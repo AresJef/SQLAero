@@ -400,6 +400,7 @@ impl Stream {
                 "The streaming command already ended; no later response is available",
             )
         })?;
+        connection.check_pid(py)?;
         let mut lease = owner.resume().map_err(|error| errors::access(py, error))?;
         let (result, synchronized, confirmation, resource_pause) = match &mut self.job {
             Job::Query(query) => {

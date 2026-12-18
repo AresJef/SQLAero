@@ -20,6 +20,7 @@ mod json;
 mod local;
 mod metadata;
 mod output;
+mod pool;
 mod probe;
 mod providers;
 mod py_util;
@@ -164,6 +165,9 @@ fn _sqlaero(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(compression::_parse_compression, module)?)?;
     module.add_class::<tls_info::TlsInfo>()?;
     module.add_class::<tls_info::TlsCertificate>()?;
+    module.add_class::<pool::Pool>()?;
+    module.add_class::<pool::PoolStats>()?;
+    module.add_class::<pool::PoolTransaction>()?;
     module.add_class::<connection::Connection>()?;
     register_class::<output::geometry::Geometry>(module)?;
     register_class::<vector::Vector>(module)?;

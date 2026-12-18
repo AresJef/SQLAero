@@ -1,0 +1,489 @@
+"""Synchronous pool ownership and delivery against both owned MySQL servers."""
+
+from concurrent.futures import ThreadPoolExecutor
+import gc
+import json
+import os
+import pickle
+import signal
+import subprocess
+import sys
+import time
+from typing import Any, cast
+import warnings
+
+import pytest
+
+from _native_signal import NativeAlarm
+from sqlaero import Connection, ConnectOptions, Pool, PoolStats, SSL
+from sqlaero.errors import (
+    InterfaceBusyError, InterfaceError, OperationalError, OperationalTimeoutError, SQLAeroError,
+)
+from test_public_connection import ROOT, live, requires_mysql
+
+
+def options(label: str, **changes: Any) -> ConnectOptions:
+    state = json.loads((ROOT / label / "state.json").read_text())
+    settings: dict[str, Any] = dict(user="sqlaero", password=state["test_password"],
+                                    database="sqlaero_test", operation_timeout=5)
+    if os.name == "nt":
+        settings.update(port=state["port"], ssl=SSL(ca_file=ROOT / "tls/ca.pem"))
+    else:
+        settings.update(unix_socket=ROOT / f"{label}.sock")
+    settings.update(changes)
+    return ConnectOptions(**settings)
+
+
+def test_pool_configuration() -> None:
+    opts = ConnectOptions(user="offline", password="very-private")
+    pool = Pool(opts)
+    assert (pool.min_size, pool.max_size, pool.acquire_timeout, pool.max_idle_time,
+            pool.max_lifetime, pool.max_waiting) == (1, 10, 30, 600, 3600, None)
+    snapshot = pool.stats()
+    assert isinstance(snapshot, PoolStats) and snapshot != pool.stats()
+    fields = ("total idle in_use connecting waiting acquires waits wait_seconds timeouts "
+              "rejections connects connect_errors resets discards expirations leaks")
+    for field in fields.split():
+        value = getattr(snapshot, field)
+        assert value == 0 and type(value) is (float if field == "wait_seconds" else int)
+        with pytest.raises(AttributeError):
+            setattr(snapshot, field, 1)
+    for obj in (pool, snapshot, pool.options):
+        assert "very-private" not in repr(obj)
+        with pytest.raises(TypeError):
+            pickle.dumps(obj)
+    for name in "options min_size max_size acquire_timeout max_idle_time max_lifetime max_waiting closed".split():
+        with pytest.raises(AttributeError):
+            setattr(pool, name, None)
+    for key in ("min_size", "max_size", "max_waiting"):
+        for bad in (False, 2.0, "2"):
+            with pytest.raises(TypeError):
+                Pool(opts, **cast(dict[str, Any], {key: bad}))
+        with pytest.raises(ValueError):
+            Pool(opts, **{key: -1})
+    for key in ("acquire_timeout", "max_idle_time", "max_lifetime"):
+        for invalid in (-1, 0, float("nan"), float("inf")):
+            with pytest.raises(ValueError):
+                Pool(opts, **cast(dict[str, Any], {key: invalid}))
+        with pytest.raises(TypeError):
+            Pool(opts, **{key: True})
+    with pytest.raises(ValueError):
+        Pool(opts, max_size=0)
+    with pytest.raises(ValueError):
+        Pool(opts, min_size=2, max_size=1)
+    pool.close()
+    pool.close()
+    assert pool.closed and pool.options is opts
+    for attempt in (pool.acquire, pool.open, pool.transaction):
+        with pytest.raises(InterfaceError) as caught:
+            attempt()
+        assert caught.value.code == 65559
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always", ResourceWarning)
+        del pool
+        Pool(opts, min_size=0, max_waiting=0, acquire_timeout=None,
+             max_idle_time=None, max_lifetime=None)
+        gc.collect()
+        assert not any(issubclass(w.category, ResourceWarning) for w in seen)
+
+
+@pytest.fixture(params=["84", "97"])
+def label(request: pytest.FixtureRequest) -> str:
+    return str(request.param)
+
+
+@requires_mysql
+def test_lifetime_and_handoff(label: str) -> None:
+    pool = Pool(options(label), min_size=3)
+    cursor = None
+    with pool.acquire() as first:
+        assert pool.stats().total == 1
+        pool.open()
+        assert pool.stats().total == 1
+        cursor = first.cursor()
+        cursor.execute("SELECT 42")
+        first.read_timeout = 0.1
+    with pool.acquire() as second:
+        assert second is not first and first.closed
+        assert second.connection_id == first.connection_id and second.read_timeout is None
+        assert cursor is not None and cursor.fetchone() == (42,)
+        with pytest.raises(InterfaceError):
+            cursor.execute("SELECT 2")
+        assert pool.stats().resets == 0
+        second.begin()
+    assert pool.stats().resets == 1
+    with pool.acquire() as third:
+        assert third.connection_id == first.connection_id
+        third.schedule_close()
+        third.schedule_close()
+        assert third.close_scheduled and third.ping()
+    third.schedule_close()
+    assert third.close_scheduled and pool.stats().discards == 1
+    first.schedule_close()
+    assert not first.close_scheduled
+    pool.close()
+    with Pool(options(label), min_size=2, max_size=2, max_idle_time=0.02) as warm:
+        assert warm.stats().idle == 2
+        a, b = warm.acquire(), warm.acquire()
+        a.close()
+        b.close()
+        time.sleep(0.04)
+        with warm.acquire() as last:
+            assert last.connection_id == b.connection_id
+            assert warm.stats().idle == 1
+    with Pool(options(label), min_size=1, max_size=2, max_idle_time=0.02) as surplus:
+        with surplus.acquire(), surplus.acquire():
+            assert surplus.stats().in_use == 2
+        time.sleep(0.04)
+        with surplus.acquire():
+            assert surplus.stats().total == 1 and surplus.stats().expirations == 1
+    with Pool(options(label), max_lifetime=0.1) as short:
+        time.sleep(0.12)
+        with short.acquire():
+            assert short.stats().expirations == 1
+
+
+@requires_mysql
+def test_reset_delivery(label: str) -> None:
+    init = ("USE information_schema", "SET autocommit=0", "SET @seed=73")
+    identity = 0
+    with Pool(options(label, init_sql=init), max_size=1) as pool:
+        with pool.acquire() as conn:
+            assert not conn.autocommit and conn.multi_statements
+            identity = conn.connection_id
+        assert pool.stats().resets == 0
+        with pool.acquire() as conn:
+            conn.set_multi_statements(False)
+            conn.set_autocommit(True)
+            conn.cursor().execute("USE sqlaero_test")
+            conn.cursor().execute("SET @seed=1")
+        assert pool.stats().resets == 1
+        with pool.acquire() as conn:
+            assert conn.connection_id == identity and conn.multi_statements
+            cursor = conn.cursor()
+            cursor.execute("SELECT DATABASE(), @@autocommit, @seed")
+            assert cursor.fetchone() == ("information_schema", 0, 73)
+    with Pool(options(label, database=None)) as pool:
+        with pool.acquire() as conn:
+            conn.cursor().execute("USE sqlaero_test")
+        assert pool.stats().discards == 1
+
+
+@requires_mysql
+def test_dirty_and_unread(label: str) -> None:
+    with Pool(options(label)) as pool:
+        for count, sql in enumerate(("SELECT 7 INTO @v", "SELECT @v := 2",
+                "SET SESSION session_track_state_change=OFF, session_track_system_variables=''"), 1):
+            with pool.acquire() as conn:
+                conn.cursor().execute(sql)
+            assert pool.stats().resets == count
+        with pool.acquire() as conn:
+            stream = conn.cursor(streaming=True)
+            stream.execute("SELECT 1 UNION ALL SELECT 2")
+        assert pool.stats().discards == 1 and conn.closed
+
+
+@requires_mysql
+def test_wait_close_and_gc(label: str) -> None:
+    with Pool(options(label), max_size=1, max_waiting=0) as pool:
+        borrowed = pool.acquire()
+        with pytest.raises(OperationalError) as rejected:
+            pool.acquire()
+        assert rejected.value.code == 65558 and pool.stats().rejections == 1
+        del rejected
+        with pytest.warns(ResourceWarning, match="Unreturned"):
+            del borrowed
+            gc.collect()
+        assert pool.stats().leaks == 1 and pool.stats().total == 0
+        assert pool.stats().discards == pool.stats().expirations == 0
+    with Pool(options(label), max_size=1, acquire_timeout=0.05) as pool:
+        with pool.acquire():
+            with pytest.raises(OperationalTimeoutError) as expired:
+                pool.acquire()
+            assert expired.value.code == 65557
+            assert pool.stats().timeouts == 1 and pool.stats().waiting == 0
+    with Pool(options(label), max_size=1) as pool, ThreadPoolExecutor(1) as executor:
+        with pool.acquire() as held:
+            waiter = executor.submit(pool.acquire)
+            deadline = time.monotonic() + 2
+            while not pool.stats().waiting and time.monotonic() < deadline:
+                time.sleep(0.005)
+            assert pool.stats().waiting == 1
+            pool.close()
+            with pytest.raises(InterfaceError) as stopped:
+                waiter.result(timeout=1)
+            assert stopped.value.code == 65559 and held.ping()
+        assert pool.stats().total == 0
+    abandoned = Pool(options(label))
+    abandoned.open()
+    with pytest.warns(ResourceWarning, match="Open Pool"):
+        del abandoned
+        gc.collect()
+
+
+@requires_mysql
+def test_busy_exit(label: str) -> None:
+    with live(label) as observer, Pool(options(label), max_size=1, acquire_timeout=2) as pool:
+        check = observer.cursor()
+        check.execute("DROP TABLE IF EXISTS pool_busy")
+        check.execute("CREATE TABLE pool_busy (n INT) ENGINE=InnoDB")
+        try:
+            with ThreadPoolExecutor(1) as executor:
+                conn = work = None
+                with pytest.raises(InterfaceBusyError) as busy:
+                    with pool.transaction() as conn:
+                        assert isinstance(conn, Connection)
+                        cursor = conn.cursor()
+                        cursor.execute("INSERT INTO pool_busy VALUES (1)")
+                        work = executor.submit(cursor.execute, "SELECT GET_LOCK('pool_busy',0), SLEEP(0.5)")
+                        deadline = time.monotonic() + 2
+                        while True:
+                            check.execute("SELECT IS_USED_LOCK('pool_busy')")
+                            if check.fetchone() == (conn.connection_id,):
+                                break
+                            assert time.monotonic() < deadline
+                            time.sleep(0.005)
+                        with pytest.raises(InterfaceBusyError):
+                            conn.close()
+                assert busy.value.code == 65546
+                assert conn is not None and conn.closed and work is not None
+                try:
+                    work.result(timeout=2)
+                except InterfaceError:
+                    pass
+                stats = pool.stats()
+                assert (stats.in_use, stats.discards, stats.leaks) == (0, 1, 0)
+                check.execute("SELECT COUNT(*) FROM pool_busy")
+                assert check.fetchone() == (0,)
+                with pool.transaction() as fresh:
+                    assert fresh.connection_id != conn.connection_id
+                    with pytest.raises(InterfaceError):
+                        with fresh.transaction():
+                            pytest.fail("nested transaction")
+                    fresh.commit()
+        finally:
+            check.execute("DROP TABLE pool_busy")
+
+
+@requires_mysql
+def test_disconnect(label: str) -> None:
+    identity = 0
+    with Pool(options(label)) as pool, live(label) as admin:
+        with pool.acquire() as conn:
+            identity = conn.connection_id
+        admin.cursor().execute(f"KILL CONNECTION {identity}")
+        time.sleep(0.55)
+        with pool.acquire() as fresh:
+            assert fresh.connection_id != identity
+        assert pool.stats().discards == 1
+        with pytest.raises(LookupError):
+            with pool.acquire() as dirty:
+                dirty.cursor().execute("SET @dirty=1")
+                admin.cursor().execute(f"KILL CONNECTION {dirty.connection_id}")
+                raise LookupError
+        assert pool.stats().discards == 2
+
+
+@requires_mysql
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")
+def test_fork(label: str) -> None:
+    # Other tests may have initialized background threads in optional libraries.
+    subprocess.run([sys.executable, __file__, label], check=True, timeout=15)
+
+
+def fork_in_fresh_process(label: str) -> None:
+    with Pool(options(label), min_size=4) as pool:
+        with pool.acquire() as untouched, pool.acquire() as old, pool.acquire() as streaming:
+            stream = streaming.cursor(streaming=True)
+            stream.execute("SELECT 7 UNION ALL SELECT 8")
+            child = os.fork()
+            if child == 0:
+                try:
+                    with pytest.raises(InterfaceError):
+                        old.ping()
+                    with pytest.raises(InterfaceError):
+                        stream.fetchone()
+                    assert pool.stats().total == 0 and untouched.closed
+                    with pool.acquire() as new:
+                        assert new.ping() and new.connection_id != old.connection_id
+                    pool.close()
+                except BaseException:
+                    import traceback
+                    traceback.print_exc()
+                    os._exit(1)
+                os._exit(0)
+            assert os.waitpid(child, 0)[1] == 0
+            assert old.ping() and untouched.ping()
+            assert stream.fetchone() == (7,)
+            with pool.acquire() as idle:
+                assert idle.ping()
+
+
+@requires_mysql
+@pytest.mark.parametrize(("outer", "inner", "code"), [(0.1, 3, 65557), (3, 0.1, 65552)])
+def test_connect_budget(label: str, outer: float, inner: float, code: int) -> None:
+    opts = options(label, connect_timeout=inner, init_sql="SELECT SLEEP(1)")
+    pool = Pool(opts, acquire_timeout=outer)
+    try:
+        with pytest.raises(OperationalTimeoutError) as error:
+            pool.acquire()
+        assert error.value.code == code and pool.stats().total == 0
+    finally:
+        pool.close()
+
+
+@requires_mysql
+@pytest.mark.parametrize("stage", ["wait", "connect", "reset"])
+def test_interrupt(label: str, stage: str) -> None:
+    opts = options(label, init_sql=None if stage == "wait" else "SELECT SLEEP(0.6)")
+    pool = Pool(opts, max_size=1, min_size=0)
+    held = None if stage == "connect" else pool.acquire()
+    if held is not None and stage == "reset":
+        held.cursor().execute("SET @reset=1")
+    alarm = NativeAlarm(signal.default_int_handler, sigint=True)
+    try:
+        alarm.start(0.1)
+        with pytest.raises(KeyboardInterrupt):
+            if stage == "reset" and held is not None:
+                held.close()
+            else:
+                pool.acquire()
+    finally:
+        alarm.close()
+        if held is not None:
+            held.close()
+        pool.close()
+    stats = pool.stats()
+    assert stats.total == stats.waiting == 0
+    if stage == "reset":
+        assert stats.discards == 1
+
+
+@requires_mysql
+def test_partial_warmup_retry_and_commit(label: str) -> None:
+    with live(label) as admin:
+        cur = admin.cursor()
+        cur.execute("DROP TABLE IF EXISTS pool_warm")
+        cur.execute("CREATE TABLE pool_warm (n INT PRIMARY KEY) ENGINE=InnoDB")
+        pool = Pool(options(label, init_sql="INSERT INTO pool_warm VALUES (1)"), min_size=2)
+        try:
+            with pytest.raises(SQLAeroError) as duplicate:
+                pool.open()
+            assert duplicate.value.code == 1062
+            assert pool.stats().total == 0 and pool.stats().connect_errors == 1
+            cur.execute("ALTER TABLE pool_warm DROP PRIMARY KEY")
+            pool.open()
+            assert pool.stats().idle == 2
+            pool.open()
+            assert pool.stats().connects == 3
+            with pool.transaction() as conn:
+                conn.cursor().execute("INSERT INTO pool_warm VALUES (2)")
+            with pytest.raises(LookupError):
+                with pool.transaction() as conn:
+                    conn.cursor().execute("INSERT INTO pool_warm VALUES (3)")
+                    raise LookupError
+            cur.execute("SELECT n FROM pool_warm WHERE n>1")
+            assert cur.fetchall() == ((2,),)
+        finally:
+            pool.close()
+            cur.execute("DROP TABLE pool_warm")
+
+
+@requires_mysql
+def test_call_and_lazy_transaction(label: str) -> None:
+    with live(label) as admin:
+        cur = admin.cursor()
+        cur.execute("DROP PROCEDURE IF EXISTS pool_dirty")
+        cur.execute("CREATE PROCEDURE pool_dirty() SET @secret=77")
+        pool = Pool(options(label), min_size=3)
+        try:
+            with pool.transaction() as conn:
+                assert pool.stats().total == 1
+                conn.cursor().execute("CALL pool_dirty()")
+            assert pool.stats().resets == 1
+            with pool.acquire() as fresh:
+                cursor = fresh.cursor()
+                cursor.execute("SELECT @secret")
+                assert cursor.fetchone() == (None,)
+        finally:
+            pool.close()
+            cur.execute("DROP PROCEDURE pool_dirty")
+
+
+@requires_mysql
+@pytest.mark.skipif(os.name == "nt", reason="uses the owned Unix fixture socket")
+@pytest.mark.parametrize("mode", ["probe", "pool_gc", "checkout_gc", "clean_close"])
+def test_wire_cleanup_and_probe_interrupt(label: str, mode: str) -> None:
+    """Count bytes after warmup or pause just the probe reply on a real session."""
+    import select
+    import socket
+    from threading import Event
+    from uuid import uuid4
+
+    endpoint = ROOT / f"{uuid4().hex}.sock"
+    warmed = Event()
+    sent = 0
+    seen = Event()
+
+    def relay(listener: socket.socket) -> None:
+        nonlocal sent
+        with listener.accept()[0] as client, socket.socket(socket.AF_UNIX) as server:
+            server.connect(str(ROOT / f"{label}.sock"))
+            while True:
+                ready, _, _ = select.select([client, server], [], [], 3)
+                if not ready:
+                    return
+                for source in ready:
+                    data = source.recv(65536)
+                    if not data:
+                        return
+                    if source is client and warmed.is_set():
+                        sent += len(data)
+                    if source is server and warmed.is_set() and mode == "probe":
+                        seen.set()
+                        continue
+                    (server if source is client else client).sendall(data)
+
+    try:
+        with socket.socket(socket.AF_UNIX) as listener, ThreadPoolExecutor(1) as executor:
+            listener.bind(str(endpoint))
+            listener.listen(1)
+            listener.settimeout(3)
+            worker = executor.submit(relay, listener)
+            pool = Pool(options(label, unix_socket=endpoint), acquire_timeout=2)
+            pool.open()
+            warmed.set()
+            if mode == "pool_gc":
+                with pytest.warns(ResourceWarning, match="Open Pool"):
+                    del pool
+                    gc.collect()
+            elif mode == "checkout_gc":
+                conn = pool.acquire()
+                with pytest.warns(ResourceWarning, match="Unreturned"):
+                    del conn
+                    gc.collect()
+                pool.close()
+            elif mode == "clean_close":
+                pool.acquire().close()
+                pool.close()
+            else:
+                time.sleep(0.55)
+                timer = NativeAlarm(signal.default_int_handler, sigint=True)
+                try:
+                    timer.start(0.2)
+                    with pytest.raises(KeyboardInterrupt):
+                        pool.acquire()
+                finally:
+                    timer.close()
+                assert seen.is_set()
+                assert pool.stats().total == 0 and pool.stats().discards == 1
+                pool.close()
+            worker.result(timeout=4)
+            # COM_QUIT and COM_PING are each a four-byte header and one byte.
+            assert sent == (5 if mode in ("probe", "clean_close") else 0)
+    finally:
+        endpoint.unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    fork_in_fresh_process(sys.argv[1])

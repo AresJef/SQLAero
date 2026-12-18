@@ -180,6 +180,86 @@ Unknown or duplicate keys and fragments are rejected. Use `true` or `false`
 for booleans. Keep secrets out of URLs and chain `.replace(...)` to supply a
 password, pinned key, custom `SSL` object or initialization SQL.
 
+## Synchronous connection pools
+
+Construct `Pool(options, /, *, min_size=1, max_size=10, acquire_timeout=30,
+max_idle_time=600, max_lifetime=3600, max_waiting=None)` with a positional
+`ConnectOptions`. Construction does no network I/O. The six settings and
+`pool.options` are read-only and remain available after close. Sizes require
+exact integers with `0 <= min_size <= max_size` and `max_size >= 1`.
+Timeouts accept positive integer or floating-point seconds, or `None` to
+disable the limit. Set `max_waiting` to a nonnegative integer to bound the
+queue, to zero to reject immediately at capacity, or to `None` for no cap.
+
+`pool.open()` and entering `with pool:` warm up `min_size` sessions. A failed
+warmup releases all partial sessions and allows another attempt. Calling
+`open()` on an open pool does nothing. Starting with `acquire()` or a pool
+transaction opens on demand and establishes just one session.
+
+```python
+from sqlaero import Pool
+
+with Pool(options, max_size=4) as pool:
+    with pool.transaction() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute("SELECT 42")
+            print(cursor.fetchone())
+    print(pool.stats().idle)
+```
+
+`with pool.transaction() as conn:` borrows a **Connection** and starts a
+transaction. `with conn.transaction() as cursor:` yields a **Cursor** on an
+existing connection. Both commit on success and roll back on exception.
+Manual commits are allowed and nesting is rejected. If another operation
+owns the connection at pool transaction exit, SQLAero skips the commit,
+reports `InterfaceBusyError` or preserves the business exception, and
+discards the session when the operation finishes.
+
+Use `with pool.acquire() as conn:` for explicit transaction control.
+`conn.close()` returns the session. Each checkout gets fresh local settings
+and a new Connection. Old cursors can read buffered results but cannot send
+commands. A clean return needs no round trip. An open transaction alone
+requires a rollback. Session changes trigger a reset and replay of the
+original settings and `init_sql`. Reset uses `connect_timeout`. Failure
+discards the session and preserves the business exception. Interrupting
+cleanup with Ctrl-C discards the session and raises `KeyboardInterrupt`.
+Unread streams and states that cannot be restored also cause disposal.
+
+**Release named locks from `GET_LOCK()` and table locks from `LOCK TABLES`
+yourself, or call `conn.schedule_close()`.** Ordinary CRUD can run triggers
+or user-defined stored functions that silently change `@user_var`. Clear
+such variables yourself or call `conn.schedule_close()` before returning.
+The marker leaves the connection usable and forces disposal on return.
+Standalone connections also support it. Repeated calls are harmless, and
+calling it after close leaves the read-only `conn.close_scheduled` unchanged.
+
+The pool reuses the most recently returned session first and pings it after
+at least half a second idle. Failed probes are discarded. The acquisition
+deadline covers queuing, dialing and probing (65557). An earlier connection
+deadline reports 65552. A full queue reports 65558. Maintenance runs during
+checkout and return without background threads. Idle expiry respects
+`min_size`. Lifetime expiry applies even at the minimum and varies randomly
+between 90% and 100% of the configured limit.
+
+`pool.stats()` returns a new immutable `PoolStats` snapshot. Current counts
+are `total`, `idle`, `in_use`, `connecting` and `waiting`. Cumulative counters
+are `acquires`, `waits`, `wait_seconds`, `timeouts`, `rejections`, `connects`,
+`connect_errors`, `resets` (including rollbacks), `discards`, `expirations`
+and `leaks`. The last three count separate outcomes.
+
+`pool.close()` or leaving the pool context sets `pool.closed`, wakes waiters
+and closes idle sessions. Borrowers can finish and their sessions are
+discarded on return. Closure is permanent (65559). Garbage collection of
+an unreturned checkout or an open pool issues a `ResourceWarning` and
+performs local cleanup only.
+
+On POSIX, fork only while no other thread is executing a SQLAero native
+operation or holding a pool lock. Idle sessions, inactive checkouts and
+streams paused between fetches may exist. In the child, use the pool for
+fresh connections. Inherited connections and streams cannot resume.
+The child closes inherited descriptors locally without sending commands or
+shutting down the parent's sockets.
+
 ## Query and fetch
 
 ```python

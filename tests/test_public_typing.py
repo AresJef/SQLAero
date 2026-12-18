@@ -571,3 +571,15 @@ def test_connect_options_stub_matches_native_signatures() -> None:
         ]
         assert actual == expected
         assert [type(p.default) for p in actual] == [type(p.default) for p in expected]
+
+
+def test_pool_public_exports() -> None:
+    from sqlaero import _sqlaero
+
+    for name in ("Pool", "PoolStats"):
+        assert getattr(sqlaero, name) is getattr(_sqlaero, name)
+        assert sqlaero.__all__.count(name) == 1
+    signature = inspect.signature(sqlaero.Pool)
+    assert signature.parameters["options"].kind is inspect.Parameter.POSITIONAL_ONLY
+    assert all(param.kind is inspect.Parameter.KEYWORD_ONLY
+               for param in list(signature.parameters.values())[1:])
