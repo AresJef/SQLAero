@@ -720,8 +720,7 @@ impl QueryIo<'_> {
             && matches!(server.error_code(), 1243 | 1615)
             && let Some(execution) = job.execution
         {
-            self.cache
-                .invalidate(execution, server.error_code() == 1243);
+            self.cache.invalidate(execution);
         }
         result
     }

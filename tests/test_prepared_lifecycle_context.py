@@ -175,13 +175,15 @@ def lifecycle_connection(
                                     if code in (1243, 1615) and not injected:
                                         injected = True
                                         if code == 1243:
-                                            # Model a genuinely forgotten ID on the server side.
+                                            # Let MySQL reject the original EXECUTE after forgetting its ID.
                                             server.sendall(b'\x05\x00\x00\x00\x19' + payload[1:5])
-                                        error = (b'\xff' + code.to_bytes(2, 'little')
-                                                 + b'#HY000controlled lifecycle execute error')
-                                        events.append(('injected', code))
-                                        client.sendall(len(error).to_bytes(3, 'little') + b'\x01' + error)
-                                        continue
+                                            events.append(('forgotten', identifier))
+                                        else:
+                                            error = (b'\xff' + code.to_bytes(2, 'little')
+                                                     + b'#HY000controlled lifecycle execute error')
+                                            events.append(('injected', code))
+                                            client.sendall(len(error).to_bytes(3, 'little') + b'\x01' + error)
+                                            continue
                             server.sendall(header + payload)
                         else:
                             if preparing:
@@ -224,23 +226,27 @@ def test_complete_controlled_invalid_handle_err_rebuilds_only_on_explicit_next_c
             with pytest.raises(SQLAeroError) as caught:
                 current.execute('SELECT %s AS value', (7,))
             assert caught.value.code == code and caught.value.is_server_error is True
-            assert caught.value.message == 'controlled lifecycle execute error'
             assert not connection.closed
-            # The intercepted EXECUTE was never sent to MySQL. A whole ERR
-            # synchronizes the client, but must not cause an automatic replay.
-            assert len(events) == 4
-            assert [event for event, _ in events] == ['prepare request', 'prepare', 'execute', 'injected']
+            failure = 'forgotten' if code == 1243 else 'injected'
+            assert [event for event, _ in events] == ['prepare request', 'prepare', 'execute', failure]
             old_identifier = events[1][1]
             assert events[2][1] == old_identifier
+            if code == 1243:
+                assert events[3][1] == old_identifier
+            else:
+                assert caught.value.message == 'controlled lifecycle execute error'
+            assert connection.ping()
+            assert events[4:] == [('close', old_identifier)]
             events.append(('explicit next call', 0))
             assert current.execute('SELECT %s AS value', (8,)) == 1
             assert current.fetchone() == row(dictionary, value=8)
             assert [event for event, _ in events] == [
-                'prepare request', 'prepare', 'execute', 'injected', 'explicit next call',
-                *(['close'] if code == 1615 else []), 'prepare request', 'prepare', 'execute',
+                'prepare request', 'prepare', 'execute', failure, 'close',
+                'explicit next call', 'prepare request', 'prepare', 'execute',
             ]
             new_identifier = events[-2][1]
-            if code == 1615:
-                assert events[5][1] == old_identifier
             assert new_identifier != old_identifier and events[-1][1] == new_identifier
+            assert current.execute('SELECT %s AS value', (9,)) == 1
+            assert current.fetchone() == row(dictionary, value=9)
+            assert events[9:] == [('execute', new_identifier)]
             assert connection.ping()

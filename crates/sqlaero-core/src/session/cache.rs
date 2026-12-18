@@ -37,6 +37,7 @@ pub struct Key<'a> {
     client: Cow<'a, [u8]>,
     connection: Cow<'a, [u8]>,
     collation: Cow<'a, [u8]>,
+    codec: &'static str,
     no_backslash: bool,
     ansi: bool,
     utc: bool,
@@ -64,6 +65,7 @@ impl<'a> Key<'a> {
             client: Cow::Borrowed(facts.client_charset.as_ref()?.as_bytes()),
             connection: Cow::Borrowed(facts.connection_charset.as_ref()?.as_bytes()),
             collation: Cow::Borrowed(facts.connection_collation.as_ref()?.as_bytes()),
+            codec: context.codec.name(),
             no_backslash: context.no_backslash_escapes,
             ansi: context.ansi_quotes,
             utc: context.utc_confirmed,
@@ -81,6 +83,7 @@ impl<'a> Key<'a> {
             client: copy(&self.client)?,
             connection: copy(&self.connection)?,
             collation: copy(&self.collation)?,
+            codec: self.codec,
             no_backslash: self.no_backslash,
             ansi: self.ansi,
             utc: self.utc,
@@ -121,7 +124,7 @@ pub struct Cache {
     tail: Option<usize>,
     handles: usize,
     release: Option<u32>,
-    // A 1615 can arrive while the previous eviction still awaits CLOSE.
+    // An execution error can arrive while the previous eviction still awaits CLOSE.
     invalidated: Option<u32>,
     sequence: u64,
     current: Option<Active>,
@@ -325,7 +328,7 @@ impl Cache {
     pub(super) fn execution(&self) -> Option<(u64, u32)> {
         self.current.map(|current| (current.token, current.id))
     }
-    pub(super) fn invalidate(&mut self, execution: (u64, u32), unknown: bool) {
+    pub(super) fn invalidate(&mut self, execution: (u64, u32)) {
         if self.execution() != Some(execution) {
             return;
         }
@@ -345,11 +348,9 @@ impl Cache {
             self.entries[i].server = None;
             self.handles -= 1;
         }
-        if unknown {
-            if self.release == Some(id) {
-                self.release = None;
-            }
-        } else if self.release != Some(id) {
+        // A nested EXECUTE can report 1243 while the outer ID is still live.
+        // One-shot IDs already own a release slot. Preserve any unrelated eviction.
+        if self.release != Some(id) {
             self.invalidated = Some(id);
         }
         self.current = None;
@@ -433,20 +434,26 @@ mod tests {
         assert!(Key::new(b"x", &context, &facts, 0).is_none());
         let mut cache = Cache::default();
         prepare(&mut cache, b"x", 1, b"request");
+        assert_eq!(cache.resolve(&key(b"y"), b"request", 1), None);
         for dimension in 0..10 {
-            let mut changed = key(b"x");
+            let mut changed_facts = self::facts();
+            let mut binding = changed_facts.execution_context(65536).unwrap().binding;
             match dimension {
-                0 => changed.sql = Cow::Borrowed(b"y"),
-                1 => changed.database = None,
-                2 => changed.mode = Cow::Borrowed(b"NO_ZERO_DATE"),
-                3 => changed.client = Cow::Borrowed(b"latin1"),
-                4 => changed.connection = Cow::Borrowed(b"latin1"),
-                5 => changed.collation = Cow::Borrowed(b"utf8mb4_bin"),
-                6 => changed.no_backslash = true,
-                7 => changed.ansi = true,
-                8 => changed.utc = false,
-                _ => changed.limit += 1,
+                0 => {
+                    let latin1 = charset::resolve(Some("latin1"), None).unwrap();
+                    binding.codec = charset::codec::Codec::new(latin1.charset);
+                }
+                1 => changed_facts.database = Some(None),
+                2 => changed_facts.sql_mode = Some("NO_ZERO_DATE".into()),
+                3 => changed_facts.client_charset = Some("latin1".into()),
+                4 => changed_facts.connection_charset = Some("latin1".into()),
+                5 => changed_facts.connection_collation = Some("utf8mb4_bin".into()),
+                6 => binding.no_backslash_escapes = true,
+                7 => binding.ansi_quotes = true,
+                8 => binding.utc_confirmed = false,
+                _ => binding.limit += 1,
             }
+            let changed = Key::new(b"x", &binding, &changed_facts, 2).unwrap();
             assert_eq!(cache.resolve(&changed, b"request", 1), None, "{dimension}");
             assert_eq!(cache.resolve(&key(b"x"), b"request", 1), Some(1));
         }
@@ -480,20 +487,45 @@ mod tests {
         // A 1461 or syntax ERR never acknowledges a new statement.
         assert_eq!(cache.release(), None);
         assert_eq!(cache.resolve(&source, b"SELECT ABS(?)", 1), Some(8));
-        cache.invalidate(old, true);
+        cache.invalidate(old);
         assert_eq!(cache.handles(), 1);
         prepare(&mut cache, b"source", 9, b"SELECT CEIL(?)");
-        cache.invalidate(old, true);
+        cache.invalidate(old);
         assert_eq!(cache.resolve(&source, b"SELECT CEIL(?)", 1), Some(9));
-        cache.invalidate(cache.execution().unwrap(), false);
+        cache.invalidate(cache.execution().unwrap());
         assert_eq!(cache.handles(), 0);
         assert_eq!(cache.release(), Some(8));
         assert_eq!(cache.release(), Some(9));
         assert_eq!(cache.release(), None);
         prepare(&mut cache, b"source", 10, b"SELECT CEIL(?)");
-        cache.invalidate(cache.execution().unwrap(), true);
+        cache.invalidate(cache.execution().unwrap());
+        assert_eq!(cache.release(), Some(10));
         assert_eq!(cache.release(), None);
         assert_eq!(cache.handles(), 0);
+    }
+
+    #[test]
+    fn invalidation_releases_once_and_reset_discards_both_pending_ids() {
+        let mut cache = Cache::default();
+        cache.prepared(1, false);
+        let old = cache.execution().unwrap();
+        cache.invalidate(old);
+        cache.invalidate(old);
+        assert_eq!(cache.release(), Some(1));
+        assert_eq!(cache.release(), None);
+
+        prepare(&mut cache, b"a", 2, b"a");
+        prepare(&mut cache, b"b", 3, b"b");
+        prepare(&mut cache, b"c", 4, b"c");
+        let stale = cache.execution().unwrap();
+        cache.invalidate(stale);
+        assert_eq!(cache.release, Some(2));
+        assert_eq!(cache.invalidated, Some(4));
+        cache.reset();
+        prepare(&mut cache, b"c", 4, b"c");
+        cache.invalidate(stale);
+        assert_eq!(cache.release(), None);
+        assert_eq!(cache.resolve(&key(b"c"), b"c", 1), Some(4));
     }
 
     #[test]

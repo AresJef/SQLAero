@@ -126,6 +126,60 @@ def test_quota_preserves_live_statement(label: str, stage: str, capacity: int) -
 
 
 @requires_mysql
+@pytest.mark.parametrize("capacity", [0, 1])
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("call", [False, True])
+def test_inner_unknown_statement_releases_outer_handle(
+    label: str, capacity: int, streaming: bool, call: bool,
+) -> None:
+    with live(label) as observer, observer.cursor() as setup:
+        name = "s4_badinner"
+        setup.execute(f"DROP PROCEDURE IF EXISTS {name}")
+        setup.execute(f"CREATE PROCEDURE {name}() BEGIN EXECUTE missing_inner; END")
+        try:
+            initial = handles(observer)
+            with live(label, statement_cache_size=capacity) as conn:
+                with conn.cursor(prepared=True, streaming=streaming) as cur:
+                    for attempt in range(1, 4):
+                        with pytest.raises(SQLAeroError) as caught:
+                            if call:
+                                cur.callproc(name)
+                            else:
+                                cur.execute(f"CALL {name}()")
+                        assert caught.value.code == 1243 and caught.value.is_server_error
+                        assert conn.ping()
+                        assert handles(observer) == initial
+                        counts = statement_counts(conn)
+                        assert counts["Client_stmt_prepare"] == attempt
+                        assert counts["Com_stmt_execute"] == attempt
+                        assert counts["Com_stmt_close"] == attempt
+        finally:
+            setup.execute(f"DROP PROCEDURE {name}")
+
+
+@requires_mysql
+def test_reprepare_error_releases_eviction_and_invalidated_handle(label: str) -> None:
+    with live(label) as observer, observer.cursor() as setup:
+        initial = handles(observer)
+        setup.execute("DROP PROCEDURE IF EXISTS s4_reprepare")
+        setup.execute("CREATE PROCEDURE s4_reprepare() SIGNAL SQLSTATE 'HY000' SET MYSQL_ERRNO=1615")
+        try:
+            with live(label, statement_cache_size=1) as conn, conn.cursor(prepared=True) as cur:
+                cur.execute("SELECT 1")
+                assert cur.fetchone() == (1,)
+                assert handles(observer) == initial + 1
+                with pytest.raises(SQLAeroError) as caught:
+                    cur.callproc("s4_reprepare")
+                assert caught.value.code == 1615 and caught.value.is_server_error
+                assert conn.ping()
+                assert handles(observer) == initial
+                counts = statement_counts(conn)
+                assert counts["Com_stmt_execute"] == counts["Com_stmt_close"] == 2
+        finally:
+            setup.execute("DROP PROCEDURE s4_reprepare")
+
+
+@requires_mysql
 @pytest.mark.parametrize("code", [1243, 1615])
 @pytest.mark.parametrize("call", [False, True])
 def test_stream_invalidates_before_next_command(label: str, code: int, call: bool) -> None:
