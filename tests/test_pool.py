@@ -31,7 +31,7 @@ def options(label: str, **changes: Any) -> ConnectOptions:
     state = json.loads((ROOT / label / "state.json").read_text())
     settings: dict[str, Any] = dict(user="sqlaero", password=state["test_password"],
                                     database="sqlaero_test", operation_timeout=5)
-    if os.name == "nt":
+    if sys.platform == "win32":
         settings.update(port=state["port"], ssl=SSL(ca_file=ROOT / "tls/ca.pem"))
     else:
         settings.update(unix_socket=ROOT / f"{label}.sock")
@@ -421,6 +421,8 @@ def open_sockets() -> set[int]:
 
 
 def fork_in_fresh_process(label: str, first: str) -> None:
+    if sys.platform == "win32":
+        raise RuntimeError("requires fork")
     parent, child = socket.socketpair()
     before = open_sockets()
     with parent, child, Pool(options(label), min_size=5) as pool:
@@ -604,13 +606,19 @@ def test_call_and_lazy_transaction(label: str) -> None:
             cur.execute("DROP PROCEDURE pool_dirty")
 
 
+def unix_socket() -> socket.socket:
+    if sys.platform == "win32":
+        raise RuntimeError("requires the owned Unix fixture socket")
+    return socket.socket(socket.AF_UNIX)
+
+
 def relay(
     listener: socket.socket, label: str, sent: bytearray, warmed: Event,
     interrupt: bool, seen: Event,
 ) -> None:
     import select
 
-    with listener.accept()[0] as client, socket.socket(socket.AF_UNIX) as server:
+    with listener.accept()[0] as client, unix_socket() as server:
         server.connect(str(ROOT / f"{label}.sock"))
         while True:
             ready, _, _ = select.select([client, server], [], [], 3)
@@ -629,7 +637,7 @@ def relay(
 
 
 @requires_mysql
-@pytest.mark.skipif(os.name == "nt", reason="uses the owned Unix fixture socket")
+@pytest.mark.skipif(sys.platform == "win32", reason="uses the owned Unix fixture socket")
 @pytest.mark.parametrize("multi", [False, True])
 @pytest.mark.parametrize("init", [None, "SET @seed=73"])
 @pytest.mark.parametrize("database", [None, "sqlaero_test"])
@@ -643,7 +651,7 @@ def test_delivery_packets(
     capture = Event()
     capture.set()
     try:
-        with socket.socket(socket.AF_UNIX) as listener, ThreadPoolExecutor(1) as executor:
+        with unix_socket() as listener, ThreadPoolExecutor(1) as executor:
             listener.bind(str(endpoint))
             listener.listen(1)
             listener.settimeout(3)
@@ -701,7 +709,7 @@ def test_delivery_packets(
 
 
 @requires_mysql
-@pytest.mark.skipif(os.name == "nt", reason="uses the owned Unix fixture socket")
+@pytest.mark.skipif(sys.platform == "win32", reason="uses the owned Unix fixture socket")
 @pytest.mark.parametrize("mode", ["probe", "custom", "exit", "rollback_custom", "rollback_exit", "pool_gc", "checkout_gc", "clean_close"])
 def test_wire_cleanup_and_probe_interrupt(label: str, mode: str) -> None:
     """Count bytes after warmup or pause just the probe reply on a real session."""
@@ -715,7 +723,7 @@ def test_wire_cleanup_and_probe_interrupt(label: str, mode: str) -> None:
     seen = Event()
 
     try:
-        with socket.socket(socket.AF_UNIX) as listener, ThreadPoolExecutor(1) as executor:
+        with unix_socket() as listener, ThreadPoolExecutor(1) as executor:
             listener.bind(str(endpoint))
             listener.listen(1)
             listener.settimeout(3)
@@ -775,7 +783,7 @@ def test_wire_cleanup_and_probe_interrupt(label: str, mode: str) -> None:
 @pytest.mark.parametrize("kind", ["custom", "exit"])
 def test_interrupt_idle_close(label: str, kind: str) -> None:
     """Send SIGINT only after the pool is sealed and QUIT processing has begun."""
-    if os.name == "nt":
+    if sys.platform == "win32":
         pytest.skip("requires POSIX interval timers")
     pool = Pool(options(label), min_size=64, max_size=64)
     pool.open()
@@ -786,7 +794,7 @@ def test_interrupt_idle_close(label: str, kind: str) -> None:
         # getting scheduled between short, nonblocking QUIT sends.
         if pool.closed:
             signal.raise_signal(signal.SIGINT)
-        else:
+        elif sys.platform != "win32":
             signal.setitimer(signal.ITIMER_REAL, 0.00005)
 
     def handler(_number: int, _frame: FrameType | None) -> None:
