@@ -42,6 +42,7 @@ struct Fragment {
 
 /// Lexical policy and any state exclusive to one compiler entry point.
 enum Mode {
+    Observe { first: bool, dirty: bool },
     Text,
     Batch,
     Prepared,
@@ -137,6 +138,72 @@ pub(super) enum Lex {
     Named {
         start: usize,
     },
+}
+/// Minimal continuation for a request already encoded by its caller.
+/// The request itself stays in the exchange across control boundaries.
+pub(crate) struct Observation {
+    position: usize,
+    state: Lex,
+    special: bool,
+    special_version: bool,
+    hint: bool,
+    first: bool,
+}
+
+impl Default for Observation {
+    fn default() -> Self {
+        Self {
+            position: 1,
+            state: Lex::Code,
+            special: false,
+            special_version: false,
+            hint: false,
+            first: true,
+        }
+    }
+}
+
+impl Observation {
+    /// Scan one ordinary compiler window, preserving the exact opcode and bytes.
+    pub(crate) fn advance(&mut self, request: &mut Vec<u8>, context: &Context) -> Option<bool> {
+        let mut scan = Compiler::with_mode(
+            std::mem::take(request),
+            context.codec,
+            context.no_backslash_escapes,
+            context.ansi_quotes,
+            Mode::Observe {
+                first: self.first,
+                dirty: false,
+            },
+        );
+        scan.position = self.position;
+        scan.state = self.state;
+        scan.special = self.special;
+        scan.special_version = self.special_version;
+        scan.hint = self.hint;
+        let result = scan.scan::<false, false>();
+        let failed = result.is_err();
+        *request = match result {
+            Ok(Some(template)) => template.into_source(),
+            _ => scan.source,
+        };
+        let Mode::Observe { first, dirty } = scan.mode else {
+            return Some(true);
+        };
+        if dirty || failed {
+            return Some(true);
+        }
+        if scan.finished {
+            return Some(false);
+        }
+        self.position = scan.position;
+        self.state = scan.state;
+        self.special = scan.special;
+        self.special_version = scan.special_version;
+        self.hint = scan.hint;
+        self.first = first;
+        None
+    }
 }
 impl Compiler {
     /// Retain the one encoded source buffer; no copied template or value tree.
@@ -401,6 +468,11 @@ impl Compiler {
                 Mode::Prepared | Mode::PreparedDisplay | Mode::UnboundPrepared
             );
         while self.position < boundary {
+            if matches!(self.mode, Mode::Observe { dirty: true, .. }) {
+                self.position = self.source.len();
+                self.state = Lex::Code;
+                break;
+            }
             if CHECK_SPLICES && self.check_splice()? {
                 break;
             }
@@ -428,6 +500,11 @@ impl Compiler {
             // Executable comments terminate at the original block boundary,
             // including when their interior quote or line comment is unfinished.
             if self.special && self.source.get(position..position + 2) == Some(b"*/") {
+                if let Lex::Word { start } = self.state
+                    && matches!(self.mode, Mode::Observe { .. })
+                {
+                    self.word(start, position)?;
+                }
                 if self.hint {
                     self.utc.close_comment();
                 }
@@ -544,7 +621,21 @@ impl Compiler {
         byte: u8,
         raw_markers: bool,
     ) -> Result<(), ScanError> {
+        if let Mode::Observe { dirty, .. } = &mut self.mode
+            && !self.hint
+        {
+            if byte == b'@' && self.source.get(position + 1) == Some(&b'@') {
+                self.position += 2;
+                return Ok(());
+            }
+            if byte == b'@' || (byte == b':' && self.source.get(position + 1) == Some(&b'=')) {
+                *dirty = true;
+                self.position += 1;
+                return Ok(());
+            }
+        }
         if (CHECK_SPLICES
+            || matches!(self.mode, Mode::Observe { first: true, .. })
             || (!TEXT_ONLY
                 && (self.tokens.is_some()
                     || self.load.is_some()
@@ -614,6 +705,11 @@ impl Compiler {
                     self.discard_metadata();
                     self.special = true;
                     self.special_version = self.source[position + 2] == b'!';
+                    if self.special_version
+                        && let Mode::Observe { first, .. } = &mut self.mode
+                    {
+                        *first = true;
+                    }
                     self.hint = self.source[position + 2] == b'+';
                     self.position += 3;
                 } else {
@@ -713,7 +809,11 @@ impl Compiler {
         if self.copied < self.source.len()
             && !matches!(
                 self.mode,
-                Mode::Local(_) | Mode::Fragment(_) | Mode::Spliced(_) | Mode::UnboundPrepared
+                Mode::Observe { .. }
+                    | Mode::Local(_)
+                    | Mode::Fragment(_)
+                    | Mode::Spliced(_)
+                    | Mode::UnboundPrepared
             )
         {
             self.pieces.try_reserve(1).map_err(WireError::from)?;
@@ -772,6 +872,12 @@ impl Compiler {
 
     #[inline]
     fn token(&mut self, symbol: u8, start: usize, end: usize) -> Result<(), WireError> {
+        if let Mode::Observe { first, .. } = &mut self.mode {
+            if !self.hint && symbol == b';' {
+                *first = true
+            }
+            return Ok(());
+        }
         // A completed ordinary statement prefix has no assignment target to
         // update. Keep delimiters, hints and optional token metadata on the
         // full path; only a token with no observable work can return here.
@@ -852,6 +958,33 @@ impl Compiler {
                 context_start += 1;
             }
             self.special_version = false;
+        }
+        if let Mode::Observe { first, dirty } = &mut self.mode {
+            if *first && !self.hint && context_start < end {
+                let word = &self.source[context_start..end];
+                *dirty = [
+                    &b"SET"[..],
+                    b"CALL",
+                    b"EXECUTE",
+                    b"PREPARE",
+                    b"DEALLOCATE",
+                    b"USE",
+                    b"LOCK",
+                    b"UNLOCK",
+                    b"DO",
+                    b"HANDLER",
+                    b"RESET",
+                    b"FLUSH",
+                    b"CHANGE",
+                    b"XA",
+                    b"CREATE",
+                    b"DROP",
+                ]
+                .iter()
+                .any(|keyword| word.eq_ignore_ascii_case(keyword));
+                *first = false;
+            }
+            return Ok(());
         }
         if context_start < end && !self.hint {
             self.context

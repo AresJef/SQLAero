@@ -366,3 +366,34 @@ fn zero_warmup_bounds_and_late_completions_after_close() {
         }
     );
 }
+
+#[test]
+fn pending_dial_does_not_replace_the_last_live_session() {
+    let now = Instant::now();
+    let mut pool = Pool::new(
+        PoolConfig {
+            min_size: 1,
+            max_size: 2,
+            max_idle_time: Some(Duration::from_secs(1)),
+            ..PoolConfig::default()
+        },
+        1,
+    )
+    .unwrap();
+    let (slot, item) = checkout(&mut pool, now, 42);
+    let Acquire::Connect(dial) = acquire(&mut pool, now) else {
+        panic!()
+    };
+    pool.enter(1)
+        .0
+        .release(slot, Return::Idle(item, false), now, &mut Vec::new())
+        .unwrap();
+    assert_eq!(pool.stats().total, 2);
+    let Acquire::Candidate(_, item, true) = acquire(&mut pool, now + Duration::from_secs(1)) else {
+        panic!()
+    };
+    assert_eq!(item.value, 42);
+    assert!(pool.enter(1).0.connected(dial, None).is_ok());
+    assert_eq!(pool.stats().total, 1);
+    assert_eq!(pool.stats().expirations, 0);
+}

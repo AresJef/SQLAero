@@ -37,7 +37,8 @@ macro_rules! timeout_columns {
         const CONFIRM: &[u8] = concat!(
             "SELECT @@SESSION.autocommit,@@SESSION.time_zone,@@SESSION.sql_mode,@@SESSION.character_set_client,@@SESSION.character_set_connection,@@SESSION.character_set_results,@@SESSION.collation_connection",
             $(",@@SESSION.", $name,)+
-            ",@@SESSION.max_allowed_packet",
+            ",@@SESSION.max_allowed_packet,@@SESSION.session_track_system_variables,",
+            "@@SESSION.session_track_schema,@@SESSION.session_track_state_change",
         ).as_bytes();
     };
 }
@@ -200,6 +201,8 @@ pub struct Confirmed {
 
 /// A Ready native session, retaining the original authenticated transport.
 pub struct Ready {
+    /// Verified no-init delivery. User initialization requires a fresh final check.
+    pub delivery: Option<super::state::Baseline>,
     /// Native channel, capabilities and immutable server metadata.
     pub transport: Authenticated,
     /// Confirmed session facts, not a second independent cache.
@@ -246,6 +249,7 @@ pub struct SessionSetup {
     authenticated: Option<Authenticated>,
     options: Options,
     phase: Phase,
+    require_null_schema: bool,
     query: Option<Query>,
     settings: Option<SettingsBuilder>,
     maximum: usize,
@@ -274,7 +278,7 @@ impl SessionSetup {
             facts,
             ..
         } = physical;
-        if facts.database.is_none() || (database.is_none() && facts.database != Some(None)) {
+        if facts.database.is_none() || (database.is_none() && !facts.can_reset_without_database()) {
             return Err(InitializeError::Confirmation(
                 "reset cannot restore unknown or NULL schema",
             ));
@@ -297,6 +301,7 @@ impl SessionSetup {
             establish: None,
             authenticated: Some(authenticated),
             options,
+            require_null_schema: database.is_none(),
             phase: Phase::Reset(database),
             query: None,
             settings: None,
@@ -314,6 +319,7 @@ impl SessionSetup {
             establish: Some(establish),
             authenticated: None,
             options,
+            require_null_schema: false,
             phase: Phase::Authenticate,
             query: None,
             settings: None,
@@ -424,6 +430,11 @@ impl SessionSetup {
                 Phase::Probe => {
                     let rows = one_row(response, 2)?;
                     self.maximum = packet_limit(&rows, 0)?;
+                    if self.require_null_schema && value(&rows, 1)?.is_some() {
+                        return Err(InitializeError::Confirmation(
+                            "NULL schema before initialization",
+                        ));
+                    }
                     self.database = value(&rows, 1)?
                         .map(std::str::from_utf8)
                         .transpose()
@@ -444,7 +455,7 @@ impl SessionSetup {
                     self.prepare_query(CONFIRM)?;
                 }
                 Phase::Confirm => {
-                    let rows = one_row(response, CONFIRM_PACKET_COLUMN + 1)?;
+                    let rows = confirmed_settings(response)?;
                     let client = text(&rows, 3)?;
                     let connection_charset = text(&rows, 4)?;
                     let results = text(&rows, 5)?;
@@ -460,9 +471,7 @@ impl SessionSetup {
                         ));
                     }
                     let zone = try_owned_str(text(&rows, 1)?)?;
-                    if zone != "+00:00" {
-                        return Err(InitializeError::Confirmation("UTC session time zone"));
-                    }
+
                     let auto = number(&rows, 0)?;
                     if auto != u64::from(self.options.autocommit) {
                         return Err(InitializeError::Confirmation("autocommit"));
@@ -473,6 +482,13 @@ impl SessionSetup {
                     {
                         return Err(InitializeError::Confirmation("protocol autocommit status"));
                     }
+                    let delivery = super::state::Baseline::freeze(
+                        status,
+                        self.database.as_deref().map(str::as_bytes),
+                        connection.capabilities.contains(
+                            mysql_common::constants::CapabilityFlags::CLIENT_MULTI_STATEMENTS,
+                        ),
+                    )?;
                     let confirmed = Confirmed {
                         status,
                         database: self.database.take(),
@@ -487,6 +503,7 @@ impl SessionSetup {
                     connection.budget.check().map_err(ConnectError::from)?;
                     self.phase = Phase::Finished;
                     return Ok(ControlStep::Ready(Ready {
+                        delivery: Some(delivery),
                         transport: self
                             .authenticated
                             .take()
@@ -991,6 +1008,18 @@ fn packet_limit(rows: &Buffered, column: usize) -> Result<usize, InitializeError
     Ok(limit)
 }
 
+fn confirmed_settings(response: Response) -> Result<Buffered, InitializeError> {
+    let rows = one_row(response, CONFIRM_PACKET_COLUMN + 4)?;
+    let tracking = super::state::tracking_enabled(
+        text(&rows, CONFIRM_PACKET_COLUMN + 1)?,
+        number(&rows, CONFIRM_PACKET_COLUMN + 2)?,
+        value(&rows, CONFIRM_PACKET_COLUMN + 3)?,
+    );
+    super::state::validate_delivery(text(&rows, 1)? == "+00:00", tracking)
+        .map_err(InitializeError::Confirmation)?;
+    Ok(rows)
+}
+
 fn one_row(response: Response, columns: usize) -> Result<Buffered, InitializeError> {
     match response {
         Response::Rows(rows) if rows.row_count == 1 && rows.columns.len() == columns => Ok(rows),
@@ -1106,6 +1135,7 @@ mod tests {
                     max_receive: 16384,
                 }),
                 options,
+                require_null_schema: false,
                 phase: Phase::Probe,
                 query: None,
                 settings: None,
@@ -1383,6 +1413,51 @@ mod tests {
                     ))
                 )),
             }
+        }
+    }
+    #[test]
+    fn handshake_rejects_missing_tracking_disabled_tracking_and_non_utc() {
+        for (count, zone, state, valid) in [
+            (12, "+00:00", "1", false),
+            (14, "+00:00", "1", false),
+            (15, "+00:00", "0", false),
+            (15, "+03:00", "1", false),
+            (15, "+00:00", "1", true),
+        ] {
+            let mut column = Vec::new();
+            Column::new(ColumnType::MYSQL_TYPE_VAR_STRING).serialize(&mut column);
+            let scope = Scope::new(Pool::new(65536), 65536).unwrap();
+            let flags = CapabilityFlags::CLIENT_PROTOCOL_41 | CapabilityFlags::CLIENT_DEPRECATE_EOF;
+            let mut receiver = Receiver::new(flags, scope, false).unwrap();
+            receiver.push(&[count]).unwrap();
+            let mut row = Vec::new();
+            for field in [
+                "1",
+                zone,
+                "",
+                "utf8mb4",
+                "utf8mb4",
+                "utf8mb4",
+                "utf8mb4_0900_ai_ci",
+                "10",
+                "10",
+                "10",
+                "10",
+                "1048576",
+                "*",
+                "1",
+                state,
+            ]
+            .into_iter()
+            .take(usize::from(count))
+            {
+                receiver.push(&column).unwrap();
+                row.push(field.len() as u8);
+                row.extend_from_slice(field.as_bytes());
+            }
+            receiver.push(&row).unwrap();
+            let response = receiver.push(&[0xfe, 0, 0, 2, 0, 0, 0]).unwrap().unwrap();
+            assert_eq!(confirmed_settings(response).is_ok(), valid);
         }
     }
 }

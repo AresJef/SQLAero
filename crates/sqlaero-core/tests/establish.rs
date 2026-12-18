@@ -1372,8 +1372,8 @@ fn pooled_reset_replays_settings_database_and_tracking_on_the_same_wire() {
                 .unwrap()
                 .value;
             for mut command in [
-                PoolCommand::delivery(&physical.wire, 1 << 20).unwrap(),
-                PoolCommand::ping(&physical.wire, 1 << 20).unwrap(),
+                PoolCommand::delivery(physical.wire(), 1 << 20).unwrap(),
+                PoolCommand::ping(physical.wire(), 1 << 20).unwrap(),
             ] {
                 while matches!(
                     command.advance(&mut physical, &mut budget).unwrap(),
@@ -1387,7 +1387,7 @@ fn pooled_reset_replays_settings_database_and_tracking_on_the_same_wire() {
             if pass == 1 {
                 break;
             }
-            let wire = &mut physical.wire;
+
             for request in [
                 &b"\x03SET @pool_dirty=1"[..],
                 b"\x03USE information_schema",
@@ -1396,17 +1396,16 @@ fn pooled_reset_replays_settings_database_and_tracking_on_the_same_wire() {
             ] {
                 let mut job = sqlaero_core::session::query::Query::new(
                     request.to_vec(),
-                    wire.capabilities,
-                    wire.max_send,
-                    wire.max_receive,
+                    physical.wire().capabilities,
+                    physical.wire().max_send,
+                    physical.wire().max_receive,
                     1 << 20,
                 )
                 .unwrap();
                 loop {
-                    if let ControlStep::Ready(response) =
-                        job.advance(&mut wire.channel, &mut budget).unwrap()
+                    if let ControlStep::Ready(_) =
+                        physical.advance_query(&mut job, &mut budget).unwrap()
                     {
-                        physical.facts.apply(response.completion()).unwrap();
                         break;
                     }
                 }
@@ -1427,6 +1426,486 @@ fn pooled_reset_replays_settings_database_and_tracking_on_the_same_wire() {
                 ),
             )
             .unwrap();
+        }
+    }
+}
+
+mod checkout {
+    use super::*;
+    use sqlaero_core::protocol::prepared::{Close, Parameters, Prepare};
+    use sqlaero_core::result::text::Response;
+    use sqlaero_core::session::{
+        initialize::{Options, PoolCommand, SessionSetup},
+        query::Query,
+        shared::{Connection, PhysicalSession},
+        state::ReturnPlan,
+    };
+    use sqlaero_core::transport::deadline::{IoBudget, TimeoutKind};
+
+    const LIMIT: usize = 1 << 20;
+    fn options() -> Options {
+        Options {
+            encoding: sqlaero_core::charset::resolve(None, None).unwrap(),
+            autocommit: true,
+            sql_mode: None,
+            server_timeouts: [None, None, None, None],
+            result_memory_limit: LIMIT,
+        }
+    }
+    fn budget() -> IoBudget {
+        IoBudget::new(
+            TimeoutKind::Connect,
+            Some(Duration::from_secs(5)),
+            None,
+            None,
+        )
+    }
+    fn ready(mut setup: SessionSetup) -> Connection {
+        loop {
+            if let ControlStep::Ready(ready) = setup.advance().unwrap() {
+                let connection = Connection::new(ready);
+                assert_eq!(plan(&connection), ReturnPlan::ReuseClean);
+                return connection;
+            }
+        }
+    }
+    fn connect(label: &str, db: bool, multi: bool) -> Connection {
+        let mut params = configuration(&root(), label, true, None, "localhost");
+        if !db {
+            params.database = None;
+        }
+        params.multi_statements = multi;
+        ready(SessionSetup::new(
+            Establish::new(params).unwrap(),
+            options(),
+        ))
+    }
+    fn plan(connection: &Connection) -> ReturnPlan {
+        connection
+            .facts
+            .lock()
+            .unwrap()
+            .return_plan(false, false, true, true)
+    }
+    fn take(connection: &Connection) -> PhysicalSession {
+        connection
+            .try_close_command()
+            .unwrap()
+            .take_physical()
+            .unwrap()
+    }
+    fn reset(connection: &Connection) -> Connection {
+        let session = take(connection);
+        let mut next = ready(
+            SessionSetup::reset(session.value, options(), Some(b"sqlaero_test"), budget()).unwrap(),
+        );
+        next.set_timing(session.timing);
+        assert_eq!(
+            next.metadata.connection_id,
+            connection.metadata.connection_id
+        );
+        next
+    }
+    fn run(connection: &Connection, request: Vec<u8>) -> Vec<Response> {
+        let mut lease = connection.try_command().unwrap();
+        let wire = lease.info().unwrap();
+        let mut job = Query::new(
+            request,
+            wire.capabilities,
+            wire.max_send,
+            wire.max_receive,
+            LIMIT,
+        )
+        .unwrap();
+        let mut time = budget();
+        let mut results = Vec::new();
+        while !job.is_finished() {
+            if let ControlStep::Ready(response) = lease.advance_query(&mut job, &mut time).unwrap()
+            {
+                results.push(response);
+            }
+        }
+        results
+    }
+    fn sql(connection: &Connection, sql: &str) -> Vec<Response> {
+        run(connection, [&[3], sql.as_bytes()].concat())
+    }
+    fn field(response: &Response, index: usize) -> Option<&[u8]> {
+        let Response::Rows(rows) = response else {
+            panic!("expected row result")
+        };
+        rows.row(0).unwrap()[index].get(&rows.bytes).unwrap()
+    }
+    fn assert_restored(connection: &Connection) {
+        let result = sql(
+            connection,
+            "SELECT @test,@@time_zone,@@session_track_schema,@@session_track_state_change,FIND_IN_SET('session_track_state_change',@@session_track_system_variables)>0,DATABASE()",
+        );
+        let expected = [
+            None,
+            Some(&b"+00:00"[..]),
+            Some(b"1"),
+            Some(b"1"),
+            Some(b"1"),
+            Some(b"sqlaero_test"),
+        ];
+        for (index, value) in expected.into_iter().enumerate() {
+            assert_eq!(field(&result[0], index), value);
+        }
+    }
+    #[test]
+    #[ignore = "requires both isolated MySQL servers"]
+    fn dirty_requests_are_isolated_even_if_mysql_omits_tracking() {
+        for label in ["84", "97"] {
+            root_sql(
+                &root(),
+                label,
+                "DROP PROCEDURE IF EXISTS sqlaero_test.checkout_vars;\nDELIMITER $$\nCREATE PROCEDURE sqlaero_test.checkout_vars() BEGIN SELECT 1; SELECT 42 INTO @test; SELECT 2; END$$\nDELIMITER ;\n",
+            );
+            for statement in [
+                "SELECT 42 INTO @test",
+                "SELECT @test:=42",
+                "CALL sqlaero_test.checkout_vars()",
+                "SELECT 1; SELECT 42 INTO @test",
+                "/*!80000 SET @test=42 */",
+                "SET SESSION session_track_state_change=OFF, session_track_system_variables=''",
+                "SET SESSION session_track_system_variables='',session_track_state_change=OFF",
+                "SET SESSION session_track_state_change=OFF,@test=42,session_track_state_change=ON",
+                "SET SESSION session_track_state_change=OFF,time_zone='+01:00',session_track_state_change=ON",
+                "USE information_schema",
+            ] {
+                let connection = connect(label, true, true);
+                let result = sql(&connection, statement);
+                if statement.starts_with("CALL") {
+                    assert_eq!(result.len(), 3);
+                }
+                assert_eq!(plan(&connection), ReturnPlan::Reset, "{statement}");
+                if statement.contains("variables=''") {
+                    sql(&connection, "SET @test=42");
+                }
+                if statement != "USE information_schema" && !statement.contains("time_zone=") {
+                    assert_eq!(
+                        field(&sql(&connection, "SELECT @test")[0], 0),
+                        Some(&b"42"[..])
+                    );
+                }
+                assert_restored(&reset(&connection));
+            }
+            root_sql(&root(), label, "DROP PROCEDURE sqlaero_test.checkout_vars;");
+        }
+    }
+    #[test]
+    #[ignore = "requires both isolated MySQL servers"]
+    fn clean_commands_and_transaction_status_do_not_require_reset() {
+        for label in ["84", "97"] {
+            root_sql(
+                &root(),
+                label,
+                "DROP TABLE IF EXISTS sqlaero_test.checkout_crud; CREATE TABLE sqlaero_test.checkout_crud (n INT);",
+            );
+            let connection = connect(label, true, true);
+            for statement in [
+                "SELECT 'a@b',@@version",
+                "SELECT 1 /* @ignored */; SELECT 2",
+                "INSERT INTO checkout_crud VALUES (1)",
+                "UPDATE checkout_crud SET n=2",
+                "DELETE FROM checkout_crud",
+            ] {
+                sql(&connection, statement);
+                assert_eq!(plan(&connection), ReturnPlan::ReuseClean, "{statement}");
+            }
+            sql(&connection, "START TRANSACTION");
+            assert_eq!(plan(&connection), ReturnPlan::Rollback);
+            sql(&connection, "ROLLBACK");
+            assert_eq!(plan(&connection), ReturnPlan::ReuseClean);
+            root_sql(&root(), label, "DROP TABLE sqlaero_test.checkout_crud;");
+        }
+    }
+    #[test]
+    #[ignore = "requires both isolated MySQL servers"]
+    fn uncertain_null_schema_and_invalid_delivery_are_never_published() {
+        for label in ["84", "97"] {
+            for disable in [false, true] {
+                let connection = connect(label, false, false);
+                if disable {
+                    sql(&connection, "SET SESSION session_track_schema=OFF");
+                }
+                sql(&connection, "USE information_schema");
+                assert_eq!(plan(&connection), ReturnPlan::Discard);
+                assert!(
+                    SessionSetup::reset(take(&connection).value, options(), None, budget())
+                        .is_err()
+                );
+                assert_eq!(
+                    field(
+                        &sql(&connect(label, false, false), "SELECT DATABASE()")[0],
+                        0
+                    ),
+                    None
+                );
+            }
+            for statement in [
+                "SET SESSION time_zone='+03:00'",
+                "SET SESSION session_track_state_change=OFF",
+            ] {
+                let connection = connect(label, true, false);
+                sql(&connection, statement);
+                let mut physical = take(&connection).value;
+                let mut delivery = PoolCommand::delivery(physical.wire(), LIMIT).unwrap();
+                let mut time = budget();
+                loop {
+                    match delivery.advance(&mut physical, &mut time) {
+                        Ok(ControlStep::Control) => (),
+                        Ok(ControlStep::Ready(())) => panic!("accepted {statement}"),
+                        Err(_) => break,
+                    }
+                }
+                assert_ne!(
+                    physical.facts.return_plan(false, false, true, true),
+                    ReturnPlan::ReuseClean
+                );
+            }
+        }
+    }
+    fn prepare(connection: &Connection, sql: &str) -> u32 {
+        let mut lease = connection.try_command().unwrap();
+        let wire = lease.info().unwrap();
+        let mut job = Prepare::new(
+            [&[0x16], sql.as_bytes()].concat(),
+            wire.capabilities,
+            wire.max_send,
+            wire.max_receive,
+            LIMIT,
+            Arc::clone(&connection.result_pool),
+        )
+        .unwrap();
+        let mut time = budget();
+        loop {
+            if let ControlStep::Ready(statement) = lease
+                .prepare_io()
+                .unwrap()
+                .advance(&mut job, &mut time)
+                .unwrap()
+            {
+                return statement.id;
+            }
+        }
+    }
+    fn execute(connection: &Connection, id: u32) -> Vec<Response> {
+        run(
+            connection,
+            Parameters::new(id, 0, LIMIT).unwrap().finish().unwrap(),
+        )
+    }
+    fn server_count(connection: &Connection) -> u64 {
+        let response = sql(connection, "SHOW GLOBAL STATUS LIKE 'Prepared_stmt_count'");
+        std::str::from_utf8(field(&response[0], 1).unwrap())
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+    #[test]
+    #[ignore = "requires exclusive isolated MySQL servers"]
+    fn prepared_execution_and_late_cursor_release_follow_the_physical_owner() {
+        for label in ["84", "97"] {
+            let connection = connect(label, true, false);
+            assert_eq!(server_count(&connection), 0);
+            let id = prepare(&connection, "SELECT 42 INTO @test");
+            assert_eq!(plan(&connection), ReturnPlan::ReuseClean);
+            execute(&connection, id);
+            assert_eq!(plan(&connection), ReturnPlan::Reset);
+            let next = reset(&connection);
+            assert!(connection.defer_statement(id));
+            assert_eq!(server_count(&next), 0);
+            assert_restored(&next);
+            for order in 0..3 {
+                let owner = connect(label, true, false);
+                let id = prepare(&owner, "SELECT 1");
+                let buffered = execute(&owner, id);
+                let original = field(&buffered[0], 0).unwrap().to_vec();
+                assert_eq!(server_count(&owner), 1);
+                assert_eq!(plan(&owner), ReturnPlan::ReuseClean);
+                let physical = match order {
+                    0 => {
+                        assert!(owner.defer_statement(id));
+                        take(&owner)
+                    }
+                    1 => {
+                        let barrier = std::sync::Barrier::new(2);
+                        std::thread::scope(|scope| {
+                            scope.spawn(|| {
+                                barrier.wait();
+                                assert!(owner.defer_statement(id));
+                            });
+                            barrier.wait();
+                            take(&owner)
+                        })
+                    }
+                    _ => {
+                        let physical = take(&owner);
+                        assert!(owner.defer_statement(id));
+                        physical
+                    }
+                };
+                assert_eq!(physical.value.statement_releases, [id]);
+                let next = Connection::from_physical(physical, LIMIT);
+                {
+                    let mut lease = next.try_command().unwrap();
+                    assert_eq!(next.take_deferred_statement(&lease).unwrap(), Some(id));
+                    let mut close = Close::new_control(id, LIMIT).unwrap();
+                    let mut time = budget();
+                    while matches!(
+                        lease
+                            .statement_close_io()
+                            .unwrap()
+                            .advance(&mut close, &mut time)
+                            .unwrap(),
+                        ControlStep::Control
+                    ) {}
+                    assert_eq!(next.take_deferred_statement(&lease).unwrap(), None);
+                }
+                assert_eq!(server_count(&next), 0);
+                assert_eq!(field(&buffered[0], 0), Some(original.as_slice()));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires both isolated MySQL servers"]
+    fn pending_dial_does_not_evict_live_idle_connection() {
+        use sqlaero_core::pool::{Acquire, Pool, PoolConfig, Return, Timing};
+        use std::time::Instant;
+        for label in ["84", "97"] {
+            let now = Instant::now();
+            let mut pool = Pool::new(
+                PoolConfig {
+                    max_size: 2,
+                    max_idle_time: Some(Duration::from_secs(1)),
+                    ..PoolConfig::default()
+                },
+                1,
+            )
+            .unwrap();
+            let (mut turn, _) = pool.enter(1);
+            let mut expired = Vec::new();
+            let Acquire::Connect(first) = turn.acquire(now, &mut expired).unwrap() else {
+                panic!()
+            };
+            let mut session = take(&connect(label, true, false));
+            session.timing = Timing::new(now, None, 0);
+            let id = session.value.metadata.connection_id;
+            let (mut slot, item) = turn.connected(first, Some(session)).ok().flatten().unwrap();
+            assert!(turn.deliver(&mut slot));
+            let Acquire::Connect(second) = turn.acquire(now, &mut expired).unwrap() else {
+                panic!()
+            };
+            turn.release(slot, Return::Idle(item, false), now, &mut expired)
+                .unwrap();
+            let Acquire::Candidate(mut slot, mut item, true) = turn
+                .acquire(now + Duration::from_secs(1), &mut expired)
+                .unwrap()
+            else {
+                panic!()
+            };
+            let mut ping = PoolCommand::ping(item.value.wire(), LIMIT).unwrap();
+            let mut time = budget();
+            while matches!(
+                ping.advance(&mut item.value, &mut time).unwrap(),
+                ControlStep::Control
+            ) {}
+            assert!(turn.connected(second, None).is_ok());
+            assert!(turn.deliver(&mut slot));
+            assert_eq!(item.value.metadata.connection_id, id);
+            assert!(expired.is_empty());
+            assert_eq!(pool.stats().expirations, 0);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires both isolated MySQL servers"]
+    fn reset_restores_both_multi_statement_modes_before_reuse() {
+        use sqlaero_core::result::text::ResultError;
+        use sqlaero_core::session::query::QueryError;
+        for label in ["84", "97"] {
+            for enabled in [false, true] {
+                let owner = connect(label, true, enabled);
+                run(&owner, vec![0x1b, u8::from(enabled), 0]);
+                assert_eq!(plan(&owner), ReturnPlan::Reset);
+                let next = reset(&owner);
+                if enabled {
+                    let results = sql(&next, "SELECT 1; SELECT 2");
+                    assert_eq!(results.len(), 2);
+                    assert_eq!(field(&results[1], 0), Some(&b"2"[..]));
+                } else {
+                    let mut lease = next.try_command().unwrap();
+                    let mut job = Query::new(
+                        b"\x03SELECT 1; SELECT 2".to_vec(),
+                        lease.info().unwrap().capabilities,
+                        LIMIT,
+                        LIMIT,
+                        LIMIT,
+                    )
+                    .unwrap();
+                    let mut time = budget();
+                    loop {
+                        match lease.advance_query(&mut job, &mut time) {
+                            Ok(ControlStep::Control) => (),
+                            Err(QueryError::Result(ResultError::Server(error))) => {
+                                assert_eq!(error.error_code(), 1064);
+                                break;
+                            }
+                            _ => panic!("multi-statement command should be rejected"),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    #[ignore = "requires both isolated MySQL servers"]
+    fn init_schema_is_a_delivery_baseline_not_a_login_default() {
+        for label in ["84", "97"] {
+            let owner = connect(label, false, false);
+            sql(&owner, "USE sqlaero_test");
+            let mut session = take(&owner);
+            let mut delivery = PoolCommand::delivery(session.value.wire(), LIMIT).unwrap();
+            let mut time = budget();
+            while matches!(
+                delivery.advance(&mut session.value, &mut time).unwrap(),
+                ControlStep::Control
+            ) {}
+            let initialized = Connection::from_physical(session, LIMIT);
+            assert_eq!(plan(&initialized), ReturnPlan::ReuseClean);
+            assert_eq!(
+                field(&sql(&initialized, "SELECT DATABASE()")[0], 0),
+                Some(&b"sqlaero_test"[..])
+            );
+            sql(&initialized, "SET @test=42");
+            assert_eq!(plan(&initialized), ReturnPlan::Discard);
+            assert!(
+                SessionSetup::reset(take(&initialized).value, options(), None, budget()).is_err()
+            );
+
+            // Bypassing observation cannot produce a reusable session.
+            let raw = connect(label, true, false);
+            let mut lease = raw.try_command().unwrap();
+            let wire = lease.session().unwrap();
+            let mut job = Query::new(
+                b"\x03SELECT 42 INTO @test".to_vec(),
+                wire.capabilities,
+                LIMIT,
+                LIMIT,
+                LIMIT,
+            )
+            .unwrap();
+            let mut time = budget();
+            while matches!(
+                job.advance(&mut wire.channel, &mut time).unwrap(),
+                ControlStep::Control
+            ) {}
+            drop(lease);
+            assert!(raw.try_close_command().unwrap().take_physical().is_err());
+            assert!(raw.is_closed());
         }
     }
 }

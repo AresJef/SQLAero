@@ -220,7 +220,7 @@ pub(crate) fn prepare(
     let result = (|| {
         crate::control::check(py, budget)?;
         let limit = connection.result_limit;
-        let session = lease.session().map_err(|error| errors::access(py, error))?;
+        let session = lease.info().map_err(|error| errors::access(py, error))?;
         let mut job = Prepare::new(
             request,
             session.capabilities,
@@ -231,8 +231,10 @@ pub(crate) fn prepare(
         )
         .map_err(|error| errors::query(py, error))?;
         loop {
-            let session = lease.session().map_err(|error| errors::access(py, error))?;
-            let step = py.detach(|| job.advance(&mut session.channel, budget));
+            let mut io = lease
+                .prepare_io()
+                .map_err(|error| errors::access(py, error))?;
+            let step = py.detach(|| io.advance(&mut job, budget));
             let error = match step {
                 Ok(ControlStep::Ready(info)) => {
                     let handle = Handle {
@@ -343,15 +345,15 @@ fn release_id(
     let result: Result<(), FlushFailure> = (|| {
         FlushFailure::checkpoint(py, budget)?;
         let session = lease
-            .session()
+            .info()
             .map_err(|error| FlushFailure::access(py, error))?;
         let mut job =
             Close::new_control(id, session.max_send).map_err(|error| errors::wire(py, error))?;
         loop {
-            let session = lease
-                .session()
+            let mut io = lease
+                .statement_close_io()
                 .map_err(|error| FlushFailure::access(py, error))?;
-            match py.detach(|| job.advance(&mut session.channel, budget)) {
+            match py.detach(|| io.advance(&mut job, budget)) {
                 Ok(ControlStep::Ready(())) => return Ok(()),
                 Ok(ControlStep::Control) => FlushFailure::checkpoint(py, budget)?,
                 Err(error) => {

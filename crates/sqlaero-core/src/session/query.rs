@@ -143,6 +143,7 @@ enum PauseOrigin {
 
 /// An owned complete request beginning with its actual MySQL command byte.
 pub struct Query {
+    observation: crate::bind::template::Observation,
     request: Vec<u8>,
     sender: MessageWriter,
     incoming: MessageReader,
@@ -170,6 +171,47 @@ pub struct Query {
 }
 
 impl Query {
+    /// Observe exactly the first send, before the request storage is released.
+    pub(super) fn observe(
+        &mut self,
+        facts: &mut super::state::Facts,
+        active: &[(u32, bool)],
+    ) -> ControlStep<()> {
+        if self.started || !facts.needs_observation() {
+            return ControlStep::Ready(());
+        }
+        let dirty = match self.request.as_slice() {
+            [3, ..] => {
+                let Some(dirty) = facts.mutates_session(&mut self.request, &mut self.observation)
+                else {
+                    return ControlStep::Control;
+                };
+                dirty
+            }
+            [0x17, a, b, c, d, ..] => {
+                let id = u32::from_le_bytes([*a, *b, *c, *d]);
+                active
+                    .iter()
+                    .find(|item| item.0 == id)
+                    .is_none_or(|item| item.1)
+            }
+            [0x0e] => false,
+            _ => true,
+        };
+        if dirty {
+            facts.mark_changed()
+        }
+        ControlStep::Ready(())
+    }
+
+    pub(super) fn executes_statement(&self) -> bool {
+        self.request.first() == Some(&0x17)
+    }
+
+    pub(super) fn starting(&self) -> bool {
+        !self.started
+    }
+
     /// Whether the complete command ended, rather than just one result set.
     /// A validated server ERR also ends this exchange without inventing success.
     #[must_use]
@@ -289,6 +331,7 @@ impl Query {
             collector.enable_set_option_ack();
         }
         Ok(Self {
+            observation: Default::default(),
             request,
             sender,
             incoming: MessageReader::tracked(max_receive, &scope),

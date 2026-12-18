@@ -368,7 +368,8 @@ impl<T> Turn<'_, T> {
             }
         }
         if let Some(age) = pool.config.max_idle_time {
-            while pool.stats().total > pool.config.min_size
+            // Pending dials reserve capacity but cannot replace live sessions.
+            while pool.idle.len() + pool.counts.in_use > pool.config.min_size
                 && pool.idle.front().is_some_and(|entry| {
                     now.saturating_duration_since(entry.timing.last_used) >= age
                 })

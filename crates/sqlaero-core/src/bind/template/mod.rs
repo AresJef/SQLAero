@@ -13,6 +13,7 @@ mod text;
 mod utc_hints;
 
 pub use compiler::Compiler;
+pub(crate) use compiler::Observation;
 pub use position::HintPositionCursor;
 pub use splice::SpliceBoundary;
 pub use text::{PrepareWriter, TextCursor, TextStep};

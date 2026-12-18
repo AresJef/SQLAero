@@ -101,7 +101,7 @@ def _initialize(
     assert _request(peer).startswith(b'\x03SELECT @@SESSION.autocommit,')
     values = (
         b'1', b'+00:00', b'', b'utf8mb4', b'utf8mb4', b'utf8mb4', b'utf8mb4_0900_ai_ci',
-        b'30', b'60', b'28800', b'50', b'1048576',
+        b'30', b'60', b'28800', b'50', b'1048576', b'*', b'1', b'1',
     )
     _send(peer, _rows([column(f'f{i}', 253, 255) for i in range(len(values))], [values]))
 

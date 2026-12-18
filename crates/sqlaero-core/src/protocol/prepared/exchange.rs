@@ -13,6 +13,8 @@ use std::sync::Arc;
 
 /// One PREPARE request and its complete metadata acknowledgement.
 pub struct Prepare {
+    mutates_session: bool,
+    observation: crate::bind::template::Observation,
     request: Vec<u8>,
     sender: MessageWriter,
     incoming: MessageReader,
@@ -48,6 +50,8 @@ impl Prepare {
         let owner = scope.charge(size_of::<Self>()).map_err(ResultError::from)?;
         let receiver = PrepareReceiver::new(capabilities, Arc::clone(&scope));
         Ok(Self {
+            mutates_session: true,
+            observation: Default::default(),
             request,
             sender,
             incoming: MessageReader::tracked(max_receive, &scope),
@@ -60,6 +64,21 @@ impl Prepare {
             finished: false,
             _owner: owner,
         })
+    }
+
+    pub(crate) fn observe(&mut self, facts: &crate::session::state::Facts) -> ControlStep<()> {
+        if !self.started {
+            let Some(dirty) = facts.mutates_session(&mut self.request, &mut self.observation)
+            else {
+                return ControlStep::Control;
+            };
+            self.mutates_session = dirty;
+        }
+        ControlStep::Ready(())
+    }
+
+    pub(crate) fn mutates_session(&self) -> bool {
+        self.mutates_session
     }
 
     /// Actual request transfer facts; preparing is not execution of target SQL.
@@ -175,6 +194,11 @@ pub struct Close {
 }
 
 impl Close {
+    pub(crate) fn id(&self) -> u32 {
+        let [_, a, b, c, d] = self.request;
+        u32::from_le_bytes([a, b, c, d])
+    }
+
     /// Prepare release of the current connection's explicitly owned handle.
     ///
     /// # Errors

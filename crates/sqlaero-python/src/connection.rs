@@ -510,7 +510,7 @@ impl Connection {
         request: Vec<u8>,
         discard: bool,
     ) -> PyResult<Query> {
-        let session = lease.session().map_err(|error| errors::access(py, error))?;
+        let session = lease.info().map_err(|error| errors::access(py, error))?;
         Query::with_pool(
             request,
             session.capabilities,
@@ -721,7 +721,7 @@ impl Connection {
         loop {
             // Only the native session reference crosses detach. The !Send wire
             // MutexGuard remains on this thread, and no Python input is borrowed.
-            let session = match lease.session() {
+            let mut io = match lease.query_io() {
                 Ok(session) => session,
                 Err(error) => {
                     return Err(self.query_failure(
@@ -734,7 +734,7 @@ impl Connection {
                     ));
                 }
             };
-            let step = py.detach(|| advance(job, &mut session.channel, budget));
+            let step = py.detach(|| io.advance(job, budget, &mut advance));
             match step {
                 Ok(ControlStep::Ready(response)) => {
                     if let Some(completion) = response.completion()
@@ -928,9 +928,9 @@ impl Connection {
         (|| {
             let mut budget = self.runtime(py)?.timeouts.operation();
             let (number, limit, mut lease) = parse_server_timeout(value, name, || {
-                let mut lease = self.acquire(py, &mut budget)?;
+                let lease = self.acquire(py, &mut budget)?;
                 let limit = lease
-                    .session()
+                    .info()
                     .map_err(|error| errors::access(py, error))?
                     .max_send;
                 Ok((limit, lease))
@@ -1126,6 +1126,9 @@ impl Connection {
                 "init_sql did not leave a reliably confirmed UTC time_zone '+00:00'; the Connection was not returned and the setting was not changed back",
             ));
         }
+        self.facts(py)?
+            .confirm_delivery()
+            .map_err(|error| errors::wire(py, error))?;
         crate::control::check(py, budget)
     }
 }
@@ -2167,6 +2170,7 @@ pub(crate) mod tests {
         peer.set_read_timeout(timeout).unwrap();
         let max_send = 1024;
         let ready = Ready {
+            delivery: None,
             transport: Authenticated {
                 channel: Channel::new(transport, false),
                 capabilities: CapabilityFlags::empty(),
