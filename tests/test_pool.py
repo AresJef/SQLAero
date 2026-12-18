@@ -21,6 +21,7 @@ from sqlaero import Connection, ConnectOptions, Pool, PoolStats, SSL
 from sqlaero.errors import (
     InterfaceBusyError, InterfaceError, OperationalError, OperationalTimeoutError, SQLAeroError,
 )
+from test_prepared_cursor import statement_counts
 from test_public_connection import ROOT, live, requires_mysql
 
 
@@ -613,6 +614,64 @@ def test_interrupt_idle_close(label: str, kind: str) -> None:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous_alarm)
         signal.signal(signal.SIGINT, previous)
+
+
+@requires_mysql
+@pytest.mark.parametrize(("prepared", "streaming"), [(False, False), (True, True)])
+def test_skipped_version_block_preserves_session_command(
+    label: str, prepared: bool, streaming: bool,
+) -> None:
+    with live(label) as admin, admin.cursor() as setup:
+        setup.execute("DROP PROCEDURE IF EXISTS pool_checkout_vars")
+        setup.execute("CREATE PROCEDURE pool_checkout_vars() SELECT 42 INTO @test")
+        try:
+            for sql in (
+                "/*!99999 SELECT 1 */ SET SESSION session_track_state_change=OFF, "
+                "session_track_system_variables=''",
+                "/*!99999 SELECT 1 */ CALL sqlaero_test.pool_checkout_vars()",
+            ):
+                for database in ("sqlaero_test", None):
+                    with Pool(options(label, database=database), max_size=1) as pool:
+                        with pool.acquire() as conn:
+                            with conn.cursor(prepared=prepared, streaming=streaming) as cur:
+                                cur.execute(sql)
+                        assert pool.stats().resets == int(database is not None)
+                        assert pool.stats().discards == int(database is None)
+                        with pool.acquire() as other:
+                            assert (other.connection_id == conn.connection_id) == (database is not None)
+                            cur = other.cursor()
+                            cur.execute(
+                                "SELECT @test, @@session_track_state_change, "
+                                "FIND_IN_SET('session_track_state_change', "
+                                "@@session_track_system_variables)>0"
+                            )
+                            assert cur.fetchone() == (None, 1, 1)
+        finally:
+            setup.execute("DROP PROCEDURE pool_checkout_vars")
+
+
+@requires_mysql
+def test_clean_crud_keeps_prepared_handle(label: str) -> None:
+    with live(label) as admin, admin.cursor() as setup:
+        setup.execute("DROP TABLE IF EXISTS pool_checkout_crud")
+        setup.execute("CREATE TABLE pool_checkout_crud (n INT)")
+        try:
+            with Pool(options(label), max_size=1) as pool:
+                for index in range(2):
+                    with pool.acquire() as conn:
+                        before = statement_counts(conn)
+                        with conn.cursor(prepared=True, streaming=bool(index)) as cur:
+                            cur.execute("SELECT /*+ MAX_EXECUTION_TIME(1000) */ %s", (index,))
+                            assert cur.fetchall() == ((index,),)
+                        after = statement_counts(conn)
+                        assert after["Client_stmt_prepare"] - before["Client_stmt_prepare"] == 1 - index
+                        with conn.cursor() as crud:
+                            crud.execute("INSERT INTO pool_checkout_crud VALUES (1)")
+                            crud.execute("UPDATE pool_checkout_crud SET n=2")
+                            crud.execute("DELETE FROM pool_checkout_crud")
+                    assert pool.stats().resets == pool.stats().discards == 0
+        finally:
+            setup.execute("DROP TABLE pool_checkout_crud")
 
 
 if __name__ == "__main__":

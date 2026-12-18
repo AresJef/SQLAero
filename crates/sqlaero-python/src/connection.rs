@@ -1414,7 +1414,8 @@ impl Connection {
             lease.invalidate();
             return Ok(());
         }
-        Self::quit(py, lease, self.runtime(py)?.timeouts)
+        let snapshot = self.runtime(py)?.timeouts;
+        Self::quit(py, lease, snapshot)
             .map_err(|error| errors::at(py, error.into(), "connection.close"))
     }
 

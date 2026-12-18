@@ -1566,6 +1566,8 @@ mod checkout {
                 "SELECT 42 INTO @test",
                 "SELECT @test:=42",
                 "CALL sqlaero_test.checkout_vars()",
+                "/*!99999 SELECT 1 */ CALL sqlaero_test.checkout_vars()",
+                "/*!99999 SELECT 1 */ SET SESSION session_track_state_change=OFF, session_track_system_variables=''",
                 "SELECT 1; SELECT 42 INTO @test",
                 "/*!80000 SET @test=42 */",
                 "SET SESSION session_track_state_change=OFF, session_track_system_variables=''",
@@ -1576,7 +1578,7 @@ mod checkout {
             ] {
                 let connection = connect(label, true, true);
                 let result = sql(&connection, statement);
-                if statement.starts_with("CALL") {
+                if statement.contains("CALL") {
                     assert_eq!(result.len(), 3);
                 }
                 assert_eq!(plan(&connection), ReturnPlan::Reset, "{statement}");
@@ -1590,6 +1592,11 @@ mod checkout {
                     );
                 }
                 assert_restored(&reset(&connection));
+                if statement.starts_with("/*!99999") {
+                    let no_schema = connect(label, false, false);
+                    sql(&no_schema, statement);
+                    assert_eq!(plan(&no_schema), ReturnPlan::Discard, "{statement}");
+                }
             }
             root_sql(&root(), label, "DROP PROCEDURE sqlaero_test.checkout_vars;");
         }
@@ -1606,6 +1613,7 @@ mod checkout {
             let connection = connect(label, true, true);
             for statement in [
                 "SELECT 'a@b',@@version",
+                "SELECT /*+ MAX_EXECUTION_TIME(1000) */ 1",
                 "SELECT 1 /* @ignored */; SELECT 2",
                 "INSERT INTO checkout_crud VALUES (1)",
                 "UPDATE checkout_crud SET n=2",

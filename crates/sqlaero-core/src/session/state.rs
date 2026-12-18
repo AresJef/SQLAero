@@ -870,6 +870,11 @@ mod pool_tests {
         }
         for sql in [
             "SELECT 'a@b', @@version",
+            "/*!99999 SELECT 1 */ SELECT @@version",
+            "/* SET x */ INSERT INTO t VALUES ('CALL p()')",
+            "UPDATE /*+ SET_VAR(sort_buffer_size=32768) */ t SET x=1",
+            "UPDATE /*!80000 LOW_PRIORITY */ t SET x=1",
+            "DELETE /*+ BKA(t) */ FROM t",
             "UPDATE t SET x='a''@b'",
             "SELECT `@x`, \"@name\"",
             "SELECT 1 /* @x := */ -- @x\n # @x",
@@ -879,6 +884,11 @@ mod pool_tests {
             assert!(!observe(&f, sql.as_bytes()), "{sql}");
         }
         for sql in [
+            "/*!99999 SELECT 1 */ SET SESSION session_track_state_change=OFF",
+            "/*!99999 SELECT 1 */ CALL p()",
+            "/*!99999 SELECT 1 */ /*!99999 SELECT 2 */ CALL p()",
+            "SELECT 1; /*!99999 SELECT 2 */ SET SESSION time_zone='+00:00'",
+            "/*!80000 CALL p()*/ SELECT 1",
             "SELECT 1 INTO @x",
             "SELECT x:=1",
             "SELECT /*!80000 @x */",
@@ -886,6 +896,8 @@ mod pool_tests {
         ] {
             assert!(observe(&f, sql.as_bytes()));
         }
+        let conditional = format!("/*!99999 SELECT {} */ CALL p()", "1".repeat(300_000));
+        assert!(observe(&f, conditional.as_bytes()));
         let mut long = vec![b'x'; 300_000];
         long.splice(..1, b"SELECT '".iter().copied());
         long.extend_from_slice(b"@ignored'; CALL p()");

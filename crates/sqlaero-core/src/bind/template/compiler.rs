@@ -42,7 +42,11 @@ struct Fragment {
 
 /// Lexical policy and any state exclusive to one compiler entry point.
 enum Mode {
-    Observe { first: bool, dirty: bool },
+    Observe {
+        first: bool,
+        outer_first: bool,
+        dirty: bool,
+    },
     Text,
     Batch,
     Prepared,
@@ -148,6 +152,7 @@ pub(crate) struct Observation {
     special_version: bool,
     hint: bool,
     first: bool,
+    outer_first: bool,
 }
 
 impl Default for Observation {
@@ -159,6 +164,7 @@ impl Default for Observation {
             special_version: false,
             hint: false,
             first: true,
+            outer_first: false,
         }
     }
 }
@@ -173,6 +179,7 @@ impl Observation {
             context.ansi_quotes,
             Mode::Observe {
                 first: self.first,
+                outer_first: self.outer_first,
                 dirty: false,
             },
         );
@@ -187,7 +194,12 @@ impl Observation {
             Ok(Some(template)) => template.into_source(),
             _ => scan.source,
         };
-        let Mode::Observe { first, dirty } = scan.mode else {
+        let Mode::Observe {
+            first,
+            outer_first,
+            dirty,
+        } = scan.mode
+        else {
             return Some(true);
         };
         if dirty || failed {
@@ -202,6 +214,7 @@ impl Observation {
         self.special_version = scan.special_version;
         self.hint = scan.hint;
         self.first = first;
+        self.outer_first = outer_first;
         None
     }
 }
@@ -508,6 +521,13 @@ impl Compiler {
                 if self.hint {
                     self.utc.close_comment();
                 }
+                // A server skipping the executable block still expects the outer keyword.
+                if let Mode::Observe {
+                    first, outer_first, ..
+                } = &mut self.mode
+                {
+                    *first |= std::mem::take(outer_first);
+                }
                 self.special = false;
                 self.special_version = false;
                 self.hint = false;
@@ -706,8 +726,11 @@ impl Compiler {
                     self.special = true;
                     self.special_version = self.source[position + 2] == b'!';
                     if self.special_version
-                        && let Mode::Observe { first, .. } = &mut self.mode
+                        && let Mode::Observe {
+                            first, outer_first, ..
+                        } = &mut self.mode
                     {
+                        *outer_first = *first;
                         *first = true;
                     }
                     self.hint = self.source[position + 2] == b'+';
@@ -959,7 +982,7 @@ impl Compiler {
             }
             self.special_version = false;
         }
-        if let Mode::Observe { first, dirty } = &mut self.mode {
+        if let Mode::Observe { first, dirty, .. } = &mut self.mode {
             if *first && !self.hint && context_start < end {
                 let word = &self.source[context_start..end];
                 *dirty = [

@@ -1041,3 +1041,33 @@ def test_wide_timeout_initialization_observes_original_connect_deadline() -> Non
             assert timeout.value.error_info.stage == 'connect'
         finally:
             future.result(timeout=6)
+
+
+def race_close_with_timeout_read() -> None:
+    def script(peer: socket.socket) -> None:
+        assert _request(peer) == b'\x01'
+        assert peer.recv(1) == b''
+
+    def read_after_close(conn: Connection, ready: Event) -> float | None:
+        ready.set()
+        while not conn.closed:
+            sleep(0)
+        return conn.read_timeout
+
+    with ThreadPoolExecutor(1) as executor:
+        for _ in range(32):
+            with _connection(script) as conn:
+                conn.read_timeout = 1.25
+                ready = Event()
+                snapshot = executor.submit(read_after_close, conn, ready)
+                assert ready.wait(2)
+                conn.close()
+                assert snapshot.result(timeout=2) == 1.25
+                conn.close()
+
+
+def test_close_releases_runtime_before_detaching() -> None:
+    run_with_gil("""
+from test_streaming_state_machine import race_close_with_timeout_read
+race_close_with_timeout_read()
+""")
