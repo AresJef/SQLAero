@@ -361,10 +361,19 @@ def verify_metadata(parsed: Message, project: dict[str, Any]) -> None:
     assert sorted(actual) == expected, actual
 
 
+def verify_release_members(names: list[str]) -> None:
+    """Reject Claude instructions and local configuration at any archive depth."""
+    for name in names:
+        parts = PurePosixPath(name).parts
+        assert not {'.claude', 'CLAUDE.md', 'CLAUDE.local.md'}.intersection(parts), (
+            'Unexpected Claude member', name)
+
+
 def sdist_record(path: Path) -> dict[str, Any]:
     """Check the README guide and license bytes in the canonical source archive."""
     expected = license_materials()
     with tarfile.open(path) as archive:
+        verify_release_members(archive.getnames())
         prefix = f'sqlaero-{release_version()}/'
         for name in ('pyproject.toml', 'PKG-INFO', 'Cargo.lock'):
             assert archive.getmember(prefix + name).isfile(), name
@@ -504,9 +513,11 @@ def wheel_record(path: Path) -> dict[str, Any]:
     assert tag in TAG_PLATFORMS, tag
     target = TAG_PLATFORMS[tag]
     with zipfile.ZipFile(path) as archive:
-        native = [entry for entry in archive.namelist()
+        names = archive.namelist()
+        verify_release_members(names)
+        native = [entry for entry in names
                   if entry.startswith('sqlaero/_sqlaero') and entry.endswith(('.so', '.pyd'))]
-        metadata = [entry for entry in archive.namelist() if entry.endswith('.dist-info/METADATA')]
+        metadata = [entry for entry in names if entry.endswith('.dist-info/METADATA')]
         assert len(native) == len(metadata) == 1, (native, metadata)
         parsed = BytesParser().parsebytes(archive.read(metadata[0]))
         verify_metadata(parsed, release_project())

@@ -166,6 +166,28 @@ def test_distribution_metadata_drift(
             release_artifacts.sdist_record(package)
 
 
+@pytest.mark.parametrize('prefix', ['', 'nested/subdir/'])
+@pytest.mark.parametrize('name', ['CLAUDE.md', 'CLAUDE.local.md', '.claude/probe.txt'])
+def test_release_archives_reject_claude_files(
+    tmp_path: Path, synthetic_license_materials: dict[str, bytes], prefix: str, name: str,
+) -> None:
+    member = prefix + name
+    package = write_source_fixture(tmp_path, {member: b'probe'})
+    with pytest.raises(AssertionError, match='Unexpected Claude member'):
+        release_artifacts.sdist_record(package)
+
+    version = release_artifacts.release_version()
+    wheel = tmp_path / f'sqlaero-{version}-cp313-cp313-macosx_11_0_arm64.whl'
+    with ZipFile(wheel, 'w') as archive:
+        archive.writestr(member, b'probe')
+    with pytest.raises(AssertionError, match='Unexpected Claude member'):
+        release_artifacts.wheel_record(wheel)
+
+
+def test_release_members_allow_similar_names() -> None:
+    release_artifacts.verify_release_members(['CLAUDE.md.example', 'docs/.claude-backup/probe.txt'])
+
+
 def write_source_fixture(tmp_path: Path, overrides: Mapping[str, bytes | None]) -> Path:
     version = release_artifacts.release_version()
     package = tmp_path / f'sqlaero-{version}.tar.gz'
