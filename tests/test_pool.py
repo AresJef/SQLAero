@@ -272,7 +272,65 @@ def test_transaction_return_interrupted(label: str) -> None:
 
 
 @requires_mysql
-def test_busy_exit(label: str) -> None:
+@pytest.mark.parametrize("server_error", [False, True])
+def test_busy_close_during_transaction_return(label: str, server_error: bool) -> None:
+    opts = options(label, init_sql="SELECT SLEEP(0.5)")
+    with Pool(opts, max_size=1) as pool, live(label) as other, live(label) as observer:
+        check = observer.cursor()
+        original: LookupError | SQLAeroError = LookupError("business failure")
+        if server_error:
+            with pytest.raises(SQLAeroError) as syntax:
+                check.execute("SELECT FROM")
+            original = syntax.value
+            assert original.code == 1064
+
+        failures: list[InterfaceBusyError] = []
+
+        def close_other(_number: int, _frame: FrameType | None) -> None:
+            try:
+                other.close()
+            except InterfaceBusyError as error:
+                failures.append(error)
+                raise
+
+        with ThreadPoolExecutor(1) as executor:
+            timer = NativeAlarm(close_other, sigint=True)
+            work = None
+            try:
+                with pytest.raises(type(original)) as caught:
+                    with pool.transaction() as conn:
+                        conn.cursor().execute("SET @dirty=42")
+                        work = executor.submit(
+                            other.cursor().execute, "SELECT GET_LOCK('pool_return_busy',0), SLEEP(0.8)",
+                        )
+                        deadline = time.monotonic() + 2
+                        while True:
+                            check.execute("SELECT IS_USED_LOCK('pool_return_busy')")
+                            if check.fetchone() == (other.connection_id,):
+                                break
+                            assert time.monotonic() < deadline
+                            time.sleep(0.005)
+                        timer.start(0.15)
+                        raise original
+            finally:
+                timer.close()
+            assert work is not None
+            work.result(timeout=2)
+            assert caught.value is original
+            assert [error.code for error in failures] == [65546]
+            notes = original.__notes__
+            assert sum("ROLLBACK of the current transaction was confirmed" in n for n in notes) == 1
+            assert sum("Additional failure at connection.close" in n for n in notes) == 1
+            if isinstance(original, SQLAeroError):
+                additional, = original.error_info.additional_errors
+                assert (additional.stage, additional.code) == ("connection.close", 65546)
+            stats = pool.stats()
+            assert (stats.total, stats.discards, stats.leaks) == (0, 1, 0)
+
+
+@requires_mysql
+@pytest.mark.parametrize("business", [False, True])
+def test_busy_exit(label: str, business: bool) -> None:
     with live(label) as observer, Pool(options(label), max_size=1, acquire_timeout=2) as pool:
         check = observer.cursor()
         check.execute("DROP TABLE IF EXISTS pool_busy")
@@ -280,7 +338,8 @@ def test_busy_exit(label: str) -> None:
         try:
             with ThreadPoolExecutor(1) as executor:
                 conn = work = None
-                with pytest.raises(InterfaceBusyError) as busy:
+                original = LookupError("business failure")
+                with pytest.raises(LookupError if business else InterfaceBusyError) as busy:
                     with pool.transaction() as conn:
                         assert isinstance(conn, Connection)
                         cursor = conn.cursor()
@@ -295,9 +354,15 @@ def test_busy_exit(label: str) -> None:
                             time.sleep(0.005)
                         with pytest.raises(InterfaceBusyError):
                             conn.close()
-                assert busy.value.code == 65546
+                        if business:
+                            raise original
+                if business:
+                    assert busy.value is original
+                else:
+                    assert isinstance(busy.value, InterfaceBusyError) and busy.value.code == 65546
                 assert len(busy.value.__notes__) == 1
-                assert "COMMIT was not attempted" in busy.value.__notes__[0]
+                action = "ROLLBACK" if business else "COMMIT"
+                assert f"{action} was not attempted" in busy.value.__notes__[0]
                 assert conn is not None and conn.closed and work is not None
                 try:
                     work.result(timeout=2)

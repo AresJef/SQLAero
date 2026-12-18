@@ -861,21 +861,15 @@ impl PoolTransaction {
         let result = scope.finish_scope(py, value, true);
         let conn = scope.connection.get();
         if let Err(error) = conn.close_impl(py) {
-            // A failed command claim already retired the pooled checkout and
-            // recorded the busy exit. The same permit can still be in flight.
-            let retired_busy = error.is_instance_of::<errors::InterfaceBusyError>(py)
-                && lock(&conn.checkout).is_none();
             conn.force_discard();
             if value.is_none() && result.is_ok() {
                 return Err(error);
             }
-            if !retired_busy {
-                let primary = match &result {
-                    Err(primary) => primary.clone_ref(py),
-                    Ok(_) => PyErr::from_value(value.clone()),
-                };
-                errors::additional(py, &primary, error, "connection.close");
-            }
+            let primary = match &result {
+                Err(primary) => primary.clone_ref(py),
+                Ok(_) => PyErr::from_value(value.clone()),
+            };
+            errors::additional(py, &primary, error, "connection.close");
         }
         result
     }
