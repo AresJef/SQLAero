@@ -677,6 +677,27 @@ def short_select(connection: Any) -> object:
         return cursor.fetchone()
 
 
+def uses_cpu_quality(case: Case) -> bool:
+    """A prewarmed clean checkout has no server round trip."""
+    return case.family in CPU_FAMILIES or (case.family == "pool" and case.id.endswith("/clean-checkout"))
+
+
+def pool_snapshot(pool: Any) -> dict[str, int | float]:
+    stats = pool.stats()
+    return {key: getattr(stats, key) for key in
+            ("acquires", "waits", "wait_seconds", "resets", "discards", "timeouts", "connects")}
+
+
+def check_pool_batch(result: dict[str, Any], mode: str, calls: int,
+                     before: dict[str, int | float], after: dict[str, int | float]) -> None:
+    delta = {key: value - before[key] for key, value in after.items()}
+    result.update(pool_stats_before=before, pool_stats=after, pool_stats_delta=delta)
+    expected = {"acquires": calls, "resets": calls if mode in ("rollback-return", "reset-return") else 0,
+                "discards": 0, "timeouts": 0, "connects": 0}
+    if any(delta[key] != value for key, value in expected.items()):
+        raise AssertionError(f"Unexpected {mode} pool counters: {delta}, expected {expected}")
+
+
 def pooled_task(pool: Any, mode: str) -> Task:
     def checkout() -> object:
         with pool.acquire() as connection:
@@ -689,11 +710,10 @@ def pooled_task(pool: Any, mode: str) -> Task:
                 return short_select(connection)
         return None
 
+    before = pool_snapshot(pool)
     task = feature_verified(Task(checkout), (1,) if mode.endswith("-select") else None)
     if mode != "pool-select":
-        stats = pool.stats()
-        if stats.discards or stats.resets != int(mode in ("rollback-return", "reset-return")):
-            raise AssertionError("Unexpected pool return tier")
+        check_pool_batch({}, mode, 1, before, pool_snapshot(pool))
         if mode == "reset-return":
             with pool.acquire() as connection, connection.cursor() as cursor:
                 cursor.execute("SELECT @bench_dirty")
@@ -1449,9 +1469,13 @@ def measure(call: Call, n: int) -> dict[str, object]:
 
 
 def worker(package: str | None, with_legacy: bool, warmup_calls: int = 16) -> None:
+    before_import = gil_state()
     native = load_native(package)
     legacy = load_legacy() if with_legacy else None
     collection = {case.id: case for case in catalog()}
+    after_import = gil_state()
+    if after_import != before_import or (before_import["free_threaded_build"] and before_import["gil_enabled"]):
+        raise RuntimeError("Unexpected worker GIL state at startup or import")
     calls: dict[tuple[str, str], Task] = {}
     preparations: dict[tuple[str, str], dict[str, int]] = {}
     sessions: dict[str, Any] = {}
@@ -1460,6 +1484,7 @@ def worker(package: str | None, with_legacy: bool, warmup_calls: int = 16) -> No
     calibration = clock_calibration()
     task_started = False
     ready = {"pid": os.getpid(), "start_unix_ns": time.time_ns(), "python": sys.version, "gc_enabled": gc.isenabled(),
+             "before_import": before_import, "after_import": after_import,
              "module": native.__file__, "artifact_sha256": digest(Path(native.__file__)),
              "clock": calibration, "inputs": [case.identity() for case in collection.values()],
              "legacy_sha256": digest(FROZEN) if with_legacy else None,
@@ -1552,7 +1577,13 @@ def worker(package: str | None, with_legacy: bool, warmup_calls: int = 16) -> No
                         "process_maxrss": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss}
                 print(json.dumps({"prepared": request["n"], "pid": os.getpid()}), flush=True)
                 continue
+            batch_case = collection[case_id]
+            pooled = batch_case.family == "pool" or case_id.endswith("/pool-select")
+            before = pool_snapshot(sessions[case_id]) if pooled else None
             result = measure(task.call, int(request["n"]))
+            if before is not None:
+                check_pool_batch(result, case_id.rsplit("/", 1)[1], int(request["n"]),
+                                 before, pool_snapshot(sessions[case_id]))
             if task.finish:
                 cleanup_start = time.perf_counter_ns()
                 task.finish()
@@ -1561,7 +1592,10 @@ def worker(package: str | None, with_legacy: bool, warmup_calls: int = 16) -> No
                            "output": outputs["/".join(key)], "clock": calibration})
             result["untimed_preparation"] = preparations.get(key)
             result["warmup"] = warmups[key]
-            result["cpu_quality"] = collection[case_id].family in CPU_FAMILIES
+            result["cpu_quality"] = uses_cpu_quality(batch_case)
+            result["after_work"] = gil_state()
+            if result["after_work"] != after_import:
+                raise RuntimeError("Worker GIL state changed during work")
             if cold_observation is not None:
                 result["cold_first"] = cold_observation
             print(json.dumps(result), flush=True)
@@ -1851,7 +1885,7 @@ def collect(args: argparse.Namespace) -> None:
                             sb = calibrated_sample(b, case, n, "native")
                             probes.extend((sa, sb))
                             fastest = min(int(sa["wall_ns"]), int(sb["wall_ns"]))
-                            if case.family not in CPU_FAMILIES or fastest >= args.target_ms * 1e6 or n >= 10_000_000:
+                            if not uses_cpu_quality(case) or fastest >= args.target_ms * 1e6 or n >= 10_000_000:
                                 break
                             n = min(10_000_000, max(n + 1, math.ceil(n * args.target_ms * 1e6 / max(fastest, 1))))
                         parameters[case.id] = n
@@ -1863,7 +1897,7 @@ def collect(args: argparse.Namespace) -> None:
                             "specified_output_changes": output_contracts,
                             "cases": metadata["cases"]}, indent=2))
                     n = parameters[case.id]
-                    if args.command == "calibrate" and cycle == 0 and case.family in CPU_FAMILIES:
+                    if args.command == "calibrate" and cycle == 0 and uses_cpu_quality(case):
                         # A supplied call count can be reused, but its control
                         # evidence cannot be reused for a new native artifact.
                         controls = [control(a, case, n, role_a), control(b, case, n, "native")]
@@ -2081,9 +2115,7 @@ def parallel_trial(case: Case, native: Any, threads: int, calls: int, python_wor
 
     def snapshot() -> None:
         if shared is not None:
-            stats = shared.stats()
-            pool_snapshots.append({key: getattr(stats, key) for key in
-                                   ("acquires", "waits", "wait_seconds", "resets", "discards", "timeouts")})
+            pool_snapshots.append(pool_snapshot(shared))
 
     def remaining() -> float:
         return max(0.0, deadline - time.monotonic())
@@ -2142,6 +2174,7 @@ def parallel_trial(case: Case, native: Any, threads: int, calls: int, python_wor
                                 'elapsed_ns': time.perf_counter_ns() - warmup_start}
             if task.prepare:
                 task.prepare(calls)
+            private_before = pool_snapshot(sessions[case.id]) if case.family == "pool" else None
             ready.wait(timeout=remaining())
             cpu0 = time.thread_time_ns()
             wall0 = time.perf_counter_ns()
@@ -2162,6 +2195,9 @@ def parallel_trial(case: Case, native: Any, threads: int, calls: int, python_wor
                           mean_call_wall_ns=(wall1 - wall0) / calls,
                           python_work_checksum=checksum)
             done.wait(timeout=remaining())
+            if private_before is not None:
+                check_pool_batch(sample, case.id.rsplit("/", 1)[1], calls,
+                                 private_before, pool_snapshot(sessions[case.id]))
             if not release_cleanup.wait(timeout=remaining()):
                 raise TimeoutError('Parallel cleanup release timed out')
             if task.finish:
@@ -2226,9 +2262,11 @@ def parallel_trial(case: Case, native: Any, threads: int, calls: int, python_wor
         shared.close()
         if len(pool_snapshots) == 2:
             before, after = pool_snapshots
-            result["pool_stats_before"] = before
-            result["pool_stats"] = after
-            result["pool_stats_delta"] = {key: value - before[key] for key, value in after.items()}
+            try:
+                check_pool_batch(result, "pool-select", threads * calls, before, after)
+            except AssertionError as error:
+                result["complete"] = False
+                all_errors.append({"phase": "pool_stats", "type": type(error).__name__, "message": str(error)})
     if 'wall_end_ns' in bounds:
         wall = bounds['wall_end_ns'] - bounds['wall_start_ns']
         cpu = bounds['process_cpu_end_ns'] - bounds['process_cpu_start_ns']

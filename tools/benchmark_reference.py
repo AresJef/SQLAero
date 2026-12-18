@@ -30,6 +30,31 @@ CALLS = {"ref/connect": 10, "ref/select-short": 200, "ref/fetch-wide": 4,
 WIDE = ("WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<1000) "
         "SELECT n,n*n,CONCAT('item',n),n+1,n+2,n+3,n+4,n+5,MOD(n,7) FROM seq ORDER BY n")
 SHORT = "SELECT %s AS n"
+SESSION: dict[str, Any] = dict(session_transport="Unix socket", ssl_cipher="", autocommit=1,
+                               character_set_client="utf8mb4")
+TLS_OPTIONS: dict[str, dict[str, Any]] = {
+    "sqlaero": {"ssl": "DISABLED"}, "pymysql": {"ssl_disabled": True}, "MySQLdb": {"ssl_mode": "DISABLED"},
+}
+
+
+def python_package_identity(root: Path) -> dict[str, Any]:
+    manifest = [(path.relative_to(root).as_posix(), hashlib.sha256(path.read_bytes()).hexdigest())
+                for path in sorted(root.rglob("*.py"))]
+    if not manifest:
+        raise ImportError("Missing Python driver sources")
+    digest = hashlib.sha256(json.dumps(manifest, separators=(",", ":")).encode()).hexdigest()
+    return dict(package_root=str(root), file_count=len(manifest), sha256=digest)
+
+
+def session_state(connect: Callable[[], Any]) -> dict[str, Any]:
+    with closing(connect()) as connection, closing(connection.cursor()) as cursor:
+        cursor.execute("SHOW SESSION STATUS LIKE 'Ssl_cipher'")
+        cipher = cursor.fetchone()[1]
+        cursor.execute("SELECT @@session.autocommit, @@session.character_set_client")
+        autocommit, charset = cursor.fetchone()
+        return dict(session_transport="Unix socket", ssl_cipher=cipher, autocommit=autocommit,
+                    character_set_client=charset)
+
 
 
 def gil() -> bool:
@@ -140,7 +165,11 @@ def worker(driver: str, server: str, case: str, threads: int) -> dict[str, Any]:
             raise ImportError("Missing driver artifact")
         artifact = Path(source.__file__).resolve()
         record.update(version=importlib.metadata.version(DRIVERS[driver]), artifact=str(artifact),
-                      sha256=hashlib.sha256(artifact.read_bytes()).hexdigest(), native=bool(extension))
+                      native=bool(extension))
+        if extension:
+            record["sha256"] = hashlib.sha256(artifact.read_bytes()).hexdigest()
+        else:
+            record.update(python_package_identity(artifact.parent))
     except (ImportError, OSError) as error:
         if driver == "sqlaero":
             raise
@@ -157,10 +186,19 @@ def worker(driver: str, server: str, case: str, threads: int) -> dict[str, Any]:
         if not socket.is_socket():
             raise RuntimeError("Owned Unix fixture socket required")
 
+        options = TLS_OPTIONS[driver].copy()
+        if driver == "sqlaero":
+            options["ssl"] = module.SSL(mode=options["ssl"])
+
         def connect() -> Any:
             return module.connect(unix_socket=str(socket), user="sqlaero", password=secret["test_password"],
-                                  database="sqlaero_test", charset="utf8mb4", autocommit=True)
+                                  database="sqlaero_test", charset="utf8mb4", autocommit=True, **options)
 
+        state = session_state(connect)
+        record.update(state)
+        if state != SESSION:
+            record.update(status="transport_mismatch", reason=f"Expected {SESSION}, observed {state}")
+            return record
         if not gc.isenabled():
             raise RuntimeError("Automatic GC required")
         elapsed = measure(connect, case, threads)
@@ -178,7 +216,7 @@ def worker(driver: str, server: str, case: str, threads: int) -> dict[str, Any]:
 
 def child(driver: str, server: str, case: str = "", threads: int = 1) -> dict[str, Any]:
     result = subprocess.check_output([sys.executable, __file__, "--worker", driver, "--server", server,
-                                      "--case", case, "--threads", str(threads)], timeout=180)
+                                      "--case", case, "--threads", str(threads)], timeout=180, stderr=subprocess.PIPE)
     record: dict[str, Any] = json.loads(result)
     if (record["executable"], record["python"], record["driver"], record["case"], record["threads"]) != (
             sys.executable, sys.version, driver, case, threads):
@@ -200,6 +238,44 @@ def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
                               iqr=quartiles[2]-quartiles[0], samples=values,
                               median_relative_to_sqlaero=statistics.median(ratios[driver]))
     return result
+
+
+def collect_group(order: tuple[str, ...], probes: dict[str, dict[str, Any]], server: str,
+                  case: str, threads: int, cycle: int) -> list[dict[str, Any]]:
+    """Keep one object per slot, including interrupted and unexecuted members."""
+    group: list[dict[str, Any]] = []
+    failure = ""
+    for driver in order:
+        row: dict[str, Any] = dict(driver=driver, server=server, case=case, threads=threads,
+                                   cycle=cycle, order=order, status="NOT_EXECUTED")
+        group.append(row)
+        if failure:
+            continue
+        try:
+            row.update(child(driver, server, case, threads))
+        except (subprocess.SubprocessError, OSError, ValueError, RuntimeError, KeyError) as error:
+            failure = "child_error"
+            row.update(status="ERROR", error_type=type(error).__name__, reason=str(error))
+            if isinstance(error, (subprocess.CalledProcessError, subprocess.TimeoutExpired)):
+                row["stderr"] = (error.stderr or b"").decode(errors="replace")
+            continue
+        if row["status"] != "ok":
+            failure = row["status"]
+        elif any(row.get(key) != probes[driver][key]
+                 for key in ("version", "artifact", "sha256", "before_import")):
+            failure = "artifact_or_runtime_mismatch"
+        elif any(row.get(key) != value for key, value in SESSION.items()):
+            failure = "transport_mismatch"
+        elif row.get("calls_per_second", 0) <= 0:
+            failure = "invalid_throughput"
+    if failure:
+        for row in group:
+            row.update(group_status="ERROR", group_error=failure)
+    else:
+        base = next(row["calls_per_second"] for row in group if row["driver"] == "sqlaero")
+        for row in group:
+            row.update(group_status="VALID", relative_to_sqlaero=row["calls_per_second"] / base)
+    return group
 
 
 def main() -> None:
@@ -232,8 +308,11 @@ def main() -> None:
     output: Path = args.output
     output.mkdir(parents=True, exist_ok=True)
     results: dict[str, Any] = {}
-    summary = dict(probes=probes, results=results, server=args.server, cycles=args.cycles,
-                   transport="Unix socket", initialization="driver defaults, utf8mb4, autocommit=True",
+    sessions: dict[str, Any] = {}
+    summary = dict(sessions=sessions, tls_options=TLS_OPTIONS, probes=probes, results=results, server=args.server, cycles=args.cycles,
+                   transport="Unix socket, TLS disabled",
+                   initialization="Driver-specific authentication and setup SQL retained in connect only. "
+                                  "All drivers use utf8mb4 and autocommit=True. Session checks are untimed.",
                    runner_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest())
     with (output / "trials.jsonl").open("x") as log:
         for case in CALLS:
@@ -241,17 +320,13 @@ def main() -> None:
                 rows: list[dict[str, Any]] = []
                 for cycle in range(args.cycles):
                     for order in itertools.permutations(drivers):
-                        group = [child(name, args.server, case, threads) for name in order]
+                        group = collect_group(order, probes, args.server, case, threads, cycle)
                         for row in group:
-                            row.update(order=order, cycle=cycle)
-                            if row["status"] != "ok" or any(row[key] != probes[row["driver"]][key]
-                                    for key in ("version", "artifact", "sha256", "before_import")):
-                                print(json.dumps(group), file=log, flush=True)
-                                raise RuntimeError("Driver availability, GIL or artifact changed")
-                        base = next(row["calls_per_second"] for row in group if row["driver"] == "sqlaero")
-                        for row in group:
-                            row["relative_to_sqlaero"] = row["calls_per_second"] / base
                             print(json.dumps(row), file=log, flush=True)
+                        if group[0]["group_status"] != "VALID":
+                            raise RuntimeError(f"Rejected {case} group: {group[0]['group_error']}")
+                        for row in group:
+                            sessions[row["driver"]] = {key: row[key] for key in SESSION}
                         rows.extend(group)
                 key = f"{case}/{threads}"
                 results[key] = summarize(rows)

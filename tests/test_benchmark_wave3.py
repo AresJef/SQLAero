@@ -39,13 +39,18 @@ def test_catalog() -> None:
             assert sum(f"/{prefix}{provider}Cursor/" in name for name in ids) == (8 if present else 0)
 
 
-@requires_mysql
-def test_recipes(local_server: str) -> None:
+@pytest.fixture
+def runner() -> Any:
     spec = importlib.util.spec_from_file_location("wave_benchmark", TOOLS / "benchmark.py")
     assert spec and spec.loader
     runner = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = runner
     spec.loader.exec_module(runner)
+    return runner
+
+
+@requires_mysql
+def test_recipes(local_server: str, runner: Any) -> None:
     native = runner.load_native(None)
     for case in runner.wave_cases():
         if case.value["server"] != local_server:
@@ -121,7 +126,7 @@ def test_reference_groups(reference: Any, tmp_path: Path, monkeypatch: pytest.Mo
             return {"status": "unavailable", "reason": "not installed"}
         return dict(driver=driver, server=server, case=case, threads=threads, status="ok",
                     version="1", artifact=driver, sha256=driver, before_import=False,
-                    calls_per_second=threads * (50 if driver == "pymysql" else 100))
+                    calls_per_second=threads * (50 if driver == "pymysql" else 100), **reference.SESSION)
 
     monkeypatch.setattr(reference, "child", child)
     monkeypatch.setattr(sys, "argv", ["reference", "--threads", "1,2", "--cycles", "1",
@@ -135,3 +140,76 @@ def test_reference_groups(reference: Any, tmp_path: Path, monkeypatch: pytest.Mo
     rows = [json.loads(line) for line in (tmp_path / "trials.jsonl").read_text().splitlines()]
     assert len(rows) == 24
     assert [row["driver"] for row in rows[:4]] == ["sqlaero", "pymysql", "pymysql", "sqlaero"]
+
+
+def test_pool_quality(runner: Any) -> None:
+    cases = [case for case in runner.wave_cases() if case.family == "pool"]
+    assert len(cases) == 8
+    for case in cases:
+        cpu = runner.uses_cpu_quality(case)
+        assert cpu == case.id.endswith("/clean-checkout")
+        sample = dict(n=1, wall_ns=6000, cpu_ns=5700, clock={"margin_ns": 200}, cpu_quality=cpu)
+        assert runner.quality(sample, 1_000_000) == ("short_batch" if cpu else None)
+
+
+@pytest.mark.parametrize("mode", ["clean-checkout", "acquire-select", "rollback-return",
+                                  "reset-return", "pool-select"])
+def test_pool_deltas(runner: Any, mode: str) -> None:
+    before = dict(acquires=12, resets=2, discards=1, timeouts=1, connects=2)
+    after = dict(before, acquires=16, resets=6 if mode.endswith("-return") else 2)
+    runner.check_pool_batch({}, mode, 4, before, after)
+    for key, value in after.items():
+        with pytest.raises(AssertionError, match=key):
+            runner.check_pool_batch({}, mode, 4, before, {**after, key: value + 1})
+
+
+def test_python_artifact(reference: Any, tmp_path: Path) -> None:
+    (tmp_path / "__init__.py").write_text("")
+    sub = tmp_path / "internal"
+    sub.mkdir()
+    module = sub / "connections.py"
+    module.write_text("version = 1")
+    first = reference.python_package_identity(tmp_path)
+    assert first["file_count"] == 2 and first["package_root"] == str(tmp_path)
+    (sub / "ignored.pyc").write_bytes(b"cache")
+    assert first == reference.python_package_identity(tmp_path)
+    module.write_text("version = 2")
+    assert first["sha256"] != reference.python_package_identity(tmp_path)["sha256"]
+
+
+@pytest.mark.parametrize("failure", ["ssl_cipher", "autocommit", "character_set_client",
+                                     "timeout", "exit", "gil_reenabled_excluded"])
+def test_rejected_reference_group(reference: Any, tmp_path: Path,
+                                  monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+    def child(driver: str, server: str, case: str = "", threads: int = 1) -> dict[str, Any]:
+        row: dict[str, Any] = dict(driver=driver, server=server, case=case, threads=threads,
+                                  status="ok", version="1", artifact=driver, sha256=driver,
+                                  before_import=False, calls_per_second=123, **reference.SESSION)
+        if not case or driver == "sqlaero":
+            return row
+        assert driver == "pymysql"
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired("driver", 1)
+        if failure == "exit":
+            raise subprocess.CalledProcessError(1, "driver", stderr=b"connection failed")
+        if failure == "gil_reenabled_excluded":
+            row["status"] = failure
+        else:
+            row[failure] = {"ssl_cipher": "TLS_AES_256_GCM_SHA384", "autocommit": 0,
+                            "character_set_client": "latin1"}[failure]
+        return row
+
+    monkeypatch.setattr(reference, "child", child)
+    monkeypatch.setattr(sys, "argv", ["reference", "--output", str(tmp_path)])
+    reason = "transport_mismatch" if failure in reference.SESSION else "child_error"
+    if failure == "gil_reenabled_excluded":
+        reason = failure
+    with pytest.raises(RuntimeError, match=reason):
+        reference.main()
+    rows = [json.loads(line) for line in (tmp_path / "trials.jsonl").read_text().splitlines()]
+    assert len(rows) == 3 and rows[0]["calls_per_second"] == 123
+    assert rows[2]["status"] == "NOT_EXECUTED"
+    assert all(row["group_error"] == reason and "relative_to_sqlaero" not in row for row in rows)
+    assert not (tmp_path / "summary.json").exists()
+    if failure == "exit":
+        assert rows[1]["stderr"] == "connection failed"
