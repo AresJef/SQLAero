@@ -5,7 +5,6 @@ from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta, tzinfo
-from functools import partial
 import gc
 import mmap
 import operator
@@ -17,7 +16,7 @@ import struct
 import subprocess
 import sys
 from tempfile import NamedTemporaryFile
-from threading import Event, Lock
+from threading import Event
 from time import perf_counter, sleep
 from types import FrameType
 from typing import Literal, cast
@@ -425,18 +424,9 @@ def test_ping_retires_when_flushing_a_deferred_close_hits_a_disconnect() -> None
 
 def test_ping_preserves_the_signal_exception_from_deferred_close_flush() -> None:
     original = KeyboardInterrupt('interrupted during deferred statement CLOSE')
-    start = Lock()
-    pending = Lock()
-    start.acquire()
-    pending.acquire()
     requests: list[bytes] = []
 
     def script(peer: socket.socket) -> None:
-        assert start.acquire(timeout=5)
-        try:
-            signal.raise_signal(signal.SIGINT)
-        finally:
-            pending.release()
         while peer.recv(1, socket.MSG_PEEK):
             requests.append(_request(peer))
 
@@ -446,12 +436,11 @@ def test_ping_preserves_the_signal_exception_from_deferred_close_flush() -> None
     previous = signal.signal(signal.SIGINT, interrupt)
     try:
         with _deferred_statement_closes(script) as connection:
-            # Run all three builtins in one C iterator. Returning to Python
-            # bytecode after waiting would dispatch SIGINT before ping enters
-            # flush. Its first checkpoint runs after taking the deferred ID.
-            calls = (start.release, partial(pending.acquire, timeout=5), connection.ping)
+            # Queue SIGINT and enter ping in one C iterator. A lock wait or
+            # Python bytecode between the calls could dispatch it before
+            # flush takes the deferred ID and checks for signals.
             with pytest.raises(KeyboardInterrupt) as caught:
-                list(map(operator.call, calls))
+                list(map(operator.call, (_thread.interrupt_main, connection.ping)))
             assert caught.value is original
             assert any('Releasing a prepared statement could not complete safely' in note
                        for note in original.__notes__)
