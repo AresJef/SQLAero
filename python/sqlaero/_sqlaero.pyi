@@ -648,6 +648,7 @@ _PandasFactory: TypeAlias = _PandasBufferedFactory | type[SSPandasCursor]
 _PolarsBufferedFactory: TypeAlias = type[PolarsCursor] | _typing.PolarsCursorSelector
 _PolarsFactory: TypeAlias = _PolarsBufferedFactory | type[SSPolarsCursor]
 
+@final
 class PoolStats:
     """Immutable point-in-time pool counters."""
     def __new__(cls, _factory_only: Never, /) -> Self: ...
@@ -684,6 +685,7 @@ class PoolStats:
     @property
     def leaks(self) -> int: ...
 
+@final
 class Pool:
     """A synchronous pool with lazy checkout and optional explicit warmup."""
     def __new__(cls, options: ConnectOptions, /, *, min_size: int = 1, max_size: int = 10,
@@ -713,7 +715,9 @@ class Pool:
     def __enter__(self) -> Self: ...
     def __exit__(self, typ: object, value: object, traceback: object, /) -> None: ...
 
+@final
 class _PoolTransaction:
+    def __new__(cls, _factory_only: Never, /) -> Self: ...
     def __enter__(self) -> Connection: ...
     def __exit__(self, typ: object, value: object, traceback: object, /) -> bool: ...
 

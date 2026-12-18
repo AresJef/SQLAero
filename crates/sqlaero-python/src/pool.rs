@@ -3,12 +3,12 @@
 use crate::{
     config::{self, Argument},
     connect_options::ConnectOptions,
-    connection::{self, Connection},
+    connection::{self, Connection, ControlAttempt, OpError},
     errors,
     transaction::Transaction,
 };
 use pyo3::{
-    exceptions::{PyKeyboardInterrupt, PyResourceWarning, PyTypeError, PyValueError},
+    exceptions::{PyResourceWarning, PyTypeError, PyValueError},
     prelude::*,
     types::PyInt,
 };
@@ -160,7 +160,7 @@ impl Shared {
         physical: &mut PhysicalSession,
         budget: &mut IoBudget,
         delivery: bool,
-    ) -> PyResult<()> {
+    ) -> Result<(), OpError> {
         let limit = self
             .options
             .get()
@@ -176,12 +176,12 @@ impl Shared {
         }
         .map_err(|e| errors::initialize(py, e))?;
         loop {
-            crate::control::check(py, budget)?;
+            OpError::check(py, budget)?;
             match py
                 .detach(|| cmd.advance(&mut physical.value, budget))
                 .map_err(|e| errors::initialize(py, e))?
             {
-                ControlStep::Ready(()) => return crate::control::check(py, budget),
+                ControlStep::Ready(()) => return OpError::check(py, budget),
                 ControlStep::Control => (),
             }
         }
@@ -191,7 +191,7 @@ impl Shared {
         py: Python<'_>,
         outer: Option<&IoBudget>,
         reset: Option<PhysicalSession>,
-    ) -> PyResult<PhysicalSession> {
+    ) -> Result<PhysicalSession, OpError> {
         let module = py.import("sqlaero._sqlaero")?;
         let started = Instant::now();
         let timing = if let Some(entry) = &reset {
@@ -220,7 +220,7 @@ impl Shared {
         py: Python<'_>,
         dial: pool::Dial,
         outer: Option<&IoBudget>,
-    ) -> PyResult<Option<(Slot, PhysicalSession)>> {
+    ) -> Result<Option<(Slot, PhysicalSession)>, OpError> {
         let attempt = self.setup(py, outer, None);
         let (entry, error) = match attempt {
             Ok(entry) => (Some(entry), None),
@@ -234,7 +234,7 @@ impl Shared {
         if let Some(error) = error {
             return Err(error);
         }
-        result.ok_or_else(|| closed(py))
+        result.ok_or_else(|| closed(py).into())
     }
     fn open(&self, py: Python<'_>) -> PyResult<()> {
         let owner = loop {
@@ -250,7 +250,7 @@ impl Shared {
         while let Some(dial) = self.transition(|turn, _, _| turn.warm(&owner)) {
             if let Err(error) = self.dial(py, dial, None) {
                 drop(self.transition(|turn, _, _| turn.abort_open(owner)));
-                return Err(error);
+                return Err(error.into());
             }
         }
         if self.transition(|turn, _, _| turn.finish_open(&owner)) {
@@ -274,22 +274,23 @@ impl Shared {
         );
         let epoch = self.transition(|turn, _, _| turn.epoch());
         let result = self.acquire_inner(py, deadline, &mut budget);
-        if let Err(error) = &result
-            && !error.is_instance_of::<PyKeyboardInterrupt>(py)
-            && budget.check().is_err()
+        if let Err(OpError::Failure(error)) = &result
+            && let Ok(native) = error.value(py).extract::<PyRef<'_, errors::SQLAeroError>>()
+            && let Some(crate::py_util::SignedInteger::Small(code)) = native.code()
+            && *code == ClientErrorCode::PoolAcquireDeadline as i128
         {
             self.transition(|turn, _, _| turn.timeout(epoch));
         }
-        result
+        result.map_err(PyErr::from)
     }
     fn acquire_inner(
         self: &Arc<Self>,
         py: Python<'_>,
         deadline: Option<Instant>,
         budget: &mut IoBudget,
-    ) -> PyResult<Py<Connection>> {
+    ) -> Result<Py<Connection>, OpError> {
         loop {
-            py.check_signals()?;
+            py.check_signals().map_err(OpError::Signal)?;
             let mut expired = Vec::new();
             // Observe the wake generation in the same critical section as queue admission.
             let (choice, generation) = self.transition(|turn, _, generation| {
@@ -298,19 +299,20 @@ impl Shared {
             let choice = choice.map_err(|_| errors::memory_error(py))?;
             drop(expired);
             let (mut slot, physical) = match choice {
-                Acquire::Closed => return Err(closed(py)),
+                Acquire::Closed => return Err(closed(py).into()),
                 Acquire::RejectWaitLimit => {
                     return Err(errors::client(
                         py,
                         ClientErrorCode::PoolWaitLimit,
                         "Pool waiting limit reached",
-                    ));
+                    )
+                    .into());
                 }
                 Acquire::Wait(waiter) => {
                     let result = self.wait(py, generation, deadline);
                     self.transition(|turn, _, _| turn.leave_queue(waiter, Instant::now(), false));
-                    result?;
-                    crate::control::check(py, budget)?;
+                    result.map_err(OpError::Signal)?;
+                    OpError::check(py, budget)?;
                     continue;
                 }
                 Acquire::Connect(dial) => self
@@ -320,10 +322,10 @@ impl Shared {
                     if ping && let Err(error) = self.exchange(py, &mut physical, budget, false) {
                         drop(physical);
                         self.settle(slot, Return::Discard, None);
-                        if error.is_instance_of::<PyKeyboardInterrupt>(py) {
+                        if matches!(error, OpError::Signal(_)) {
                             return Err(error);
                         }
-                        crate::control::check(py, budget)?;
+                        OpError::check(py, budget)?;
                         continue;
                     }
                     (slot, physical)
@@ -333,14 +335,14 @@ impl Shared {
             // the publication lock after all fallible wrapper preparation.
             let expiry = physical.timing.expires_at;
             let wrapped = (|| {
-                crate::control::check(py, budget)?;
+                OpError::check(py, budget)?;
                 let conn = connection::checkout(
                     &py.import("sqlaero._sqlaero")?,
                     self.options.get(),
                     physical,
                 )?;
                 let wrapped = Py::new(py, conn)?;
-                crate::control::check(py, budget)?;
+                OpError::check(py, budget)?;
                 Ok(wrapped)
             })();
             let conn = match wrapped {
@@ -375,31 +377,34 @@ impl Shared {
                     let outcome = detach(py, conn.get())
                         .map_or(Return::Discard, |entry| Return::Idle(entry, false));
                     self.settle(slot, outcome, None);
-                    crate::control::check(py, budget)?;
+                    OpError::check(py, budget)?;
                 }
                 failed => {
                     self.settle(slot, Return::Discard, None);
-                    return Err(if failed.is_err() {
+                    return Err(OpError::Failure(if failed.is_err() {
                         errors::memory_error(py)
                     } else {
                         closed(py)
-                    });
+                    }));
                 }
             }
         }
     }
     fn close(&self, py: Python<'_>) -> PyResult<()> {
         let idle = self.transition(|turn, _, _| turn.close());
+        let input = self.options.get().config.inputs();
         for entry in idle {
-            let result = py
-                .import("sqlaero._sqlaero")
-                .and_then(|m| connection::checkout(&m, self.options.get(), entry))
-                .and_then(|conn| conn.close_impl(py));
-            if let Err(error) = result
-                && error.is_instance_of::<PyKeyboardInterrupt>(py)
+            // A small QUIT often completes without a native control step.
+            // Check between entries too, so interruption drops the rest locally.
+            py.check_signals()?;
+            let native =
+                NativeConnection::from_physical(entry, input.limits.total_result_memory_limit);
+            if let Ok(lease) = native.try_close_command()
+                && let Err(OpError::Signal(error)) = Connection::quit(py, lease, input.timeouts)
             {
                 return Err(error);
             }
+            py.check_signals()?;
         }
         Ok(())
     }
@@ -452,22 +457,28 @@ impl Checkout {
                 let t = options.config.inputs().timeouts;
                 let mut budget = IoBudget::new(TimeoutKind::Connect, t.connect, t.read, t.write);
                 let conn = connection::checkout(&py.import("sqlaero._sqlaero")?, options, entry)?;
-                let mut lease = conn.acquire(py, &mut budget)?;
-                conn.control_with(
+                // No new user statement can run here. Leave deferred statement
+                // closes queued for the next checkout's first command.
+                let mut lease = conn
+                    .native
+                    .try_command()
+                    .map_err(|e| errors::access(py, e))?;
+                conn.control_operation(
                     py,
                     &mut lease,
                     b"ROLLBACK AND NO CHAIN NO RELEASE",
                     &mut budget,
+                    &mut ControlAttempt::default(),
                 )?;
                 drop(lease);
-                detach(py, &conn)
+                detach(py, &conn).map_err(OpError::from)
             })(),
         };
         match result {
             Ok(entry) => self.settle(Return::Idle(entry, !matches!(plan, ReturnPlan::ReuseClean))),
             Err(error) => {
                 self.discard();
-                if error.is_instance_of::<PyKeyboardInterrupt>(py) {
+                if let OpError::Signal(error) = error {
                     return Err(error);
                 }
             }
@@ -476,6 +487,16 @@ impl Checkout {
     }
 }
 impl Connection {
+    pub(crate) fn retire_inherited(&self) {
+        let pool = lock(&self.checkout)
+            .as_ref()
+            .map(|ticket| Arc::clone(&ticket.pool));
+        if let Some(pool) = pool {
+            pool.transition(|_, _, _| ());
+        }
+        self.native.retire();
+    }
+
     pub(crate) fn force_discard(&self) {
         let mut checkout = lock(&self.checkout);
         let Some(ticket) = checkout.take() else {

@@ -6,9 +6,11 @@ import json
 import os
 import pickle
 import signal
+import stat
 import subprocess
 import sys
 import time
+from types import FrameType
 from typing import Any, cast
 import warnings
 
@@ -71,6 +73,11 @@ def test_pool_configuration() -> None:
         Pool(opts, max_size=0)
     with pytest.raises(ValueError):
         Pool(opts, min_size=2, max_size=1)
+    tiny = Pool(opts, acquire_timeout=1e-9)
+    tiny.close()
+    with pytest.raises(InterfaceError) as stopped:
+        tiny.acquire()
+    assert stopped.value.code == 65559 and tiny.stats().timeouts == 0
     pool.close()
     pool.close()
     assert pool.closed and pool.options is opts
@@ -286,24 +293,59 @@ def test_disconnect(label: str) -> None:
 
 @requires_mysql
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")
-def test_fork(label: str) -> None:
+@pytest.mark.parametrize("first", ["command", "ping", "stream", "stats"])
+def test_fork(label: str, first: str) -> None:
     # Other tests may have initialized background threads in optional libraries.
-    subprocess.run([sys.executable, __file__, label], check=True, timeout=15)
+    subprocess.run([sys.executable, __file__, label, first], check=True, timeout=15)
 
 
-def fork_in_fresh_process(label: str) -> None:
-    with Pool(options(label), min_size=4) as pool:
+def open_sockets() -> set[int]:
+    descriptors: set[int] = set()
+    for fd in range(256):
+        try:
+            if stat.S_ISSOCK(os.fstat(fd).st_mode):
+                descriptors.add(fd)
+        except OSError:
+            continue
+    return descriptors
+
+
+def fork_in_fresh_process(label: str, first: str) -> None:
+    import socket
+
+    parent, child = socket.socketpair()
+    before = open_sockets()
+    with parent, child, Pool(options(label), min_size=4) as pool:
         with pool.acquire() as untouched, pool.acquire() as old, pool.acquire() as streaming:
+            inherited = open_sockets() - before
+            assert len(inherited) == 4
+            lock = untouched.cursor()
+            lock.execute("SELECT GET_LOCK('s3_fork_lock',0)")
+            assert lock.fetchone() == (1,)
+            untouched.schedule_close()
+            command = old.cursor()
             stream = streaming.cursor(streaming=True)
             stream.execute("SELECT 7 UNION ALL SELECT 8")
-            child = os.fork()
-            if child == 0:
+            assert stream.fetchone() == (7,)
+            pid = os.fork()
+            if pid == 0:
+                parent.close()
                 try:
-                    with pytest.raises(InterfaceError):
-                        old.ping()
-                    with pytest.raises(InterfaceError):
-                        stream.fetchone()
-                    assert pool.stats().total == 0 and untouched.closed
+                    if first == "stats":
+                        assert pool.stats().total == 0
+                    else:
+                        with pytest.raises(InterfaceError):
+                            if first == "command":
+                                command.execute("SELECT 1")
+                            elif first == "ping":
+                                old.ping()
+                            else:
+                                stream.fetchone()
+                    # No second pool call may perform the missing retirement.
+                    assert not inherited.intersection(open_sockets())
+                    assert untouched.closed and old.closed and streaming.closed
+                    child.sendall(b"1")
+                    assert child.recv(1) == b"2"
                     with pool.acquire() as new:
                         assert new.ping() and new.connection_id != old.connection_id
                     pool.close()
@@ -312,11 +354,25 @@ def fork_in_fresh_process(label: str) -> None:
                     traceback.print_exc()
                     os._exit(1)
                 os._exit(0)
-            assert os.waitpid(child, 0)[1] == 0
-            assert old.ping() and untouched.ping()
-            assert stream.fetchone() == (7,)
-            with pool.acquire() as idle:
-                assert idle.ping()
+            child.close()
+            try:
+                assert parent.recv(1) == b"1"
+                assert old.ping() and untouched.ping()
+                untouched.close()
+                deadline = time.monotonic() + 2
+                while True:
+                    command.execute("SELECT IS_USED_LOCK('s3_fork_lock')")
+                    if command.fetchone() == (None,):
+                        break
+                    assert time.monotonic() < deadline
+                    time.sleep(0.01)
+                assert stream.fetchone() == (8,)
+                with pool.acquire() as idle:
+                    assert idle.ping()
+                parent.sendall(b"2")
+            finally:
+                parent.close()
+                assert os.waitpid(pid, 0)[1] == 0
 
 
 @requires_mysql
@@ -328,26 +384,46 @@ def test_connect_budget(label: str, outer: float, inner: float, code: int) -> No
         with pytest.raises(OperationalTimeoutError) as error:
             pool.acquire()
         assert error.value.code == code and pool.stats().total == 0
+        assert pool.stats().timeouts == int(code == 65557)
     finally:
         pool.close()
 
 
+def interruption(kind: str) -> BaseException:
+    if kind == "exit":
+        return SystemExit(23)
+    if kind == "custom":
+        return OperationalError("handler", code=777888, is_server_error=False)
+    return KeyboardInterrupt()
+
+
+def alarm_for(original: BaseException) -> NativeAlarm:
+    def handler(_number: int, _frame: FrameType | None) -> None:
+        raise original
+
+    return NativeAlarm(handler, sigint=True)
+
+
 @requires_mysql
 @pytest.mark.parametrize("stage", ["wait", "connect", "reset"])
-def test_interrupt(label: str, stage: str) -> None:
+@pytest.mark.parametrize("kind", ["default", "custom", "exit"])
+def test_interrupt(label: str, stage: str, kind: str) -> None:
     opts = options(label, init_sql=None if stage == "wait" else "SELECT SLEEP(0.6)")
     pool = Pool(opts, max_size=1, min_size=0)
     held = None if stage == "connect" else pool.acquire()
     if held is not None and stage == "reset":
         held.cursor().execute("SET @reset=1")
-    alarm = NativeAlarm(signal.default_int_handler, sigint=True)
+    original = interruption(kind)
+    alarm = alarm_for(original) if kind != "default" else NativeAlarm(signal.default_int_handler, sigint=True)
     try:
         alarm.start(0.1)
-        with pytest.raises(KeyboardInterrupt):
+        with pytest.raises(type(original)) as caught:
             if stage == "reset" and held is not None:
                 held.close()
             else:
                 pool.acquire()
+        if kind != "default":
+            assert caught.value is original
     finally:
         alarm.close()
         if held is not None:
@@ -412,7 +488,7 @@ def test_call_and_lazy_transaction(label: str) -> None:
 
 @requires_mysql
 @pytest.mark.skipif(os.name == "nt", reason="uses the owned Unix fixture socket")
-@pytest.mark.parametrize("mode", ["probe", "pool_gc", "checkout_gc", "clean_close"])
+@pytest.mark.parametrize("mode", ["probe", "custom", "exit", "rollback_custom", "rollback_exit", "pool_gc", "checkout_gc", "clean_close"])
 def test_wire_cleanup_and_probe_interrupt(label: str, mode: str) -> None:
     """Count bytes after warmup or pause just the probe reply on a real session."""
     import select
@@ -421,6 +497,8 @@ def test_wire_cleanup_and_probe_interrupt(label: str, mode: str) -> None:
     from uuid import uuid4
 
     endpoint = ROOT / f"{uuid4().hex}.sock"
+    rollback = mode.startswith("rollback_")
+    interrupt = rollback or mode in ("probe", "custom", "exit")
     warmed = Event()
     sent = 0
     seen = Event()
@@ -439,7 +517,7 @@ def test_wire_cleanup_and_probe_interrupt(label: str, mode: str) -> None:
                         return
                     if source is client and warmed.is_set():
                         sent += len(data)
-                    if source is server and warmed.is_set() and mode == "probe":
+                    if source is server and warmed.is_set() and interrupt:
                         seen.set()
                         continue
                     (server if source is client else client).sendall(data)
@@ -452,6 +530,9 @@ def test_wire_cleanup_and_probe_interrupt(label: str, mode: str) -> None:
             worker = executor.submit(relay, listener)
             pool = Pool(options(label, unix_socket=endpoint), acquire_timeout=2)
             pool.open()
+            held = pool.acquire() if rollback else None
+            if held is not None:
+                held.begin()
             warmed.set()
             if mode == "pool_gc":
                 with pytest.warns(ResourceWarning, match="Open Pool"):
@@ -467,23 +548,72 @@ def test_wire_cleanup_and_probe_interrupt(label: str, mode: str) -> None:
                 pool.acquire().close()
                 pool.close()
             else:
-                time.sleep(0.55)
-                timer = NativeAlarm(signal.default_int_handler, sigint=True)
+                if not rollback:
+                    time.sleep(0.55)
+                original = interruption(mode.removeprefix("rollback_"))
+                timer = alarm_for(original) if mode != "probe" else NativeAlarm(signal.default_int_handler, sigint=True)
                 try:
                     timer.start(0.2)
-                    with pytest.raises(KeyboardInterrupt):
-                        pool.acquire()
+                    with pytest.raises(type(original)) as caught:
+                        if held is not None:
+                            held.close()
+                        else:
+                            pool.acquire()
+                    if mode != "probe":
+                        assert caught.value is original
                 finally:
                     timer.close()
                 assert seen.is_set()
-                assert pool.stats().total == 0 and pool.stats().discards == 1
+                stats = pool.stats()
+                assert stats.total == stats.waiting == stats.connecting == 0
+                assert stats.discards == stats.connects == 1
+                assert stats.acquires == int(rollback) and stats.connect_errors == 0
                 pool.close()
             worker.result(timeout=4)
             # COM_QUIT and COM_PING are each a four-byte header and one byte.
-            assert sent == (5 if mode in ("probe", "clean_close") else 0)
+            if rollback:
+                assert sent == 5 + len("ROLLBACK AND NO CHAIN NO RELEASE")
+            else:
+                assert sent == (5 if interrupt or mode == "clean_close" else 0)
     finally:
         endpoint.unlink(missing_ok=True)
 
 
+@requires_mysql
+@pytest.mark.parametrize("kind", ["custom", "exit"])
+def test_interrupt_idle_close(label: str, kind: str) -> None:
+    """Send SIGINT only after the pool is sealed and QUIT processing has begun."""
+    if os.name == "nt":
+        pytest.skip("requires POSIX interval timers")
+    pool = Pool(options(label), min_size=64, max_size=64)
+    pool.open()
+    original = interruption(kind)
+
+    def interrupt(_number: int, _frame: FrameType | None) -> None:
+        # A one-shot kernel timer does not depend on another Python thread
+        # getting scheduled between short, nonblocking QUIT sends.
+        if pool.closed:
+            signal.raise_signal(signal.SIGINT)
+        else:
+            signal.setitimer(signal.ITIMER_REAL, 0.00005)
+
+    def handler(_number: int, _frame: FrameType | None) -> None:
+        raise original
+
+    previous = signal.signal(signal.SIGINT, handler)
+    previous_alarm = signal.signal(signal.SIGALRM, interrupt)
+    try:
+        with pytest.raises(type(original)) as caught:
+            signal.setitimer(signal.ITIMER_REAL, 0.00005)
+            pool.close()
+        assert caught.value is original
+        assert pool.closed and pool.stats().total == 0
+        pool.close()
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous_alarm)
+        signal.signal(signal.SIGINT, previous)
+
+
 if __name__ == "__main__":
-    fork_in_fresh_process(sys.argv[1])
+    fork_in_fresh_process(sys.argv[1], sys.argv[2])

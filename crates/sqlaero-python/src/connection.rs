@@ -191,9 +191,73 @@ impl FailureOutcome {
         }
     }
 }
+/// Keep handler exceptions distinct until the owner decides whether a
+/// failed maintenance operation is recoverable. Python exception types and
+/// codes alone cannot identify a user signal handler.
+pub(crate) enum OpError {
+    Signal(PyErr),
+    Failure(PyErr),
+}
+impl OpError {
+    pub(crate) fn check(py: Python<'_>, budget: &IoBudget) -> Result<(), Self> {
+        py.check_signals().map_err(Self::Signal)?;
+        budget
+            .check()
+            .map_err(|kind| Self::Failure(errors::timeout(py, kind)))
+    }
+    fn at(self, py: Python<'_>, stage: &'static str) -> Self {
+        match self {
+            Self::Signal(error) => Self::Signal(errors::at(py, error, stage)),
+            Self::Failure(error) => Self::Failure(errors::at(py, error, stage)),
+        }
+    }
+    fn error(&self) -> &PyErr {
+        match self {
+            Self::Signal(error) | Self::Failure(error) => error,
+        }
+    }
+}
+impl From<PyErr> for OpError {
+    fn from(error: PyErr) -> Self {
+        Self::Failure(error)
+    }
+}
+impl From<OpError> for PyErr {
+    fn from(error: OpError) -> Self {
+        match error {
+            OpError::Signal(error) | OpError::Failure(error) => error,
+        }
+    }
+}
+impl From<DriveFailure> for OpError {
+    fn from(failure: DriveFailure) -> Self {
+        if failure.signal {
+            Self::Signal(failure.error)
+        } else {
+            Self::Failure(failure.error)
+        }
+    }
+}
+
+// The text encoder accepts a Python-result checkpoint. Retain the source
+// alongside that borrowed interface for this one initialization unit.
+struct InitCheckpoint<'a> {
+    budget: &'a IoBudget,
+    interrupted: std::cell::Cell<bool>,
+}
+impl crate::control::Checkpoint for InitCheckpoint<'_> {
+    fn checkpoint(&self, py: Python<'_>) -> PyResult<()> {
+        OpError::check(py, self.budget).map_err(|error| {
+            self.interrupted.set(matches!(error, OpError::Signal(_)));
+            error.into()
+        })
+    }
+}
+
 /// A real native availability failure is distinguished from an original
 /// Python exception, even if a signal handler raises the same exception class.
 pub(crate) struct DriveFailure {
+    signal: bool,
     error: PyErr,
     unavailable: bool,
     confirmation: Option<CommandConfirmation>,
@@ -247,6 +311,7 @@ impl DriveFailure {
             unavailable,
             confirmation: confirmed,
             statement_invalidated: false,
+            signal: false,
             outcome,
         }
     }
@@ -366,7 +431,7 @@ pub(crate) struct Connection {
 impl Connection {
     pub(crate) fn check_pid(&self, py: Python<'_>) -> PyResult<()> {
         if self.origin_pid != std::process::id() {
-            self.native.retire();
+            self.retire_inherited();
             return Err(errors::client(
                 py,
                 ClientErrorCode::SessionState,
@@ -451,12 +516,12 @@ impl Connection {
         py: Python<'_>,
         lease: &mut CommandLease<'_>,
         budget: &mut IoBudget,
-    ) -> PyResult<()> {
+    ) -> Result<(), OpError> {
         let needed = self.facts(py)?.needs_context();
         if !needed {
             return Ok(());
         }
-        crate::control::check(py, budget)?;
+        OpError::check(py, budget)?;
         // This fixed, unquoted ASCII command is valid independently of SQL
         // mode under MySQL's admitted ASCII-compatible client charsets. Its
         // fields use their returned collation IDs, never a guessed old codec.
@@ -474,14 +539,15 @@ impl Connection {
                 py,
                 ClientErrorCode::SessionState,
                 "execution context confirmation returned no row result",
-            ));
+            )
+            .into());
         };
         let confirmed = self.facts(py)?.confirm_context(&rows);
         confirmed.map_err(|error| errors::wire(py, error))?;
         self.native
             .remember_context(self.execution_context(py)?)
             .map_err(|error| errors::access(py, error))?;
-        crate::control::check(py, budget)
+        OpError::check(py, budget)
     }
     fn execution_context(
         &self,
@@ -643,8 +709,13 @@ impl Connection {
             if job.is_finished() {
                 return Ok(response);
             }
-            crate::control::check(py, budget)
-                .map_err(|error| self.query_failure(py, lease, &mut job, error, false, false))?;
+            if let Err(error) = OpError::check(py, budget) {
+                let signal = matches!(error, OpError::Signal(_));
+                let mut failure =
+                    self.query_failure(py, lease, &mut job, error.into(), false, false);
+                failure.signal = signal;
+                return Err(failure);
+            }
         }
     }
     pub(crate) fn drive_set(
@@ -768,7 +839,9 @@ impl Connection {
                 }
                 Ok(ControlStep::Control) => {
                     if let Err(error) = py.check_signals() {
-                        return Err(self.query_failure(py, lease, job, error, false, true));
+                        let mut failure = self.query_failure(py, lease, job, error, false, true);
+                        failure.signal = true;
+                        return Err(failure);
                     }
                     if let Err(error) = budget.check() {
                         return Err(self.query_failure(
@@ -893,14 +966,25 @@ impl Connection {
         budget: &mut IoBudget,
         attempt: &mut ControlAttempt,
     ) -> PyResult<()> {
-        crate::control::check(py, budget)?;
+        self.control_operation(py, lease, sql, budget, attempt)
+            .map_err(PyErr::from)
+    }
+    pub(crate) fn control_operation(
+        &self,
+        py: Python<'_>,
+        lease: &mut CommandLease<'_>,
+        sql: &[u8],
+        budget: &mut IoBudget,
+        attempt: &mut ControlAttempt,
+    ) -> Result<(), OpError> {
+        OpError::check(py, budget)?;
         let mut request = Vec::new();
         writer::append(&mut request, &[3], self.max_send)
             .map_err(|error| errors::wire(py, error))?;
         writer::append(&mut request, sql, self.max_send)
             .map_err(|error| errors::wire(py, error))?;
         let job = self.query_job(py, lease, request, true)?;
-        crate::control::check(py, budget)?;
+        OpError::check(py, budget)?;
         if let Err(failure) = self.drive(py, lease, job, budget, CommandRole::InternalControl) {
             attempt.started = !matches!(failure.outcome, FailureOutcome::NotSent);
             attempt.confirmed = failure.confirmation().is_some();
@@ -923,11 +1007,11 @@ impl Connection {
                     );
                 }
             }
-            return Err(failure.error);
+            return Err(failure.into());
         }
         attempt.started = true;
         attempt.confirmed = true;
-        crate::control::check(py, budget)?;
+        OpError::check(py, budget)?;
         Ok(())
     }
     fn server_timeout(&self, py: Python<'_>, index: usize, name: &str) -> PyResult<u64> {
@@ -1063,7 +1147,7 @@ impl Connection {
         py: Python<'_>,
         lease: &mut CommandLease<'_>,
         budget: &mut IoBudget,
-    ) -> PyResult<bool> {
+    ) -> Result<bool, OpError> {
         // Arbitrary SQL may invalidate the tracker or schema. Reuse the same
         // complete confirmation before further initialization or prepared
         // context reuse; a known ordinary-command context avoids this query.
@@ -1081,7 +1165,8 @@ impl Connection {
                 py,
                 ClientErrorCode::SessionState,
                 "session state confirmation returned no row result",
-            ));
+            )
+            .into());
         };
         let result = {
             let mut facts = self.facts(py)?;
@@ -1091,7 +1176,7 @@ impl Connection {
         self.native
             .remember_context(self.execution_context(py)?)
             .map_err(|error| errors::access(py, error))?;
-        crate::control::check(py, budget)?;
+        OpError::check(py, budget)?;
         Ok(tracking_ready)
     }
     fn initialize_sql(
@@ -1099,7 +1184,7 @@ impl Connection {
         py: Python<'_>,
         units: &[String],
         budget: &mut IoBudget,
-    ) -> PyResult<()> {
+    ) -> Result<(), OpError> {
         let mut lease = self.acquire(py, budget)?;
         let mut tracking_ready = true;
         for (index, sql) in units.iter().enumerate() {
@@ -1110,17 +1195,27 @@ impl Connection {
                 let mut request = Vec::new();
                 writer::append(&mut request, b"\x03", context.limit)
                     .map_err(|error| errors::wire(py, error))?;
-                text::sql_utf8(py, sql, &mut request, &context, budget)?;
+                let checkpoint = InitCheckpoint {
+                    budget,
+                    interrupted: std::cell::Cell::new(false),
+                };
+                text::sql_utf8(py, sql, &mut request, &context, &checkpoint).map_err(|error| {
+                    if checkpoint.interrupted.get() {
+                        OpError::Signal(error)
+                    } else {
+                        OpError::Failure(error)
+                    }
+                })?;
                 let job = self.query_job(py, &mut lease, request, true)?;
                 self.drive(py, &mut lease, job, budget, CommandRole::UserSql)?;
                 executed = true;
                 tracking_ready = self.confirm_session_state(py, &mut lease, budget)?;
-                crate::control::check(py, budget)
+                OpError::check(py, budget)
             })();
             if let Err(primary) = result {
                 errors::note_format(
                     py,
-                    &primary,
+                    primary.error(),
                     format_args!(
                         "while processing init_sql[{index}]; {index} earlier SQL units completed; current SQL unit execution confirmed={executed}. Later initialization units were not sent. Closing the failed connection does not confirm rollback or undo committed effects."
                     ),
@@ -1133,7 +1228,7 @@ impl Connection {
                 py,
                 ClientErrorCode::SessionState,
                 "init_sql left required session tracking disabled or incomplete (session_track_system_variables / session_track_schema / session_track_state_change); the Connection was not returned and the configuration was not changed back",
-            ));
+            ).into());
         }
         self.ensure_context(py, &mut lease, budget)?;
         if !self.context(py)?.0.utc_confirmed {
@@ -1141,12 +1236,12 @@ impl Connection {
                 py,
                 ClientErrorCode::SessionState,
                 "init_sql did not leave a reliably confirmed UTC time_zone '+00:00'; the Connection was not returned and the setting was not changed back",
-            ));
+            ).into());
         }
         self.facts(py)?
             .confirm_delivery()
             .map_err(|error| errors::wire(py, error))?;
-        crate::control::check(py, budget)
+        OpError::check(py, budget)
     }
 }
 impl Connection {
@@ -1308,28 +1403,34 @@ impl Connection {
             lease.invalidate();
             return Ok(());
         }
-        let snapshot = self.runtime(py)?.timeouts;
+        Self::quit(py, lease, self.runtime(py)?.timeouts)
+            .map_err(|error| errors::at(py, error.into(), "connection.close"))
+    }
+
+    pub(crate) fn quit(
+        py: Python<'_>,
+        lease: CommandLease<'_>,
+        snapshot: ClientTimeouts,
+    ) -> Result<(), OpError> {
         let mut budget = IoBudget::new(
             TimeoutKind::Operation,
             snapshot.operation,
             None,
             snapshot.write,
         );
-        let result = (|| {
-            let mut job = NativeClose::new(lease).map_err(|error| close_error(py, error))?;
-            loop {
-                let step = {
-                    let mut io = job.io().map_err(|error| close_error(py, error))?;
-                    py.detach(|| io.advance(&mut budget))
-                        .map_err(|error| close_error(py, error))?
-                };
-                match step {
-                    ControlStep::Ready(()) => return Ok(()),
-                    ControlStep::Control => crate::control::check(py, &budget)?,
-                }
+
+        let mut job = NativeClose::new(lease).map_err(|error| close_error(py, error))?;
+        loop {
+            let step = {
+                let mut io = job.io().map_err(|error| close_error(py, error))?;
+                py.detach(|| io.advance(&mut budget))
+                    .map_err(|error| close_error(py, error))?
+            };
+            match step {
+                ControlStep::Ready(()) => return Ok(()),
+                ControlStep::Control => OpError::check(py, &budget)?,
             }
-        })();
-        result.map_err(|error| errors::at(py, error, "connection.close"))
+        }
     }
 
     fn compression_impl(
@@ -1436,6 +1537,7 @@ impl Connection {
                 return Ok(());
             }
             self.send_multi_option(py, &mut lease, &mut budget, enabled)
+                .map_err(PyErr::from)
         })()
         .map_err(|error| errors::at(py, error, "connection.set_multi_statements"))
     }
@@ -1446,7 +1548,7 @@ impl Connection {
         lease: &mut CommandLease<'_>,
         budget: &mut IoBudget,
         enabled: bool,
-    ) -> PyResult<()> {
+    ) -> Result<(), OpError> {
         let mut bytes = Vec::new();
         writer::append(&mut bytes, &[0x1b, u8::from(!enabled), 0], self.max_send)
             .map_err(|error| errors::wire(py, error))?;
@@ -1463,7 +1565,7 @@ impl Connection {
             self.facts(py)?.multi_statements = confirmed.then_some(enabled);
         }
         result?;
-        crate::control::check(py, budget)
+        OpError::check(py, budget)
     }
     fn set_autocommit_impl(&self, py: Python<'_>, enabled: &Bound<'_, PyAny>) -> PyResult<()> {
         (|| {
@@ -1932,7 +2034,9 @@ pub(crate) fn connect<'py>(
                 )
             })?
             .get();
-        return configured(module, options, started, None, None).map(|v| v.0);
+        return configured(module, options, started, None, None)
+            .map(|v| v.0)
+            .map_err(PyErr::from);
     }
     let parsed = RawConnectArgs::from_kwargs(py, kwargs, "connect")?
         .parse(py, ParseMode::DirectConnect(started))?;
@@ -1987,6 +2091,7 @@ pub(crate) fn connect<'py>(
         unix,
     )
     .map(|v| v.0)
+    .map_err(PyErr::from)
 }
 pub(crate) fn configured(
     module: &Bound<'_, PyModule>,
@@ -1994,7 +2099,7 @@ pub(crate) fn configured(
     started: Instant,
     outer: Option<&IoBudget>,
     reset: Option<sqlaero_core::session::shared::Physical>,
-) -> PyResult<(Connection, IoBudget)> {
+) -> Result<(Connection, IoBudget), OpError> {
     let py = module.py();
     let restoring = reset.is_some();
     let config = &options.config;
@@ -2062,7 +2167,7 @@ pub(crate) fn configured(
         } else {
             None
         };
-        crate::control::check(py, &budget).map_err(|e| errors::at(py, e, "connect"))?;
+        OpError::check(py, &budget).map_err(|error| error.at(py, "connect"))?;
         let mut password = Zeroizing::new(Vec::new());
         if let Some(secret) = &input.password {
             password
@@ -2135,7 +2240,7 @@ fn establish_connection(
     input: SessionSettings<'_>,
     diagnostic_name: Option<&str>,
     unix: bool,
-) -> PyResult<(Connection, IoBudget)> {
+) -> Result<(Connection, IoBudget), OpError> {
     let py = module.py();
     let user_initialization = input.init_sql;
     let total_limit = input.limits.total_result_memory_limit;
@@ -2145,7 +2250,7 @@ fn establish_connection(
             .map_err(|error| errors::at(py, errors::initialize(py, error), "connect"))?
         {
             ControlStep::Ready(value) => break value,
-            ControlStep::Control => py.check_signals()?,
+            ControlStep::Control => py.check_signals().map_err(OpError::Signal)?,
         }
     };
     let (native, mut budget) = NativeConnection::with_retained_budget(ready, total_limit);
@@ -2159,7 +2264,7 @@ fn establish_connection(
         && let Err(primary) = connection.initialize_sql(py, user_initialization, &mut budget)
     {
         connection.native.retire();
-        return Err(errors::at(py, primary, "connect"));
+        return Err(primary.at(py, "connect"));
     }
     Ok((connection, budget))
 }
