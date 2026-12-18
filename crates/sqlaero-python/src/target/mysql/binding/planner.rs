@@ -13,7 +13,25 @@ use sqlaero_core::bind::{
     template::{Compiler, Template},
 };
 use sqlaero_core::error::ClientErrorCode;
+use sqlaero_core::session::cache::{Cache, Key, Mode, Plan};
 use std::{ops::Range, sync::Arc};
+
+type SessionCache<'a> = (&'a crate::connection::Connection, &'a mut Cache);
+
+fn lookup(
+    py: Python<'_>,
+    session: Option<SessionCache<'_>>,
+    sql: &[u8],
+    context: &Context,
+    mode: Mode,
+) -> PyResult<Option<Plan>> {
+    let Some((connection, cache)) = session else {
+        return Ok(None);
+    };
+    let facts = connection.facts(py)?;
+    let key = Key::new(sql, context, &facts, connection.statement_cache_size);
+    Ok(key.and_then(|key| cache.take(&key, mode)))
+}
 
 /// Select the request boundary policy. Prepared display is readable SQL,
 /// never the binary payload and never eligible for text VALUES merging.
@@ -92,11 +110,12 @@ impl Prepared {
     fn new(
         sql: &Bound<'_, PyString>,
         context: &Context,
-        ansi: bool,
+        session: Option<SessionCache<'_>>,
         merge: bool,
         mode: PlanMode,
         budget: &dyn Checkpoint,
     ) -> PyResult<Self> {
+        let ansi = context.ansi_quotes;
         let py = sql.py();
         let mut encoded = Vec::new();
         text::sql(
@@ -108,34 +127,53 @@ impl Prepared {
             },
             budget,
         )?;
-        // Avoid a thread-state round trip for small, already-owned text templates.
-        const ATTACHED_TEXT_LIMIT: usize = 128;
-        let scan_attached = mode == PlanMode::Text && encoded.len() <= ATTACHED_TEXT_LIMIT;
-        let mut compiler = if mode == PlanMode::PreparedNative {
-            Compiler::for_prepared(encoded, context.codec, context.no_backslash_escapes, ansi)
-        } else if mode == PlanMode::PreparedDisplay {
-            Compiler::for_prepared_display(
-                encoded,
-                context.codec,
-                context.no_backslash_escapes,
-                ansi,
-            )
+        let slot = if mode == PlanMode::PreparedNative {
+            Mode::Bound
         } else if merge {
-            Compiler::for_batch(encoded, context.codec, context.no_backslash_escapes, ansi)
+            Mode::Batch
         } else {
-            Compiler::new(encoded, context.codec, context.no_backslash_escapes, ansi)
+            Mode::Text
         };
-        let mut template = loop {
-            let step = if scan_attached {
-                compiler.advance()
+        let Plan { template, layout } = if let Some(hit) =
+            lookup(py, session, &encoded, context, slot)?
+        {
+            hit
+        } else {
+            // Avoid a thread-state round trip for small, already-owned text templates.
+            const ATTACHED_TEXT_LIMIT: usize = 128;
+            let scan_attached = mode == PlanMode::Text && encoded.len() <= ATTACHED_TEXT_LIMIT;
+            let mut compiler = if mode == PlanMode::PreparedNative {
+                Compiler::for_prepared(encoded, context.codec, context.no_backslash_escapes, ansi)
+            } else if mode == PlanMode::PreparedDisplay {
+                Compiler::for_prepared_display(
+                    encoded,
+                    context.codec,
+                    context.no_backslash_escapes,
+                    ansi,
+                )
+            } else if merge {
+                Compiler::for_batch(encoded, context.codec, context.no_backslash_escapes, ansi)
             } else {
-                py.detach(|| compiler.advance())
-            }
-            .map_err(|error| errors::template_error(py, error))?;
-            check(py, budget)?;
-            if let Some(template) = step {
-                break template;
-            }
+                Compiler::new(encoded, context.codec, context.no_backslash_escapes, ansi)
+            };
+            let mut template = loop {
+                let step = if scan_attached {
+                    compiler.advance()
+                } else {
+                    py.detach(|| compiler.advance())
+                }
+                .map_err(|error| errors::template_error(py, error))?;
+                check(py, budget)?;
+                if let Some(template) = step {
+                    break template;
+                }
+            };
+            let layout = if merge && mode == PlanMode::Text {
+                recognize_merge(py, &mut template, budget)?
+            } else {
+                None
+            };
+            Plan { template, layout }
         };
         if mode == PlanMode::PreparedDisplay {
             validate_prepared_template(py, &template, context.limit, false, budget)?;
@@ -153,11 +191,6 @@ impl Prepared {
                 parameters,
                 key: PreparedKey::new(context, ansi, true),
             })
-        } else {
-            None
-        };
-        let layout = if merge && mode == PlanMode::Text {
-            recognize_merge(py, &mut template, budget)?
         } else {
             None
         };
@@ -236,9 +269,60 @@ impl<'types, 'py> Planner<'types, 'py> {
         })
     }
 
+    pub(crate) fn source(&self) -> Option<&[u8]> {
+        self.prepared.as_ref().map(|p| p.template.source())
+    }
+    pub(crate) fn publish(
+        &mut self,
+        py: Python<'_>,
+        connection: &crate::connection::Connection,
+        cache: &mut Cache,
+        context: &Context,
+        success: bool,
+    ) -> PyResult<()> {
+        let Some(prepared) = self.prepared.take() else {
+            return Ok(());
+        };
+        let capacity = connection.statement_cache_size;
+        if capacity > 0 {
+            let mode = if self.mode == PlanMode::PreparedNative {
+                if self.rows.is_some() {
+                    Mode::Bound
+                } else {
+                    Mode::Unbound
+                }
+            } else if self.merge {
+                Mode::Batch
+            } else {
+                Mode::Text
+            };
+            cache.store(
+                context,
+                &*connection.facts(py)?,
+                capacity,
+                mode,
+                Plan {
+                    template: prepared.template,
+                    layout: prepared.layout,
+                },
+                success,
+            );
+        }
+        Ok(())
+    }
+
     pub(crate) fn next(
         &mut self,
         py: Python<'py>,
+        context: &Context,
+        budget: &dyn Checkpoint,
+    ) -> PyResult<Option<Request>> {
+        self.next_cached(py, None, context, budget)
+    }
+    pub(crate) fn next_cached(
+        &mut self,
+        py: Python<'py>,
+        session: Option<SessionCache<'_>>,
         context: &Context,
         budget: &dyn Checkpoint,
     ) -> PyResult<Option<Request>> {
@@ -259,27 +343,39 @@ impl<'types, 'py> Planner<'types, 'py> {
                     },
                     budget,
                 )?;
-                let mut compiler = Compiler::for_unbound_prepared(
-                    encoded,
-                    context.codec,
-                    context.no_backslash_escapes,
-                    ansi,
-                );
-                let template = loop {
-                    let step = py
-                        .detach(|| compiler.advance())
-                        .map_err(|error| errors::template_error(py, error))?;
-                    check(py, budget)?;
-                    if let Some(template) = step {
-                        break template;
-                    }
-                };
+                let template =
+                    if let Some(plan) = lookup(py, session, &encoded, context, Mode::Unbound)? {
+                        plan.template
+                    } else {
+                        let mut compiler = Compiler::for_unbound_prepared(
+                            encoded,
+                            context.codec,
+                            context.no_backslash_escapes,
+                            ansi,
+                        );
+                        loop {
+                            let step = py
+                                .detach(|| compiler.advance())
+                                .map_err(|error| errors::template_error(py, error))?;
+                            check(py, budget)?;
+                            if let Some(template) = step {
+                                break template;
+                            }
+                        }
+                    };
                 use sqlaero_core::protocol::prepared::Parameters;
                 let native = Parameters::new(0, 0, context.limit)
                     .and_then(Parameters::finish)
                     .map_err(|error| sink::failure(py, error))?;
                 let mut bytes =
                     validate_prepared_template(py, &template, context.limit, true, budget)?;
+                self.prepared = Some(Prepared {
+                    key: ContextKey::new(context, ansi),
+                    template,
+                    layout: None,
+                    blocks: None,
+                    native: None,
+                });
                 if self.mode == PlanMode::PreparedNative {
                     (
                         native,
@@ -318,7 +414,7 @@ impl<'types, 'py> Planner<'types, 'py> {
             self.prepared = Some(Prepared::new(
                 &self.sql,
                 context,
-                ansi,
+                session,
                 self.merge && self.mode == PlanMode::Text,
                 self.mode,
                 budget,

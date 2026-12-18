@@ -102,7 +102,6 @@ pub(crate) struct Stream {
     pub(crate) batch: Option<u128>,
     pub(crate) failed: bool,
     pub(crate) resource_paused: bool,
-    pub(crate) statement_invalidated: bool,
     pub(crate) call_output: Option<std::sync::Arc<crate::call::Output>>,
 }
 
@@ -150,7 +149,6 @@ impl Stream {
             batch: None,
             failed: false,
             resource_paused: false,
-            statement_invalidated: false,
             call_output: None,
         })
     }
@@ -434,9 +432,6 @@ impl Stream {
                     .as_ref()
                     .err()
                     .and_then(|failure| failure.resource_pause());
-                if let Err(failure) = &result {
-                    self.statement_invalidated |= failure.invalidates_statement();
-                }
                 (
                     result.map_err(PyErr::from),
                     synchronized,
@@ -457,7 +452,6 @@ impl Stream {
                         remaining,
                     ),
                 };
-                self.statement_invalidated |= flow.invalidates_statement();
                 (
                     result,
                     flow.synchronized(),

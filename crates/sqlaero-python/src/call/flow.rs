@@ -87,7 +87,6 @@ struct State {
     cleanup_attempted: bool,
     cleanup_confirmed: bool,
     last_synchronized: bool,
-    statement_invalidated: bool,
     resource_pause: Option<ResourcePause>,
 }
 
@@ -284,7 +283,6 @@ impl Flow {
                 cleanup_attempted: false,
                 cleanup_confirmed: false,
                 last_synchronized: true,
-                statement_invalidated: false,
                 resource_pause: None,
             },
         )?;
@@ -301,9 +299,6 @@ impl Flow {
     }
     pub(crate) fn call_confirmation(&self) -> Option<CommandConfirmation> {
         self.state.call_confirmation
-    }
-    pub(crate) fn invalidates_statement(&self) -> bool {
-        self.state.statement_invalidated
     }
     pub(crate) fn resource_pause(&self) -> Option<ResourcePause> {
         self.state.resource_pause
@@ -433,8 +428,6 @@ impl State {
                 {
                     self.call_confirmation = Some(confirmation);
                 }
-                self.statement_invalidated |=
-                    self.layout == Layout::Native && failure.invalidates_statement();
                 Err(failure.into())
             }
         }
@@ -1092,7 +1085,7 @@ mod tests {
         name: &str,
         prepared: bool,
         budget: &mut IoBudget,
-    ) -> (NativeCall, Option<crate::statement::Cached>, String) {
+    ) -> (NativeCall, String) {
         let prefix = if prepared {
             String::new()
         } else {
@@ -1124,14 +1117,13 @@ mod tests {
             )
             .unwrap()
         };
-        let mut slot = None;
         if prepared {
             let template = native.call.prepared.as_ref().unwrap().clone();
-            let id = crate::statement::resolve(py, connection, lease, template, budget, &mut slot)
-                .unwrap();
+            let id =
+                crate::statement::resolve(py, connection, lease, template, budget, None).unwrap();
             native.call.bytes[1..5].copy_from_slice(&id.to_le_bytes());
         }
-        (native, slot, prefix)
+        (native, prefix)
     }
     fn numbers(rows: &RowBatch) -> Vec<Vec<i64>> {
         (0..rows.row_count)
@@ -1226,7 +1218,7 @@ mod tests {
                                 &mut lease,
                                 "CREATE PROCEDURE c_flow_ok(IN a BIGINT,OUT b BIGINT,INOUT c BIGINT) BEGIN SELECT a AS n WHERE FALSE; SELECT a AS n; SELECT a AS n UNION ALL SELECT a+1 UNION ALL SELECT a+2; SET b=-9223372036854775808; SET c=c+1; END",
                             );
-                            let (native, slot, prefix) = native_call(
+                            let (native, prefix) = native_call(
                                 py,
                                 &connection,
                                 &mut lease,
@@ -1297,11 +1289,9 @@ mod tests {
                                 Some("utf8mb4")
                             );
                             assert!(!connection.native.is_closed());
-                            assert!(!flow.invalidates_statement());
                             eprintln!(
                                 "MySQL {label} prepared={prepared} multi={multi} streaming={streaming}: business 0/1/3+tail, exact native outputs, cleanup confirmed"
                             );
-                            drop(slot);
                             sql(py, &connection, &mut lease, "DROP PROCEDURE c_flow_ok");
                             drop(lease);
                             drop(connection);
@@ -1344,7 +1334,7 @@ mod tests {
                                 "CREATE PROCEDURE c_flow_error(IN a BIGINT,OUT b BIGINT,INOUT c BIGINT) BEGIN {body} END"
                             ),
                         );
-                        let (mut native, _, prefix) = native_call(
+                        let (mut native, prefix) = native_call(
                             py,
                             &connection,
                             &mut lease,
@@ -1696,7 +1686,7 @@ mod tests {
                         "CREATE PROCEDURE c_flow_capacity(IN a BIGINT,OUT b BIGINT,INOUT c BIGINT) BEGIN SET b=a; SET c=c+1; END",
                     );
                     let options_before = option_counter(py, &connection, &mut lease);
-                    let (native, _, _) = native_call(
+                    let (native, _) = native_call(
                         py,
                         &connection,
                         &mut lease,
@@ -1935,7 +1925,6 @@ mod tests {
                                     && native.cleanup.is_none()
                             );
                             assert!(connection.call_slots.get().is_none());
-                            let mut slot = None;
                             if prepared {
                                 let template = native.call.prepared.as_ref().unwrap().clone();
                                 let id = crate::statement::resolve(
@@ -1944,7 +1933,7 @@ mod tests {
                                     &mut lease,
                                     template,
                                     &mut operation,
-                                    &mut slot,
+                                    None,
                                 )
                                 .unwrap();
                                 native.call.bytes[1..5].copy_from_slice(&id.to_le_bytes());
@@ -2012,7 +2001,6 @@ mod tests {
                                 assert_eq!(result.len().unwrap(), 0);
                             }
                             assert!(connection.call_slots.get().is_none());
-                            drop(slot);
                             if !mismatch {
                                 sql(py, &connection, &mut lease, "DROP PROCEDURE c_flow_in");
                             }
@@ -2072,7 +2060,7 @@ mod tests {
                     &mut lease,
                     "CREATE PROCEDURE c_flow_compressed(IN a BIGINT,OUT b BIGINT,INOUT c BIGINT) BEGIN SELECT REPEAT('x',30000); SET b=a; SET c=c+1; END",
                 );
-                let (native, slot, _) = native_call(
+                let (native, _) = native_call(
                     py,
                     &connection,
                     &mut lease,
@@ -2119,7 +2107,6 @@ mod tests {
                 );
                 assert!(flow.call_completed() && flow.synchronized() && output.is_ready());
                 assert_eq!(numbers(output.rows.get().unwrap()), [vec![5, 11]]);
-                drop(slot);
                 sql(
                     py,
                     &connection,

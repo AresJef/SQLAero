@@ -1,8 +1,8 @@
 //! Prepared control ownership over the existing native channel and deadline.
 //!
 //! PREPARE is never target-SQL execution. CLOSE has no server acknowledgement.
-//! Dropping a synchronized handle records only its native ID for a later safe
-//! command boundary; dropping an unread response still retires its connection.
+//! The physical cache records evictions and one-shot IDs for a safe command
+//! boundary. Dropping an unread response still retires its connection.
 
 use crate::{connection::Connection, errors};
 use pyo3::prelude::*;
@@ -10,138 +10,52 @@ use sqlaero_core::{
     error::ClientErrorCode,
     protocol::prepared::{Close, Prepare, Statement},
     session::{
+        cache::Key,
         query::RequestProgress,
         shared::{AccessError, CommandLease, Connection as NativeConnection},
-        state::Facts,
     },
     transport::{channel::ControlStep, deadline::IoBudget},
 };
 use std::sync::Arc;
 
-/// Server preparation preserves these actual session semantics. Transaction
-/// boundaries, result encoding, UTC value policy and limits are not a substitute
-/// for schema/SQL-mode/collation confirmation and do not define SQL identity.
-#[derive(PartialEq, Eq)]
-pub(crate) struct Context {
-    database: Option<Vec<u8>>,
-    sql_mode: String,
-    client_charset: String,
-    connection_charset: String,
-    collation: String,
-}
-
-#[derive(Debug)]
-enum ContextError {
-    Missing,
-    Allocation,
-}
-
-impl ContextError {
-    fn into_python(self, py: Python<'_>) -> PyErr {
-        match self {
-            Self::Missing => errors::client(
-                py,
-                ClientErrorCode::SessionState,
-                "The current prepared statement's schema or lexical context is unconfirmed; no earlier context was substituted",
-            ),
-            Self::Allocation => errors::memory_error(py),
-        }
-    }
-}
-
-impl Context {
-    fn matches(&self, facts: &Facts) -> bool {
-        facts.database.as_ref().map(|value| value.as_deref()) == Some(self.database.as_deref())
-            && facts.sql_mode.as_deref() == Some(self.sql_mode.as_str())
-            && facts.client_charset.as_deref() == Some(self.client_charset.as_str())
-            && facts.connection_charset.as_deref() == Some(self.connection_charset.as_str())
-            && facts.connection_collation.as_deref() == Some(self.collation.as_str())
-    }
-
-    // The facts guard is held here. Even allocation failures must stay native
-    // until it is released, so py_util::copy_str cannot be used in this scope.
-    fn try_from_facts(facts: &Facts) -> Result<Self, ContextError> {
-        fn copy(value: &Option<String>) -> Result<String, ContextError> {
-            let value = value.as_deref().ok_or(ContextError::Missing)?;
-            let mut owned = String::new();
-            owned
-                .try_reserve_exact(value.len())
-                .map_err(|_| ContextError::Allocation)?;
-            owned.push_str(value);
-            Ok(owned)
-        }
-
-        let database = match facts.database.as_ref().ok_or(ContextError::Missing)? {
-            Some(bytes) => {
-                let mut owned = Vec::new();
-                owned
-                    .try_reserve_exact(bytes.len())
-                    .map_err(|_| ContextError::Allocation)?;
-                owned.extend_from_slice(bytes);
-                Some(owned)
-            }
-            None => None,
-        };
-        Ok(Self {
-            database,
-            sql_mode: copy(&facts.sql_mode)?,
-            client_charset: copy(&facts.client_charset)?,
-            connection_charset: copy(&facts.connection_charset)?,
-            collation: copy(&facts.connection_collation)?,
-        })
-    }
-}
-
-pub(crate) struct Handle {
-    pub(crate) info: Statement,
-    connection: Arc<NativeConnection>,
-    armed: bool,
-}
-
-pub(crate) struct Cached {
-    template: crate::target::mysql::binding::PreparedTemplate,
-    context: Context,
-    handle: Handle,
-}
-
-/// These actual server errors explicitly reject the current prepared handle
-/// or its reprepare. Ordinary SQL errors do not erase a synchronized handle.
-pub(crate) fn invalidates(error: &sqlaero_core::session::query::QueryError) -> bool {
-    matches!(error, sqlaero_core::session::query::QueryError::Result(
-        sqlaero_core::result::text::ResultError::Server(server))
-        if matches!(server.error_code(), 1243 | 1615))
-}
-
-/// Resolve one Cursor's single current slot after complete local row encoding.
-/// Replacement releases the old handle before preparing the new SQL. No retry
-/// or text fallback occurs, including for unknown/invalidated server handles.
+/// Resolve only after local validation. Failed preparation leaves the LRU untouched.
 pub(crate) fn resolve(
     py: Python<'_>,
     connection: &Connection,
     lease: &mut CommandLease<'_>,
     template: crate::target::mysql::binding::PreparedTemplate,
     budget: &mut IoBudget,
-    slot: &mut Option<Cached>,
+    source: Option<&[u8]>,
 ) -> PyResult<u32> {
+    flush(py, connection, lease, budget)?;
     let mut facts = connection.facts(py)?;
     if facts.needs_context() || facts.database.is_none() {
         drop(facts);
         connection.confirm_session_state(py, lease, budget)?;
         facts = connection.facts(py)?;
     }
-    if let Some(cached) = slot.as_ref()
-        && cached.template.key == template.key
-        && cached.template.parameters == template.parameters
-        && (Arc::ptr_eq(&cached.template.request, &template.request)
-            || cached.template.request.as_slice() == template.request.as_slice())
-        && cached.context.matches(&facts)
-    {
-        return Ok(cached.handle.info.id);
+    if facts.needs_context() || facts.database.is_none() {
+        drop(facts);
+        return Err(errors::client(
+            py,
+            ClientErrorCode::SessionState,
+            "The prepared statement schema or lexical context is unconfirmed",
+        ));
     }
-    let context = Context::try_from_facts(&facts);
     drop(facts);
-    let context = context.map_err(|error| error.into_python(py))?;
-    // Complete fallible local request ownership before retiring the old slot.
+    let context = connection.context(py)?.0;
+    debug_assert_eq!(template.key.charset, context.codec.name());
+    let sql = source.unwrap_or_else(|| &template.request[1..]);
+    let capacity = connection.statement_cache_size;
+    if capacity > 0 {
+        let cache = lease.cache().map_err(|e| errors::access(py, e))?;
+        let facts = connection.facts(py)?;
+        if let Some(key) = Key::new(sql, &context, &facts, capacity)
+            && let Some(id) = cache.resolve(&key, &template.request, template.parameters)
+        {
+            return Ok(id);
+        }
+    }
     let mut request = Vec::new();
     request
         .try_reserve_exact(template.request.len())
@@ -152,62 +66,26 @@ pub(crate) fn resolve(
             )
         })?;
     request.extend_from_slice(&template.request);
-    if let Some(old) = slot.take() {
-        old.handle.close(py, connection, lease, budget)?;
-    }
     let handle = prepare(py, connection, lease, request, budget)?;
-    if handle.info.parameters != template.parameters {
+    if handle.parameters != template.parameters {
         let error = errors::client_format(
             py,
             ClientErrorCode::ParameterCount,
             format_args!(
                 "MySQL prepared {} parameter positions, but the safely bound template supplies {}; the target SQL was not executed",
-                handle.info.parameters, template.parameters
+                handle.parameters, template.parameters
             ),
         );
-        if let Err(cleanup) = handle.close(py, connection, lease, budget) {
-            errors::additional(py, &error, cleanup, "cursor.statement_close");
-        }
         return Err(error);
     }
-    let id = handle.info.id;
-    *slot = Some(Cached {
-        template,
-        context,
-        handle,
-    });
-    Ok(id)
-}
-
-impl Handle {
-    pub(crate) fn close(
-        mut self,
-        py: Python<'_>,
-        connection: &Connection,
-        lease: &mut CommandLease<'_>,
-        budget: &mut IoBudget,
-    ) -> PyResult<()> {
-        if !Arc::ptr_eq(&self.connection, &connection.native) {
-            return Err(errors::client(
-                py,
-                ClientErrorCode::InternalState,
-                "A prepared statement cannot be released on a different physical Connection",
-            ));
-        }
-        let result = release_id(py, connection, lease, self.info.id, budget);
-        // release_id retires on failure. No ID remains live in a reusable
-        // connection, and Drop must not schedule a duplicate CLOSE.
-        self.armed = false;
-        result.map_err(PyErr::from)
-    }
-}
-
-impl Drop for Handle {
-    fn drop(&mut self) {
-        if self.armed {
-            let _recorded_or_retired = self.connection.defer_statement(self.info.id);
+    if capacity > 0 {
+        let cache = lease.cache().map_err(|e| errors::access(py, e))?;
+        let facts = connection.facts(py)?;
+        if let Some(key) = Key::new(sql, &context, &facts, capacity) {
+            cache.install(key, capacity, handle, Arc::clone(&template.request));
         }
     }
+    Ok(handle.id)
 }
 
 pub(crate) fn prepare(
@@ -216,7 +94,7 @@ pub(crate) fn prepare(
     lease: &mut CommandLease<'_>,
     request: Vec<u8>,
     budget: &mut IoBudget,
-) -> PyResult<Handle> {
+) -> PyResult<Statement> {
     let result = (|| {
         crate::control::check(py, budget)?;
         let limit = connection.result_limit;
@@ -237,21 +115,35 @@ pub(crate) fn prepare(
             let step = py.detach(|| io.advance(&mut job, budget));
             let error = match step {
                 Ok(ControlStep::Ready(info)) => {
-                    let handle = Handle {
-                        info,
-                        connection: Arc::clone(&connection.native),
-                        armed: true,
-                    };
-                    // The native handle exists before a fallible host checkpoint.
-                    // If it fails, Drop records safe deferred release, not replay.
+                    // The driver registered a one-shot release before this checkpoint.
                     crate::control::check(py, budget)?;
-                    return Ok(handle);
+                    return Ok(info);
                 }
                 Ok(ControlStep::Control) => match crate::control::check(py, budget) {
                     Ok(()) => continue,
                     Err(error) => error,
                 },
-                Err(error) => errors::query(py, error),
+                Err(error) => {
+                    let quota = matches!(
+                        &error,
+                        sqlaero_core::session::query::QueryError::Result(
+                            sqlaero_core::result::text::ResultError::Server(server)
+                        ) if server.error_code()==1461
+                    );
+                    let mapped = errors::query(py, error);
+                    if quota && let Ok(cache) = lease.cache() {
+                        errors::note_format(
+                            py,
+                            &mapped,
+                            format_args!(
+                                "This connection has {} cached prepared statements (statement_cache_size={}). max_prepared_stmt_count is shared across the entire server. Reduce statement_cache_size or Pool.max_size.",
+                                cache.handles(),
+                                connection.statement_cache_size
+                            ),
+                        );
+                    }
+                    mapped
+                }
             };
             if job.received_server_err() {
                 if let Some(id) = job.statement_id() {
@@ -321,6 +213,13 @@ pub(crate) fn flush(
     lease: &mut CommandLease<'_>,
     budget: &mut IoBudget,
 ) -> Result<(), FlushFailure> {
+    while let Some(id) = lease
+        .cache()
+        .map_err(|e| FlushFailure::access(py, e))?
+        .release()
+    {
+        release_id(py, connection, lease, id, budget)?;
+    }
     while let Some(id) = connection
         .native
         .take_deferred_statement(lease)
@@ -422,38 +321,6 @@ mod tests {
     use crate::connection::tests::connected_pair;
     use sqlaero_core::transport::deadline::TimeoutKind;
     use std::io::Read;
-
-    #[test]
-    fn prepared_identity_distinguishes_missing_schema_and_changed_context() {
-        Python::initialize();
-        Python::attach(|py| {
-            let (connection, _peer) = connected_pair(py);
-            let connection = connection.borrow(py);
-            let mut facts = connection.facts(py).unwrap();
-            let no_schema = Context::try_from_facts(&facts).unwrap();
-            assert!(no_schema.matches(&facts));
-            facts.database = Some(Some(b"schema".to_vec()));
-            assert!(!no_schema.matches(&facts));
-            let context = Context::try_from_facts(&facts).unwrap();
-            assert!(context.matches(&facts));
-            facts.sql_mode = Some("ANSI_QUOTES".into());
-            assert!(!context.matches(&facts));
-            facts.database = None;
-            assert!(!no_schema.matches(&facts));
-            let missing = Context::try_from_facts(&facts);
-            drop(facts);
-            let missing = missing.err().unwrap().into_python(py);
-            assert_eq!(
-                missing
-                    .value(py)
-                    .getattr("code")
-                    .unwrap()
-                    .extract::<u32>()
-                    .unwrap(),
-                ClientErrorCode::SessionState as u32
-            );
-        });
-    }
 
     #[test]
     fn close_failure_only_requeues_core_certified_discard() {

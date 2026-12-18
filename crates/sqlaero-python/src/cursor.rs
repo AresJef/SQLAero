@@ -56,7 +56,6 @@ struct Collected {
     total: u128,
     total_unknown: bool,
     final_first_known: bool,
-    statement_invalidated: bool,
 }
 impl Collected {
     /// Both ordinary requests and managed CALL count only their first public
@@ -107,33 +106,6 @@ struct HeldStream<'a> {
     value: Option<crate::stream::Stream>,
 }
 
-/// Keep the one current prepared handle outside state locks during Python
-/// checkpoints and wire work. A mandatory concurrent retirement prevents it
-/// from being restored and lets its native Drop record safe release instead.
-struct HeldStatement<'a> {
-    cursor: &'a CursorCore,
-    value: Option<crate::statement::Cached>,
-}
-impl Drop for HeldStatement<'_> {
-    fn drop(&mut self) {
-        let Some(value) = self.value.take() else {
-            return;
-        };
-        let old = {
-            let mut slot = self
-                .cursor
-                .statement
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if self.cursor.reader.is_closed() {
-                Some(value)
-            } else {
-                slot.replace(value)
-            }
-        };
-        drop(old);
-    }
-}
 impl HeldStream<'_> {
     fn get(&mut self, py: Python<'_>) -> PyResult<&mut crate::stream::Stream> {
         self.value.as_mut().ok_or_else(|| {
@@ -190,7 +162,6 @@ pub(crate) struct CursorCore {
     results: Mutex<Results>,
     streaming: bool,
     prepared: bool,
-    statement: Mutex<Option<crate::statement::Cached>>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum CursorFormat {
@@ -471,24 +442,6 @@ impl CursorCore {
         Ok(Some(held))
     }
 
-    fn hold_statement(&self, py: Python<'_>) -> PyResult<HeldStatement<'_>> {
-        let value = self
-            .statement
-            .lock()
-            .map_err(|_| {
-                errors::client(
-                    py,
-                    ClientErrorCode::InternalState,
-                    "The Cursor's prepared handle slot is unavailable",
-                )
-            })?
-            .take();
-        Ok(HeldStatement {
-            cursor: self,
-            value,
-        })
-    }
-
     fn stream_event(
         &self,
         py: Python<'_>,
@@ -565,20 +518,6 @@ impl CursorCore {
         error: &PyErr,
         stream: &crate::stream::Stream,
     ) -> PyResult<()> {
-        if stream.statement_invalidated {
-            let old = self
-                .statement
-                .lock()
-                .map_err(|_| {
-                    errors::client(
-                        py,
-                        ClientErrorCode::InternalState,
-                        "The prepared handle slot is unavailable",
-                    )
-                })?
-                .take();
-            drop(old);
-        }
         let snapshot = errors::SavedFailure::capture(py, error)
             .ok()
             .map(std::sync::Arc::new);
@@ -791,21 +730,8 @@ impl CursorCore {
         if let Some(stream) = &stream {
             self.results(py)?.batch = stream.batch;
         }
-        let handle = self
-            .statement
-            .lock()
-            .map_err(|_| {
-                errors::client(
-                    py,
-                    ClientErrorCode::InternalState,
-                    "The prepared handle slot is unavailable",
-                )
-            })?
-            .take();
-        let had_handle = handle.is_some();
-        drop(handle);
         let release: PyResult<()> = (|| {
-            if !had_handle || connection.native.is_closed() {
+            if !self.prepared || connection.native.is_closed() {
                 return Ok(());
             }
             let mut lease = match connection.native.try_command() {
@@ -1190,12 +1116,6 @@ impl CursorCore {
     /// already active Reader operation retains and releases its own data.
     pub(crate) fn retire(&self) {
         self.reader.retire();
-        let statement = self
-            .statement
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        drop(statement);
         let old = {
             let mut state = match self.results.lock() {
                 Ok(state) => state,
@@ -1232,7 +1152,6 @@ impl CursorCore {
             results: Mutex::new(Results::default()),
             streaming,
             prepared,
-            statement: Mutex::new(None),
         }
     }
     pub(crate) fn create(
@@ -1378,7 +1297,6 @@ impl CursorCore {
             ) {
                 Ok(response) => response,
                 Err(failure) => {
-                    collected.statement_invalidated |= failure.invalidates_statement();
                     let recovery_error = match (first, failure.confirmation()) {
                         (None, Some(confirmation)) => {
                             match collected.first_confirmation(py, confirmation, final_request) {
@@ -1515,7 +1433,6 @@ impl CursorCore {
         let mut set_index = 0;
         loop {
             let response = flow.advance_buffered(py, connection, lease, budget);
-            collected.statement_invalidated |= flow.invalidates_statement();
             let recovery = if first.is_none() && flow.call_completed() {
                 flow.call_confirmation().map_or(Ok(()), |confirmation| {
                     collected.first_confirmation(py, confirmation, true)?;
@@ -1643,21 +1560,11 @@ impl CursorCore {
         connection: &Connection,
         lease: &mut CommandLease<'_>,
         budget: &mut IoBudget,
-        statement: &mut Option<HeldStatement<'_>>,
+        source: Option<&[u8]>,
         request: &mut binding::Request,
     ) -> PyResult<()> {
         if let Some(template) = request.prepared.take() {
-            let slot = &mut statement
-                .as_mut()
-                .ok_or_else(|| {
-                    errors::client(
-                        py,
-                        ClientErrorCode::InternalState,
-                        "A native prepared request has no Cursor statement slot",
-                    )
-                })?
-                .value;
-            let id = crate::statement::resolve(py, connection, lease, template, budget, slot)?;
+            let id = crate::statement::resolve(py, connection, lease, template, budget, source)?;
             let slot = request.bytes.get_mut(1..5).ok_or_else(|| {
                 errors::client(
                     py,
@@ -1668,20 +1575,6 @@ impl CursorCore {
             slot.copy_from_slice(&id.to_le_bytes());
         }
         Ok(())
-    }
-
-    fn discard_invalid_statement(
-        connection: &Connection,
-        collected: &Collected,
-        statement: &mut Option<HeldStatement<'_>>,
-    ) {
-        if collected.statement_invalidated || connection.native.is_closed() {
-            drop(
-                statement
-                    .as_mut()
-                    .and_then(|statement| statement.value.take()),
-            );
-        }
     }
 
     fn run<'py>(
@@ -1735,11 +1628,6 @@ impl CursorCore {
         crate::control::checkpoint(py, Some(&budget))?;
         let mut lease = connection.acquire(py, &mut budget)?;
         let types = connection.types.borrow(py);
-        let mut statement = if self.prepared {
-            Some(self.hold_statement(py)?)
-        } else {
-            None
-        };
         let mut collected = Collected::default();
         let mut begun = false;
         let mut live: Option<crate::stream::Stream> = None;
@@ -1773,22 +1661,41 @@ impl CursorCore {
                 crate::control::check(py, &budget)?;
                 connection.ensure_context(py, &mut lease, &mut budget)?;
                 let (context, ansi, names_codec) = connection.context(py)?;
-                let Some(mut request) = planner.next(
+                let Some(mut request) = planner.next_cached(
                     py,
+                    Some((
+                        &connection,
+                        lease.cache().map_err(|e| errors::access(py, e))?,
+                    )),
                     &context,
                     &crate::control::Control::new(&budget, &validate),
                 )?
                 else {
                     break;
                 };
-                Self::resolve_prepared(
+                let resolved = Self::resolve_prepared(
                     py,
                     &connection,
                     &mut lease,
                     &mut budget,
-                    &mut statement,
+                    planner.source(),
                     &mut request,
-                )?;
+                );
+                if let Err(primary) = resolved {
+                    if let Ok(cache) = lease.cache() {
+                        let _ = planner.publish(py, &connection, cache, &context, false);
+                    }
+                    return Err(primary);
+                }
+                if request.final_request {
+                    planner.publish(
+                        py,
+                        &connection,
+                        lease.cache().map_err(|e| errors::access(py, e))?,
+                        &context,
+                        true,
+                    )?;
+                }
                 let source = if self.prepared {
                     None
                 } else {
@@ -1867,7 +1774,7 @@ impl CursorCore {
             }
             Ok(())
         })();
-        Self::discard_invalid_statement(&connection, &collected, &mut statement);
+
         // Release the actual wire guard before returning a persistent owner or
         // constructing final host values. Only the native token crosses calls.
         drop(lease);
@@ -1877,7 +1784,6 @@ impl CursorCore {
             self.publish_execution(
                 py,
                 &connection,
-                statement.as_mut().map(|statement| &mut statement.value),
                 Publication {
                     collected,
                     live,
@@ -1970,17 +1876,12 @@ impl CursorCore {
             std::sync::Arc::clone(&connection.native.result_pool),
             connection.result_limit,
         )?;
-        let mut statement = if self.prepared {
-            Some(self.hold_statement(py)?)
-        } else {
-            None
-        };
         Self::resolve_prepared(
             py,
             &connection,
             &mut lease,
             &mut budget,
-            &mut statement,
+            None,
             &mut plan.call,
         )?;
         let source_rows = plan.call.source_rows.clone();
@@ -2044,12 +1945,11 @@ impl CursorCore {
                 call_output.fail();
             }
         }
-        Self::discard_invalid_statement(&connection, &collected, &mut statement);
+
         drop(lease);
         self.publish_execution(
             py,
             &connection,
-            statement.as_mut().map(|statement| &mut statement.value),
             Publication {
                 collected,
                 live,
@@ -2063,7 +1963,7 @@ impl CursorCore {
         &self,
         py: Python<'py>,
         connection: &Connection,
-        statement: Option<&mut Option<crate::statement::Cached>>,
+
         publication: Publication,
     ) -> PyResult<Bound<'py, PyAny>> {
         let Publication {
@@ -2078,14 +1978,6 @@ impl CursorCore {
             }
             Ok(())
         });
-        if (live
-            .as_ref()
-            .is_some_and(|stream| stream.statement_invalidated)
-            || connection.native.is_closed())
-            && let Some(statement) = statement
-        {
-            drop(statement.take());
-        }
         let first = collected.chain.take_next();
         let publication = if let Some(set) = first {
             self.publish_set(py, set)
@@ -3238,7 +3130,6 @@ for name in ('ArrowCursor','PandasCursor','PolarsCursor'):
                     .publish_execution(
                         py,
                         &connection,
-                        None,
                         Publication {
                             collected: Collected::default(),
                             live: Some(stream),
@@ -3307,7 +3198,6 @@ for name in ('ArrowCursor','PandasCursor','PolarsCursor'):
                 .publish_execution(
                     py,
                     &connection,
-                    None,
                     Publication {
                         collected: Collected::default(),
                         live: Some(stream),

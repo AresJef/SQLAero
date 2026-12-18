@@ -1215,6 +1215,10 @@ class Connection:
         """
         ...
     @property
+    def statement_cache_size(self) -> int:
+        """Maximum SQL entries per physical connection. Zero disables caching. Readable after close."""
+        ...
+    @property
     def total_result_memory_limit(self) -> int:
         """Aggregate native result capacity limit in bytes, readable after close.
         The limit covers the construction peak, retained RowBatch buffers and
@@ -2137,6 +2141,7 @@ class ConnectOptions:
         max_received_packet: int | str = '64MB',
         result_memory_limit: int | str = '256MB',
         total_result_memory_limit: int | str = '512MB',
+        statement_cache_size: int = 64,
     ) -> None:
         """Validate settings without opening a connection."""
     @classmethod
@@ -2181,6 +2186,7 @@ class ConnectOptions:
         max_received_packet: int | str = ...,
         result_memory_limit: int | str = ...,
         total_result_memory_limit: int | str = ...,
+        statement_cache_size: int = ...,
     ) -> Self:
         """Return independent options, retaining omitted fields."""
     def __replace__(self, /, *,
@@ -2222,6 +2228,7 @@ class ConnectOptions:
         max_received_packet: int | str = ...,
         result_memory_limit: int | str = ...,
         total_result_memory_limit: int | str = ...,
+        statement_cache_size: int = ...,
     ) -> Self:
         """Return independent options, retaining omitted fields."""
     @property
@@ -2299,6 +2306,10 @@ class ConnectOptions:
     @property
     def result_memory_limit(self) -> int: ...
     @property
+    def statement_cache_size(self) -> int:
+        """Maximum SQL entries per physical connection. Zero disables caching. Readable after close."""
+        ...
+    @property
     def total_result_memory_limit(self) -> int: ...
 
 @overload
@@ -2344,6 +2355,7 @@ def connect(*,
     max_received_packet: int | str = '64MB',
     result_memory_limit: int | str = '256MB',
     total_result_memory_limit: int | str = '512MB',
+    statement_cache_size: int = 64,
 ) -> Connection:
     """Create and fully initialize a native sync MySQL connection.
 

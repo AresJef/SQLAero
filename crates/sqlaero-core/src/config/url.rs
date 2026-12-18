@@ -57,7 +57,7 @@ use UrlError::Invalid;
 const BATCH: usize = 4096;
 const SCHEME: &[u8] = b"mysql://";
 const MIB: usize = 1 << 20;
-const KEYS: [&str; 31] = [
+const KEYS: [&str; 32] = [
     "unix_socket",
     "ssl_mode",
     "compression",
@@ -89,6 +89,7 @@ const KEYS: [&str; 31] = [
     "max_received_packet",
     "result_memory_limit",
     "total_result_memory_limit",
+    "statement_cache_size",
 ];
 
 /// Parse without cancellation. An explicit ssl_mode is recorded by
@@ -254,6 +255,7 @@ impl UrlParser {
                 max_received_packet: 64 * MIB,
                 result_memory_limit: 256 * MIB,
                 total_result_memory_limit: 512 * MIB,
+                statement_cache_size: 64,
             },
             part: Part::Scheme,
             scanned: 0,
@@ -481,6 +483,12 @@ impl UrlParser {
         };
         let size = || parse_size(&value).map_err(|_| Invalid("invalid size"));
         match self.key {
+            "statement_cache_size" if value.bytes().all(|b| b.is_ascii_digit()) => {
+                self.limits.statement_cache_size = value
+                    .parse()
+                    .map_err(|_| Invalid("invalid statement_cache_size"))?;
+            }
+            "statement_cache_size" => return Err(Invalid("invalid statement_cache_size")),
             "unix_socket" => self.socket = Some(value),
             "ssl_mode" => {
                 if value.trim() != value {

@@ -34,7 +34,7 @@ DEFAULTS: dict[str, Any] = dict(
     decode_json=False, decode_geometry=False, decode_vector=False, decode_set=False, decode_bit=False,
     use_decimal=True, use_timedelta=True, decode_text_strict=True, decode_date_strict=True,
     max_allowed_packet="64MB", max_received_packet="64MB",
-    result_memory_limit="256MB", total_result_memory_limit="512MB",
+    result_memory_limit="256MB", total_result_memory_limit="512MB", statement_cache_size=64,
 )
 PROPERTIES = dict(DEFAULTS, user="u", charset="utf8mb4", collation="utf8mb4_0900_ai_ci",
                   init_sql=(), max_allowed_packet=64 << 20, max_received_packet=64 << 20,
@@ -58,7 +58,7 @@ t3C8Is6YVqkomW144BuzBVcZ1udph7WBAyEctKfzCA2CZ3eGXT+VCFrw23vzP4Fy
 
 def test_signatures_and_normalized_defaults() -> None:
     options = ConnectOptions(user="u")
-    assert len(DEFAULTS) == len(PROPERTIES) == 38
+    assert len(DEFAULTS) == len(PROPERTIES) == 39
     for target in (ConnectOptions, connect, options.replace, options.__replace__):
         params = list(inspect.signature(target).parameters.values())
         if target is connect:

@@ -40,8 +40,8 @@ def test_actual_use_rebuilds_the_same_template_on_the_next_explicit_execution(
                 assert current.execute(sql, (index,)) == 1
                 assert current.fetchone() == row(dictionary, active_schema=schema, value=index)
                 counts = statement_counts(connection)
-                assert counts['Client_stmt_prepare'] == before['Client_stmt_prepare'] + index + 1
-                assert counts['Com_stmt_close'] == before['Com_stmt_close'] + index
+                assert counts['Client_stmt_prepare'] == before['Client_stmt_prepare'] + min(index + 1, 2)
+                assert counts['Com_stmt_close'] == before['Com_stmt_close']
                 assert counts['Com_stmt_execute'] == before['Com_stmt_execute'] + index + 1
             assert connection.ping()
 
@@ -69,8 +69,8 @@ def test_actual_charset_and_collation_changes_rebuild_before_native_binding(
                     dictionary, value='é', charset_name=charset, collation_name=collation,
                 )
                 counts = statement_counts(connection)
-                assert counts['Client_stmt_prepare'] == before['Client_stmt_prepare'] + index + 1
-                assert counts['Com_stmt_close'] == before['Com_stmt_close'] + index
+                assert counts['Client_stmt_prepare'] == before['Client_stmt_prepare'] + min(index + 1, 3)
+                assert counts['Com_stmt_close'] == before['Com_stmt_close']
                 assert counts['Com_stmt_execute'] == before['Com_stmt_execute'] + index + 1
             assert connection.ping()
 
@@ -78,11 +78,11 @@ def test_actual_charset_and_collation_changes_rebuild_before_native_binding(
 @requires_mysql
 @pytest.mark.parametrize('label', ['84', '97'])
 @pytest.mark.parametrize('dictionary', [False, True])
-def test_failed_replacement_prepare_closes_old_handle_but_keeps_its_buffered_result(
+def test_failed_replacement_prepare_keeps_old_handle_and_its_buffered_result(
     label: str, dictionary: bool,
 ) -> None:
     sql = 'SELECT %s AS stable UNION ALL SELECT %s'
-    with _lifecycle_connection(label, None) as (connection, events), buffered(connection, dictionary) as current:
+    with lifecycle_connection(label, None) as (connection, events), buffered(connection, dictionary) as current:
         current.execute(sql, (11, 12))
         assert current.fetchone() == row(dictionary, stable=11)
         columns = current.columns
@@ -94,7 +94,7 @@ def test_failed_replacement_prepare_closes_old_handle_but_keeps_its_buffered_res
         assert any('target SQL was not executed' in note for note in caught.value.__notes__)
         failed = statement_counts(connection)
         assert failed['Client_stmt_prepare'] == before['Client_stmt_prepare'] + 1
-        assert failed['Com_stmt_close'] == before['Com_stmt_close'] + 1
+        assert failed['Com_stmt_close'] == before['Com_stmt_close']
         assert failed['Com_stmt_execute'] == before['Com_stmt_execute']
         assert columns is not None and columns.names == ('stable',)
         assert current.columns is not None and current.columns.names == ('stable',)
@@ -103,17 +103,14 @@ def test_failed_replacement_prepare_closes_old_handle_but_keeps_its_buffered_res
         assert current.execute(sql, (21, 22)) == 2
         assert current.fetchall() == (row(dictionary, stable=21), row(dictionary, stable=22))
         recovered = statement_counts(connection)
-        assert recovered['Client_stmt_prepare'] == failed['Client_stmt_prepare'] + 1
+        assert recovered['Client_stmt_prepare'] == failed['Client_stmt_prepare']
         assert recovered['Com_stmt_close'] == failed['Com_stmt_close']
         assert recovered['Com_stmt_execute'] == failed['Com_stmt_execute'] + 1
         assert [event for event, _ in events] == [
-            'prepare request', 'prepare', 'execute', 'close', 'prepare request', 'prepare ERR',
-            'prepare request', 'prepare', 'execute',
+            'prepare request', 'prepare', 'execute', 'prepare request', 'prepare ERR', 'execute',
         ]
-        old_identifier, new_identifier = events[1][1], events[7][1]
-        assert events[2][1] == events[3][1] == old_identifier
-        assert events[5][1] == 1064
-        assert new_identifier != old_identifier and events[8][1] == new_identifier
+        assert events[1][1] == events[2][1] == events[5][1]
+        assert events[4][1] == 1064
 
 
 def _receive(peer: socket.socket, size: int) -> bytes:
@@ -127,11 +124,11 @@ def _receive(peer: socket.socket, size: int) -> bytes:
 
 
 @contextmanager
-def _lifecycle_connection(
-    label: str, code: int | None,
+def lifecycle_connection(
+    label: str, code: int | None, *, capacity: int = 64,
 ) -> Generator[tuple[Connection, list[tuple[str, int]]], None, None]:
-    """Trace real handle packets, optionally replacing one fixed EXECUTE."""
-    assert code in (None, 1243, 1615)
+    """Trace real handles and optionally inject one PREPARE or EXECUTE error."""
+    assert code in (None, 1243, 1615, 1461)
     events: list[tuple[str, int]] = []
     stop = Event()
     with socket.socket() as listener, ThreadPoolExecutor(max_workers=1) as executor:
@@ -160,6 +157,12 @@ def _lifecycle_connection(
                             return
                         if peer is client:
                             if header[3] == 0 and payload[:1] == b'\x16':
+                                if code == 1461 and not injected and events:
+                                    injected = True
+                                    error = b'\xff' + code.to_bytes(2, 'little') + b'#42000controlled quota'
+                                    events.append(('injected', code))
+                                    client.sendall(len(error).to_bytes(3, 'little') + b'\x01' + error)
+                                    continue
                                 preparing = True
                                 events.append(('prepare request', 0))
                             elif header[3] == 0 and payload[:1] in (b'\x17', b'\x19'):
@@ -169,8 +172,11 @@ def _lifecycle_connection(
                                     events.append(('close', identifier))
                                 else:
                                     events.append(('execute', identifier))
-                                    if code is not None and not injected:
+                                    if code in (1243, 1615) and not injected:
                                         injected = True
+                                        if code == 1243:
+                                            # Model a genuinely forgotten ID on the server side.
+                                            server.sendall(b'\x05\x00\x00\x00\x19' + payload[1:5])
                                         error = (b'\xff' + code.to_bytes(2, 'little')
                                                  + b'#HY000controlled lifecycle execute error')
                                         events.append(('injected', code))
@@ -196,7 +202,7 @@ def _lifecycle_connection(
                 label, unix_socket=None, host=endpoint[0], port=endpoint[1],
                 ssl=SSL(mode='DISABLED'), compression=None,
                 server_public_key=ROOT / label / 'data/public_key.pem',
-                operation_timeout=5,
+                operation_timeout=5, statement_cache_size=capacity,
             )
             yield connection, events
         finally:
@@ -213,7 +219,7 @@ def _lifecycle_connection(
 def test_complete_controlled_invalid_handle_err_rebuilds_only_on_explicit_next_call(
     label: str, dictionary: bool, code: int,
 ) -> None:
-    with _lifecycle_connection(label, code) as (connection, events):
+    with lifecycle_connection(label, code) as (connection, events):
         with buffered(connection, dictionary) as current:
             with pytest.raises(SQLAeroError) as caught:
                 current.execute('SELECT %s AS value', (7,))
@@ -231,9 +237,10 @@ def test_complete_controlled_invalid_handle_err_rebuilds_only_on_explicit_next_c
             assert current.fetchone() == row(dictionary, value=8)
             assert [event for event, _ in events] == [
                 'prepare request', 'prepare', 'execute', 'injected', 'explicit next call',
-                'close', 'prepare request', 'prepare', 'execute',
+                *(['close'] if code == 1615 else []), 'prepare request', 'prepare', 'execute',
             ]
-            new_identifier = events[7][1]
-            assert events[5][1] == old_identifier
-            assert new_identifier != old_identifier and events[8][1] == new_identifier
+            new_identifier = events[-2][1]
+            if code == 1615:
+                assert events[5][1] == old_identifier
+            assert new_identifier != old_identifier and events[-1][1] == new_identifier
             assert connection.ping()

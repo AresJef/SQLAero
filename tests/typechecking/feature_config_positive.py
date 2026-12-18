@@ -26,6 +26,7 @@ def configured(path: PathLike[bytes], connection: Connection) -> None:
     assert_type(connection.show_warnings(), tuple[tuple[str, int, str], ...])
     assert_type(connection.escape([1, 2]), str | tuple[str, ...] | list[str | tuple[str, ...]])
     assert_type(connection.connect_timeout, int | float | None)
+    assert_type(connection.statement_cache_size, int)
     assert_type(connection.tcp_keepalive, int | None)
     connection.operation_timeout = 0.000_001
     connection.read_timeout = None
@@ -97,4 +98,5 @@ def reusable(path: PathLike[bytes]) -> None:
     assert_type(options.max_allowed_packet, int)
     assert_type(options.max_received_packet, int)
     assert_type(options.result_memory_limit, int)
+    assert_type(options.replace(statement_cache_size=0).statement_cache_size, int)
     assert_type(options.total_result_memory_limit, int)

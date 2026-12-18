@@ -201,6 +201,8 @@ pub struct Confirmed {
 
 /// A Ready native session, retaining the original authenticated transport.
 pub struct Ready {
+    /// Client plans retained across a successful session reset.
+    pub cache: super::cache::Cache,
     /// Verified no-init delivery. User initialization requires a fresh final check.
     pub delivery: Option<super::state::Baseline>,
     /// Native channel, capabilities and immutable server metadata.
@@ -245,6 +247,7 @@ enum Phase {
 /// packet bound before a configurable SET is built. All assignments are then
 /// combined, and required actual values are confirmed in one final read.
 pub struct SessionSetup {
+    cache: super::cache::Cache,
     establish: Option<Establish>,
     authenticated: Option<Authenticated>,
     options: Options,
@@ -286,6 +289,8 @@ impl SessionSetup {
         let database = database
             .map(|bytes| control_request(2, bytes, wire.max_send))
             .transpose()?;
+        let mut cache = wire.cache;
+        cache.reset();
         let authenticated = Authenticated {
             channel: wire.channel,
             capabilities: wire.capabilities,
@@ -305,6 +310,7 @@ impl SessionSetup {
             phase: Phase::Reset(database),
             query: None,
             settings: None,
+            cache,
             maximum: 0,
             database: None,
         };
@@ -323,6 +329,7 @@ impl SessionSetup {
             phase: Phase::Authenticate,
             query: None,
             settings: None,
+            cache: Default::default(),
             maximum: 0,
             database: None,
         }
@@ -503,6 +510,7 @@ impl SessionSetup {
                     connection.budget.check().map_err(ConnectError::from)?;
                     self.phase = Phase::Finished;
                     return Ok(ControlStep::Ready(Ready {
+                        cache: std::mem::take(&mut self.cache),
                         delivery: Some(delivery),
                         transport: self
                             .authenticated
@@ -1139,6 +1147,7 @@ mod tests {
                 phase: Phase::Probe,
                 query: None,
                 settings: None,
+                cache: Default::default(),
                 maximum: 0,
                 database: None,
             };

@@ -33,8 +33,7 @@ def test_prepared_stream_rows_busy_reuse_and_compressed_close(
         assert cursor.execute('SELECT %s AS v UNION ALL SELECT %s', (3, 4)) is None
         assert cursor.fetchall() == tuple({'v': v} if dictionary else (v,) for v in (3, 4))
         assert columns.names == ('v',)
-        # A different source replaces the one handle and must send CLOSE even
-        # when framing is compressed, without a fabricated acknowledgement.
+        # A second source can coexist on the same compressed channel.
         assert cursor.execute('SELECT %s AS changed', (5,)) is None
         assert cursor.fetchall() == (({'changed': 5} if dictionary else (5,)),)
         cursor.close()
@@ -48,7 +47,7 @@ def test_prepared_stream_rows_busy_reuse_and_compressed_close(
 def test_completed_prepared_handle_release_does_not_disturb_another_unread_stream(
     label: str, compression: str | None, garbage_collect: bool,
 ) -> None:
-    with live(label, compression=compression) as connection:
+    with live(label, compression=compression, statement_cache_size=0) as connection:
         prepared = connection.cursor(prepared=True)
         prepared.execute('SELECT %s AS saved', (7,))
         assert prepared.fetchall() == ((7,),)

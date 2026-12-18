@@ -156,6 +156,8 @@ impl Facts {
         let entries = completion
             .session_state_info()
             .map_err(|_| WireError::Malformed("invalid session tracking envelope"))?;
+        let mut charset_changed = false;
+        let mut collation_changed = false;
         for entry in entries {
             match entry.data_type() {
                 // Every type 2 is evidence, irrespective of its raw ASCII
@@ -171,6 +173,8 @@ impl Facts {
             match entry.decode().map_err(WireError::Decode)? {
                 SessionStateChange::SystemVariables(values) => {
                     for value in values {
+                        charset_changed |= value.name_bytes() == b"character_set_connection";
+                        collation_changed |= value.name_bytes() == b"collation_connection";
                         self.variable(value.name_bytes(), value.value_bytes())?;
                     }
                 }
@@ -183,6 +187,15 @@ impl Facts {
                 }
                 _ => (),
             }
+        }
+        // SET NAMES ... COLLATE may report only the charset, even when
+        // the name is unchanged. Setting a collation can also change charset.
+        // Require a fresh confirmation of the omitted half before binding.
+        if charset_changed && !collation_changed {
+            self.connection_collation = None;
+        }
+        if collation_changed && !charset_changed {
+            self.connection_charset = None;
         }
         Ok(())
     }

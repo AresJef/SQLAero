@@ -261,7 +261,6 @@ pub(crate) struct DriveFailure {
     error: PyErr,
     unavailable: bool,
     confirmation: Option<CommandConfirmation>,
-    statement_invalidated: bool,
     outcome: FailureOutcome,
 }
 
@@ -310,7 +309,6 @@ impl DriveFailure {
             error,
             unavailable,
             confirmation: confirmed,
-            statement_invalidated: false,
             signal: false,
             outcome,
         }
@@ -339,9 +337,6 @@ impl DriveFailure {
     }
     fn is_unavailable(&self, py: Python<'_>) -> bool {
         self.unavailable && !self.error.is_instance_of::<PyMemoryError>(py)
-    }
-    pub(crate) fn invalidates_statement(&self) -> bool {
-        self.statement_invalidated
     }
     pub(crate) fn record_prefix(
         self,
@@ -420,6 +415,7 @@ pub(crate) struct Connection {
     max_send: usize,
     max_receive: usize,
     total_result_limit: usize,
+    pub(crate) statement_cache_size: u16,
     tls_snapshot: Option<Arc<sqlaero_core::transport::tls::info::Snapshot>>,
     tls_info_value: OnceLock<Py<crate::tls_info::TlsInfo>>,
     compression_snapshot: Option<sqlaero_core::transport::compression::Options>,
@@ -896,7 +892,6 @@ impl Connection {
                                 facts.database = None;
                             }
                         }
-                        let statement_invalidated = crate::statement::invalidates(&error);
                         let mapped = errors::query_with_codec(py, &error, error_codec);
                         if let Some(secondary) = managed_publication_error {
                             errors::additional(
@@ -906,10 +901,9 @@ impl Connection {
                                 "publishing managed output state",
                             );
                         }
-                        let mut failure =
+                        let failure =
                             DriveFailure::new(py, mapped, FailureOutcome::ServerErr, false, None)
                                 .with_local(py, job);
-                        failure.statement_invalidated = statement_invalidated;
                         return Err(failure);
                     }
                     let unavailable = unavailable(&error);
@@ -1842,6 +1836,8 @@ macro_rules! connection_api {
             /// and buffers held by live failed-export tracebacks. Independent
             /// outputs leave connection accounting on successful handover.
             #[getter] fn total_result_memory_limit(&self) -> usize { self.total_result_limit }
+            /// Maximum SQL entries per physical connection. Zero disables caching. Readable after close.
+            #[getter] fn statement_cache_size(&self) -> u16 { self.statement_cache_size }
             /// Confirmed MySQL autocommit mode; no network read is performed.
             /// Unknown facts raise InterfaceError, including after close.
             #[getter] fn autocommit(&self, py: Python<'_>) -> PyResult<bool> { self.autocommit_impl(py) }
@@ -2009,7 +2005,7 @@ connection_api! {
 /// Default False returns GEOMETRY as bytes in rows and binary in columns. True returns a read-only Geometry in rows and Arrow struct<srid: uint32, wkb: binary> in columns.
 /// Default False returns VECTOR as bytes in rows and binary in columns. True returns a read-only 1D numpy.ndarray[float32] in rows and checks NumPy before sending SQL. Columnar output uses Arrow list<float32> without requiring NumPy.
 #[pyfunction]
-#[pyo3(pass_module,signature=(*args, **kwargs),text_signature="(options=..., /, *, user=..., password=None, host='127.0.0.1', port=3306, database=None, unix_socket=None, ssl=None, server_public_key=None, compression=None, multi_statements=True, local_infile=False, charset=None, collation=None, autocommit=True, sql_mode=None, init_sql=None, connect_timeout=10, read_timeout=None, write_timeout=None, operation_timeout=None, tcp_keepalive=60, net_read_timeout=None, net_write_timeout=None, wait_timeout=None, innodb_lock_wait_timeout=None, decode_json=False, decode_geometry=False, decode_vector=False, decode_set=False, decode_bit=False, use_decimal=True, use_timedelta=True, decode_text_strict=True, decode_date_strict=True, max_allowed_packet='64MB', max_received_packet='64MB', result_memory_limit='256MB', total_result_memory_limit='512MB')")]
+#[pyo3(pass_module,signature=(*args, **kwargs),text_signature="(options=..., /, *, user=..., password=None, host='127.0.0.1', port=3306, database=None, unix_socket=None, ssl=None, server_public_key=None, compression=None, multi_statements=True, local_infile=False, charset=None, collation=None, autocommit=True, sql_mode=None, init_sql=None, connect_timeout=10, read_timeout=None, write_timeout=None, operation_timeout=None, tcp_keepalive=60, net_read_timeout=None, net_write_timeout=None, wait_timeout=None, innodb_lock_wait_timeout=None, decode_json=False, decode_geometry=False, decode_vector=False, decode_set=False, decode_bit=False, use_decimal=True, use_timedelta=True, decode_text_strict=True, decode_date_strict=True, max_allowed_packet='64MB', max_received_packet='64MB', result_memory_limit='256MB', total_result_memory_limit='512MB', statement_cache_size=64)")]
 pub(crate) fn connect<'py>(
     module: &Bound<'py, PyModule>,
     args: &Bound<'py, PyTuple>,
@@ -2356,6 +2352,7 @@ fn wrap(
         max_send,
         max_receive,
         total_result_limit: total_limit,
+        statement_cache_size: input.limits.statement_cache_size,
         tls_snapshot,
         tls_info_value: OnceLock::new(),
         compression_snapshot,
@@ -2404,6 +2401,7 @@ pub(crate) mod tests {
         peer.set_read_timeout(timeout).unwrap();
         let max_send = 1024;
         let ready = Ready {
+            cache: Default::default(),
             delivery: None,
             transport: Authenticated {
                 channel: Channel::new(transport, false),
@@ -2451,6 +2449,7 @@ pub(crate) mod tests {
             max_send,
             max_receive,
             total_result_limit,
+            statement_cache_size: 64,
             tcp_keepalive: None,
             tls_snapshot: None,
             tls_info_value: OnceLock::new(),

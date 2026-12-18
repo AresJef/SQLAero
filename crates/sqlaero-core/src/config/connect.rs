@@ -48,6 +48,8 @@ pub struct PacketAndMemoryLimits {
     pub result_memory_limit: usize,
     /// All live results.
     pub total_result_memory_limit: usize,
+    /// SQL entries retained per physical connection.
+    pub statement_cache_size: u16,
 }
 
 /// Invalid host syntax before DNS or TLS validation.
@@ -241,6 +243,7 @@ mod tests {
                 max_received_packet: 1024,
                 result_memory_limit: 1024,
                 total_result_memory_limit: 2048,
+                statement_cache_size: 64,
             },
         })
         .unwrap();

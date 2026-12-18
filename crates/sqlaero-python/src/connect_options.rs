@@ -41,7 +41,7 @@ use zeroize::Zeroizing;
 macro_rules! define_raw_connect_args {
     ($($name:ident),+ $(,)?) => {
         #[cfg(test)]
-        const CANONICAL_PARAM_NAMES: [&str; 38] = [$(stringify!($name)),+];
+        const CANONICAL_PARAM_NAMES: [&str; 39] = [$(stringify!($name)),+];
 
         #[derive(Default)]
         pub(crate) struct RawConnectArgs<'py> {
@@ -120,7 +120,8 @@ define_raw_connect_args!(
     max_allowed_packet,
     max_received_packet,
     result_memory_limit,
-    total_result_memory_limit
+    total_result_memory_limit,
+    statement_cache_size
 );
 
 pub(crate) enum ParseMode<'a> {
@@ -389,6 +390,24 @@ impl RawConnectArgs<'_> {
                 old.map_or(256 * 1024 * 1024, |v| v.limits.result_memory_limit),
                 isize::MAX as usize,
             )?,
+            statement_cache_size: match &self.statement_cache_size {
+                None => old.map_or(64, |v| v.limits.statement_cache_size),
+                Some(value) => value
+                    .cast_exact::<PyInt>()
+                    .map_err(|_| {
+                        errors::builtin_message::<pyo3::exceptions::PyTypeError>(
+                            py,
+                            "statement_cache_size must be an exact built-in int",
+                        )
+                    })?
+                    .extract::<u16>()
+                    .map_err(|_| {
+                        errors::builtin_message::<PyValueError>(
+                            py,
+                            "statement_cache_size must be in 0..=65535",
+                        )
+                    })?,
+            },
             total_result_memory_limit: size(
                 self.total_result_memory_limit.as_ref(),
                 "total_result_memory_limit",
@@ -660,7 +679,7 @@ fn url_error(py: Python<'_>, e: UrlError<PyErr>) -> PyErr {
 #[pymethods]
 impl ConnectOptions {
     #[new]
-    #[pyo3(signature=(*args, **kwargs),text_signature="(*, user, password=None, host='127.0.0.1', port=3306, database=None, unix_socket=None, ssl=None, server_public_key=None, compression=None, multi_statements=True, local_infile=False, charset=None, collation=None, autocommit=True, sql_mode=None, init_sql=None, connect_timeout=10, read_timeout=None, write_timeout=None, operation_timeout=None, tcp_keepalive=60, net_read_timeout=None, net_write_timeout=None, wait_timeout=None, innodb_lock_wait_timeout=None, decode_json=False, decode_geometry=False, decode_vector=False, decode_set=False, decode_bit=False, use_decimal=True, use_timedelta=True, decode_text_strict=True, decode_date_strict=True, max_allowed_packet='64MB', max_received_packet='64MB', result_memory_limit='256MB', total_result_memory_limit='512MB')")]
+    #[pyo3(signature=(*args, **kwargs),text_signature="(*, user, password=None, host='127.0.0.1', port=3306, database=None, unix_socket=None, ssl=None, server_public_key=None, compression=None, multi_statements=True, local_infile=False, charset=None, collation=None, autocommit=True, sql_mode=None, init_sql=None, connect_timeout=10, read_timeout=None, write_timeout=None, operation_timeout=None, tcp_keepalive=60, net_read_timeout=None, net_write_timeout=None, wait_timeout=None, innodb_lock_wait_timeout=None, decode_json=False, decode_geometry=False, decode_vector=False, decode_set=False, decode_bit=False, use_decimal=True, use_timedelta=True, decode_text_strict=True, decode_date_strict=True, max_allowed_packet='64MB', max_received_packet='64MB', result_memory_limit='256MB', total_result_memory_limit='512MB', statement_cache_size=64)")]
     fn new<'py>(args: &Bound<'py, PyTuple>, kwargs: Option<&Bound<'py, PyDict>>) -> PyResult<Self> {
         Self::build(args, kwargs, None)
     }
@@ -717,7 +736,7 @@ impl ConnectOptions {
     }
 
     /// Return independent settings, retaining every omitted field.
-    #[pyo3(signature=(*args, **kwargs),text_signature="($self, /, *, user=..., password=..., host=..., port=..., database=..., unix_socket=..., ssl=..., server_public_key=..., compression=..., multi_statements=..., local_infile=..., charset=..., collation=..., autocommit=..., sql_mode=..., init_sql=..., connect_timeout=..., read_timeout=..., write_timeout=..., operation_timeout=..., tcp_keepalive=..., net_read_timeout=..., net_write_timeout=..., wait_timeout=..., innodb_lock_wait_timeout=..., decode_json=..., decode_geometry=..., decode_vector=..., decode_set=..., decode_bit=..., use_decimal=..., use_timedelta=..., decode_text_strict=..., decode_date_strict=..., max_allowed_packet=..., max_received_packet=..., result_memory_limit=..., total_result_memory_limit=...)")]
+    #[pyo3(signature=(*args, **kwargs),text_signature="($self, /, *, user=..., password=..., host=..., port=..., database=..., unix_socket=..., ssl=..., server_public_key=..., compression=..., multi_statements=..., local_infile=..., charset=..., collation=..., autocommit=..., sql_mode=..., init_sql=..., connect_timeout=..., read_timeout=..., write_timeout=..., operation_timeout=..., tcp_keepalive=..., net_read_timeout=..., net_write_timeout=..., wait_timeout=..., innodb_lock_wait_timeout=..., decode_json=..., decode_geometry=..., decode_vector=..., decode_set=..., decode_bit=..., use_decimal=..., use_timedelta=..., decode_text_strict=..., decode_date_strict=..., max_allowed_packet=..., max_received_packet=..., result_memory_limit=..., total_result_memory_limit=..., statement_cache_size=...)")]
     fn replace<'py>(
         &self,
         args: &Bound<'py, PyTuple>,
@@ -726,7 +745,7 @@ impl ConnectOptions {
         Self::build(args, kwargs, Some(self))
     }
     /// Implement copy.replace with the same field rules as replace.
-    #[pyo3(signature=(*args, **kwargs),text_signature="($self, /, *, user=..., password=..., host=..., port=..., database=..., unix_socket=..., ssl=..., server_public_key=..., compression=..., multi_statements=..., local_infile=..., charset=..., collation=..., autocommit=..., sql_mode=..., init_sql=..., connect_timeout=..., read_timeout=..., write_timeout=..., operation_timeout=..., tcp_keepalive=..., net_read_timeout=..., net_write_timeout=..., wait_timeout=..., innodb_lock_wait_timeout=..., decode_json=..., decode_geometry=..., decode_vector=..., decode_set=..., decode_bit=..., use_decimal=..., use_timedelta=..., decode_text_strict=..., decode_date_strict=..., max_allowed_packet=..., max_received_packet=..., result_memory_limit=..., total_result_memory_limit=...)")]
+    #[pyo3(signature=(*args, **kwargs),text_signature="($self, /, *, user=..., password=..., host=..., port=..., database=..., unix_socket=..., ssl=..., server_public_key=..., compression=..., multi_statements=..., local_infile=..., charset=..., collation=..., autocommit=..., sql_mode=..., init_sql=..., connect_timeout=..., read_timeout=..., write_timeout=..., operation_timeout=..., tcp_keepalive=..., net_read_timeout=..., net_write_timeout=..., wait_timeout=..., innodb_lock_wait_timeout=..., decode_json=..., decode_geometry=..., decode_vector=..., decode_set=..., decode_bit=..., use_decimal=..., use_timedelta=..., decode_text_strict=..., decode_date_strict=..., max_allowed_packet=..., max_received_packet=..., result_memory_limit=..., total_result_memory_limit=..., statement_cache_size=...)")]
     fn __replace__<'py>(
         &self,
         args: &Bound<'py, PyTuple>,
@@ -929,6 +948,11 @@ impl ConnectOptions {
     #[getter]
     fn total_result_memory_limit<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyInt>> {
         py_util::int_usize(py, self.inputs().limits.total_result_memory_limit)
+    }
+    /// Maximum SQL entries per physical connection. Zero disables caching.
+    #[getter]
+    fn statement_cache_size<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyInt>> {
+        py_util::int_usize(py, usize::from(self.inputs().limits.statement_cache_size))
     }
 
     fn __repr__(&self, py: Python<'_>) -> PyResult<Py<PyString>> {

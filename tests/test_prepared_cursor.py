@@ -329,7 +329,7 @@ def test_long_prepared_values_cross_native_fragment_boundaries_without_escaping(
 
 @requires_mysql
 @pytest.mark.parametrize('dictionary', [False, True], ids=['tuple', 'dict'])
-def test_prepared_handle_slot_reuses_switches_and_closes_on_the_same_connection(
+def test_prepared_handles_survive_switches_and_cursor_close(
     connection: Connection, dictionary: bool,
 ) -> None:
     before = statement_counts(connection)
@@ -348,12 +348,12 @@ def test_prepared_handle_slot_reuses_switches_and_closes_on_the_same_connection(
     assert current.fetchone() == row(dictionary, second=20)
     switched = statement_counts(connection)
     assert switched['Client_stmt_prepare'] == same['Client_stmt_prepare'] + 1
-    assert switched['Com_stmt_close'] == same['Com_stmt_close'] + 1
+    assert switched['Com_stmt_close'] == same['Com_stmt_close']
     assert columns.names == ('first',)
     assert current.close() is None
     assert current.close() is None
     closed = statement_counts(connection)
-    assert closed['Com_stmt_close'] == switched['Com_stmt_close'] + 1
+    assert closed['Com_stmt_close'] == switched['Com_stmt_close']
     assert current.prepared is True
     with pytest.raises(InterfaceError):
         current.execute('SELECT 99')
@@ -386,12 +386,17 @@ def test_prepared_reuse_compares_complete_sql_contents_and_confirmed_sql_mode(
         assert current.fetchone() == row(dictionary, value='a\\n')
         changed_context = statement_counts(connection)
         assert changed_context['Client_stmt_prepare'] == repeated['Client_stmt_prepare'] + 1
-        assert changed_context['Com_stmt_close'] == repeated['Com_stmt_close'] + 1
+        assert changed_context['Com_stmt_close'] == repeated['Com_stmt_close']
         assert current.execute(sql + ' ') == 1
         assert current.fetchone() == row(dictionary, value='a\\n')
         changed_sql = statement_counts(connection)
         assert changed_sql['Client_stmt_prepare'] == changed_context['Client_stmt_prepare'] + 1
-        assert changed_sql['Com_stmt_close'] == changed_context['Com_stmt_close'] + 1
+        assert changed_sql['Com_stmt_close'] == changed_context['Com_stmt_close']
+        with connection.cursor() as setup:
+            setup.execute("SET SESSION sql_mode=''")
+        assert current.execute(sql) == 1
+        assert current.fetchone() == row(dictionary, value='a\n')
+        assert statement_counts(connection)['Client_stmt_prepare'] == changed_sql['Client_stmt_prepare']
 
 
 @requires_mysql
@@ -582,7 +587,7 @@ def test_prepared_zero_date_uses_common_strict_and_canonical_fallback_policies(
         assert current.row_count == 1 and not connection.closed
 
 
-def test_prepared_slot_reuses_then_replaces_on_tracked_mode_change() -> None:
+def test_prepared_cache_separates_tracked_modes() -> None:
     from test_public_connection import run_scripted_peer
 
     run_scripted_peer(r"""
@@ -598,10 +603,9 @@ def peer(channel) -> None:
             assert _request(channel) == b"\x03SET SESSION sql_mode='NO_ZERO_DATE'"
             variable = length(b'sql_mode') + length(b'NO_ZERO_DATE')
             _send(channel, [_ok(0x4002) + length(b'\x00' + length(variable))])
-        assert _request(channel) == b'\x19' + statement
     assert _request(channel) == b'\x01'
 
-with _connection(peer) as client, client.cursor(prepared=True) as cursor:
+with _connection(peer, statement_cache_size=64) as client, client.cursor(prepared=True) as cursor:
     cursor.executemany('DO %s', [(1,), (2,)])
     with client.cursor() as control:
         control.execute("SET SESSION sql_mode='NO_ZERO_DATE'")

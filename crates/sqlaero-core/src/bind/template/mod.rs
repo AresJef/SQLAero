@@ -163,6 +163,12 @@ impl Template {
         self.local_infile
     }
 
+    /// Original encoded SQL for physical-session identity.
+    #[must_use]
+    pub fn source(&self) -> &[u8] {
+        &self.source
+    }
+
     /// Return the same encoded allocation after a read-only lexical check.
     #[must_use]
     pub fn into_source(self) -> Vec<u8> {

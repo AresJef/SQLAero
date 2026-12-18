@@ -109,8 +109,9 @@ def _initialize(
 @contextmanager
 def _connection(
     script: Callable[[socket.socket], None], *, multi: bool = True, limit: int = 32 * 1024,
-    send_limit: int = 64 * 1024 * 1024,
+    send_limit: int = 64 * 1024 * 1024, statement_cache_size: int = 0,
 ) -> Generator[Connection]:
+    # Fixed packet scripts expect one-shot handles unless they opt into reuse.
     with socket.socket() as listener, ThreadPoolExecutor(max_workers=1) as executor:
         listener.bind(('127.0.0.1', 0))
         listener.listen(1)
@@ -128,6 +129,7 @@ def _connection(
                 user='fixture', host='127.0.0.1', port=listener.getsockname()[1],
                 ssl=SSL(mode='DISABLED'), multi_statements=multi, autocommit=True,
                 operation_timeout=3, connect_timeout=3, result_memory_limit=limit, max_allowed_packet=send_limit,
+                statement_cache_size=statement_cache_size,
             ) as connection:
                 yield connection
         finally:
@@ -323,7 +325,7 @@ def test_retirement_while_stream_owner_is_held() -> None:
         assert connection.closed
 
 
-def test_retirement_while_prepared_owner_is_held_releases_it_once() -> None:
+def test_retirement_during_binding_releases_uncached_statement_once() -> None:
     def script(peer: socket.socket) -> None:
         assert _request(peer) == b'\x03START TRANSACTION'
         _send(peer, [_ok(_IN_TRANSACTION)])
@@ -336,7 +338,7 @@ def test_retirement_while_prepared_owner_is_held_releases_it_once() -> None:
         _send(peer, [_ok(_IN_TRANSACTION)])
         assert _request(peer) == b'\x01'
 
-    with _connection(script) as connection, ThreadPoolExecutor(max_workers=1) as executor:
+    with _connection(script, statement_cache_size=0) as connection, ThreadPoolExecutor(max_workers=1) as executor:
         context = connection.transaction(prepared=True)
         cursor = context.__enter__()
         cursor.execute('DO %s', (7,))
@@ -386,19 +388,19 @@ def _deferred_statement_closes(
             _send(peer, [b'\x00' + statement + b'\x00\x00\x01\x00\x00\x00\x00', column('param')])
             assert _request(peer).startswith(b'\x17' + statement)
             _send(peer, [_ok()])
+            if number + 1 < count:
+                assert _request(peer) == b'\x19' + statement
         # An abortive close can discard the last unread OK on Winsock.
         ready.wait()
         if prepared:
             script(peer)
 
-    with _connection(prepared_peer) as connection:
+    with _connection(prepared_peer, statement_cache_size=0) as connection:
         try:
-            cursors = [connection.cursor(prepared=True) for _ in range(count)]
-            for number in range(count):
-                cursors[number].execute('DO %s', (7,))
-            # Releasing the cursor object defers CLOSE. Explicit close would
-            # flush the queue before ping can acquire it.
-            cursors.clear()
+            for _ in range(count):
+                cursor = connection.cursor(prepared=True)
+                cursor.execute('DO %s', (7,))
+                del cursor
             assert not connection.closed
             prepared = True
         finally:
@@ -424,18 +426,16 @@ def test_ping_retires_when_flushing_a_deferred_close_hits_a_disconnect() -> None
         assert connection.ping() is False
 
 
-def test_ping_preserves_the_signal_exception_from_deferred_close_flush() -> None:
+def test_ping_preserves_the_signal_exception_after_deferred_close() -> None:
     count = 1024
-    original = KeyboardInterrupt('interrupted deferred statement CLOSE')
+    original = KeyboardInterrupt('interrupted after deferred statement CLOSE')
 
     def script(peer: socket.socket) -> None:
-        # Signal only after a real CLOSE, while the remaining handles are
-        # queued for release. Any COM_PING on this wire fails the test.
-        expected = {b'\x19' + identifier.to_bytes(4, 'little') for identifier in range(17, 17 + count)}
-        expected.remove(_request(peer))
+        # Only one uncached statement can await the next command boundary.
+        assert _request(peer) == b'\x19' + (16 + count).to_bytes(4, 'little')
+        assert _request(peer) == b'\x0e'
         signal.raise_signal(signal.SIGINT)
-        while peer.recv(1, socket.MSG_PEEK):
-            expected.remove(_request(peer))
+        assert peer.recv(1) == b''
 
     def interrupt(_signum: int, _frame: FrameType | None) -> None:
         raise original
@@ -446,8 +446,6 @@ def test_ping_preserves_the_signal_exception_from_deferred_close_flush() -> None
             with pytest.raises(KeyboardInterrupt) as caught:
                 connection.ping()
             assert caught.value is original
-            assert any('Releasing a prepared statement could not complete safely' in note
-                       for note in caught.value.__notes__)
             assert connection.closed
     finally:
         signal.signal(signal.SIGINT, previous)
@@ -553,7 +551,7 @@ publication_server(int(sys.argv[2]), sys.argv[3], sys.argv[4])
                     with ThreadPoolExecutor(max_workers=1) as executor, connect(
                         user='fixture', host='127.0.0.1', port=port, ssl=SSL(mode='DISABLED'),
                         multi_statements=True, autocommit=True, operation_timeout=3, connect_timeout=3,
-                        result_memory_limit=limit, max_allowed_packet=64 * 1024 * 1024,
+                        result_memory_limit=limit, max_allowed_packet=64 * 1024 * 1024, statement_cache_size=0,
                     ) as connection:
                         future = executor.submit(hold)
                         yield connection, control
@@ -577,6 +575,8 @@ def _exit_peer(channel: socket.socket, control: socket.socket, holding: mmap.mma
     _send(channel, [b'\x00' + statement + b'\x00\x00\x01\x00\x00\x00\x00', column('param')])
     assert _request(channel).startswith(b'\x17' + statement)
     _send(channel, [*result('business', 31, 11), *result('hidden', 7, 0x100b), _ok(3)])
+    # Transaction control is the first safe boundary for the one-shot CALL.
+    assert _request(channel) == b'\x19' + statement
     action = b'ROLLBACK' if rollback else b'COMMIT'
     assert _request(channel) == b'\x03' + action + b' AND NO CHAIN NO RELEASE'
 
@@ -587,7 +587,6 @@ def _exit_peer(channel: socket.socket, control: socket.socket, holding: mmap.mma
         assert channel.recv(1, socket.MSG_PEEK) == b'', 'packet sent after exit deadline'
         raise EOFError('connection closed before the wire check')
     control.sendall(b'WIRE')
-    assert _request(channel) == b'\x19' + statement
     assert _request(channel) == b'\x0e'
     _send(channel, [_ok()])
     assert _request(channel) == b'\x01'
@@ -809,7 +808,7 @@ def test_finished_prepared_stream_closes_with_a_fresh_budget() -> None:
             sleep(0.45)
             return 0
 
-    with _connection(script) as connection:
+    with _connection(script, statement_cache_size=0) as connection:
         connection.operation_timeout = 0.3
         cursor = connection.cursor(streaming=True, prepared=True)
         cursor.execute('SELECT %s', (7,))

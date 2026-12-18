@@ -467,6 +467,7 @@ def test_public_tcp_and_unix_tls_share_prepared_materials(label: str) -> None:
         assert unix_info is not None and unix_info.mode == 'VERIFY_IDENTITY' and unix.ping()
     assert tcp.closed and unix.closed
     assert tcp.tcp_keepalive == 60
+    assert tcp.statement_cache_size == 64
     assert unix.tcp_keepalive == (60 if os.name == "nt" else None)
 
 

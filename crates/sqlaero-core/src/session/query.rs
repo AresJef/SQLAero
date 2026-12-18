@@ -143,6 +143,7 @@ enum PauseOrigin {
 
 /// An owned complete request beginning with its actual MySQL command byte.
 pub struct Query {
+    pub(super) execution: Option<(u64, u32)>,
     observation: crate::bind::template::Observation,
     request: Vec<u8>,
     sender: MessageWriter,
@@ -204,8 +205,11 @@ impl Query {
         ControlStep::Ready(())
     }
 
-    pub(super) fn executes_statement(&self) -> bool {
-        self.request.first() == Some(&0x17)
+    pub(super) fn statement_id(&self) -> Option<u32> {
+        match self.request.as_slice() {
+            [0x17, a, b, c, d, ..] => Some(u32::from_le_bytes([*a, *b, *c, *d])),
+            _ => None,
+        }
     }
 
     pub(super) fn starting(&self) -> bool {
@@ -331,6 +335,7 @@ impl Query {
             collector.enable_set_option_ack();
         }
         Ok(Self {
+            execution: None,
             observation: Default::default(),
             request,
             sender,

@@ -144,7 +144,7 @@ in order. Only `user` is required when building options or connecting directly.
 | Session encoding and initialization | `charset`, `collation`, `autocommit`, `sql_mode`, `init_sql` |
 | Timeouts | `connect_timeout`, `read_timeout`, `write_timeout`, `operation_timeout`, `tcp_keepalive`, `net_read_timeout`, `net_write_timeout`, `wait_timeout`, `innodb_lock_wait_timeout` |
 | Result decoding | `decode_json`, `decode_geometry`, `decode_vector`, `decode_set`, `decode_bit`, `use_decimal`, `use_timedelta`, `decode_text_strict`, `decode_date_strict` |
-| Packet and memory limits | `max_allowed_packet`, `max_received_packet`, `result_memory_limit`, `total_result_memory_limit` |
+| Packet and memory limits | `max_allowed_packet`, `max_received_packet`, `result_memory_limit`, `total_result_memory_limit`, `statement_cache_size` |
 
 TCP connections enable `TCP_NODELAY`. By default the first keepalive probe
 follows 60 idle seconds. Set `tcp_keepalive` to an exact integer from 1 to
@@ -513,9 +513,24 @@ with connection.cursor(dict, streaming=True, prepared=True) as cursor:
 
 Prepared mode uses the native MySQL protocol and retains public `%s` positions;
 each position binds one scalar value. Ordinary text mode keeps structural
-fragments and approved automatic VALUES merging. A prepared Cursor manages its
-current server handle; changing SQL or its required context rebuilds it on the
-next explicit execution. Execution does not automatically fall back or replay.
+fragments and approved automatic VALUES merging. Each physical connection shares an LRU SQL cache
+across its cursors. An entry holds binding plans and at most one server prepared
+statement. Closing a cursor leaves cached statements available for reuse.
+Changes to schema, SQL mode, character sets, collation, UTC confirmation or
+send limit select a separate entry. Switching back can reuse the earlier entry.
+
+`statement_cache_size` defaults to 64 and accepts an exact built-in integer
+from 0 through 65535. Zero disables caching. The URL option accepts decimal
+digits. Read the configured value from `connection.statement_cache_size` even
+after close. SQL over 65536 encoded bytes bypasses the cache. Cache storage
+is independent of result memory limits. Clean pool returns retain statements.
+A session reset keeps client plans and discards server handles. Evicted and
+one-shot handles close at a safe command boundary.
+
+Preparation precedes eviction. Error 1461 preserves existing entries because
+`max_prepared_stmt_count` is shared across the server. Reduce
+`statement_cache_size` or `Pool.max_size` if needed. Errors 1243 and 1615
+invalidate the affected handle. Execution never automatically falls back or replays.
 
 Use SQL function and interval expressions as parameters on a text Cursor.
 Ordinary prepared parameters still use native parameter validation. A prepared

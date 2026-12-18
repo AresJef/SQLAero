@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
 
 /// The live protocol owner, accessible only under the connection command lease.
 pub struct WireSession {
+    pub(super) cache: super::cache::Cache,
     /// Same owned socket, TLS and protocol sequence context.
     pub channel: Channel,
     /// Actual negotiated capabilities.
@@ -84,14 +85,6 @@ impl Physical {
 #[derive(Default)]
 struct Statements {
     pending: Vec<u32>,
-    active: Vec<(u32, bool)>,
-}
-impl Statements {
-    fn forget(&mut self, id: u32) {
-        if let Some(index) = self.active.iter().position(|item| item.0 == id) {
-            self.active.swap_remove(index);
-        }
-    }
 }
 
 /// Movable session, including its original pool clocks.
@@ -157,6 +150,7 @@ impl Connection {
         let authenticated = ready.transport;
         let budget = authenticated.budget;
         let wire = WireSession {
+            cache: ready.cache,
             channel: authenticated.channel,
             capabilities: authenticated.capabilities,
             max_send: authenticated
@@ -216,7 +210,6 @@ impl Connection {
             releases_pending: AtomicBool::new(!statement_releases.is_empty()),
             statement_releases: Mutex::new(Statements {
                 pending: statement_releases,
-                active: Vec::new(),
             }),
             result_pool: crate::memory::Pool::new(limit),
             timing: session.timing,
@@ -225,7 +218,7 @@ impl Connection {
         }
     }
 
-    fn detach(&self, wire: WireSession) -> Result<PhysicalSession, WireError> {
+    fn detach(&self, mut wire: WireSession) -> Result<PhysicalSession, WireError> {
         let mut facts = self
             .facts
             .try_lock()
@@ -235,11 +228,7 @@ impl Connection {
             .statement_releases
             .lock()
             .map_err(|_| WireError::Malformed("statement releases unavailable"))?;
-        let active = std::mem::take(&mut releases.active);
-        releases.pending.try_reserve_exact(active.len())?;
-        releases
-            .pending
-            .extend(active.into_iter().map(|(id, _)| id));
+        wire.cache.handoff(&mut releases.pending);
         Ok(Entry {
             timing: self.timing,
             value: Physical {
@@ -335,7 +324,7 @@ impl Connection {
             self.retire();
             return false;
         }
-        statements.forget(id);
+
         statements.pending.push(id);
         self.releases_pending.store(true, Ordering::Release);
         true
@@ -594,6 +583,12 @@ impl CommandLease<'_> {
         self.wire.as_mut().ok_or(AccessError::Closed)
     }
 
+    /// Exclusive SQL cache access without exposing the raw channel.
+    /// # Errors
+    /// Returns Closed after retirement.
+    pub fn cache(&mut self) -> Result<&mut super::cache::Cache, AccessError> {
+        Ok(&mut self.live()?.cache)
+    }
     /// Raw protocol access gives up eligibility for pool handoff. Use
     /// query_io or prepare_io for observable, reusable command exchanges.
     /// # Errors
@@ -616,9 +611,11 @@ impl CommandLease<'_> {
     /// Returns Closed after invalidation.
     pub fn query_io(&mut self) -> Result<QueryIo<'_>, AccessError> {
         let connection = self.owner.connection;
+        let wire = self.live()?;
         Ok(QueryIo {
             connection,
-            channel: &mut self.live()?.channel,
+            channel: &mut wire.channel,
+            cache: &mut wire.cache,
         })
     }
 
@@ -651,9 +648,11 @@ impl CommandLease<'_> {
     /// Returns Closed after invalidation.
     pub fn prepare_io(&mut self) -> Result<PrepareIo<'_>, AccessError> {
         let connection = self.owner.connection;
+        let wire = self.live()?;
         Ok(PrepareIo {
             connection,
-            channel: &mut self.live()?.channel,
+            channel: &mut wire.channel,
+            cache: &mut wire.cache,
         })
     }
 
@@ -661,10 +660,10 @@ impl CommandLease<'_> {
     /// # Errors
     /// Returns Closed after invalidation.
     pub fn statement_close_io(&mut self) -> Result<StatementCloseIo<'_>, AccessError> {
-        let connection = self.owner.connection;
+        let wire = self.live()?;
         Ok(StatementCloseIo {
-            connection,
-            channel: &mut self.live()?.channel,
+            cache: &mut wire.cache,
+            channel: &mut wire.channel,
         })
     }
 
@@ -684,6 +683,7 @@ impl CommandLease<'_> {
 
 /// Transferable borrow shared by buffered, managed and streaming sends.
 pub struct QueryIo<'a> {
+    cache: &'a mut super::cache::Cache,
     connection: &'a Connection,
     channel: &'a mut Channel,
 }
@@ -707,23 +707,29 @@ impl QueryIo<'_> {
                 .facts
                 .lock()
                 .map_err(|_| WireError::Malformed("invalid session facts"))?;
-            if job.executes_statement() {
-                let statements = self
-                    .connection
-                    .statement_releases
-                    .lock()
-                    .map_err(|_| WireError::Malformed("invalid statement ownership"))?;
-                job.observe(&mut facts, &statements.active);
+            if let Some(id) = job.statement_id() {
+                let active = self.cache.active();
+                job.execution = self.cache.execution().filter(|execution| execution.1 == id);
+                job.observe(&mut facts, active.as_slice());
             } else if matches!(job.observe(&mut facts, &[]), ControlStep::Control) {
                 return Ok(ControlStep::Control);
             }
         }
-        advance(job, self.channel, budget)
+        let result = advance(job, self.channel, budget);
+        if let Err(QueryError::Result(crate::result::text::ResultError::Server(server))) = &result
+            && matches!(server.error_code(), 1243 | 1615)
+            && let Some(execution) = job.execution
+        {
+            self.cache
+                .invalidate(execution, server.error_code() == 1243);
+        }
+        result
     }
 }
 
 /// Transferable PREPARE exchange under a live lease.
 pub struct PrepareIo<'a> {
+    cache: &'a mut super::cache::Cache,
     connection: &'a Connection,
     channel: &'a mut Channel,
 }
@@ -748,18 +754,7 @@ impl PrepareIo<'_> {
         }
         let step = job.advance(self.channel, budget)?;
         if let ControlStep::Ready(statement) = &step {
-            let mut statements = self
-                .connection
-                .statement_releases
-                .lock()
-                .map_err(|_| WireError::Malformed("invalid statement ownership"))?;
-            if let Err(error) = statements.active.try_reserve(1) {
-                self.connection.retire();
-                return Err(WireError::from(error).into());
-            }
-            statements
-                .active
-                .push((statement.id, job.mutates_session()));
+            self.cache.prepared(statement.id, job.mutates_session());
         }
         Ok(step)
     }
@@ -767,7 +762,7 @@ impl PrepareIo<'_> {
 
 /// Transferable COM_STMT_CLOSE exchange.
 pub struct StatementCloseIo<'a> {
-    connection: &'a Connection,
+    cache: &'a mut super::cache::Cache,
     channel: &'a mut Channel,
 }
 impl StatementCloseIo<'_> {
@@ -780,12 +775,8 @@ impl StatementCloseIo<'_> {
         budget: &mut IoBudget,
     ) -> Result<ControlStep<()>, QueryError> {
         let step = job.advance(self.channel, budget)?;
-        if let ControlStep::Ready(()) = step {
-            self.connection
-                .statement_releases
-                .lock()
-                .map_err(|_| WireError::Malformed("invalid statement ownership"))?
-                .forget(job.id());
+        if matches!(step, ControlStep::Ready(())) {
+            self.cache.closed(job.id());
         }
         Ok(step)
     }
@@ -1058,6 +1049,7 @@ mod tests {
     fn connection_with_channel(channel: Channel) -> Arc<Connection> {
         Arc::new(Connection {
             wire: Mutex::new(Some(WireSession {
+                cache: Default::default(),
                 channel,
                 capabilities: CapabilityFlags::empty(),
                 max_send: 1024,
@@ -1338,6 +1330,7 @@ mod tests {
                 false,
             );
             let connection = Connection::new(Ready {
+                cache: Default::default(),
                 delivery: None,
                 transport: Authenticated {
                     channel,
@@ -1421,6 +1414,11 @@ mod tests {
         use std::io::Read;
         let (old, mut peer, _) = compressed_connection(Algorithm::Zlib);
         assert!(old.defer_statement(73));
+        old.try_command()
+            .unwrap()
+            .cache()
+            .unwrap()
+            .prepared(74, false);
         let session = old.try_close_command().unwrap().take_physical().unwrap();
         assert!(matches!(old.try_command(), Err(AccessError::Closed)));
         assert!(old.wire.lock().unwrap().is_none());
@@ -1431,6 +1429,10 @@ mod tests {
         assert_eq!(
             old.facts.lock().unwrap().time_zone.as_deref(),
             Some("+00:00")
+        );
+        assert_eq!(
+            fresh.take_deferred_statement(&fresh.try_command().unwrap()),
+            Ok(Some(74))
         );
         assert_eq!(
             fresh.take_deferred_statement(&fresh.try_command().unwrap()),
