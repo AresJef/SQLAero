@@ -171,7 +171,7 @@ options = ConnectOptions.from_url(
 ).replace(password=os.environ['DB_PASSWORD'], init_sql='SET @app_id = 7')
 ```
 
-The query allows exactly 31 keys from the table above. Start with
+The query allows exactly 32 keys from the table above. Start with
 `unix_socket`, include all subsequent settings except `server_public_key` and
 `init_sql`, and use `ssl_mode` in place of `ssl`. This is the only TLS key.
 Use `tcp_keepalive=120` only with a TCP host. To disable probes, use

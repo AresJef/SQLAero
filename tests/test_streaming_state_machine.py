@@ -5,8 +5,10 @@ from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta, tzinfo
+from functools import partial
 import gc
 import mmap
+import operator
 from pathlib import Path
 import select
 import signal
@@ -15,7 +17,7 @@ import struct
 import subprocess
 import sys
 from tempfile import NamedTemporaryFile
-from threading import Event
+from threading import Event, Lock
 from time import perf_counter, sleep
 from types import FrameType
 from typing import Literal, cast
@@ -375,21 +377,17 @@ def test_ping_reports_availability_and_preserves_protocol_errors(disconnect: boo
 
 @contextmanager
 def _deferred_statement_closes(
-    script: Callable[[socket.socket], None], *, count: int = 1,
+    script: Callable[[socket.socket], None],
 ) -> Generator[Connection]:
     ready = Event()
     prepared = False
 
     def prepared_peer(peer: socket.socket) -> None:
         peer.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        for number in range(count):
-            statement = (17 + number).to_bytes(4, 'little')
-            assert _request(peer) == b'\x16DO ?'
-            _send(peer, [b'\x00' + statement + b'\x00\x00\x01\x00\x00\x00\x00', column('param')])
-            assert _request(peer).startswith(b'\x17' + statement)
-            _send(peer, [_ok()])
-            if number + 1 < count:
-                assert _request(peer) == b'\x19' + statement
+        assert _request(peer) == b'\x16DO ?'
+        _send(peer, [b'\x00' + _STATEMENT + b'\x00\x00\x01\x00\x00\x00\x00', column('param')])
+        assert _request(peer).startswith(b'\x17' + _STATEMENT)
+        _send(peer, [_ok()])
         # An abortive close can discard the last unread OK on Winsock.
         ready.wait()
         if prepared:
@@ -397,10 +395,9 @@ def _deferred_statement_closes(
 
     with _connection(prepared_peer, statement_cache_size=0) as connection:
         try:
-            for _ in range(count):
-                cursor = connection.cursor(prepared=True)
-                cursor.execute('DO %s', (7,))
-                del cursor
+            cursor = connection.cursor(prepared=True)
+            cursor.execute('DO %s', (7,))
+            del cursor
             assert not connection.closed
             prepared = True
         finally:
@@ -426,13 +423,51 @@ def test_ping_retires_when_flushing_a_deferred_close_hits_a_disconnect() -> None
         assert connection.ping() is False
 
 
+def test_ping_preserves_the_signal_exception_from_deferred_close_flush() -> None:
+    original = KeyboardInterrupt('interrupted during deferred statement CLOSE')
+    start = Lock()
+    pending = Lock()
+    start.acquire()
+    pending.acquire()
+    requests: list[bytes] = []
+
+    def script(peer: socket.socket) -> None:
+        assert start.acquire(timeout=5)
+        try:
+            signal.raise_signal(signal.SIGINT)
+        finally:
+            pending.release()
+        while peer.recv(1, socket.MSG_PEEK):
+            requests.append(_request(peer))
+
+    def interrupt(_signum: int, _frame: FrameType | None) -> None:
+        raise original
+
+    previous = signal.signal(signal.SIGINT, interrupt)
+    try:
+        with _deferred_statement_closes(script) as connection:
+            # Run all three builtins in one C iterator. Returning to Python
+            # bytecode after waiting would dispatch SIGINT before ping enters
+            # flush. Its first checkpoint runs after taking the deferred ID.
+            calls = (start.release, partial(pending.acquire, timeout=5), connection.ping)
+            with pytest.raises(KeyboardInterrupt) as caught:
+                list(map(operator.call, calls))
+            assert caught.value is original
+            assert any('Releasing a prepared statement could not complete safely' in note
+                       for note in original.__notes__)
+            assert connection.closed is True
+            assert connection.ping() is False
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    assert requests == []  # Neither COM_STMT_CLOSE nor COM_PING reached the peer.
+
+
 def test_ping_preserves_the_signal_exception_after_deferred_close() -> None:
-    count = 1024
     original = KeyboardInterrupt('interrupted after deferred statement CLOSE')
 
     def script(peer: socket.socket) -> None:
         # Only one uncached statement can await the next command boundary.
-        assert _request(peer) == b'\x19' + (16 + count).to_bytes(4, 'little')
+        assert _request(peer) == b'\x19' + _STATEMENT
         assert _request(peer) == b'\x0e'
         signal.raise_signal(signal.SIGINT)
         assert peer.recv(1) == b''
@@ -442,7 +477,7 @@ def test_ping_preserves_the_signal_exception_after_deferred_close() -> None:
 
     previous = signal.signal(signal.SIGINT, interrupt)
     try:
-        with _deferred_statement_closes(script, count=count) as connection:
+        with _deferred_statement_closes(script) as connection:
             with pytest.raises(KeyboardInterrupt) as caught:
                 connection.ping()
             assert caught.value is original

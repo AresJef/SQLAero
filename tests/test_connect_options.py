@@ -248,12 +248,13 @@ QUERY: dict[str, Any] = dict(
     decode_set=True, decode_bit=True, use_decimal=False, use_timedelta=False,
     decode_text_strict=False, decode_date_strict=False, max_allowed_packet=1024,
     max_received_packet=2048, result_memory_limit=4096, total_result_memory_limit=805306368,
+    statement_cache_size=128,
 )
 
 
 @pytest.mark.parametrize("key,value", QUERY.items())
 def test_query_keys(key: str, value: Any) -> None:
-    assert len(QUERY) == 31
+    assert len(QUERY) == 32
     base = "mysql://u@" if key == "unix_socket" else "mysql://u@h"
     prefix = f"{base}?{key}="
     if key == "sql_mode":
