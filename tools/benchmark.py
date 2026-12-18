@@ -838,10 +838,14 @@ def feature_cases() -> list[Case]:
     for server in ("84", "97"):
         common: dict[str, object] = {"server": server, "transport": "unix", "tls": "disabled",
                                      "compression": None, "local_infile": False}
-        for mode in ("first", "reuse"):
+        for mode, cache_size, boundary in (
+            ("first", 0, "PREPARE+EXECUTE+fetch; the next command sends COM_STMT_CLOSE for "
+                         "this one-shot handle, so a timed call can include the previous CLOSE"),
+            ("reuse", 64, "EXECUTE+fetch; PREPARE is untimed"),
+        ):
             result.append(Case(f"feature/{server}/prepared/{mode}/R1",
                 {**common, "recipe": "prepared", "mode": mode, "args": (7,),
-                 "boundary": "PREPARE+EXECUTE+fetch for fresh handles; reuse PREPARE is untimed; CLOSE is untimed"},
+                 "statement_cache_size": cache_size, "boundary": boundary},
                 "feature", "SELECT %s AS v"))
         for mode in ("dict", "ss-tuple", "ss-dict"):
             result.append(Case(f"feature/{server}/cursor/{mode}/R1000",
@@ -951,7 +955,7 @@ def feature_session_key(spec: dict[str, Any], fixture: Path) -> str:
     """A physical connection cannot silently inherit another case's options."""
     return "feature/data/" + json.dumps(
         [str(fixture.resolve()), spec["server"], spec["transport"], spec["tls"],
-         spec["compression"], spec["local_infile"]], separators=(",", ":"))
+         spec["compression"], spec["local_infile"], spec.get("statement_cache_size", 64)], separators=(",", ":"))
 
 
 def feature_connection(spec: dict[str, Any], native: Any, sessions: dict[str, Any]) -> Any:
@@ -966,6 +970,8 @@ def feature_connection(spec: dict[str, Any], native: Any, sessions: dict[str, An
             "compression": spec["compression"], "local_infile": spec["local_infile"],
             "multi_statements": True,
         }
+        if "statement_cache_size" in spec:
+            settings["statement_cache_size"] = spec["statement_cache_size"]
         if spec["transport"] == "unix":
             settings["unix_socket"] = fixture / f"{label}.sock"
         else:
@@ -1117,7 +1123,7 @@ def feature_target(case: Case, native: Any, sessions: dict[str, Any]) -> Task:
             current.append(cursor)
 
         def upload() -> object:
-            return current[0].execute(case.sql, local_file=source)
+            return current[0].load_local(case.sql, source)
 
         def local_values() -> object:
             with connection.cursor() as cursor:

@@ -18,6 +18,7 @@ from typing import Any
 import zlib
 
 import pytest
+from test_local_infile import local_server as local_server
 
 
 @pytest.fixture
@@ -149,6 +150,25 @@ def test_tls_six_recipes_use_installed_native_and_owned_mysql_oracles(
         record_property('tls_recipe_completed', completed)
 
 
+@pytest.mark.skipif("SQLAERO_TEST_MYSQL_ROOT" not in os.environ,
+                    reason="requires explicitly selected owned MySQL fixtures")
+@pytest.mark.parametrize("recipe", ["local/N10000", "prepared/first/R1"])
+def test_feature_upload_and_first_prepare_on_owned_mysql(runner: Any, local_server: str, recipe: str) -> None:
+    import sqlaero
+
+    case = next(case for case in runner.feature_cases() if case.id == f"feature/{local_server}/{recipe}")
+    sessions: dict[str, Any] = {}
+    try:
+        # Constructing the task executes its independent result oracle once.
+        runner.target(case, sqlaero, None, sessions)
+        if recipe == "prepared/first/R1":
+            assert case.value["statement_cache_size"] == 0
+            assert runner.feature_connection(case.value, sqlaero, sessions).statement_cache_size == 0
+    finally:
+        for connection in sessions.values():
+            connection.close()
+
+
 @pytest.fixture
 def tls_boundary_native(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -248,6 +268,11 @@ def test_physical_feature_sessions_include_all_negotiated_context(
         assert runner.feature_connection({**common, **change}, native, sessions) is not first
     assert len(calls) == len(sessions) == 6
     assert calls[-1]["local_infile"] is True
+    prepared = next(case for case in runner.feature_cases() if case.id == "feature/84/prepared/first/R1")
+    assert prepared.value["statement_cache_size"] == 0
+    assert runner.feature_session_key(prepared.value, tmp_path) != runner.feature_session_key(common, tmp_path)
+    assert runner.feature_connection(prepared.value, native, sessions) is not first
+    assert calls[-1]["statement_cache_size"] == 0
     assert all("owned-test-only" not in key for key in sessions)
     case = runner.feature_cases()[0]
     with pytest.raises(ValueError, match="never a legacy no-op"):
@@ -317,7 +342,7 @@ def test_prepared_measure_batches_keep_first_prepare_and_close_on_the_correct_si
         for _ in range(n):
             assert task.call() == (1, ((7,),), None)
         assert [value.executions for value in batch] == ([1] * n if mode == "first" else [n + 1])
-        assert not any(value.closed for value in batch), "CLOSE entered the measured call"
+        assert not any(value.closed for value in batch), "cursor.close() entered the measured call"
         task.finish()
         assert all(value.closed for value in batch)
 
@@ -393,7 +418,7 @@ class _LocalCursor:
     def __exit__(self, *_args: object) -> None:
         self.close()
 
-    def execute(self, sql: str, *, local_file: Path | None = None) -> int:
+    def execute(self, sql: str) -> int:
         assert not self.closed
         if sql.startswith("CREATE TEMPORARY TABLE"):
             assert "PRIMARY KEY" not in sql and "UNIQUE" not in sql
@@ -401,16 +426,17 @@ class _LocalCursor:
         if sql.startswith("TRUNCATE"):
             self.connection.rows.clear()
             return 0
-        if sql.startswith("LOAD DATA LOCAL INFILE"):
-            assert local_file is not None and local_file.is_file()
-            self.connection.uploads.append(local_file)
-            # Only this unit's fake public API reads Python bytes. The real
-            # Task passes the existing Path to Rust execute(local_file=...).
-            values = [line.split("\t") for line in local_file.read_text().splitlines()]
-            self.connection.rows.extend((int(number), value) for number, value in values)
-            return len(values)
         assert sql == "SELECT n,s FROM sqlaero_feature_local ORDER BY n"
         return len(self.connection.rows)
+
+    def load_local(self, sql: str, source: Path) -> int:
+        assert not self.closed
+        assert sql == "LOAD DATA LOCAL INFILE 'sqlaero-feature-source' INTO TABLE sqlaero_feature_local"
+        assert source.is_file()
+        self.connection.uploads.append(source)
+        values = [line.split("\t") for line in source.read_text().splitlines()]
+        self.connection.rows.extend((int(number), value) for number, value in values)
+        return len(values)
 
     def fetchall(self) -> tuple[tuple[int, str], ...]:
         return tuple(sorted(self.connection.rows))
