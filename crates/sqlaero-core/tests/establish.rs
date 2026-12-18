@@ -1598,6 +1598,51 @@ mod checkout {
                     assert_eq!(plan(&no_schema), ReturnPlan::Discard, "{statement}");
                 }
             }
+            let disable =
+                "SET SESSION session_track_state_change=OFF, session_track_system_variables=''";
+            let call = "CALL sqlaero_test.checkout_vars()";
+            for statement in [
+                format!("/*!99999 SELECT /*+ MAX_EXECUTION_TIME(1000) */ 1 */ {disable}"),
+                format!("/*!99999 SELECT /*+ MAX_EXECUTION_TIME(1000) */ 1 */ {call}"),
+                format!("/*!99999 SELECT /* note */ 1 */ {disable}"),
+                format!("/*!99999 SELECT /* note */ 1 */ {call}"),
+                format!("/*!99999 SELECT 'unclosed */ {disable}"),
+                format!("/*!50000 SELECT '*/' AS x */; {call}"),
+                format!("/*!50000 SELECT '*/' AS x */; {disable}"),
+                "/*!50000 SELECT '*/' INTO @test */".into(),
+                "/*! SELECT 42 AS `*/` INTO @test */".into(),
+                "/*!50000 SELECT 42 -- */ 'comment\n INTO @test */".into(),
+                "/*!50000 SELECT 42 # */ 'comment\n INTO @test */".into(),
+            ] {
+                for db in [true, false] {
+                    let connection = connect(label, db, true);
+                    sql(&connection, &statement);
+                    let expected = if db {
+                        ReturnPlan::Reset
+                    } else {
+                        ReturnPlan::Discard
+                    };
+                    assert_eq!(plan(&connection), expected, "{statement}");
+                    let probe = sql(
+                        &connection,
+                        "SELECT @test, @@session_track_state_change, @@session_track_system_variables",
+                    );
+                    if statement.ends_with(disable) {
+                        assert_eq!(field(&probe[0], 1), Some(&b"0"[..]));
+                        assert_eq!(field(&probe[0], 2), Some(&b""[..]));
+                    } else {
+                        let value = if statement.contains("'*/' INTO") {
+                            b"*/"
+                        } else {
+                            b"42"
+                        };
+                        assert_eq!(field(&probe[0], 0), Some(value.as_slice()));
+                    }
+                    if db {
+                        assert_restored(&reset(&connection));
+                    }
+                }
+            }
             root_sql(&root(), label, "DROP PROCEDURE sqlaero_test.checkout_vars;");
         }
     }
@@ -1613,6 +1658,10 @@ mod checkout {
             let connection = connect(label, true, true);
             for statement in [
                 "SELECT 'a@b',@@version",
+                "/* note */ SELECT 1",
+                "/*+ MAX_EXECUTION_TIME(1000) */ SELECT 1",
+                "/*!99999 SELECT 1 */ SELECT 1",
+                "/*!50000 SELECT 'ok' */",
                 "SELECT /*+ MAX_EXECUTION_TIME(1000) */ 1",
                 "SELECT 1 /* @ignored */; SELECT 2",
                 "INSERT INTO checkout_crud VALUES (1)",

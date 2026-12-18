@@ -617,19 +617,35 @@ def test_interrupt_idle_close(label: str, kind: str) -> None:
 
 
 @requires_mysql
-@pytest.mark.parametrize(("prepared", "streaming"), [(False, False), (True, True)])
-def test_skipped_version_block_preserves_session_command(
+@pytest.mark.parametrize("prepared", [False, True])
+@pytest.mark.parametrize("streaming", [False, True])
+def test_version_comment_session_isolation(
     label: str, prepared: bool, streaming: bool,
 ) -> None:
     with live(label) as admin, admin.cursor() as setup:
         setup.execute("DROP PROCEDURE IF EXISTS pool_checkout_vars")
         setup.execute("CREATE PROCEDURE pool_checkout_vars() SELECT 42 INTO @test")
         try:
-            for sql in (
-                "/*!99999 SELECT 1 */ SET SESSION session_track_state_change=OFF, "
-                "session_track_system_variables=''",
-                "/*!99999 SELECT 1 */ CALL sqlaero_test.pool_checkout_vars()",
-            ):
+            disable = "SET SESSION session_track_state_change=OFF, session_track_system_variables=''"
+            call = "CALL sqlaero_test.pool_checkout_vars()"
+            statements = [
+                f"/*!99999 SELECT {body} */ {command}"
+                for body in ("1", "/*+ MAX_EXECUTION_TIME(1000) */ 1", "/* note */ 1")
+                for command in (disable, call)
+            ]
+            statements.extend((
+                f"/*!99999 SELECT 'unclosed */ {disable}",
+                "/*!50000 SELECT '*/' INTO @test */",
+                r"/*!50000 SELECT '\*/' INTO @test */",
+                "/*! SELECT 42 AS `*/` INTO @test */",
+                "/*!50000 SELECT 42 -- */ 'comment\n INTO @test */",
+                "/*!50000 SELECT 42 # */ 'comment\n INTO @test */",
+            ))
+            if not prepared:
+                statements.extend(
+                    f"/*!50000 SELECT '*/' AS x */; {command}" for command in (call, disable)
+                )
+            for sql in statements:
                 for database in ("sqlaero_test", None):
                     with Pool(options(label, database=database), max_size=1) as pool:
                         with pool.acquire() as conn:
@@ -666,6 +682,14 @@ def test_clean_crud_keeps_prepared_handle(label: str) -> None:
                         after = statement_counts(conn)
                         assert after["Client_stmt_prepare"] - before["Client_stmt_prepare"] == 1 - index
                         with conn.cursor() as crud:
+                            for statement in (
+                                "/* note */ SELECT 1",
+                                "/*+ MAX_EXECUTION_TIME(1000) */ SELECT 1",
+                                "/*!99999 SELECT 1 */ SELECT 1",
+                                "/*!50000 SELECT 1 */",
+                            ):
+                                crud.execute(statement)
+                                assert crud.fetchone() == (1,)
                             crud.execute("INSERT INTO pool_checkout_crud VALUES (1)")
                             crud.execute("UPDATE pool_checkout_crud SET n=2")
                             crud.execute("DELETE FROM pool_checkout_crud")

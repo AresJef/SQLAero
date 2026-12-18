@@ -510,8 +510,22 @@ impl Compiler {
                 self.position += 1;
                 continue;
             }
-            // Executable comments terminate at the original block boundary,
-            // including when their interior quote or line comment is unfinished.
+            // special_version only tracks the optional numeric prefix. The
+            // executable block lasts until special clears. Skipping it and
+            // executing it can disagree on nesting and protected delimiters.
+            if self.special
+                && !self.hint
+                && let Mode::Observe { dirty, .. } = &mut self.mode
+            {
+                let pair = self.source.get(position..position + 2);
+                if matches!(self.state, Lex::Block)
+                    || pair == Some(b"/*")
+                    || (matches!(self.state, Lex::Quote { .. } | Lex::Line) && pair == Some(b"*/"))
+                {
+                    *dirty = true;
+                    continue;
+                }
+            }
             if self.special && self.source.get(position..position + 2) == Some(b"*/") {
                 if let Lex::Word { start } = self.state
                     && matches!(self.mode, Mode::Observe { .. })
@@ -557,6 +571,13 @@ impl Compiler {
                             && !(self.special
                                 && self.source.get(self.position..self.position + 2) == Some(b"*/"))
                         {
+                            // Keep an escaped opener visible to the observer too.
+                            if self.special
+                                && matches!(self.mode, Mode::Observe { .. })
+                                && self.source.get(self.position..self.position + 2) == Some(b"/*")
+                            {
+                                continue;
+                            }
                             if !TEXT_ONLY
                                 && matches!(self.mode, Mode::Fragment(_))
                                 && self.source[self.position] == 0
@@ -828,6 +849,12 @@ impl Compiler {
             self.word(start, self.position)?;
         } else if !matches!(self.state, Lex::Code | Lex::Line) {
             self.discard_metadata();
+        }
+        if self.special
+            && !self.hint
+            && let Mode::Observe { dirty, .. } = &mut self.mode
+        {
+            *dirty = true;
         }
         if self.copied < self.source.len()
             && !matches!(

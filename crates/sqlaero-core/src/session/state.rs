@@ -837,18 +837,80 @@ mod pool_tests {
         }
     }
 
-    #[test]
-    fn sql_observation_shares_quotes_comments_and_encoded_boundaries() {
-        fn observe(f: &Facts, sql: &[u8]) -> bool {
-            let mut request = [&[3], sql].concat();
-            let mut scan = crate::bind::template::Observation::default();
-            loop {
-                if let Some(dirty) = f.mutates_session(&mut request, &mut scan) {
-                    assert_eq!(&request[1..], sql);
-                    return dirty;
-                }
+    fn observe(f: &Facts, sql: &[u8]) -> bool {
+        let mut request = [&[3], sql].concat();
+        let mut scan = crate::bind::template::Observation::default();
+        loop {
+            if let Some(dirty) = f.mutates_session(&mut request, &mut scan) {
+                assert_eq!(&request[1..], sql);
+                return dirty;
             }
         }
+    }
+
+    #[test]
+    fn version_comment_boundaries_are_conservative_across_windows() {
+        let mut f = facts();
+        for mode in ["", "ANSI_QUOTES", "NO_BACKSLASH_ESCAPES"] {
+            f.sql_mode = Some(mode.into());
+            for sql in [
+                "/*!",
+                "/*!50000 SELECT",
+                "/*! SELECT 'unfinished",
+                "/*! SELECT 1 # unfinished",
+                "/*! SELECT /* unfinished",
+                "/*!99999 SELECT 'unclosed */ SET @x=1",
+                "/*!99999 SELECT /* note */ 1 */ CALL p()",
+                "/*!99999 SELECT 1 */ /*!99999 SELECT /*+ BKA(t) */ 1 */ SET x=1",
+                "/*! SELECT /*! SELECT 1 */ 1 */",
+                "/*! SELECT '*/' */",
+                "/*! SELECT \"*/\" */",
+                "/*! SELECT `*/` */",
+                "/*! SELECT '/*' */",
+                r"/*! SELECT '\/*' */",
+                r"/*! SELECT '\*/' */",
+                "/*! SELECT 42 -- */ 'comment\n INTO @test */",
+                "/*! SELECT 42 # */ 'comment\n INTO @test */",
+                "/*! SELECT 42 # /*\n */",
+                "/*! SELECT '*/' AS x */; CALL p()",
+            ] {
+                assert!(observe(&f, sql.as_bytes()), "{mode}: {sql}");
+            }
+            for sql in [
+                "/* note */ SELECT 1",
+                "/*+ MAX_EXECUTION_TIME(1000) */ SELECT 1",
+                "SELECT /*+ MAX_EXECUTION_TIME(1000) */ 1",
+                "/*!50000 SELECT 'ok' */ SELECT 1",
+                "/*!50000 SELECT 'ok' -- comment\n */ SELECT 1",
+                "/*!99999 SELECT 1 */ /*!99999 SELECT 2 */ SELECT 1",
+            ] {
+                assert!(!observe(&f, sql.as_bytes()), "{mode}: {sql}");
+            }
+        }
+        f.sql_mode = Some(String::new());
+        // The observation window starts after the command byte.
+        const WINDOW: usize = 256 * 1024;
+        for (prefix, marker, suffix, dirty) in [
+            ("", "/*!", "99999 SELECT 1 */ CALL p()", true),
+            ("/*!99999 SELECT ", "/*+", " BKA(t) */ 1 */", true),
+            ("/*!99999 SELECT ", "/*", " note */ 1 */", true),
+            ("/*! SELECT '", "*/", "' */", true),
+            ("/*! SELECT '", r"\*/", "' */", true),
+            ("/*! SELECT '", r"\/*", "' */", true),
+            ("/*! SELECT 1 ", "-- ", "*/ 'comment\n */", true),
+            ("/*! SELECT 1 ", "-- ", "comment\n */ SELECT 1", false),
+            ("/*! SELECT 1 ", "*/", " SELECT 1", false),
+        ] {
+            for cut in 0..=marker.len() {
+                let padding = " ".repeat(WINDOW - prefix.len() - cut);
+                let sql = format!("{padding}{prefix}{marker}{suffix}");
+                assert_eq!(observe(&f, sql.as_bytes()), dirty, "{marker} at {cut}");
+            }
+        }
+    }
+
+    #[test]
+    fn sql_observation_shares_quotes_comments_and_encoded_boundaries() {
         let mut f = facts();
         for command in [
             "SET",
