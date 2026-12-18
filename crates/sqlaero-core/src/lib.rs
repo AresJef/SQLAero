@@ -14,6 +14,7 @@ pub mod config;
 pub mod error;
 pub mod json;
 pub mod memory;
+pub mod pool;
 pub mod protocol;
 pub mod result;
 pub mod retry;

@@ -1051,7 +1051,12 @@ impl Connection {
         // complete confirmation before further initialization or prepared
         // context reuse; a known ordinary-command context avoids this query.
         let mut request = Vec::new();
-        writer::append(&mut request,b"\x03SELECT @@SESSION.character_set_client,@@SESSION.character_set_connection,@@SESSION.character_set_results,@@SESSION.collation_connection,@@SESSION.sql_mode,@@SESSION.time_zone,@@SESSION.net_read_timeout,@@SESSION.net_write_timeout,@@SESSION.wait_timeout,@@SESSION.innodb_lock_wait_timeout,@@SESSION.session_track_system_variables,@@SESSION.session_track_schema,CAST(CONVERT(DATABASE() USING utf8mb4) AS BINARY)",self.max_send).map_err(|error|errors::wire(py,error))?;
+        writer::append(
+            &mut request,
+            sqlaero_core::session::initialize::CONFIRM_FACTS_SQL,
+            self.max_send,
+        )
+        .map_err(|error| errors::wire(py, error))?;
         let job = self.query_job(py, lease, request, false)?;
         let response = self.drive(py, lease, job, budget, CommandRole::UserSql)?;
         let Response::Rows(rows) = response else {
@@ -1110,7 +1115,7 @@ impl Connection {
             return Err(errors::client(
                 py,
                 ClientErrorCode::SessionState,
-                "init_sql left required session tracking disabled or incomplete (session_track_system_variables / session_track_schema); the Connection was not returned and the configuration was not changed back",
+                "init_sql left required session tracking disabled or incomplete (session_track_system_variables / session_track_schema / session_track_state_change); the Connection was not returned and the configuration was not changed back",
             ));
         }
         self.ensure_context(py, &mut lease, budget)?;

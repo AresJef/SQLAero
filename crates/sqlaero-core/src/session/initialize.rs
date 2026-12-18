@@ -23,7 +23,17 @@ macro_rules! timeout_columns {
         pub(crate) const TRACKED: &str = concat!(
             "autocommit,time_zone,sql_mode,character_set_client,character_set_connection,character_set_results,collation_connection",
             $(",", $name,)+
+            ",session_track_state_change",
         );
+        /// Full post-initialization confirmation including the COM_QUERY opcode.
+        pub const CONFIRM_FACTS_SQL: &[u8] = concat!(
+            "\x03SELECT @@SESSION.character_set_client,@@SESSION.character_set_connection,",
+            "@@SESSION.character_set_results,@@SESSION.collation_connection,",
+            "@@SESSION.sql_mode,@@SESSION.time_zone",
+            $(",@@SESSION.", $name,)+
+            ",@@SESSION.session_track_system_variables,@@SESSION.session_track_schema,",
+            "CAST(CONVERT(DATABASE() USING utf8mb4) AS BINARY),@@SESSION.session_track_state_change",
+        ).as_bytes();
         const CONFIRM: &[u8] = concat!(
             "SELECT @@SESSION.autocommit,@@SESSION.time_zone,@@SESSION.sql_mode,@@SESSION.character_set_client,@@SESSION.character_set_connection,@@SESSION.character_set_results,@@SESSION.collation_connection",
             $(",@@SESSION.", $name,)+
@@ -218,6 +228,9 @@ pub enum InitializeError {
 
 enum Phase {
     Authenticate,
+    Reset(Option<Vec<u8>>),
+    RestoreDatabase,
+    RestoreOption,
     Probe,
     BuildSettings,
     Apply,
@@ -228,7 +241,7 @@ enum Phase {
 /// Concrete connection initialization. The first small read learns the server
 /// packet bound before a configurable SET is built. All assignments are then
 /// combined, and required actual values are confirmed in one final read.
-pub struct Initialize {
+pub struct SessionSetup {
     establish: Option<Establish>,
     authenticated: Option<Authenticated>,
     options: Options,
@@ -239,7 +252,61 @@ pub struct Initialize {
     database: Option<String>,
 }
 
-impl Initialize {
+/// Existing connection establishment API.
+pub type Initialize = SessionSetup;
+
+impl SessionSetup {
+    /// Consume a synchronized physical owner and replay the handshake option
+    /// and session settings under one reset budget. Preserve the entry timing
+    /// separately. The host then runs its init SQL and final delivery check.
+    /// # Errors
+    /// Rejects a schema that cannot be restored or command allocation failure.
+    pub fn reset(
+        physical: super::shared::Physical,
+        options: Options,
+        database: Option<&[u8]>,
+        budget: crate::transport::deadline::IoBudget,
+    ) -> Result<Self, InitializeError> {
+        use super::connect::ServerMetadata;
+        let super::shared::Physical {
+            wire,
+            metadata,
+            facts,
+            ..
+        } = physical;
+        if facts.database.is_none() || (database.is_none() && facts.database != Some(None)) {
+            return Err(InitializeError::Confirmation(
+                "reset cannot restore unknown or NULL schema",
+            ));
+        }
+        let database = database
+            .map(|bytes| control_request(2, bytes, wire.max_send))
+            .transpose()?;
+        let authenticated = Authenticated {
+            channel: wire.channel,
+            capabilities: wire.capabilities,
+            metadata: ServerMetadata {
+                version: try_owned_str(&metadata.version)?,
+                ..*metadata
+            },
+            budget,
+            max_send: wire.max_send,
+            max_receive: wire.max_receive,
+        };
+        let mut setup = Self {
+            establish: None,
+            authenticated: Some(authenticated),
+            options,
+            phase: Phase::Reset(database),
+            query: None,
+            settings: None,
+            maximum: 0,
+            database: None,
+        };
+        setup.prepare_owned_query(control_request(0x1f, &[], wire.max_send)?)?;
+        Ok(setup)
+    }
+
     /// Continue from the existing establishment job; no new timeout is created.
     #[must_use]
     pub fn new(establish: Establish, options: Options) -> Self {
@@ -329,7 +396,31 @@ impl Initialize {
                 ));
             }
             self.query = None;
-            match self.phase {
+            match &mut self.phase {
+                Phase::Reset(_) | Phase::RestoreDatabase | Phase::RestoreOption => {
+                    if !matches!(response, Response::Command(_)) {
+                        return Err(InitializeError::Confirmation("reset command completion"));
+                    }
+                    if let Phase::Reset(database) = &mut self.phase
+                        && let Some(request) = database.take()
+                    {
+                        self.phase = Phase::RestoreDatabase;
+                        self.prepare_owned_query(request)?;
+                    } else if matches!(self.phase, Phase::RestoreOption) {
+                        self.phase = Phase::Probe;
+                        self.prepare_query(b"SELECT @@SESSION.max_allowed_packet,DATABASE()")?;
+                    } else {
+                        // RESET preserves COM_SET_OPTION. Restore the negotiated
+                        // login baseline before replaying any initialization SQL.
+                        let multi = connection.capabilities.contains(
+                            mysql_common::constants::CapabilityFlags::CLIENT_MULTI_STATEMENTS,
+                        );
+                        let request =
+                            control_request(0x1b, &[u8::from(!multi), 0], connection.max_send)?;
+                        self.phase = Phase::RestoreOption;
+                        self.prepare_owned_query(request)?;
+                    }
+                }
                 Phase::Probe => {
                     let rows = one_row(response, 2)?;
                     self.maximum = packet_limit(&rows, 0)?;
@@ -443,9 +534,93 @@ impl Initialize {
     }
 }
 
+fn control_request(opcode: u8, body: &[u8], limit: usize) -> Result<Vec<u8>, WireError> {
+    let mut bytes = Vec::new();
+    writer::reserve(&mut bytes, body.len().saturating_add(1), limit)?;
+    bytes.push(opcode);
+    bytes.extend_from_slice(body);
+    Ok(bytes)
+}
+
+/// One interruptible exchange on an exclusively held physical session.
+pub struct PoolCommand {
+    query: Query,
+    delivery: bool,
+}
+
+impl PoolCommand {
+    /// Prepare a probe without acquiring a logical connection command lease.
+    /// # Errors
+    /// Returns packet size or allocation errors.
+    pub fn ping(wire: &super::shared::WireSession, limit: usize) -> Result<Self, InitializeError> {
+        Self::new(wire, limit, false)
+    }
+    /// Confirm all fourteen fields after initialization and option restoration.
+    /// # Errors
+    /// Returns packet size or allocation errors.
+    pub fn delivery(
+        wire: &super::shared::WireSession,
+        limit: usize,
+    ) -> Result<Self, InitializeError> {
+        Self::new(wire, limit, true)
+    }
+    fn new(
+        wire: &super::shared::WireSession,
+        limit: usize,
+        delivery: bool,
+    ) -> Result<Self, InitializeError> {
+        let mut request = Vec::new();
+        writer::append(
+            &mut request,
+            if delivery { CONFIRM_FACTS_SQL } else { b"\x0e" },
+            wire.max_send,
+        )?;
+        let query = Query::new(
+            request,
+            wire.capabilities,
+            wire.max_send,
+            wire.max_receive,
+            limit,
+        )?;
+        Ok(Self { query, delivery })
+    }
+    /// Advance with the caller's original budget. Discard on any failure.
+    /// # Errors
+    /// Preserves wire, timeout, tracking and confirmation errors.
+    pub fn advance(
+        &mut self,
+        physical: &mut super::shared::Physical,
+        budget: &mut crate::transport::deadline::IoBudget,
+    ) -> Result<ControlStep<()>, InitializeError> {
+        let ControlStep::Ready(response) =
+            self.query.advance(&mut physical.wire.channel, budget)?
+        else {
+            return Ok(ControlStep::Control);
+        };
+        if !self.query.is_finished() {
+            return Err(InitializeError::Confirmation(
+                "unexpected additional pool response",
+            ));
+        }
+        physical.facts.apply(response.completion())?;
+        if self.delivery {
+            let rows = one_row(response, 14)?;
+            if !physical.facts.confirm_initialization(&rows)? {
+                return Err(InitializeError::Confirmation("required session tracking"));
+            }
+            physical.facts.confirm_delivery()?;
+        } else if !matches!(response, Response::Command(_)) {
+            return Err(InitializeError::Confirmation("ping completion"));
+        }
+        budget.check().map_err(ConnectError::from)?;
+        Ok(ControlStep::Ready(()))
+    }
+}
+
 enum Field<'a> {
     Literal(&'a [u8]),
     Binary(&'a [u8]),
+    CharsetHex(&'a [u8]),
     StreamingMode(usize),
 }
 
@@ -460,13 +635,16 @@ fn settings_fields(
     mode: Option<&str>,
     mut emit: impl FnMut(Field<'_>) -> Result<(), WireError>,
 ) -> Result<(), WireError> {
-    use Field::{Binary, Literal, StreamingMode};
+    use Field::{Binary, CharsetHex, Literal, StreamingMode};
     emit(Literal(b"\x03SET SESSION session_track_system_variables="))?;
     emit(Binary(TRACKED.as_bytes()))?;
+    // Keep the established packet-size boundary with the expanded tracker.
+    // UTC is fixed ASCII. The three charset variables accept hex strings
+    // directly, without the numeric-context CAST needed for arbitrary SQL.
     emit(Literal(
-        b",session_track_schema=ON,session_track_state_change=ON,time_zone=",
+        b",session_track_schema=ON,session_track_state_change=ON",
     ))?;
-    emit(Binary(b"+00:00"))?;
+    emit(Literal(b", time_zone=CAST('+00:00' AS BINARY)"))?;
     emit(Literal(if autocommit {
         b",autocommit=1"
     } else {
@@ -480,7 +658,9 @@ fn settings_fields(
         for part in assignment(name) {
             emit(Literal(part))?;
         }
-        emit(Binary(encoding.charset.name.as_bytes()))?;
+        emit(Literal(b"X'"))?;
+        emit(CharsetHex(encoding.charset.name.as_bytes()))?;
+        emit(Literal(b"'"))?;
     }
     emit(Literal(b",collation_connection="))?;
     emit(Binary(encoding.collation.name.as_bytes()))?;
@@ -500,6 +680,7 @@ fn settings_prefix(options: &Options, limit: usize) -> Result<Vec<u8>, WireError
         |field| match field {
             Field::Literal(bytes) => writer::append(&mut sql, bytes, limit),
             Field::Binary(bytes) => writer::binary(&mut sql, bytes, limit),
+            Field::CharsetHex(bytes) => writer::hex_fragment(&mut sql, bytes, limit),
             Field::StreamingMode(len) => writer::binary_start(&mut sql, len, limit),
         },
     )?;
@@ -570,6 +751,7 @@ pub fn check_settings_limit<E>(
     settings_fields(encoding, autocommit, sql_mode, |field| {
         let width = match field {
             Field::Literal(bytes) => bytes.len(),
+            Field::CharsetHex(bytes) => bytes.len().saturating_mul(2),
             Field::Binary(bytes) => writer::binary_width(lower, bytes.len(), limit)?,
             Field::StreamingMode(len) => writer::binary_width(lower, len, limit)?,
         };

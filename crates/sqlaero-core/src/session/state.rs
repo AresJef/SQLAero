@@ -51,6 +51,9 @@ pub enum ContextError {
 /// a known NULL character_set_results is represented by Some(None).
 #[derive(Debug)]
 pub struct Facts {
+    change: CheckoutChange,
+    baseline: Option<Baseline>,
+    tracking_ready: bool,
     // Immutable for the lifetime of this transport, including reconfirmation.
     vector_supported: bool,
     /// Actual COM_QUERY multi-statement permission, confirmed by handshake or
@@ -81,6 +84,9 @@ impl From<Confirmed> for Facts {
     fn from(value: Confirmed) -> Self {
         let charset = value.encoding.charset.name;
         Self {
+            change: CheckoutChange::Unknown,
+            baseline: None,
+            tracking_ready: false,
             vector_supported: false,
             multi_statements: None,
             status: Some(value.status),
@@ -141,10 +147,17 @@ impl Facts {
             .session_state_info()
             .map_err(|_| WireError::Malformed("invalid session tracking envelope"))?;
         for entry in entries {
-            // Only these payloads supply facts used by this client. In
-            // particular STATE_CHANGE is a raw ASCII hint in real MySQL
-            // replies, not the length-encoded value assumed by the dependency's
-            // generic decoder; the hint supplies no variable values to apply.
+            // Type 2 carries raw ASCII, unlike length-encoded variable pairs.
+            if entry.data_type() == SessionStateType::SESSION_TRACK_STATE_CHANGE {
+                self.tracking_ready = false;
+                self.change = if entry.data_ref() == b"1" && self.change != CheckoutChange::Unknown
+                {
+                    CheckoutChange::Changed
+                } else {
+                    CheckoutChange::Unknown
+                };
+                continue;
+            }
             if !matches!(
                 entry.data_type(),
                 SessionStateType::SESSION_TRACK_SYSTEM_VARIABLES
@@ -180,6 +193,17 @@ impl Facts {
             try_owned_str(text)
         };
         match name {
+            b"session_track_system_variables"
+            | b"session_track_schema"
+            | b"session_track_state_change"
+                if name == b"session_track_system_variables"
+                    || !(value.eq_ignore_ascii_case(b"ON") || value == b"1") =>
+            {
+                self.tracking_ready = false;
+                if self.change != CheckoutChange::Unknown {
+                    self.change = CheckoutChange::Changed
+                }
+            }
             b"time_zone" => self.time_zone = Some(text()?),
             b"sql_mode" => self.sql_mode = Some(text()?),
             b"character_set_client" => self.client_charset = Some(text()?),
@@ -250,6 +274,7 @@ impl Facts {
     /// Invalidate dependencies after evidence of a partial settings operation
     /// or broken tracking. This does not rewrite their old values as defaults.
     pub fn invalidate_settings(&mut self) {
+        self.change = CheckoutChange::Unknown;
         self.time_zone = None;
         self.sql_mode = None;
         self.client_charset = None;
@@ -325,9 +350,9 @@ impl Facts {
         use crate::result::decode::{Integer, integer};
         const TIMEOUT_FIRST: usize = 6;
         const TRACKED_COLUMN: usize = TIMEOUT_FIRST + TIMEOUT_NAMES.len();
-        if rows.row_count != 1 || rows.columns.len() != TRACKED_COLUMN + 3 {
+        if rows.row_count != 1 || rows.columns.len() != TRACKED_COLUMN + 4 {
             return Err(WireError::Malformed(
-                "user initialization confirmation must contain one row of thirteen fields",
+                "user initialization confirmation must contain one row of fourteen fields",
             ));
         }
         let raw = |index: usize| {
@@ -352,15 +377,13 @@ impl Facts {
             .ok_or(WireError::Malformed("NULL session tracking configuration"))?;
         let schema = number(TRACKED_COLUMN + 1)?;
         let tracking_ready = schema == 1
+            && raw(TRACKED_COLUMN + 3)? == Some(b"1")
             && (tracked.trim() == "*"
-                || super::initialize::TRACKED
-                    .split(',')
-                    .filter(|name| *name != "autocommit")
-                    .all(|required| {
-                        tracked
-                            .split(',')
-                            .any(|name| name.trim().eq_ignore_ascii_case(required))
-                    }));
+                || super::initialize::TRACKED.split(',').all(|required| {
+                    tracked
+                        .split(',')
+                        .any(|name| name.trim().eq_ignore_ascii_case(required))
+                }));
         let database = raw(TRACKED_COLUMN + 2)?
             .map(|bytes| -> Result<Vec<u8>, WireError> {
                 std::str::from_utf8(bytes)
@@ -371,6 +394,7 @@ impl Facts {
         self.confirm_context_row(rows)?;
         self.server_timeouts = timeouts.map(Some);
         self.database = Some(database);
+        self.tracking_ready = tracking_ready;
         Ok(tracking_ready)
     }
     /// Whether a future user command lacks a fact required by its native
@@ -421,4 +445,311 @@ fn confirmation_ascii(
         position = end;
     }
     Ok(Some(value))
+}
+
+/// General change hints since the final delivery confirmation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckoutChange {
+    /// No change observed.
+    Clean,
+    /// A reset is required before reuse.
+    Changed,
+    /// Insufficient evidence for safe recycling.
+    Unknown,
+}
+
+#[derive(Debug)]
+struct Baseline {
+    autocommit: bool,
+    database: Option<Vec<u8>>,
+    multi_statements: bool,
+}
+
+/// Cleanup required before the next checkout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReturnPlan {
+    /// No transport work.
+    ReuseClean,
+    /// Only a transaction remains.
+    Rollback,
+    /// Replay full setup after reset.
+    Reset,
+    /// Destroy locally.
+    Discard,
+}
+
+impl Facts {
+    /// Record the actual final state after all initialization and option work.
+    /// # Errors
+    /// Incomplete confirmation or allocation failure prevents publication.
+    pub fn confirm_delivery(&mut self) -> Result<(), WireError> {
+        let missing = || WireError::Malformed("incomplete pool delivery facts");
+        if !self.tracking_ready || self.needs_context() || self.server_timeouts.contains(&None) {
+            return Err(missing());
+        }
+        self.baseline = Some(Baseline {
+            autocommit: self
+                .status
+                .ok_or_else(missing)?
+                .contains(StatusFlags::SERVER_STATUS_AUTOCOMMIT),
+            database: self
+                .database
+                .as_ref()
+                .ok_or_else(missing)?
+                .as_deref()
+                .map(try_owned_bytes)
+                .transpose()?,
+            multi_statements: self.multi_statements.ok_or_else(missing)?,
+        });
+        self.change = CheckoutChange::Clean;
+        Ok(())
+    }
+
+    /// Last observed change classification.
+    #[must_use]
+    pub fn checkout_change(&self) -> CheckoutChange {
+        self.change
+    }
+
+    /// Evaluate after sealing the checkout and before any cleanup command.
+    #[must_use]
+    pub fn return_plan(
+        &self,
+        scheduled: bool,
+        unread: bool,
+        synchronized: bool,
+        pool_open: bool,
+    ) -> ReturnPlan {
+        let (Some(base), Some(status), Some(database), Some(multi)) = (
+            &self.baseline,
+            self.status,
+            &self.database,
+            self.multi_statements,
+        ) else {
+            return ReturnPlan::Discard;
+        };
+        if scheduled
+            || unread
+            || !synchronized
+            || !pool_open
+            || self.change == CheckoutChange::Unknown
+            || self.needs_context()
+            || self.server_timeouts.contains(&None)
+            || (base.database.is_none() && database.is_some())
+        {
+            return ReturnPlan::Discard;
+        }
+        if self.change == CheckoutChange::Changed
+            || !self.tracking_ready
+            || base.database != *database
+            || base.multi_statements != multi
+            || base.autocommit != status.contains(StatusFlags::SERVER_STATUS_AUTOCOMMIT)
+        {
+            return ReturnPlan::Reset;
+        }
+        if status.contains(StatusFlags::SERVER_STATUS_IN_TRANS) {
+            return ReturnPlan::Rollback;
+        }
+        ReturnPlan::ReuseClean
+    }
+
+    /// Copy only closed diagnostic facts. Delivery authority stays with the wire.
+    pub(super) fn snapshot(&self) -> Result<Self, WireError> {
+        let copy = |value: &Option<String>| value.as_deref().map(try_owned_str).transpose();
+        Ok(Self {
+            change: CheckoutChange::Unknown,
+            baseline: None,
+            tracking_ready: false,
+            vector_supported: self.vector_supported,
+            multi_statements: self.multi_statements,
+            status: self.status,
+            database: self
+                .database
+                .as_ref()
+                .map(|db| db.as_deref().map(try_owned_bytes).transpose())
+                .transpose()?,
+            time_zone: copy(&self.time_zone)?,
+            sql_mode: copy(&self.sql_mode)?,
+            client_charset: copy(&self.client_charset)?,
+            connection_charset: copy(&self.connection_charset)?,
+            results_charset: self.results_charset.as_ref().map(copy).transpose()?,
+            connection_collation: copy(&self.connection_collation)?,
+            server_timeouts: self.server_timeouts,
+            server_packet_limit: self.server_packet_limit,
+        })
+    }
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+    use crate::memory::{Pool, Scope};
+    use crate::result::text::{Buffered, Receiver, Response};
+    use crate::session::initialize::TRACKED;
+    use mysql_common::constants::{CapabilityFlags, ColumnType};
+
+    fn receiver() -> Receiver {
+        let scope = Scope::new(Pool::new(65536), 65536).unwrap();
+        Receiver::new(
+            CapabilityFlags::CLIENT_PROTOCOL_41
+                | CapabilityFlags::CLIENT_SESSION_TRACK
+                | CapabilityFlags::CLIENT_DEPRECATE_EOF,
+            scope,
+            false,
+        )
+        .unwrap()
+    }
+    fn confirmation(tracked: &str, schema: &str, change: &str) -> Buffered {
+        let mut receiver = receiver();
+        receiver.push(&[14]).unwrap();
+        let mut row = Vec::new();
+        for (index, value) in [
+            "utf8mb4",
+            "utf8mb4",
+            "utf8mb4",
+            "utf8mb4_0900_ai_ci",
+            "ANSI_QUOTES",
+            "+00:00",
+            "11",
+            "12",
+            "13",
+            "14",
+            tracked,
+            schema,
+            "after_init",
+            change,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let kind = if matches!(index, 6..=9 | 11 | 13) {
+                ColumnType::MYSQL_TYPE_LONGLONG
+            } else {
+                ColumnType::MYSQL_TYPE_VAR_STRING
+            };
+            // ColumnDefinition41 puts the collation before the display width.
+            let column = [
+                3, b'd', b'e', b'f', 0, 0, 0, 0, 0, 12, 45, 0, 255, 0, 0, 0, kind as u8, 0, 0, 0,
+                0, 0,
+            ];
+            receiver.push(&column).unwrap();
+            row.push(u8::try_from(value.len()).unwrap());
+            row.extend_from_slice(value.as_bytes());
+        }
+        receiver.push(&row).unwrap();
+        let Response::Rows(rows) = receiver
+            .push(&[0xfe, 0, 0, 2, 0, 0, 0, 0])
+            .unwrap()
+            .unwrap()
+        else {
+            panic!()
+        };
+        rows
+    }
+    fn facts() -> Facts {
+        let mut facts = Facts::from(Confirmed {
+            status: StatusFlags::SERVER_STATUS_AUTOCOMMIT,
+            database: None,
+            time_zone: String::new(),
+            sql_mode: String::new(),
+            encoding: charset::resolve(None, None).unwrap(),
+            server_timeouts: [1; 4],
+            server_packet_limit: 4096,
+        });
+        facts.multi_statements = Some(false);
+        assert!(
+            facts
+                .confirm_initialization(&confirmation(TRACKED, "1", "1"))
+                .unwrap()
+        );
+        facts.confirm_delivery().unwrap();
+        facts
+    }
+    fn apply(facts: &mut Facts, status: u8, kind: u8, data: &[u8]) {
+        let mut ok = vec![
+            0,
+            0,
+            0,
+            status,
+            0x40,
+            0,
+            0,
+            0,
+            (data.len() + 2) as u8,
+            kind,
+            data.len() as u8,
+        ];
+        ok.extend_from_slice(data);
+        let response = receiver().push(&ok).unwrap().unwrap();
+        facts.apply(response.completion()).unwrap()
+    }
+    fn plan(facts: &Facts) -> ReturnPlan {
+        facts.return_plan(false, false, true, true)
+    }
+    #[test]
+    fn full_tracking_and_actual_post_init_baseline_are_required() {
+        let mut f = facts();
+        assert_eq!(plan(&f), ReturnPlan::ReuseClean);
+        for (tracked, schema, change) in [
+            (TRACKED, "1", "0"),
+            (TRACKED, "0", "1"),
+            ("sql_mode", "1", "1"),
+            (
+                TRACKED.trim_end_matches(",session_track_state_change"),
+                "1",
+                "1",
+            ),
+        ] {
+            assert!(
+                !f.confirm_initialization(&confirmation(tracked, schema, change))
+                    .unwrap()
+            );
+            assert!(f.confirm_delivery().is_err());
+        }
+        assert!(
+            f.confirm_initialization(&confirmation("*", "1", "1"))
+                .unwrap()
+        );
+        f.status = Some(StatusFlags::empty());
+        f.multi_statements = Some(true);
+        f.confirm_delivery().unwrap();
+        assert_eq!(plan(&f), ReturnPlan::ReuseClean);
+        f.multi_statements = Some(false);
+        assert_eq!(plan(&f), ReturnPlan::Reset);
+        f.multi_statements = Some(true);
+        f.database = Some(None);
+        assert_eq!(plan(&f), ReturnPlan::Reset);
+        f.confirm_delivery().unwrap();
+        f.database = Some(Some(b"other".to_vec()));
+        assert_eq!(plan(&f), ReturnPlan::Discard);
+        f.database = None;
+        assert_eq!(plan(&f), ReturnPlan::Discard);
+    }
+    #[test]
+    fn transaction_flags_do_not_imply_type_two_and_off_cannot_hide() {
+        let mut f = facts();
+        apply(&mut f, 3, 5, b"\x08T_______");
+        assert_eq!(plan(&f), ReturnPlan::Rollback);
+        apply(&mut f, 2, 5, b"\x08________");
+        assert_eq!(plan(&f), ReturnPlan::ReuseClean);
+        apply(&mut f, 2, 2, b"1");
+        assert_eq!(f.checkout_change(), CheckoutChange::Changed);
+        assert_eq!(plan(&f), ReturnPlan::Reset);
+        assert!(f.confirm_delivery().is_err());
+        let mut f = facts();
+        apply(&mut f, 2, 0, b"\x1asession_track_state_change\x03OFF");
+        assert_eq!(plan(&f), ReturnPlan::Reset);
+        assert!(f.confirm_delivery().is_err());
+        for flags in [
+            (true, false, true, true),
+            (false, true, true, true),
+            (false, false, false, true),
+            (false, false, true, false),
+        ] {
+            assert_eq!(
+                facts().return_plan(flags.0, flags.1, flags.2, flags.3),
+                ReturnPlan::Discard
+            )
+        }
+    }
 }

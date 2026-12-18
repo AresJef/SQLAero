@@ -1322,3 +1322,111 @@ fn actual_error_text_bytes_under_results_encodings_are_preserved() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires both isolated MySQL servers"]
+fn pooled_reset_replays_settings_database_and_tracking_on_the_same_wire() {
+    use sqlaero_core::session::initialize::{Options, PoolCommand, SessionSetup};
+    use sqlaero_core::session::shared::Connection;
+    use sqlaero_core::session::state::ReturnPlan;
+    use sqlaero_core::transport::deadline::{IoBudget, TimeoutKind};
+    let root = root();
+    for label in ["84", "97"] {
+        let options = || Options {
+            encoding: sqlaero_core::charset::resolve(Some("utf8mb4"), None).unwrap(),
+            autocommit: true,
+            sql_mode: Some("ANSI_QUOTES".into()),
+            server_timeouts: [None, None, None, None],
+            result_memory_limit: 1 << 20,
+        };
+        let mut setup = SessionSetup::new(
+            Establish::new(configuration(&root, label, true, None, "localhost")).unwrap(),
+            options(),
+        );
+        let mut id = None;
+        for pass in 0..2 {
+            let mut ready = loop {
+                if let ControlStep::Ready(ready) = setup.advance().unwrap() {
+                    break ready;
+                }
+            };
+            assert_eq!(
+                *id.get_or_insert(ready.transport.metadata.connection_id),
+                ready.transport.metadata.connection_id
+            );
+            assert_eq!(ready.confirmed.database.as_deref(), Some("sqlaero_test"));
+            assert_eq!(ready.confirmed.sql_mode, "ANSI_QUOTES");
+            if pass == 1 {
+                let sqlaero_core::result::text::Response::Rows(rows) =
+                    query(&mut ready.transport, "SELECT @pool_dirty").unwrap()
+                else {
+                    panic!()
+                };
+                assert_eq!(rows.row(0).unwrap()[0].get(&rows.bytes).unwrap(), None);
+            }
+            let (connection, mut budget) = Connection::with_retained_budget(ready, 1 << 20);
+            let mut physical = connection
+                .try_close_command()
+                .unwrap()
+                .take_physical()
+                .unwrap()
+                .value;
+            for mut command in [
+                PoolCommand::delivery(&physical.wire, 1 << 20).unwrap(),
+                PoolCommand::ping(&physical.wire, 1 << 20).unwrap(),
+            ] {
+                while matches!(
+                    command.advance(&mut physical, &mut budget).unwrap(),
+                    ControlStep::Control
+                ) {}
+            }
+            assert_eq!(
+                physical.facts.return_plan(false, false, true, true),
+                ReturnPlan::ReuseClean
+            );
+            if pass == 1 {
+                break;
+            }
+            let wire = &mut physical.wire;
+            for request in [
+                &b"\x03SET @pool_dirty=1"[..],
+                b"\x03USE information_schema",
+                b"\x03SET SESSION session_track_state_change=OFF",
+                b"\x1b\x00\x00",
+            ] {
+                let mut job = sqlaero_core::session::query::Query::new(
+                    request.to_vec(),
+                    wire.capabilities,
+                    wire.max_send,
+                    wire.max_receive,
+                    1 << 20,
+                )
+                .unwrap();
+                loop {
+                    if let ControlStep::Ready(response) =
+                        job.advance(&mut wire.channel, &mut budget).unwrap()
+                    {
+                        physical.facts.apply(response.completion()).unwrap();
+                        break;
+                    }
+                }
+            }
+            assert_eq!(
+                physical.facts.return_plan(false, false, true, true),
+                ReturnPlan::Reset
+            );
+            setup = SessionSetup::reset(
+                physical,
+                options(),
+                Some(b"sqlaero_test"),
+                IoBudget::new(
+                    TimeoutKind::Connect,
+                    Some(Duration::from_secs(5)),
+                    None,
+                    None,
+                ),
+            )
+            .unwrap();
+        }
+    }
+}

@@ -737,6 +737,7 @@ pub(crate) fn timeout(
 ) -> PyErr {
     use sqlaero_core::transport::deadline::TimeoutKind;
     let code = match error {
+        TimeoutKind::PoolAcquire => ClientErrorCode::PoolAcquireDeadline,
         TimeoutKind::Connect => ClientErrorCode::ConnectDeadline,
         TimeoutKind::Operation => ClientErrorCode::OperationDeadline,
         TimeoutKind::Read => ClientErrorCode::ReadDeadline,

@@ -17,6 +17,9 @@ pub enum Direction {
 /// The applicable timeout that expired, without implying server cancellation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum TimeoutKind {
+    /// Total acquisition time including waiting, probing and establishment.
+    #[error("pool acquisition deadline expired")]
+    PoolAcquire,
     /// The connection's original establishment budget expired.
     #[error("connection establishment deadline expired")]
     Connect,
@@ -96,17 +99,27 @@ impl IoBudget {
     /// Returns an expired total or active no-progress timeout before new I/O.
     pub fn check_io(&self, direction: Direction) -> Result<(), TimeoutKind> {
         let now = Instant::now();
-        self.total_remaining(now)?;
+        self.check_at(direction, now)
+    }
+
+    fn check_at(&self, direction: Direction, now: Instant) -> Result<(), TimeoutKind> {
         let (started, maximum, kind) = match direction {
             Direction::Read => (self.read_wait, self.read, TimeoutKind::Read),
             Direction::Write => (self.write_wait, self.write, TimeoutKind::Write),
         };
         if let (Some(started), Some(maximum)) = (started, maximum)
-            && now.saturating_duration_since(started) >= maximum
+            && let Some(overdue) = now.saturating_duration_since(started).checked_sub(maximum)
+            && self
+                .total
+                .and_then(|limit| {
+                    now.saturating_duration_since(self.started)
+                        .checked_sub(limit)
+                })
+                .is_none_or(|total| overdue > total)
         {
             return Err(kind);
         }
-        Ok(())
+        self.total_remaining(now).map(|_| ())
     }
 
     /// Exclude one measured host-idle interval between streaming API calls.
@@ -137,19 +150,26 @@ impl IoBudget {
     /// Returns the actually expired budget or an unrepresentable total bound.
     pub fn cap_total(&mut self, enclosing: &Self) -> Result<(), TimeoutKind> {
         let now = Instant::now();
-        let own = self.total_remaining(now)?;
-        let outer = enclosing.total_remaining(now)?;
-        let remaining = match (own, outer) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
+        let Some(outer) = enclosing.total else {
+            return self.check();
         };
-        if let Some(remaining) = remaining {
-            self.total = Some(
-                now.saturating_duration_since(self.started)
-                    .checked_add(remaining)
-                    .ok_or(self.total_kind)?,
-            );
+        // Compare from a common origin even if both deadlines already passed.
+        let origin = self.started.min(enclosing.started);
+        let end = enclosing.started.duration_since(origin).as_nanos() + outer.as_nanos();
+        if self.total.is_some_and(|own| {
+            self.started.duration_since(origin).as_nanos() + own.as_nanos() < end
+        }) {
+            return self.check();
         }
+        let remaining = enclosing
+            .total_remaining(now)?
+            .ok_or(enclosing.total_kind)?;
+        self.total = Some(
+            now.saturating_duration_since(self.started)
+                .checked_add(remaining)
+                .ok_or(enclosing.total_kind)?,
+        );
+        self.total_kind = enclosing.total_kind;
         Ok(())
     }
 
@@ -183,6 +203,7 @@ impl IoBudget {
     }
 
     fn wait_at(&mut self, direction: Direction, now: Instant) -> Result<Duration, TimeoutKind> {
+        self.check_at(direction, now)?;
         let mut duration = self
             .total_remaining(now)?
             .unwrap_or(CONTROL_INTERVAL)
@@ -206,6 +227,37 @@ impl IoBudget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn earliest_acquisition_and_directional_deadlines_keep_their_origin() {
+        use TimeoutKind::*;
+        let start = Instant::now();
+        let seconds = Duration::from_secs;
+        let budget = |kind, n| {
+            IoBudget::starting_at(
+                start,
+                kind,
+                Some(seconds(n)),
+                Some(seconds(3)),
+                Some(seconds(3)),
+            )
+        };
+        for kind in [Connect, Operation, Read, Write] {
+            for (inner, outer, expected) in [(2, 4, kind), (4, 2, PoolAcquire)] {
+                let mut job = budget(kind, inner);
+                job.cap_total(&budget(PoolAcquire, outer)).unwrap();
+                assert_eq!(job.total_remaining(start + seconds(5)), Err(expected));
+            }
+        }
+        for (dir, kind) in [(Direction::Read, Read), (Direction::Write, Write)] {
+            for (outer, expected) in [(4, kind), (2, PoolAcquire)] {
+                let mut job = budget(Connect, 6);
+                job.cap_total(&budget(PoolAcquire, outer)).unwrap();
+                job.wait_at(dir, start).unwrap();
+                assert_eq!(job.wait_at(dir, start + seconds(8)), Err(expected));
+            }
+        }
+    }
 
     #[test]
     fn absent_total_does_not_check_or_reset_directional_waits() {

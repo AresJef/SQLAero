@@ -3,13 +3,14 @@
 use super::connect::ServerMetadata;
 use super::initialize::Ready;
 use super::state::{ExecutionContext, Facts};
+use crate::pool::{Entry, Timing};
 use crate::protocol::framing::{MessageWriter, WireError};
 use crate::result::lifecycle::Lifecycle;
 use crate::transport::channel::{Channel, ChannelError, ControlStep};
 use crate::transport::deadline::IoBudget;
 use mysql_common::constants::CapabilityFlags;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
 
 /// The live protocol owner, accessible only under the connection command lease.
 pub struct WireSession {
@@ -38,13 +39,46 @@ pub enum AccessError {
     Poisoned,
 }
 
+/// Assets that survive a change of logical checkout owner.
+pub struct Physical {
+    /// Exclusive protocol transport.
+    pub wire: WireSession,
+    /// Immutable identity shared with old diagnostics.
+    pub metadata: Arc<ServerMetadata>,
+    /// Live confirmed state and delivery baseline.
+    pub facts: Facts,
+    /// Server handles awaiting release at a safe boundary.
+    pub statement_releases: Vec<u32>,
+}
+
+/// Movable session, including its original pool clocks.
+pub type PhysicalSession = Entry<Physical>;
+
+/// One host settlement ticket. A deferred winner runs after releasing the wire.
+pub type Settlement = Arc<dyn Fn(Option<PhysicalSession>) + Send + Sync>;
+
+/// Only one participant can receive the cleanup ticket.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "retirement must move the wire without an infallible heap allocation"
+)]
+pub enum Claim {
+    /// The caller now owns disposal and slot settlement, even after wire loss.
+    Claimed(Option<PhysicalSession>),
+    /// The final permit holder or another marker owns settlement.
+    Deferred,
+}
+
 /// Shared native connection identity. The wire mutex is never used for a
 /// different Cursor's buffered fetch or for immutable metadata reads.
 pub struct Connection {
     wire: Mutex<Option<WireSession>>,
     lifecycle: Lifecycle,
     /// Immutable received metadata, still available after close.
-    pub metadata: ServerMetadata,
+    pub metadata: Arc<ServerMetadata>,
+    timing: Timing,
+    settlement: OnceLock<Mutex<Option<Settlement>>>,
+    claimed: AtomicBool,
     /// One authoritative set of confirmed facts. Borrow briefly and release
     /// before invoking Python or waiting for network I/O.
     pub facts: Mutex<Facts>,
@@ -99,7 +133,10 @@ impl Connection {
             Self {
                 wire: Mutex::new(Some(wire)),
                 lifecycle: Lifecycle::default(),
-                metadata: authenticated.metadata,
+                metadata: Arc::new(authenticated.metadata),
+                timing: Timing::new(std::time::Instant::now(), None, 0),
+                settlement: OnceLock::new(),
+                claimed: AtomicBool::new(false),
                 facts: Mutex::new(facts),
                 reference: Mutex::new(reference),
                 statement_releases: Mutex::new(Vec::new()),
@@ -108,6 +145,93 @@ impl Connection {
             },
             budget,
         )
+    }
+
+    /// Attach the original lifetime sample before publishing a new checkout.
+    pub fn set_timing(&mut self, timing: Timing) {
+        self.timing = timing
+    }
+
+    /// Create a fresh command identity and result accounting domain.
+    #[must_use]
+    pub fn from_physical(session: PhysicalSession, limit: usize) -> Self {
+        let Physical {
+            wire,
+            metadata,
+            facts,
+            statement_releases,
+        } = session.value;
+        let reference = facts.execution_context(wire.max_send).ok();
+        Self {
+            wire: Mutex::new(Some(wire)),
+            metadata,
+            facts: Mutex::new(facts),
+            lifecycle: Lifecycle::default(),
+            reference: Mutex::new(reference),
+            releases_pending: AtomicBool::new(!statement_releases.is_empty()),
+            statement_releases: Mutex::new(statement_releases),
+            result_pool: crate::memory::Pool::new(limit),
+            timing: session.timing,
+            settlement: OnceLock::new(),
+            claimed: AtomicBool::new(false),
+        }
+    }
+
+    fn detach(&self, wire: WireSession) -> Result<PhysicalSession, WireError> {
+        let mut facts = self
+            .facts
+            .try_lock()
+            .map_err(|_| WireError::Malformed("facts unavailable during handoff"))?;
+        let snapshot = facts.snapshot()?;
+        let mut releases = self
+            .statement_releases
+            .lock()
+            .map_err(|_| WireError::Malformed("statement releases unavailable"))?;
+        Ok(Entry {
+            timing: self.timing,
+            value: Physical {
+                wire,
+                metadata: Arc::clone(&self.metadata),
+                facts: std::mem::replace(&mut *facts, snapshot),
+                statement_releases: std::mem::take(&mut *releases),
+            },
+        })
+    }
+
+    /// Seal immediately. The first marker installs the only settlement ticket.
+    /// If already idle, the caller settles directly. Otherwise the last permit
+    /// executes the ticket after releasing its wire guard.
+    #[must_use]
+    pub fn destroy_on_finish(&self, settlement: Settlement) -> Claim {
+        if self.settlement.set(Mutex::new(Some(settlement))).is_err() {
+            return Claim::Deferred;
+        }
+        if self.lifecycle.retire()
+            && let Some((_, session)) = self.claim()
+        {
+            Claim::Claimed(session)
+        } else {
+            Claim::Deferred
+        }
+    }
+
+    fn claim(&self) -> Option<(Settlement, Option<PhysicalSession>)> {
+        let ticket = self.settlement.get()?;
+        if self.claimed.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        // Release the host ticket immediately, even if old buffered cursors
+        // retain this closed connection for an arbitrary length of time.
+        let settle = ticket
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()?;
+        let wire = self
+            .wire
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        Some((settle, wire.and_then(|wire| self.detach(wire).ok())))
     }
 
     /// Return the authoritative local lifecycle flag without network traffic.
@@ -359,6 +483,23 @@ pub struct CommandLease<'a> {
 }
 
 impl CommandLease<'_> {
+    /// Seal this checkout permanently and move its physical assets once.
+    /// # Errors
+    /// Retires locally on unread response, invalid state or snapshot failure.
+    pub fn take_physical(mut self) -> Result<PhysicalSession, WireError> {
+        let connection = self.owner.connection;
+        let unavailable = connection.is_closed() || self.has_owned_response();
+        self.begin_close();
+        let wire = self
+            .wire
+            .take()
+            .ok_or(WireError::Malformed("missing physical transport"))?;
+        if unavailable || connection.settlement.get().is_some() {
+            return Err(WireError::Malformed("session cannot be handed off"));
+        }
+        connection.detach(wire)
+    }
+
     /// Whether closing must retire an unread response without COM_QUIT or
     /// further reads. Call only while this exclusive close lease is held.
     #[must_use]
@@ -419,7 +560,11 @@ struct WirePermit<'a> {
 impl Drop for WirePermit<'_> {
     fn drop(&mut self) {
         if self.connection.lifecycle.finish() {
-            self.connection.release_wire();
+            if self.connection.settlement.get().is_none() {
+                self.connection.release_wire();
+            } else if let Some((settle, session)) = self.connection.claim() {
+                settle(session);
+            }
         }
     }
 }
@@ -667,13 +812,16 @@ mod tests {
                 owner: None,
             })),
             lifecycle: Lifecycle::default(),
-            metadata: ServerMetadata {
+            timing: Timing::new(std::time::Instant::now(), None, 0),
+            settlement: OnceLock::new(),
+            claimed: AtomicBool::new(false),
+            metadata: Arc::new(ServerMetadata {
                 version: "8.4.0".into(),
                 version_tuple: (8, 4, 0),
                 connection_id: 1,
                 status: StatusFlags::empty(),
                 auth_path: AuthPath::Fast,
-            },
+            }),
             reference: Mutex::new(None),
             statement_releases: Mutex::new(Vec::new()),
             releases_pending: AtomicBool::new(false),
@@ -1011,5 +1159,153 @@ mod tests {
             connection.facts.lock().unwrap().needs_context(),
             "reading the reference must not restore authority"
         );
+    }
+    #[test]
+    fn physical_handoff_preserves_closed_diagnostics_and_moves_pending_releases() {
+        use crate::transport::compression::Algorithm;
+        use std::io::Read;
+        let (old, mut peer, _) = compressed_connection(Algorithm::Zlib);
+        assert!(old.defer_statement(73));
+        let session = old.try_close_command().unwrap().take_physical().unwrap();
+        assert!(matches!(old.try_command(), Err(AccessError::Closed)));
+        assert!(old.wire.lock().unwrap().is_none());
+        let fresh = Connection::from_physical(session, 4096);
+        assert!(!Arc::ptr_eq(&fresh.result_pool, &old.result_pool));
+        assert!(Arc::ptr_eq(&fresh.metadata, &old.metadata));
+        fresh.facts.lock().unwrap().time_zone = None;
+        assert_eq!(
+            old.facts.lock().unwrap().time_zone.as_deref(),
+            Some("+00:00")
+        );
+        assert_eq!(
+            fresh.take_deferred_statement(&fresh.try_command().unwrap()),
+            Ok(Some(73))
+        );
+        fresh.retire();
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+    }
+
+    #[test]
+    fn marker_and_permit_settle_exactly_once_after_unlock() {
+        use std::sync::{Barrier, atomic::AtomicUsize};
+        for order in 0..34 {
+            let owner = connection();
+            let active = owner.try_command().unwrap();
+            let count = Arc::new(AtomicUsize::new(0));
+            let observed = Arc::clone(&count);
+            let weak = Arc::downgrade(&owner);
+            let settle: Settlement = Arc::new(move |physical| {
+                assert!(physical.is_some());
+                assert!(weak.upgrade().unwrap().wire.try_lock().unwrap().is_none());
+                observed.fetch_add(1, Ordering::SeqCst);
+            });
+            let mark = || {
+                if let Claim::Claimed(physical) = owner.destroy_on_finish(Arc::clone(&settle)) {
+                    settle(physical)
+                }
+            };
+            match order {
+                0 => {
+                    mark();
+                    assert_eq!(count.load(Ordering::SeqCst), 0);
+                    drop(active)
+                }
+                1 => {
+                    drop(active);
+                    mark()
+                }
+                _ => {
+                    let start = Barrier::new(2);
+                    std::thread::scope(|threads| {
+                        threads.spawn(|| {
+                            start.wait();
+                            mark()
+                        });
+                        start.wait();
+                        drop(active);
+                    });
+                }
+            }
+            mark();
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+            assert!(matches!(owner.try_command(), Err(AccessError::Closed)));
+        }
+    }
+
+    #[test]
+    fn physical_controls_send_exact_bytes_and_reject_server_error() {
+        use super::super::initialize::{Options, PoolCommand, SessionSetup};
+        use crate::protocol::framing::{Sequence, read_message, write_message};
+        use crate::transport::deadline::{Direction, TimeoutKind};
+        use std::time::Duration;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut channel = Channel::new(
+            Transport::tcp(listener.local_addr().unwrap()).unwrap(),
+            false,
+        );
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut budget = IoBudget::new(
+            TimeoutKind::PoolAcquire,
+            Some(Duration::from_secs(3)),
+            None,
+            None,
+        );
+        while !channel.connected().unwrap() {
+            channel.wait(Direction::Write, &mut budget).unwrap();
+        }
+        let owner = connection_with_channel(channel);
+        let mut physical = owner
+            .try_close_command()
+            .unwrap()
+            .take_physical()
+            .unwrap()
+            .value;
+        physical.wire.capabilities = CapabilityFlags::CLIENT_PROTOCOL_41;
+        let server = std::thread::spawn(move || {
+            for request in [
+                &b"\x0e"[..],
+                b"\x1f",
+                "\x02数据库".as_bytes(),
+                b"\x1b\x01\x00",
+            ] {
+                let mut seq = Sequence::default();
+                assert_eq!(
+                    read_message(&mut peer, &mut seq, 4096).unwrap().as_slice(),
+                    request
+                );
+                let response: &[u8] = if request[0] == 0x1b {
+                    b"\xff\x28\x04#42000denied"
+                } else {
+                    b"\0\0\0\x02\0\0\0"
+                };
+                write_message(&mut peer, response, &mut seq, 4096).unwrap();
+            }
+        });
+        let mut ping = PoolCommand::ping(&physical.wire, 65536).unwrap();
+        while matches!(
+            ping.advance(&mut physical, &mut budget).unwrap(),
+            ControlStep::Control
+        ) {}
+        let options = Options {
+            encoding: crate::charset::resolve(None, None).unwrap(),
+            autocommit: true,
+            sql_mode: None,
+            server_timeouts: [None, None, None, None],
+            result_memory_limit: 65536,
+        };
+        let mut reset =
+            SessionSetup::reset(physical, options, Some("数据库".as_bytes()), budget).unwrap();
+        loop {
+            match reset.advance() {
+                Ok(ControlStep::Control) => (),
+                Ok(ControlStep::Ready(_)) => panic!("accepted failed option restore"),
+                Err(error) => {
+                    assert!(error.to_string().contains("denied"), "{error}");
+                    break;
+                }
+            }
+        }
+        server.join().unwrap();
     }
 }
