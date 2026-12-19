@@ -440,8 +440,11 @@ impl Channel {
             return self.send_compressed(message, bytes, budget, scope);
         }
         if self.tls.is_none() {
+            let mut socket = self.transport.io(budget);
             return message
-                .step(&mut self.transport.io(budget), bytes, &mut self.sequence)
+                .step_with(bytes, &mut self.sequence, |first, second| {
+                    socket.write_parts(first, second)
+                })
                 .map(|step| convert(step, Direction::Write))
                 .map_err(ChannelError::from);
         }

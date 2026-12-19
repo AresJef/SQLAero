@@ -4,7 +4,7 @@ use super::deadline::{Direction, IoBudget, TimeoutKind};
 use mio::event::Source;
 use mio::{Events, Interest, Poll, Registry, Token};
 use socket2::{SockRef, TcpKeepalive};
-use std::io::{self, Read, Write};
+use std::io::{self, IoSlice, Read, Write};
 use std::net::{Shutdown, SocketAddr};
 #[cfg(unix)]
 use std::path::Path;
@@ -270,21 +270,36 @@ impl Read for SocketIo<'_> {
     }
 }
 
-impl Write for SocketIo<'_> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+impl SocketIo<'_> {
+    pub(super) fn write_parts(&mut self, first: &[u8], second: &[u8]) -> io::Result<usize> {
+        fn send(stream: &mut impl Write, first: &[u8], second: &[u8]) -> io::Result<usize> {
+            if second.is_empty() {
+                stream.write(first)
+            } else {
+                stream.write_vectored(&[IoSlice::new(first), IoSlice::new(second)])
+            }
+        }
+
         self.budget
             .check_io(Direction::Write)
             .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))?;
         let length = match self.socket {
-            Socket::Tcp(socket, _) => socket.write(bytes),
+            Socket::Tcp(socket, _) => send(socket, first, second),
             #[cfg(unix)]
-            Socket::Unix(socket) => socket.write(bytes),
+            Socket::Unix(socket) => send(socket, first, second),
         }?;
         if length > 0 {
             self.budget.progress(Direction::Write);
         }
         Ok(length)
     }
+}
+
+impl Write for SocketIo<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.write_parts(bytes, &[])
+    }
+
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }

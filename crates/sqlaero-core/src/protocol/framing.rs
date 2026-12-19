@@ -337,6 +337,17 @@ impl MessageWriter {
         payload: &[u8],
         sequence: &mut Sequence,
     ) -> Result<Progress<()>, WireError> {
+        self.step_with(payload, sequence, |first, _| writer.write(first))
+    }
+
+    // A scalar writer consumes only the first slice. Plain sockets can accept
+    // the following payload in the same call, without copying either slice.
+    pub(crate) fn step_with(
+        &mut self,
+        payload: &[u8],
+        sequence: &mut Sequence,
+        mut write: impl FnMut(&[u8], &[u8]) -> io::Result<usize>,
+    ) -> Result<Progress<()>, WireError> {
         if payload.len() != self.length {
             return Err(WireError::Malformed(
                 "request length changed during transfer",
@@ -359,48 +370,36 @@ impl MessageWriter {
                     sequence.0,
                 ];
             }
-            if self.header_sent < 4 {
-                let end = 4.min(self.header_sent + STEP_BYTES - transferred);
-                match writer.write(&self.header[self.header_sent..end]) {
-                    Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero).into()),
-                    Ok(length) => {
-                        self.header_sent += length;
-                        transferred += length;
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                        return Ok(Progress::Pending);
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {
-                        return Ok(Progress::Yield);
-                    }
-                    Err(error) => return Err(error.into()),
+            let remaining = STEP_BYTES - transferred;
+            let header_len = (4 - self.header_sent).min(remaining);
+            let end = self.frame_end.min(self.offset + (remaining - header_len));
+            let body = &payload[self.offset..end];
+            let result = if header_len == 0 {
+                write(body, &[])
+            } else {
+                write(
+                    &self.header[self.header_sent..self.header_sent + header_len],
+                    body,
+                )
+            };
+            match result {
+                Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero).into()),
+                Ok(length) => {
+                    let header_written = length.min(header_len);
+                    self.header_sent += header_written;
+                    self.offset += length - header_written;
+                    transferred += length;
                 }
-                if self.header_sent < 4 {
-                    continue;
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    return Ok(Progress::Pending);
                 }
-            }
-            if self.offset < self.frame_end {
-                let end = self.frame_end.min(self.offset + STEP_BYTES - transferred);
-                if end == self.offset {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
                     return Ok(Progress::Yield);
                 }
-                match writer.write(&payload[self.offset..end]) {
-                    Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero).into()),
-                    Ok(length) => {
-                        self.offset += length;
-                        transferred += length;
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                        return Ok(Progress::Pending);
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {
-                        return Ok(Progress::Yield);
-                    }
-                    Err(error) => return Err(error.into()),
-                }
-                if self.offset < self.frame_end {
-                    continue;
-                }
+                Err(error) => return Err(error.into()),
+            }
+            if self.header_sent < 4 || self.offset < self.frame_end {
+                continue;
             }
             sequence.advance();
             if self.frame_end - self.frame_start < MAX_FRAME_PAYLOAD {
@@ -460,6 +459,118 @@ pub fn write_message<W: Write>(
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn partial_plain_writes_resume_at_the_first_unsent_byte() {
+        use io::ErrorKind::{BrokenPipe, Interrupted, WouldBlock};
+        let payload = b"abc";
+        let packet = b"\x03\0\0\xffabc";
+        for sent in [2usize, 5] {
+            for error in [WouldBlock, Interrupted, BrokenPipe] {
+                let mut message = MessageWriter::new(3, 3).unwrap();
+                let mut sequence = Sequence::new(255);
+                let mut first = true;
+                let check_remaining = |head: &[u8], body: &[u8]| {
+                    if sent == 2 {
+                        assert_eq!(head, &packet[2..4]);
+                        assert_eq!(body, payload);
+                    } else {
+                        assert_eq!(head, b"bc");
+                        assert!(body.is_empty());
+                    }
+                };
+                let result = message.step_with(payload, &mut sequence, |head, body| {
+                    if first {
+                        first = false;
+                        assert_eq!(head, &packet[..4]);
+                        assert_eq!(body, payload);
+                        return Ok(sent);
+                    }
+                    check_remaining(head, body);
+                    Err(error.into())
+                });
+                match error {
+                    WouldBlock => assert!(matches!(result, Ok(Progress::Pending))),
+                    Interrupted => assert!(matches!(result, Ok(Progress::Yield))),
+                    _ => assert!(matches!(result, Err(WireError::Io(e)) if e.kind() == error)),
+                }
+                assert!(message.has_started());
+                assert_eq!(message.header_sent, sent.min(4));
+                assert_eq!(message.offset, sent.saturating_sub(4));
+                assert_eq!(sequence.next(), 255);
+                if error != BrokenPipe {
+                    let result = message.step_with(payload, &mut sequence, |head, body| {
+                        check_remaining(head, body);
+                        Ok(head.len() + body.len())
+                    });
+                    assert!(matches!(result, Ok(Progress::Ready(()))));
+                    assert_eq!(sequence.next(), 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn zero_plain_write_does_not_start_the_message() {
+        let mut message = MessageWriter::new(1, 1).unwrap();
+        let mut sequence = Sequence::new(7);
+        let result = message.step_with(b"x", &mut sequence, |head, body| {
+            assert_eq!(head, &[1, 0, 0, 7]);
+            assert_eq!(body, b"x");
+            Ok(0)
+        });
+        assert!(matches!(result, Err(WireError::Io(e)) if e.kind() == io::ErrorKind::WriteZero));
+        assert!(!message.has_started());
+        assert_eq!(sequence.next(), 7);
+    }
+
+    #[test]
+    fn plain_writes_bound_each_step_and_terminate_full_frames() {
+        for length in [
+            0,
+            STEP_BYTES - 4,
+            STEP_BYTES,
+            MAX_FRAME_PAYLOAD,
+            MAX_FRAME_PAYLOAD + 1,
+        ] {
+            let payload = vec![42; length];
+            let mut message = MessageWriter::new(length, length).unwrap();
+            let mut sequence = Sequence::new(255);
+            let mut wire = Vec::new();
+            while !message.is_complete() {
+                let start = wire.len();
+                let result = message
+                    .step_with(&payload, &mut sequence, |first, second| {
+                        assert!(!first.is_empty());
+                        if wire.is_empty() {
+                            assert_eq!(first.len(), 4);
+                            assert_eq!(second.len(), length.min(STEP_BYTES - 4));
+                        }
+                        wire.extend_from_slice(first);
+                        wire.extend_from_slice(second);
+                        Ok(first.len() + second.len())
+                    })
+                    .unwrap();
+                assert!(wire.len() - start <= STEP_BYTES);
+                if matches!(result, Progress::Yield) {
+                    assert_eq!(wire.len() - start, STEP_BYTES);
+                }
+            }
+            let end = length.min(MAX_FRAME_PAYLOAD);
+            assert_eq!(&wire[..3], &end.to_le_bytes()[..3]);
+            assert_eq!(wire[3], 255);
+            assert_eq!(&wire[4..4 + end], &payload[..end]);
+            let tail = &wire[4 + end..];
+            if length >= MAX_FRAME_PAYLOAD {
+                assert_eq!(&tail[..4], &[(length - end) as u8, 0, 0, 0]);
+                assert_eq!(&tail[4..], &payload[end..]);
+                assert_eq!(sequence.next(), 1);
+            } else {
+                assert!(tail.is_empty());
+                assert_eq!(sequence.next(), 0);
+            }
+        }
+    }
 
     struct ShortIo {
         bytes: Cursor<Vec<u8>>,
