@@ -1435,7 +1435,7 @@ mod checkout {
     use sqlaero_core::protocol::prepared::{Close, Parameters, Prepare};
     use sqlaero_core::result::text::Response;
     use sqlaero_core::session::{
-        initialize::{Options, PoolCommand, SessionSetup},
+        initialize::{InitializeError, Options, PoolCommand, SessionSetup},
         query::Query,
         shared::{Connection, PhysicalSession},
         state::ReturnPlan,
@@ -1553,6 +1553,41 @@ mod checkout {
             assert_eq!(field(&result[0], index), value);
         }
     }
+    #[test]
+    #[ignore = "requires both isolated MySQL servers"]
+    fn standalone_handoff_cannot_restore_pool_eligibility_through_reset() {
+        let mut failures = Vec::new();
+        for label in ["84", "97"] {
+            for db in [true, false] {
+                let login = db.then_some(b"sqlaero_test".as_slice());
+                let pooled = connect(label, db, false);
+                let setup = SessionSetup::reset(take(&pooled).value, options(), login, budget());
+                let next = ready(setup.unwrap());
+                assert_eq!(next.metadata.connection_id, pooled.metadata.connection_id);
+
+                let connection = connect(label, db, false);
+                connection.facts.lock().unwrap().mark_standalone();
+                assert_eq!(plan(&connection), ReturnPlan::Discard);
+                let owner = Connection::from_physical(take(&connection), LIMIT);
+                assert_eq!(plan(&connection), ReturnPlan::Discard);
+                assert_eq!(plan(&owner), ReturnPlan::Discard);
+                let result = SessionSetup::reset(take(&owner).value, options(), login, budget());
+                if !matches!(
+                    result,
+                    Err(InitializeError::Confirmation(
+                        "standalone session cannot be reset for pool reuse"
+                    ))
+                ) {
+                    failures.push((label, db));
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "expected standalone rejection for {failures:?}"
+        );
+    }
+
     #[test]
     #[ignore = "requires both isolated MySQL servers"]
     fn dirty_requests_are_isolated_even_if_mysql_omits_tracking() {

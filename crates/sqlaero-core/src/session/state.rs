@@ -516,10 +516,15 @@ pub enum ReturnPlan {
 }
 
 impl Facts {
-    /// Permanently end pool return eligibility after standalone setup.
-    #[doc(hidden)]
+    /// Call only after completing initialization for standalone delivery.
+    /// Permanently disable pool return observation and forbid reuse through
+    /// [`SessionSetup::reset`](super::initialize::SessionSetup::reset).
     pub fn mark_standalone(&mut self) {
         self.standalone = true;
+    }
+
+    pub(crate) fn is_standalone(&self) -> bool {
+        self.standalone
     }
 
     pub(super) fn needs_observation(&self) -> bool {
@@ -813,7 +818,17 @@ mod pool_tests {
         assert_eq!(plan(&f), ReturnPlan::Reset);
         f.confirm_delivery().unwrap();
 
+        assert!(!f.is_standalone());
+        assert!(f.needs_observation());
+        assert_eq!(plan(&f), ReturnPlan::Rollback);
         f.mark_standalone();
+        let snapshot = f.snapshot().unwrap();
+        assert!(snapshot.is_standalone());
+        assert!(!snapshot.needs_observation());
+        assert_eq!(plan(&snapshot), ReturnPlan::Discard);
+
+        f.confirm_delivery().unwrap();
+        assert!(f.is_standalone());
         assert!(!f.needs_observation());
         assert_eq!(plan(&f), ReturnPlan::Discard);
         assert_eq!(f.checkout_change(), CheckoutChange::Clean);

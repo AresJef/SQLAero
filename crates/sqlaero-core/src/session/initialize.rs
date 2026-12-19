@@ -267,7 +267,8 @@ impl SessionSetup {
     /// and session settings under one reset budget. Preserve the entry timing
     /// separately. The host then runs its init SQL and final delivery check.
     /// # Errors
-    /// Rejects a schema that cannot be restored or command allocation failure.
+    /// Rejects standalone sessions, schemas that cannot be restored, and
+    /// command allocation failures.
     pub fn reset(
         physical: super::shared::Physical,
         options: Options,
@@ -281,6 +282,11 @@ impl SessionSetup {
             facts,
             ..
         } = physical;
+        if facts.is_standalone() {
+            return Err(InitializeError::Confirmation(
+                "standalone session cannot be reset for pool reuse",
+            ));
+        }
         if facts.database.is_none() || (database.is_none() && !facts.can_reset_without_database()) {
             return Err(InitializeError::Confirmation(
                 "reset cannot restore unknown or NULL schema",
