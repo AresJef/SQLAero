@@ -2,8 +2,9 @@
 
 import pytest
 
+from sqlaero import SSL
 from sqlaero.errors import DataError, InterfaceError, OperationalError, ProgrammingError
-from test_public_connection import live, requires_mysql
+from test_public_connection import fixture_port, live, requires_mysql
 
 
 @requires_mysql
@@ -125,3 +126,23 @@ def test_failed_later_binding_keeps_trusted_ss_prefix_local_after_close(label: s
             cursor.nextset()
         assert str(boundary.value) == str(original)
     cursor.close()
+
+
+@requires_mysql
+@pytest.mark.parametrize('label', ['84', '97'])
+@pytest.mark.parametrize('limit', ['result_memory_limit', 'total_result_memory_limit'])
+@pytest.mark.parametrize('action', ['close', 'nextset', 'scroll'])
+def test_plain_tcp_stream_drains_large_row_under_tight_quota(
+    label: str, limit: str, action: str,
+) -> None:
+    with live(label, unix_socket=None, host='127.0.0.1', port=fixture_port(label),
+              ssl=SSL(mode='DISABLED'), **{limit: 50_000}) as connection:
+        cursor = connection.cursor(streaming=True)
+        cursor.execute("SELECT REPEAT('a', 30000) AS v")
+        if action == 'nextset':
+            assert cursor.nextset() is None
+        elif action == 'scroll':
+            cursor.scroll(1)
+            assert cursor.fetchall() == ()
+        cursor.close()
+        assert connection.ping() is True

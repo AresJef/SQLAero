@@ -83,17 +83,19 @@ pub struct Channel {
 const READ_AHEAD: usize = 8192;
 
 // The channel owns unread bytes across packet readers, result sets and SS pauses.
-// A separate bounded transport pool keeps them out of live row reservations.
+// This fixed transport workspace stays with the physical channel once allocated.
+// Its private pool is independent of managed result and connection quotas.
 #[derive(Default)]
 struct PlainInput {
     bytes: Buffer<u8>,
     start: usize,
     end: usize,
+    deferred: Option<io::Result<usize>>,
 }
 
 impl PlainInput {
     fn check_empty(&self) -> Result<(), WireError> {
-        if self.start != self.end {
+        if self.start != self.end || self.deferred.is_some() {
             return Err(WireError::Malformed(
                 "unconsumed plaintext at exchange boundary",
             ));
@@ -101,10 +103,15 @@ impl PlainInput {
         Ok(())
     }
 
+    fn consume(&mut self, target: &mut [u8]) -> usize {
+        let count = target.len().min(self.end - self.start);
+        target[..count].copy_from_slice(&self.bytes[self.start..self.start + count]);
+        self.start += count;
+        count
+    }
+
     fn prepare(&mut self, scope: &Arc<Scope>) -> bool {
-        // Check both result and connection headroom before each refill. Never
-        // hold this credit while framing or a collector allocates its payload.
-        if scope.charge(READ_AHEAD).is_err() {
+        if !scope.has_headroom(READ_AHEAD) {
             return false;
         }
         if self.bytes.is_empty() {
@@ -131,18 +138,40 @@ struct PlainReader<'a, R> {
 impl<R: io::Read> io::Read for PlainReader<'_, R> {
     fn read(&mut self, target: &mut [u8]) -> io::Result<usize> {
         let input = &mut self.input;
-        if input.start == input.end {
-            if target.len() >= READ_AHEAD || !input.prepare(self.scope) {
-                return self.socket.read(target);
-            }
-            let count = self.socket.read(input.bytes.as_mut_slice())?;
-            input.start = 0;
-            input.end = count;
+        if target.is_empty() {
+            return Ok(0);
         }
-        let count = target.len().min(input.end - input.start);
-        target[..count].copy_from_slice(&input.bytes[input.start..input.start + count]);
-        input.start += count;
-        Ok(count)
+        if let Some(result) = input.deferred.take() {
+            return result;
+        }
+        let cached = input.consume(target);
+        if cached == target.len() {
+            return Ok(cached);
+        }
+
+        // Complete the same framing window with at most one socket read. A
+        // cached prefix alone can force an extra payload growth allocation.
+        let target_len = target.len();
+        let remaining = &mut target[cached..];
+        let received = if target_len >= READ_AHEAD || !input.prepare(self.scope) {
+            self.socket.read(remaining)
+        } else {
+            // A small suffix can share its refill with subsequent packets.
+            self.socket.read(input.bytes.as_mut_slice()).map(|count| {
+                input.start = 0;
+                input.end = count;
+                input.consume(remaining)
+            })
+        };
+        match received {
+            // Deliver the prefix first, then expose even a one-shot error
+            // on the next read without retrying or reporting false progress.
+            result @ (Ok(0) | Err(_)) if cached > 0 => {
+                input.deferred = Some(result);
+                Ok(cached)
+            }
+            result => result.map(|count| cached + count),
+        }
     }
 }
 
@@ -731,7 +760,7 @@ pub(crate) fn paused_peer(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
+    use std::io::{Read, Write};
 
     #[test]
     fn unread_plaintext_blocks_command_upload_and_protocol_transitions() {
@@ -818,9 +847,101 @@ mod tests {
         }
     }
 
+    struct Reads<I>(I);
+    impl<'a, I: Iterator<Item = Result<&'a [u8], io::ErrorKind>>> Read for Reads<I> {
+        fn read(&mut self, target: &mut [u8]) -> io::Result<usize> {
+            self.0.next().unwrap()?.read(target)
+        }
+    }
+
+    #[test]
+    fn cached_prefix_preserves_tracked_payload_growth_under_either_quota() {
+        let mut bytes = vec![0x30, 0x75, 0, 0];
+        bytes.resize(30_004, b'A');
+        for (total, limit) in [(47_000, 100_000), (100_000, 47_000)] {
+            let scope = Scope::new(Pool::new(total), limit).unwrap();
+            let baseline = scope.used();
+            let mut input = PlainInput::default();
+            let mut cached = PlainReader {
+                input: &mut input,
+                socket: bytes.as_slice(),
+                scope: &scope,
+            };
+            let mut direct = bytes.as_slice();
+            for mut source in [&mut direct as &mut dyn Read, &mut cached] {
+                let mut message = MessageReader::tracked(30_000, &scope);
+                let Progress::Ready(row) =
+                    message.step(&mut source, &mut Sequence::default()).unwrap()
+                else {
+                    panic!("expected a complete frame");
+                };
+                assert_eq!(row.as_slice(), &bytes[4..]);
+                drop(row);
+                assert_eq!(scope.used(), baseline);
+            }
+            assert_eq!(input.bytes.len(), READ_AHEAD);
+            input.check_empty().unwrap();
+        }
+    }
+
+    #[test]
+    fn cached_prefix_precedes_one_shot_socket_outcomes() {
+        for outcome in [
+            Err(io::ErrorKind::WouldBlock),
+            Err(io::ErrorKind::Interrupted),
+            Err(io::ErrorKind::ConnectionReset),
+            Ok(&b""[..]),
+        ] {
+            let scope = Scope::new(Pool::new(20_000), 20_000).unwrap();
+            let mut input = PlainInput::default();
+            let mut events = [Ok(&b"abc"[..]), outcome, Ok(&b"de"[..])].into_iter();
+            let mut reader = PlainReader {
+                input: &mut input,
+                socket: Reads(&mut events),
+                scope: &scope,
+            };
+            let mut bytes = [0; 5];
+            assert_eq!(reader.read(&mut bytes[..1]).unwrap(), 1);
+            assert_eq!(reader.read(&mut bytes[1..]).unwrap(), 2);
+            assert_eq!(reader.socket.0.len(), 1);
+            assert_eq!(
+                reader.read(&mut bytes[3..]).map_err(|e| e.kind()),
+                outcome.map(<[u8]>::len)
+            );
+            assert_eq!(reader.read(&mut bytes[3..]).unwrap(), 2);
+            assert_eq!(&bytes, b"abcde");
+        }
+    }
+
+    #[test]
+    fn read_ahead_probes_never_compete_with_other_result_allocations() {
+        let pool = Pool::new(20_000);
+        let probing = Scope::new(Arc::clone(&pool), 20_000).unwrap();
+        let allocating = Scope::new(Arc::clone(&pool), 20_000).unwrap();
+        let baseline = pool.used();
+        let mut input = PlainInput::default();
+        assert!(input.prepare(&probing));
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                start.wait();
+                for _ in 0..500_000 {
+                    std::hint::black_box(input.prepare(&probing));
+                }
+            });
+            start.wait();
+            for _ in 0..500_000 {
+                assert_eq!(pool.used(), baseline);
+                let credit = allocating.charge(15_000).unwrap();
+                assert_eq!(pool.used(), baseline + 15_000);
+                drop(credit);
+            }
+        });
+        assert_eq!(pool.used(), baseline);
+    }
+
     #[test]
     fn partial_header_yields_resume_and_retain_the_next_packet() {
-        use std::io::Read;
         for split in 1..4 {
             let scope = Scope::new(Pool::new(65536), 65536).unwrap();
             let mut input = PlainInput::default();
@@ -835,12 +956,6 @@ mod tests {
                 Ok(&[][..]),
             ]
             .into_iter();
-            struct Reads<I>(I);
-            impl<'a, I: Iterator<Item = Result<&'a [u8], io::ErrorKind>>> Read for Reads<I> {
-                fn read(&mut self, target: &mut [u8]) -> io::Result<usize> {
-                    self.0.next().unwrap()?.read(target)
-                }
-            }
             let mut reader = PlainReader {
                 input: &mut input,
                 socket: Reads(&mut events),

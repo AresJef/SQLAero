@@ -126,6 +126,13 @@ impl Scope {
     pub fn used(&self) -> usize {
         self.used.load(Ordering::Relaxed)
     }
+    /// Advisory snapshot for optional work. This reserves no capacity and
+    /// cannot replace the quota checks on a subsequent real allocation.
+    pub(crate) fn has_headroom(&self, bytes: usize) -> bool {
+        self.limit.saturating_sub(self.used()) >= bytes
+            && self.pool.limit.saturating_sub(self.pool.used()) >= bytes
+    }
+
     /// Charge a concrete allocation or fixed native owner.
     ///
     /// # Errors
