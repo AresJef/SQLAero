@@ -3,7 +3,7 @@
 use super::compression::{Algorithm, Codec as CompressionCodec, Options as CompressionOptions};
 use super::deadline::{Direction, IoBudget, TimeoutKind};
 use super::socket::{Transport, TransportError, WaitStatus};
-use crate::memory::{Buffer, Scope};
+use crate::memory::{Buffer, Pool, Scope};
 use crate::protocol::framing::{MessageReader, MessageWriter, Progress, Sequence, WireError};
 use rustls::{ClientConfig, ClientConnection};
 use rustls_pki_types::ServerName;
@@ -77,6 +77,73 @@ pub struct Channel {
     sequence: Sequence,
     local: bool,
     compression: Option<CompressionCodec>,
+    plain: PlainInput,
+}
+
+const READ_AHEAD: usize = 8192;
+
+// The channel owns unread bytes across packet readers, result sets and SS pauses.
+// A separate bounded transport pool keeps them out of live row reservations.
+#[derive(Default)]
+struct PlainInput {
+    bytes: Buffer<u8>,
+    start: usize,
+    end: usize,
+}
+
+impl PlainInput {
+    fn check_empty(&self) -> Result<(), WireError> {
+        if self.start != self.end {
+            return Err(WireError::Malformed(
+                "unconsumed plaintext at exchange boundary",
+            ));
+        }
+        Ok(())
+    }
+
+    fn prepare(&mut self, scope: &Arc<Scope>) -> bool {
+        // Check both result and connection headroom before each refill. Never
+        // hold this credit while framing or a collector allocates its payload.
+        if scope.charge(READ_AHEAD).is_err() {
+            return false;
+        }
+        if self.bytes.is_empty() {
+            let limit = READ_AHEAD + 128;
+            let Ok(storage) = Scope::new(Pool::new(limit), limit) else {
+                return false;
+            };
+            let mut bytes = Buffer::tracked(&storage);
+            if bytes.resize(READ_AHEAD, 0).is_err() {
+                return false;
+            }
+            self.bytes = bytes;
+        }
+        true
+    }
+}
+
+struct PlainReader<'a, R> {
+    input: &'a mut PlainInput,
+    socket: R,
+    scope: &'a Arc<Scope>,
+}
+
+impl<R: io::Read> io::Read for PlainReader<'_, R> {
+    fn read(&mut self, target: &mut [u8]) -> io::Result<usize> {
+        let input = &mut self.input;
+        if input.start == input.end {
+            if target.len() >= READ_AHEAD || !input.prepare(self.scope) {
+                return self.socket.read(target);
+            }
+            let count = self.socket.read(input.bytes.as_mut_slice())?;
+            input.start = 0;
+            input.end = count;
+        }
+        let count = target.len().min(input.end - input.start);
+        target[..count].copy_from_slice(&input.bytes[input.start..input.start + count]);
+        input.start += count;
+        Ok(count)
+    }
 }
 
 /// Translate rustls's full application buffer into resumable backpressure.
@@ -108,6 +175,7 @@ impl Channel {
             sequence: Sequence::default(),
             local,
             compression: None,
+            plain: PlainInput::default(),
         }
     }
 
@@ -126,6 +194,7 @@ impl Channel {
     /// Returns a framing failure if a negotiated transport cannot begin a new
     /// exchange while preceding frame work is still incomplete.
     pub fn new_command(&mut self) -> Result<(), ChannelError> {
+        self.plain.check_empty()?;
         if let Some(compression) = &mut self.compression {
             compression.start_command()?;
         }
@@ -157,6 +226,7 @@ impl Channel {
         algorithm: Algorithm,
         zstd_level: u8,
     ) -> Result<(), ChannelError> {
+        self.plain.check_empty()?;
         if self.compression.is_some() || self.tls.as_ref().is_some_and(|tls| tls.is_handshaking()) {
             return Err(WireError::Malformed(
                 "compression cannot be activated in this channel state",
@@ -181,6 +251,7 @@ impl Channel {
     /// Returns a malformed or failed compression-frame boundary. Intermediate
     /// result sets and streaming row batches must not call this operation.
     pub fn finish_response(&mut self) -> Result<(), ChannelError> {
+        self.plain.check_empty()?;
         if let Some(compression) = &mut self.compression {
             compression.finish_response()?;
         }
@@ -213,6 +284,7 @@ impl Channel {
         config: Arc<ClientConfig>,
         name: ServerName<'static>,
     ) -> Result<(), ChannelError> {
+        self.plain.check_empty()?;
         if self.tls.is_some() {
             return Err(WireError::Malformed("TLS was already started").into());
         }
@@ -330,6 +402,7 @@ impl Channel {
         budget: &mut IoBudget,
         scope: SendScope<'_>,
     ) -> Result<Step<()>, ChannelError> {
+        self.plain.check_empty()?;
         budget.check()?;
         if self.compression.is_some() {
             if matches!(scope, SendScope::None) {
@@ -389,8 +462,20 @@ impl Channel {
             );
         }
         if self.tls.is_none() {
-            return message
-                .step(&mut self.transport.io(budget), &mut self.sequence)
+            let mut socket = self.transport.io(budget);
+            // Authentication uses unscoped reads up to the negotiated upgrade.
+            let progress = if let Some(scope) = scope {
+                let mut reader = PlainReader {
+                    input: &mut self.plain,
+                    socket,
+                    scope,
+                };
+                message.step(&mut reader, &mut self.sequence)
+            } else {
+                self.plain.check_empty()?;
+                message.step(&mut socket, &mut self.sequence)
+            };
+            return progress
                 .map(|step| convert(step, Direction::Read))
                 .map_err(ChannelError::from);
         }
@@ -647,6 +732,166 @@ pub(crate) fn paused_peer(
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn unread_plaintext_blocks_command_upload_and_protocol_transitions() {
+        let (mut channel, mut budget, peer) = paused_peer(vec![1], None);
+        let mut request = MessageWriter::new(1, 1).unwrap();
+        assert!(matches!(
+            channel.send_until_control(&mut request, &[1], &mut budget, None),
+            Ok(ControlStep::Ready(()))
+        ));
+        let mut socket = peer.join().unwrap();
+        socket.write_all(&[1, 0, 0, 1, 42, 0, 0, 0, 2]).unwrap();
+        let mut greeting = MessageReader::new(1);
+        assert!(
+            matches!(channel.receive_until_control(&mut greeting, &mut budget, None), Ok(ControlStep::Ready(value)) if value.as_slice() == [42])
+        );
+        assert!(channel.plain.bytes.is_empty());
+        let scope = Scope::new(Pool::new(65536), 65536).unwrap();
+        assert!(channel.plain.prepare(&scope));
+        // Model a prefetched header independently of TCP segmentation.
+        channel.plain.end = 4;
+        assert!(channel.finish_response().is_err());
+        assert!(channel.new_command().is_err());
+        assert!(channel.enable_compression(Algorithm::Zlib, 3).is_err());
+        let config = ClientConfig::builder()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+        assert!(
+            channel
+                .start_tls(Arc::new(config), ServerName::try_from("localhost").unwrap())
+                .is_err()
+        );
+        let mut upload = MessageWriter::new(1, 1).unwrap();
+        assert!(
+            channel
+                .send_step(&mut upload, &[1], &mut budget, Some(&scope))
+                .is_err()
+        );
+        assert!(!upload.has_started());
+    }
+
+    #[test]
+    fn read_ahead_rejects_oversize_before_payload_allocation() {
+        let scope = Scope::new(Pool::new(65536), 65536).unwrap();
+        let before = scope.used();
+        let mut input = PlainInput::default();
+        let mut reader = PlainReader {
+            input: &mut input,
+            socket: &[9, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 0, 0, 1][..],
+            scope: &scope,
+        };
+        let mut message = MessageReader::tracked(8, &scope);
+        assert!(matches!(
+            message.step(&mut reader, &mut Sequence::default()),
+            Err(WireError::Limit {
+                required: 9,
+                limit: 8
+            })
+        ));
+        assert_eq!(scope.used(), before);
+        assert_eq!(input.start, 4);
+        assert_eq!(input.end, 17);
+        assert!(input.check_empty().is_err());
+    }
+
+    #[test]
+    fn tight_result_or_connection_credit_reads_only_the_current_packet() {
+        for (total, limit) in [(128, 65536), (65536, 128)] {
+            let scope = Scope::new(Pool::new(total), limit).unwrap();
+            let mut input = PlainInput::default();
+            let mut reader = PlainReader {
+                input: &mut input,
+                socket: &[1, 0, 0, 0, 42, 0, 0, 0, 1][..],
+                scope: &scope,
+            };
+            let mut message = MessageReader::tracked(1, &scope);
+            let Progress::Ready(value) =
+                message.step(&mut reader, &mut Sequence::default()).unwrap()
+            else {
+                panic!("expected complete row");
+            };
+            assert_eq!(value.as_slice(), &[42]);
+            assert_eq!(reader.socket, &[0, 0, 0, 1]);
+            assert!(input.bytes.is_empty());
+        }
+    }
+
+    #[test]
+    fn partial_header_yields_resume_and_retain_the_next_packet() {
+        use std::io::Read;
+        for split in 1..4 {
+            let scope = Scope::new(Pool::new(65536), 65536).unwrap();
+            let mut input = PlainInput::default();
+            let bytes = [1, 0, 0, 255, 42, 0, 0, 0, 0];
+            let mut sequence = Sequence::new(255);
+            let mut message = MessageReader::tracked(1, &scope);
+            let mut events = [
+                Ok(&bytes[..split]),
+                Err(io::ErrorKind::Interrupted),
+                Err(io::ErrorKind::WouldBlock),
+                Ok(&bytes[split..]),
+                Ok(&[][..]),
+            ]
+            .into_iter();
+            struct Reads<I>(I);
+            impl<'a, I: Iterator<Item = Result<&'a [u8], io::ErrorKind>>> Read for Reads<I> {
+                fn read(&mut self, target: &mut [u8]) -> io::Result<usize> {
+                    self.0.next().unwrap()?.read(target)
+                }
+            }
+            let mut reader = PlainReader {
+                input: &mut input,
+                socket: Reads(&mut events),
+                scope: &scope,
+            };
+            assert!(matches!(
+                message.step(&mut reader, &mut sequence),
+                Ok(Progress::Yield)
+            ));
+            assert!(matches!(
+                message.step(&mut reader, &mut sequence),
+                Ok(Progress::Pending)
+            ));
+            assert!(
+                matches!(message.step(&mut reader, &mut sequence), Ok(Progress::Ready(row)) if row.as_slice() == [42])
+            );
+            assert!(reader.input.check_empty().is_err());
+            let mut next = MessageReader::tracked(1, &scope);
+            assert!(
+                matches!(next.step(&mut reader, &mut sequence), Ok(Progress::Ready(row)) if row.is_empty())
+            );
+            assert_eq!(sequence.next(), 1);
+            reader.input.check_empty().unwrap();
+            let mut last = MessageReader::tracked(1, &scope);
+            assert!(
+                matches!(last.step(&mut reader, &mut sequence), Err(WireError::Io(error)) if error.kind() == io::ErrorKind::UnexpectedEof)
+            );
+        }
+    }
+
+    #[test]
+    fn large_plain_frame_reads_directly_and_consumes_wrapped_terminator() {
+        use crate::protocol::framing::{MAX_FRAME_PAYLOAD, read_message, write_message};
+        let scope = Scope::new(Pool::new(65536), 65536).unwrap();
+        let mut input = PlainInput::default();
+        let payload = vec![42; MAX_FRAME_PAYLOAD];
+        let mut bytes = Vec::new();
+        write_message(&mut bytes, &payload, &mut Sequence::new(255), payload.len()).unwrap();
+        let mut reader = PlainReader {
+            input: &mut input,
+            socket: bytes.as_slice(),
+            scope: &scope,
+        };
+        let mut sequence = Sequence::new(255);
+        assert_eq!(
+            read_message(&mut reader, &mut sequence, payload.len()).unwrap(),
+            payload
+        );
+        assert_eq!(sequence.next(), 1);
+        input.check_empty().unwrap();
+    }
 
     #[test]
     fn tls_application_buffer_pressure_preserves_partial_writes() {
