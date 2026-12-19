@@ -82,7 +82,9 @@ pub struct Channel {
 
 const READ_AHEAD: usize = 8192;
 
-// The channel owns unread bytes across packet readers, result sets and SS pauses.
+// Like the socket receive queue, unread plaintext and deferred read outcomes
+// survive command boundaries and writes. Only a layer change or a read that
+// bypasses this queue requires it to be empty.
 // This fixed transport workspace stays with the physical channel once allocated.
 // Its private pool is independent of managed result and connection quotas.
 #[derive(Default)]
@@ -97,7 +99,7 @@ impl PlainInput {
     fn check_empty(&self) -> Result<(), WireError> {
         if self.start != self.end || self.deferred.is_some() {
             return Err(WireError::Malformed(
-                "unconsumed plaintext at exchange boundary",
+                "unconsumed plaintext at transport layer boundary",
             ));
         }
         Ok(())
@@ -217,13 +219,13 @@ impl Channel {
     }
 
     /// Begin a new command's packet sequence after the preceding exchange has
-    /// been fully consumed. This never creates a new operation timeout budget.
+    /// been fully consumed. Preserve any plaintext prefetched for the next
+    /// exchange and keep the existing operation timeout budget.
     ///
     /// # Errors
     /// Returns a framing failure if a negotiated transport cannot begin a new
     /// exchange while preceding frame work is still incomplete.
     pub fn new_command(&mut self) -> Result<(), ChannelError> {
-        self.plain.check_empty()?;
         if let Some(compression) = &mut self.compression {
             compression.start_command()?;
         }
@@ -275,12 +277,12 @@ impl Channel {
     /// Certify the already received whole-command boundary without reading a
     /// future frame. Compressed frames must have ended and passed validation
     /// before their final response may become a confirmed session fact.
+    /// Plaintext read-ahead belongs to the next read, even for deferred EOF.
     ///
     /// # Errors
     /// Returns a malformed or failed compression-frame boundary. Intermediate
     /// result sets and streaming row batches must not call this operation.
     pub fn finish_response(&mut self) -> Result<(), ChannelError> {
-        self.plain.check_empty()?;
         if let Some(compression) = &mut self.compression {
             compression.finish_response()?;
         }
@@ -431,7 +433,9 @@ impl Channel {
         budget: &mut IoBudget,
         scope: SendScope<'_>,
     ) -> Result<Step<()>, ChannelError> {
-        self.plain.check_empty()?;
+        if self.compression.is_some() || self.tls.is_some() {
+            self.plain.check_empty()?;
+        }
         budget.check()?;
         if self.compression.is_some() {
             if matches!(scope, SendScope::None) {
@@ -766,7 +770,7 @@ mod tests {
     use std::io::{Read, Write};
 
     #[test]
-    fn unread_plaintext_blocks_command_upload_and_protocol_transitions() {
+    fn unread_plaintext_blocks_bypass_and_protocol_transitions() {
         let (mut channel, mut budget, peer) = paused_peer(vec![1], None);
         let mut request = MessageWriter::new(1, 1).unwrap();
         assert!(matches!(
@@ -784,8 +788,10 @@ mod tests {
         assert!(channel.plain.prepare(&scope));
         // Model a prefetched header independently of TCP segmentation.
         channel.plain.end = 4;
-        assert!(channel.finish_response().is_err());
-        assert!(channel.new_command().is_err());
+        assert!(matches!(
+            channel.receive_step(&mut MessageReader::new(1), &mut budget, None),
+            Err(ChannelError::Wire(WireError::Malformed(_)))
+        ));
         assert!(channel.enable_compression(Algorithm::Zlib, 3).is_err());
         let config = ClientConfig::builder()
             .with_root_certificates(rustls::RootCertStore::empty())
@@ -795,6 +801,8 @@ mod tests {
                 .start_tls(Arc::new(config), ServerName::try_from("localhost").unwrap())
                 .is_err()
         );
+        // Simulate a violated post-upgrade invariant without consuming the queue.
+        channel.compression = Some(CompressionCodec::new(Algorithm::Zlib, 3).unwrap());
         let mut upload = MessageWriter::new(1, 1).unwrap();
         assert!(
             channel
@@ -802,6 +810,99 @@ mod tests {
                 .is_err()
         );
         assert!(!upload.has_started());
+    }
+
+    #[test]
+    fn partial_compressed_frame_still_blocks_exchange_boundaries() {
+        let (mut channel, mut budget, peer) = paused_peer(vec![3], Some(Algorithm::Zlib));
+        let scope = Scope::new(Pool::new(4_000_000), 4_000_000).unwrap();
+        let mut request = MessageWriter::new(1, 1).unwrap();
+        assert!(matches!(
+            channel.send_until_control(&mut request, &[3], &mut budget, Some(&scope)),
+            Ok(ControlStep::Ready(()))
+        ));
+        let mut socket = peer.join().unwrap();
+        socket.write_all(&[5]).unwrap();
+        channel.wait(Direction::Read, &mut budget).unwrap();
+        assert!(matches!(
+            channel.receive_step(&mut MessageReader::new(1), &mut budget, Some(&scope)),
+            Ok(Step::Wait(Direction::Read))
+        ));
+        assert!(channel.finish_response().is_err());
+        assert!(channel.new_command().is_err());
+    }
+
+    #[test]
+    fn plaintext_read_ahead_survives_command_sequence_reset() {
+        let (mut channel, mut budget, peer) = paused_peer(vec![3], None);
+        let scope = Scope::new(Pool::new(65536), 65536).unwrap();
+        // Keep the peer silent. Both responses must come from the same refill.
+        assert!(channel.plain.prepare(&scope));
+        channel.plain.bytes.as_mut_slice()[..10].copy_from_slice(&[1, 0, 0, 1, 42, 1, 0, 0, 1, 43]);
+        channel.plain.end = 10;
+        for expected in [42, 43] {
+            channel.new_command().unwrap();
+            let mut request = MessageWriter::new(1, 1).unwrap();
+            assert!(matches!(
+                channel.send_until_control(&mut request, &[3], &mut budget, Some(&scope)),
+                Ok(ControlStep::Ready(()))
+            ));
+            let mut reader = MessageReader::new(1);
+            assert!(matches!(
+                channel.receive_until_control(&mut reader, &mut budget, Some(&scope)),
+                Ok(ControlStep::Ready(value)) if value.as_slice() == [expected]
+            ));
+            channel.finish_response().unwrap();
+        }
+        channel.plain.check_empty().unwrap();
+        let mut second = [0; 5];
+        peer.join().unwrap().read_exact(&mut second).unwrap();
+        assert_eq!(second, [1, 0, 0, 0, 3]);
+    }
+
+    #[test]
+    fn deferred_plaintext_eof_belongs_to_the_next_read() {
+        let (mut channel, mut budget, peer) = paused_peer(vec![3], None);
+        let scope = Scope::new(Pool::new(65536), 65536).unwrap();
+        let mut reader = PlainReader {
+            input: &mut channel.plain,
+            socket: &[41, 42][..],
+            scope: &scope,
+        };
+        assert_eq!(reader.read(&mut [0]).unwrap(), 1);
+        // Deliver the cached prefix before reporting EOF from the refill.
+        let mut tail = [0; 2];
+        assert_eq!(reader.read(&mut tail).unwrap(), 1);
+        assert_eq!(tail[0], 42);
+        assert!(matches!(channel.plain.deferred, Some(Ok(0))));
+        channel.finish_response().unwrap();
+        channel.new_command().unwrap();
+        let mut request = MessageWriter::new(1, 1).unwrap();
+        assert!(matches!(
+            channel.send_until_control(&mut request, &[3], &mut budget, Some(&scope)),
+            Ok(ControlStep::Ready(()))
+        ));
+        let _socket = peer.join().unwrap();
+        assert!(matches!(
+            channel.receive_step(&mut MessageReader::new(1), &mut budget, Some(&scope)),
+            Err(ChannelError::Wire(WireError::Io(error))) if error.kind() == io::ErrorKind::UnexpectedEof
+        ));
+        channel.plain.check_empty().unwrap();
+    }
+
+    #[test]
+    fn quit_can_be_sent_with_unread_plaintext() {
+        let (mut channel, mut budget, peer) = paused_peer(vec![1], None);
+        let scope = Scope::new(Pool::new(65536), 65536).unwrap();
+        assert!(channel.plain.prepare(&scope));
+        channel.plain.end = 4;
+        let mut quit = MessageWriter::new(1, 1).unwrap();
+        assert!(matches!(
+            channel.send_control_until_control(&mut quit, &[1], &mut budget),
+            Ok(ControlStep::Ready(()))
+        ));
+        peer.join().unwrap();
+        assert_eq!((channel.plain.start, channel.plain.end), (0, 4));
     }
 
     #[test]
