@@ -1,10 +1,89 @@
 """Bounded SS failure/ownership checks on an explicitly selected installed build."""
 
+from collections.abc import Callable
+from pathlib import Path
+import socket
+import sys
+
 import pytest
 
 from sqlaero import SSL
 from sqlaero.errors import DataError, InterfaceError, OperationalError, ProgrammingError
-from test_public_connection import fixture_port, live, requires_mysql
+from test_public_connection import fixture_port, live, requires_mysql, run_scripted_peer
+
+
+def closed_peer_query(
+    transport: str, disposition: str, initialize: Callable[[socket.socket, bool], None],
+) -> None:
+    """Run in a child process so SIG_DFL can safely expose a broken write."""
+    from concurrent.futures import ThreadPoolExecutor
+    import errno
+    from functools import partial
+    import signal
+    from tempfile import TemporaryDirectory
+    from types import FrameType
+
+    from sqlaero import connect
+    from sqlaero.errors import SQLAeroErrorCode
+
+    signals = 0
+
+    family: socket.AddressFamily = socket.AF_INET
+    if sys.platform != 'win32' and transport == 'unix':
+        family = socket.AF_UNIX
+    with TemporaryDirectory() as directory, socket.socket(family) as listener, ThreadPoolExecutor(1) as executor:
+        open_client = partial(connect, user='fixture', ssl=SSL(mode='DISABLED'), multi_statements=False,
+                              operation_timeout=3, connect_timeout=3)
+        if transport == 'unix':
+            endpoint = str(Path(directory) / 'peer.sock')
+            listener.bind(endpoint)
+            dial = partial(open_client, unix_socket=endpoint)
+        else:
+            listener.bind(('127.0.0.1', 0))
+            dial = partial(open_client, host='127.0.0.1', port=listener.getsockname()[1])
+        listener.listen(1)
+        listener.settimeout(5)
+
+        def handshake() -> None:
+            with listener.accept()[0] as peer:
+                peer.settimeout(5)
+                initialize(peer, False)
+
+        closed = executor.submit(handshake)
+        with dial() as connection:
+            closed.result(timeout=6)
+            if sys.platform != 'win32':
+                def count_signal(signum: int, frame: FrameType | None) -> None:
+                    nonlocal signals
+                    signals += 1
+
+                signal.signal(signal.SIGPIPE, signal.SIG_DFL if disposition == 'default' else count_signal)
+            with pytest.raises(OperationalError) as caught:
+                connection.cursor().execute('SELECT 1')
+            error = caught.value
+            assert signals == 0 and connection.closed and not error.is_server_error
+            assert error.code == SQLAeroErrorCode.TRANSPORT
+            if transport == 'unix':
+                cause = error.error_info
+                while cause.os_errno is None and cause.cause is not None:
+                    cause = cause.cause
+                assert cause.os_errno == errno.EPIPE
+            print(transport, disposition, type(error).__name__, error.code, error.message, f'signals={signals}')
+
+
+@pytest.mark.parametrize('transport,disposition', [
+    ('tcp', 'native'),
+] if sys.platform == 'win32' else [
+    (transport, disposition)
+    for transport in ('unix', 'tcp')
+    for disposition in ('default', 'handler')
+])
+def test_plain_query_after_peer_close(transport: str, disposition: str) -> None:
+    run_scripted_peer(f"""
+from test_streaming_state_machine import _initialize
+from test_streaming_edges import closed_peer_query
+closed_peer_query({transport!r}, {disposition!r}, _initialize)
+""")
 
 
 @requires_mysql

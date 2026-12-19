@@ -4,7 +4,7 @@ use super::deadline::{Direction, IoBudget, TimeoutKind};
 use mio::event::Source;
 use mio::{Events, Interest, Poll, Registry, Token};
 use socket2::{SockRef, TcpKeepalive};
-use std::io::{self, IoSlice, Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr};
 #[cfg(unix)]
 use std::path::Path;
@@ -270,24 +270,57 @@ impl Read for SocketIo<'_> {
     }
 }
 
-impl SocketIo<'_> {
-    pub(super) fn write_parts(&mut self, first: &[u8], second: &[u8]) -> io::Result<usize> {
-        fn send(stream: &mut impl Write, first: &[u8], second: &[u8]) -> io::Result<usize> {
-            if second.is_empty() {
-                stream.write(first)
-            } else {
-                stream.write_vectored(&[IoSlice::new(first), IoSlice::new(second)])
-            }
+impl Socket {
+    fn write_parts(&mut self, first: &[u8], second: &[u8]) -> io::Result<usize> {
+        // Unknown targets retain the scalar writer's signal policy. Framing
+        // advances by the returned count and retries the remaining payload.
+        let scalar = |socket: &mut Self| match socket {
+            Self::Tcp(stream, _) => stream.write(first),
+            #[cfg(unix)]
+            Self::Unix(stream) => stream.write(first),
+        };
+        if second.is_empty() {
+            return scalar(self);
         }
 
+        std::cfg_select! {
+            any(target_vendor = "apple", windows) => {
+                // Mio sets SO_NOSIGPIPE on Apple. Windows uses WSASend.
+                let slices = [io::IoSlice::new(first), io::IoSlice::new(second)];
+                match self {
+                    Self::Tcp(stream, _) => stream.write_vectored(&slices),
+                    #[cfg(unix)]
+                    Self::Unix(stream) => stream.write_vectored(&slices),
+                }
+            }
+            any(
+                target_os = "linux", target_os = "android", target_os = "hurd",
+                target_os = "dragonfly", target_os = "freebsd", target_os = "openbsd",
+                target_os = "netbsd", target_os = "solaris", target_os = "illumos",
+                target_os = "haiku", target_os = "nto", target_os = "qnx", target_os = "cygwin",
+            ) => {
+                // Match std's scalar MSG_NOSIGNAL policy. Unlike writev, sendmsg
+                // accepts flags. Keep mio's WouldBlock handling via try_io.
+                let slices = [io::IoSlice::new(first), io::IoSlice::new(second)];
+                let send = |socket: SockRef<'_>| {
+                    socket.send_vectored_with_flags(&slices, libc::MSG_NOSIGNAL)
+                };
+                match self {
+                    Self::Tcp(stream, _) => stream.try_io(|| send(SockRef::from(&*stream))),
+                    Self::Unix(stream) => stream.try_io(|| send(SockRef::from(&*stream))),
+                }
+            }
+            _ => { scalar(self) }
+        }
+    }
+}
+
+impl SocketIo<'_> {
+    pub(super) fn write_parts(&mut self, first: &[u8], second: &[u8]) -> io::Result<usize> {
         self.budget
             .check_io(Direction::Write)
             .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))?;
-        let length = match self.socket {
-            Socket::Tcp(socket, _) => send(socket, first, second),
-            #[cfg(unix)]
-            Socket::Unix(socket) => send(socket, first, second),
-        }?;
+        let length = self.socket.write_parts(first, second)?;
         if length > 0 {
             self.budget.progress(Direction::Write);
         }
@@ -320,4 +353,67 @@ fn connected_applies_tcp_keepalive_to_the_socket() {
         assert!(client.nodelay().unwrap());
         assert_eq!(probe.keepalive().unwrap(), seconds.is_some());
     }
+}
+
+#[cfg(test)]
+fn check_plain_writes(mut socket: Socket, mut peer: impl Read) {
+    let timeout = Duration::from_secs(3);
+    let mut budget = IoBudget::new(TimeoutKind::Operation, Some(timeout), None, None);
+    let mut writer = SocketIo {
+        socket: &mut socket,
+        budget: &mut budget,
+    };
+    let first = writer.write_parts(b"head", b"body").unwrap();
+    assert!(matches!(first, 4 | 8));
+    if first == 4 {
+        assert_eq!(writer.write_parts(b"body", &[]).unwrap(), 4);
+    }
+    let mut bytes = [0; 8];
+    peer.read_exact(&mut bytes).unwrap();
+    assert_eq!(&bytes, b"headbody");
+    drop(peer);
+
+    // A TCP FIN can allow one more local send before the reset arrives.
+    loop {
+        match writer.write_parts(b"head", b"body") {
+            Ok(n) => assert!(n > 0),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            Err(error) => {
+                assert!(
+                    matches!(
+                        error.kind(),
+                        io::ErrorKind::BrokenPipe
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::ConnectionAborted
+                            | io::ErrorKind::NotConnected
+                    ),
+                    "{error:?}"
+                );
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn plain_tcp_write_reports_peer_close() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (peer, _) = listener.accept().unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    client.set_nonblocking(true).unwrap();
+    check_plain_writes(
+        Socket::Tcp(mio::net::TcpStream::from_std(client), None),
+        peer,
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn plain_unix_write_reports_peer_close() {
+    let (client, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    client.set_nonblocking(true).unwrap();
+    check_plain_writes(Socket::Unix(mio::net::UnixStream::from_std(client)), peer);
 }
