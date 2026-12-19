@@ -2051,9 +2051,9 @@ pub(crate) fn connect<'py>(
                 )
             })?
             .get();
-        return configured(module, options, started, None, None)
-            .map(|v| v.0)
-            .map_err(PyErr::from);
+        let (connection, _) = configured(module, options, started, None, None)?;
+        connection.facts(py)?.mark_standalone();
+        return Ok(connection);
     }
     let parsed = RawConnectArgs::from_kwargs(py, kwargs, "connect")?
         .parse(py, ParseMode::DirectConnect(started))?;
@@ -2089,7 +2089,7 @@ pub(crate) fn connect<'py>(
     let tcp_keepalive = params.endpoint.tcp_keepalive();
     let unix = matches!(params.endpoint, Endpoint::Unix(_));
     let establish = py.detach(|| Establish::with_budget(params, parsed.budget));
-    establish_connection(
+    let (connection, _) = establish_connection(
         module,
         Initialize::new(
             establish.map_err(|e| errors::at(py, errors::establish(py, e), "connect"))?,
@@ -2105,9 +2105,9 @@ pub(crate) fn connect<'py>(
         },
         parsed.diagnostic_name.as_deref(),
         unix,
-    )
-    .map(|v| v.0)
-    .map_err(PyErr::from)
+    )?;
+    connection.facts(py)?.mark_standalone();
+    Ok(connection)
 }
 pub(crate) fn configured(
     module: &Bound<'_, PyModule>,

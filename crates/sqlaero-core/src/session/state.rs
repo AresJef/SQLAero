@@ -51,6 +51,7 @@ pub enum ContextError {
 /// a known NULL character_set_results is represented by Some(None).
 #[derive(Debug)]
 pub struct Facts {
+    standalone: bool,
     change: CheckoutChange,
     baseline: Option<Baseline>,
     tracking_ready: bool,
@@ -85,6 +86,7 @@ impl From<Confirmed> for Facts {
     fn from(value: Confirmed) -> Self {
         let charset = value.encoding.charset.name;
         Self {
+            standalone: false,
             change: CheckoutChange::Unknown,
             baseline: None,
             tracking_ready: false,
@@ -514,8 +516,14 @@ pub enum ReturnPlan {
 }
 
 impl Facts {
+    /// Permanently end pool return eligibility after standalone setup.
+    #[doc(hidden)]
+    pub fn mark_standalone(&mut self) {
+        self.standalone = true;
+    }
+
     pub(super) fn needs_observation(&self) -> bool {
-        self.tracking_ready || self.change == CheckoutChange::Clean
+        !self.standalone && (self.tracking_ready || self.change == CheckoutChange::Clean)
     }
 
     pub(super) fn mark_changed(&mut self) {
@@ -590,7 +598,8 @@ impl Facts {
         ) else {
             return ReturnPlan::Discard;
         };
-        if scheduled
+        if self.standalone
+            || scheduled
             || unread
             || !synchronized
             || !pool_open
@@ -623,6 +632,7 @@ impl Facts {
     pub(super) fn snapshot(&self) -> Result<Self, WireError> {
         let copy = |value: &Option<String>| value.as_deref().map(try_owned_str).transpose();
         Ok(Self {
+            standalone: self.standalone,
             change: CheckoutChange::Unknown,
             baseline: None,
             tracking_ready: false,
@@ -792,6 +802,32 @@ mod pool_tests {
         f.database = None;
         assert_eq!(plan(&f), ReturnPlan::Discard);
     }
+    #[test]
+    fn standalone_skips_only_pool_observation() {
+        let mut f = facts();
+        assert!(f.needs_observation());
+        assert_eq!(plan(&f), ReturnPlan::ReuseClean);
+        apply(&mut f, 3, 5, b"\x08T_______");
+        assert_eq!(plan(&f), ReturnPlan::Rollback);
+        f.multi_statements = Some(!f.multi_statements.unwrap());
+        assert_eq!(plan(&f), ReturnPlan::Reset);
+        f.confirm_delivery().unwrap();
+
+        f.mark_standalone();
+        assert!(!f.needs_observation());
+        assert_eq!(plan(&f), ReturnPlan::Discard);
+        assert_eq!(f.checkout_change(), CheckoutChange::Clean);
+        assert!(f.tracking_ready);
+        assert!(f.has_delivery_baseline());
+        f.invalidate_status();
+        assert_eq!(f.status, None);
+        apply(&mut f, 2, 1, b"\x05other");
+        assert_eq!(f.status, Some(StatusFlags::from_bits_retain(0x4002)));
+        assert_eq!(f.database.as_ref().unwrap().as_deref(), Some(&b"other"[..]));
+        assert!(!f.needs_observation());
+        assert_eq!(plan(&f), ReturnPlan::Discard);
+    }
+
     #[test]
     fn transaction_flags_do_not_imply_type_two_and_off_cannot_hide() {
         let mut f = facts();
