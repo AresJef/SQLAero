@@ -18,6 +18,7 @@ struct FirstWriteCommit {
 struct Operation {
     wire: WireSession,
     sent: bool,
+    healthy: bool,
     delivered: bool,
     commit: FirstWriteCommit,
     ticket: Option<OperationSettlement>,
@@ -94,6 +95,7 @@ impl Connection {
         let operation = Operation {
             wire,
             sent: owner.is_some(),
+            healthy: true,
             delivered: false,
             commit: FirstWriteCommit::default(),
             ticket,
@@ -148,8 +150,9 @@ impl SharedOperationSlot {
             return;
         };
         drop(guard);
-        let reusable =
-            (!operation.sent || (success && operation.delivered)) && !self.connection.is_closed();
+        let reusable = operation.healthy
+            && (!operation.sent || (success && operation.delivered))
+            && !self.connection.is_closed();
         if reusable && let Ok(mut storage) = self.connection.wire.lock() {
             *storage = Some(operation.wire);
         } else {
@@ -175,11 +178,23 @@ impl SharedOperationSlot {
         let result = if self.gate.cancelled() || self.connection.is_closed() {
             Err(cancelled())
         } else if let Some(op) = guard.as_mut() {
-            work(op)
+            let result = work(op);
+            if let Err(error) = &result
+                && !op.wire.channel.discarded_unsent_command()
+                && fatal_channel_error(error)
+            {
+                op.healthy = false;
+            }
+            result
         } else {
             Err(cancelled())
         };
+        let failed = guard.as_ref().is_some_and(|op| !op.healthy);
         drop(guard);
+        if failed {
+            self.settle(false);
+            return result;
+        }
         // A failed try_lock by cancel always precedes this post-unlock check.
         if self.gate.cancelled() || self.connection.is_closed() {
             self.settle(false);
@@ -192,10 +207,11 @@ impl SharedOperationSlot {
         match pending {
             Pending::Wait(dir) => {
                 let ready = std::future::poll_fn(|cx| {
-                    match self.step(|op| Ok(op.wire.channel.transport.poll_ready(cx, dir))) {
-                        Ok(poll) => {
-                            poll.map_err(|e| QueryError::Channel(ChannelError::Transport(e.into())))
-                        }
+                    match self.step(|op| match op.wire.channel.transport.poll_ready(cx, dir) {
+                        Poll::Ready(Err(e)) => Err(ChannelError::Transport(e.into()).into()),
+                        other => Ok(other.map(|_| Ok(()))),
+                    }) {
+                        Ok(poll) => poll,
                         Err(e) => Poll::Ready(Err(e)),
                     }
                 });
@@ -219,38 +235,31 @@ fn cancelled() -> QueryError {
     ChannelError::Transport(std::io::Error::from(std::io::ErrorKind::Interrupted).into()).into()
 }
 
-impl Operation {
-    fn commit(&mut self, connection: &Connection) -> Result<(), QueryError> {
-        if self.sent {
-            return Ok(());
+// NotSent describes framing progress only. A failed descriptor, TLS engine
+// or codec cannot be put back even if the first write accepted no bytes.
+fn fatal_channel_error(error: &QueryError) -> bool {
+    use crate::transport::socket::TransportError;
+    match error {
+        QueryError::Channel(
+            ChannelError::Timeout(_) | ChannelError::Transport(TransportError::Timeout(_)),
+        ) => false,
+        QueryError::Channel(_)
+        | QueryError::Wire(WireError::Io(_) | WireError::Decode(_) | WireError::Sequence { .. }) => {
+            true
         }
-        self.sent = true;
-        if self.commit.dirty == Some(true) {
-            connection
-                .facts
-                .lock()
-                .map_err(|_| WireError::Malformed("invalid session facts"))?
-                .mark_changed();
-        }
-        if let Some(key) = self.commit.stream.take() {
-            self.wire.owner = Some(key)
-        }
-        if let Some((index, id)) = self.commit.deferred.take() {
-            let mut statements = connection
-                .statement_releases
-                .lock()
-                .map_err(|_| WireError::Malformed("invalid deferred statements"))?;
-            if statements.pending.get(index) != Some(&id) {
-                return Err(WireError::Malformed("statement release changed").into());
-            }
-            statements.pending.remove(index);
-            connection
-                .releases_pending
-                .store(!statements.pending.is_empty(), Ordering::Release);
-        }
-        Ok(())
+        _ => false,
     }
+}
 
+fn available<T>(lock: &Mutex<T>) -> Result<Option<MutexGuard<'_, T>>, QueryError> {
+    match lock.try_lock() {
+        Ok(guard) => Ok(Some(guard)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Poisoned(_)) => Err(WireError::Malformed("invalid session state").into()),
+    }
+}
+
+impl Operation {
     fn begin(&mut self, resuming: bool) -> Result<(), QueryError> {
         if self.sent && !self.delivered && !resuming {
             return Err(WireError::Malformed("unfinished command").into());
@@ -307,8 +316,8 @@ impl OwnedLease {
         gate: &AsyncBlockingGate,
         data: &[u8],
     ) -> Result<Response, QueryError> {
-        self.advance_async(job, budget, gate, |job, c, b| {
-            job.advance_with_data(c, b, data)
+        self.advance_async(job, budget, gate, |job, channel, budget| {
+            job.advance_with_data(channel, budget, data)
         })
         .await
     }
@@ -381,13 +390,12 @@ impl OwnedLease {
         job: &mut Query,
         budget: &mut IoBudget,
         gate: &AsyncBlockingGate,
-        mut advance: impl FnMut(
+        advance: impl FnMut(
             &mut Query,
             &mut Channel,
             &mut IoBudget,
         ) -> Result<ControlStep<T>, QueryError>,
     ) -> Result<T, QueryError> {
-        let connection = &self.slot.connection;
         self.slot.step(|op| {
             if !job.starting()
                 && !job
@@ -400,14 +408,32 @@ impl OwnedLease {
             }
             op.begin(!job.starting())
         })?;
+        let result = self.drive_query(job, budget, gate, advance).await;
+        if result.is_err() && job.abort_local() {
+            self.slot.cancel();
+        }
+        result
+    }
+
+    async fn drive_query<T>(
+        &mut self,
+        job: &mut Query,
+        budget: &mut IoBudget,
+        gate: &AsyncBlockingGate,
+        mut advance: impl FnMut(
+            &mut Query,
+            &mut Channel,
+            &mut IoBudget,
+        ) -> Result<ControlStep<T>, QueryError>,
+    ) -> Result<T, QueryError> {
+        let connection = &self.slot.connection;
         loop {
             budget.check().map_err(ChannelError::from)?;
             let (step, pending) = self.slot.step(|op| {
                 if job.starting() && op.commit.dirty.is_none() {
-                    let facts = connection
-                        .facts
-                        .lock()
-                        .map_err(|_| WireError::Malformed("invalid session facts"))?;
+                    let Some(facts) = available(&connection.facts)? else {
+                        return Ok((ControlStep::Control, Pending::Control));
+                    };
                     if let Some(id) = job.statement_id() {
                         job.execution = op.wire.cache.execution().filter(|e| e.1 == id);
                     }
@@ -419,9 +445,26 @@ impl OwnedLease {
                     }
                     return Ok((ControlStep::Control, Pending::Control));
                 }
+                // Acquire the commit target before entering the writer. A busy
+                // observer delays the first write, never post-write retirement.
+                let dirty = if !op.sent && op.commit.dirty == Some(true) {
+                    let Some(facts) = available(&connection.facts)? else {
+                        return Ok((ControlStep::Control, Pending::Control));
+                    };
+                    Some(facts)
+                } else {
+                    None
+                };
+                if self.slot.gate.cancelled() {
+                    return Ok((ControlStep::Control, Pending::Control));
+                }
                 let result = advance(job, &mut op.wire.channel, budget);
                 if job.progress() != RequestProgress::NotSent && !op.sent {
-                    op.commit(connection)?;
+                    op.sent = true;
+                    if let Some(mut facts) = dirty {
+                        facts.mark_changed()
+                    }
+                    op.wire.owner = op.commit.stream.take();
                     if let Some(key) = &op.wire.owner {
                         job.response_key = Some(key.clone());
                         self.owner = Some(Arc::new(OwnedCommand {
@@ -455,10 +498,7 @@ impl OwnedLease {
                 return Ok(value);
             }
             if matches!(pending, Pending::FileRead) {
-                job.upload()
-                    .ok_or(WireError::Malformed("missing LOCAL upload"))?
-                    .read_async(budget, gate, &self.slot.gate)
-                    .await?;
+                job.read_local_async(budget, gate, &self.slot.gate).await?;
             } else {
                 self.slot.resume(pending, budget).await?
             }
@@ -475,13 +515,24 @@ impl OwnedLease {
     ) -> Result<Statement, QueryError> {
         self.slot.step(|op| op.begin(false))?;
         loop {
+            let observed = match available(&self.slot.connection.facts)? {
+                Some(facts) => matches!(job.observe(&facts), ControlStep::Ready(())),
+                None => false,
+            };
+            if observed {
+                break;
+            }
+            self.slot.resume(Pending::Control, budget).await?;
+        }
+        loop {
             let (step, pending) = self.slot.step(|op| {
+                budget.check().map_err(ChannelError::from)?;
                 let result = PrepareIo {
                     connection: &self.slot.connection,
                     cache: &mut op.wire.cache,
                     channel: &mut op.wire.channel,
                 }
-                .advance(job, budget);
+                .advance_observed(job, budget);
                 op.delivered =
                     matches!(result, Ok(ControlStep::Ready(_))) || job.received_server_err();
                 op.sent |= job.progress() != RequestProgress::NotSent;
@@ -502,35 +553,61 @@ impl OwnedLease {
         budget: &mut IoBudget,
     ) -> Result<Option<u32>, QueryError> {
         let connection = &self.slot.connection;
-        let Some((id, mut job)) = self.slot.step(|op| {
-            op.begin(false)?;
-            let statements = connection
-                .statement_releases
-                .lock()
-                .map_err(|_| WireError::Malformed("invalid deferred statements"))?;
-            let Some(&id) = statements.pending.last() else {
-                return Ok(None);
-            };
-            op.commit.deferred = Some((statements.pending.len() - 1, id));
-            Ok(Some((
-                id,
-                crate::protocol::prepared::Close::new_control(id, op.wire.max_send)?,
-            )))
-        })?
-        else {
-            return Ok(None);
+        self.slot.step(|op| op.begin(false))?;
+        let (index, id) = loop {
+            let entry = available(&connection.statement_releases)?.map(|s| {
+                s.pending
+                    .iter()
+                    .enumerate()
+                    .next_back()
+                    .map(|(i, id)| (i, *id))
+            });
+            match entry {
+                Some(Some(entry)) => break entry,
+                Some(None) => return Ok(None),
+                None => self.slot.resume(Pending::Control, budget).await?,
+            }
         };
+        let mut job = self.slot.step(|op| {
+            op.commit.deferred = Some((index, id));
+            Ok(crate::protocol::prepared::Close::new_control(
+                id,
+                op.wire.max_send,
+            )?)
+        })?;
         self.slot.resume(Pending::Control, budget).await?;
         loop {
             let (step, pending) = self.slot.step(|op| {
+                let queue = if let Some((index, id)) = op.commit.deferred {
+                    let Some(statements) = available(&connection.statement_releases)? else {
+                        return Ok((ControlStep::Control, Pending::Control));
+                    };
+                    if statements.pending.get(index) != Some(&id) {
+                        return Err(WireError::Malformed("statement release changed").into());
+                    }
+                    Some(statements)
+                } else {
+                    None
+                };
+                if self.slot.gate.cancelled() {
+                    return Ok((ControlStep::Control, Pending::Control));
+                }
                 let result = StatementCloseIo {
                     cache: &mut op.wire.cache,
                     channel: &mut op.wire.channel,
                 }
                 .advance(&mut job, budget);
                 op.delivered = matches!(result, Ok(ControlStep::Ready(())));
-                if job.has_started() {
-                    op.commit(connection)?
+                if job.has_started()
+                    && let Some(mut statements) = queue
+                {
+                    op.sent = true;
+                    op.commit.deferred = None;
+                    statements.pending.remove(index);
+                    if statements.pending.is_empty() {
+                        statements.pending = Vec::new();
+                        connection.releases_pending.store(false, Ordering::Release);
+                    }
                 }
                 Ok((result?, op.pending()))
             })?;

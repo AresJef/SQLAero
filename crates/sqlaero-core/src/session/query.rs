@@ -219,8 +219,30 @@ impl Query {
         ControlStep::Ready(dirty)
     }
 
-    pub(super) fn upload(&mut self) -> Option<&mut Upload> {
-        self.local_upload.as_mut()
+    pub(super) fn abort_local(&mut self) -> bool {
+        if !self.local_upload.as_ref().is_some_and(Upload::is_requested) {
+            return false;
+        }
+        self.local_progress = self.local_upload.take().map(|upload| upload.progress());
+        self.phase = ResponsePhase::Finished;
+        self.response_key = None;
+        true
+    }
+
+    pub(super) async fn read_local_async(
+        &mut self,
+        budget: &mut IoBudget,
+        gate: &crate::transport::asynchronous::AsyncBlockingGate,
+        cancel: &crate::transport::asynchronous::CancelGate,
+    ) -> Result<(), QueryError> {
+        let phase = std::mem::replace(&mut self.phase, ResponsePhase::Finished);
+        self.local_upload
+            .as_mut()
+            .ok_or(WireError::Malformed("missing LOCAL upload"))?
+            .read_async(budget, gate, cancel)
+            .await?;
+        self.phase = phase;
+        Ok(())
     }
 
     pub(super) fn statement_id(&self) -> Option<u32> {

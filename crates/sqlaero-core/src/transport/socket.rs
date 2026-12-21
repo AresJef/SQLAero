@@ -104,6 +104,17 @@ struct SyncTransport {
 }
 
 impl Transport {
+    // While the cancellation side owns the descriptor, the channel must
+    // reject every accidental I/O attempt, including after an aborted wait.
+    pub(super) fn take_async(&mut self) -> Self {
+        std::mem::replace(
+            self,
+            Self {
+                kind: TransportKind::Async(AsyncTransport::Invalid),
+            },
+        )
+    }
+
     /// Start a TCP connection. Completion must be confirmed with connected().
     ///
     /// # Errors

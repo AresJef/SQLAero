@@ -70,7 +70,7 @@ fn ticket(count: &Arc<AtomicUsize>, expected: bool) -> Option<OperationSettlemen
         assert_eq!(count.fetch_add(1, Ordering::SeqCst), 0);
     }))
 }
-fn pending<F: Future>(mut future: std::pin::Pin<&mut F>) {
+fn pending<F: Future + Send>(mut future: std::pin::Pin<&mut F>) {
     assert!(
         future
             .as_mut()
@@ -194,6 +194,15 @@ fn async_h3_prewrite_observation_stream_and_deferred_close_restore() {
         let mut lease = connection.try_owned(None).unwrap();
         assert_eq!(lease.release_async(&mut budget()).await.unwrap(), Some(42));
         assert_eq!(lease.release_async(&mut budget()).await.unwrap(), Some(17));
+        assert_eq!(
+            connection
+                .statement_releases
+                .lock()
+                .unwrap()
+                .pending
+                .capacity(),
+            0
+        );
         peer.write_all(OK).unwrap();
         lease
             .query_async(&mut query(b"\x03SELECT 1"), &mut budget(), &gate, &[])
@@ -634,5 +643,673 @@ fn async_late_cancellation_cannot_claim_completed_lease() {
             connection.facts.lock().unwrap().checkout_change(),
             CheckoutChange::Changed
         );
+    });
+}
+#[test]
+fn async_managed_output_and_skip() {
+    use crate::protocol::framing::{Sequence, write_message};
+    use crate::result::text::{RowBatch, StreamEvent};
+    use crate::session::query::Managed;
+    use mysql_common::constants::ColumnType;
+    use mysql_common::proto::MySerialize;
+    use std::num::NonZeroUsize;
+    fn request() -> Vec<u8> {
+        vec![0x17, 1, 0, 0, 0, 0, 1, 0, 0, 0]
+    }
+    fn row(value: i64) -> Vec<u8> {
+        let mut bytes = vec![0, 0];
+        bytes.extend_from_slice(&value.to_le_bytes());
+        bytes
+    }
+    fn end(status: StatusFlags, legacy: bool) -> Vec<u8> {
+        let flags = status.bits().to_le_bytes();
+        if legacy {
+            vec![0xfe, 0, 0, flags[0], flags[1]]
+        } else {
+            vec![0xfe, 0, 0, flags[0], flags[1], 0, 0]
+        }
+    }
+    fn set(values: &[i64], output: bool, legacy: bool) -> Vec<Vec<u8>> {
+        let status =
+            StatusFlags::SERVER_STATUS_AUTOCOMMIT | StatusFlags::SERVER_MORE_RESULTS_EXISTS;
+        let output_status = status | StatusFlags::SERVER_PS_OUT_PARAMS;
+        let mut column = Vec::new();
+        mysql_common::packets::Column::new(ColumnType::MYSQL_TYPE_LONGLONG)
+            .with_name(b"same_name")
+            .serialize(&mut column);
+        let mut packets = vec![vec![1], column];
+        if legacy {
+            packets.push(end(if output { output_status } else { status }, true));
+        }
+        packets.extend(values.iter().map(|value| row(*value)));
+        packets.push(end(
+            if output {
+                if legacy {
+                    StatusFlags::SERVER_STATUS_AUTOCOMMIT
+                } else {
+                    output_status
+                }
+            } else {
+                status
+            },
+            legacy,
+        ));
+        packets
+    }
+    fn final_ok() -> Vec<u8> {
+        vec![0, 0, 0, 2, 0, 0, 0]
+    }
+    fn value(rows: &RowBatch) -> i64 {
+        assert_eq!(rows.row_count, 1);
+        i64::from_le_bytes(
+            rows.row(0).unwrap()[0]
+                .get(&rows.bytes)
+                .unwrap()
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        )
+    }
+    run(async {
+        for legacy in [true, false] {
+            for streaming in [true, false] {
+                let (connection, mut peer) = pair().await;
+                let mut packets = set(&[7], false, legacy);
+                packets.extend(set(&[9], true, legacy));
+                packets.push(final_ok());
+                let mut seq = Sequence::new(1);
+                for packet in packets {
+                    write_message(&mut peer, &packet, &mut seq, 4096).unwrap();
+                }
+                let mut caps =
+                    CapabilityFlags::CLIENT_PROTOCOL_41 | CapabilityFlags::CLIENT_PS_MULTI_RESULTS;
+                if !legacy {
+                    caps.insert(CapabilityFlags::CLIENT_DEPRECATE_EOF);
+                }
+                let mut job = Query::new(request(), caps, 4096, 4096, 1000000).unwrap();
+                if streaming {
+                    job = job.with_streaming().unwrap();
+                }
+                job = job.with_managed_outputs(1).unwrap();
+                let gate = AsyncBlockingGate::new(16);
+                let mut deadline = budget();
+                let mut lease = connection.try_owned(None).unwrap();
+                let mut counts = (0, 0, 0);
+                loop {
+                    if streaming {
+                        match lease
+                            .managed_stream_async(&mut job, &mut deadline, &gate, NonZeroUsize::MIN)
+                            .await
+                            .unwrap()
+                        {
+                            Managed::Public(StreamEvent::Header(_)) => {
+                                counts.0 += 1;
+                                let mut remaining = 1;
+                                assert!(
+                                    lease
+                                        .skip_async(&mut job, &mut deadline, &gate, &mut remaining)
+                                        .await
+                                        .unwrap()
+                                        .is_none()
+                                );
+                                assert_eq!(remaining, 0);
+                            }
+                            Managed::Public(StreamEvent::End { .. }) => counts.1 += 1,
+                            Managed::InternalOutput { .. } => {
+                                counts.2 += 1;
+                                assert_eq!(value(&job.take_call_output().unwrap()), 9);
+                            }
+                            _ => panic!("unexpected row"),
+                        }
+                    } else {
+                        match lease
+                            .managed_async(&mut job, &mut deadline, &gate)
+                            .await
+                            .unwrap()
+                        {
+                            Managed::Public(Response::Rows(batch)) => {
+                                counts.0 += 1;
+                                counts.1 += 1;
+                                assert_eq!(value(&batch), 7);
+                            }
+                            Managed::Public(Response::Command(_)) => counts.1 += 1,
+                            Managed::InternalOutput { .. } => {
+                                counts.2 += 1;
+                                assert_eq!(value(&job.take_call_output().unwrap()), 9);
+                            }
+                            _ => panic!("unexpected response"),
+                        }
+                    }
+                    let owner = lease.finish().unwrap();
+                    if job.is_finished() {
+                        assert!(owner.is_none());
+                        break;
+                    }
+                    lease = owner.unwrap().resume_owned(None).unwrap();
+                }
+                assert_eq!(counts, (1, 2, 1));
+                assert!(connection.try_owned(None).is_ok());
+            }
+        }
+    });
+}
+
+#[test]
+fn async_wouldblock_then_cancel() {
+    run(async {
+        for close in [false, true] {
+            let (connection, mut peer) = pair().await;
+            assert!(connection.defer_statement(99));
+            connection.detach_to_std().unwrap();
+            connection.reattach_tokio().unwrap();
+            let mut lease = connection.try_owned(None).unwrap();
+            let slot = lease.slot();
+            let mut task = Box::pin(async move {
+                if close {
+                    lease.release_async(&mut budget()).await.unwrap();
+                } else {
+                    lease
+                        .query_async(
+                            &mut query(b"\x03SET @x=2"),
+                            &mut budget(),
+                            &AsyncBlockingGate::new(16),
+                            &[],
+                        )
+                        .await
+                        .unwrap();
+                }
+            });
+            pending(task.as_mut());
+            pending(task.as_mut());
+            slot.cancel();
+            assert!(!connection.is_closed());
+            assert_eq!(
+                connection.facts.lock().unwrap().checkout_change(),
+                CheckoutChange::Clean
+            );
+            assert_eq!(connection.statement_releases.lock().unwrap().pending, [99]);
+            assert!(connection.try_owned(None).is_ok());
+            peer.set_nonblocking(true).unwrap();
+            assert_eq!(
+                peer.read(&mut [0]).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
+    });
+}
+
+#[test]
+fn async_prepare_cancel_while_facts_contended() {
+    run(async {
+        let (connection, mut peer) = pair().await;
+        let count = Arc::new(AtomicUsize::new(0));
+        let mut lease = connection.try_owned(ticket(&count, true)).unwrap();
+        let slot = lease.slot();
+        let mut task = Box::pin(async move {
+            let mut job = Prepare::new(
+                b"\x16SELECT 1".to_vec(),
+                CapabilityFlags::CLIENT_PROTOCOL_41,
+                1024,
+                1024,
+                65536,
+                crate::memory::Pool::new(65536),
+            )
+            .unwrap();
+            lease.prepare_async(&mut job, &mut budget()).await
+        });
+        {
+            let _facts = connection.facts.lock().unwrap();
+            pending(task.as_mut());
+            slot.cancel();
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+        }
+        assert!(task.await.is_err());
+        assert!(connection.try_owned(None).is_ok());
+        peer.set_nonblocking(true).unwrap();
+        assert_eq!(
+            peer.read(&mut [0]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    });
+}
+
+#[test]
+fn async_dirty_commit_and_close_queue_contention_never_pin_slot() {
+    run(async {
+        for close in [false, true] {
+            let (connection, mut peer) = pair().await;
+            assert!(connection.defer_statement(7));
+            let count = Arc::new(AtomicUsize::new(0));
+            let mut lease = connection.try_owned(ticket(&count, true)).unwrap();
+            let slot = lease.slot();
+            let mut task = Box::pin(async move {
+                if close {
+                    lease.release_async(&mut budget()).await.map(|_| ())
+                } else {
+                    lease
+                        .query_async(
+                            &mut query(b"\x03SET @x=1"),
+                            &mut budget(),
+                            &AsyncBlockingGate::new(16),
+                            &[],
+                        )
+                        .await
+                        .map(|_| ())
+                }
+            });
+            pending(task.as_mut());
+            {
+                let facts = connection.facts.lock().unwrap();
+                let statements = connection.statement_releases.lock().unwrap();
+                pending(task.as_mut());
+                slot.cancel();
+                assert_eq!(count.load(Ordering::SeqCst), 1);
+                assert_eq!(facts.checkout_change(), CheckoutChange::Clean);
+                assert_eq!(statements.pending, [7]);
+            }
+            assert!(task.await.is_err());
+            peer.set_nonblocking(true).unwrap();
+            assert_eq!(
+                peer.read(&mut [0]).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
+    });
+}
+
+#[test]
+fn async_sent_set_cancellation_while_facts_locked() {
+    run(async {
+        let (connection, mut peer) = pair().await;
+        let count = Arc::new(AtomicUsize::new(0));
+        let mut lease = connection.try_owned(ticket(&count, false)).unwrap();
+        let slot = lease.slot();
+        let mut task = Box::pin(async move {
+            lease
+                .query_async(
+                    &mut query(b"\x03SET @x=1"),
+                    &mut budget(),
+                    &AsyncBlockingGate::new(16),
+                    &[],
+                )
+                .await
+        });
+        pending(task.as_mut());
+        pending(task.as_mut());
+        let mut request = [0; 13];
+        peer.read_exact(&mut request).unwrap();
+        assert_eq!(&request[4..], b"\x03SET @x=1");
+        let facts = connection.facts.lock().unwrap();
+        let _statements = connection.statement_releases.lock().unwrap();
+        assert_eq!(facts.checkout_change(), CheckoutChange::Changed);
+        pending(task.as_mut());
+        slot.cancel();
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        drop(task);
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    });
+}
+
+#[test]
+fn async_pool_exchange_cancel_before_future_drop() {
+    use crate::protocol::framing::{Sequence, read_message};
+    use crate::session::initialize::{CONFIRM_FACTS_SQL, PoolCommand};
+    run(async {
+        for delivery in [false, true] {
+            let (connection, mut peer) = pair().await;
+            let mut physical = connection
+                .try_close_command()
+                .unwrap()
+                .take_physical()
+                .unwrap()
+                .value;
+            let count = Arc::new(AtomicUsize::new(0));
+            let cancel = CancelGate::with_settlement(ticket(&count, false).unwrap());
+            let gate = AsyncBlockingGate::new(16);
+            let mut command = if delivery {
+                PoolCommand::delivery(physical.wire(), 65536)
+            } else {
+                PoolCommand::ping(physical.wire(), 65536)
+            }
+            .unwrap();
+            let mut deadline = budget();
+            let mut task =
+                Box::pin(command.advance_async(&mut physical, &mut deadline, &gate, &cancel));
+            pending(task.as_mut());
+            pending(task.as_mut());
+            let packet = read_message(&mut peer, &mut Sequence::default(), 1024).unwrap();
+            assert_eq!(
+                packet.as_slice(),
+                if delivery { CONFIRM_FACTS_SQL } else { &[14] }
+            );
+            cancel.cancel();
+            assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+            drop(task);
+            assert!(!physical.wire.channel.transport.attached());
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+        }
+    });
+}
+
+#[test]
+fn async_first_write_reset_never_restores_not_sent() {
+    run(async {
+        for command in 0..3 {
+            let (connection, peer) = pair().await;
+            assert!(connection.defer_statement(9));
+            socket2::SockRef::from(&peer)
+                .set_linger(Some(Duration::ZERO))
+                .unwrap();
+            drop(peer);
+            let wire = connection.wire.lock().unwrap().take().unwrap();
+            wire.channel
+                .transport
+                .wait_async(Direction::Read, &mut budget())
+                .await
+                .unwrap();
+            *connection.wire.lock().unwrap() = Some(wire);
+            let count = Arc::new(AtomicUsize::new(0));
+            let mut lease = connection.try_owned(ticket(&count, false)).unwrap();
+            let err = match command {
+                0 => {
+                    let mut job = query(b"\x03SET @x=1");
+                    let error = lease
+                        .query_async(&mut job, &mut budget(), &AsyncBlockingGate::new(16), &[])
+                        .await
+                        .err()
+                        .unwrap();
+                    assert_eq!(job.progress(), RequestProgress::NotSent);
+                    assert!(job.response_key.is_none());
+                    error
+                }
+                1 => {
+                    let mut job = Prepare::new(
+                        b"\x16SELECT 1".to_vec(),
+                        CapabilityFlags::CLIENT_PROTOCOL_41,
+                        1024,
+                        1024,
+                        65536,
+                        crate::memory::Pool::new(65536),
+                    )
+                    .unwrap();
+                    let error = lease
+                        .prepare_async(&mut job, &mut budget())
+                        .await
+                        .err()
+                        .unwrap();
+                    assert_eq!(job.progress(), RequestProgress::NotSent);
+                    error
+                }
+                _ => lease.release_async(&mut budget()).await.unwrap_err(),
+            };
+            let QueryError::Channel(ChannelError::Wire(WireError::Io(error))) = err else {
+                panic!("unexpected write failure {err:?}");
+            };
+            use std::io::ErrorKind;
+            assert!(matches!(
+                error.kind(),
+                ErrorKind::BrokenPipe
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::NotConnected
+            ));
+            assert_eq!(
+                connection.facts.lock().unwrap().checkout_change(),
+                CheckoutChange::Clean
+            );
+            assert_eq!(connection.statement_releases.lock().unwrap().pending, [9]);
+            assert!(matches!(
+                connection.try_owned(None),
+                Err(AccessError::Closed)
+            ));
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+            drop(lease);
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+        }
+    });
+}
+
+#[test]
+fn async_local_terminal_truncation_timeout_and_cancellation() {
+    use crate::protocol::local_infile::{LocalError, Source, SourceKind};
+    use crate::transport::socket::TransportError;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Failure {
+        Truncated,
+        Expired,
+        CancelRead,
+        CancelRequest,
+    }
+    use Failure::*;
+    runtime.block_on(async {
+        for case in [Truncated, Expired, CancelRead, CancelRequest] {
+            let (connection, mut peer) = pair().await;
+            let path = std::env::temp_dir().join(format!(
+                "sqlaero-local-failure-{}-{case:?}",
+                std::process::id()
+            ));
+            let mut file = std::fs::File::create_new(&path).unwrap();
+            file.write_all(&[7; 123]).unwrap();
+            let gate = AsyncBlockingGate::new(16);
+            let source =
+                Source::open_async(path.clone(), &mut budget(), &gate, &CancelGate::default())
+                    .await
+                    .unwrap();
+            if case == Truncated {
+                file.set_len(0).unwrap()
+            }
+            drop(file);
+            std::fs::remove_file(path).unwrap();
+            let mut job = Query::new(
+                b"\x03LOAD".to_vec(),
+                CapabilityFlags::CLIENT_PROTOCOL_41 | CapabilityFlags::CLIENT_LOCAL_FILES,
+                1 << 20,
+                1024,
+                1 << 20,
+            )
+            .unwrap()
+            .with_local_infile(source)
+            .unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let worker =
+                tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(5)));
+            if case == Truncated {
+                tx.send(()).unwrap()
+            }
+            peer.write_all(&[1, 0, 0, 1, 0xfb]).unwrap();
+            let wire = connection.wire.lock().unwrap().take().unwrap();
+            wire.channel
+                .transport
+                .wait_async(Direction::Read, &mut budget())
+                .await
+                .unwrap();
+            *connection.wire.lock().unwrap() = Some(wire);
+            let count = Arc::new(AtomicUsize::new(0));
+            let mut lease = connection.try_owned(ticket(&count, false)).unwrap();
+            let slot = lease.slot();
+            let mut deadline = if case == Expired {
+                IoBudget::new(
+                    TimeoutKind::Operation,
+                    Some(Duration::from_millis(150)),
+                    None,
+                    None,
+                )
+            } else {
+                budget()
+            };
+            let mut task = Box::pin(lease.query_async(&mut job, &mut deadline, &gate, &[]));
+            if matches!(case, CancelRead | CancelRequest) {
+                pending(task.as_mut());
+                pending(task.as_mut());
+                pending(task.as_mut());
+                assert!(!gate.file_in_flight());
+                if case == CancelRead {
+                    pending(task.as_mut());
+                    assert!(gate.file_in_flight());
+                }
+                slot.cancel();
+                assert_eq!(count.load(Ordering::SeqCst), 1);
+            }
+            let error = task.await.err().unwrap();
+            match (case, error) {
+                (Truncated, QueryError::Local(LocalError::Source(error))) => {
+                    assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof)
+                }
+                (
+                    Expired,
+                    QueryError::Local(LocalError::Channel(ChannelError::Transport(
+                        TransportError::Timeout(kind),
+                    ))),
+                ) => assert_eq!(kind, TimeoutKind::Operation),
+                (
+                    CancelRead,
+                    QueryError::Local(LocalError::Channel(ChannelError::Transport(
+                        TransportError::Io(error),
+                    ))),
+                )
+                | (
+                    CancelRequest,
+                    QueryError::Channel(ChannelError::Transport(TransportError::Io(error))),
+                ) => assert_eq!(error.kind(), std::io::ErrorKind::Interrupted),
+                (case, error) => panic!("unexpected {case:?} failure {error:?}"),
+            }
+            assert!(job.is_finished());
+            let progress = job.local_progress().unwrap();
+            assert_eq!(
+                (progress.source, progress.source_length),
+                (SourceKind::File, 123)
+            );
+            assert_eq!(
+                (
+                    progress.read_bytes,
+                    progress.flushed_bytes,
+                    progress.eof_flushed
+                ),
+                (0, 0, false)
+            );
+            assert!(
+                lease
+                    .query_async(&mut job, &mut deadline, &gate, &[])
+                    .await
+                    .is_err()
+            );
+            assert!(connection.is_closed());
+            let mut request = [0; 9];
+            peer.read_exact(&mut request).unwrap();
+            assert_eq!(&request[4..], b"\x03LOAD");
+            assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+            if case != Truncated {
+                tx.send(()).unwrap()
+            }
+            worker.await.unwrap().unwrap();
+            drop(lease);
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+        }
+    });
+}
+
+#[test]
+fn async_reset_parks_descriptor_until_reclaimed() {
+    use crate::session::initialize::{Options, SessionSetup};
+    run(async {
+        let (connection, mut peer) = pair().await;
+        let physical = connection
+            .try_close_command()
+            .unwrap()
+            .take_physical()
+            .unwrap()
+            .value;
+        let options = Options {
+            encoding: crate::charset::resolve(None, None).unwrap(),
+            autocommit: true,
+            sql_mode: None,
+            server_timeouts: [None, None, None, None],
+            result_memory_limit: 65536,
+        };
+        let setup = SessionSetup::reset(physical, options, None, budget()).unwrap();
+        let gate = AsyncBlockingGate::new(16);
+        let count = Arc::new(AtomicUsize::new(0));
+        let cancel = CancelGate::with_settlement(ticket(&count, false).unwrap());
+        let mut task = Box::pin(setup.advance_async(&gate, &cancel));
+        pending(task.as_mut());
+        let mut request = [0; 5];
+        peer.read_exact(&mut request).unwrap();
+        assert_eq!(request, [1, 0, 0, 0, 0x1f]);
+        cancel.cancel();
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        drop(task);
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    });
+}
+
+#[test]
+fn async_local_partial_read_retains_only_confirmed_prefix() {
+    use crate::protocol::framing::{Sequence, read_message, write_message};
+    use crate::protocol::local_infile::{LocalError, Source, SourceKind};
+    run(async {
+        let (connection, mut peer) = pair().await;
+        let path =
+            std::env::temp_dir().join(format!("sqlaero-partial-file-{}", std::process::id()));
+        let mut file = std::fs::File::create_new(&path).unwrap();
+        file.write_all(&[7; 123]).unwrap();
+        let source = Source::open(&path).unwrap();
+        file.set_len(50).unwrap();
+        drop(file);
+        std::fs::remove_file(path).unwrap();
+        let server = std::thread::spawn(move || {
+            let mut seq = Sequence::default();
+            assert_eq!(
+                read_message(&mut peer, &mut seq, 1024).unwrap().as_slice(),
+                b"\x03LOAD"
+            );
+            write_message(&mut peer, b"\xfbignored", &mut seq, 1024).unwrap();
+            assert_eq!(
+                read_message(&mut peer, &mut seq, 1024).unwrap().as_slice(),
+                [7; 50]
+            );
+            assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        });
+        let mut job = Query::new(
+            b"\x03LOAD".to_vec(),
+            CapabilityFlags::CLIENT_PROTOCOL_41 | CapabilityFlags::CLIENT_LOCAL_FILES,
+            1024,
+            1024,
+            65536,
+        )
+        .unwrap()
+        .with_local_infile(source)
+        .unwrap();
+        let mut lease = connection.try_owned(None).unwrap();
+        let error = lease
+            .query_async(&mut job, &mut budget(), &AsyncBlockingGate::new(16), &[])
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            matches!(error,QueryError::Local(LocalError::Source(e)) if e.kind()==std::io::ErrorKind::UnexpectedEof)
+        );
+        assert!(job.is_finished() && connection.is_closed());
+        let progress = job.local_progress().unwrap();
+        assert_eq!(
+            (progress.source, progress.source_length),
+            (SourceKind::File, 123)
+        );
+        assert_eq!(
+            (
+                progress.read_bytes,
+                progress.flushed_bytes,
+                progress.eof_flushed
+            ),
+            (50, 50, false)
+        );
+        server.join().unwrap();
     });
 }

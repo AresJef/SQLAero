@@ -185,11 +185,19 @@ impl Upload {
         gate: &AsyncBlockingGate,
         cancel: &CancelGate,
     ) -> Result<(), LocalError> {
-        self.buffer
-            .resize(self.chunk_size, 0)
-            .map_err(WireError::from)?;
+        // Remain terminal if this future is dropped, times out, or fails.
+        // The durable source retains the opening extent and last confirmed offset.
+        self.finished = true;
+        let Source::File(file) = &mut self.source else {
+            return Err(WireError::Malformed("expected LOCAL file").into());
+        };
+        let mut source = Source::File(FileSource {
+            file: file.file.take(),
+            length: file.length,
+            read: file.read,
+        });
         let mut buffer = std::mem::replace(&mut self.buffer, Buffer::tracked(&self.work_scope));
-        let mut source = std::mem::replace(&mut self.source, Source::memory(&[]));
+        buffer.resize(self.chunk_size, 0).map_err(WireError::from)?;
         let (source, buffer, result) = gate
             .run(true, budget, cancel, move || {
                 let result = source.read_chunk(buffer.as_mut_slice());
@@ -199,11 +207,20 @@ impl Upload {
             .map_err(ChannelError::from)?;
         self.source = source;
         self.buffer = buffer;
+        self.finish_read(result)
+    }
+
+    fn finish_read(&mut self, result: io::Result<usize>) -> Result<(), LocalError> {
         match result {
             Ok(n) => self.buffer.truncate(n),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => self.buffer.clear(),
-            Err(e) => return Err(e.into()),
+            Err(error) => {
+                self.buffer.clear();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error.into());
+                }
+            }
         }
+        self.finished = false;
         Ok(())
     }
 
@@ -286,7 +303,7 @@ impl Upload {
 /// The one actual opened regular-file object authorized for this operation.
 /// Its opening length is fixed; no server filename enters this type's API.
 pub struct FileSource {
-    file: File,
+    file: Option<File>,
     length: u64,
     read: u64,
 }
@@ -347,7 +364,7 @@ impl Source {
     pub fn open(path: &Path) -> io::Result<Self> {
         let (file, metadata) = open_regular_file(path, "LOCAL source must be a regular file")?;
         Ok(Self::File(FileSource {
-            file,
+            file: Some(file),
             length: metadata.len(),
             read: 0,
         }))
@@ -402,7 +419,11 @@ impl Source {
                 "LOCAL data requires a borrowed slice",
             ));
         };
-        let read = file.file.read(&mut output[..length])?;
+        let read = file
+            .file
+            .as_mut()
+            .ok_or_else(|| io::Error::other("LOCAL file is unavailable"))?
+            .read(&mut output[..length])?;
         if read == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -466,6 +487,39 @@ mod tests {
             }
             let _ = fs::remove_dir(&self.directory);
         }
+    }
+
+    #[test]
+    fn async_interrupted_file_read_discards_staging_and_retries() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let case = Case::new(b"actual");
+                let scope = Scope::new(Pool::new(65536), 65536).unwrap();
+                let mut upload =
+                    Upload::new(Source::open(&case.path()).unwrap(), 1024, scope).unwrap();
+                upload.accept_request().unwrap();
+                upload.buffer.resize(6, 0).unwrap();
+                upload.finished = true;
+                upload
+                    .finish_read(Err(io::ErrorKind::Interrupted.into()))
+                    .unwrap();
+                assert!(upload.buffer.is_empty() && !upload.finished);
+                assert_eq!(upload.progress().read_bytes, 0);
+                let mut budget = IoBudget::new(TimeoutKind::Operation, None, None, None);
+                upload
+                    .read_async(
+                        &mut budget,
+                        &AsyncBlockingGate::new(16),
+                        &CancelGate::default(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(upload.buffer.as_slice(), b"actual");
+                assert_eq!(upload.progress().read_bytes, 6);
+            });
     }
 
     #[test]

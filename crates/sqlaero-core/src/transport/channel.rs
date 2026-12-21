@@ -797,19 +797,24 @@ impl Channel {
         Ok(self.transport.reattach_tokio()?)
     }
 
+    pub(crate) fn retire_async(&mut self) {
+        drop(self.transport.take_async());
+    }
+
     pub(crate) async fn resume_async(
         &mut self,
         budget: &mut IoBudget,
         gate: &AsyncBlockingGate,
         cancel: &CancelGate,
     ) -> Result<(), ChannelError> {
+        let parked = cancel.park(&mut self.transport)?;
         match std::mem::replace(&mut self.pending, Pending::Control) {
             Pending::Control => cancel.wait(budget, None, tokio::task::yield_now()).await?,
             Pending::Wait(dir) => cancel
                 .wait(
                     budget,
                     Some(dir),
-                    std::future::poll_fn(|cx| self.transport.poll_ready(cx, dir)),
+                    std::future::poll_fn(|cx| parked.poll_ready(cx, dir)),
                 )
                 .await?
                 .map_err(TransportError::from)?,
@@ -827,6 +832,7 @@ impl Channel {
             }
             Pending::FileRead => return Err(WireError::Malformed("missing LOCAL driver").into()),
         }
+        self.transport = parked.reclaim()?;
         Ok(())
     }
 }

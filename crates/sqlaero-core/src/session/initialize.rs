@@ -371,6 +371,16 @@ impl SessionSetup {
     /// # Errors
     /// Returns the original establishment or confirmation failure.
     pub async fn advance_async(
+        self,
+        gate: &AsyncBlockingGate,
+        cancel: &CancelGate,
+    ) -> Result<Ready, InitializeError> {
+        let result = self.drive_setup(gate, cancel).await;
+        cancel.settle(result.is_ok());
+        result
+    }
+
+    async fn drive_setup(
         mut self,
         gate: &AsyncBlockingGate,
         cancel: &CancelGate,
@@ -387,7 +397,7 @@ impl SessionSetup {
             if !self
                 .authenticated
                 .as_ref()
-                .is_some_and(|a| a.channel.transport.is_async())
+                .is_some_and(|a| a.channel.transport.attached())
             {
                 return Err(InitializeError::Confirmation(
                     "expected asynchronous channel",
@@ -671,7 +681,22 @@ impl PoolCommand {
         gate: &AsyncBlockingGate,
         cancel: &CancelGate,
     ) -> Result<(), InitializeError> {
-        if !physical.wire.channel.transport.is_async() {
+        let result = self.drive_pool(physical, budget, gate, cancel).await;
+        if result.is_err() && physical.wire.channel.transport.is_async() {
+            physical.wire.channel.retire_async();
+        }
+        cancel.settle(result.is_ok());
+        result
+    }
+
+    async fn drive_pool(
+        &mut self,
+        physical: &mut super::shared::Physical,
+        budget: &mut crate::transport::deadline::IoBudget,
+        gate: &AsyncBlockingGate,
+        cancel: &CancelGate,
+    ) -> Result<(), InitializeError> {
+        if !physical.wire.channel.transport.attached() {
             return Err(InitializeError::Confirmation(
                 "expected asynchronous channel",
             ));

@@ -750,6 +750,14 @@ impl PrepareIo<'_> {
                 return Ok(ControlStep::Control);
             }
         }
+        self.advance_observed(job, budget)
+    }
+
+    fn advance_observed(
+        &mut self,
+        job: &mut Prepare,
+        budget: &mut IoBudget,
+    ) -> Result<ControlStep<Statement>, QueryError> {
         let step = job.advance(self.channel, budget)?;
         if let ControlStep::Ready(statement) = &step {
             self.cache.prepared(statement.id, job.mutates_session());
