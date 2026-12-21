@@ -6,7 +6,7 @@ use crate::memory::Buffer;
 use crate::protocol::auth::{self, AuthError, AuthPath, AuthResponse, CachingSha2};
 use crate::protocol::framing::{MAX_MESSAGE_PAYLOAD, MessageReader, MessageWriter, WireError};
 use crate::protocol::packets;
-use crate::transport::asynchronous::{AsyncBlockingGate, CancelGate};
+use crate::transport::asynchronous::{AsyncBlockingGate, CancelGate, Parked};
 use crate::transport::channel::{Channel, ChannelError, ControlStep};
 use crate::transport::compression::{Negotiated, Options as CompressionOptions};
 use crate::transport::deadline::{Direction, IoBudget, TimeoutKind};
@@ -252,6 +252,7 @@ pub struct Establish {
     budget: Option<IoBudget>,
     addresses: VecDeque<SocketAddr>,
     channel: Option<Channel>,
+    parked: Option<Parked>,
     phase: Phase,
     incoming: MessageReader,
     outgoing: Option<Outgoing>,
@@ -353,97 +354,119 @@ impl Establish {
     /// Prepare keys, resolve DNS and dial without blocking the reactor.
     /// # Errors
     /// Reports validation, cancellation, socket and original budget failures.
-    pub async fn new_async(
+    pub fn new_async(
         mut params: ConnectParams,
         mut budget: IoBudget,
         gate: &AsyncBlockingGate,
         cancel: &CancelGate,
-    ) -> Result<Self, ConnectError> {
-        Self::validate(&params)?;
-        let key = if let Some(source) = params.server_public_key.take() {
-            Some(
-                gate.run(false, &mut budget, cancel, move || {
-                    prepare_server_key(source)
-                })
-                .await
-                .map_err(ChannelError::from)??,
-            )
-        } else {
-            None
-        };
-        let (transport, local) = match &params.endpoint {
-            Endpoint::Tcp {
-                host,
-                port,
-                keepalive,
-            } => {
-                let host = super::state::try_owned_str(host)?;
-                let port = *port;
-                let mut addresses = gate
-                    .run(false, &mut budget, cancel, move || {
-                        let mut resolved = VecDeque::new();
-                        for address in (host.as_str(), port).to_socket_addrs()? {
-                            resolved.try_reserve(1).map_err(WireError::from)?;
-                            resolved.push_back(address);
-                        }
-                        Ok::<_, ConnectError>(resolved)
+    ) -> impl Future<Output = Result<Self, ConnectError>> {
+        let guard = cancel.guard();
+        async move {
+            let guard = guard;
+            Self::validate(&params)?;
+            let key = if let Some(source) = params.server_public_key.take() {
+                Some(
+                    gate.run(false, &mut budget, cancel, move || {
+                        prepare_server_key(source)
                     })
                     .await
-                    .map_err(ChannelError::from)??;
-                loop {
-                    let address = addresses.pop_front().ok_or(ConnectError::Configuration(
-                        "host resolved to no usable address",
-                    ))?;
-                    match cancel
-                        .wait(
-                            &mut budget,
-                            Some(Direction::Write),
-                            Transport::tcp_async(address, *keepalive),
-                        )
+                    .map_err(ChannelError::from)??,
+                )
+            } else {
+                None
+            };
+            let (mut transport, local) = match &mut params.endpoint {
+                Endpoint::Tcp {
+                    host,
+                    port,
+                    keepalive,
+                } => {
+                    let host = super::state::try_owned_str(host)?;
+                    let port = *port;
+                    let mut addresses = gate
+                        .run(false, &mut budget, cancel, move || {
+                            let mut resolved = VecDeque::new();
+                            for address in (host.as_str(), port).to_socket_addrs()? {
+                                resolved.try_reserve(1).map_err(WireError::from)?;
+                                resolved.push_back(address);
+                            }
+                            Ok::<_, ConnectError>(resolved)
+                        })
                         .await
-                        .map_err(ChannelError::from)?
-                    {
-                        Ok(t) => break (t, false),
-                        Err(_) if !addresses.is_empty() => continue,
-                        Err(e) => return Err(ChannelError::from(e).into()),
+                        .map_err(ChannelError::from)??;
+                    loop {
+                        let address = addresses.pop_front().ok_or(ConnectError::Configuration(
+                            "host resolved to no usable address",
+                        ))?;
+                        match cancel
+                            .dial(&mut budget, Transport::tcp_async(address, *keepalive))
+                            .await
+                            .map_err(ChannelError::from)?
+                        {
+                            Ok(t) => break (t, false),
+                            Err(_) if !addresses.is_empty() => continue,
+                            Err(e) => return Err(ChannelError::from(e).into()),
+                        }
                     }
                 }
-            }
-            #[cfg(unix)]
-            Endpoint::Unix(path) => (
-                cancel
-                    .wait(
-                        &mut budget,
-                        Some(Direction::Write),
-                        Transport::unix_async(path),
+                #[cfg(unix)]
+                Endpoint::Unix(path) => {
+                    let path = std::mem::take(path);
+                    (
+                        cancel
+                            .dial(
+                                &mut budget,
+                                async move { Transport::unix_async(&path).await },
+                            )
+                            .await
+                            .map_err(ChannelError::from)?
+                            .map_err(ChannelError::from)?,
+                        true,
                     )
-                    .await
-                    .map_err(ChannelError::from)?
-                    .map_err(ChannelError::from)?,
-                true,
-            ),
-            #[cfg(not(unix))]
-            Endpoint::Unix(_) => {
-                return Err(ConnectError::Unsupported(
-                    "unix_socket is not supported on this platform",
-                ));
-            }
-        };
-        budget.progress(Direction::Write);
-        let mut job = Self::prepared(params, budget, key, VecDeque::new())?;
-        job.channel = Some(Channel::new(transport, local));
-        job.phase = Phase::Greeting;
-        Ok(job)
+                }
+                #[cfg(not(unix))]
+                Endpoint::Unix(_) => {
+                    return Err(ConnectError::Unsupported(
+                        "unix_socket is not supported on this platform",
+                    ));
+                }
+            };
+            budget.progress(Direction::Write);
+            let mut job = Self::prepared(params, budget, key, VecDeque::new())?;
+            job.parked = Some(cancel.park(&mut transport).map_err(ChannelError::from)?);
+            job.channel = Some(Channel::new(transport, local));
+            job.phase = Phase::Greeting;
+            guard.handoff();
+            Ok(job)
+        }
     }
 
     /// Drive authentication and TLS flights on an asynchronously dialed socket.
     /// # Errors
     /// Preserves authentication, handshake and transport errors.
     pub async fn advance_async(
+        self,
+        gate: &AsyncBlockingGate,
+        cancel: &CancelGate,
+    ) -> Result<Authenticated, ConnectError> {
+        let mut guard = cancel.guard();
+        let authenticated = self.authenticate_async(gate, cancel).await?;
+        guard.finish().map_err(ChannelError::from)?;
+        Ok(authenticated)
+    }
+
+    pub(super) async fn authenticate_async(
         mut self,
         gate: &AsyncBlockingGate,
         cancel: &CancelGate,
     ) -> Result<Authenticated, ConnectError> {
+        if let Some(parked) = self.parked.take() {
+            let channel = self
+                .channel
+                .as_mut()
+                .ok_or(ConnectError::Configuration("missing channel"))?;
+            channel.transport = parked.reclaim(cancel).map_err(ChannelError::from)?;
+        }
         loop {
             cancel.check().map_err(ChannelError::from)?;
             if !self
@@ -493,6 +516,7 @@ impl Establish {
             budget: Some(budget),
             addresses,
             channel: None,
+            parked: None,
             phase: Phase::Socket,
             outgoing: None,
             auth: None,

@@ -408,10 +408,28 @@ impl OwnedLease {
             }
             op.begin(!job.starting())
         })?;
-        let result = self.drive_query(job, budget, gate, advance).await;
-        if result.is_err() && job.abort_local() {
-            self.slot.cancel();
+        struct LocalGuard<'a> {
+            job: &'a mut Query,
+            lease: &'a mut OwnedLease,
+            delivered: bool,
         }
+        impl Drop for LocalGuard<'_> {
+            fn drop(&mut self) {
+                if !self.delivered && self.job.abort_local() {
+                    self.lease.slot.cancel();
+                }
+            }
+        }
+        let mut guard = LocalGuard {
+            job,
+            lease: self,
+            delivered: false,
+        };
+        let result = guard
+            .lease
+            .drive_query(guard.job, budget, gate, advance)
+            .await;
+        guard.delivered = result.is_ok();
         result
     }
 

@@ -1086,10 +1086,20 @@ fn async_local_terminal_truncation_timeout_and_cancellation() {
         Expired,
         CancelRead,
         CancelRequest,
+        CancelPartial,
     }
     use Failure::*;
     runtime.block_on(async {
-        for case in [Truncated, Expired, CancelRead, CancelRequest] {
+        for (case, discard) in [
+            (Truncated, false),
+            (Expired, false),
+            (CancelRead, false),
+            (CancelRequest, false),
+            (CancelRead, true),
+            (CancelRequest, true),
+            (CancelPartial, false),
+            (CancelPartial, true),
+        ] {
             let (connection, mut peer) = pair().await;
             let path = std::env::temp_dir().join(format!(
                 "sqlaero-local-failure-{}-{case:?}",
@@ -1110,7 +1120,7 @@ fn async_local_terminal_truncation_timeout_and_cancellation() {
             let mut job = Query::new(
                 b"\x03LOAD".to_vec(),
                 CapabilityFlags::CLIENT_PROTOCOL_41 | CapabilityFlags::CLIENT_LOCAL_FILES,
-                1 << 20,
+                64,
                 1024,
                 1 << 20,
             )
@@ -1120,7 +1130,7 @@ fn async_local_terminal_truncation_timeout_and_cancellation() {
             let (tx, rx) = std::sync::mpsc::channel();
             let worker =
                 tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(5)));
-            if case == Truncated {
+            if matches!(case, Truncated | CancelPartial) {
                 tx.send(()).unwrap()
             }
             peer.write_all(&[1, 0, 0, 1, 0xfb]).unwrap();
@@ -1144,7 +1154,32 @@ fn async_local_terminal_truncation_timeout_and_cancellation() {
             } else {
                 budget()
             };
-            let mut task = Box::pin(lease.query_async(&mut job, &mut deadline, &gate, &[]));
+            let flushed = AtomicBool::new(false);
+            let mut task = Box::pin(lease.advance_async(
+                &mut job,
+                &mut deadline,
+                &gate,
+                |job, channel, budget| {
+                    let step = job.advance_with_data(channel, budget, &[]);
+                    if job.local_progress().is_some_and(|p| p.flushed_bytes == 64) {
+                        flushed.store(true, Ordering::Release);
+                    }
+                    step
+                },
+            ));
+            if case == CancelPartial {
+                std::future::poll_fn(|cx| {
+                    assert!(task.as_mut().poll(cx).is_pending());
+                    if flushed.load(Ordering::Acquire) {
+                        std::task::Poll::Ready(())
+                    } else {
+                        std::task::Poll::Pending
+                    }
+                })
+                .await;
+                slot.cancel();
+                assert_eq!(count.load(Ordering::SeqCst), 1);
+            }
             if matches!(case, CancelRead | CancelRequest) {
                 pending(task.as_mut());
                 pending(task.as_mut());
@@ -1157,28 +1192,32 @@ fn async_local_terminal_truncation_timeout_and_cancellation() {
                 slot.cancel();
                 assert_eq!(count.load(Ordering::SeqCst), 1);
             }
-            let error = task.await.err().unwrap();
-            match (case, error) {
-                (Truncated, QueryError::Local(LocalError::Source(error))) => {
-                    assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof)
+            if discard {
+                drop(task);
+            } else {
+                let error = task.await.err().unwrap();
+                match (case, error) {
+                    (Truncated, QueryError::Local(LocalError::Source(error))) => {
+                        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof)
+                    }
+                    (
+                        Expired,
+                        QueryError::Local(LocalError::Channel(ChannelError::Transport(
+                            TransportError::Timeout(kind),
+                        ))),
+                    ) => assert_eq!(kind, TimeoutKind::Operation),
+                    (
+                        CancelRead,
+                        QueryError::Local(LocalError::Channel(ChannelError::Transport(
+                            TransportError::Io(error),
+                        ))),
+                    )
+                    | (
+                        CancelRequest | CancelPartial,
+                        QueryError::Channel(ChannelError::Transport(TransportError::Io(error))),
+                    ) => assert_eq!(error.kind(), std::io::ErrorKind::Interrupted),
+                    (case, error) => panic!("unexpected {case:?} failure {error:?}"),
                 }
-                (
-                    Expired,
-                    QueryError::Local(LocalError::Channel(ChannelError::Transport(
-                        TransportError::Timeout(kind),
-                    ))),
-                ) => assert_eq!(kind, TimeoutKind::Operation),
-                (
-                    CancelRead,
-                    QueryError::Local(LocalError::Channel(ChannelError::Transport(
-                        TransportError::Io(error),
-                    ))),
-                )
-                | (
-                    CancelRequest,
-                    QueryError::Channel(ChannelError::Transport(TransportError::Io(error))),
-                ) => assert_eq!(error.kind(), std::io::ErrorKind::Interrupted),
-                (case, error) => panic!("unexpected {case:?} failure {error:?}"),
             }
             assert!(job.is_finished());
             let progress = job.local_progress().unwrap();
@@ -1192,7 +1231,11 @@ fn async_local_terminal_truncation_timeout_and_cancellation() {
                     progress.flushed_bytes,
                     progress.eof_flushed
                 ),
-                (0, 0, false)
+                if case == CancelPartial {
+                    (64, 64, false)
+                } else {
+                    (0, 0, false)
+                }
             );
             assert!(
                 lease
@@ -1204,8 +1247,14 @@ fn async_local_terminal_truncation_timeout_and_cancellation() {
             let mut request = [0; 9];
             peer.read_exact(&mut request).unwrap();
             assert_eq!(&request[4..], b"\x03LOAD");
+            if case == CancelPartial {
+                let mut packet = [0; 68];
+                peer.read_exact(&mut packet).unwrap();
+                assert_eq!(&packet[..4], &[64, 0, 0, 2]);
+                assert_eq!(&packet[4..], &[7; 64]);
+            }
             assert_eq!(peer.read(&mut [0]).unwrap(), 0);
-            if case != Truncated {
+            if !matches!(case, Truncated | CancelPartial) {
                 tx.send(()).unwrap()
             }
             worker.await.unwrap().unwrap();
@@ -1219,34 +1268,39 @@ fn async_local_terminal_truncation_timeout_and_cancellation() {
 fn async_reset_parks_descriptor_until_reclaimed() {
     use crate::session::initialize::{Options, SessionSetup};
     run(async {
-        let (connection, mut peer) = pair().await;
-        let physical = connection
-            .try_close_command()
-            .unwrap()
-            .take_physical()
-            .unwrap()
-            .value;
-        let options = Options {
-            encoding: crate::charset::resolve(None, None).unwrap(),
-            autocommit: true,
-            sql_mode: None,
-            server_timeouts: [None, None, None, None],
-            result_memory_limit: 65536,
-        };
-        let setup = SessionSetup::reset(physical, options, None, budget()).unwrap();
-        let gate = AsyncBlockingGate::new(16);
-        let count = Arc::new(AtomicUsize::new(0));
-        let cancel = CancelGate::with_settlement(ticket(&count, false).unwrap());
-        let mut task = Box::pin(setup.advance_async(&gate, &cancel));
-        pending(task.as_mut());
-        let mut request = [0; 5];
-        peer.read_exact(&mut request).unwrap();
-        assert_eq!(request, [1, 0, 0, 0, 0x1f]);
-        cancel.cancel();
-        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
-        assert_eq!(count.load(Ordering::SeqCst), 1);
-        drop(task);
-        assert_eq!(count.load(Ordering::SeqCst), 1);
+        for first_poll in [false, true] {
+            let (connection, mut peer) = pair().await;
+            let physical = connection
+                .try_close_command()
+                .unwrap()
+                .take_physical()
+                .unwrap()
+                .value;
+            let options = Options {
+                encoding: crate::charset::resolve(None, None).unwrap(),
+                autocommit: true,
+                sql_mode: None,
+                server_timeouts: [None, None, None, None],
+                result_memory_limit: 65536,
+            };
+            let setup = SessionSetup::reset(physical, options, None, budget()).unwrap();
+            let gate = AsyncBlockingGate::new(16);
+            let count = Arc::new(AtomicUsize::new(0));
+            let cancel = CancelGate::with_settlement(ticket(&count, false).unwrap());
+            let mut task = Box::pin(setup.advance_async(&gate, &cancel));
+            if first_poll {
+                pending(task.as_mut());
+                let mut request = [0; 5];
+                peer.read_exact(&mut request).unwrap();
+                assert_eq!(request, [1, 0, 0, 0, 0x1f]);
+            }
+            cancel.cancel();
+            cancel.cancel();
+            assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+            drop(task);
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+        }
     });
 }
 
@@ -1311,5 +1365,172 @@ fn async_local_partial_read_retains_only_confirmed_prefix() {
             (50, 50, false)
         );
         server.join().unwrap();
+    });
+}
+
+#[test]
+fn async_ping_unpolled_cancel_or_discard() {
+    use crate::session::initialize::PoolCommand;
+    run(async {
+        for cancel_first in [true, false] {
+            let (connection, mut peer) = pair().await;
+            let mut physical = connection
+                .try_close_command()
+                .unwrap()
+                .take_physical()
+                .unwrap()
+                .value;
+            let mut ping = PoolCommand::ping(physical.wire(), 65536).unwrap();
+            let count = Arc::new(AtomicUsize::new(0));
+            let cancel = CancelGate::with_settlement(ticket(&count, false).unwrap());
+            let gate = AsyncBlockingGate::new(16);
+            let mut deadline = budget();
+            let task = ping.advance_async(&mut physical, &mut deadline, &gate, &cancel);
+            if cancel_first {
+                cancel.cancel();
+                assert_eq!(count.load(Ordering::SeqCst), 1);
+                assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+            }
+            drop(task);
+            assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+            cancel.cancel();
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+        }
+    });
+}
+
+#[test]
+fn async_reclaimed_socket_defers_ticket_until_completion_decision() {
+    use crate::transport::socket::TransportError;
+    run(async {
+        for cancelled in [true, false] {
+            let (connection, mut peer) = pair().await;
+            let mut wire = connection.wire.lock().unwrap().take().unwrap();
+            let count = Arc::new(AtomicUsize::new(0));
+            let cancel = CancelGate::with_settlement(ticket(&count, !cancelled).unwrap());
+            let mut guard = cancel.guard();
+            let parked = cancel.park(&mut wire.channel.transport).unwrap();
+            wire.channel.transport = parked.reclaim(&cancel).unwrap();
+            if cancelled {
+                std::thread::scope(|scope| {
+                    scope.spawn(|| cancel.cancel());
+                });
+                assert_eq!(count.load(Ordering::SeqCst), 0);
+                assert!(
+                    matches!(guard.finish(), Err(TransportError::Io(error)) if error.kind() == std::io::ErrorKind::Interrupted)
+                );
+                wire.channel.retire_async();
+                assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+            } else {
+                guard.finish().unwrap();
+                cancel.cancel();
+                assert!(!cancel.cancelled());
+            }
+            drop(guard);
+            cancel.cancel();
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+        }
+    });
+}
+
+#[test]
+fn async_establish_cancel_before_dns_during_dns_and_after_dial() {
+    use crate::session::connect::{ConnectParams, Endpoint, Establish};
+    run(async {
+        let gate = AsyncBlockingGate::new(16);
+        #[derive(Clone, Copy)]
+        enum Stage {
+            Unpolled,
+            Resolving,
+            Dialed,
+            Greeting,
+        }
+        use Stage::*;
+        for stage in [Unpolled, Resolving, Dialed, Greeting] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let params = ConnectParams {
+                endpoint: Endpoint::Tcp {
+                    host: "127.0.0.1".into(),
+                    port: listener.local_addr().unwrap().port(),
+                    keepalive: None,
+                },
+                user: "test".into(),
+                password: Default::default(),
+                database: None,
+                compression: Default::default(),
+                multi_statements: false,
+                local_infile: false,
+                tls: None,
+                server_public_key: None,
+                connect_timeout: None,
+                read_timeout: None,
+                write_timeout: None,
+                max_send: 65536,
+                max_receive: 65536,
+            };
+            let count = Arc::new(AtomicUsize::new(0));
+            let cancel = CancelGate::with_settlement(ticket(&count, false).unwrap());
+            let mut dial = Box::pin(Establish::new_async(params, budget(), &gate, &cancel));
+            if matches!(stage, Unpolled | Resolving) {
+                if matches!(stage, Resolving) {
+                    pending(dial.as_mut());
+                }
+                cancel.cancel();
+                assert_eq!(count.load(Ordering::SeqCst), 1);
+                drop(dial);
+            } else {
+                let job = dial.await.unwrap();
+                let (mut peer, _) = listener.accept().unwrap();
+                peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut auth = Box::pin(job.advance_async(&gate, &cancel));
+                if matches!(stage, Greeting) {
+                    pending(auth.as_mut());
+                }
+                cancel.cancel();
+                assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+                assert_eq!(count.load(Ordering::SeqCst), 1);
+                drop(auth);
+            }
+            cancel.cancel();
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+        }
+    });
+}
+
+#[test]
+fn async_cancel_during_and_between_dial_polls_retires_before_ticket() {
+    run(async {
+        for during_poll in [true, false] {
+            let (connection, mut peer) = pair().await;
+            let wire = connection.wire.lock().unwrap().take().unwrap();
+            let count = Arc::new(AtomicUsize::new(0));
+            let calls = count.clone();
+            let cancel = Arc::new(CancelGate::with_settlement(move |success| {
+                assert!(!success);
+                assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+                assert_eq!(calls.fetch_add(1, Ordering::SeqCst), 0);
+            }));
+            let guard = cancel.guard();
+            let mut deadline = budget();
+            let trigger = cancel.clone();
+            let mut dial = Box::pin(cancel.dial(&mut deadline, async move {
+                if during_poll {
+                    trigger.cancel();
+                }
+                std::future::pending::<()>().await;
+                Ok(wire.channel.transport)
+            }));
+            if during_poll {
+                assert!(dial.as_mut().await.is_err());
+            } else {
+                pending(dial.as_mut());
+                cancel.cancel();
+            }
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+            drop(dial);
+            drop(guard);
+            cancel.cancel();
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+        }
     });
 }

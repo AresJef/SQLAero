@@ -10,7 +10,7 @@ use crate::charset::{self, CatalogError, Resolved};
 use crate::protocol::framing::WireError;
 use crate::result::text::{Buffered, Response};
 use crate::transport::asynchronous::{AsyncBlockingGate, CancelGate};
-use crate::transport::channel::ControlStep;
+use crate::transport::channel::{ChannelError, ControlStep};
 use mysql_common::constants::StatusFlags;
 use sqlaero_transcode::{
     integer::{DecimalDigits, Error as IntegerError},
@@ -368,16 +368,35 @@ impl SessionSetup {
     }
 
     /// Drive authentication or reset and the same session probes on Tokio.
+    /// Construct this future before scheduling to register the reset socket immediately.
     /// # Errors
     /// Returns the original establishment or confirmation failure.
-    pub async fn advance_async(
-        self,
+    pub fn advance_async(
+        mut self,
         gate: &AsyncBlockingGate,
         cancel: &CancelGate,
-    ) -> Result<Ready, InitializeError> {
-        let result = self.drive_setup(gate, cancel).await;
-        cancel.settle(result.is_ok());
-        result
+    ) -> impl Future<Output = Result<Ready, InitializeError>> {
+        // Register reset synchronously, before the executor can delay its first poll.
+        let guard = cancel.guard();
+        let parked = self
+            .authenticated
+            .as_mut()
+            .map(|auth| cancel.park(&mut auth.channel.transport));
+        async move {
+            let mut guard = guard;
+            if let (Some(parked), Some(auth)) = (parked, self.authenticated.as_mut()) {
+                auth.channel.transport = parked
+                    .and_then(|socket| socket.reclaim(cancel))
+                    .map_err(ChannelError::from)
+                    .map_err(ConnectError::from)?;
+            }
+            let ready = self.drive_setup(gate, cancel).await?;
+            guard
+                .finish()
+                .map_err(ChannelError::from)
+                .map_err(ConnectError::from)?;
+            Ok(ready)
+        }
     }
 
     async fn drive_setup(
@@ -386,7 +405,7 @@ impl SessionSetup {
         cancel: &CancelGate,
     ) -> Result<Ready, InitializeError> {
         if let Some(job) = self.establish.take() {
-            let authenticated = job.advance_async(gate, cancel).await?;
+            let authenticated = job.authenticate_async(gate, cancel).await?;
             self.begin_probe(authenticated)?;
         }
         loop {
@@ -672,21 +691,39 @@ impl PoolCommand {
         Ok(Self { query, delivery })
     }
     /// Drive a detached pool exchange under the checkout budget.
+    /// Construction parks the socket so cancellation can retire it before the first poll.
     /// # Errors
     /// Discard the physical connection on any failure.
-    pub async fn advance_async(
+    pub fn advance_async(
         &mut self,
         physical: &mut super::shared::Physical,
         budget: &mut crate::transport::deadline::IoBudget,
         gate: &AsyncBlockingGate,
         cancel: &CancelGate,
-    ) -> Result<(), InitializeError> {
-        let result = self.drive_pool(physical, budget, gate, cancel).await;
-        if result.is_err() && physical.wire.channel.transport.is_async() {
-            physical.wire.channel.retire_async();
+    ) -> impl Future<Output = Result<(), InitializeError>> {
+        let guard = cancel.guard();
+        let parked = cancel.park(&mut physical.wire.channel.transport);
+        async move {
+            let mut guard = guard;
+            physical.wire.channel.transport = parked
+                .and_then(|socket| socket.reclaim(cancel))
+                .map_err(ChannelError::from)
+                .map_err(ConnectError::from)?;
+            let result = self
+                .drive_pool(physical, budget, gate, cancel)
+                .await
+                .and_then(|()| {
+                    guard
+                        .finish()
+                        .map_err(ChannelError::from)
+                        .map_err(ConnectError::from)
+                        .map_err(InitializeError::from)
+                });
+            if result.is_err() && physical.wire.channel.transport.is_async() {
+                physical.wire.channel.retire_async();
+            }
+            result
         }
-        cancel.settle(result.is_ok());
-        result
     }
 
     async fn drive_pool(

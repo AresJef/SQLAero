@@ -814,7 +814,7 @@ impl Channel {
                 .wait(
                     budget,
                     Some(dir),
-                    std::future::poll_fn(|cx| parked.poll_ready(cx, dir)),
+                    std::future::poll_fn(|cx| parked.poll_ready(cx, dir, cancel)),
                 )
                 .await?
                 .map_err(TransportError::from)?,
@@ -832,7 +832,7 @@ impl Channel {
             }
             Pending::FileRead => return Err(WireError::Malformed("missing LOCAL driver").into()),
         }
-        self.transport = parked.reclaim()?;
+        self.transport = parked.reclaim(cancel)?;
         Ok(())
     }
 }

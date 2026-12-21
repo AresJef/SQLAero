@@ -14,55 +14,144 @@ const COMPLETED: u8 = 2;
 
 type Settlement = Box<dyn FnOnce(bool) + Send>;
 
-/// A cancellation gate can park one detached physical exchange at a time.
-/// Only the descriptor moves. Protocol buffers stay inaccessible to I/O
-/// until the driver successfully reclaims that descriptor.
-pub(crate) struct Parked<'a> {
-    gate: &'a CancelGate,
-    active: bool,
+type Dial = std::pin::Pin<Box<dyn Future<Output = Result<Transport, TransportError>> + Send>>;
+
+#[derive(Default)]
+enum Slot {
+    #[default]
+    Idle,
+    Dialing(Dial),
+    Active,
+    Parked(Transport),
+    Retired,
 }
 
-impl Parked<'_> {
+#[derive(Default)]
+struct Exchange {
+    slot: Mutex<Slot>,
+    settlement: Mutex<Option<Settlement>>,
+}
+
+impl Exchange {
+    fn settle(&self, success: bool) {
+        let ticket = self.settlement.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(ticket) = ticket {
+            ticket(success);
+        }
+    }
+
+    // Only the driver can relinquish an active short step. All other states
+    // own their descriptor here, including an in-progress Tokio connect.
+    fn retire(&self, driver: bool) {
+        let mut guard = match self.slot.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::WouldBlock) if !driver => return,
+            Err(TryLockError::WouldBlock) => match self.slot.lock() {
+                Ok(guard) => guard,
+                Err(error) => error.into_inner(),
+            },
+            Err(TryLockError::Poisoned(error)) => error.into_inner(),
+        };
+        if matches!(*guard, Slot::Retired) || (!driver && matches!(*guard, Slot::Active)) {
+            return;
+        }
+        let previous = std::mem::replace(&mut *guard, Slot::Retired);
+        drop(guard);
+        drop(previous);
+        self.settle(false);
+    }
+}
+
+// A dialed job may outlive the future that created it. Keep its descriptor
+// reachable by cancellation until the next driver takes ownership.
+pub(crate) struct Parked(Option<Arc<Exchange>>);
+
+impl Parked {
     pub(crate) fn poll_ready(
         &self,
         cx: &mut std::task::Context<'_>,
         dir: Direction,
+        cancel: &CancelGate,
     ) -> std::task::Poll<io::Result<()>> {
-        let guard = self
-            .gate
-            .parked
+        let guard = cancel
+            .exchange
+            .slot
             .lock()
             .map_err(|_| io::Error::other("invalid parked transport"))?;
-        let socket = guard.as_ref().ok_or(io::ErrorKind::Interrupted)?;
+        let Slot::Parked(socket) = &*guard else {
+            return std::task::Poll::Ready(Err(io::ErrorKind::Interrupted.into()));
+        };
         let result = socket.poll_ready(cx, dir);
         drop(guard);
-        if self.gate.cancelled() {
-            self.gate.retire_parked();
+        if cancel.cancelled() {
+            cancel.exchange.retire(false);
             return std::task::Poll::Ready(Err(io::ErrorKind::Interrupted.into()));
         }
         result
     }
 
-    pub(crate) fn reclaim(mut self) -> Result<Transport, TransportError> {
-        let socket = self
-            .gate
-            .take_parked()
-            .ok_or(io::ErrorKind::Interrupted)
-            .map_err(io::Error::from)?;
-        if let Err(error) = self.gate.check() {
-            drop(socket);
-            self.gate.settle(false);
-            return Err(error);
+    pub(crate) fn reclaim(mut self, cancel: &CancelGate) -> Result<Transport, TransportError> {
+        if !self
+            .0
+            .as_ref()
+            .is_some_and(|owner| Arc::ptr_eq(owner, &cancel.exchange))
+        {
+            return Err(io::Error::other("wrong cancellation gate").into());
         }
-        self.active = false;
-        Ok(socket)
+        let mut guard = cancel
+            .exchange
+            .slot
+            .lock()
+            .map_err(|_| io::Error::other("invalid parked transport"))?;
+        if !matches!(*guard, Slot::Parked(_)) {
+            return Err(io::Error::from(io::ErrorKind::Interrupted).into());
+        }
+        let previous = std::mem::replace(&mut *guard, Slot::Active);
+        drop(guard);
+        cancel.check()?;
+        self.0 = None;
+        match previous {
+            Slot::Parked(socket) => Ok(socket),
+            _ => Err(io::Error::other("missing parked transport").into()),
+        }
     }
 }
 
-impl Drop for Parked<'_> {
+impl Drop for Parked {
     fn drop(&mut self) {
-        if self.active {
-            self.gate.retire_parked();
+        if let Some(owner) = &self.0 {
+            owner.retire(true);
+        }
+    }
+}
+
+pub(crate) struct ExchangeGuard<'a> {
+    gate: &'a CancelGate,
+    armed: bool,
+}
+
+impl ExchangeGuard<'_> {
+    pub(crate) fn handoff(mut self) {
+        self.armed = false;
+    }
+
+    pub(crate) fn finish(&mut self) -> Result<(), TransportError> {
+        if !self.gate.complete() {
+            return Err(io::Error::from(io::ErrorKind::Interrupted).into());
+        }
+        self.armed = false;
+        if let Ok(mut slot) = self.gate.exchange.slot.lock() {
+            *slot = Slot::Retired;
+        }
+        self.gate.exchange.settle(true);
+        Ok(())
+    }
+}
+
+impl Drop for ExchangeGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.gate.exchange.retire(true);
         }
     }
 }
@@ -72,77 +161,111 @@ impl Drop for Parked<'_> {
 pub struct CancelGate {
     state: AtomicU8,
     wake: Notify,
-    parked: Mutex<Option<Transport>>,
-    settlement: Mutex<Option<Settlement>>,
+    exchange: Arc<Exchange>,
+    ticketed: bool,
 }
 impl CancelGate {
     /// Seal this operation permanently and wake every registered waiter.
     pub fn cancel(&self) {
         if self.seal() {
-            // A concurrent registration or readiness poll rechecks the seal
-            // immediately after unlocking. Never wait on another task's waker.
-            self.retire_parked();
+            self.exchange.retire(false);
             self.wake_waiters()
         }
     }
 
     /// Attach a single pool settlement ticket to this physical exchange.
     /// The callback receives true only after successful protocol delivery.
+    /// Use one gate per physical exchange, from preparation through delivery.
     pub fn with_settlement(ticket: impl FnOnce(bool) + Send + 'static) -> Self {
         Self {
-            settlement: Mutex::new(Some(Box::new(ticket))),
+            ticketed: true,
+            exchange: Arc::new(Exchange {
+                settlement: Mutex::new(Some(Box::new(ticket))),
+                ..Exchange::default()
+            }),
             ..Self::default()
         }
     }
 
-    pub(crate) fn settle(&self, success: bool) {
-        let ticket = self.settlement.lock().ok().and_then(|mut slot| slot.take());
-        if let Some(ticket) = ticket {
-            ticket(success)
+    pub(crate) fn guard(&self) -> ExchangeGuard<'_> {
+        // A standalone, unticketed driver can start another command after
+        // delivery. Pool tickets and cancelled gates are always one-shot.
+        if !self.ticketed
+            && self.state.load(Ordering::Acquire) == COMPLETED
+            && let Ok(mut slot) = self.exchange.slot.lock()
+            && matches!(*slot, Slot::Retired)
+        {
+            *slot = Slot::Idle;
+            self.state.store(LIVE, Ordering::Release);
+        }
+        ExchangeGuard {
+            gate: self,
+            armed: true,
         }
     }
 
-    fn retire_parked(&self) {
-        let mut guard = match self.parked.try_lock() {
-            Ok(guard) => guard,
-            Err(TryLockError::WouldBlock) => return,
-            Err(TryLockError::Poisoned(error)) => error.into_inner(),
-        };
-        let socket = guard.take();
-        drop(guard);
-        if let Some(socket) = socket {
-            drop(socket);
-            self.settle(false);
+    pub(crate) async fn dial(
+        &self,
+        budget: &mut IoBudget,
+        work: impl Future<Output = Result<Transport, TransportError>> + Send + 'static,
+    ) -> Result<Result<Transport, TransportError>, TransportError> {
+        {
+            let mut slot = self
+                .exchange
+                .slot
+                .lock()
+                .map_err(|_| io::Error::other("invalid dial"))?;
+            self.check()?;
+            if !matches!(*slot, Slot::Idle) {
+                return Err(io::Error::other("cancellation gate already in use").into());
+            }
+            *slot = Slot::Dialing(Box::pin(work));
         }
+        let poll = std::future::poll_fn(|cx| {
+            let mut slot = self
+                .exchange
+                .slot
+                .lock()
+                .map_err(|_| io::Error::other("invalid dial"))?;
+            let Slot::Dialing(work) = &mut *slot else {
+                return std::task::Poll::Ready(Err(
+                    io::Error::from(io::ErrorKind::Interrupted).into()
+                ));
+            };
+            let result = work.as_mut().poll(cx);
+            let previous = match &result {
+                std::task::Poll::Ready(Ok(_)) => std::mem::replace(&mut *slot, Slot::Active),
+                std::task::Poll::Ready(Err(_)) => std::mem::take(&mut *slot),
+                std::task::Poll::Pending => Slot::Idle,
+            };
+            drop(slot);
+            drop(previous);
+            if self.cancelled() {
+                self.exchange.retire(false);
+            }
+            result
+        });
+        self.wait(budget, Some(Direction::Write), poll).await
     }
 
-    fn take_parked(&self) -> Option<Transport> {
-        match self.parked.lock() {
-            Ok(mut guard) => guard.take(),
-            Err(error) => error.into_inner().take(),
-        }
-    }
-
-    pub(crate) fn park(&self, transport: &mut Transport) -> Result<Parked<'_>, TransportError> {
+    pub(crate) fn park(&self, transport: &mut Transport) -> Result<Parked, TransportError> {
         let socket = transport.take_async();
         let mut guard = self
-            .parked
+            .exchange
+            .slot
             .lock()
             .map_err(|_| io::Error::other("invalid parked transport"))?;
-        self.check()?;
-        if guard.is_some() {
+        // Publish before checking the seal. A cancelling thread that failed
+        // try_lock relies on this side to close and settle after unlocking.
+        if !matches!(*guard, Slot::Idle | Slot::Active) {
+            self.check()?;
             return Err(io::Error::other("cancellation gate already in use").into());
         }
-        *guard = Some(socket);
+        *guard = Slot::Parked(socket);
         drop(guard);
-        if self.cancelled() {
-            self.retire_parked();
-            return Err(io::Error::from(io::ErrorKind::Interrupted).into());
-        }
-        Ok(Parked {
-            gate: self,
-            active: true,
-        })
+        let parked = Parked(Some(self.exchange.clone()));
+        self.check()?;
+        Ok(parked)
     }
 
     pub(crate) fn seal(&self) -> bool {
@@ -267,10 +390,16 @@ impl AsyncBlockingGate {
         cancel: &CancelGate,
     ) -> Result<Result<Option<Arc<rustls::ClientConfig>>, super::tls::ConfigError>, TransportError>
     {
-        self.run(false, budget, cancel, move || {
-            policy.resolve_client_config(unix)
-        })
-        .await
+        let guard = cancel.guard();
+        let result = self
+            .run(false, budget, cancel, move || {
+                policy.resolve_client_config(unix)
+            })
+            .await?;
+        if result.is_ok() {
+            guard.handoff();
+        }
+        Ok(result)
     }
 }
 
