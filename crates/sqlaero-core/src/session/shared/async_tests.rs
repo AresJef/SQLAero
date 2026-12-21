@@ -1090,15 +1090,25 @@ fn async_local_terminal_truncation_timeout_and_cancellation() {
     }
     use Failure::*;
     runtime.block_on(async {
-        for (case, discard) in [
-            (Truncated, false),
-            (Expired, false),
-            (CancelRead, false),
-            (CancelRequest, false),
-            (CancelRead, true),
-            (CancelRequest, true),
-            (CancelPartial, false),
-            (CancelPartial, true),
+        #[derive(Clone, Copy, PartialEq)]
+        enum Exit {
+            Repoll,
+            CancelThenDrop,
+            DropOnly,
+        }
+        use Exit::*;
+        for (case, exit) in [
+            (Truncated, Repoll),
+            (Expired, Repoll),
+            (CancelRead, Repoll),
+            (CancelRequest, Repoll),
+            (CancelPartial, Repoll),
+            (CancelRead, CancelThenDrop),
+            (CancelRequest, CancelThenDrop),
+            (CancelPartial, CancelThenDrop),
+            (CancelRead, DropOnly),
+            (CancelRequest, DropOnly),
+            (CancelPartial, DropOnly),
         ] {
             let (connection, mut peer) = pair().await;
             let path = std::env::temp_dir().join(format!(
@@ -1177,8 +1187,6 @@ fn async_local_terminal_truncation_timeout_and_cancellation() {
                     }
                 })
                 .await;
-                slot.cancel();
-                assert_eq!(count.load(Ordering::SeqCst), 1);
             }
             if matches!(case, CancelRead | CancelRequest) {
                 pending(task.as_mut());
@@ -1189,11 +1197,15 @@ fn async_local_terminal_truncation_timeout_and_cancellation() {
                     pending(task.as_mut());
                     assert!(gate.file_in_flight());
                 }
+            }
+            if matches!(case, CancelRead | CancelRequest | CancelPartial) && exit != DropOnly {
                 slot.cancel();
                 assert_eq!(count.load(Ordering::SeqCst), 1);
             }
-            if discard {
+            if exit != Repoll {
                 drop(task);
+                assert!(connection.is_closed());
+                assert_eq!(count.load(Ordering::SeqCst), 1);
             } else {
                 let error = task.await.err().unwrap();
                 match (case, error) {
@@ -1264,26 +1276,24 @@ fn async_local_terminal_truncation_timeout_and_cancellation() {
     });
 }
 
+fn reset_options() -> crate::session::initialize::Options {
+    use crate::session::initialize::Options;
+    Options {
+        encoding: crate::charset::resolve(None, None).unwrap(),
+        autocommit: true,
+        sql_mode: None,
+        server_timeouts: [None, None, None, None],
+        result_memory_limit: 65536,
+    }
+}
+
 #[test]
 fn async_reset_parks_descriptor_until_reclaimed() {
-    use crate::session::initialize::{Options, SessionSetup};
+    use crate::session::initialize::SessionSetup;
     run(async {
         for first_poll in [false, true] {
-            let (connection, mut peer) = pair().await;
-            let physical = connection
-                .try_close_command()
-                .unwrap()
-                .take_physical()
-                .unwrap()
-                .value;
-            let options = Options {
-                encoding: crate::charset::resolve(None, None).unwrap(),
-                autocommit: true,
-                sql_mode: None,
-                server_timeouts: [None, None, None, None],
-                result_memory_limit: 65536,
-            };
-            let setup = SessionSetup::reset(physical, options, None, budget()).unwrap();
+            let (physical, mut peer) = physical_pair().await;
+            let setup = SessionSetup::reset(physical, reset_options(), None, budget()).unwrap();
             let gate = AsyncBlockingGate::new(16);
             let count = Arc::new(AtomicUsize::new(0));
             let cancel = CancelGate::with_settlement(ticket(&count, false).unwrap());
@@ -1435,7 +1445,7 @@ fn async_reclaimed_socket_defers_ticket_until_completion_decision() {
 
 #[test]
 fn async_establish_cancel_before_dns_during_dns_and_after_dial() {
-    use crate::session::connect::{ConnectParams, Endpoint, Establish};
+    use crate::session::connect::Establish;
     run(async {
         let gate = AsyncBlockingGate::new(16);
         #[derive(Clone, Copy)]
@@ -1448,26 +1458,7 @@ fn async_establish_cancel_before_dns_during_dns_and_after_dial() {
         use Stage::*;
         for stage in [Unpolled, Resolving, Dialed, Greeting] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let params = ConnectParams {
-                endpoint: Endpoint::Tcp {
-                    host: "127.0.0.1".into(),
-                    port: listener.local_addr().unwrap().port(),
-                    keepalive: None,
-                },
-                user: "test".into(),
-                password: Default::default(),
-                database: None,
-                compression: Default::default(),
-                multi_statements: false,
-                local_infile: false,
-                tls: None,
-                server_public_key: None,
-                connect_timeout: None,
-                read_timeout: None,
-                write_timeout: None,
-                max_send: 65536,
-                max_receive: 65536,
-            };
+            let params = login_params(&listener);
             let count = Arc::new(AtomicUsize::new(0));
             let cancel = CancelGate::with_settlement(ticket(&count, false).unwrap());
             let mut dial = Box::pin(Establish::new_async(params, budget(), &gate, &cancel));
@@ -1531,6 +1522,397 @@ fn async_cancel_during_and_between_dial_polls_retires_before_ticket() {
             drop(guard);
             cancel.cancel();
             assert_eq!(count.load(Ordering::SeqCst), 1);
+        }
+    });
+}
+
+fn login_params(listener: &TcpListener) -> crate::session::connect::ConnectParams {
+    use crate::session::connect::{ConnectParams, Endpoint};
+    ConnectParams {
+        endpoint: Endpoint::Tcp {
+            host: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+            keepalive: None,
+        },
+        user: "test".into(),
+        password: Default::default(),
+        database: None,
+        compression: Default::default(),
+        multi_statements: false,
+        local_infile: false,
+        tls: None,
+        server_public_key: None,
+        connect_timeout: None,
+        read_timeout: None,
+        write_timeout: None,
+        max_send: 65536,
+        max_receive: 65536,
+    }
+}
+
+#[test]
+fn async_tls_unpolled_drop_settles_failure() {
+    use crate::transport::tls::{CaMode, Mode, TlsPolicy, Version};
+    let policy = TlsPolicy::new(
+        Some(Mode::Required),
+        Version::Tls13,
+        None,
+        CaMode::Replace,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let gate = AsyncBlockingGate::new(16);
+    let count = Arc::new(AtomicUsize::new(0));
+    let cancel = CancelGate::with_settlement(ticket(&count, false).unwrap());
+    let mut deadline = budget();
+    let future = gate.resolve_tls(Arc::new(policy), false, &mut deadline, &cancel);
+    drop(future);
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    drop(cancel);
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+}
+
+async fn physical_pair() -> (Physical, TcpStream) {
+    let (connection, peer) = pair().await;
+    let physical = connection
+        .try_close_command()
+        .unwrap()
+        .take_physical()
+        .unwrap()
+        .value;
+    (physical, peer)
+}
+
+fn assert_interrupted(error: crate::session::initialize::InitializeError) {
+    use crate::session::{connect::ConnectError, initialize::InitializeError};
+    use crate::transport::socket::TransportError;
+    assert!(
+        matches!(&error, InitializeError::Connect(ConnectError::Channel(ChannelError::Transport(TransportError::Io(io)))) if io.kind() == std::io::ErrorKind::Interrupted),
+        "{error:?}"
+    );
+}
+
+fn read_ping(peer: &mut TcpStream) {
+    let mut request = [0; 5];
+    peer.read_exact(&mut request).unwrap();
+    assert_eq!(request, [1, 0, 0, 0, 14]);
+}
+
+#[test]
+fn async_default_cancel_between_commands_or_during_registration() {
+    use crate::session::initialize::PoolCommand;
+    run(async {
+        let gate = AsyncBlockingGate::new(16);
+        for race in [false, true] {
+            let cancel = CancelGate::default();
+            let (mut physical, mut peer) = physical_pair().await;
+            peer.write_all(OK).unwrap();
+            PoolCommand::ping(physical.wire(), 65536)
+                .unwrap()
+                .advance_async(&mut physical, &mut budget(), &gate, &cancel)
+                .await
+                .unwrap();
+            read_ping(&mut peer);
+            let mut ping = PoolCommand::ping(physical.wire(), 65536).unwrap();
+            let mut deadline = budget();
+            let barrier = std::sync::Barrier::new(2);
+            let task = std::thread::scope(|scope| {
+                if race {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        cancel.cancel();
+                    });
+                    barrier.wait();
+                } else {
+                    cancel.cancel();
+                }
+                ping.advance_async(&mut physical, &mut deadline, &gate, &cancel)
+            });
+            assert!(cancel.cancelled());
+            let mut task = std::pin::pin!(task);
+            let std::task::Poll::Ready(result) =
+                task.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+            else {
+                panic!("a cancelled command must finish on its first poll");
+            };
+            assert_interrupted(result.unwrap_err());
+            assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+            assert!(cancel.cancelled());
+        }
+    });
+}
+
+#[test]
+fn async_default_reuse_after_failed_ping() {
+    use crate::protocol::framing::WireError;
+    use crate::result::text::ResultError;
+    use crate::session::initialize::{InitializeError, PoolCommand};
+    run(async {
+        let gate = AsyncBlockingGate::new(16);
+        let cancel = CancelGate::default();
+        for malformed in [true, false] {
+            let (mut physical, mut peer) = physical_pair().await;
+            peer.write_all(if malformed { &[1, 0, 0, 1, 255] } else { OK })
+                .unwrap();
+            let result = PoolCommand::ping(physical.wire(), 65536)
+                .unwrap()
+                .advance_async(&mut physical, &mut budget(), &gate, &cancel)
+                .await;
+            read_ping(&mut peer);
+            if malformed {
+                let Err(InitializeError::Query(QueryError::Result(ResultError::Wire(
+                    WireError::Decode(error),
+                )))) = result
+                else {
+                    panic!("expected a truncated ERR packet, got {result:?}");
+                };
+                assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+                assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+            } else {
+                result.unwrap();
+                assert!(physical.wire.channel.transport.attached());
+            }
+            assert!(!cancel.cancelled());
+        }
+    });
+}
+
+#[derive(Clone, Copy, Debug)]
+enum TicketDriver {
+    Ping,
+    Reset,
+    Login,
+}
+
+fn send_row(peer: &mut TcpStream, values: &[Option<&str>]) {
+    use crate::protocol::framing::{Sequence, write_message};
+    use mysql_common::{constants::ColumnType, packets::Column, proto::MySerialize};
+    let mut seq = Sequence::new(1);
+    let mut send = |payload: &[u8]| write_message(peer, payload, &mut seq, 65536).unwrap();
+    send(&[u8::try_from(values.len()).unwrap()]);
+    let mut column = Vec::new();
+    Column::new(ColumnType::MYSQL_TYPE_VAR_STRING)
+        .with_column_length(255)
+        .serialize(&mut column);
+    let mut row = Vec::new();
+    for value in values {
+        send(&column);
+        if let Some(value) = value {
+            row.push(u8::try_from(value.len()).unwrap());
+            row.extend_from_slice(value.as_bytes());
+        } else {
+            row.push(0xfb);
+        }
+    }
+    send(&row);
+    send(&[0xfe, 0, 0, 2, 0, 0, 0]);
+}
+
+impl TicketDriver {
+    fn receive_final_request(self, mut peer: TcpStream) -> TcpStream {
+        use crate::protocol::framing::{Sequence, read_message, write_message};
+        match self {
+            Self::Ping => read_ping(&mut peer),
+            Self::Reset => {
+                for prefix in [
+                    b"\x1f".as_slice(),
+                    b"\x1b",
+                    b"\x03SELECT @@SESSION.max_allowed_packet",
+                    b"\x03SET ",
+                    b"\x03SELECT @@SESSION.autocommit",
+                ] {
+                    let mut seq = Sequence::default();
+                    let request = read_message(&mut peer, &mut seq, 65536).unwrap();
+                    assert!(request.as_slice().starts_with(prefix));
+                    match prefix {
+                        b"\x03SELECT @@SESSION.max_allowed_packet" => {
+                            send_row(&mut peer, &[Some("65536"), None])
+                        }
+                        b"\x03SELECT @@SESSION.autocommit" => break,
+                        _ => peer.write_all(OK).unwrap(),
+                    }
+                }
+            }
+            Self::Login => {
+                let flags = (CapabilityFlags::CLIENT_PROTOCOL_41
+                    | CapabilityFlags::CLIENT_SECURE_CONNECTION
+                    | CapabilityFlags::CLIENT_PLUGIN_AUTH
+                    | CapabilityFlags::CLIENT_SESSION_TRACK
+                    | CapabilityFlags::CLIENT_DEPRECATE_EOF)
+                    .bits()
+                    .to_le_bytes();
+                let mut greeting = b"\x0a8.4.0\0\x09\0\0\0abcdefgh\0".to_vec();
+                greeting.extend_from_slice(&[flags[0], flags[1], 45, 2, 0, flags[2], flags[3], 21]);
+                greeting.extend_from_slice(&[0; 10]);
+                greeting.extend_from_slice(b"ijklmnopqrst\0caching_sha2_password\0");
+                let mut seq = Sequence::default();
+                write_message(&mut peer, &greeting, &mut seq, 65536).unwrap();
+                let login = read_message(&mut peer, &mut seq, 65536).unwrap();
+                assert_eq!(&login.as_slice()[32..37], b"test\0");
+            }
+        }
+        peer
+    }
+
+    fn reply(self, peer: &mut TcpStream) {
+        match self {
+            Self::Ping => peer.write_all(OK).unwrap(),
+            Self::Login => peer
+                .write_all(&[8, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 0])
+                .unwrap(),
+            Self::Reset => {
+                let collation = crate::charset::resolve(None, None).unwrap().collation.name;
+                send_row(
+                    peer,
+                    &[
+                        "1", "+00:00", "", "utf8mb4", "utf8mb4", "utf8mb4", collation, "30", "60",
+                        "600", "50", "65536", "*", "1", "1",
+                    ]
+                    .map(Some),
+                );
+            }
+        }
+    }
+}
+
+async fn race_delivery<
+    T,
+    E: Into<crate::session::initialize::InitializeError> + std::fmt::Debug,
+>(
+    driver: TicketDriver,
+    round: usize,
+    peer: TcpStream,
+    cancel: &Arc<CancelGate>,
+    ticket: std::sync::mpsc::Receiver<bool>,
+    task: impl Future<Output = Result<T, E>> + Send,
+) -> Option<T> {
+    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut server = tokio::task::spawn_blocking(move || driver.receive_final_request(peer));
+    let mut task = Box::pin(task);
+    let mut peer = std::future::poll_fn(|cx| {
+        if let std::task::Poll::Ready(result) = task.as_mut().poll(cx) {
+            panic!("{driver:?} finished before final reply: {:?}", result.err());
+        }
+        std::pin::Pin::new(&mut server).poll(cx)
+    })
+    .await
+    .unwrap();
+    assert_eq!(ticket.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+    driver.reply(&mut peer);
+    tokio::task::yield_now().await;
+    // Keep both deterministic orderings alongside the concurrent polls.
+    let contender = match round {
+        0 => {
+            cancel.cancel();
+            None
+        }
+        1 => None,
+        _ => {
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let start = barrier.clone();
+            let trigger = cancel.clone();
+            let thread = std::thread::spawn(move || {
+                start.wait();
+                trigger.cancel();
+            });
+            barrier.wait();
+            Some(thread)
+        }
+    };
+    let result = task.await.map_err(Into::into);
+    if let Some(thread) = contender {
+        thread.join().unwrap();
+    }
+    cancel.cancel();
+    let success = result.is_ok();
+    if round < 2 {
+        assert_eq!(
+            success,
+            round == 1,
+            "{driver:?}: {:?}",
+            result.as_ref().err()
+        );
+    }
+    assert_eq!(cancel.cancelled(), !success);
+    assert_eq!(ticket.try_recv().unwrap(), success);
+    assert_eq!(
+        ticket.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Disconnected)
+    );
+
+    match result {
+        Ok(value) => Some(value),
+        Err(error) => {
+            assert_interrupted(error);
+            // Closing with an unread final reply may reset the TCP stream.
+            match peer.read(&mut [0]) {
+                Ok(0) => (),
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => (),
+                other => panic!("unexpected peer state {other:?}"),
+            }
+            None
+        }
+    }
+}
+
+#[test]
+fn async_ticketed_delivery_races_cancellation() {
+    use crate::session::{
+        connect::Establish,
+        initialize::{PoolCommand, SessionSetup},
+    };
+    use TicketDriver::*;
+    run(async {
+        let gate = AsyncBlockingGate::new(16);
+        for driver in [Ping, Reset, Login] {
+            for round in 0..10 {
+                let (tx, ticket) = std::sync::mpsc::channel();
+                let cancel = Arc::new(CancelGate::with_settlement(move |success| {
+                    tx.send(success).unwrap()
+                }));
+                match driver {
+                    Ping => {
+                        let (mut physical, peer) = physical_pair().await;
+                        let mut ping = PoolCommand::ping(physical.wire(), 65536).unwrap();
+                        let mut deadline = budget();
+                        let task = ping.advance_async(&mut physical, &mut deadline, &gate, &cancel);
+                        let result =
+                            race_delivery(driver, round, peer, &cancel, ticket, task).await;
+                        assert_eq!(physical.wire.channel.transport.attached(), result.is_some());
+                    }
+                    Reset => {
+                        let (mut physical, peer) = physical_pair().await;
+                        physical.wire.capabilities = CapabilityFlags::CLIENT_PROTOCOL_41
+                            | CapabilityFlags::CLIENT_DEPRECATE_EOF;
+                        let setup =
+                            SessionSetup::reset(physical, reset_options(), None, budget()).unwrap();
+                        let task = setup.advance_async(&gate, &cancel);
+                        if let Some(ready) =
+                            race_delivery(driver, round, peer, &cancel, ticket, task).await
+                        {
+                            assert_eq!(ready.confirmed.server_timeouts, [30, 60, 600, 50]);
+                            assert!(ready.transport.channel.transport.attached());
+                        }
+                    }
+                    Login => {
+                        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                        let job =
+                            Establish::new_async(login_params(&listener), budget(), &gate, &cancel)
+                                .await
+                                .unwrap();
+                        let (peer, _) = listener.accept().unwrap();
+                        let task = job.advance_async(&gate, &cancel);
+                        if let Some(auth) =
+                            race_delivery(driver, round, peer, &cancel, ticket, task).await
+                        {
+                            assert_eq!(auth.metadata.connection_id, 9);
+                            assert!(auth.channel.transport.attached());
+                        }
+                    }
+                }
+            }
         }
     });
 }

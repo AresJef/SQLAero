@@ -28,6 +28,8 @@ enum Slot {
 
 #[derive(Default)]
 struct Exchange {
+    state: AtomicU8,
+    ticketed: bool,
     slot: Mutex<Slot>,
     settlement: Mutex<Option<Settlement>>,
 }
@@ -58,7 +60,26 @@ impl Exchange {
         let previous = std::mem::replace(&mut *guard, Slot::Retired);
         drop(guard);
         drop(previous);
-        self.settle(false);
+        if self.ticketed {
+            self.settle(false);
+        } else if driver {
+            self.release_slot();
+        }
+    }
+
+    // Only the slot is reusable. Cancellation remains sticky across exchanges.
+    fn release_slot(&self) {
+        if let Ok(mut slot) = self.slot.lock() {
+            *slot = if self.state.load(Ordering::Acquire) == CANCELLED {
+                Slot::Retired
+            } else {
+                Slot::Idle
+            };
+        }
+        // A concurrent seal may have missed the lock above.
+        if self.state.load(Ordering::Acquire) == CANCELLED {
+            self.retire(false);
+        }
     }
 }
 
@@ -136,6 +157,11 @@ impl ExchangeGuard<'_> {
     }
 
     pub(crate) fn finish(&mut self) -> Result<(), TransportError> {
+        if !self.gate.exchange.ticketed {
+            self.armed = false;
+            self.gate.exchange.release_slot();
+            return self.gate.check();
+        }
         if !self.gate.complete() {
             return Err(io::Error::from(io::ErrorKind::Interrupted).into());
         }
@@ -157,12 +183,12 @@ impl Drop for ExchangeGuard<'_> {
 }
 
 /// One-way cancellation with wakeup for pending network and blocking work.
+/// A default gate supports sequential exchanges until cancelled. A gate
+/// created with [`Self::with_settlement`] belongs to one exchange only.
 #[derive(Default)]
 pub struct CancelGate {
-    state: AtomicU8,
     wake: Notify,
     exchange: Arc<Exchange>,
-    ticketed: bool,
 }
 impl CancelGate {
     /// Seal this operation permanently and wake every registered waiter.
@@ -178,8 +204,8 @@ impl CancelGate {
     /// Use one gate per physical exchange, from preparation through delivery.
     pub fn with_settlement(ticket: impl FnOnce(bool) + Send + 'static) -> Self {
         Self {
-            ticketed: true,
             exchange: Arc::new(Exchange {
+                ticketed: true,
                 settlement: Mutex::new(Some(Box::new(ticket))),
                 ..Exchange::default()
             }),
@@ -188,16 +214,6 @@ impl CancelGate {
     }
 
     pub(crate) fn guard(&self) -> ExchangeGuard<'_> {
-        // A standalone, unticketed driver can start another command after
-        // delivery. Pool tickets and cancelled gates are always one-shot.
-        if !self.ticketed
-            && self.state.load(Ordering::Acquire) == COMPLETED
-            && let Ok(mut slot) = self.exchange.slot.lock()
-            && matches!(*slot, Slot::Retired)
-        {
-            *slot = Slot::Idle;
-            self.state.store(LIVE, Ordering::Release);
-        }
         ExchangeGuard {
             gate: self,
             armed: true,
@@ -269,13 +285,15 @@ impl CancelGate {
     }
 
     pub(crate) fn seal(&self) -> bool {
-        self.state
+        self.exchange
+            .state
             .compare_exchange(LIVE, CANCELLED, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
     }
 
     pub(crate) fn complete(&self) -> bool {
-        self.state
+        self.exchange
+            .state
             .compare_exchange(LIVE, COMPLETED, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
     }
@@ -286,7 +304,7 @@ impl CancelGate {
     /// Whether cancellation has won.
     #[must_use]
     pub fn cancelled(&self) -> bool {
-        self.state.load(Ordering::Acquire) == CANCELLED
+        self.exchange.state.load(Ordering::Acquire) == CANCELLED
     }
 
     pub(crate) fn check(&self) -> Result<(), TransportError> {
@@ -382,24 +400,30 @@ impl AsyncBlockingGate {
     /// Resolve trust and signing material off the reactor.
     /// # Errors
     /// Retains both scheduling and TLS policy failures.
-    pub async fn resolve_tls(
+    pub fn resolve_tls(
         &self,
         policy: Arc<super::tls::TlsPolicy>,
         unix: bool,
         budget: &mut IoBudget,
         cancel: &CancelGate,
-    ) -> Result<Result<Option<Arc<rustls::ClientConfig>>, super::tls::ConfigError>, TransportError>
-    {
+    ) -> impl Future<
+        Output = Result<
+            Result<Option<Arc<rustls::ClientConfig>>, super::tls::ConfigError>,
+            TransportError,
+        >,
+    > + Send {
         let guard = cancel.guard();
-        let result = self
-            .run(false, budget, cancel, move || {
-                policy.resolve_client_config(unix)
-            })
-            .await?;
-        if result.is_ok() {
-            guard.handoff();
+        async move {
+            let result = self
+                .run(false, budget, cancel, move || {
+                    policy.resolve_client_config(unix)
+                })
+                .await?;
+            if result.is_ok() {
+                guard.handoff();
+            }
+            Ok(result)
         }
-        Ok(result)
     }
 }
 
