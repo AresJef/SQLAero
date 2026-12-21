@@ -189,6 +189,7 @@ def test_interrupted_memory_upload_retires_connection_without_exposing_data(
 
         def interrupt(number: int, frame: FrameType | None) -> None:
             if trace.bytes:
+                alarm.cancel()
                 raise KeyboardInterrupt
 
         with connection.cursor() as current:
