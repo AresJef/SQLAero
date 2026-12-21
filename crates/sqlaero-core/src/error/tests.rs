@@ -53,6 +53,7 @@ fn every_maintained_code_matches_the_independent_semantic_audit() {
         (65557, "POOL_ACQUIRE_DEADLINE", C::OperationalTimeout),
         (65558, "POOL_WAIT_LIMIT", C::Operational),
         (65559, "POOL_STATE", C::Interface),
+        (65560, "ASYNC_EVENT_LOOP", C::Interface),
     ];
     assert_eq!(CLIENT_CODES.len(), counts[1] + additions.len());
     for (code, name, class) in additions {

@@ -1553,6 +1553,7 @@ dependencies = [
  "socket2",
  "sqlaero-transcode",
  "thiserror",
+ "tokio",
  "windows-sys 0.61.2",
  "x509-parser",
  "zeroize",
@@ -1579,6 +1580,7 @@ dependencies = [
  "smallvec",
  "sqlaero-core",
  "sqlaero-transcode",
+ "tokio",
  "zeroize",
 ]
 
@@ -1700,6 +1702,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2c9d3793400a45f954c52e73d068316d76b6f4e36977e3fcebb13a2721e80237"
 dependencies = [
  "crunchy",
+]
+
+[[package]]
+name = "tokio"
+version = "1.54.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f7702d3d4e86c25d85d951165f46c3ca888d603a63ed730268bec62f60d67312"
+dependencies = [
+ "libc",
+ "mio",
+ "pin-project-lite",
+ "socket2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

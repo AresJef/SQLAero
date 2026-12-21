@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 sqlaero-transcode.workspace = true
+tokio.workspace = true
 mysql_common.workspace = true
 flate2.workspace = true
 zstd.workspace = true

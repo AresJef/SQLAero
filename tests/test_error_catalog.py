@@ -33,6 +33,7 @@ def test_complete_registry_matches_independent_reviewed_semantics() -> None:
     expected['client'][65557] = 'OperationalTimeoutError'
     expected['client'][65558] = 'OperationalError'
     expected['client'][65559] = 'InterfaceError'
+    expected['client'][65560] = 'InterfaceError'
     for origin in ('client', 'server'):
         actual = {row['code']: row['class'] for row in source[origin]}
         assert actual == expected[origin]
@@ -135,6 +136,7 @@ def test_public_enums_match_all_frozen_values_aliases_and_individual_docs() -> N
     assert SQLAeroErrorCode(65557) is SQLAeroErrorCode.POOL_ACQUIRE_DEADLINE
     assert SQLAeroErrorCode(65558) is SQLAeroErrorCode.POOL_WAIT_LIMIT
     assert SQLAeroErrorCode(65559) is SQLAeroErrorCode.POOL_STATE
+    assert SQLAeroErrorCode(65560) is SQLAeroErrorCode.ASYNC_EVENT_LOOP
     assert MySQLErrorCode.ER_LH_INFER_SCHEMA_MISMATCH is MySQLErrorCode.ER_LH_INFER_NUM_COL_MISMATCH
 
 

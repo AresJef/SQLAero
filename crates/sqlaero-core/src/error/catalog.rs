@@ -1,4 +1,4 @@
-//! Generated from data/error-catalog.json (SHA-256 55d5526a61b3cd02c63f1d2dfd2acacc045bcec6d6145a0f2ec0ff7943e41f01); edit the registry and run tools/error_catalog.py.
+//! Generated from data/error-catalog.json (SHA-256 011218ad8d3b78dd2e9e1c3adb0acc8555a44032b59356c24a5f08220629eaa4); edit the registry and run tools/error_catalog.py.
 use super::ExceptionClass;
 
 /// One maintained server condition, with aliases and exact category.

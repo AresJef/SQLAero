@@ -15,6 +15,7 @@ crate-type = ["cdylib", "rlib"]
 pyo3.workspace = true
 sqlaero-core.workspace = true
 sqlaero-transcode.workspace = true
+tokio.workspace = true
 jiter.workspace = true
 itoa.workspace = true
 num-bigint.workspace = true

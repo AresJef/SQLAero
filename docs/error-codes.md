@@ -1,6 +1,6 @@
 # SQLAero error code registry
 
-Generated from data/error-catalog.json (SHA-256 55d5526a61b3cd02c63f1d2dfd2acacc045bcec6d6145a0f2ec0ff7943e41f01); edit the registry and run tools/error_catalog.py.
+Generated from data/error-catalog.json (SHA-256 011218ad8d3b78dd2e9e1c3adb0acc8555a44032b59356c24a5f08220629eaa4); edit the registry and run tools/error_catalog.py.
 
 Registered official client-message conditions plus applicable shared globals; no log-only MY or other libraries CR codes. Warning/Note responses never automatically raise; mappings apply only to an actual protocol ERR.
 
@@ -36,6 +36,7 @@ Only functional names, codes and SQLSTATE facts are extracted from official mate
 | 65557 | POOL_ACQUIRE_DEADLINE | OperationalTimeoutError | the total deadline for acquiring a pooled connection expired. |
 | 65558 | POOL_WAIT_LIMIT | OperationalError | the pool cannot admit another waiter because max_waiting has been reached. |
 | 65559 | POOL_STATE | InterfaceError | the pool is closed or its state does not permit the requested operation. |
+| 65560 | ASYNC_EVENT_LOOP | InterfaceError | an asynchronous object was awaited or accessed on a different event loop or without a running event loop. |
 
 ## Server codes
 

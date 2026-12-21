@@ -1,4 +1,4 @@
-//! Generated from data/error-catalog.json (SHA-256 55d5526a61b3cd02c63f1d2dfd2acacc045bcec6d6145a0f2ec0ff7943e41f01); edit the registry and run tools/error_catalog.py.
+//! Generated from data/error-catalog.json (SHA-256 011218ad8d3b78dd2e9e1c3adb0acc8555a44032b59356c24a5f08220629eaa4); edit the registry and run tools/error_catalog.py.
 
 /// Exact native exception categories used by the maintained error registry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,6 +77,8 @@ pub enum ClientErrorCode {
     PoolWaitLimit = 65558,
     /// InterfaceError: the pool is closed or its state does not permit the requested operation.
     PoolState = 65559,
+    /// InterfaceError: an asynchronous object was awaited or accessed on a different event loop or without a running event loop.
+    AsyncEventLoop = 65560,
 }
 
 /// One maintained client identity and its precise public behavior.
@@ -236,6 +238,12 @@ pub static CLIENT_CODES: &[ClientEntry] = &[
         class: ExceptionClass::Interface,
         doc: "The pool is closed or its state does not permit the requested operation. Code 65559; client origin (is_server_error=False); exact exception class InterfaceError.",
     },
+    ClientEntry {
+        code: ClientErrorCode::AsyncEventLoop,
+        name: "ASYNC_EVENT_LOOP",
+        class: ExceptionClass::Interface,
+        doc: "An asynchronous object was awaited or accessed on a different event loop or without a running event loop. Code 65560; client origin (is_server_error=False); exact exception class InterfaceError.",
+    },
 ];
 impl ClientErrorCode {
     /// The one registered source for this client code's class and public name.
@@ -266,6 +274,7 @@ impl ClientErrorCode {
             Self::PoolAcquireDeadline => &CLIENT_CODES[21],
             Self::PoolWaitLimit => &CLIENT_CODES[22],
             Self::PoolState => &CLIENT_CODES[23],
+            Self::AsyncEventLoop => &CLIENT_CODES[24],
         }
     }
 }

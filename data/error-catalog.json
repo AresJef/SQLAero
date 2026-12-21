@@ -223,6 +223,14 @@
       "class": "InterfaceError",
       "meaning": "the pool is closed or its state does not permit the requested operation.",
       "basis": "The requested operation is invalid for the current pool lifecycle state."
+    },
+    {
+      "code": 65560,
+      "rust_name": "AsyncEventLoop",
+      "name": "ASYNC_EVENT_LOOP",
+      "class": "InterfaceError",
+      "meaning": "an asynchronous object was awaited or accessed on a different event loop or without a running event loop.",
+      "basis": "An asynchronous object requires its bound event loop to be running in the calling thread."
     }
   ],
   "server": [
