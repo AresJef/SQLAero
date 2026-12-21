@@ -554,6 +554,11 @@ def test_type_ignore_guard_checks_only_comments(
 def test_result_modules_deny_unsafe_code() -> None:
     modules = ("output", "reader", "call_output", "cursor", "transaction", "types")
     files = [PYTHON / f"{module}.rs" for module in modules]
+    runtime = [PYTHON / "async_rt.rs", *(PYTHON / "async_rt").rglob("*.rs")]
+    files.extend(runtime)
+    _reject(runtime, re.compile(
+        r"\b(?:unwrap|expect)\s*\(|\bpanic\s*!|\bPyOnceLock\b|\bget_or_init\s*\("
+    ), code_only=True)
     files.extend([CORE / "session/cache.rs", CORE / "pool.rs", PYTHON / "pool.rs"])
     for path in files:
         code = _rust_code(path.read_text(encoding="utf-8"))

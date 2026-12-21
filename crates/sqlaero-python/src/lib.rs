@@ -5,6 +5,7 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
+mod async_rt;
 mod call;
 mod call_output;
 mod compression;
@@ -111,6 +112,23 @@ fn register_cursor<T: pyo3::PyClass>(module: &Bound<'_, PyModule>) -> PyResult<(
 #[pymodule(gil_used = false)]
 fn _sqlaero(module: &Bound<'_, PyModule>) -> PyResult<()> {
     errors::register(module)?;
+    module.setattr(
+        "_async_runtime_info",
+        wrap_pyfunction!(async_rt::_async_runtime_info, module)?,
+    )?;
+    module.setattr(
+        "_async_start",
+        wrap_pyfunction!(async_rt::_async_start, module)?,
+    )?;
+    module.setattr(
+        "_async_loopback",
+        wrap_pyfunction!(async_rt::_async_loopback, module)?,
+    )?;
+    module.setattr(
+        "_async_exit_test",
+        wrap_pyfunction!(async_rt::_async_exit_test, module)?,
+    )?;
+
     module.add(
         "_scalar_types",
         Py::new(module.py(), input::ScalarTypes::new(module.py())?)?,
