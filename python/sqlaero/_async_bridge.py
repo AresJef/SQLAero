@@ -19,10 +19,10 @@ class _Waiter(asyncio.Future[None]):
         self._post = self.get_loop().call_soon_threadsafe
 
     def cancel(self, msg: object = None) -> bool:
-        if not super().cancel(msg):
+        if self.done():
             return False
         self.operation.cancel()
-        return True
+        return super().cancel(msg)
 
     def start(self) -> None:
         if not self.done():
@@ -42,18 +42,15 @@ async def _run(operation: Any) -> int:
     try:
         waiter.get_loop().call_soon(waiter.start)
         await waiter
-        return operation.deliver()
-    except _CancelledError:
-        # Task cancellation may win after the waiter received set_result.
+    except BaseException as error:
+        # Cancellation or coroutine close can win after set_result.
         operation.cancel()
-        # A short native step may already own the slot. Its completion,
-        # independent of network readiness and task drop, redeems the ticket.
-        while operation.settling():
-            await asyncio.sleep(0)
+        if isinstance(error, _CancelledError):
+            # A short native step may still own the settlement ticket.
+            while operation.settling():
+                await asyncio.sleep(0)
         raise
-    finally:
-        if not waiter.done():
-            waiter.cancel()
+    return operation.deliver()
 
 
 async def _connect(port: int, *, tls: bool = False, timeout_ms: int = 5000) -> Any:

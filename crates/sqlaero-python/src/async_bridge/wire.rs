@@ -65,10 +65,11 @@ impl From<WireError> for Failure {
         Self::Query(error.into())
     }
 }
-pub(super) type Outcome = Result<usize, Failure>;
+pub(super) type Outcome = Result<(usize, Option<Stream>), Failure>;
 type Parked = Pin<Box<dyn Future<Output = Outcome> + Send>>;
 
-struct Stream {
+pub(super) struct Stream {
+    connection: Arc<Connection>,
     owner: Arc<OwnedCommand>,
     query: Query,
     budget: IoBudget,
@@ -96,6 +97,21 @@ pub(super) struct Peer {
 }
 pub(super) type Snapshot = (bool, bool, bool, usize, bool, usize, usize, bool);
 impl Peer {
+    pub(super) fn install(&self, stream: Stream) -> Result<(), Failure> {
+        let mut socket = lock(&self.socket);
+        if socket.closed
+            || socket.stream.is_some()
+            || stream.connection.is_closed()
+            || !socket
+                .connection
+                .as_ref()
+                .is_some_and(|conn| Arc::ptr_eq(conn, &stream.connection))
+        {
+            return Err(Failure::Unavailable);
+        }
+        socket.stream = Some(stream);
+        Ok(())
+    }
     pub(super) fn snapshot(&self) -> Snapshot {
         let socket = lock(&self.socket);
         let prefix = lock(&self.prefix);
@@ -315,7 +331,7 @@ async fn dial(
     socket.secure = secure;
     socket.capabilities = capabilities;
     socket.connection = Some(Arc::new(connection));
-    Ok(0)
+    Ok((0, None))
 }
 
 /// A registration target for the explicit TLS pre-flush cut only. The
@@ -359,7 +375,7 @@ pub(super) async fn drive(weak: &Weak<Shared>, work: Work) -> Outcome {
         tokio::task::spawn_blocking(move || std::thread::sleep(delay))
             .await
             .map_err(|_| Failure::Unavailable)?;
-        return Ok(0);
+        return Ok((0, None));
     }
     let shared = weak.upgrade().ok_or(Failure::Unavailable)?;
     if let Some((port, secure)) = work.dial {
@@ -501,13 +517,13 @@ async fn exchange(
         prefix.record(range, &response)?;
         prefix.source_rows
     };
-    if let Some(owner) = lease.finish()? {
-        let peer = peer.upgrade().ok_or(Failure::Unavailable)?;
-        lock(&peer.socket).stream = Some(Stream {
-            owner,
-            query,
-            budget,
-        });
-    }
-    Ok(count)
+    // Until delivery, dropping the active OwnedCommand retires only its own
+    // connection, including when completion loses the race with revocation.
+    let pending = lease.finish()?.map(|owner| Stream {
+        connection,
+        owner,
+        query,
+        budget,
+    });
+    Ok((count, pending))
 }

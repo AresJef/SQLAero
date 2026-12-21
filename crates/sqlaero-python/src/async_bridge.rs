@@ -285,18 +285,26 @@ fn revoke_all() {
 
 impl Shared {
     fn revoke(&self) {
-        let (slot, abort) = {
-            let mut state = lock(&self.state);
-            if matches!(state.phase, Phase::Delivered | Phase::Revoked) {
-                return;
-            }
-            state.phase = Phase::Revoked;
-            (state.slot.take(), state.abort.take())
-        };
-        if let Some(slot) = slot {
+        let mut state = lock(&self.state);
+        // Once attached, the slot is immutable. Seal it before publishing
+        // revocation, without holding the bridge lock across settlement.
+        if state.phase == Phase::Running
+            && let Some(slot) = state.slot.clone()
+        {
+            drop(state);
             slot.cancel();
+            state = lock(&self.state);
+        }
+        if matches!(state.phase, Phase::Delivered | Phase::Revoked) {
+            return;
         }
         self.cancel.cancel();
+        state.phase = Phase::Revoked;
+        let abort = state.abort.take();
+        let waiter = state.waiter.take();
+        let outcome = state.outcome.take();
+        drop(state);
+        drop((waiter, outcome));
         if let Some(abort) = abort {
             abort.abort();
         }
@@ -325,7 +333,7 @@ impl Shared {
                     return None;
                 }
                 state.phase = Phase::Notified;
-                state.waiter.as_ref()?.clone_ref(py)
+                state.waiter.take()?
             };
             let future = waiter.bind(py).upgrade()?;
             let post = future.getattr("_post").ok()?;
@@ -386,6 +394,11 @@ impl Operation {
         once_try_init(&HOOK, || async_rt::register_exit_hook(py, revoke_all))?;
         let waiter = PyWeakrefReference::new(future)?.unbind();
         let weak = Arc::downgrade(&self.shared);
+        let mut state = lock(&self.shared.state);
+        if state.phase != Phase::PendingAttach {
+            drop(state);
+            return Err(invalid());
+        }
         {
             let mut active = lock(&ACTIVE);
             if active.len() == active.capacity() {
@@ -393,13 +406,10 @@ impl Operation {
             }
             if active.try_reserve(1).is_err() {
                 drop(active);
+                drop(state);
                 return Err(errors::memory_error(py));
             }
             active.push(weak.clone());
-        }
-        let mut state = lock(&self.shared.state);
-        if state.phase != Phase::PendingAttach {
-            return Ok(());
         }
         state.phase = Phase::Running;
         state.waiter = Some(waiter);
@@ -420,18 +430,26 @@ impl Operation {
     }
     fn deliver(&self, py: Python<'_>) -> PyResult<usize> {
         self.owner.get().check_owner(py, Some(&self.shared.peer))?;
-        let outcome = {
+        let (outcome, waiter) = {
             let mut state = lock(&self.shared.state);
             if state.phase != Phase::Notified {
                 drop(state);
                 return Err(invalid());
             }
             state.phase = Phase::Delivered;
-            state.outcome.take()
+            (state.outcome.take(), state.waiter.take())
         };
-        outcome
+        drop(waiter);
+        let (count, pending) = outcome
             .ok_or_else(invalid)?
-            .map_err(|error| error.python(py))
+            .map_err(|error| error.python(py))?;
+        if let Some(stream) = pending {
+            self.shared
+                .peer
+                .install(stream)
+                .map_err(|error| error.python(py))?;
+        }
+        Ok(count)
     }
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
         visit.call(&self.owner)?;

@@ -13,7 +13,7 @@ use pyo3::{
 use sqlaero_core::transport::asynchronous::AsyncBlockingGate;
 use std::process::id;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::runtime::{Builder, Runtime};
 
@@ -24,6 +24,8 @@ static GENERATION: AtomicU64 = AtomicU64::new(0);
 static PAUSED: AtomicBool = AtomicBool::new(false);
 static EXITING: AtomicBool = AtomicBool::new(false);
 static NOTIFYING: AtomicUsize = AtomicUsize::new(0);
+static DRAIN_LOCK: Mutex<()> = Mutex::new(());
+static DRAINED: Condvar = Condvar::new();
 static TRANSPORTS: Mutex<Vec<Weak<dyn ForkTransport>>> = Mutex::new(Vec::new());
 static EXIT_HOOKS: Mutex<Vec<fn()>> = Mutex::new(Vec::new());
 
@@ -293,8 +295,10 @@ pub(crate) fn register_exit_hook(py: Python<'_>, hook: fn()) -> PyResult<()> {
 pub(crate) struct NotifyGuard(u32);
 impl Drop for NotifyGuard {
     fn drop(&mut self) {
-        if self.0 == id() {
-            NOTIFYING.fetch_sub(1, SeqCst);
+        if self.0 == id() && NOTIFYING.fetch_sub(1, SeqCst) == 1 && is_exiting() {
+            // Synchronize with the predicate check before the waiter sleeps.
+            let _guard = lock(&DRAIN_LOCK);
+            DRAINED.notify_all();
         }
     }
 }
@@ -315,10 +319,8 @@ fn shutdown(py: Python<'_>) {
         hook();
     }
     py.detach(|| {
-        let start = Instant::now();
-        while NOTIFYING.load(SeqCst) != 0 && start.elapsed() < TIMEOUT {
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        let drained = DRAINED.wait_while(lock(&DRAIN_LOCK), |_| NOTIFYING.load(SeqCst) != 0);
+        drop(drained);
         stop_runtime();
     });
 }
