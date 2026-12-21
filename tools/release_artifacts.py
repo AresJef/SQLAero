@@ -145,6 +145,7 @@ def columnar_cases(backend: str) -> set[tuple[str, str]]:
 
 FEATURE_PROVIDER_NA = {
     'pyarrow': frozenset({
+        ('tests.test_async_wave1_probes', 'test_p3_provider[pyarrow]'),
         ('tests.test_async_bridge', 'test_native_rollover[pyarrow]'),
         ('tests.test_async_bridge', 'test_arrow_export_and_release'),
         ('tests.test_async_bridge', 'test_cancelled_arrow_releases_before_gc'),
@@ -198,6 +199,7 @@ FEATURE_PROVIDER_NA = {
           for kind in ('decimal', 'zero', 'int', 'string-chunks', 'binary', 'struct')),
     }),
     'polars': frozenset({
+        ('tests.test_async_wave1_probes', 'test_p3_provider[polars]'),
         ('tests.test_async_bridge', 'test_native_rollover[polars]'),
         ('tests.test_async_bridge', 'test_table_stream_survives_column_rollover[polars]'),
         *columnar_cases('Polars'),
@@ -817,6 +819,9 @@ def test_totals(path: Path, target: str | None = None, providers: Path | None = 
                 } and skipped.get('message') == 'CPython does not expose socket.AF_UNIX')))
             pool_primitive = (free is not None and windows and identity[0] == 'tests.test_pool'
                               and (identity[1], skipped.get('message')) in WINDOWS_POOL_NA)
+            wave1_fork = (free is not None and windows and identity == (
+                'tests.test_async_wave1_probes', 'test_p2_quiescent_forks')
+                and skipped.get('message') == 'requires fork')
             feature_provider = any(
                 provider in unavailable and identity in cases
                 and skipped.get('message') == f"could not import '{provider}': No module named '{provider}'"
@@ -824,7 +829,8 @@ def test_totals(path: Path, target: str | None = None, providers: Path | None = 
             )
             baseline_skips += int(unix_socket or parallel)
             assert (unix_socket or parallel or module_skip or arrow_case or polars_case
-                    or joint_release or nogil_only or tls_unix or tls_primitive or pool_primitive or feature_provider), (
+                    or joint_release or nogil_only or tls_unix or tls_primitive or pool_primitive
+                    or wave1_fork or feature_provider), (
                         'Unexpected skipped requirement', path, case.attrib, skipped.attrib)
             assert identity not in seen, ('Duplicate skipped requirement', path, identity)
             seen.add(identity)
