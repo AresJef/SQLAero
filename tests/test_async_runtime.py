@@ -141,3 +141,97 @@ def test_shutdown_drains_attaching_notifier_and_seals_runtime() -> None:
         else:
             raise AssertionError("restarted during shutdown")
     """)
+
+
+def test_cold_start_inside_import_finder_does_not_block_other_starter() -> None:
+    isolated("""
+        import faulthandler
+        import gc
+        import sys
+        import threading
+        import time
+
+        assert "atexit" not in sys.modules
+        assert "fractions" not in sys.modules
+        finding = threading.Event()
+        submitting = threading.Event()
+        results = {}
+
+        class Finder:
+            def find_spec(self, fullname, path, target=None):
+                if fullname == "fractions":
+                    finding.set()
+                    assert submitting.wait(2)
+                    # Keep the import lock until the worker enters importlib.
+                    deadline = time.monotonic() + 2
+                    while True:
+                        frame = sys._current_frames()[worker.ident]
+                        while frame and frame.f_code.co_name != "_get_module_lock":
+                            frame = frame.f_back
+                        if frame:
+                            break
+                        assert time.monotonic() < deadline
+                        time.sleep(0.001)
+                    results["finder"] = native._async_start()
+                return None
+
+        def launch():
+            assert finding.wait(2)
+            submitting.set()
+            results["worker"] = native._async_start()
+
+        finder = Finder()
+        sys.meta_path.insert(0, finder)
+        faulthandler.dump_traceback_later(3, exit=True)
+        worker = threading.Thread(target=launch)
+        worker.start()
+        import fractions
+        worker.join()
+        faulthandler.cancel_dump_traceback_later()
+        sys.meta_path.remove(finder)
+        assert results["finder"] == results["worker"] > 0
+        assert info()["generation"] == 1
+
+        import atexit
+        assert atexit._ncallbacks() == 1
+        if hasattr(os, "fork"):
+            # Each successful registration retains its own native callbacks.
+            gc.collect()
+            names = [obj.__name__ for obj in gc.get_objects()
+                     if type(obj) is type(len) and obj.__self__ is None]
+            for name in ("before_fork", "after_parent", "after_child"):
+                assert names.count(name) == 1, name
+            child = os.fork()
+            if child == 0:
+                os._exit(int(info()["initialized"]))
+            assert os.waitpid(child, 0) == (child, 0)
+            assert not info()["initialized"]
+            native._async_start()
+            assert info()["generation"] == 2
+            assert atexit._ncallbacks() == 1
+        atexit._run_exitfuncs()
+        assert info()["exiting"] and not info()["initialized"]
+    """)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires os.register_at_fork")
+def test_forked_child_runs_inherited_exit_hook_on_normal_exit() -> None:
+    isolated("""
+        import atexit
+        import sys
+
+        def verify_shutdown():
+            state = info()
+            if not state["exiting"] or state["initialized"]:
+                os._exit(2)
+
+        atexit.register(verify_shutdown)
+        native._async_start()
+        child = os.fork()
+        if child == 0:
+            native._async_start()
+            assert info()["origin_pid"] == os.getpid()
+            assert info()["generation"] == 2
+            sys.exit(0)
+        assert os.waitpid(child, 0) == (child, 0)
+    """)

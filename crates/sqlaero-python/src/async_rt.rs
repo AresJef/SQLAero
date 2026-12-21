@@ -4,7 +4,12 @@
 mod probe;
 
 use crate::{errors::memory_error, py_util::dict_new};
-use pyo3::{exceptions::PyRuntimeError, prelude::*, sync::MutexExt, types::PyDict};
+use pyo3::{
+    exceptions::PyRuntimeError,
+    prelude::*,
+    sync::MutexExt,
+    types::{PyCFunction, PyDict},
+};
 use sqlaero_core::transport::asynchronous::AsyncBlockingGate;
 use std::process::id;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
@@ -141,44 +146,65 @@ pub(crate) fn ensure_runtime(py: Python<'_>) -> PyResult<Arc<PidRuntime>> {
     Ok(rt)
 }
 
-// Track successful registrations independently so partial failure is retryable.
+static INSTALLED: AtomicBool = AtomicBool::new(false);
+
 fn install_callbacks(py: Python<'_>) -> PyResult<()> {
-    static INSTALLED: Mutex<bool> = Mutex::new(false);
-    // Imports and registration can run Python code, including a recursive start.
-    thread_local! { static INSTALLING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
-    if INSTALLING.get() {
-        return Err(unavailable());
-    }
-    let mut installed = INSTALLED
-        .lock_py_attached(py)
-        .unwrap_or_else(PoisonError::into_inner);
-    if *installed {
+    if INSTALLED.load(SeqCst) {
         return Ok(());
     }
-    INSTALLING.set(true);
+    // A finder may itself request an executor while resolving our imports.
+    thread_local! { static INSTALLING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+    if INSTALLING.replace(true) {
+        return Err(unavailable());
+    }
     let result = register_callbacks(py);
     INSTALLING.set(false);
-    *installed = result.is_ok();
     result
 }
 
 fn register_callbacks(py: Python<'_>) -> PyResult<()> {
+    static INSTALL_LOCK: Mutex<()> = Mutex::new(());
     #[cfg(unix)]
-    {
-        static FORK: AtomicBool = AtomicBool::new(false);
-        if !FORK.load(SeqCst) {
-            let kwargs = dict_new(py)?;
-            kwargs.set_item("before", wrap_pyfunction!(before_fork, py)?)?;
-            kwargs.set_item("after_in_parent", wrap_pyfunction!(after_parent, py)?)?;
-            kwargs.set_item("after_in_child", wrap_pyfunction!(after_child, py)?)?;
-            py.import("os")?
-                .getattr("register_at_fork")?
-                .call((), Some(&kwargs))?;
-            FORK.store(true, SeqCst);
-        }
+    static FORK_INSTALLED: AtomicBool = AtomicBool::new(false);
+
+    // A competing caller may hold the import lock inside a meta path finder.
+    // Resolve both builtins and prepare their arguments before serializing.
+    #[cfg(unix)]
+    let fork = if FORK_INSTALLED.load(SeqCst) {
+        None
+    } else {
+        let register = py
+            .import("os")?
+            .getattr("register_at_fork")?
+            .cast_into::<PyCFunction>()?;
+        let kwargs = dict_new(py)?;
+        kwargs.set_item("before", wrap_pyfunction!(before_fork, py)?)?;
+        kwargs.set_item("after_in_parent", wrap_pyfunction!(after_parent, py)?)?;
+        kwargs.set_item("after_in_child", wrap_pyfunction!(after_child, py)?)?;
+        Some((register, kwargs))
+    };
+    let register_exit = py
+        .import("atexit")?
+        .getattr("register")?
+        .cast_into::<PyCFunction>()?;
+    let exit_callback = wrap_pyfunction!(shutdown, py)?;
+
+    let _guard = INSTALL_LOCK
+        .lock_py_attached(py)
+        .unwrap_or_else(PoisonError::into_inner);
+    if INSTALLED.load(SeqCst) {
+        return Ok(());
     }
-    py.import("atexit")?
-        .call_method1("register", (wrap_pyfunction!(shutdown, py)?,))?;
+    #[cfg(unix)]
+    if let Some((register, kwargs)) = &fork
+        && !FORK_INSTALLED.load(SeqCst)
+    {
+        register.call((), Some(kwargs))?;
+        // Keep this success across a failed exit registration.
+        FORK_INSTALLED.store(true, SeqCst);
+    }
+    register_exit.call1((&exit_callback,))?;
+    INSTALLED.store(true, SeqCst);
     Ok(())
 }
 
@@ -194,7 +220,10 @@ pub(crate) fn register_transport(py: Python<'_>, entry: Weak<dyn ForkTransport>)
     if entries.len() == entries.capacity() {
         entries.retain(|weak| weak.strong_count() != 0);
     }
-    entries.try_reserve(1).map_err(|_| memory_error(py))?;
+    if entries.try_reserve(1).is_err() {
+        drop(entries);
+        return Err(memory_error(py));
+    }
     entries.push(entry);
     Ok(())
 }
@@ -246,7 +275,10 @@ fn after_child() {
 pub(crate) fn register_exit_hook(py: Python<'_>, hook: fn()) -> PyResult<()> {
     let mut hooks = lock(&EXIT_HOOKS);
     check_open()?;
-    hooks.try_reserve(1).map_err(|_| memory_error(py))?;
+    if hooks.try_reserve(1).is_err() {
+        drop(hooks);
+        return Err(memory_error(py));
+    }
     hooks.push(hook);
     Ok(())
 }
