@@ -143,6 +143,7 @@ enum PauseOrigin {
 
 /// An owned complete request beginning with its actual MySQL command byte.
 pub struct Query {
+    pub(super) response_key: Option<Arc<()>>,
     pub(super) execution: Option<(u64, u32)>,
     observation: crate::bind::template::Observation,
     request: Vec<u8>,
@@ -178,8 +179,24 @@ impl Query {
         facts: &mut super::state::Facts,
         active: &[(u32, bool)],
     ) -> ControlStep<()> {
+        match self.classify(facts, active) {
+            ControlStep::Ready(dirty) => {
+                if dirty {
+                    facts.mark_changed()
+                }
+                ControlStep::Ready(())
+            }
+            ControlStep::Control => ControlStep::Control,
+        }
+    }
+
+    pub(super) fn classify(
+        &mut self,
+        facts: &super::state::Facts,
+        active: &[(u32, bool)],
+    ) -> ControlStep<bool> {
         if self.started || !facts.needs_observation() {
-            return ControlStep::Ready(());
+            return ControlStep::Ready(false);
         }
         let dirty = match self.request.as_slice() {
             [3, ..] => {
@@ -199,10 +216,11 @@ impl Query {
             [0x0e] => false,
             _ => true,
         };
-        if dirty {
-            facts.mark_changed()
-        }
-        ControlStep::Ready(())
+        ControlStep::Ready(dirty)
+    }
+
+    pub(super) fn upload(&mut self) -> Option<&mut Upload> {
+        self.local_upload.as_mut()
     }
 
     pub(super) fn statement_id(&self) -> Option<u32> {
@@ -335,6 +353,7 @@ impl Query {
             collector.enable_set_option_ack();
         }
         Ok(Self {
+            response_key: None,
             execution: None,
             observation: Default::default(),
             request,
@@ -737,6 +756,11 @@ impl Query {
                     ControlStep::Ready(()) => {
                         self.sent = true;
                         self.request = Vec::new();
+                        // Publish first-write effects before parsing even a
+                        // prefetched reply under a revocable lease.
+                        if channel.transport.is_async() {
+                            return Ok(ControlStep::Control);
+                        }
                     }
                     ControlStep::Control => return Ok(ControlStep::Control),
                 }

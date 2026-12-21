@@ -31,3 +31,4 @@ pub(crate) fn open_regular_file(
     }
     Ok((file, metadata))
 }
+pub mod asynchronous;

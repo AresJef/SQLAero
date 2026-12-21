@@ -1,4 +1,4 @@
-//! Concrete synchronous establishment steps sharing native protocol primitives.
+//! Shared establishment steps with synchronous and Tokio drivers.
 
 #![deny(unsafe_code)]
 
@@ -6,6 +6,7 @@ use crate::memory::Buffer;
 use crate::protocol::auth::{self, AuthError, AuthPath, AuthResponse, CachingSha2};
 use crate::protocol::framing::{MAX_MESSAGE_PAYLOAD, MessageReader, MessageWriter, WireError};
 use crate::protocol::packets;
+use crate::transport::asynchronous::{AsyncBlockingGate, CancelGate};
 use crate::transport::channel::{Channel, ChannelError, ControlStep};
 use crate::transport::compression::{Negotiated, Options as CompressionOptions};
 use crate::transport::deadline::{Direction, IoBudget, TimeoutKind};
@@ -310,6 +311,21 @@ impl Establish {
         budget: IoBudget,
         prepared: Option<PreparedServerKey>,
     ) -> Result<Self, ConnectError> {
+        Self::validate(&params)?;
+        let key = params
+            .server_public_key
+            .take()
+            .map(prepare_server_key)
+            .transpose()?
+            .or(prepared);
+        let addresses = match &params.endpoint {
+            Endpoint::Tcp { host, port, .. } => (host.as_str(), *port).to_socket_addrs()?.collect(),
+            Endpoint::Unix(_) => VecDeque::new(),
+        };
+        Self::prepared(params, budget, key, addresses)
+    }
+
+    fn validate(params: &ConnectParams) -> Result<(), ConnectError> {
         if params.user.is_empty()
             || params.user.contains('\0')
             || params.password.contains(&0)
@@ -331,17 +347,145 @@ impl Establish {
                 "logical message limits must be within 1..=1GiB",
             ));
         }
-        let key = params
-            .server_public_key
-            .take()
-            .map(prepare_server_key)
-            .transpose()?
-            .or(prepared)
-            .map(|key| key.0);
-        let addresses = match &params.endpoint {
-            Endpoint::Tcp { host, port, .. } => (host.as_str(), *port).to_socket_addrs()?.collect(),
-            Endpoint::Unix(_) => VecDeque::new(),
+        Ok(())
+    }
+
+    /// Prepare keys, resolve DNS and dial without blocking the reactor.
+    /// # Errors
+    /// Reports validation, cancellation, socket and original budget failures.
+    pub async fn new_async(
+        mut params: ConnectParams,
+        mut budget: IoBudget,
+        gate: &AsyncBlockingGate,
+        cancel: &CancelGate,
+    ) -> Result<Self, ConnectError> {
+        Self::validate(&params)?;
+        let key = if let Some(source) = params.server_public_key.take() {
+            Some(
+                gate.run(false, &mut budget, cancel, move || {
+                    prepare_server_key(source)
+                })
+                .await
+                .map_err(ChannelError::from)??,
+            )
+        } else {
+            None
         };
+        let (transport, local) = match &params.endpoint {
+            Endpoint::Tcp {
+                host,
+                port,
+                keepalive,
+            } => {
+                let host = super::state::try_owned_str(host)?;
+                let port = *port;
+                let mut addresses = gate
+                    .run(false, &mut budget, cancel, move || {
+                        let mut resolved = VecDeque::new();
+                        for address in (host.as_str(), port).to_socket_addrs()? {
+                            resolved.try_reserve(1).map_err(WireError::from)?;
+                            resolved.push_back(address);
+                        }
+                        Ok::<_, ConnectError>(resolved)
+                    })
+                    .await
+                    .map_err(ChannelError::from)??;
+                loop {
+                    let address = addresses.pop_front().ok_or(ConnectError::Configuration(
+                        "host resolved to no usable address",
+                    ))?;
+                    match cancel
+                        .wait(
+                            &mut budget,
+                            Some(Direction::Write),
+                            Transport::tcp_async(address, *keepalive),
+                        )
+                        .await
+                        .map_err(ChannelError::from)?
+                    {
+                        Ok(t) => break (t, false),
+                        Err(_) if !addresses.is_empty() => continue,
+                        Err(e) => return Err(ChannelError::from(e).into()),
+                    }
+                }
+            }
+            #[cfg(unix)]
+            Endpoint::Unix(path) => (
+                cancel
+                    .wait(
+                        &mut budget,
+                        Some(Direction::Write),
+                        Transport::unix_async(path),
+                    )
+                    .await
+                    .map_err(ChannelError::from)?
+                    .map_err(ChannelError::from)?,
+                true,
+            ),
+            #[cfg(not(unix))]
+            Endpoint::Unix(_) => {
+                return Err(ConnectError::Unsupported(
+                    "unix_socket is not supported on this platform",
+                ));
+            }
+        };
+        budget.progress(Direction::Write);
+        let mut job = Self::prepared(params, budget, key, VecDeque::new())?;
+        job.channel = Some(Channel::new(transport, local));
+        job.phase = Phase::Greeting;
+        Ok(job)
+    }
+
+    /// Drive authentication and TLS flights on an asynchronously dialed socket.
+    /// # Errors
+    /// Preserves authentication, handshake and transport errors.
+    pub async fn advance_async(
+        mut self,
+        gate: &AsyncBlockingGate,
+        cancel: &CancelGate,
+    ) -> Result<Authenticated, ConnectError> {
+        loop {
+            cancel.check().map_err(ChannelError::from)?;
+            if !self
+                .channel
+                .as_ref()
+                .is_some_and(|c| c.transport.is_async())
+            {
+                return Err(ConnectError::Configuration("expected asynchronous channel"));
+            }
+            if let ControlStep::Ready(ready) = self.advance()? {
+                return Ok(ready);
+            }
+            let channel = self
+                .channel
+                .as_mut()
+                .ok_or(ConnectError::Configuration("missing channel"))?;
+            let budget = self
+                .budget
+                .as_mut()
+                .ok_or(ConnectError::Configuration("missing budget"))?;
+            if let Err(source) = channel.resume_async(budget, gate, cancel).await {
+                if self.phase == Phase::Tls
+                    && let Some(tls) = &self.params.tls
+                {
+                    return Err(ConnectError::TlsHandshake {
+                        minimum: tls.minimum,
+                        maximum: tls.maximum,
+                        source,
+                    });
+                }
+                return Err(source.into());
+            }
+        }
+    }
+
+    fn prepared(
+        params: ConnectParams,
+        budget: IoBudget,
+        key: Option<PreparedServerKey>,
+        addresses: VecDeque<SocketAddr>,
+    ) -> Result<Self, ConnectError> {
+        let key = key.map(|k| k.0);
         budget.check()?;
         Ok(Self {
             incoming: MessageReader::new(params.max_receive),

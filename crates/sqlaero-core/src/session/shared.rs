@@ -1044,7 +1044,7 @@ mod tests {
         connection_with_channel(channel)
     }
 
-    fn connection_with_channel(channel: Channel) -> Arc<Connection> {
+    pub(super) fn connection_with_channel(channel: Channel) -> Arc<Connection> {
         Arc::new(Connection {
             wire: Mutex::new(Some(WireSession {
                 cache: Default::default(),
@@ -1564,3 +1564,6 @@ mod tests {
         server.join().unwrap();
     }
 }
+
+mod owned;
+pub use owned::{OperationSettlement, OwnedLease, SharedOperationSlot};

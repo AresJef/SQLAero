@@ -1,5 +1,6 @@
 //! One concrete plain/TLS byte channel with resumable MySQL message transfer.
 
+use super::asynchronous::{AsyncBlockingGate, CancelGate};
 use super::compression::{Algorithm, Codec as CompressionCodec, Options as CompressionOptions};
 use super::deadline::{Direction, IoBudget, TimeoutKind};
 use super::socket::{Transport, TransportError, WaitStatus};
@@ -72,12 +73,21 @@ pub(super) enum SendScope<'a> {
 
 /// An owned socket and optional TLS state, shared by authentication and commands.
 pub struct Channel {
-    transport: Transport,
+    pub(crate) transport: Transport,
+    pub(crate) pending: Pending,
     tls: Option<ClientConnection>,
     sequence: Sequence,
     local: bool,
     compression: Option<CompressionCodec>,
     plain: PlainInput,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Pending {
+    Control,
+    Wait(Direction),
+    TlsHandshake,
+    FileRead,
 }
 
 const READ_AHEAD: usize = 8192;
@@ -202,6 +212,7 @@ impl Channel {
     pub fn new(transport: Transport, local: bool) -> Self {
         Self {
             transport,
+            pending: Pending::Control,
             tls: None,
             sequence: Sequence::default(),
             local,
@@ -360,6 +371,10 @@ impl Channel {
                 Step::Ready(value) => return Ok(ControlStep::Ready(value)),
                 Step::Control => return Ok(ControlStep::Control),
                 Step::Wait(direction) => {
+                    if self.transport.is_async() {
+                        self.pending = Pending::Wait(direction);
+                        return Ok(ControlStep::Control);
+                    }
                     if self.wait(direction, budget)? == WaitStatus::Control {
                         return Ok(ControlStep::Control);
                     }
@@ -643,6 +658,10 @@ impl Channel {
         match tls.read_tls(&mut self.transport.io(budget)) {
             Ok(0) => Err(WireError::Io(io::ErrorKind::UnexpectedEof.into()).into()),
             Ok(_) => {
+                if tls.is_handshaking() && self.transport.is_async() {
+                    self.pending = Pending::TlsHandshake;
+                    return Ok(Step::Control);
+                }
                 tls.process_new_packets()?;
                 Ok(Step::Ready(()))
             }
@@ -762,6 +781,54 @@ pub(crate) fn paused_peer(
         channel.enable_compression(algorithm, 3).unwrap();
     }
     (channel, budget, peer)
+}
+
+impl Channel {
+    /// Detach the descriptor while retaining framing, TLS and read-ahead state.
+    /// # Errors
+    /// Reports mode and deregistration failures.
+    pub fn detach_to_std(&mut self) -> Result<(), ChannelError> {
+        Ok(self.transport.detach_to_std()?)
+    }
+    /// Reattach to the current I/O runtime without reconnecting.
+    /// # Errors
+    /// A registration error permanently invalidates this transport.
+    pub fn reattach_tokio(&mut self) -> Result<(), ChannelError> {
+        Ok(self.transport.reattach_tokio()?)
+    }
+
+    pub(crate) async fn resume_async(
+        &mut self,
+        budget: &mut IoBudget,
+        gate: &AsyncBlockingGate,
+        cancel: &CancelGate,
+    ) -> Result<(), ChannelError> {
+        match std::mem::replace(&mut self.pending, Pending::Control) {
+            Pending::Control => cancel.wait(budget, None, tokio::task::yield_now()).await?,
+            Pending::Wait(dir) => cancel
+                .wait(
+                    budget,
+                    Some(dir),
+                    std::future::poll_fn(|cx| self.transport.poll_ready(cx, dir)),
+                )
+                .await?
+                .map_err(TransportError::from)?,
+            Pending::TlsHandshake => {
+                let mut tls = self
+                    .tls
+                    .take()
+                    .ok_or(WireError::Malformed("missing handshake"))?;
+                self.tls = Some(
+                    gate.run(false, budget, cancel, move || {
+                        tls.process_new_packets().map(|_| tls)
+                    })
+                    .await??,
+                );
+            }
+            Pending::FileRead => return Err(WireError::Malformed("missing LOCAL driver").into()),
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

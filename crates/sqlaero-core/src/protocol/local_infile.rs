@@ -2,6 +2,7 @@
 
 use crate::memory::{Buffer, Reservation, Scope};
 use crate::protocol::framing::{MessageWriter, WireError};
+use crate::transport::asynchronous::{AsyncBlockingGate, CancelGate};
 use crate::transport::channel::{Channel, ChannelError, ControlStep};
 use crate::transport::deadline::IoBudget;
 use crate::transport::open_regular_file;
@@ -178,6 +179,34 @@ impl Upload {
         result
     }
 
+    pub(crate) async fn read_async(
+        &mut self,
+        budget: &mut IoBudget,
+        gate: &AsyncBlockingGate,
+        cancel: &CancelGate,
+    ) -> Result<(), LocalError> {
+        self.buffer
+            .resize(self.chunk_size, 0)
+            .map_err(WireError::from)?;
+        let mut buffer = std::mem::replace(&mut self.buffer, Buffer::tracked(&self.work_scope));
+        let mut source = std::mem::replace(&mut self.source, Source::memory(&[]));
+        let (source, buffer, result) = gate
+            .run(true, budget, cancel, move || {
+                let result = source.read_chunk(buffer.as_mut_slice());
+                (source, buffer, result)
+            })
+            .await
+            .map_err(ChannelError::from)?;
+        self.source = source;
+        self.buffer = buffer;
+        match result {
+            Ok(n) => self.buffer.truncate(n),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => self.buffer.clear(),
+            Err(e) => return Err(e.into()),
+        }
+        Ok(())
+    }
+
     fn advance_inner(
         &mut self,
         data: &[u8],
@@ -198,14 +227,18 @@ impl Upload {
         }
         if self.sender.is_none() {
             self.eof = self.flushed == self.source.length();
-            self.buffer.clear();
-            if !self.eof && self.source.kind() == SourceKind::File {
+            if !self.eof && self.source.kind() == SourceKind::File && self.buffer.is_empty() {
+                if channel.transport.is_async() {
+                    channel.pending = crate::transport::channel::Pending::FileRead;
+                    return Ok(ControlStep::Control);
+                }
                 self.buffer
                     .resize(self.chunk_size, 0)
                     .map_err(WireError::from)?;
                 let read = match self.source.read_chunk(self.buffer.as_mut_slice()) {
                     Ok(read) => read,
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                        self.buffer.clear();
                         return Ok(ControlStep::Control);
                     }
                     Err(error) => return Err(error.into()),
@@ -240,6 +273,7 @@ impl Upload {
                     return Ok(ControlStep::Ready(self.progress()));
                 }
                 self.flushed += payload.len() as u64;
+                self.buffer.clear();
                 // At most one bounded file read and complete data packet
                 // per host signal checkpoint. No sequence/deadline reset.
                 Ok(ControlStep::Control)
@@ -271,6 +305,21 @@ pub enum Source {
 }
 
 impl Source {
+    /// Authorize and open one regular file under both blocking limits.
+    /// # Errors
+    /// Reports cancellation, deadline or source failures.
+    pub async fn open_async(
+        path: std::path::PathBuf,
+        budget: &mut IoBudget,
+        gate: &AsyncBlockingGate,
+        cancel: &CancelGate,
+    ) -> Result<Self, LocalError> {
+        Ok(gate
+            .run(true, budget, cancel, move || Self::open(&path))
+            .await
+            .map_err(ChannelError::from)??)
+    }
+
     /// Authorize the full extent of caller-owned bytes.
     #[must_use]
     pub const fn memory(data: &[u8]) -> Self {

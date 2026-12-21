@@ -173,7 +173,7 @@ impl IoBudget {
         Ok(())
     }
 
-    fn total_remaining(&self, now: Instant) -> Result<Option<Duration>, TimeoutKind> {
+    pub(crate) fn total_remaining(&self, now: Instant) -> Result<Option<Duration>, TimeoutKind> {
         self.total
             .map(|total| {
                 total
@@ -203,11 +203,28 @@ impl IoBudget {
     }
 
     fn wait_at(&mut self, direction: Direction, now: Instant) -> Result<Duration, TimeoutKind> {
+        Ok(self
+            .remaining_at(direction, now)?
+            .map_or(CONTROL_INTERVAL, |d| d.min(CONTROL_INTERVAL)))
+    }
+
+    /// Remaining event-driven wait, unlimited when no timer applies.
+    /// # Errors
+    /// Reports the original expired budget.
+    pub fn async_wait_duration(
+        &mut self,
+        direction: Direction,
+    ) -> Result<Option<Duration>, TimeoutKind> {
+        self.remaining_at(direction, Instant::now())
+    }
+
+    fn remaining_at(
+        &mut self,
+        direction: Direction,
+        now: Instant,
+    ) -> Result<Option<Duration>, TimeoutKind> {
         self.check_at(direction, now)?;
-        let mut duration = self
-            .total_remaining(now)?
-            .unwrap_or(CONTROL_INTERVAL)
-            .min(CONTROL_INTERVAL);
+        let mut duration = self.total_remaining(now)?;
         let (started, maximum, kind) = match direction {
             Direction::Read => (&mut self.read_wait, self.read, TimeoutKind::Read),
             Direction::Write => (&mut self.write_wait, self.write, TimeoutKind::Write),
@@ -218,7 +235,7 @@ impl IoBudget {
                 .checked_sub(now.saturating_duration_since(started))
                 .filter(|left| !left.is_zero())
                 .ok_or(kind)?;
-            duration = duration.min(left);
+            duration = Some(duration.map_or(left, |d| d.min(left)));
         }
         Ok(duration)
     }

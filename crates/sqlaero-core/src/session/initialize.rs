@@ -9,6 +9,7 @@ use crate::bind::writer;
 use crate::charset::{self, CatalogError, Resolved};
 use crate::protocol::framing::WireError;
 use crate::result::text::{Buffered, Response};
+use crate::transport::asynchronous::{AsyncBlockingGate, CancelGate};
 use crate::transport::channel::ControlStep;
 use mysql_common::constants::StatusFlags;
 use sqlaero_transcode::{
@@ -358,6 +359,54 @@ impl SessionSetup {
         result
     }
 
+    fn begin_probe(&mut self, authenticated: Authenticated) -> Result<(), InitializeError> {
+        self.authenticated = Some(authenticated);
+        self.establish = None;
+        self.phase = Phase::Probe;
+        self.prepare_query(b"SELECT @@SESSION.max_allowed_packet,DATABASE()")?;
+        Ok(())
+    }
+
+    /// Drive authentication or reset and the same session probes on Tokio.
+    /// # Errors
+    /// Returns the original establishment or confirmation failure.
+    pub async fn advance_async(
+        mut self,
+        gate: &AsyncBlockingGate,
+        cancel: &CancelGate,
+    ) -> Result<Ready, InitializeError> {
+        if let Some(job) = self.establish.take() {
+            let authenticated = job.advance_async(gate, cancel).await?;
+            self.begin_probe(authenticated)?;
+        }
+        loop {
+            cancel
+                .check()
+                .map_err(crate::transport::channel::ChannelError::from)
+                .map_err(ConnectError::from)?;
+            if !self
+                .authenticated
+                .as_ref()
+                .is_some_and(|a| a.channel.transport.is_async())
+            {
+                return Err(InitializeError::Confirmation(
+                    "expected asynchronous channel",
+                ));
+            }
+            if let ControlStep::Ready(ready) = self.advance()? {
+                return Ok(ready);
+            }
+            let auth = self
+                .authenticated
+                .as_mut()
+                .ok_or(InitializeError::Confirmation("missing channel"))?;
+            auth.channel
+                .resume_async(&mut auth.budget, gate, cancel)
+                .await
+                .map_err(ConnectError::from)?;
+        }
+    }
+
     fn advance_inner(&mut self) -> Result<ControlStep<Ready>, InitializeError> {
         loop {
             if matches!(self.phase, Phase::Authenticate) {
@@ -368,10 +417,7 @@ impl SessionSetup {
                 match establish.advance()? {
                     ControlStep::Control => return Ok(ControlStep::Control),
                     ControlStep::Ready(authenticated) => {
-                        self.authenticated = Some(authenticated);
-                        self.establish = None;
-                        self.phase = Phase::Probe;
-                        self.prepare_query(b"SELECT @@SESSION.max_allowed_packet,DATABASE()")?;
+                        self.begin_probe(authenticated)?;
                     }
                 }
             }
@@ -614,6 +660,37 @@ impl PoolCommand {
             limit,
         )?;
         Ok(Self { query, delivery })
+    }
+    /// Drive a detached pool exchange under the checkout budget.
+    /// # Errors
+    /// Discard the physical connection on any failure.
+    pub async fn advance_async(
+        &mut self,
+        physical: &mut super::shared::Physical,
+        budget: &mut crate::transport::deadline::IoBudget,
+        gate: &AsyncBlockingGate,
+        cancel: &CancelGate,
+    ) -> Result<(), InitializeError> {
+        if !physical.wire.channel.transport.is_async() {
+            return Err(InitializeError::Confirmation(
+                "expected asynchronous channel",
+            ));
+        }
+        loop {
+            cancel
+                .check()
+                .map_err(crate::transport::channel::ChannelError::from)
+                .map_err(ConnectError::from)?;
+            if let ControlStep::Ready(()) = self.advance(physical, budget)? {
+                return Ok(());
+            }
+            physical
+                .wire
+                .channel
+                .resume_async(budget, gate, cancel)
+                .await
+                .map_err(ConnectError::from)?;
+        }
     }
     /// Advance with the caller's original budget. Discard on any failure.
     /// # Errors
