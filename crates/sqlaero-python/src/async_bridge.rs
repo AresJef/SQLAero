@@ -71,6 +71,27 @@ struct BoundLoop {
     reference: Mutex<Option<Reference>>,
 }
 
+impl BoundLoop {
+    fn check_owner(&self, py: Python<'_>, peer: Option<&Peer>) -> PyResult<()> {
+        if self.pid != id() {
+            if let Some(peer) = peer {
+                peer.close();
+            }
+            return Err(wrong_loop(py));
+        }
+        let current = running(py)?;
+        let matches = match &*lock(&self.reference) {
+            Some(Reference::Strong(value)) => current.is(value),
+            Some(Reference::Weak(value)) => value
+                .bind(py)
+                .upgrade()
+                .is_some_and(|owner| current.is(owner)),
+            None => false,
+        };
+        if matches { Ok(()) } else { Err(wrong_loop(py)) }
+    }
+}
+
 #[pymethods]
 impl BoundLoop {
     #[new]
@@ -89,19 +110,7 @@ impl BoundLoop {
         })
     }
     fn check(&self, py: Python<'_>) -> PyResult<()> {
-        if self.pid != id() {
-            return Err(wrong_loop(py));
-        }
-        let current = running(py)?;
-        let matches = match &*lock(&self.reference) {
-            Some(Reference::Strong(value)) => current.is(value),
-            Some(Reference::Weak(value)) => value
-                .bind(py)
-                .upgrade()
-                .is_some_and(|owner| current.is(owner)),
-            None => false,
-        };
-        if matches { Ok(()) } else { Err(wrong_loop(py)) }
+        self.check_owner(py, None)
     }
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
         match &*lock(&self.reference) {
@@ -369,7 +378,7 @@ impl Operation {
 impl Operation {
     fn start(&self, future: &Bound<'_, PyAny>) -> PyResult<()> {
         let py = future.py();
-        self.owner.get().check(py)?;
+        self.owner.get().check_owner(py, Some(&self.shared.peer))?;
         let work = lock(&self.work).take().ok_or_else(invalid)?;
         work.check(py)?;
         let runtime = async_rt::ensure_runtime(py)?;
@@ -410,7 +419,7 @@ impl Operation {
         self.shared.revoke();
     }
     fn deliver(&self, py: Python<'_>) -> PyResult<usize> {
-        self.owner.get().check(py)?;
+        self.owner.get().check_owner(py, Some(&self.shared.peer))?;
         let outcome = {
             let mut state = lock(&self.shared.state);
             if state.phase != Phase::Notified {
@@ -473,7 +482,7 @@ impl Client {
         ))
     }
     fn check(&self, py: Python<'_>) -> PyResult<()> {
-        self.owner.get().check(py)
+        self.owner.get().check_owner(py, Some(&self.peer))
     }
     fn begin(&self, py: Python<'_>) -> PyResult<()> {
         self.check(py)?;

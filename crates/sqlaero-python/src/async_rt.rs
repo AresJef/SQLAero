@@ -212,6 +212,10 @@ fn register_callbacks(py: Python<'_>) -> PyResult<()> {
 pub(crate) trait ForkTransport: Send + Sync {
     #[cfg(unix)]
     fn detach_to_std(&self) -> bool;
+
+    /// Drop only the child's descriptor, without shutdown or protocol traffic.
+    #[cfg(unix)]
+    fn retire_in_child(&self);
 }
 
 pub(crate) fn register_transport(py: Python<'_>, entry: Weak<dyn ForkTransport>) -> PyResult<()> {
@@ -267,7 +271,10 @@ fn after_parent() {
 #[pyfunction]
 fn after_child() {
     stop_runtime();
-    lock(&TRANSPORTS).clear();
+    let snapshot = std::mem::take(&mut *lock(&TRANSPORTS));
+    for entry in snapshot.into_iter().filter_map(|weak| weak.upgrade()) {
+        entry.retire_in_child();
+    }
     NOTIFYING.store(0, SeqCst);
     PAUSED.store(false, SeqCst);
 }

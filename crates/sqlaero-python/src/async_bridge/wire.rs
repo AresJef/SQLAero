@@ -140,6 +140,12 @@ impl Peer {
 }
 impl async_rt::ForkTransport for Peer {
     #[cfg(unix)]
+    fn retire_in_child(&self) {
+        // Peer::close only retires local ownership, including a paused stream.
+        self.close();
+    }
+
+    #[cfg(unix)]
     fn detach_to_std(&self) -> bool {
         let mut socket = lock(&self.socket);
         if socket.detached {

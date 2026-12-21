@@ -64,6 +64,12 @@ impl ForkTransport for Mutex<Socket> {
         socket.transport = None;
         false
     }
+
+    #[cfg(unix)]
+    fn retire_in_child(&self) {
+        let transport = lock(self).transport.take();
+        drop(transport);
+    }
 }
 
 #[pyclass(frozen, module = "sqlaero._sqlaero")]
