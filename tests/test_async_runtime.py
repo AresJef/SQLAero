@@ -256,7 +256,8 @@ def test_shutdown_waits_for_loop_post(mode: str) -> None:
                 try:
                     assert release.wait(5)
                     if mode == "slow":
-                        time.sleep(2.6)
+                        # Exceed both former two-second waits (notification and shutdown).
+                        time.sleep(5.0)
                     handle = super().call_soon_threadsafe(callback, *args, **kwargs)
                     posts.append(handle)
                     return handle

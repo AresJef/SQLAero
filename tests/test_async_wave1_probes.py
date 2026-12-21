@@ -916,10 +916,14 @@ def test_prepare_cancel_write_gate(monkeypatch: pytest.MonkeyPatch) -> None:
                     await task
                 assert error.value.args == ("prepare",)
                 # A late PREPARE response can hit an already retired socket.
+                received = bytearray()
                 try:
-                    assert await reader.read(1) == b""
+                    while chunk := await reader.read(128):
+                        received.extend(chunk)
                 except ConnectionResetError:
-                    pass
+                    # StreamReader raises a pending reset before returning buffered bytes.
+                    received.extend(getattr(reader, "_buffer"))
+                assert received == b""
                 assert peer.state()[:4] == (False, False, False, 1)
 
     asyncio.run(run())
