@@ -19,6 +19,7 @@ use sqlaero_transcode::value::ScalarRef;
 
 mod allocation;
 mod array;
+pub(super) use array::Suspended;
 pub(crate) use array::{NumpySource, RowValue};
 mod record;
 pub(crate) use record::RecordSource;

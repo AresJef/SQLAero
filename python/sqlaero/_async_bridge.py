@@ -1,0 +1,145 @@
+"""Private loopback driver for the native operation and batch boundaries."""
+
+import asyncio
+from collections.abc import Callable
+from functools import partial
+from importlib import import_module
+from typing import Any
+
+_native: Any = import_module("sqlaero._sqlaero")
+_CancelledError: type[asyncio.CancelledError] = _native._async_cancelled_error()
+_BoundLoop = _native._BoundLoop
+_AsyncAcquire = _native._AsyncAcquire
+
+
+class _Waiter(asyncio.Future[None]):
+    def __init__(self, operation: Any) -> None:
+        super().__init__()
+        self.operation = operation
+        self._post = self.get_loop().call_soon_threadsafe
+
+    def cancel(self, msg: object = None) -> bool:
+        if not super().cancel(msg):
+            return False
+        self.operation.cancel()
+        return True
+
+    def start(self) -> None:
+        if not self.done():
+            try:
+                self.operation.start(self)
+            except BaseException as error:
+                self.operation.cancel()
+                self.set_exception(error)
+
+    def _wake(self) -> None:
+        if not self.done():
+            self.set_result(None)
+
+
+async def _run(operation: Any) -> int:
+    waiter = _Waiter(operation)
+    try:
+        waiter.get_loop().call_soon(waiter.start)
+        await waiter
+        return operation.deliver()
+    except _CancelledError:
+        # Task cancellation may win after the waiter received set_result.
+        operation.cancel()
+        # A short native step may already own the slot. Its completion,
+        # independent of network readiness and task drop, redeems the ticket.
+        while operation.settling():
+            await asyncio.sleep(0)
+        raise
+    finally:
+        if not waiter.done():
+            waiter.cancel()
+
+
+async def _connect(port: int, *, tls: bool = False, timeout_ms: int = 5000) -> Any:
+    peer = _native._AsyncPeer(_native._scalar_types)
+    await _run(peer.connect(port, tls, timeout_ms))
+    return peer
+
+
+def _acquire(port: int, *, tls: bool = False) -> Any:
+    return _AsyncAcquire(partial(_connect, port, tls=tls))
+
+
+async def _enter(owner: Any, factory: Callable[[], Any]) -> Any:
+    resource = await factory()
+    try:
+        owner.claim(resource)
+        return resource
+    except BaseException:
+        resource.close()
+        raise
+
+
+async def _release(peer: Any) -> None:
+    peer.close()
+
+
+async def _local(peer: Any, value: object = None) -> object:
+    peer.check()
+    return value
+
+
+async def _execute(
+    peer: Any,
+    sql: str,
+    args: object = None,
+    *,
+    many: bool = False,
+    limit: int = 1 << 24,
+    charset: str = "utf8mb4",
+    change_charset: str | None = None,
+    change_mode: tuple[bool, bool] | None = None,
+    prepared: bool = False,
+    stream: bool = False,
+    cut: int = 0,
+    timeout_ms: int = 5000,
+    confirmed: Callable[[int], None] | None = None,
+) -> int:
+    peer.begin()
+    try:
+        batch = _native._AsyncBatch(
+            _native._scalar_types, sql, args, many, prepared, timeout_ms
+        )
+        try:
+            count = 0
+            mode = (False, False)
+            while (packet := batch.next(charset, limit, *mode)) is not None:
+                count = await _run(peer.request(packet, stream, cut))
+                if confirmed is not None:
+                    confirmed(count)
+                    await asyncio.sleep(0)
+                if change_charset is not None:
+                    charset = change_charset
+                if change_mode is not None:
+                    mode = change_mode
+            return count
+        finally:
+            batch.close()
+    finally:
+        peer.end()
+
+
+async def _executemany(peer: Any, sql: str, args: object, **options: Any) -> int:
+    return await _execute(peer, sql, args, many=True, **options)
+
+
+async def _resume(peer: Any, *, cut: int = 0) -> int:
+    peer.begin()
+    try:
+        return await _run(peer.request(None, True, cut))
+    finally:
+        peer.end()
+
+
+async def _slow(peer: Any, milliseconds: int) -> int:
+    return await _run(peer.slow(milliseconds))
+
+
+# Names consumed dynamically by the extension and external loopback probes.
+_hooks = (_acquire, _enter, _release, _local, _executemany, _resume, _slow)

@@ -13,19 +13,53 @@ use pyo3::types::{PyByteArray, PyBytes, PyCapsule, PyMemoryView};
 /// Keep an owning buffer or a native producer's valid contiguous interval,
 /// plus every inspected identity. A strided view's logical nbytes alone never
 /// establishes its allocation bounds.
-pub(super) struct Allocation<'py> {
-    root: Bound<'py, PyAny>,
+pub(super) struct Allocation<T> {
+    root: T,
     origin: usize,
-    dtype: Option<(GetSet, Bound<'py, PyAny>)>,
+    dtype: Option<(GetSet, T)>,
     array: Canonical,
     record: Canonical,
     native_root: bool,
     zero_only: bool,
-    _chain: Vec<Bound<'py, PyAny>>,
-    _resize_guards: Vec<Bound<'py, PyAny>>,
+    chain: Vec<Py<PyAny>>,
+    resize_guards: Vec<Py<PyAny>>,
 }
 
-impl<'py> Allocation<'py> {
+impl<T> Allocation<T> {
+    pub(super) fn map<U>(self, bind: impl Fn(T) -> U) -> Allocation<U> {
+        Allocation {
+            root: bind(self.root),
+            dtype: self.dtype.map(|(get, value)| (get, bind(value))),
+            origin: self.origin,
+            array: self.array,
+            record: self.record,
+            native_root: self.native_root,
+            zero_only: self.zero_only,
+            chain: self.chain,
+            resize_guards: self.resize_guards,
+        }
+    }
+}
+impl Allocation<Py<PyAny>> {
+    pub(super) fn traverse(
+        &self,
+        visit: &pyo3::class::PyVisit<'_>,
+    ) -> Result<(), pyo3::class::PyTraverseError> {
+        visit.call(&self.root)?;
+        if let Some((get, dtype)) = &self.dtype {
+            get.traverse(visit)?;
+            visit.call(dtype)?;
+        }
+        self.array.traverse(visit)?;
+        self.record.traverse(visit)?;
+        for item in self.chain.iter().chain(&self.resize_guards) {
+            visit.call(item)?;
+        }
+        Ok(())
+    }
+}
+
+impl<'py> Allocation<Bound<'py, PyAny>> {
     pub(super) fn new(
         value: &Bound<'py, PyAny>,
         api: &NumpyArrayApi,
@@ -38,17 +72,14 @@ impl<'py> Allocation<'py> {
         let mut dtype = None;
         loop {
             crate::control::check(py, budget)?;
-            if chain
-                .iter()
-                .any(|owner: &Bound<'_, PyAny>| owner.is(&current))
-            {
+            if chain.iter().any(|owner: &Py<PyAny>| owner.is(&current)) {
                 return Err(errors::builtin_message::<PyBufferError>(
                     py,
                     "NumPy allocation owner chain is cyclic",
                 ));
             }
             chain.try_reserve(1).map_err(|_| errors::memory_error(py))?;
-            chain.push(current.clone());
+            chain.push(current.clone().unbind());
             let is_array = crate::input::actual_instance(&current, api.array.typ(py));
             let is_record = crate::input::actual_instance(&current, api.record.typ(py));
             let next = if is_array {
@@ -64,7 +95,7 @@ impl<'py> Allocation<'py> {
                         pyo3::ffi::PyWeakref_NewRef(current.as_ptr(), std::ptr::null_mut()),
                     )
                 }?;
-                guards.push(guard);
+                guards.push(guard.unbind());
                 // Use NumPy's canonical descriptor even for an allocation
                 // owner's subclass; no user-overridden base property can
                 // disguise an as_strided/DummyArray chain as owning storage.
@@ -99,7 +130,7 @@ impl<'py> Allocation<'py> {
                     // for Arrow C Data. No capsule payload is interpreted.
                     // An arbitrary Python object's base cannot use this path.
                     chain.try_reserve(1).map_err(|_| errors::memory_error(py))?;
-                    chain.push(next);
+                    chain.push(next.unbind());
                 } else {
                     current = next;
                     continue;
@@ -170,8 +201,8 @@ impl<'py> Allocation<'py> {
             origin,
             dtype,
             zero_only,
-            _chain: chain,
-            _resize_guards: guards,
+            chain,
+            resize_guards: guards,
         })
     }
 

@@ -461,3 +461,48 @@ impl<'py> Schema<'py> {
         Ok(next)
     }
 }
+
+pub(crate) struct Origin {
+    owner: Py<PyAny>,
+    table: Option<Py<PyAny>>,
+    polars: bool,
+    dtype: bool,
+}
+
+impl Source<'_> {
+    pub(crate) fn suspend(self) -> Origin {
+        let (owner, table, polars, dtype) = match self {
+            Self::Ready(schema) => (schema._owner, schema.table, schema.polars, false),
+            Self::ArrowType(owner) => (owner, None, false, true),
+            Self::ArrowTable(owner) | Self::ArrowArray(owner) => (owner, None, false, false),
+            Self::PolarsArray(owner) => (owner, None, true, true),
+            Self::PolarsTable { owner, dtypes } => (dtypes, Some(owner), true, true),
+        };
+        Origin {
+            owner: owner.unbind(),
+            table: table.map(Bound::unbind),
+            polars,
+            dtype,
+        }
+    }
+}
+
+impl Origin {
+    pub(crate) fn resume(self, py: Python<'_>, shape: Shape) -> Source<'_> {
+        let owner = self.owner.into_bound(py);
+        if self.polars {
+            Source::polars(owner, self.table.map(|value| value.into_bound(py)))
+        } else if self.dtype {
+            Source::ArrowType(owner)
+        } else {
+            Source::arrow(&owner, shape)
+        }
+    }
+    pub(crate) fn traverse(
+        &self,
+        visit: &pyo3::class::PyVisit<'_>,
+    ) -> Result<(), pyo3::class::PyTraverseError> {
+        visit.call(&self.owner)?;
+        visit.call(&self.table)
+    }
+}

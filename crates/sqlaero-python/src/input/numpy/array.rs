@@ -259,13 +259,16 @@ pub(super) fn dtype_schema(
 }
 
 /// Original identity, prepared metadata and necessary normal-resize guards.
-pub(crate) struct NumpySource<'py> {
-    owner: Bound<'py, PyAny>,
-    dtype: Bound<'py, PyAny>,
+pub(crate) type NumpySource<'py> = ArrayStorage<Bound<'py, PyAny>>;
+pub(crate) type Suspended = ArrayStorage<Py<PyAny>>;
+
+pub(crate) struct ArrayStorage<T> {
+    owner: T,
+    dtype: T,
     dtype_get: GetSet,
     array: Canonical,
     item_get: pyo3::ffi::binaryfunc,
-    allocation: Allocation<'py>,
+    allocation: Allocation<T>,
     shape: Shape,
     // Ordinary0/1/2D sources keep an empty Vec without a metadata allocation.
     tensor_axes: Vec<usize>,
@@ -278,6 +281,51 @@ pub(crate) struct NumpySource<'py> {
     raw: Option<RawBlock>,
     // A single small handle; only eligible Unicode writers allocate storage.
     utf8: Option<Box<UnicodeScratch>>,
+}
+
+impl<T> ArrayStorage<T> {
+    pub(in crate::input) fn map<U>(self, bind: impl Fn(T) -> U) -> ArrayStorage<U> {
+        ArrayStorage {
+            owner: bind(self.owner),
+            dtype: bind(self.dtype),
+            allocation: self.allocation.map(bind),
+            dtype_get: self.dtype_get,
+            array: self.array,
+            item_get: self.item_get,
+            shape: self.shape,
+            tensor_axes: self.tensor_axes,
+            kind: self.kind,
+            width: self.width,
+            swap: self.swap,
+            contiguous_vector: self.contiguous_vector,
+            temporal: self.temporal,
+            temporal_reader: self.temporal_reader,
+            raw: self.raw,
+            utf8: self.utf8,
+        }
+    }
+}
+impl Suspended {
+    pub(in crate::input) fn traverse(
+        &self,
+        visit: &pyo3::class::PyVisit<'_>,
+    ) -> Result<(), pyo3::class::PyTraverseError> {
+        visit.call(&self.owner)?;
+        visit.call(&self.dtype)?;
+        visit.call(&self.temporal_reader)?;
+        self.dtype_get.traverse(visit)?;
+        self.array.traverse(visit)?;
+        self.allocation.traverse(visit)
+    }
+    pub(in crate::input) fn resume<'py>(
+        self,
+        py: Python<'py>,
+        budget: &dyn Checkpoint,
+    ) -> PyResult<NumpySource<'py>> {
+        let source = self.map(|value| value.into_bound(py));
+        source.validate_layout(budget)?;
+        Ok(source)
+    }
 }
 
 impl super::NumpyTypes {
@@ -1472,6 +1520,13 @@ impl<'py> NumpySource<'py> {
 }
 
 impl<'py> PreparedSource<'py> for NumpySource<'py> {
+    fn suspend_source(self: Box<Self>) -> PyResult<Option<crate::input::source::Suspended>> {
+        let py = self.owner.py();
+        Ok(Some(crate::input::source::Suspended::Numpy(
+            crate::py_util::boxed(py, self.map(Bound::unbind))?,
+        )))
+    }
+
     fn owner(&self) -> &Bound<'py, PyAny> {
         &self.owner
     }

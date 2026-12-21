@@ -76,6 +76,15 @@ pub(crate) struct GetSet {
 }
 
 impl GetSet {
+    pub(in crate::input) fn traverse(
+        &self,
+        visit: &pyo3::class::PyVisit<'_>,
+    ) -> Result<(), pyo3::class::PyTraverseError> {
+        visit.call(&self.owner)?;
+        visit.call(&self.descriptor)?;
+        Ok(())
+    }
+
     pub(crate) fn new(
         owner: &Bound<'_, PyType>,
         name: &CStr,

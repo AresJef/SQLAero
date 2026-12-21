@@ -88,6 +88,14 @@ pub(crate) struct Conversions {
 }
 
 impl Conversions {
+    pub(crate) fn traverse(&self, visit: &PyVisit<'_>) -> Result<(), PyTraverseError> {
+        for converted in &self.values {
+            visit.call(&converted.source)?;
+            visit.call(&converted.text)?;
+        }
+        Ok(())
+    }
+
     /// Release a completed row's results before advancing to the next row.
     pub(crate) fn finish_row(&mut self) {
         if self.values.capacity() != 0 {
@@ -191,7 +199,34 @@ impl CustomEscape {
         };
         let result = control::callback(py, Some(budget), || {
             let _conversion = Conversion::enter(py)?;
-            converter.call1((value,))
+            let inspect = py.import("inspect")?;
+            let asynchronous = inspect.getattr("iscoroutinefunction")?;
+            if asynchronous.call1((&converter,))?.is_truthy()?
+                || asynchronous
+                    .call1((inspect.call_method1(
+                        "getattr_static",
+                        (converter.get_type(), "__call__", py.None()),
+                    )?,))?
+                    .is_truthy()?
+            {
+                return Err(PyTypeError::new_err(
+                    "CustomEscape requires a synchronous converter",
+                ));
+            }
+
+            control::check(py, budget)?;
+            let result = converter.call1((value,))?;
+            if !result.is_exact_instance_of::<PyString>()
+                && inspect
+                    .call_method1("iscoroutine", (&result,))?
+                    .is_truthy()?
+            {
+                result.call_method0("close")?;
+                return Err(PyTypeError::new_err(
+                    "CustomEscape converter returned a coroutine",
+                ));
+            }
+            Ok(result)
         })?;
         result.cast_into_exact::<PyString>().map_err(|_| {
             errors::builtin_message::<PyTypeError>(

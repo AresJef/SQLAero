@@ -555,6 +555,7 @@ def test_result_modules_deny_unsafe_code() -> None:
     modules = ("output", "reader", "call_output", "cursor", "transaction", "types")
     files = [PYTHON / f"{module}.rs" for module in modules]
     runtime = [PYTHON / "async_rt.rs", *(PYTHON / "async_rt").rglob("*.rs")]
+    runtime.extend([PYTHON / "async_bridge.rs", *(PYTHON / "async_bridge").rglob("*.rs")])
     files.extend(runtime)
     _reject(runtime, re.compile(
         r"\b(?:unwrap|expect)\s*\(|\bpanic\s*!|\bPyOnceLock\b|\bget_or_init\s*\("

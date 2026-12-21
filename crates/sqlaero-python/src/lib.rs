@@ -5,6 +5,7 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
+mod async_bridge;
 mod async_rt;
 mod call;
 mod call_output;
@@ -112,6 +113,7 @@ fn register_cursor<T: pyo3::PyClass>(module: &Bound<'_, PyModule>) -> PyResult<(
 #[pymodule(gil_used = false)]
 fn _sqlaero(module: &Bound<'_, PyModule>) -> PyResult<()> {
     errors::register(module)?;
+    async_bridge::register(module)?;
     module.setattr(
         "_async_runtime_info",
         wrap_pyfunction!(async_rt::_async_runtime_info, module)?,

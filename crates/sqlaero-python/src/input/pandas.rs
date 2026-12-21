@@ -14,6 +14,7 @@ use std::ffi::CStr;
 use super::{ModuleKeys, ProviderBindings};
 
 mod source;
+pub(in crate::input) use source::Suspended;
 
 /// Pandas temporal facts retain their original native unit and precision.
 pub(crate) struct PandasTemporal {

@@ -2,7 +2,6 @@
 
 use crate::control::Checkpoint;
 use std::ffi::{c_char, c_int, c_void};
-use std::ptr;
 
 use super::cell::{NativeError, ProviderSink, Schema};
 use super::{ArrowProvider, ProviderBindings, ScalarTypes};
@@ -55,14 +54,22 @@ struct StreamAbi {
 }
 
 impl StreamAbi {
-    fn empty() -> Self {
-        Self {
-            get_schema: None,
-            get_next: None,
-            get_last_error: None,
-            release: None,
-            private_data: ptr::null_mut(),
+    fn borrow<'a>(capsule: &'a mut Py<PyAny>, py: Python<'_>) -> PyResult<&'a mut Self> {
+        // SAFETY: only canonical producers supply this private capsule. Its
+        // owner stays attached and exclusive throughout each pull.
+        let stream = unsafe {
+            let raw =
+                pyo3::ffi::PyCapsule_GetPointer(capsule.as_ptr(), c"arrow_array_stream".as_ptr())
+                    .cast::<Self>();
+            raw.as_mut().ok_or_else(|| PyErr::fetch(py))?
+        };
+        if stream.release.is_none() {
+            return Err(invalid(py, "Arrow stream capsule was already consumed"));
         }
+        if stream.get_next.is_none() {
+            return Err(invalid(py, "Arrow stream has no get_next callback"));
+        }
+        Ok(stream)
     }
 
     fn failure(&mut self, py: Python<'_>, operation: &str, status: c_int) -> PyErr {
@@ -98,27 +105,35 @@ impl StreamAbi {
     }
 }
 
-impl Drop for StreamAbi {
-    fn drop(&mut self) {
-        if let Some(release) = self.release {
-            // SAFETY: this is the unique moved C stream owner. It is held only
-            // in an attached boundary source; no Send/Sync is implemented.
-            unsafe { release(self) };
-        }
-    }
-}
-
 /// Optional random-label history keeps ordinary inline source headers small.
 struct RetainedChunks {
     chunks: Vec<(usize, ArrayRef)>,
 }
 
+// Per-thread export and pull counts let the loopback driver check that a
+// suspended source never reopens its stream or scans earlier chunks.
+thread_local! {
+    static STREAM_COUNTS: std::cell::Cell<(u64,u64,u64)> = const { std::cell::Cell::new((0,0,0)) };
+}
+
+#[pyfunction]
+pub(crate) fn _async_arrow_counts() -> (u64, u64, u64) {
+    STREAM_COUNTS.get()
+}
+
 struct StreamStorage {
-    stream: StreamAbi,
+    capsule: Py<PyAny>,
     current: Option<ArrayRef>,
     start: usize,
     end: usize,
     retained: Option<Box<RetainedChunks>>,
+}
+
+impl Drop for StreamStorage {
+    fn drop(&mut self) {
+        let (exports, pulls, releases) = STREAM_COUNTS.get();
+        STREAM_COUNTS.set((exports, pulls, releases.wrapping_add(1)));
+    }
 }
 
 enum Storage {
@@ -784,30 +799,18 @@ pub(crate) fn prepare_exported<'py>(
         });
     }
     let capsule = exported.call_method0(c"__arrow_c_stream__")?;
+    let (exports, pulls, releases) = STREAM_COUNTS.get();
+    STREAM_COUNTS.set((exports.wrapping_add(1), pulls, releases));
     crate::control::check(py, budget)?;
-    // SAFETY: CPython checks the standard CPU capsule name. The C ABI is
-    // specified by Arrow, not inferred from a private Python object layout.
-    let mut stream = unsafe {
-        let raw = pyo3::ffi::PyCapsule_GetPointer(capsule.as_ptr(), c"arrow_array_stream".as_ptr())
-            .cast::<StreamAbi>();
-        if raw.is_null() {
-            return Err(PyErr::fetch(py));
-        }
-        if (*raw).release.is_none() {
-            return Err(invalid(py, "Arrow stream capsule was already consumed"));
-        }
-        ptr::replace(raw, StreamAbi::empty())
-    };
+    let mut capsule = capsule.unbind();
+    let stream = StreamAbi::borrow(&mut capsule, py)?;
     let Some(get_schema) = stream.get_schema else {
         return Err(invalid(py, "Arrow stream has no get_schema callback"));
     };
-    if stream.get_next.is_none() {
-        return Err(invalid(py, "Arrow stream has no get_next callback"));
-    }
     let mut schema = FFI_ArrowSchema::empty();
     // SAFETY: the live standard stream owns both callback and private state;
     // schema is an initialized empty out-parameter with its own release guard.
-    let status = unsafe { get_schema(&mut stream, &mut schema) };
+    let status = unsafe { get_schema(stream, &mut schema) };
     current_python_error(py)?;
     if status != 0 {
         return Err(stream.failure(py, "get_schema", status));
@@ -822,7 +825,7 @@ pub(crate) fn prepare_exported<'py>(
     crate::control::check(py, budget)?;
     Ok(Prepared {
         storage: Storage::Stream(StreamStorage {
-            stream,
+            capsule,
             current: None,
             start: 0,
             end: 0,
@@ -1053,7 +1056,7 @@ impl StreamStorage {
         budget: &dyn Checkpoint,
     ) -> PyResult<(&ArrayRef, usize)> {
         let Self {
-            stream,
+            capsule,
             current,
             start,
             end,
@@ -1077,12 +1080,15 @@ impl StreamStorage {
         }
         while current.is_none() || row >= *end {
             crate::control::check(py, budget)?;
+            let stream = StreamAbi::borrow(capsule, py)?;
             let Some(next) = stream.get_next else {
                 return Err(invalid(
                     py,
                     "Arrow stream no longer has a get_next callback",
                 ));
             };
+            let (exports, pulls, releases) = STREAM_COUNTS.get();
+            STREAM_COUNTS.set((exports, pulls.wrapping_add(1), releases));
             let mut raw = FFI_ArrowArray::empty();
             // SAFETY: the stream is live and uniquely held by this
             // attached source, and raw is a guarded empty out-value.
@@ -1136,6 +1142,13 @@ impl StreamStorage {
 }
 
 impl<'py> PreparedSource<'py> for Prepared<'py> {
+    fn suspend_source(self: Box<Self>) -> PyResult<Option<super::source::Suspended>> {
+        let py = self.owner.py();
+        Ok(Some(super::source::Suspended::Arrow(
+            crate::py_util::boxed(py, self.suspend())?,
+        )))
+    }
+
     fn owner(&self) -> &Bound<'py, PyAny> {
         &self.owner
     }
@@ -1902,6 +1915,51 @@ fn time_unit(unit: &ArrowTimeUnit) -> TimeUnit {
         ArrowTimeUnit::Millisecond => TimeUnit::Millisecond,
         ArrowTimeUnit::Microsecond => TimeUnit::Microsecond,
         ArrowTimeUnit::Nanosecond => TimeUnit::Nanosecond,
+    }
+}
+
+pub(crate) struct Suspended {
+    storage: Storage,
+    field: Field,
+    shape: Shape,
+    owner: Py<PyAny>,
+    names: names::Origin,
+}
+
+impl Prepared<'_> {
+    pub(crate) fn suspend(self) -> Suspended {
+        Suspended {
+            storage: self.storage,
+            field: self.field,
+            shape: self.shape,
+            owner: self.owner.unbind(),
+            names: self.names.suspend(),
+        }
+    }
+}
+
+impl Suspended {
+    pub(crate) fn resume(self, py: Python<'_>) -> Prepared<'_> {
+        Prepared {
+            storage: self.storage,
+            field: self.field,
+            shape: self.shape,
+            owner: self.owner.into_bound(py),
+            names: self.names.resume(py, self.shape),
+            offsets: None,
+            fast_path: None,
+        }
+    }
+
+    pub(crate) fn traverse(
+        &self,
+        visit: &pyo3::class::PyVisit<'_>,
+    ) -> Result<(), pyo3::class::PyTraverseError> {
+        visit.call(&self.owner)?;
+        if let Storage::Stream(stream) = &self.storage {
+            visit.call(&stream.capsule)?;
+        }
+        self.names.traverse(visit)
     }
 }
 

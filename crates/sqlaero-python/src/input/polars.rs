@@ -398,7 +398,89 @@ impl PolarsTypes {
     }
 }
 
+enum SavedColumn {
+    Native(arrow::Suspended),
+    Object(Py<PyAny>),
+}
+
+pub(crate) struct Suspended {
+    owner: Py<PyAny>,
+    shape: Shape,
+    names: Option<arrow::names::Origin>,
+    columns: Vec<SavedColumn>,
+}
+
+impl Suspended {
+    pub(super) fn traverse(
+        &self,
+        visit: &pyo3::class::PyVisit<'_>,
+    ) -> Result<(), pyo3::class::PyTraverseError> {
+        visit.call(&self.owner)?;
+        if let Some(names) = &self.names {
+            names.traverse(visit)?;
+        }
+        for column in &self.columns {
+            match column {
+                SavedColumn::Native(source) => source.traverse(visit)?,
+                SavedColumn::Object(series) => visit.call(series)?,
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn resume(self, py: Python<'_>) -> PyResult<Prepared<'_>> {
+        let mut columns = Vec::new();
+        columns
+            .try_reserve_exact(self.columns.len())
+            .map_err(|_| errors::memory_error(py))?;
+        for column in self.columns {
+            columns.push(match column {
+                SavedColumn::Native(source) => Column::Native(source.resume(py)),
+                SavedColumn::Object(series) => {
+                    Column::Object(ObjectColumn::new(series.into_bound(py)))
+                }
+            });
+        }
+        Ok(Prepared {
+            owner: self.owner.into_bound(py),
+            shape: self.shape,
+            names: self.names.map(|names| names.resume(py, self.shape)),
+            storage: Storage::Columns(columns),
+        })
+    }
+}
+
 impl<'py> PreparedSource<'py> for Prepared<'py> {
+    fn suspend_source(self: Box<Self>) -> PyResult<Option<super::source::Suspended>> {
+        let py = self.owner.py();
+        match self.storage {
+            Storage::Native(source) => Ok(Some(super::source::Suspended::Arrow(
+                crate::py_util::boxed(py, source.suspend())?,
+            ))),
+            Storage::Object(_) => Ok(None),
+            Storage::Columns(sources) => {
+                let mut columns = Vec::new();
+                columns
+                    .try_reserve_exact(sources.len())
+                    .map_err(|_| errors::memory_error(py))?;
+                for source in sources {
+                    columns.push(match source {
+                        Column::Native(source) => SavedColumn::Native(source.suspend()),
+                        Column::Object(object) => SavedColumn::Object(object.series.unbind()),
+                    });
+                }
+                let state = Suspended {
+                    owner: self.owner.unbind(),
+                    shape: self.shape,
+                    names: self.names.map(arrow::names::Source::suspend),
+                    columns,
+                };
+                Ok(Some(super::source::Suspended::Polars(
+                    crate::py_util::boxed(py, state)?,
+                )))
+            }
+        }
+    }
+
     fn owner(&self) -> &Bound<'py, PyAny> {
         &self.owner
     }

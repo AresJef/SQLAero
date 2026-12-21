@@ -745,7 +745,125 @@ pub(crate) struct PandasSource<'py> {
     numpy: NumpyArrayApi,
 }
 
+enum SavedColumn {
+    Reborrow,
+    Arrow(arrow::Suspended),
+    Numpy(Box<crate::input::numpy::Suspended>),
+}
+
+pub(crate) struct Suspended {
+    owner: Py<PyAny>,
+    receiver: Py<PyAny>,
+    catalog: Option<Py<SourceTypes>>,
+    shape: Shape,
+    columns: Vec<SavedColumn>,
+}
+
+impl Suspended {
+    pub(in crate::input) fn traverse(
+        &self,
+        visit: &pyo3::class::PyVisit<'_>,
+    ) -> Result<(), pyo3::class::PyTraverseError> {
+        visit.call(&self.owner)?;
+        visit.call(&self.receiver)?;
+        visit.call(&self.catalog)?;
+        for column in &self.columns {
+            match column {
+                SavedColumn::Reborrow => (),
+                SavedColumn::Arrow(source) => source.traverse(visit)?,
+                SavedColumn::Numpy(source) => source.traverse(visit)?,
+            }
+        }
+        Ok(())
+    }
+    pub(in crate::input) fn resume<'py>(
+        self,
+        py: Python<'py>,
+        types: &crate::input::ScalarTypes,
+        budget: &dyn Checkpoint,
+    ) -> PyResult<Box<dyn PreparedSource<'py> + 'py>> {
+        let numpy = types
+            .numpy_types(py, Some(budget))?
+            .ok_or_else(|| invalid(py, "NumPy unavailable while resuming Pandas source"))?
+            .array_api(py);
+        let mut columns = Vec::new();
+        columns
+            .try_reserve_exact(self.columns.len())
+            .map_err(|_| errors::memory_error(py))?;
+        for (index, column) in self.columns.into_iter().enumerate() {
+            columns.push(match column {
+                SavedColumn::Reborrow => {
+                    let catalog = self
+                        .catalog
+                        .as_ref()
+                        .ok_or_else(|| invalid(py, "missing Pandas column catalog"))?;
+                    let series = control::callback(py, Some(budget), || {
+                        let iloc = errors::attribute(self.receiver.bind(py), c"iloc")?;
+                        let all = py.get_type::<PySlice>().call1((py.None(),))?;
+                        iloc.get_item((all, index))
+                    })?;
+                    let storage = control::callback(py, Some(budget), || {
+                        errors::attribute(&series, c"array")
+                    })?;
+                    let source = catalog.get().column(&storage, &numpy, budget, catalog)?;
+                    if let Shape::Table { rows, .. } = self.shape
+                        && source.length()? != rows
+                    {
+                        return Err(invalid(
+                            py,
+                            "Pandas column length changed during suspension",
+                        ));
+                    }
+                    source
+                }
+                SavedColumn::Arrow(source) => Column::Arrow(source.resume(py)),
+                SavedColumn::Numpy(source) => Column::Numpy(source.resume(py, budget)?),
+            });
+        }
+        Ok(crate::py_util::boxed(
+            py,
+            PandasSource {
+                owner: self.owner.into_bound(py),
+                receiver: self.receiver.into_bound(py),
+                catalog: self.catalog.map(|item| item.into_bound(py)),
+                shape: self.shape,
+                names: None,
+                columns,
+                numpy,
+            },
+        )?)
+    }
+}
+
 impl<'py> PreparedSource<'py> for PandasSource<'py> {
+    fn suspend_source(self: Box<Self>) -> PyResult<Option<crate::input::source::Suspended>> {
+        let py = self.owner.py();
+        let mut columns = Vec::new();
+        columns
+            .try_reserve_exact(self.columns.len())
+            .map_err(|_| errors::memory_error(py))?;
+        for column in self.columns {
+            columns.push(match column {
+                Column::Arrow(source) => SavedColumn::Arrow(source.suspend()),
+                Column::Numpy(source) => {
+                    SavedColumn::Numpy(crate::py_util::boxed(py, source.map(Bound::unbind))?)
+                }
+                _ if self.catalog.is_some() => SavedColumn::Reborrow,
+                _ => return Ok(None),
+            });
+        }
+        let state = Suspended {
+            owner: self.owner.unbind(),
+            receiver: self.receiver.unbind(),
+            catalog: self.catalog.map(Bound::unbind),
+            shape: self.shape,
+            columns,
+        };
+        Ok(Some(crate::input::source::Suspended::Pandas(
+            crate::py_util::boxed(py, state)?,
+        )))
+    }
+
     fn owner(&self) -> &Bound<'py, PyAny> {
         &self.owner
     }

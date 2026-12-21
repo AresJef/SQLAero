@@ -645,6 +645,151 @@ fn push_row(py: Python<'_>, budget: &dyn Checkpoint, blocks: &mut Blocks) -> PyR
     Ok(true)
 }
 
+struct Continuation {
+    sql: Py<PyString>,
+    rows: Option<super::rows::SuspendedRows>,
+    mode: PlanMode,
+    merge: bool,
+    prepared: Option<Prepared>,
+    pending: Option<Pending>,
+    source_end: usize,
+    finished: bool,
+}
+
+#[pyclass(module = "sqlaero._sqlaero", name = "_AsyncBatch")]
+struct Batch {
+    continuation: Option<Continuation>,
+    budget: sqlaero_core::transport::deadline::IoBudget,
+    types: Py<ScalarTypes>,
+}
+
+impl Planner<'_, '_> {
+    fn suspend(self) -> PyResult<Continuation> {
+        Ok(Continuation {
+            sql: self.sql.unbind(),
+            rows: self.rows.map(Rows::suspend).transpose()?,
+            mode: self.mode,
+            merge: self.merge,
+            prepared: self.prepared,
+            pending: self.pending,
+            source_end: self.source_end,
+            finished: self.finished,
+        })
+    }
+    pub(crate) fn register_batch(module: &Bound<'_, PyModule>) -> PyResult<()> {
+        module.setattr("_AsyncBatch", crate::class_type::<Batch>(module.py())?)
+    }
+}
+
+#[pymethods]
+impl Batch {
+    #[new]
+    #[pyo3(signature=(types,sql,args,many,prepared,timeout_ms))]
+    fn new(
+        types: Py<ScalarTypes>,
+        sql: &Bound<'_, PyString>,
+        args: Option<&Bound<'_, PyAny>>,
+        many: bool,
+        prepared: bool,
+        timeout_ms: u64,
+    ) -> PyResult<Self> {
+        use sqlaero_core::transport::deadline::{IoBudget, TimeoutKind};
+        let budget = IoBudget::new(
+            TimeoutKind::Operation,
+            Some(std::time::Duration::from_millis(timeout_ms)),
+            None,
+            None,
+        );
+        let control = crate::control::Control::new(&budget, &|| Ok(()));
+        let mode = if prepared {
+            PlanMode::PreparedNative
+        } else {
+            PlanMode::Text
+        };
+        let continuation =
+            Some(Planner::new(sql, args, many, true, mode, types.get(), &control)?.suspend()?);
+        Ok(Self {
+            continuation,
+            budget,
+            types,
+        })
+    }
+
+    fn next(
+        &mut self,
+        py: Python<'_>,
+        charset: &str,
+        limit: usize,
+        no_backslash: bool,
+        ansi: bool,
+    ) -> PyResult<Option<crate::async_bridge::Packet>> {
+        use sqlaero_core::charset::{codec::Codec, resolve};
+        let encoding = resolve(Some(charset), None)
+            .map_err(|_| pyo3::exceptions::PyValueError::new_err("invalid charset"))?;
+        let context = Context {
+            codec: Codec::new(encoding.charset),
+            no_backslash_escapes: no_backslash,
+            ansi_quotes: ansi,
+            utc_confirmed: true,
+            vector_supported: false,
+            limit,
+        };
+        let Some(state) = self.continuation.take() else {
+            return Ok(None);
+        };
+        let control = crate::control::Control::new(&self.budget, &|| Ok(()));
+        let types = self.types.get();
+        let mut planner = Planner {
+            sql: state.sql.into_bound(py),
+            rows: state
+                .rows
+                .map(|rows| rows.resume(py, types, &control))
+                .transpose()?,
+            mode: state.mode,
+            types,
+            merge: state.merge,
+            prepared: state.prepared,
+            pending: state.pending,
+            source_end: state.source_end,
+            finished: state.finished,
+        };
+        let Some(request) = planner.next(py, &context, &control)? else {
+            return Ok(None);
+        };
+        if !request.final_request {
+            self.continuation = Some(planner.suspend()?);
+        }
+        Ok(Some(crate::async_bridge::Packet::new(
+            request,
+            &self.budget,
+            py,
+        )?))
+    }
+
+    fn __traverse__(
+        &self,
+        visit: pyo3::class::PyVisit<'_>,
+    ) -> Result<(), pyo3::class::PyTraverseError> {
+        visit.call(&self.types)?;
+        if let Some(state) = &self.continuation {
+            visit.call(&state.sql)?;
+            if let Some(rows) = &state.rows {
+                rows.traverse(&visit)?;
+            }
+            if let Some(pending) = &state.pending {
+                pending.conversions.traverse(&visit)?;
+            }
+        }
+        Ok(())
+    }
+    fn close(&mut self) {
+        self.continuation = None;
+    }
+    fn __clear__(&mut self) {
+        self.close();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

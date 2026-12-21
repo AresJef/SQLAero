@@ -424,12 +424,26 @@ impl State {
 
 /// A concrete per-Cursor operation owner. It never owns the connection wire.
 pub(crate) struct Operation<'a>(&'a Reader);
+pub(crate) struct OwnedOperation(Py<Reader>);
+
+impl Drop for OwnedOperation {
+    fn drop(&mut self) {
+        self.0.get().finish_operation();
+    }
+}
+
 impl Drop for Operation<'_> {
     fn drop(&mut self) {
+        self.0.finish_operation();
+    }
+}
+
+impl Reader {
+    fn finish_operation(&self) {
         // Retirement never frees an active fetch's owned Arc. Clear only the
         // Reader's retained rows after that operation reaches its safe exit.
-        if self.0.lifecycle.finish() {
-            self.0.release_retired_rows();
+        if self.lifecycle.finish() {
+            self.release_retired_rows();
         }
     }
 }
@@ -895,6 +909,16 @@ impl Reader {
         }
     }
     pub(crate) fn operation(&self, py: Python<'_>) -> PyResult<Operation<'_>> {
+        self.begin_operation(py)?;
+        Ok(Operation(self))
+    }
+
+    pub(crate) fn owned_operation(owner: Py<Self>, py: Python<'_>) -> PyResult<OwnedOperation> {
+        owner.get().begin_operation(py)?;
+        Ok(OwnedOperation(owner))
+    }
+
+    fn begin_operation(&self, py: Python<'_>) -> PyResult<()> {
         if !self.lifecycle.try_begin() {
             return Err(errors::client(
                 py,
@@ -902,7 +926,7 @@ impl Reader {
                 "Cursor is busy executing or reading another operation",
             ));
         }
-        Ok(Operation(self))
+        Ok(())
     }
     fn release_retired_rows(&self) {
         let released = {

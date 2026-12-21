@@ -217,3 +217,85 @@ impl<'py> Retained<'py> {
         Ok(())
     }
 }
+
+pub(crate) enum SuspendedSequence {
+    List(Py<PyList>),
+    Tuple(Py<PyTuple>),
+    Forward {
+        owner: Py<PyAny>,
+        iterator: Option<Py<PyIterator>>,
+        current: Option<Py<PyAny>>,
+        length: usize,
+        consumed: usize,
+        item_values: bool,
+    },
+}
+
+impl RolloverSequence<'_> {
+    pub(crate) fn suspend(self) -> SuspendedSequence {
+        match self {
+            Self::List(list) => SuspendedSequence::List(list.unbind()),
+            Self::Tuple(tuple) => SuspendedSequence::Tuple(tuple.unbind()),
+            Self::Iterator(retained) => {
+                let state = retained.state.into_inner();
+                SuspendedSequence::Forward {
+                    owner: retained.owner.unbind(),
+                    iterator: state.iterator.map(Bound::unbind),
+                    current: state.current.map(Bound::unbind),
+                    length: retained.length,
+                    consumed: state.consumed,
+                    item_values: retained.item_values,
+                }
+            }
+        }
+    }
+}
+
+impl SuspendedSequence {
+    pub(crate) fn traverse(
+        &self,
+        visit: &pyo3::class::PyVisit<'_>,
+    ) -> Result<(), pyo3::class::PyTraverseError> {
+        match self {
+            Self::List(list) => visit.call(list),
+            Self::Tuple(tuple) => visit.call(tuple),
+            Self::Forward {
+                owner,
+                iterator,
+                current,
+                ..
+            } => {
+                visit.call(owner)?;
+                visit.call(iterator)?;
+                visit.call(current)
+            }
+        }
+    }
+
+    pub(crate) fn resume(self, py: Python<'_>) -> PyResult<RolloverSequence<'_>> {
+        Ok(match self {
+            Self::List(list) => RolloverSequence::List(list.into_bound(py)),
+            Self::Tuple(tuple) => RolloverSequence::Tuple(tuple.into_bound(py)),
+            Self::Forward {
+                owner,
+                iterator,
+                current,
+                length,
+                consumed,
+                item_values,
+            } => RolloverSequence::Iterator(crate::py_util::boxed(
+                py,
+                Retained {
+                    owner: owner.into_bound(py),
+                    length,
+                    item_values,
+                    state: RefCell::new(State {
+                        iterator: iterator.map(|item| item.into_bound(py)),
+                        consumed,
+                        current: current.map(|item| item.into_bound(py)),
+                    }),
+                },
+            )?),
+        })
+    }
+}

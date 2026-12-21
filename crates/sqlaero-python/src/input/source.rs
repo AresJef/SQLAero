@@ -5,6 +5,39 @@ use crate::control::Checkpoint;
 use pyo3::prelude::*;
 pub(crate) use sqlaero_transcode::structure::Shape;
 
+pub(crate) enum Suspended {
+    Arrow(Box<super::arrow::Suspended>),
+    Numpy(Box<super::numpy::Suspended>),
+    Pandas(Box<super::pandas::Suspended>),
+    Polars(Box<super::polars::Suspended>),
+}
+impl Suspended {
+    pub(crate) fn resume<'py>(
+        self,
+        py: Python<'py>,
+        types: &super::ScalarTypes,
+        budget: &dyn Checkpoint,
+    ) -> PyResult<Box<dyn PreparedSource<'py> + 'py>> {
+        match self {
+            Self::Arrow(source) => Ok(crate::py_util::boxed(py, source.resume(py))?),
+            Self::Numpy(source) => Ok(crate::py_util::boxed(py, source.resume(py, budget)?)?),
+            Self::Polars(source) => Ok(crate::py_util::boxed(py, source.resume(py)?)?),
+            Self::Pandas(source) => source.resume(py, types, budget),
+        }
+    }
+    pub(crate) fn traverse(
+        &self,
+        visit: &pyo3::class::PyVisit<'_>,
+    ) -> Result<(), pyo3::class::PyTraverseError> {
+        match self {
+            Self::Arrow(source) => source.traverse(visit),
+            Self::Numpy(source) => source.traverse(visit),
+            Self::Polars(source) => source.traverse(visit),
+            Self::Pandas(source) => source.traverse(visit),
+        }
+    }
+}
+
 fn excludes_providers(value: &Bound<'_, PyAny>, types: &super::ScalarTypes) -> bool {
     use pyo3::types::{PyBytes, PyDate, PyDelta, PyFloat, PyInt, PyString, PyTime};
     // Scalar shape discovery cannot import or prepare a foreign provider. This
@@ -167,6 +200,10 @@ impl<'py> PreparedSource<'py> for Selected<'_, 'py> {
 /// A stream supports forward rows and re-encoding its most recent row only.
 /// No raw view or borrowed slot may survive a callback through `visitor`.
 pub(crate) trait PreparedSource<'py> {
+    fn suspend_source(self: Box<Self>) -> PyResult<Option<Suspended>> {
+        Ok(None)
+    }
+
     /// Reborrow the concrete provider for child selection.
     fn as_source(&mut self) -> &mut dyn PreparedSource<'py>;
 

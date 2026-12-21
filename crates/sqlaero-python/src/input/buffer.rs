@@ -31,6 +31,14 @@ pub(super) struct Canonical {
 }
 
 impl Canonical {
+    pub(in crate::input) fn traverse(
+        &self,
+        visit: &pyo3::class::PyVisit<'_>,
+    ) -> Result<(), pyo3::class::PyTraverseError> {
+        visit.call(&self.typ)?;
+        Ok(())
+    }
+
     pub(super) fn clone_ref(&self, py: Python<'_>) -> Self {
         Self {
             typ: self.typ.clone_ref(py),

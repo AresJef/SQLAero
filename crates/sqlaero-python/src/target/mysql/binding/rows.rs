@@ -218,6 +218,15 @@ impl<'py> Rows<'py> {
             } else {
                 None
             };
+        if native.is_none()
+            && sequence.is_none()
+            && !structured_root
+            && root.get_type().hasattr("__aiter__")?
+        {
+            return Err(pyo3::exceptions::PyTypeError::new_err(
+                "args must be synchronous, not AsyncIterable",
+            ));
+        }
         let (outer, single) = if many {
             (sequence, None)
         } else {
@@ -1425,6 +1434,94 @@ fn note_slot_context(
     }
     if let Some(secondary) = secondary {
         errors::additional(py, error, secondary, "binding.hint_position");
+    }
+}
+
+use super::super::rollover::SuspendedSequence;
+
+pub(super) struct SuspendedRows {
+    root: Py<PyAny>,
+    outer: Option<SuspendedSequence>,
+    single: Option<SuspendedSequence>,
+    dictionary: Option<Box<dictionary::Cache>>,
+    storage: Option<source::Suspended>,
+    native_shape: Option<Shape>,
+    itemize: bool,
+    many: bool,
+    position: usize,
+    count: usize,
+    empty: bool,
+}
+
+impl Rows<'_> {
+    pub(super) fn suspend(self) -> PyResult<SuspendedRows> {
+        Ok(SuspendedRows {
+            root: self.root.unbind(),
+            outer: self.outer.map(RolloverSequence::suspend),
+            single: self.single.map(RolloverSequence::suspend),
+            dictionary: self.dictionary,
+            native_shape: self.native.as_ref().map(|source| source.shape()),
+            storage: self
+                .native
+                .map(|source| source.suspend_source())
+                .transpose()?
+                .flatten(),
+            itemize: self.itemize,
+            many: self.many,
+            position: self.position,
+            count: self.count,
+            empty: self.empty,
+        })
+    }
+}
+
+impl SuspendedRows {
+    pub(super) fn traverse(
+        &self,
+        visit: &pyo3::class::PyVisit<'_>,
+    ) -> Result<(), pyo3::class::PyTraverseError> {
+        visit.call(&self.root)?;
+        for sequence in self.outer.iter().chain(&self.single) {
+            sequence.traverse(visit)?;
+        }
+        if let Some(storage) = &self.storage {
+            storage.traverse(visit)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn resume<'py>(
+        self,
+        py: Python<'py>,
+        types: &ScalarTypes,
+        budget: &dyn Checkpoint,
+    ) -> PyResult<Rows<'py>> {
+        let root = self.root.into_bound(py);
+        let native = if let Some(storage) = self.storage {
+            Some(storage.resume(py, types, budget)?)
+        } else if self.native_shape.is_some() {
+            let source = mysql_source(&root, types, budget)?;
+            if source.as_ref().map(|source| source.shape()) != self.native_shape {
+                return Err(pyo3::exceptions::PyTypeError::new_err(
+                    "batch source shape changed while suspended",
+                ));
+            }
+            source
+        } else {
+            None
+        };
+        Ok(Rows {
+            root,
+            outer: self.outer.map(|v| v.resume(py)).transpose()?,
+            single: self.single.map(|v| v.resume(py)).transpose()?,
+            native,
+            dictionary: self.dictionary,
+            itemize: self.itemize,
+            many: self.many,
+            position: self.position,
+            count: self.count,
+            empty: self.empty,
+        })
     }
 }
 
