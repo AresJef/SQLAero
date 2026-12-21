@@ -54,6 +54,16 @@ struct StreamAbi {
 }
 
 impl StreamAbi {
+    fn empty() -> Self {
+        Self {
+            get_schema: None,
+            get_next: None,
+            get_last_error: None,
+            release: None,
+            private_data: std::ptr::null_mut(),
+        }
+    }
+
     fn borrow<'a>(capsule: &'a mut Py<PyAny>, py: Python<'_>) -> PyResult<&'a mut Self> {
         // SAFETY: only canonical producers supply this private capsule. Its
         // owner stays attached and exclusive throughout each pull.
@@ -122,17 +132,50 @@ pub(crate) fn _async_arrow_counts() -> (u64, u64, u64) {
 }
 
 struct StreamStorage {
-    capsule: Py<PyAny>,
+    capsule: Option<Py<PyAny>>,
     current: Option<ArrayRef>,
     start: usize,
     end: usize,
     retained: Option<Box<RetainedChunks>>,
 }
 
+fn release_capsule(py: Python<'_>, capsule: &Py<PyAny>) {
+    let pending = PyErr::take(py);
+    // SAFETY: the canonical producer owns the named ABI allocation. Move the
+    // live stream exactly once, leaving an empty ABI for the capsule destructor
+    // before invoking any producer code, including a reentrant release.
+    unsafe {
+        let raw = pyo3::ffi::PyCapsule_GetPointer(capsule.as_ptr(), c"arrow_array_stream".as_ptr())
+            .cast::<StreamAbi>();
+        if !raw.is_null()
+            && let Some(release) = (*raw).release
+        {
+            let mut moved = std::ptr::replace(raw, StreamAbi::empty());
+            release(&mut moved);
+            let (exports, pulls, releases) = STREAM_COUNTS.get();
+            STREAM_COUNTS.set((exports, pulls, releases.wrapping_add(1)));
+        }
+    }
+    // A cleanup error cannot replace the failure that caused this drop.
+    drop(PyErr::take(py));
+    if let Some(error) = pending {
+        error.restore(py);
+    }
+}
+
+impl StreamStorage {
+    fn release_attached(py: Python<'_>, owner: &mut Option<Py<PyAny>>) {
+        if let Some(capsule) = owner.take() {
+            release_capsule(py, &capsule);
+        }
+    }
+}
+
 impl Drop for StreamStorage {
     fn drop(&mut self) {
-        let (exports, pulls, releases) = STREAM_COUNTS.get();
-        STREAM_COUNTS.set((exports, pulls, releases.wrapping_add(1)));
+        if self.capsule.is_some() {
+            Python::try_attach(|py| Self::release_attached(py, &mut self.capsule));
+        }
     }
 }
 
@@ -799,11 +842,21 @@ pub(crate) fn prepare_exported<'py>(
         });
     }
     let capsule = exported.call_method0(c"__arrow_c_stream__")?;
+    let mut storage = StreamStorage {
+        capsule: Some(capsule.unbind()),
+        current: None,
+        start: 0,
+        end: 0,
+        retained: None,
+    };
     let (exports, pulls, releases) = STREAM_COUNTS.get();
     STREAM_COUNTS.set((exports.wrapping_add(1), pulls, releases));
     crate::control::check(py, budget)?;
-    let mut capsule = capsule.unbind();
-    let stream = StreamAbi::borrow(&mut capsule, py)?;
+    let capsule = storage
+        .capsule
+        .as_mut()
+        .ok_or_else(|| invalid(py, "missing Arrow stream"))?;
+    let stream = StreamAbi::borrow(capsule, py)?;
     let Some(get_schema) = stream.get_schema else {
         return Err(invalid(py, "Arrow stream has no get_schema callback"));
     };
@@ -824,13 +877,7 @@ pub(crate) fn prepare_exported<'py>(
     validate_table_schema(py, &field, shape)?;
     crate::control::check(py, budget)?;
     Ok(Prepared {
-        storage: Storage::Stream(StreamStorage {
-            capsule,
-            current: None,
-            start: 0,
-            end: 0,
-            retained: None,
-        }),
+        storage: Storage::Stream(storage),
         fast_path: None,
         field,
         shape,
@@ -1080,7 +1127,12 @@ impl StreamStorage {
         }
         while current.is_none() || row >= *end {
             crate::control::check(py, budget)?;
-            let stream = StreamAbi::borrow(capsule, py)?;
+            let stream = StreamAbi::borrow(
+                capsule
+                    .as_mut()
+                    .ok_or_else(|| invalid(py, "Arrow stream already released"))?,
+                py,
+            )?;
             let Some(next) = stream.get_next else {
                 return Err(invalid(
                     py,
@@ -1128,6 +1180,12 @@ impl StreamStorage {
             *start = *end;
             *end = next_end;
             *current = Some(array);
+            // The last array owns its buffers independently of the stream.
+            if matches!(shape, Shape::Vector { length } if *end >= length)
+                || matches!(shape, Shape::Table { rows, .. } if *end >= rows)
+            {
+                Self::release_attached(py, capsule);
+            }
             if let Some(FastPath::Dictionary(reader)) = fast_path.as_deref_mut() {
                 reader.clear_chunk();
             } else {

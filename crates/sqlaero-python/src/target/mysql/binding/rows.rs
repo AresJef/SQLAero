@@ -218,15 +218,6 @@ impl<'py> Rows<'py> {
             } else {
                 None
             };
-        if native.is_none()
-            && sequence.is_none()
-            && !structured_root
-            && root.get_type().hasattr("__aiter__")?
-        {
-            return Err(pyo3::exceptions::PyTypeError::new_err(
-                "args must be synchronous, not AsyncIterable",
-            ));
-        }
         let (outer, single) = if many {
             (sequence, None)
         } else {

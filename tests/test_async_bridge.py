@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import asynccontextmanager
+from functools import partial
 import gc
 from importlib import import_module
 import inspect
@@ -10,6 +11,7 @@ import pickle
 import subprocess
 import sys
 from typing import Any
+from unittest.mock import Mock
 import weakref
 
 import pytest
@@ -178,10 +180,13 @@ def test_callback_guards() -> None:
     def unexpected(_: int) -> Any:
         return coroutine
 
-    for callback in (convert, AsyncCall(), unexpected):
+    instance = AsyncCall()
+    for callback in (convert, instance, instance.__call__, partial(convert)):
         wrapper = native.CustomEscape(1, callback)
-        with pytest.raises(TypeError, match="synchronous|coroutine"):
+        with pytest.raises(TypeError, match="synchronous"):
             native._bind_sql("SELECT %s", (wrapper,))
+    with pytest.raises(TypeError, match="coroutine"):
+        native._bind_sql("SELECT %s", (native.CustomEscape(1, unexpected),))
     assert inspect.getcoroutinestate(coroutine) == inspect.CORO_CLOSED
 
     async def items() -> AsyncIterator[int]:
@@ -217,7 +222,10 @@ def test_pending_row_context(charset: str) -> None:
 
 @pytest.mark.parametrize("provider", ["numpy", "pyarrow", "pandas", "polars"])
 def test_native_rollover(provider: str) -> None:
-    module: Any = import_module(provider)
+    module: Any = (
+        pytest.importorskip(provider) if provider in ("pyarrow", "polars")
+        else import_module(provider)
+    )
     values = [1, 2, 3, 4]
     if provider == "pyarrow":
         source = module.chunked_array([[1, 2], [3], [4]])
@@ -295,7 +303,7 @@ def test_cancel_before_first_write_settles_once(stream: bool) -> None:
 
 
 def test_arrow_export_and_release() -> None:
-    pa: Any = import_module("pyarrow")
+    pa: Any = pytest.importorskip("pyarrow")
 
     async def run() -> None:
         async with listener() as (port, packets, _):
@@ -361,7 +369,7 @@ def test_later_attach_cancel_and_reuse() -> None:
 
 
 def test_cancelled_arrow_releases_before_gc() -> None:
-    pa: Any = import_module("pyarrow")
+    pa: Any = pytest.importorskip("pyarrow")
 
     async def run() -> None:
         async with listener(hold=True) as (port, packets, _):
@@ -383,22 +391,24 @@ def test_cancelled_arrow_releases_before_gc() -> None:
 
 @pytest.mark.parametrize("provider", ["pyarrow", "pandas", "polars"])
 def test_table_stream_survives_column_rollover(provider: str) -> None:
-    module: Any = import_module(provider)
-    pa: Any = import_module("pyarrow")
     numbers = [1, 2, 3, 4]
-    chunks = pa.chunked_array([[1, 2], [3], [4]])
-    if provider == "pyarrow":
-        data = pa.table({"a": chunks, "b": chunks})
-    elif provider == "pandas":
-        data = module.DataFrame({
-            "a": module.Series(chunks, dtype="int64[pyarrow]"),
-            "b": module.Series(numbers, dtype="Int64"),
+    if provider == "polars":
+        pl: Any = pytest.importorskip("polars")
+        data = pl.DataFrame({
+            "a": pl.Series(numbers),
+            "b": pl.Series(numbers, dtype=pl.Object),
         })
     else:
-        data = module.DataFrame({
-            "a": module.Series(numbers),
-            "b": module.Series(numbers, dtype=module.Object),
-        })
+        pa: Any = pytest.importorskip("pyarrow")
+        chunks = pa.chunked_array([[1, 2], [3], [4]])
+        if provider == "pyarrow":
+            data = pa.table({"a": chunks, "b": chunks})
+        else:
+            pd: Any = import_module("pandas")
+            data = pd.DataFrame({
+                "a": pd.Series(chunks, dtype="int64[pyarrow]"),
+                "b": pd.Series(numbers, dtype="Int64"),
+            })
 
     async def run() -> None:
         expected = [f"\x03INSERT t VALUES ({i},{i})".encode() for i in numbers]
@@ -414,3 +424,120 @@ def test_table_stream_survives_column_rollover(provider: str) -> None:
                 assert pulled - start[1] == (1 if provider == "polars" else 3)
 
     asyncio.run(run())
+
+
+def test_arrow_capsule_observer_does_not_delay_release() -> None:
+    pa: Any = pytest.importorskip("pyarrow")
+    pa.array([1])
+    gc.collect()
+    baseline = pa.total_allocated_bytes()
+    start = native._async_arrow_counts()
+    data = pa.chunked_array([[1, 2, 3], list(range(50000))], type=pa.int64())
+    batch = native._AsyncBatch(native._scalar_types, SQL, data, True, False, 5000)
+    packet = batch.next("utf8mb4", 20, False, False)
+    assert packet is not None
+    del data
+    observed = [obj for obj in gc.get_referents(batch) if type(obj).__name__ == "PyCapsule"]
+    assert len(observed) == 1
+    assert pa.total_allocated_bytes() > baseline
+    batch.close()
+    del batch, packet
+    gc.collect()
+    assert pa.total_allocated_bytes() == baseline
+    assert native._async_arrow_counts()[2] == start[2] + 1
+    del observed
+    gc.collect()
+    assert pa.total_allocated_bytes() == baseline
+    assert native._async_arrow_counts()[2] == start[2] + 1
+
+
+def test_cross_loop_exit_preserves_acquisition() -> None:
+    async def run() -> None:
+        async with listener() as (port, packets, closed):
+            owner = bridge._acquire(port)
+            peer = await owner.__aenter__()
+            exit_coro = owner.__aexit__(None, None, None)
+            with pytest.raises(InterfaceError) as error:
+                await asyncio.to_thread(asyncio.run, exit_coro)
+            assert error.value.code == SQLAeroErrorCode.ASYNC_EVENT_LOOP
+            with pytest.raises(InterfaceError) as missing_loop:
+                await asyncio.to_thread(owner.__aexit__(None, None, None).send, None)
+            assert missing_loop.value.code == SQLAeroErrorCode.ASYNC_EVENT_LOOP
+            with pytest.raises(InterfaceError) as close_error:
+                await asyncio.to_thread(peer.close)
+            assert close_error.value.code == SQLAeroErrorCode.ASYNC_EVENT_LOOP
+            assert not closed.is_set()
+            await bridge._execute(peer, "SELECT 1")
+            assert packets == [b"\x03SELECT 1"]
+            await owner.__aexit__(None, None, None)
+            await asyncio.wait_for(closed.wait(), 2)
+            with pytest.raises(RuntimeError, match="inactive asynchronous operation"):
+                await owner.__aexit__(None, None, None)
+
+    asyncio.run(run())
+
+
+def test_dual_protocol_args_rejected_before_binding() -> None:
+    class Dual(list[object]):
+        async def __aiter__(self) -> AsyncIterator[int]:
+            yield 3
+            yield 4
+
+    calls: list[int] = []
+
+    def convert(value: int) -> str:
+        calls.append(value)
+        return str(value)
+
+    class InstanceOnly:
+        def __get__(self, instance: object, owner: type[object]) -> object:
+            raise AssertionError("async iterator descriptor evaluated")
+
+    class DescriptorDual(list[int]):
+        __aiter__ = InstanceOnly()
+
+    with pytest.raises(TypeError, match="AsyncIterable"):
+        native._AsyncBatch(native._scalar_types, SQL, DescriptorDual([1, 2]), True, False, 5000)
+
+    data = Dual([CustomEscape(1, convert), 2])
+    assert native._bind_sql(SQL, data, many=True) == [b"\x03INSERT t VALUES (1),(2)"]
+    assert calls == [1]
+    calls.clear()
+
+    async def run() -> None:
+        async with listener() as (port, packets, _):
+            async with bridge._acquire(port) as peer:
+                with pytest.raises(TypeError, match="AsyncIterable"):
+                    native._AsyncBatch(native._scalar_types, SQL, data, True, False, 5000)
+                with pytest.raises(TypeError, match="AsyncIterable"):
+                    await bridge._executemany(peer, SQL, data)
+                with pytest.raises(TypeError, match="AsyncIterable"):
+                    await bridge._execute(peer, "SELECT %s,%s", data)
+                assert calls == []
+                await bridge._execute(peer, "SELECT 1")
+                assert packets == [b"\x03SELECT 1"]
+
+    asyncio.run(run())
+
+
+def test_sync_converter_does_not_probe_instance_metadata() -> None:
+    calls: list[int] = []
+
+    def convert(value: int) -> str:
+        calls.append(value)
+        return str(value)
+
+    class Proxy:
+        @property
+        def __code__(self) -> object:
+            raise AssertionError("instance metadata queried")
+
+        def __call__(self, value: int) -> str:
+            return convert(value)
+
+    mock = Mock(spec=convert, side_effect=convert)
+    for callback in (mock, Proxy()):
+        wrapper = native.CustomEscape(9, callback)
+        assert native._bind_sql("SELECT %s", (wrapper,)) == [b"\x03SELECT 9"]
+    mock.assert_called_once_with(9)
+    assert calls == [9, 9]

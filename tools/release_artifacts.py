@@ -145,6 +145,12 @@ def columnar_cases(backend: str) -> set[tuple[str, str]]:
 
 FEATURE_PROVIDER_NA = {
     'pyarrow': frozenset({
+        ('tests.test_async_bridge', 'test_native_rollover[pyarrow]'),
+        ('tests.test_async_bridge', 'test_arrow_export_and_release'),
+        ('tests.test_async_bridge', 'test_cancelled_arrow_releases_before_gc'),
+        ('tests.test_async_bridge', 'test_arrow_capsule_observer_does_not_delay_release'),
+        ('tests.test_async_bridge', 'test_table_stream_survives_column_rollover[pyarrow]'),
+        ('tests.test_async_bridge', 'test_table_stream_survives_column_rollover[pandas]'),
         *columnar_cases('Arrow'),
         *columnar_cases('Pandas'),
         *(('tests.test_local_infile', f'test_optional_source_types[{label}-pyarrow]')
@@ -192,6 +198,8 @@ FEATURE_PROVIDER_NA = {
           for kind in ('decimal', 'zero', 'int', 'string-chunks', 'binary', 'struct')),
     }),
     'polars': frozenset({
+        ('tests.test_async_bridge', 'test_native_rollover[polars]'),
+        ('tests.test_async_bridge', 'test_table_stream_survives_column_rollover[polars]'),
         *columnar_cases('Polars'),
         *(('tests.test_local_infile', f'test_optional_source_types[{label}-polars]')
           for label in ('84', '97')),

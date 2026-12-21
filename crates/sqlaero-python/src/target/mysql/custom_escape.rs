@@ -180,6 +180,48 @@ impl Drop for Conversion {
     }
 }
 
+/// Never inspect instance metadata on a callable proxy. Only exact runtime
+/// wrappers have trusted targets; inspect the type slot once for an instance.
+fn asynchronous_converter<'py>(
+    converter: &Bound<'py, PyAny>,
+    inspect: &Bound<'py, PyModule>,
+) -> PyResult<bool> {
+    let py = converter.py();
+    let types = py.import("types")?;
+    let function = types.getattr("FunctionType")?;
+    let method = types.getattr("MethodType")?;
+    let partial = py.import("functools")?.getattr("partial")?;
+    let builtins = py.import("builtins")?;
+    let static_method = builtins.getattr("staticmethod")?;
+    let class_method = builtins.getattr("classmethod")?;
+    let mut target = converter.clone();
+    let mut checked_slot = false;
+    let mut wrappers = std::collections::HashSet::new();
+    loop {
+        let ty = target.get_type();
+        if ty.is(&function) {
+            return inspect
+                .call_method1("iscoroutinefunction", (target,))?
+                .is_truthy();
+        }
+        if ty.is(&method) || ty.is(&static_method) || ty.is(&class_method) || ty.is(&partial) {
+            // A wrapper can be reinitialized to point back to itself.
+            wrappers
+                .try_reserve(1)
+                .map_err(|_| errors::memory_error(py))?;
+            if !wrappers.insert(target.as_ptr()) {
+                return Err(PyTypeError::new_err("cyclic CustomEscape converter"));
+            }
+            target = target.getattr(if ty.is(&partial) { "func" } else { "__func__" })?;
+        } else if !checked_slot {
+            target = inspect.call_method1("getattr_static", (ty, "__call__", py.None()))?;
+            checked_slot = true;
+        } else {
+            return Ok(false);
+        }
+    }
+}
+
 impl CustomEscape {
     /// Clone the two owners in one short borrow, releasing it before Python.
     pub(crate) fn convert<'py>(
@@ -200,15 +242,7 @@ impl CustomEscape {
         let result = control::callback(py, Some(budget), || {
             let _conversion = Conversion::enter(py)?;
             let inspect = py.import("inspect")?;
-            let asynchronous = inspect.getattr("iscoroutinefunction")?;
-            if asynchronous.call1((&converter,))?.is_truthy()?
-                || asynchronous
-                    .call1((inspect.call_method1(
-                        "getattr_static",
-                        (converter.get_type(), "__call__", py.None()),
-                    )?,))?
-                    .is_truthy()?
-            {
+            if asynchronous_converter(&converter, &inspect)? {
                 return Err(PyTypeError::new_err(
                     "CustomEscape requires a synchronous converter",
                 ));
@@ -217,9 +251,9 @@ impl CustomEscape {
             control::check(py, budget)?;
             let result = converter.call1((value,))?;
             if !result.is_exact_instance_of::<PyString>()
-                && inspect
-                    .call_method1("iscoroutine", (&result,))?
-                    .is_truthy()?
+                && result
+                    .get_type()
+                    .is(py.import("types")?.getattr("CoroutineType")?)
             {
                 result.call_method0("close")?;
                 return Err(PyTypeError::new_err(

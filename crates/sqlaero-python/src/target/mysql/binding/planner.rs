@@ -701,6 +701,20 @@ impl Batch {
             None,
         );
         let control = crate::control::Control::new(&budget, &|| Ok(()));
+        // Test the root protocol before container dispatch. AsyncIterable
+        // examines the type MRO without invoking an __aiter__ descriptor and
+        // also recognizes virtual subclasses without a visible class slot.
+        if let Some(value) = args
+            && value.get_type().is_subclass(
+                &sql.py()
+                    .import("collections.abc")?
+                    .getattr("AsyncIterable")?,
+            )?
+        {
+            return Err(pyo3::exceptions::PyTypeError::new_err(
+                "args must be synchronous, not AsyncIterable",
+            ));
+        }
         let mode = if prepared {
             PlanMode::PreparedNative
         } else {

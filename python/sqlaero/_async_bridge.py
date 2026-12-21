@@ -76,8 +76,8 @@ async def _enter(owner: Any, factory: Callable[[], Any]) -> Any:
         raise
 
 
-async def _release(peer: Any) -> None:
-    peer.close()
+async def _release(owner: Any) -> None:
+    owner.release()
 
 
 async def _local(peer: Any, value: object = None) -> object:

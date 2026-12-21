@@ -120,7 +120,7 @@ impl BoundLoop {
 struct Acquire {
     consumed: AtomicBool,
     factory: Mutex<Option<Py<PyAny>>>,
-    resource: Mutex<Option<Py<PyAny>>>,
+    resource: Mutex<Option<Py<Client>>>,
 }
 impl Acquire {
     fn consume(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
@@ -172,19 +172,30 @@ impl Acquire {
         py.import("sqlaero._async_bridge")?
             .call_method1("_enter", (slf, factory))
     }
-    fn claim(&self, resource: Py<PyAny>) {
+    fn claim(&self, resource: Py<Client>) {
         *lock(&self.resource) = Some(resource);
     }
     fn __aexit__<'py>(
-        &self,
-        py: Python<'py>,
+        slf: &Bound<'py, Self>,
         _ty: &Bound<'py, PyAny>,
         _value: &Bound<'py, PyAny>,
         _tb: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let resource = lock(&self.resource).take().ok_or_else(invalid)?;
-        py.import("sqlaero._async_bridge")?
-            .call_method1("_release", (resource,))
+        slf.py()
+            .import("sqlaero._async_bridge")?
+            .call_method1("_release", (slf,))
+    }
+    fn release(&self, py: Python<'_>) -> PyResult<()> {
+        let resource = lock(&self.resource)
+            .as_ref()
+            .map(|peer| peer.clone_ref(py))
+            .ok_or_else(invalid)?;
+        resource.get().check(py)?;
+        let claimed = lock(&self.resource)
+            .take_if(|peer| peer.is(&resource))
+            .ok_or_else(invalid)?;
+        claimed.get().peer.close();
+        Ok(())
     }
     fn __repr__(&self) -> &'static str {
         "_AsyncAcquire(...)"
@@ -523,8 +534,10 @@ impl Client {
         self.check(py)?;
         Ok(self.peer.snapshot())
     }
-    fn close(&self) {
+    fn close(&self, py: Python<'_>) -> PyResult<()> {
+        self.check(py)?;
         self.peer.close();
+        Ok(())
     }
     fn release_cut(&self) {
         self.peer.release_cut();
@@ -539,7 +552,7 @@ impl Client {
     }
     fn __clear__(&self) {
         self.end();
-        self.close();
+        self.peer.close();
     }
 }
 
