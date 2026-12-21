@@ -235,3 +235,54 @@ def test_forked_child_runs_inherited_exit_hook_on_normal_exit() -> None:
             sys.exit(0)
         assert os.waitpid(child, 0) == (child, 0)
     """)
+
+
+@pytest.mark.parametrize("mode", ["slow", "fast", "closed"])
+def test_shutdown_waits_for_loop_post(mode: str) -> None:
+    isolated(f"mode = {mode!r}\n" + textwrap.dedent("""
+        import asyncio
+        import threading
+        import time
+        from sqlaero import _async_bridge as bridge
+
+        release = threading.Event()
+        entered = threading.Event()
+        finished = threading.Event()
+        posts = []
+
+        class Loop(asyncio.SelectorEventLoop):
+            def call_soon_threadsafe(self, callback, *args, **kwargs):
+                entered.set()
+                try:
+                    assert release.wait(5)
+                    if mode == "slow":
+                        time.sleep(2.6)
+                    handle = super().call_soon_threadsafe(callback, *args, **kwargs)
+                    posts.append(handle)
+                    return handle
+                finally:
+                    finished.set()
+
+        async def start():
+            peer = native._AsyncPeer(native._scalar_types)
+            waiter = bridge._Waiter(peer.slow(1))
+            waiter.start()
+            return waiter
+
+        loop = Loop()
+        try:
+            waiter = loop.run_until_complete(start())
+            assert entered.wait(5)
+            if mode == "closed":
+                loop.close()
+            release.set()
+            assert native._async_exit_test()
+            assert finished.is_set()
+            assert len(posts) == (0 if loop.is_closed() else 1)
+            assert info()["exiting"]
+            if not loop.is_closed():
+                loop.run_until_complete(asyncio.sleep(0))
+                assert len(posts) == 1
+        finally:
+            loop.close()
+    """))

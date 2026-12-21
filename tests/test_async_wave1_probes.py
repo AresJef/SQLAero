@@ -47,7 +47,7 @@ async def receive(reader: asyncio.StreamReader, sequence: int = 0) -> bytes:
 
 
 @asynccontextmanager
-async def endpoint() -> AsyncGenerator[tuple[int, asyncio.StreamReader, asyncio.Future[asyncio.StreamWriter]]]:
+async def endpoint(*, allow_reset: bool = False) -> AsyncGenerator[tuple[int, asyncio.StreamReader, asyncio.Future[asyncio.StreamWriter]]]:
     reader = asyncio.StreamReader()
     accepted: asyncio.Future[asyncio.StreamWriter] = asyncio.get_running_loop().create_future()
 
@@ -66,7 +66,11 @@ async def endpoint() -> AsyncGenerator[tuple[int, asyncio.StreamReader, asyncio.
                 if accepted.done():
                     writer = accepted.result()
                     writer.close()
-                    await writer.wait_closed()
+                    try:
+                        await writer.wait_closed()
+                    except ConnectionResetError:
+                        if not allow_reset:
+                            raise
 
 
 async def exchange(peer: Any, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -733,3 +737,223 @@ if __name__ == "__main__":
             main_runner.run(interrupt())
     else:
         shutdown()
+
+
+@pytest.mark.parametrize("stage", ["header", "rows", "SET @x=1", "COMMIT"])
+def test_cancel_after_wake(stage: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def run() -> None:
+        async with endpoint() as (port, reader, accepted):
+            async with bridge._acquire(port) as peer:
+                writer = await accepted
+                stream = stage in ("header", "rows")
+                sql = "SELECT 1" if stream else stage
+                if stage == "rows":
+                    header = asyncio.create_task(bridge._execute(peer, sql, stream=True))
+                    assert await receive(reader) == b"\x03SELECT 1"
+                    writer.write(HEADER)
+                    assert await header == 0
+                    assert peer.state()[2]
+                    operation = bridge._resume(peer)
+                else:
+                    operation = bridge._execute(peer, sql, stream=stream)
+                before = peer.state()[3]
+                wake = bridge._Waiter._wake
+
+                def cancel(waiter: Any) -> None:
+                    wake(waiter)
+                    assert waiter.done() and not waiter.cancel()
+                    assert task.cancel("unclaimed")
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(bridge._Waiter, "_wake", cancel)
+                    task = asyncio.create_task(operation)
+                    if stage == "rows":
+                        writer.write(frame(4, b"\x011"))
+                    else:
+                        assert await receive(reader) == b"\x03" + sql.encode()
+                        writer.write(HEADER if stream else frame(1, OK))
+                    with pytest.raises(asyncio.CancelledError, match="unclaimed"):
+                        await task
+                assert peer.state()[2:4] == (False, before + 1)
+                if stream:
+                    assert await reader.read() == b""
+                    with pytest.raises(InterfaceError) as error:
+                        await bridge._execute(peer, "SELECT 9")
+                    assert error.value.code == 65537
+                else:
+                    assert peer.state()[4:7] == (True, 1, 0)
+                    await exchange(peer, reader, writer)
+
+    asyncio.run(run())
+
+
+def stream_request(peer: Any) -> Any:
+    batch = native._AsyncBatch(native._scalar_types, "SELECT 1", None, False, False, 5000)
+    try:
+        return peer.request(batch.next("utf8mb4", 1024, False, False), True)
+    finally:
+        batch.close()
+
+
+@pytest.mark.parametrize("rows", [False, True])
+def test_stream_closed_loop(rows: bool) -> None:
+    def launch(port: int) -> tuple[Any, Any, int]:
+        async def start() -> tuple[Any, Any, int]:
+            peer = await bridge._connect(port)
+            if rows:
+                assert await bridge._execute(peer, "SELECT 1", stream=True) == 0
+            before = peer.state()[3]
+            waiter = bridge._Waiter(peer.request(None, True) if rows else stream_request(peer))
+            waiter.start()
+            return peer, waiter, before
+
+        return asyncio.run(start())
+
+    def snapshot(peer: Any, loop: Any) -> Any:
+        # Restore the owner identity only for the synchronous state probe.
+        low: Any = import_module("_asyncio")
+        low._set_running_loop(loop)
+        try:
+            return peer.state()
+        finally:
+            low._set_running_loop(None)
+
+    async def run() -> None:
+        async with endpoint() as (port, reader, accepted):
+            client = asyncio.create_task(asyncio.to_thread(launch, port))
+            writer = await accepted
+            assert await receive(reader) == b"\x03SELECT 1"
+            if rows:
+                writer.write(HEADER)
+            peer, waiter, before = await client
+            loop = waiter.get_loop()
+            assert loop.is_closed() and waiter._post == loop.call_soon_threadsafe
+            writer.write(frame(4, b"\x011") if rows else HEADER)
+            assert await reader.read() == b""
+            assert not waiter.done()
+            state = await asyncio.to_thread(snapshot, peer, loop)
+            assert state[:4] == (False, False, False, before + 1)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("action", ["close", "interrupt", "deliver"])
+def test_ready_stream_ownership(action: str) -> None:
+    async def run() -> None:
+        async with endpoint() as (port, reader, accepted):
+            async with bridge._acquire(port) as peer:
+                writer = await accepted
+                op = stream_request(peer)
+                coro = bridge._run(op)
+                waiter = coro.send(None)
+                assert await receive(reader) == b"\x03SELECT 1"
+                writer.write(HEADER)
+                while not waiter.done():
+                    await asyncio.sleep(0)
+                if action == "deliver":
+                    async def foreign() -> None:
+                        with pytest.raises(InterfaceError) as error:
+                            op.deliver()
+                        assert error.value.code == 65560
+
+                    await asyncio.to_thread(asyncio.run, foreign())
+                    with pytest.raises(StopIteration) as result:
+                        coro.send(None)
+                    assert result.value.value == 0
+                    op.cancel()
+                    assert peer.state()[2]
+                    writer.write(frame(4, b"\x011") + frame(5, EOF))
+                    assert await bridge._resume(peer) == 1
+                    assert await bridge._resume(peer) == 0
+                    await exchange(peer, reader, writer)
+                else:
+                    if action == "close":
+                        coro.close()
+                    else:
+                        with pytest.raises(KeyboardInterrupt):
+                            coro.throw(KeyboardInterrupt())
+                    assert await reader.read() == b""
+                    assert peer.state()[2:4] == (False, 1)
+
+    asyncio.run(run())
+
+
+def test_prepare_cancel_write_gate(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def run() -> None:
+        async with endpoint(allow_reset=True) as (port, reader, accepted):
+            async with bridge._acquire(port) as peer:
+                writer = await accepted
+                attached: list[Any] = []
+                start = bridge._Waiter.start
+
+                def capture(waiter: Any) -> None:
+                    start(waiter)
+                    attached.append(waiter)
+
+                monkeypatch.setattr(bridge._Waiter, "start", capture)
+                task = asyncio.create_task(bridge._execute(peer, "SELECT %s", [17], prepared=True))
+                assert await receive(reader) == b"\x16SELECT ?"
+                waiter, = attached
+                posted = False
+
+                def profile(_: Any, event: str, func: Any) -> None:
+                    nonlocal posted
+                    if event == "c_return" and getattr(func, "__self__", None) is waiter:
+                        if func.__name__ == "cancel" and waiter.cancelled():
+                            posted = True
+                            writer.write(frame(1, b"\0\x09\0\0\0\0\0\x01\0\0\0\0")
+                                         + frame(2, COLUMN) + frame(3, EOF))
+                            assert peer.state()[3:5] == (1, False)
+
+                previous = sys.getprofile()
+                sys.setprofile(profile)
+                try:
+                    assert task.cancel("prepare")
+                finally:
+                    sys.setprofile(previous)
+                assert posted
+                with pytest.raises(asyncio.CancelledError) as error:
+                    await task
+                assert error.value.args == ("prepare",)
+                # A late PREPARE response can hit an already retired socket.
+                try:
+                    assert await reader.read(1) == b""
+                except ConnectionResetError:
+                    pass
+                assert peer.state()[:4] == (False, False, False, 1)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("action", ["deliver", "cancel", "clear"])
+def test_operation_releases_waiter_reference(action: str) -> None:
+    import ctypes
+
+    def references(op: Any) -> int:
+        return sum(isinstance(item, weakref.ReferenceType) for item in gc.get_referents(op))
+
+    async def run() -> None:
+        async with endpoint() as (port, reader, accepted):
+            async with bridge._acquire(port) as peer:
+                writer = await accepted
+                op = stream_request(peer)
+                waiter = bridge._Waiter(op)
+                waiter.start()
+                assert await receive(reader) == b"\x03SELECT 1"
+                assert references(op) == 1
+                if action == "deliver":
+                    writer.write(HEADER)
+                    await asyncio.wait_for(waiter, 3)
+                    op.deliver()
+                elif action == "cancel":
+                    op.cancel()
+                else:
+                    # PyO3 exposes __clear__ only through the stable Py_tp_clear slot.
+                    get_slot = ctypes.pythonapi.PyType_GetSlot
+                    get_slot.argtypes = (ctypes.py_object, ctypes.c_int)
+                    get_slot.restype = ctypes.c_void_p
+                    clear = ctypes.PYFUNCTYPE(ctypes.c_int, ctypes.py_object)(get_slot(type(op), 51))
+                    assert clear(op) == 0
+                assert references(op) == 0
+
+    asyncio.run(run())

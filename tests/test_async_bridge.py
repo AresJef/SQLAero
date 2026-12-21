@@ -541,3 +541,62 @@ def test_sync_converter_does_not_probe_instance_metadata() -> None:
         assert native._bind_sql("SELECT %s", (wrapper,)) == [b"\x03SELECT 9"]
     mock.assert_called_once_with(9)
     assert calls == [9, 9]
+
+
+def test_cancelled_operation_cannot_restart() -> None:
+    async def run() -> None:
+        peer = native._AsyncPeer(native._scalar_types)
+        op = peer.slow(1)
+        op.cancel()
+        waiter = bridge._Waiter(op)
+        waiter.start()
+        assert waiter.done()
+        with pytest.raises(RuntimeError):
+            await waiter
+
+    asyncio.run(run())
+
+
+def test_converter_wrappers_and_cycles() -> None:
+    @inspect.markcoroutinefunction
+    def marked(_: int) -> str:
+        raise AssertionError("marked converter ran")
+
+    class Static:
+        __call__ = staticmethod(marked)
+
+    class Class:
+        @classmethod
+        async def __call__(cls, _: int) -> str:
+            raise AssertionError("async converter ran")
+
+    inner: Any = partial(marked)
+    inner.label = "keep nested partial"
+    for callback in (marked, Static(), Class(), partial(inner), staticmethod(marked)):
+        with pytest.raises(TypeError, match="synchronous"):
+            native._bind_sql("SELECT %s", (native.CustomEscape(1, callback),))
+
+    cycle: Any = partial(str)
+    cycle.__setstate__((cycle, (), {}, {}))
+    with pytest.raises(TypeError, match="cyclic"):
+        native._bind_sql("SELECT %s", (native.CustomEscape(1, cycle),))
+
+
+def test_sync_converter_defers_inspect() -> None:
+    subprocess.run([sys.executable, "-I", "-B", "-Werror", "-c", """
+import sys
+from sqlaero import _sqlaero as native
+
+def convert(value):
+    return str(value)
+
+class Converter:
+    def convert(self, value):
+        return str(value)
+
+assert "inspect" not in sys.modules
+for callback in (convert, Converter().convert):
+    item = native.CustomEscape(9, callback)
+    assert native._bind_sql("SELECT %s", (item,)) == [b"\\x03SELECT 9"]
+    assert "inspect" not in sys.modules
+"""], check=True, timeout=10)
