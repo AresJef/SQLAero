@@ -125,7 +125,7 @@ def isolated(mode: str) -> None:
     assert result.returncode == 0 and not result.stderr, result.stdout + result.stderr
 
 
-@pytest.mark.parametrize("mode", ["sigint", "exit"])
+@pytest.mark.parametrize("mode", ["sigint", "exit", "closed"])
 def test_p1_runner_shutdown(mode: str) -> None:
     isolated(mode)
 
@@ -232,7 +232,7 @@ async def child_query(peers: list[Any]) -> None:
     for inherited in peers:
         with pytest.raises(InterfaceError) as error:
             inherited.check()
-        assert error.value.code == 65560
+        assert error.value.code == SQLAeroErrorCode.ASYNC_EVENT_LOOP == 65560
     async with endpoint() as (port, reader, accepted):
         async with bridge._acquire(port) as peer:
             await exchange(peer, reader, await accepted)
@@ -291,24 +291,40 @@ def forks() -> None:
         listener.settimeout(3)
         owner, bad = runner.run(setup(listener))
         listener.setblocking(False)
+        children: list[tuple[int, socket.socket]] = []
         baseline = fd_count()
         for generation in (1, 2):
             assert info()["origin_pid"] == parent
             assert info()["generation"] == generation
+            control, child = socket.socketpair()
+            control.settimeout(5)
+            child.settimeout(10)
             pid = os.fork()
             if pid == 0:
+                control.close()
+                for _, inherited in children:
+                    inherited.close()
+                for remote in sockets:
+                    remote.close()
+                listener.close()
                 assert info()["registered_transports"] == 0
                 assert info()["origin_pid"] is None
-                before = fd_count()
+                with child:
+                    child.sendall(b"R")
+                    assert child.recv(1) == b"G"
                 asyncio.run(child_query(peers))
                 assert info()["origin_pid"] == os.getpid()
                 assert info()["generation"] == generation + 1
-                print("child", os.getpid(), generation + 1, before, fd_count(), flush=True)
-                assert fd_count() <= baseline
-                for remote in sockets:
-                    remote.close()
+                # Compare like-for-like after lazy initialization of the new runtime.
+                warm = fd_count()
+                asyncio.run(child_query(peers))
+                print("child", os.getpid(), generation + 1, warm, fd_count(), flush=True)
+                assert fd_count() == warm
                 sys.exit(0)
-            assert os.waitpid(pid, 0) == (pid, 0)
+
+            child.close()
+            children.append((pid, control))
+            assert control.recv(1) == b"R"
             assert info()["origin_pid"] is None
             assert info()["registered_transports"] == 3
             assert bad.state() == (False, False)
@@ -317,12 +333,27 @@ def forks() -> None:
             assert info()["generation"] == generation + 1
             assert info()["origin_pid"] == parent
             print("parent", parent, generation + 1, baseline, fd_count(), flush=True)
-            assert fd_count() == baseline - 1
+            assert fd_count() - len(children) == baseline - 1
+
+        for pid, _ in children:
+            assert os.waitpid(pid, os.WNOHANG) == (0, 0)
         runner.run(finish(owner))
         with pytest.raises(BlockingIOError):
             listener.accept()
+        # A child holding even one inherited client fd would delay EOF until exit.
+        for remote in sockets[:3]:
+            remote.settimeout(0.5)
+            assert remote.recv(1) == b""
+        for pid, _ in children:
+            assert os.waitpid(pid, os.WNOHANG) == (0, 0)
+        print("three EOFs without QUIT while both children are alive", flush=True)
         for remote in sockets:
             remote.close()
+        for _, control in children:
+            with control:
+                control.sendall(b"G")
+        for pid, _ in children:
+            assert os.waitpid(pid, 0) == (pid, 0)
 
 
 async def rollover(
@@ -574,7 +605,7 @@ def test_p4_settlement(cut: str) -> None:
     asyncio.run(run())
 
 
-def test_p4_tls_preflush(tmp_path: Path) -> None:
+def tls_context(tmp_path: Path) -> ssl.SSLContext:
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_3
     key = tmp_path / "key.pem"
@@ -585,22 +616,73 @@ def test_p4_tls_preflush(tmp_path: Path) -> None:
         "-days", "1", "-subj", "/CN=localhost",
     ], check=True, capture_output=True)
     context.load_cert_chain(cert, key)
+    return context
+
+
+async def authenticate(
+    reader: asyncio.StreamReader, writer: asyncio.StreamWriter, context: ssl.SSLContext,
+) -> None:
     greeting = (
         b"\x0a8.4.0\0\x01\0\0\0abcdefgh\0\x00\xaa\xff\x02\0\x9e\x01\x15"
         + bytes(10) + b"ijklmnopqrst\0caching_sha2_password\0"
     )
 
+    writer.write(frame(0, greeting))
+    request = await receive(reader, 1)
+    assert len(request) == 32 and int.from_bytes(request[:4], "little") & 0x800
+    await writer.start_tls(context)
+    assert writer.get_extra_info("ssl_object").version() == "TLSv1.3"
+    assert await receive(reader, 2)
+    writer.write(frame(3, OK + b"\0"))
+
+
+def closed_loop() -> None:
+    from tempfile import TemporaryDirectory
+
+    def launch(port: int) -> Any:
+        async def start() -> Any:
+            peer = native._AsyncPeer(native._scalar_types)
+            waiter = bridge._Waiter(peer.connect(port, True, 5000))
+            waiter.start()
+            return waiter
+
+        with asyncio.Runner() as runner:
+            return runner.run(start())
+
+    async def run(context: ssl.SSLContext) -> None:
+        async with endpoint() as (port, reader, accepted):
+            # Withhold the greeting until the client loop has actually closed.
+            waiter = await asyncio.to_thread(launch, port)
+            assert waiter.get_loop().is_closed()
+            assert waiter._post == waiter.get_loop().call_soon_threadsafe
+            with pytest.raises(RuntimeError, match="^Event loop is closed$"):
+                waiter._post(waiter._wake)
+            await authenticate(reader, await accepted, context)
+            # Keep the operation alive. Only failed notification can revoke it here.
+            assert await asyncio.wait_for(reader.read(), 2) == b""
+            assert not waiter.done()
+            assert native._async_runtime_info()["registered_transports"] == 1
+            reference = weakref.ref(waiter)
+            del waiter
+            await asyncio.sleep(0)
+            gc.collect()
+            assert reference() is None
+            async with asyncio.timeout(2):
+                while native._async_runtime_info()["registered_transports"]:
+                    await asyncio.sleep(0)
+
+    with TemporaryDirectory() as directory:
+        asyncio.run(run(tls_context(Path(directory))))
+
+
+def test_p4_tls_preflush(tmp_path: Path) -> None:
+    context = tls_context(tmp_path)
+
     async def run() -> None:
         async with endpoint() as (port, reader, accepted):
             connect = asyncio.create_task(bridge._connect(port, tls=True))
             writer = await accepted
-            writer.write(frame(0, greeting))
-            request = await receive(reader, 1)
-            assert len(request) == 32 and int.from_bytes(request[:4], "little") & 0x800
-            await writer.start_tls(context)
-            assert writer.get_extra_info("ssl_object").version() == "TLSv1.3"
-            assert await receive(reader, 2)
-            writer.write(frame(3, OK + b"\0"))
+            await authenticate(reader, writer, context)
             peer = await connect
             try:
                 peer.queue_slot()
@@ -644,6 +726,8 @@ def test_p4_blocking_isolation() -> None:
 if __name__ == "__main__":
     if sys.argv[1] == "fork":
         forks()
+    elif sys.argv[1] == "closed":
+        closed_loop()
     elif sys.argv[1] == "sigint":
         with asyncio.Runner() as main_runner:
             main_runner.run(interrupt())
