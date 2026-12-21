@@ -3,6 +3,7 @@
 use super::text;
 use crate::control::{self, Checkpoint};
 use crate::errors;
+use crate::py_util::{once_try_init, provider_key};
 use pyo3::class::gc::{PyTraverseError, PyVisit};
 use pyo3::exceptions::{PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
@@ -14,6 +15,8 @@ use sqlaero_core::bind::{
 };
 use sqlaero_core::error::ClientErrorCode;
 use std::cell::Cell;
+use std::collections::HashSet;
+use std::sync::OnceLock;
 
 /// Convert one value to caller-supplied SQL text during text binding.
 ///
@@ -180,41 +183,99 @@ impl Drop for Conversion {
     }
 }
 
+struct ConverterTypes {
+    function: Py<PyAny>,
+    method: Py<PyAny>,
+    partial: Py<PyAny>,
+    static_method: Py<PyAny>,
+    class_method: Py<PyAny>,
+    coroutine: Py<PyAny>,
+    code: Py<PyString>,
+    flags: Py<PyString>,
+    marker: Py<PyString>,
+    wrapped: Py<PyString>,
+}
+
+fn converter_types(py: Python<'_>) -> PyResult<&'static ConverterTypes> {
+    static TYPES: OnceLock<ConverterTypes> = OnceLock::new();
+    once_try_init(&TYPES, || {
+        let types = py.import("types")?;
+        let builtins = py.import("builtins")?;
+        Ok(ConverterTypes {
+            function: types.getattr("FunctionType")?.unbind(),
+            method: types.getattr("MethodType")?.unbind(),
+            partial: py.import("functools")?.getattr("partial")?.unbind(),
+            static_method: builtins.getattr("staticmethod")?.unbind(),
+            class_method: builtins.getattr("classmethod")?.unbind(),
+            coroutine: types.getattr("CoroutineType")?.unbind(),
+            code: provider_key(py, b"__code__")?,
+            flags: provider_key(py, b"co_flags")?,
+            marker: provider_key(py, b"_is_coroutine_marker")?,
+            wrapped: provider_key(py, b"__func__")?,
+        })
+    })
+}
+
 /// Never inspect instance metadata on a callable proxy. Only exact runtime
 /// wrappers have trusted targets; inspect the type slot once for an instance.
-fn asynchronous_converter<'py>(
-    converter: &Bound<'py, PyAny>,
-    inspect: &Bound<'py, PyModule>,
-) -> PyResult<bool> {
+fn asynchronous_converter(converter: &Bound<'_, PyAny>, types: &ConverterTypes) -> PyResult<bool> {
+    static IS_COROUTINE: OnceLock<Py<PyAny>> = OnceLock::new();
+    static GET_STATIC: OnceLock<Py<PyAny>> = OnceLock::new();
     let py = converter.py();
-    let types = py.import("types")?;
-    let function = types.getattr("FunctionType")?;
-    let method = types.getattr("MethodType")?;
-    let partial = py.import("functools")?.getattr("partial")?;
-    let builtins = py.import("builtins")?;
-    let static_method = builtins.getattr("staticmethod")?;
-    let class_method = builtins.getattr("classmethod")?;
     let mut target = converter.clone();
     let mut checked_slot = false;
-    let mut wrappers = std::collections::HashSet::new();
+    let mut first_wrapper = None;
+    let mut wrappers = None;
     loop {
         let ty = target.get_type();
-        if ty.is(&function) {
-            return inspect
-                .call_method1("iscoroutinefunction", (target,))?
-                .is_truthy();
-        }
-        if ty.is(&method) || ty.is(&static_method) || ty.is(&class_method) || ty.is(&partial) {
-            // A wrapper can be reinitialized to point back to itself.
-            wrappers
-                .try_reserve(1)
-                .map_err(|_| errors::memory_error(py))?;
-            if !wrappers.insert(target.as_ptr()) {
-                return Err(PyTypeError::new_err("cyclic CustomEscape converter"));
+        if ty.is(&types.function) {
+            // Both __code__ and the mark can change between conversions.
+            // Leave marker identity to inspect, loaded only on demand.
+            const CO_COROUTINE: u32 = 0x80;
+            let code = target.getattr(types.code.bind(py))?;
+            let flags = code.getattr(types.flags.bind(py))?.extract::<u32>()?;
+            if flags & CO_COROUTINE != 0 {
+                return Ok(true);
             }
-            target = target.getattr(if ty.is(&partial) { "func" } else { "__func__" })?;
+            if !target.hasattr(types.marker.bind(py))? {
+                return Ok(false);
+            }
+            let check = once_try_init(&IS_COROUTINE, || {
+                Ok(py
+                    .import("inspect")?
+                    .getattr("iscoroutinefunction")?
+                    .unbind())
+            })?;
+            return check.bind(py).call1((target,))?.is_truthy();
+        }
+        let partial = ty.is(&types.partial);
+        if partial
+            || ty.is(&types.method)
+            || ty.is(&types.static_method)
+            || ty.is(&types.class_method)
+        {
+            // A single bound method needs no set. Reinitialized wrappers
+            // can point back to themselves or any earlier wrapper.
+            let pointer = target.as_ptr();
+            if let Some(first) = first_wrapper {
+                let seen = wrappers.get_or_insert_with(HashSet::new);
+                seen.try_reserve(1).map_err(|_| errors::memory_error(py))?;
+                if pointer == first || !seen.insert(pointer) {
+                    return Err(PyTypeError::new_err("cyclic CustomEscape converter"));
+                }
+            } else {
+                first_wrapper = Some(pointer);
+            }
+            target = if partial {
+                target.getattr("func")?
+            } else {
+                target.getattr(types.wrapped.bind(py))?
+            };
         } else if !checked_slot {
-            target = inspect.call_method1("getattr_static", (ty, "__call__", py.None()))?;
+            let get_static = once_try_init(&GET_STATIC, || {
+                Ok(py.import("inspect")?.getattr("getattr_static")?.unbind())
+            })?;
+            target = get_static.bind(py).call1((ty, "__call__", py.None()))?;
             checked_slot = true;
         } else {
             return Ok(false);
@@ -241,8 +302,8 @@ impl CustomEscape {
         };
         let result = control::callback(py, Some(budget), || {
             let _conversion = Conversion::enter(py)?;
-            let inspect = py.import("inspect")?;
-            if asynchronous_converter(&converter, &inspect)? {
+            let types = converter_types(py)?;
+            if asynchronous_converter(&converter, types)? {
                 return Err(PyTypeError::new_err(
                     "CustomEscape requires a synchronous converter",
                 ));
@@ -250,10 +311,7 @@ impl CustomEscape {
 
             control::check(py, budget)?;
             let result = converter.call1((value,))?;
-            if !result.is_exact_instance_of::<PyString>()
-                && result
-                    .get_type()
-                    .is(py.import("types")?.getattr("CoroutineType")?)
+            if !result.is_exact_instance_of::<PyString>() && result.get_type().is(&types.coroutine)
             {
                 result.call_method0("close")?;
                 return Err(PyTypeError::new_err(
