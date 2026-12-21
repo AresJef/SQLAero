@@ -614,7 +614,7 @@ def unix_socket() -> socket.socket:
 
 def relay(
     listener: socket.socket, label: str, sent: bytearray, warmed: Event,
-    interrupt: bool, seen: Event,
+    interrupt: bool, seen: Event, *, pause: Event | None = None,
 ) -> None:
     import select
 
@@ -629,6 +629,10 @@ def relay(
                 if not data:
                     return
                 if source is client and warmed.is_set():
+                    if pause is not None:
+                        seen.set()
+                        assert pause.wait(10)
+                        return
                     sent.extend(data)
                 if source is server and warmed.is_set() and interrupt:
                     seen.set()
@@ -779,40 +783,110 @@ def test_wire_cleanup_and_probe_interrupt(label: str, mode: str) -> None:
         endpoint.unlink(missing_ok=True)
 
 
+def pool_socket(endpoint: str) -> socket.socket:
+    """Duplicate the only pool client connected to this test's private relay."""
+    if sys.platform == "win32":
+        raise RuntimeError("requires the owned Unix fixture socket")
+    for name in os.listdir("/dev/fd"):
+        try:
+            fd = int(name)
+            if not stat.S_ISSOCK(os.fstat(fd).st_mode):
+                continue
+            with socket.fromfd(fd, socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                if client.getpeername() == endpoint:
+                    return client.dup()
+        except OSError:
+            # The directory descriptor has closed, or this is a listener.
+            continue
+    pytest.fail("pool socket not found")
+
+
 @requires_mysql
 @pytest.mark.parametrize("kind", ["custom", "exit"])
 def test_interrupt_idle_close(label: str, kind: str) -> None:
     """Send SIGINT only after the pool is sealed and QUIT processing has begun."""
     if sys.platform == "win32":
         pytest.skip("requires POSIX interval timers")
-    pool = Pool(options(label), min_size=64, max_size=64)
-    pool.open()
-    original = interruption(kind)
+    from threading import get_ident
+    from uuid import uuid4
 
-    def interrupt(_number: int, _frame: FrameType | None) -> None:
-        # A one-shot kernel timer does not depend on another Python thread
-        # getting scheduled between short, nonblocking QUIT sends.
-        if pool.closed:
-            signal.raise_signal(signal.SIGINT)
-        elif sys.platform != "win32":
-            signal.setitimer(signal.ITIMER_REAL, 0.00005)
+    endpoint = ROOT / f"{uuid4().hex}.sock"
+    pool = Pool(options(label, unix_socket=endpoint), min_size=0, max_size=3)
+    warmed = Event()
+    paused = Event()
+    release = Event()
+    first_sent = bytearray()
+    last_sent = bytearray()
+    original = interruption(kind)
+    main_thread = get_ident()
+    closing = False
+
+    def signal_after_quit() -> None:
+        relay(listener, label, first_sent, warmed, False, Event())
+        assert first_sent == b"\x01\x00\x00\x00\x01"
+        assert pool.closed and closing
+        if sys.platform != "win32":
+            signal.pthread_kill(main_thread, signal.SIGINT)
 
     def handler(_number: int, _frame: FrameType | None) -> None:
-        raise original
+        if closing:
+            raise original
 
-    previous = signal.signal(signal.SIGINT, handler)
-    previous_alarm = signal.signal(signal.SIGALRM, interrupt)
     try:
-        with pytest.raises(type(original)) as caught:
-            signal.setitimer(signal.ITIMER_REAL, 0.00005)
-            pool.close()
-        assert caught.value is original
-        assert pool.closed and pool.stats().total == 0
-        pool.close()
+        with unix_socket() as listener, ThreadPoolExecutor(3) as executor:
+            listener.bind(str(endpoint))
+            listener.listen(1)
+            listener.settimeout(3)
+            middle = executor.submit(relay, listener, label, bytearray(), warmed,
+                                     False, paused, pause=release)
+            blocked = pool.acquire()
+            with pool_socket(str(endpoint)) as writer:
+                sender = executor.submit(signal_after_quit)
+                first = pool.acquire()
+                tail = executor.submit(relay, listener, label, last_sent, warmed, False, Event())
+                last = pool.acquire()
+                # The idle queue drains in return order.
+                first.close()
+                blocked.close()
+                last.close()
+                assert pool.stats().idle == 3
+                warmed.set()
+                writer.sendall(b"x")
+                assert paused.wait(3)
+                # The relay discards this padding locally. Keep the second
+                # QUIT blocked until the first relay has delivered SIGINT.
+                blocking = os.get_blocking(writer.fileno())
+                writer.setblocking(False)
+                try:
+                    padding = bytes(4096)
+                    with pytest.raises(BlockingIOError):
+                        while True:
+                            writer.send(padding)
+                finally:
+                    writer.setblocking(blocking)
+
+            previous = signal.signal(signal.SIGINT, handler)
+            try:
+                with pytest.raises(type(original)) as caught:
+                    closing = True
+                    try:
+                        pool.close()
+                    finally:
+                        closing = False
+                assert caught.value is original
+                assert pool.closed and pool.stats().total == 0
+                pool.close()
+            finally:
+                release.set()
+                try:
+                    sender.result()
+                finally:
+                    signal.signal(signal.SIGINT, previous)
+            middle.result()
+            tail.result()
+            assert not last_sent
     finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, previous_alarm)
-        signal.signal(signal.SIGINT, previous)
+        endpoint.unlink(missing_ok=True)
 
 
 @requires_mysql
