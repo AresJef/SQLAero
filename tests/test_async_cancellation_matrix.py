@@ -3,7 +3,7 @@
 
 import asyncio
 from collections.abc import Callable, Generator
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from importlib.util import find_spec
 import socket
@@ -30,15 +30,26 @@ def capture(
         listener.listen()
         listener.settimeout(8)
 
-        def handle(peer: socket.socket, script: Callable[[socket.socket], None]) -> None:
-            with peer:
+        def handle(slot: Future[socket.socket], script: Callable[[socket.socket], None]) -> None:
+            with slot.result() as peer:
                 peer.settimeout(8)
                 if not raw:
                     _initialize(peer, True, database=database)
                 script(peer)
 
+        # Reserve every handler before short-lived peers can return workers to the pool.
+        slots = [Future[socket.socket]() for _ in scripts]
+        jobs = [workers.submit(handle, slot, script) for slot, script in zip(slots, scripts)]
+
         def serve() -> None:
-            jobs = [workers.submit(handle, listener.accept()[0], script) for script in scripts]
+            try:
+                for slot in slots:
+                    conn, _ = listener.accept()
+                    slot.set_result(conn)
+            finally:
+                for slot in slots:
+                    if not slot.done():
+                        slot.cancel()
             for job in jobs:
                 job.result()
 
@@ -852,10 +863,29 @@ async def call_deadline(
             assert cur.call_output_params is None
             action = cur.close() if close else cur.nextset()
             stage = "cursor.close" if close else "cursor.nextset"
-        # Stall publication across the deadline while the peer sends the selected frame.
-        asyncio.get_running_loop().call_later(0.03, time.sleep, 0.65)
+        gate_delivery = combined and not streaming and point in ("business", "output")
+        wakes = 0
         try:
-            await action
+            if gate_delivery:
+                # Let SET and the next buffered response reach the driver before
+                # stalling the third delivery on the event loop across the deadline.
+                original_wake = _async_bridge._Waiter._wake
+
+                def delay_third(self: _async_bridge._Waiter) -> None:
+                    nonlocal wakes
+                    wakes += 1
+                    if wakes == 3:
+                        time.sleep(0.65)
+                    original_wake(self)
+
+                _async_bridge._Waiter._wake = delay_third
+                try:
+                    await action
+                finally:
+                    _async_bridge._Waiter._wake = original_wake
+            else:
+                asyncio.get_running_loop().call_later(0.03, time.sleep, 0.65)
+                await action
         except SQLAeroError as e:
             notes = [
                 n
@@ -870,6 +900,9 @@ async def call_deadline(
             assert (
                 "CALL completion confirmed=" + str(point != "init").lower() in notes[0]
             )
+            if gate_delivery:
+                assert wakes == 3
+                assert "complete OUT carrier received=" + str(point == "output").lower() in notes[0]
             assert "output committed=" + str(point == "output").lower() in notes[0]
             if point == "output":
                 assert dict(output) == {1: 7}
@@ -989,7 +1022,8 @@ def test_late_open_after_reopen() -> None:
             owner.connected(*success.pop())
             owner.failed(*errors[1])
             stats(pool, connects=7, connect_errors=2, discards=2, total=5, idle=5)
-            pending[0].cancel()
+            assert not pending[0].done()
+            assert pending[0].cancel() is True
             owner.stop(False)
             with pytest.raises(asyncio.CancelledError):
                 await pending[0]
