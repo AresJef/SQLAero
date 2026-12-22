@@ -3,7 +3,7 @@
 #![deny(unsafe_code)]
 
 use crate::{
-    connection::{Connection, ControlAttempt},
+    connection::{Connection, ControlAttempt, OpError},
     cursor::{CursorCore, CursorHandle},
     errors,
 };
@@ -81,6 +81,14 @@ impl Transaction {
     fn note(py: Python<'_>, primary: &PyErr, message: impl AsRef<str>) {
         errors::note(py, primary, message);
     }
+    // Settle before converting the handler exception or attaching it as a
+    // secondary diagnostic. A retired inner command already owns its ticket.
+    fn transaction_error(connection: &Connection, error: OpError) -> PyErr {
+        if matches!(error, OpError::Signal(_)) {
+            connection.cancel_checkout();
+        }
+        error.into()
+    }
     fn rollback_after_error(
         connection: &Connection,
         py: Python<'_>,
@@ -106,7 +114,7 @@ impl Transaction {
             return;
         }
         let mut attempt = ControlAttempt::default();
-        let result = connection.control_recorded(
+        let result = connection.control_operation(
             py,
             lease,
             b"ROLLBACK AND NO CHAIN NO RELEASE",
@@ -121,7 +129,12 @@ impl Transaction {
             );
         }
         if let Err(error) = result {
-            errors::additional(py, primary, error, "transaction.rollback");
+            errors::additional(
+                py,
+                primary,
+                Self::transaction_error(connection, error),
+                "transaction.rollback",
+            );
             if !attempt.confirmed {
                 lease.invalidate();
             }
@@ -195,7 +208,8 @@ impl Transaction {
             .preflight(py, options, connection.output_types())
             .map_err(enter_error)?;
         connection.open(py).map_err(enter_error)?;
-        crate::control::checkpoint(py, Some(&budget)).map_err(enter_error)?;
+        OpError::check(py, &budget)
+            .map_err(|error| enter_error(Self::transaction_error(&connection, error)))?;
         self.entered.store(true, Ordering::Release);
         if self
             .scope
@@ -216,7 +230,15 @@ impl Transaction {
                 // One necessary read obtains actual protocol status. A constant
                 // SELECT does not access a transactional table or replace any
                 // user's Cursor result, and shares the original entry budget.
-                connection.control_with(py, &mut lease, b"SELECT 1", &mut budget)?;
+                connection
+                    .control_operation(
+                        py,
+                        &mut lease,
+                        b"SELECT 1",
+                        &mut budget,
+                        &mut ControlAttempt::default(),
+                    )
+                    .map_err(|error| Self::transaction_error(&connection, error))?;
                 status = connection.facts(py)?.status;
             }
             let status = status.ok_or_else(|| {
@@ -235,15 +257,18 @@ impl Transaction {
             }
             let mut begin = ControlAttempt::default();
             let entered = (|| {
-                connection.control_recorded(
-                    py,
-                    &mut lease,
-                    b"START TRANSACTION",
-                    &mut budget,
-                    &mut begin,
-                )?;
+                connection
+                    .control_operation(
+                        py,
+                        &mut lease,
+                        b"START TRANSACTION",
+                        &mut budget,
+                        &mut begin,
+                    )
+                    .map_err(|error| Self::transaction_error(&connection, error))?;
                 if pooled {
-                    crate::control::check(py, &budget)?;
+                    OpError::check(py, &budget)
+                        .map_err(|error| Self::transaction_error(&connection, error))?;
                     return Ok(self.connection.clone_ref(py).into_any());
                 }
                 let cursor = CursorCore::create(
@@ -255,7 +280,8 @@ impl Transaction {
                     self.streaming,
                     self.prepared,
                 )?;
-                crate::control::check(py, &budget)?;
+                OpError::check(py, &budget)
+                    .map_err(|error| Self::transaction_error(&connection, error))?;
                 *self.cursor.lock().map_err(|_| {
                     errors::client(
                         py,
@@ -345,7 +371,7 @@ impl Transaction {
                 Self::rollback_after_error(&connection, py, &mut lease, budget, primary);
             } else {
                 let mut commit = ControlAttempt::default();
-                let result = connection.control_recorded(
+                let result = connection.control_operation(
                     py,
                     &mut lease,
                     b"COMMIT AND NO CHAIN NO RELEASE",
@@ -354,7 +380,11 @@ impl Transaction {
                 );
                 commit_confirmed = commit.confirmed;
                 if let Err(error) = result {
-                    let error = errors::at(py, error, "transaction.commit");
+                    let error = errors::at(
+                        py,
+                        Self::transaction_error(&connection, error),
+                        "transaction.commit",
+                    );
                     if commit.confirmed {
                         Self::note(
                             py,

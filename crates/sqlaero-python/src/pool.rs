@@ -360,7 +360,16 @@ impl Shared {
                 }
             }
         };
-        while let Some(dial) = self.transition(|turn, _| turn.warm(&owner)) {
+        loop {
+            // Between dials only the opening owner can cancel. A dial in
+            // progress settles its own interruption through connect_failed.
+            if let Err(error) = py.check_signals() {
+                drop(self.transition(|turn, _| turn.cancel_open(owner)));
+                return Err(error);
+            }
+            let Some(dial) = self.transition(|turn, _| turn.warm(&owner)) else {
+                break;
+            };
             self.dial(py, dial, None)?;
         }
         if self
@@ -630,6 +639,14 @@ impl Connection {
     }
 
     pub(crate) fn force_discard(&self) {
+        self.retire_checkout(false);
+    }
+
+    pub(crate) fn cancel_checkout(&self) {
+        self.retire_checkout(true);
+    }
+
+    fn retire_checkout(&self, cancelled: bool) {
         let mut checkout = lock(&self.checkout);
         let Some(ticket) = checkout.take() else {
             return;
@@ -640,7 +657,11 @@ impl Connection {
         let settle: Settlement = Arc::new(move |physical| {
             drop(physical);
             if let Some(ticket) = lock(&pending).take() {
-                ticket.discard();
+                ticket.settle(if cancelled {
+                    Return::Cancelled
+                } else {
+                    Return::Discard
+                });
             }
         });
         let claim = self.native.destroy_on_finish(settle.clone());
@@ -838,34 +859,36 @@ impl Pool {
 #[pyclass(frozen, module = "sqlaero")]
 pub(crate) struct PoolStats(pool::PoolStats);
 
-// Keep the Python representation aligned with its public getters.
-impl std::fmt::Debug for PoolStats {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PoolStats")
-            .field("total", &self.total())
-            .field("idle", &self.idle())
-            .field("in_use", &self.in_use())
-            .field("connecting", &self.connecting())
-            .field("waiting", &self.waiting())
-            .field("acquires", &self.acquires())
-            .field("waits", &self.waits())
-            .field("wait_seconds", &self.wait_seconds())
-            .field("timeouts", &self.timeouts())
-            .field("rejections", &self.rejections())
-            .field("connects", &self.connects())
-            .field("connect_errors", &self.connect_errors())
-            .field("resets", &self.resets())
-            .field("discards", &self.discards())
-            .field("expirations", &self.expirations())
-            .field("leaks", &self.leaks())
-            .finish()
-    }
-}
-
 #[pymethods]
 impl PoolStats {
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        errors::message(py, format_args!("{self:?}"))
+        let stats = &self.0;
+        errors::message(
+            py,
+            format_args!(
+                "PoolStats(total={}, idle={}, in_use={}, connecting={}, waiting={}, \
+                 acquires={}, waits={}, wait_seconds={:?}, timeouts={}, rejections={}, \
+                 cancellations={}, connects={}, connect_errors={}, resets={}, discards={}, \
+                 expirations={}, leaks={})",
+                stats.total,
+                stats.idle,
+                stats.in_use,
+                stats.connecting,
+                stats.waiting,
+                stats.acquires,
+                stats.waits,
+                stats.wait_seconds,
+                stats.timeouts,
+                stats.rejections,
+                stats.cancellations,
+                stats.connects,
+                stats.connect_errors,
+                stats.resets,
+                stats.discards,
+                stats.expirations,
+                stats.leaks,
+            ),
+        )
     }
     fn __reduce__(&self, py: Python<'_>) -> PyResult<()> {
         Err(no_pickle(py))
@@ -912,6 +935,11 @@ impl PoolStats {
     #[getter]
     fn rejections(&self) -> u64 {
         self.0.rejections
+    }
+    /// Signal interruptions of pool operations, including interrupted commands that retire a checkout.
+    #[getter]
+    fn cancellations(&self) -> u64 {
+        self.0.cancellations
     }
     #[getter]
     fn connects(&self) -> u64 {

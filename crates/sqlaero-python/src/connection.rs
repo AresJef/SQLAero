@@ -194,6 +194,7 @@ impl FailureOutcome {
 /// Keep handler exceptions distinct until the owner decides whether a
 /// failed maintenance operation is recoverable. Python exception types and
 /// codes alone cannot identify a user signal handler.
+#[derive(Debug)]
 pub(crate) enum OpError {
     Signal(PyErr),
     Failure(PyErr),
@@ -205,13 +206,13 @@ impl OpError {
             .check()
             .map_err(|kind| Self::Failure(errors::timeout(py, kind)))
     }
-    fn at(self, py: Python<'_>, stage: &'static str) -> Self {
+    pub(crate) fn at(self, py: Python<'_>, stage: &'static str) -> Self {
         match self {
             Self::Signal(error) => Self::Signal(errors::at(py, error, stage)),
             Self::Failure(error) => Self::Failure(errors::at(py, error, stage)),
         }
     }
-    fn error(&self) -> &PyErr {
+    pub(crate) fn error(&self) -> &PyErr {
         match self {
             Self::Signal(error) | Self::Failure(error) => error,
         }
@@ -454,7 +455,7 @@ impl Connection {
         &'a self,
         py: Python<'_>,
         budget: &mut IoBudget,
-    ) -> PyResult<CommandLease<'a>> {
+    ) -> Result<CommandLease<'a>, OpError> {
         self.check_pid(py)?;
         let mut lease = self
             .native
@@ -660,7 +661,7 @@ impl Connection {
         py: Python<'_>,
         lease: &mut CommandLease<'_>,
         job: &mut Query,
-        error: PyErr,
+        error: OpError,
         unavailable: bool,
         keep_unsent: bool,
     ) -> DriveFailure {
@@ -689,10 +690,17 @@ impl Connection {
                 }
             }
         };
+        let signal = matches!(error, OpError::Signal(_));
         if !keep_unsent || progress != RequestProgress::NotSent {
+            if signal {
+                self.cancel_checkout();
+            }
             lease.invalidate();
         }
-        DriveFailure::new(py, error, outcome, unavailable, confirmed).with_local(py, job)
+        let mut failure = DriveFailure::new(py, error.into(), outcome, unavailable, confirmed)
+            .with_local(py, job);
+        failure.signal = signal;
+        failure
     }
     /// Consume a fixed internal exchange completely, keeping its last result.
     /// Public result-chain execution uses drive_set and owns every earlier set.
@@ -710,11 +718,7 @@ impl Connection {
                 return Ok(response);
             }
             if let Err(error) = OpError::check(py, budget) {
-                let signal = matches!(error, OpError::Signal(_));
-                let mut failure =
-                    self.query_failure(py, lease, &mut job, error.into(), false, false);
-                failure.signal = signal;
-                return Err(failure);
+                return Err(self.query_failure(py, lease, &mut job, error, false, false));
             }
         }
     }
@@ -818,7 +822,9 @@ impl Connection {
         let error_codec = if role == CommandRole::InternalControl {
             match self.facts(py) {
                 Ok(facts) => facts.metadata_codec(),
-                Err(error) => return Err(self.query_failure(py, lease, job, error, false, false)),
+                Err(error) => {
+                    return Err(self.query_failure(py, lease, job, error.into(), false, false));
+                }
             }
         } else {
             None
@@ -833,7 +839,7 @@ impl Connection {
                         py,
                         lease,
                         job,
-                        errors::access(py, error),
+                        errors::access(py, error).into(),
                         error == sqlaero_core::session::shared::AccessError::Closed,
                         false,
                     ));
@@ -849,23 +855,28 @@ impl Connection {
                         // final response. A public set or managed OUT may still
                         // have MORE/unread data, or queued business delivery.
                         return Err(self
-                            .query_failure(py, lease, job, error, false, false)
+                            .query_failure(py, lease, job, error.into(), false, false)
                             .with_command_set_confirmation(response.command_set_confirmation()));
                     }
                     return Ok(response);
                 }
                 Ok(ControlStep::Control) => {
                     if let Err(error) = py.check_signals() {
-                        let mut failure = self.query_failure(py, lease, job, error, false, true);
-                        failure.signal = true;
-                        return Err(failure);
+                        return Err(self.query_failure(
+                            py,
+                            lease,
+                            job,
+                            OpError::Signal(error),
+                            false,
+                            true,
+                        ));
                     }
                     if let Err(error) = budget.check() {
                         return Err(self.query_failure(
                             py,
                             lease,
                             job,
-                            errors::timeout(py, error),
+                            errors::timeout(py, error).into(),
                             true,
                             true,
                         ));
@@ -951,7 +962,7 @@ impl Connection {
                         py,
                         lease,
                         job,
-                        mapped,
+                        mapped.into(),
                         unavailable,
                         keep_unsent,
                     ));
@@ -971,17 +982,7 @@ impl Connection {
         sql: &[u8],
         budget: &mut IoBudget,
     ) -> PyResult<()> {
-        self.control_recorded(py, lease, sql, budget, &mut ControlAttempt::default())
-    }
-    pub(crate) fn control_recorded(
-        &self,
-        py: Python<'_>,
-        lease: &mut CommandLease<'_>,
-        sql: &[u8],
-        budget: &mut IoBudget,
-        attempt: &mut ControlAttempt,
-    ) -> PyResult<()> {
-        self.control_operation(py, lease, sql, budget, attempt)
+        self.control_operation(py, lease, sql, budget, &mut ControlAttempt::default())
             .map_err(PyErr::from)
     }
     pub(crate) fn control_operation(

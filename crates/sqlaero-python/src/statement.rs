@@ -4,7 +4,10 @@
 //! The physical cache records evictions and one-shot IDs for a safe command
 //! boundary. Dropping an unread response still retires its connection.
 
-use crate::{connection::Connection, errors};
+use crate::{
+    connection::{Connection, OpError},
+    errors,
+};
 use pyo3::prelude::*;
 use sqlaero_core::{
     error::ClientErrorCode,
@@ -119,7 +122,7 @@ pub(crate) fn prepare(
                     crate::control::check(py, budget)?;
                     return Ok(info);
                 }
-                Ok(ControlStep::Control) => match crate::control::check(py, budget) {
+                Ok(ControlStep::Control) => match OpError::check(py, budget) {
                     Ok(()) => continue,
                     Err(error) => error,
                 },
@@ -142,7 +145,7 @@ pub(crate) fn prepare(
                             ),
                         );
                     }
-                    mapped
+                    OpError::Failure(mapped)
                 }
             };
             if job.received_server_err() {
@@ -151,9 +154,12 @@ pub(crate) fn prepare(
                 }
             } else if job.progress() != RequestProgress::NotSent {
                 // Prepare reports a discarded compressed first frame as NotSent.
+                if matches!(error, OpError::Signal(_)) {
+                    connection.cancel_checkout();
+                }
                 lease.invalidate();
             }
-            return Err(error);
+            return Err(error.into());
         }
     })();
     result.map_err(|error| {
@@ -164,13 +170,19 @@ pub(crate) fn prepare(
 }
 
 pub(crate) struct FlushFailure {
-    error: PyErr,
+    cause: OpError,
     unavailable: bool,
 }
 
 impl From<FlushFailure> for PyErr {
     fn from(failure: FlushFailure) -> Self {
-        failure.error
+        failure.cause.into()
+    }
+}
+
+impl From<FlushFailure> for OpError {
+    fn from(failure: FlushFailure) -> Self {
+        failure.cause
     }
 }
 
@@ -178,22 +190,22 @@ impl FlushFailure {
     pub(crate) fn is_unavailable(&self, py: Python<'_>) -> bool {
         self.unavailable
             && !self
-                .error
+                .cause
+                .error()
                 .is_instance_of::<pyo3::exceptions::PyMemoryError>(py)
     }
 
     fn access(py: Python<'_>, error: AccessError) -> Self {
         Self {
             unavailable: error == AccessError::Closed,
-            error: errors::access(py, error),
+            cause: errors::access(py, error).into(),
         }
     }
 
     fn checkpoint(py: Python<'_>, budget: &IoBudget) -> Result<(), Self> {
-        py.check_signals().map_err(Self::from)?;
-        budget.check().map_err(|error| Self {
-            error: errors::timeout(py, error),
-            unavailable: true,
+        OpError::check(py, budget).map_err(|error| Self {
+            unavailable: matches!(error, OpError::Failure(_)),
+            cause: error,
         })
     }
 }
@@ -201,7 +213,7 @@ impl FlushFailure {
 impl From<PyErr> for FlushFailure {
     fn from(error: PyErr) -> Self {
         Self {
-            error,
+            cause: error.into(),
             unavailable: false,
         }
     }
@@ -259,22 +271,26 @@ fn release_id(
                     discarded_unsent = job.discarded_unsent_command();
                     return Err(FlushFailure {
                         unavailable: crate::connection::unavailable(&error),
-                        error: errors::query(py, error),
+                        cause: errors::query(py, error).into(),
                     });
                 }
             }
         }
     })();
     result.map_err(|failure| {
+        if matches!(failure.cause, OpError::Signal(_)) {
+            connection.cancel_checkout();
+        }
         failed_release(py, &connection.native, lease, id, discarded_unsent, failure)
     })?;
     if connection.native.is_closed() {
         return Err(FlushFailure {
-            error: errors::client(
+            cause: errors::client(
                 py,
                 ClientErrorCode::SessionState,
                 "The physical Connection was retired while releasing a prepared statement",
-            ),
+            )
+            .into(),
             unavailable: true,
         });
     }
@@ -295,22 +311,22 @@ fn failed_release(
     if discarded_unsent && connection.requeue_deferred_statement(lease, id) {
         errors::note(
             py,
-            &failure.error,
+            failure.cause.error(),
             "The deferred statement CLOSE failed locally before any wire bytes were written. Its statement ID was returned to the deferred release queue. This failure did not retire the physical Connection; the target SQL was not sent.",
         );
         return FlushFailure {
-            error: errors::at(py, failure.error, "cursor.statement_close"),
+            cause: failure.cause.at(py, "cursor.statement_close"),
             unavailable: false,
         };
     }
     lease.invalidate();
     errors::note(
         py,
-        &failure.error,
+        failure.cause.error(),
         "Releasing a prepared statement could not complete safely within the existing operation. The physical Connection was retired; the target SQL was not replayed. CLOSE has no server acknowledgement and is not a transaction commit.",
     );
     FlushFailure {
-        error: errors::at(py, failure.error, "cursor.statement_close"),
+        cause: failure.cause.at(py, "cursor.statement_close"),
         unavailable: failure.unavailable,
     }
 }
@@ -344,13 +360,14 @@ mod tests {
                     id,
                     discarded_unsent,
                     FlushFailure {
-                        error: error.clone_ref(py),
+                        cause: error.clone_ref(py).into(),
                         unavailable: true,
                     },
                 );
-                assert!(failure.error.value(py).is(error.value(py)));
+                assert!(failure.cause.error().value(py).is(error.value(py)));
                 let notes: Vec<String> = failure
-                    .error
+                    .cause
+                    .error()
                     .value(py)
                     .getattr("__notes__")
                     .unwrap()

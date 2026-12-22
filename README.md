@@ -243,9 +243,19 @@ between 90% and 100% of the configured limit.
 
 `pool.stats()` returns a new immutable `PoolStats` snapshot. Current counts
 are `total`, `idle`, `in_use`, `connecting` and `waiting`. Cumulative counters
-are `acquires`, `waits`, `wait_seconds`, `timeouts`, `rejections`, `connects`,
-`connect_errors`, `resets` (including rollbacks), `discards`, `expirations`
-and `leaks`. The last three count separate outcomes.
+are `acquires`, `waits`, `wait_seconds`, `timeouts`, `rejections`,
+`cancellations`, `connects`, `connect_errors`, `resets` (including rollbacks),
+`discards`, `expirations` and `leaks`. The last three count separate outcomes.
+
+`cancellations` counts signal interruptions once, regardless of which
+exception the signal handler raises. An interrupted acquisition in the queue
+contributes to `waits` and `wait_seconds` without a discard. If interruption
+during connection setup, a health check, a borrowed command, transaction
+control or return destroys a session, the pool also counts a discard.
+Interrupted warmup also counts each completed session it drops. Interruptions
+do not increment `timeouts`, `rejections` or `connect_errors`. An exception
+raised in Python code inside a transaction follows the usual rollback path
+and does not by itself count as a cancellation.
 
 `pool.close()` or leaving the pool context sets `pool.closed`, wakes waiters
 and closes idle sessions. Borrowers can finish and their sessions are
