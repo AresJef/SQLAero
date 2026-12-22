@@ -32,7 +32,7 @@ use std::{
 };
 
 struct StateLock {
-    core: pool::Pool<Physical, Arc<SyncWaitNode>, Arc<PyErr>>,
+    core: pool::Pool<Physical, Arc<SyncWaitNode>, OpenError>,
     active: Vec<Weak<NativeConnection>>,
     epoch: u64,
 }
@@ -62,7 +62,7 @@ fn warn(message: &std::ffi::CStr) {
 // or upgrading a weak reference must happen only after releasing that lock.
 #[derive(Default)]
 struct Inherited {
-    resources: Option<pool::Inherited<Physical, Arc<SyncWaitNode>, Arc<PyErr>>>,
+    resources: Option<pool::Inherited<Physical, Arc<SyncWaitNode>, OpenError>>,
     active: Vec<Weak<NativeConnection>>,
 }
 
@@ -76,8 +76,14 @@ impl Drop for Inherited {
     }
 }
 
-type Transfer = Grant<Physical, Arc<PyErr>>;
-type PoolTurn<'a> = pool::Turn<'a, Physical, Arc<SyncWaitNode>, Arc<PyErr>>;
+#[derive(Clone)]
+enum OpenError {
+    Saved(Arc<errors::SavedFailure>),
+    CaptureFailed,
+}
+
+type Transfer = Grant<Physical, OpenError>;
+type PoolTurn<'a> = pool::Turn<'a, Physical, Arc<SyncWaitNode>, OpenError>;
 
 #[derive(Default)]
 #[expect(
@@ -331,7 +337,12 @@ impl Shared {
             Err(error) => {
                 let failure = match &error {
                     OpError::Signal(_) => Failure::Cancelled,
-                    OpError::Failure(err) => Failure::Error(Arc::new(err.clone_ref(py))),
+                    OpError::Failure(err) => {
+                        Failure::Error(match errors::SavedFailure::capture(py, err) {
+                            Ok(saved) => OpenError::Saved(Arc::new(saved)),
+                            Err(_) => OpenError::CaptureFailed,
+                        })
+                    }
                 };
                 drop(self.transition(|turn, _| turn.connect_failed(dial, &failure)));
                 Err(error)
@@ -354,7 +365,16 @@ impl Shared {
                     match self.wait(py, ticket, node, None)? {
                         Grant::Opened => return Ok(()),
                         Grant::Retry => continue,
-                        Grant::Failed(error) => return Err(error.clone_ref(py)),
+                        Grant::Failed(error) => {
+                            return Err(match error {
+                                OpenError::Saved(saved) => saved.restore(py),
+                                OpenError::CaptureFailed => errors::client(
+                                    py,
+                                    ClientErrorCode::InternalState,
+                                    "Pool opening failed and its error could not be saved",
+                                ),
+                            });
+                        }
                         _ => return Err(closed(py)),
                     }
                 }
@@ -1007,8 +1027,11 @@ impl PoolTransaction {
             false,
         );
         if let Err(error) = scope.begin_scope(py, true) {
-            conn.get().force_discard();
-            return Err(error);
+            match &error {
+                OpError::Signal(_) => conn.get().cancel_checkout(),
+                OpError::Failure(_) => conn.get().force_discard(),
+            }
+            return Err(error.into());
         }
         *lock(&self.scope) = Some(scope);
         Ok(conn)

@@ -81,14 +81,6 @@ impl Transaction {
     fn note(py: Python<'_>, primary: &PyErr, message: impl AsRef<str>) {
         errors::note(py, primary, message);
     }
-    // Settle before converting the handler exception or attaching it as a
-    // secondary diagnostic. A retired inner command already owns its ticket.
-    fn transaction_error(connection: &Connection, error: OpError) -> PyErr {
-        if matches!(error, OpError::Signal(_)) {
-            connection.cancel_checkout();
-        }
-        error.into()
-    }
     fn rollback_after_error(
         connection: &Connection,
         py: Python<'_>,
@@ -129,15 +121,13 @@ impl Transaction {
             );
         }
         if let Err(error) = result {
-            errors::additional(
-                py,
-                primary,
-                Self::transaction_error(connection, error),
-                "transaction.rollback",
-            );
             if !attempt.confirmed {
+                if matches!(error, OpError::Signal(_)) {
+                    connection.cancel_checkout();
+                }
                 lease.invalidate();
             }
+            errors::additional(py, primary, error.into(), "transaction.rollback");
         }
     }
 }
@@ -173,7 +163,7 @@ impl Transaction {
     }
 
     fn __enter__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        self.begin_scope(py, false)
+        self.begin_scope(py, false).map_err(PyErr::from)
     }
     fn __exit__(
         &self,
@@ -186,14 +176,15 @@ impl Transaction {
     }
 }
 impl Transaction {
-    pub(crate) fn begin_scope(&self, py: Python<'_>, pooled: bool) -> PyResult<Py<PyAny>> {
+    pub(crate) fn begin_scope(&self, py: Python<'_>, pooled: bool) -> Result<Py<PyAny>, OpError> {
         let _operation = self.operation(py)?;
         if self.entered.load(Ordering::Acquire) {
             return Err(errors::client(
                 py,
                 ClientErrorCode::SessionState,
                 "This transaction context cannot be entered more than once",
-            ));
+            )
+            .into());
         }
         let connection = self.connection.borrow(py);
         connection.open(py)?;
@@ -208,8 +199,7 @@ impl Transaction {
             .preflight(py, options, connection.output_types())
             .map_err(enter_error)?;
         connection.open(py).map_err(enter_error)?;
-        OpError::check(py, &budget)
-            .map_err(|error| enter_error(Self::transaction_error(&connection, error)))?;
+        OpError::check(py, &budget).map_err(|error| error.at(py, "transaction.enter"))?;
         self.entered.store(true, Ordering::Release);
         if self
             .scope
@@ -220,7 +210,8 @@ impl Transaction {
                 py,
                 ClientErrorCode::SessionState,
                 "Connection already owns a managed transaction scope; no BEGIN was sent",
-            ));
+            )
+            .into());
         }
         self.owns.store(true, Ordering::Release);
         let result = (|| {
@@ -230,15 +221,13 @@ impl Transaction {
                 // One necessary read obtains actual protocol status. A constant
                 // SELECT does not access a transactional table or replace any
                 // user's Cursor result, and shares the original entry budget.
-                connection
-                    .control_operation(
-                        py,
-                        &mut lease,
-                        b"SELECT 1",
-                        &mut budget,
-                        &mut ControlAttempt::default(),
-                    )
-                    .map_err(|error| Self::transaction_error(&connection, error))?;
+                connection.control_operation(
+                    py,
+                    &mut lease,
+                    b"SELECT 1",
+                    &mut budget,
+                    &mut ControlAttempt::default(),
+                )?;
                 status = connection.facts(py)?.status;
             }
             let status = status.ok_or_else(|| {
@@ -253,22 +242,20 @@ impl Transaction {
                     py,
                     ClientErrorCode::SessionState,
                     "Connection already has an active server transaction; no BEGIN was sent",
-                ));
+                )
+                .into());
             }
             let mut begin = ControlAttempt::default();
-            let entered = (|| {
-                connection
-                    .control_operation(
-                        py,
-                        &mut lease,
-                        b"START TRANSACTION",
-                        &mut budget,
-                        &mut begin,
-                    )
-                    .map_err(|error| Self::transaction_error(&connection, error))?;
+            let entered: Result<_, OpError> = (|| {
+                connection.control_operation(
+                    py,
+                    &mut lease,
+                    b"START TRANSACTION",
+                    &mut budget,
+                    &mut begin,
+                )?;
                 if pooled {
-                    OpError::check(py, &budget)
-                        .map_err(|error| Self::transaction_error(&connection, error))?;
+                    OpError::check(py, &budget)?;
                     return Ok(self.connection.clone_ref(py).into_any());
                 }
                 let cursor = CursorCore::create(
@@ -280,8 +267,7 @@ impl Transaction {
                     self.streaming,
                     self.prepared,
                 )?;
-                OpError::check(py, &budget)
-                    .map_err(|error| Self::transaction_error(&connection, error))?;
+                OpError::check(py, &budget)?;
                 *self.cursor.lock().map_err(|_| {
                     errors::client(
                         py,
@@ -292,6 +278,7 @@ impl Transaction {
                 Ok(cursor.object(py))
             })();
             if let Err(error) = &entered {
+                let error = error.error();
                 if begin.confirmed {
                     Self::rollback_after_error(&connection, py, &mut lease, &mut budget, error);
                 } else if begin.started && connection.native.is_closed() {
@@ -307,7 +294,7 @@ impl Transaction {
         if result.is_err() {
             self.release();
         }
-        result.map_err(|error| errors::at(py, error, "transaction.enter"))
+        result.map_err(|error| error.at(py, "transaction.enter"))
     }
     pub(crate) fn finish_scope(
         &self,
@@ -380,11 +367,7 @@ impl Transaction {
                 );
                 commit_confirmed = commit.confirmed;
                 if let Err(error) = result {
-                    let error = errors::at(
-                        py,
-                        Self::transaction_error(&connection, error),
-                        "transaction.commit",
-                    );
+                    let error = errors::at(py, error.into(), "transaction.commit");
                     if commit.confirmed {
                         Self::note(
                             py,
