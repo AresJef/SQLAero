@@ -247,6 +247,14 @@ macro_rules! async_cursor_api {
                 self.core.retire();
                 drop(lock(&self.live.state).take());
             }
+            fn _abort_cursor(&self) {
+                if self.core.streaming {
+                    self._abort();
+                } else {
+                    self.core.retire();
+                    drop(lock(&self.live.state).take());
+                }
+            }
             fn _cleanup(&self, py: Python<'_>, value: &Bound<'_, PyAny>, error: &Bound<'_, PyAny>) {
                 errors::additional(
                     py,
@@ -755,9 +763,11 @@ struct Suspended {
     retire: AtomicBool,
 }
 
-// An idle stream holds only the command identity, never a borrowed lease.
+// A split CALL has no unread response owner between its public tail and
+// private SELECT. Keep its owned permit exclusive until nextset or close.
 // The measured user interval is excluded once, on the next public entry.
 struct Live {
+    split_permit: Option<Permit>,
     owner: Option<Arc<OwnedCommand>>,
     command: Option<Command>,
     budget: Option<IoBudget>,
@@ -851,8 +861,7 @@ struct Driver {
     source: std::ops::Range<usize>,
     flush: bool,
     waiting: Option<Arc<AtomicBool>>,
-    deferred: Option<Py<PyAny>>,
-    primary: Option<Py<PyAny>>,
+    primary: Option<(Py<PyAny>, crate::call::flow::Failure)>,
     args: Option<Py<PyTuple>>,
     call_output: Option<Arc<crate::call::Output>>,
 }
@@ -910,7 +919,6 @@ impl Driver {
             source: 0..0,
             flush: false,
             waiting: None,
-            deferred: None,
             primary: None,
             args: None,
             call_output: None,
@@ -956,6 +964,7 @@ impl Driver {
             self.permit = Some(Permit::acquire(py, conn, None)?);
             self.action = Action::Execute;
             self.live = Some(Live {
+                split_permit: None,
                 owner: None,
                 command: None,
                 budget: Some(budget),
@@ -1359,12 +1368,15 @@ impl Driver {
 
 impl Driver {
     fn failure(&mut self, py: Python<'_>, error: PyErr) -> PyErr {
-        if let Some(primary) = self.primary.take() {
+        let error = if let Some((primary, failure)) = self.primary.take() {
             let primary = PyErr::from_value(primary.into_bound(py));
             self.core.connection.get().retire();
             errors::additional(py, &primary, error, "clearing private CALL slots");
-            return errors::at(py, primary, self.stage);
-        }
+            failure.note(py, &primary, false);
+            primary
+        } else {
+            error
+        };
         if self.waiting.is_none()
             && let Some(mut permit) = self.permit.take()
         {
@@ -1463,7 +1475,7 @@ impl Driver {
             }
             return Err(output::memory(py, &memory));
         }
-        let mut permit = match self.permit.take() {
+        let mut permit = match self.permit.take().or_else(|| live.split_permit.take()) {
             Some(permit) => permit,
             None => Permit::acquire(py, conn, live.owner.as_ref())?,
         };
@@ -1586,7 +1598,6 @@ impl Driver {
                 return Err(error);
             }
             Err(e) if matches!(command, Command::Prepare(..)) => {
-                self.stage = "cursor.prepare";
                 let handles = self
                     .permit
                     .as_mut()
@@ -1622,18 +1633,13 @@ impl Driver {
                         state.batch = Some(live.total);
                     }
                 }
-                if let Command::Call(flow) = &mut command {
-                    if let Some(primary) = self.primary.take() {
-                        let primary = PyErr::from_value(primary.into_bound(py));
-                        errors::additional(py, &primary, error, "clearing private CALL slots");
-                        conn.retire();
-                        return Err(primary);
-                    }
-                    if flow.rescue(py, conn, &error) {
-                        live.command = Some(command);
-                        self.primary = Some(error.into_value(py).into_any());
-                        return Ok(());
-                    }
+                if let Command::Call(flow) = &mut command
+                    && self.primary.is_none()
+                    && let Some(failure) = flow.rescue(py, conn, &error)
+                {
+                    live.command = Some(command);
+                    self.primary = Some((error.into_value(py).into_any(), failure));
+                    return Ok(());
                 }
                 return Err(error);
             }
@@ -1660,7 +1666,6 @@ impl Driver {
                     return Err(invalid(py));
                 };
                 if handle.parameters != template.parameters {
-                    self.stage = "cursor.prepare";
                     let _ = self.publish_plan(py, false);
                     return Err(crate::statement::prepare_failure(
                         py,
@@ -1717,15 +1722,11 @@ impl Driver {
                     Ok(event) => event,
                     Err(error) => {
                         self.terminal = true;
-                        if let Some(primary) = self.primary.take() {
-                            let primary = PyErr::from_value(primary.into_bound(py));
-                            errors::additional(py, &primary, error, "clearing private CALL slots");
-                            conn.retire();
-                            return Err(primary);
-                        }
-                        if flow.rescue(py, conn, &error) {
+                        if self.primary.is_none()
+                            && let Some(failure) = flow.rescue(py, conn, &error)
+                        {
                             live.command = Some(command);
-                            self.primary = Some(error.into_value(py).into_any());
+                            self.primary = Some((error.into_value(py).into_any(), failure));
                             return Ok(());
                         }
                         return Err(error);
@@ -1769,8 +1770,10 @@ impl Driver {
             live.command = Some(command);
         }
         let Some(event) = event else {
-            if finished && let Some(value) = self.deferred.take() {
-                self.action = Action::Local(value);
+            if finished && let Some((primary, failure)) = self.primary.take() {
+                let error = PyErr::from_value(primary.into_bound(py));
+                failure.note(py, &error, true);
+                return Err(error);
             }
             return Ok(());
         };
@@ -1958,15 +1961,7 @@ impl Driver {
     }
     fn advance(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         if self.primary.is_some() {
-            if self
-                .live
-                .as_ref()
-                .is_some_and(|live| live.command.is_some())
-            {
-                return self.submit(py, 1);
-            }
-            let primary = self.primary.take().ok_or_else(|| invalid(py))?;
-            return Err(PyErr::from_value(primary.into_bound(py)));
+            return self.submit(py, 1);
         }
         if matches!(self.action, Action::Close)
             && let Some(live) = &mut self.live
@@ -1984,14 +1979,6 @@ impl Driver {
                 self.terminal = true;
                 return Err(error);
             }
-        }
-        if matches!(self.action, Action::Local(_))
-            && self.live.as_ref().is_some_and(
-                |l| matches!(&l.command,Some(Command::Call(flow)) if flow.call_completed()),
-            )
-            && let Action::Local(value) = std::mem::replace(&mut self.action, Action::Execute)
-        {
-            self.deferred = Some(value);
         }
         let core = &self.core;
         let reader = &core.reader;
@@ -2132,9 +2119,15 @@ impl Driver {
             if self.waiting.is_none()
                 && let Some(mut permit) = self.permit.take()
             {
-                let owner = permit.finish(py)?;
-                if let Some(live) = &mut self.live {
-                    live.owner = owner;
+                if let Some(live) = &mut self.live
+                    && matches!(&live.command, Some(Command::Call(flow)) if flow.awaiting_split_output())
+                {
+                    live.split_permit = Some(permit);
+                } else {
+                    let owner = permit.finish(py)?;
+                    if let Some(live) = &mut self.live {
+                        live.owner = owner;
+                    }
                 }
             }
             Ok(value)
@@ -2168,7 +2161,10 @@ impl Driver {
             && self.waiting.is_none()
             && live.budget.is_some()
             && !self.core.closed()
-            && (live.rows.is_some() || live.owner.is_some() || live.staged.is_some())
+            && (live.rows.is_some()
+                || live.owner.is_some()
+                || live.staged.is_some()
+                || live.split_permit.is_some())
         {
             live.prefix = std::mem::take(&mut self.collected.prefix);
             live.source = self.source.clone();
@@ -2187,8 +2183,9 @@ impl Driver {
         visit: pyo3::class::PyVisit<'_>,
     ) -> Result<(), pyo3::class::PyTraverseError> {
         visit.call(self.args.as_ref())?;
-        visit.call(self.deferred.as_ref())?;
-        visit.call(self.primary.as_ref())?;
+        if let Some((primary, _)) = &self.primary {
+            visit.call(primary)?;
+        }
         visit.call(self.snapshot.as_ref())?;
         if let Some(plan) = &self.final_plan {
             plan.traverse(&visit)?;
@@ -2208,6 +2205,5 @@ impl Driver {
         self.snapshot = None;
         self.args = None;
         self.primary = None;
-        self.deferred = None;
     }
 }

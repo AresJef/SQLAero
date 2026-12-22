@@ -300,6 +300,9 @@ impl Flow {
     pub(crate) fn touches_slots(&self) -> bool {
         self.state.phase == Phase::Initialize
     }
+    pub(crate) fn awaiting_split_output(&self) -> bool {
+        self.state.layout == Layout::Split && self.state.phase == Phase::Select
+    }
     pub(crate) fn clearing_slots(&self) -> bool {
         self.state.phase == Phase::Cleanup
     }
@@ -356,25 +359,33 @@ impl Flow {
             }
         }
     }
-    pub(crate) fn rescue(&mut self, py: Python<'_>, conn: &ConnectionState, error: &PyErr) -> bool {
+    pub(crate) fn rescue(
+        &mut self,
+        py: Python<'_>,
+        conn: &ConnectionState,
+        error: &PyErr,
+    ) -> Option<Failure> {
         let state = &mut self.state;
         state.progress();
         state.last_synchronized = state.current.is_finished();
         state.output.fail();
-        let phase = state.phase;
-        state.note_failure(py, error, phase);
-        if !state.variables_touched || state.cleanup_confirmed {
-            return false;
+        let failure = state.failure(state.phase);
+        if state.variables_touched && !state.cleanup_confirmed {
+            if state.phase != Phase::Cleanup
+                && !conn.native.is_closed()
+                && (state.last_synchronized || state.has_ordered_cleanup())
+            {
+                match state.prepare_cleanup(py) {
+                    Ok(()) => return Some(failure),
+                    Err(secondary) => {
+                        errors::additional(py, error, secondary, "clearing private CALL slots")
+                    }
+                }
+            }
+            conn.native.retire();
         }
-        if phase != Phase::Cleanup
-            && !conn.native.is_closed()
-            && (state.last_synchronized || state.has_ordered_cleanup())
-            && state.prepare_cleanup(py).is_ok()
-        {
-            return true;
-        }
-        conn.native.retire();
-        false
+        failure.note(py, error, state.cleanup_confirmed);
+        None
     }
     pub(crate) fn is_finished(&self) -> bool {
         matches!(self.state.phase, Phase::Done | Phase::Failed)
@@ -1075,21 +1086,42 @@ impl State {
         self.output.fail();
         self.phase = Phase::Failed;
         self.boundary = false;
-        self.note_failure(py, &primary, stage);
+        self.failure(stage)
+            .note(py, &primary, self.cleanup_confirmed);
         primary
     }
-    fn note_failure(&self, py: Python<'_>, primary: &PyErr, stage: Phase) {
+    fn failure(&self, stage: Phase) -> Failure {
+        Failure {
+            stage,
+            call_started: self.call_started,
+            call_completed: self.call_confirmation.is_some(),
+            output_received: self.output_received,
+            output_saved: self.output_saved,
+        }
+    }
+}
+
+/// Preserve the original CALL facts across a separate cleanup request.
+pub(crate) struct Failure {
+    stage: Phase,
+    call_started: bool,
+    call_completed: bool,
+    output_received: bool,
+    output_saved: bool,
+}
+impl Failure {
+    pub(crate) fn note(&self, py: Python<'_>, primary: &PyErr, cleanup_confirmed: bool) {
         errors::note_format(
             py,
             primary,
             format_args!(
                 "while {}; CALL sending started={}, CALL completion confirmed={}, complete OUT carrier received={}, output committed={}, private cleanup confirmed={}; no CALL request was replayed; these facts do not imply transaction commit",
-                stage.name(),
+                self.stage.name(),
                 self.call_started,
-                self.call_confirmation.is_some(),
+                self.call_completed,
                 self.output_received,
                 self.output_saved,
-                self.cleanup_confirmed
+                cleanup_confirmed
             ),
         );
     }
