@@ -247,9 +247,14 @@ are `acquires`, `waits`, `wait_seconds`, `timeouts`, `rejections`,
 `cancellations`, `connects`, `connect_errors`, `resets` (including rollbacks),
 `discards`, `expirations` and `leaks`. The last three count separate outcomes.
 
-`cancellations` counts signal interruptions once, regardless of which
-exception the signal handler raises. An interrupted acquisition in the queue
-contributes to `waits` and `wait_seconds` without a discard. If interruption
+`cancellations` counts each signal-interrupted pool operation and each borrowed
+or managed operation whose interruption retires the session, regardless of
+the exception raised by the handler. An ordinary command on an explicitly
+borrowed connection interrupted before its first write counts neither a
+cancellation nor a discard if the session stays healthy.
+
+An interrupted acquisition in the queue contributes to `waits` and
+`wait_seconds` without a discard. If interruption
 during connection setup, a health check, a borrowed command, transaction
 control or return destroys a session, the pool also counts a discard.
 Interrupted warmup also counts each completed session it drops. Interruptions

@@ -654,6 +654,22 @@ impl Connection {
         }
         Ok(())
     }
+    /// Preserve signal provenance until delivery knows whether the session
+    /// must be retired. A synchronized local result needs no settlement.
+    pub(crate) fn check_delivery(
+        &self,
+        py: Python<'_>,
+        budget: &IoBudget,
+        owns_wire: bool,
+    ) -> PyResult<()> {
+        OpError::check(py, budget).map_err(|error| {
+            if owns_wire && matches!(error, OpError::Signal(_)) {
+                self.cancel_checkout();
+            }
+            error.into()
+        })
+    }
+
     /// Retire an incomplete exchange using its actual framing/ACK facts. This
     /// common exit also handles original Python control exceptions unchanged.
     fn query_failure(

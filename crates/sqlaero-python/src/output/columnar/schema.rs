@@ -1,6 +1,7 @@
 //! One immutable schema for all fetches from a result.
 #![deny(unsafe_code)]
 use super::{Code, invalid, overflow, reserve};
+use crate::connection::OpError;
 use crate::{errors, metadata::Snapshot, output, providers::ColumnarProvider, reader::column_plan};
 use arrow_schema::{DataType as D, Field, Schema, SchemaRef, TimeUnit::Microsecond};
 use pyo3::{prelude::*, types::PyString};
@@ -40,7 +41,7 @@ impl ColumnarPlan {
         self.kinds.len().checked_mul(4096)?.checked_add(1024)
     }
 
-    /// Freeze the same deduplicated keys exposed by Columns.keys, even for no rows.
+    #[cfg(test)]
     pub(crate) fn freeze(
         py: Python<'_>,
         snapshot: &Snapshot,
@@ -48,13 +49,28 @@ impl ColumnarPlan {
         options: Options,
         target: ColumnarProvider,
     ) -> PyResult<Self> {
+        Self::for_delivery(py, snapshot, columns, options, target).map_err(Into::into)
+    }
+    /// Freeze the same deduplicated keys exposed by Columns.keys, even for no rows.
+    pub(crate) fn for_delivery(
+        py: Python<'_>,
+        snapshot: &Snapshot,
+        columns: &Columns,
+        options: Options,
+        target: ColumnarProvider,
+    ) -> Result<Self, OpError> {
+        // Resolve fallible keys before the Python tuple cache erases signal provenance.
+        if !columns.is_empty() {
+            snapshot.prepared_keys(py)?;
+        }
         let keys = snapshot.key_tuple(py)?;
         let mut names = reserve(py, keys.len())?;
         for key in keys.iter() {
-            names.push(key.cast_into::<PyString>()?);
+            names.push(key.cast_into::<PyString>().map_err(PyErr::from)?);
         }
-        Self::with_names(py, &names, columns, options, target)
+        Self::build(py, &names, columns, options, target)
     }
+    #[cfg(test)]
     pub(super) fn with_names(
         py: Python<'_>,
         names: &[Bound<'_, PyString>],
@@ -62,8 +78,17 @@ impl ColumnarPlan {
         options: Options,
         target: ColumnarProvider,
     ) -> PyResult<Self> {
+        Self::build(py, names, columns, options, target).map_err(Into::into)
+    }
+    fn build(
+        py: Python<'_>,
+        names: &[Bound<'_, PyString>],
+        columns: &Columns,
+        options: Options,
+        target: ColumnarProvider,
+    ) -> Result<Self, OpError> {
         if names.len() != columns.len() {
-            return Err(invalid(py, "column key count mismatch"));
+            return Err(invalid(py, "column key count mismatch").into());
         }
         // Reserve the plan, fields and nested schema nodes before construction.
         let mut bytes = columns
@@ -79,7 +104,7 @@ impl ColumnarPlan {
                 }
             })?;
             if name.contains('\0') {
-                return Err(bad_name(py, index));
+                return Err(bad_name(py, index).into());
             }
             bytes = bytes.checked_add(name.len()).ok_or_else(|| overflow(py))?;
         }
@@ -91,7 +116,7 @@ impl ColumnarPlan {
         let mut kinds = reserve(py, columns.len())?;
         for (i, (key, col)) in names.iter().zip(columns.iter()).enumerate() {
             if i.is_multiple_of(64) {
-                py.check_signals()?;
+                py.check_signals().map_err(OpError::Signal)?;
             }
             let decode = column_plan(col, options);
             let dtype = data_type(py, col, decode, target).inspect_err(|e| {

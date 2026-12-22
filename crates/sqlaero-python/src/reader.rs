@@ -3,6 +3,7 @@
 #![deny(unsafe_code)]
 
 use crate::{
+    connection::OpError,
     control,
     cursor::CursorFormat,
     errors, metadata, output,
@@ -73,7 +74,7 @@ pub(crate) fn build_column_plans(
     py: Python<'_>,
     columns: &Columns,
     options: Options,
-) -> PyResult<Buffer<Plan>> {
+) -> Result<Buffer<Plan>, OpError> {
     let mut plans = Buffer::tracked(columns.scope());
     plans
         .reserve(columns.len())
@@ -83,7 +84,7 @@ pub(crate) fn build_column_plans(
             .push(column_plan(column, options))
             .map_err(|error| output::memory(py, error))?;
         if index.is_multiple_of(64) {
-            py.check_signals()?;
+            py.check_signals().map_err(OpError::Signal)?;
         }
     }
     Ok(plans)
@@ -203,10 +204,15 @@ pub(crate) struct StreamRows {
 }
 impl StreamRows {
     #[cfg(test)]
-    fn new(py: Python<'_>, header: Header, options: Options) -> PyResult<Self> {
+    fn new(py: Python<'_>, header: Header, options: Options) -> Result<Self, OpError> {
         Self::prepare(py, header, options, false)
     }
-    fn prepare(py: Python<'_>, header: Header, options: Options, columnar: bool) -> PyResult<Self> {
+    fn prepare(
+        py: Python<'_>,
+        header: Header,
+        options: Options,
+        columnar: bool,
+    ) -> Result<Self, OpError> {
         let scope = header.columns.scope();
         let owner = scope
             .charge(size_of::<Self>())
@@ -531,12 +537,12 @@ impl Reader {
         metadata: &metadata::Snapshot,
         columns: &Columns,
         options: Options,
-    ) -> PyResult<Option<Arc<ColumnarResult>>> {
+    ) -> Result<Option<Arc<ColumnarResult>>, OpError> {
         let Some(target) = self.format.provider() else {
             return Ok(None);
         };
         Ok(Some(Arc::new(ColumnarResult {
-            plan: ColumnarPlan::freeze(py, metadata, columns, options, target)?,
+            plan: ColumnarPlan::for_delivery(py, metadata, columns, options, target)?,
             live: columnar::LiveCharges::new(),
             scope: Arc::clone(columns.scope()),
         })))
@@ -994,8 +1000,9 @@ impl Reader {
         rows: Buffered,
         options: Options,
         codec: OutputCodec,
-    ) -> PyResult<()> {
+    ) -> Result<(), OpError> {
         self.publish(py, self.prepare(py, rows, options, codec)?)
+            .map_err(Into::into)
     }
     pub(crate) fn prepare(
         &self,
@@ -1003,7 +1010,7 @@ impl Reader {
         rows: Buffered,
         options: Options,
         codec: OutputCodec,
-    ) -> PyResult<PreparedResult> {
+    ) -> Result<PreparedResult, OpError> {
         let metadata = metadata::Snapshot::new(
             py,
             Some(Arc::clone(&rows.columns)),
@@ -1070,7 +1077,7 @@ impl Reader {
         header: Header,
         options: Options,
         codec: OutputCodec,
-    ) -> PyResult<StreamRows> {
+    ) -> Result<StreamRows, OpError> {
         let metadata = metadata::Snapshot::new(
             py,
             Some(Arc::clone(&header.columns)),

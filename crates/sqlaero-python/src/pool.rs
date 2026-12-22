@@ -396,7 +396,7 @@ impl Shared {
         );
         let epoch = self.transition(|turn, _| turn.epoch());
         let mut queue_timeout = false;
-        let result = self.acquire_inner(py, deadline, &mut budget, &mut queue_timeout);
+        let result = self.acquire_inner(py, epoch, deadline, &mut budget, &mut queue_timeout);
         if !queue_timeout
             && let Err(OpError::Failure(error)) = &result
             && let Ok(native) = error.value(py).extract::<PyRef<'_, errors::SQLAeroError>>()
@@ -410,12 +410,20 @@ impl Shared {
     fn acquire_inner(
         self: &Arc<Self>,
         py: Python<'_>,
+        epoch: u64,
         deadline: Option<Instant>,
         budget: &mut IoBudget,
         queue_timeout: &mut bool,
     ) -> Result<Py<Connection>, OpError> {
+        let cancel_unowned = |error: &OpError| {
+            if matches!(error, OpError::Signal(_)) {
+                self.transition(|turn, _| turn.cancel(epoch));
+            }
+        };
         loop {
-            py.check_signals().map_err(OpError::Signal)?;
+            py.check_signals()
+                .map_err(OpError::Signal)
+                .inspect_err(cancel_unowned)?;
             let mut node = None;
             let mut expired = Vec::new();
             let choice = self
@@ -520,7 +528,7 @@ impl Shared {
                     let outcome = detach(py, conn.get())
                         .map_or(Return::Discard, |entry| Return::Idle(entry, false));
                     self.settle(slot, outcome, None);
-                    OpError::check(py, budget)?;
+                    OpError::check(py, budget).inspect_err(cancel_unowned)?;
                 }
                 failed => {
                     self.settle(slot, Return::Discard, None);
@@ -534,20 +542,24 @@ impl Shared {
         }
     }
     fn close(&self, py: Python<'_>) -> PyResult<()> {
-        let idle = self.transition(|turn, _| turn.close());
+        let (epoch, idle) = self.transition(|turn, _| (turn.epoch(), turn.close()));
         let input = self.options.get().config.inputs();
+        let cancelled = |error| {
+            self.transition(|turn, _| turn.cancel(epoch));
+            error
+        };
         for entry in idle {
             // A small QUIT often completes without a native control step.
             // Check between entries too, so interruption drops the rest locally.
-            py.check_signals()?;
+            py.check_signals().map_err(cancelled)?;
             let native =
                 NativeConnection::from_physical(entry, input.limits.total_result_memory_limit);
             if let Ok(lease) = native.try_close_command()
                 && let Err(OpError::Signal(error)) = Connection::quit(py, lease, input.timeouts)
             {
-                return Err(error);
+                return Err(cancelled(error));
             }
-            py.check_signals()?;
+            py.check_signals().map_err(cancelled)?;
         }
         Ok(())
     }
@@ -820,10 +832,16 @@ impl Pool {
         &self,
         py: Python<'_>,
         _ty: &Bound<'_, PyAny>,
-        _value: &Bound<'_, PyAny>,
+        value: &Bound<'_, PyAny>,
         _tb: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
-        self.close(py)
+        match self.close(py) {
+            Err(error) if !value.is_none() => {
+                errors::additional(py, &PyErr::from_value(value.clone()), error, "pool.close");
+                Ok(())
+            }
+            result => result,
+        }
     }
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
         errors::message(
@@ -859,36 +877,34 @@ impl Pool {
 #[pyclass(frozen, module = "sqlaero")]
 pub(crate) struct PoolStats(pool::PoolStats);
 
+impl std::fmt::Debug for PoolStats {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PoolStats")
+            .field("total", &self.total())
+            .field("idle", &self.idle())
+            .field("in_use", &self.in_use())
+            .field("connecting", &self.connecting())
+            .field("waiting", &self.waiting())
+            .field("acquires", &self.acquires())
+            .field("waits", &self.waits())
+            .field("wait_seconds", &self.wait_seconds())
+            .field("timeouts", &self.timeouts())
+            .field("rejections", &self.rejections())
+            .field("cancellations", &self.cancellations())
+            .field("connects", &self.connects())
+            .field("connect_errors", &self.connect_errors())
+            .field("resets", &self.resets())
+            .field("discards", &self.discards())
+            .field("expirations", &self.expirations())
+            .field("leaks", &self.leaks())
+            .finish()
+    }
+}
+
 #[pymethods]
 impl PoolStats {
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        let stats = &self.0;
-        errors::message(
-            py,
-            format_args!(
-                "PoolStats(total={}, idle={}, in_use={}, connecting={}, waiting={}, \
-                 acquires={}, waits={}, wait_seconds={:?}, timeouts={}, rejections={}, \
-                 cancellations={}, connects={}, connect_errors={}, resets={}, discards={}, \
-                 expirations={}, leaks={})",
-                stats.total,
-                stats.idle,
-                stats.in_use,
-                stats.connecting,
-                stats.waiting,
-                stats.acquires,
-                stats.waits,
-                stats.wait_seconds,
-                stats.timeouts,
-                stats.rejections,
-                stats.cancellations,
-                stats.connects,
-                stats.connect_errors,
-                stats.resets,
-                stats.discards,
-                stats.expirations,
-                stats.leaks,
-            ),
-        )
+        errors::message(py, format_args!("{self:?}"))
     }
     fn __reduce__(&self, py: Python<'_>) -> PyResult<()> {
         Err(no_pickle(py))

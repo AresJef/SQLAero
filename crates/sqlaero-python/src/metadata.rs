@@ -1,5 +1,6 @@
 //! Immutable result metadata with native unique keys and lazy Python values.
 
+use crate::connection::OpError;
 use crate::py_util::{DirectUnicode, bool_obj, int_u64, once_try_init};
 use crate::{errors, output};
 use pyo3::exceptions::{
@@ -320,8 +321,12 @@ impl Snapshot {
             _owner: owner,
         }))
     }
-    fn prepared_keys(&self, py: Python<'_>) -> PyResult<&Keys> {
-        once_try_init(&self.keys, || self.build_keys(py))
+    pub(crate) fn prepared_keys(&self, py: Python<'_>) -> Result<&Keys, OpError> {
+        if let Some(keys) = self.keys.get() {
+            return Ok(keys);
+        }
+        let keys = self.build_keys(py)?;
+        Ok(once_try_init(&self.keys, || Ok(keys))?)
     }
     fn key_label(&self, py: Python<'_>, index: usize, label: Label) -> PyResult<KeyLabel<'_>> {
         let raw = self
@@ -347,7 +352,7 @@ impl Snapshot {
             .ok_or_else(|| internal(py, "nonempty column label is unavailable"))
     }
 
-    fn build_keys(&self, py: Python<'_>) -> PyResult<Keys> {
+    fn build_keys(&self, py: Python<'_>) -> Result<Keys, OpError> {
         // Prepare outside the publication boundary: label conversion and
         // signal handlers may execute Python. Every native candidate remains
         // charged to the snapshot's existing scope, including transient work.
@@ -364,7 +369,7 @@ impl Snapshot {
                 })
                 .map_err(|error| output::memory(py, error))?;
             if index % 256 == 0 {
-                py.check_signals()?;
+                py.check_signals().map_err(OpError::Signal)?;
             }
         }
         let mut names = storage(self.scope.as_ref());
@@ -389,7 +394,7 @@ impl Snapshot {
             })?;
         // Signals may arrive during detached duplicate-key resolution.
         // Handle them before publishing, while re-entry can still win.
-        py.check_signals()?;
+        py.check_signals().map_err(OpError::Signal)?;
         Ok(keys)
     }
     fn cached<'py>(

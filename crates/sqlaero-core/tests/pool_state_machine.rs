@@ -34,6 +34,27 @@ fn checkout(pool: &mut Pool<u8>, now: Instant, id: u8) -> (Slot, Entry<u8>) {
     (slot, item)
 }
 #[test]
+fn ticketless_cancellation_survives_close_but_does_not_cross_fork() {
+    let mut pool = Pool::<u8>::new(PoolConfig::default(), 1).unwrap();
+    let mut turn = pool.enter(1).0;
+    let epoch = turn.epoch();
+    turn.cancel(epoch);
+    assert!(turn.close().is_empty());
+    turn.cancel(epoch);
+    assert_eq!(
+        pool.stats(),
+        PoolStats {
+            cancellations: 2,
+            ..PoolStats::default()
+        }
+    );
+
+    let before_fork = pool.stats();
+    pool.enter(2).0.cancel(epoch);
+    assert_eq!(pool.stats(), before_fork);
+}
+
+#[test]
 fn opening_is_atomic_retryable_and_close_is_terminal() {
     let now = Instant::now();
     let mut pool = Pool::new(

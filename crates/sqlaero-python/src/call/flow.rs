@@ -1,7 +1,7 @@
 //! One CALL's native request sequence; public result ownership stays outside.
 
 use super::Output;
-use crate::connection::{CommandRole, Connection, DriveFailure, ResourcePause};
+use crate::connection::{CommandRole, Connection, DriveFailure, OpError, ResourcePause};
 use crate::errors;
 use crate::target::mysql::binding::call::{Direction, NativeCall};
 use pyo3::prelude::*;
@@ -87,6 +87,7 @@ struct State {
     cleanup_attempted: bool,
     cleanup_confirmed: bool,
     last_synchronized: bool,
+    interrupted: bool,
     resource_pause: Option<ResourcePause>,
 }
 
@@ -283,6 +284,7 @@ impl Flow {
                 cleanup_attempted: false,
                 cleanup_confirmed: false,
                 last_synchronized: true,
+                interrupted: false,
                 resource_pause: None,
             },
         )?;
@@ -428,7 +430,9 @@ impl State {
                 {
                     self.call_confirmation = Some(confirmation);
                 }
-                Err(failure.into())
+                let error = OpError::from(failure);
+                self.interrupted |= matches!(error, OpError::Signal(_));
+                Err(error.into())
             }
         }
     }
@@ -874,7 +878,9 @@ impl State {
         lease: &mut CommandLease<'_>,
         budget: &mut IoBudget,
     ) -> PyResult<()> {
-        crate::control::check(py, budget)?;
+        OpError::check(py, budget).inspect_err(|error| {
+            self.interrupted |= matches!(error, OpError::Signal(_));
+        })?;
         if self.cleanup_attempted {
             return Err(internal(
                 py,
@@ -947,6 +953,9 @@ impl State {
             errors::additional(py, &primary, secondary, "clearing private CALL slots");
         }
         if needs_cleanup && !self.cleanup_confirmed || !self.last_synchronized {
+            if self.interrupted {
+                connection.cancel_checkout();
+            }
             connection.native.retire();
         }
         self.output.fail();

@@ -4,7 +4,7 @@
 
 use crate::{
     config::{self, Argument},
-    connection::Connection,
+    connection::{Connection, OpError},
     errors, metadata, output,
     py_util::SignedInteger,
     reader::{PrefixCredit, Reader},
@@ -454,7 +454,12 @@ impl CursorCore {
                 let codec=event.codec.ok_or_else(||errors::client(py,ClientErrorCode::UnsupportedCharset,"The current streaming result's metadata encoding is unknown or unsupported; no older encoding was substituted"))?;
                 stream.rows = Some(
                     self.reader
-                        .stream_header(py, header, stream.options, codec)?,
+                        .stream_header(py, header, stream.options, codec)
+                        .inspect_err(|error| {
+                            if stream.owns_wire() && matches!(error, OpError::Signal(_)) {
+                                self.connection.borrow(py).cancel_checkout();
+                            }
+                        })?,
                 );
                 *self.counters(py)? = None;
             }
@@ -883,7 +888,7 @@ impl CursorCore {
         }
         if incomplete
             && stream.owns_wire()
-            && let Err(error) = crate::control::check(py, &stream.budget)
+            && let Err(error) = connection.check_delivery(py, &stream.budget, true)
         {
             stream.abort(&connection);
             self.save_stream_failure(py, &error, stream)?;
@@ -1239,7 +1244,7 @@ impl CursorCore {
             )
         })
     }
-    fn publish_set(&self, py: Python<'_>, set: NativeSet) -> PyResult<()> {
+    fn publish_set(&self, py: Python<'_>, set: NativeSet) -> Result<(), OpError> {
         let completion = set.response.completion();
         let counts = Counts {
             rows: match &set.response {
@@ -1260,7 +1265,8 @@ impl CursorCore {
                     py,
                     ClientErrorCode::InternalState,
                     "A discarded internal result cannot be published",
-                ));
+                )
+                .into());
             }
         }
         *self.counters(py)? = Some(counts);
@@ -1400,7 +1406,7 @@ impl CursorCore {
                 return Ok(());
             }
             set_index += 1;
-            if let Err(error) = crate::control::check(py, budget) {
+            if let Err(error) = connection.check_delivery(py, budget, true) {
                 lease.invalidate();
                 collected.total_unknown |= !final_request;
                 return Err(error);
@@ -1525,7 +1531,7 @@ impl CursorCore {
                     "CALL result index overflow",
                 )
             })?;
-            if let Err(error) = crate::control::check(py, budget) {
+            if let Err(error) = connection.check_delivery(py, budget, !flow.synchronized()) {
                 if !flow.synchronized() {
                     lease.invalidate();
                 }
@@ -1985,7 +1991,14 @@ impl CursorCore {
         });
         let first = collected.chain.take_next();
         let publication = if let Some(set) = first {
-            self.publish_set(py, set)
+            self.publish_set(py, set).map_err(|error| {
+                if matches!(error, OpError::Signal(_))
+                    && live.as_ref().is_some_and(crate::stream::Stream::owns_wire)
+                {
+                    connection.cancel_checkout();
+                }
+                PyErr::from(error)
+            })
         } else if result.is_ok()
             && let Some(stream) = &mut live
         {
@@ -2006,7 +2019,7 @@ impl CursorCore {
             if result.is_ok()
                 && let Some(stream) = &live
             {
-                crate::control::check(py, &stream.budget)?;
+                connection.check_delivery(py, &stream.budget, stream.owns_wire())?;
             }
             Ok(())
         });
@@ -2226,6 +2239,7 @@ impl CursorCore {
             self.reader.end_set(py)?;
             let (request, set_index) = (set.request_index, set.set_index);
             if let Err(error) = self.publish_set(py, set) {
+                let error = PyErr::from(error);
                 errors::note_format(
                     py,
                     &error,

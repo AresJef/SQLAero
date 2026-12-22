@@ -859,6 +859,12 @@ impl<T, W, E: Clone> Turn<'_, T, W, E> {
             self.0.counts.timeouts += 1;
         }
     }
+    /// Charge a cancellation without a ticket only to its originating generation.
+    pub fn cancel(&mut self, epoch: u64) {
+        if epoch == self.epoch() {
+            self.0.counts.cancellations += 1;
+        }
+    }
     fn current(&self, dial: &Dial) -> bool {
         dial.epoch == self.epoch()
             && dial
