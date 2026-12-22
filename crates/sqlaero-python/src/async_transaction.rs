@@ -201,9 +201,12 @@ impl Transaction {
             },
         );
     }
-    fn _revoke(&self) {
+    fn _revoke(&self, cancelled: bool) {
         if self.entry_ack.load(SeqCst) {
             self.connection.get().retire();
+            if cancelled {
+                self.connection.get().abandon(true);
+            }
         }
         self.release();
     }
@@ -229,7 +232,7 @@ impl Transaction {
                     "Transaction has no active cursor",
                 )
             })?;
-        self.reset_budget(py).inspect_err(|_| self._revoke())?;
+        self.reset_budget(py).inspect_err(|_| self._revoke(false))?;
         Ok(cursor)
     }
     fn _release(&self) {

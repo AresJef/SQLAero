@@ -7,6 +7,7 @@
 
 mod async_bridge;
 mod async_connection;
+mod async_pool;
 mod async_rt;
 mod async_transaction;
 mod call;
@@ -119,6 +120,14 @@ fn _sqlaero(module: &Bound<'_, PyModule>) -> PyResult<()> {
     async_bridge::register(module)?;
     module.add_function(wrap_pyfunction!(async_connection::aconnect, module)?)?;
     async_cursor::register(module)?;
+    module.setattr(
+        "AsyncPool",
+        class_type::<async_pool::AsyncPool>(module.py())?,
+    )?;
+    module.setattr(
+        "_AsyncPoolTransaction",
+        class_type::<async_pool::PoolTransaction>(module.py())?,
+    )?;
     module.setattr(
         "_AsyncTransaction",
         class_type::<async_transaction::Transaction>(module.py())?,

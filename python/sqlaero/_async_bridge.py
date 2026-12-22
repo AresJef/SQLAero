@@ -52,6 +52,7 @@ async def _run(operation: Any) -> Any:
             # A short native step may still own the settlement ticket.
             while operation.settling():
                 await asyncio.sleep(0)
+            operation.cancelled()
         raise
     return operation.deliver()
 
@@ -88,14 +89,7 @@ async def _release(owner: Any, typ: Any, value: Any, tb: Any) -> None:
 
 
 async def _open(factory: Any) -> Any:
-    connection = await _run(factory.start())
-    try:
-        while (operation := connection._initialize()) is not None:
-            await _run(operation)
-        return connection
-    except BaseException:
-        connection._retire()
-        raise
+    return await _initialized(factory.start())
 
 
 async def _command(connection: Any, kind: int, value: Any = None) -> Any:
@@ -112,6 +106,9 @@ async def _connection_enter(connection: Any) -> Any:
 
 async def _connection_exit(connection: Any, value: Any) -> None:
     connection._check_loop()
+    if connection._pooled():
+        await _return(connection, value)
+        return
     if isinstance(value, _CancelledError):
         connection._retire()
         return
@@ -197,8 +194,8 @@ async def _transaction_enter(scope: Any) -> Any:
         await _run(scope._begin())
         scope._claim(cursor)
         return cursor
-    except BaseException:
-        scope._revoke()
+    except BaseException as error:
+        scope._revoke(isinstance(error, _CancelledError))
         raise
 
 
@@ -207,6 +204,7 @@ async def _transaction_exit(scope: Any, connection: Any, value: Any) -> None:
     try:
         if isinstance(value, _CancelledError):
             cursor._abort()
+            connection._abandon(True)
             return
         primary = value
         try:
@@ -258,6 +256,9 @@ async def _transaction_exit(scope: Any, connection: Any, value: Any) -> None:
                 scope._confirmed(primary, False)
         if value is None:
             raise primary
+    except _CancelledError:
+        connection._abandon(True)
+        raise
     finally:
         scope._release()
 
@@ -300,3 +301,164 @@ async def _cursor(cursor: Any, method: str, *args: Any) -> Any:
 
 
 _hooks += (_cursor, _cursor_enter, _cursor_exit, _transaction_enter, _transaction_exit)
+
+
+async def _attempts(iterator: Any) -> Any:
+    while (step := iterator._next_attempt()) is not None:
+        attempt, delay = step
+        if delay:
+            try:
+                await asyncio.sleep(delay)
+            except BaseException:
+                iterator._cancel()
+                raise
+        yield attempt
+
+
+async def _attempt_enter(attempt: Any) -> Any:
+    attempt._enter_mode(True)
+    return attempt
+
+
+async def _attempt_exit(attempt: Any, value: Any) -> bool:
+    return attempt._exit_mode(value, True)
+
+
+_hooks += (_attempts, _attempt_enter, _attempt_exit)
+
+
+async def _initialized(operation: Any) -> Any:
+    connection = await _run(operation)
+    return await _finish_init(connection)
+
+
+async def _finish_init(connection: Any) -> Any:
+    try:
+        while (operation := connection._initialize()) is not None:
+            await _run(operation)
+        return connection
+    except BaseException:
+        connection._retire()
+        raise
+
+
+async def _warm(round_: Any, index: int, operation: Any) -> None:
+    try:
+        connection = await _initialized(operation)
+    except Exception as error:
+        round_.failed(index, error)
+        raise
+    round_.connected(index, connection)
+
+
+async def _pool_open(pool: Any, entering: bool) -> Any:
+    while (work := pool._start(True)) is not None:
+        if isinstance(work, _native._AsyncOperation):
+            if await _run(work) is False:
+                continue
+            break
+        tasks: list[asyncio.Task[None]] = []
+        try:
+            while (reservation := work.reserve()) is not None:
+                tasks.append(asyncio.create_task(_warm(work, *reservation)))
+            if tasks:
+                await asyncio.gather(*tasks)
+            work.finish()
+        except BaseException as error:
+            for task in tasks:
+                task.cancel()
+            work.stop(isinstance(error, _CancelledError))
+            raise
+        break
+    return pool if entering else None
+
+
+async def _pool_close(pool: Any, value: Any) -> None:
+    idle = pool._seal()
+    if not idle:
+        return
+    try:
+        if isinstance(value, _CancelledError):
+            return
+        timeout = pool.options.connect_timeout
+        async with asyncio.timeout(2.0 if timeout is None else min(timeout, 2.0)):
+            await asyncio.gather(*(conn.close() for conn in idle), return_exceptions=True)
+    except TimeoutError:
+        pass
+    finally:
+        for conn in idle:
+            conn._retire()
+
+
+async def _borrow(pool: Any) -> Any:
+    request = pool._start(False)
+    if isinstance(request, _native._AsyncOperation):
+        request = await _run(request)
+    try:
+        if (probe := request.probe()) is not None:
+            try:
+                alive = await _run(probe)
+            except _native.SQLAeroError:
+                alive = False
+            if not alive:
+                request.replace()
+        operation = request.dial()
+        connection = None if operation is None else await _initialized(operation)
+        return request.deliver(connection)
+    except BaseException as error:
+        request.failed(isinstance(error, _CancelledError))
+        raise
+
+
+async def _return(connection: Any, primary: Any, scope: Any = None) -> None:
+    cancelled = isinstance(primary, _CancelledError)
+    cleanup = None
+    try:
+        cleanup = connection._pool_return(cancelled, scope)
+        if cleanup is not None:
+            operation = cleanup.start()
+            result = await _run(operation)
+            if result is not None:
+                await _finish_init(result)
+            cleanup.finish(result)
+    except BaseException as error:
+        if cleanup is not None:
+            cleanup.failed(isinstance(error, _CancelledError))
+        elif scope is not None or cancelled:
+            connection._abandon(cancelled)
+        if primary is None or isinstance(error, _CancelledError):
+            raise
+        connection._record_cleanup(primary, error)
+
+
+async def _close_connection(connection: Any, kind: int) -> None:
+    if connection._pooled():
+        await _return(connection, None)
+    else:
+        await _command(connection, kind)
+
+
+async def _pool_transaction_enter(owner: Any) -> Any:
+    pool = owner._preflight()
+    connection = await _borrow(pool)
+    try:
+        scope = owner._transaction(connection)
+        cursor = await scope.__aenter__()
+        owner._claim(connection, scope)
+        return cursor
+    except BaseException as error:
+        await _return(connection, error)
+        raise
+
+
+async def _pool_transaction_exit(owner: Any, value: Any) -> None:
+    connection, scope = owner._take()
+    try:
+        await _transaction_exit(scope, connection, value)
+    except BaseException as error:
+        await _return(connection, error, scope)
+        raise
+    await _return(connection, value, scope)
+
+
+_hooks += (_pool_open, _pool_close, _pool_transaction_enter, _pool_transaction_exit, _close_connection)

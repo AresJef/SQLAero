@@ -6,7 +6,9 @@ external side effects; a matching code does not establish transaction safety.
 """
 
 from collections.abc import Callable
-from functools import wraps
+from functools import partial, wraps
+from inspect import iscoroutinefunction
+from typing import Any, cast
 from typing import ParamSpec, TypeVar
 
 from ._sqlaero import Retry as Retry, RetryAttempt as RetryAttempt, RetryRule as RetryRule
@@ -41,6 +43,22 @@ def retry(
     def decorate(function: Callable[P, R]) -> Callable[P, R]:
         if not callable(function):
             raise TypeError('retry can decorate only a callable')
+
+        target: Any = function
+        while isinstance(target, partial):
+            target = target.func
+        if iscoroutinefunction(target):
+            policy: Any = configuration
+            invoke: Any = function
+
+            @wraps(function)
+            async def asynchronous(*args: P.args, **kwargs: P.kwargs) -> Any:
+                async for attempt in policy:
+                    async with attempt:
+                        return await invoke(*args, **kwargs)
+                raise RuntimeError('retry traversal ended without a result')
+
+            return cast(Callable[P, R], asynchronous)
 
         @wraps(function)
         def wrapped(*args: P.args, **kwargs: P.kwargs) -> R:

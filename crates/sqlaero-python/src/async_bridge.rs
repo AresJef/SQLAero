@@ -70,6 +70,7 @@ enum Reference {
 pub(crate) struct BoundLoop {
     pid: u32,
     reference: Mutex<Option<Reference>>,
+    pub(crate) pooled: Option<Weak<crate::async_connection::Registration>>,
 }
 
 impl BoundLoop {
@@ -108,6 +109,7 @@ impl BoundLoop {
         Ok(Self {
             pid: id(),
             reference: Mutex::new(Some(reference)),
+            pooled: None,
         })
     }
     pub(crate) fn check(&self, py: Python<'_>) -> PyResult<()> {
@@ -475,11 +477,19 @@ impl Operation {
         state.abort = Some(handle.abort_handle());
         Ok(())
     }
+    fn cancelled(&self) {
+        if self.owner.get().pid == id()
+            && let Some(registration) = self.owner.get().pooled.as_ref().and_then(Weak::upgrade)
+        {
+            registration.cancel_closed();
+        }
+    }
     fn settling(&self) -> bool {
         self.shared.settling.load(SeqCst)
     }
     fn cancel(&self) {
         self.shared.revoke();
+        drop(lock(&self.work).take());
     }
     fn deliver(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         self.owner.get().check_owner(py, Some(&self.shared.peer))?;

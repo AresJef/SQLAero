@@ -10,7 +10,7 @@ use pyo3::types::{PyBool, PyFloat, PyInt, PyList, PyTuple, PyType};
 use sqlaero_core::retry::{Policy, Run};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicU8, Ordering},
 };
 use std::time::{Duration, Instant};
 
@@ -344,6 +344,13 @@ impl Retry {
     fn wait_jitter(&self) -> bool {
         self.jitter
     }
+    fn __aiter__(slf: PyRef<'_, Self>) -> PyResult<Py<PyAny>> {
+        let py = slf.py();
+        Ok(py
+            .import("sqlaero._async_bridge")?
+            .call_method1("_attempts", (Py::new(py, Self::__iter__(slf))?,))?
+            .unbind())
+    }
     fn __iter__(slf: PyRef<'_, Self>) -> RetryIterator {
         let state = Arc::new(Mutex::new(slf.policy.run()));
         RetryIterator {
@@ -368,9 +375,9 @@ fn lock<'a>(py: Python<'_>, state: &'a Mutex<Run>) -> PyResult<std::sync::MutexG
         crate::errors::builtin_message::<PyRuntimeError>(py, "retry traversal state is unavailable")
     })
 }
-fn wait(py: Python<'_>, seconds: f64, jitter: bool) -> PyResult<()> {
+fn sample(py: Python<'_>, seconds: f64, jitter: bool) -> PyResult<f64> {
     if seconds == 0.0 {
-        return Ok(());
+        return Ok(0.0);
     }
     let seconds = if jitter {
         let mut bytes = [0; 8];
@@ -382,6 +389,9 @@ fn wait(py: Python<'_>, seconds: f64, jitter: bool) -> PyResult<()> {
     } else {
         seconds
     };
+    Ok(seconds)
+}
+fn wait(py: Python<'_>, seconds: f64) -> PyResult<()> {
     let duration = Duration::try_from_secs_f64(seconds).map_err(|_| {
         crate::errors::builtin_message::<PyValueError>(
             py,
@@ -412,6 +422,19 @@ impl RetryIterator {
         slf
     }
     fn __next__(&self, py: Python<'_>) -> PyResult<Option<RetryAttempt>> {
+        let Some((attempt, delay)) = self._next_attempt(py)? else {
+            return Ok(None);
+        };
+        wait(py, delay).inspect_err(|_| {
+            let _ = self._cancel(py);
+        })?;
+        Ok(Some(attempt))
+    }
+    fn _cancel(&self, py: Python<'_>) -> PyResult<()> {
+        lock(py, &self.state)?.cancel();
+        Ok(())
+    }
+    fn _next_attempt(&self, py: Python<'_>) -> PyResult<Option<(RetryAttempt, f64)>> {
         let owner = self.owner.as_ref().ok_or_else(|| {
             crate::errors::builtin_message::<PyRuntimeError>(py, "retry traversal was released")
         })?;
@@ -421,16 +444,17 @@ impl RetryIterator {
         let Some(delay) = delay else {
             return Ok(None);
         };
-        if let Err(error) = wait(py, delay, owner.borrow(py).jitter) {
-            lock(py, &self.state)?.cancel();
-            return Err(error);
-        }
-        Ok(Some(RetryAttempt {
-            owner: Some(owner.clone_ref(py)),
-            state: Arc::clone(&self.state),
-            entered: AtomicBool::new(false),
-            exited: AtomicBool::new(false),
-        }))
+        let seconds = sample(py, delay, owner.borrow(py).jitter).inspect_err(|_| {
+            let _ = self._cancel(py);
+        })?;
+        Ok(Some((
+            RetryAttempt {
+                owner: Some(owner.clone_ref(py)),
+                state: Arc::clone(&self.state),
+                phase: AtomicU8::new(FRESH),
+            },
+            seconds,
+        )))
     }
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
         visit.call(&self.owner)
@@ -447,20 +471,50 @@ impl RetryIterator {
 pub(crate) struct RetryAttempt {
     owner: Option<Py<Retry>>,
     state: Arc<Mutex<Run>>,
-    entered: AtomicBool,
-    exited: AtomicBool,
+    phase: AtomicU8,
 }
+const FRESH: u8 = 0;
+const SYNC_ENTERED: u8 = 1;
+const ASYNC_ENTERED: u8 = 2;
+const FINISHED: u8 = 3;
 #[pymethods]
 impl RetryAttempt {
     fn __enter__(slf: PyRef<'_, Self>) -> PyResult<PyRef<'_, Self>> {
-        let py = slf.py();
-        if slf.entered.swap(true, Ordering::AcqRel) {
+        slf._enter_mode(slf.py(), false)?;
+        Ok(slf)
+    }
+    fn __aenter__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+        slf.py()
+            .import("sqlaero._async_bridge")?
+            .call_method1("_attempt_enter", (slf,))
+    }
+    fn __aexit__<'py>(
+        slf: &Bound<'py, Self>,
+        _typ: &Bound<'py, PyAny>,
+        value: &Bound<'py, PyAny>,
+        _tb: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        slf.py()
+            .import("sqlaero._async_bridge")?
+            .call_method1("_attempt_exit", (slf, value))
+    }
+    fn _enter_mode(&self, py: Python<'_>, asynchronous: bool) -> PyResult<()> {
+        let mode = if asynchronous {
+            ASYNC_ENTERED
+        } else {
+            SYNC_ENTERED
+        };
+        if self
+            .phase
+            .compare_exchange(FRESH, mode, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
             return Err(crate::errors::builtin_message::<PyRuntimeError>(
                 py,
                 "RetryAttempt can be entered only once",
             ));
         }
-        Ok(slf)
+        Ok(())
     }
     fn __exit__(
         &self,
@@ -469,7 +523,24 @@ impl RetryAttempt {
         value: &Bound<'_, PyAny>,
         _traceback: &Bound<'_, PyAny>,
     ) -> PyResult<bool> {
-        if !self.entered.load(Ordering::Acquire) || self.exited.swap(true, Ordering::AcqRel) {
+        self._exit_mode(py, value, false)
+    }
+    fn _exit_mode(
+        &self,
+        py: Python<'_>,
+        value: &Bound<'_, PyAny>,
+        asynchronous: bool,
+    ) -> PyResult<bool> {
+        let mode = if asynchronous {
+            ASYNC_ENTERED
+        } else {
+            SYNC_ENTERED
+        };
+        if self
+            .phase
+            .compare_exchange(mode, FINISHED, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
             return Err(crate::errors::builtin_message::<PyRuntimeError>(
                 py,
                 "RetryAttempt has no active context to exit",

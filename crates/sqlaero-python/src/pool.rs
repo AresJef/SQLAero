@@ -50,7 +50,7 @@ fn discard_reason(error: &OpError) -> Return<Physical> {
         OpError::Failure(_) => Return::Discard,
     }
 }
-fn closed(py: Python<'_>) -> PyErr {
+pub(crate) fn closed(py: Python<'_>) -> PyErr {
     errors::client(py, ClientErrorCode::PoolState, "Pool is closed")
 }
 fn warn(message: &std::ffi::CStr) {
@@ -77,7 +77,7 @@ impl Drop for Inherited {
 }
 
 #[derive(Clone)]
-enum OpenError {
+pub(crate) enum OpenError {
     Saved(Arc<errors::SavedFailure>),
     CaptureFailed,
 }
@@ -754,7 +754,29 @@ fn duration(value: Argument<'_>, name: &str, default: u64) -> PyResult<Option<Du
     }
     config::timeout(value.0.as_ref(), name)
 }
-fn no_pickle(py: Python<'_>) -> PyErr {
+pub(crate) fn pool_config(
+    py: Python<'_>,
+    min_size: Argument<'_>,
+    max_size: Argument<'_>,
+    acquire_timeout: Argument<'_>,
+    max_idle_time: Argument<'_>,
+    max_lifetime: Argument<'_>,
+    max_waiting: Argument<'_>,
+) -> PyResult<PoolConfig> {
+    Ok(PoolConfig {
+        min_size: size(py, min_size, 1)?,
+        max_size: size(py, max_size, 10)?,
+        acquire_timeout: duration(acquire_timeout, "acquire_timeout", 30)?,
+        max_idle_time: duration(max_idle_time, "max_idle_time", 600)?,
+        max_lifetime: duration(max_lifetime, "max_lifetime", 3600)?,
+        max_waiting: if max_waiting.0.as_ref().is_none_or(|v| v.is_none()) {
+            None
+        } else {
+            Some(size(py, max_waiting, 0)?)
+        },
+    })
+}
+pub(crate) fn no_pickle(py: Python<'_>) -> PyErr {
     errors::builtin_message::<PyTypeError>(py, "Pool objects cannot be pickled")
 }
 #[pymethods]
@@ -771,18 +793,15 @@ impl Pool {
         max_waiting: Argument<'_>,
     ) -> PyResult<Self> {
         let py = options.py();
-        let config = PoolConfig {
-            min_size: size(py, min_size, 1)?,
-            max_size: size(py, max_size, 10)?,
-            acquire_timeout: duration(acquire_timeout, "acquire_timeout", 30)?,
-            max_idle_time: duration(max_idle_time, "max_idle_time", 600)?,
-            max_lifetime: duration(max_lifetime, "max_lifetime", 3600)?,
-            max_waiting: if max_waiting.0.as_ref().is_none_or(|v| v.is_none()) {
-                None
-            } else {
-                Some(size(py, max_waiting, 0)?)
-            },
-        };
+        let config = pool_config(
+            py,
+            min_size,
+            max_size,
+            acquire_timeout,
+            max_idle_time,
+            max_lifetime,
+            max_waiting,
+        )?;
         let core = pool::Pool::new(config, process::id())
             .map_err(|msg| errors::builtin_message::<PyValueError>(py, msg))?;
         Ok(Self {
@@ -895,7 +914,7 @@ impl Pool {
 }
 /// Immutable point-in-time pool counters.
 #[pyclass(frozen, module = "sqlaero")]
-pub(crate) struct PoolStats(pool::PoolStats);
+pub(crate) struct PoolStats(pub(crate) pool::PoolStats);
 
 impl std::fmt::Debug for PoolStats {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
