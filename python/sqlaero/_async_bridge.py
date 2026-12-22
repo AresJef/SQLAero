@@ -123,11 +123,7 @@ async def _connection_exit(connection: Any, value: Any) -> None:
     except Exception as error:
         if value is None:
             raise
-        try:
-            BaseException.add_note(value, f"Connection cleanup failed: {error!r}")
-        except Exception:
-            # Preserve the original exception even if diagnostics cannot be built.
-            pass
+        connection._record_cleanup(value, error)
 
 
 async def _local(peer: Any, value: object = None) -> object:

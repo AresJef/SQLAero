@@ -214,7 +214,7 @@ impl<T: Received> Received for Managed<T> {
 }
 
 #[derive(Clone, Copy)]
-enum FailureOutcome {
+pub(crate) enum FailureOutcome {
     NotSent,
     Sending,
     AwaitingResponse,
@@ -222,11 +222,84 @@ enum FailureOutcome {
     Confirmed,
     Paused(ResourcePause),
 }
+pub(crate) fn record_server_error(native: &NativeConnection, role: CommandRole) {
+    if let Ok(mut facts) = native.facts.lock() {
+        facts.invalidate_status();
+        if role == CommandRole::UserSql {
+            // ERR carries no tracked variable changes.
+            // Arbitrary SQL/triggers may already have
+            // applied settings before this error.
+            facts.invalidate_settings();
+            facts.database = None;
+        }
+    }
+}
+pub(crate) fn note_init(py: Python<'_>, primary: &PyErr, index: usize, executed: bool) {
+    errors::note_format(
+        py,
+        primary,
+        format_args!(
+            "while processing init_sql[{index}]; {index} earlier SQL units completed; current SQL unit execution confirmed={executed}. Later initialization units were not sent. Closing the failed connection does not confirm rollback or undo committed effects."
+        ),
+    );
+}
 impl FailureOutcome {
+    pub(crate) fn classify(
+        native: &NativeConnection,
+        job: &Query,
+        confirmed: Option<CommandConfirmation>,
+    ) -> Self {
+        let progress = job.progress();
+        if let Some(confirmation) = confirmed {
+            if let Ok(mut facts) = native.facts.lock() {
+                facts.invalidate_settings();
+                facts.database = None;
+                facts.status = Some(confirmation.status());
+            }
+            FailureOutcome::Confirmed
+        } else {
+            if progress != RequestProgress::NotSent
+                && let Ok(mut facts) = native.facts.lock()
+            {
+                facts.invalidate_unconfirmed();
+            }
+            if job.received_server_err() {
+                FailureOutcome::ServerErr
+            } else {
+                match progress {
+                    RequestProgress::NotSent => FailureOutcome::NotSent,
+                    RequestProgress::Sending => FailureOutcome::Sending,
+                    RequestProgress::AwaitingResponse => FailureOutcome::AwaitingResponse,
+                }
+            }
+        }
+    }
+    pub(crate) fn note_transaction(self, py: Python<'_>, error: &PyErr, sql: &[u8]) {
+        if self.unknown() {
+            // These are this library's fixed controls, not a parser or
+            // inference over arbitrary user SQL.
+            let action = match sql {
+                b"COMMIT AND NO CHAIN NO RELEASE" => Some("COMMIT"),
+                b"ROLLBACK AND NO CHAIN NO RELEASE" => Some("ROLLBACK"),
+                b"START TRANSACTION" => Some("BEGIN"),
+                _ => None,
+            };
+            if let Some(action) = action {
+                errors::note_format(
+                    py,
+                    error,
+                    format_args!(
+                        "{action} outcome is unknown; no complete confirmation was received. The action was not replayed and must not be assumed unexecuted."
+                    ),
+                );
+            }
+        }
+    }
+
     fn unknown(self) -> bool {
         matches!(self, Self::Sending | Self::AwaitingResponse)
     }
-    fn diagnostic(self) -> &'static str {
+    pub(crate) fn diagnostic(self) -> &'static str {
         match self {
             Self::NotSent => "The current request was not sent.",
             Self::Sending => {
@@ -479,6 +552,7 @@ pub(crate) struct ConnectionState {
     pub(crate) types: Py<ScalarTypes>,
     pub(crate) result_limit: usize,
     tcp_keepalive: Option<u16>,
+    configured_send: usize,
     pub(crate) max_send: usize,
     pub(crate) max_receive: usize,
     total_result_limit: usize,
@@ -794,29 +868,7 @@ impl Connection {
     ) -> DriveFailure {
         let progress = job.progress();
         let confirmed = job.take_confirmation();
-        let outcome = if let Some(confirmation) = confirmed {
-            if let Ok(mut facts) = self.native.facts.lock() {
-                facts.invalidate_settings();
-                facts.database = None;
-                facts.status = Some(confirmation.status());
-            }
-            FailureOutcome::Confirmed
-        } else {
-            if progress != RequestProgress::NotSent
-                && let Ok(mut facts) = self.native.facts.lock()
-            {
-                facts.invalidate_unconfirmed();
-            }
-            if job.received_server_err() {
-                FailureOutcome::ServerErr
-            } else {
-                match progress {
-                    RequestProgress::NotSent => FailureOutcome::NotSent,
-                    RequestProgress::Sending => FailureOutcome::Sending,
-                    RequestProgress::AwaitingResponse => FailureOutcome::AwaitingResponse,
-                }
-            }
-        };
+        let outcome = FailureOutcome::classify(&self.native, job, confirmed);
         let signal = matches!(error, OpError::Signal(_));
         if !keep_unsent || progress != RequestProgress::NotSent {
             if signal {
@@ -1041,16 +1093,7 @@ impl Connection {
                                 self.publish(py, lease, &completion).err()
                             });
                     if let QueryError::Result(ResultError::Server(_)) = &error {
-                        if let Ok(mut facts) = self.native.facts.lock() {
-                            facts.invalidate_status();
-                            if role == CommandRole::UserSql {
-                                // ERR carries no tracked variable changes.
-                                // Arbitrary SQL/triggers may already have
-                                // applied settings before this error.
-                                facts.invalidate_settings();
-                                facts.database = None;
-                            }
-                        }
+                        record_server_error(&self.native, role);
                         let mapped = errors::query_with_codec(py, &error, error_codec);
                         if let Some(secondary) = managed_publication_error {
                             errors::additional(
@@ -1131,25 +1174,7 @@ impl Connection {
         if let Err(failure) = self.drive(py, lease, job, budget, CommandRole::InternalControl) {
             attempt.started = !matches!(failure.outcome, FailureOutcome::NotSent);
             attempt.confirmed = failure.confirmation().is_some();
-            if failure.outcome.unknown() {
-                // These are this library's fixed controls, not a parser or
-                // inference over arbitrary user SQL.
-                let action = match sql {
-                    b"COMMIT AND NO CHAIN NO RELEASE" => Some("COMMIT"),
-                    b"ROLLBACK AND NO CHAIN NO RELEASE" => Some("ROLLBACK"),
-                    b"START TRANSACTION" => Some("BEGIN"),
-                    _ => None,
-                };
-                if let Some(action) = action {
-                    errors::note_format(
-                        py,
-                        &failure.error,
-                        format_args!(
-                            "{action} outcome is unknown; no complete confirmation was received. The action was not replayed and must not be assumed unexecuted."
-                        ),
-                    );
-                }
-            }
+            failure.outcome.note_transaction(py, &failure.error, sql);
             return Err(failure.into());
         }
         attempt.started = true;
@@ -1332,13 +1357,7 @@ impl Connection {
                 OpError::check(py, budget)
             })();
             if let Err(primary) = result {
-                errors::note_format(
-                    py,
-                    primary.error(),
-                    format_args!(
-                        "while processing init_sql[{index}]; {index} earlier SQL units completed; current SQL unit execution confirmed={executed}. Later initialization units were not sent. Closing the failed connection does not confirm rollback or undo committed effects."
-                    ),
-                );
+                note_init(py, primary.error(), index, executed);
                 return Err(primary);
             }
         }
@@ -1851,7 +1870,7 @@ macro_rules! connection_api {
             #[setter] fn set_operation_timeout(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<()> { self.set_operation_timeout_impl(py, value) }
             /// Configured client send limit in bytes; server/protocol limits may
             /// be lower. Read-only and reliably readable after close.
-            #[getter] fn max_allowed_packet(&self) -> usize { self.max_send }
+            #[getter] fn max_allowed_packet(&self) -> usize { self.configured_send }
             /// Configured client logical receive limit in bytes, readable after close.
             #[getter] fn max_received_packet(&self) -> usize { self.max_receive }
             /// Native per-result capacity limit in bytes, readable after close.
@@ -2413,7 +2432,7 @@ pub(crate) fn wrap_state(
     let wire = lease.info().map_err(|e| errors::access(py, e))?;
     let selected = input.policy;
     let options = input.decode;
-    let max_send = input.limits.max_allowed_packet;
+    let max_send = wire.max_send;
     let max_receive = input.limits.max_received_packet;
     let result_limit = input.limits.result_memory_limit;
     let total_limit = input.limits.total_result_memory_limit;
@@ -2459,6 +2478,7 @@ pub(crate) fn wrap_state(
         }),
         types,
         result_limit,
+        configured_send: input.limits.max_allowed_packet,
         max_send,
         max_receive,
         total_result_limit: total_limit,
@@ -2555,6 +2575,7 @@ pub(crate) mod tests {
             }),
             types: Py::new(py, ScalarTypes::new(py).unwrap()).unwrap(),
             result_limit,
+            configured_send: max_send,
             max_send,
             max_receive,
             total_result_limit,

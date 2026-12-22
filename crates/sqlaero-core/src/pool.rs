@@ -696,20 +696,33 @@ impl<T, W, E: Clone> Turn<'_, T, W, E> {
     }
     /// Cancel the owner and detach partial warmup for local disposal.
     pub fn cancel_open(&mut self, owner: Opening) -> VecDeque<Entry<T>> {
-        self.cancel_parallel_open(owner, 0)
+        self.cancel_opening(owner, None)
     }
 
     /// Cancel a warmup, counting only live sockets destroyed by the owner
     /// among outstanding dials. Published partial entries are counted by abort.
-    /// After close, outstanding dials settle independently through their tickets.
+    /// After close, the owner still settles all outstanding warmup tickets.
+    /// Already detached idle entries belong to close and are excluded.
     pub fn cancel_parallel_open(&mut self, owner: Opening, destroyed: usize) -> VecDeque<Entry<T>> {
+        self.cancel_opening(owner, Some(destroyed))
+    }
+
+    fn cancel_opening(&mut self, owner: Opening, parallel: Option<usize>) -> VecDeque<Entry<T>> {
         if !self.same_opening(&owner) {
             return VecDeque::new();
+        }
+        if let Some(destroyed) = parallel {
+            // Only this opening generation can have outstanding dials here.
+            let counts = &mut self.0.counts;
+            counts.discards += destroyed.min(counts.connecting) as u64;
+            if self.0.state == State::Closed {
+                counts.connecting = 0;
+                self.0.opening_gen += 1;
+            }
         }
         match self.0.state {
             State::Opening => {
                 self.0.counts.cancellations += 1;
-                self.0.counts.discards += destroyed.min(self.0.counts.connecting) as u64;
                 self.abort(None)
             }
             State::Closed => {

@@ -4,7 +4,7 @@ use crate::{
     async_bridge::{Acquire, BoundLoop, Operation},
     async_rt, config,
     connect_options::{ConnectOptions, ParseMode, RawConnectArgs},
-    connection::{self, ConnectionState, SessionSettings},
+    connection::{self, CommandRole, ConnectionState, FailureOutcome, SessionSettings},
     errors,
     input::ScalarTypes,
     target::mysql::{command, text},
@@ -16,13 +16,14 @@ use pyo3::{
 };
 use sqlaero_core::{
     bind::writer,
+    charset::output::OutputCodec,
     config::connect::ConnectConfig,
     protocol::{CapabilityFlags, StatusFlags, framing::WireError},
     result::{decode::Options, text::Response},
     session::{
         connect::{ConnectError, ConnectParams, ConnectTls, Endpoint, Establish, PublicKeySource},
         initialize::{self, Initialize, InitializeError},
-        query::{Query, QueryError},
+        query::{CommandConfirmation, Query, QueryError},
         shared::{AccessError, Connection as Native, OwnedLease},
     },
     transport::{
@@ -188,8 +189,55 @@ pub(crate) enum Delivery {
     Done,
     Alive(bool),
     Warnings(Box<Response>, Options, IoBudget),
-    Failed(Failure, &'static str),
+    Failed(Failure, &'static str, Option<Progress>),
 }
+pub(crate) struct Progress {
+    kind: Kind,
+    codec: Option<OutputCodec>,
+    outcome: FailureOutcome,
+    confirmed: Option<CommandConfirmation>,
+    init: Option<usize>,
+    executed: bool,
+    completed_sets: usize,
+}
+
+impl Progress {
+    fn annotate(&self, py: Python<'_>, error: &PyErr) {
+        // COM_QUIT has no response and exposes no Query framing progress.
+        if self.kind == Kind::Close {
+            return;
+        }
+        errors::note(py, error, self.outcome.diagnostic());
+        if let Some(sql) = self.kind.transaction_sql() {
+            self.outcome.note_transaction(py, error, sql);
+        }
+        if let Some(index) = self.init {
+            connection::note_init(py, error, index, self.executed);
+            if self.completed_sets > 0 && !self.executed {
+                errors::note_format(
+                    py,
+                    error,
+                    format_args!(
+                        "{} earlier result sets completed in the current initialization unit.",
+                        self.completed_sets
+                    ),
+                );
+            }
+        }
+    }
+}
+
+impl Kind {
+    fn transaction_sql(self) -> Option<&'static [u8]> {
+        match self {
+            Self::Begin => Some(b"START TRANSACTION"),
+            Self::Commit => Some(b"COMMIT AND NO CHAIN NO RELEASE"),
+            Self::Rollback => Some(b"ROLLBACK AND NO CHAIN NO RELEASE"),
+            _ => None,
+        }
+    }
+}
+
 impl Job {
     pub(crate) async fn drive(self, cancel: &CancelGate) -> Delivery {
         let stage = match &self {
@@ -197,13 +245,42 @@ impl Job {
             Self::Command(command) => command.kind.stage(),
         };
         let Some(gate) = async_rt::current_blocking_gate() else {
-            return Delivery::Failed(Failure::Inactive, stage);
+            return Delivery::Failed(Failure::Inactive, stage, None);
         };
         match self {
-            Self::Dial(dial) => dial.run(&gate, cancel).await,
-            Self::Command(command) => command.run(&gate).await,
+            Self::Dial(dial) => dial
+                .run(&gate, cancel)
+                .await
+                .unwrap_or_else(|e| Delivery::Failed(e, stage, None)),
+            Self::Command(command) => {
+                let mut progress = Progress {
+                    kind: command.kind,
+                    codec: None,
+                    outcome: FailureOutcome::NotSent,
+                    confirmed: None,
+                    init: command.init.as_ref().map(|init| init.index),
+                    executed: false,
+                    completed_sets: 0,
+                };
+                let native = command.native.clone();
+                let multi = command.multi;
+                match command.run(&gate, &mut progress).await {
+                    Ok(delivery) => delivery,
+                    Err(error) => {
+                        // Retirement clears mutable facts. Restore only a verified final ACK.
+                        if let Some(ack) = progress.confirmed
+                            && let Ok(mut facts) = native.facts.lock()
+                        {
+                            facts.status = Some(ack.status());
+                            if let Some(enabled) = multi {
+                                facts.multi_statements = Some(enabled);
+                            }
+                        }
+                        Delivery::Failed(error, stage, Some(progress))
+                    }
+                }
+            }
         }
-        .unwrap_or_else(|error| Delivery::Failed(error, stage))
     }
 }
 impl Dial {
@@ -253,7 +330,7 @@ impl Delivery {
                 AsyncConnection::connected(py, owner, &config, *ready)
                     .map_err(|e| errors::at(py, e, "connect"))
             }
-            Self::Warnings(response, options, budget) => {
+            Self::Warnings(response, options, budget) => (|| {
                 let Response::Rows(rows) = *response else {
                     return Err(errors::wire(
                         py,
@@ -270,16 +347,25 @@ impl Delivery {
                 )?
                 .into_any()
                 .unbind())
-            }
-            Self::Failed(failure, stage) => {
+            })()
+            .map_err(|e| {
+                errors::note(py, &e, FailureOutcome::Confirmed.diagnostic());
+                errors::at(py, e, Kind::ShowWarnings.stage())
+            }),
+            Self::Failed(failure, stage, progress) => {
                 let error = match failure {
                     Failure::Tls(e) => config::tls_config_error(py, e),
                     Failure::Setup(e) => errors::initialize(py, e),
-                    Failure::Query(e) => errors::query(py, e),
+                    Failure::Query(e) => {
+                        errors::query_with_codec(py, e, progress.as_ref().and_then(|p| p.codec))
+                    }
                     Failure::Inactive => {
                         errors::internal_state(py, "inactive asynchronous runtime")
                     }
                 };
+                if let Some(progress) = progress {
+                    progress.annotate(py, &error);
+                }
                 Err(errors::at(py, error, stage))
             }
         }
@@ -476,10 +562,24 @@ impl AsyncConnection {
         else {
             return Ok(None);
         };
-        crate::control::check(py, &initial.budget)?;
-        let Some(sql) = initial.units.get(initial.index) else {
+        let index = initial.index;
+        if index == initial.units.len() {
+            // Delivery may have been delayed after the last confirmation.
+            crate::control::check(py, &initial.budget).inspect_err(|e| {
+                errors::note_format(py, e, format_args!("All {index} init_sql units completed before connection delivery failed. Closing the connection does not confirm rollback."));
+            })?;
             return Ok(None);
-        };
+        }
+        self.prepare_init(py, initial).map(Some).inspect_err(|e| {
+            connection::note_init(py, e, index, false);
+        })
+    }
+    fn prepare_init(&self, py: Python<'_>, initial: Initialization) -> PyResult<Operation> {
+        crate::control::check(py, &initial.budget)?;
+        let sql = initial
+            .units
+            .get(initial.index)
+            .ok_or_else(|| errors::internal_state(py, "invalid initialization index"))?;
         let context = self.context(py)?.0;
         let mut bytes = Vec::new();
         writer::append(&mut bytes, b"\x03", context.limit).map_err(|e| errors::wire(py, e))?;
@@ -504,7 +604,7 @@ impl AsyncConnection {
                 next: self.initial.clone(),
             }),
         };
-        Ok(Some(self.submit(py, command, settling)))
+        Ok(self.submit(py, command, settling))
     }
     fn submit(&self, py: Python<'_>, command: Command, settling: Arc<AtomicBool>) -> Operation {
         let slot = command.lease.slot();
@@ -547,9 +647,13 @@ impl AsyncConnection {
         match kind {
             Kind::Close => (),
             Kind::Ping => append(&[14])?,
-            Kind::Begin => append(b"\x03START TRANSACTION")?,
-            Kind::Commit => append(b"\x03COMMIT AND NO CHAIN NO RELEASE")?,
-            Kind::Rollback => append(b"\x03ROLLBACK AND NO CHAIN NO RELEASE")?,
+            Kind::Begin | Kind::Commit | Kind::Rollback => {
+                append(&[3])?;
+                append(
+                    kind.transaction_sql()
+                        .ok_or_else(|| errors::internal_state(py, "invalid transaction command"))?,
+                )?;
+            }
             Kind::ShowWarnings => append(b"\x03SHOW WARNINGS")?,
             Kind::SetAutocommit => {
                 let enabled = config::boolean(value, "enabled")?;
@@ -568,6 +672,7 @@ impl AsyncConnection {
             }
             Kind::SetMultiStatements => {
                 let enabled = config::boolean(value, "enabled")?;
+                crate::control::check(py, &budget)?;
                 if self.facts(py)?.multi_statements == Some(enabled) {
                     return Ok(py.None());
                 }
@@ -643,30 +748,102 @@ pub(crate) struct Command {
     init: Option<Confirmation>,
 }
 impl Command {
-    async fn run(mut self, gate: &AsyncBlockingGate) -> Result<Delivery, Failure> {
+    // One Ready represents a single result. Keep the same lease, query and
+    // deadline until the protocol confirms the entire command.
+    async fn exchange(
+        &mut self,
+        query: &mut Query,
+        gate: &AsyncBlockingGate,
+        progress: &mut Progress,
+    ) -> Result<Response, Failure> {
+        let role = if self.kind == Kind::Initialize {
+            CommandRole::UserSql
+        } else {
+            CommandRole::InternalControl
+        };
+        progress.codec = if role == CommandRole::InternalControl {
+            self.native
+                .facts
+                .lock()
+                .map_err(|_| Failure::Inactive)?
+                .metadata_codec()
+        } else {
+            None
+        };
+        progress.confirmed = None;
+        progress.completed_sets = 0;
+        loop {
+            let response = match self
+                .lease
+                .query_async(query, &mut self.budget, gate, &[])
+                .await
+            {
+                Ok(response) => response,
+                Err(error) => {
+                    if query.received_server_err() {
+                        connection::record_server_error(&self.native, role);
+                        progress.outcome = FailureOutcome::ServerErr;
+                    } else {
+                        progress.confirmed = query.take_confirmation();
+                        progress.outcome =
+                            FailureOutcome::classify(&self.native, query, progress.confirmed);
+                        progress.executed |= progress.confirmed.is_some();
+                    }
+                    return Err(error.into());
+                }
+            };
+            if query.is_finished() {
+                progress.confirmed = Some(CommandConfirmation::from_response(&response));
+                progress.outcome = FailureOutcome::Confirmed;
+                progress.executed = true;
+            } else {
+                progress.outcome = FailureOutcome::AwaitingResponse;
+            }
+            let reference = {
+                let mut facts = self.native.facts.lock().map_err(|_| Failure::Inactive)?;
+                let reference =
+                    connection::apply_completion(&mut facts, response.completion(), self.limit)
+                        .map_err(QueryError::from)?;
+                if query.is_finished()
+                    && let Some(enabled) = self.multi
+                {
+                    facts.multi_statements = Some(enabled);
+                }
+                reference
+            };
+            if let Some(context) = reference {
+                self.native
+                    .remember_context(context)
+                    .map_err(|_| Failure::Inactive)?;
+            }
+            if query.is_finished() {
+                return Ok(response);
+            }
+            progress.completed_sets += 1;
+        }
+    }
+
+    async fn run(
+        mut self,
+        gate: &AsyncBlockingGate,
+        progress: &mut Progress,
+    ) -> Result<Delivery, Failure> {
         let Some(mut query) = self.query.take() else {
             self.lease.close_async(&mut self.budget).await?;
             return Ok(Delivery::Done);
         };
-        let response = match self
-            .lease
-            .query_async(&mut query, &mut self.budget, gate, &[])
-            .await
-        {
+        let response = match self.exchange(&mut query, gate, progress).await {
             Ok(response) => response,
-            Err(e) => {
+            Err(error) => {
                 if query.received_server_err() {
-                    self.native
-                        .facts
-                        .lock()
-                        .map_err(|_| Failure::Inactive)?
-                        .invalidate_status();
-                    self.lease.finish()?;
+                    // Preserve the original server error even if settlement fails.
+                    let _ = self.lease.finish();
                 }
                 if self.kind == Kind::Ping
-                    && connection::unavailable(&e)
+                    && let Failure::Query(e) = &error
+                    && connection::unavailable(e)
                     && !matches!(
-                        &e,
+                        e,
                         QueryError::Channel(
                             ChannelError::Timeout(_)
                                 | ChannelError::Transport(
@@ -677,37 +854,15 @@ impl Command {
                 {
                     return Ok(Delivery::Alive(false));
                 }
-                return Err(e.into());
+                return Err(error);
             }
         };
-        let reference = {
-            let mut facts = self.native.facts.lock().map_err(|_| Failure::Inactive)?;
-            let reference =
-                connection::apply_completion(&mut facts, response.completion(), self.limit)
-                    .map_err(QueryError::from)?;
-            if let Some(enabled) = self.multi {
-                facts.multi_statements = Some(enabled);
-            }
-            reference
-        };
-        if let Some(context) = reference {
-            self.native
-                .remember_context(context)
-                .map_err(|_| Failure::Inactive)?;
-        }
-        if let Some(mut init) = self.init {
-            let result = self
-                .lease
-                .query_async(&mut init.query, &mut self.budget, gate, &[])
-                .await?;
-            self.native
-                .facts
-                .lock()
-                .map_err(|_| Failure::Inactive)?
-                .apply(result.completion())
-                .map_err(QueryError::from)?;
+        if let Some(mut init) = self.init.take() {
+            let result = self.exchange(&mut init.query, gate, progress).await?;
             let Response::Rows(rows) = result else {
-                return Err(Failure::Inactive);
+                return Err(Failure::Setup(InitializeError::Confirmation(
+                    "session state confirmation returned no row result",
+                )));
             };
             let context = {
                 let mut facts = self.native.facts.lock().map_err(|_| Failure::Inactive)?;
@@ -760,6 +915,9 @@ macro_rules! async_methods {
             fn _check_open(&self, py: Python<'_>) -> PyResult<()> { self.check(py)?; self.open(py) }
             fn _check_loop(&self, py: Python<'_>) -> PyResult<()> { self.check(py) }
             fn _retire(&self) { self.retire(); }
+            fn _record_cleanup(&self, py: Python<'_>, primary: &Bound<'_, PyAny>, secondary: &Bound<'_, PyAny>) {
+                errors::additional(py, &PyErr::from_value(primary.clone()), PyErr::from_value(secondary.clone()), "connection.close");
+            }
             fn _initialize(&self, py: Python<'_>) -> PyResult<Option<crate::async_bridge::Operation>> {
                 self.initialize(py).map_err(|error| errors::at(py, error, "connect"))
             }

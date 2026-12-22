@@ -1623,31 +1623,49 @@ fn delayed_claim_and_relay_count_only_live_idle_replacements()
 #[test]
 fn parallel_cancel_counts_only_destroyed_sockets() -> Result<(), Box<dyn std::error::Error>> {
     let now = Instant::now();
-    for closed in [false, true] {
-        let mut pool = Pool::new(
-            PoolConfig {
-                min_size: 4,
-                ..PoolConfig::default()
-            },
-            1,
-        )?;
-        let mut turn = pool.enter(1).0;
-        let owner = start_opening(&mut turn, now)?;
-        let first = turn.warm_parallel(&owner).ok_or("missing partial dial")?;
-        assert!(turn.connect_succeeded(first, entry(1, now)).is_ok());
-        for _ in 0..3 {
-            assert!(turn.warm_parallel(&owner).is_some());
+    for close_first in [false, true] {
+        for partial in [false, true] {
+            for destroyed in [0, 2, 3] {
+                let mut pool = Pool::new(
+                    PoolConfig {
+                        min_size: 3 + usize::from(partial),
+                        ..PoolConfig::default()
+                    },
+                    1,
+                )?;
+                let mut turn = pool.enter(1).0;
+                let owner = start_opening(&mut turn, now)?;
+                if partial {
+                    let first = turn.warm_parallel(&owner).ok_or("missing partial dial")?;
+                    assert!(turn.connect_succeeded(first, entry(1, now)).is_ok());
+                }
+                let success = turn.warm_parallel(&owner).ok_or("missing success ticket")?;
+                let failure = turn.warm_parallel(&owner).ok_or("missing failure ticket")?;
+                let unused = turn.warm_parallel(&owner).ok_or("missing reservation")?;
+                if close_first {
+                    assert_eq!(turn.close().len(), usize::from(partial));
+                }
+                let aborted = turn.cancel_parallel_open(owner, destroyed);
+                assert_eq!(aborted.len(), usize::from(partial && !close_first));
+                assert!(turn.close().is_empty());
+                let expected = PoolStats {
+                    cancellations: 1,
+                    connects: u64::from(partial),
+                    discards: (destroyed + aborted.len()) as u64,
+                    ..PoolStats::default()
+                };
+                assert_eq!(turn.snapshot(), (State::Closed, expected));
+                assert!(turn.connect_succeeded(success, entry(2, now)).is_err());
+                assert!(turn.connect_failed(failure, &Failure::Cancelled).is_empty());
+                assert!(
+                    turn.relay_unclaimed(Grant::Connect(unused), now)
+                        .revoked
+                        .is_some()
+                );
+                assert!(matches!(turn.begin_open(now, || ())?, Open::Closed));
+                assert_eq!(turn.snapshot(), (State::Closed, expected));
+            }
         }
-        if closed {
-            assert_eq!(turn.close().len(), 1);
-        }
-        assert_eq!(
-            turn.cancel_parallel_open(owner, 2).len(),
-            usize::from(!closed)
-        );
-        let stats = turn.snapshot().1;
-        assert_eq!(stats.discards, if closed { 0 } else { 3 });
-        assert_eq!(stats.cancellations, 1);
     }
     Ok(())
 }
