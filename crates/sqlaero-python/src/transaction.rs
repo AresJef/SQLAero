@@ -38,6 +38,12 @@ impl Drop for Operation<'_> {
         self.0.store(false, Ordering::Release);
     }
 }
+pub(crate) const ROLLBACK_CONFIRMED: &str = "ROLLBACK of the current transaction was confirmed; earlier commits and nontransactional effects are not undone.";
+pub(crate) const DRAIN_FAILED: &str =
+    "COMMIT was not attempted because draining the active response failed.";
+pub(crate) const ROLLBACK_UNAVAILABLE: &str = "ROLLBACK was not attempted because the connection is retired; closing does not confirm a rollback.";
+pub(crate) const COMMIT_CONFIRMED: &str = "COMMIT was fully confirmed; the later local failure does not make its outcome unknown. No rollback or repeated commit was sent.";
+
 impl Transaction {
     pub(crate) fn new(
         connection: Py<Connection>,
@@ -89,11 +95,7 @@ impl Transaction {
         primary: &PyErr,
     ) {
         if connection.native.is_closed() {
-            Self::note(
-                py,
-                primary,
-                "ROLLBACK was not attempted because the connection is retired; closing does not confirm a rollback.",
-            );
+            Self::note(py, primary, ROLLBACK_UNAVAILABLE);
             return;
         }
         if budget.check().is_err() {
@@ -114,11 +116,7 @@ impl Transaction {
             &mut attempt,
         );
         if attempt.confirmed {
-            Self::note(
-                py,
-                primary,
-                "ROLLBACK of the current transaction was confirmed; earlier commits and nontransactional effects are not undone.",
-            );
+            Self::note(py, primary, ROLLBACK_CONFIRMED);
         }
         if let Err(error) = result {
             if !attempt.confirmed {
@@ -349,11 +347,7 @@ impl Transaction {
             acquired = true;
             if let Some(primary) = &primary {
                 if business.is_none() {
-                    Self::note(
-                        py,
-                        primary,
-                        "COMMIT was not attempted because draining the active response failed.",
-                    );
+                    Self::note(py, primary, DRAIN_FAILED);
                 }
                 Self::rollback_after_error(&connection, py, &mut lease, budget, primary);
             } else {
@@ -369,11 +363,7 @@ impl Transaction {
                 if let Err(error) = result {
                     let error = errors::at(py, error.into(), "transaction.commit");
                     if commit.confirmed {
-                        Self::note(
-                            py,
-                            &error,
-                            "COMMIT was fully confirmed; the later local failure does not make its outcome unknown. No rollback or repeated commit was sent.",
-                        );
+                        Self::note(py, &error, COMMIT_CONFIRMED);
                     } else if commit.started && connection.native.is_closed() {
                         Self::note(
                             py,

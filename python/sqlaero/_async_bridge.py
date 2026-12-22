@@ -208,21 +208,56 @@ async def _transaction_exit(scope: Any, connection: Any, value: Any) -> None:
         if isinstance(value, _CancelledError):
             cursor._abort()
             return
-        closing = True
+        primary = value
         try:
-            await cursor.close()
-            closing = False
-            await _run(scope._end(value is None))
+            await _cursor(cursor, "close", scope)
         except _CancelledError:
-            if not scope._exit_confirmed():
-                cursor._abort()
+            cursor._abort()
             raise
         except BaseException as error:
-            if not isinstance(error, _native.InterfaceBusyError) and not scope._exit_confirmed():
-                connection._retire()
-            if value is None:
+            cursor._retire()
+            if primary is None:
+                primary = error
+                if not isinstance(error, _native.InterfaceBusyError):
+                    scope._drain_failure(error)
+            else:
+                scope._cleanup(primary, error, False)
+            if isinstance(error, _native.InterfaceBusyError):
+                scope._busy(primary, value is None)
+                if value is None:
+                    raise
+                return
+        if primary is None:
+            try:
+                await _run(scope._end(True))
+                return
+            except _CancelledError:
+                if not scope._exit_confirmed():
+                    cursor._abort()
                 raise
-            scope._cleanup(value, error, not closing)
+            except BaseException as error:
+                if scope._exit_confirmed():
+                    scope._confirmed(error, True)
+                    raise
+                if isinstance(error, _native.InterfaceBusyError):
+                    scope._busy(error, True)
+                    raise
+                primary = error
+        if scope._can_rollback(primary):
+            try:
+                await _run(scope._end(False))
+            except _CancelledError:
+                if not scope._exit_confirmed():
+                    cursor._abort()
+                raise
+            except BaseException as error:
+                if not scope._exit_confirmed() and not isinstance(error, _native.InterfaceBusyError):
+                    connection._retire()
+                scope._cleanup(primary, error, True)
+            if scope._exit_confirmed():
+                scope._confirmed(primary, False)
+        if value is None:
+            raise primary
     finally:
         scope._release()
 
@@ -257,6 +292,9 @@ async def _cursor(cursor: Any, method: str, *args: Any) -> Any:
             if not isinstance(result, _native._AsyncOperation):
                 return result
             reply = await _run(result)
+    except _CancelledError:
+        driver.cancel()
+        raise
     finally:
         driver.finish()
 

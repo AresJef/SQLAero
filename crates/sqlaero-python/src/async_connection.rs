@@ -173,6 +173,7 @@ pub(crate) enum Failure {
     Tls(ConfigError),
     Setup(InitializeError),
     Query(QueryError),
+    ActiveTransaction,
     Inactive,
 }
 impl From<QueryError> for Failure {
@@ -230,6 +231,14 @@ impl Progress {
 }
 
 impl Kind {
+    pub(crate) fn managed_stage(self) -> &'static str {
+        match self {
+            Self::Begin => "transaction.enter",
+            Self::Commit => "transaction.exit",
+            Self::Rollback => "transaction.rollback",
+            _ => self.stage(),
+        }
+    }
     fn transaction_sql(self) -> Option<&'static [u8]> {
         match self {
             Self::Begin => Some(b"START TRANSACTION"),
@@ -245,6 +254,7 @@ impl Job {
         let stage = match &self {
             Self::Dial(_) => "connect",
             Self::Cursor(_) => "cursor.execute",
+            Self::Command(command) if command.managed_ack.is_some() => command.kind.managed_stage(),
             Self::Command(command) => command.kind.stage(),
         };
         let Some(gate) = async_rt::current_blocking_gate() else {
@@ -364,6 +374,11 @@ impl Delivery {
                     Failure::Query(e) => {
                         errors::query_with_codec(py, e, progress.as_ref().and_then(|p| p.codec))
                     }
+                    Failure::ActiveTransaction => errors::client(
+                        py,
+                        sqlaero_core::error::ClientErrorCode::SessionState,
+                        "Managed entry requires a confirmed idle transaction state",
+                    ),
                     Failure::Inactive => {
                         errors::internal_state(py, "inactive asynchronous runtime")
                     }
@@ -613,6 +628,7 @@ impl AsyncConnection {
             options: self.runtime(py)?.options,
             query: Some(self.query(py, bytes, true)?),
             multi: None,
+            status_probe: None,
             managed_ack: None,
             init: Some(Confirmation {
                 query: self.query(py, confirm, false)?,
@@ -640,7 +656,7 @@ impl AsyncConnection {
     ) -> PyResult<Py<PyAny>> {
         self.check(py)?;
         let kind = Kind::from_code(py, code)?;
-        self.prepare(py, kind, value, None)
+        self.prepare(py, kind, value, None, None)
             .map_err(|e| errors::at(py, e, kind.stage()))
     }
     pub(crate) fn managed_command(
@@ -648,10 +664,11 @@ impl AsyncConnection {
         py: Python<'_>,
         kind: Kind,
         ack: Arc<AtomicBool>,
+        enclosing: &IoBudget,
     ) -> PyResult<Py<PyAny>> {
         self.check(py)?;
-        self.prepare(py, kind, py.None().bind(py), Some(ack))
-            .map_err(|e| errors::at(py, e, kind.stage()))
+        self.prepare(py, kind, py.None().bind(py), Some(ack), Some(enclosing))
+            .map_err(|e| errors::at(py, e, kind.managed_stage()))
     }
     fn prepare(
         &self,
@@ -659,9 +676,15 @@ impl AsyncConnection {
         kind: Kind,
         value: &Bound<'_, PyAny>,
         managed_ack: Option<Arc<AtomicBool>>,
+        enclosing: Option<&IoBudget>,
     ) -> PyResult<Py<PyAny>> {
         let runtime = self.runtime(py)?;
-        let budget = runtime.timeouts.operation();
+        let mut budget = runtime.timeouts.operation();
+        if let Some(total) = enclosing {
+            budget
+                .cap_total(total)
+                .map_err(|e| errors::timeout(py, e))?;
+        }
         let options = runtime.options;
         drop(runtime);
         if self.native.is_closed() {
@@ -682,19 +705,27 @@ impl AsyncConnection {
             }
         }
         let (lease, settling) = self.lease(py, kind)?;
-        if kind == Kind::Begin
-            && managed_ack.is_some()
-            && self
-                .facts(py)?
-                .status
-                .is_some_and(|status| status.contains(StatusFlags::SERVER_STATUS_IN_TRANS))
-        {
-            return Err(errors::client(
-                py,
-                sqlaero_core::error::ClientErrorCode::SessionState,
-                "Connection already has an active transaction",
-            ));
-        }
+        let status_probe = if kind == Kind::Begin && managed_ack.is_some() {
+            let status = self.facts(py)?.status;
+            match status {
+                Some(flags) if flags.contains(StatusFlags::SERVER_STATUS_IN_TRANS) => {
+                    return Err(errors::client(
+                        py,
+                        sqlaero_core::error::ClientErrorCode::SessionState,
+                        "Connection already has an active transaction; no BEGIN was sent",
+                    ));
+                }
+                Some(_) => None,
+                None => {
+                    let mut sql = Vec::new();
+                    writer::append(&mut sql, b"\x03SELECT 1", self.max_send)
+                        .map_err(|e| errors::wire(py, e))?;
+                    Some(self.query(py, sql, true)?)
+                }
+            }
+        } else {
+            None
+        };
         let mut multi = None;
         let mut request = Vec::new();
         let mut append = |bytes: &[u8]| {
@@ -780,6 +811,7 @@ impl AsyncConnection {
             query,
             multi,
             options,
+            status_probe,
             managed_ack,
             init: None,
         };
@@ -803,6 +835,7 @@ pub(crate) struct Command {
     multi: Option<bool>,
     options: Options,
     managed_ack: Option<Arc<AtomicBool>>,
+    status_probe: Option<Query>,
     init: Option<Confirmation>,
 }
 impl Command {
@@ -846,6 +879,11 @@ impl Command {
                         progress.outcome =
                             FailureOutcome::classify(&self.native, query, progress.confirmed);
                         progress.executed |= progress.confirmed.is_some();
+                        if progress.confirmed.is_some()
+                            && let Some(ack) = &self.managed_ack
+                        {
+                            ack.store(true, SeqCst);
+                        }
                     }
                     return Err(error.into());
                 }
@@ -896,6 +934,31 @@ impl Command {
             self.lease.close_async(&mut self.budget).await?;
             return Ok(Delivery::Done);
         };
+        if let Some(mut probe) = self.status_probe.take() {
+            let ack = self.managed_ack.take();
+            let result = self.exchange(&mut probe, gate, progress).await;
+            self.managed_ack = ack;
+            progress.outcome = FailureOutcome::NotSent;
+            progress.confirmed = None;
+            progress.executed = false;
+            if let Err(error) = result {
+                if probe.received_server_err() {
+                    let _ = self.lease.finish();
+                }
+                return Err(error);
+            }
+            let status = self
+                .native
+                .facts
+                .lock()
+                .map_err(|_| Failure::Inactive)?
+                .status;
+            if status.is_none_or(|flags| flags.contains(StatusFlags::SERVER_STATUS_IN_TRANS)) {
+                self.lease.finish()?;
+                return Err(Failure::ActiveTransaction);
+            }
+            self.lease.stage_next_command()?;
+        }
         let response = match self.exchange(&mut query, gate, progress).await {
             Ok(response) => response,
             Err(error) => {

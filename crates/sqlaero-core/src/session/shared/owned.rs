@@ -17,6 +17,8 @@ struct FirstWriteCommit {
 
 struct Operation {
     wire: WireSession,
+    target: Option<Arc<AtomicBool>>,
+    cleanup_pending: Option<Arc<AtomicBool>>,
     sent: bool,
     healthy: bool,
     delivered: bool,
@@ -94,6 +96,8 @@ impl Connection {
         std::mem::forget(lease.owner);
         let operation = Operation {
             wire,
+            target: None,
+            cleanup_pending: None,
             sent: owner.is_some(),
             healthy: true,
             delivered: false,
@@ -151,6 +155,11 @@ impl SharedOperationSlot {
         };
         drop(guard);
         let reusable = operation.healthy
+            && (success
+                || !operation
+                    .cleanup_pending
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::Acquire)))
             && (!operation.sent || (success && operation.delivered))
             && !self.connection.is_closed();
         if reusable && let Ok(mut storage) = self.connection.wire.lock() {
@@ -313,6 +322,47 @@ impl OwnedLease {
     /// Rejects an unfinished response, lost slot or cancelled operation.
     pub fn stage_next_command(&mut self) -> Result<(), QueryError> {
         self.slot.step(|operation| operation.begin(false))
+    }
+
+    /// Publish the next Query first write to its host result owner. Control
+    /// traffic and preparation never consume this marker.
+    /// # Errors
+    /// Returns cancellation if the operation has already settled.
+    pub fn observe_target(&mut self, marker: Arc<AtomicBool>) -> Result<(), QueryError> {
+        self.slot.step(|op| {
+            op.target = Some(marker);
+            Ok(())
+        })
+    }
+
+    /// Reject cancellation recovery between private session mutations and
+    /// their confirmed cleanup, even if the next request is still unsent.
+    /// # Errors
+    /// Returns cancellation if the operation has already settled.
+    pub fn guard_cleanup(&mut self, pending: Arc<AtomicBool>) -> Result<(), QueryError> {
+        self.slot.step(|op| {
+            op.cleanup_pending = Some(pending);
+            Ok(())
+        })
+    }
+
+    /// Temporarily move the physical plan cache out of the operation slot.
+    /// Host binding may reenter the runtime and must never hold the slot lock.
+    /// # Errors
+    /// Returns cancellation if the operation has already settled.
+    pub fn with_cache<T>(
+        &mut self,
+        use_cache: impl FnOnce(&mut crate::session::cache::Cache) -> T,
+    ) -> Result<T, QueryError> {
+        let mut cache = self
+            .slot
+            .step(|op| Ok(std::mem::take(&mut op.wire.cache)))?;
+        let value = use_cache(&mut cache);
+        self.slot.step(|op| {
+            op.wire.cache = cache;
+            Ok(())
+        })?;
+        Ok(value)
     }
 
     /// Drive a buffered query, including authorized LOCAL uploads.
@@ -488,6 +538,9 @@ impl OwnedLease {
                 let result = advance(job, &mut op.wire.channel, budget);
                 if job.progress() != RequestProgress::NotSent && !op.sent {
                     op.sent = true;
+                    if let Some(target) = op.target.take() {
+                        target.store(true, Ordering::Release);
+                    }
                     if let Some(mut facts) = dirty {
                         facts.mark_changed()
                     }
@@ -581,6 +634,16 @@ impl OwnedLease {
     ) -> Result<Option<u32>, QueryError> {
         let connection = &self.slot.connection;
         self.slot.step(|op| op.begin(false))?;
+        // Move one-shot and evicted handles to the same revocable queue
+        // as other deferred releases before staging a CLOSE frame.
+        self.slot.step(|op| {
+            while let Some(id) = op.wire.cache.release() {
+                if !connection.defer_statement(id) {
+                    return Err(cancelled());
+                }
+            }
+            Ok(())
+        })?;
         let (index, id) = loop {
             let entry = available(&connection.statement_releases)?.map(|s| {
                 s.pending

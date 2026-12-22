@@ -621,6 +621,10 @@ fn async_cancel_before_next_write_retains_the_confirmed_prefix() {
         let Ok(mut lease) = initial else {
             return;
         };
+        let sent = Arc::new(AtomicBool::new(false));
+        assert!(lease.observe_target(sent.clone()).is_ok());
+        assert_eq!(lease.with_cache(|cache| cache.handles()).ok(), Some(0));
+        assert!(!sent.load(Ordering::Acquire));
         assert!(peer.write_all(OK).is_ok());
         assert!(
             lease
@@ -633,9 +637,13 @@ fn async_cancel_before_next_write_retains_the_confirmed_prefix() {
                 .await
                 .is_ok()
         );
+        assert!(sent.load(Ordering::Acquire));
         assert!(lease.stage_next_command().is_ok());
+        let unsent = Arc::new(AtomicBool::new(false));
+        assert!(lease.observe_target(unsent.clone()).is_ok());
         assert!(matches!(connection.try_owned(None), Err(AccessError::Busy)));
         lease.slot().cancel();
+        assert!(!unsent.load(Ordering::Acquire));
         assert_eq!(count.load(Ordering::SeqCst), 1);
         assert!(connection.try_owned(None).is_ok());
         assert!(
@@ -644,6 +652,21 @@ fn async_cancel_before_next_write_retains_the_confirmed_prefix() {
                 .lock()
                 .is_ok_and(|facts| facts.checkout_change() == CheckoutChange::Changed)
         );
+    });
+}
+
+#[test]
+fn async_private_cleanup_prevents_reuse_between_requests() {
+    run(async {
+        let (connection, _peer) = pair().await;
+        let Ok(mut lease) = connection.try_owned(None) else {
+            return;
+        };
+        let pending = Arc::new(AtomicBool::new(false));
+        assert!(lease.guard_cleanup(pending.clone()).is_ok());
+        pending.store(true, Ordering::Release);
+        lease.slot().cancel();
+        assert!(connection.is_closed());
     });
 }
 

@@ -16,7 +16,7 @@ use sqlaero_core::error::ClientErrorCode;
 use sqlaero_core::session::cache::{Cache, Key, Mode, Plan};
 use std::{ops::Range, sync::Arc};
 
-type SessionCache<'a> = (&'a crate::connection::Connection, &'a mut Cache);
+type SessionCache<'a> = (&'a crate::connection::ConnectionState, &'a mut Cache);
 
 fn lookup(
     py: Python<'_>,
@@ -275,7 +275,7 @@ impl<'types, 'py> Planner<'types, 'py> {
     pub(crate) fn publish(
         &mut self,
         py: Python<'_>,
-        connection: &crate::connection::Connection,
+        connection: &crate::connection::ConnectionState,
         cache: &mut Cache,
         context: &Context,
         success: bool,
@@ -788,6 +788,10 @@ pub(crate) fn synchronous_args(py: Python<'_>, args: Option<&Bound<'_, PyAny>>) 
     Ok(())
 }
 impl Continuation {
+    pub(crate) fn source(&self) -> Option<&[u8]> {
+        self.prepared.as_ref().map(|p| p.template.source())
+    }
+
     pub(crate) fn resume<'py, 'a>(
         self,
         py: Python<'py>,

@@ -96,7 +96,7 @@ macro_rules! async_cursor_api {
         #[pyclass(frozen, module = "sqlaero")]
         struct $class {
             core: Arc<Core>,
-            live: Arc<Mutex<Option<Live>>>,
+            live: Arc<Suspended>,
         }
         #[pymethods]
         impl $class {
@@ -142,7 +142,7 @@ macro_rules! async_cursor_api {
             }
             #[getter]
             fn closed(&self) -> bool {
-                self.core.closed() || (self.core.streaming && self.core.connection.get().native.is_closed())
+                self.live.retire.load(SeqCst) || self.core.closed() || (self.core.streaming && self.core.connection.get().native.is_closed())
             }
             /// Fixed native prepared-execution policy selected at creation.
             /// This is readable after close and does not imply an active handle.
@@ -216,7 +216,7 @@ macro_rules! async_cursor_api {
             fn __clear__(&self) {
                 self.core.clear();
                 self.core.retire();
-                drop(lock(&self.live).take());
+                drop(lock(&self.live.state).take());
             }
             fn __repr__(&self) -> &'static str {
                 concat!(stringify!($class), "()")
@@ -229,12 +229,21 @@ macro_rules! async_cursor_api {
             }
             fn _check(&self, py: Python<'_>) -> PyResult<()> {
                 self._check_loop(py)?;
+                let _operation = self.core.reader.operation(py)?;
+                if self.core.streaming { self.core.connection.get().open(py)?; }
                 self.core.reader.open(py)
+            }
+            fn _retire(&self,py:Python<'_>) {
+                self.live.retire.store(true,SeqCst);
+                if let Ok(_operation) = self.core.reader.operation(py) {
+                    self.core.retire();
+                    drop(lock(&self.live.state).take());
+                }
             }
             fn _abort(&self) {
                 self.core.connection.get().retire();
                 self.core.retire();
-                drop(lock(&self.live).take());
+                drop(lock(&self.live.state).take());
             }
             fn _cleanup(&self, py: Python<'_>, value: &Bound<'_, PyAny>, error: &Bound<'_, PyAny>) {
                 errors::additional(
@@ -419,7 +428,7 @@ enum Command {
     Upload(Option<Query>),
     Sql(Query, bool),
     Call(Flow),
-    Prepare(Prepare, u16),
+    Prepare(Prepare, binding::PreparedTemplate),
     Refresh(Query),
 }
 impl Command {
@@ -445,6 +454,7 @@ impl Command {
 // An unfinished response cannot survive loss of its OwnedCommand.
 struct Permit {
     lease: Option<OwnedLease>,
+    cleanup: Option<Arc<AtomicBool>>,
     settling: Arc<AtomicBool>,
 }
 impl Permit {
@@ -456,6 +466,7 @@ impl Permit {
         let (lease, settling) = conn.acquire_owned(py, Kind::Initialize, owner)?;
         Ok(Self {
             lease: Some(lease),
+            cleanup: None,
             settling,
         })
     }
@@ -470,7 +481,11 @@ impl Permit {
 impl Drop for Permit {
     fn drop(&mut self) {
         if let Some(lease) = self.lease.take() {
-            let _ = lease.finish();
+            if self.cleanup.as_ref().is_some_and(|flag| flag.load(SeqCst)) {
+                lease.slot().cancel();
+            } else {
+                let _ = lease.finish();
+            }
         }
     }
 }
@@ -484,6 +499,8 @@ pub(crate) struct Work {
     budget: IoBudget,
     limit: usize,
     rows: NonZeroUsize,
+    skip: usize,
+    slots: Arc<AtomicBool>,
     flush: bool,
     input: Option<crate::local::Input>,
 }
@@ -493,13 +510,16 @@ pub(crate) struct Work {
 )]
 enum Delivered {
     Event(Event),
-    Prepared(u32),
+    Prepared(sqlaero_core::protocol::prepared::Statement),
+    Skipped,
 }
 pub(crate) struct Reply {
     permit: Permit,
     command: Command,
     budget: IoBudget,
     result: Result<Delivered, QueryError>,
+    skipped: usize,
+    recovered: Option<CommandConfirmation>,
     outcome: FailureOutcome,
     codec: Option<OutputCodec>,
 }
@@ -539,9 +559,37 @@ impl Work {
         cancel: &CancelGate,
     ) -> Box<Reply> {
         let mut codec = None;
+        let requested = self.skip;
         let result = self.exchange(gate, cancel, &mut codec).await;
+        if let Command::Call(flow) = &mut self.command {
+            if flow.touches_slots()
+                && flow.async_query().0.progress()
+                    != sqlaero_core::session::query::RequestProgress::NotSent
+            {
+                self.slots.store(true, SeqCst);
+            }
+            if flow.clearing_slots()
+                && flow.async_query().0.is_finished()
+                && matches!(
+                    &result,
+                    Ok(Delivered::Event(
+                        Event::Buffered(Response::Command(_))
+                            | Event::Stream(StreamEvent::End {
+                                total_rows: None,
+                                ..
+                            })
+                    ))
+                )
+            {
+                self.slots.store(false, SeqCst);
+            }
+        }
+        let mut recovered = None;
         let mut outcome = FailureOutcome::NotSent;
-        if result.is_err() {
+        if result
+            .as_ref()
+            .is_err_and(|e| !matches!(e, QueryError::Paused(_)))
+        {
             if let Some((query, _, _, public)) = self.command.query() {
                 if query.received_server_err() {
                     connection::record_server_error(
@@ -556,6 +604,9 @@ impl Work {
                 } else {
                     let confirmed = query.take_confirmation();
                     outcome = FailureOutcome::classify(&self.native, query, confirmed);
+                    if public {
+                        recovered = confirmed;
+                    }
                 }
             } else if let Command::Prepare(prepare, _) = &self.command
                 && prepare.received_server_err()
@@ -566,11 +617,14 @@ impl Work {
         Box::new(Reply {
             permit: Permit {
                 lease: Some(self.lease),
+                cleanup: Some(self.slots),
                 settling: self.settling,
             },
             command: self.command,
             budget: self.budget,
             result,
+            skipped: requested - self.skip,
+            recovered,
             outcome,
             codec,
         })
@@ -584,16 +638,15 @@ impl Work {
         if self.flush || matches!(self.command, Command::Prepare(..)) {
             while self.lease.release_async(&mut self.budget).await?.is_some() {}
         }
-        if let Command::Prepare(prepare, parameters) = &mut self.command {
-            let statement = self.lease.prepare_async(prepare, &mut self.budget).await?;
-            if !self.native.defer_statement(statement.id) {
-                self.native.retire();
-                return Err(malformed());
+        if let Command::Prepare(prepare, _) = &mut self.command {
+            let result = self.lease.prepare_async(prepare, &mut self.budget).await;
+            if result.is_err()
+                && prepare.received_server_err()
+                && let Some(id) = prepare.statement_id()
+            {
+                let _recorded_or_retired = self.native.defer_statement(id);
             }
-            if statement.parameters != *parameters {
-                return Err(WireError::Malformed("prepared parameter count changed").into());
-            }
-            return Ok(Delivered::Prepared(statement.id));
+            return result.map(Delivered::Prepared);
         }
         let mut data = None;
         if let Some(input) = self.input.take() {
@@ -626,49 +679,60 @@ impl Work {
                 .map_err(|_| malformed())?
                 .metadata_codec();
         }
-        let event = match (stream, managed) {
-            (false, false) => Event::Buffered(
-                self.lease
-                    .query_async(
-                        query,
-                        &mut self.budget,
-                        gate,
-                        data.as_deref().unwrap_or_default(),
-                    )
-                    .await?,
-            ),
-            (true, false) => Event::Stream(
-                self.lease
-                    .stream_async(
-                        query,
-                        &mut self.budget,
-                        gate,
-                        if public { self.rows } else { NonZeroUsize::MIN },
-                    )
-                    .await?,
-            ),
-            (false, true) => match self
+        let event = if self.skip != 0 && public && stream {
+            match self
                 .lease
-                .managed_async(query, &mut self.budget, gate)
+                .skip_async(query, &mut self.budget, gate, &mut self.skip)
                 .await?
             {
-                Managed::Public(response) => Event::Buffered(response),
-                Managed::InternalOutput { completion, .. } => {
-                    publish(&self.native, self.limit, &completion)?;
-                    Event::Output(completion.status_flags())
-                }
-            },
-            (true, true) => match self
-                .lease
-                .managed_stream_async(query, &mut self.budget, gate, self.rows)
-                .await?
-            {
-                Managed::Public(event) => Event::Stream(event),
-                Managed::InternalOutput { completion, .. } => {
-                    publish(&self.native, self.limit, &completion)?;
-                    Event::Output(completion.status_flags())
-                }
-            },
+                Some(event) => Event::Stream(event),
+                None => return Ok(Delivered::Skipped),
+            }
+        } else {
+            match (stream, managed) {
+                (false, false) => Event::Buffered(
+                    self.lease
+                        .query_async(
+                            query,
+                            &mut self.budget,
+                            gate,
+                            data.as_deref().unwrap_or_default(),
+                        )
+                        .await?,
+                ),
+                (true, false) => Event::Stream(
+                    self.lease
+                        .stream_async(
+                            query,
+                            &mut self.budget,
+                            gate,
+                            if public { self.rows } else { NonZeroUsize::MIN },
+                        )
+                        .await?,
+                ),
+                (false, true) => match self
+                    .lease
+                    .managed_async(query, &mut self.budget, gate)
+                    .await?
+                {
+                    Managed::Public(response) => Event::Buffered(response),
+                    Managed::InternalOutput { completion, .. } => {
+                        publish(&self.native, self.limit, &completion)?;
+                        Event::Output(completion.status_flags())
+                    }
+                },
+                (true, true) => match self
+                    .lease
+                    .managed_stream_async(query, &mut self.budget, gate, self.rows)
+                    .await?
+                {
+                    Managed::Public(event) => Event::Stream(event),
+                    Managed::InternalOutput { completion, .. } => {
+                        publish(&self.native, self.limit, &completion)?;
+                        Event::Output(completion.status_flags())
+                    }
+                },
+            }
         };
         match &event {
             Event::Buffered(response) => publish(&self.native, self.limit, response.completion())?,
@@ -681,6 +745,14 @@ impl Work {
     }
 }
 
+// Busy scope exit closes the public cursor immediately. The active driver
+// remains responsible for its own result and retires at its safe boundary.
+#[derive(Default)]
+struct Suspended {
+    state: Mutex<Option<Live>>,
+    retire: AtomicBool,
+}
+
 // An idle stream holds only the command identity, never a borrowed lease.
 // The measured user interval is excluded once, on the next public entry.
 struct Live {
@@ -690,10 +762,48 @@ struct Live {
     returned: Option<Instant>,
     rows: Option<StreamRows>,
     options: Options,
-    first: bool,
+    first: Option<CommandConfirmation>,
+    recorded: bool,
+    charset: Option<&'static str>,
+    slots: Arc<AtomicBool>,
+    prefix: ConfirmedPrefix,
+    source: std::ops::Range<usize>,
+    index: usize,
     total: u128,
+    displaying: bool,
+    receiving_rows: bool,
     boundary: bool,
     staged: Option<(StreamEvent, Option<OutputCodec>)>,
+}
+impl Live {
+    // A set can contribute to the batch long before the enclosing request
+    // completes. Only a complete request advances the confirmed source range.
+    fn confirm(
+        &mut self,
+        py: Python<'_>,
+        collected: &mut Collected,
+        source: std::ops::Range<usize>,
+        confirmation: CommandConfirmation,
+        final_request: bool,
+        complete: bool,
+    ) -> PyResult<()> {
+        let first = if let Some(first) = self.first {
+            first
+        } else {
+            collected.first_confirmation(py, confirmation, final_request)?;
+            self.total = collected.total;
+            self.first = Some(confirmation);
+            confirmation
+        };
+        if complete && !self.recorded {
+            collected
+                .prefix
+                .record_confirmation(source, first)
+                .map_err(|e| errors::wire(py, e))?;
+            self.recorded = true;
+        }
+        Ok(())
+    }
 }
 enum Action {
     Execute,
@@ -718,7 +828,7 @@ impl Plan {
 #[pyclass(module = "sqlaero._sqlaero")]
 struct Driver {
     core: Arc<Core>,
-    saved: Arc<Mutex<Option<Live>>>,
+    saved: Arc<Suspended>,
     live: Option<Live>,
     active: bool,
     stage: &'static str,
@@ -728,6 +838,13 @@ struct Driver {
     pending: Option<binding::Continuation>,
     input: Option<crate::local::Input>,
     collected: Collected,
+    credit: Option<sqlaero_core::memory::Reservation>,
+    final_plan: Option<binding::Continuation>,
+    snapshot: Option<Py<OutputTypes>>,
+    sent: Arc<AtomicBool>,
+    begun: bool,
+    terminal: bool,
+    published: bool,
     index: usize,
     source: std::ops::Range<usize>,
     flush: bool,
@@ -746,7 +863,7 @@ impl Driver {
     fn new(
         py: Python<'_>,
         core: Arc<Core>,
-        saved: Arc<Mutex<Option<Live>>>,
+        saved: Arc<Suspended>,
         method: &str,
         args: &Bound<'_, PyTuple>,
     ) -> PyResult<Self> {
@@ -765,6 +882,9 @@ impl Driver {
             _ => return Err(invalid(py)),
         };
         core.reader.begin_operation(py)?;
+        if saved.retire.load(SeqCst) {
+            core.retire();
+        }
         let mut driver = Self {
             core,
             saved,
@@ -777,6 +897,13 @@ impl Driver {
             pending: None,
             input: None,
             collected: Collected::default(),
+            credit: None,
+            final_plan: None,
+            snapshot: None,
+            sent: Arc::default(),
+            begun: false,
+            terminal: false,
+            published: false,
             index: 0,
             source: 0..0,
             flush: false,
@@ -810,7 +937,7 @@ impl Driver {
             conn.open(py)?;
             let budget = conn.runtime(py)?.timeouts.operation();
             let options = core.settings(py)?.options;
-            let mut snapshot = reader.format.preflight(py, options, conn.output_types())?;
+            self.snapshot = reader.format.preflight(py, options, conn.output_types())?;
             if method == "load_local" {
                 if core.prepared {
                     return Err(errors::client(
@@ -833,7 +960,15 @@ impl Driver {
                 returned: None,
                 rows: None,
                 options,
-                first: true,
+                first: None,
+                recorded: false,
+                slots: Arc::default(),
+                charset: None,
+                prefix: ConfirmedPrefix::default(),
+                source: 0..0,
+                index: 0,
+                displaying: false,
+                receiving_rows: false,
                 total: 0,
                 boundary: false,
                 staged: None,
@@ -841,12 +976,20 @@ impl Driver {
             self.args = Some(args.clone().unbind());
             self.flush = true;
             self.prepare(py)?;
-            let mut begun = false;
-            self.core.handoff(py, &mut begun, &mut snapshot)?;
-            drop(lock(&self.saved).take());
             return Ok(());
         }
-        self.live = lock(&self.saved).take();
+        self.live = lock(&self.saved.state).take();
+        if let Some(live) = &mut self.live {
+            self.collected.prefix = std::mem::take(&mut live.prefix);
+            self.collected.total = live.total;
+            self.collected.final_first_known = live.first.is_some();
+            self.source = live.source.clone();
+            self.index = live.index;
+            self.published = true;
+            if method != "close" && live.rows.as_ref().is_some_and(|rows| !rows.is_complete()) {
+                core.check_stream_failure(py)?;
+            }
+        }
         if let Some(live) = &mut self.live
             && let Some(returned) = live.returned.take()
             && let Some(budget) = &mut live.budget
@@ -854,6 +997,15 @@ impl Driver {
             budget
                 .exclude_idle(returned.elapsed())
                 .map_err(|e| errors::timeout(py, e))?;
+        }
+        if method == "close"
+            && !args.is_empty()
+            && let Some(budget) = self.live.as_mut().and_then(|live| live.budget.as_mut())
+        {
+            args.get_item(0)?
+                .cast::<crate::async_transaction::Transaction>()?
+                .get()
+                .cap(py, budget)?;
         }
         self.action = match method {
             "close" => {
@@ -873,12 +1025,10 @@ impl Driver {
                         "Cursor has no result sequence",
                     ));
                 }
-                let next = core.results(py)?.pending.take_next();
-                if let Some(set) = next {
-                    reader.end_set(py)?;
-                    core.publish_set(py, set)?;
+                if core.publish_next(py)? {
                     Action::Local(crate::py_util::bool_obj(py, true)?.into_any().unbind())
                 } else {
+                    core.check_stream_failure(py)?;
                     Action::Next
                 }
             }
@@ -934,8 +1084,23 @@ impl Driver {
             conn.open(py)
         };
         let control = crate::control::Control::new(budget, &validate);
-        if conn.facts(py)?.needs_context() {
-            let bytes = connection::context_request(py, conn.max_send)?;
+        let refresh = {
+            let facts = conn.facts(py)?;
+            facts.needs_context() || core.prepared && facts.database.is_none()
+        };
+        if refresh {
+            let bytes = if core.prepared {
+                let mut bytes = Vec::new();
+                sqlaero_core::bind::writer::append(
+                    &mut bytes,
+                    sqlaero_core::session::initialize::CONFIRM_FACTS_SQL,
+                    conn.max_send,
+                )
+                .map_err(|e| errors::wire(py, e))?;
+                bytes
+            } else {
+                connection::context_request(py, conn.max_send)?
+            };
             live.command = Some(Command::Refresh(conn.query(py, bytes, false)?));
             return Ok(());
         }
@@ -1002,11 +1167,23 @@ impl Driver {
                 "load_local requires a single request",
             ));
         }
-        let mut request = planner
-            .next(py, &context, &control)?
+        let lease = self
+            .permit
+            .as_mut()
+            .and_then(|p| p.lease.as_mut())
+            .ok_or_else(|| invalid(py))?;
+        let mut request = lease
+            .with_cache(|cache| planner.next_cached(py, Some((conn, cache)), &context, &control))
+            .map_err(|e| errors::query(py, e))??
             .ok_or_else(|| invalid(py))?;
         if !request.final_request {
             self.pending = Some(planner.suspend()?);
+        } else if core.prepared {
+            self.final_plan = Some(planner.suspend()?);
+        } else {
+            lease
+                .with_cache(|cache| planner.publish(py, conn, cache, &context, true))
+                .map_err(|e| errors::query(py, e))??;
         }
         if !core.prepared {
             let (bytes, local) =
@@ -1023,10 +1200,89 @@ impl Driver {
         self.plan = Some(Plan::Sql(request));
         self.issue(py)
     }
+    fn statement(
+        &mut self,
+        py: Python<'_>,
+        template: &binding::PreparedTemplate,
+        handle: Option<sqlaero_core::protocol::prepared::Statement>,
+    ) -> PyResult<Option<u32>> {
+        let conn = self.core.connection.get();
+        let context = conn.context(py)?.0;
+        let capacity = conn.statement_cache_size;
+        let source = self
+            .final_plan
+            .as_ref()
+            .or(self.pending.as_ref())
+            .and_then(binding::Continuation::source)
+            .unwrap_or(&template.request[1..]);
+        let lease = self
+            .permit
+            .as_mut()
+            .and_then(|p| p.lease.as_mut())
+            .ok_or_else(|| invalid(py))?;
+        let facts = conn.facts(py)?;
+        let key = sqlaero_core::session::cache::Key::new(source, &context, &facts, capacity);
+        let id = lease
+            .with_cache(|cache| {
+                if let Some(handle) = handle {
+                    if let Some(key) = key {
+                        cache.install(key, capacity, handle, template.request.clone());
+                    }
+                    Some(handle.id)
+                } else {
+                    key.and_then(|key| cache.resolve(&key, &template.request, template.parameters))
+                }
+            })
+            .map_err(|e| errors::query(py, e))?;
+        drop(facts);
+        if id.is_some() {
+            self.publish_plan(py, true)?;
+        }
+        Ok(id)
+    }
+    fn publish_plan(&mut self, py: Python<'_>, success: bool) -> PyResult<()> {
+        let Some(plan) = self.final_plan.take() else {
+            return Ok(());
+        };
+        let conn = self.core.connection.get();
+        let context = conn.context(py)?.0;
+        let budget = self
+            .live
+            .as_ref()
+            .and_then(|l| l.budget.as_ref())
+            .ok_or_else(|| invalid(py))?;
+        let validate = || conn.open(py);
+        let mut planner = plan.resume(
+            py,
+            conn.types.get(),
+            &crate::control::Control::new(budget, &validate),
+        )?;
+        let lease = self
+            .permit
+            .as_mut()
+            .and_then(|p| p.lease.as_mut())
+            .ok_or_else(|| invalid(py))?;
+        lease
+            .with_cache(|cache| planner.publish(py, conn, cache, &context, success))
+            .map_err(|e| errors::query(py, e))?
+    }
     fn issue(&mut self, py: Python<'_>) -> PyResult<()> {
         let mut plan = self.plan.take().ok_or_else(|| invalid(py))?;
+        if let Some(template) = plan.request().prepared.take() {
+            if let Some(id) = self.statement(py, &template, None)? {
+                plan.request()
+                    .bytes
+                    .get_mut(1..5)
+                    .ok_or_else(|| invalid(py))?
+                    .copy_from_slice(&id.to_le_bytes());
+            } else {
+                plan.request().prepared = Some(template);
+            }
+        }
         let live = self.live.as_mut().ok_or_else(|| invalid(py))?;
         let conn = self.core.connection.get();
+        live.first = None;
+        live.recorded = false;
         self.index = 0;
         self.source = plan.request().source_rows.clone();
         if let Some(template) = plan.request().prepared.take() {
@@ -1042,7 +1298,7 @@ impl Driver {
                 conn.native.result_pool.clone(),
             )
             .map_err(|e| errors::query(py, e))?;
-            live.command = Some(Command::Prepare(prepare, template.parameters));
+            live.command = Some(Command::Prepare(prepare, template));
             self.plan = Some(plan);
             return Ok(());
         }
@@ -1100,18 +1356,135 @@ impl Driver {
 }
 
 impl Driver {
+    fn failure(&mut self, py: Python<'_>, error: PyErr) -> PyErr {
+        if let Some(primary) = self.primary.take() {
+            let primary = PyErr::from_value(primary.into_bound(py));
+            self.core.connection.get().retire();
+            errors::additional(py, &primary, error, "clearing private CALL slots");
+            return errors::at(py, primary, self.stage);
+        }
+        if self.waiting.is_none()
+            && let Some(mut permit) = self.permit.take()
+        {
+            match permit.finish(py) {
+                Ok(owner) => {
+                    if let Some(live) = &mut self.live {
+                        live.owner = owner;
+                    }
+                }
+                Err(_) => self.terminal = true,
+            }
+        }
+        let error = errors::at(py, error, self.stage);
+        if self.stage == "cursor.close" {
+            self.core.retire();
+        }
+        if self.terminal || self.begun && !self.published {
+            errors::note(py, &error, self.collected.prefix.diagnostic());
+            let recorded = self.live.as_ref().is_some_and(|live| live.recorded);
+            let request = self
+                .collected
+                .prefix
+                .commands
+                .saturating_sub(usize::from(recorded));
+            errors::note_format(
+                py,
+                &error,
+                format_args!(
+                    "while processing request {request}, result set {}; source rows {}..{}; no request was replayed",
+                    self.index, self.source.start, self.source.end
+                ),
+            );
+            if self.begun
+                && !self.published
+                && let Err(secondary) = self.publish(py, true)
+            {
+                errors::additional(py, &error, secondary, "cursor.publish_prefix");
+            }
+            let snapshot = errors::SavedFailure::capture(py, &error).ok().map(Arc::new);
+            if let Ok(mut state) = self.core.results(py)
+                && !self.core.closed()
+            {
+                state.failed = true;
+                state.started = true;
+                let previous = std::mem::replace(&mut state.failure_note, snapshot);
+                drop(state);
+                drop(previous);
+            }
+            if let Some(live) = &mut self.live {
+                live.command = None;
+                live.owner = None;
+            }
+        }
+        error
+    }
+    fn handoff(&mut self, py: Python<'_>) -> PyResult<()> {
+        if !self.begun && self.sent.load(SeqCst) {
+            self.core.handoff(py, &mut self.begun, &mut self.snapshot)?;
+            drop(lock(&self.saved.state).take());
+        }
+        Ok(())
+    }
     fn submit(&mut self, py: Python<'_>, limit: usize) -> PyResult<Py<PyAny>> {
         let conn = self.core.connection.get();
         let live = self.live.as_mut().ok_or_else(|| invalid(py))?;
-        let budget = live.budget.take().ok_or_else(|| invalid(py))?;
-        crate::control::checkpoint(py, Some(&budget))?;
+        crate::control::checkpoint(py, Some(live.budget.as_ref().ok_or_else(|| invalid(py))?))?;
+        let discard = matches!(self.action, Action::Close)
+            || matches!(self.action, Action::Next) && !live.boundary;
+        if discard && live.receiving_rows {
+            if let Some(rows) = &mut live.rows {
+                rows.discard();
+            }
+            match &mut live.command {
+                Some(Command::Sql(query, true))
+                    if query.at_stream_boundary() || query.resource_paused() =>
+                {
+                    query
+                        .discard_current_rows()
+                        .map_err(|e| errors::query(py, e))?
+                }
+                Some(Command::Call(flow)) if flow.at_stream_boundary() => {
+                    flow.discard_current_rows(py)?
+                }
+                _ => (),
+            }
+        } else if let Some(rows) = &mut live.rows
+            && !rows.is_complete()
+            && let Err(memory) = rows.reserve_batch()
+        {
+            if matches!(memory, sqlaero_core::memory::MemoryError::Result { .. })
+                && rows.available() == 0
+                && !rows.has_live_charges()
+            {
+                self.terminal = true;
+                conn.retire();
+            }
+            return Err(output::memory(py, &memory));
+        }
         let mut permit = match self.permit.take() {
             Some(permit) => permit,
             None => Permit::acquire(py, conn, live.owner.as_ref())?,
         };
-        let lease = permit.lease.take().ok_or_else(|| invalid(py))?;
+        let mut lease = permit.lease.take().ok_or_else(|| invalid(py))?;
+        let budget = live.budget.take().ok_or_else(|| invalid(py))?;
         let slot = lease.slot();
         let command = live.command.take().ok_or_else(|| invalid(py))?;
+        if !self.begun
+            && !self.published
+            && matches!(
+                command,
+                Command::Sql(..) | Command::Upload(_) | Command::Call(_)
+            )
+        {
+            lease
+                .observe_target(self.sent.clone())
+                .map_err(|e| errors::query(py, e))?;
+        }
+        if matches!(command, Command::Call(_)) {
+            lease
+                .guard_cleanup(live.slots.clone())
+                .map_err(|e| errors::query(py, e))?;
+        }
         let input = if matches!(command, Command::Upload(_)) {
             self.input.take()
         } else {
@@ -1124,6 +1497,12 @@ impl Driver {
             command,
             budget,
             limit: conn.max_send,
+            slots: live.slots.clone(),
+            skip: if let Action::Scroll(n) = self.action {
+                n
+            } else {
+                0
+            },
             rows: NonZeroUsize::new(limit).unwrap_or(NonZeroUsize::MIN),
             flush: std::mem::take(&mut self.flush),
             input,
@@ -1146,6 +1525,8 @@ impl Driver {
             mut command,
             budget,
             result,
+            skipped,
+            recovered,
             outcome,
             codec,
         } = reply;
@@ -1158,18 +1539,87 @@ impl Driver {
         }
         self.permit = Some(permit);
         self.waiting = None;
+        self.credit = None;
+        self.handoff(py)?;
         let live = self.live.as_mut().ok_or_else(|| invalid(py))?;
         live.budget = Some(budget);
         let conn = self.core.connection.get();
+        if let Action::Scroll(remaining) = &mut self.action
+            && skipped > 0
+        {
+            *remaining -= skipped;
+            let rows = live.rows.as_mut().ok_or_else(|| invalid(py))?;
+            rows.advance_unbuffered(py, skipped)?;
+            self.core.reader.sync_stream_position(py, rows)?;
+        }
         let result = match result {
             Ok(result) => result,
+            Err(QueryError::Paused(memory)) => {
+                let error = output::memory(py, &memory);
+                let deferred = command
+                    .query()
+                    .is_some_and(|(query, ..)| query.pause_was_deferred());
+                if !deferred
+                    && matches!(memory, sqlaero_core::memory::MemoryError::Result { .. })
+                    && live
+                        .rows
+                        .as_ref()
+                        .is_none_or(|r| r.available() == 0 && !r.has_live_charges())
+                {
+                    conn.retire();
+                    self.terminal = true;
+                    errors::note(
+                        py,
+                        &error,
+                        "The minimum current row cannot fit the result memory limit. The incomplete connection was retired.",
+                    );
+                } else {
+                    live.command = Some(command);
+                    errors::note(
+                        py,
+                        &error,
+                        "The streaming prefix and read position were retained. Retry with a smaller fetch or release other result owners. No query was replayed.",
+                    );
+                }
+                return Err(error);
+            }
+            Err(e) if matches!(command, Command::Prepare(..)) => {
+                self.stage = "cursor.prepare";
+                let handles = self
+                    .permit
+                    .as_mut()
+                    .and_then(|p| p.lease.as_mut())
+                    .and_then(|lease| lease.with_cache(|cache| cache.handles()).ok());
+                let error =
+                    crate::statement::prepare_error(py, e, handles, conn.statement_cache_size);
+                let _ = self.publish_plan(py, false);
+                return Err(crate::statement::prepare_failure(py, error));
+            }
             Err(e) => {
                 let error = errors::query_with_codec(py, e, codec);
                 if let Some((query, ..)) = command.query() {
                     crate::local::failure(py, query, &error);
                 }
                 errors::note(py, &error, outcome.diagnostic());
-                errors::note(py, &error, self.collected.prefix.diagnostic());
+                self.terminal = self.begun || self.published;
+                if let Some(ack) = recovered
+                    && matches!(command, Command::Sql(..))
+                {
+                    if let Err(secondary) = live.confirm(
+                        py,
+                        &mut self.collected,
+                        self.source.clone(),
+                        ack,
+                        self.pending.is_none(),
+                        true,
+                    ) {
+                        errors::additional(py, &error, secondary, "cursor.first_confirmation");
+                    } else if self.published
+                        && let Ok(mut state) = self.core.results(py)
+                    {
+                        state.batch = Some(live.total);
+                    }
+                }
                 if let Command::Call(flow) = &mut command {
                     if let Some(primary) = self.primary.take() {
                         let primary = PyErr::from_value(primary.into_bound(py));
@@ -1199,7 +1649,25 @@ impl Driver {
                 .map_err(|e| errors::query(py, e))?;
         }
         let mut event = match result {
-            Delivered::Prepared(id) => {
+            Delivered::Skipped => {
+                live.command = Some(command);
+                return Ok(());
+            }
+            Delivered::Prepared(handle) => {
+                let Command::Prepare(_, template) = command else {
+                    return Err(invalid(py));
+                };
+                if handle.parameters != template.parameters {
+                    self.stage = "cursor.prepare";
+                    let _ = self.publish_plan(py, false);
+                    return Err(crate::statement::prepare_failure(
+                        py,
+                        crate::statement::parameter_count(py, handle, template.parameters),
+                    ));
+                }
+                let id = self
+                    .statement(py, &template, Some(handle))?
+                    .ok_or_else(|| invalid(py))?;
                 let request = self.plan.as_mut().ok_or_else(|| invalid(py))?.request();
                 request
                     .bytes
@@ -1216,9 +1684,22 @@ impl Driver {
                     return Err(invalid(py));
                 };
                 let mut facts = conn.facts(py)?;
-                facts
-                    .confirm_context(&rows)
-                    .map_err(|e| errors::wire(py, e))?;
+                if self.core.prepared {
+                    facts
+                        .confirm_initialization(&rows)
+                        .map_err(|e| errors::wire(py, e))?;
+                } else {
+                    facts
+                        .confirm_context(&rows)
+                        .map_err(|e| errors::wire(py, e))?;
+                }
+                if facts.needs_context() || self.core.prepared && facts.database.is_none() {
+                    return Err(errors::client(
+                        py,
+                        ClientErrorCode::SessionState,
+                        "The prepared statement schema or lexical context is unconfirmed",
+                    ));
+                }
                 let context = facts
                     .execution_context(conn.max_send)
                     .map_err(|_| invalid(py))?;
@@ -1233,6 +1714,7 @@ impl Driver {
                 {
                     Ok(event) => event,
                     Err(error) => {
+                        self.terminal = true;
                         if let Some(primary) = self.primary.take() {
                             let primary = PyErr::from_value(primary.into_bound(py));
                             errors::additional(py, &primary, error, "clearing private CALL slots");
@@ -1251,6 +1733,36 @@ impl Driver {
             _ => (),
         }
         let finished = command.finished();
+        let confirmed = match &command {
+            Command::Call(flow) => flow.call_completed(),
+            _ => finished,
+        };
+        let request_index = self.collected.prefix.commands;
+        let confirmation = match &event {
+            Some(Event::Buffered(response)) => Some(CommandConfirmation::from_response(response)),
+            Some(Event::Stream(StreamEvent::End {
+                completion,
+                total_rows,
+                ..
+            })) => Some(CommandConfirmation::from_completion(
+                completion,
+                *total_rows,
+            )),
+            _ => None,
+        };
+        if let Some(confirmation) = confirmation {
+            live.confirm(
+                py,
+                &mut self.collected,
+                self.source.clone(),
+                confirmation,
+                self.pending.is_none(),
+                confirmed,
+            )?;
+            if self.published {
+                self.core.results(py)?.batch = Some(live.total);
+            }
+        }
         if !finished {
             live.command = Some(command);
         }
@@ -1276,22 +1788,13 @@ impl Driver {
                         ));
                     }
                 };
-                if self.index == 0 {
-                    self.collected
-                        .first_response(py, &response, self.pending.is_none())?;
-                    self.collected
-                        .prefix
-                        .record(self.source.clone(), &response)
-                        .map_err(|e| errors::wire(py, e))?;
-                    live.total = self.collected.total;
-                }
                 self.collected
                     .chain
                     .push(NativeSet {
                         response,
                         names_codec,
                         options: live.options,
-                        request_index: self.collected.prefix.commands.saturating_sub(1),
+                        request_index,
                         set_index: self.index,
                     })
                     .map_err(|e| output::memory(py, e))?;
@@ -1301,11 +1804,55 @@ impl Driver {
                 }
             }
             Event::Stream(event) => {
-                if matches!(self.action, Action::Execute) && self.collected.prefix.commands > 0 {
+                if matches!(event, StreamEvent::Header(_)) {
+                    live.receiving_rows = true;
+                    live.charset = crate::stream::results_charset(&*conn.facts(py)?);
+                }
+                if matches!(event, StreamEvent::End { .. }) {
+                    live.receiving_rows = false;
+                    self.index += 1;
+                }
+                if matches!(self.action, Action::Execute) && request_index > 0 {
                     live.staged = Some((event, codec));
                     return self.publish(py, true);
                 }
-                self.stream_event(py, event, codec)?;
+                let change = if matches!(
+                    event,
+                    StreamEvent::End {
+                        total_rows: Some(_),
+                        ..
+                    }
+                ) {
+                    let after = crate::stream::results_charset(&*conn.facts(py)?);
+                    live.charset
+                        .take()
+                        .filter(|before| Some(*before) != after)
+                        .map(|before| (before, after.unwrap_or("unconfirmed or unsupported")))
+                } else {
+                    None
+                };
+                if let Some((before, after)) = change {
+                    // Do not expose the retained tail after an encoding change.
+                    // Counts and metadata remain factual even on this boundary.
+                    if live.displaying
+                        && let StreamEvent::End {
+                            completion,
+                            total_rows,
+                            ..
+                        } = &event
+                    {
+                        *self.core.counters(py)? = Some(Counts::stream(completion, *total_rows));
+                    }
+                    self.terminal = true;
+                    if !finished {
+                        conn.retire();
+                    }
+                    return Err(crate::stream::charset_error(py, before, after, finished));
+                }
+                if let Err(error) = self.stream_event(py, event, codec) {
+                    self.terminal = true;
+                    return Err(error);
+                }
             }
             Event::Output(_) => return Err(invalid(py)),
         }
@@ -1324,6 +1871,7 @@ impl Driver {
         match event {
             StreamEvent::Header(header) => {
                 live.boundary = false;
+                live.displaying = !discard;
                 if !discard {
                     live.rows = Some(core.reader.stream_header(
                         py,
@@ -1349,20 +1897,11 @@ impl Driver {
                 total_rows,
                 ..
             } => {
-                let count = total_rows
-                    .map_or_else(|| u128::from(completion.affected_rows()), |n| n as u128);
-                if live.first {
-                    live.total += count;
-                    core.results(py)?.batch = Some(live.total);
-                    live.first = false;
-                }
-                if !discard {
-                    *core.counters(py)? = Some(Counts {
-                        rows: count,
-                        last_id: completion.last_insert_id(),
-                        warnings: u128::from(completion.warnings()),
-                    });
-                    if let Some(rows) = &mut live.rows {
+                if !discard || live.displaying {
+                    *core.counters(py)? = Some(Counts::stream(&completion, total_rows));
+                    if discard {
+                        live.rows = None;
+                    } else if let Some(rows) = &mut live.rows {
                         if let Some(tail) = tail {
                             rows.push(tail).map_err(|e| output::memory(py, e))?;
                         }
@@ -1376,6 +1915,7 @@ impl Driver {
                     }
                 }
                 live.boundary = true;
+                live.displaying = false;
             }
         }
         if matches!(self.action, Action::Next) && !discard {
@@ -1388,9 +1928,17 @@ impl Driver {
     }
     fn publish(&mut self, py: Python<'_>, stream: bool) -> PyResult<()> {
         let live = self.live.as_ref().ok_or_else(|| invalid(py))?;
-        let batch = (!stream || !live.first).then_some(live.total);
-        if let Some(set) = self.collected.chain.take_next() {
-            self.core.publish_set(py, set)?;
+        let batch = (!stream || self.collected.final_first_known).then_some(live.total);
+        self.published = true;
+        let publication = self
+            .collected
+            .chain
+            .take_next()
+            .map(|set| self.core.publish_set(py, set))
+            .transpose();
+        if publication.is_err() {
+            self.terminal = true;
+            self.collected.chain = Chain::default();
         }
         drop(self.core.replace_results(
             py,
@@ -1402,6 +1950,7 @@ impl Driver {
                 ..Results::default()
             },
         )?);
+        publication?;
         self.action = Action::Local(output::optional_count(py, batch)?.unbind());
         Ok(())
     }
@@ -1417,6 +1966,11 @@ impl Driver {
             let primary = self.primary.take().ok_or_else(|| invalid(py))?;
             return Err(PyErr::from_value(primary.into_bound(py)));
         }
+        if matches!(self.action, Action::Close)
+            && let Some(live) = &mut self.live
+        {
+            live.staged.take();
+        }
         if matches!(self.action, Action::Next)
             && let Some((event, codec)) = self.live.as_mut().and_then(|l| l.staged.take())
         {
@@ -1424,7 +1978,10 @@ impl Driver {
             if let Some(live) = &mut self.live {
                 live.boundary = true;
             }
-            self.stream_event(py, event, codec)?;
+            if let Err(error) = self.stream_event(py, event, codec) {
+                self.terminal = true;
+                return Err(error);
+            }
         }
         if matches!(self.action, Action::Local(_))
             && self.live.as_ref().is_some_and(
@@ -1487,10 +2044,47 @@ impl Driver {
                 let value = if let Some(live) = &mut self.live
                     && let Some(rows) = &mut live.rows
                 {
-                    if !rows.is_complete() && count.is_none_or(|n| rows.available() < n) {
-                        let limit =
-                            count.map_or(1024, |n| n.saturating_sub(rows.available()).min(1024));
-                        return self.submit(py, limit);
+                    let available = rows.available();
+                    let columnar = reader.format.provider().is_some();
+                    let enough = count.is_some_and(|n| available >= n);
+                    if !rows.is_complete()
+                        && (!enough || columnar && available == 1 && *count != Some(0))
+                    {
+                        let remaining = count.map_or(usize::MAX, |n| n.saturating_sub(available));
+                        let limit = if !columnar {
+                            remaining.min(1024)
+                        } else if available == 0 {
+                            1
+                        } else {
+                            match reader.prefix_credit(
+                                py,
+                                rows,
+                                live.budget.as_ref().ok_or_else(|| invalid(py))?,
+                                remaining,
+                                core.connection.get().compressed(),
+                            )? {
+                                PrefixCredit::Batch(guard, n) => {
+                                    self.credit = Some(guard);
+                                    n
+                                }
+                                PrefixCredit::Single(guard) => {
+                                    self.credit = Some(guard);
+                                    1
+                                }
+                                PrefixCredit::Pause(error) => {
+                                    return Err(output::memory(py, error));
+                                }
+                                PrefixCredit::Impossible(error) => {
+                                    self.terminal = true;
+                                    core.connection.get().retire();
+                                    return Err(output::memory(py, error));
+                                }
+                            }
+                        };
+                        if !enough {
+                            return self.submit(py, limit);
+                        }
+                        self.credit = None;
                     }
                     reader.stream_read(
                         py,
@@ -1543,24 +2137,16 @@ impl Driver {
             }
             Ok(value)
         })()
-        .map_err(|error| {
-            if let Some(primary) = self.primary.take() {
-                let primary = PyErr::from_value(primary.into_bound(py));
-                self.core.connection.get().retire();
-                errors::additional(py, &primary, error, "clearing private CALL slots");
-                return errors::at(py, primary, self.stage);
-            }
-            if self.stage == "cursor.close" {
-                self.core.retire();
-            }
-            if self.collected.prefix.commands != 0 && matches!(self.action, Action::Execute) {
-                errors::note(py, &error, self.collected.prefix.diagnostic());
-                if let Err(secondary) = self.publish(py, true) {
-                    errors::additional(py, &error, secondary, "cursor.publish_prefix");
-                }
-            }
-            errors::at(py, error, self.stage)
-        })
+        .map_err(|error| self.failure(py, error))
+    }
+    fn cancel(&mut self, py: Python<'_>) {
+        if self.handoff(py).is_ok()
+            && self.begun
+            && !self.published
+            && self.collected.prefix.commands > 0
+        {
+            let _ = self.publish(py, true);
+        }
     }
     fn finish(&mut self) {
         if !std::mem::take(&mut self.active) {
@@ -1570,14 +2156,27 @@ impl Driver {
             self.core.connection.get().retire();
         }
         self.permit = None;
+        if let Some(live) = &self.live
+            && live.slots.load(SeqCst)
+            && (self.waiting.is_some() || live.command.is_none() || self.core.closed())
+        {
+            self.core.connection.get().retire();
+        }
         if let Some(mut live) = self.live.take()
             && self.waiting.is_none()
             && live.budget.is_some()
             && !self.core.closed()
             && (live.rows.is_some() || live.owner.is_some() || live.staged.is_some())
         {
+            live.prefix = std::mem::take(&mut self.collected.prefix);
+            live.source = self.source.clone();
+            live.index = self.index;
             live.returned = Some(Instant::now());
-            *lock(&self.saved) = Some(live);
+            *lock(&self.saved.state) = Some(live);
+        }
+        if self.saved.retire.load(SeqCst) {
+            self.core.retire();
+            drop(lock(&self.saved.state).take());
         }
         self.core.reader.finish_operation();
     }
@@ -1588,6 +2187,10 @@ impl Driver {
         visit.call(self.args.as_ref())?;
         visit.call(self.deferred.as_ref())?;
         visit.call(self.primary.as_ref())?;
+        visit.call(self.snapshot.as_ref())?;
+        if let Some(plan) = &self.final_plan {
+            plan.traverse(&visit)?;
+        }
         if let Some(pending) = &self.pending {
             pending.traverse(&visit)?;
         }
@@ -1599,6 +2202,8 @@ impl Driver {
     fn __clear__(&mut self) {
         self.finish();
         self.pending = None;
+        self.final_plan = None;
+        self.snapshot = None;
         self.args = None;
         self.primary = None;
         self.deferred = None;

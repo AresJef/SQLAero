@@ -49,7 +49,31 @@ fn skip_pending_rows(pending: &mut Option<Event>, count: usize) -> usize {
     skipped
 }
 
-fn results_charset(facts: &sqlaero_core::session::state::Facts) -> Option<&'static str> {
+pub(crate) fn charset_error(py: Python<'_>, before: &str, after: &str, complete: bool) -> PyErr {
+    let error = errors::client_format(
+        py,
+        ClientErrorCode::UnsupportedCapability,
+        format_args!(
+            "character_set_results changed from {before} to {after} inside an unread streaming result. SSCursor and SSDictCursor require this setting to remain stable until that result ends; use buffered Cursor or DictCursor for routines that change it internally."
+        ),
+    );
+    errors::note(
+        py,
+        &error,
+        "The actual current-set terminator and row count were received. This change could not be known when the Header returned; earlier delivered values or metadata cannot be withdrawn. No result encoding was guessed and no request was replayed. A result-set terminator is not a transaction-commit confirmation.",
+    );
+    errors::note(
+        py,
+        &error,
+        if complete {
+            "The whole response is synchronized; its Connection remains available with the newly confirmed session facts."
+        } else {
+            "Later command results or required internal stages remain unread; the Connection was retired rather than claiming that the whole command completed."
+        },
+    );
+    error
+}
+pub(crate) fn results_charset(facts: &sqlaero_core::session::state::Facts) -> Option<&'static str> {
     match facts.results_charset.as_ref()? {
         None => Some("NULL"),
         Some(name) => sqlaero_core::charset::by_charset_name(name).map(|charset| charset.name),
@@ -201,27 +225,7 @@ impl Stream {
         } else {
             self.abort(connection);
         }
-        let error = errors::client_format(
-            py,
-            ClientErrorCode::UnsupportedCapability,
-            format_args!(
-                "character_set_results changed from {before} to {after} inside an unread streaming result. SSCursor and SSDictCursor require this setting to remain stable until that result ends; use buffered Cursor or DictCursor for routines that change it internally."
-            ),
-        );
-        errors::note(
-            py,
-            &error,
-            "The actual current-set terminator and row count were received. This change could not be known when the Header returned; earlier delivered values or metadata cannot be withdrawn. No result encoding was guessed and no request was replayed. A result-set terminator is not a transaction-commit confirmation.",
-        );
-        errors::note(
-            py,
-            &error,
-            if complete {
-                "The whole response is synchronized; its Connection remains available with the newly confirmed session facts."
-            } else {
-                "Later command results or required internal stages remain unread; the Connection was retired rather than claiming that the whole command completed."
-            },
-        );
+        let error = charset_error(py, before, after, complete);
         errors::note(py, &error, self.prefix.diagnostic());
         error
     }

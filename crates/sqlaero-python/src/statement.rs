@@ -71,14 +71,7 @@ pub(crate) fn resolve(
     request.extend_from_slice(&template.request);
     let handle = prepare(py, connection, lease, request, budget)?;
     if handle.parameters != template.parameters {
-        let error = errors::client_format(
-            py,
-            ClientErrorCode::ParameterCount,
-            format_args!(
-                "MySQL prepared {} parameter positions, but the safely bound template supplies {}; the target SQL was not executed",
-                handle.parameters, template.parameters
-            ),
-        );
+        let error = parameter_count(py, handle, template.parameters);
         return Err(error);
     }
     if capacity > 0 {
@@ -127,24 +120,12 @@ pub(crate) fn prepare(
                     Err(error) => error,
                 },
                 Err(error) => {
-                    let quota = matches!(
-                        &error,
-                        sqlaero_core::session::query::QueryError::Result(
-                            sqlaero_core::result::text::ResultError::Server(server)
-                        ) if server.error_code()==1461
+                    let mapped = prepare_error(
+                        py,
+                        error,
+                        lease.cache().ok().map(|cache| cache.handles()),
+                        connection.statement_cache_size,
                     );
-                    let mapped = errors::query(py, error);
-                    if quota && let Ok(cache) = lease.cache() {
-                        errors::note_format(
-                            py,
-                            &mapped,
-                            format_args!(
-                                "This connection has {} cached prepared statements (statement_cache_size={}). max_prepared_stmt_count is shared across the entire server. Reduce statement_cache_size or Pool.max_size.",
-                                cache.handles(),
-                                connection.statement_cache_size
-                            ),
-                        );
-                    }
                     OpError::Failure(mapped)
                 }
             };
@@ -162,11 +143,52 @@ pub(crate) fn prepare(
             return Err(error.into());
         }
     })();
-    result.map_err(|error| {
-        errors::note(py,&error,
-            "The target SQL was not executed: PREPARE or its local handoff failed before EXECUTE. No EXECUTE or replay was sent. Any newly allocated handle is safely scheduled for release or released with its retired physical session.");
-        errors::at(py,error,"cursor.prepare")
-    })
+    result.map_err(|error| prepare_failure(py, error))
+}
+
+pub(crate) fn parameter_count(py: Python<'_>, handle: Statement, expected: u16) -> PyErr {
+    errors::client_format(
+        py,
+        ClientErrorCode::ParameterCount,
+        format_args!(
+            "MySQL prepared {} parameter positions, but the safely bound template supplies {}; the target SQL was not executed",
+            handle.parameters, expected
+        ),
+    )
+}
+pub(crate) fn prepare_error(
+    py: Python<'_>,
+    error: sqlaero_core::session::query::QueryError,
+    handles: Option<usize>,
+    capacity: u16,
+) -> PyErr {
+    let quota = matches!(
+        &error,
+        sqlaero_core::session::query::QueryError::Result(
+            sqlaero_core::result::text::ResultError::Server(server)
+        ) if server.error_code()==1461
+    );
+    let mapped = errors::query(py, error);
+    if quota && let Some(handles) = handles {
+        errors::note_format(
+            py,
+            &mapped,
+            format_args!(
+                "This connection has {} cached prepared statements (statement_cache_size={}). max_prepared_stmt_count is shared across the entire server. Reduce statement_cache_size or Pool.max_size.",
+                handles, capacity
+            ),
+        );
+    }
+
+    mapped
+}
+pub(crate) fn prepare_failure(py: Python<'_>, error: PyErr) -> PyErr {
+    errors::note(
+        py,
+        &error,
+        "The target SQL was not executed: PREPARE or its local handoff failed before EXECUTE. No EXECUTE or replay was sent. Any newly allocated handle is safely scheduled for release or released with its retired physical session.",
+    );
+    errors::at(py, error, "cursor.prepare")
 }
 
 pub(crate) struct FlushFailure {

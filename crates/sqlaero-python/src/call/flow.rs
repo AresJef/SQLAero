@@ -297,6 +297,12 @@ impl Flow {
             _owner: owner,
         })
     }
+    pub(crate) fn touches_slots(&self) -> bool {
+        self.state.phase == Phase::Initialize
+    }
+    pub(crate) fn clearing_slots(&self) -> bool {
+        self.state.phase == Phase::Cleanup
+    }
     pub(crate) fn async_query(&mut self) -> (&mut Query, bool, bool, bool) {
         let s = &mut self.state;
         (
@@ -345,6 +351,7 @@ impl Flow {
             }
             Event::Stream(event) => {
                 state.public_event(py, conn, &event)?;
+                state.boundary = state.phase == Phase::Call;
                 Ok(Some(Event::Stream(event)))
             }
         }

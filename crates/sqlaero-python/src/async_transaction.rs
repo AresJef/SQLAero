@@ -3,10 +3,11 @@
 use crate::{
     async_connection::{AsyncConnection, Kind},
     async_cursor::Selection,
-    errors,
+    errors, transaction,
 };
 use pyo3::{exceptions::PyTypeError, prelude::*};
 use sqlaero_core::error::ClientErrorCode;
+use sqlaero_core::transport::deadline::IoBudget;
 use std::sync::{
     Mutex,
     atomic::{AtomicBool, Ordering::SeqCst},
@@ -20,6 +21,7 @@ pub(crate) struct Transaction {
     exit_ack: std::sync::Arc<AtomicBool>,
     used: AtomicBool,
     owns: AtomicBool,
+    deadline: Mutex<Option<IoBudget>>,
     cursor: Mutex<Option<Py<PyAny>>>,
 }
 impl Transaction {
@@ -31,8 +33,49 @@ impl Transaction {
             exit_ack: std::sync::Arc::default(),
             used: AtomicBool::default(),
             owns: AtomicBool::default(),
+            deadline: Mutex::default(),
             cursor: Mutex::default(),
         }
+    }
+    fn reset_budget(&self, py: Python<'_>) -> PyResult<()> {
+        let budget = self.connection.get().runtime(py)?.timeouts.operation();
+        *self
+            .deadline
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(budget);
+        Ok(())
+    }
+    pub(crate) fn cap(&self, py: Python<'_>, budget: &mut IoBudget) -> PyResult<()> {
+        let deadline = self
+            .deadline
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        budget
+            .cap_total(
+                deadline
+                    .as_ref()
+                    .ok_or_else(|| errors::internal_state(py, "Missing transaction budget"))?,
+            )
+            .map_err(|e| errors::timeout(py, e))
+    }
+    fn command(
+        &self,
+        py: Python<'_>,
+        kind: Kind,
+        ack: std::sync::Arc<AtomicBool>,
+    ) -> PyResult<Py<PyAny>> {
+        let mut budget = self.connection.get().runtime(py)?.timeouts.operation();
+        self.cap(py, &mut budget).map_err(|error| {
+            errors::note(
+                py,
+                &error,
+                "The transaction control was not sent because its original deadline expired.",
+            );
+            errors::at(py, error, kind.managed_stage())
+        })?;
+        self.connection
+            .get()
+            .managed_command(py, kind, ack, &budget)
     }
     fn release(&self) {
         if self.owns.swap(false, SeqCst) {
@@ -75,6 +118,7 @@ impl Transaction {
             ));
         }
         self.owns.store(true, SeqCst);
+        self.reset_budget(py).inspect_err(|_| self.release())?;
         self.selection
             .create(self.connection.bind(py), true)
             .inspect_err(|_| self.release())
@@ -83,15 +127,58 @@ impl Transaction {
         if !self.owns.load(SeqCst) {
             return Err(errors::internal_state(py, "Inactive transaction entry"));
         }
-        self.connection
-            .get()
-            .managed_command(py, Kind::Begin, self.entry_ack.clone())
+        self.command(py, Kind::Begin, self.entry_ack.clone())
     }
     fn _end(&self, py: Python<'_>, commit: bool) -> PyResult<Py<PyAny>> {
         let kind = if commit { Kind::Commit } else { Kind::Rollback };
-        self.connection
-            .get()
-            .managed_command(py, kind, self.exit_ack.clone())
+        self.command(py, kind, self.exit_ack.clone())
+    }
+    fn _can_rollback(&self, py: Python<'_>, primary: &Bound<'_, PyAny>) -> bool {
+        let note = if self.connection.get().native.is_closed() {
+            transaction::ROLLBACK_UNAVAILABLE
+        } else if self
+            .deadline
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_none_or(|budget| budget.check().is_err())
+        {
+            self.connection.get().retire();
+            "ROLLBACK was not attempted because the existing operation deadline expired."
+        } else {
+            return true;
+        };
+        errors::note(py, &PyErr::from_value(primary.clone()), note);
+        false
+    }
+    fn _drain_failure(&self, py: Python<'_>, error: &Bound<'_, PyAny>) {
+        let error = errors::at(py, PyErr::from_value(error.clone()), "transaction.drain");
+        errors::note(py, &error, transaction::DRAIN_FAILED);
+    }
+    fn _busy(&self, py: Python<'_>, primary: &Bound<'_, PyAny>, commit: bool) {
+        let primary = PyErr::from_value(primary.clone());
+        if commit {
+            let _ = errors::at(py, primary.clone_ref(py), "transaction.exit");
+        }
+        let action = if commit { "COMMIT" } else { "ROLLBACK" };
+        errors::note_format(
+            py,
+            &primary,
+            format_args!(
+                "{action} was not attempted because the connection or cursor was busy. No transaction-control command was sent by this exit. The scope cursor was retired without cancelling the in-flight operation."
+            ),
+        );
+    }
+    fn _confirmed(&self, py: Python<'_>, error: &Bound<'_, PyAny>, commit: bool) {
+        errors::note(
+            py,
+            &PyErr::from_value(error.clone()),
+            if commit {
+                transaction::COMMIT_CONFIRMED
+            } else {
+                transaction::ROLLBACK_CONFIRMED
+            },
+        );
     }
     fn _exit_confirmed(&self) -> bool {
         self.exit_ack.load(SeqCst)
@@ -110,7 +197,7 @@ impl Transaction {
             if rollback {
                 "transaction.rollback"
             } else {
-                "cursor.close"
+                "transaction.drain"
             },
         );
     }
@@ -130,7 +217,8 @@ impl Transaction {
     }
     fn _take(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         self.connection.get().check(py)?;
-        self.cursor
+        let cursor = self
+            .cursor
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
@@ -140,7 +228,9 @@ impl Transaction {
                     ClientErrorCode::SessionState,
                     "Transaction has no active cursor",
                 )
-            })
+            })?;
+        self.reset_budget(py).inspect_err(|_| self._revoke())?;
+        Ok(cursor)
     }
     fn _release(&self) {
         self.release();

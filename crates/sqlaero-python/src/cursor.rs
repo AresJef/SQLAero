@@ -152,6 +152,16 @@ struct Counts {
     last_id: Option<u64>,
     warnings: u128,
 }
+impl Counts {
+    fn stream(completion: &sqlaero_core::protocol::OkPacket<'_>, rows: Option<usize>) -> Self {
+        Self {
+            rows: CommandConfirmation::from_completion(completion, rows).count(),
+            last_id: completion.last_insert_id(),
+            warnings: u128::from(completion.warnings()),
+        }
+    }
+}
+
 /// Independent buffered result and read position. Commands use their owning
 /// Connection; local fetches never acquire the connection's network lease.
 pub(crate) struct CursorCore<C = Connection> {
@@ -480,15 +490,7 @@ impl CursorCore {
                 total_rows,
                 ..
             } => {
-                let count = total_rows.map_or_else(
-                    || u128::from(completion.affected_rows()),
-                    |count| count as u128,
-                );
-                *self.counters(py)? = Some(Counts {
-                    rows: count,
-                    last_id: completion.last_insert_id(),
-                    warnings: u128::from(completion.warnings()),
-                });
+                *self.counters(py)? = Some(Counts::stream(&completion, total_rows));
                 self.results(py)?.batch = stream.batch;
                 if let Some((before, after)) = event.charset_change {
                     let connection = self.connection.borrow(py);
@@ -537,29 +539,6 @@ impl CursorCore {
             state.batch = stream.batch;
             std::mem::replace(&mut state.failure_note, snapshot)
         };
-        drop(previous);
-        Ok(())
-    }
-
-    /// A failed local set publication is a terminal navigation boundary, not
-    /// permission to skip to a later set. Keep the immediate error unchanged;
-    /// snapshots may fail independently and cannot retain arbitrary traceback.
-    fn save_set_failure(&self, py: Python<'_>, error: &PyErr) -> PyResult<()> {
-        let snapshot = errors::SavedFailure::capture(py, error)
-            .ok()
-            .map(std::sync::Arc::new);
-        let previous = {
-            let mut state = self.results(py)?;
-            if self.reader.is_closed() {
-                return Ok(());
-            }
-            state.failed = true;
-            (
-                std::mem::take(&mut state.pending),
-                std::mem::replace(&mut state.failure_note, snapshot),
-            )
-        };
-        // A diagnostic can own Python references. Release them after the lock.
         drop(previous);
         Ok(())
     }
@@ -816,27 +795,6 @@ impl CursorCore {
             self.save_stream_failure(py, error, stream)?;
         }
         result
-    }
-
-    fn check_stream_failure(&self, py: Python<'_>) -> PyResult<()> {
-        let (failed, snapshot) = {
-            let state = self.results(py)?;
-            (
-                state.failed,
-                state.failure_note.as_ref().map(std::sync::Arc::clone),
-            )
-        };
-        if let Some(snapshot) = snapshot {
-            return Err(snapshot.restore(py));
-        }
-        if failed {
-            return Err(errors::client(
-                py,
-                ClientErrorCode::SessionState,
-                "The original stream failure could not be saved for reconstruction; this is a retained diagnostic limitation, not a new database failure",
-            ));
-        }
-        Ok(())
     }
 
     fn stream_scroll(&self, py: Python<'_>, value: &Bound<'_, PyAny>, mode: &str) -> PyResult<()> {
@@ -1555,6 +1513,71 @@ impl CursorCore {
 impl<C: pyo3::PyClass + std::ops::Deref<Target = crate::connection::ConnectionState>>
     CursorCore<C>
 {
+    /// A failed local set publication is a terminal navigation boundary, not
+    /// permission to skip to a later set. Keep the immediate error unchanged;
+    /// snapshots may fail independently and cannot retain arbitrary traceback.
+    fn save_set_failure(&self, py: Python<'_>, error: &PyErr) -> PyResult<()> {
+        let snapshot = errors::SavedFailure::capture(py, error)
+            .ok()
+            .map(std::sync::Arc::new);
+        let previous = {
+            let mut state = self.results(py)?;
+            if self.reader.is_closed() {
+                return Ok(());
+            }
+            state.failed = true;
+            (
+                std::mem::take(&mut state.pending),
+                std::mem::replace(&mut state.failure_note, snapshot),
+            )
+        };
+        // A diagnostic can own Python references. Release them after the lock.
+        drop(previous);
+        Ok(())
+    }
+    fn check_stream_failure(&self, py: Python<'_>) -> PyResult<()> {
+        let (failed, snapshot) = {
+            let state = self.results(py)?;
+            (
+                state.failed,
+                state.failure_note.as_ref().map(std::sync::Arc::clone),
+            )
+        };
+        if let Some(snapshot) = snapshot {
+            return Err(snapshot.restore(py));
+        }
+        if failed {
+            return Err(errors::client(
+                py,
+                ClientErrorCode::SessionState,
+                "The original stream failure could not be saved for reconstruction; this is a retained diagnostic limitation, not a new database failure",
+            ));
+        }
+        Ok(())
+    }
+    fn publish_next(&self, py: Python<'_>) -> PyResult<bool> {
+        let next = self.results(py)?.pending.take_next();
+        if let Some(set) = next {
+            self.reader.end_set(py)?;
+            let (request, set_index) = (set.request_index, set.set_index);
+            if let Err(error) = self.publish_set(py, set) {
+                let error = PyErr::from(error);
+                errors::note_format(
+                    py,
+                    &error,
+                    format_args!(
+                        "while publishing request {request}, result set {set_index}; later sets cannot be skipped after this local failure"
+                    ),
+                );
+                if let Err(recording) = self.save_set_failure(py, &error) {
+                    errors::additional(py, &error, recording, "cursor.nextset.failure_boundary");
+                }
+                return Err(errors::at(py, error, "cursor.nextset"));
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
     fn handoff(
         &self,
         py: Python<'_>,
@@ -2254,24 +2277,7 @@ impl CursorCore {
                 "Cursor has no result sequence; execute a command before nextset",
             ));
         }
-        let next = self.results(py)?.pending.take_next();
-        if let Some(set) = next {
-            self.reader.end_set(py)?;
-            let (request, set_index) = (set.request_index, set.set_index);
-            if let Err(error) = self.publish_set(py, set) {
-                let error = PyErr::from(error);
-                errors::note_format(
-                    py,
-                    &error,
-                    format_args!(
-                        "while publishing request {request}, result set {set_index}; later sets cannot be skipped after this local failure"
-                    ),
-                );
-                if let Err(recording) = self.save_set_failure(py, &error) {
-                    errors::additional(py, &error, recording, "cursor.nextset.failure_boundary");
-                }
-                return Err(errors::at(py, error, "cursor.nextset"));
-            }
+        if self.publish_next(py)? {
             return Ok(Some(true));
         }
         if !self.streaming {
