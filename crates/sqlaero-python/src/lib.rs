@@ -118,7 +118,9 @@ fn register_cursor<T: pyo3::PyClass>(module: &Bound<'_, PyModule>) -> PyResult<(
 fn _sqlaero(module: &Bound<'_, PyModule>) -> PyResult<()> {
     errors::register(module)?;
     async_bridge::register(module)?;
-    module.add_function(wrap_pyfunction!(async_connection::aconnect, module)?)?;
+    let aconnect = wrap_pyfunction!(async_connection::aconnect, module)?;
+    aconnect.setattr("__module__", "sqlaero")?;
+    module.add_function(aconnect)?;
     async_cursor::register(module)?;
     module.setattr(
         "AsyncPool",

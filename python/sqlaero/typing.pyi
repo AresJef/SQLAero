@@ -1,4 +1,4 @@
-"""Static input families and cursor selectors without importing optional providers at runtime.
+"""Static inputs and cursor selectors for synchronous and asyncio clients.
 
 The small protocols describe public surfaces shared by supported provider
 families. They do not authorize arbitrary duck types: Escape still checks real

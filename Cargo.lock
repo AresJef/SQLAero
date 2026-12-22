@@ -1530,7 +1530,7 @@ dependencies = [
 
 [[package]]
 name = "sqlaero-core"
-version = "0.2.0-beta.6"
+version = "0.2.0-beta.7"
 dependencies = [
  "asn1-rs",
  "aws-lc-rs",
@@ -1562,7 +1562,7 @@ dependencies = [
 
 [[package]]
 name = "sqlaero-python"
-version = "0.2.0-beta.6"
+version = "0.2.0-beta.7"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -1586,7 +1586,7 @@ dependencies = [
 
 [[package]]
 name = "sqlaero-transcode"
-version = "0.2.0-beta.6"
+version = "0.2.0-beta.7"
 dependencies = [
  "itoa",
  "num-bigint 0.4.8",

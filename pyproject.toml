@@ -4,8 +4,8 @@ build-backend = "maturin"
 
 [project]
 name = "sqlaero"
-version = "0.2.0b6"
-description = "A native Rust MySQL client for Python"
+version = "0.2.0b7"
+description = "A synchronous and native asyncio MySQL client for Python powered by Rust"
 requires-python = ">=3.13,<3.16"
 readme = "README.md"
 license = "MIT"

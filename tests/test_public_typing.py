@@ -48,15 +48,16 @@ def test_public_stub_modules_export_the_same_native_identities() -> None:
     assert len({getattr(sqltype, name) for name in sqltype.__all__}) == 21
 
 
-def test_connect_stub_matches_native_signature() -> None:
+@pytest.mark.parametrize(("name", "result"), [("connect", "Connection"), ("aconnect", "_AsyncAcquire")])
+def test_connect_stub_matches_native_signature(name: str, result: str) -> None:
     stub = Path(sqlaero.__file__).with_name("_sqlaero.pyi")
     positional, function = [
         node for node in ast.parse(stub.read_text(encoding="utf-8")).body
-        if isinstance(node, ast.FunctionDef) and node.name == "connect"
+        if isinstance(node, ast.FunctionDef) and node.name == name
     ]
     for overload in (positional, function):
         assert [ast.unparse(item) for item in overload.decorator_list] == ["overload"]
-        assert overload.returns and ast.unparse(overload.returns) == "Connection"
+        assert overload.returns and ast.unparse(overload.returns) == result
     first = positional.args
     assert not (first.args or first.kwonlyargs or first.vararg or first.kwarg or first.defaults)
     (option,) = first.posonlyargs
@@ -69,7 +70,7 @@ def test_connect_stub_matches_native_signature() -> None:
         for arg, default in zip(args.kwonlyargs, args.kw_defaults, strict=True)
     ]
     # Signature equality alone disregards the order of keyword-only parameters.
-    runtime = list(inspect.signature(sqlaero.connect).parameters.values())
+    runtime = list(inspect.signature(getattr(sqlaero, name)).parameters.values())
     assert parameters[0] == inspect.Parameter("user", inspect.Parameter.KEYWORD_ONLY)
     parameters[0] = parameters[0].replace(default=...)
     parameters.insert(0, inspect.Parameter("options", inspect.Parameter.POSITIONAL_ONLY, default=...))
@@ -584,8 +585,8 @@ def test_connect_options_stub_matches_native_signatures() -> None:
 def test_pool_public_exports() -> None:
     from sqlaero import _sqlaero
 
-    assert metadata.version("sqlaero") == "0.2.0b6"
-    assert len(set(sqlaero.__all__)) == len(sqlaero.__all__) == 30
+    assert metadata.version("sqlaero") == "0.2.0b7"
+    assert len(set(sqlaero.__all__)) == len(sqlaero.__all__) == 43
     stub = Path(sqlaero.__file__).with_name("_sqlaero.pyi")
     stats, = [item for item in ast.parse(stub.read_text(encoding="utf-8")).body
               if isinstance(item, ast.ClassDef) and item.name == "PoolStats"]
@@ -601,3 +602,52 @@ def test_pool_public_exports() -> None:
     assert signature.parameters["options"].kind is inspect.Parameter.POSITIONAL_ONLY
     assert all(param.kind is inspect.Parameter.KEYWORD_ONLY
                for param in list(signature.parameters.values())[1:])
+
+
+def test_async_public_exports() -> None:
+    from sqlaero import _sqlaero
+
+    for filename in ("__init__.py", "__init__.pyi"):
+        source = Path(sqlaero.__file__).with_name(filename)
+        declaration, = [
+            node for node in ast.parse(source.read_text(encoding="utf-8")).body
+            if isinstance(node, ast.AnnAssign) and ast.unparse(node.target) == "__all__"
+        ]
+        assert declaration.value and ast.literal_eval(declaration.value) == sqlaero.__all__
+    for name in (
+        "aconnect", "AsyncConnection", "AsyncPool", "AsyncCursor", "AsyncDictCursor",
+        "AsyncSSCursor", "AsyncSSDictCursor", "AsyncArrowCursor", "AsyncSSArrowCursor",
+        "AsyncPandasCursor", "AsyncSSPandasCursor", "AsyncPolarsCursor", "AsyncSSPolarsCursor",
+    ):
+        assert sqlaero.__all__.count(name) == 1
+        public = getattr(sqlaero, name)
+        assert public is getattr(_sqlaero, name)
+        assert public.__module__ == "sqlaero"
+    for name in ("_AsyncAcquire", "_AsyncTransaction", "_AsyncPoolTransaction",
+                 "_async_runtime_info", "_async_bridge"):
+        assert name not in sqlaero.__all__
+    assert error_codes.SQLAeroErrorCode.ASYNC_EVENT_LOOP == 65560
+
+
+def test_installed_async_protocols(tmp_path: Path) -> None:
+    samples = Path(__file__).with_name("typechecking")
+    positive = (samples / "async_positive.py").read_text(encoding="utf-8")
+    negative = (samples / "async_negative.py.txt").read_text(encoding="utf-8")
+    (tmp_path / "positive.py").write_text(positive, encoding="utf-8")
+    (tmp_path / "negative.py").write_text(negative, encoding="utf-8")
+    configuration = tmp_path / "pyrightconfig.json"
+    configuration.write_text(json.dumps({
+        "include": ["positive.py", "negative.py"],
+        "typeCheckingMode": "strict", "pythonVersion": "3.13",
+        "extraPaths": [str(Path(sqlaero.__file__).parent.parent)],
+    }), encoding="utf-8")
+    result = subprocess.run(
+        ["pyright", "--outputjson", "--pythonpath", sys.executable, "--project", str(configuration)],
+        text=True, capture_output=True, timeout=30, check=False,
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    diagnostics = json.loads(result.stdout)["generalDiagnostics"]
+    assert all(Path(item["file"]).name == "negative.py" for item in diagnostics), result.stdout
+    expected = {index for index, line in enumerate(negative.splitlines()) if line.endswith("# reject")}
+    rejected = {item["range"]["start"]["line"] for item in diagnostics if item["severity"] == "error"}
+    assert rejected == expected, result.stdout

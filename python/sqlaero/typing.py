@@ -1,4 +1,4 @@
-"""Public input and cursor selector aliases; runtime validation remains at the actual API boundary."""
+"""Input and cursor selector aliases shared by synchronous and asyncio clients."""
 
 from os import PathLike
 from typing import TypeAlias

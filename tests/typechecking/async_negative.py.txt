@@ -1,0 +1,41 @@
+import sqlaero as sa
+from sqlaero.retry import RetryRule, retry
+
+
+@retry(RetryRule(error_types=ValueError))
+async def lookup(key: int, *, prefix: str) -> str:
+    return f"{prefix}{key}"
+
+
+async def reject(conn: sa.AsyncConnection, pool: sa.AsyncPool, cur: sa.AsyncCursor,
+                 sync_pool: sa.Pool, options: sa.ConnectOptions) -> None:
+    with conn:  # reject
+        pass
+    with pool:  # reject
+        pass
+    with cur:  # reject
+        pass
+    for _row in cur:  # reject
+        pass
+    with conn.transaction():  # reject
+        pass
+    with pool.transaction():  # reject
+        pass
+    with pool.acquire():  # reject
+        pass
+    pool.transaction(sa.AsyncCursor)  # reject
+    sync_pool.transaction(sa.Cursor)  # reject
+    sa.AsyncConnection()  # reject
+    sa.AsyncCursor()  # reject
+    conn.aclose()  # reject
+    await conn.cursor()  # reject
+    await conn.escape(1)  # reject
+    await pool.stats()  # reject
+    await cur.mogrify("SELECT 1")  # reject
+    await sa.aconnect(options, host="x")  # reject
+    await cur.load_local("LOAD ...", bytearray(b"x"))  # reject
+    await lookup("bad", prefix="x")  # reject
+    await lookup(1, "x")  # reject
+    conn.closed = True  # reject
+    cur.prepared = True  # reject
+    pool.min_size = 2  # reject

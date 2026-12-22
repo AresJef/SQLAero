@@ -1,11 +1,12 @@
 # SQLAero
 
-SQLAero is a synchronous MySQL client for Python with a native Rust protocol,
+SQLAero is a MySQL client for Python with synchronous and native asyncio APIs.
+Both use a Rust protocol,
 connection, parameter binding, result buffering and decoding core. Python values
 are adapted at the boundary; SQL literals are written into the current native
 request rather than generated as per-value Python SQL strings.
 
-SQLAero 0.2.0b6 targets MySQL 8.4 and 9.7
+SQLAero 0.2.0b7 targets MySQL 8.4 and 9.7
 on regular CPython 3.13–3.15 and free-threaded CPython 3.14t and 3.15t.
 Both builds share the same API and
 Rust core. The 40-way release matrix covers macOS arm64 / x86_64, Windows
@@ -15,10 +16,10 @@ The workflow publishes 41 files (40 original wheels and one sdist). Another
 40 post-publish verification jobs download the exact version from PyPI,
 verify its identity and repeat the applicable integration tests.
 
-The synchronous API includes streaming and dictionary Cursors, ordered
+Both APIs include streaming and dictionary Cursors, ordered
 multiple results, native prepared execution, protocol compression, explicit
 LOCAL uploads, local SQL previews and TLS configuration and diagnostics.
-Async remains future work. The [Python boundary contracts](docs/python-boundary-extension-contracts.md)
+The [Python boundary contracts](docs/python-boundary-extension-contracts.md)
 define ownership, mutable input, GC and future Escape/Decode extension rules.
 
 Use a matching free-threaded interpreter and wheel without forcing the GIL off
@@ -50,17 +51,20 @@ x86_64 / ARM64 Ubuntu hosts; MySQL servers remain owned loopback processes.
 
 ## Install
 
+For 0.2.0b7, [build from source](#build-from-source). To install the previous
+published Beta instead, run the following command.
+
 ```sh
 python -m pip install --pre 'sqlaero==0.2.0b6'
 ```
 
 This Beta is a new Rust client. It is not an API-compatible update to the old
-Cython 0.1 alpha. See the [release notes](docs/releases/v0.2.0b6.md) for scope,
+Cython 0.1 alpha. See the [previous Beta notes](docs/releases/v0.2.0b6.md) for scope,
 validation boundaries and migration cautions.
 
-SQLAero 0.2.0b6 requires CPython 3.13 or later (`>=3.13,<3.16`). It includes
+SQLAero 0.2.0b7 requires CPython 3.13 or later (`>=3.13,<3.16`). It includes
 `JSON`, `json_dumps`, `CustomEscape`, `sqlfunc` and `sqlintv`, six columnar
-cursors, and the `Geometry` and `Vector` parameter types. The optional extras
+cursors per API, and the `Geometry` and `Vector` parameter types. The optional extras
 are `arrow`, `pandas`, `polars` and `vector`.
 
 ## Build from source
@@ -274,6 +278,90 @@ streams paused between fetches may exist. In the child, use the pool for
 fresh connections. Inherited connections and streams cannot resume.
 The child closes inherited descriptors locally without sending commands or
 shutting down the parent's sockets.
+
+## Native asyncio
+
+Use the same `ConnectOptions` with `aconnect` and `AsyncPool`. Neither API
+requires a Python runtime dependency beyond the standard library. Pass
+options positionally or use the same keyword arguments as `connect`.
+
+```python
+from sqlaero import AsyncPool, ConnectOptions, DictCursor, aconnect
+
+async def read_values(options: ConnectOptions) -> None:
+    async with aconnect(options) as conn:
+        async with conn.transaction(DictCursor) as cur:
+            await cur.execute("SELECT 42 AS answer")
+            print(await cur.fetchone())
+
+    async with AsyncPool(options, max_size=4) as pool:
+        async with pool.transaction() as conn:
+            async with conn.cursor(streaming=True) as cur:
+                await cur.execute("SELECT 42")
+                async for row in cur:
+                    print(row)
+```
+
+Each `aconnect(...)` or `pool.acquire()` result is single-use. Enter it with
+`async with` or await it once and call `await conn.close()` in a `finally`
+block. Acquisition starts on entry or await. Both pools expose a no-argument
+`pool.transaction()` that yields a `Connection` or `AsyncConnection`.
+On an existing connection, `conn.transaction(cursor, ...)` yields the selected
+cursor. Successful transactions commit. Ordinary exceptions trigger rollback.
+
+Call `conn.cursor()`, `conn.transaction()`, `conn.escape()`, `conn.schedule_close()`,
+`cur.mogrify()` and `pool.stats()` synchronously. Await network operations,
+cursor execution, `load_local`, fetches, scrolling, `nextset()` and close.
+Use `async with` and `async for` for async resources and results. Buffered
+results remain readable after connection close. Unread streams retire with
+the connection.
+
+Both connection factories accept all 20 cursor classes and the five selectors
+`tuple`, `dict`, `pyarrow.Table`, `pandas.DataFrame` and `polars.DataFrame`.
+The connection determines the API. An async connection returns `AsyncCursor`,
+`AsyncDictCursor`, `AsyncArrowCursor`, `AsyncPandasCursor` or `AsyncPolarsCursor`,
+or their streaming counterparts `AsyncSSCursor`, `AsyncSSDictCursor`,
+`AsyncSSArrowCursor`, `AsyncSSPandasCursor` and `AsyncSSPolarsCursor`.
+`streaming=None` preserves the class default. True and False override it.
+
+### Concurrency and cancellation
+
+A pool binds to one running event loop on first use. Acquired connections,
+their cursors and transactions stay on that loop. An async operation on the
+wrong loop raises `InterfaceError` (65560, `ASYNC_EVENT_LOOP`). Overlapping
+commands on one connection raise `InterfaceBusyError` (65546) immediately.
+Borrow separate connections for concurrent work.
+
+Concurrent `await pool.open()` calls share one parallel warmup of `min_size`
+sessions. Failed warmup can be retried. Both pools reuse hot sessions first
+and wake queued borrowers in FIFO order. `await pool.close()` permanently
+closes the pool and wakes waiters. Idle sessions share a concurrent shutdown
+budget of two seconds or the shorter configured `connect_timeout`. Borrowed
+sessions can finish independently.
+
+**Cancellation adds zero network wait (0 ms).** SQLAero propagates
+`CancelledError`. Cancellation before sending can leave a healthy connection
+usable. An unconfirmed request retires its connection locally. On cancelled
+context exit SQLAero skips draining, `ROLLBACK`, reset and `COM_QUIT`. A clean
+pooled session (`ReuseClean`) returns without I/O. A session requiring network
+cleanup closes locally, leaving MySQL to roll back uncommitted work when it
+detects the disconnect. Cancellation cannot confirm that a statement stopped
+or that a commit failed. A cancelled pool operation increments
+`PoolStats.cancellations` and disposal also increments `discards`. Queue
+cancellation alone counts neither a timeout nor a discard.
+
+Call `os.fork()` only when SQLAero is quiescent as described above. In the
+child, the runtime starts lazily and the inherited pool starts empty on a
+new loop. Acquire fresh connections before issuing commands.
+
+### Async retries
+
+Use `async for attempt in Retry(rule):` with `async with attempt:` around
+the whole retryable operation. Each `RetryAttempt` can be entered once in
+the mode that produced it. Alternatively, decorate an `async def` with
+`@retry(rule)` from `sqlaero.retry`. Both forms use nonblocking
+`asyncio.sleep` for backoff and propagate cancellation immediately. Choose
+operations that are safe to repeat even when the previous outcome is unknown.
 
 ## Query and fetch
 
@@ -750,7 +838,7 @@ hashes. These entries are specific to the local checkout. Use
 ### Historical measurements
 
 The following figures belong to the original alpha evidence and do not describe
-the later repair artifacts or this Beta. The [Beta release notes](docs/releases/v0.2.0b6.md)
+the later repair artifacts or this Beta. The [previous Beta notes](docs/releases/v0.2.0b6.md)
 explain those boundaries. Native build, installed-package and source-rebuild
 checks are available in the [release workflow runs](https://github.com/AresJef/SQLAero/actions/workflows/release.yml);
 local formal performance measurements are kept separate from CI observations.

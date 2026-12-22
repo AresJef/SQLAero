@@ -27,7 +27,7 @@ info = native._async_runtime_info
 def test_sync_never_starts_runtime() -> None:
     isolated("""
         assert not hasattr(sqlaero, "_async_runtime_info")
-        assert len(sqlaero.__all__) == 30
+        assert len(sqlaero.__all__) == 43
         assert "_async_runtime_info" not in sqlaero.__all__
         assert "_async_runtime_info" not in native.__all__
         cold = dict(initialized=False, origin_pid=None, current_pid=os.getpid(),
