@@ -39,11 +39,14 @@ impl Transaction {
     }
     fn reset_budget(&self, py: Python<'_>) -> PyResult<()> {
         let budget = self.connection.get().runtime(py)?.timeouts.operation();
+        self.set_budget(budget);
+        Ok(())
+    }
+    fn set_budget(&self, budget: IoBudget) {
         *self
             .deadline
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(budget);
-        Ok(())
     }
     pub(crate) fn cap(&self, py: Python<'_>, budget: &mut IoBudget) -> PyResult<()> {
         let deadline = self
@@ -108,23 +111,37 @@ impl Transaction {
     }
     fn _start(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let conn = self.connection.get();
-        conn.check(py)?;
-        conn.open(py)?;
-        if self.used.swap(true, SeqCst) || conn.transaction_scope.swap(true, SeqCst) {
-            return Err(errors::client(
+        let enter_error = |error| errors::at(py, error, "transaction.enter");
+        conn.check(py).map_err(enter_error)?;
+        conn.open(py).map_err(enter_error)?;
+        let reused = self.used.swap(true, SeqCst);
+        if reused || conn.transaction_scope.swap(true, SeqCst) {
+            if !reused {
+                self.used.store(false, SeqCst);
+            }
+            return Err(enter_error(errors::client(
                 py,
                 ClientErrorCode::SessionState,
                 "Cannot reuse or nest a managed transaction",
-            ));
+            )));
         }
         self.owns.store(true, SeqCst);
-        self.reset_budget(py).inspect_err(|_| self.release())?;
-        let Some(selection) = &self.selection else {
-            return Ok(self.connection.clone_ref(py).into_any());
-        };
-        selection
-            .create(self.connection.bind(py), true)
-            .inspect_err(|_| self.release())
+        (|| {
+            let budget = conn.runtime(py)?.timeouts.operation();
+            let target = match &self.selection {
+                Some(selection) => selection.create(self.connection.bind(py), true)?,
+                None => self.connection.clone_ref(py).into_any(),
+            };
+            conn.open(py)?;
+            crate::control::check(py, &budget)?;
+            self.set_budget(budget);
+            Ok(target)
+        })()
+        .inspect_err(|_| {
+            self.release();
+            self.used.store(false, SeqCst);
+        })
+        .map_err(enter_error)
     }
     fn _begin(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         if !self.owns.load(SeqCst) {

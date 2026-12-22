@@ -6,17 +6,17 @@ use crate::{
     connect_options::{ConnectOptions, ParseMode, RawConnectArgs},
     connection::{self, CommandRole, ConnectionState, FailureOutcome, SessionSettings},
     errors,
-    input::ScalarTypes,
+    input::{ScalarTypes, unicode},
     target::mysql::{command, text},
 };
 use pyo3::{
     exceptions::PyTypeError,
     prelude::*,
-    types::{PyDict, PyTuple},
+    types::{PyDict, PyString, PyTuple},
 };
 use sqlaero_core::{
     bind::writer,
-    charset::output::OutputCodec,
+    charset::{codec::CodecError, output::OutputCodec},
     config::connect::ConnectConfig,
     protocol::{CapabilityFlags, StatusFlags, framing::WireError},
     result::{decode::Options, text::Response},
@@ -192,6 +192,8 @@ pub(crate) enum Failure {
     Tls(ConfigError),
     Setup(InitializeError),
     Query(QueryError),
+    Context(sqlaero_core::session::state::ContextError),
+    SavepointEncoding(String, &'static str, CodecError),
     ActiveTransaction,
     Inactive,
 }
@@ -307,6 +309,13 @@ impl Job {
                 let multi = command.multi;
                 match command.run(&gate, &mut progress).await {
                     Ok(delivery) => delivery,
+                    // A ping covers deferred statement releases as well as COM_PING.
+                    Err(Failure::Query(error))
+                        if progress.kind == Kind::Ping && connection::unavailable(&error) =>
+                    {
+                        native.retire();
+                        Delivery::Alive(false)
+                    }
                     Err(error) => {
                         // Retirement clears mutable facts. Restore only a verified final ACK.
                         if let Some(ack) = progress.confirmed
@@ -408,6 +417,16 @@ impl Delivery {
                     Failure::Setup(e) => errors::initialize(py, e),
                     Failure::Query(e) => {
                         errors::query_with_codec(py, e, progress.as_ref().and_then(|p| p.codec))
+                    }
+                    Failure::Context(error) => errors::client_format(
+                        py,
+                        sqlaero_core::error::ClientErrorCode::UnsupportedCharset,
+                        format_args!("{error}"),
+                    ),
+                    Failure::SavepointEncoding(name, encoding, error) => {
+                        let source =
+                            unicode::from_utf8(py, &name, &crate::control::Control::unlimited())?;
+                        text::codec_error(&source, &name, encoding, error, None)
                     }
                     Failure::ActiveTransaction => errors::client(
                         py,
@@ -747,7 +766,8 @@ impl AsyncConnection {
             options: self.runtime(py)?.options,
             query: Some(self.query(py, bytes, true)?),
             multi: None,
-            status_probe: None,
+            probe: None,
+            savepoint: None,
             managed_ack: None,
             init: Some(Confirmation {
                 query: self.query(py, confirm, false)?,
@@ -798,7 +818,18 @@ impl AsyncConnection {
         enclosing: Option<&IoBudget>,
     ) -> PyResult<Py<PyAny>> {
         let runtime = self.runtime(py)?;
-        let mut budget = runtime.timeouts.operation();
+        // IoBudget is not Clone. Inherit the pool deadline without imposing
+        // operation_timeout. Only return cleanup has directional limits.
+        let mut budget = if managed_ack.is_none() && enclosing.is_some() {
+            let t = runtime.timeouts;
+            if kind == Kind::Ping {
+                IoBudget::new(TimeoutKind::PoolAcquire, None, None, None)
+            } else {
+                IoBudget::new(TimeoutKind::Connect, None, t.read, t.write)
+            }
+        } else {
+            runtime.timeouts.operation()
+        };
         if let Some(total) = enclosing {
             budget
                 .cap_total(total)
@@ -824,7 +855,8 @@ impl AsyncConnection {
             }
         }
         let (lease, settling) = self.lease(py, kind)?;
-        let status_probe = if kind == Kind::Begin && managed_ack.is_some() {
+        let mut savepoint = None;
+        let mut probe = if kind == Kind::Begin && managed_ack.is_some() {
             let status = self.facts(py)?.status;
             match status {
                 Some(flags) if flags.contains(StatusFlags::SERVER_STATUS_IN_TRANS) => {
@@ -891,7 +923,32 @@ impl AsyncConnection {
                     Kind::RollbackToSavepoint => command::SavepointAction::Rollback,
                     _ => command::SavepointAction::Release,
                 };
-                request = command::savepoint(value, action, &self.context(py)?.0, &budget)?;
+                if self.facts(py)?.needs_context() {
+                    let source = value.cast::<PyString>().map_err(|_| {
+                        errors::builtin_format::<PyTypeError>(py, format_args!("name must be str"))
+                    })?;
+                    let name = unicode::snapshot(source, &budget)?;
+                    if name.is_empty() || name.contains('\0') {
+                        return Err(errors::builtin_format::<pyo3::exceptions::PyValueError>(
+                            py,
+                            format_args!("name must be nonempty and contain no NUL"),
+                        ));
+                    }
+                    savepoint = Some(PendingSavepoint {
+                        name,
+                        action,
+                        capabilities: self.capabilities,
+                        max_receive: self.max_receive,
+                        result_limit: self.result_limit,
+                    });
+                    probe = Some(self.query(
+                        py,
+                        connection::context_request(py, self.max_send)?,
+                        false,
+                    )?);
+                } else {
+                    request = command::savepoint(value, action, &self.context(py)?.0, &budget)?;
+                }
             }
             Kind::SetNetReadTimeout
             | Kind::SetNetWriteTimeout
@@ -916,7 +973,7 @@ impl AsyncConnection {
             }
             Kind::Initialize => return Err(errors::internal_state(py, "invalid command")),
         }
-        let query = if kind == Kind::Close {
+        let query = if kind == Kind::Close || savepoint.is_some() {
             None
         } else {
             Some(self.query(py, request, kind != Kind::ShowWarnings)?)
@@ -930,12 +987,21 @@ impl AsyncConnection {
             query,
             multi,
             options,
-            status_probe,
+            probe,
+            savepoint,
             managed_ack,
             init: None,
         };
         Ok(Py::new(py, self.submit(py, command, settling))?.into_any())
     }
+}
+
+struct PendingSavepoint {
+    name: String,
+    action: command::SavepointAction,
+    capabilities: CapabilityFlags,
+    max_receive: usize,
+    result_limit: usize,
 }
 
 struct Confirmation {
@@ -954,7 +1020,8 @@ pub(crate) struct Command {
     multi: Option<bool>,
     options: Options,
     managed_ack: Option<Arc<AtomicBool>>,
-    status_probe: Option<Query>,
+    probe: Option<Query>,
+    savepoint: Option<PendingSavepoint>,
     init: Option<Confirmation>,
 }
 impl Command {
@@ -1046,59 +1113,88 @@ impl Command {
         gate: &AsyncBlockingGate,
         progress: &mut Progress,
     ) -> Result<Delivery, Failure> {
-        if self.kind != Kind::Close {
-            while self.lease.release_async(&mut self.budget).await?.is_some() {}
-        }
-        let Some(mut query) = self.query.take() else {
+        if self.kind == Kind::Close {
             self.lease.close_async(&mut self.budget).await?;
             return Ok(Delivery::Done);
-        };
-        if let Some(mut probe) = self.status_probe.take() {
+        }
+        while self.lease.release_async(&mut self.budget).await?.is_some() {}
+        if let Some(mut probe) = self.probe.take() {
             let ack = self.managed_ack.take();
             let result = self.exchange(&mut probe, gate, progress).await;
             self.managed_ack = ack;
             progress.outcome = FailureOutcome::NotSent;
             progress.confirmed = None;
             progress.executed = false;
-            if let Err(error) = result {
-                if probe.received_server_err() {
-                    let _ = self.lease.finish();
+            let response = match result {
+                Ok(response) => response,
+                Err(error) => {
+                    if probe.received_server_err() {
+                        let _ = self.lease.finish();
+                    }
+                    return Err(error);
                 }
-                return Err(error);
+            };
+            if let Some(pending) = self.savepoint.take() {
+                let Response::Rows(rows) = response else {
+                    return Err(
+                        QueryError::from(WireError::Malformed("Missing context result")).into(),
+                    );
+                };
+                let context = {
+                    let mut facts = self.native.facts.lock().map_err(|_| Failure::Inactive)?;
+                    facts.confirm_context(&rows).map_err(QueryError::from)?;
+                    facts
+                        .execution_context(self.limit)
+                        .map_err(Failure::Context)?
+                };
+                self.native
+                    .remember_context(context)
+                    .map_err(|_| Failure::Inactive)?;
+                self.lease.stage_next_command()?;
+                let prefix = match pending.action {
+                    command::SavepointAction::Create => b"\x03SAVEPOINT ".as_slice(),
+                    command::SavepointAction::Rollback => b"\x03ROLLBACK TO SAVEPOINT ",
+                    command::SavepointAction::Release => b"\x03RELEASE SAVEPOINT ",
+                };
+                let mut request = Vec::new();
+                let binding = context.binding;
+                writer::append(&mut request, prefix, binding.limit).map_err(QueryError::from)?;
+                binding
+                    .codec
+                    .identifier(&pending.name, &mut request, binding.limit)
+                    .map_err(|error| {
+                        Failure::SavepointEncoding(pending.name, binding.codec.name(), error)
+                    })?;
+                self.query = Some(Query::with_pool(
+                    request,
+                    pending.capabilities,
+                    self.limit,
+                    pending.max_receive,
+                    pending.result_limit,
+                    self.native.result_pool.clone(),
+                    true,
+                )?);
+            } else {
+                let status = self
+                    .native
+                    .facts
+                    .lock()
+                    .map_err(|_| Failure::Inactive)?
+                    .status;
+                if status.is_none_or(|flags| flags.contains(StatusFlags::SERVER_STATUS_IN_TRANS)) {
+                    self.lease.finish()?;
+                    return Err(Failure::ActiveTransaction);
+                }
+                self.lease.stage_next_command()?;
             }
-            let status = self
-                .native
-                .facts
-                .lock()
-                .map_err(|_| Failure::Inactive)?
-                .status;
-            if status.is_none_or(|flags| flags.contains(StatusFlags::SERVER_STATUS_IN_TRANS)) {
-                self.lease.finish()?;
-                return Err(Failure::ActiveTransaction);
-            }
-            self.lease.stage_next_command()?;
         }
+        let mut query = self.query.take().ok_or(Failure::Inactive)?;
         let response = match self.exchange(&mut query, gate, progress).await {
             Ok(response) => response,
             Err(error) => {
                 if query.received_server_err() {
                     // Preserve the original server error even if settlement fails.
                     let _ = self.lease.finish();
-                }
-                if self.kind == Kind::Ping
-                    && let Failure::Query(e) = &error
-                    && connection::unavailable(e)
-                    && !matches!(
-                        e,
-                        QueryError::Channel(
-                            ChannelError::Timeout(_)
-                                | ChannelError::Transport(
-                                    sqlaero_core::transport::socket::TransportError::Timeout(_)
-                                )
-                        )
-                    )
-                {
-                    return Ok(Delivery::Alive(false));
                 }
                 return Err(error);
             }
@@ -1160,7 +1256,8 @@ macro_rules! async_methods {
             /// Create a single-use managed asynchronous transaction.
             #[pyo3(signature=(cursor=None,*,streaming=None,prepared=Argument::default()),text_signature="($self, cursor=None, *, streaming=None, prepared=False)")]
             fn transaction(slf:&Bound<'_,Self>,cursor:Option<&Bound<'_,PyAny>>,streaming:Option<&Bound<'_,PyAny>>,prepared:Argument<'_>)->PyResult<crate::async_transaction::Transaction> {
-                let selection=crate::async_cursor::Selection::parse(slf,cursor,streaming,prepared)?;
+                let selection=crate::async_cursor::Selection::parse(slf,cursor,streaming,prepared)
+                    .map_err(|error| errors::at(slf.py(),error,"transaction.enter"))?;
                 Ok(crate::async_transaction::Transaction::new(slf.clone().unbind(),Some(selection)))
             }
             fn __aenter__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {

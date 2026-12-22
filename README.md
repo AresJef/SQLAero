@@ -357,8 +357,9 @@ new loop. Acquire fresh connections before issuing commands.
 ### Async retries
 
 Use `async for attempt in Retry(rule):` with `async with attempt:` around
-the whole retryable operation. Each `RetryAttempt` can be entered once in
-the mode that produced it. Alternatively, decorate an `async def` with
+the whole retryable operation.
+Each `RetryAttempt` can be entered once with either `with` or `async with`, without mixing modes.
+Alternatively, decorate an `async def` with
 `@retry(rule)` from `sqlaero.retry`. Both forms use nonblocking
 `asyncio.sleep` for backoff and propagate cancellation immediately. Choose
 operations that are safe to repeat even when the previous outcome is unknown.
