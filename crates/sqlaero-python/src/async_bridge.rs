@@ -15,6 +15,7 @@ use pyo3::{
     prelude::*,
     types::{PyWeakrefMethods, PyWeakrefReference},
 };
+use smallvec::SmallVec;
 use sqlaero_core::{
     error::ClientErrorCode,
     session::shared::SharedOperationSlot,
@@ -70,10 +71,28 @@ enum Reference {
 pub(crate) struct BoundLoop {
     pid: u32,
     reference: Mutex<Option<Reference>>,
+    pub(crate) notifications: Option<Arc<Notifications>>,
     pub(crate) pooled: Option<Weak<crate::async_connection::Registration>>,
 }
 
 impl BoundLoop {
+    pub(crate) fn pool(py: Python<'_>) -> PyResult<Self> {
+        let mut owner = Self::new(py)?;
+        // Loops without weak reference support retain individual posting.
+        if let Some(Reference::Weak(reference)) = owner
+            .reference
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+        {
+            owner.notifications = Some(Arc::new(Notifications {
+                pid: owner.pid,
+                event_loop: reference.clone_ref(py),
+                pending: Mutex::default(),
+            }));
+        }
+        Ok(owner)
+    }
+
     fn check_owner(&self, py: Python<'_>, peer: Option<&Peer>) -> PyResult<()> {
         if self.pid != id() {
             if let Some(peer) = peer {
@@ -109,6 +128,7 @@ impl BoundLoop {
         Ok(Self {
             pid: id(),
             reference: Mutex::new(Some(reference)),
+            notifications: None,
             pooled: None,
         })
     }
@@ -300,6 +320,158 @@ fn revoke_all() {
     }
 }
 
+// A nonempty queue owns exactly one post. Swap out the whole bounded
+// snapshot before waking anyone, so arrivals start a fresh loop turn.
+pub(crate) struct Notifications {
+    pid: u32,
+    event_loop: Py<PyWeakrefReference>,
+    pending: Mutex<SmallVec<[Weak<Shared>; 4]>>,
+}
+
+impl Notifications {
+    fn enqueue(self: &Arc<Self>, shared: &Arc<Shared>) -> bool {
+        {
+            let mut pending = lock(&self.pending);
+            if pending.len() >= 32 || pending.try_reserve(1).is_err() {
+                return false;
+            }
+            pending.push(Arc::downgrade(shared));
+            if pending.len() > 1 {
+                return true;
+            }
+        }
+        let mut handled = false;
+        Python::try_attach(|py| {
+            if async_rt::is_exiting() || self.pid != id() {
+                return;
+            }
+            let Some(owner) = self.event_loop.bind(py).upgrade() else {
+                return;
+            };
+            let drain = match Py::new(
+                py,
+                Drain {
+                    queue: self.clone(),
+                    consumed: AtomicBool::new(true),
+                },
+            ) {
+                Ok(drain) => drain,
+                Err(error) => {
+                    handled = true;
+                    self.recover(&owner, error);
+                    return;
+                }
+            };
+            handled = true;
+            drain.get().consumed.store(false, SeqCst);
+            if let Err(error) = owner.call_method1("call_soon_threadsafe", (&drain,)) {
+                if drain.get().consumed.swap(true, SeqCst) {
+                    error.write_unraisable(py, Some(&owner));
+                } else {
+                    self.recover(&owner, error);
+                }
+            }
+        });
+        if !handled {
+            self.discard();
+        }
+        true
+    }
+
+    fn recover(&self, owner: &Bound<'_, PyAny>, error: PyErr) {
+        let entries = std::mem::take(&mut *lock(&self.pending));
+        let py = owner.py();
+        error.write_unraisable(py, Some(owner));
+        // A live custom loop can reject this post transiently. Retry only
+        // the notification through each waiter's original bound method.
+        let open = matches!(
+            owner
+                .call_method0("is_closed")
+                .and_then(|value| value.is_truthy()),
+            Ok(false)
+        );
+        for entry in entries {
+            if let Some(shared) = entry.upgrade() {
+                if open && !async_rt::is_exiting() {
+                    shared.post();
+                } else {
+                    shared.revoke();
+                }
+            }
+        }
+    }
+
+    fn discard(&self) {
+        let entries = std::mem::take(&mut *lock(&self.pending));
+        for entry in entries {
+            if let Some(shared) = entry.upgrade() {
+                shared.revoke();
+            }
+        }
+    }
+}
+
+#[pyclass(frozen, module = "sqlaero._sqlaero")]
+struct Drain {
+    queue: Arc<Notifications>,
+    consumed: AtomicBool,
+}
+
+impl Drain {
+    fn discard(&self) {
+        if self.queue.pid == id() && !self.consumed.swap(true, SeqCst) {
+            self.queue.discard();
+        }
+    }
+}
+
+impl Drop for Drain {
+    fn drop(&mut self) {
+        // A closed loop may dispose of the Handle without invoking it.
+        self.discard();
+    }
+}
+
+#[pymethods]
+impl Drain {
+    fn __call__(&self, py: Python<'_>) -> PyResult<()> {
+        if self.queue.pid != id() {
+            return Err(invalid());
+        }
+        // A custom loop may queue this callback before reporting a failure.
+        if self.consumed.swap(true, SeqCst) {
+            return Ok(());
+        }
+        let entries = std::mem::take(&mut *lock(&self.queue.pending));
+        let current = running(py);
+        let valid = current.as_ref().is_ok_and(|event_loop| {
+            self.queue
+                .event_loop
+                .bind(py)
+                .upgrade()
+                .is_some_and(|owner| event_loop.is(owner))
+        });
+        for entry in entries {
+            let Some(shared) = entry.upgrade() else {
+                continue;
+            };
+            if valid
+                && let Some(future) = shared
+                    .take_waiter()
+                    .and_then(|weak| weak.bind(py).upgrade())
+                && !shared.cancel.cancelled()
+            {
+                match future.call_method0("_wake") {
+                    Ok(_) => continue,
+                    Err(error) => error.write_unraisable(py, Some(&future)),
+                }
+            }
+            shared.revoke();
+        }
+        if valid { Ok(()) } else { Err(wrong_loop(py)) }
+    }
+}
+
 impl Shared {
     fn revoke(&self) {
         let mut state = lock(&self.state);
@@ -330,7 +502,7 @@ impl Shared {
         }
     }
 
-    fn complete(&self, outcome: Outcome) {
+    fn complete(self: &Arc<Self>, outcome: Outcome, notifications: Option<Arc<Notifications>>) {
         {
             let mut state = lock(&self.state);
             if state.phase != Phase::Running {
@@ -343,15 +515,24 @@ impl Shared {
             self.revoke();
             return;
         };
+        if notifications.is_some_and(|queue| queue.enqueue(self)) {
+            return;
+        }
+        self.post();
+    }
+
+    fn take_waiter(&self) -> Option<Py<PyWeakrefReference>> {
+        let mut state = lock(&self.state);
+        if state.phase != Phase::Confirmed || async_rt::is_exiting() {
+            return None;
+        }
+        state.phase = Phase::Notified;
+        state.waiter.take()
+    }
+
+    fn post(&self) {
         let posted = Python::try_attach(|py| {
-            let waiter = {
-                let mut state = lock(&self.state);
-                if state.phase != Phase::Confirmed || async_rt::is_exiting() {
-                    return None;
-                }
-                state.phase = Phase::Notified;
-                state.waiter.take()?
-            };
+            let waiter = self.take_waiter()?;
             let future = waiter.bind(py).upgrade()?;
             let post = future.getattr("_post").ok()?;
             let wake = future.getattr("_wake").ok()?;
@@ -465,13 +646,14 @@ impl Operation {
         state.phase = Phase::Running;
         state.waiter = Some(waiter);
         let cancel = self.shared.cancel.clone();
+        let notifications = self.owner.get().notifications.clone();
         let handle = runtime.spawn(async move {
             let outcome = match work {
                 Task::Probe(work) => Outcome::Probe(Box::new(wire::drive(&weak, *work).await)),
                 Task::Session(job) => Outcome::Session(Box::new(job.drive(&cancel).await)),
             };
             if let Some(shared) = weak.upgrade() {
-                shared.complete(outcome);
+                shared.complete(outcome, notifications);
             }
         })?;
         state.abort = Some(handle.abort_handle());

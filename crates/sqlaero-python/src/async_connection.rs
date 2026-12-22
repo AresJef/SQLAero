@@ -607,6 +607,7 @@ impl AsyncConnection {
         });
         let owner = if pooled {
             let mut bound = BoundLoop::new(py)?;
+            bound.notifications = owner.get().notifications.clone();
             bound.pooled = Some(Arc::downgrade(&registration));
             Py::new(py, bound)?
         } else {

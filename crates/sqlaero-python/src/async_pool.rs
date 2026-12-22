@@ -107,7 +107,7 @@ impl Shared {
             owner.get().check(py)?;
             return Ok(owner);
         }
-        let current = Py::new(py, BoundLoop::new(py)?)?;
+        let current = Py::new(py, BoundLoop::pool(py)?)?;
         let (owner, old) = {
             let mut bound = lock(&self.owner);
             let old = if bound.as_ref().is_some_and(|(pid, _)| *pid != id()) {

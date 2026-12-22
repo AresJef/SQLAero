@@ -154,3 +154,233 @@ def test_leak_from_thread_wakes_waiter(label: str) -> None:
         await pool.close()
 
     asyncio.run(run(), debug=True)
+
+
+@requires_mysql
+@pytest.mark.parametrize("label", ["84", "97"])
+@pytest.mark.parametrize("mode", ["cancel", "closed", "transient"])
+def test_pool_notification_batch(label: str, mode: str) -> None:
+    isolated(f"label = {label!r}\nmode = {mode!r}\n"
+             f"import sys\nsys.path.insert(0, {str(Path(__file__).parent)!r})\n"
+             + inspect.cleandoc("""
+        import asyncio
+        import threading
+        from sqlaero import _async_bridge as bridge
+        from test_pool import options
+
+        settings = options(label)
+        pool = sqlaero.AsyncPool(settings, max_size=33)
+        entered = threading.Event()
+        overflow = threading.Event()
+        release = threading.Event()
+        failures = []
+        posts = []
+        reported = threading.Event()
+
+        def record(event):
+            failures.append(event.exc_value)
+            reported.set()
+
+        sys.unraisablehook = record
+
+        class Loop(asyncio.SelectorEventLoop):
+            intercept = False
+
+            def call_soon_threadsafe(self, callback, *args, **kwargs):
+                if self.intercept:
+                    posts.append(callback)
+                    if len(posts) == 1:
+                        entered.set()
+                        assert release.wait(5)
+                        if mode == "transient":
+                            raise RuntimeError("post rejected")
+                    else:
+                        handle = super().call_soon_threadsafe(callback, *args, **kwargs)
+                        overflow.set()
+                        return handle
+                return super().call_soon_threadsafe(callback, *args, **kwargs)
+
+        loop = Loop()
+
+        async def exercise():
+            connections = [await pool.acquire() for _ in range(33)]
+            loop.intercept = True
+            # Native command tag 9 is COM_PING. Hold only the first post.
+            waiters = [bridge._Waiter(conn._operation(9, None)) for conn in connections]
+            waiters[0].start()
+            assert entered.wait(5)
+            for waiter in waiters[1:]:
+                waiter.start()
+            # The independent overflow post proves all 32 slots are full.
+            assert overflow.wait(5)
+            loop.intercept = False
+            assert len(posts) == 2
+            if mode == "closed":
+                return connections, waiters
+            for waiter in waiters[::4]:
+                assert waiter.cancel()
+            release.set()
+            await asyncio.wait_for(asyncio.gather(*waiters, return_exceptions=True), 5)
+            for index, waiter in enumerate(waiters):
+                if index % 4 == 0:
+                    assert waiter.cancelled()
+                else:
+                    assert waiter.operation.deliver() is True
+            await asyncio.gather(*(conn.close() for conn in connections))
+            await pool.close()
+            assert pool.stats().leaks == pool.stats().total == 0
+            if mode == "transient":
+                assert [str(error) for error in failures] == ["post rejected"]
+            else:
+                assert not failures
+
+        try:
+            retained = loop.run_until_complete(exercise())
+            if mode == "closed":
+                loop.close()
+                release.set()
+                assert reported.wait(5)
+                assert native._async_exit_test()
+                assert info()["exiting"] and not info()["initialized"]
+                assert len(failures) == 1 and isinstance(failures[0], RuntimeError), failures
+        finally:
+            release.set()
+            loop.close()
+    """))
+
+
+@requires_mysql
+@pytest.mark.parametrize("label", ["84", "97"])
+@pytest.mark.parametrize("size", [1, 4, 5, 32, 33])
+def test_pool_notification_batch_size(label: str, size: int) -> None:
+    isolated(f"label = {label!r}\nsize = {size}\n"
+             f"import sys\nsys.path.insert(0, {str(Path(__file__).parent)!r})\n"
+             + inspect.cleandoc("""
+        import asyncio
+        import time
+        from sqlaero import _async_bridge as bridge
+        from test_pool import options
+
+        posts = []
+
+        class Loop(asyncio.SelectorEventLoop):
+            def call_soon_threadsafe(self, callback, *args, **kwargs):
+                posts.append(type(callback).__name__)
+                return super().call_soon_threadsafe(callback, *args, **kwargs)
+
+        async def exercise():
+            pool = sqlaero.AsyncPool(options(label), max_size=size)
+            connections = [await pool.acquire() for _ in range(size)]
+            waiters = [bridge._Waiter(conn._operation(9, None)) for conn in connections]
+            posts.clear()
+            for waiter in waiters:
+                waiter.start()
+            # Keep the owner loop stopped while the local pings finish.
+            deadline = time.monotonic() + 5
+            while any(waiter.operation.settling() for waiter in waiters):
+                assert time.monotonic() < deadline
+                time.sleep(0.001)
+            await asyncio.wait_for(asyncio.gather(*waiters), 5)
+            assert posts == ["Drain"] + (["method"] if size == 33 else []), posts
+            for waiter in waiters:
+                assert waiter.operation.deliver() is True
+            await asyncio.gather(*(conn.close() for conn in connections))
+            await pool.close()
+            assert pool.stats().leaks == pool.stats().total == 0
+
+        asyncio.run(exercise(), loop_factory=Loop)
+    """))
+
+
+@requires_mysql
+@pytest.mark.parametrize("label", ["84", "97"])
+@pytest.mark.parametrize("mode", ["late", "drop"])
+def test_pool_notification_batch_handle(label: str, mode: str) -> None:
+    isolated(f"label = {label!r}\nmode = {mode!r}\n"
+             f"import sys\nsys.path.insert(0, {str(Path(__file__).parent)!r})\n"
+             + inspect.cleandoc("""
+        import asyncio
+        import gc
+        import threading
+        import weakref
+        from sqlaero import _async_bridge as bridge
+        from test_pool import options
+
+        failures = []
+        errors = []
+        posts = []
+        wakes = []
+        queued = threading.Event()
+        rejected = RuntimeError("queued before rejection")
+        sys.unraisablehook = lambda event: failures.append(event.exc_value)
+
+        class Waiter(bridge._Waiter):
+            def _wake(self):
+                wakes.append(self)
+                super()._wake()
+
+        class Loop(asyncio.SelectorEventLoop):
+            intercept = False
+
+            def call_soon_threadsafe(self, callback, *args, **kwargs):
+                handle = super().call_soon_threadsafe(callback, *args, **kwargs)
+                if self.intercept:
+                    posts.append(type(callback).__name__)
+                    if mode == "late" and len(posts) == 1:
+                        raise rejected
+                    queued.set()
+                return handle
+
+        loop = Loop()
+        loop.set_exception_handler(lambda loop, context: errors.append(context))
+        pool = sqlaero.AsyncPool(options(label), max_size=2)
+
+        async def exercise():
+            connections = [await pool.acquire() for _ in range(2)]
+            first, second = [Waiter(conn._operation(9, None)) for conn in connections]
+            loop.intercept = True
+            first.start()
+            assert queued.wait(5)
+            if mode == "drop":
+                loop.stop()
+                return connections, first, second
+            assert posts == ["Drain", "method"]
+            queued.clear()
+            # Run between the stale Handle and the new Drain.
+            snapshots = []
+            loop.call_soon(lambda: snapshots.append(wakes.copy()))
+            second.start()
+            assert queued.wait(5)
+            loop.intercept = False
+            await asyncio.wait_for(asyncio.gather(first, second), 5)
+            assert posts == ["Drain", "method", "Drain"]
+            assert snapshots == [[first]] and wakes == [first, second]
+            assert failures == [rejected] and not errors, (failures, errors)
+            for waiter in (first, second):
+                assert waiter.operation.deliver() is True
+            await asyncio.gather(*(conn.close() for conn in connections))
+            await pool.close()
+            assert pool.stats().leaks == pool.stats().total == 0
+
+        try:
+            if mode == "drop":
+                task = loop.create_task(exercise())
+                loop.run_forever()
+                connections, first, second = task.result()
+                assert posts == ["Drain"] and weakref.getweakrefcount(first) == 1
+                loop.close()
+                gc.collect()
+                assert weakref.getweakrefcount(first) == 0 and not wakes
+                second.cancel()
+                for conn in connections:
+                    conn._retire()
+                del conn, connections, first, second, task
+                gc.collect()
+                assert native._async_exit_test()
+                assert info()["registered_transports"] == 0 and not info()["initialized"]
+                assert not failures and not errors, (failures, errors)
+            else:
+                loop.run_until_complete(exercise())
+        finally:
+            loop.close()
+    """))
