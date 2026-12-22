@@ -613,9 +613,10 @@ impl<T, W, E: Clone> Turn<'_, T, W, E> {
         })
     }
     fn owns(&self, owner: &Opening) -> bool {
-        self.0.state == State::Opening
-            && owner.epoch == self.epoch()
-            && owner.generation == self.0.opening_gen
+        self.0.state == State::Opening && self.same_opening(owner)
+    }
+    fn same_opening(&self, owner: &Opening) -> bool {
+        owner.epoch == self.epoch() && owner.generation == self.0.opening_gen
     }
     /// Reserve the next sequential attempt only after the preceding one settles.
     pub fn warm(&mut self, owner: &Opening) -> Option<Dial> {
@@ -651,6 +652,8 @@ impl<T, W, E: Clone> Turn<'_, T, W, E> {
         if !self.owns(owner) || self.0.idle.len() != self.0.config.min_size {
             return None;
         }
+        // Publication settles the owner even if close follows immediately.
+        self.0.opening_gen += 1;
         self.0.state = State::Open;
         self.0.ever_opened = true;
         self.followers(|| Grant::Opened);
@@ -679,11 +682,21 @@ impl<T, W, E: Clone> Turn<'_, T, W, E> {
     }
     /// Cancel the owner and detach partial warmup for local disposal.
     pub fn cancel_open(&mut self, owner: Opening) -> VecDeque<Entry<T>> {
-        if !self.owns(&owner) {
+        if !self.same_opening(&owner) {
             return VecDeque::new();
         }
-        self.0.counts.cancellations += 1;
-        self.abort(None)
+        match self.0.state {
+            State::Opening => {
+                self.0.counts.cancellations += 1;
+                self.abort(None)
+            }
+            State::Closed => {
+                // Close already detached the partial warmup and must stay terminal.
+                self.0.counts.cancellations += 1;
+                VecDeque::new()
+            }
+            State::Created | State::Open => VecDeque::new(),
+        }
     }
     /// Seal permanently. Notify all waiters and quit detached sessions.
     pub fn close(&mut self) -> VecDeque<Entry<T>> {
@@ -725,10 +738,26 @@ impl<T, W, E: Clone> Turn<'_, T, W, E> {
         if pool.state != State::Open {
             return Ok(());
         }
+        self.sweep_lifetime(now, expired)?;
+        self.sweep_cold(now, expired)
+    }
+    fn sweep_lifetime(
+        &mut self,
+        now: Instant,
+        expired: &mut Vec<Entry<T>>,
+    ) -> Result<(), TryReserveError> {
+        let pool = &self.0;
         if pool.idle.iter().any(|entry| entry.timing.expired(now)) {
             expired.try_reserve(pool.idle.len())?;
             self.evict_expired(now, |item| expired.push(item));
         }
+        Ok(())
+    }
+    fn sweep_cold(
+        &mut self,
+        now: Instant,
+        expired: &mut Vec<Entry<T>>,
+    ) -> Result<(), TryReserveError> {
         let pool = &mut self.0;
         if let Some(age) = pool.config.max_idle_time {
             // Pending dials reserve capacity but cannot replace live sessions.
@@ -953,9 +982,12 @@ impl<T, W, E: Clone> Turn<'_, T, W, E> {
         } else {
             match grant {
                 Grant::Candidate(slot, entry, _) => {
+                    // A delayed grant competes only with live idle sessions.
+                    // If storage is exhausted, defer optional idle eviction.
+                    let checked = self.sweep_lifetime(now, &mut retired.expired).is_ok();
                     let p = &self.0;
                     let age = now.saturating_duration_since(entry.timing.last_used);
-                    let excess = p.idle.len() + p.counts.in_use > p.config.min_size;
+                    let excess = checked && p.idle.len() + p.counts.in_use > p.config.min_size;
                     if entry.timing.expired(now)
                         || (excess && p.config.max_idle_time.is_some_and(|limit| age >= limit))
                     {
@@ -964,7 +996,7 @@ impl<T, W, E: Clone> Turn<'_, T, W, E> {
                         retired.revoked = Some(Grant::Candidate(slot, entry, false));
                         // If eviction storage is exhausted, avoid selecting an
                         // unchecked idle session. The revoked slot funds a dial.
-                        let swept = self.sweep(now, &mut retired.expired).is_ok();
+                        let swept = checked && self.sweep_cold(now, &mut retired.expired).is_ok();
                         let replacement =
                             if swept && let Some((slot, item, ping)) = self.candidate(now) {
                                 Grant::Candidate(slot, item, ping)

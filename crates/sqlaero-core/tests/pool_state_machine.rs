@@ -1421,3 +1421,198 @@ fn failed_warmup_and_unlinked_sender_survive_unlock() {
     drop(removed);
     assert_eq!(rx.try_recv(), Err(oneshot::error::TryRecvError::Closed));
 }
+
+fn start_opening(
+    turn: &mut Turn<'_, u8>,
+    now: Instant,
+) -> Result<Opening, Box<dyn std::error::Error>> {
+    let Open::Start(owner) = turn.begin_open(now, || ())? else {
+        return Err("expected warmup owner".into());
+    };
+    Ok(owner)
+}
+
+#[test]
+fn cancel_open_counts_only_unsettled_owners_across_close() -> Result<(), Box<dyn std::error::Error>>
+{
+    let now = Instant::now();
+    for (close, partial) in [(false, false), (true, false), (true, true)] {
+        let mut pool = Pool::new(
+            PoolConfig {
+                min_size: 2,
+                ..PoolConfig::default()
+            },
+            1,
+        )?;
+        let mut turn = pool.enter(1).0;
+        let owner = start_opening(&mut turn, now)?;
+        if partial {
+            let dial = turn.warm(&owner).ok_or("missing warmup dial")?;
+            assert!(matches!(
+                turn.connect_succeeded(dial, entry(1, now)),
+                Ok(None)
+            ));
+        }
+        if close {
+            let detached = turn.close();
+            assert_eq!(detached.len(), usize::from(partial));
+            if partial {
+                assert_eq!(detached[0].value, 1);
+            }
+        }
+        assert!(turn.cancel_open(owner).is_empty());
+        let (state, stats) = turn.snapshot();
+        assert_eq!(state, if close { State::Closed } else { State::Created });
+        assert_eq!(
+            stats,
+            PoolStats {
+                cancellations: 1,
+                connects: u64::from(partial),
+                ..PoolStats::default()
+            }
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn cancel_open_rejects_aborted_published_and_inherited_owners()
+-> Result<(), Box<dyn std::error::Error>> {
+    let now = Instant::now();
+    let mut pool = Pool::new(PoolConfig::default(), 1)?;
+    let mut turn = pool.enter(1).0;
+    let owner = start_opening(&mut turn, now)?;
+    let dial = turn.warm(&owner).ok_or("missing warmup dial")?;
+    assert!(turn.connect_failed(dial, &Failure::Cancelled).is_empty());
+    assert!(turn.close().is_empty());
+    let before = turn.snapshot();
+    assert_eq!(before.1.cancellations, 1);
+    assert!(turn.cancel_open(owner).is_empty());
+    assert_eq!(turn.snapshot(), before);
+
+    for close in [false, true] {
+        let mut pool = Pool::new(
+            PoolConfig {
+                min_size: 0,
+                ..PoolConfig::default()
+            },
+            1,
+        )?;
+        let mut turn = pool.enter(1).0;
+        let owner = start_opening(&mut turn, now)?;
+        assert!(turn.finish_open(&owner, now).is_some());
+        if close {
+            assert!(turn.close().is_empty());
+        }
+        let before = turn.snapshot();
+        assert!(turn.cancel_open(owner).is_empty());
+        assert_eq!(turn.snapshot(), before);
+        assert_eq!(before.1.cancellations, 0);
+    }
+
+    let mut pool = Pool::new(PoolConfig::default(), 1)?;
+    let owner = start_opening(&mut pool.enter(1).0, now)?;
+    let mut child = pool.enter(2).0;
+    assert!(child.close().is_empty());
+    assert!(child.cancel_open(owner).is_empty());
+    assert_eq!(child.snapshot(), (State::Closed, PoolStats::default()));
+    Ok(())
+}
+
+#[test]
+fn delayed_claim_and_relay_count_only_live_idle_replacements()
+-> Result<(), Box<dyn std::error::Error>> {
+    let origin = Instant::now();
+    let now = origin + Duration::from_secs(29);
+    let later = now + Duration::from_millis(800);
+    let end = now + Duration::from_millis(1100);
+    let lifetime = Some(Duration::from_secs(30));
+    for (min_size, born_a, born_b, relay, expected) in [
+        (1, now, origin, false, Some((1, true))),
+        (1, now, now, false, Some((2, false))),
+        (1, origin, origin, false, None),
+        (0, now, origin, false, None),
+        (1, now, origin, true, Some((1, true))),
+    ] {
+        let mut pool = Pool::new(
+            PoolConfig {
+                min_size,
+                max_size: 2,
+                max_idle_time: Some(Duration::from_secs(1)),
+                max_lifetime: lifetime,
+                ..PoolConfig::default()
+            },
+            1,
+        )?;
+        let (b, mut second) = checkout(&mut pool, born_b, 2);
+        let (a, mut first) = checkout(&mut pool, born_a, 1);
+        first.timing = Timing::new(born_a, lifetime, 0);
+        second.timing = Timing::new(born_b, lifetime, 0);
+        let Acquire::Wait(ticket) = acquire(&mut pool, now) else {
+            return Err("expected queued demand".into());
+        };
+        let mut turn = pool.enter(1).0;
+        let mut expired = Vec::new();
+        assert!(
+            turn.release(a, Return::Idle(first, false), now, &mut expired)?
+                .is_none()
+        );
+        let grant = turn.pop_wakeup().ok_or("missing handoff")?.grant;
+        assert!(matches!(&grant, Grant::Candidate(_, item, false) if item.value == 1));
+        assert!(
+            turn.release(b, Return::Idle(second, false), later, &mut expired)?
+                .is_none()
+        );
+        assert!(expired.is_empty());
+        let retired = if relay {
+            assert!(turn.leave_queue(ticket, end, Exit::Timeout).is_none());
+            let retired = turn.relay_unclaimed(grant, end);
+            assert_eq!(turn.snapshot().1.idle, 1);
+            assert!(
+                matches!(turn.acquire(end, &mut expired)?, Acquire::Candidate(_, item, true) if item.value == 1)
+            );
+            assert!(expired.is_empty());
+            retired
+        } else {
+            let claimed = turn.claim(ticket, grant, end);
+            match (claimed.grant, expected) {
+                (Grant::Candidate(_, item, ping), Some(pair)) => {
+                    assert_eq!((item.value, ping), pair)
+                }
+                (Grant::Connect(_), None) => {}
+                _ => return Err("unexpected delayed grant".into()),
+            }
+            claimed.retired
+        };
+        assert_eq!(retired.expired.len(), usize::from(born_b == origin));
+        if born_b == origin {
+            assert_eq!(retired.expired[0].value, 2);
+        }
+        if expected == Some((1, true)) {
+            assert!(retired.revoked.is_none());
+        } else {
+            assert!(
+                matches!(retired.revoked, Some(Grant::Candidate(_, item, _)) if item.value == 1)
+            );
+        }
+        let stats = turn.snapshot().1;
+        assert_eq!(
+            (
+                stats.expirations,
+                stats.in_use,
+                stats.idle,
+                stats.connecting
+            ),
+            if expected.is_some() {
+                (1, 1, 0, 0)
+            } else {
+                (2, 0, 0, 1)
+            }
+        );
+        assert_eq!(
+            (stats.waits, stats.wait_seconds, stats.waiting),
+            (1, 1.1, 0)
+        );
+    }
+    Ok(())
+}
