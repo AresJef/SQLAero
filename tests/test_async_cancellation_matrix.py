@@ -37,23 +37,37 @@ def capture(
                     _initialize(peer, True, database=database)
                 script(peer)
 
-        # Reserve every handler before short-lived peers can return workers to the pool.
         slots = [Future[socket.socket]() for _ in scripts]
-        jobs = [workers.submit(handle, slot, script) for slot, script in zip(slots, scripts)]
+        started = Event()
 
         def serve() -> None:
             try:
+                started.set()
                 for slot in slots:
+                    # A failed thread start can leave serve queued for a released handler.
+                    if slot.cancelled():
+                        return
                     conn, _ = listener.accept()
                     slot.set_result(conn)
             finally:
                 for slot in slots:
-                    if not slot.done():
-                        slot.cancel()
+                    slot.cancel()
             for job in jobs:
                 job.result()
 
-        server = workers.submit(serve)
+        try:
+            # Reserve every handler before short-lived peers can return workers to the pool.
+            jobs = [workers.submit(handle, slot, script) for slot, script in zip(slots, scripts)]
+            server = workers.submit(serve)
+            # Keep startup cleanup active until serve has entered its try block.
+            if not started.wait(8):
+                raise TimeoutError("loopback server did not start")
+        except BaseException:
+            # Submission can be interrupted before serve can release waiting handlers.
+            for slot in slots:
+                slot.cancel()
+            raise
+
         yield ConnectOptions(user="fixture", port=listener.getsockname()[1],
                              ssl=SSL(mode="DISABLED"), operation_timeout=5)
         server.result()
