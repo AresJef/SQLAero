@@ -706,21 +706,26 @@ def test_disconnect(label: str) -> None:
 
 @requires_mysql
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")
-@pytest.mark.parametrize("first", ["command", "ping", "stream", "stats", "acquire"])
+@pytest.mark.parametrize("first", ["command", "ping", "stream", "stats"])
 def test_fork(label: str, first: str) -> None:
     # Other tests may have initialized background threads in optional libraries.
     subprocess.run([sys.executable, __file__, label, first], check=True, timeout=15)
+    if first == "stats":
+        # Keep the Windows fork skips stable while testing both pool entry points.
+        subprocess.run([sys.executable, __file__, label, "acquire"], check=True, timeout=15)
 
 
-def open_sockets() -> set[int]:
-    descriptors: set[int] = set()
+def open_sockets() -> set[tuple[int, int]]:
+    # A fresh connection can reuse an inherited socket's descriptor.
+    identities: set[tuple[int, int]] = set()
     for fd in range(256):
         try:
-            if stat.S_ISSOCK(os.fstat(fd).st_mode):
-                descriptors.add(fd)
+            info = os.fstat(fd)
+            if stat.S_ISSOCK(info.st_mode):
+                identities.add((info.st_dev, info.st_ino))
         except OSError:
             continue
-    return descriptors
+    return identities
 
 
 def fork_in_fresh_process(label: str, first: str) -> None:
@@ -748,7 +753,6 @@ def fork_in_fresh_process(label: str, first: str) -> None:
                     if first == "acquire":
                         with pool.acquire() as fresh:
                             assert fresh.ping() and fresh.connection_id != old.connection_id
-                        pool.close()
                     elif first == "stats":
                         assert pool.stats().total == 0
                     else:
