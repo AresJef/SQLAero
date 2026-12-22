@@ -872,6 +872,7 @@ impl AsyncConnection {
         py: Python<'_>,
         cancelled: bool,
         scope: Option<&Transaction>,
+        entering_transaction: bool,
     ) -> PyResult<Option<Cleanup>> {
         self.check(py)?;
         if lock(self.checkout()).is_none() {
@@ -962,6 +963,11 @@ impl AsyncConnection {
         })();
         match result {
             Ok((None, Some(conn))) => {
+                // A cancelled entry is a pool operation even when BEGIN never
+                // reached the wire. Discarded checkouts already count via Return::Cancelled.
+                if cancelled && entering_transaction {
+                    ticket.pool.turn(|turn| turn.cancel(turn.epoch()));
+                }
                 ticket.give_back(conn, false);
                 Ok(None)
             }

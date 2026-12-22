@@ -425,12 +425,14 @@ async def _borrow(pool: Any) -> Any:
         raise
 
 
-async def _return(connection: Any, primary: Any, scope: Any = None) -> None:
+async def _return(
+    connection: Any, primary: Any, scope: Any = None, *, entering_transaction: bool = False
+) -> None:
     cancelled = isinstance(primary, _CancelledError)
     cleanup = None
     result = None
     try:
-        cleanup = connection._pool_return(cancelled, scope)
+        cleanup = connection._pool_return(cancelled, scope, entering_transaction)
         if cleanup is not None:
             operation = cleanup.start()
             result = await _run(operation)
@@ -463,7 +465,7 @@ async def _pool_transaction_enter(owner: Any) -> Any:
         scope = owner._transaction(connection)
         return await _transaction_enter(scope, owner)
     except BaseException as error:
-        await _return(connection, error)
+        await _return(connection, error, entering_transaction=True)
         raise
 
 

@@ -1171,9 +1171,15 @@ macro_rules! async_methods {
             }
             fn _check_open(&self, py: Python<'_>) -> PyResult<()> { self.check(py)?; self.open(py) }
             fn _check_loop(&self, py: Python<'_>) -> PyResult<()> { self.check(py) }
-            #[pyo3(signature=(cancelled,scope=None))]
-            fn _pool_return(&self,py:Python<'_>,cancelled:bool,scope:Option<&crate::async_transaction::Transaction>)->PyResult<Option<crate::async_pool::Cleanup>> {
-                self.pool_return(py,cancelled,scope)
+            #[pyo3(signature=(cancelled,scope=None,entering_transaction=false))]
+            fn _pool_return(
+                &self,
+                py: Python<'_>,
+                cancelled: bool,
+                scope: Option<&crate::async_transaction::Transaction>,
+                entering_transaction: bool,
+            ) -> PyResult<Option<crate::async_pool::Cleanup>> {
+                self.pool_return(py, cancelled, scope, entering_transaction)
             }
             fn _pooled(&self) -> bool {
                 self.checkout().lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some()
