@@ -144,6 +144,15 @@ pub struct Dial {
 /// One reserved physical slot.
 #[derive(Debug)]
 pub struct Slot(u64, bool);
+/// Publication decision after the final lifetime check.
+pub enum Publication {
+    /// The checkout now belongs to the borrower.
+    Delivered(Slot),
+    /// The expired session must be retired before starting this replacement.
+    Replace(Dial),
+    /// The caller must discard the unpublished checkout.
+    Closed(Slot),
+}
 /// One admitted queue interval. Consumed exactly once by leave_queue.
 #[derive(Debug)]
 pub struct Waiter {
@@ -696,7 +705,7 @@ impl<T, W, E: Clone> Turn<'_, T, W, E> {
     }
     /// Cancel the owner and detach partial warmup for local disposal.
     pub fn cancel_open(&mut self, owner: Opening) -> VecDeque<Entry<T>> {
-        self.cancel_opening(owner, None)
+        self.stop_opening(owner, None, true)
     }
 
     /// Cancel a warmup, counting only live sockets destroyed by the owner
@@ -704,10 +713,21 @@ impl<T, W, E: Clone> Turn<'_, T, W, E> {
     /// After close, the owner still settles all outstanding warmup tickets.
     /// Already detached idle entries belong to close and are excluded.
     pub fn cancel_parallel_open(&mut self, owner: Opening, destroyed: usize) -> VecDeque<Entry<T>> {
-        self.cancel_opening(owner, Some(destroyed))
+        self.stop_opening(owner, Some(destroyed), true)
     }
 
-    fn cancel_opening(&mut self, owner: Opening, parallel: Option<usize>) -> VecDeque<Entry<T>> {
+    /// Settle siblings cancelled internally after the first dial failed.
+    /// A concurrent close can leave tickets outstanding in the sealed generation.
+    pub fn fail_parallel_open(&mut self, owner: Opening, destroyed: usize) -> VecDeque<Entry<T>> {
+        self.stop_opening(owner, Some(destroyed), false)
+    }
+
+    fn stop_opening(
+        &mut self,
+        owner: Opening,
+        parallel: Option<usize>,
+        cancelled: bool,
+    ) -> VecDeque<Entry<T>> {
         if !self.same_opening(&owner) {
             return VecDeque::new();
         }
@@ -722,12 +742,12 @@ impl<T, W, E: Clone> Turn<'_, T, W, E> {
         }
         match self.0.state {
             State::Opening => {
-                self.0.counts.cancellations += 1;
+                self.0.counts.cancellations += u64::from(cancelled);
                 self.abort(None)
             }
             State::Closed => {
                 // Close already detached the partial warmup and must stay terminal.
-                self.0.counts.cancellations += 1;
+                self.0.counts.cancellations += u64::from(cancelled);
                 VecDeque::new()
             }
             State::Created | State::Open => VecDeque::new(),
@@ -1088,6 +1108,32 @@ impl<T, W, E: Clone> Turn<'_, T, W, E> {
         }
         retired
     }
+    /// Withdraw a restored candidate or an unused dial reservation without
+    /// fabricating a physical discard. Preserve idle order and waiter priority.
+    pub fn cancel_unclaimed(&mut self, grant: Grant<T, E>, now: Instant) -> Retired<T, E> {
+        match &grant {
+            Grant::Candidate(slot, ..) => self.cancel(slot.0),
+            Grant::Connect(dial) if self.current(dial) => self.cancel(dial.epoch),
+            _ => {}
+        }
+        self.relay_unclaimed(grant, now)
+    }
+
+    /// Recheck lifetime at publication and retain the caller's place when
+    /// replacing an expired physical session under the same acquisition budget.
+    pub fn publish(&mut self, mut slot: Slot, timing: Timing, now: Instant) -> Publication {
+        if !slot.1 && slot.0 == self.epoch() && self.0.state == State::Open && timing.expired(now) {
+            self.0.counts.in_use -= 1;
+            self.0.counts.expirations += 1;
+            return Publication::Replace(self.demand_dial());
+        }
+        if self.deliver(&mut slot) {
+            Publication::Delivered(slot)
+        } else {
+            Publication::Closed(slot)
+        }
+    }
+
     /// Count only a published checkout. On false, discard the reserved slot.
     pub fn deliver(&mut self, slot: &mut Slot) -> bool {
         if slot.1 || slot.0 != self.epoch() || self.0.state != State::Open {

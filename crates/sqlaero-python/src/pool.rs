@@ -50,6 +50,16 @@ fn discard_reason(error: &OpError) -> Return<Physical> {
         OpError::Failure(_) => Return::Discard,
     }
 }
+pub(crate) fn acquire_deadline(error: &Bound<'_, PyAny>) -> bool {
+    let Ok(native) = error.extract::<PyRef<'_, errors::SQLAeroError>>() else {
+        return false;
+    };
+    matches!(
+        native.code(),
+        Some(crate::py_util::SignedInteger::Small(code))
+            if *code == ClientErrorCode::PoolAcquireDeadline as i128
+    )
+}
 pub(crate) fn closed(py: Python<'_>) -> PyErr {
     errors::client(py, ClientErrorCode::PoolState, "Pool is closed")
 }
@@ -419,9 +429,7 @@ impl Shared {
         let result = self.acquire_inner(py, epoch, deadline, &mut budget, &mut queue_timeout);
         if !queue_timeout
             && let Err(OpError::Failure(error)) = &result
-            && let Ok(native) = error.value(py).extract::<PyRef<'_, errors::SQLAeroError>>()
-            && let Some(crate::py_util::SignedInteger::Small(code)) = native.code()
-            && *code == ClientErrorCode::PoolAcquireDeadline as i128
+            && acquire_deadline(error.value(py))
         {
             self.transition(|turn, _| turn.timeout(epoch));
         }

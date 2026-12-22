@@ -204,7 +204,6 @@ async def _transaction_exit(scope: Any, connection: Any, value: Any) -> None:
     try:
         if isinstance(value, _CancelledError):
             cursor._abort()
-            connection._abandon(True)
             return
         primary = value
         try:
@@ -394,6 +393,7 @@ async def _borrow(pool: Any) -> Any:
     request = pool._start(False)
     if isinstance(request, _native._AsyncOperation):
         request = await _run(request)
+    connection = None
     try:
         if (probe := request.probe()) is not None:
             try:
@@ -402,17 +402,23 @@ async def _borrow(pool: Any) -> Any:
                 alive = False
             if not alive:
                 request.replace()
-        operation = request.dial()
-        connection = None if operation is None else await _initialized(operation)
-        return request.deliver(connection)
+        while True:
+            operation = request.dial()
+            connection = None if operation is None else await _initialized(operation)
+            published = request.deliver(connection)
+            if published is not None:
+                return published
     except BaseException as error:
-        request.failed(isinstance(error, _CancelledError))
+        if connection is not None:
+            connection._retire()
+        request.failed(isinstance(error, _CancelledError), error)
         raise
 
 
 async def _return(connection: Any, primary: Any, scope: Any = None) -> None:
     cancelled = isinstance(primary, _CancelledError)
     cleanup = None
+    result = None
     try:
         cleanup = connection._pool_return(cancelled, scope)
         if cleanup is not None:
@@ -422,6 +428,8 @@ async def _return(connection: Any, primary: Any, scope: Any = None) -> None:
                 await _finish_init(result)
             cleanup.finish(result)
     except BaseException as error:
+        if result is not None:
+            result._retire()
         if cleanup is not None:
             cleanup.failed(isinstance(error, _CancelledError))
         elif scope is not None or cancelled:
@@ -458,7 +466,12 @@ async def _pool_transaction_exit(owner: Any, value: Any) -> None:
     except BaseException as error:
         await _return(connection, error, scope)
         raise
-    await _return(connection, value, scope)
+    try:
+        await _return(connection, value, scope)
+    except BaseException as error:
+        if value is None and scope._exit_confirmed():
+            scope._confirmed(error, True)
+        raise
 
 
 _hooks += (_pool_open, _pool_close, _pool_transaction_enter, _pool_transaction_exit, _close_connection)

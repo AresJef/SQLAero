@@ -241,7 +241,9 @@ macro_rules! async_cursor_api {
                 }
             }
             fn _abort(&self) {
-                self.core.connection.get().retire();
+                let connection = self.core.connection.get();
+                connection.retire();
+                connection.abandon(true);
                 self.core.retire();
                 drop(lock(&self.live.state).take());
             }

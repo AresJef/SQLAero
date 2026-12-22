@@ -112,7 +112,14 @@ impl Shared {
     }
     fn release(&self, slot: Slot, outcome: Return<Conn>) {
         let mut expired = Vec::new();
-        let _ = self.turn(|turn| turn.release(slot, outcome, Instant::now(), &mut expired));
+        if let Ok(Some(late)) =
+            self.turn(|turn| turn.release(slot, outcome, Instant::now(), &mut expired))
+        {
+            late.value.get().retire();
+        }
+        for entry in expired {
+            entry.value.get().retire();
+        }
     }
     fn revoke(&self, ticket: Waiter, grant: Option<Transfer>, reason: Exit) {
         drop(self.turn(|turn| {
@@ -493,7 +500,7 @@ struct Warmup {
 }
 impl Drop for Warmup {
     fn drop(&mut self) {
-        self.cancel();
+        self.stop(true);
     }
 }
 #[pymethods]
@@ -575,16 +582,6 @@ impl Warmup {
         expired.map(drop).ok_or_else(|| closed(py))
     }
     fn stop(&self, cancelled: bool) {
-        if !cancelled
-            && self.pool.snapshot().0 == State::Closed
-            && lock(&self.dials).iter().all(Option::is_none)
-        {
-            lock(&self.round).take();
-        } else {
-            self.cancel();
-        }
-    }
-    fn cancel(&self) {
         let Some(owner) = lock(&self.round).take() else {
             return;
         };
@@ -593,10 +590,13 @@ impl Warmup {
             .flatten()
             .filter(|entry| entry.socket.load(SeqCst))
             .count();
-        drop(
-            self.pool
-                .turn(|turn| turn.cancel_parallel_open(owner, destroyed)),
-        );
+        drop(self.pool.turn(|turn| {
+            if cancelled {
+                turn.cancel_parallel_open(owner, destroyed)
+            } else {
+                turn.fail_parallel_open(owner, destroyed)
+            }
+        }));
     }
 }
 
@@ -604,6 +604,7 @@ impl Warmup {
 struct Request {
     pool: Arc<Shared>,
     grant: Mutex<Option<Transfer>>,
+    dialing: Mutex<Option<(Timing, Arc<AtomicBool>)>>,
     budget: IoBudget,
 }
 impl Request {
@@ -625,22 +626,36 @@ impl Request {
             Self {
                 pool,
                 grant: Mutex::new(Some(grant)),
+                dialing: Mutex::default(),
                 budget,
             },
         )?
         .into_any())
     }
-    fn publish(&self, py: Python<'_>, mut slot: Slot, entry: Entry<Conn>) -> PyResult<Conn> {
-        if !self.pool.turn(|turn| turn.deliver(&mut slot)) {
-            self.pool.release(slot, Return::Discard);
-            return Err(closed(py));
+    fn publish(&self, py: Python<'_>, slot: Slot, entry: Entry<Conn>) -> PyResult<Option<Conn>> {
+        match self
+            .pool
+            .turn(|turn| turn.publish(slot, entry.timing, Instant::now()))
+        {
+            pool::Publication::Delivered(slot) => {
+                *lock(entry.value.get().checkout()) = Some(Checkout {
+                    pool: self.pool.clone(),
+                    slot,
+                    timing: entry.timing,
+                });
+                Ok(Some(entry.value))
+            }
+            pool::Publication::Replace(dial) => {
+                entry.value.get().retire();
+                *lock(&self.grant) = Some(Grant::Connect(dial));
+                Ok(None)
+            }
+            pool::Publication::Closed(slot) => {
+                entry.value.get().retire();
+                self.pool.release(slot, Return::Discard);
+                Err(closed(py))
+            }
         }
-        *lock(entry.value.get().checkout()) = Some(Checkout {
-            pool: self.pool.clone(),
-            slot,
-            timing: entry.timing,
-        });
-        Ok(entry.value)
     }
 }
 impl Drop for Request {
@@ -684,21 +699,33 @@ impl Request {
     fn dial(&self, py: Python<'_>) -> PyResult<Option<Operation>> {
         if matches!(*lock(&self.grant), Some(Grant::Connect(_))) {
             let owner = self.pool.bind(py)?;
+            crate::control::check(py, &self.budget)?;
+            let socket = Arc::new(AtomicBool::new(false));
+            *lock(&self.dialing) = Some((timing(py, &self.pool, Instant::now())?, socket.clone()));
             return async_connection::dial(
                 py,
                 owner,
                 &self.pool.options.get().config,
                 None,
-                Some(Arc::default()),
+                Some(socket),
                 Some(&self.budget),
             )
             .map(Some);
         }
         Ok(None)
     }
-    fn failed(&self, cancelled: bool) {
+    fn failed(&self, cancelled: bool, error: &Bound<'_, PyAny>) {
         let grant = lock(&self.grant).take();
+        let socket = lock(&self.dialing)
+            .take()
+            .is_some_and(|(_, socket)| socket.load(SeqCst));
         match grant {
+            Some(grant @ Grant::Connect(_)) if cancelled && !socket => {
+                drop(
+                    self.pool
+                        .turn(|turn| turn.cancel_unclaimed(grant, Instant::now())),
+                );
+            }
             Some(Grant::Connect(dial)) => {
                 let reason = if cancelled {
                     Failure::Cancelled
@@ -706,6 +733,15 @@ impl Request {
                     Failure::Error(OpenError::CaptureFailed)
                 };
                 drop(self.pool.turn(|turn| turn.connect_failed(dial, &reason)));
+            }
+            Some(Grant::Candidate(slot, entry, ping))
+                if cancelled && !entry.value.get().native.is_closed() =>
+            {
+                let grant = Grant::Candidate(slot, entry, ping);
+                drop(
+                    self.pool
+                        .turn(|turn| turn.cancel_unclaimed(grant, Instant::now())),
+                );
             }
             Some(Grant::Candidate(slot, entry, _)) => {
                 entry.value.get().retire();
@@ -720,32 +756,31 @@ impl Request {
             }
             _ => {}
         }
-        if !cancelled && self.budget.check().is_err() {
+        if !cancelled && crate::pool::acquire_deadline(error) {
             self.pool.turn(|turn| turn.timeout(turn.epoch()));
         }
     }
     #[pyo3(signature=(connection=None))]
-    fn deliver(&self, py: Python<'_>, connection: Option<Conn>) -> PyResult<Conn> {
+    fn deliver(&self, py: Python<'_>, connection: Option<Conn>) -> PyResult<Option<Conn>> {
         self.pool.bind(py)?;
         crate::control::check(py, &self.budget)?;
         let entry = connection
             .map(|value| -> PyResult<_> {
-                Ok(Entry {
-                    value,
-                    timing: timing(py, &self.pool, Instant::now())?,
-                })
+                let (timing, _) = lock(&self.dialing).take().ok_or_else(|| inactive(py))?;
+                Ok(Entry { value, timing })
             })
             .transpose()?;
         let grant = lock(&self.grant).take();
         match (grant, entry) {
             (Some(Grant::Connect(dial)), Some(entry)) => {
-                let (slot, entry) = self
-                    .pool
-                    .turn(|turn| turn.connect_succeeded(dial, entry))
-                    .ok()
-                    .flatten()
-                    .ok_or_else(|| closed(py))?;
-                self.publish(py, slot, entry)
+                match self.pool.turn(|turn| turn.connect_succeeded(dial, entry)) {
+                    Ok(Some((slot, entry))) => self.publish(py, slot, entry),
+                    Ok(None) => Err(inactive(py)),
+                    Err(late) => {
+                        late.value.get().retire();
+                        Err(closed(py))
+                    }
+                }
             }
             (Some(Grant::Candidate(slot, entry, _)), None) => self.publish(py, slot, entry),
             (Some(grant), _) => {
@@ -817,7 +852,11 @@ impl Cleanup {
         Ok(())
     }
     fn failed(&self, cancelled: bool) {
-        if let Some(ticket) = lock(&self.checkout).take() {
+        let ticket = lock(&self.checkout).take();
+        if let Some(ticket) = ticket {
+            if let Some(conn) = &self.rollback {
+                conn.get().retire();
+            }
             ticket.discard(cancelled);
         }
     }

@@ -1693,3 +1693,115 @@ fn pending_timeout_relays_already_sent_grant() -> Result<(), Box<dyn std::error:
     assert_eq!(turn.snapshot().1.cancellations, 1); // Only the opening owner.
     Ok(())
 }
+
+#[test]
+fn closed_warmup_distinguishes_internal_cleanup_from_owner_cancel()
+-> Result<(), Box<dyn std::error::Error>> {
+    let now = Instant::now();
+    for cancelled in [false, true] {
+        let mut pool = Pool::<u8>::new(
+            PoolConfig {
+                min_size: 2,
+                ..PoolConfig::default()
+            },
+            1,
+        )?;
+        let mut turn = pool.enter(1).0;
+        let owner = start_opening(&mut turn, now)?;
+        let first = turn.warm_parallel(&owner).ok_or("first reservation")?;
+        let sibling = turn.warm_parallel(&owner).ok_or("sibling reservation")?;
+        assert!(turn.close().is_empty());
+        assert!(turn.connect_failed(first, &Failure::Error(())).is_empty());
+        let detached = if cancelled {
+            turn.cancel_parallel_open(owner, 1)
+        } else {
+            turn.fail_parallel_open(owner, 1)
+        };
+        assert!(detached.is_empty());
+        assert!(turn.connect_failed(sibling, &Failure::Cancelled).is_empty());
+        assert_eq!(
+            turn.snapshot(),
+            (
+                State::Closed,
+                PoolStats {
+                    connect_errors: 1,
+                    discards: 1,
+                    cancellations: u64::from(cancelled),
+                    ..PoolStats::default()
+                }
+            )
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn withdrawn_reservations_preserve_physical_clocks_and_queue_priority()
+-> Result<(), Box<dyn std::error::Error>> {
+    let now = Instant::now();
+    let mut pool = Pool::<u8>::new(
+        PoolConfig {
+            max_size: 1,
+            ..PoolConfig::default()
+        },
+        1,
+    )?;
+    let mut turn = pool.enter(1).0;
+    let Acquire::Connect(dial) = turn.acquire(now, &mut Vec::new())? else {
+        return Err("expected reservation".into());
+    };
+    assert!(turn.cancel_unclaimed(Grant::Connect(dial), now).is_empty());
+    assert_eq!(
+        turn.snapshot().1,
+        PoolStats {
+            cancellations: 1,
+            ..PoolStats::default()
+        }
+    );
+    let Acquire::Connect(dial) = turn.acquire(now, &mut Vec::new())? else {
+        return Err("expected second reservation".into());
+    };
+    let mut session = entry(1, now);
+    session.timing = Timing::new(now, Some(Duration::from_secs(1)), 0);
+    let Ok(Some((slot, item))) = turn.connect_succeeded(dial, session) else {
+        return Err("expected session".into());
+    };
+    let later = now + Duration::from_millis(600);
+    assert!(
+        turn.cancel_unclaimed(Grant::Candidate(slot, item, true), later)
+            .is_empty()
+    );
+    let Acquire::Candidate(slot, item, true) = turn.acquire(later, &mut Vec::new())? else {
+        return Err("probe age was lost".into());
+    };
+    assert_eq!(item.timing.last_used, now);
+    let Acquire::Wait(ticket) = turn.acquire(later, &mut Vec::new())? else {
+        return Err("expected waiter".into());
+    };
+    let expiry = now + Duration::from_secs(1);
+    let Publication::Replace(replacement) = turn.publish(slot, item.timing, expiry) else {
+        return Err("expired checkout published".into());
+    };
+    assert!(!turn.has_wakeups());
+    let stats = turn.snapshot().1;
+    assert_eq!(
+        (
+            stats.cancellations,
+            stats.discards,
+            stats.expirations,
+            stats.acquires
+        ),
+        (2, 0, 1, 0)
+    );
+    assert_eq!((stats.connecting, stats.waiting), (1, 1));
+    assert!(
+        turn.cancel_unclaimed(Grant::Connect(replacement), expiry)
+            .is_empty()
+    );
+    let wake = turn.pop_wakeup().ok_or("lost grant")?;
+    let claimed = turn.claim(ticket, wake.grant, expiry);
+    assert!(matches!(claimed.grant, Grant::Connect(_)));
+    assert!(turn.relay_unclaimed(claimed.grant, expiry).is_empty());
+    assert_eq!(turn.snapshot().1.total, 0);
+    Ok(())
+}
