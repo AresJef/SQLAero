@@ -127,6 +127,7 @@ define_raw_connect_args!(
 pub(crate) enum ParseMode<'a> {
     Options(Option<&'a ConnectOptions>),
     DirectConnect(Instant),
+    AsyncDirectConnect,
 }
 
 pub(crate) struct Parsed {
@@ -255,6 +256,7 @@ impl RawConnectArgs<'_> {
 
     pub(crate) fn parse(&self, py: Python<'_>, mode: ParseMode<'_>) -> PyResult<Parsed> {
         let (base, started) = match mode {
+            ParseMode::AsyncDirectConnect => (None, None),
             ParseMode::Options(base) => (base, None),
             ParseMode::DirectConnect(start) => (None, Some(start)),
         };
@@ -418,7 +420,7 @@ impl RawConnectArgs<'_> {
         let mut raw_key = config::public_key(self.server_public_key.as_ref())?;
         let server_public_key = if self.server_public_key.is_none() {
             old.and_then(|v| v.server_public_key.clone())
-        } else if started.is_none() {
+        } else if matches!(mode, ParseMode::Options(_)) {
             raw_key
                 .take()
                 .map(|source| {

@@ -281,12 +281,12 @@ pub enum Grant<T, E = ()> {
 /// immediately after admission, before yielding. Drop outside the pool lock.
 /// The cancellation callback must settle the ticket and relay any payload
 /// in one transition, then flush notifications after unlocking.
-pub struct PendingGrant<T, E, F: FnOnce(Waiter, Option<Grant<T, E>>)> {
+pub struct PendingGrant<T, E, F: FnOnce(Waiter, Option<Grant<T, E>>, Exit)> {
     receiver: tokio::sync::oneshot::Receiver<Grant<T, E>>,
     pending: Option<(Waiter, F)>,
 }
 
-impl<T, E, F: FnOnce(Waiter, Option<Grant<T, E>>)> PendingGrant<T, E, F> {
+impl<T, E, F: FnOnce(Waiter, Option<Grant<T, E>>, Exit)> PendingGrant<T, E, F> {
     /// Arm cancellation for a newly admitted receiver.
     pub fn new(
         receiver: tokio::sync::oneshot::Receiver<Grant<T, E>>,
@@ -302,19 +302,33 @@ impl<T, E, F: FnOnce(Waiter, Option<Grant<T, E>>)> PendingGrant<T, E, F> {
     /// Pass both values directly to Turn::claim before any further await.
     /// Sender loss cancels the ticket and returns None.
     pub async fn receive(mut self) -> Option<(Waiter, Grant<T, E>)> {
+        self.wait().await
+    }
+
+    /// Borrow the receiver so a losing select branch can still call timeout.
+    pub async fn wait(&mut self) -> Option<(Waiter, Grant<T, E>)> {
         let grant = (&mut self.receiver).await.ok()?;
         let (ticket, _) = self.pending.take()?;
         Some((ticket, grant))
     }
-}
 
-impl<T, E, F: FnOnce(Waiter, Option<Grant<T, E>>)> Drop for PendingGrant<T, E, F> {
-    fn drop(&mut self) {
+    /// Disarm cancellation and relay any racing grant as a timeout.
+    pub fn timeout(mut self) {
+        self.settle(Exit::Timeout);
+    }
+
+    fn settle(&mut self, reason: Exit) {
         if let Some((ticket, cancel)) = self.pending.take() {
             // After close, either send returns its payload or try_recv owns it.
             self.receiver.close();
-            cancel(ticket, self.receiver.try_recv().ok());
+            cancel(ticket, self.receiver.try_recv().ok(), reason);
         }
+    }
+}
+
+impl<T, E, F: FnOnce(Waiter, Option<Grant<T, E>>, Exit)> Drop for PendingGrant<T, E, F> {
+    fn drop(&mut self) {
+        self.settle(Exit::Cancelled);
     }
 }
 
@@ -682,12 +696,20 @@ impl<T, W, E: Clone> Turn<'_, T, W, E> {
     }
     /// Cancel the owner and detach partial warmup for local disposal.
     pub fn cancel_open(&mut self, owner: Opening) -> VecDeque<Entry<T>> {
+        self.cancel_parallel_open(owner, 0)
+    }
+
+    /// Cancel a warmup, counting only live sockets destroyed by the owner
+    /// among outstanding dials. Published partial entries are counted by abort.
+    /// After close, outstanding dials settle independently through their tickets.
+    pub fn cancel_parallel_open(&mut self, owner: Opening, destroyed: usize) -> VecDeque<Entry<T>> {
         if !self.same_opening(&owner) {
             return VecDeque::new();
         }
         match self.0.state {
             State::Opening => {
                 self.0.counts.cancellations += 1;
+                self.0.counts.discards += destroyed.min(self.0.counts.connecting) as u64;
                 self.abort(None)
             }
             State::Closed => {

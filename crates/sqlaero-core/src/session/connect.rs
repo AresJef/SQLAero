@@ -355,8 +355,21 @@ impl Establish {
     /// # Errors
     /// Reports validation, cancellation, socket and original budget failures.
     pub fn new_async(
+        params: ConnectParams,
+        budget: IoBudget,
+        gate: &AsyncBlockingGate,
+        cancel: &CancelGate,
+    ) -> impl Future<Output = Result<Self, ConnectError>> {
+        Self::new_async_with_key(params, budget, None, gate, cancel)
+    }
+
+    /// Dial using a frozen key or a deferred source, never both.
+    /// # Errors
+    /// Reports conflicting sources and the same failures as [Self::new_async].
+    pub fn new_async_with_key(
         mut params: ConnectParams,
         mut budget: IoBudget,
+        prepared: Option<PreparedServerKey>,
         gate: &AsyncBlockingGate,
         cancel: &CancelGate,
     ) -> impl Future<Output = Result<Self, ConnectError>> {
@@ -364,7 +377,14 @@ impl Establish {
         async move {
             let guard = guard;
             Self::validate(&params)?;
-            let key = if let Some(source) = params.server_public_key.take() {
+            let key = if let Some(key) = prepared {
+                if params.server_public_key.is_some() {
+                    return Err(ConnectError::Configuration(
+                        "prepared connection cannot include a raw key source",
+                    ));
+                }
+                Some(key)
+            } else if let Some(source) = params.server_public_key.take() {
                 Some(
                     gate.run(false, &mut budget, cancel, move || {
                         prepare_server_key(source)
@@ -986,5 +1006,61 @@ mod tests {
             prepare_server_key(PublicKeySource::Pem(Vec::new())),
             Err(ConnectError::Auth(_))
         ));
+    }
+
+    #[test]
+    fn async_dial_reuses_prepared_key() -> Result<(), Box<dyn std::error::Error>> {
+        use aws_lc_rs::rsa::{KeySize, OaepPublicEncryptingKey, PrivateDecryptingKey};
+        let private =
+            PrivateDecryptingKey::generate(KeySize::Rsa2048).map_err(|_| "test key generation")?;
+        let key = PreparedServerKey(Arc::new(
+            OaepPublicEncryptingKey::new(private.public_key())
+                .map_err(|_| "test key preparation")?,
+        ));
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        let params = ConnectParams {
+            endpoint: Endpoint::Tcp {
+                host: "127.0.0.1".into(),
+                port: listener.local_addr()?.port(),
+                keepalive: None,
+            },
+            user: "test".into(),
+            password: Default::default(),
+            database: None,
+            compression: Default::default(),
+            multi_statements: false,
+            local_infile: false,
+            tls: None,
+            server_public_key: None,
+            connect_timeout: None,
+            read_timeout: None,
+            write_timeout: None,
+            max_send: 65536,
+            max_receive: 65536,
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let gate = AsyncBlockingGate::new(1);
+        let cancel = CancelGate::default();
+        let budget = IoBudget::new(
+            TimeoutKind::Connect,
+            Some(Duration::from_secs(5)),
+            None,
+            None,
+        );
+        let job = runtime.block_on(Establish::new_async_with_key(
+            params,
+            budget,
+            Some(key.clone()),
+            &gate,
+            &cancel,
+        ))?;
+        assert!(
+            job.key
+                .as_ref()
+                .is_some_and(|stored| Arc::ptr_eq(stored, &key.0))
+        );
+        Ok(())
     }
 }

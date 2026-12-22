@@ -1,4 +1,4 @@
-"""Private loopback driver for the native operation and batch boundaries."""
+"""Event-loop driver for the native operation and batch boundaries."""
 
 import asyncio
 from collections.abc import Callable
@@ -37,12 +37,15 @@ class _Waiter(asyncio.Future[None]):
             self.set_result(None)
 
 
-async def _run(operation: Any) -> int:
+async def _run(operation: Any) -> Any:
     waiter = _Waiter(operation)
+    handle = None
     try:
-        waiter.get_loop().call_soon(waiter.start)
+        handle = waiter.get_loop().call_soon(waiter.start)
         await waiter
     except BaseException as error:
+        if handle is not None:
+            handle.cancel()
         # Cancellation or coroutine close can win after set_result.
         operation.cancel()
         if isinstance(error, _CancelledError):
@@ -69,12 +72,62 @@ async def _enter(owner: Any, factory: Callable[[], Any]) -> Any:
         owner.claim(resource)
         return resource
     except BaseException:
-        resource.close()
+        if isinstance(resource, _native.AsyncConnection):
+            resource._retire()
+        else:
+            resource.close()
         raise
 
 
-async def _release(owner: Any) -> None:
-    owner.release()
+async def _release(owner: Any, typ: Any, value: Any, tb: Any) -> None:
+    resource = owner.release()
+    if isinstance(resource, _native.AsyncConnection):
+        await resource.__aexit__(typ, value, tb)
+    else:
+        resource.close()
+
+
+async def _open(factory: Any) -> Any:
+    connection = await _run(factory.start())
+    try:
+        while (operation := connection._initialize()) is not None:
+            await _run(operation)
+        return connection
+    except BaseException:
+        connection._retire()
+        raise
+
+
+async def _command(connection: Any, kind: int, value: Any = None) -> Any:
+    operation = connection._operation(kind, value)
+    if operation is None or operation is False:
+        return operation
+    return await _run(operation)
+
+
+async def _connection_enter(connection: Any) -> Any:
+    connection._check_open()
+    return connection
+
+
+async def _connection_exit(connection: Any, value: Any) -> None:
+    connection._check_loop()
+    if isinstance(value, _CancelledError):
+        connection._retire()
+        return
+    try:
+        await connection.close()
+    except _CancelledError:
+        connection._retire()
+        raise
+    except Exception as error:
+        if value is None:
+            raise
+        try:
+            BaseException.add_note(value, f"Connection cleanup failed: {error!r}")
+        except Exception:
+            # Preserve the original exception even if diagnostics cannot be built.
+            pass
 
 
 async def _local(peer: Any, value: object = None) -> object:
@@ -139,4 +192,4 @@ async def _slow(peer: Any, milliseconds: int) -> int:
 
 
 # Names consumed dynamically by the extension and external loopback probes.
-_hooks = (_acquire, _enter, _release, _local, _executemany, _resume, _slow)
+_hooks = (_open, _command, _connection_enter, _connection_exit, _acquire, _enter, _release, _local, _executemany, _resume, _slow)

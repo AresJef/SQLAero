@@ -760,18 +760,20 @@ use tokio::sync::oneshot;
 
 type AsyncPool = Arc<Mutex<Pool<u8, oneshot::Sender<Grant<u8>>>>>;
 
+type ReceiverGuard<F> = PendingGrant<u8, (), F>;
+
 fn guarded(
     pool: AsyncPool,
     rx: oneshot::Receiver<Grant<u8>>,
     ticket: Waiter,
     clock: impl Fn() -> Instant,
-) -> PendingGrant<u8, (), impl FnOnce(Waiter, Option<Grant<u8>>)> {
-    PendingGrant::new(rx, ticket, move |ticket, grant| {
+) -> ReceiverGuard<impl FnOnce(Waiter, Option<Grant<u8>>, Exit)> {
+    PendingGrant::new(rx, ticket, move |ticket, grant, reason| {
         let detached = {
             let mut guard = pool.lock().unwrap();
             let mut turn = guard.enter(1).0;
             let now = clock();
-            let removed = turn.leave_queue(ticket, now, Exit::Cancelled);
+            let removed = turn.leave_queue(ticket, now, reason);
             let retired = grant.map(|grant| turn.relay_unclaimed(grant, now));
             (removed, retired)
         };
@@ -1182,7 +1184,8 @@ fn sent_before_epoch_change_cannot_reclaim_child_capacity() {
             panic!()
         };
         let before = child.snapshot().1;
-        drop(PendingGrant::new(rx, ticket, |ticket, grant| {
+        drop(PendingGrant::new(rx, ticket, |ticket, grant, reason| {
+            assert!(matches!(reason, Exit::Cancelled));
             assert!(child.leave_queue(ticket, now, Exit::Cancelled).is_none());
             assert!(child.relay_unclaimed(grant.unwrap(), now).revoked.is_some());
         }));
@@ -1614,5 +1617,61 @@ fn delayed_claim_and_relay_count_only_live_idle_replacements()
             (1, 1.1, 0)
         );
     }
+    Ok(())
+}
+
+#[test]
+fn parallel_cancel_counts_only_destroyed_sockets() -> Result<(), Box<dyn std::error::Error>> {
+    let now = Instant::now();
+    for closed in [false, true] {
+        let mut pool = Pool::new(
+            PoolConfig {
+                min_size: 4,
+                ..PoolConfig::default()
+            },
+            1,
+        )?;
+        let mut turn = pool.enter(1).0;
+        let owner = start_opening(&mut turn, now)?;
+        let first = turn.warm_parallel(&owner).ok_or("missing partial dial")?;
+        assert!(turn.connect_succeeded(first, entry(1, now)).is_ok());
+        for _ in 0..3 {
+            assert!(turn.warm_parallel(&owner).is_some());
+        }
+        if closed {
+            assert_eq!(turn.close().len(), 1);
+        }
+        assert_eq!(
+            turn.cancel_parallel_open(owner, 2).len(),
+            usize::from(!closed)
+        );
+        let stats = turn.snapshot().1;
+        assert_eq!(stats.discards, if closed { 0 } else { 3 });
+        assert_eq!(stats.cancellations, 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn pending_timeout_relays_already_sent_grant() -> Result<(), Box<dyn std::error::Error>> {
+    let now = Instant::now();
+    let mut pool = Pool::<u8, _>::new(PoolConfig::default(), 1)?;
+    let mut turn = pool.enter(1).0;
+    let owner = start_opening(&mut turn, now)?;
+    let Open::Pending(ticket) = turn.begin_open(now, || ())? else {
+        return Err("missing follower".into());
+    };
+    let (tx, rx) = oneshot::channel();
+    assert!(turn.cancel_open(owner).is_empty());
+    let wake = turn.pop_wakeup().ok_or("missing wakeup")?;
+    assert!(tx.send(wake.grant).is_ok());
+    PendingGrant::new(rx, ticket, |ticket, grant, reason| {
+        assert!(matches!(reason, Exit::Timeout));
+        assert!(matches!(grant, Some(Grant::Retry)));
+        assert!(turn.leave_queue(ticket, now, reason).is_none());
+    })
+    .timeout();
+    assert_eq!(turn.snapshot().1.timeouts, 1);
+    assert_eq!(turn.snapshot().1.cancellations, 1); // Only the opening owner.
     Ok(())
 }

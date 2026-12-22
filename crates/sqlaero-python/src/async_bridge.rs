@@ -2,6 +2,7 @@
 //! Loop-owned inputs and delivery. Only native requests enter the reactor.
 mod wire;
 
+use crate::async_connection::{Delivery, Job};
 use crate::{
     async_rt, errors,
     py_util::once_try_init,
@@ -66,7 +67,7 @@ enum Reference {
 }
 
 #[pyclass(frozen, name = "_BoundLoop", module = "sqlaero._sqlaero")]
-struct BoundLoop {
+pub(crate) struct BoundLoop {
     pid: u32,
     reference: Mutex<Option<Reference>>,
 }
@@ -95,7 +96,7 @@ impl BoundLoop {
 #[pymethods]
 impl BoundLoop {
     #[new]
-    fn new(py: Python<'_>) -> PyResult<Self> {
+    pub(crate) fn new(py: Python<'_>) -> PyResult<Self> {
         let current = running(py)?;
         let reference = match PyWeakrefReference::new(&current) {
             Ok(value) => Reference::Weak(value.unbind()),
@@ -109,7 +110,7 @@ impl BoundLoop {
             reference: Mutex::new(Some(reference)),
         })
     }
-    fn check(&self, py: Python<'_>) -> PyResult<()> {
+    pub(crate) fn check(&self, py: Python<'_>) -> PyResult<()> {
         self.check_owner(py, None)
     }
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
@@ -119,17 +120,17 @@ impl BoundLoop {
             None => Ok(()),
         }
     }
-    fn __clear__(&self) {
+    pub(crate) fn __clear__(&self) {
         let old = lock(&self.reference).take();
         drop(old);
     }
 }
 
 #[pyclass(frozen, name = "_AsyncAcquire", module = "sqlaero._sqlaero")]
-struct Acquire {
+pub(crate) struct Acquire {
     consumed: AtomicBool,
     factory: Mutex<Option<Py<PyAny>>>,
-    resource: Mutex<Option<Py<Client>>>,
+    resource: Mutex<Option<Py<PyAny>>>,
 }
 impl Acquire {
     fn consume(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
@@ -162,7 +163,7 @@ impl Drop for Acquire {
 #[pymethods]
 impl Acquire {
     #[new]
-    fn new(factory: Py<PyAny>) -> Self {
+    pub(crate) fn new(factory: Py<PyAny>) -> Self {
         Self {
             consumed: AtomicBool::new(false),
             factory: Mutex::new(Some(factory)),
@@ -181,7 +182,7 @@ impl Acquire {
         py.import("sqlaero._async_bridge")?
             .call_method1("_enter", (slf, factory))
     }
-    fn claim(&self, resource: Py<Client>) {
+    fn claim(&self, resource: Py<PyAny>) {
         *lock(&self.resource) = Some(resource);
     }
     fn __aexit__<'py>(
@@ -192,19 +193,25 @@ impl Acquire {
     ) -> PyResult<Bound<'py, PyAny>> {
         slf.py()
             .import("sqlaero._async_bridge")?
-            .call_method1("_release", (slf,))
+            .call_method1("_release", (slf, _ty, _value, _tb))
     }
-    fn release(&self, py: Python<'_>) -> PyResult<()> {
+    fn release(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let resource = lock(&self.resource)
             .as_ref()
             .map(|peer| peer.clone_ref(py))
             .ok_or_else(invalid)?;
-        resource.get().check(py)?;
+        if let Ok(peer) = resource.cast_bound::<Client>(py) {
+            peer.get().check(py)?;
+        } else {
+            resource
+                .cast_bound::<crate::async_connection::AsyncConnection>(py)?
+                .get()
+                .check(py)?;
+        }
         let claimed = lock(&self.resource)
             .take_if(|peer| peer.is(&resource))
             .ok_or_else(invalid)?;
-        claimed.get().peer.close();
-        Ok(())
+        Ok(claimed)
     }
     fn __repr__(&self) -> &'static str {
         "_AsyncAcquire(...)"
@@ -256,11 +263,19 @@ enum Phase {
     Revoked,
 }
 
+enum Task {
+    Probe(Box<Work>),
+    Session(Job),
+}
+enum Outcome {
+    Probe(Box<wire::Outcome>),
+    Session(Box<Delivery>),
+}
 struct State {
     phase: Phase,
     slot: Option<Arc<SharedOperationSlot>>,
     abort: Option<tokio::task::AbortHandle>,
-    outcome: Option<wire::Outcome>,
+    outcome: Option<Outcome>,
     waiter: Option<Py<PyWeakrefReference>>,
 }
 
@@ -288,7 +303,7 @@ impl Shared {
         let mut state = lock(&self.state);
         // Once attached, the slot is immutable. Seal it before publishing
         // revocation, without holding the bridge lock across settlement.
-        if state.phase == Phase::Running
+        if matches!(state.phase, Phase::PendingAttach | Phase::Running)
             && let Some(slot) = state.slot.clone()
         {
             drop(state);
@@ -313,7 +328,7 @@ impl Shared {
         }
     }
 
-    fn complete(&self, outcome: wire::Outcome) {
+    fn complete(&self, outcome: Outcome) {
         {
             let mut state = lock(&self.state);
             if state.phase != Phase::Running {
@@ -351,10 +366,10 @@ impl Shared {
 }
 
 #[pyclass(frozen, name = "_AsyncOperation", module = "sqlaero._sqlaero")]
-struct Operation {
+pub(crate) struct Operation {
     owner: Py<BoundLoop>,
     shared: Arc<Shared>,
-    work: Mutex<Option<Work>>,
+    work: Mutex<Option<Task>>,
 }
 impl Drop for Operation {
     fn drop(&mut self) {
@@ -363,12 +378,44 @@ impl Drop for Operation {
 }
 impl Operation {
     fn new(owner: Py<BoundLoop>, peer: Arc<Peer>, work: Work, revoke_peer: bool) -> Self {
+        Self::build(
+            owner,
+            peer,
+            Task::Probe(Box::new(work)),
+            revoke_peer,
+            None,
+            Arc::default(),
+        )
+    }
+    pub(crate) fn session(
+        owner: Py<BoundLoop>,
+        job: Job,
+        slot: Option<Arc<SharedOperationSlot>>,
+        settling: Arc<AtomicBool>,
+    ) -> Self {
+        Self::build(
+            owner,
+            Arc::default(),
+            Task::Session(job),
+            false,
+            slot,
+            settling,
+        )
+    }
+    fn build(
+        owner: Py<BoundLoop>,
+        peer: Arc<Peer>,
+        work: Task,
+        revoke_peer: bool,
+        slot: Option<Arc<SharedOperationSlot>>,
+        settling: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             owner,
             shared: Arc::new(Shared {
                 state: Mutex::new(State {
                     phase: Phase::PendingAttach,
-                    slot: None,
+                    slot,
                     abort: None,
                     outcome: None,
                     waiter: None,
@@ -376,7 +423,7 @@ impl Operation {
                 cancel: Arc::default(),
                 peer,
                 revoke_peer,
-                settling: Arc::default(),
+                settling,
             }),
             work: Mutex::new(Some(work)),
         }
@@ -388,7 +435,9 @@ impl Operation {
         let py = future.py();
         self.owner.get().check_owner(py, Some(&self.shared.peer))?;
         let work = lock(&self.work).take().ok_or_else(invalid)?;
-        work.check(py)?;
+        if let Task::Probe(work) = &work {
+            work.check(py)?;
+        }
         let runtime = async_rt::ensure_runtime(py)?;
         static HOOK: OnceLock<()> = OnceLock::new();
         once_try_init(&HOOK, || async_rt::register_exit_hook(py, revoke_all))?;
@@ -413,8 +462,12 @@ impl Operation {
         }
         state.phase = Phase::Running;
         state.waiter = Some(waiter);
+        let cancel = self.shared.cancel.clone();
         let handle = runtime.spawn(async move {
-            let outcome = wire::drive(&weak, work).await;
+            let outcome = match work {
+                Task::Probe(work) => Outcome::Probe(Box::new(wire::drive(&weak, *work).await)),
+                Task::Session(job) => Outcome::Session(Box::new(job.drive(&cancel).await)),
+            };
             if let Some(shared) = weak.upgrade() {
                 shared.complete(outcome);
             }
@@ -428,7 +481,7 @@ impl Operation {
     fn cancel(&self) {
         self.shared.revoke();
     }
-    fn deliver(&self, py: Python<'_>) -> PyResult<usize> {
+    fn deliver(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         self.owner.get().check_owner(py, Some(&self.shared.peer))?;
         let (outcome, waiter) = {
             let mut state = lock(&self.shared.state);
@@ -440,16 +493,18 @@ impl Operation {
             (state.outcome.take(), state.waiter.take())
         };
         drop(waiter);
-        let (count, pending) = outcome
-            .ok_or_else(invalid)?
-            .map_err(|error| error.python(py))?;
+        let (count, pending) = match outcome.ok_or_else(invalid)? {
+            Outcome::Session(result) => return result.deliver(py, self.owner.clone_ref(py)),
+            Outcome::Probe(result) => *result,
+        }
+        .map_err(|error| error.python(py))?;
         if let Some(stream) = pending {
             self.shared
                 .peer
                 .install(stream)
                 .map_err(|error| error.python(py))?;
         }
-        Ok(count)
+        Ok(crate::py_util::int_usize(py, count)?.into_any().unbind())
     }
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
         visit.call(&self.owner)?;

@@ -75,6 +75,62 @@ pub(crate) fn server_timeout_magnitude(
     .ok_or_else(|| errors::internal_state(py, "server timeout magnitude must be positive"))
 }
 
+pub(crate) fn server_timeout_sql(
+    py: Python<'_>,
+    number: errors::SignedInteger,
+    name: &str,
+    limit: usize,
+    budget: &IoBudget,
+) -> PyResult<Vec<u8>> {
+    let value = server_timeout_magnitude(py, number)?;
+    let mut sql = Vec::new();
+    writer::append(&mut sql, b"SET SESSION ", limit).map_err(|error| errors::wire(py, error))?;
+    writer::append(&mut sql, name.as_bytes(), limit).map_err(|error| errors::wire(py, error))?;
+    writer::append(&mut sql, b"=", limit).map_err(|error| errors::wire(py, error))?;
+    let mut writer =
+        TimeoutWriter::new(sql, value, limit).map_err(|error| errors::wire(py, error))?;
+    crate::control::check(py, budget)?;
+    loop {
+        let step = py
+            .detach(|| writer.step())
+            .map_err(|error| errors::wire(py, error))?;
+        crate::control::check(py, budget)?;
+        match step {
+            ControlStep::Ready(sql) => {
+                return Ok(sql);
+            }
+            ControlStep::Control => (),
+        }
+    }
+}
+
+pub(crate) fn apply_completion(
+    facts: &mut Facts,
+    completion: &sqlaero_core::protocol::OkPacket<'_>,
+    max_send: usize,
+) -> Result<
+    Option<sqlaero_core::session::state::ExecutionContext>,
+    sqlaero_core::protocol::framing::WireError,
+> {
+    let result = facts.apply(completion);
+    if result.is_err() {
+        // The terminator's status is valid, but partially decoded
+        // SESSION_TRACK values must never remain a mixed snapshot.
+        facts.invalidate_settings();
+        facts.database = None;
+    }
+    // Ordinary responses do not change input/metadata policy.
+    // Rebuild the historical reference only for tracked changes;
+    // explicit context confirmation also publishes its own result.
+    result.map(|()| {
+        completion
+            .status_flags()
+            .contains(sqlaero_core::protocol::StatusFlags::SERVER_SESSION_STATE_CHANGED)
+            .then(|| facts.execution_context(max_send).ok())
+            .flatten()
+    })
+}
+
 fn close_error(py: Python<'_>, error: CloseError) -> PyErr {
     match error {
         CloseError::Access(error) => errors::access(py, error),
@@ -405,16 +461,26 @@ pub(crate) fn unavailable(error: &QueryError) -> bool {
 /// wire owner; buffered Cursor reads retain independent local ownership.
 #[pyclass(frozen, module = "sqlaero")]
 pub(crate) struct Connection {
-    origin_pid: u32,
     pub(crate) checkout: Mutex<Option<crate::pool::Checkout>>,
+    state: ConnectionState,
+}
+impl std::ops::Deref for Connection {
+    type Target = ConnectionState;
+    fn deref(&self) -> &ConnectionState {
+        &self.state
+    }
+}
+
+pub(crate) struct ConnectionState {
+    origin_pid: u32,
     scheduled: AtomicBool,
     pub(crate) native: Arc<NativeConnection>,
     runtime: Mutex<Runtime>,
     pub(crate) types: Py<ScalarTypes>,
     pub(crate) result_limit: usize,
     tcp_keepalive: Option<u16>,
-    max_send: usize,
-    max_receive: usize,
+    pub(crate) max_send: usize,
+    pub(crate) max_receive: usize,
     total_result_limit: usize,
     pub(crate) statement_cache_size: u16,
     tls_snapshot: Option<Arc<sqlaero_core::transport::tls::info::Snapshot>>,
@@ -425,9 +491,165 @@ pub(crate) struct Connection {
     pub(crate) call_slots: OnceLock<String>,
     pub(crate) transaction_scope: Arc<AtomicBool>,
 }
-impl Connection {
+impl ConnectionState {
+    pub(crate) fn schedule(&self) {
+        if !self.native.is_closed() {
+            self.scheduled
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
     pub(crate) fn inherited(&self) -> bool {
         self.origin_pid != std::process::id()
+    }
+
+    pub(crate) fn compressed(&self) -> bool {
+        self.compression_snapshot.is_some()
+    }
+
+    pub(crate) fn output_types(&self) -> &Py<crate::types::OutputTypes> {
+        self.types.get().output_types()
+    }
+
+    /// Keep the guard local to native work. Convert errors only after unlocking.
+    pub(crate) fn facts(&self, py: Python<'_>) -> PyResult<MutexGuard<'_, Facts>> {
+        self.native.facts.lock().map_err(|error| {
+            drop(error.into_inner());
+            errors::client(
+                py,
+                ClientErrorCode::InternalState,
+                "confirmed session facts are unavailable",
+            )
+        })
+    }
+    fn execution_context(
+        &self,
+        py: Python<'_>,
+    ) -> PyResult<sqlaero_core::session::state::ExecutionContext> {
+        use sqlaero_core::session::state::ContextError;
+        let context = self.facts(py)?.execution_context(self.max_send);
+        context.map_err(|error| {
+            let code = match error {
+                ContextError::SqlMode => ClientErrorCode::SessionState,
+                ContextError::ClientCharset | ContextError::MetadataCharset => {
+                    ClientErrorCode::UnsupportedCharset
+                }
+            };
+            errors::client_format(py, code, format_args!("{error}"))
+        })
+    }
+    pub(crate) fn context(&self, py: Python<'_>) -> PyResult<(Context, bool, OutputCodec)> {
+        let value = self.execution_context(py)?;
+        Ok((value.binding, value.binding.ansi_quotes, value.metadata))
+    }
+    /// Copy historical auxiliary facts without acquiring command ownership or
+    /// consulting live state. This reference cannot authorize SQL execution.
+    pub(crate) fn auxiliary_context(
+        &self,
+        py: Python<'_>,
+    ) -> PyResult<sqlaero_core::session::state::ExecutionContext> {
+        self.native
+            .auxiliary_reference()
+            .map_err(|error| errors::access(py, error))?
+            .ok_or_else(|| {
+                errors::client(
+                    py,
+                    ClientErrorCode::SessionState,
+                    "No completely confirmed encoding and SQL-mode reference is available for local SQL projection",
+                )
+            })
+    }
+    fn server_timeout(&self, py: Python<'_>, index: usize, name: &str) -> PyResult<u64> {
+        let timeout = self.facts(py)?.server_timeouts[index];
+        timeout.ok_or_else(|| errors::client_format(py, ClientErrorCode::SessionState, format_args!("MySQL SESSION {name} is no longer reliably confirmed; its previous value is not returned as current")))
+    }
+    fn escape_impl<'py>(
+        &self,
+        py: Python<'py>,
+        data: &Bound<'py, PyAny>,
+        many: Argument<'_>,
+        itemize: Argument<'_>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        (|| {
+            let many = many
+                .0
+                .as_ref()
+                .map_or(Ok(false), |value| config::boolean(value, "many"))?;
+            let itemize = itemize
+                .0
+                .as_ref()
+                .map_or(Ok(true), |value| config::boolean(value, "itemize"))?;
+            let reference = self.auxiliary_context(py)?;
+            crate::target::mysql::binding::escape(
+                data,
+                many,
+                itemize,
+                &self.types.borrow(py),
+                &reference.binding,
+            )
+        })()
+        .map_err(|error| errors::at(py, error, "connection.escape"))
+    }
+
+    fn compression_impl(
+        &self,
+        py: Python<'_>,
+    ) -> PyResult<Option<Py<crate::compression::Compression>>> {
+        let Some(snapshot) = self.compression_snapshot else {
+            return Ok(None);
+        };
+        let value = crate::py_util::once_try_init(&self.compression_value, || {
+            Py::new(
+                py,
+                crate::compression::Compression::from_options(py, snapshot)?,
+            )
+        })?;
+        Ok(Some(value.clone_ref(py)))
+    }
+
+    fn tls_info_impl(&self, py: Python<'_>) -> PyResult<Option<Py<crate::tls_info::TlsInfo>>> {
+        let Some(snapshot) = &self.tls_snapshot else {
+            return Ok(None);
+        };
+        let value = crate::py_util::once_try_init(&self.tls_info_value, || {
+            Py::new(py, crate::tls_info::TlsInfo::new(Arc::clone(snapshot)))
+        })?;
+        Ok(Some(value.clone_ref(py)))
+    }
+
+    fn autocommit_impl(&self, py: Python<'_>) -> PyResult<bool> {
+        let status = self.facts(py)?.status;
+        status
+            .map(|status| {
+                status.contains(sqlaero_core::protocol::StatusFlags::SERVER_STATUS_AUTOCOMMIT)
+            })
+            .ok_or_else(|| {
+                errors::client(
+                    py,
+                    ClientErrorCode::SessionState,
+                    "autocommit has not been reliably confirmed",
+                )
+            })
+    }
+
+    fn multi_statements_impl(&self, py: Python<'_>) -> PyResult<bool> {
+        let value = self.facts(py)?.multi_statements;
+        value.ok_or_else(|| {
+            errors::client(
+                py,
+                ClientErrorCode::SessionState,
+                "multi_statements has not been reliably confirmed after the previous control request",
+            )
+        })
+    }
+}
+impl Connection {
+    fn schedule_disposal(&self) {
+        let _guard = self
+            .checkout
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.schedule();
     }
 
     pub(crate) fn check_pid(&self, py: Python<'_>) -> PyResult<()> {
@@ -441,14 +663,6 @@ impl Connection {
         }
         Ok(())
     }
-    pub(crate) fn compressed(&self) -> bool {
-        self.compression_snapshot.is_some()
-    }
-
-    pub(crate) fn output_types(&self) -> &Py<crate::types::OutputTypes> {
-        self.types.get().output_types()
-    }
-
     /// Acquire a safe physical command boundary and release only previously
     /// registered native statement IDs within this same operation's budget.
     pub(crate) fn acquire<'a>(
@@ -463,54 +677,6 @@ impl Connection {
             .map_err(|error| errors::access(py, error))?;
         crate::statement::flush(py, self, &mut lease, budget)?;
         Ok(lease)
-    }
-    pub(crate) fn runtime(&self, py: Python<'_>) -> PyResult<MutexGuard<'_, Runtime>> {
-        self.check_pid(py)?;
-        self.runtime.lock().map_err(|error| {
-            drop(error.into_inner());
-            errors::client(
-                py,
-                ClientErrorCode::InternalState,
-                "Connection configuration was invalidated by a native failure",
-            )
-        })
-    }
-    pub(crate) fn open(&self, py: Python<'_>) -> PyResult<()> {
-        self.check_pid(py)?;
-        if self.native.is_closed() {
-            Err(errors::client(
-                py,
-                ClientErrorCode::SessionState,
-                "Connection is closed or permanently retired",
-            ))
-        } else {
-            Ok(())
-        }
-    }
-    fn modify(&self, py: Python<'_>, name: &str) -> PyResult<MutexGuard<'_, Runtime>> {
-        let runtime = self.runtime(py)?;
-        if self.native.is_closed() {
-            drop(runtime);
-            return Err(errors::client_format(
-                py,
-                ClientErrorCode::SessionState,
-                format_args!(
-                    "Cannot modify Connection.{name} because this connection is closed or retired. Its saved value remains readable."
-                ),
-            ));
-        }
-        Ok(runtime)
-    }
-    /// Keep the guard local to native work. Convert errors only after unlocking.
-    pub(crate) fn facts(&self, py: Python<'_>) -> PyResult<MutexGuard<'_, Facts>> {
-        self.native.facts.lock().map_err(|error| {
-            drop(error.into_inner());
-            errors::client(
-                py,
-                ClientErrorCode::InternalState,
-                "confirmed session facts are unavailable",
-            )
-        })
     }
     pub(crate) fn ensure_context(
         &self,
@@ -550,43 +716,6 @@ impl Connection {
             .map_err(|error| errors::access(py, error))?;
         OpError::check(py, budget)
     }
-    fn execution_context(
-        &self,
-        py: Python<'_>,
-    ) -> PyResult<sqlaero_core::session::state::ExecutionContext> {
-        use sqlaero_core::session::state::ContextError;
-        let context = self.facts(py)?.execution_context(self.max_send);
-        context.map_err(|error| {
-            let code = match error {
-                ContextError::SqlMode => ClientErrorCode::SessionState,
-                ContextError::ClientCharset | ContextError::MetadataCharset => {
-                    ClientErrorCode::UnsupportedCharset
-                }
-            };
-            errors::client_format(py, code, format_args!("{error}"))
-        })
-    }
-    pub(crate) fn context(&self, py: Python<'_>) -> PyResult<(Context, bool, OutputCodec)> {
-        let value = self.execution_context(py)?;
-        Ok((value.binding, value.binding.ansi_quotes, value.metadata))
-    }
-    /// Copy historical auxiliary facts without acquiring command ownership or
-    /// consulting live state. This reference cannot authorize SQL execution.
-    pub(crate) fn auxiliary_context(
-        &self,
-        py: Python<'_>,
-    ) -> PyResult<sqlaero_core::session::state::ExecutionContext> {
-        self.native
-            .auxiliary_reference()
-            .map_err(|error| errors::access(py, error))?
-            .ok_or_else(|| {
-                errors::client(
-                    py,
-                    ClientErrorCode::SessionState,
-                    "No completely confirmed encoding and SQL-mode reference is available for local SQL projection",
-                )
-            })
-    }
     pub(crate) fn query_job(
         &self,
         py: Python<'_>,
@@ -613,25 +742,7 @@ impl Connection {
         completion: &sqlaero_core::protocol::OkPacket<'_>,
     ) -> PyResult<()> {
         let applied = match self.native.facts.lock() {
-            Ok(mut facts) => {
-                let result = facts.apply(completion);
-                if result.is_err() {
-                    // The terminator's status is valid, but partially decoded
-                    // SESSION_TRACK values must never remain a mixed snapshot.
-                    facts.invalidate_settings();
-                    facts.database = None;
-                }
-                // Ordinary responses do not change input/metadata policy.
-                // Rebuild the historical reference only for tracked changes;
-                // explicit context confirmation also publishes its own result.
-                result.map(|()| {
-                    completion
-                        .status_flags()
-                        .contains(sqlaero_core::protocol::StatusFlags::SERVER_SESSION_STATE_CHANGED)
-                        .then(|| facts.execution_context(self.max_send).ok())
-                        .flatten()
-                })
-            }
+            Ok(mut facts) => apply_completion(&mut facts, completion, self.max_send),
             Err(poison) => {
                 drop(poison.into_inner());
                 lease.invalidate();
@@ -1046,10 +1157,6 @@ impl Connection {
         OpError::check(py, budget)?;
         Ok(())
     }
-    fn server_timeout(&self, py: Python<'_>, index: usize, name: &str) -> PyResult<u64> {
-        let timeout = self.facts(py)?.server_timeouts[index];
-        timeout.ok_or_else(|| errors::client_format(py, ClientErrorCode::SessionState, format_args!("MySQL SESSION {name} is no longer reliably confirmed; its previous value is not returned as current")))
-    }
     fn set_server_timeout(
         &self,
         py: Python<'_>,
@@ -1074,28 +1181,8 @@ impl Connection {
                     return Ok(());
                 }
             }
-            let value = server_timeout_magnitude(py, number)?;
-            let mut sql = Vec::new();
-            writer::append(&mut sql, b"SET SESSION ", limit)
-                .map_err(|error| errors::wire(py, error))?;
-            writer::append(&mut sql, name.as_bytes(), limit)
-                .map_err(|error| errors::wire(py, error))?;
-            writer::append(&mut sql, b"=", limit).map_err(|error| errors::wire(py, error))?;
-            let mut writer =
-                TimeoutWriter::new(sql, value, limit).map_err(|error| errors::wire(py, error))?;
-            crate::control::check(py, &budget)?;
-            loop {
-                let step = py
-                    .detach(|| writer.step())
-                    .map_err(|error| errors::wire(py, error))?;
-                crate::control::check(py, &budget)?;
-                match step {
-                    ControlStep::Ready(sql) => {
-                        return self.control_with(py, &mut lease, &sql, &mut budget);
-                    }
-                    ControlStep::Control => (),
-                }
-            }
+            let sql = server_timeout_sql(py, number, name, limit, &budget)?;
+            self.control_with(py, &mut lease, &sql, &mut budget)
         })()
         .map_err(|error| errors::at(py, error, stage))
     }
@@ -1324,34 +1411,6 @@ impl Connection {
             .map_err(|error| errors::at(py, error, "connection.release_savepoint"))
     }
 
-    fn escape_impl<'py>(
-        &self,
-        py: Python<'py>,
-        data: &Bound<'py, PyAny>,
-        many: Argument<'_>,
-        itemize: Argument<'_>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        (|| {
-            let many = many
-                .0
-                .as_ref()
-                .map_or(Ok(false), |value| config::boolean(value, "many"))?;
-            let itemize = itemize
-                .0
-                .as_ref()
-                .map_or(Ok(true), |value| config::boolean(value, "itemize"))?;
-            let reference = self.auxiliary_context(py)?;
-            crate::target::mysql::binding::escape(
-                data,
-                many,
-                itemize,
-                &self.types.borrow(py),
-                &reference.binding,
-            )
-        })()
-        .map_err(|error| errors::at(py, error, "connection.escape"))
-    }
-
     fn cursor_impl(
         slf: PyRef<'_, Self>,
         py: Python<'_>,
@@ -1464,96 +1523,6 @@ impl Connection {
                 ControlStep::Control => OpError::check(py, &budget)?,
             }
         }
-    }
-
-    fn compression_impl(
-        &self,
-        py: Python<'_>,
-    ) -> PyResult<Option<Py<crate::compression::Compression>>> {
-        let Some(snapshot) = self.compression_snapshot else {
-            return Ok(None);
-        };
-        let value = crate::py_util::once_try_init(&self.compression_value, || {
-            Py::new(
-                py,
-                crate::compression::Compression::from_options(py, snapshot)?,
-            )
-        })?;
-        Ok(Some(value.clone_ref(py)))
-    }
-
-    fn tls_info_impl(&self, py: Python<'_>) -> PyResult<Option<Py<crate::tls_info::TlsInfo>>> {
-        let Some(snapshot) = &self.tls_snapshot else {
-            return Ok(None);
-        };
-        let value = crate::py_util::once_try_init(&self.tls_info_value, || {
-            Py::new(py, crate::tls_info::TlsInfo::new(Arc::clone(snapshot)))
-        })?;
-        Ok(Some(value.clone_ref(py)))
-    }
-
-    fn connect_timeout_impl<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let value = self.runtime(py)?.timeouts.connect;
-        config::timeout_object(py, value)
-    }
-
-    fn read_timeout_impl<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let value = self.runtime(py)?.timeouts.read;
-        config::timeout_object(py, value)
-    }
-
-    fn set_read_timeout_impl(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<()> {
-        let value = config::timeout(Some(value), "read_timeout")?;
-        self.modify(py, "read_timeout")?.timeouts.read = value;
-        Ok(())
-    }
-
-    fn write_timeout_impl<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let value = self.runtime(py)?.timeouts.write;
-        config::timeout_object(py, value)
-    }
-
-    fn set_write_timeout_impl(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<()> {
-        let value = config::timeout(Some(value), "write_timeout")?;
-        self.modify(py, "write_timeout")?.timeouts.write = value;
-        Ok(())
-    }
-
-    fn operation_timeout_impl<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let value = self.runtime(py)?.timeouts.operation;
-        config::timeout_object(py, value)
-    }
-
-    fn set_operation_timeout_impl(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<()> {
-        let value = config::timeout(Some(value), "operation_timeout")?;
-        self.modify(py, "operation_timeout")?.timeouts.operation = value;
-        Ok(())
-    }
-
-    fn autocommit_impl(&self, py: Python<'_>) -> PyResult<bool> {
-        let status = self.facts(py)?.status;
-        status
-            .map(|status| {
-                status.contains(sqlaero_core::protocol::StatusFlags::SERVER_STATUS_AUTOCOMMIT)
-            })
-            .ok_or_else(|| {
-                errors::client(
-                    py,
-                    ClientErrorCode::SessionState,
-                    "autocommit has not been reliably confirmed",
-                )
-            })
-    }
-
-    fn multi_statements_impl(&self, py: Python<'_>) -> PyResult<bool> {
-        let value = self.facts(py)?.multi_statements;
-        value.ok_or_else(|| {
-            errors::client(
-                py,
-                ClientErrorCode::SessionState,
-                "multi_statements has not been reliably confirmed after the previous control request",
-            )
-        })
     }
 
     fn set_multi_statements_impl(
@@ -1702,26 +1671,87 @@ impl Connection {
 }
 
 macro_rules! connection_api {
-    ($(($name:ident,$set:ident,$doc:literal)),* $(,)?) => {
-        #[pymethods]
-        impl Connection {
+    ($class:ident, {$($methods:tt)*}, $(($name:ident,$set:ident,$doc:literal)),* $(,)?) => {
+        impl $class {
+            pub(crate) fn runtime(&self, py: Python<'_>) -> PyResult<MutexGuard<'_, Runtime>> {
+                self.check_pid(py)?;
+                self.runtime.lock().map_err(|error| {
+                    drop(error.into_inner());
+                    errors::client(
+                        py,
+                        ClientErrorCode::InternalState,
+                        "Connection configuration was invalidated by a native failure",
+                    )
+                })
+            }
+            pub(crate) fn open(&self, py: Python<'_>) -> PyResult<()> {
+                self.check_pid(py)?;
+                if self.native.is_closed() {
+                    Err(errors::client(
+                        py,
+                        ClientErrorCode::SessionState,
+                        "Connection is closed or permanently retired",
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+            fn modify(&self, py: Python<'_>, name: &str) -> PyResult<MutexGuard<'_, Runtime>> {
+                let runtime = self.runtime(py)?;
+                if self.native.is_closed() {
+                    drop(runtime);
+                    return Err(errors::client_format(
+                        py,
+                        ClientErrorCode::SessionState,
+                        format_args!(
+                            "Cannot modify Connection.{name} because this connection is closed or retired. Its saved value remains readable."
+                        ),
+                    ));
+                }
+                Ok(runtime)
+            }
+            fn connect_timeout_impl<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+                let value = self.runtime(py)?.timeouts.connect;
+                config::timeout_object(py, value)
+            }
 
-            /// Read the current MySQL warning area explicitly as ordered
-            /// (Level: str, Code: int, Message: str) tuples. This sends exactly
-            /// SHOW WARNINGS, preserves existing Cursor results and never tries
-            /// to reconstruct historical warnings. A busy connection is refused.
-            /// Only messages still retained by MySQL can be returned.
-            fn show_warnings<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> { self.show_warnings_impl(py) }
-            /// Create or replace one backtick-quoted MySQL savepoint. No local
-            /// savepoint registry or automatic transaction boundary is added.
-            /// Success alone does not guarantee a retained savepoint: MySQL
-            /// may end transactions through autocommit or implicit DDL commits.
-            fn create_savepoint(&self, py: Python<'_>, name: &Bound<'_, PyAny>) -> PyResult<()> { self.create_savepoint_impl(py, name) }
-            /// Roll back the current transaction to one quoted savepoint.
-            /// MySQL decides whether the name exists; its error is preserved.
-            fn rollback_to_savepoint(&self, py: Python<'_>, name: &Bound<'_, PyAny>) -> PyResult<()> { self.rollback_to_savepoint_impl(py, name) }
-            /// Release one quoted savepoint without committing the transaction.
-            fn release_savepoint(&self, py: Python<'_>, name: &Bound<'_, PyAny>) -> PyResult<()> { self.release_savepoint_impl(py, name) }
+            fn read_timeout_impl<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+                let value = self.runtime(py)?.timeouts.read;
+                config::timeout_object(py, value)
+            }
+
+            fn set_read_timeout_impl(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<()> {
+                let value = config::timeout(Some(value), "read_timeout")?;
+                self.modify(py, "read_timeout")?.timeouts.read = value;
+                Ok(())
+            }
+
+            fn write_timeout_impl<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+                let value = self.runtime(py)?.timeouts.write;
+                config::timeout_object(py, value)
+            }
+
+            fn set_write_timeout_impl(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<()> {
+                let value = config::timeout(Some(value), "write_timeout")?;
+                self.modify(py, "write_timeout")?.timeouts.write = value;
+                Ok(())
+            }
+
+            fn operation_timeout_impl<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+                let value = self.runtime(py)?.timeouts.operation;
+                config::timeout_object(py, value)
+            }
+
+            fn set_operation_timeout_impl(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<()> {
+                let value = config::timeout(Some(value), "operation_timeout")?;
+                self.modify(py, "operation_timeout")?.timeouts.operation = value;
+                Ok(())
+            }
+
+
+        }
+        #[pymethods]
+        impl $class {
             /// Encode supported values locally as SQL str fragments, parameter
             /// tuples or row lists. many and itemize are exact bool. This uses
             /// the last confirmed encoding reference, including while busy or
@@ -1737,44 +1767,6 @@ macro_rules! connection_api {
                 let value=config::boolean(value,stringify!($name))?;
                 self.modify(py,stringify!($name))?.options.$name=value; Ok(())
             })*
-            /// Create a cursor without sending SQL. Decode defaults are copied now. Later
-            /// changes to the connection leave this cursor unchanged.
-            ///
-            /// Choose None (tuple rows), tuple, dict, a built-in SQLAero cursor class or the
-            /// exact already imported pyarrow.Table, pandas.DataFrame or polars.DataFrame
-            /// class. Selection imports no packages. streaming=None preserves the class mode
-            /// (buffered by default). An exact bool selects streaming (True) or buffered
-            /// (False) within the format. prepared requires an exact bool and fixes the
-            /// cursor protocol to prepared (True) or text (False). Execution loads required
-            /// packages on demand and checks minimum versions before sending SQL.
-            #[pyo3(signature=(cursor=None,*,streaming=None,prepared=Argument::default()))]
-            #[pyo3(text_signature="($self, cursor=None, *, streaming=None, prepared=False)")]
-            fn cursor(slf: PyRef<'_, Self>, py: Python<'_>, cursor: Option<&Bound<'_, PyAny>>, streaming: Option<&Bound<'_, PyAny>>, prepared: Argument<'_>) -> PyResult<Py<PyAny>> { Self::cursor_impl(slf, py, cursor, streaming, prepared) }
-            /// Return a managed transaction. Entry copies current decode defaults and checks
-            /// required packages and minimum versions on demand before BEGIN.
-            ///
-            /// Choose None (tuple rows), tuple, dict, a built-in SQLAero cursor class or the
-            /// exact already imported pyarrow.Table, pandas.DataFrame or polars.DataFrame
-            /// class. Selection imports no packages. streaming=None preserves the class mode
-            /// (buffered by default). An exact bool selects streaming (True) or buffered
-            /// (False) within the format. prepared requires an exact bool and fixes the
-            /// cursor protocol to prepared (True) or text (False). Existing transactions and
-            /// managed scopes are rejected. Manual boundaries remain allowed. Exit drains the
-            /// cursor, commits on success or rolls back on failure, then closes the cursor
-            /// under the shared cleanup deadline. Only the current transaction is ended.
-            #[pyo3(signature=(cursor=None,*,streaming=None,prepared=Argument::default()))]
-            #[pyo3(text_signature="($self, cursor=None, *, streaming=None, prepared=False)")]
-            fn transaction(slf: PyRef<'_, Self>, py: Python<'_>, cursor: Option<&Bound<'_, PyAny>>, streaming: Option<&Bound<'_, PyAny>>, prepared: Argument<'_>) -> PyResult<crate::transaction::Transaction> { Self::transaction_impl(slf, py, cursor, streaming, prepared) }
-            /// Return a pooled connection or retire a standalone connection.
-            /// Pool cleanup uses connect_timeout. For standalone connections, an idle unread stream is
-            /// retired locally without draining or sending a new command. On
-            /// a synchronized idle channel, COM_QUIT is sent without a response.
-            /// Only write_timeout and operation_timeout apply; read_timeout is not used.
-            /// If both applicable limits are None, there is no library-imposed deadline.
-            /// Sending failure still performs local transport cleanup and keeps the connection retired.
-            /// Timeout or interruption grants no fresh network budget or cleanup grace.
-            /// Repeated completed close returns None; overlapping operations raise InterfaceBusyError.
-            fn close(&self, py: Python<'_>) -> PyResult<()> { self.close_impl(py) }
             /// Whether disposal was requested before close.
             #[getter]
             fn close_scheduled(&self) -> bool {
@@ -1782,10 +1774,7 @@ macro_rules! connection_api {
             }
             /// Mark this connection for disposal when returned. Closed connections are unchanged.
             fn schedule_close(&self) {
-                let _guard = self.checkout.lock().unwrap_or_else(|e| e.into_inner());
-                if !self.native.is_closed() {
-                    self.scheduled.store(true, std::sync::atomic::Ordering::Release);
-                }
+                self.schedule_disposal();
             }
             /// True after irreversible local retirement begins. This does not
             /// confirm server transaction completion or finished cleanup.
@@ -1886,6 +1875,94 @@ macro_rules! connection_api {
             /// the separate prepared-statement protocol. Unknown raises
             /// InterfaceError; reading never sends a command.
             #[getter] fn multi_statements(&self, py: Python<'_>) -> PyResult<bool> { self.multi_statements_impl(py) }
+            /// MySQL server-side session seconds for waiting for more uploaded
+            /// client data. The initial actual value is read even when omitted
+            /// from connect. Cached reads send no SQL and remain valid after
+            /// close; unknown facts raise InterfaceError rather than return stale data.
+            /// connect(None) preserves then confirms the actual server default;
+            /// it does not disable the server timeout. Reading sends no SQL.
+            #[getter] fn net_read_timeout(&self, py: Python<'_>) -> PyResult<u64> { self.server_timeout(py, 0, "net_read_timeout") }
+            /// MySQL server-side session seconds for writing to this client;
+            /// distinct from client-side write_timeout. Reliable cached reads
+            /// remain available after close and never send SQL. Unknown raises InterfaceError.
+            /// connect(None) preserves then confirms the actual server default;
+            /// it does not disable the server timeout. Reading sends no SQL.
+            #[getter] fn net_write_timeout(&self, py: Python<'_>) -> PyResult<u64> { self.server_timeout(py, 1, "net_write_timeout") }
+            /// MySQL server-side session idle timeout in whole seconds. This
+            /// cached fact is not a client operation timer or a live health check.
+            /// Reliable values remain readable after close; unknown raises InterfaceError.
+            /// connect(None) preserves then confirms the actual server default;
+            /// it does not disable the server timeout. Reading sends no SQL.
+            #[getter] fn wait_timeout(&self, py: Python<'_>) -> PyResult<u64> { self.server_timeout(py, 2, "wait_timeout") }
+            /// MySQL server-side InnoDB row-lock wait timeout in whole seconds;
+            /// it does not control metadata locks or guarantee transaction rollback.
+            /// Reliable cached values remain readable after close; unknown raises InterfaceError.
+            /// connect(None) preserves then confirms the actual server default;
+            /// it does not disable the server timeout. Reading sends no SQL.
+            #[getter] fn innodb_lock_wait_timeout(&self, py: Python<'_>) -> PyResult<u64> { self.server_timeout(py, 3, "innodb_lock_wait_timeout") }
+
+            $($methods)*
+        }
+    }
+}
+use crate::async_connection::AsyncConnection;
+macro_rules! connection_classes {
+    ($($options:tt)*) => {
+        connection_api!(Connection, {
+            /// Read the current MySQL warning area explicitly as ordered
+            /// (Level: str, Code: int, Message: str) tuples. This sends exactly
+            /// SHOW WARNINGS, preserves existing Cursor results and never tries
+            /// to reconstruct historical warnings. A busy connection is refused.
+            /// Only messages still retained by MySQL can be returned.
+            fn show_warnings<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> { self.show_warnings_impl(py) }
+            /// Create or replace one backtick-quoted MySQL savepoint. No local
+            /// savepoint registry or automatic transaction boundary is added.
+            /// Success alone does not guarantee a retained savepoint: MySQL
+            /// may end transactions through autocommit or implicit DDL commits.
+            fn create_savepoint(&self, py: Python<'_>, name: &Bound<'_, PyAny>) -> PyResult<()> { self.create_savepoint_impl(py, name) }
+            /// Roll back the current transaction to one quoted savepoint.
+            /// MySQL decides whether the name exists; its error is preserved.
+            fn rollback_to_savepoint(&self, py: Python<'_>, name: &Bound<'_, PyAny>) -> PyResult<()> { self.rollback_to_savepoint_impl(py, name) }
+            /// Release one quoted savepoint without committing the transaction.
+            fn release_savepoint(&self, py: Python<'_>, name: &Bound<'_, PyAny>) -> PyResult<()> { self.release_savepoint_impl(py, name) }
+            /// Create a cursor without sending SQL. Decode defaults are copied now. Later
+            /// changes to the connection leave this cursor unchanged.
+            ///
+            /// Choose None (tuple rows), tuple, dict, a built-in SQLAero cursor class or the
+            /// exact already imported pyarrow.Table, pandas.DataFrame or polars.DataFrame
+            /// class. Selection imports no packages. streaming=None preserves the class mode
+            /// (buffered by default). An exact bool selects streaming (True) or buffered
+            /// (False) within the format. prepared requires an exact bool and fixes the
+            /// cursor protocol to prepared (True) or text (False). Execution loads required
+            /// packages on demand and checks minimum versions before sending SQL.
+            #[pyo3(signature=(cursor=None,*,streaming=None,prepared=Argument::default()))]
+            #[pyo3(text_signature="($self, cursor=None, *, streaming=None, prepared=False)")]
+            fn cursor(slf: PyRef<'_, Self>, py: Python<'_>, cursor: Option<&Bound<'_, PyAny>>, streaming: Option<&Bound<'_, PyAny>>, prepared: Argument<'_>) -> PyResult<Py<PyAny>> { Self::cursor_impl(slf, py, cursor, streaming, prepared) }
+            /// Return a managed transaction. Entry copies current decode defaults and checks
+            /// required packages and minimum versions on demand before BEGIN.
+            ///
+            /// Choose None (tuple rows), tuple, dict, a built-in SQLAero cursor class or the
+            /// exact already imported pyarrow.Table, pandas.DataFrame or polars.DataFrame
+            /// class. Selection imports no packages. streaming=None preserves the class mode
+            /// (buffered by default). An exact bool selects streaming (True) or buffered
+            /// (False) within the format. prepared requires an exact bool and fixes the
+            /// cursor protocol to prepared (True) or text (False). Existing transactions and
+            /// managed scopes are rejected. Manual boundaries remain allowed. Exit drains the
+            /// cursor, commits on success or rolls back on failure, then closes the cursor
+            /// under the shared cleanup deadline. Only the current transaction is ended.
+            #[pyo3(signature=(cursor=None,*,streaming=None,prepared=Argument::default()))]
+            #[pyo3(text_signature="($self, cursor=None, *, streaming=None, prepared=False)")]
+            fn transaction(slf: PyRef<'_, Self>, py: Python<'_>, cursor: Option<&Bound<'_, PyAny>>, streaming: Option<&Bound<'_, PyAny>>, prepared: Argument<'_>) -> PyResult<crate::transaction::Transaction> { Self::transaction_impl(slf, py, cursor, streaming, prepared) }
+            /// Return a pooled connection or retire a standalone connection.
+            /// Pool cleanup uses connect_timeout. For standalone connections, an idle unread stream is
+            /// retired locally without draining or sending a new command. On
+            /// a synchronized idle channel, COM_QUIT is sent without a response.
+            /// Only write_timeout and operation_timeout apply; read_timeout is not used.
+            /// If both applicable limits are None, there is no library-imposed deadline.
+            /// Sending failure still performs local transport cleanup and keeps the connection retired.
+            /// Timeout or interruption grants no fresh network budget or cleanup grace.
+            /// Repeated completed close returns None; overlapping operations raise InterfaceBusyError.
+            fn close(&self, py: Python<'_>) -> PyResult<()> { self.close_impl(py) }
             /// Change the protocol permission using COM_SET_OPTION, accepting
             /// exact bool only. The saved value changes only on a complete
             /// acknowledgement. A confirmed equal value sends no command, but
@@ -1895,13 +1972,6 @@ macro_rules! connection_api {
             /// Change server SESSION autocommit after acquiring command ownership.
             /// A reliably confirmed same value sends no request and is not a ping.
             fn set_autocommit(&self, py: Python<'_>, enabled: &Bound<'_, PyAny>) -> PyResult<()> { self.set_autocommit_impl(py, enabled) }
-            /// MySQL server-side session seconds for waiting for more uploaded
-            /// client data. The initial actual value is read even when omitted
-            /// from connect. Cached reads send no SQL and remain valid after
-            /// close; unknown facts raise InterfaceError rather than return stale data.
-            /// connect(None) preserves then confirms the actual server default;
-            /// it does not disable the server timeout. Reading sends no SQL.
-            #[getter] fn net_read_timeout(&self, py: Python<'_>) -> PyResult<u64> { self.server_timeout(py, 0, "net_read_timeout") }
             /// Set MySQL SESSION net_read_timeout to a positive whole-second
             /// int. None/bool/float are rejected. Reliable same-value updates
             /// acquire command ownership but send no SQL; changes use the shared
@@ -1911,12 +1981,6 @@ macro_rules! connection_api {
             /// Reliable same-value updates send no SQL after lifecycle/ownership
             /// checks. Closed/busy calls raise InterfaceError/InterfaceBusyError.
             fn set_net_read_timeout(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<()> { self.set_server_timeout(py, value, 0, "net_read_timeout", "connection.set_net_read_timeout") }
-            /// MySQL server-side session seconds for writing to this client;
-            /// distinct from client-side write_timeout. Reliable cached reads
-            /// remain available after close and never send SQL. Unknown raises InterfaceError.
-            /// connect(None) preserves then confirms the actual server default;
-            /// it does not disable the server timeout. Reading sends no SQL.
-            #[getter] fn net_write_timeout(&self, py: Python<'_>) -> PyResult<u64> { self.server_timeout(py, 1, "net_write_timeout") }
             /// Set MySQL SESSION net_write_timeout in positive whole seconds.
             /// Only int is accepted, excluding bool/None. A true change sends
             /// one SET and stores the server-confirmed value; closed/busy calls fail.
@@ -1925,12 +1989,6 @@ macro_rules! connection_api {
             /// Reliable same-value updates send no SQL after lifecycle/ownership
             /// checks. Closed/busy calls raise InterfaceError/InterfaceBusyError.
             fn set_net_write_timeout(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<()> { self.set_server_timeout(py, value, 1, "net_write_timeout", "connection.set_net_write_timeout") }
-            /// MySQL server-side session idle timeout in whole seconds. This
-            /// cached fact is not a client operation timer or a live health check.
-            /// Reliable values remain readable after close; unknown raises InterfaceError.
-            /// connect(None) preserves then confirms the actual server default;
-            /// it does not disable the server timeout. Reading sends no SQL.
-            #[getter] fn wait_timeout(&self, py: Python<'_>) -> PyResult<u64> { self.server_timeout(py, 2, "wait_timeout") }
             /// Set MySQL SESSION wait_timeout using a positive int in whole
             /// seconds, excluding bool/None. A true change sends one SET, with
             /// actual server normalization retained. Closed/busy operations fail.
@@ -1939,12 +1997,6 @@ macro_rules! connection_api {
             /// Reliable same-value updates send no SQL after lifecycle/ownership
             /// checks. Closed/busy calls raise InterfaceError/InterfaceBusyError.
             fn set_wait_timeout(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<()> { self.set_server_timeout(py, value, 2, "wait_timeout", "connection.set_wait_timeout") }
-            /// MySQL server-side InnoDB row-lock wait timeout in whole seconds;
-            /// it does not control metadata locks or guarantee transaction rollback.
-            /// Reliable cached values remain readable after close; unknown raises InterfaceError.
-            /// connect(None) preserves then confirms the actual server default;
-            /// it does not disable the server timeout. Reading sends no SQL.
-            #[getter] fn innodb_lock_wait_timeout(&self, py: Python<'_>) -> PyResult<u64> { self.server_timeout(py, 3, "innodb_lock_wait_timeout") }
             /// Set MySQL SESSION innodb_lock_wait_timeout using a positive
             /// whole-second int, excluding bool/None. Changes send one SET and
             /// retain actual confirmed server values; closed/busy operations fail.
@@ -1964,10 +2016,12 @@ macro_rules! connection_api {
             fn ping(&self, py: Python<'_>) -> PyResult<bool> { self.ping_impl(py) }
             fn __enter__<'py>(slf: PyRef<'py, Self>, py: Python<'py>) -> PyResult<PyRef<'py, Self>> { Self::enter_context(slf, py) }
             fn __exit__(&self, py: Python<'_>, _typ: &Bound<'_, PyAny>, value: &Bound<'_, PyAny>, _traceback: &Bound<'_, PyAny>) -> PyResult<bool> { self.exit_context(py, value) }
-        }
+
+        }, $($options)*);
+        crate::async_connection::async_methods!(connection_api, $($options)*);
     }
 }
-connection_api! {
+connection_classes! {
     (decode_json,set_decode_json,"Default False. Row cursors return JSON text as str. True parses JSON fields into Python values. Malformed, incomplete or out-of-range JSON raises DataError without text fallback. TEXT is unaffected. All columnar cursors reject decode_json=True with NotSupportedError before sending SQL. Use decode_json=False for UTF-8 string columns or a row cursor for Python objects. SQL NULL remains None in rows and null in columns.\n\nThis local default is copied only to new Cursors; existing Cursors and results do not change. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
     (decode_geometry,set_decode_geometry,"Default False returns GEOMETRY as bytes in rows and binary in columns. True returns a read-only Geometry in rows and Arrow struct<srid: uint32, wkb: binary> in columns.\n\nThis local default is copied only to new Cursors; existing Cursors and results do not change. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
     (decode_vector,set_decode_vector,"Default False returns VECTOR as bytes in rows and binary in columns. True returns a read-only 1D numpy.ndarray[float32] in rows and checks NumPy before sending SQL. Columnar output uses Arrow list<float32> without requiring NumPy. Even for a columnar CALL, call_output_params uses row decoding and requires NumPy on first access to a native VECTOR output with decode_vector=True.\n\nThis local default is copied only to new Cursors; existing Cursors and results do not change. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
@@ -2126,6 +2180,75 @@ pub(crate) fn connect<'py>(
     connection.facts(py)?.mark_standalone();
     Ok(connection)
 }
+pub(crate) fn init_options(
+    py: Python<'_>,
+    input: &sqlaero_core::config::connect::ConnectInputs,
+) -> PyResult<InitOptions> {
+    let mut server_timeouts = [None, None, None, None];
+    for (dest, source) in server_timeouts.iter_mut().zip(&input.server_timeouts) {
+        *dest = copy_timeout(py, source.as_ref())?;
+    }
+    Ok(InitOptions {
+        encoding: input.encoding,
+        autocommit: input.autocommit,
+        sql_mode: input
+            .sql_mode
+            .as_deref()
+            .map(|s| crate::py_util::copy_str(py, s))
+            .transpose()?,
+        server_timeouts,
+        result_memory_limit: input.limits.result_memory_limit,
+    })
+}
+pub(crate) fn tls_name(
+    py: Python<'_>,
+    target: &sqlaero_core::transport::tls::TlsTarget,
+) -> PyResult<rustls_pki_types::ServerName<'static>> {
+    Ok(match &target.name {
+        rustls_pki_types::ServerName::IpAddress(ip) => rustls_pki_types::ServerName::IpAddress(*ip),
+        name => {
+            rustls_pki_types::ServerName::try_from(crate::py_util::copy_str(py, &name.to_str())?)
+                .map_err(|_| errors::internal_state(py, "invalid frozen TLS identity"))?
+        }
+    })
+}
+pub(crate) fn connect_params(
+    py: Python<'_>,
+    input: &sqlaero_core::config::connect::ConnectInputs,
+    tls: Option<sqlaero_core::session::connect::ConnectTls>,
+) -> PyResult<ConnectParams> {
+    let timeouts = input.timeouts;
+    let mut password = Zeroizing::new(Vec::new());
+    if let Some(secret) = &input.password {
+        password
+            .try_reserve_exact(secret.len() + 1)
+            .map_err(|_| errors::memory_error(py))?;
+        password.extend_from_slice(secret);
+    }
+    Ok(ConnectParams {
+        endpoint: input
+            .endpoint
+            .try_clone()
+            .map_err(|_| errors::memory_error(py))?,
+        user: crate::py_util::copy_str(py, &input.user)?,
+        password,
+        database: input
+            .database
+            .as_deref()
+            .map(|s| crate::py_util::copy_str(py, s))
+            .transpose()?,
+        tls,
+        server_public_key: None,
+        compression: input.compression.unwrap_or_default(),
+        multi_statements: input.multi_statements,
+        local_infile: input.local_infile,
+        connect_timeout: timeouts.connect,
+        read_timeout: timeouts.read,
+        write_timeout: timeouts.write,
+        max_send: input.limits.max_allowed_packet,
+        max_receive: input.limits.max_received_packet,
+    })
+}
 pub(crate) fn configured(
     module: &Bound<'_, PyModule>,
     options: &ConnectOptions,
@@ -2150,21 +2273,7 @@ pub(crate) fn configured(
             .map_err(|e| errors::timeout(py, e))?;
     }
     let unix = matches!(input.endpoint, Endpoint::Unix(_));
-    let mut server_timeouts = [None, None, None, None];
-    for (dest, source) in server_timeouts.iter_mut().zip(&input.server_timeouts) {
-        *dest = copy_timeout(py, source.as_ref())?;
-    }
-    let init = InitOptions {
-        encoding: input.encoding,
-        autocommit: input.autocommit,
-        sql_mode: input
-            .sql_mode
-            .as_deref()
-            .map(|s| crate::py_util::copy_str(py, s))
-            .transpose()?,
-        server_timeouts,
-        result_memory_limit: input.limits.result_memory_limit,
-    };
+    let init = init_options(py, input)?;
     let setup = if let Some(physical) = reset {
         Initialize::reset(
             physical,
@@ -2179,16 +2288,7 @@ pub(crate) fn configured(
             .map_err(|e| config::tls_config_error(py, e))?;
         let (minimum, maximum) = input.tls_policy.versions();
         let tls = if let Some(target) = config.tls_target() {
-            let name = match &target.name {
-                rustls_pki_types::ServerName::IpAddress(ip) => {
-                    rustls_pki_types::ServerName::IpAddress(*ip)
-                }
-                name => rustls_pki_types::ServerName::try_from(crate::py_util::copy_str(
-                    py,
-                    &name.to_str(),
-                )?)
-                .map_err(|_| errors::internal_state(py, "invalid frozen TLS identity"))?,
-            };
+            let name = tls_name(py, target)?;
             Some(sqlaero_core::session::connect::ConnectTls {
                 minimum,
                 maximum,
@@ -2200,36 +2300,7 @@ pub(crate) fn configured(
             None
         };
         OpError::check(py, &budget).map_err(|error| error.at(py, "connect"))?;
-        let mut password = Zeroizing::new(Vec::new());
-        if let Some(secret) = &input.password {
-            password
-                .try_reserve_exact(secret.len() + 1)
-                .map_err(|_| errors::memory_error(py))?;
-            password.extend_from_slice(secret);
-        }
-        let params = ConnectParams {
-            endpoint: input
-                .endpoint
-                .try_clone()
-                .map_err(|_| errors::memory_error(py))?,
-            user: crate::py_util::copy_str(py, &input.user)?,
-            password,
-            database: input
-                .database
-                .as_deref()
-                .map(|s| crate::py_util::copy_str(py, s))
-                .transpose()?,
-            tls,
-            server_public_key: None,
-            compression: input.compression.unwrap_or_default(),
-            multi_statements: input.multi_statements,
-            local_infile: input.local_infile,
-            connect_timeout: timeouts.connect,
-            read_timeout: timeouts.read,
-            write_timeout: timeouts.write,
-            max_send: input.limits.max_allowed_packet,
-            max_receive: input.limits.max_received_packet,
-        };
+        let params = connect_params(py, input, tls)?;
         let key = input.server_public_key.clone();
         let establish = py.detach(|| Establish::with_prepared_key(params, budget, key));
         Initialize::new(
@@ -2255,13 +2326,13 @@ pub(crate) fn configured(
     )
 }
 /// Borrow only the facts needed after the handshake takes ownership of credentials.
-struct SessionSettings<'a> {
-    tcp_keepalive: Option<u16>,
-    policy: &'a sqlaero_core::transport::tls::TlsPolicy,
-    timeouts: ClientTimeouts,
-    decode: Options,
-    limits: sqlaero_core::config::connect::PacketAndMemoryLimits,
-    init_sql: &'a [String],
+pub(crate) struct SessionSettings<'a> {
+    pub(crate) tcp_keepalive: Option<u16>,
+    pub(crate) policy: &'a sqlaero_core::transport::tls::TlsPolicy,
+    pub(crate) timeouts: ClientTimeouts,
+    pub(crate) decode: Options,
+    pub(crate) limits: sqlaero_core::config::connect::PacketAndMemoryLimits,
+    pub(crate) init_sql: &'a [String],
 }
 
 fn establish_connection(
@@ -2325,6 +2396,18 @@ fn wrap(
     diagnostic_name: Option<&str>,
     unix: bool,
 ) -> PyResult<Connection> {
+    Ok(Connection {
+        checkout: Mutex::new(None),
+        state: wrap_state(module, native, input, diagnostic_name, unix)?,
+    })
+}
+pub(crate) fn wrap_state(
+    module: &Bound<'_, PyModule>,
+    native: NativeConnection,
+    input: &SessionSettings<'_>,
+    diagnostic_name: Option<&str>,
+    unix: bool,
+) -> PyResult<ConnectionState> {
     let py = module.py();
     let lease = native.try_command().map_err(|e| errors::access(py, e))?;
     let wire = lease.info().map_err(|e| errors::access(py, e))?;
@@ -2365,9 +2448,8 @@ fn wrap(
         .transpose()?;
     let types = ScalarTypes::from_module(module)?.unbind();
     drop(lease);
-    let connection = Connection {
+    let state = ConnectionState {
         origin_pid: std::process::id(),
-        checkout: Mutex::new(None),
         scheduled: AtomicBool::new(false),
         native: Arc::new(native),
         tcp_keepalive: input.tcp_keepalive,
@@ -2389,7 +2471,7 @@ fn wrap(
         call_slots: OnceLock::new(),
         transaction_scope: Arc::new(AtomicBool::new(false)),
     };
-    Ok(connection)
+    Ok(state)
 }
 #[cfg(test)]
 pub(crate) mod tests {
@@ -2455,9 +2537,8 @@ pub(crate) mod tests {
                 server_packet_limit: max_send,
             },
         };
-        let connection = Connection {
+        let state = ConnectionState {
             origin_pid: std::process::id(),
-            checkout: Mutex::new(None),
             scheduled: AtomicBool::new(false),
             native: Arc::new(NativeConnection::with_result_limit(
                 ready,
@@ -2486,6 +2567,10 @@ pub(crate) mod tests {
             local_infile: false,
             call_slots: OnceLock::new(),
             transaction_scope: Arc::new(AtomicBool::new(false)),
+        };
+        let connection = Connection {
+            state,
+            checkout: Mutex::new(None),
         };
         (Py::new(py, connection).unwrap(), peer)
     }

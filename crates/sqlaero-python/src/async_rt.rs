@@ -41,6 +41,15 @@ pub(crate) struct PidRuntime {
 }
 
 impl PidRuntime {
+    pub(crate) fn reattach(
+        &self,
+        connection: &sqlaero_core::session::shared::Connection,
+    ) -> PyResult<()> {
+        let runtime = lock(&self.runtime);
+        let _entered = runtime.as_ref().ok_or_else(unavailable)?.enter();
+        connection.reattach_tokio().map_err(|_| unavailable())
+    }
+
     pub(crate) fn spawn<F>(&self, task: F) -> PyResult<tokio::task::JoinHandle<F::Output>>
     where
         F: Future + Send + 'static,

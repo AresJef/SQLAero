@@ -1,0 +1,846 @@
+#![deny(unsafe_code)]
+//! Standalone asynchronous connections. Python input and delivery stay on the loop.
+use crate::{
+    async_bridge::{Acquire, BoundLoop, Operation},
+    async_rt, config,
+    connect_options::{ConnectOptions, ParseMode, RawConnectArgs},
+    connection::{self, ConnectionState, SessionSettings},
+    errors,
+    input::ScalarTypes,
+    target::mysql::{command, text},
+};
+use pyo3::{
+    exceptions::PyTypeError,
+    prelude::*,
+    types::{PyDict, PyTuple},
+};
+use sqlaero_core::{
+    bind::writer,
+    config::connect::ConnectConfig,
+    protocol::{CapabilityFlags, StatusFlags, framing::WireError},
+    result::{decode::Options, text::Response},
+    session::{
+        connect::{ConnectError, ConnectParams, ConnectTls, Endpoint, Establish, PublicKeySource},
+        initialize::{self, Initialize, InitializeError},
+        query::{Query, QueryError},
+        shared::{AccessError, Connection as Native, OwnedLease},
+    },
+    transport::{
+        asynchronous::{AsyncBlockingGate, CancelGate},
+        channel::ChannelError,
+        deadline::{IoBudget, TimeoutKind},
+        tls::ConfigError,
+    },
+};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering::SeqCst},
+};
+
+// Keep the private coroutine tag and diagnostic stage tied to one variant.
+macro_rules! command_kinds {
+    ($($kind:ident => $method:ident),+ $(,)?) => {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        #[repr(u8)]
+        pub(crate) enum Kind { $($kind,)+ Initialize }
+
+        impl Kind {
+            fn from_code(py: Python<'_>, code: u8) -> PyResult<Self> {
+                $(if code == Self::$kind as u8 { return Ok(Self::$kind); })+
+                Err(errors::internal_state(py, "invalid command"))
+            }
+            fn stage(self) -> &'static str {
+                match self {
+                    $(Self::$kind => concat!("connection.", stringify!($method)),)+
+                    Self::Initialize => "connect",
+                }
+            }
+        }
+    };
+}
+command_kinds! {
+    Close => close,
+    Begin => begin,
+    Commit => commit,
+    Rollback => rollback,
+    SetAutocommit => set_autocommit,
+    CreateSavepoint => create_savepoint,
+    RollbackToSavepoint => rollback_to_savepoint,
+    ReleaseSavepoint => release_savepoint,
+    ShowWarnings => show_warnings,
+    Ping => ping,
+    SetMultiStatements => set_multi_statements,
+    SetNetReadTimeout => set_net_read_timeout,
+    SetNetWriteTimeout => set_net_write_timeout,
+    SetWaitTimeout => set_wait_timeout,
+    SetInnodbLockWaitTimeout => set_innodb_lock_wait_timeout,
+}
+
+/// Freeze connection arguments without opening a socket or capturing a loop.
+#[pyfunction]
+#[pyo3(signature=(*args, **kwargs),text_signature="(options=..., /, *, user=..., password=None, host='127.0.0.1', port=3306, database=None, unix_socket=None, ssl=None, server_public_key=None, compression=None, multi_statements=True, local_infile=False, charset=None, collation=None, autocommit=True, sql_mode=None, init_sql=None, connect_timeout=10, read_timeout=None, write_timeout=None, operation_timeout=None, tcp_keepalive=60, net_read_timeout=None, net_write_timeout=None, wait_timeout=None, innodb_lock_wait_timeout=None, decode_json=False, decode_geometry=False, decode_vector=False, decode_set=False, decode_bit=False, use_decimal=True, use_timedelta=True, decode_text_strict=True, decode_date_strict=True, max_allowed_packet='64MB', max_received_packet='64MB', result_memory_limit='256MB', total_result_memory_limit='512MB', statement_cache_size=64)")]
+pub(crate) fn aconnect<'py>(
+    py: Python<'py>,
+    args: &Bound<'py, PyTuple>,
+    kwargs: Option<&Bound<'py, PyDict>>,
+) -> PyResult<Acquire> {
+    let (config, key) = if args.is_empty() {
+        let parsed = RawConnectArgs::from_kwargs(py, kwargs, "aconnect")?
+            .parse(py, ParseMode::AsyncDirectConnect)?;
+        (
+            Arc::new(ConnectConfig::new(parsed.inputs).map_err(|e| config::endpoint_error(py, e))?),
+            parsed.raw_key,
+        )
+    } else {
+        if args.len() != 1 || kwargs.is_some_and(|k| !k.is_empty()) {
+            return Err(PyTypeError::new_err(
+                "aconnect() accepts one positional ConnectOptions or keyword arguments",
+            ));
+        }
+        (
+            args.get_item(0)?
+                .cast::<ConnectOptions>()?
+                .get()
+                .config
+                .clone(),
+            None,
+        )
+    };
+    Ok(Acquire::new(
+        Py::new(
+            py,
+            Factory {
+                config,
+                key: Mutex::new(key),
+            },
+        )?
+        .into_any(),
+    ))
+}
+
+#[pyclass(frozen)]
+struct Factory {
+    config: Arc<ConnectConfig>,
+    key: Mutex<Option<PublicKeySource>>,
+}
+#[pymethods]
+impl Factory {
+    fn __call__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+        slf.py()
+            .import("sqlaero._async_bridge")?
+            .call_method1("_open", (slf,))
+    }
+    fn start(&self, py: Python<'_>) -> PyResult<Operation> {
+        let owner = Py::new(py, BoundLoop::new(py)?)?;
+        let input = self.config.inputs();
+        let t = input.timeouts;
+        let budget = IoBudget::new(TimeoutKind::Connect, t.connect, t.read, t.write);
+        let name = self
+            .config
+            .tls_target()
+            .map(|target| connection::tls_name(py, target))
+            .transpose()?;
+        let mut params = connection::connect_params(py, input, None)?;
+        params.server_public_key = self
+            .key
+            .lock()
+            .map_err(|_| errors::memory_error(py))?
+            .take();
+        let job = Job::Dial(Box::new(Dial {
+            config: self.config.clone(),
+            params,
+            budget,
+            name,
+            init: connection::init_options(py, input)?,
+        }));
+        Ok(Operation::session(owner, job, None, Arc::default()))
+    }
+}
+pub(crate) struct Dial {
+    config: Arc<ConnectConfig>,
+    params: ConnectParams,
+    budget: IoBudget,
+    name: Option<rustls_pki_types::ServerName<'static>>,
+    init: initialize::Options,
+}
+pub(crate) enum Job {
+    Dial(Box<Dial>),
+    Command(Box<Command>),
+}
+pub(crate) enum Failure {
+    Tls(ConfigError),
+    Setup(InitializeError),
+    Query(QueryError),
+    Inactive,
+}
+impl From<QueryError> for Failure {
+    fn from(e: QueryError) -> Self {
+        Self::Query(e)
+    }
+}
+impl From<ConnectError> for Failure {
+    fn from(e: ConnectError) -> Self {
+        Self::Setup(e.into())
+    }
+}
+pub(crate) enum Delivery {
+    Connected(Arc<ConnectConfig>, Box<initialize::Ready>),
+    Done,
+    Alive(bool),
+    Warnings(Box<Response>, Options, IoBudget),
+    Failed(Failure, &'static str),
+}
+impl Job {
+    pub(crate) async fn drive(self, cancel: &CancelGate) -> Delivery {
+        let stage = match &self {
+            Self::Dial(_) => "connect",
+            Self::Command(command) => command.kind.stage(),
+        };
+        let Some(gate) = async_rt::current_blocking_gate() else {
+            return Delivery::Failed(Failure::Inactive, stage);
+        };
+        match self {
+            Self::Dial(dial) => dial.run(&gate, cancel).await,
+            Self::Command(command) => command.run(&gate).await,
+        }
+        .unwrap_or_else(|error| Delivery::Failed(error, stage))
+    }
+}
+impl Dial {
+    async fn run(
+        mut self,
+        gate: &AsyncBlockingGate,
+        cancel: &CancelGate,
+    ) -> Result<Delivery, Failure> {
+        let input = self.config.inputs();
+        let unix = matches!(input.endpoint, Endpoint::Unix(_));
+        let client = gate
+            .resolve_tls(input.tls_policy.clone(), unix, &mut self.budget, cancel)
+            .await
+            .map_err(ChannelError::from)
+            .map_err(ConnectError::from)?
+            .map_err(Failure::Tls)?;
+        if let Some(name) = self.name {
+            let (minimum, maximum) = input.tls_policy.versions();
+            self.params.tls = Some(ConnectTls {
+                minimum,
+                maximum,
+                name,
+                config: client.ok_or(Failure::Inactive)?,
+            });
+        }
+        let job = Establish::new_async_with_key(
+            self.params,
+            self.budget,
+            input.server_public_key.clone(),
+            gate,
+            cancel,
+        )
+        .await?;
+        let ready = Initialize::new(job, self.init)
+            .advance_async(gate, cancel)
+            .await
+            .map_err(Failure::Setup)?;
+        Ok(Delivery::Connected(self.config, Box::new(ready)))
+    }
+}
+impl Delivery {
+    pub(crate) fn deliver(self, py: Python<'_>, owner: Py<BoundLoop>) -> PyResult<Py<PyAny>> {
+        match self {
+            Self::Done => Ok(py.None()),
+            Self::Alive(alive) => Ok(crate::py_util::bool_obj(py, alive)?.into_any().unbind()),
+            Self::Connected(config, ready) => {
+                AsyncConnection::connected(py, owner, &config, *ready)
+                    .map_err(|e| errors::at(py, e, "connect"))
+            }
+            Self::Warnings(response, options, budget) => {
+                let Response::Rows(rows) = *response else {
+                    return Err(errors::wire(
+                        py,
+                        WireError::Malformed("SHOW WARNINGS returned no row result"),
+                    ));
+                };
+                let types = ScalarTypes::from_module(&py.import("sqlaero._sqlaero")?)?;
+                Ok(crate::diagnostics::warnings(
+                    py,
+                    rows,
+                    types.get().output_types().get(),
+                    options,
+                    &budget,
+                )?
+                .into_any()
+                .unbind())
+            }
+            Self::Failed(failure, stage) => {
+                let error = match failure {
+                    Failure::Tls(e) => config::tls_config_error(py, e),
+                    Failure::Setup(e) => errors::initialize(py, e),
+                    Failure::Query(e) => errors::query(py, e),
+                    Failure::Inactive => {
+                        errors::internal_state(py, "inactive asynchronous runtime")
+                    }
+                };
+                Err(errors::at(py, error, stage))
+            }
+        }
+    }
+}
+
+struct Registration {
+    active: Mutex<std::sync::Weak<sqlaero_core::session::shared::SharedOperationSlot>>,
+    native: Arc<Native>,
+    detached: AtomicBool,
+}
+impl async_rt::ForkTransport for Registration {
+    #[cfg(unix)]
+    fn detach_to_std(&self) -> bool {
+        if self.detached.load(SeqCst) {
+            return true;
+        }
+        if self.native.detach_to_std().is_err() {
+            self.native.retire();
+            return false;
+        }
+        self.detached.store(true, SeqCst);
+        true
+    }
+    #[cfg(unix)]
+    fn retire_in_child(&self) {
+        self.native.retire();
+    }
+}
+struct Initialization {
+    units: Arc<Vec<String>>,
+    index: usize,
+    budget: IoBudget,
+}
+
+/// A MySQL session bound to its original process and running event loop.
+#[pyclass(frozen, module = "sqlaero")]
+pub(crate) struct AsyncConnection {
+    state: ConnectionState,
+    pub(crate) owner: Py<BoundLoop>,
+    registration: Arc<Registration>,
+    capabilities: CapabilityFlags,
+    initial: Arc<Mutex<Option<Initialization>>>,
+}
+impl std::ops::Deref for AsyncConnection {
+    type Target = ConnectionState;
+    fn deref(&self) -> &ConnectionState {
+        &self.state
+    }
+}
+impl Drop for AsyncConnection {
+    fn drop(&mut self) {
+        self.retire();
+    }
+}
+impl AsyncConnection {
+    pub(crate) fn retire(&self) {
+        self.native.retire();
+        let active = self
+            .registration
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .upgrade();
+        if let Some(slot) = active {
+            slot.cancel();
+        }
+    }
+    pub(crate) fn schedule_disposal(&self) {
+        self.schedule();
+    }
+
+    fn connected(
+        py: Python<'_>,
+        owner: Py<BoundLoop>,
+        config: &ConnectConfig,
+        ready: initialize::Ready,
+    ) -> PyResult<Py<PyAny>> {
+        let input = config.inputs();
+        let capabilities = ready.transport.capabilities;
+        let (native, budget) =
+            Native::with_retained_budget(ready, input.limits.total_result_memory_limit);
+        crate::control::check(py, &budget)?;
+        let state = connection::wrap_state(
+            &py.import("sqlaero._sqlaero")?,
+            native,
+            &SessionSettings {
+                tcp_keepalive: input.endpoint.tcp_keepalive(),
+                policy: &input.tls_policy,
+                timeouts: input.timeouts,
+                decode: input.decode,
+                limits: input.limits,
+                init_sql: &input.init_sql,
+            },
+            config
+                .tls_target()
+                .and_then(|t| t.diagnostic_name.as_deref()),
+            matches!(input.endpoint, Endpoint::Unix(_)),
+        )?;
+        state.facts(py)?.mark_standalone();
+        let registration = Arc::new(Registration {
+            active: Mutex::default(),
+            native: state.native.clone(),
+            detached: AtomicBool::new(false),
+        });
+        let entry: Arc<dyn async_rt::ForkTransport> = registration.clone();
+        async_rt::register_transport(py, Arc::downgrade(&entry))?;
+        let initial = (!input.init_sql.is_empty()).then(|| Initialization {
+            units: input.init_sql.clone(),
+            index: 0,
+            budget,
+        });
+        Ok(Py::new(
+            py,
+            Self {
+                state,
+                owner,
+                registration,
+                capabilities,
+                initial: Arc::new(Mutex::new(initial)),
+            },
+        )?
+        .into_any())
+    }
+    pub(crate) fn check_pid(&self, py: Python<'_>) -> PyResult<()> {
+        if self.inherited() {
+            self.native.retire();
+            return self.owner.get().check(py);
+        }
+        Ok(())
+    }
+    pub(crate) fn check(&self, py: Python<'_>) -> PyResult<()> {
+        self.check_pid(py)?;
+        self.owner.get().check(py)
+    }
+    pub(crate) fn coroutine<'py>(
+        slf: &Bound<'py, Self>,
+        kind: Kind,
+        value: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        slf.py()
+            .import("sqlaero._async_bridge")?
+            .call_method1("_command", (slf, kind as u8, value))
+    }
+    fn lease(&self, py: Python<'_>, kind: Kind) -> PyResult<(OwnedLease, Arc<AtomicBool>)> {
+        if self.registration.detached.load(SeqCst) {
+            async_rt::ensure_runtime(py)?.reattach(&self.native)?;
+            self.registration.detached.store(false, SeqCst);
+        }
+        let settling = Arc::new(AtomicBool::new(true));
+        let done = settling.clone();
+        let native = self.native.clone();
+        let lease = self
+            .native
+            .try_owned(Some(Box::new(move |restored| {
+                if !restored
+                    && kind != Kind::Close
+                    && let Ok(mut facts) = native.facts.lock()
+                {
+                    facts.invalidate_unconfirmed();
+                    if kind == Kind::SetMultiStatements {
+                        facts.multi_statements = None;
+                    }
+                }
+                done.store(false, SeqCst);
+            })))
+            .map_err(|e| errors::access(py, e))?;
+        *self
+            .registration
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::downgrade(&lease.slot());
+        Ok((lease, settling))
+    }
+    fn query(&self, py: Python<'_>, bytes: Vec<u8>, discard: bool) -> PyResult<Query> {
+        Query::with_pool(
+            bytes,
+            self.capabilities,
+            self.max_send,
+            self.max_receive,
+            self.result_limit,
+            self.native.result_pool.clone(),
+            discard,
+        )
+        .map_err(|e| errors::query(py, e))
+    }
+    pub(crate) fn initialize(&self, py: Python<'_>) -> PyResult<Option<Operation>> {
+        self.check(py)?;
+        let Some(initial) = self
+            .initial
+            .lock()
+            .map_err(|_| errors::memory_error(py))?
+            .take()
+        else {
+            return Ok(None);
+        };
+        crate::control::check(py, &initial.budget)?;
+        let Some(sql) = initial.units.get(initial.index) else {
+            return Ok(None);
+        };
+        let context = self.context(py)?.0;
+        let mut bytes = Vec::new();
+        writer::append(&mut bytes, b"\x03", context.limit).map_err(|e| errors::wire(py, e))?;
+        text::sql_utf8(py, sql, &mut bytes, &context, &initial.budget)?;
+        let mut confirm = Vec::new();
+        writer::append(&mut confirm, initialize::CONFIRM_FACTS_SQL, self.max_send)
+            .map_err(|e| errors::wire(py, e))?;
+        let (lease, settling) = self.lease(py, Kind::Initialize)?;
+        let command = Command {
+            kind: Kind::Initialize,
+            native: self.native.clone(),
+            limit: self.max_send,
+            lease,
+            budget: initial.budget,
+            options: self.runtime(py)?.options,
+            query: Some(self.query(py, bytes, true)?),
+            multi: None,
+            init: Some(Confirmation {
+                query: self.query(py, confirm, false)?,
+                index: initial.index,
+                units: initial.units,
+                next: self.initial.clone(),
+            }),
+        };
+        Ok(Some(self.submit(py, command, settling)))
+    }
+    fn submit(&self, py: Python<'_>, command: Command, settling: Arc<AtomicBool>) -> Operation {
+        let slot = command.lease.slot();
+        Operation::session(
+            self.owner.clone_ref(py),
+            Job::Command(Box::new(command)),
+            Some(slot),
+            settling,
+        )
+    }
+    pub(crate) fn operation(
+        &self,
+        py: Python<'_>,
+        code: u8,
+        value: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        self.check(py)?;
+        let kind = Kind::from_code(py, code)?;
+        self.prepare(py, kind, value)
+            .map_err(|e| errors::at(py, e, kind.stage()))
+    }
+    fn prepare(&self, py: Python<'_>, kind: Kind, value: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let runtime = self.runtime(py)?;
+        let budget = runtime.timeouts.operation();
+        let options = runtime.options;
+        drop(runtime);
+        if self.native.is_closed() {
+            match kind {
+                Kind::Ping => return Ok(crate::py_util::bool_obj(py, false)?.into_any().unbind()),
+                Kind::Close => return Ok(py.None()),
+                _ => return Err(errors::access(py, AccessError::Closed)),
+            }
+        }
+        let (lease, settling) = self.lease(py, kind)?;
+        let mut multi = None;
+        let mut request = Vec::new();
+        let mut append = |bytes: &[u8]| {
+            writer::append(&mut request, bytes, self.max_send).map_err(|e| errors::wire(py, e))
+        };
+        match kind {
+            Kind::Close => (),
+            Kind::Ping => append(&[14])?,
+            Kind::Begin => append(b"\x03START TRANSACTION")?,
+            Kind::Commit => append(b"\x03COMMIT AND NO CHAIN NO RELEASE")?,
+            Kind::Rollback => append(b"\x03ROLLBACK AND NO CHAIN NO RELEASE")?,
+            Kind::ShowWarnings => append(b"\x03SHOW WARNINGS")?,
+            Kind::SetAutocommit => {
+                let enabled = config::boolean(value, "enabled")?;
+                if self
+                    .facts(py)?
+                    .status
+                    .is_some_and(|s| s.contains(StatusFlags::SERVER_STATUS_AUTOCOMMIT) == enabled)
+                {
+                    return Ok(py.None());
+                }
+                append(if enabled {
+                    b"\x03SET SESSION autocommit=1"
+                } else {
+                    b"\x03SET SESSION autocommit=0"
+                })?;
+            }
+            Kind::SetMultiStatements => {
+                let enabled = config::boolean(value, "enabled")?;
+                if self.facts(py)?.multi_statements == Some(enabled) {
+                    return Ok(py.None());
+                }
+                multi = Some(enabled);
+                append(&[0x1b, u8::from(!enabled), 0])?;
+            }
+            Kind::CreateSavepoint | Kind::RollbackToSavepoint | Kind::ReleaseSavepoint => {
+                let action = match kind {
+                    Kind::CreateSavepoint => command::SavepointAction::Create,
+                    Kind::RollbackToSavepoint => command::SavepointAction::Rollback,
+                    _ => command::SavepointAction::Release,
+                };
+                request = command::savepoint(value, action, &self.context(py)?.0, &budget)?;
+            }
+            Kind::SetNetReadTimeout
+            | Kind::SetNetWriteTimeout
+            | Kind::SetWaitTimeout
+            | Kind::SetInnodbLockWaitTimeout => {
+                let (index, name) = match kind {
+                    Kind::SetNetReadTimeout => (0, "net_read_timeout"),
+                    Kind::SetNetWriteTimeout => (1, "net_write_timeout"),
+                    Kind::SetWaitTimeout => (2, "wait_timeout"),
+                    _ => (3, "innodb_lock_wait_timeout"),
+                };
+                let (number, limit, ()) =
+                    connection::parse_server_timeout(value, name, || Ok((self.max_send, ())))?;
+                if let errors::SignedInteger::Small(n) = &number
+                    && self.facts(py)?.server_timeouts[index].map(i128::from) == Some(*n)
+                {
+                    return Ok(py.None());
+                }
+                let sql = connection::server_timeout_sql(py, number, name, limit, &budget)?;
+                append(&[3])?;
+                append(&sql)?;
+            }
+            Kind::Initialize => return Err(errors::internal_state(py, "invalid command")),
+        }
+        let query = if kind == Kind::Close {
+            None
+        } else {
+            Some(self.query(py, request, kind != Kind::ShowWarnings)?)
+        };
+        let command = Command {
+            kind,
+            native: self.native.clone(),
+            limit: self.max_send,
+            lease,
+            budget,
+            query,
+            multi,
+            options,
+            init: None,
+        };
+        Ok(Py::new(py, self.submit(py, command, settling))?.into_any())
+    }
+}
+
+struct Confirmation {
+    query: Query,
+    index: usize,
+    units: Arc<Vec<String>>,
+    next: Arc<Mutex<Option<Initialization>>>,
+}
+pub(crate) struct Command {
+    kind: Kind,
+    native: Arc<Native>,
+    limit: usize,
+    lease: OwnedLease,
+    budget: IoBudget,
+    query: Option<Query>,
+    multi: Option<bool>,
+    options: Options,
+    init: Option<Confirmation>,
+}
+impl Command {
+    async fn run(mut self, gate: &AsyncBlockingGate) -> Result<Delivery, Failure> {
+        let Some(mut query) = self.query.take() else {
+            self.lease.close_async(&mut self.budget).await?;
+            return Ok(Delivery::Done);
+        };
+        let response = match self
+            .lease
+            .query_async(&mut query, &mut self.budget, gate, &[])
+            .await
+        {
+            Ok(response) => response,
+            Err(e) => {
+                if query.received_server_err() {
+                    self.native
+                        .facts
+                        .lock()
+                        .map_err(|_| Failure::Inactive)?
+                        .invalidate_status();
+                    self.lease.finish()?;
+                }
+                if self.kind == Kind::Ping
+                    && connection::unavailable(&e)
+                    && !matches!(
+                        &e,
+                        QueryError::Channel(
+                            ChannelError::Timeout(_)
+                                | ChannelError::Transport(
+                                    sqlaero_core::transport::socket::TransportError::Timeout(_)
+                                )
+                        )
+                    )
+                {
+                    return Ok(Delivery::Alive(false));
+                }
+                return Err(e.into());
+            }
+        };
+        let reference = {
+            let mut facts = self.native.facts.lock().map_err(|_| Failure::Inactive)?;
+            let reference =
+                connection::apply_completion(&mut facts, response.completion(), self.limit)
+                    .map_err(QueryError::from)?;
+            if let Some(enabled) = self.multi {
+                facts.multi_statements = Some(enabled);
+            }
+            reference
+        };
+        if let Some(context) = reference {
+            self.native
+                .remember_context(context)
+                .map_err(|_| Failure::Inactive)?;
+        }
+        if let Some(mut init) = self.init {
+            let result = self
+                .lease
+                .query_async(&mut init.query, &mut self.budget, gate, &[])
+                .await?;
+            self.native
+                .facts
+                .lock()
+                .map_err(|_| Failure::Inactive)?
+                .apply(result.completion())
+                .map_err(QueryError::from)?;
+            let Response::Rows(rows) = result else {
+                return Err(Failure::Inactive);
+            };
+            let context = {
+                let mut facts = self.native.facts.lock().map_err(|_| Failure::Inactive)?;
+                let tracked = facts
+                    .confirm_initialization(&rows)
+                    .map_err(QueryError::from)?;
+                if init.index + 1 == init.units.len() {
+                    if !tracked || !facts.utc_confirmed() {
+                        return Err(Failure::Setup(InitializeError::Confirmation(
+                            "init_sql session tracking and UTC",
+                        )));
+                    }
+                    facts.confirm_delivery().map_err(QueryError::from)?;
+                }
+                facts
+                    .execution_context(self.limit)
+                    .map_err(|_| Failure::Inactive)?
+            };
+            self.native
+                .remember_context(context)
+                .map_err(|_| Failure::Inactive)?;
+            self.lease.finish()?;
+            *init.next.lock().map_err(|_| Failure::Inactive)? = Some(Initialization {
+                units: init.units,
+                index: init.index + 1,
+                budget: self.budget,
+            });
+            return Ok(Delivery::Done);
+        }
+        self.lease.finish()?;
+        Ok(match self.kind {
+            Kind::Ping => Delivery::Alive(true),
+            Kind::ShowWarnings => Delivery::Warnings(Box::new(response), self.options, self.budget),
+            _ => Delivery::Done,
+        })
+    }
+}
+
+// PyO3 collects the local API and the asynchronous methods in one impl.
+macro_rules! async_methods {
+    ($api:ident, $($options:tt)*) => {
+        $api!(AsyncConnection, {
+
+            fn __aenter__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+                slf.py().import("sqlaero._async_bridge")?.call_method1("_connection_enter", (slf,))
+            }
+            fn __aexit__<'py>(slf: &Bound<'py, Self>, _ty: &Bound<'py, PyAny>, value: &Bound<'py, PyAny>, _tb: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+                slf.py().import("sqlaero._async_bridge")?.call_method1("_connection_exit", (slf, value))
+            }
+            fn _check_open(&self, py: Python<'_>) -> PyResult<()> { self.check(py)?; self.open(py) }
+            fn _check_loop(&self, py: Python<'_>) -> PyResult<()> { self.check(py) }
+            fn _retire(&self) { self.retire(); }
+            fn _initialize(&self, py: Python<'_>) -> PyResult<Option<crate::async_bridge::Operation>> {
+                self.initialize(py).map_err(|error| errors::at(py, error, "connect"))
+            }
+            fn _operation(&self, py: Python<'_>, kind: u8, value: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> { self.operation(py, kind, value) }
+            fn __repr__(&self) -> &'static str {
+                if self.native.is_closed() { "AsyncConnection(closed=True)" } else { "AsyncConnection(closed=False)" }
+            }
+            fn __reduce__(&self) -> PyResult<()> { Err(PyTypeError::new_err("cannot pickle an asynchronous connection")) }
+            fn __reduce_ex__(&self, _protocol: i32) -> PyResult<()> { self.__reduce__() }
+            fn __traverse__(&self, visit: pyo3::class::PyVisit<'_>) -> Result<(), pyo3::class::PyTraverseError> {
+                visit.call(&self.owner)?;
+                visit.call(&self.types)?;
+                visit.call(self.tls_info_value.get())?;
+                visit.call(self.compression_value.get())
+            }
+            fn __clear__(&self) {
+                self.retire();
+                self.owner.get().__clear__();
+            }
+            /// Await the MySQL close operation on the owning event loop.
+            fn close<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+                Self::coroutine(slf, crate::async_connection::Kind::Close, None)
+            }
+            /// Await the MySQL begin operation on the owning event loop.
+            fn begin<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+                Self::coroutine(slf, crate::async_connection::Kind::Begin, None)
+            }
+            /// Await the MySQL commit operation on the owning event loop.
+            fn commit<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+                Self::coroutine(slf, crate::async_connection::Kind::Commit, None)
+            }
+            /// Await the MySQL rollback operation on the owning event loop.
+            fn rollback<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+                Self::coroutine(slf, crate::async_connection::Kind::Rollback, None)
+            }
+            /// Await the MySQL set autocommit operation on the owning event loop.
+            fn set_autocommit<'py>(slf: &Bound<'py, Self>, enabled: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+                Self::coroutine(slf, crate::async_connection::Kind::SetAutocommit, Some(enabled))
+            }
+            /// Await the MySQL create savepoint operation on the owning event loop.
+            fn create_savepoint<'py>(slf: &Bound<'py, Self>, name: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+                Self::coroutine(slf, crate::async_connection::Kind::CreateSavepoint, Some(name))
+            }
+            /// Await the MySQL rollback to savepoint operation on the owning event loop.
+            fn rollback_to_savepoint<'py>(slf: &Bound<'py, Self>, name: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+                Self::coroutine(slf, crate::async_connection::Kind::RollbackToSavepoint, Some(name))
+            }
+            /// Await the MySQL release savepoint operation on the owning event loop.
+            fn release_savepoint<'py>(slf: &Bound<'py, Self>, name: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+                Self::coroutine(slf, crate::async_connection::Kind::ReleaseSavepoint, Some(name))
+            }
+            /// Await the MySQL show warnings operation on the owning event loop.
+            fn show_warnings<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+                Self::coroutine(slf, crate::async_connection::Kind::ShowWarnings, None)
+            }
+            /// Await the MySQL ping operation on the owning event loop.
+            fn ping<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+                Self::coroutine(slf, crate::async_connection::Kind::Ping, None)
+            }
+            /// Await the MySQL set multi statements operation on the owning event loop.
+            fn set_multi_statements<'py>(slf: &Bound<'py, Self>, enabled: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+                Self::coroutine(slf, crate::async_connection::Kind::SetMultiStatements, Some(enabled))
+            }
+            /// Await the MySQL set net read timeout operation on the owning event loop.
+            fn set_net_read_timeout<'py>(slf: &Bound<'py, Self>, value: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+                Self::coroutine(slf, crate::async_connection::Kind::SetNetReadTimeout, Some(value))
+            }
+            /// Await the MySQL set net write timeout operation on the owning event loop.
+            fn set_net_write_timeout<'py>(slf: &Bound<'py, Self>, value: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+                Self::coroutine(slf, crate::async_connection::Kind::SetNetWriteTimeout, Some(value))
+            }
+            /// Await the MySQL set wait timeout operation on the owning event loop.
+            fn set_wait_timeout<'py>(slf: &Bound<'py, Self>, value: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+                Self::coroutine(slf, crate::async_connection::Kind::SetWaitTimeout, Some(value))
+            }
+            /// Await the MySQL set innodb lock wait timeout operation on the owning event loop.
+            fn set_innodb_lock_wait_timeout<'py>(slf: &Bound<'py, Self>, value: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+                Self::coroutine(slf, crate::async_connection::Kind::SetInnodbLockWaitTimeout, Some(value))
+            }
+
+        }, $($options)*);
+    }
+}
+pub(crate) use async_methods;

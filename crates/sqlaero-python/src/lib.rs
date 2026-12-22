@@ -6,6 +6,7 @@
 )]
 
 mod async_bridge;
+mod async_connection;
 mod async_rt;
 mod call;
 mod call_output;
@@ -114,6 +115,11 @@ fn register_cursor<T: pyo3::PyClass>(module: &Bound<'_, PyModule>) -> PyResult<(
 fn _sqlaero(module: &Bound<'_, PyModule>) -> PyResult<()> {
     errors::register(module)?;
     async_bridge::register(module)?;
+    module.add_function(wrap_pyfunction!(async_connection::aconnect, module)?)?;
+    module.setattr(
+        "AsyncConnection",
+        class_type::<async_connection::AsyncConnection>(module.py())?,
+    )?;
     module.setattr(
         "_async_runtime_info",
         wrap_pyfunction!(async_rt::_async_runtime_info, module)?,
