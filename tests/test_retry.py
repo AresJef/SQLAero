@@ -303,3 +303,93 @@ def test_long_rule_inputs_keep_snapshot_and_first_invalid_index() -> None:
     with pytest.raises(TypeError) as caught:
         RetryRule(error_codes=(*range(2048), True, False))
     assert str(caught.value) == 'error_codes[2048] must be int or IntEnum, not bool'
+
+
+def test_async_retry_isolation_and_cancellation() -> None:
+    import asyncio
+
+    rule = RetryRule(error_types=Exception)
+    policy = Retry(rule, wait_interval=0.01)
+
+    async def traverse(index: int) -> int:
+        calls = 0
+        tick = asyncio.create_task(asyncio.sleep(0))
+        async for attempt in policy:
+            async with attempt:
+                calls += 1
+                if calls == 1:
+                    raise ValueError
+                assert tick.done()
+        assert calls == 2
+        return index
+
+    async def run() -> None:
+        assert await asyncio.gather(*(traverse(i) for i in range(64))) == list(range(64))
+        iterator = aiter(Retry(rule, wait_interval=10))
+        async with await anext(iterator):
+            raise ValueError
+        pending = asyncio.ensure_future(anext(iterator))
+        await asyncio.sleep(0)
+        assert not pending.done()
+        pending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(pending, 1)
+        with pytest.raises(StopAsyncIteration):
+            await anext(iterator)
+
+        for error in (BaseException(), SystemExit(), asyncio.CancelledError()):
+            calls = 0
+            with pytest.raises(type(error)) as caught:
+                async for attempt in policy:
+                    async with attempt:
+                        calls += 1
+                        raise error
+            assert caught.value is error and calls == 1
+
+        sync = next(iter(policy))
+        with sync:
+            with pytest.raises(RuntimeError):
+                await sync.__aenter__()
+            with pytest.raises(RuntimeError):
+                await sync.__aexit__(None, None, None)
+        current = await anext(aiter(policy))
+        async with current:
+            with pytest.raises(RuntimeError):
+                await current.__aenter__()
+            with pytest.raises(RuntimeError):
+                current.__enter__()
+        with pytest.raises(RuntimeError):
+            await current.__aenter__()
+
+    asyncio.run(run())
+
+
+def test_retry_static_async_dispatch() -> None:
+    import asyncio
+    from collections.abc import Coroutine
+    from functools import partial
+
+    decorate = retry(RetryRule(error_types=ValueError), wait_interval=0)
+    seen: list[int] = []
+
+    async def transient(value: int) -> int:
+        seen.append(value)
+        if seen.count(value) == 1:
+            raise ValueError
+        return value
+
+    @decorate
+    def factory() -> Coroutine[Any, Any, int]:
+        return transient(3)
+
+    async def run() -> None:
+        direct = decorate(transient)
+        bound = decorate(partial(transient, 2))
+        assert inspect.iscoroutinefunction(direct) and inspect.iscoroutinefunction(bound)
+        assert await direct(1) == 1 and await bound() == 2
+        assert not inspect.iscoroutinefunction(factory)
+        with pytest.raises(ValueError):
+            await factory()
+        assert seen == [1, 1, 2, 2, 3]
+
+    asyncio.run(run())

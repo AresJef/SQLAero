@@ -1269,8 +1269,10 @@ def test_windows_pool_skips_are_exact_on_both_abis(tmp_path: Path, target: str, 
     ]
     cases = [('tests.test_pool', f'{name}[{label}-{suffix}]', reason)
              for name, reason, suffixes in groups for label in ('84', '97') for suffix in suffixes]
+    cases.extend(('tests.test_async_pool', f'test_pool_fork[{label}]', 'requires fork')
+                 for label in ('84', '97'))
     report, capabilities = feature_report(tmp_path, target, free, cases)
-    assert release_artifacts.test_totals(report, target, capabilities)['skipped'] == 24 + 44
+    assert release_artifacts.test_totals(report, target, capabilities)['skipped'] == 24 + 44 + 2
     with pytest.raises(AssertionError, match='Unexpected skipped requirement'):
         release_artifacts.test_totals(report, target)
 
@@ -1286,6 +1288,8 @@ def test_pool_skips_require_windows(tmp_path: Path, target: str) -> None:
 def test_windows_pool_skips_reject_mismatches_and_duplicates(tmp_path: Path) -> None:
     target = 'windows-arm64'
     for case in (
+        ('tests.test_async_pool', 'test_pool_fork[80]', 'requires fork'),
+        ('tests.test_async_pool', 'test_pool_fork[84]', 'requires os.register_at_fork'),
         ('tests.test_other', 'test_fork[84-command]', 'requires fork'),
         ('tests.test_pool', 'test_fork[84-unknown]', 'requires fork'),
         ('tests.test_pool', 'test_fork[84-command]', 'requires POSIX interval timers'),

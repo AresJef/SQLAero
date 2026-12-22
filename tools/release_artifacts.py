@@ -821,6 +821,8 @@ def test_totals(path: Path, target: str | None = None, providers: Path | None = 
                               and (identity[1], skipped.get('message')) in WINDOWS_POOL_NA)
             wave1_fork = (free is not None and windows and (
                 (*identity, skipped.get('message')) in {
+                    *(('tests.test_async_pool', f'test_pool_fork[{label}]', 'requires fork')
+                      for label in ('84', '97')),
                     ('tests.test_async_wave1_probes', 'test_p2_quiescent_forks', 'requires fork'),
                     ('tests.test_async_runtime', 'test_two_forks_preserve_parent_socket_and_isolate_failure',
                      'requires os.register_at_fork'),
