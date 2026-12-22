@@ -101,6 +101,8 @@ pub struct PoolStats {
     pub timeouts: u64,
     /// Queue limit failures.
     pub rejections: u64,
+    /// Acquisitions or pool operations aborted by caller cancellation or signal.
+    pub cancellations: u64,
     /// Successful establishments.
     pub connects: u64,
     /// Failed establishments.
@@ -120,7 +122,7 @@ pub struct PoolStats {
 pub enum State {
     /// No successful open.
     Created,
-    /// Exclusive sequential warmup.
+    /// Exclusive warmup generation.
     Opening,
     /// Ready for checkout.
     Open,
@@ -129,73 +131,234 @@ pub enum State {
 }
 /// Exclusive warmup owner.
 #[derive(Debug)]
-pub struct Opening(u64);
-/// One outstanding dial.
+pub struct Opening {
+    epoch: u64,
+    generation: u64,
+}
+/// One outstanding dial. Demand reservations survive warmup changes.
 #[derive(Debug)]
-pub struct Dial(u64);
+pub struct Dial {
+    epoch: u64,
+    opening_gen: Option<u64>,
+}
 /// One reserved physical slot.
 #[derive(Debug)]
 pub struct Slot(u64, bool);
-/// One admitted queue interval.
+/// One admitted queue interval. Consumed exactly once by leave_queue.
 #[derive(Debug)]
-pub struct Waiter(u64, Instant);
+pub struct Waiter {
+    epoch: u64,
+    index: usize,
+    serial: u64,
+    since: Instant,
+    follower: bool,
+}
 
+struct Node<W> {
+    prev: Option<usize>,
+    next: Option<usize>,
+    serial: u64,
+    value: Option<W>,
+}
+// Reuse vacant indices without letting a late cancellation unlink a successor.
+struct Queue<W> {
+    nodes: Vec<Node<W>>,
+    first: Option<usize>,
+    last: Option<usize>,
+    free: Option<usize>,
+    len: usize,
+}
+impl<W> Queue<W> {
+    fn new() -> Self {
+        Self {
+            nodes: Vec::new(),
+            first: None,
+            last: None,
+            free: None,
+            len: 0,
+        }
+    }
+    fn is_empty(&self) -> bool {
+        self.first.is_none()
+    }
+    fn push(
+        &mut self,
+        epoch: u64,
+        since: Instant,
+        follower: bool,
+        make: impl FnOnce() -> W,
+    ) -> Result<Waiter, TryReserveError> {
+        let index = if let Some(index) = self.free {
+            self.free = self.nodes[index].next;
+            index
+        } else {
+            self.nodes.try_reserve(1)?;
+            self.nodes.push(Node {
+                prev: None,
+                next: None,
+                serial: 0,
+                value: None,
+            });
+            self.nodes.len() - 1
+        };
+        let node = &mut self.nodes[index];
+        node.serial = node.serial.wrapping_add(1);
+        let serial = node.serial;
+        node.value = Some(make());
+        node.prev = self.last;
+        node.next = None;
+        if let Some(last) = self.last {
+            self.nodes[last].next = Some(index);
+        } else {
+            self.first = Some(index);
+        }
+        self.last = Some(index);
+        self.len += 1;
+        Ok(Waiter {
+            epoch,
+            index,
+            serial,
+            since,
+            follower,
+        })
+    }
+    fn remove(&mut self, index: usize, serial: u64) -> Option<W> {
+        let node = self.nodes.get_mut(index)?;
+        if node.serial != serial {
+            return None;
+        }
+        let value = node.value.take()?;
+        let (prev, next) = (node.prev, node.next);
+        node.next = self.free;
+        self.free = Some(index);
+        if let Some(prev) = prev {
+            self.nodes[prev].next = next;
+        } else {
+            self.first = next;
+        }
+        if let Some(next) = next {
+            self.nodes[next].prev = prev;
+        } else {
+            self.last = prev;
+        }
+        self.len -= 1;
+        Some(value)
+    }
+    fn pop(&mut self) -> Option<W> {
+        let index = self.first?;
+        self.remove(index, self.nodes[index].serial)
+    }
+}
 /// Explicit opening decision.
 #[derive(Debug)]
 pub enum Open {
-    /// Run sequential warmup.
+    /// Own the warmup.
     Start(Opening),
     /// Wait for another opener.
-    Pending,
+    Pending(Waiter),
     /// Already open.
     Ready,
     /// Permanently closed.
     Closed,
 }
+/// Exclusive transfer to one waiter. Return unclaimed resources via relay_unclaimed.
+#[must_use = "claim the transfer or return it through relay_unclaimed"]
+pub enum Grant<T, E = ()> {
+    /// Candidate and probe requirement.
+    Candidate(Slot, Entry<T>, bool),
+    /// Reserved demand dial.
+    Connect(Dial),
+    /// Pool closed.
+    Closed,
+    /// Warmup published.
+    Opened,
+    /// Owner cancelled. Recheck opening state.
+    Retry,
+    /// Shared failure from the first failed attempt.
+    Failed(E),
+}
+/// Notification to deliver outside the pool lock.
+#[must_use = "deliver outside the pool lock or relay the unclaimed grant"]
+pub struct Wakeup<T, W, E = ()> {
+    /// Destination.
+    pub waiter: W,
+    /// Unique payload.
+    pub grant: Grant<T, E>,
+}
 /// Decision under the host lock.
 pub enum Acquire<T> {
-    /// Candidate and whether to probe it before delivery.
+    /// Candidate and probe requirement.
     Candidate(Slot, Entry<T>, bool),
     /// Establish outside the lock.
     Connect(Dial),
+    /// Pool sealed.
+    Closed,
     /// No capacity available.
     Wait(Waiter),
     /// Queue is full.
     RejectWaitLimit,
-    /// Closed.
-    Closed,
 }
-/// A successful checkout candidate, a settled warmup or failure, or a late
-/// physical resource requiring local disposal.
-pub type DialResult<T> = Result<Option<(Slot, Entry<T>)>, Option<Entry<T>>>;
+/// Final outcome of a queue interval.
+#[derive(Clone, Copy)]
+pub enum Exit {
+    /// Notification consumed.
+    Received,
+    /// Budget expired.
+    Timeout,
+    /// Interrupted by the caller.
+    Cancelled,
+}
+/// Cause of an unsuccessful establishment.
+pub enum Failure<E> {
+    /// Real error, shared with concurrent openers.
+    Error(E),
+    /// Interrupted establishment.
+    Cancelled,
+}
+/// A checkout candidate, private warmup or late resource for local disposal.
+pub type DialResult<T, L = Entry<T>> = Result<Option<(Slot, Entry<T>)>, L>;
 /// Exclusive outcome for one occupied slot.
 pub enum Return<T> {
     /// Clean return, including a successful rollback or reset.
     Idle(Entry<T>, bool),
     /// Discard after failure or scheduled close.
     Discard,
+    /// Cancellation destroyed the session.
+    Cancelled,
     /// Host lost a checked out object.
     Leak,
 }
 
-/// The host holds its short lock across each PID check and transition.
-/// Wake all waiters after opening finishes, aborts or closes, and after
-/// releasing capacity. Drop detached resources outside that lock.
-pub struct Pool<T> {
+/// The host serializes transitions and delivers pending wakeups outside its lock.
+pub struct Pool<T, W = (), E = ()> {
     config: PoolConfig,
     owner_pid: u32,
     epoch: u64,
     state: State,
     ever_opened: bool,
-    notify_all: bool,
+    opening_gen: u64,
     idle: VecDeque<Entry<T>>,
+    spare: VecDeque<Entry<T>>,
     counts: PoolStats,
+    waiters: Queue<W>,
+    followers: Queue<W>,
+    ready: VecDeque<Wakeup<T, W, E>>,
 }
-
+/// Inherited sessions and notification owners. Drop after unlocking.
+pub struct Inherited<T, W, E> {
+    /// Idle connections detached from the parent.
+    pub idle: VecDeque<Entry<T>>,
+    _waiters: Queue<W>,
+    _followers: Queue<W>,
+    _ready: VecDeque<Wakeup<T, W, E>>,
+}
 /// Access confined to one checked process generation.
-pub struct Turn<'a, T>(&'a mut Pool<T>);
+pub struct Turn<'a, T, W = (), E = ()>(&'a mut Pool<T, W, E>);
 
-impl<T> Pool<T> {
+/// Checked transition and any inherited resources for lock-free disposal.
+pub type Entered<'a, T, W, E> = (Turn<'a, T, W, E>, Option<Inherited<T, W, E>>);
+
+impl<T, W, E> Pool<T, W, E> {
     /// Validate sizes and positive enabled durations before allocating slots.
     /// # Errors
     /// Rejects inconsistent sizes and zero durations.
@@ -220,27 +383,34 @@ impl<T> Pool<T> {
             epoch: 0,
             state: State::Created,
             ever_opened: false,
-            notify_all: false,
+            opening_gen: 0,
+            waiters: Queue::new(),
+            followers: Queue::new(),
+            ready: VecDeque::new(),
+            spare: VecDeque::new(),
             idle: VecDeque::new(),
             counts: PoolStats::default(),
         })
     }
-    /// Detach inherited resources for strictly local close. An empty detached
-    /// list can still accompany an epoch change (all sessions checked out).
-    pub fn enter(&mut self, pid: u32) -> (Turn<'_, T>, VecDeque<Entry<T>>) {
+    /// Detach inherited resources for strictly local close outside the host lock.
+    pub fn enter(&mut self, pid: u32) -> Entered<'_, T, W, E> {
         let inherited = if self.owner_pid != pid {
-            self.notify_all = false;
             self.owner_pid = pid;
             self.epoch += 1;
             self.counts.in_use = 0;
             self.counts.connecting = 0;
-            self.counts.waiting = 0;
+
             if self.state == State::Opening {
                 self.state = State::Created
             }
-            std::mem::take(&mut self.idle)
+            Some(Inherited {
+                idle: std::mem::take(&mut self.idle),
+                _waiters: std::mem::replace(&mut self.waiters, Queue::new()),
+                _followers: std::mem::replace(&mut self.followers, Queue::new()),
+                _ready: std::mem::take(&mut self.ready),
+            })
         } else {
-            VecDeque::new()
+            None
         };
         (Turn(self), inherited)
     }
@@ -250,6 +420,7 @@ impl<T> Pool<T> {
         let idle = self.idle.len();
         PoolStats {
             idle,
+            waiting: self.waiters.len,
             total: idle + self.counts.in_use + self.counts.connecting,
             ..self.counts
         }
@@ -267,75 +438,177 @@ impl<T> Pool<T> {
 }
 
 impl<T> Turn<'_, T> {
-    /// Drain the wake instruction before unlocking, then broadcast outside
-    /// the lock. This includes open callers separate from the acquire queue.
-    #[must_use]
-    pub fn take_notify_all(&mut self) -> bool {
-        std::mem::take(&mut self.0.notify_all)
+    /// Admit a caller using unit notifications.
+    /// # Errors
+    /// Returns allocation failure before admission.
+    pub fn acquire(
+        &mut self,
+        now: Instant,
+        expired: &mut Vec<Entry<T>>,
+    ) -> Result<Acquire<T>, TryReserveError> {
+        self.acquire_with(now, expired, || ())
     }
+    /// Settle a dial for hosts without an error payload.
+    /// # Errors
+    /// Returns any late physical resource to the caller.
+    pub fn connected(
+        &mut self,
+        dial: Dial,
+        entry: Option<Entry<T>>,
+    ) -> DialResult<T, Option<Entry<T>>> {
+        if let Some(entry) = entry {
+            return self.connect_succeeded(dial, entry).map_err(Some);
+        }
+        if !self.current(&dial) {
+            return Err(None);
+        }
+        self.connect_failed(dial, &Failure::Error(()));
+        Ok(None)
+    }
+}
 
+impl<T, W, E: Clone> Turn<'_, T, W, E> {
+    /// Current state and counters.
+    pub fn snapshot(&self) -> (State, PoolStats) {
+        (self.0.state, self.0.stats())
+    }
+    /// Drain notifications in FIFO order. Never send under the pool lock.
+    pub fn pop_wakeup(&mut self) -> Option<Wakeup<T, W, E>> {
+        self.0.ready.pop_front()
+    }
+    /// Whether more transfers are pending.
+    pub fn has_wakeups(&self) -> bool {
+        !self.0.ready.is_empty()
+    }
     /// Generation for the host's weak registry.
     #[must_use]
     pub fn epoch(&self) -> u64 {
         self.0.epoch
     }
-    /// Reserve warmup storage before exposing Opening.
+
+    // Prepay every possible notification before admission, including close.
+    fn enqueue(
+        &mut self,
+        now: Instant,
+        follower: bool,
+        make: impl FnOnce() -> W,
+    ) -> Result<Waiter, TryReserveError> {
+        let p = &mut self.0;
+        p.ready.try_reserve(p.waiters.len + p.followers.len + 1)?;
+        let queue = if follower {
+            &mut p.followers
+        } else {
+            &mut p.waiters
+        };
+        queue.push(p.epoch, now, follower, make)
+    }
+    /// Reserve warmup storage or register a follower.
     /// # Errors
-    /// Returns reservation failure with no transition.
-    pub fn begin_open(&mut self) -> Result<Open, TryReserveError> {
-        let pool = &mut self.0;
-        Ok(match pool.state {
+    /// Returns allocation failure before admission.
+    pub fn begin_open(
+        &mut self,
+        now: Instant,
+        make: impl FnOnce() -> W,
+    ) -> Result<Open, TryReserveError> {
+        let p = &mut self.0;
+        Ok(match p.state {
             State::Created => {
-                pool.idle.try_reserve_exact(pool.config.min_size)?;
-                pool.state = State::Opening;
-                Open::Start(Opening(pool.epoch))
+                p.idle.try_reserve_exact(p.config.min_size)?;
+                p.opening_gen += 1;
+                p.state = State::Opening;
+                Open::Start(Opening {
+                    epoch: p.epoch,
+                    generation: p.opening_gen,
+                })
             }
-            State::Opening => Open::Pending,
+            State::Opening => Open::Pending(self.enqueue(now, true, make)?),
             State::Open => Open::Ready,
             State::Closed => Open::Closed,
         })
     }
-    /// Reserve the next sequential warmup attempt.
+    fn owns(&self, owner: &Opening) -> bool {
+        self.0.state == State::Opening
+            && owner.epoch == self.epoch()
+            && owner.generation == self.0.opening_gen
+    }
+    /// Reserve the next sequential attempt only after the preceding one settles.
     pub fn warm(&mut self, owner: &Opening) -> Option<Dial> {
-        let pool = &mut self.0;
-        if pool.state != State::Opening
-            || owner.0 != pool.epoch
-            || pool.counts.connecting != 0
-            || pool.idle.len() >= pool.config.min_size
+        if self.0.counts.connecting != 0 {
+            return None;
+        }
+        self.warm_parallel(owner)
+    }
+    /// Reserve up to the opening target by calling repeatedly before dialing.
+    pub fn warm_parallel(&mut self, owner: &Opening) -> Option<Dial> {
+        if !self.owns(owner)
+            || self.0.counts.connecting + self.0.idle.len() >= self.0.config.min_size
         {
             return None;
         }
-        pool.counts.connecting = 1;
-        Some(Dial(pool.epoch))
+        self.0.counts.connecting += 1;
+        Some(Dial {
+            epoch: self.epoch(),
+            opening_gen: Some(owner.generation),
+        })
     }
-    /// Publish all warmed sessions together. Wake all on success.
-    pub fn finish_open(&mut self, owner: &Opening) -> bool {
-        let pool = &mut self.0;
-        if pool.state != State::Opening
-            || owner.0 != pool.epoch
-            || pool.idle.len() != pool.config.min_size
-        {
-            return false;
+    fn followers(&mut self, make: impl Fn() -> Grant<T, E>) {
+        while let Some(waiter) = self.0.followers.pop() {
+            self.0.ready.push_back(Wakeup {
+                waiter,
+                grant: make(),
+            });
         }
-        pool.notify_all = true;
-        pool.state = State::Open;
-        pool.ever_opened = true;
-        true
     }
-    /// After settling the final attempt, detach partial warmup and wake all.
-    pub fn abort_open(&mut self, owner: Opening) -> VecDeque<Entry<T>> {
-        let pool = &mut self.0;
-        if pool.state == State::Opening && owner.0 == pool.epoch && pool.counts.connecting == 0 {
-            pool.notify_all = true;
-            pool.state = State::Created;
-            return std::mem::take(&mut pool.idle);
+    /// Publish a completed warmup and reserve every available slot in FIFO order.
+    /// Return expired warmup sessions for disposal, or None if not publishable.
+    pub fn finish_open(&mut self, owner: &Opening, now: Instant) -> Option<VecDeque<Entry<T>>> {
+        if !self.owns(owner) || self.0.idle.len() != self.0.config.min_size {
+            return None;
         }
-        VecDeque::new()
+        self.0.state = State::Open;
+        self.0.ever_opened = true;
+        self.followers(|| Grant::Opened);
+        let mut expired = std::mem::take(&mut self.0.spare);
+        if !self.0.waiters.is_empty() {
+            self.evict_expired(now, |item| expired.push_back(item));
+            self.dispatch(now);
+        }
+        Some(expired)
+    }
+    fn abort(&mut self, failure: Option<&E>) -> VecDeque<Entry<T>> {
+        let p = &mut self.0;
+        p.opening_gen += 1;
+        p.counts.connecting = 0;
+        p.state = State::Created;
+        let partial = std::mem::replace(&mut p.idle, std::mem::take(&mut p.spare));
+        if failure.is_none() {
+            p.counts.discards += partial.len() as u64;
+        }
+        self.followers(|| failure.cloned().map_or(Grant::Retry, Grant::Failed));
+        if !self.0.waiters.is_empty() {
+            self.ensure_open_for_acquire();
+            self.dispatch_dials();
+        }
+        partial
+    }
+    /// Cancel the owner and detach partial warmup for local disposal.
+    pub fn cancel_open(&mut self, owner: Opening) -> VecDeque<Entry<T>> {
+        if !self.owns(&owner) {
+            return VecDeque::new();
+        }
+        self.0.counts.cancellations += 1;
+        self.abort(None)
     }
     /// Seal permanently. Notify all waiters and quit detached sessions.
     pub fn close(&mut self) -> VecDeque<Entry<T>> {
-        self.0.notify_all |= self.0.state != State::Closed;
         self.0.state = State::Closed;
+        self.followers(|| Grant::Closed);
+        while let Some(waiter) = self.0.waiters.pop() {
+            self.0.ready.push_back(Wakeup {
+                waiter,
+                grant: Grant::Closed,
+            });
+        }
         std::mem::take(&mut self.0.idle)
     }
     /// Open on demand without warming additional slots.
@@ -346,6 +619,19 @@ impl<T> Turn<'_, T> {
         }
         self.0.state
     }
+    fn evict_expired(&mut self, now: Instant, mut detach: impl FnMut(Entry<T>)) {
+        let pool = &mut self.0;
+        for _ in 0..pool.idle.len() {
+            if let Some(entry) = pool.idle.pop_front() {
+                if entry.timing.expired(now) {
+                    detach(entry);
+                    pool.counts.expirations += 1;
+                } else {
+                    pool.idle.push_back(entry);
+                }
+            }
+        }
+    }
     /// Remove lifetime victims first, then excess cold sessions. The output
     /// belongs to the caller even if a subsequent allocation fails.
     fn sweep(&mut self, now: Instant, expired: &mut Vec<Entry<T>>) -> Result<(), TryReserveError> {
@@ -353,20 +639,11 @@ impl<T> Turn<'_, T> {
         if pool.state != State::Open {
             return Ok(());
         }
-        let count = pool.idle.len();
         if pool.idle.iter().any(|entry| entry.timing.expired(now)) {
-            expired.try_reserve(count)?;
-            for _ in 0..count {
-                if let Some(entry) = pool.idle.pop_front() {
-                    if entry.timing.expired(now) {
-                        expired.push(entry);
-                        pool.counts.expirations += 1;
-                    } else {
-                        pool.idle.push_back(entry)
-                    }
-                }
-            }
+            expired.try_reserve(pool.idle.len())?;
+            self.evict_expired(now, |item| expired.push(item));
         }
+        let pool = &mut self.0;
         if let Some(age) = pool.config.max_idle_time {
             // Pending dials reserve capacity but cannot replace live sessions.
             while pool.idle.len() + pool.counts.in_use > pool.config.min_size
@@ -383,125 +660,212 @@ impl<T> Turn<'_, T> {
         }
         Ok(())
     }
-    /// Select a candidate or reserve exactly one dial or queue slot.
-    /// # Errors
-    /// Returns reservation failure before taking any new slot.
-    pub fn acquire(
-        &mut self,
-        now: Instant,
-        expired: &mut Vec<Entry<T>>,
-    ) -> Result<Acquire<T>, TryReserveError> {
-        self.acquire_queued(now, expired, &mut None)
+    fn candidate(&mut self, now: Instant) -> Option<(Slot, Entry<T>, bool)> {
+        let p = &mut self.0;
+        let entry = p.idle.pop_back()?;
+        p.counts.in_use += 1;
+        let ping = now.saturating_duration_since(entry.timing.last_used) >= IDLE_PING_THRESHOLD;
+        Some((Slot(p.epoch, false), entry, ping))
     }
-
-    /// Retry under the admission lock, retaining the original queue interval
-    /// across broadcasts. On error the caller still owns the waiter.
-    /// # Errors
-    /// Returns reservation failure before taking any new slot.
-    pub fn acquire_queued(
-        &mut self,
-        now: Instant,
-        expired: &mut Vec<Entry<T>>,
-        waiter: &mut Option<Waiter>,
-    ) -> Result<Acquire<T>, TryReserveError> {
-        if waiter
-            .as_ref()
-            .is_some_and(|ticket| ticket.0 != self.epoch())
+    fn demand_dial(&mut self) -> Dial {
+        self.0.counts.connecting += 1;
+        Dial {
+            epoch: self.epoch(),
+            opening_gen: None,
+        }
+    }
+    // A failed dial or a revoked warmup frees capacity without returning an idle session.
+    fn dispatch_dials(&mut self) {
+        while !self.0.waiters.is_empty()
+            && self.0.state == State::Open
+            && self.0.stats().total < self.0.config.max_size
         {
-            *waiter = None;
-            return Ok(Acquire::Closed);
+            if let Some(waiter) = self.0.waiters.pop() {
+                let grant = Grant::Connect(self.demand_dial());
+                self.0.ready.push_back(Wakeup { waiter, grant });
+            }
         }
-        let choice = self.select(now, expired, waiter)?;
-        if let Some(ticket) = waiter.take() {
-            self.leave_queue(ticket, now, false);
-        }
-        Ok(choice)
     }
-
-    fn select(
+    fn dispatch(&mut self, now: Instant) {
+        if self.0.waiters.is_empty() || self.0.state != State::Open {
+            return;
+        }
+        while !self.0.waiters.is_empty() {
+            let Some((slot, item, ping)) = self.candidate(now) else {
+                break;
+            };
+            if let Some(waiter) = self.0.waiters.pop() {
+                self.0.ready.push_back(Wakeup {
+                    waiter,
+                    grant: Grant::Candidate(slot, item, ping),
+                });
+            }
+        }
+        self.dispatch_dials();
+    }
+    /// Allocate immediately or construct the host node only after queue admission.
+    /// # Errors
+    /// Returns allocation failure before taking any new slot.
+    pub fn acquire_with(
         &mut self,
         now: Instant,
         expired: &mut Vec<Entry<T>>,
-        waiter: &mut Option<Waiter>,
+        make: impl FnOnce() -> W,
     ) -> Result<Acquire<T>, TryReserveError> {
-        self.ensure_open_for_acquire();
-        self.sweep(now, expired)?;
-        let pool = &mut self.0;
-        if pool.state == State::Closed {
-            return Ok(Acquire::Closed);
-        }
-        if pool.state == State::Open {
-            if let Some(entry) = pool.idle.pop_back() {
-                pool.counts.in_use += 1;
-                let ping =
-                    now.saturating_duration_since(entry.timing.last_used) >= IDLE_PING_THRESHOLD;
-                return Ok(Acquire::Candidate(Slot(pool.epoch, false), entry, ping));
+        match self.ensure_open_for_acquire() {
+            State::Closed => return Ok(Acquire::Closed),
+            State::Open => {
+                self.sweep(now, expired)?;
+                self.dispatch(now);
+                if let Some((slot, item, ping)) = self.candidate(now) {
+                    return Ok(Acquire::Candidate(slot, item, ping));
+                }
+                let total = self.0.stats().total;
+                if total < self.0.config.max_size {
+                    self.0.idle.try_reserve(total + 1)?;
+                    return Ok(Acquire::Connect(self.demand_dial()));
+                }
             }
-            if pool.stats().total < pool.config.max_size {
-                pool.idle.try_reserve(pool.stats().total + 1)?;
-                pool.counts.connecting += 1;
-                return Ok(Acquire::Connect(Dial(pool.epoch)));
-            }
+            _ => {}
         }
-        if let Some(ticket) = waiter.take() {
-            return Ok(Acquire::Wait(ticket));
-        }
-        if pool
-            .config
+        let p = &mut self.0;
+        if p.config
             .max_waiting
-            .is_some_and(|limit| pool.counts.waiting >= limit)
+            .is_some_and(|limit| p.waiters.len >= limit)
         {
-            pool.counts.rejections += 1;
+            p.counts.rejections += 1;
             return Ok(Acquire::RejectWaitLimit);
         }
-        pool.counts.waiting += 1;
-        pool.counts.waits += 1;
-        Ok(Acquire::Wait(Waiter(pool.epoch, now)))
-    }
-    /// Finish an interval on admission, interruption or timeout.
-    pub fn leave_queue(&mut self, waiter: Waiter, now: Instant, timed_out: bool) {
-        if waiter.0 == self.epoch() {
-            self.0.counts.waiting -= 1;
-            self.0.counts.wait_seconds += now.saturating_duration_since(waiter.1).as_secs_f64();
-            self.0.counts.timeouts += u64::from(timed_out);
+        if p.state == State::Opening {
+            // Both publication and rollback can immediately grant demand dials.
+            let need = (p.waiters.len + 1).min(p.config.max_size);
+            p.idle.try_reserve(need.saturating_sub(p.idle.len()))?;
+            p.spare.try_reserve(need.max(p.config.min_size))?;
         }
+        let ticket = self.enqueue(now, false, make)?;
+        self.0.counts.waits += 1;
+        Ok(Acquire::Wait(ticket))
+    }
+    /// Complete one interval, including a race with a transfer already in flight.
+    /// Returns false for inherited tickets.
+    pub fn leave_queue(&mut self, ticket: Waiter, now: Instant, exit: Exit) -> bool {
+        if ticket.epoch != self.epoch() {
+            return false;
+        }
+        let p = &mut self.0;
+        let queue = if ticket.follower {
+            &mut p.followers
+        } else {
+            p.counts.wait_seconds += now.saturating_duration_since(ticket.since).as_secs_f64();
+            &mut p.waiters
+        };
+        queue.remove(ticket.index, ticket.serial);
+        match exit {
+            Exit::Cancelled => p.counts.cancellations += 1,
+            Exit::Timeout => p.counts.timeouts += 1,
+            Exit::Received => {}
+        }
+        true
     }
     /// Charge a non-queue deadline only to its originating generation.
     pub fn timeout(&mut self, epoch: u64) {
         if epoch == self.epoch() {
-            self.0.counts.timeouts += 1
+            self.0.counts.timeouts += 1;
         }
     }
-    /// Complete one attempt. Errors return a late session for local disposal.
-    /// A successful warmup stays private until finish_open.
+    fn current(&self, dial: &Dial) -> bool {
+        dial.epoch == self.epoch()
+            && dial
+                .opening_gen
+                .is_none_or(|generation| generation == self.0.opening_gen)
+    }
+    /// Finish one successful attempt after checking both generations.
     /// # Errors
-    /// The pool closed or changed generation during establishment.
-    pub fn connected(&mut self, dial: Dial, entry: Option<Entry<T>>) -> DialResult<T> {
-        let pool = &mut self.0;
-        if dial.0 != pool.epoch {
+    /// Returns late resources to the caller for local disposal.
+    pub fn connect_succeeded(&mut self, dial: Dial, entry: Entry<T>) -> DialResult<T> {
+        if !self.current(&dial) {
             return Err(entry);
         }
-        pool.counts.connecting -= 1;
-        let Some(entry) = entry else {
-            pool.notify_all |= pool.state == State::Open;
-            pool.counts.connect_errors += 1;
-            return Ok(None);
-        };
-        pool.counts.connects += 1;
-        match pool.state {
+        let p = &mut self.0;
+        p.counts.connecting -= 1;
+        p.counts.connects += 1;
+        match p.state {
             State::Opening => {
-                pool.idle.push_back(entry);
+                p.idle.push_back(entry);
                 Ok(None)
             }
             State::Open => {
-                pool.counts.in_use += 1;
-                Ok(Some((Slot(pool.epoch, false), entry)))
+                p.counts.in_use += 1;
+                Ok(Some((Slot(p.epoch, false), entry)))
             }
             _ => {
-                pool.counts.discards += 1;
-                Err(Some(entry))
+                p.counts.discards += 1;
+                Err(entry)
             }
         }
+    }
+    /// Settle one failed attempt and detach any revoked warmup sessions.
+    pub fn connect_failed(&mut self, dial: Dial, failure: &Failure<E>) -> VecDeque<Entry<T>> {
+        if !self.current(&dial) {
+            return VecDeque::new();
+        }
+        self.0.counts.connecting -= 1;
+        let opening = self.0.state == State::Opening;
+        let error = match failure {
+            Failure::Cancelled => {
+                self.0.counts.cancellations += 1;
+                self.0.counts.discards += 1;
+                None
+            }
+            Failure::Error(error) => {
+                self.0.counts.connect_errors += 1;
+                Some(error)
+            }
+        };
+        if opening {
+            return self.abort(error);
+        }
+        self.dispatch_dials();
+        VecDeque::new()
+    }
+    /// Preserve a failed probe's priority without readmission.
+    pub fn probe_failed(&mut self, slot: Slot) -> Option<Dial> {
+        if slot.0 != self.epoch() {
+            return None;
+        }
+        let p = &mut self.0;
+        p.counts.in_use -= 1;
+        p.counts.discards += 1;
+        if p.state != State::Open {
+            return None;
+        }
+        Some(self.demand_dial())
+    }
+    /// Return an unclaimed transfer. Preserve idle age and dispose late entries outside the lock.
+    pub fn relay_unclaimed(&mut self, grant: Grant<T, E>, now: Instant) -> Option<Entry<T>> {
+        let mut late = None;
+        match grant {
+            Grant::Candidate(slot, entry, _) => {
+                if slot.0 != self.epoch() {
+                    return Some(entry);
+                }
+                self.0.counts.in_use -= 1;
+                if self.0.state != State::Open {
+                    self.0.counts.discards += 1;
+                    return Some(entry);
+                }
+                if entry.timing.expired(now) {
+                    self.0.counts.expirations += 1;
+                    late = Some(entry);
+                } else {
+                    self.0.idle.push_back(entry);
+                }
+            }
+            Grant::Connect(dial) if self.current(&dial) => self.0.counts.connecting -= 1,
+            _ => return None,
+        }
+        self.dispatch(now);
+        late
     }
     /// Count only a published checkout. On false, discard the reserved slot.
     pub fn deliver(&mut self, slot: &mut Slot) -> bool {
@@ -530,11 +894,15 @@ impl<T> Turn<'_, T> {
                 _ => None,
             });
         }
-        pool.notify_all |= pool.state == State::Open;
+
         pool.counts.in_use -= 1;
         match outcome {
             Return::Leak => pool.counts.leaks += 1,
             Return::Discard => pool.counts.discards += 1,
+            Return::Cancelled => {
+                pool.counts.cancellations += 1;
+                pool.counts.discards += 1;
+            }
             Return::Idle(mut entry, reset) => {
                 pool.counts.resets += u64::from(reset);
                 if pool.state != State::Open {
@@ -545,7 +913,8 @@ impl<T> Turn<'_, T> {
                 pool.idle.push_back(entry);
             }
         }
-        self.sweep(now, expired)?;
-        Ok(None)
+        let result = self.sweep(now, expired);
+        self.dispatch(now);
+        result.map(|()| None)
     }
 }

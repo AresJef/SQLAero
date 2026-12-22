@@ -45,34 +45,45 @@ fn opening_is_atomic_retryable_and_close_is_terminal() {
     assert!(!pool.warn_on_drop());
     for success in [false, true] {
         let (mut turn, _) = pool.enter(1);
-        let Open::Start(owner) = turn.begin_open().unwrap() else {
+        let Open::Start(owner) = turn.begin_open(now, || ()).unwrap() else {
             panic!()
         };
-        assert!(matches!(turn.begin_open(), Ok(Open::Pending)));
+        let Open::Pending(follower) = turn.begin_open(now, || ()).unwrap() else {
+            panic!()
+        };
         let first = turn.warm(&owner).unwrap();
         assert!(turn.warm(&owner).is_none());
-        assert!(turn.connected(first, Some(entry(1, now))).is_ok());
-        assert!(!turn.finish_open(&owner));
+
+        assert!(turn.connect_succeeded(first, entry(1, now)).is_ok());
+        assert!(turn.finish_open(&owner, now).is_none());
         let second = turn.warm(&owner).unwrap();
-        assert!(
-            turn.connected(second, success.then(|| entry(2, now)))
-                .is_ok()
-        );
+        assert!(turn.warm(&owner).is_none());
         if success {
-            assert!(turn.finish_open(&owner));
-            assert!(matches!(turn.begin_open(), Ok(Open::Ready)));
+            assert!(turn.connect_succeeded(second, entry(2, now)).is_ok());
+            assert!(turn.finish_open(&owner, now).unwrap().is_empty());
+            assert!(matches!(turn.begin_open(now, || ()), Ok(Open::Ready)));
             assert!(pool.warn_on_drop());
         } else {
-            assert_eq!(turn.abort_open(owner).len(), 1);
+            assert_eq!(turn.connect_failed(second, &Failure::Error(())).len(), 1);
             assert_eq!(pool.state(), State::Created);
             assert!(!pool.warn_on_drop());
         }
+        let mut turn = pool.enter(1).0;
+        let wake = turn.pop_wakeup().unwrap();
+        assert!(matches!(
+            (success, wake.grant),
+            (true, Grant::Opened) | (false, Grant::Failed(_))
+        ));
+        assert!(turn.leave_queue(follower, now, Exit::Received));
     }
     assert_eq!(pool.stats().connect_errors, 1);
     assert_eq!(pool.stats().connects, 3);
     assert_eq!(pool.enter(1).0.close().len(), 2);
     assert!(pool.enter(1).0.close().is_empty());
-    assert!(matches!(pool.enter(1).0.begin_open(), Ok(Open::Closed)));
+    assert!(matches!(
+        pool.enter(1).0.begin_open(now, || ()),
+        Ok(Open::Closed)
+    ));
     assert!(matches!(acquire(&mut pool, now), Acquire::Closed));
     assert!(!pool.warn_on_drop());
 }
@@ -229,17 +240,29 @@ fn queue_limits_interrupts_and_deadlines() {
         let n = limit.unwrap_or(2);
         assert_eq!(pool.stats().waiting, n);
         for (index, ticket) in waiting.into_iter().enumerate() {
+            pool.enter(1).0.leave_queue(
+                ticket,
+                now + Duration::from_millis(250),
+                if index == 0 {
+                    Exit::Timeout
+                } else {
+                    Exit::Cancelled
+                },
+            );
+        }
+        assert!(
             pool.enter(1)
                 .0
-                .leave_queue(ticket, now + Duration::from_millis(250), index == 0);
-        }
-        assert!(pool.enter(1).0.connected(dial, None).is_ok());
+                .connect_failed(dial, &Failure::Error(()))
+                .is_empty()
+        );
         assert_eq!(
             pool.stats(),
             PoolStats {
                 waits: n as u64,
                 wait_seconds: n as f64 * 0.25,
                 timeouts: u64::from(n > 0),
+                cancellations: u64::from(n > 1),
                 rejections: (2 - n) as u64,
                 connect_errors: 1,
                 ..PoolStats::default()
@@ -270,14 +293,14 @@ fn fork_rejects_late_tickets_and_detaches_inherited_idle() {
         .0
         .release(other, Return::Idle(other_item, false), now, &mut Vec::new())
         .unwrap();
+    let mut turn = pool.enter(1).0;
+    let grant = turn.pop_wakeup().unwrap().grant;
+    assert!(turn.relay_unclaimed(grant, now).is_none());
     let (mut child, inherited) = pool.enter(2);
-    assert_eq!(inherited.len(), 1);
+    assert_eq!(inherited.unwrap().idle.len(), 1);
     assert_eq!(child.epoch(), 1);
-    assert!(matches!(
-        child.acquire_queued(now, &mut Vec::new(), &mut Some(waiter)),
-        Ok(Acquire::Closed)
-    ));
-    assert!(child.connected(dial, Some(entry(3, now))).is_err());
+    assert!(!child.leave_queue(waiter, now, Exit::Cancelled));
+    assert!(child.connect_succeeded(dial, entry(3, now)).is_err());
     assert!(
         child
             .release(slot, Return::Idle(item, false), now, &mut Vec::new())
@@ -333,13 +356,13 @@ fn zero_warmup_bounds_and_late_completions_after_close() {
     )
     .unwrap();
     let (mut turn, _) = pool.enter(1);
-    let Open::Start(owner) = turn.begin_open().unwrap() else {
+    let Open::Start(owner) = turn.begin_open(now, || ()).unwrap() else {
         panic!()
     };
     assert!(turn.warm(&owner).is_none());
-    assert!(turn.finish_open(&owner));
-    assert!(turn.take_notify_all());
-    assert!(!turn.take_notify_all());
+    assert!(turn.finish_open(&owner, now).unwrap().is_empty());
+    assert!(turn.pop_wakeup().is_none());
+    assert!(!turn.has_wakeups());
     let (slot, item) = checkout(&mut pool, now, 1);
     let Acquire::Connect(dial) = acquire(&mut pool, now) else {
         panic!()
@@ -349,12 +372,10 @@ fn zero_warmup_bounds_and_late_completions_after_close() {
     };
     let (mut turn, _) = pool.enter(1);
     assert!(turn.close().is_empty());
-    assert!(turn.take_notify_all());
-    assert!(matches!(
-        turn.acquire_queued(now, &mut Vec::new(), &mut Some(waiter)),
-        Ok(Acquire::Closed)
-    ));
-    assert!(turn.connected(dial, Some(entry(2, now))).is_err());
+    assert!(turn.has_wakeups());
+    assert!(matches!(turn.pop_wakeup().unwrap().grant, Grant::Closed));
+    assert!(turn.leave_queue(waiter, now, Exit::Received));
+    assert!(turn.connect_succeeded(dial, entry(2, now)).is_err());
     assert!(
         turn.release(slot, Return::Idle(item, false), now, &mut Vec::new())
             .unwrap()
@@ -399,13 +420,18 @@ fn pending_dial_does_not_replace_the_last_live_session() {
         panic!()
     };
     assert_eq!(item.value, 42);
-    assert!(pool.enter(1).0.connected(dial, None).is_ok());
+    assert!(
+        pool.enter(1)
+            .0
+            .connect_failed(dial, &Failure::Error(()))
+            .is_empty()
+    );
     assert_eq!(pool.stats().total, 1);
     assert_eq!(pool.stats().expirations, 0);
 }
 
 #[test]
-fn broadcasts_preserve_queue_admission_and_elapsed_time() {
+fn spurious_wakes_preserve_queue_admission_and_elapsed_time() {
     let now = Instant::now();
     let mut pool = Pool::new(
         PoolConfig {
@@ -417,24 +443,12 @@ fn broadcasts_preserve_queue_admission_and_elapsed_time() {
     )
     .unwrap();
     let (slot, item) = checkout(&mut pool, now, 1);
-    let Acquire::Wait(mut waiter) = acquire(&mut pool, now) else {
+    let Acquire::Wait(waiter) = acquire(&mut pool, now) else {
         panic!()
     };
     let mut expired = Vec::new();
-    for tick in 1..5 {
-        let retry = pool
-            .enter(1)
-            .0
-            .acquire_queued(
-                now + Duration::from_millis(tick),
-                &mut expired,
-                &mut Some(waiter),
-            )
-            .unwrap();
-        let Acquire::Wait(original) = retry else {
-            panic!()
-        };
-        waiter = original;
+    for _ in 1..5 {
+        assert!(pool.enter(1).0.pop_wakeup().is_none());
         assert_eq!(pool.stats().waiting, 1);
         assert_eq!(pool.stats().waits, 1);
         assert_eq!(pool.stats().rejections, 0);
@@ -443,14 +457,546 @@ fn broadcasts_preserve_queue_admission_and_elapsed_time() {
         .0
         .release(slot, Return::Idle(item, false), now, &mut expired)
         .unwrap();
+    let mut turn = pool.enter(1).0;
     assert!(matches!(
-        pool.enter(1).0.acquire_queued(
-            now + Duration::from_millis(250),
-            &mut expired,
-            &mut Some(waiter)
-        ),
-        Ok(Acquire::Candidate(..))
+        turn.pop_wakeup().unwrap().grant,
+        Grant::Candidate(..)
     ));
+    assert!(turn.leave_queue(waiter, now + Duration::from_millis(250), Exit::Received));
     assert_eq!(pool.stats().waiting, 0);
     assert_eq!(pool.stats().wait_seconds, 0.25);
+}
+
+fn queued(turn: &mut Turn<'_, u8, u8>, now: Instant, id: u8) -> Waiter {
+    let Acquire::Wait(ticket) = turn.acquire_with(now, &mut Vec::new(), || id).unwrap() else {
+        panic!()
+    };
+    ticket
+}
+
+#[test]
+fn parallel_publication_reserves_fifo_before_barging_and_relays_both_resources() {
+    let now = Instant::now();
+    let mut pool = Pool::<u8, u8>::new(
+        PoolConfig {
+            min_size: 2,
+            max_size: 3,
+            ..PoolConfig::default()
+        },
+        1,
+    )
+    .unwrap();
+    let mut turn = pool.enter(1).0;
+    let Open::Start(owner) = turn.begin_open(now, || panic!()).unwrap() else {
+        panic!()
+    };
+    let first = turn.warm_parallel(&owner).unwrap();
+    let second = turn.warm_parallel(&owner).unwrap();
+    assert!(turn.warm_parallel(&owner).is_none());
+    let tickets: Vec<_> = (0..5).map(|id| queued(&mut turn, now, id)).collect();
+    assert!(turn.connect_succeeded(second, entry(2, now)).is_ok());
+    assert!(turn.finish_open(&owner, now).is_none());
+    assert!(!turn.has_wakeups());
+    assert!(turn.connect_succeeded(first, entry(1, now)).is_ok());
+    assert!(turn.finish_open(&owner, now).unwrap().is_empty());
+    let a = turn.pop_wakeup().unwrap();
+    let b = turn.pop_wakeup().unwrap();
+    let c = turn.pop_wakeup().unwrap();
+    assert_eq!([a.waiter, b.waiter, c.waiter], [0, 1, 2]);
+    assert!(!turn.has_wakeups());
+    assert!(matches!(&a.grant,Grant::Candidate(_,item,false) if item.value==1));
+    assert!(matches!(&b.grant,Grant::Candidate(_,item,false) if item.value==2));
+    assert!(matches!(&c.grant, Grant::Connect(_)));
+    let last = queued(&mut turn, now, 5);
+    let end = now + Duration::from_millis(250);
+    let mut tickets = tickets.into_iter();
+    assert!(turn.leave_queue(tickets.next().unwrap(), end, Exit::Cancelled));
+    assert!(turn.relay_unclaimed(a.grant, end).is_none());
+    assert!(turn.leave_queue(tickets.next().unwrap(), end, Exit::Received));
+    assert!(turn.leave_queue(tickets.next().unwrap(), end, Exit::Timeout));
+    assert!(turn.relay_unclaimed(c.grant, end).is_none());
+    let d = turn.pop_wakeup().unwrap();
+    let e = turn.pop_wakeup().unwrap();
+    assert_eq!([d.waiter, e.waiter], [3, 4]);
+    assert!(matches!(d.grant,Grant::Candidate(_,item,false) if item.value==1));
+    assert!(matches!(e.grant, Grant::Connect(_)));
+    for ticket in tickets {
+        assert!(turn.leave_queue(ticket, end, Exit::Received));
+    }
+    assert!(turn.leave_queue(last, end, Exit::Cancelled));
+    assert!(turn.relay_unclaimed(b.grant, end).is_none());
+    let stats = pool.stats();
+    assert_eq!(
+        (
+            stats.waits,
+            stats.wait_seconds,
+            stats.cancellations,
+            stats.timeouts
+        ),
+        (6, 1.5, 2, 1)
+    );
+    assert_eq!(
+        (
+            stats.total,
+            stats.idle,
+            stats.in_use,
+            stats.connecting,
+            stats.waiting
+        ),
+        (3, 1, 1, 1, 0)
+    );
+    assert_eq!(
+        (stats.discards, stats.rejections, stats.connect_errors),
+        (0, 0, 0)
+    );
+}
+
+#[test]
+fn failed_probe_keeps_priority_and_cancellation_has_its_own_ledger() {
+    let now = Instant::now();
+    let mut pool = Pool::new(
+        PoolConfig {
+            max_size: 1,
+            ..PoolConfig::default()
+        },
+        1,
+    )
+    .unwrap();
+    let (slot, item) = checkout(&mut pool, now, 42);
+    let mut turn = pool.enter(1).0;
+    turn.release(slot, Return::Idle(item, false), now, &mut Vec::new())
+        .unwrap();
+    let later = now + IDLE_PING_THRESHOLD;
+    let Acquire::Candidate(slot, _, true) = turn
+        .acquire_with(later, &mut Vec::new(), || panic!())
+        .unwrap()
+    else {
+        panic!()
+    };
+    let Acquire::Wait(ticket) = turn.acquire_with(later, &mut Vec::new(), || ()).unwrap() else {
+        panic!()
+    };
+    let dial = turn.probe_failed(slot).unwrap();
+    assert!(!turn.has_wakeups());
+    assert_eq!(turn.snapshot().1.connecting, 1);
+    assert!(turn.connect_failed(dial, &Failure::Cancelled).is_empty());
+    let Grant::Connect(dial) = turn.pop_wakeup().unwrap().grant else {
+        panic!()
+    };
+    assert!(turn.leave_queue(ticket, later, Exit::Received));
+    let (slot, _) = turn
+        .connect_succeeded(dial, entry(2, later))
+        .ok()
+        .flatten()
+        .unwrap();
+    turn.release(slot, Return::Cancelled, later, &mut Vec::new())
+        .unwrap();
+    let (slot, _) = checkout(&mut pool, later, 3);
+    pool.enter(1)
+        .0
+        .release(slot, Return::Cancelled, later, &mut Vec::new())
+        .unwrap();
+    assert_eq!(
+        pool.stats(),
+        PoolStats {
+            waits: 1,
+            acquires: 2,
+            connects: 3,
+            discards: 4,
+            cancellations: 3,
+            ..PoolStats::default()
+        }
+    );
+}
+
+#[test]
+fn opening_cancellation_is_local_until_owner_revokes_the_generation() {
+    let now = Instant::now();
+    let mut pool = Pool::<u8, u8>::new(
+        PoolConfig {
+            min_size: 3,
+            ..PoolConfig::default()
+        },
+        1,
+    )
+    .unwrap();
+    let mut turn = pool.enter(1).0;
+    let Open::Start(owner) = turn.begin_open(now, || panic!()).unwrap() else {
+        panic!()
+    };
+    let Open::Pending(cancelled) = turn.begin_open(now, || 1).unwrap() else {
+        panic!()
+    };
+    let Open::Pending(live) = turn.begin_open(now, || 2).unwrap() else {
+        panic!()
+    };
+    let completed = turn.warm_parallel(&owner).unwrap();
+    let late = turn.warm_parallel(&owner).unwrap();
+    let failed = turn.warm_parallel(&owner).unwrap();
+    assert!(turn.connect_succeeded(completed, entry(1, now)).is_ok());
+    assert!(turn.leave_queue(cancelled, now, Exit::Cancelled));
+    assert_eq!(turn.snapshot().0, State::Opening);
+    assert_eq!(turn.snapshot().1.connecting, 2);
+    assert!(!turn.has_wakeups());
+    assert_eq!(turn.cancel_open(owner).len(), 1);
+    assert_eq!(turn.snapshot().1.discards, 1);
+    assert_eq!(turn.snapshot().0, State::Created);
+    let wake = turn.pop_wakeup().unwrap();
+    assert_eq!(wake.waiter, 2);
+    assert!(matches!(wake.grant, Grant::Retry));
+    assert!(turn.leave_queue(live, now, Exit::Received));
+    let Open::Start(next) = turn.begin_open(now, || panic!()).unwrap() else {
+        panic!()
+    };
+    let current = turn.warm_parallel(&next).unwrap();
+    assert!(turn.connect_succeeded(late, entry(2, now)).is_err());
+    assert!(turn.connect_failed(failed, &Failure::Error(())).is_empty());
+    assert_eq!(turn.snapshot().1.connecting, 1);
+    assert!(turn.connect_succeeded(current, entry(3, now)).is_ok());
+    assert_eq!(turn.snapshot().1.cancellations, 2);
+    assert_eq!(turn.snapshot().1.connect_errors, 0);
+}
+
+#[test]
+fn first_failure_is_shared_and_releases_demand_without_retrying_warmup() {
+    let now = Instant::now();
+    let mut pool = Pool::<u8, u8, &str>::new(
+        PoolConfig {
+            min_size: 3,
+            max_size: 3,
+            ..PoolConfig::default()
+        },
+        1,
+    )
+    .unwrap();
+    let mut turn = pool.enter(1).0;
+    let Open::Start(owner) = turn.begin_open(now, || panic!()).unwrap() else {
+        panic!()
+    };
+    let first = turn.warm_parallel(&owner).unwrap();
+    let failed = turn.warm_parallel(&owner).unwrap();
+    let stale = turn.warm_parallel(&owner).unwrap();
+    let mut followers = Vec::new();
+    for id in 1..=2 {
+        let Open::Pending(ticket) = turn.begin_open(now, || id).unwrap() else {
+            panic!()
+        };
+        followers.push(ticket);
+    }
+    let Acquire::Wait(ticket) = turn.acquire_with(now, &mut Vec::new(), || 3).unwrap() else {
+        panic!()
+    };
+    assert!(turn.connect_succeeded(first, entry(1, now)).is_ok());
+    assert_eq!(
+        turn.connect_failed(failed, &Failure::Error("offline"))
+            .len(),
+        1
+    );
+    for (id, follower) in (1..=2).zip(followers) {
+        let wake = turn.pop_wakeup().unwrap();
+        assert_eq!(wake.waiter, id);
+        assert!(matches!(wake.grant,Grant::Failed(err) if err=="offline"));
+        assert!(turn.leave_queue(follower, now, Exit::Received));
+    }
+    let wake = turn.pop_wakeup().unwrap();
+    assert_eq!(wake.waiter, 3);
+    assert!(matches!(wake.grant, Grant::Connect(_)));
+    assert!(turn.leave_queue(ticket, now, Exit::Received));
+    assert!(turn.connect_succeeded(stale, entry(2, now)).is_err());
+    assert_eq!(turn.snapshot().1.connecting, 1);
+    assert_eq!(turn.snapshot().1.connect_errors, 1);
+    assert!(turn.finish_open(&owner, now).is_none());
+}
+
+use sqlaero_core::transport::asynchronous::CancelGate;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
+use tokio::sync::oneshot;
+
+type AsyncPool = Arc<Mutex<Pool<u8, oneshot::Sender<Grant<u8>>>>>;
+
+fn flush(pool: &AsyncPool) {
+    loop {
+        let notification = pool.lock().unwrap().enter(1).0.pop_wakeup();
+        let Some(wake) = notification else { return };
+        if let Err(grant) = wake.waiter.send(wake.grant) {
+            assert!(
+                pool.lock()
+                    .unwrap()
+                    .enter(1)
+                    .0
+                    .relay_unclaimed(grant, Instant::now())
+                    .is_none()
+            );
+        }
+    }
+}
+
+#[test]
+fn oneshot_cancel_gate_settles_each_transfer_once() {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let now = Instant::now();
+                let pool: AsyncPool = Arc::new(Mutex::new(
+                    Pool::new(
+                        PoolConfig {
+                            max_size: 8,
+                            ..PoolConfig::default()
+                        },
+                        1,
+                    )
+                    .unwrap(),
+                ));
+                let mut held = Vec::new();
+                let mut tasks = Vec::new();
+                let settlements = Arc::new(AtomicUsize::new(0));
+                let mut seed = 0x51a7_u32;
+                let mut dropped = Vec::new();
+                let mut cancelled = 0;
+                for _ in 0..8 {
+                    let Acquire::Connect(dial) = pool
+                        .lock()
+                        .unwrap()
+                        .enter(1)
+                        .0
+                        .acquire_with(now, &mut Vec::new(), || panic!())
+                        .unwrap()
+                    else {
+                        panic!()
+                    };
+                    held.push(dial);
+                }
+                for id in 0..512 {
+                    let (tx, rx) = oneshot::channel();
+                    let Acquire::Wait(ticket) = pool
+                        .lock()
+                        .unwrap()
+                        .enter(1)
+                        .0
+                        .acquire_with(now, &mut Vec::new(), || tx)
+                        .unwrap()
+                    else {
+                        panic!()
+                    };
+                    // Fixed-seed cancellation schedule, with a guaranteed rejected first send.
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    if id == 0 || seed % 5 == 1 {
+                        drop(rx);
+                        dropped.push(ticket);
+                        continue;
+                    }
+                    let cancel = seed % 3 == 1;
+                    cancelled += usize::from(cancel);
+                    let pool = pool.clone();
+                    let settlements = settlements.clone();
+                    tasks.push(tokio::spawn(async move {
+                        let grant = rx.await.unwrap();
+                        let (slot, item) = {
+                            let mut guard = pool.lock().unwrap();
+                            let mut turn = guard.enter(1).0;
+                            assert!(turn.leave_queue(ticket, Instant::now(), Exit::Received));
+                            let (mut slot, item) = match grant {
+                                Grant::Connect(dial) => turn
+                                    .connect_succeeded(dial, entry(1, now))
+                                    .ok()
+                                    .flatten()
+                                    .unwrap(),
+                                Grant::Candidate(slot, item, _) => (slot, item),
+                                _ => panic!(),
+                            };
+                            assert!(turn.deliver(&mut slot));
+                            (slot, item)
+                        };
+                        tokio::task::yield_now().await;
+                        if cancel {
+                            let gate = Arc::new(CancelGate::with_settlement(move |success| {
+                                assert!(!success);
+                                settlements.fetch_add(1, Ordering::SeqCst);
+                                pool.lock()
+                                    .unwrap()
+                                    .enter(1)
+                                    .0
+                                    .release(
+                                        slot,
+                                        Return::Cancelled,
+                                        Instant::now(),
+                                        &mut Vec::new(),
+                                    )
+                                    .unwrap();
+                                flush(&pool);
+                            }));
+                            let other = gate.clone();
+                            let race = tokio::spawn(async move { other.cancel() });
+                            gate.cancel();
+                            race.await.unwrap();
+                        } else {
+                            pool.lock()
+                                .unwrap()
+                                .enter(1)
+                                .0
+                                .release(
+                                    slot,
+                                    Return::Idle(item, false),
+                                    Instant::now(),
+                                    &mut Vec::new(),
+                                )
+                                .unwrap();
+                            flush(&pool);
+                        }
+                    }));
+                }
+                for dial in held {
+                    assert!(
+                        pool.lock()
+                            .unwrap()
+                            .enter(1)
+                            .0
+                            .relay_unclaimed(Grant::Connect(dial), now)
+                            .is_none()
+                    );
+                }
+                flush(&pool);
+                for task in tasks {
+                    task.await.unwrap();
+                }
+                let mut guard = pool.lock().unwrap();
+                let rejected = dropped.len();
+                for ticket in dropped {
+                    assert!(
+                        guard
+                            .enter(1)
+                            .0
+                            .leave_queue(ticket, Instant::now(), Exit::Cancelled)
+                    );
+                }
+                let stats = guard.stats();
+                assert_eq!(settlements.load(Ordering::SeqCst), cancelled);
+                assert_eq!(stats.waits, 512);
+                assert_eq!(stats.acquires, 512 - rejected as u64);
+                assert_eq!(stats.cancellations, (cancelled + rejected) as u64);
+                assert_eq!(stats.discards, cancelled as u64);
+                assert_eq!(stats.connects, stats.discards + stats.idle as u64);
+                assert_eq!((stats.waiting, stats.in_use, stats.connecting), (0, 0, 0));
+                assert_eq!(stats.total, stats.idle);
+                assert!(stats.total <= 8);
+                assert!(!guard.enter(1).0.has_wakeups());
+            })
+            .await
+            .unwrap();
+        });
+}
+
+#[test]
+fn warmup_sweep_grants_multiple_dials_and_late_cancellation_cannot_unlink_reused_node() {
+    let now = Instant::now();
+    let mut pool = Pool::<u8, u8>::new(
+        PoolConfig {
+            min_size: 2,
+            max_size: 2,
+            ..PoolConfig::default()
+        },
+        1,
+    )
+    .unwrap();
+    let mut turn = pool.enter(1).0;
+    let Open::Start(owner) = turn.begin_open(now, || panic!()).unwrap() else {
+        panic!()
+    };
+    let first = queued(&mut turn, now, 1);
+    let second = queued(&mut turn, now, 2);
+    for id in 1..=2 {
+        let dial = turn.warm(&owner).unwrap();
+        let mut item = entry(id, now);
+        item.timing.expires_at = Some(now + Duration::from_secs(1));
+        assert!(turn.connect_succeeded(dial, item).is_ok());
+    }
+    let end = now + Duration::from_secs(1);
+    assert_eq!(turn.finish_open(&owner, end).unwrap().len(), 2);
+    assert_eq!(turn.snapshot().1.expirations, 2);
+    let a = turn.pop_wakeup().unwrap();
+    let b = turn.pop_wakeup().unwrap();
+    assert_eq!([a.waiter, b.waiter], [1, 2]);
+    assert!(matches!(a.grant, Grant::Connect(_)));
+    assert!(matches!(b.grant, Grant::Connect(_)));
+    let third = queued(&mut turn, end, 3);
+    let fourth = queued(&mut turn, end, 4);
+    assert!(turn.leave_queue(first, end, Exit::Cancelled));
+    assert!(turn.leave_queue(second, end, Exit::Timeout));
+    assert!(turn.relay_unclaimed(a.grant, end).is_none());
+    assert!(turn.relay_unclaimed(b.grant, end).is_none());
+    for (id, ticket) in [(3, third), (4, fourth)] {
+        let wake = turn.pop_wakeup().unwrap();
+        assert_eq!(wake.waiter, id);
+        assert!(turn.leave_queue(ticket, end, Exit::Cancelled));
+        assert!(turn.relay_unclaimed(wake.grant, end).is_none());
+    }
+    assert_eq!(turn.snapshot().1.total, 0);
+    assert_eq!(turn.snapshot().1.waiting, 0);
+}
+
+#[test]
+fn rejected_idle_send_passes_the_same_session_to_the_next_receiver() {
+    let now = Instant::now();
+    let mut pool = Pool::<u8, oneshot::Sender<Grant<u8>>>::new(
+        PoolConfig {
+            max_size: 1,
+            ..PoolConfig::default()
+        },
+        1,
+    )
+    .unwrap();
+    let mut turn = pool.enter(1).0;
+    let Acquire::Connect(dial) = turn
+        .acquire_with(now, &mut Vec::new(), || panic!())
+        .unwrap()
+    else {
+        panic!()
+    };
+    let (slot, item) = turn
+        .connect_succeeded(dial, entry(77, now))
+        .ok()
+        .flatten()
+        .unwrap();
+    let (tx, rx) = oneshot::channel();
+    let Acquire::Wait(first) = turn.acquire_with(now, &mut Vec::new(), || tx).unwrap() else {
+        panic!()
+    };
+    let (tx, mut live) = oneshot::channel();
+    let Acquire::Wait(second) = turn.acquire_with(now, &mut Vec::new(), || tx).unwrap() else {
+        panic!()
+    };
+    turn.release(slot, Return::Idle(item, false), now, &mut Vec::new())
+        .unwrap();
+    let wake = turn.pop_wakeup().unwrap();
+    drop(rx);
+    let grant = wake.waiter.send(wake.grant).err().unwrap();
+    assert!(turn.leave_queue(first, now, Exit::Cancelled));
+    assert!(turn.relay_unclaimed(grant, now).is_none());
+    let wake = turn.pop_wakeup().unwrap();
+    assert!(wake.waiter.send(wake.grant).is_ok());
+    let Grant::Candidate(slot, item, false) = live.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(item.value, 77);
+    assert!(turn.leave_queue(second, now, Exit::Received));
+    turn.release(slot, Return::Idle(item, false), now, &mut Vec::new())
+        .unwrap();
+    assert_eq!(
+        pool.stats(),
+        PoolStats {
+            idle: 1,
+            total: 1,
+            waits: 2,
+            connects: 1,
+            cancellations: 1,
+            ..PoolStats::default()
+        }
+    );
 }
