@@ -1,5 +1,5 @@
 #![deny(unsafe_code)]
-//! A single-use scope. Only an acknowledged entry can transfer its cursor.
+//! A single-use scope. Only connection-level transactions own a cursor.
 use crate::{
     async_connection::{AsyncConnection, Kind},
     async_cursor::Selection,
@@ -16,7 +16,7 @@ use std::sync::{
 #[pyclass(frozen, name = "_AsyncTransaction", module = "sqlaero._sqlaero")]
 pub(crate) struct Transaction {
     connection: Py<AsyncConnection>,
-    selection: Selection,
+    selection: Option<Selection>,
     entry_ack: std::sync::Arc<AtomicBool>,
     exit_ack: std::sync::Arc<AtomicBool>,
     used: AtomicBool,
@@ -25,7 +25,7 @@ pub(crate) struct Transaction {
     cursor: Mutex<Option<Py<PyAny>>>,
 }
 impl Transaction {
-    pub(crate) fn new(connection: Py<AsyncConnection>, selection: Selection) -> Self {
+    pub(crate) fn new(connection: Py<AsyncConnection>, selection: Option<Selection>) -> Self {
         Self {
             connection,
             selection,
@@ -119,7 +119,10 @@ impl Transaction {
         }
         self.owns.store(true, SeqCst);
         self.reset_budget(py).inspect_err(|_| self.release())?;
-        self.selection
+        let Some(selection) = &self.selection else {
+            return Ok(self.connection.clone_ref(py).into_any());
+        };
+        selection
             .create(self.connection.bind(py), true)
             .inspect_err(|_| self.release())
     }
@@ -161,11 +164,16 @@ impl Transaction {
             let _ = errors::at(py, primary.clone_ref(py), "transaction.exit");
         }
         let action = if commit { "COMMIT" } else { "ROLLBACK" };
+        let cleanup = if self.selection.is_some() {
+            "The scope cursor was retired without cancelling the in-flight operation."
+        } else {
+            "The pool transaction did not cancel the in-flight operation."
+        };
         errors::note_format(
             py,
             &primary,
             format_args!(
-                "{action} was not attempted because the connection or cursor was busy. No transaction-control command was sent by this exit. The scope cursor was retired without cancelling the in-flight operation."
+                "{action} was not attempted because the connection or cursor was busy. No transaction-control command was sent by this exit. {cleanup}"
             ),
         );
     }
@@ -220,6 +228,10 @@ impl Transaction {
     }
     fn _take(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         self.connection.get().check(py)?;
+        if self.selection.is_none() {
+            self.reset_budget(py).inspect_err(|_| self._revoke(false))?;
+            return Ok(py.None());
+        }
         let cursor = self
             .cursor
             .lock()

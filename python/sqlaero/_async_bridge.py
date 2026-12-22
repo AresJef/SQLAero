@@ -188,12 +188,15 @@ async def _slow(peer: Any, milliseconds: int) -> int:
 _hooks = (_open, _command, _connection_enter, _connection_exit, _acquire, _enter, _release, _local, _executemany, _resume, _slow)
 
 
-async def _transaction_enter(scope: Any) -> Any:
-    cursor = scope._start()
+async def _transaction_enter(scope: Any, owner: Any = None) -> Any:
+    target = scope._start()
     try:
         await _run(scope._begin())
-        scope._claim(cursor)
-        return cursor
+        if owner is None:
+            scope._claim(target)
+        else:
+            owner._claim(target, scope)
+        return target
     except BaseException as error:
         scope._revoke(isinstance(error, _CancelledError))
         raise
@@ -203,33 +206,40 @@ async def _transaction_exit(scope: Any, connection: Any, value: Any) -> None:
     cursor = scope._take()
     try:
         if isinstance(value, _CancelledError):
-            cursor._abort()
+            if cursor is None:
+                connection._abandon(True)
+            else:
+                cursor._abort()
             return
         primary = value
-        try:
-            await _cursor(cursor, "close", scope)
-        except _CancelledError:
-            cursor._abort()
-            raise
-        except BaseException as error:
-            cursor._retire()
-            if primary is None:
-                primary = error
-                if not isinstance(error, _native.InterfaceBusyError):
-                    scope._drain_failure(error)
-            else:
-                scope._cleanup(primary, error, False)
-            if isinstance(error, _native.InterfaceBusyError):
-                scope._busy(primary, value is None)
-                if value is None:
-                    raise
+        if cursor is None:
+            if connection.closed:
                 return
+        else:
+            try:
+                await _cursor(cursor, "close", scope)
+            except _CancelledError:
+                cursor._abort()
+                raise
+            except BaseException as error:
+                cursor._retire()
+                if primary is None:
+                    primary = error
+                    if not isinstance(error, _native.InterfaceBusyError):
+                        scope._drain_failure(error)
+                else:
+                    scope._cleanup(primary, error, False)
+                if isinstance(error, _native.InterfaceBusyError):
+                    scope._busy(primary, value is None)
+                    if value is None:
+                        raise
+                    return
         if primary is None:
             try:
                 await _run(scope._end(True))
                 return
             except _CancelledError:
-                if not scope._exit_confirmed():
+                if cursor is not None and not scope._exit_confirmed():
                     cursor._abort()
                 raise
             except BaseException as error:
@@ -244,7 +254,7 @@ async def _transaction_exit(scope: Any, connection: Any, value: Any) -> None:
             try:
                 await _run(scope._end(False))
             except _CancelledError:
-                if not scope._exit_confirmed():
+                if cursor is not None and not scope._exit_confirmed():
                     cursor._abort()
                 raise
             except BaseException as error:
@@ -451,9 +461,7 @@ async def _pool_transaction_enter(owner: Any) -> Any:
     connection = await _borrow(pool)
     try:
         scope = owner._transaction(connection)
-        cursor = await scope.__aenter__()
-        owner._claim(connection, scope)
-        return cursor
+        return await _transaction_enter(scope, owner)
     except BaseException as error:
         await _return(connection, error)
         raise

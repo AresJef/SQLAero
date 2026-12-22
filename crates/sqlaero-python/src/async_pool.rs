@@ -7,9 +7,7 @@ use crate::{
     async_transaction::Transaction,
     config::{self, Argument},
     connect_options::ConnectOptions,
-    connection::{self, ConnectionState},
-    errors,
-    input::ScalarTypes,
+    connection, errors,
     pool::{OpenError, PoolStats, closed, no_pickle, pool_config},
     py_util,
 };
@@ -452,25 +450,10 @@ impl AsyncPool {
         .into_any()
         .unbind())
     }
-    /// Create a single-use transaction scope without borrowing a session.
-    #[pyo3(signature=(cursor=None,*,streaming=None,prepared=Argument::default()),text_signature="($self, cursor=None, *, streaming=None, prepared=False)")]
-    fn transaction(
-        slf: &Bound<'_, Self>,
-        cursor: Option<&Bound<'_, PyAny>>,
-        streaming: Option<&Bound<'_, PyAny>>,
-        prepared: Argument<'_>,
-    ) -> PyResult<PoolTransaction> {
-        let (format, streaming) = ConnectionState::selector(slf.py(), cursor, streaming)?;
-        let prepared = prepared
-            .0
-            .as_ref()
-            .map_or(Ok(false), |v| config::boolean(v, "prepared"))?;
+    /// Borrow an AsyncConnection inside a single-use managed transaction.
+    fn transaction(slf: &Bound<'_, Self>) -> PyResult<PoolTransaction> {
         Ok(PoolTransaction {
             pool: slf.clone().unbind(),
-            cursor: cursor.map(|v| v.clone().unbind()),
-            format,
-            streaming,
-            prepared,
             used: AtomicBool::default(),
             active: Mutex::default(),
         })
@@ -998,10 +981,6 @@ impl AsyncConnection {
 #[pyclass(frozen, name = "_AsyncPoolTransaction", module = "sqlaero._sqlaero")]
 pub(crate) struct PoolTransaction {
     pool: Py<AsyncPool>,
-    cursor: Option<Py<PyAny>>,
-    format: crate::cursor::CursorFormat,
-    streaming: bool,
-    prepared: bool,
     used: AtomicBool,
     active: Mutex<Option<(Conn, Py<Transaction>)>>,
 }
@@ -1026,30 +1005,16 @@ impl PoolTransaction {
         let pool = &self.pool.get().shared;
         pool.bind(py)?;
         if self.used.swap(true, SeqCst) {
-            return Err(inactive(py));
+            return Err(errors::client(
+                py,
+                ClientErrorCode::SessionState,
+                "Transaction was already entered",
+            ));
         }
-        let types = ScalarTypes::from_module(&py.import("sqlaero._sqlaero")?)?;
-        self.format.preflight(
-            py,
-            pool.options.get().config.inputs().decode,
-            types.get().output_types(),
-        )?;
         Ok(self.pool.clone_ref(py))
     }
-    fn _transaction(
-        &self,
-        py: Python<'_>,
-        connection: &Bound<'_, AsyncConnection>,
-    ) -> PyResult<Py<Transaction>> {
-        let prepared = py_util::bool_obj(py, self.prepared)?.into_any();
-        let streaming = py_util::bool_obj(py, self.streaming)?.into_any();
-        let selection = crate::async_cursor::Selection::parse(
-            connection,
-            self.cursor.as_ref().map(|v| v.bind(py)),
-            Some(&streaming),
-            Argument(Some(prepared)),
-        )?;
-        Py::new(py, Transaction::new(connection.clone().unbind(), selection))
+    fn _transaction(&self, py: Python<'_>, connection: Conn) -> PyResult<Py<Transaction>> {
+        Py::new(py, Transaction::new(connection, None))
     }
     fn _claim(&self, conn: Conn, scope: Py<Transaction>) {
         *lock(&self.active) = Some((conn, scope));
@@ -1066,7 +1031,6 @@ impl PoolTransaction {
     }
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
         visit.call(&self.pool)?;
-        visit.call(&self.cursor)?;
         if let Some((conn, scope)) = &*lock(&self.active) {
             visit.call(conn)?;
             visit.call(scope)?;

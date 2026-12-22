@@ -1161,7 +1161,7 @@ macro_rules! async_methods {
             #[pyo3(signature=(cursor=None,*,streaming=None,prepared=Argument::default()),text_signature="($self, cursor=None, *, streaming=None, prepared=False)")]
             fn transaction(slf:&Bound<'_,Self>,cursor:Option<&Bound<'_,PyAny>>,streaming:Option<&Bound<'_,PyAny>>,prepared:Argument<'_>)->PyResult<crate::async_transaction::Transaction> {
                 let selection=crate::async_cursor::Selection::parse(slf,cursor,streaming,prepared)?;
-                Ok(crate::async_transaction::Transaction::new(slf.clone().unbind(),selection))
+                Ok(crate::async_transaction::Transaction::new(slf.clone().unbind(),Some(selection)))
             }
             fn __aenter__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
                 slf.py().import("sqlaero._async_bridge")?.call_method1("_connection_enter", (slf,))
