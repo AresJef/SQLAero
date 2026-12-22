@@ -21,7 +21,7 @@ use std::{
 /// One lazily prepared physical-connection namespace, reused for later CALLs.
 pub(crate) fn slot_prefix<'a>(
     py: Python<'_>,
-    connection: &'a crate::connection::Connection,
+    connection: &'a crate::connection::ConnectionState,
 ) -> PyResult<&'a str> {
     crate::py_util::once_try_init(&connection.call_slots, || {
         let mut random = [0_u8; 8];

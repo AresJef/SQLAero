@@ -1,7 +1,9 @@
 //! One CALL's native request sequence; public result ownership stays outside.
 
 use super::Output;
-use crate::connection::{CommandRole, Connection, DriveFailure, OpError, ResourcePause};
+use crate::connection::{
+    CommandRole, Connection, ConnectionState, DriveFailure, OpError, ResourcePause,
+};
 use crate::errors;
 use crate::target::mysql::binding::call::{Direction, NativeCall};
 use pyo3::prelude::*;
@@ -94,7 +96,7 @@ struct State {
 fn internal(py: Python<'_>, message: &'static str) -> PyErr {
     errors::client(py, ClientErrorCode::InternalState, message)
 }
-fn codec(py: Python<'_>, connection: &Connection) -> PyResult<Option<OutputCodec>> {
+fn codec(py: Python<'_>, connection: &ConnectionState) -> PyResult<Option<OutputCodec>> {
     match connection.native.facts.lock() {
         Ok(facts) => Ok(facts.metadata_codec()),
         Err(error) => {
@@ -107,30 +109,6 @@ fn codec(py: Python<'_>, connection: &Connection) -> PyResult<Option<OutputCodec
 fn out(status: StatusFlags, metadata: Option<StatusFlags>) -> bool {
     (status | metadata.unwrap_or_default()).contains(StatusFlags::SERVER_PS_OUT_PARAMS)
 }
-fn query(
-    py: Python<'_>,
-    connection: &Connection,
-    lease: &mut CommandLease<'_>,
-    bytes: Vec<u8>,
-    policy: Policy,
-    streaming: bool,
-    outputs: usize,
-) -> PyResult<Query> {
-    MessageWriter::new(bytes.len(), policy.send_limit).map_err(|error| errors::wire(py, error))?;
-    let mut query = connection.query_job(py, lease, bytes, false)?;
-    if streaming {
-        query = query
-            .with_streaming()
-            .map_err(|error| errors::query(py, error))?;
-    }
-    if outputs != 0 {
-        query = query
-            .with_managed_outputs(outputs)
-            .map_err(|error| errors::query(py, error))?;
-    }
-    Ok(query)
-}
-
 impl Flow {
     #[expect(
         clippy::too_many_arguments,
@@ -146,6 +124,45 @@ impl Flow {
         scope: &Arc<Scope>,
         budget: &IoBudget,
     ) -> PyResult<Self> {
+        Self::build(
+            py,
+            connection,
+            native,
+            output,
+            policy,
+            scope,
+            budget,
+            |bytes| connection.query_job(py, lease, bytes, false),
+        )
+    }
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Shared CALL construction receives the existing operation policy, allocation and query factory"
+    )]
+    pub(crate) fn build(
+        py: Python<'_>,
+        connection: &ConnectionState,
+        native: NativeCall,
+        output: Arc<Output>,
+        policy: Policy,
+        scope: &Arc<Scope>,
+        budget: &IoBudget,
+        mut make: impl FnMut(Vec<u8>) -> PyResult<Query>,
+    ) -> PyResult<Self> {
+        let mut query = |bytes: Vec<u8>, streaming: bool, outputs: usize| -> PyResult<Query> {
+            MessageWriter::new(bytes.len(), policy.send_limit)
+                .map_err(|error| errors::wire(py, error))?;
+            let mut q = make(bytes)?;
+            if streaming {
+                q = q.with_streaming().map_err(|e| errors::query(py, e))?;
+            }
+            if outputs != 0 {
+                q = q
+                    .with_managed_outputs(outputs)
+                    .map_err(|e| errors::query(py, e))?;
+            }
+            Ok(q)
+        };
         crate::control::check(py, budget)?;
         let prepared = native.call.bytes.first() == Some(&0x17);
         if !matches!(native.call.bytes.first(), Some(3 | 0x17)) {
@@ -184,11 +201,7 @@ impl Flow {
                     ));
                 }
                 let current = query(
-                    py,
-                    connection,
-                    lease,
                     call.bytes,
-                    policy,
                     policy.streaming,
                     if prepared { expected } else { 0 },
                 )?;
@@ -215,10 +228,9 @@ impl Flow {
                 };
                 // All possible requests, including the sole safe rescue cleanup,
                 // are owned and checked before the first request can be sent.
-                let cleanup = query(py, connection, lease, cleanup, policy, false, 0)?;
+                let cleanup = query(cleanup, false, 0)?;
                 if let Some(combined) = combined {
-                    let current =
-                        query(py, connection, lease, combined, policy, policy.streaming, 0)?;
+                    let current = query(combined, policy.streaming, 0)?;
                     (
                         Layout::Combined,
                         Phase::Initialize,
@@ -229,17 +241,9 @@ impl Flow {
                         policy.streaming,
                     )
                 } else {
-                    let current = query(py, connection, lease, initialize, policy, false, 0)?;
-                    let call = query(
-                        py,
-                        connection,
-                        lease,
-                        call.bytes,
-                        policy,
-                        policy.streaming,
-                        0,
-                    )?;
-                    let select = query(py, connection, lease, select, policy, false, 0)?;
+                    let current = query(initialize, false, 0)?;
+                    let call = query(call.bytes, policy.streaming, 0)?;
+                    let select = query(select, false, 0)?;
                     (
                         Layout::Split,
                         Phase::Initialize,
@@ -292,6 +296,78 @@ impl Flow {
             state,
             _owner: owner,
         })
+    }
+    pub(crate) fn async_query(&mut self) -> (&mut Query, bool, bool, bool) {
+        let s = &mut self.state;
+        (
+            &mut s.current,
+            s.current_streaming,
+            s.layout == Layout::Native && s.expected != 0,
+            s.phase == Phase::Call,
+        )
+    }
+    pub(crate) fn accept_async(
+        &mut self,
+        py: Python<'_>,
+        conn: &ConnectionState,
+        event: crate::async_cursor::Event,
+    ) -> PyResult<Option<crate::async_cursor::Event>> {
+        use crate::async_cursor::Event;
+        let state = &mut self.state;
+        state.progress();
+        state.last_synchronized = state.current.is_finished();
+        match event {
+            Event::Output(status) => {
+                state.track(py, conn, status)?;
+                state.received_native(py)?;
+                Ok(None)
+            }
+            Event::Buffered(response) if state.phase != Phase::Call => {
+                state.accept_private(py, conn, state.phase, response)?;
+                Ok(None)
+            }
+            Event::Buffered(response) => {
+                state.accept_public(py, conn, &response)?;
+                Ok(Some(Event::Buffered(response)))
+            }
+            Event::Stream(StreamEvent::End {
+                total_rows: None,
+                completion,
+                ..
+            }) if state.phase == Phase::Cleanup => {
+                state.track(py, conn, completion.status_flags())?;
+                state.cleanup_done(py, conn)?;
+                Ok(None)
+            }
+            Event::Stream(event) if state.phase != Phase::Call => {
+                state.accept_private_stream(py, conn, event)?;
+                Ok(None)
+            }
+            Event::Stream(event) => {
+                state.public_event(py, conn, &event)?;
+                Ok(Some(Event::Stream(event)))
+            }
+        }
+    }
+    pub(crate) fn rescue(&mut self, py: Python<'_>, conn: &ConnectionState, error: &PyErr) -> bool {
+        let state = &mut self.state;
+        state.progress();
+        state.last_synchronized = state.current.is_finished();
+        state.output.fail();
+        let phase = state.phase;
+        state.note_failure(py, error, phase);
+        if !state.variables_touched || state.cleanup_confirmed {
+            return false;
+        }
+        if phase != Phase::Cleanup
+            && !conn.native.is_closed()
+            && (state.last_synchronized || state.has_ordered_cleanup())
+            && state.prepare_cleanup(py).is_ok()
+        {
+            return true;
+        }
+        conn.native.retire();
+        false
     }
     pub(crate) fn is_finished(&self) -> bool {
         matches!(self.state.phase, Phase::Done | Phase::Failed)
@@ -439,7 +515,7 @@ impl State {
     fn track(
         &mut self,
         py: Python<'_>,
-        connection: &Connection,
+        connection: &ConnectionState,
         status: StatusFlags,
     ) -> PyResult<()> {
         if status.contains(StatusFlags::SERVER_SESSION_STATE_CHANGED) {
@@ -447,7 +523,12 @@ impl State {
         }
         Ok(())
     }
-    fn more(&mut self, py: Python<'_>, connection: &Connection, expected: bool) -> PyResult<()> {
+    fn more(
+        &mut self,
+        py: Python<'_>,
+        connection: &ConnectionState,
+        expected: bool,
+    ) -> PyResult<()> {
         if self.current.is_finished() == expected {
             // A structurally valid packet cannot prove an omitted known stage
             // executed. Do not guess a safe replay of its cleanup request.
@@ -462,7 +543,7 @@ impl State {
         }
         Ok(())
     }
-    fn initialized(&mut self, py: Python<'_>, connection: &Connection) -> PyResult<()> {
+    fn initialized(&mut self, py: Python<'_>, connection: &ConnectionState) -> PyResult<()> {
         self.more(py, connection, self.layout == Layout::Combined)?;
         self.phase = Phase::Call;
         if self.layout == Layout::Split {
@@ -477,7 +558,7 @@ impl State {
     fn called(
         &mut self,
         py: Python<'_>,
-        connection: &Connection,
+        connection: &ConnectionState,
         confirmation: CommandConfirmation,
     ) -> PyResult<()> {
         self.call_confirmation = Some(confirmation);
@@ -512,7 +593,7 @@ impl State {
     fn selected(
         &mut self,
         py: Python<'_>,
-        connection: &Connection,
+        connection: &ConnectionState,
         rows: RowBatch,
         codec: Option<OutputCodec>,
     ) -> PyResult<()> {
@@ -567,7 +648,7 @@ impl State {
         }
         Ok(())
     }
-    fn cleanup_done(&mut self, py: Python<'_>, connection: &Connection) -> PyResult<()> {
+    fn cleanup_done(&mut self, py: Python<'_>, connection: &ConnectionState) -> PyResult<()> {
         self.more(py, connection, false)?;
         self.cleanup_confirmed = true;
         self.last_synchronized = true;
@@ -594,6 +675,15 @@ impl State {
             CommandRole::InternalControl,
         );
         let response = self.received(result)?;
+        self.accept_private(py, connection, phase, response)
+    }
+    fn accept_private(
+        &mut self,
+        py: Python<'_>,
+        connection: &ConnectionState,
+        phase: Phase,
+        response: Response,
+    ) -> PyResult<()> {
         self.track(py, connection, response.completion().status_flags())?;
         match (phase, response) {
             (Phase::Initialize, Response::Command(_)) => self.initialized(py, connection),
@@ -647,32 +737,37 @@ impl State {
                         );
                         self.received(result)?
                     };
-                    let metadata = match &response {
-                        Response::Rows(rows) => rows.metadata_status,
-                        _ => None,
-                    };
-                    self.no_unmanaged_output(py, response.completion().status_flags(), metadata)?;
-                    if matches!(response, Response::Command(_)) {
-                        self.called(
-                            py,
-                            connection,
-                            CommandConfirmation::from_response(&response),
-                        )?;
-                    }
-                    self.track(py, connection, response.completion().status_flags())?;
-                    if matches!(response, Response::Rows(_)) {
-                        self.public_codec = self.live_codec;
-                    }
+                    self.accept_public(py, connection, &response)?;
                     return Ok(Some(response));
                 }
                 _ => self.private_buffered(py, connection, lease, budget)?,
             }
         }
     }
+    fn accept_public(
+        &mut self,
+        py: Python<'_>,
+        connection: &ConnectionState,
+        response: &Response,
+    ) -> PyResult<()> {
+        let metadata = match response {
+            Response::Rows(rows) => rows.metadata_status,
+            _ => None,
+        };
+        self.no_unmanaged_output(py, response.completion().status_flags(), metadata)?;
+        if matches!(response, Response::Command(_)) {
+            self.called(py, connection, CommandConfirmation::from_response(response))?;
+        }
+        self.track(py, connection, response.completion().status_flags())?;
+        if matches!(response, Response::Rows(_)) {
+            self.public_codec = self.live_codec;
+        }
+        Ok(())
+    }
     fn public_event(
         &mut self,
         py: Python<'_>,
-        connection: &Connection,
+        connection: &ConnectionState,
         event: &StreamEvent,
     ) -> PyResult<()> {
         match event {
@@ -769,68 +864,76 @@ impl State {
                 self.boundary = self.phase == Phase::Call;
                 return Ok(Some(event));
             }
-            match (self.phase, event) {
-                (
-                    Phase::Initialize,
-                    StreamEvent::End {
-                        total_rows: None,
-                        completion,
-                        ..
-                    },
-                ) => {
-                    self.track(py, connection, completion.status_flags())?;
-                    self.initialized(py, connection)?;
+            self.accept_private_stream(py, connection, event)?;
+        }
+    }
+    fn accept_private_stream(
+        &mut self,
+        py: Python<'_>,
+        connection: &ConnectionState,
+        event: StreamEvent,
+    ) -> PyResult<()> {
+        match (self.phase, event) {
+            (
+                Phase::Initialize,
+                StreamEvent::End {
+                    total_rows: None,
+                    completion,
+                    ..
+                },
+            ) => {
+                self.track(py, connection, completion.status_flags())?;
+                self.initialized(py, connection)?;
+            }
+            (Phase::Select, StreamEvent::Header(_)) => {
+                self.private_header = true;
+                self.select_codec = self.live_codec;
+            }
+            (Phase::Select, StreamEvent::Rows(rows)) => {
+                if self.private_row.is_some() || rows.row_count != 1 {
+                    return Err(errors::wire(
+                        py,
+                        WireError::Malformed("private CALL SELECT returned more than one row"),
+                    ));
                 }
-                (Phase::Select, StreamEvent::Header(_)) => {
-                    self.private_header = true;
-                    self.select_codec = self.live_codec;
-                }
-                (Phase::Select, StreamEvent::Rows(rows)) => {
-                    if self.private_row.is_some() || rows.row_count != 1 {
+                self.private_row = Some(rows);
+            }
+            (
+                Phase::Select,
+                StreamEvent::End {
+                    total_rows: Some(1),
+                    tail,
+                    completion,
+                    ..
+                },
+            ) => {
+                self.track(py, connection, completion.status_flags())?;
+                if let Some(tail) = tail {
+                    if self.private_row.is_some() || tail.row_count != 1 {
                         return Err(errors::wire(
                             py,
                             WireError::Malformed("private CALL SELECT returned more than one row"),
                         ));
                     }
-                    self.private_row = Some(rows);
+                    self.private_row = Some(tail);
                 }
-                (
-                    Phase::Select,
-                    StreamEvent::End {
-                        total_rows: Some(1),
-                        tail,
-                        completion,
-                        ..
-                    },
-                ) => {
-                    self.track(py, connection, completion.status_flags())?;
-                    if let Some(tail) = tail {
-                        if self.private_row.is_some() || tail.row_count != 1 {
-                            return Err(errors::wire(
-                                py,
-                                WireError::Malformed(
-                                    "private CALL SELECT returned more than one row",
-                                ),
-                            ));
-                        }
-                        self.private_row = Some(tail);
-                    }
-                    if !self.private_header {
-                        return Err(internal(py, "CALL output has no complete metadata header"));
-                    }
-                    let rows = self.private_row.take().ok_or_else(|| {
-                        internal(py, "CALL output SELECT returned no complete row")
-                    })?;
-                    self.selected(py, connection, rows, self.select_codec)?;
+                if !self.private_header {
+                    return Err(internal(py, "CALL output has no complete metadata header"));
                 }
-                _ => {
-                    return Err(errors::wire(
-                        py,
-                        WireError::Malformed("unexpected private CALL streaming response"),
-                    ));
-                }
+                let rows = self
+                    .private_row
+                    .take()
+                    .ok_or_else(|| internal(py, "CALL output SELECT returned no complete row"))?;
+                self.selected(py, connection, rows, self.select_codec)?;
+            }
+            _ => {
+                return Err(errors::wire(
+                    py,
+                    WireError::Malformed("unexpected private CALL streaming response"),
+                ));
             }
         }
+        Ok(())
     }
     fn has_ordered_cleanup(&self) -> bool {
         self.layout == Layout::Combined
@@ -871,16 +974,7 @@ impl State {
         }
     }
 
-    fn clean_once(
-        &mut self,
-        py: Python<'_>,
-        connection: &Connection,
-        lease: &mut CommandLease<'_>,
-        budget: &mut IoBudget,
-    ) -> PyResult<()> {
-        OpError::check(py, budget).inspect_err(|error| {
-            self.interrupted |= matches!(error, OpError::Signal(_));
-        })?;
+    fn prepare_cleanup(&mut self, py: Python<'_>) -> PyResult<()> {
         if self.cleanup_attempted {
             return Err(internal(
                 py,
@@ -901,6 +995,19 @@ impl State {
             self.current_streaming = false;
         }
         self.phase = Phase::Cleanup;
+        Ok(())
+    }
+    fn clean_once(
+        &mut self,
+        py: Python<'_>,
+        connection: &Connection,
+        lease: &mut CommandLease<'_>,
+        budget: &mut IoBudget,
+    ) -> PyResult<()> {
+        OpError::check(py, budget).inspect_err(|error| {
+            self.interrupted |= matches!(error, OpError::Signal(_));
+        })?;
+        self.prepare_cleanup(py)?;
         if self.current_streaming {
             self.drive_cleanup_stream(
                 py,
@@ -961,9 +1068,13 @@ impl State {
         self.output.fail();
         self.phase = Phase::Failed;
         self.boundary = false;
+        self.note_failure(py, &primary, stage);
+        primary
+    }
+    fn note_failure(&self, py: Python<'_>, primary: &PyErr, stage: Phase) {
         errors::note_format(
             py,
-            &primary,
+            primary,
             format_args!(
                 "while {}; CALL sending started={}, CALL completion confirmed={}, complete OUT carrier received={}, output committed={}, private cleanup confirmed={}; no CALL request was replayed; these facts do not imply transaction commit",
                 stage.name(),
@@ -974,7 +1085,6 @@ impl State {
                 self.cleanup_confirmed
             ),
         );
-        primary
     }
 }
 

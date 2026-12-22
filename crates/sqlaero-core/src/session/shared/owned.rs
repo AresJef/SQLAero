@@ -306,6 +306,15 @@ impl OwnedLease {
         Ok(self.owner.take())
     }
 
+    /// Stage another request under the same exclusive permit before the host
+    /// can suspend for its write barrier. The previous command's confirmed
+    /// facts stay published, but cancellation now concerns the unsent request.
+    /// # Errors
+    /// Rejects an unfinished response, lost slot or cancelled operation.
+    pub fn stage_next_command(&mut self) -> Result<(), QueryError> {
+        self.slot.step(|operation| operation.begin(false))
+    }
+
     /// Drive a buffered query, including authorized LOCAL uploads.
     /// # Errors
     /// Preserves query, deadline, cancellation and file errors.

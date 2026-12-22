@@ -645,7 +645,7 @@ fn push_row(py: Python<'_>, budget: &dyn Checkpoint, blocks: &mut Blocks) -> PyR
     Ok(true)
 }
 
-struct Continuation {
+pub(crate) struct Continuation {
     sql: Py<PyString>,
     rows: Option<super::rows::SuspendedRows>,
     mode: PlanMode,
@@ -664,7 +664,7 @@ struct Batch {
 }
 
 impl Planner<'_, '_> {
-    fn suspend(self) -> PyResult<Continuation> {
+    pub(crate) fn suspend(self) -> PyResult<Continuation> {
         Ok(Continuation {
             sql: self.sql.unbind(),
             rows: self.rows.map(Rows::suspend).transpose()?,
@@ -701,20 +701,7 @@ impl Batch {
             None,
         );
         let control = crate::control::Control::new(&budget, &|| Ok(()));
-        // Test the root protocol before container dispatch. AsyncIterable
-        // examines the type MRO without invoking an __aiter__ descriptor and
-        // also recognizes virtual subclasses without a visible class slot.
-        if let Some(value) = args
-            && value.get_type().is_subclass(
-                &sql.py()
-                    .import("collections.abc")?
-                    .getattr("AsyncIterable")?,
-            )?
-        {
-            return Err(pyo3::exceptions::PyTypeError::new_err(
-                "args must be synchronous, not AsyncIterable",
-            ));
-        }
+        synchronous_args(sql.py(), args)?;
         let mode = if prepared {
             PlanMode::PreparedNative
         } else {
@@ -753,20 +740,7 @@ impl Batch {
         };
         let control = crate::control::Control::new(&self.budget, &|| Ok(()));
         let types = self.types.get();
-        let mut planner = Planner {
-            sql: state.sql.into_bound(py),
-            rows: state
-                .rows
-                .map(|rows| rows.resume(py, types, &control))
-                .transpose()?,
-            mode: state.mode,
-            types,
-            merge: state.merge,
-            prepared: state.prepared,
-            pending: state.pending,
-            source_end: state.source_end,
-            finished: state.finished,
-        };
+        let mut planner = state.resume(py, types, &control)?;
         let Some(request) = planner.next(py, &context, &control)? else {
             return Ok(None);
         };
@@ -786,13 +760,7 @@ impl Batch {
     ) -> Result<(), pyo3::class::PyTraverseError> {
         visit.call(&self.types)?;
         if let Some(state) = &self.continuation {
-            visit.call(&state.sql)?;
-            if let Some(rows) = &state.rows {
-                rows.traverse(&visit)?;
-            }
-            if let Some(pending) = &state.pending {
-                pending.conversions.traverse(&visit)?;
-            }
+            state.traverse(&visit)?;
         }
         Ok(())
     }
@@ -801,6 +769,59 @@ impl Batch {
     }
     fn __clear__(&mut self) {
         self.close();
+    }
+}
+
+pub(crate) fn synchronous_args(py: Python<'_>, args: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
+    // Test the root protocol before container dispatch. AsyncIterable
+    // examines the type MRO without invoking an __aiter__ descriptor and
+    // also recognizes virtual subclasses without a visible class slot.
+    if let Some(value) = args
+        && value
+            .get_type()
+            .is_subclass(&py.import("collections.abc")?.getattr("AsyncIterable")?)?
+    {
+        return Err(pyo3::exceptions::PyTypeError::new_err(
+            "args must be synchronous, not AsyncIterable",
+        ));
+    }
+    Ok(())
+}
+impl Continuation {
+    pub(crate) fn resume<'py, 'a>(
+        self,
+        py: Python<'py>,
+        types: &'a ScalarTypes,
+        control: &dyn Checkpoint,
+    ) -> PyResult<Planner<'a, 'py>> {
+        let state = self;
+        Ok(Planner {
+            sql: state.sql.into_bound(py),
+            rows: state
+                .rows
+                .map(|rows| rows.resume(py, types, control))
+                .transpose()?,
+            mode: state.mode,
+            types,
+            merge: state.merge,
+            prepared: state.prepared,
+            pending: state.pending,
+            source_end: state.source_end,
+            finished: state.finished,
+        })
+    }
+    pub(crate) fn traverse(
+        &self,
+        visit: &pyo3::class::PyVisit<'_>,
+    ) -> Result<(), pyo3::class::PyTraverseError> {
+        visit.call(&self.sql)?;
+        if let Some(rows) = &self.rows {
+            rows.traverse(visit)?;
+        }
+        if let Some(pending) = &self.pending {
+            pending.conversions.traverse(visit)?;
+        }
+        Ok(())
     }
 }
 

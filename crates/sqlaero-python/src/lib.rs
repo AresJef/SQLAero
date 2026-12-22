@@ -8,6 +8,7 @@
 mod async_bridge;
 mod async_connection;
 mod async_rt;
+mod async_transaction;
 mod call;
 mod call_output;
 mod compression;
@@ -16,6 +17,7 @@ mod connect_options;
 mod connection;
 mod control;
 mod cursor;
+use cursor::async_cursor;
 mod diagnostics;
 mod errors;
 mod input;
@@ -116,6 +118,11 @@ fn _sqlaero(module: &Bound<'_, PyModule>) -> PyResult<()> {
     errors::register(module)?;
     async_bridge::register(module)?;
     module.add_function(wrap_pyfunction!(async_connection::aconnect, module)?)?;
+    async_cursor::register(module)?;
+    module.setattr(
+        "_AsyncTransaction",
+        class_type::<async_transaction::Transaction>(module.py())?,
+    )?;
     module.setattr(
         "AsyncConnection",
         class_type::<async_connection::AsyncConnection>(module.py())?,

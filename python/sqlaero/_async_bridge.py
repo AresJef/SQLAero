@@ -189,3 +189,76 @@ async def _slow(peer: Any, milliseconds: int) -> int:
 
 # Names consumed dynamically by the extension and external loopback probes.
 _hooks = (_open, _command, _connection_enter, _connection_exit, _acquire, _enter, _release, _local, _executemany, _resume, _slow)
+
+
+async def _transaction_enter(scope: Any) -> Any:
+    cursor = scope._start()
+    try:
+        await _run(scope._begin())
+        scope._claim(cursor)
+        return cursor
+    except BaseException:
+        scope._revoke()
+        raise
+
+
+async def _transaction_exit(scope: Any, connection: Any, value: Any) -> None:
+    cursor = scope._take()
+    try:
+        if isinstance(value, _CancelledError):
+            cursor._abort()
+            return
+        closing = True
+        try:
+            await cursor.close()
+            closing = False
+            await _run(scope._end(value is None))
+        except _CancelledError:
+            if not scope._exit_confirmed():
+                cursor._abort()
+            raise
+        except BaseException as error:
+            if not isinstance(error, _native.InterfaceBusyError) and not scope._exit_confirmed():
+                connection._retire()
+            if value is None:
+                raise
+            scope._cleanup(value, error, not closing)
+    finally:
+        scope._release()
+
+
+async def _cursor_enter(cursor: Any) -> Any:
+    cursor._check()
+    return cursor
+
+
+async def _cursor_exit(cursor: Any, value: Any) -> None:
+    cursor._check_loop()
+    if isinstance(value, _CancelledError):
+        cursor._abort()
+        return
+    try:
+        await cursor.close()
+    except _CancelledError:
+        cursor._abort()
+        raise
+    except BaseException as error:
+        if value is None:
+            raise
+        cursor._cleanup(value, error)
+
+
+async def _cursor(cursor: Any, method: str, *args: Any) -> Any:
+    driver = cursor._begin(method, args)
+    try:
+        reply = None
+        while True:
+            result = driver.step(reply)
+            if not isinstance(result, _native._AsyncOperation):
+                return result
+            reply = await _run(result)
+    finally:
+        driver.finish()
+
+
+_hooks += (_cursor, _cursor_enter, _cursor_exit, _transaction_enter, _transaction_exit)

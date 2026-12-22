@@ -445,7 +445,7 @@ impl Drop for Operation<'_> {
 }
 
 impl Reader {
-    fn finish_operation(&self) {
+    pub(crate) fn finish_operation(&self) {
         // Retirement never frees an active fetch's owned Arc. Clear only the
         // Reader's retained rows after that operation reaches its safe exit.
         if self.lifecycle.finish() {
@@ -924,7 +924,7 @@ impl Reader {
         Ok(OwnedOperation(owner))
     }
 
-    fn begin_operation(&self, py: Python<'_>) -> PyResult<()> {
+    pub(crate) fn begin_operation(&self, py: Python<'_>) -> PyResult<()> {
         if !self.lifecycle.try_begin() {
             return Err(errors::client(
                 py,
@@ -1385,6 +1385,14 @@ impl Reader {
         mode: &str,
     ) -> PyResult<()> {
         let _operation = self.operation(py)?;
+        self.scroll_owned(py, value, mode)
+    }
+    pub(crate) fn scroll_owned(
+        &self,
+        py: Python<'_>,
+        value: &Bound<'_, PyAny>,
+        mode: &str,
+    ) -> PyResult<()> {
         self.open(py)?;
         let absolute = Self::scroll_absolute(py, value, mode)?;
         let offset =

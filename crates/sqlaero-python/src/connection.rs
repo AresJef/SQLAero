@@ -131,6 +131,17 @@ pub(crate) fn apply_completion(
     })
 }
 
+pub(crate) fn context_request(py: Python<'_>, limit: usize) -> PyResult<Vec<u8>> {
+    let mut request = Vec::new();
+    writer::append(
+            &mut request,
+            b"\x03SELECT @@SESSION.character_set_client,@@SESSION.character_set_connection,@@SESSION.character_set_results,@@SESSION.collation_connection,@@SESSION.sql_mode,@@SESSION.time_zone",
+            limit,
+        )
+        .map_err(|error| errors::wire(py, error))?;
+    Ok(request)
+}
+
 fn close_error(py: Python<'_>, error: CloseError) -> PyErr {
     match error {
         CloseError::Access(error) => errors::access(py, error),
@@ -546,7 +557,7 @@ impl std::ops::Deref for Connection {
 
 pub(crate) struct ConnectionState {
     origin_pid: u32,
-    scheduled: AtomicBool,
+    pub(crate) scheduled: AtomicBool,
     pub(crate) native: Arc<NativeConnection>,
     runtime: Mutex<Runtime>,
     pub(crate) types: Py<ScalarTypes>,
@@ -566,6 +577,66 @@ pub(crate) struct ConnectionState {
     pub(crate) transaction_scope: Arc<AtomicBool>,
 }
 impl ConnectionState {
+    pub(crate) fn selector(
+        py: Python<'_>,
+        selector: Option<&Bound<'_, PyAny>>,
+        streaming: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<(crate::cursor::CursorFormat, bool)> {
+        use crate::cursor::CursorFormat::*;
+        let (format, selected_stream) = match selector.filter(|value| !value.is_none()) {
+            None => (Tuple, false),
+            Some(value)
+                if let Some(selected) = crate::cursor::async_cursor::selector(py, value) =>
+            {
+                selected
+            }
+            Some(value)
+                if value.is(py.get_type::<Cursor>()) || value.is(py.get_type::<PyTuple>()) =>
+            {
+                (Tuple, false)
+            }
+            Some(value)
+                if value.is(py.get_type::<crate::cursor::DictCursor>())
+                    || value.is(py.get_type::<pyo3::types::PyDict>()) =>
+            {
+                (Dict, false)
+            }
+            Some(value) if value.is(py.get_type::<crate::cursor::SSCursor>()) => (Tuple, true),
+            Some(value) if value.is(py.get_type::<crate::cursor::SSDictCursor>()) => (Dict, true),
+            Some(value) if value.is(py.get_type::<crate::cursor::ArrowCursor>()) => (Arrow, false),
+            Some(value) if value.is(py.get_type::<crate::cursor::SSArrowCursor>()) => (Arrow, true),
+            Some(value) if value.is(py.get_type::<crate::cursor::PandasCursor>()) => {
+                (Pandas, false)
+            }
+            Some(value) if value.is(py.get_type::<crate::cursor::SSPandasCursor>()) => {
+                (Pandas, true)
+            }
+            Some(value) if value.is(py.get_type::<crate::cursor::PolarsCursor>()) => {
+                (Polars, false)
+            }
+            Some(value) if value.is(py.get_type::<crate::cursor::SSPolarsCursor>()) => {
+                (Polars, true)
+            }
+            Some(value) => match crate::providers::match_columnar_selector(py, value)? {
+                Some(crate::providers::ColumnarProvider::Arrow) => (Arrow, false),
+                Some(crate::providers::ColumnarProvider::Pandas) => (Pandas, false),
+                Some(crate::providers::ColumnarProvider::Polars) => (Polars, false),
+                None => {
+                    return Err(errors::builtin_message::<PyTypeError>(
+                        py,
+                        "cursor must be None, a SQLAero Cursor class, tuple, dict, pyarrow.Table, pandas.DataFrame or polars.DataFrame",
+                    ));
+                }
+            },
+        };
+        let streaming = streaming
+            .filter(|value| !value.is_none())
+            .map_or(Ok(selected_stream), |value| {
+                config::boolean(value, "streaming")
+            })?;
+        Ok((format, streaming))
+    }
+
     pub(crate) fn schedule(&self) {
         if !self.native.is_closed() {
             self.scheduled
@@ -766,13 +837,7 @@ impl Connection {
         // This fixed, unquoted ASCII command is valid independently of SQL
         // mode under MySQL's admitted ASCII-compatible client charsets. Its
         // fields use their returned collation IDs, never a guessed old codec.
-        let mut request = Vec::new();
-        writer::append(
-            &mut request,
-            b"\x03SELECT @@SESSION.character_set_client,@@SESSION.character_set_connection,@@SESSION.character_set_results,@@SESSION.collation_connection,@@SESSION.sql_mode,@@SESSION.time_zone",
-            self.max_send,
-        )
-        .map_err(|error| errors::wire(py, error))?;
+        let request = context_request(py, self.max_send)?;
         let job = self.query_job(py, lease, request, false)?;
         let response = self.drive(py, lease, job, budget, CommandRole::InternalControl)?;
         let Response::Rows(rows) = response else {
@@ -1211,60 +1276,6 @@ impl Connection {
         })()
         .map_err(|error| errors::at(py, error, stage))
     }
-    pub(crate) fn selector(
-        py: Python<'_>,
-        selector: Option<&Bound<'_, PyAny>>,
-        streaming: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<(crate::cursor::CursorFormat, bool)> {
-        use crate::cursor::CursorFormat::*;
-        let (format, selected_stream) = match selector.filter(|value| !value.is_none()) {
-            None => (Tuple, false),
-            Some(value)
-                if value.is(py.get_type::<Cursor>()) || value.is(py.get_type::<PyTuple>()) =>
-            {
-                (Tuple, false)
-            }
-            Some(value)
-                if value.is(py.get_type::<crate::cursor::DictCursor>())
-                    || value.is(py.get_type::<pyo3::types::PyDict>()) =>
-            {
-                (Dict, false)
-            }
-            Some(value) if value.is(py.get_type::<crate::cursor::SSCursor>()) => (Tuple, true),
-            Some(value) if value.is(py.get_type::<crate::cursor::SSDictCursor>()) => (Dict, true),
-            Some(value) if value.is(py.get_type::<crate::cursor::ArrowCursor>()) => (Arrow, false),
-            Some(value) if value.is(py.get_type::<crate::cursor::SSArrowCursor>()) => (Arrow, true),
-            Some(value) if value.is(py.get_type::<crate::cursor::PandasCursor>()) => {
-                (Pandas, false)
-            }
-            Some(value) if value.is(py.get_type::<crate::cursor::SSPandasCursor>()) => {
-                (Pandas, true)
-            }
-            Some(value) if value.is(py.get_type::<crate::cursor::PolarsCursor>()) => {
-                (Polars, false)
-            }
-            Some(value) if value.is(py.get_type::<crate::cursor::SSPolarsCursor>()) => {
-                (Polars, true)
-            }
-            Some(value) => match crate::providers::match_columnar_selector(py, value)? {
-                Some(crate::providers::ColumnarProvider::Arrow) => (Arrow, false),
-                Some(crate::providers::ColumnarProvider::Pandas) => (Pandas, false),
-                Some(crate::providers::ColumnarProvider::Polars) => (Polars, false),
-                None => {
-                    return Err(errors::builtin_message::<PyTypeError>(
-                        py,
-                        "cursor must be None, a SQLAero Cursor class, tuple, dict, pyarrow.Table, pandas.DataFrame or polars.DataFrame",
-                    ));
-                }
-            },
-        };
-        let streaming = streaming
-            .filter(|value| !value.is_none())
-            .map_or(Ok(selected_stream), |value| {
-                config::boolean(value, "streaming")
-            })?;
-        Ok((format, streaming))
-    }
     fn savepoint(
         &self,
         py: Python<'_>,
@@ -1438,7 +1449,7 @@ impl Connection {
         prepared: Argument<'_>,
     ) -> PyResult<Py<PyAny>> {
         slf.open(py)?;
-        let (format, streaming) = Self::selector(py, cursor, streaming)?;
+        let (format, streaming) = ConnectionState::selector(py, cursor, streaming)?;
         let prepared = prepared
             .0
             .as_ref()
@@ -1465,7 +1476,7 @@ impl Connection {
         prepared: Argument<'_>,
     ) -> PyResult<crate::transaction::Transaction> {
         slf.open(py)?;
-        let (format, streaming) = Self::selector(py, cursor, streaming)?;
+        let (format, streaming) = ConnectionState::selector(py, cursor, streaming)?;
         let prepared = prepared
             .0
             .as_ref()

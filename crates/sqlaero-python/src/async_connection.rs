@@ -166,6 +166,7 @@ pub(crate) struct Dial {
 }
 pub(crate) enum Job {
     Dial(Box<Dial>),
+    Cursor(Box<crate::async_cursor::Work>),
     Command(Box<Command>),
 }
 pub(crate) enum Failure {
@@ -186,6 +187,7 @@ impl From<ConnectError> for Failure {
 }
 pub(crate) enum Delivery {
     Connected(Arc<ConnectConfig>, Box<initialize::Ready>),
+    Cursor(Box<crate::async_cursor::Reply>),
     Done,
     Alive(bool),
     Warnings(Box<Response>, Options, IoBudget),
@@ -242,12 +244,14 @@ impl Job {
     pub(crate) async fn drive(self, cancel: &CancelGate) -> Delivery {
         let stage = match &self {
             Self::Dial(_) => "connect",
+            Self::Cursor(_) => "cursor.execute",
             Self::Command(command) => command.kind.stage(),
         };
         let Some(gate) = async_rt::current_blocking_gate() else {
             return Delivery::Failed(Failure::Inactive, stage, None);
         };
         match self {
+            Self::Cursor(work) => Delivery::Cursor(work.drive(&gate, cancel).await),
             Self::Dial(dial) => dial
                 .run(&gate, cancel)
                 .await
@@ -324,6 +328,7 @@ impl Dial {
 impl Delivery {
     pub(crate) fn deliver(self, py: Python<'_>, owner: Py<BoundLoop>) -> PyResult<Py<PyAny>> {
         match self {
+            Self::Cursor(reply) => reply.deliver(py),
             Self::Done => Ok(py.None()),
             Self::Alive(alive) => Ok(crate::py_util::bool_obj(py, alive)?.into_any().unbind()),
             Self::Connected(config, ready) => {
@@ -407,7 +412,7 @@ pub(crate) struct AsyncConnection {
     state: ConnectionState,
     pub(crate) owner: Py<BoundLoop>,
     registration: Arc<Registration>,
-    capabilities: CapabilityFlags,
+    pub(crate) capabilities: CapabilityFlags,
     initial: Arc<Mutex<Option<Initialization>>>,
 }
 impl std::ops::Deref for AsyncConnection {
@@ -511,6 +516,14 @@ impl AsyncConnection {
             .call_method1("_command", (slf, kind as u8, value))
     }
     fn lease(&self, py: Python<'_>, kind: Kind) -> PyResult<(OwnedLease, Arc<AtomicBool>)> {
+        self.acquire_owned(py, kind, None)
+    }
+    pub(crate) fn acquire_owned(
+        &self,
+        py: Python<'_>,
+        kind: Kind,
+        owner: Option<&Arc<sqlaero_core::session::shared::OwnedCommand>>,
+    ) -> PyResult<(OwnedLease, Arc<AtomicBool>)> {
         if self.registration.detached.load(SeqCst) {
             async_rt::ensure_runtime(py)?.reattach(&self.native)?;
             self.registration.detached.store(false, SeqCst);
@@ -518,9 +531,8 @@ impl AsyncConnection {
         let settling = Arc::new(AtomicBool::new(true));
         let done = settling.clone();
         let native = self.native.clone();
-        let lease = self
-            .native
-            .try_owned(Some(Box::new(move |restored| {
+        let ticket: sqlaero_core::session::shared::OperationSettlement =
+            Box::new(move |restored| {
                 if !restored
                     && kind != Kind::Close
                     && let Ok(mut facts) = native.facts.lock()
@@ -531,8 +543,12 @@ impl AsyncConnection {
                     }
                 }
                 done.store(false, SeqCst);
-            })))
-            .map_err(|e| errors::access(py, e))?;
+            });
+        let lease = match owner {
+            Some(command) => command.resume_owned(Some(ticket)),
+            None => self.native.try_owned(Some(ticket)),
+        }
+        .map_err(|e| errors::access(py, e))?;
         *self
             .registration
             .active
@@ -540,7 +556,7 @@ impl AsyncConnection {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::downgrade(&lease.slot());
         Ok((lease, settling))
     }
-    fn query(&self, py: Python<'_>, bytes: Vec<u8>, discard: bool) -> PyResult<Query> {
+    pub(crate) fn query(&self, py: Python<'_>, bytes: Vec<u8>, discard: bool) -> PyResult<Query> {
         Query::with_pool(
             bytes,
             self.capabilities,
@@ -597,6 +613,7 @@ impl AsyncConnection {
             options: self.runtime(py)?.options,
             query: Some(self.query(py, bytes, true)?),
             multi: None,
+            managed_ack: None,
             init: Some(Confirmation {
                 query: self.query(py, confirm, false)?,
                 index: initial.index,
@@ -623,10 +640,26 @@ impl AsyncConnection {
     ) -> PyResult<Py<PyAny>> {
         self.check(py)?;
         let kind = Kind::from_code(py, code)?;
-        self.prepare(py, kind, value)
+        self.prepare(py, kind, value, None)
             .map_err(|e| errors::at(py, e, kind.stage()))
     }
-    fn prepare(&self, py: Python<'_>, kind: Kind, value: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+    pub(crate) fn managed_command(
+        &self,
+        py: Python<'_>,
+        kind: Kind,
+        ack: Arc<AtomicBool>,
+    ) -> PyResult<Py<PyAny>> {
+        self.check(py)?;
+        self.prepare(py, kind, py.None().bind(py), Some(ack))
+            .map_err(|e| errors::at(py, e, kind.stage()))
+    }
+    fn prepare(
+        &self,
+        py: Python<'_>,
+        kind: Kind,
+        value: &Bound<'_, PyAny>,
+        managed_ack: Option<Arc<AtomicBool>>,
+    ) -> PyResult<Py<PyAny>> {
         let runtime = self.runtime(py)?;
         let budget = runtime.timeouts.operation();
         let options = runtime.options;
@@ -638,7 +671,30 @@ impl AsyncConnection {
                 _ => return Err(errors::access(py, AccessError::Closed)),
             }
         }
+        if kind == Kind::Close {
+            let lease = self
+                .native
+                .try_close_command()
+                .map_err(|e| errors::access(py, e))?;
+            if lease.has_owned_response() {
+                self.native.retire();
+                return Ok(py.None());
+            }
+        }
         let (lease, settling) = self.lease(py, kind)?;
+        if kind == Kind::Begin
+            && managed_ack.is_some()
+            && self
+                .facts(py)?
+                .status
+                .is_some_and(|status| status.contains(StatusFlags::SERVER_STATUS_IN_TRANS))
+        {
+            return Err(errors::client(
+                py,
+                sqlaero_core::error::ClientErrorCode::SessionState,
+                "Connection already has an active transaction",
+            ));
+        }
         let mut multi = None;
         let mut request = Vec::new();
         let mut append = |bytes: &[u8]| {
@@ -724,6 +780,7 @@ impl AsyncConnection {
             query,
             multi,
             options,
+            managed_ack,
             init: None,
         };
         Ok(Py::new(py, self.submit(py, command, settling))?.into_any())
@@ -745,6 +802,7 @@ pub(crate) struct Command {
     query: Option<Query>,
     multi: Option<bool>,
     options: Options,
+    managed_ack: Option<Arc<AtomicBool>>,
     init: Option<Confirmation>,
 }
 impl Command {
@@ -793,6 +851,9 @@ impl Command {
                 }
             };
             if query.is_finished() {
+                if let Some(ack) = &self.managed_ack {
+                    ack.store(true, SeqCst);
+                }
                 progress.confirmed = Some(CommandConfirmation::from_response(&response));
                 progress.outcome = FailureOutcome::Confirmed;
                 progress.executed = true;
@@ -828,6 +889,9 @@ impl Command {
         gate: &AsyncBlockingGate,
         progress: &mut Progress,
     ) -> Result<Delivery, Failure> {
+        if self.kind != Kind::Close {
+            while self.lease.release_async(&mut self.budget).await?.is_some() {}
+        }
         let Some(mut query) = self.query.take() else {
             self.lease.close_async(&mut self.budget).await?;
             return Ok(Delivery::Done);
@@ -906,6 +970,17 @@ macro_rules! async_methods {
     ($api:ident, $($options:tt)*) => {
         $api!(AsyncConnection, {
 
+            /// Create a local asynchronous cursor without acquiring the wire.
+            #[pyo3(signature=(cursor=None,*,streaming=None,prepared=Argument::default()),text_signature="($self, cursor=None, *, streaming=None, prepared=False)")]
+            fn cursor(slf:&Bound<'_,Self>,cursor:Option<&Bound<'_,PyAny>>,streaming:Option<&Bound<'_,PyAny>>,prepared:Argument<'_>)->PyResult<Py<PyAny>> {
+                crate::async_cursor::Selection::parse(slf,cursor,streaming,prepared)?.create(slf,false)
+            }
+            /// Create a single-use managed asynchronous transaction.
+            #[pyo3(signature=(cursor=None,*,streaming=None,prepared=Argument::default()),text_signature="($self, cursor=None, *, streaming=None, prepared=False)")]
+            fn transaction(slf:&Bound<'_,Self>,cursor:Option<&Bound<'_,PyAny>>,streaming:Option<&Bound<'_,PyAny>>,prepared:Argument<'_>)->PyResult<crate::async_transaction::Transaction> {
+                let selection=crate::async_cursor::Selection::parse(slf,cursor,streaming,prepared)?;
+                Ok(crate::async_transaction::Transaction::new(slf.clone().unbind(),selection))
+            }
             fn __aenter__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
                 slf.py().import("sqlaero._async_bridge")?.call_method1("_connection_enter", (slf,))
             }

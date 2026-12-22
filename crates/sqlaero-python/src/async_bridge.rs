@@ -660,5 +660,6 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.setattr("_BoundLoop", crate::class_type::<BoundLoop>(py)?)?;
     module.setattr("_AsyncAcquire", crate::class_type::<Acquire>(py)?)?;
     module.setattr("_AsyncPeer", crate::class_type::<Client>(py)?)?;
+    module.setattr("_AsyncOperation", crate::class_type::<Operation>(py)?)?;
     Planner::register_batch(module)
 }

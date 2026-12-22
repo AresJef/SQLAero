@@ -612,6 +612,42 @@ fn async_prefetched_response_survives_detach_and_managed_delivery() {
 }
 
 #[test]
+fn async_cancel_before_next_write_retains_the_confirmed_prefix() {
+    run(async {
+        let (connection, mut peer) = pair().await;
+        let count = Arc::new(AtomicUsize::new(0));
+        let initial = connection.try_owned(ticket(&count, true));
+        assert!(initial.is_ok());
+        let Ok(mut lease) = initial else {
+            return;
+        };
+        assert!(peer.write_all(OK).is_ok());
+        assert!(
+            lease
+                .query_async(
+                    &mut query(b"\x03SET @x=1"),
+                    &mut budget(),
+                    &AsyncBlockingGate::new(16),
+                    &[],
+                )
+                .await
+                .is_ok()
+        );
+        assert!(lease.stage_next_command().is_ok());
+        assert!(matches!(connection.try_owned(None), Err(AccessError::Busy)));
+        lease.slot().cancel();
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert!(connection.try_owned(None).is_ok());
+        assert!(
+            connection
+                .facts
+                .lock()
+                .is_ok_and(|facts| facts.checkout_change() == CheckoutChange::Changed)
+        );
+    });
+}
+
+#[test]
 fn async_late_cancellation_cannot_claim_completed_lease() {
     run(async {
         let (connection, mut peer) = pair().await;

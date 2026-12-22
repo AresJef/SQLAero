@@ -154,8 +154,8 @@ struct Counts {
 }
 /// Independent buffered result and read position. Commands use their owning
 /// Connection; local fetches never acquire the connection's network lease.
-pub(crate) struct CursorCore {
-    pub(crate) connection: Py<Connection>,
+pub(crate) struct CursorCore<C = Connection> {
+    pub(crate) connection: Py<C>,
     reader: Reader,
     settings: Mutex<Settings>,
     counts: Mutex<Option<Counts>>,
@@ -1117,6 +1117,10 @@ impl CursorCore {
         }
         result
     }
+}
+impl<C: pyo3::PyClass + std::ops::Deref<Target = crate::connection::ConnectionState>>
+    CursorCore<C>
+{
     /// Stop future operations after mandatory transaction cleanup failed. Any
     /// already active Reader operation retains and releases its own data.
     pub(crate) fn retire(&self) {
@@ -1139,7 +1143,7 @@ impl CursorCore {
     }
 
     fn with_format(
-        connection: Py<Connection>,
+        connection: Py<C>,
         types: Py<OutputTypes>,
         options: Options,
         format: CursorFormat,
@@ -1159,6 +1163,8 @@ impl CursorCore {
             prepared,
         }
     }
+}
+impl CursorCore {
     pub(crate) fn create(
         py: Python<'_>,
         connection: Py<Connection>,
@@ -1201,6 +1207,10 @@ impl CursorCore {
             }
         }
     }
+}
+impl<C: pyo3::PyClass + std::ops::Deref<Target = crate::connection::ConnectionState>>
+    CursorCore<C>
+{
     fn settings(&self, py: Python<'_>) -> PyResult<MutexGuard<'_, Settings>> {
         self.settings.lock().map_err(|error| {
             drop(error.into_inner());
@@ -1272,6 +1282,8 @@ impl CursorCore {
         *self.counters(py)? = Some(counts);
         Ok(())
     }
+}
+impl CursorCore {
     #[expect(
         clippy::too_many_arguments,
         reason = "one concrete request shares the operation's existing owners and policy"
@@ -1539,7 +1551,10 @@ impl CursorCore {
             }
         }
     }
-
+}
+impl<C: pyo3::PyClass + std::ops::Deref<Target = crate::connection::ConnectionState>>
+    CursorCore<C>
+{
     fn handoff(
         &self,
         py: Python<'_>,
@@ -1557,6 +1572,8 @@ impl CursorCore {
         }
         Ok(())
     }
+}
+impl CursorCore {
     fn resolve_prepared(
         py: Python<'_>,
         connection: &Connection,
@@ -2073,7 +2090,10 @@ impl CursorCore {
         drop(self.replace_results(py, published)?);
         result
     }
-
+}
+impl<C: pyo3::PyClass + std::ops::Deref<Target = crate::connection::ConnectionState>>
+    CursorCore<C>
+{
     // Return displaced owners only after the results guard has been released.
     fn replace_results(&self, py: Python<'_>, mut published: Results) -> PyResult<ReplacedResults> {
         let mut state = self.results(py)?;
@@ -2094,8 +2114,7 @@ impl CursorCore {
         drop(state);
         Ok((previous, rejected))
     }
-}
-impl CursorCore {
+
     fn decode_option(&self, py: Python<'_>, read: impl FnOnce(Options) -> bool) -> PyResult<bool> {
         Ok(read(self.settings(py)?.options))
     }
@@ -2181,7 +2200,8 @@ impl CursorCore {
         })()
         .map_err(|error| errors::at(py, error, "cursor.mogrify"))
     }
-
+}
+impl CursorCore {
     fn execute<'py>(
         &self,
         py: Python<'py>,
@@ -2266,7 +2286,10 @@ impl CursorCore {
         }
         Ok(None)
     }
-
+}
+impl<C: pyo3::PyClass + std::ops::Deref<Target = crate::connection::ConnectionState>>
+    CursorCore<C>
+{
     fn batch_row_count<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let count = self.results(py)?.batch;
         output::optional_count(py, count)
@@ -2300,7 +2323,8 @@ impl CursorCore {
             .get(py, &types)
             .map_err(|error| errors::at(py, error, "cursor.call_output_params"))
     }
-
+}
+impl CursorCore {
     fn scroll(&self, py: Python<'_>, value: &Bound<'_, PyAny>, mode: &str) -> PyResult<()> {
         if self.streaming {
             self.stream_scroll(py, value, mode)
@@ -2350,7 +2374,10 @@ impl CursorCore {
         self.close_cursor(py, budget)
             .map_err(|error| errors::at(py, error, "cursor.close"))
     }
-
+}
+impl<C: pyo3::PyClass + std::ops::Deref<Target = crate::connection::ConnectionState>>
+    CursorCore<C>
+{
     fn closed(&self) -> bool {
         self.reader.is_closed()
     }
@@ -2454,7 +2481,8 @@ impl CursorCore {
         };
         drop(old);
     }
-
+}
+impl CursorCore {
     fn next_row<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let row = if self.reader.format.provider().is_some() {
             self.reader
@@ -2489,6 +2517,19 @@ impl CursorCore {
     }
 }
 
+macro_rules! cursor_options { ($callback:ident)=>{$callback! {
+    (decode_json,set_decode_json,"Default False. Row cursors return JSON text as str. True parses JSON fields into Python values. Malformed, incomplete or out-of-range JSON raises DataError without text fallback. TEXT is unaffected. All columnar cursors reject decode_json=True with NotSupportedError before sending SQL. Use decode_json=False for UTF-8 string columns or a row cursor for Python objects. SQL NULL remains None in rows and null in columns.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
+    (decode_geometry,set_decode_geometry,"Default False returns GEOMETRY as bytes in rows and binary in columns. True returns a read-only Geometry in rows and Arrow struct<srid: uint32, wkb: binary> in columns.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
+    (decode_vector,set_decode_vector,"Default False returns VECTOR as bytes in rows and binary in columns. True returns a read-only 1D numpy.ndarray[float32] in rows and checks NumPy before sending SQL. Columnar output uses Arrow list<float32> without requiring NumPy. Even for a columnar CALL, call_output_params uses row decoding and requires NumPy on first access to a native VECTOR output with decode_vector=True.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
+    (decode_set,set_decode_set,"Default False returns SET text. With True, row cursors return an ordered tuple[str, ...] and columnar cursors return ordered list[str] values (Arrow list<utf8>). An empty raw SET field yields () in rows or [] in columns. Only comma-delimited empty members are preserved. SQL NULL remains None in rows and null in columns.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
+    (decode_bit,set_decode_bit,"Default False preserves exact BIT bytes including leading zeros (bytes in rows, binary in columns). True interprets BIT as unsigned big-endian integers (int in rows, uint64 in columnar output), never bool. Invalid BIT contents raise DataError. SQL NULL remains None in rows and null in columns.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
+    (use_decimal,set_use_decimal,"Default True returns exact decimal.Decimal values in rows. Exact columnar output requires reliable precision and scale and uses Decimal128 up to precision 38 or Decimal256 up to 76. Polars cannot represent Decimal256. False uses correctly rounded binary64 (float in rows, float64 in columns), potentially losing precision. Invalid or non-finite values raise DataError. SQL NULL remains None in rows and null in columns.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
+    (use_timedelta,set_use_timedelta,"Default True returns MySQL TIME as datetime.timedelta in rows or duration[us] in columnar output, including negative and multi-day durations. With False, rows return datetime.time, Arrow and pandas use time64[us], and Polars uses Time (nanosecond storage, microsecond input precision). In this mode, negative values and durations of at least 24 hours raise DataError. SQL NULL remains None in rows and null in columns.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
+    (decode_text_strict,set_decode_text_strict,"Default True raises UnicodeDecodeError for invalid text bytes in rows. False preserves undecodable bytes in rows through surrogateescape without replacement characters. All columnar text must be valid UTF-8 after decoding. Invalid text raises a decoding error even with False, with no surrogateescape fallback. Use CAST(... AS BINARY) for raw bytes. Binary fields and input encoding are unaffected. SQL NULL remains None in rows and null in columns.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
+    (decode_date_strict,set_decode_date_strict,"Default True raises DataError for zero or unrepresentable DATE/DATETIME values. With False, row cursors return str for these dates. Text protocol preserves the received spelling. Binary protocol formats the components using the reported fractional precision (e.g. '0000-00-00 00:00:00.000000' at precision 6). Inconsistent precision or components outside the canonical display format raise DataError. Malformed wire values still raise protocol errors. Valid row values retain date/datetime types. All columnar cursors strictly validate calendar dates and raise DataError for zero or unrepresentable dates without string fallback. Use CAST(... AS CHAR) for text or CAST(... AS BINARY) for bytes. TIME follows use_timedelta. SQL NULL remains None in rows and null in columns.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
+}}; }
+#[path = "async_cursor.rs"]
+pub(crate) mod async_cursor;
 macro_rules! cursor_api {
     ($(($name:ident,$set:ident,$doc:literal)),* $(,)?) => {
         cursor_api!(@impl ArrowCursor; $(($name,$set,$doc)),*);
@@ -2783,17 +2824,7 @@ macro_rules! cursor_api {
         }
     }
 }
-cursor_api! {
-    (decode_json,set_decode_json,"Default False. Row cursors return JSON text as str. True parses JSON fields into Python values. Malformed, incomplete or out-of-range JSON raises DataError without text fallback. TEXT is unaffected. All columnar cursors reject decode_json=True with NotSupportedError before sending SQL. Use decode_json=False for UTF-8 string columns or a row cursor for Python objects. SQL NULL remains None in rows and null in columns.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
-    (decode_geometry,set_decode_geometry,"Default False returns GEOMETRY as bytes in rows and binary in columns. True returns a read-only Geometry in rows and Arrow struct<srid: uint32, wkb: binary> in columns.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
-    (decode_vector,set_decode_vector,"Default False returns VECTOR as bytes in rows and binary in columns. True returns a read-only 1D numpy.ndarray[float32] in rows and checks NumPy before sending SQL. Columnar output uses Arrow list<float32> without requiring NumPy. Even for a columnar CALL, call_output_params uses row decoding and requires NumPy on first access to a native VECTOR output with decode_vector=True.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
-    (decode_set,set_decode_set,"Default False returns SET text. With True, row cursors return an ordered tuple[str, ...] and columnar cursors return ordered list[str] values (Arrow list<utf8>). An empty raw SET field yields () in rows or [] in columns. Only comma-delimited empty members are preserved. SQL NULL remains None in rows and null in columns.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
-    (decode_bit,set_decode_bit,"Default False preserves exact BIT bytes including leading zeros (bytes in rows, binary in columns). True interprets BIT as unsigned big-endian integers (int in rows, uint64 in columnar output), never bool. Invalid BIT contents raise DataError. SQL NULL remains None in rows and null in columns.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
-    (use_decimal,set_use_decimal,"Default True returns exact decimal.Decimal values in rows. Exact columnar output requires reliable precision and scale and uses Decimal128 up to precision 38 or Decimal256 up to 76. Polars cannot represent Decimal256. False uses correctly rounded binary64 (float in rows, float64 in columns), potentially losing precision. Invalid or non-finite values raise DataError. SQL NULL remains None in rows and null in columns.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
-    (use_timedelta,set_use_timedelta,"Default True returns MySQL TIME as datetime.timedelta in rows or duration[us] in columnar output, including negative and multi-day durations. With False, rows return datetime.time, Arrow and pandas use time64[us], and Polars uses Time (nanosecond storage, microsecond input precision). In this mode, negative values and durations of at least 24 hours raise DataError. SQL NULL remains None in rows and null in columns.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
-    (decode_text_strict,set_decode_text_strict,"Default True raises UnicodeDecodeError for invalid text bytes in rows. False preserves undecodable bytes in rows through surrogateescape without replacement characters. All columnar text must be valid UTF-8 after decoding. Invalid text raises a decoding error even with False, with no surrogateescape fallback. Use CAST(... AS BINARY) for raw bytes. Binary fields and input encoding are unaffected. SQL NULL remains None in rows and null in columns.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
-    (decode_date_strict,set_decode_date_strict,"Default True raises DataError for zero or unrepresentable DATE/DATETIME values. With False, row cursors return str for these dates. Text protocol preserves the received spelling. Binary protocol formats the components using the reported fractional precision (e.g. '0000-00-00 00:00:00.000000' at precision 6). Inconsistent precision or components outside the canonical display format raise DataError. Malformed wire values still raise protocol errors. Valid row values retain date/datetime types. All columnar cursors strictly validate calendar dates and raise DataError for zero or unrepresentable dates without string fallback. Use CAST(... AS CHAR) for text or CAST(... AS BINARY) for bytes. TIME follows use_timedelta. SQL NULL remains None in rows and null in columns.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
-}
+cursor_options!(cursor_api);
 
 #[cfg(test)]
 mod tests {

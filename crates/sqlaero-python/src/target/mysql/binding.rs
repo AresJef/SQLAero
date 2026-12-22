@@ -7,7 +7,9 @@ mod prepared_display;
 mod rows;
 mod visit;
 
-pub(crate) use planner::{PlanMode, Planner, PreparedKey, PreparedTemplate, Request};
+pub(crate) use planner::{
+    Continuation, PlanMode, Planner, PreparedKey, PreparedTemplate, Request, synchronous_args,
+};
 pub(crate) use rows::{Rows, escape};
 pub(crate) use visit::encode_value;
 
