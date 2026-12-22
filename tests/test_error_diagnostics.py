@@ -81,10 +81,10 @@ def _interrupt_rollback_with(
         try:
             alarm.start(0.002, 0.002, wait_ready=True)
             if measure_memory:
-                baseline = tracemalloc.get_traced_memory()[0]
-                tracemalloc.reset_peak()
+                # Freeing pre-existing objects must not offset new allocations.
+                tracemalloc.clear_traces()
                 assert exit_scope() is False
-                return tracemalloc.get_traced_memory()[1] - baseline
+                return tracemalloc.get_traced_memory()[1]
             assert exit_scope() is False
             return 0
         finally:
@@ -125,7 +125,7 @@ def test_native_secondary_note_and_snapshot_bound_capture_allocation(wide_code: 
     was_tracing = tracemalloc.is_tracing()
     try:
         if was_tracing:
-            # reset_peak would destroy the caller's high-water mark.
+            # clear_traces would erase the caller's allocation history.
             from pathlib import Path
             import subprocess
             import sys
