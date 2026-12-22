@@ -167,9 +167,11 @@ def test_call_outputs(routines: Routines, prepared: bool, streaming: bool) -> No
                 assert await cur.fetchall() == ((11,),)
                 if streaming:
                     assert cur.call_output_params is None
-                while await cur.nextset():
-                    if streaming:
-                        assert cur.call_output_params == ({1: 10, 2: 11} if prepared else None)
+                assert await cur.nextset() is True
+                assert cur.description is None
+                expected = None if streaming and not prepared else {1: 10, 2: 11}
+                assert cur.call_output_params == expected
+                assert await cur.nextset() is None
                 assert cur.call_output_params == {1: 10, 2: 11}
 
     asyncio.run(run())

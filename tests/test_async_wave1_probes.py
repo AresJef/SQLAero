@@ -243,6 +243,8 @@ async def child_query(peers: list[Any]) -> None:
 
 
 def forks() -> None:
+    if sys.platform == "win32":
+        raise NotImplementedError("The fork probe requires Unix")
     info = native._async_runtime_info
     peers: list[Any] = []
     sockets: list[socket.socket] = []
