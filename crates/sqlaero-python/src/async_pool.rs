@@ -15,6 +15,7 @@ use pyo3::{
     class::{PyTraverseError, PyVisit},
     exceptions::{PyException, PyResourceWarning, PyValueError},
     prelude::*,
+    types::{PyWeakrefMethods, PyWeakrefReference},
 };
 use sqlaero_core::{
     error::ClientErrorCode,
@@ -32,11 +33,11 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::oneshot;
+use tokio::task::AbortHandle;
 
 type Conn = Py<AsyncConnection>;
 type Transfer = Grant<Conn, OpenError>;
-type Sender = oneshot::Sender<Transfer>;
+type Sender = std::sync::Weak<Node>;
 type Turn<'a> = pool::Turn<'a, Conn, Sender, OpenError>;
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -63,6 +64,9 @@ impl Shared {
     // A sender may lose its receiver between dispatch and notification. Relay
     // the unique payload under the same lock, but never notify under that lock.
     fn turn<R>(&self, action: impl FnOnce(&mut Turn<'_>) -> R) -> R {
+        self.dispatch(None, action)
+    }
+    fn dispatch<R>(&self, local: Option<Python<'_>>, action: impl FnOnce(&mut Turn<'_>) -> R) -> R {
         let (result, mut wake, inherited) = {
             let mut core = lock(&self.core);
             let (mut turn, inherited) = core.enter(id());
@@ -70,11 +74,20 @@ impl Shared {
         };
         drop(inherited);
         while let Some(item) = wake {
-            let missed = item.waiter.send(item.grant).err();
+            let missed = match item.waiter.upgrade() {
+                Some(node) => node.grant(item.grant, local),
+                None => Some((None, item.grant)),
+            };
             let (next, retired) = {
                 let mut core = lock(&self.core);
                 let (mut turn, _) = core.enter(id());
-                let retired = missed.map(|grant| turn.relay_unclaimed(grant, Instant::now()));
+                let retired = missed.map(|(ticket, grant)| {
+                    let now = Instant::now();
+                    if let Some(ticket) = ticket {
+                        turn.leave_queue(ticket, now, Exit::Cancelled);
+                    }
+                    turn.relay_unclaimed(grant, now)
+                });
                 (turn.pop_wakeup(), retired)
             };
             drop(retired);
@@ -109,10 +122,13 @@ impl Shared {
         Ok(owner)
     }
     fn release(&self, slot: Slot, outcome: Return<Conn>) {
+        self.return_slot(None, slot, outcome);
+    }
+    fn return_slot(&self, local: Option<Python<'_>>, slot: Slot, outcome: Return<Conn>) {
         let mut expired = Vec::new();
-        if let Ok(Some(late)) =
-            self.turn(|turn| turn.release(slot, outcome, Instant::now(), &mut expired))
-        {
+        if let Ok(Some(late)) = self.dispatch(local, |turn| {
+            turn.release(slot, outcome, Instant::now(), &mut expired)
+        }) {
             late.value.get().retire();
         }
         for entry in expired {
@@ -129,96 +145,211 @@ impl Shared {
         }));
     }
 }
-type Cancel = Box<dyn FnOnce(Waiter, Option<Transfer>, Exit) + Send>;
-pub(crate) struct QueueWait {
-    pending: pool::PendingGrant<Conn, OpenError, Cancel>,
+
+// The FIFO and timer hold weak references. Only the Python operation owns
+// the ticket. Dispatch can arrive before _start has returned the ticket.
+struct Node {
     pool: Arc<Shared>,
+    owner: Py<BoundLoop>,
+    pid: u32,
     start: Instant,
-    timeout: Option<Duration>,
-    settling: QueueSettlement,
+    state: Mutex<QueueState>,
 }
-struct QueueSettlement(Arc<AtomicBool>);
-impl Drop for QueueSettlement {
-    fn drop(&mut self) {
-        self.0.store(false, SeqCst);
-    }
+#[derive(Default)]
+struct QueueState {
+    ticket: Option<Waiter>,
+    future: Option<Py<PyWeakrefReference>>,
+    timer: Option<AbortHandle>,
+    outcome: QueueOutcome,
 }
-pub(crate) struct Notice {
-    _settling: QueueSettlement,
-    pool: Arc<Shared>,
-    start: Instant,
-    received: Option<(Waiter, Transfer)>,
-    timed_out: bool,
+#[derive(Default)]
+enum QueueOutcome {
+    #[default]
+    Waiting,
+    Granted(Transfer),
+    TimedOut,
+    Finished,
 }
-impl Drop for Notice {
-    fn drop(&mut self) {
-        if let Some((ticket, grant)) = self.received.take() {
-            self.pool.revoke(ticket, Some(grant), Exit::Cancelled);
-        }
-    }
-}
-impl QueueWait {
-    fn operation(
-        pool: Arc<Shared>,
-        owner: Py<BoundLoop>,
-        ticket: Waiter,
-        receiver: oneshot::Receiver<Transfer>,
-        start: Instant,
-        timeout: Option<Duration>,
-    ) -> Operation {
-        let shared = pool.clone();
-        let cancel: Cancel =
-            Box::new(move |ticket, grant, exit| shared.revoke(ticket, grant, exit));
-        let pending = pool::PendingGrant::new(receiver, ticket, cancel);
-        let settling = Arc::new(AtomicBool::new(true));
-        let wait = Self {
-            pending,
-            pool,
-            start,
-            timeout,
-            settling: QueueSettlement(settling.clone()),
-        };
-        Operation::session(owner, Job::Wait(Box::new(wait)), None, settling)
-    }
-    pub(crate) async fn receive(self) -> Box<Notice> {
-        let Self {
-            mut pending,
-            pool,
-            start,
-            timeout,
-            settling,
-        } = self;
-        let mut timed_out = false;
-        let received = if let Some(duration) = timeout {
-            match tokio::time::timeout(duration.saturating_sub(start.elapsed()), pending.wait())
-                .await
-            {
-                Ok(value) => value,
-                Err(_) => {
-                    pending.timeout();
-                    timed_out = true;
-                    None
-                }
+
+impl Node {
+    fn grant(
+        &self,
+        grant: Transfer,
+        local: Option<Python<'_>>,
+    ) -> Option<(Option<Waiter>, Transfer)> {
+        let (future, timer) = {
+            let mut state = lock(&self.state);
+            if !matches!(state.outcome, QueueOutcome::Waiting) {
+                return Some((None, grant));
             }
-        } else {
-            pending.receive().await
+            state.outcome = QueueOutcome::Granted(grant);
+            (state.future.take(), state.timer.take())
         };
-        Box::new(Notice {
-            _settling: settling,
-            pool,
-            start,
-            received,
-            timed_out,
+        if let Some(timer) = timer {
+            timer.abort();
+        }
+        if let Some(future) = future
+            && !self.notify(future, local)
+        {
+            // Return failed posts to the iterative dispatcher, even when
+            // a closed loop has an entire queue of unreachable receivers.
+            let mut state = lock(&self.state);
+            if let QueueOutcome::Granted(grant) =
+                std::mem::replace(&mut state.outcome, QueueOutcome::Finished)
+            {
+                return Some((state.ticket.take(), grant));
+            }
+        }
+        None
+    }
+
+    fn notify(&self, future: Py<PyWeakrefReference>, local: Option<Python<'_>>) -> bool {
+        if self.pid != id() {
+            return false;
+        }
+        let Some(_guard) = async_rt::try_enter_notify() else {
+            return false;
+        };
+        if let Some(py) = local
+            && self.owner.get().check(py).is_ok()
+        {
+            return future
+                .bind(py)
+                .upgrade()
+                .is_some_and(|f| f.call_method0("_wake").is_ok());
+        }
+        Python::try_attach(|py| {
+            if async_rt::is_exiting() {
+                return None;
+            }
+            let f = future.bind(py).upgrade()?;
+            f.call_method1("_post", (f.getattr("_wake").ok()?,)).ok()?;
+            Some(())
         })
+        .flatten()
+        .is_some()
+    }
+
+    fn timeout(&self) {
+        let (ticket, future) = {
+            let mut state = lock(&self.state);
+            if !matches!(state.outcome, QueueOutcome::Waiting) {
+                return;
+            }
+            state.outcome = QueueOutcome::TimedOut;
+            (state.ticket.take(), state.future.take())
+        };
+        if let Some(ticket) = ticket {
+            self.pool.revoke(ticket, None, Exit::Timeout);
+        }
+        if let Some(future) = future {
+            self.notify(future, None);
+        }
+    }
+
+    // A dispatch already removed from the FIFO either sees Finished and
+    // relays its own payload, or we take that payload here, never both.
+    fn cancel(&self) {
+        let old = {
+            let mut state = lock(&self.state);
+            std::mem::replace(
+                &mut *state,
+                QueueState {
+                    outcome: QueueOutcome::Finished,
+                    ..QueueState::default()
+                },
+            )
+        };
+        if let Some(timer) = old.timer {
+            timer.abort();
+        }
+        if let Some(ticket) = old.ticket {
+            let grant = match old.outcome {
+                QueueOutcome::Granted(grant) => Some(grant),
+                _ => None,
+            };
+            self.pool.revoke(ticket, grant, Exit::Cancelled);
+        }
     }
 }
-impl Notice {
-    pub(crate) fn deliver(mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        if self.timed_out {
-            return Err(errors::timeout(py, TimeoutKind::PoolAcquire));
+
+#[pyclass(frozen, name = "_PoolWait", module = "sqlaero._sqlaero")]
+pub(crate) struct QueueWait {
+    node: Arc<Node>,
+    timeout: Option<Duration>,
+}
+impl Drop for QueueWait {
+    fn drop(&mut self) {
+        self.node.cancel();
+    }
+}
+#[pymethods]
+impl QueueWait {
+    fn cancel(&self) {
+        self.node.cancel();
+    }
+    fn start(&self, future: &Bound<'_, PyAny>) -> PyResult<()> {
+        let py = future.py();
+        let node = &self.node;
+        node.owner.get().check(py)?;
+        let reference = PyWeakrefReference::new(future)?.unbind();
+        let runtime = self
+            .timeout
+            .map(|_| async_rt::ensure_runtime(py))
+            .transpose()?;
+        let mut state = lock(&node.state);
+        if matches!(state.outcome, QueueOutcome::Granted(_)) {
+            drop(state);
+            future.call_method0("_wake")?;
+            return Ok(());
         }
-        let (ticket, grant) = self.received.take().ok_or_else(|| closed(py))?;
-        let result = self
+        if !matches!(state.outcome, QueueOutcome::Waiting) || state.future.is_some() {
+            drop(state);
+            return Err(inactive(py));
+        }
+        state.future = Some(reference);
+        drop(state);
+        if let (Some(runtime), Some(duration)) = (runtime, self.timeout) {
+            let start = node.start;
+            let weak = Arc::downgrade(node);
+            let handle = runtime.spawn(async move {
+                tokio::time::sleep(duration.saturating_sub(start.elapsed())).await;
+                if let Some(node) = weak.upgrade() {
+                    node.timeout();
+                }
+            })?;
+            let mut state = lock(&node.state);
+            if matches!(state.outcome, QueueOutcome::Waiting) {
+                state.timer = Some(handle.abort_handle());
+            } else {
+                drop(state);
+                handle.abort();
+            }
+        }
+        Ok(())
+    }
+    fn deliver(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let node = &self.node;
+        node.owner.get().check(py)?;
+        let (ticket, grant) = {
+            let mut state = lock(&node.state);
+            if matches!(state.outcome, QueueOutcome::TimedOut) {
+                drop(state);
+                return Err(errors::timeout(py, TimeoutKind::PoolAcquire));
+            }
+            if !matches!(state.outcome, QueueOutcome::Granted(_)) {
+                drop(state);
+                return Err(inactive(py));
+            }
+            (
+                state.ticket.take(),
+                std::mem::replace(&mut state.outcome, QueueOutcome::Finished),
+            )
+        };
+        let (Some(ticket), QueueOutcome::Granted(grant)) = (ticket, grant) else {
+            return Err(inactive(py));
+        };
+        let result = node
             .pool
             .turn(|turn| turn.claim(ticket, grant, Instant::now()));
         match result.grant {
@@ -227,7 +358,7 @@ impl Notice {
             Grant::Failed(OpenError::Saved(error)) => Err(error.restore(py)),
             Grant::Failed(OpenError::CaptureFailed) => Err(errors::memory_error(py)),
             Grant::Closed => Err(closed(py)),
-            grant => Request::wrap(py, self.pool.clone(), self.start, grant),
+            grant => Request::wrap(py, node.pool.clone(), node.start, grant),
         }
     }
 }
@@ -379,8 +510,15 @@ impl AsyncPool {
         // Immediate checkout and idempotent open never need a notification.
         let mut receiver = None;
         let register = || {
-            let (sender, rx) = oneshot::channel();
-            receiver = Some(rx);
+            let node = Arc::new(Node {
+                pool: pool.clone(),
+                owner: owner.clone_ref(py),
+                pid: id(),
+                start,
+                state: Mutex::default(),
+            });
+            let sender = Arc::downgrade(&node);
+            receiver = Some(node);
             sender
         };
         let wait = if opening {
@@ -432,10 +570,14 @@ impl AsyncPool {
                 }
             }
         };
-        let receiver = receiver.ok_or_else(|| errors::internal_state(py, "Missing pool waiter"))?;
+        let node = receiver.ok_or_else(|| errors::internal_state(py, "Missing pool waiter"))?;
+        lock(&node.state).ticket = Some(wait.0);
         Ok(Py::new(
             py,
-            QueueWait::operation(pool.clone(), owner, wait.0, receiver, start, wait.1),
+            QueueWait {
+                node,
+                timeout: wait.1,
+            },
         )?
         .into_any())
     }
@@ -809,8 +951,9 @@ impl Checkout {
             },
         );
     }
-    fn give_back(self, value: Conn, reset: bool) {
-        self.pool.release(
+    fn give_back(self, py: Python<'_>, value: Conn, reset: bool) {
+        self.pool.return_slot(
+            Some(py),
             self.slot,
             Return::Idle(
                 Entry {
@@ -846,7 +989,7 @@ impl Cleanup {
         lock(&self.checkout)
             .take()
             .ok_or_else(|| inactive(py))?
-            .give_back(conn, true);
+            .give_back(py, conn, true);
         Ok(())
     }
     fn failed(&self, cancelled: bool) {
@@ -977,7 +1120,7 @@ impl AsyncConnection {
                 if cancelled && entering_transaction {
                     ticket.pool.turn(|turn| turn.cancel(turn.epoch()));
                 }
-                ticket.give_back(conn, false);
+                ticket.give_back(py, conn, false);
                 Ok(None)
             }
             Ok((operation, rollback)) => Ok(Some(Cleanup {

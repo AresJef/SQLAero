@@ -360,10 +360,21 @@ async def _warm(round_: Any, index: int, operation: Any) -> None:
     round_.connected(index, connection)
 
 
+async def _wait_for_pool(operation: Any) -> Any:
+    try:
+        waiter = _Waiter(operation)
+        operation.start(waiter)
+        await waiter
+        return operation.deliver()
+    except BaseException:
+        operation.cancel()
+        raise
+
+
 async def _pool_open(pool: Any, entering: bool) -> Any:
     while (work := pool._start(True)) is not None:
-        if isinstance(work, _native._AsyncOperation):
-            if await _run(work) is False:
+        if isinstance(work, _native._PoolWait):
+            if await _wait_for_pool(work) is False:
                 continue
             break
         tasks: list[asyncio.Task[None]] = []
@@ -401,8 +412,8 @@ async def _pool_close(pool: Any, value: Any) -> None:
 
 async def _borrow(pool: Any) -> Any:
     request = pool._start(False)
-    if isinstance(request, _native._AsyncOperation):
-        request = await _run(request)
+    if isinstance(request, _native._PoolWait):
+        request = await _wait_for_pool(request)
     try:
         if (probe := request.probe()) is not None:
             try:

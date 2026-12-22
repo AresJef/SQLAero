@@ -1157,3 +1157,108 @@ def test_streaming_call_output_visibility(combined: bool) -> None:
 
     with capture(server) as settings:
         asyncio.run(run())
+
+
+@pytest.mark.parametrize("timeout", [None, 3.0])
+def test_local_grant_cancel_before_resume(timeout: float | None) -> None:
+    def server(peer: socket.socket) -> None:
+        expect_command(peer, b"\x03SELECT 3", _ok())
+        quit_only(peer)
+
+    async def run() -> None:
+        pool = AsyncPool(settings, max_size=1, acquire_timeout=timeout)
+
+        async def query(sql: str) -> None:
+            async with pool.acquire() as connection:
+                await connection.cursor().execute(sql)
+
+        held = await pool.acquire()
+        first = asyncio.create_task(query("SELECT 2"))
+        await wait_until(lambda: pool.stats().waiting == 1)
+        second = asyncio.create_task(query("SELECT 3"))
+        await wait_until(lambda: pool.stats().waiting == 2)
+        await held.close()
+        stats(pool, waiting=1, in_use=1, idle=0)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        await asyncio.wait_for(second, 4)
+        stats(pool, waits=2, cancellations=1, idle=1, in_use=0, connects=1,
+              acquires=2, waiting=0, timeouts=0, leaks=0)
+        await pool.close()
+
+    with capture(server) as settings:
+        asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode", ["close", "lifetime", "idle", "ping"])
+def test_local_grant_revalidation(mode: str) -> None:
+    probing = Event()
+
+    def server(peer: socket.socket) -> None:
+        if mode == "ping":
+            expect_command(peer, b"\x0e")
+            probing.set()
+        silence(peer)
+
+    async def run() -> None:
+        pool = AsyncPool(settings, min_size=0, max_size=1,
+                         max_lifetime=0.3 if mode == "lifetime" else None,
+                         max_idle_time=0.2 if mode == "idle" else None)
+        held = await pool.acquire()
+        task = asyncio.create_task(checkout(pool))
+        await wait_until(lambda: pool.stats().waiting == 1)
+        await held.close()
+        stats(pool, waiting=0, in_use=1)
+        if mode == "close":
+            await pool.close()
+            with pytest.raises(InterfaceError) as error:
+                await task
+            assert error.value.code == 65559
+        elif mode == "ping":
+            time.sleep(0.55)
+            await wait_until(probing.is_set)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            stats(pool, cancellations=1, discards=1)
+        else:
+            time.sleep(0.4)
+            await (await task).close()
+            stats(pool, expirations=1, connects=2, idle=1)
+        await pool.close()
+        stats(pool, total=0, in_use=0, waiting=0, leaks=0)
+
+    with capture(*([server, quit_only] if mode in ("lifetime", "idle") else [server])) as settings:
+        asyncio.run(run())
+
+
+@pytest.mark.parametrize("early", [True, False])
+def test_local_grant_attachment(early: bool) -> None:
+    async def run() -> None:
+        pool = AsyncPool(settings, max_size=1, acquire_timeout=None)
+        held = await pool.acquire()
+        operation = getattr(pool, "_start")(False)
+        if early:
+            await held.close()
+            future = _async_bridge._Waiter(operation)
+            operation.start(future)
+            assert future.done()
+            operation.cancel()
+        else:
+            # Keep the operation alive while the weak receiver disappears.
+            import gc
+            import weakref
+
+            future = _async_bridge._Waiter(operation)
+            operation.start(future)
+            reference = weakref.ref(future)
+            del future
+            gc.collect()
+            assert reference() is None
+            await held.close()
+        stats(pool, waits=1, cancellations=1, idle=1, in_use=0, waiting=0)
+        await pool.close()
+
+    with capture(quit_only) as settings:
+        asyncio.run(run())

@@ -182,7 +182,6 @@ pub(crate) struct Dial {
     init: initialize::Options,
 }
 pub(crate) enum Job {
-    Wait(Box<async_pool::QueueWait>),
     Reset(Arc<ConnectConfig>, Box<Initialize>),
     Dial(Box<Dial>),
     Cursor(Box<crate::async_cursor::Work>),
@@ -208,7 +207,6 @@ impl From<ConnectError> for Failure {
     }
 }
 pub(crate) enum Delivery {
-    Notice(Box<async_pool::Notice>),
     Connected(Arc<ConnectConfig>, Box<initialize::Ready>, bool),
     Cursor(Box<crate::async_cursor::Reply>),
     Done,
@@ -274,7 +272,6 @@ impl Kind {
 impl Job {
     pub(crate) async fn drive(self, cancel: &CancelGate) -> Delivery {
         let stage = match &self {
-            Self::Wait(_) => "pool.acquire",
             Self::Reset(..) => "pool.reset",
             Self::Dial(_) => "connect",
             Self::Cursor(_) => "cursor.execute",
@@ -285,7 +282,6 @@ impl Job {
             return Delivery::Failed(Failure::Inactive, stage, None);
         };
         match self {
-            Self::Wait(wait) => Delivery::Notice(wait.receive().await),
             Self::Reset(config, setup) => match setup.advance_async(&gate, cancel).await {
                 Ok(ready) => Delivery::Connected(config, Box::new(ready), true),
                 Err(error) => Delivery::Failed(Failure::Setup(error), stage, None),
@@ -384,7 +380,6 @@ impl Delivery {
             Self::Cursor(reply) => reply.deliver(py),
             Self::Done => Ok(py.None()),
             Self::Alive(alive) => Ok(crate::py_util::bool_obj(py, alive)?.into_any().unbind()),
-            Self::Notice(notice) => notice.deliver(py),
             Self::Connected(config, ready, pooled) => {
                 AsyncConnection::connected(py, owner, &config, *ready, pooled)
                     .map_err(|e| errors::at(py, e, "connect"))

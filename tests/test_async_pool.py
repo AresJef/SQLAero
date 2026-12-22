@@ -132,3 +132,25 @@ def test_pool_fork(label: str) -> None:
             await pool.close()
         asyncio.run(parent())
     """)
+
+
+@requires_mysql
+@pytest.mark.parametrize("label", ["84", "97"])
+def test_leak_from_thread_wakes_waiter(label: str) -> None:
+    async def run() -> None:
+        pool = AsyncPool(options(label), max_size=1, acquire_timeout=None)
+        held = [await pool.acquire()]
+        pending = asyncio.create_task(checkout(pool))
+        await wait_until(lambda: pool.stats().waiting == 1)
+        with pytest.warns(ResourceWarning):
+            await asyncio.to_thread(held.clear)
+            await asyncio.to_thread(gc.collect)
+        fresh = await asyncio.wait_for(pending, 4)
+        assert await fresh.ping()
+        await fresh.close()
+        snapshot = pool.stats()
+        assert snapshot.leaks == snapshot.idle == snapshot.waits == 1
+        assert snapshot.connects == 2 and snapshot.in_use == snapshot.waiting == 0
+        await pool.close()
+
+    asyncio.run(run(), debug=True)

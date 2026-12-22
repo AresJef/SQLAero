@@ -671,5 +671,9 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.setattr("_AsyncAcquire", crate::class_type::<Acquire>(py)?)?;
     module.setattr("_AsyncPeer", crate::class_type::<Client>(py)?)?;
     module.setattr("_AsyncOperation", crate::class_type::<Operation>(py)?)?;
+    module.setattr(
+        "_PoolWait",
+        crate::class_type::<crate::async_pool::QueueWait>(py)?,
+    )?;
     Planner::register_batch(module)
 }
