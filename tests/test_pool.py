@@ -15,7 +15,7 @@ import os
 import pickle
 import signal
 import socket
-from threading import Event
+from threading import Barrier, Event
 import stat
 import subprocess
 import sys
@@ -66,13 +66,13 @@ def test_departing_head(label: str, kind: str) -> None:
     timeout = kind == "timeout"
     original = (CancelledByHandler() if kind == "custom" else
                 OperationalTimeoutError("handler", code=65557, is_server_error=False))
-    with Pool(options(label), max_size=1, acquire_timeout=1 if timeout else 5) as pool:
+    with Pool(options(label), max_size=1, acquire_timeout=1.5 if timeout else 5) as pool:
         with ThreadPoolExecutor(2) as executor:
             def successor() -> Connection:
                 wait_for_queue(pool, 1)
                 if timeout:
                     # Stagger the shared acquisition deadline for the second ticket.
-                    time.sleep(0.3)
+                    time.sleep(0.5)
                 return pool.acquire()
 
             def cancel_head() -> None:
@@ -154,7 +154,7 @@ def pending(action: Callable[[], object]) -> None:
 
 @contextmanager
 def scripted_pool(script: Callable[[socket.socket], None], *, warm: int = 0,
-                  timeout: float = 3) -> Generator[Pool]:
+                  timeout: float = 3, retry: bool = False) -> Generator[Pool]:
     with socket.socket() as listener, ThreadPoolExecutor(1) as executor:
         listener.bind(("127.0.0.1", 0))
         listener.listen()
@@ -180,6 +180,11 @@ def scripted_pool(script: Callable[[socket.socket], None], *, warm: int = 0,
                     assert not peer.recv(1)
                 else:
                     script(peer)
+            if retry:
+                with listener.accept()[0] as second:
+                    second.settimeout(5)
+                    _initialize(second, True)
+                    assert _request(second) == b"\x01"
 
         previous = signal.signal(signal.SIGINT, interrupt)
         job = executor.submit(run)
@@ -210,6 +215,190 @@ def test_interrupted_warmup(warm: int) -> None:
         assert caught.value.code == 65557
         assert pool.stats().connects == warm - 1 and pool.stats().total == 0
         assert_settled(pool, 1, warm)
+
+
+def test_close_during_warmup_signal() -> None:
+    pool = Pool(ConnectOptions(user="fixture"), min_size=0)
+
+    def interrupt(_number: int, _frame: FrameType | None) -> None:
+        pool.close()
+        raise CancelledByHandler()
+
+    previous = signal.signal(signal.SIGINT, interrupt)
+    try:
+        with pytest.raises(CancelledByHandler):
+            pending(pool.open)
+        assert pool.closed is True
+        assert_settled(pool, 1, 0)
+    finally:
+        signal.signal(signal.SIGINT, previous)
+        pool.close()
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_concurrent_open(failure: bool) -> None:
+    ready = Barrier(3, timeout=3)
+
+    def script(peer: socket.socket) -> None:
+        # Hold the one handshake open while both followers join the generation.
+        time.sleep(0.2)
+        if failure:
+            _send(peer, [b"\xff\x15\x04#28000access denied"], first=0)
+        else:
+            _initialize(peer, True)
+            assert _request(peer) == b"\x01"
+
+    with scripted_pool(script, warm=1) as pool, ThreadPoolExecutor(3) as executor:
+        def attempt() -> None:
+            ready.wait()
+            pool.open()
+
+        jobs = [executor.submit(attempt) for _ in range(3)]
+        if not failure:
+            for job in jobs:
+                job.result(timeout=5)
+            assert pool.stats().connects == pool.stats().idle == 1
+            assert_settled(pool, 0, 0)
+            return
+        errors: list[OperationalError] = []
+        for job in jobs:
+            with pytest.raises(OperationalError) as caught:
+                job.result(timeout=5)
+            error = caught.value
+            assert error.code == 1045 and error.is_server_error
+            assert error.__traceback__ is not None
+            for other in errors:
+                assert error is not other and error.__traceback__ is not other.__traceback__
+                assert type(error) is type(other) and error.args == other.args
+                assert getattr(error, "stage", None) == getattr(other, "stage", None)
+                assert getattr(error, "__notes__", []) == getattr(other, "__notes__", [])
+            errors.append(error)
+        errors[0].add_note("private")
+        assert all("private" not in getattr(exc, "__notes__", []) for exc in errors[1:])
+        assert pool.stats().connect_errors == 1 and pool.stats().total == 0
+
+
+def test_open_follower_retries_cancelled_warmup() -> None:
+    accepted = Event()
+    following = Event()
+
+    def script(peer: socket.socket) -> None:
+        accepted.set()
+        assert following.wait(3)
+        time.sleep(0.2)
+        _thread.interrupt_main()
+        assert not peer.recv(1)
+
+    with scripted_pool(script, warm=1, retry=True) as pool, ThreadPoolExecutor(1) as executor:
+        def follow() -> None:
+            assert accepted.wait(3)
+            following.set()
+            pool.open()
+
+        follower = executor.submit(follow)
+        with pytest.raises(OperationalError) as caught:
+            pool.open()
+        assert caught.value.code == 65557
+        follower.result(timeout=5)
+        assert pool.stats().idle == pool.stats().connects == 1
+        assert_settled(pool, 1, 1)
+
+
+@pytest.mark.parametrize("state", ["idle", "active", "busy"])
+def test_borrowed_unsent_start(state: str) -> None:
+    busy = Event()
+    release = Event()
+
+    def script(peer: socket.socket) -> None:
+        if state == "busy":
+            assert _request(peer) == b"\x0e"
+            busy.set()
+            assert release.wait(3)
+            _send(peer, [_ok()])
+        if state == "active":
+            assert _request(peer) == b"\x03START TRANSACTION"
+            _send(peer, [_ok(3)])
+            assert _request(peer) == b"\x03ROLLBACK AND NO CHAIN NO RELEASE"
+            _send(peer, [_ok()])
+        assert _request(peer) == b"\x0e"
+        _send(peer, [_ok()])
+        assert _request(peer) == b"\x01"
+
+    with scripted_pool(script) as pool, ThreadPoolExecutor(1) as executor:
+        conn = pool.acquire()
+        if state == "active":
+            conn.begin()
+        ping = executor.submit(conn.ping) if state == "busy" else None
+        try:
+            if ping is not None:
+                assert busy.wait(3)
+            with pytest.raises(OperationalError) as caught:
+                pending(conn.transaction().__enter__)
+            assert caught.value.code == 65557
+            assert conn.closed is False and pool.stats().in_use == 1
+        finally:
+            release.set()
+        if ping is not None:
+            assert ping.result(timeout=3)
+        if state == "active":
+            conn.rollback()
+        assert conn.ping()
+        conn.close()
+        assert_settled(pool, 0, 0)
+
+
+@pytest.mark.parametrize("stage", ["start", "pool-start", "precommit", "commit", "rollback"])
+def test_transaction_confirmation_signal(stage: str) -> None:
+    managed = stage == "pool-start"
+
+    def script(peer: socket.socket) -> None:
+        assert _request(peer) == b"\x03START TRANSACTION"
+        # Queue SIGINT while the native read is detached. The complete OK
+        # must be published before the next Python signal checkpoint.
+        if stage in ("start", "pool-start"):
+            _thread.interrupt_main()
+        _send(peer, [_ok(3)])
+        action = b"COMMIT" if stage == "commit" else b"ROLLBACK"
+        assert _request(peer) == b"\x03" + action + b" AND NO CHAIN NO RELEASE"
+        if stage in ("commit", "rollback"):
+            _thread.interrupt_main()
+        _send(peer, [_ok()])
+        if managed:
+            assert not peer.recv(1)
+        else:
+            assert _request(peer) == b"\x0e"
+            _send(peer, [_ok()])
+            assert _request(peer) == b"\x01"
+
+    with scripted_pool(script) as pool:
+        conn = None if managed else pool.acquire()
+        scope = pool.transaction() if conn is None else conn.transaction()
+        if stage == "rollback":
+            primary = ValueError("business")
+            with pytest.raises(ValueError) as business:
+                with scope:
+                    raise primary
+            assert business.value is primary
+            notes = primary.__notes__
+            assert any("handler" in note for note in notes)
+        else:
+            with pytest.raises(OperationalError) as caught:
+                if stage == "precommit":
+                    scope.__enter__()
+                    pending(partial(scope.__exit__, None, None, None))
+                else:
+                    with scope:
+                        assert stage == "commit"
+            assert caught.value.code == 65557
+            notes = caught.value.__notes__
+        assert not any("COMMIT was not sent because the connection was retired" in n for n in notes)
+        confirmation = ("COMMIT was fully confirmed" if stage == "commit" else
+                        "ROLLBACK of the current transaction was confirmed")
+        assert any(confirmation in note for note in notes)
+        if conn is not None:
+            assert conn.closed is False and conn.ping()
+            conn.close()
+        assert_settled(pool, int(managed), int(managed))
 
 
 @pytest.mark.parametrize("stage", ["start", "query", "commit", "rollback", "business", "keyboard"])
