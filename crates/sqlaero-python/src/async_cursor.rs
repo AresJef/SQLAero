@@ -422,7 +422,7 @@ fn lock<T>(state: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-use crate::call::flow::{Flow, Policy};
+use crate::call::flow::{Failure, Flow, Policy};
 use sqlaero_core::{
     protocol::{StatusFlags, prepared::Prepare},
     session::query::Managed,
@@ -788,6 +788,18 @@ struct Live {
     staged: Option<(StreamEvent, Option<OutputCodec>)>,
 }
 impl Live {
+    // Rows and staged metadata alone cannot keep other commands off the wire.
+    fn can_suspend(&self) -> bool {
+        if !self.slots.load(SeqCst) {
+            return self.owner.is_some() || self.rows.is_some() || self.staged.is_some();
+        }
+        let Some(Command::Call(flow)) = &self.command else {
+            return false;
+        };
+        self.owner.is_some() && flow.has_unread_response()
+            || self.split_permit.is_some() && flow.awaiting_split_output()
+    }
+
     // A set can contribute to the batch long before the enclosing request
     // completes. Only a complete request advances the confirmed source range.
     fn confirm(
@@ -861,7 +873,8 @@ struct Driver {
     source: std::ops::Range<usize>,
     flush: bool,
     waiting: Option<Arc<AtomicBool>>,
-    primary: Option<(Py<PyAny>, crate::call::flow::Failure)>,
+    primary: Option<(Py<PyAny>, Failure)>,
+    transferred_call: Option<(Failure, Arc<crate::call::Output>)>,
     args: Option<Py<PyTuple>>,
     call_output: Option<Arc<crate::call::Output>>,
 }
@@ -920,12 +933,20 @@ impl Driver {
             flush: false,
             waiting: None,
             primary: None,
+            transferred_call: None,
             args: None,
             call_output: None,
         };
-        driver
-            .begin(py, method, args)
-            .map_err(|e| errors::at(py, e, stage))?;
+        if let Err(error) = driver.begin(py, method, args) {
+            if driver
+                .live
+                .as_ref()
+                .is_some_and(|live| live.slots.load(SeqCst))
+            {
+                return Err(driver.failure(py, error));
+            }
+            return Err(errors::at(py, error, stage));
+        }
         Ok(driver)
     }
     fn begin(&mut self, py: Python<'_>, method: &str, args: &Bound<'_, PyTuple>) -> PyResult<()> {
@@ -1367,14 +1388,51 @@ impl Driver {
 }
 
 impl Driver {
+    fn can_suspend(&self) -> bool {
+        self.waiting.is_none()
+            && self.primary.is_none()
+            && !self.core.closed()
+            && !self.saved.retire.load(SeqCst)
+            && self
+                .live
+                .as_ref()
+                .is_some_and(|live| live.budget.is_some() && live.can_suspend())
+    }
+
     fn failure(&mut self, py: Python<'_>, error: PyErr) -> PyErr {
         let error = if let Some((primary, failure)) = self.primary.take() {
             let primary = PyErr::from_value(primary.into_bound(py));
+            self.terminal = true;
             self.core.connection.get().retire();
             errors::additional(py, &primary, error, "clearing private CALL slots");
             failure.note(py, &primary, false);
             primary
         } else {
+            // Only an already published, resumable stream can retain dirty
+            // slots after an error. Retire before settling any other permit.
+            let resumable = self.published
+                && !self.terminal
+                && self.stage != "cursor.close"
+                && self.can_suspend();
+            if let Some(live) = &mut self.live
+                && live.slots.load(SeqCst)
+                && (!resumable
+                    || live
+                        .budget
+                        .as_ref()
+                        .is_some_and(|budget| budget.check().is_err()))
+            {
+                self.terminal = true;
+                self.core.connection.get().retire();
+                let pending = match &mut live.command {
+                    Some(Command::Call(flow)) => Some(flow.pending_cleanup()),
+                    _ => self.transferred_call.take(),
+                };
+                if let Some((failure, output)) = pending {
+                    output.fail();
+                    failure.note(py, &error, false);
+                }
+            }
             error
         };
         if self.waiting.is_none()
@@ -1479,6 +1537,11 @@ impl Driver {
             Some(permit) => permit,
             None => Permit::acquire(py, conn, live.owner.as_ref())?,
         };
+        if live.slots.load(SeqCst)
+            && let Some(Command::Call(flow)) = &mut live.command
+        {
+            self.transferred_call = Some(flow.pending_cleanup());
+        }
         let mut lease = permit.lease.take().ok_or_else(|| invalid(py))?;
         let budget = live.budget.take().ok_or_else(|| invalid(py))?;
         let slot = lease.slot();
@@ -1554,6 +1617,14 @@ impl Driver {
         self.permit = Some(permit);
         self.waiting = None;
         self.credit = None;
+        if let Command::Call(flow) = &mut command
+            && self
+                .live
+                .as_ref()
+                .is_some_and(|live| live.slots.load(SeqCst))
+        {
+            self.transferred_call = Some(flow.pending_cleanup());
+        }
         self.handoff(py)?;
         let live = self.live.as_mut().ok_or_else(|| invalid(py))?;
         live.budget = Some(budget);
@@ -1633,6 +1704,7 @@ impl Driver {
                         state.batch = Some(live.total);
                     }
                 }
+                self.transferred_call = None;
                 if let Command::Call(flow) = &mut command
                     && self.primary.is_none()
                     && let Some(failure) = flow.rescue(py, conn, &error)
@@ -1722,6 +1794,7 @@ impl Driver {
                     Ok(event) => event,
                     Err(error) => {
                         self.terminal = true;
+                        self.transferred_call = None;
                         if self.primary.is_none()
                             && let Some(failure) = flow.rescue(py, conn, &error)
                         {
@@ -1740,6 +1813,10 @@ impl Driver {
             Command::Call(flow) => flow.call_completed(),
             _ => finished,
         };
+        if !finished {
+            live.command = Some(command);
+        }
+        self.transferred_call = None;
         let request_index = self.collected.prefix.commands;
         let confirmation = match &event {
             Some(Event::Buffered(response)) => Some(CommandConfirmation::from_response(response)),
@@ -1765,9 +1842,6 @@ impl Driver {
             if self.published {
                 self.core.results(py)?.batch = Some(live.total);
             }
-        }
-        if !finished {
-            live.command = Some(command);
         }
         let Some(event) = event else {
             if finished && let Some((primary, failure)) = self.primary.take() {
@@ -2100,8 +2174,8 @@ impl Driver {
         if !self.active || self.waiting.is_some() != reply.is_some() {
             return Err(invalid(py));
         }
-        self.core.connection.get().check(py)?;
         (|| {
+            self.core.connection.get().check(py)?;
             if let Some(received) = reply {
                 let reply = received
                     .try_borrow_mut()?
@@ -2124,6 +2198,13 @@ impl Driver {
                 {
                     live.split_permit = Some(permit);
                 } else {
+                    if permit.cleanup.as_ref().is_some_and(|slots| slots.load(SeqCst))
+                        && !matches!(self.live.as_ref().and_then(|live| live.command.as_ref()),
+                            Some(Command::Call(flow)) if flow.has_unread_response())
+                    {
+                        self.core.connection.get().retire();
+                        return Err(invalid(py));
+                    }
                     let owner = permit.finish(py)?;
                     if let Some(live) = &mut self.live {
                         live.owner = owner;
@@ -2147,24 +2228,22 @@ impl Driver {
         if !std::mem::take(&mut self.active) {
             return;
         }
-        if self.primary.is_some() {
-            self.core.connection.get().retire();
-        }
-        self.permit = None;
-        if let Some(live) = &self.live
-            && live.slots.load(SeqCst)
-            && (self.waiting.is_some() || live.command.is_none() || self.core.closed())
+        let suspend = self.can_suspend();
+        if self.primary.is_some()
+            || !suspend
+                && self
+                    .live
+                    .as_ref()
+                    .is_some_and(|live| live.slots.load(SeqCst))
         {
             self.core.connection.get().retire();
+            if let Some((_, output)) = self.transferred_call.take() {
+                output.fail();
+            }
         }
+        self.permit = None;
         if let Some(mut live) = self.live.take()
-            && self.waiting.is_none()
-            && live.budget.is_some()
-            && !self.core.closed()
-            && (live.rows.is_some()
-                || live.owner.is_some()
-                || live.staged.is_some()
-                || live.split_permit.is_some())
+            && suspend
         {
             live.prefix = std::mem::take(&mut self.collected.prefix);
             live.source = self.source.clone();

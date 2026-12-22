@@ -359,6 +359,17 @@ impl Flow {
             }
         }
     }
+    pub(crate) fn has_unread_response(&self) -> bool {
+        let query = &self.state.current;
+        query.progress() == RequestProgress::AwaitingResponse && !query.is_finished()
+    }
+    /// Keep the last accepted facts and output owner available while the
+    /// command moves between the loop and its native operation.
+    pub(crate) fn pending_cleanup(&mut self) -> (Failure, Arc<Output>) {
+        let state = &mut self.state;
+        state.progress();
+        (state.failure(state.phase), state.output.clone())
+    }
     pub(crate) fn rescue(
         &mut self,
         py: Python<'_>,
