@@ -1805,3 +1805,43 @@ fn withdrawn_reservations_preserve_physical_clocks_and_queue_priority()
     assert_eq!(turn.snapshot().1.total, 0);
     Ok(())
 }
+
+#[test]
+fn failed_warmup_counts_partial_and_late_siblings() -> Result<(), Box<dyn std::error::Error>> {
+    let now = Instant::now();
+    for close_first in [false, true] {
+        let mut pool = Pool::new(
+            PoolConfig {
+                min_size: 6,
+                ..PoolConfig::default()
+            },
+            1,
+        )?;
+        let mut turn = pool.enter(1).0;
+        let owner = start_opening(&mut turn, now)?;
+        for value in 1..=2 {
+            let dial = turn.warm_parallel(&owner).ok_or("missing early dial")?;
+            assert!(turn.connect_succeeded(dial, entry(value, now)).is_ok());
+        }
+        let failed = turn.warm_parallel(&owner).ok_or("missing failed dial")?;
+        let late = turn.warm_parallel(&owner).ok_or("missing late dial")?;
+        let later = turn.warm_parallel(&owner).ok_or("missing later dial")?;
+        let _unfinished = turn.warm_parallel(&owner).ok_or("missing sibling")?;
+        if close_first {
+            assert_eq!(turn.close().len(), 2);
+        }
+        let partial = turn.connect_failed(failed, &Failure::Error(()));
+        assert_eq!(partial.len(), if close_first { 0 } else { 2 });
+        assert!(turn.connect_succeeded(late, entry(3, now)).is_err());
+        assert!(turn.connect_succeeded(later, entry(4, now)).is_err());
+        assert!(turn.fail_parallel_open(owner, 1).is_empty());
+        let expected = PoolStats {
+            connects: 4,
+            connect_errors: 1,
+            discards: if close_first { 3 } else { 5 },
+            ..PoolStats::default()
+        };
+        assert_eq!(turn.snapshot().1, expected);
+    }
+    Ok(())
+}

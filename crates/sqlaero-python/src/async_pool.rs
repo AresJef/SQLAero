@@ -13,7 +13,7 @@ use crate::{
 };
 use pyo3::{
     class::{PyTraverseError, PyVisit},
-    exceptions::{PyResourceWarning, PyValueError},
+    exceptions::{PyException, PyResourceWarning, PyValueError},
     prelude::*,
 };
 use sqlaero_core::{
@@ -616,6 +616,10 @@ impl Request {
         .into_any())
     }
     fn publish(&self, py: Python<'_>, slot: Slot, entry: Entry<Conn>) -> PyResult<Option<Conn>> {
+        if let Err(kind) = self.budget.check() {
+            *lock(&self.grant) = Some(Grant::Candidate(slot, entry, false));
+            return Err(errors::timeout(py, kind));
+        }
         match self
             .pool
             .turn(|turn| turn.publish(slot, entry.timing, Instant::now()))
@@ -653,7 +657,16 @@ impl Drop for Request {
 }
 #[pymethods]
 impl Request {
+    // The loop may stall between preparing an operation and starting it.
+    fn check_start(&self, py: Python<'_>) -> PyResult<()> {
+        if let Err(kind) = self.budget.check() {
+            lock(&self.dialing).take();
+            return Err(errors::timeout(py, kind));
+        }
+        Ok(())
+    }
     fn probe(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        crate::control::check(py, &self.budget)?;
         let conn = match &*lock(&self.grant) {
             Some(Grant::Candidate(_, entry, true)) => entry.value.clone_ref(py),
             _ => return Ok(None),
@@ -684,30 +697,41 @@ impl Request {
             let owner = self.pool.bind(py)?;
             crate::control::check(py, &self.budget)?;
             let socket = Arc::new(AtomicBool::new(false));
-            *lock(&self.dialing) = Some((timing(py, &self.pool, Instant::now())?, socket.clone()));
-            return async_connection::dial(
+            let timing = timing(py, &self.pool, Instant::now())?;
+            let operation = async_connection::dial(
                 py,
                 owner,
                 &self.pool.options.get().config,
                 None,
-                Some(socket),
+                Some(socket.clone()),
                 Some(&self.budget),
-            )
-            .map(Some);
+            )?;
+            *lock(&self.dialing) = Some((timing, socket));
+            return Ok(Some(operation));
         }
         Ok(None)
     }
     fn failed(&self, cancelled: bool, error: &Bound<'_, PyAny>) {
         let grant = lock(&self.grant).take();
-        let socket = lock(&self.dialing)
-            .take()
-            .is_some_and(|(_, socket)| socket.load(SeqCst));
+        let timeout = !cancelled && crate::pool::acquire_deadline(error);
+        let dialing = lock(&self.dialing).take();
+        let unclaimed = match &grant {
+            Some(Grant::Connect(_)) => dialing
+                .as_ref()
+                .is_none_or(|(_, socket)| cancelled && !socket.load(SeqCst)),
+            Some(Grant::Candidate(_, entry, _)) => !entry.value.get().native.is_closed(),
+            _ => false,
+        };
         match grant {
-            Some(grant @ Grant::Connect(_)) if cancelled && !socket => {
-                drop(
-                    self.pool
-                        .turn(|turn| turn.cancel_unclaimed(grant, Instant::now())),
-                );
+            Some(grant) if unclaimed && (cancelled || timeout) => {
+                drop(self.pool.turn(|turn| {
+                    let now = Instant::now();
+                    if cancelled {
+                        turn.cancel_unclaimed(grant, now)
+                    } else {
+                        turn.relay_unclaimed(grant, now)
+                    }
+                }));
             }
             Some(Grant::Connect(dial)) => {
                 let reason = if cancelled {
@@ -716,15 +740,6 @@ impl Request {
                     Failure::Error(OpenError::CaptureFailed)
                 };
                 drop(self.pool.turn(|turn| turn.connect_failed(dial, &reason)));
-            }
-            Some(Grant::Candidate(slot, entry, ping))
-                if cancelled && !entry.value.get().native.is_closed() =>
-            {
-                let grant = Grant::Candidate(slot, entry, ping);
-                drop(
-                    self.pool
-                        .turn(|turn| turn.cancel_unclaimed(grant, Instant::now())),
-                );
             }
             Some(Grant::Candidate(slot, entry, _)) => {
                 entry.value.get().retire();
@@ -739,14 +754,14 @@ impl Request {
             }
             _ => {}
         }
-        if !cancelled && crate::pool::acquire_deadline(error) {
+        if timeout {
             self.pool.turn(|turn| turn.timeout(turn.epoch()));
         }
     }
     #[pyo3(signature=(connection=None))]
     fn deliver(&self, py: Python<'_>, connection: Option<Conn>) -> PyResult<Option<Conn>> {
         self.pool.bind(py)?;
-        crate::control::check(py, &self.budget)?;
+        py.check_signals()?;
         let entry = connection
             .map(|value| -> PyResult<_> {
                 let (timing, _) = lock(&self.dialing).take().ok_or_else(|| inactive(py))?;
@@ -871,7 +886,7 @@ impl AsyncConnection {
         &self,
         py: Python<'_>,
         cancelled: bool,
-        scope: Option<&Transaction>,
+        _scope: Option<&Transaction>,
         entering_transaction: bool,
     ) -> PyResult<Option<Cleanup>> {
         self.check(py)?;
@@ -918,18 +933,15 @@ impl AsyncConnection {
             ticket.discard(cancelled);
             return Ok(None);
         }
-        let result = (|| {
+        let result: PyResult<_> = (|| {
             let mut entry = lease.take_physical().map_err(|e| errors::wire(py, e))?;
             entry.timing = ticket.timing;
             let config = &ticket.pool.options.get().config;
             let input = config.inputs();
             let t = input.timeouts;
-            let mut budget = IoBudget::new(TimeoutKind::Connect, t.connect, t.read, t.write);
+            let budget = IoBudget::new(TimeoutKind::Connect, t.connect, t.read, t.write);
             let owner = self.owner.clone_ref(py);
             if matches!(plan, ReturnPlan::Reset) {
-                if let Some(scope) = scope {
-                    scope.cap(py, &mut budget)?;
-                }
                 let setup = Initialize::reset(
                     entry.value,
                     connection::init_options(py, input)?,
@@ -947,9 +959,6 @@ impl AsyncConnection {
             }
             let conn = Self::from_physical(py, owner, config, entry)?;
             if matches!(plan, ReturnPlan::Rollback) {
-                if let Some(scope) = scope {
-                    scope.cap(py, &mut budget)?;
-                }
                 let operation = conn.get().prepare(
                     py,
                     Kind::Rollback,
@@ -977,7 +986,13 @@ impl AsyncConnection {
                 rollback,
             })),
             Err(error) => {
+                self.retire();
                 ticket.discard(cancelled);
+                if matches!(plan, ReturnPlan::Reset | ReturnPlan::Rollback)
+                    && error.is_instance_of::<PyException>(py)
+                {
+                    return Ok(None);
+                }
                 Err(error)
             }
         }

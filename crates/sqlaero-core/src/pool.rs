@@ -3,6 +3,10 @@
 //! all transport work, wakeups, clock readings and random samples.
 
 use std::collections::{TryReserveError, VecDeque};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering::Relaxed},
+};
 use std::time::{Duration, Instant};
 
 /// Idle time at which checkout requires a successful probe.
@@ -134,12 +138,14 @@ pub enum State {
 pub struct Opening {
     epoch: u64,
     generation: u64,
+    // Outstanding siblings after a real failure, independent of later rounds.
+    failed_siblings: Arc<AtomicUsize>,
 }
 /// One outstanding dial. Demand reservations survive warmup changes.
 #[derive(Debug)]
 pub struct Dial {
     epoch: u64,
-    opening_gen: Option<u64>,
+    opening: Option<Opening>,
 }
 /// One reserved physical slot.
 #[derive(Debug)]
@@ -628,6 +634,7 @@ impl<T, W, E: Clone> Turn<'_, T, W, E> {
                 Open::Start(Opening {
                     epoch: p.epoch,
                     generation: p.opening_gen,
+                    failed_siblings: Arc::default(),
                 })
             }
             State::Opening => Open::Pending(self.enqueue(now, true, make)?),
@@ -658,7 +665,11 @@ impl<T, W, E: Clone> Turn<'_, T, W, E> {
         self.0.counts.connecting += 1;
         Some(Dial {
             epoch: self.epoch(),
-            opening_gen: Some(owner.generation),
+            opening: Some(Opening {
+                epoch: owner.epoch,
+                generation: owner.generation,
+                failed_siblings: owner.failed_siblings.clone(),
+            }),
         })
     }
     fn followers(&mut self, make: impl Fn() -> Grant<T, E>) {
@@ -693,9 +704,7 @@ impl<T, W, E: Clone> Turn<'_, T, W, E> {
         p.counts.connecting = 0;
         p.state = State::Created;
         let partial = std::mem::replace(&mut p.idle, std::mem::take(&mut p.spare));
-        if failure.is_none() {
-            p.counts.discards += partial.len() as u64;
-        }
+        p.counts.discards += partial.len() as u64;
         self.followers(|| failure.cloned().map_or(Grant::Retry, Grant::Failed));
         if !self.0.waiters.is_empty() {
             self.ensure_open_for_acquire();
@@ -729,6 +738,12 @@ impl<T, W, E: Clone> Turn<'_, T, W, E> {
         cancelled: bool,
     ) -> VecDeque<Entry<T>> {
         if !self.same_opening(&owner) {
+            if owner.epoch == self.epoch()
+                && let Some(destroyed) = parallel
+            {
+                let outstanding = owner.failed_siblings.swap(0, Relaxed);
+                self.0.counts.discards += destroyed.min(outstanding) as u64;
+            }
             return VecDeque::new();
         }
         if let Some(destroyed) = parallel {
@@ -841,7 +856,7 @@ impl<T, W, E: Clone> Turn<'_, T, W, E> {
         self.0.counts.connecting += 1;
         Dial {
             epoch: self.epoch(),
-            opening_gen: None,
+            opening: None,
         }
     }
     // A failed dial or a revoked warmup frees capacity without returning an idle session.
@@ -952,14 +967,25 @@ impl<T, W, E: Clone> Turn<'_, T, W, E> {
     fn current(&self, dial: &Dial) -> bool {
         dial.epoch == self.epoch()
             && dial
-                .opening_gen
-                .is_none_or(|generation| generation == self.0.opening_gen)
+                .opening
+                .as_ref()
+                .is_none_or(|owner| self.same_opening(owner))
     }
     /// Finish one successful attempt after checking both generations.
     /// # Errors
     /// Returns late resources to the caller for local disposal.
     pub fn connect_succeeded(&mut self, dial: Dial, entry: Entry<T>) -> DialResult<T> {
         if !self.current(&dial) {
+            if dial.epoch == self.epoch()
+                && let Some(owner) = dial.opening
+                && owner
+                    .failed_siblings
+                    .try_update(Relaxed, Relaxed, |n| n.checked_sub(1))
+                    .is_ok()
+            {
+                self.0.counts.connects += 1;
+                self.0.counts.discards += 1;
+            }
             return Err(entry);
         }
         let p = &mut self.0;
@@ -999,6 +1025,13 @@ impl<T, W, E: Clone> Turn<'_, T, W, E> {
             }
         };
         if opening {
+            if error.is_some()
+                && let Some(owner) = dial.opening
+            {
+                owner
+                    .failed_siblings
+                    .store(self.0.counts.connecting, Relaxed);
+            }
             return self.abort(error);
         }
         self.dispatch_dials();

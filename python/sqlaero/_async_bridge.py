@@ -13,9 +13,10 @@ _AsyncAcquire = _native._AsyncAcquire
 
 
 class _Waiter(asyncio.Future[None]):
-    def __init__(self, operation: Any) -> None:
+    def __init__(self, operation: Any, request: Any = None) -> None:
         super().__init__()
         self.operation = operation
+        self.request = request
         self._post = self.get_loop().call_soon_threadsafe
 
     def cancel(self, msg: object = None) -> bool:
@@ -27,6 +28,8 @@ class _Waiter(asyncio.Future[None]):
     def start(self) -> None:
         if not self.done():
             try:
+                if self.request is not None:
+                    self.request.check_start()
                 self.operation.start(self)
             except BaseException as error:
                 self.operation.cancel()
@@ -37,8 +40,8 @@ class _Waiter(asyncio.Future[None]):
             self.set_result(None)
 
 
-async def _run(operation: Any) -> Any:
-    waiter = _Waiter(operation)
+async def _run(operation: Any, request: Any = None) -> Any:
+    waiter = _Waiter(operation, request)
     handle = None
     try:
         handle = waiter.get_loop().call_soon(waiter.start)
@@ -212,10 +215,7 @@ async def _transaction_exit(scope: Any, connection: Any, value: Any) -> None:
                 cursor._abort()
             return
         primary = value
-        if cursor is None:
-            if connection.closed:
-                return
-        else:
+        if cursor is not None:
             try:
                 await _cursor(cursor, "close", scope)
             except _CancelledError:
@@ -336,8 +336,8 @@ async def _attempt_exit(attempt: Any, value: Any) -> bool:
 _hooks += (_attempts, _attempt_enter, _attempt_exit)
 
 
-async def _initialized(operation: Any) -> Any:
-    connection = await _run(operation)
+async def _initialized(operation: Any, request: Any = None) -> Any:
+    connection = await _run(operation, request)
     return await _finish_init(connection)
 
 
@@ -403,24 +403,24 @@ async def _borrow(pool: Any) -> Any:
     request = pool._start(False)
     if isinstance(request, _native._AsyncOperation):
         request = await _run(request)
-    connection = None
     try:
         if (probe := request.probe()) is not None:
             try:
-                alive = await _run(probe)
-            except _native.SQLAeroError:
+                alive = await _run(probe, request)
+            except _native.SQLAeroError as error:
+                if error.code == _native.SQLAeroErrorCode.POOL_ACQUIRE_DEADLINE:
+                    raise
                 alive = False
             if not alive:
                 request.replace()
         while True:
             operation = request.dial()
-            connection = None if operation is None else await _initialized(operation)
-            published = request.deliver(connection)
+            published = request.deliver(
+                None if operation is None else await _initialized(operation, request)
+            )
             if published is not None:
                 return published
     except BaseException as error:
-        if connection is not None:
-            connection._retire()
         request.failed(isinstance(error, _CancelledError), error)
         raise
 
@@ -429,26 +429,30 @@ async def _return(
     connection: Any, primary: Any, scope: Any = None, *, entering_transaction: bool = False
 ) -> None:
     cancelled = isinstance(primary, _CancelledError)
-    cleanup = None
-    result = None
     try:
         cleanup = connection._pool_return(cancelled, scope, entering_transaction)
-        if cleanup is not None:
-            operation = cleanup.start()
-            result = await _run(operation)
-            if result is not None:
-                await _finish_init(result)
-            cleanup.finish(result)
     except BaseException as error:
-        if result is not None:
-            result._retire()
-        if cleanup is not None:
-            cleanup.failed(isinstance(error, _CancelledError))
-        elif scope is not None or cancelled:
+        if scope is not None or cancelled:
             connection._abandon(cancelled)
         if primary is None or isinstance(error, _CancelledError):
             raise
         connection._record_cleanup(primary, error)
+        return
+    if cleanup is None:
+        return
+
+    result = None
+    try:
+        result = await _run(cleanup.start())
+        if result is not None:
+            await _finish_init(result)
+        cleanup.finish(result)
+    except BaseException as error:
+        if result is not None:
+            result._retire()
+        cleanup.failed(isinstance(error, _CancelledError))
+        if not isinstance(error, Exception):
+            raise
 
 
 async def _close_connection(connection: Any, kind: int) -> None:
