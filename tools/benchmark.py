@@ -591,7 +591,7 @@ def load_legacy() -> Any:
     return module
 
 
-WAVE_FAMILIES = {"columnar", "spatial", "cache", "pool", "local-memory", "concurrent"}
+WAVE_FAMILIES = {"columnar", "spatial", "cache", "pool", "local-memory", "concurrent", "pool-contention"}
 COLUMNS = {
     "numeric": {"n": "n", "amount": "n*1.25", "square_n": "n*n"},
     "text": {"label": "CONCAT('item-',n)", "detail": "REPEAT('abc',12)"},
@@ -648,6 +648,7 @@ def wave_cases(features: list[Case] | None = None) -> list[Case]:
             add("pool", mode, mode=mode)
         for mode in ("pool-select", "dedicated-select"):
             add("concurrent", mode, "SELECT 1", mode=mode)
+        add("pool-contention", "pool-contended", "SELECT 1", mode="pool-select")
         for protocol in ("text", "prepared"):
             for size in (0, 64):
                 for churn in ((False, True) if protocol == "prepared" else (False,)):
@@ -684,8 +685,11 @@ def uses_cpu_quality(case: Case) -> bool:
 
 def pool_snapshot(pool: Any) -> dict[str, int | float]:
     stats = pool.stats()
-    return {key: getattr(stats, key) for key in
+    snapshot = {key: getattr(stats, key) for key in
             ("acquires", "waits", "wait_seconds", "resets", "discards", "timeouts", "connects")}
+    if hasattr(stats, "cancellations"):
+        snapshot["cancellations"] = stats.cancellations
+    return snapshot
 
 
 def check_pool_batch(result: dict[str, Any], mode: str, calls: int,
@@ -694,6 +698,8 @@ def check_pool_batch(result: dict[str, Any], mode: str, calls: int,
     result.update(pool_stats_before=before, pool_stats=after, pool_stats_delta=delta)
     expected = {"acquires": calls, "resets": calls if mode in ("rollback-return", "reset-return") else 0,
                 "discards": 0, "timeouts": 0, "connects": 0}
+    if "cancellations" in delta:
+        expected["cancellations"] = 0
     if any(delta[key] != value for key, value in expected.items()):
         raise AssertionError(f"Unexpected {mode} pool counters: {delta}, expected {expected}")
 
@@ -1578,7 +1584,7 @@ def worker(package: str | None, with_legacy: bool, warmup_calls: int = 16) -> No
                 print(json.dumps({"prepared": request["n"], "pid": os.getpid()}), flush=True)
                 continue
             batch_case = collection[case_id]
-            pooled = batch_case.family == "pool" or case_id.endswith("/pool-select")
+            pooled = batch_case.family == "pool" or case_id.endswith(("/pool-select", "/pool-contended"))
             before = pool_snapshot(sessions[case_id]) if pooled else None
             result = measure(task.call, int(request["n"]))
             if before is not None:
@@ -2110,8 +2116,10 @@ def parallel_trial(case: Case, native: Any, threads: int, calls: int, python_wor
     release_cleanup = threading.Event()
     pool_snapshots: list[dict[str, int | float]] = []
     shared = None
-    if case.family == "concurrent" and case.id.endswith("/pool-select"):
-        shared = wave_pool(cast(dict[str, Any], case.value), native, threads)
+    contended = case.family == "pool-contention"
+    if contended or (case.family == "concurrent" and case.id.endswith("/pool-select")):
+        size = max(1, threads // 2) if contended else threads
+        shared = wave_pool(cast(dict[str, Any], case.value), native, size)
 
     def snapshot() -> None:
         if shared is not None:
@@ -2175,6 +2183,7 @@ def parallel_trial(case: Case, native: Any, threads: int, calls: int, python_wor
             if task.prepare:
                 task.prepare(calls)
             private_before = pool_snapshot(sessions[case.id]) if case.family == "pool" else None
+            latencies: list[int] = []
             ready.wait(timeout=remaining())
             cpu0 = time.thread_time_ns()
             wall0 = time.perf_counter_ns()
@@ -2185,6 +2194,11 @@ def parallel_trial(case: Case, native: Any, threads: int, calls: int, python_wor
                     for number in range(python_work):
                         checksum += number
                     task.call()
+            elif contended:
+                for _ in range(calls):
+                    started = time.perf_counter_ns()
+                    task.call()
+                    latencies.append(time.perf_counter_ns() - started)
             else:
                 for _ in range(calls):
                     task.call()
@@ -2195,6 +2209,8 @@ def parallel_trial(case: Case, native: Any, threads: int, calls: int, python_wor
                           mean_call_wall_ns=(wall1 - wall0) / calls,
                           python_work_checksum=checksum)
             done.wait(timeout=remaining())
+            if latencies:
+                sample["latencies_ns"] = latencies
             if private_before is not None:
                 check_pool_batch(sample, case.id.rsplit("/", 1)[1], calls,
                                  private_before, pool_snapshot(sessions[case.id]))

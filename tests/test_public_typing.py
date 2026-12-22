@@ -228,15 +228,18 @@ class ApplicationError(SQLAeroError):
 '''
     imports = [
         'from sqlaero import ' + ', '.join(COLUMNAR_EXPORTS),
-        'from sqlaero import Connection, Cursor, DictCursor, SSCursor, SSDictCursor, Columns, ColumnInfo, SSL, Compression, TLSInfo, TLSCertificate',
+        'from sqlaero import Connection, Cursor, DictCursor, SSCursor, SSDictCursor, Columns, ColumnInfo, SSL, Compression, TLSInfo, TLSCertificate, PoolStats',
         'from sqlaero.errors import ErrorInfo',
         'from sqlaero.retry import Retry, RetryRule, RetryAttempt',
     ]
     constructors = [*COLUMNAR_EXPORTS, 'Connection', 'Cursor', 'DictCursor', 'SSCursor', 'SSDictCursor',
                     'Columns', 'ColumnInfo', 'TLSInfo', 'TLSCertificate', 'ErrorInfo', 'RetryAttempt']
     final_classes = ['SSL', 'Compression', *constructors, 'Retry', 'RetryRule']
+    from typechecking.pool import READ_ONLY_CASE
+
     negative = imports + [f'{name}()' for name in constructors]
     negative += [f'class Invalid{name}({name}): pass' for name in final_classes]
+    negative.append(READ_ONLY_CASE)
     (tmp_path / 'positive.py').write_text(positive)
     sample = Path(__file__).with_name('typechecking') / 'columnar_positive.py'
     (tmp_path / 'columnar.py').write_text(sample.read_text(encoding='utf-8'))
@@ -251,7 +254,7 @@ class ApplicationError(SQLAeroError):
                             timeout=30, check=False)
     report: dict[str, Any] = json.loads(result.stdout)
     errors = [entry for entry in report['generalDiagnostics'] if entry['severity'] == 'error']
-    expected_count = len(constructors) + len(final_classes)
+    expected_count = len(constructors) + len(final_classes) + 1
     assert result.returncode == 1 and len(errors) == expected_count, result.stdout + result.stderr
     assert all(Path(entry['file']).name == 'negative.py' for entry in errors), result.stdout
     assert {entry['range']['start']['line'] for entry in errors} == set(
@@ -581,6 +584,16 @@ def test_connect_options_stub_matches_native_signatures() -> None:
 def test_pool_public_exports() -> None:
     from sqlaero import _sqlaero
 
+    assert metadata.version("sqlaero") == "0.2.0b6"
+    assert len(set(sqlaero.__all__)) == len(sqlaero.__all__) == 30
+    stub = Path(sqlaero.__file__).with_name("_sqlaero.pyi")
+    stats, = [item for item in ast.parse(stub.read_text(encoding="utf-8")).body
+              if isinstance(item, ast.ClassDef) and item.name == "PoolStats"]
+    fields = [method.name for method in stats.body if isinstance(method, ast.FunctionDef)
+              and any(isinstance(d, ast.Name) and d.id == "property" for d in method.decorator_list)]
+    assert len(fields) == 17
+    assert fields[fields.index("rejections") + 1] == "cancellations"
+    assert set(fields) == {name for name in vars(sqlaero.PoolStats) if not name.startswith("_")}
     for name in ("Pool", "PoolStats"):
         assert getattr(sqlaero, name) is getattr(_sqlaero, name)
         assert sqlaero.__all__.count(name) == 1

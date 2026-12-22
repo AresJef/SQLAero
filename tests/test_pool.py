@@ -1,6 +1,14 @@
 """Synchronous pool ownership and delivery against both owned MySQL servers."""
 
-from concurrent.futures import ThreadPoolExecutor
+# Share the private packet fixtures with the streaming and metadata suites.
+# pyright: reportPrivateUsage=false
+
+import _thread
+from collections.abc import Callable, Generator
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
+from functools import partial
+import operator
 import gc
 import json
 import os
@@ -23,6 +31,8 @@ from sqlaero import Connection, ConnectOptions, Pool, PoolStats, SSL
 from sqlaero.errors import (
     InterfaceBusyError, InterfaceError, OperationalError, OperationalTimeoutError, SQLAeroError,
 )
+from test_buffered_reader import column
+from test_streaming_state_machine import _initialize, _ok, _request, _rows, _send
 from test_prepared_cursor import statement_counts
 from test_public_connection import ROOT, live, requires_mysql
 
@@ -39,6 +49,299 @@ def options(label: str, **changes: Any) -> ConnectOptions:
     return ConnectOptions(**settings)
 
 
+def wait_for_queue(pool: Pool, count: int) -> None:
+    deadline = time.monotonic() + 3
+    while pool.stats().waiting != count:
+        assert time.monotonic() < deadline, pool.stats()
+        time.sleep(0.002)
+
+
+class CancelledByHandler(Exception):
+    pass
+
+
+@requires_mysql
+@pytest.mark.parametrize("kind", ["timeout", "custom", "same_code"])
+def test_departing_head(label: str, kind: str) -> None:
+    timeout = kind == "timeout"
+    original = (CancelledByHandler() if kind == "custom" else
+                OperationalTimeoutError("handler", code=65557, is_server_error=False))
+    with Pool(options(label), max_size=1, acquire_timeout=1 if timeout else 5) as pool:
+        with ThreadPoolExecutor(2) as executor:
+            def successor() -> Connection:
+                wait_for_queue(pool, 1)
+                if timeout:
+                    # Stagger the shared acquisition deadline for the second ticket.
+                    time.sleep(0.3)
+                return pool.acquire()
+
+            def cancel_head() -> None:
+                wait_for_queue(pool, 2)
+                _thread.interrupt_main()
+
+            def interrupt(_number: int, _frame: FrameType | None) -> None:
+                raise original
+
+            held = pool.acquire()
+            follower = executor.submit(successor)
+            sender: Future[None] | None = None
+            with held:
+                previous = signal.signal(signal.SIGINT, interrupt)
+                try:
+                    if not timeout:
+                        sender = executor.submit(cancel_head)
+                    with pytest.raises(type(original)) as caught:
+                        pool.acquire()
+                    if timeout:
+                        assert isinstance(caught.value, OperationalTimeoutError)
+                        assert caught.value.code == 65557 and caught.value is not original
+                    else:
+                        assert caught.value is original
+                    stats = pool.stats()
+                    assert stats.waits == 2 and stats.waiting == stats.in_use == 1
+                    assert stats.wait_seconds > 0 and stats.timeouts == int(timeout)
+                    assert stats.cancellations == int(not timeout)
+                    assert stats.discards == stats.connect_errors == stats.rejections == 0
+                finally:
+                    signal.signal(signal.SIGINT, previous)
+            if sender is not None:
+                sender.result(timeout=2)
+            with follower.result(timeout=2) as next_conn:
+                assert next_conn.connection_id == held.connection_id
+            assert pool.stats().waiting == pool.stats().in_use == 0
+            assert pool.stats().idle == 1
+
+
+@requires_mysql
+def test_cancel_after_reserved_handoff(label: str) -> None:
+    # Return the only connection while the head is inside its signal check.
+    # The next borrower must receive that grant without a second return.
+    with Pool(options(label), max_size=1, acquire_timeout=4) as pool, ThreadPoolExecutor(2) as executor:
+        held = pool.acquire()
+
+        def successor() -> Connection:
+            wait_for_queue(pool, 1)
+            return pool.acquire()
+
+        def interrupt() -> None:
+            wait_for_queue(pool, 2)
+            _thread.interrupt_main()
+
+        def release_and_cancel(_number: int, _frame: FrameType | None) -> None:
+            held.close()
+            raise CancelledByHandler()
+
+        previous = signal.signal(signal.SIGINT, release_and_cancel)
+        try:
+            follower = executor.submit(successor)
+            sender = executor.submit(interrupt)
+            with pytest.raises(CancelledByHandler):
+                pool.acquire()
+            sender.result(timeout=2)
+            with follower.result(timeout=2) as granted:
+                assert granted.connection_id == held.connection_id
+            assert pool.stats().waits == 2 and pool.stats().idle == 1
+            assert_settled(pool, 1, 0)
+        finally:
+            signal.signal(signal.SIGINT, previous)
+            held.close()
+
+
+def pending(action: Callable[[], object]) -> None:
+    # Keep both calls in C so Python cannot consume SIGINT between them.
+    list(map(operator.call, (_thread.interrupt_main, action)))
+
+
+@contextmanager
+def scripted_pool(script: Callable[[socket.socket], None], *, warm: int = 0,
+                  timeout: float = 3) -> Generator[Pool]:
+    with socket.socket() as listener, ThreadPoolExecutor(1) as executor:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(5)
+        opts = ConnectOptions(user="fixture", host="127.0.0.1", port=listener.getsockname()[1],
+                              ssl=SSL(mode="DISABLED"), multi_statements=True, autocommit=True,
+                              connect_timeout=3, operation_timeout=timeout)
+        pool = Pool(opts, min_size=warm, max_size=max(1, warm))
+        original = OperationalError("handler", code=65557, is_server_error=False)
+
+        def interrupt(_number: int, _frame: FrameType | None) -> None:
+            raise original
+
+        def run() -> None:
+            with listener.accept()[0] as peer:
+                peer.settimeout(5)
+                if warm != 1:
+                    _initialize(peer, True)
+                if warm == 2:
+                    with listener.accept()[0] as second:
+                        second.settimeout(5)
+                        script(second)
+                    assert not peer.recv(1)
+                else:
+                    script(peer)
+
+        previous = signal.signal(signal.SIGINT, interrupt)
+        job = executor.submit(run)
+        try:
+            yield pool
+        finally:
+            signal.signal(signal.SIGINT, previous)
+            pool.close()
+            job.result(timeout=6)
+
+
+def assert_settled(pool: Pool, cancellations: int, discards: int) -> None:
+    stats = pool.stats()
+    assert (stats.cancellations, stats.discards) == (cancellations, discards)
+    assert stats.timeouts == stats.rejections == stats.connect_errors == stats.leaks == 0
+    assert stats.waiting == stats.in_use == stats.connecting == 0
+
+
+@pytest.mark.parametrize("warm", [1, 2])
+def test_interrupted_warmup(warm: int) -> None:
+    def script(peer: socket.socket) -> None:
+        _thread.interrupt_main()
+        assert not peer.recv(1)
+
+    with scripted_pool(script, warm=warm) as pool:
+        with pytest.raises(OperationalError) as caught:
+            pool.open()
+        assert caught.value.code == 65557
+        assert pool.stats().connects == warm - 1 and pool.stats().total == 0
+        assert_settled(pool, 1, warm)
+
+
+@pytest.mark.parametrize("stage", ["start", "query", "commit", "rollback", "business", "keyboard"])
+def test_transaction_signal_accounting(stage: str) -> None:
+    local = stage in ("business", "keyboard")
+    business = KeyboardInterrupt() if stage == "keyboard" else LookupError("primary")
+
+    def script(peer: socket.socket) -> None:
+        assert _request(peer) == b"\x03START TRANSACTION"
+        if stage != "start":
+            _send(peer, [_ok(3)])
+            expected = {"query": b"SELECT 1", "commit": b"COMMIT AND NO CHAIN NO RELEASE"}
+            assert _request(peer) == b"\x03" + expected.get(stage, b"ROLLBACK AND NO CHAIN NO RELEASE")
+        if local:
+            _send(peer, [_ok()])
+            assert _request(peer) == b"\x01"
+        else:
+            _thread.interrupt_main()
+            assert not peer.recv(1)
+
+    with scripted_pool(script) as pool:
+        conn: Connection | None = None
+        with pytest.raises(type(business) if local or stage == "rollback" else OperationalError) as caught:
+            with pool.transaction() as conn:
+                if local or stage == "rollback":
+                    raise business
+                if stage == "query":
+                    conn.cursor().execute("SELECT 1")
+        if local or stage == "rollback":
+            assert caught.value is business
+        else:
+            assert isinstance(caught.value, OperationalError) and caught.value.code == 65557
+        if local:
+            with pool.acquire() as reused:
+                assert conn is not None and reused.connection_id == conn.connection_id
+        assert_settled(pool, int(not local), int(not local))
+
+
+@pytest.mark.parametrize("managed", [True, False])
+@pytest.mark.parametrize("stage", ["more", "call", "header", "scroll"])
+def test_delivery_signal_accounting(stage: str, managed: bool) -> None:
+    def script(peer: socket.socket) -> None:
+        if managed:
+            assert _request(peer) == b"\x03START TRANSACTION"
+            _send(peer, [_ok(3)])
+        commands = {"more": b"DO 1; DO 2", "call": b"CALL `give`()"}
+        assert _request(peer) == b"\x03" + commands.get(stage, b"SELECT a")
+        rows = _rows([column("a")], [(b"1",)], status=11)
+        if stage == "more":
+            _send(peer, [_ok(11)])
+        elif stage == "call":
+            _send(peer, rows)
+        else:
+            _send(peer, rows[:2])
+        if stage != "scroll":
+            _thread.interrupt_main()
+        assert not peer.recv(1)
+
+    with scripted_pool(script) as pool:
+        conn: Connection | None = None
+        with pytest.raises(OperationalError) as caught:
+            with pool.transaction() if managed else nullcontext(pool.acquire()) as conn:
+                cursor = conn.cursor(streaming=stage in ("header", "scroll"))
+                if stage == "more":
+                    cursor.execute("DO 1; DO 2")
+                elif stage == "call":
+                    cursor.callproc("give", ())
+                else:
+                    cursor.execute("SELECT a")
+                    if stage == "scroll":
+                        pending(partial(cursor.scroll, 1))
+        assert caught.value.code == 65557 and conn is not None and conn.closed
+        assert_settled(pool, 1, 1)
+        conn.close()
+        conn.close()
+        assert_settled(pool, 1, 1)
+
+
+@pytest.mark.parametrize("stage", ["acquire", "close", "exit", "disconnect", "timeout", "unsent"])
+def test_pool_signal_controls(stage: str) -> None:
+    def script(peer: socket.socket) -> None:
+        if stage in ("close", "exit"):
+            assert not peer.recv(1)
+            return
+        if stage != "acquire":
+            assert _request(peer) == b"\x03SELECT a"
+            if stage == "disconnect":
+                return
+            if stage == "timeout":
+                assert not peer.recv(1)
+                return
+            _send(peer, _rows([column("a")], [(b"1",)]))
+        assert _request(peer) == b"\x01"
+
+    with scripted_pool(script, timeout=0.3 if stage == "timeout" else 3) as pool:
+        conn = pool.acquire()
+        if stage in ("close", "acquire", "exit"):
+            conn.close()
+            assert pool.stats().idle == 1
+            if stage == "exit":
+                primary = ValueError("primary")
+                with pytest.raises(ValueError) as caught:
+                    try:
+                        raise primary
+                    finally:
+                        pending(partial(pool.__exit__, ValueError, primary, None))
+                assert caught.value is primary and any("pool.close" in n for n in primary.__notes__)
+            else:
+                with pytest.raises(OperationalError) as interrupted:
+                    pending(pool.close if stage == "close" else pool.acquire)
+                assert interrupted.value.code == 65557
+            assert pool.closed == (stage != "acquire")
+            pool.close()
+            pool.close()
+            assert_settled(pool, 1, 0)
+        else:
+            cursor = conn.cursor()
+            if stage == "unsent":
+                with pytest.raises(OperationalError) as unsent:
+                    pending(partial(cursor.execute, "DO 1"))
+                assert unsent.value.code == 65557 and not conn.closed
+                cursor.execute("SELECT a")
+                assert cursor.fetchone() == (1,)
+            else:
+                with pytest.raises(OperationalError) as failed:
+                    cursor.execute("SELECT a")
+                assert isinstance(failed.value, OperationalTimeoutError) == (stage == "timeout")
+                assert conn.closed
+            conn.close()
+            assert_settled(pool, 0, int(stage != "unsent"))
+
+
 def test_pool_configuration() -> None:
     opts = ConnectOptions(user="offline", password="very-private")
     pool = Pool(opts)
@@ -47,7 +350,8 @@ def test_pool_configuration() -> None:
     snapshot = pool.stats()
     assert isinstance(snapshot, PoolStats) and snapshot != pool.stats()
     fields = ("total idle in_use connecting waiting acquires waits wait_seconds timeouts "
-              "rejections connects connect_errors resets discards expirations leaks")
+              "rejections cancellations connects connect_errors resets discards expirations leaks")
+    assert "rejections: 0, cancellations: 0, connects: 0" in repr(snapshot)
     for field in fields.split():
         value = getattr(snapshot, field)
         assert value == 0 and type(value) is (float if field == "wait_seconds" else int)
@@ -232,23 +536,22 @@ def test_wait_close_and_gc(label: str) -> None:
 
 
 @requires_mysql
-def test_broadcast_admission(label: str) -> None:
+def test_fifo_admission(label: str) -> None:
+    order: list[int] = []
     with Pool(options(label), max_size=1, max_waiting=5) as pool, ThreadPoolExecutor(5) as executor:
-        def borrow() -> None:
+        def borrow(index: int) -> None:
             with pool.acquire():
-                time.sleep(0.02)
+                order.append(index)
 
-        workers = None
+        workers: list[Future[None]] = []
         with pool.acquire():
-            workers = [executor.submit(borrow) for _ in range(5)]
-            deadline = time.monotonic() + 3
-            while pool.stats().waiting != 5:
-                assert time.monotonic() < deadline
-                time.sleep(0.005)
-        assert workers is not None
+            for index in range(5):
+                workers.append(executor.submit(borrow, index))
+                wait_for_queue(pool, index + 1)
         for worker in workers:
             worker.result(timeout=3)
         stats = pool.stats()
+        assert order == list(range(5))
         assert stats.acquires == 6 and stats.waits == 5
         assert stats.waiting == stats.rejections == 0
 
@@ -403,7 +706,7 @@ def test_disconnect(label: str) -> None:
 
 @requires_mysql
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")
-@pytest.mark.parametrize("first", ["command", "ping", "stream", "stats"])
+@pytest.mark.parametrize("first", ["command", "ping", "stream", "stats", "acquire"])
 def test_fork(label: str, first: str) -> None:
     # Other tests may have initialized background threads in optional libraries.
     subprocess.run([sys.executable, __file__, label, first], check=True, timeout=15)
@@ -442,7 +745,11 @@ def fork_in_fresh_process(label: str, first: str) -> None:
             if pid == 0:
                 parent.close()
                 try:
-                    if first == "stats":
+                    if first == "acquire":
+                        with pool.acquire() as fresh:
+                            assert fresh.ping() and fresh.connection_id != old.connection_id
+                        pool.close()
+                    elif first == "stats":
                         assert pool.stats().total == 0
                     else:
                         with pytest.raises(InterfaceError):
@@ -465,8 +772,9 @@ def fork_in_fresh_process(label: str, first: str) -> None:
                     assert pool.stats().leaks == 0
                     child.sendall(b"1")
                     assert child.recv(1) == b"2"
-                    with pool.acquire() as new:
-                        assert new.ping() and new.connection_id != old.connection_id
+                    if first != "acquire":
+                        with pool.acquire() as new:
+                            assert new.ping() and new.connection_id != old.connection_id
                     pool.close()
                 except BaseException:
                     import traceback
@@ -551,8 +859,10 @@ def test_interrupt(label: str, stage: str, kind: str) -> None:
         pool.close()
     stats = pool.stats()
     assert stats.total == stats.waiting == 0
-    if stage == "reset":
-        assert stats.discards == 1
+    assert stats.cancellations == 1 and stats.discards == int(stage != "wait")
+    assert stats.timeouts == stats.rejections == stats.connect_errors == 0
+    assert stats.waits == int(stage == "wait")
+    assert (stats.wait_seconds > 0) == (stage == "wait")
 
 
 @requires_mysql
@@ -770,7 +1080,8 @@ def test_wire_cleanup_and_probe_interrupt(label: str, mode: str) -> None:
                 assert seen.is_set()
                 stats = pool.stats()
                 assert stats.total == stats.waiting == stats.connecting == 0
-                assert stats.discards == stats.connects == 1
+                assert stats.discards == stats.connects == stats.cancellations == 1
+                assert stats.timeouts == stats.rejections == 0
                 assert stats.acquires == int(rollback) and stats.connect_errors == 0
                 pool.close()
             worker.result(timeout=4)
@@ -876,6 +1187,7 @@ def test_interrupt_idle_close(label: str, kind: str) -> None:
                 assert caught.value is original
                 assert pool.closed and pool.stats().total == 0
                 pool.close()
+                assert pool.stats().cancellations == 1 and pool.stats().discards == 0
             finally:
                 release.set()
                 try:

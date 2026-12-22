@@ -12,9 +12,14 @@ def check_pool(options: ConnectOptions) -> None:
         assert_type(pool.stats(), PoolStats)
         assert_type(pool.stats().wait_seconds, float)
         assert_type(pool.stats().in_use, int)
+        assert_type(pool.stats().cancellations, int)
         with pool.acquire() as conn:
             assert_type(conn, Connection)
             assert_type(conn.schedule_close(), None)
             assert_type(conn.close_scheduled, bool)
         with pool.transaction() as managed:
             assert_type(managed, Connection)
+
+
+# Compiled in the installed-stub negative suite.
+READ_ONLY_CASE = "def overwrite(stats: PoolStats) -> None: stats.cancellations = 0"
