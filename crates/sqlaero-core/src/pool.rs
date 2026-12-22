@@ -277,6 +277,81 @@ pub enum Grant<T, E = ()> {
     /// Shared failure from the first failed attempt.
     Failed(E),
 }
+/// Owns a queued ticket until synchronous claim or cancellation. Construct
+/// immediately after admission, before yielding. Drop outside the pool lock.
+/// The cancellation callback must settle the ticket and relay any payload
+/// in one transition, then flush notifications after unlocking.
+pub struct PendingGrant<T, E, F: FnOnce(Waiter, Option<Grant<T, E>>)> {
+    receiver: tokio::sync::oneshot::Receiver<Grant<T, E>>,
+    pending: Option<(Waiter, F)>,
+}
+
+impl<T, E, F: FnOnce(Waiter, Option<Grant<T, E>>)> PendingGrant<T, E, F> {
+    /// Arm cancellation for a newly admitted receiver.
+    pub fn new(
+        receiver: tokio::sync::oneshot::Receiver<Grant<T, E>>,
+        ticket: Waiter,
+        cancel: F,
+    ) -> Self {
+        Self {
+            receiver,
+            pending: Some((ticket, cancel)),
+        }
+    }
+
+    /// Pass both values directly to Turn::claim before any further await.
+    /// Sender loss cancels the ticket and returns None.
+    pub async fn receive(mut self) -> Option<(Waiter, Grant<T, E>)> {
+        let grant = (&mut self.receiver).await.ok()?;
+        let (ticket, _) = self.pending.take()?;
+        Some((ticket, grant))
+    }
+}
+
+impl<T, E, F: FnOnce(Waiter, Option<Grant<T, E>>)> Drop for PendingGrant<T, E, F> {
+    fn drop(&mut self) {
+        if let Some((ticket, cancel)) = self.pending.take() {
+            // After close, either send returns its payload or try_recv owns it.
+            self.receiver.close();
+            cancel(ticket, self.receiver.try_recv().ok());
+        }
+    }
+}
+
+/// Owners detached during handoff. Dispose only after unlocking.
+#[must_use]
+pub struct Retired<T, E> {
+    /// Revoked transfer, including any host error.
+    pub revoked: Option<Grant<T, E>>,
+    /// Additional victims of an idle sweep.
+    pub expired: Vec<Entry<T>>,
+}
+
+impl<T, E> Retired<T, E> {
+    fn empty() -> Self {
+        Self {
+            revoked: None,
+            expired: Vec::new(),
+        }
+    }
+
+    /// Whether the transition detached no owners.
+    pub fn is_empty(&self) -> bool {
+        self.revoked.is_none() && self.expired.is_empty()
+    }
+}
+
+/// Result of settling a received notification under the pool lock.
+#[must_use]
+pub struct Claimed<T, W, E> {
+    /// Revalidated decision for the host.
+    pub grant: Grant<T, E>,
+    /// Drop after unlocking.
+    pub retired: Retired<T, E>,
+    /// Any unlinked notification owner, for disposal after unlocking.
+    pub removed: Option<W>,
+}
+
 /// Notification to deliver outside the pool lock.
 #[must_use = "deliver outside the pool lock or relay the unclaimed grant"]
 pub struct Wakeup<T, W, E = ()> {
@@ -317,6 +392,13 @@ pub enum Failure<E> {
 }
 /// A checkout candidate, private warmup or late resource for local disposal.
 pub type DialResult<T, L = Entry<T>> = Result<Option<(Slot, Entry<T>)>, L>;
+/// Detached values from the unit host's dial completion.
+pub enum DialCleanup<T> {
+    /// A successful connection from a stale or closed generation.
+    Late(Entry<T>),
+    /// Warmup sessions revoked by a failed attempt.
+    Partial(VecDeque<Entry<T>>),
+}
 /// Exclusive outcome for one occupied slot.
 pub enum Return<T> {
     /// Clean return, including a successful rollback or reset.
@@ -450,20 +532,24 @@ impl<T> Turn<'_, T> {
     }
     /// Settle a dial for hosts without an error payload.
     /// # Errors
-    /// Returns any late physical resource to the caller.
+    /// Returns a late session or partial warmup for disposal after unlocking.
     pub fn connected(
         &mut self,
         dial: Dial,
         entry: Option<Entry<T>>,
-    ) -> DialResult<T, Option<Entry<T>>> {
+    ) -> DialResult<T, DialCleanup<T>> {
         if let Some(entry) = entry {
-            return self.connect_succeeded(dial, entry).map_err(Some);
+            return self
+                .connect_succeeded(dial, entry)
+                .map_err(DialCleanup::Late);
         }
-        if !self.current(&dial) {
-            return Err(None);
+        let current = self.current(&dial);
+        let partial = self.connect_failed(dial, &Failure::Error(()));
+        if current && partial.is_empty() {
+            Ok(None)
+        } else {
+            Err(DialCleanup::Partial(partial))
         }
-        self.connect_failed(dial, &Failure::Error(()));
-        Ok(None)
     }
 }
 
@@ -747,10 +833,10 @@ impl<T, W, E: Clone> Turn<'_, T, W, E> {
         Ok(Acquire::Wait(ticket))
     }
     /// Complete one interval, including a race with a transfer already in flight.
-    /// Returns false for inherited tickets.
-    pub fn leave_queue(&mut self, ticket: Waiter, now: Instant, exit: Exit) -> bool {
+    /// Returns the unlinked owner for disposal after unlocking.
+    pub fn leave_queue(&mut self, ticket: Waiter, now: Instant, exit: Exit) -> Option<W> {
         if ticket.epoch != self.epoch() {
-            return false;
+            return None;
         }
         let p = &mut self.0;
         let queue = if ticket.follower {
@@ -759,13 +845,13 @@ impl<T, W, E: Clone> Turn<'_, T, W, E> {
             p.counts.wait_seconds += now.saturating_duration_since(ticket.since).as_secs_f64();
             &mut p.waiters
         };
-        queue.remove(ticket.index, ticket.serial);
+        let removed = queue.remove(ticket.index, ticket.serial);
         match exit {
             Exit::Cancelled => p.counts.cancellations += 1,
             Exit::Timeout => p.counts.timeouts += 1,
             Exit::Received => {}
         }
-        true
+        removed
     }
     /// Charge a non-queue deadline only to its originating generation.
     pub fn timeout(&mut self, epoch: u64) {
@@ -791,7 +877,7 @@ impl<T, W, E: Clone> Turn<'_, T, W, E> {
         p.counts.connects += 1;
         match p.state {
             State::Opening => {
-                p.idle.push_back(entry);
+                self.insert_idle(entry);
                 Ok(None)
             }
             State::Open => {
@@ -841,31 +927,93 @@ impl<T, W, E: Clone> Turn<'_, T, W, E> {
         }
         Some(self.demand_dial())
     }
-    /// Return an unclaimed transfer. Preserve idle age and dispose late entries outside the lock.
-    pub fn relay_unclaimed(&mut self, grant: Grant<T, E>, now: Instant) -> Option<Entry<T>> {
-        let mut late = None;
-        match grant {
-            Grant::Candidate(slot, entry, _) => {
-                if slot.0 != self.epoch() {
-                    return Some(entry);
+    /// Settle and revalidate a notification before starting any host I/O.
+    pub fn claim(&mut self, ticket: Waiter, grant: Grant<T, E>, now: Instant) -> Claimed<T, W, E> {
+        let stale = ticket.epoch != self.epoch();
+        // A failed or cancelled warmup may have returned to Created or
+        // already begun another generation when its followers resume.
+        let requires_open = matches!(
+            grant,
+            Grant::Candidate(..) | Grant::Connect(_) | Grant::Opened
+        );
+        let removed = self.leave_queue(ticket, now, Exit::Received);
+        let mut retired = Retired::empty();
+        let grant = if stale
+            || self.0.state == State::Closed
+            || (requires_open && self.0.state != State::Open)
+        {
+            retired = self.relay_unclaimed(grant, now);
+            Grant::Closed
+        } else {
+            match grant {
+                Grant::Candidate(slot, entry, _) => {
+                    let p = &self.0;
+                    let age = now.saturating_duration_since(entry.timing.last_used);
+                    let excess = p.idle.len() + p.counts.in_use > p.config.min_size;
+                    if entry.timing.expired(now)
+                        || (excess && p.config.max_idle_time.is_some_and(|limit| age >= limit))
+                    {
+                        self.0.counts.in_use -= 1;
+                        self.0.counts.expirations += 1;
+                        retired.revoked = Some(Grant::Candidate(slot, entry, false));
+                        // If eviction storage is exhausted, avoid selecting an
+                        // unchecked idle session. The revoked slot funds a dial.
+                        let swept = self.sweep(now, &mut retired.expired).is_ok();
+                        let replacement =
+                            if swept && let Some((slot, item, ping)) = self.candidate(now) {
+                                Grant::Candidate(slot, item, ping)
+                            } else {
+                                Grant::Connect(self.demand_dial())
+                            };
+                        self.dispatch(now);
+                        replacement
+                    } else {
+                        Grant::Candidate(slot, entry, age >= IDLE_PING_THRESHOLD)
+                    }
                 }
-                self.0.counts.in_use -= 1;
-                if self.0.state != State::Open {
-                    self.0.counts.discards += 1;
-                    return Some(entry);
-                }
-                if entry.timing.expired(now) {
-                    self.0.counts.expirations += 1;
-                    late = Some(entry);
-                } else {
-                    self.0.idle.push_back(entry);
-                }
+                other => other,
             }
-            Grant::Connect(dial) if self.current(&dial) => self.0.counts.connecting -= 1,
-            _ => return None,
+        };
+        Claimed {
+            grant,
+            retired,
+            removed,
         }
-        self.dispatch(now);
-        late
+    }
+
+    /// Preserve the original return order, including delayed handoffs.
+    fn insert_idle(&mut self, entry: Entry<T>) {
+        let idle = &mut self.0.idle;
+        let index = idle.partition_point(|other| other.timing.last_used <= entry.timing.last_used);
+        idle.insert(index, entry);
+    }
+
+    /// Relay a rejected transfer and return detached owners for unlocked disposal.
+    pub fn relay_unclaimed(&mut self, grant: Grant<T, E>, now: Instant) -> Retired<T, E> {
+        let mut retired = Retired::empty();
+        match grant {
+            Grant::Candidate(slot, entry, ping) => {
+                if slot.0 == self.epoch() {
+                    self.0.counts.in_use -= 1;
+                    if self.0.state == State::Open {
+                        self.insert_idle(entry);
+                        // Cancellation cannot fail. On allocation failure, claim
+                        // revalidates every dispatched session before use.
+                        let _ = self.sweep(now, &mut retired.expired);
+                        self.dispatch(now);
+                        return retired;
+                    }
+                    self.0.counts.discards += 1;
+                }
+                retired.revoked = Some(Grant::Candidate(slot, entry, ping));
+            }
+            Grant::Connect(dial) if self.current(&dial) => {
+                self.0.counts.connecting -= 1;
+                self.dispatch(now);
+            }
+            other => retired.revoked = Some(other),
+        }
+        retired
     }
     /// Count only a published checkout. On false, discard the reserved slot.
     pub fn deliver(&mut self, slot: &mut Slot) -> bool {

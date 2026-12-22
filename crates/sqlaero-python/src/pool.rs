@@ -192,7 +192,7 @@ impl Shared {
             }
             let mut state = lock(&self.state);
             let (mut turn, idle) = state.core.enter(process::id());
-            let late = rejected.and_then(|grant| turn.relay_unclaimed(grant, Instant::now()));
+            let late = rejected.map(|grant| turn.relay_unclaimed(grant, Instant::now()));
             wake = turn.pop_wakeup();
             more = turn.has_wakeups();
             drop(state);
@@ -210,26 +210,27 @@ impl Shared {
         node: Arc<SyncWaitNode>,
         deadline: Option<Instant>,
     ) -> Result<Transfer, OpError> {
-        let result = node.wait(py, deadline);
-        let exit = match result {
-            Ok(_) => Exit::Received,
-            Err(OpError::Signal(_)) => Exit::Cancelled,
-            Err(OpError::Failure(_)) => Exit::Timeout,
-        };
-        let rejected = if result.is_err() { node.take() } else { None };
-        let (current, late) = self.transition(|turn, _| {
-            let now = Instant::now();
-            let current = turn.leave_queue(ticket, now, exit);
-            (
-                current,
-                rejected.and_then(|grant| turn.relay_unclaimed(grant, now)),
-            )
-        });
-        drop(late);
-        if !current && result.is_ok() {
-            return Err(closed(py).into());
+        match node.wait(py, deadline) {
+            Ok(grant) => {
+                let claimed = self.transition(|turn, _| turn.claim(ticket, grant, Instant::now()));
+                Ok(claimed.grant)
+            }
+            Err(error) => {
+                let exit = match error {
+                    OpError::Signal(_) => Exit::Cancelled,
+                    OpError::Failure(_) => Exit::Timeout,
+                };
+                let rejected = node.take();
+                let detached = self.transition(|turn, _| {
+                    let now = Instant::now();
+                    let removed = turn.leave_queue(ticket, now, exit);
+                    let retired = rejected.map(|grant| turn.relay_unclaimed(grant, now));
+                    (removed, retired)
+                });
+                drop(detached);
+                Err(error)
+            }
         }
-        result
     }
     fn settle(
         &self,
