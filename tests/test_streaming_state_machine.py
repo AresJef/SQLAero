@@ -75,11 +75,13 @@ def _rows(
 
 
 def _initialize(
-    peer: socket.socket, multi: bool, *, expect_no_settings: bool = False,
+    peer: socket.socket, multi: bool, *, expect_no_settings: bool = False, database: bytes | None = None,
 ) -> None:
     # Protocol 4.1, secure connection, plugin auth, session tracking, and
     # deprecated EOF. Requests are asserted before any scripted response.
     capabilities = 0x019EA200
+    if database is not None:
+        capabilities |= 8
     if multi:
         capabilities |= 0x00010000
     greeting = (
@@ -92,8 +94,14 @@ def _initialize(
     _send(peer, [greeting], first=0)
     _request(peer, seq=1)
     _send(peer, [_ok()], first=2)
+    _session_settings(peer, database, expect_no_settings)
+
+
+def _session_settings(
+    peer: socket.socket, database: bytes | None, expect_no_settings: bool = False,
+) -> None:
     assert _request(peer) == b'\x03SELECT @@SESSION.max_allowed_packet,DATABASE()'
-    _send(peer, _rows([column('packet'), column('database')], [(b'1048576', None)]))
+    _send(peer, _rows([column('packet'), column('database')], [(b'1048576', database)]))
     if expect_no_settings:
         assert peer.recv(1) == b''
         return

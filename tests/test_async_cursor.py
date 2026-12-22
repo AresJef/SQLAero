@@ -153,17 +153,23 @@ def test_multi_batch_callbacks(label: str) -> None:
 
 
 @pytest.mark.parametrize("prepared", [False, True])
-def test_call_outputs(routines: Routines, prepared: bool) -> None:
+@pytest.mark.parametrize("streaming", [False, True])
+def test_call_outputs(routines: Routines, prepared: bool, streaming: bool) -> None:
     async def run() -> None:
         async with aconnect(options(routines.label)) as conn:
-            async with conn.cursor(prepared=prepared) as cur:
+            async with conn.cursor(prepared=prepared, streaming=streaming) as cur:
                 await cur.callproc(routines.names["adjust"], (5, None, 10),
                                    parameter_modes=("IN", "OUT", "INOUT"))
+                if streaming:
+                    assert cur.call_output_params is None
                 assert await cur.fetchall() == ((5,),)
                 assert await cur.nextset()
                 assert await cur.fetchall() == ((11,),)
+                if streaming:
+                    assert cur.call_output_params is None
                 while await cur.nextset():
-                    pass
+                    if streaming:
+                        assert cur.call_output_params == ({1: 10, 2: 11} if prepared else None)
                 assert cur.call_output_params == {1: 10, 2: 11}
 
     asyncio.run(run())

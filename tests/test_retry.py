@@ -393,3 +393,31 @@ def test_retry_static_async_dispatch() -> None:
         assert seen == [1, 1, 2, 2, 3]
 
     asyncio.run(run())
+
+
+def test_attempt_entry_across_iterator_modes() -> None:
+    import asyncio
+    from pathlib import Path
+
+    readme = Path(__file__).resolve().parents[1] / "README.md"
+    text = " ".join(readme.read_text(encoding="utf-8").replace("`", "").split())
+    assert ("Each RetryAttempt can be entered once with either with or async with, "
+            "without mixing modes.") in text
+    assert "Each RetryAttempt can be entered once in the mode that produced it." not in text
+
+    async def run() -> None:
+        policy = Retry(RetryRule(error_types=ValueError), wait_interval=0)
+        first = next(iter(policy))
+        async with first:
+            with pytest.raises(RuntimeError):
+                first.__enter__()
+        with pytest.raises(RuntimeError):
+            first.__enter__()
+        second = await anext(aiter(policy))
+        with second:
+            with pytest.raises(RuntimeError):
+                await second.__aenter__()
+        with pytest.raises(RuntimeError):
+            await second.__aenter__()
+
+    asyncio.run(run())

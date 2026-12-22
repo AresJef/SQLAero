@@ -5,20 +5,26 @@ import asyncio
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from importlib.util import find_spec
 import socket
+import struct
+import time
 from threading import Event
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from sqlaero import AsyncConnection, AsyncPool, ConnectOptions, CustomEscape, SSL, aconnect
-from sqlaero import _async_bridge
-from sqlaero.errors import InterfaceError
+from sqlaero import AsyncArrowCursor, _async_bridge, errors
+from sqlaero.errors import InterfaceError, OperationalTimeoutError, SQLAeroError
 from test_buffered_reader import column
-from test_streaming_state_machine import _initialize, _ok, _request, _rows, _send
+from test_streaming_state_machine import _initialize, _session_settings, _ok, _request, _rows, _send
 
 
 @contextmanager
-def capture(*scripts: Callable[[socket.socket], None]) -> Generator[ConnectOptions]:
+def capture(
+    *scripts: Callable[[socket.socket], None], raw: bool = False, database: bytes | None = None,
+) -> Generator[ConnectOptions]:
     with socket.socket() as listener, ThreadPoolExecutor(len(scripts) + 1) as workers:
         listener.bind(("127.0.0.1", 0))
         listener.listen()
@@ -27,7 +33,8 @@ def capture(*scripts: Callable[[socket.socket], None]) -> Generator[ConnectOptio
         def handle(peer: socket.socket, script: Callable[[socket.socket], None]) -> None:
             with peer:
                 peer.settimeout(8)
-                _initialize(peer, True)
+                if not raw:
+                    _initialize(peer, True, database=database)
                 script(peer)
 
         def serve() -> None:
@@ -224,3 +231,929 @@ def test_rollback_failure_preserves_primary() -> None:
 
     with capture(script) as settings:
         asyncio.run(run(settings))
+
+def acknowledge(p: socket.socket, b: bytes, status: int = 2) -> None:
+    got = _request(p)
+    assert got == b, (got, b)
+    _send(p, [_ok(status)])
+
+
+def begin(p: socket.socket) -> None:
+    acknowledge(p, b"\x03START TRANSACTION", 3)
+
+
+def dirty(p: socket.socket, st: int = 2) -> None:
+    acknowledge(p, b"\x03SET @dirty=1", st)
+
+
+async def mark_dirty(c: AsyncConnection) -> None:
+    await c.cursor().execute("SET @dirty=1")
+
+
+async def cleanup(tier: int, mode: str, business: bool) -> None:
+    seen = Event()
+
+    def peer(p: socket.socket) -> None:
+        (begin if tier == 2 else dirty)(p)
+        got = _request(p)
+        assert got == (
+            b"\x03ROLLBACK AND NO CHAIN NO RELEASE" if tier == 2 else b"\x1f"
+        ), got
+        seen.set()
+        if mode == "err":
+            _send(p, [b"\xff\x28\x04#42000syntax error"])
+        if mode != "eof":
+            silence(p)
+
+    with capture(peer, database=b"fixture") as cfg:
+        pool = AsyncPool(cfg.replace(connect_timeout=0.25, database="fixture"))
+        error = ValueError("boom")
+
+        async def body() -> None:
+            async with pool.acquire() as c:
+                if tier == 2:
+                    await c.begin()
+                else:
+                    await mark_dirty(c)
+                if business:
+                    raise error
+
+        try:
+            if business:
+                with pytest.raises(ValueError) as exc:
+                    await body()
+                assert (
+                    exc.value is error
+                    and getattr(error, "additional_errors", ()) == ()
+                    and (not getattr(error, "__notes__", []))
+                )
+            elif mode == "cancel":
+                task = asyncio.create_task(body())
+                await wait_until(seen.is_set)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            else:
+                await body()
+            st = pool.stats()
+            assert (
+                seen.is_set()
+                and st.discards == 1
+                and (st.cancellations == int(mode == "cancel"))
+                and (st.total == 0)
+            )
+        finally:
+            await pool.close()
+
+
+@pytest.mark.parametrize("tier", [2, 3])
+def test_pool_transaction_reset_budget(tier: int) -> None:
+    async def run() -> None:
+        def peer(p: socket.socket) -> None:
+            begin(p)
+            if tier == 2:
+                # A confirmed COMMIT can still report an active transaction.
+                acknowledge(p, b"\x03COMMIT AND NO CHAIN NO RELEASE", 3)
+                assert _request(p) == b"\x03ROLLBACK AND NO CHAIN NO RELEASE"
+                time.sleep(0.15)
+                _send(p, [_ok()])
+                quit_only(p)
+                return
+            dirty(p, 3)
+            acknowledge(p, b"\x03COMMIT AND NO CHAIN NO RELEASE")
+            assert _request(p) == b"\x1f"
+            time.sleep(0.15)
+            _send(p, [_ok()])
+            acknowledge(p, b"\x02fixture")
+            acknowledge(p, b"\x1b\x00\x00")
+            _session_settings(p, b"fixture")
+            quit_only(p)
+
+        with capture(peer, database=b"fixture") as cfg:
+            pool = AsyncPool(
+                cfg.replace(
+                    operation_timeout=0.05, connect_timeout=1.5, database="fixture"
+                ),
+                acquire_timeout=1.5,
+            )
+            try:
+                async with pool.transaction() as c:
+                    if tier == 3:
+                        await mark_dirty(c)
+                    await asyncio.sleep(0.08)
+                st = pool.stats()
+                assert st.discards == 0 and st.resets == 1 and st.idle == 1
+                async with pool.acquire():
+                    assert pool.stats().connects == 1
+            finally:
+                await pool.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("business", [False, True])
+def test_pool_transaction_closed_inside(business: bool) -> None:
+    async def run() -> None:
+        primary = ValueError("boom")
+
+        def peer(p: socket.socket) -> None:
+            begin(p)
+            acknowledge(p, b"\x03ROLLBACK AND NO CHAIN NO RELEASE")
+            quit_only(p)
+
+        with capture(peer) as cfg:
+            pool = AsyncPool(cfg)
+            try:
+                with pytest.raises(
+                    ValueError if business else errors.InterfaceError
+                ) as exc:
+                    async with pool.transaction() as c:
+                        await c.close()
+                        if business:
+                            raise primary
+                if business:
+                    assert exc.value is primary and any(
+                        (
+                            "ROLLBACK was not attempted because the connection is retired"
+                            in n
+                            for n in exc.value.__notes__
+                        )
+                    )
+                else:
+                    assert isinstance(exc.value, InterfaceError) and exc.value.code == 65537
+                assert pool.stats().in_use == 0
+            finally:
+                await pool.close()
+            assert pool.stats().total == 0
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("dial", [False, True])
+def test_queued_grant_expires_before_io(dial: bool) -> None:
+    async def run() -> None:
+        with capture(*([silence, quit_only] if dial else [quit_only])) as cfg:
+            pool = AsyncPool(
+                cfg, max_size=1, acquire_timeout=0.15, max_lifetime=0.3 if dial else None
+            )
+            try:
+                c = await pool.acquire()
+                if dial:
+                    await asyncio.sleep(0.34)
+                task = asyncio.create_task(checkout(pool))
+                await wait_until(lambda: pool.stats().waiting == 1)
+                await c.close()
+                assert (pool.stats().connecting if dial else pool.stats().in_use) == 1
+                time.sleep(0.23)
+                with pytest.raises(errors.OperationalTimeoutError) as exc:
+                    await task
+                assert exc.value.code == 65557
+                st = pool.stats()
+                assert (
+                    st.timeouts == 1
+                    and st.discards == st.connect_errors == st.cancellations == 0
+                    and (st.idle == int(not dial))
+                )
+                async with pool.acquire():
+                    assert pool.stats().connects == 1 + int(dial)
+            finally:
+                await pool.close()
+
+    asyncio.run(run())
+
+
+def test_return_local_errors() -> None:
+    async def run() -> None:
+        seen = Event()
+        release = Event()
+
+        def peer(p: socket.socket) -> None:
+            assert _request(p) == b"\x0e"
+            seen.set()
+            assert release.wait(4)
+            _send(p, [_ok()])
+            quit_only(p)
+
+        with capture(peer) as cfg:
+            pool = AsyncPool(cfg)
+            try:
+                c = await pool.acquire()
+                with pytest.raises(errors.InterfaceError) as exc:
+                    await asyncio.to_thread(asyncio.run, c.close())
+                assert exc.value.code == 65560
+                task = asyncio.create_task(c.ping())
+                await wait_until(seen.is_set)
+                with pytest.raises(errors.InterfaceBusyError) as exc:
+                    await c.close()
+                assert exc.value.code == 65546
+                release.set()
+                assert await task
+                await c.close()
+                assert pool.stats().idle == 1
+            finally:
+                release.set()
+                await pool.close()
+
+    asyncio.run(run())
+
+
+def expect_command(
+    peer: socket.socket, expected: bytes, response: bytes | None = None
+) -> None:
+    got = _request(peer)
+    assert got == expected, (got, expected)
+    if response:
+        _send(peer, [response])
+
+
+DUPLICATE_KEY = b"\xff\x26\x04#23000duplicate"
+
+
+def refresh(p: socket.socket, err: bool = False) -> None:
+    got = _request(p)
+    assert got.startswith(b"\x03SELECT @@SESSION.character_set_client,"), got
+    vals = (b"utf8mb4",) * 3 + (b"utf8mb4_0900_ai_ci", b"", b"+00:00")
+    _send(
+        p,
+        [DUPLICATE_KEY]
+        if err
+        else _rows([column(f"f{i}") for i in range(6)], [vals], status=3),
+    )
+
+
+async def duplicate(c: AsyncConnection) -> None:
+    with pytest.raises(SQLAeroError) as e:
+        await c.cursor().execute("BAD")
+    assert e.value.code == 1062
+
+
+def test_savepoints() -> None:
+
+    def server(p: socket.socket) -> None:
+        expect_command(p, b"\x03START TRANSACTION", _ok(3))
+        for unknown in [True, False]:
+            for sql in (b"SAVEPOINT", b"ROLLBACK TO SAVEPOINT", b"RELEASE SAVEPOINT"):
+                if unknown:
+                    expect_command(p, b"\x03BAD", DUPLICATE_KEY)
+                    refresh(p)
+                expect_command(p, b"\x03" + sql + b" `sp1`", _ok(3))
+        expect_command(p, b"\x03BAD", DUPLICATE_KEY)
+        refresh(p, True)
+        expect_command(p, b"\x0e", _ok(3))
+        quit_only(p)
+
+    async def run() -> None:
+        async with aconnect(settings) as c:
+            await c.begin()
+            for unknown in [True, False]:
+                for op in (
+                    c.create_savepoint,
+                    c.rollback_to_savepoint,
+                    c.release_savepoint,
+                ):
+                    if unknown:
+                        await duplicate(c)
+                        for name, error in [
+                            ("", ValueError),
+                            ("a\x00b", ValueError),
+                            (42, TypeError),
+                        ]:
+                            with pytest.raises(error):
+                                invalid: Any = name
+                                await op(invalid)
+                        task = asyncio.create_task(op("cancel"))
+                        await asyncio.sleep(0)
+                        task.cancel()
+                        with pytest.raises(asyncio.CancelledError):
+                            await task
+                        assert not c.closed
+                    await op("sp1")
+            await duplicate(c)
+            with pytest.raises(SQLAeroError) as e:
+                await c.create_savepoint("err")
+            assert e.value.code == 1062 and await c.ping()
+            assert "The current request was not sent." in e.value.__notes__
+
+    with capture(server) as settings:
+        asyncio.run(run())
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+@pytest.mark.parametrize("refreshing", [True, False])
+def test_savepoint_refresh_or_ping_interruption(cancel: bool, refreshing: bool) -> None:
+    sent = Event()
+
+    def server(p: socket.socket) -> None:
+        if refreshing:
+            expect_command(p, b"\x03BAD", DUPLICATE_KEY)
+            assert _request(p).startswith(b"\x03SELECT @@SESSION.character_set_client,")
+        else:
+            expect_command(p, b"\x0e")
+        sent.set()
+        silence(p)
+
+    async def run() -> None:
+        c = await aconnect(settings)
+        if refreshing:
+            await duplicate(c)
+        c.operation_timeout = 2 if cancel else 0.12
+        task = asyncio.create_task(c.create_savepoint("sp") if refreshing else c.ping())
+        await wait_until(sent.is_set)
+        if cancel:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        elif refreshing:
+            with pytest.raises(OperationalTimeoutError) as e:
+                await task
+            assert "The current request was not sent." in e.value.__notes__
+        else:
+            assert await task is False
+        assert c.closed and await c.ping() is False
+
+    with capture(server) as settings:
+        asyncio.run(run())
+
+
+@pytest.mark.parametrize("reset", [False, True])
+def test_ping_after_deferred_statement_close(reset: bool) -> None:
+    done = Event()
+
+    def server(p: socket.socket) -> None:
+        expect_command(p, b"\x16DO 1", b"\x00\t" + bytes(10))
+        assert _request(p)[:5] == b"\x17\t\x00\x00\x00"
+        _send(p, [_ok()])
+        if reset:
+            p.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            p.close()
+        done.set()
+        if not reset:
+            expect_command(p, b"\x19\t\x00\x00\x00")
+            expect_command(p, b"\x0e", _ok())
+            quit_only(p)
+
+    async def run() -> None:
+        c = await aconnect(settings.replace(statement_cache_size=0))
+        cur = c.cursor(prepared=True)
+        await cur.execute("DO 1")
+        await wait_until(done.is_set)
+        await asyncio.sleep(0.04)
+        assert await c.ping() is (not reset)
+        assert c.closed is reset
+        await c.close()
+
+    with capture(server) as settings:
+        asyncio.run(run())
+
+
+@pytest.mark.parametrize("hang", [True, False])
+def test_pool_ping_and_rollback_budget(hang: bool) -> None:
+
+    def server(p: socket.socket) -> None:
+        expect_command(p, b"\x0e")
+        if hang:
+            return silence(p)
+        time.sleep(0.15)
+        _send(p, [_ok()])
+        expect_command(p, b"\x03START TRANSACTION", _ok(3))
+        expect_command(p, b"\x03ROLLBACK AND NO CHAIN NO RELEASE")
+        time.sleep(0.15)
+        _send(p, [_ok()])
+        quit_only(p)
+
+    async def run() -> None:
+        pool = AsyncPool(
+            settings.replace(operation_timeout=0.05, connect_timeout=1.5),
+            max_size=1,
+            acquire_timeout=0.35 if hang else 1.5,
+        )
+        await pool.open()
+        await asyncio.sleep(0.55)
+        if hang:
+            with pytest.raises(OperationalTimeoutError) as e:
+                await pool.acquire()
+            assert (
+                e.value.code == 65557
+                and pool.stats().timeouts == pool.stats().discards == 1
+            )
+        else:
+            c = await pool.acquire()
+            await c.begin()
+            await c.close()
+            assert (
+                pool.stats().idle == 1
+                and pool.stats().connects == 1
+                and (pool.stats().timeouts == pool.stats().discards == 0)
+            )
+        await pool.close()
+
+    with capture(server) as settings:
+        asyncio.run(run())
+
+
+def test_transaction_preflight_reuse() -> None:
+    has_arrow = find_spec("pyarrow") is not None
+
+    def server(p: socket.socket) -> None:
+        for _ in range(3 + int(has_arrow)):
+            expect_command(p, b"\x03START TRANSACTION", _ok(3))
+            expect_command(p, b"\x03COMMIT AND NO CHAIN NO RELEASE", _ok())
+        quit_only(p)
+
+    async def run() -> None:
+        c = await aconnect(settings)
+        with pytest.raises(TypeError):
+            getattr(c, "transaction")(cursor=object)
+        c.decode_json = True
+        arrow = c.transaction(cursor=AsyncArrowCursor)
+        for _ in range(2):
+            with pytest.raises(SQLAeroError) as e:
+                await arrow.__aenter__()
+            assert (
+                e.value.error_info.stage == "transaction.enter"
+                and e.value.code != 65537
+            )
+        c.decode_json = False
+        if has_arrow:
+            async with arrow:
+                pass
+        expired = c.transaction()
+        c.operation_timeout = 1e-09
+        with pytest.raises(SQLAeroError) as e:
+            await expired.__aenter__()
+        assert e.value.error_info.stage == "transaction.enter" and e.value.code == 65544
+        c.operation_timeout = 2
+        async with expired:
+            pass
+        nested = c.transaction()
+        async with c.transaction():
+            with pytest.raises(SQLAeroError) as e:
+                await nested.__aenter__()
+            assert (
+                e.value.error_info.stage == "transaction.enter"
+                and e.value.code == 65537
+            )
+        async with nested:
+            pass
+        with pytest.raises(SQLAeroError) as e:
+            await nested.__aenter__()
+        assert e.value.error_info.stage == "transaction.enter" and e.value.code == 65537
+        closed = c.transaction()
+        await c.close()
+        with pytest.raises(SQLAeroError) as e:
+            await closed.__aenter__()
+        assert e.value.error_info.stage == "transaction.enter"
+
+    with capture(server) as settings:
+        asyncio.run(run())
+
+
+@pytest.mark.parametrize("prepared", [False, True])
+@pytest.mark.parametrize("pooled", [False, True])
+def test_cancel_buffered_sibling(prepared: bool, pooled: bool) -> None:
+    async def run() -> None:
+        seen, release = (Event(), Event())
+
+        def server(p: socket.socket) -> None:
+            if prepared:
+                assert _request(p) == b"\x16SELECT 1"
+                _send(p, [b"\x00*" + bytes(3) + b"\x01" + bytes(6), column("x")])
+                assert _request(p).startswith(b"\x17*")
+                _send(p, _rows([column("x")], []))
+            q = _request(p)
+            if prepared:
+                assert q == b"\x19*" + bytes(3), q
+                q = _request(p)
+            assert q == b"\x03SELECT 2", q
+            seen.set()
+            assert release.wait(4)
+            _send(p, _rows([column("x")], [(b"2",)]))
+            assert _request(p) == b"\x03SELECT 1"
+            _send(p, _rows([column("x")], [(b"1",)]))
+            quit_only(p)
+
+        with capture(server) as settings:
+            settings = settings.replace(statement_cache_size=0)
+            pool = AsyncPool(settings, max_size=1) if pooled else None
+            conn = await (pool.acquire() if pool is not None else aconnect(settings))
+            c = conn.cursor(prepared=prepared)
+            if prepared:
+                await c.execute("SELECT 1")
+            other = conn.cursor()
+            task = asyncio.create_task(other.execute("SELECT 2"))
+            await wait_until(seen.is_set)
+
+            async def cancel_body() -> None:
+                async with c:
+                    raise asyncio.CancelledError
+
+            with pytest.raises(asyncio.CancelledError):
+                await cancel_body()
+            assert c.closed and (not conn.closed) and (not task.done())
+            release.set()
+            await task
+            assert await other.fetchone() == (2,)
+            await other.execute("SELECT 1")
+            assert await other.fetchone() == (1,)
+            await conn.close()
+            if pool is not None:
+                assert pool.stats().discards == 0 and pool.stats().idle == 1
+                again = await pool.acquire()
+                assert pool.stats().connects == 1
+                await again.close()
+                await pool.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize(
+    "method,args",
+    [
+        ("execute", ("DO %s", (1,))),
+        ("executemany", ("DO %s", [(1,), (2,)])),
+        ("callproc", ("managed", (1,))),
+    ],
+)
+def test_prepare_stage(method: str, args: tuple[Any, ...], streaming: bool) -> None:
+    async def run() -> None:
+        def server(p: socket.socket) -> None:
+            q = _request(p)
+            assert q[0] == 22, q
+            _send(p, [b"\xff\x6c\x06#45000CALL failed"])
+            quit_only(p)
+
+        with capture(server) as settings:
+            conn = await aconnect(settings)
+            c = conn.cursor(prepared=True, streaming=streaming)
+            with pytest.raises(SQLAeroError) as caught:
+                await getattr(c, method)(*args)
+            assert caught.value.code == 1644
+            assert caught.value.error_info.stage == "cursor." + method
+            await conn.close()
+
+    asyncio.run(run())
+
+
+async def call_deadline(
+    point: str, streaming: bool, combined: bool, close: bool = False
+) -> None:
+    received: list[bytes] = []
+
+    def peer(sock: socket.socket) -> None:
+        request = _request(sock)
+        assert request.startswith(b"\x03SET @") and (b"CALL " in request) == combined
+        sequence = 1
+
+        def send(frames: list[bytes]) -> None:
+            nonlocal sequence
+            _send(sock, frames, first=sequence)
+            sequence += len(frames)
+
+        if point == "init":
+            time.sleep(0.15)
+        send([_ok(10 if combined else 2)])
+        if point != "init":
+            if not combined:
+                assert _request(sock).startswith(b"\x03CALL ")
+                sequence = 1
+            if point == "business":
+                send(_rows([column("x")], [], status=10))
+            if point in ("business", "tail"):
+                time.sleep(0.15)
+            send([_ok(10 if combined else 2)])
+            if point == "output":
+                if not combined:
+                    assert _request(sock).startswith(b"\x03SELECT @")
+                    sequence = 1
+                output = _rows([column("a")], [(b"7",)], status=10 if combined else 2)
+                if combined and streaming:
+                    send(output[:-1])
+                    output = output[-1:]
+                time.sleep(0.15)
+                send(output)
+        while True:
+            data = sock.recv(4096)
+            if not data:
+                return
+            received.append(data)
+
+    with capture(peer) as opts:
+        c = await aconnect(
+            opts.replace(multi_statements=combined, operation_timeout=0.4)
+        )
+        cur = c.cursor(streaming=streaming)
+        action = cur.callproc("managed", (5, None), parameter_modes=("IN", "OUT"))
+        stage = "cursor.callproc"
+        if streaming and point in ("business", "output"):
+            await action
+            if point == "business":
+                assert await cur.fetchall() == ()
+            assert cur.call_output_params is None
+            action = cur.close() if close else cur.nextset()
+            stage = "cursor.close" if close else "cursor.nextset"
+        # Stall publication across the deadline while the peer sends the selected frame.
+        asyncio.get_running_loop().call_later(0.03, time.sleep, 0.65)
+        try:
+            await action
+        except SQLAeroError as e:
+            notes = [
+                n
+                for n in getattr(e, "__notes__", [])
+                if "private cleanup confirmed=" in n
+            ]
+            output: Any = cur.call_output_params
+            ping = await c.ping()
+            assert e.code == 65544 and e.error_info.stage == stage
+            assert c.closed is True and ping is False
+            assert len(notes) == 1 and "private cleanup confirmed=false" in notes[0]
+            assert (
+                "CALL completion confirmed=" + str(point != "init").lower() in notes[0]
+            )
+            assert "output committed=" + str(point == "output").lower() in notes[0]
+            if point == "output":
+                assert dict(output) == {1: 7}
+                with pytest.raises(TypeError):
+                    output[1] = 3
+            else:
+                assert output is None
+        else:
+            raise AssertionError("expected deadline")
+        await cur.close()
+        await c.close()
+        if point == "output":
+            assert cur.call_output_params and dict(cur.call_output_params) == {1: 7}
+    assert not received, received
+
+
+@pytest.mark.parametrize("close", [False, True])
+@pytest.mark.parametrize("good", [0, 1])
+def test_parallel_open_eof(close: bool, good: int) -> None:
+    async def run() -> None:
+        gate = Event()
+        ready: list[socket.socket] = []
+
+        def live(s: socket.socket) -> None:
+            _initialize(s, True)
+            if close:
+                quit_only(s)
+            else:
+                silence(s)
+
+        def fail(s: socket.socket) -> None:
+            ready.append(s)
+            assert gate.wait(3)
+
+        with capture(*([live] * good + [fail] * 3), raw=True) as options:
+            p = AsyncPool(options, min_size=3 + good, max_size=3 + good)
+            t = asyncio.create_task(p.open())
+            await wait_until(lambda: len(ready) == 3 and p.stats().idle == good)
+            if close:
+                await p.close()
+            gate.set()
+            # Let all three peers report EOF before the loop publishes the first failure.
+            time.sleep(0.12)
+            with pytest.raises(SQLAeroError) as exc:
+                await t
+            assert exc.value.code == 65548
+            stats(
+                p,
+                total=0,
+                connects=good,
+                connect_errors=3,
+                discards=good * int(not close),
+                cancellations=0,
+                connecting=0,
+                idle=0,
+                in_use=0,
+            )
+            await p.close()
+
+    asyncio.run(run())
+
+
+def stats(pool: AsyncPool, **expected: int) -> None:
+    snapshot = pool.stats()
+    for name, value in expected.items():
+        assert getattr(snapshot, name) == value, (name, snapshot)
+
+
+def test_late_open_after_reopen() -> None:
+    async def run() -> None:
+        def ready(s: socket.socket) -> None:
+            _initialize(s, True)
+            silence(s)
+
+        def eof(s: socket.socket) -> None:
+            pass
+
+        def reopened(s: socket.socket) -> None:
+            _initialize(s, True)
+            quit_only(s)
+
+        waiting = Event()
+
+        def stall(s: socket.socket) -> None:
+            waiting.set()
+            silence(s)
+
+        with capture(ready, ready, eof, eof, stall, *[reopened] * 5, raw=True) as opts:
+            pool = AsyncPool(opts, min_size=5, max_size=5)
+            owner = getattr(pool, "_start")(True)
+            tasks: dict[int, asyncio.Task[Any]] = {}
+            while (reservation := owner.reserve()) is not None:
+                index, operation = reservation
+                tasks[index] = asyncio.create_task(_async_bridge._initialized(operation))
+            await wait_until(
+                lambda: waiting.is_set() and sum((t.done() for t in tasks.values())) == 4
+            )
+            success: list[tuple[int, Any]] = []
+            errors: list[tuple[int, Any]] = []
+            pending: list[asyncio.Task[Any]] = []
+            for index, task in tasks.items():
+                if not task.done():
+                    pending.append(task)
+                elif task.exception():
+                    assert getattr(task.exception(), "code") == 65548
+                    errors.append((index, task.exception()))
+                else:
+                    success.append((index, task.result()))
+            assert (len(success), len(errors), len(pending)) == (2, 2, 1)
+            tasks.clear()
+            # Hold back one success and one EOF across a fresh open generation.
+            owner.connected(*success.pop(0))
+            owner.failed(*errors[0])
+            stats(pool, connects=1, discards=1, connect_errors=1, total=0)
+            await pool.open()
+            stats(pool, connects=6, connect_errors=1, discards=1, total=5, idle=5)
+            owner.connected(*success.pop())
+            owner.failed(*errors[1])
+            stats(pool, connects=7, connect_errors=2, discards=2, total=5, idle=5)
+            pending[0].cancel()
+            owner.stop(False)
+            with pytest.raises(asyncio.CancelledError):
+                await pending[0]
+            owner.stop(False)
+            stats(
+                pool,
+                connects=7,
+                connect_errors=2,
+                discards=3,
+                total=5,
+                idle=5,
+                cancellations=0,
+                connecting=0,
+                in_use=0,
+            )
+            await pool.close()
+            stats(pool, total=0, connect_errors=2, discards=3, cancellations=0)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("tier", [2, 3])
+@pytest.mark.parametrize("mode", ["err", "eof", "timeout"])
+@pytest.mark.parametrize("business", [False, True])
+def test_pool_return_failure(tier: int, mode: str, business: bool) -> None:
+    asyncio.run(cleanup(tier, mode, business))
+
+
+@pytest.mark.parametrize("tier", [2, 3])
+def test_pool_return_cancel(tier: int) -> None:
+    asyncio.run(cleanup(tier, "cancel", False))
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("combined", [False, True])
+@pytest.mark.parametrize("point", ["init", "business", "tail", "output"])
+def test_call_delivery_deadline(point: str, streaming: bool, combined: bool) -> None:
+    asyncio.run(call_deadline(point, streaming, combined))
+
+
+@pytest.mark.parametrize("probe", [False, True])
+def test_acquire_timeout_after_io(probe: bool) -> None:
+    def server(peer: socket.socket) -> None:
+        if probe:
+            acknowledge(peer, b"\x0e")
+            quit_only(peer)
+        else:
+            silence(peer)
+
+    async def run() -> None:
+        pool = AsyncPool(settings, max_size=1, acquire_timeout=0.2)
+        original = _async_bridge._run
+
+        async def delay_publication(*args: Any) -> Any:
+            result = await original(*args)
+            assert result is True
+            time.sleep(0.25)
+            return result
+
+        try:
+            if probe:
+                await pool.open()
+                await asyncio.sleep(0.55)
+            with patch.object(
+                _async_bridge, "_run", delay_publication if probe else original
+            ):
+                with pytest.raises(OperationalTimeoutError) as caught:
+                    await pool.acquire()
+            assert caught.value.code == 65557
+            stats(
+                pool,
+                timeouts=1,
+                discards=0,
+                idle=int(probe),
+                connect_errors=int(not probe),
+            )
+        finally:
+            await pool.close()
+
+    with capture(server, raw=not probe) as settings:
+        asyncio.run(run())
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("rescue", ["ok", "err", "disconnect"])
+def test_call_rescue_diagnostic(streaming: bool, rescue: str) -> None:
+    def server(peer: socket.socket) -> None:
+        request = _request(peer)
+        assert request.startswith(b"\x03SET @") and b"CALL " in request
+        business = _rows([column("business")], [], status=10)
+        _send(peer, [_ok(10), *business, b"\xff\x6c\x06#45000CALL failed"])
+        cleanup_request = _request(peer)
+        assert cleanup_request.startswith(b"\x03SET @") and cleanup_request.endswith(
+            b"=NULL"
+        )
+        if rescue == "disconnect":
+            return
+        if rescue == "err":
+            _send(peer, [b"\xff\x28\x04#42000cleanup failed"])
+            silence(peer)
+        else:
+            _send(peer, [_ok()])
+            acknowledge(peer, b"\x0e")
+            quit_only(peer)
+
+    async def run() -> None:
+        async with aconnect(settings) as conn:
+            cur = conn.cursor(streaming=streaming)
+            with pytest.raises(SQLAeroError) as caught:
+                await cur.callproc("managed", (5, None), parameter_modes=("IN", "OUT"))
+                assert streaming and await cur.fetchall() == ()
+                await cur.nextset()
+            assert caught.value.code == 1644 and cur.call_output_params is None
+            notes = [
+                n for n in caught.value.__notes__ if "private cleanup confirmed=" in n
+            ]
+            assert (
+                len(notes) == 1
+                and "private cleanup confirmed=" + str(rescue == "ok").lower()
+                in notes[0]
+            )
+            assert conn.closed is (rescue != "ok")
+            assert await conn.ping() is (rescue == "ok")
+
+    with capture(server) as settings:
+        asyncio.run(run())
+
+
+@pytest.mark.parametrize("combined", [False, True])
+@pytest.mark.parametrize("point", ["business", "output"])
+def test_streaming_call_close_deadline(combined: bool, point: str) -> None:
+    asyncio.run(call_deadline(point, True, combined, close=True))
+
+
+@pytest.mark.parametrize("combined", [False, True])
+def test_streaming_call_output_visibility(combined: bool) -> None:
+    def server(peer: socket.socket) -> None:
+        init = _request(peer)
+        assert init.startswith(b"\x03SET @") and (b"CALL " in init) == combined
+        business = _rows([column("value")], [], status=10)
+        output = _rows([column("out")], [(b"4",)], status=10 if combined else 2)
+        if combined:
+            _send(peer, [_ok(10), *business, _ok(10), *output, _ok()])
+        else:
+            _send(peer, [_ok()])
+            assert _request(peer).startswith(b"\x03CALL ")
+            _send(peer, [*business, _ok()])
+            assert _request(peer).startswith(b"\x03SELECT @")
+            _send(peer, output)
+            assert _request(peer).startswith(b"\x03SET @")
+            _send(peer, [_ok()])
+        quit_only(peer)
+
+    async def run() -> None:
+        async with aconnect(settings.replace(multi_statements=combined)) as conn:
+            cur = conn.cursor(streaming=True)
+            await cur.callproc("managed", (5, None), parameter_modes=("IN", "OUT"))
+            assert await cur.fetchall() == () and cur.call_output_params is None
+            assert await cur.nextset() and cur.description is None
+            assert cur.call_output_params is None
+            with pytest.raises(errors.InterfaceBusyError):
+                await conn.cursor().execute("DO 3")
+            assert await cur.nextset() is None
+            assert cur.call_output_params == {1: 4}
+
+    with capture(server) as settings:
+        asyncio.run(run())

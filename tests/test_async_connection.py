@@ -125,3 +125,27 @@ def test_session(label: str, algorithm: str) -> None:
         assert conn.closed
 
     asyncio.run(run())
+
+
+@requires_mysql
+@pytest.mark.parametrize("label", ["84", "97"])
+def test_savepoints_after_duplicate_key(label: str) -> None:
+    async def run() -> None:
+        async with aconnect(options(label)) as conn:
+            cur = conn.cursor()
+            await cur.execute("CREATE TEMPORARY TABLE points (id INT PRIMARY KEY) ENGINE=InnoDB")
+            await conn.begin()
+            await cur.execute("INSERT INTO points VALUES (1)")
+            for operation in (conn.create_savepoint, conn.rollback_to_savepoint,
+                              conn.release_savepoint):
+                with pytest.raises(SQLAeroError) as duplicate:
+                    await cur.execute("INSERT INTO points VALUES (1)")
+                assert duplicate.value.code == 1062
+                await operation("point")
+                if operation == conn.create_savepoint:
+                    await cur.execute("INSERT INTO points VALUES (2)")
+            await cur.execute("SELECT id FROM points ORDER BY id")
+            assert await cur.fetchall() == ((1,),)
+            await conn.rollback()
+
+    asyncio.run(run())

@@ -280,12 +280,12 @@ async def _cursor_enter(cursor: Any) -> Any:
 async def _cursor_exit(cursor: Any, value: Any) -> None:
     cursor._check_loop()
     if isinstance(value, _CancelledError):
-        cursor._abort()
+        cursor._abort_cursor()
         return
     try:
         await cursor.close()
     except _CancelledError:
-        cursor._abort()
+        cursor._abort_cursor()
         raise
     except BaseException as error:
         if value is None:
