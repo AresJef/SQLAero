@@ -971,18 +971,24 @@ impl<T, W, E: Clone> Turn<'_, T, W, E> {
                 .as_ref()
                 .is_none_or(|owner| self.same_opening(owner))
     }
+    // A reported outcome consumes its ticket even for an internal cancellation.
+    // Only a real opening failure leaves credit for late reports before stop.
+    fn settle_failed_sibling(&self, dial: Dial) -> bool {
+        let Some(owner) = dial.opening else {
+            return false;
+        };
+        owner.epoch == self.epoch()
+            && owner
+                .failed_siblings
+                .try_update(Relaxed, Relaxed, |n| n.checked_sub(1))
+                .is_ok()
+    }
     /// Finish one successful attempt after checking both generations.
     /// # Errors
     /// Returns late resources to the caller for local disposal.
     pub fn connect_succeeded(&mut self, dial: Dial, entry: Entry<T>) -> DialResult<T> {
         if !self.current(&dial) {
-            if dial.epoch == self.epoch()
-                && let Some(owner) = dial.opening
-                && owner
-                    .failed_siblings
-                    .try_update(Relaxed, Relaxed, |n| n.checked_sub(1))
-                    .is_ok()
-            {
+            if self.settle_failed_sibling(dial) {
                 self.0.counts.connects += 1;
                 self.0.counts.discards += 1;
             }
@@ -1009,6 +1015,9 @@ impl<T, W, E: Clone> Turn<'_, T, W, E> {
     /// Settle one failed attempt and detach any revoked warmup sessions.
     pub fn connect_failed(&mut self, dial: Dial, failure: &Failure<E>) -> VecDeque<Entry<T>> {
         if !self.current(&dial) {
+            if self.settle_failed_sibling(dial) && matches!(failure, Failure::Error(_)) {
+                self.0.counts.connect_errors += 1;
+            }
             return VecDeque::new();
         }
         self.0.counts.connecting -= 1;

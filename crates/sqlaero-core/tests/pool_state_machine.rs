@@ -1845,3 +1845,164 @@ fn failed_warmup_counts_partial_and_late_siblings() -> Result<(), Box<dyn std::e
     }
     Ok(())
 }
+
+#[test]
+fn every_reported_warmup_error_counts_but_only_the_first_wakes_followers()
+-> Result<(), Box<dyn std::error::Error>> {
+    let now = Instant::now();
+    for close_first in [false, true] {
+        let mut pool = Pool::<u8, (), &str>::new(
+            PoolConfig {
+                min_size: 4,
+                max_size: 4,
+                ..PoolConfig::default()
+            },
+            1,
+        )?;
+        let mut turn = pool.enter(1).0;
+        let Open::Start(owner) = turn.begin_open(now, || ())? else {
+            return Err("missing owner".into());
+        };
+        let Open::Pending(follower) = turn.begin_open(now, || ())? else {
+            return Err("missing follower".into());
+        };
+        let good = turn.warm_parallel(&owner).ok_or("missing success")?;
+        let first = turn.warm_parallel(&owner).ok_or("missing first error")?;
+        let second = turn.warm_parallel(&owner).ok_or("missing second error")?;
+        let third = turn.warm_parallel(&owner).ok_or("missing third error")?;
+        assert!(turn.connect_succeeded(good, entry(1, now)).is_ok());
+        if close_first {
+            assert_eq!(turn.close().len(), 1);
+        }
+        for (dial, error) in [(first, "first"), (second, "second"), (third, "third")] {
+            drop(turn.connect_failed(dial, &Failure::Error(error)));
+        }
+        assert!(turn.fail_parallel_open(owner, 0).is_empty());
+        let wake = turn.pop_wakeup().ok_or("missing notification")?;
+        assert!(matches!(
+            (close_first, wake.grant),
+            (true, Grant::Closed) | (false, Grant::Failed("first"))
+        ));
+        assert!(!turn.has_wakeups());
+        assert!(turn.leave_queue(follower, now, Exit::Received).is_none());
+        assert_eq!(
+            turn.snapshot().1,
+            PoolStats {
+                connects: 1,
+                connect_errors: 3,
+                discards: u64::from(!close_first),
+                ..PoolStats::default()
+            }
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn revoked_warmups_settle_only_their_own_outstanding_dials()
+-> Result<(), Box<dyn std::error::Error>> {
+    let now = Instant::now();
+    let mut pool = Pool::new(
+        PoolConfig {
+            min_size: 5,
+            max_size: 5,
+            ..PoolConfig::default()
+        },
+        1,
+    )?;
+    let mut turn = pool.enter(1).0;
+    let failed = start_opening(&mut turn, now)?;
+    let first = turn.warm_parallel(&failed).ok_or("missing first")?;
+    let success = turn.warm_parallel(&failed).ok_or("missing success")?;
+    let error = turn.warm_parallel(&failed).ok_or("missing error")?;
+    let internal = turn.warm_parallel(&failed).ok_or("missing cancellation")?;
+    let destroyed = turn
+        .warm_parallel(&failed)
+        .ok_or("missing destroyed dial")?;
+    assert!(turn.connect_failed(first, &Failure::Error(())).is_empty());
+
+    let cancelled = start_opening(&mut turn, now)?;
+    let stale = turn
+        .warm_parallel(&cancelled)
+        .ok_or("missing cancelled dial")?;
+    assert!(turn.cancel_parallel_open(cancelled, 0).is_empty());
+
+    let current = start_opening(&mut turn, now)?;
+    let live = turn.warm_parallel(&current).ok_or("missing live dial")?;
+    assert!(turn.connect_failed(stale, &Failure::Error(())).is_empty());
+    assert!(turn.connect_succeeded(success, entry(1, now)).is_err());
+    assert!(turn.connect_failed(error, &Failure::Error(())).is_empty());
+    assert!(
+        turn.connect_failed(internal, &Failure::Cancelled)
+            .is_empty()
+    );
+    // Only one ticket is left, even if the host overestimates destroyed sockets.
+    assert!(turn.fail_parallel_open(failed, 4).is_empty());
+    assert!(
+        turn.connect_failed(destroyed, &Failure::Error(()))
+            .is_empty()
+    );
+    let expected = PoolStats {
+        connects: 1,
+        connect_errors: 2,
+        discards: 2,
+        cancellations: 1,
+        ..PoolStats::default()
+    };
+    assert_eq!(
+        turn.snapshot(),
+        (
+            State::Opening,
+            PoolStats {
+                connecting: 1,
+                total: 1,
+                ..expected
+            }
+        )
+    );
+    assert!(turn.connect_succeeded(live, entry(2, now)).is_ok());
+    for value in 3..=6 {
+        let dial = turn.warm_parallel(&current).ok_or("lost new capacity")?;
+        assert!(turn.connect_succeeded(dial, entry(value, now)).is_ok());
+    }
+    assert!(turn.finish_open(&current, now).is_some());
+    assert_eq!(
+        turn.snapshot(),
+        (
+            State::Open,
+            PoolStats {
+                connects: 6,
+                idle: 5,
+                total: 5,
+                ..expected
+            }
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn failed_sibling_tickets_cannot_cross_process_epochs() -> Result<(), Box<dyn std::error::Error>> {
+    let now = Instant::now();
+    let mut pool = Pool::new(
+        PoolConfig {
+            min_size: 4,
+            ..PoolConfig::default()
+        },
+        1,
+    )?;
+    let mut turn = pool.enter(1).0;
+    let owner = start_opening(&mut turn, now)?;
+    let first = turn.warm_parallel(&owner).ok_or("missing first")?;
+    let error = turn.warm_parallel(&owner).ok_or("missing error")?;
+    let success = turn.warm_parallel(&owner).ok_or("missing success")?;
+    let _remaining = turn.warm_parallel(&owner).ok_or("missing remaining")?;
+    assert!(turn.connect_failed(first, &Failure::Error(())).is_empty());
+    let mut child = pool.enter(2).0;
+    let before = child.snapshot();
+    assert!(child.connect_failed(error, &Failure::Error(())).is_empty());
+    assert!(child.connect_succeeded(success, entry(1, now)).is_err());
+    assert!(child.cancel_parallel_open(owner, 1).is_empty());
+    assert_eq!(child.snapshot(), before);
+    Ok(())
+}
