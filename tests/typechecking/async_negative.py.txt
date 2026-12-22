@@ -3,6 +3,11 @@ from sqlaero.retry import RetryRule, retry
 
 
 @retry(RetryRule(error_types=ValueError))
+def label(key: int, *, prefix: str) -> str:
+    return f"{prefix}{key}"
+
+
+@retry(RetryRule(error_types=ValueError))
 async def lookup(key: int, *, prefix: str) -> str:
     return f"{prefix}{key}"
 
@@ -34,6 +39,9 @@ async def reject(conn: sa.AsyncConnection, pool: sa.AsyncPool, cur: sa.AsyncCurs
     await cur.mogrify("SELECT 1")  # reject
     await sa.aconnect(options, host="x")  # reject
     await cur.load_local("LOAD ...", bytearray(b"x"))  # reject
+    label("bad", prefix="x")  # reject
+    await label(1, prefix="x")  # reject
+    lookup(1, prefix="x")  # reject
     await lookup("bad", prefix="x")  # reject
     await lookup(1, "x")  # reject
     conn.closed = True  # reject

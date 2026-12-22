@@ -1,10 +1,37 @@
 """Static consumers of the synchronous and asyncio APIs."""
 
+import json
 from collections.abc import Mapping
-from typing import Any, Literal, assert_type
+from typing import Any, Literal, NoReturn, assert_type
 
 import sqlaero as sa
 from sqlaero.retry import Retry, RetryAttempt, RetryRule, retry
+
+
+@retry(RetryRule(error_types=ValueError))
+def label(key: int, *, prefix: str) -> str:
+    return f"{prefix}{key}"
+
+
+@retry(RetryRule(error_types=ValueError))
+def parse(text: str) -> Any:
+    return json.loads(text)
+
+
+@retry(RetryRule(error_types=ValueError))
+def fail() -> NoReturn:
+    raise RuntimeError("failed")
+
+
+def sync_results() -> int:
+    assert_type(label(42, prefix="id"), str)
+    value = parse('{"answer": 42}')
+    assert_type(value, Any)
+    return value["answer"]
+
+
+def stops() -> NoReturn:
+    fail()
 
 
 @retry(RetryRule(error_types=ValueError))
