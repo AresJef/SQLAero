@@ -81,12 +81,10 @@ def _interrupt_rollback_with(
         try:
             alarm.start(0.002, 0.002, wait_ready=True)
             if measure_memory:
-                tracemalloc.start()
-                try:
-                    assert exit_scope() is False
-                    return tracemalloc.get_traced_memory()[1]
-                finally:
-                    tracemalloc.stop()
+                baseline = tracemalloc.get_traced_memory()[0]
+                tracemalloc.reset_peak()
+                assert exit_scope() is False
+                return tracemalloc.get_traced_memory()[1] - baseline
             assert exit_scope() is False
             return 0
         finally:
@@ -124,16 +122,46 @@ def test_native_secondary_is_captured_without_entering_overridden_display() -> N
 
 @pytest.mark.parametrize('wide_code', [False, True], ids=['wide-message', 'wide-code'])
 def test_native_secondary_note_and_snapshot_bound_capture_allocation(wide_code: bool) -> None:
+    was_tracing = tracemalloc.is_tracing()
+    try:
+        if was_tracing:
+            # reset_peak would destroy the caller's high-water mark.
+            from pathlib import Path
+            import subprocess
+            import sys
+            from _native_signal import private_console_options
+
+            subprocess.run(
+                [sys.executable, '-I', '-B', '-c',
+                 'import sys; sys.path.insert(0, sys.argv[1]); '
+                 'from test_error_diagnostics import _check_capture_allocation; '
+                 '_check_capture_allocation(sys.argv[2] == "True")',
+                 str(Path(__file__).parent), str(wide_code)],
+                **private_console_options(), check=True, timeout=30,
+            )
+        else:
+            _check_capture_allocation(wide_code)
+    finally:
+        assert tracemalloc.is_tracing() is was_tracing
+
+
+def _check_capture_allocation(wide_code: bool) -> None:
     code = 1 << 1_000_000 if wide_code else 1644
     message = '🙂' * 1_000_000 + 'omitted tail'
     primary = SQLAeroError('business failure')
     builtin = RuntimeError('business failure')
-    builtin_peak = _interrupt_rollback_with(
-        builtin, SQLAeroError(message, code=code, is_server_error=True), measure_memory=True,
-    )
-    native_peak = _interrupt_rollback_with(
-        primary, SQLAeroError(message, code=code, is_server_error=True), measure_memory=True,
-    )
+    # Change allocator hooks only outside both peer and alarm lifetimes.
+    assert not tracemalloc.is_tracing()
+    tracemalloc.start()
+    try:
+        builtin_peak = _interrupt_rollback_with(
+            builtin, SQLAeroError(message, code=code, is_server_error=True), measure_memory=True,
+        )
+        native_peak = _interrupt_rollback_with(
+            primary, SQLAeroError(message, code=code, is_server_error=True), measure_memory=True,
+        )
+    finally:
+        tracemalloc.stop()
     print(f'capture peak (wide_code={wide_code}): builtin={builtin_peak} B, native={native_peak} B')
 
     prefix = 'Server Error [code too large to summarize]: ' if wide_code else 'Server Error [1644]: '

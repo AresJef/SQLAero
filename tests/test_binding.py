@@ -4,6 +4,7 @@
 
 from datetime import datetime, timedelta, tzinfo
 from enum import Enum
+import re
 from types import FrameType
 import pytest
 from _native_signal import NativeAlarm
@@ -515,32 +516,44 @@ def test_nested_zero_column_table_checks_signals_within_rows() -> None:
     np = pytest.importorskip("numpy")
     assert _sqlaero._bind_sql("SELECT %s", (np.empty((2, 0)),)) == [b"\x03SELECT ((),())"]
     args = (np.empty((16_000_000, 0)),)
-    original = InterruptedBinding("original zero-column signal")
 
     def bind() -> list[bytes]:
         return _sqlaero._bind_sql("SELECT %s", args)
 
     offsets = native_call_offsets(bind.__code__)
-    deliveries = 0
+    thresholds = (16, 24, 32, 48)
+    for threshold in thresholds:
+        original = InterruptedBinding("original zero-column signal")
+        deliveries = 0
 
-    def interrupt(number: int, frame: FrameType | None) -> None:
-        nonlocal deliveries
-        if frame is None or frame.f_code is not bind.__code__ or frame.f_lasti not in offsets:
-            return
-        deliveries += 1
-        if deliveries == 3:
-            alarm.cancel()
-            raise original
+        def interrupt(number: int, frame: FrameType | None) -> None:
+            nonlocal deliveries
+            if frame is None or frame.f_code is not bind.__code__ or frame.f_lasti not in offsets:
+                return
+            deliveries += 1
+            if deliveries == threshold:
+                alarm.cancel()
+                raise original
 
-    alarm = NativeAlarm(interrupt)
-    try:
-        alarm.start(0.001, 0.001, wait_ready=True)
-        with pytest.raises(InterruptedBinding) as caught:
-            bind()
-        assert caught.value is original
-        assert "while binding args[0][" in "\n".join(getattr(caught.value, "__notes__", []))
-    finally:
-        alarm.close()
+        alarm = NativeAlarm(interrupt)
+        try:
+            alarm.start(0.001, 0.001, wait_ready=True)
+            with pytest.raises(InterruptedBinding) as caught:
+                bind()
+            assert caught.value is original
+        finally:
+            alarm.close()
+
+        paths = [note for note in original.__notes__ if note.startswith("while binding")]
+        # A signal during ndarray preparation has no row yet.
+        if paths == ["while binding args[0]; current request was not sent"] and threshold != thresholds[-1]:
+            continue
+        path, = paths
+        match = re.fullmatch(r"while binding args\[0\]\[(\d+)\]; current request was not sent", path)
+        assert match is not None, path
+        row = int(match[1])
+        assert 0 <= row < 16_000_000
+        return
 
 
 def test_multicolumn_table_depth_and_failed_cell_path() -> None:

@@ -257,38 +257,90 @@ def test_pool_notification_batch_size(label: str, size: int) -> None:
              f"import sys\nsys.path.insert(0, {str(Path(__file__).parent)!r})\n"
              + inspect.cleandoc("""
         import asyncio
+        import threading
         import time
         from sqlaero import _async_bridge as bridge
         from test_pool import options
 
+        lock = threading.Lock()
+        submitted = threading.Event()
         posts = []
+        wakes = {"Drain": [], "method": []}
+
+        class Waiter(bridge._Waiter):
+            def _wake(self):
+                with lock:
+                    wakes[loop.current].append(self)
+                super()._wake()
 
         class Loop(asyncio.SelectorEventLoop):
+            intercept = False
+            current = None
+
             def call_soon_threadsafe(self, callback, *args, **kwargs):
-                posts.append(type(callback).__name__)
-                return super().call_soon_threadsafe(callback, *args, **kwargs)
+                if not self.intercept:
+                    return super().call_soon_threadsafe(callback, *args, **kwargs)
+                kind = type(callback).__name__
+                if kind == "method":
+                    assert callback.__func__ is Waiter._wake
+                    assert callback.__self__ in group
+
+                def observe(*args):
+                    self.current = kind
+                    try:
+                        callback(*args)
+                    finally:
+                        self.current = None
+
+                handle = super().call_soon_threadsafe(observe, *args, **kwargs)
+                with lock:
+                    posts.append(kind)
+                    if "Drain" in posts and (size != 33 or "method" in posts):
+                        submitted.set()
+                return handle
+
+        loop = Loop()
+        group = set()
 
         async def exercise():
             pool = sqlaero.AsyncPool(options(label), max_size=size)
             connections = [await pool.acquire() for _ in range(size)]
-            waiters = [bridge._Waiter(conn._operation(9, None)) for conn in connections]
-            posts.clear()
+            waiters = [Waiter(conn._operation(9, None)) for conn in connections]
+            group.update(waiters)
+            assert len(group) == size
+            loop.intercept = True
             for waiter in waiters:
                 waiter.start()
-            # Keep the owner loop stopped while the local pings finish.
-            deadline = time.monotonic() + 5
-            while any(waiter.operation.settling() for waiter in waiters):
-                assert time.monotonic() < deadline
-                time.sleep(0.001)
+            # Block only the owner loop. Overflow proves that all 32 slots filled.
+            if size < 33:
+                deadline = time.monotonic() + 5
+                while any(waiter.operation.settling() for waiter in waiters):
+                    assert time.monotonic() < deadline
+                    time.sleep(0.001)
+            assert submitted.wait(5), posts
+            if 1 < size < 33:
+                # Settlement precedes enqueue. Merged entries have no separate post.
+                time.sleep(0.005)
             await asyncio.wait_for(asyncio.gather(*waiters), 5)
-            assert posts == ["Drain"] + (["method"] if size == 33 else []), posts
+            loop.intercept = False
+            with lock:
+                drained = set(wakes["Drain"])
+                overflow = set(wakes["method"])
+                assert len(drained) == len(wakes["Drain"]) == min(size, 32)
+                assert len(overflow) == len(wakes["method"]) == size - len(drained)
+                assert drained.isdisjoint(overflow)
+                assert drained | overflow == group
+                if size == 33:
+                    assert sorted(posts) == ["Drain", "method"], posts
+                else:
+                    assert posts == ["Drain"], posts
             for waiter in waiters:
                 assert waiter.operation.deliver() is True
             await asyncio.gather(*(conn.close() for conn in connections))
             await pool.close()
             assert pool.stats().leaks == pool.stats().total == 0
 
-        asyncio.run(exercise(), loop_factory=Loop)
+        asyncio.run(exercise(), loop_factory=lambda: loop)
     """))
 
 
