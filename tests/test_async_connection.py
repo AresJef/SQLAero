@@ -2,6 +2,7 @@
 # pyright: reportPrivateUsage=false
 
 import asyncio
+from contextlib import nullcontext
 import gc
 import inspect
 from pathlib import Path
@@ -9,6 +10,7 @@ import socket
 from threading import Event
 from typing import Any
 from unittest.mock import patch
+import weakref
 
 import pytest
 from sqlaero import AsyncConnection, AsyncPool, SSL, _async_bridge, aconnect, connect
@@ -457,6 +459,164 @@ def test_managed_drain_error_then_rollback(business: bool) -> None:
         expected = ["transaction.drain"] if business else []
         assert [detail.stage for detail in details] == [*expected, "transaction.rollback"]
         assert details[-1].code == 1644 and details[-1].is_server_error
+
+    with capture(peer) as settings:
+        asyncio.run(run())
+
+
+@pytest.mark.parametrize("pooled", [False, True])
+@pytest.mark.parametrize("library", [False, True])
+@pytest.mark.parametrize("sent", [False, True])
+@pytest.mark.parametrize("interrupt", ["gc", "close", "throw"])
+def test_managed_rollback_interrupted(
+    pooled: bool, library: bool, sent: bool, interrupt: str,
+) -> None:
+    received = Event()
+
+    def peer(sock: socket.socket) -> None:
+        begin(sock)
+        if sent:
+            assert _request(sock) == b"\x03ROLLBACK AND NO CHAIN NO RELEASE"
+            received.set()
+        silence(sock)
+
+    def business_error() -> BaseException:
+        if library:
+            return OperationalError("business", code=65537, is_server_error=False)
+        return ValueError("business")
+
+    async def run() -> None:
+        pool = AsyncPool(settings, max_size=1)
+        conn = None if pooled else await aconnect(settings)
+        manager: Any = pool.transaction() if conn is None else conn.transaction()
+        cause = RuntimeError("original")
+        observed: list[BaseException] = []
+        if interrupt == "gc":
+            # Keep no reference to the business exception or its traceback until
+            # the pending Task is finalized. Both can keep the coroutine alive.
+            entered = Event()
+            parked = Event()
+            start = _async_bridge._Waiter.start
+
+            def dispatch(waiter: _async_bridge._Waiter) -> None:
+                if entered.is_set():
+                    parked.set()
+                else:
+                    start(waiter)
+
+            async def worker() -> None:
+                try:
+                    async with manager:
+                        entered.set()
+                        raise business_error() from cause
+                except GeneratorExit as closing:
+                    if closing.__context__ is not None:
+                        observed.append(closing.__context__)
+
+            loop = asyncio.get_running_loop()
+            messages: list[str] = []
+            previous = loop.get_exception_handler()
+            loop.set_exception_handler(lambda _, context: messages.append(context["message"]))
+            try:
+                with nullcontext() if sent else patch.object(_async_bridge._Waiter, "start", dispatch):
+                    task = asyncio.create_task(worker())
+                    watch = weakref.ref(task)
+                    await wait_until(received.is_set if sent else parked.is_set)
+                    del task
+                    gc.collect()
+                    assert watch() is None
+                assert messages == ["Task was destroyed but it is pending!"]
+            finally:
+                loop.set_exception_handler(previous)
+            primary, = observed
+        else:
+            await manager.__aenter__()
+            primary = business_error()
+            primary.__cause__ = cause
+            exit_coro = manager.__aexit__(type(primary), primary, None)
+            exit_coro.send(None)
+            if sent:
+                await wait_until(received.is_set)
+            if interrupt == "close":
+                exit_coro.close()
+            else:
+                interruption = BaseException("interrupted")
+                # __aexit__ records the secondary interruption and returns to
+                # the caller, which still owns the primary business exception.
+                with pytest.raises(StopIteration):
+                    exit_coro.throw(interruption)
+        await pool.close()
+        assert type(primary) is (OperationalError if library else ValueError)
+        assert primary.__cause__ is cause
+        fact = (_ROLLBACK_FACTS["awaiting"] if sent
+                else "ROLLBACK was not attempted. No rollback request was sent.")
+        first, additional = primary.__notes__
+        assert first == fact
+        assert additional.startswith("Additional failure at transaction.rollback")
+        if isinstance(primary, OperationalError):
+            detail, = primary.error_info.additional_errors
+            assert detail.stage == "transaction.rollback"
+
+    with capture(peer) as settings:
+        asyncio.run(run())
+
+
+@pytest.mark.parametrize("pooled", [False, True])
+def test_managed_commit_busy_rollback(pooled: bool) -> None:
+    received = Event()
+    reply = Event()
+
+    def peer(sock: socket.socket) -> None:
+        begin(sock)
+        assert _request(sock) == b"\x03COMMIT AND NO CHAIN NO RELEASE"
+        _send(sock, [b"\xff\x28\x04#42000commit denied"])
+        assert _request(sock) == b"\x0e"
+        received.set()
+        assert reply.wait(4)
+        _send(sock, [_ok(3)])
+        if pooled:
+            silence(sock)
+        else:
+            quit_only(sock)
+
+    async def run() -> None:
+        pool = AsyncPool(settings, max_size=1)
+        conn = None if pooled else await aconnect(settings)
+        manager: Any = pool.transaction() if conn is None else conn.transaction()
+        target = await manager.__aenter__()
+        if conn is None:
+            conn = target
+        assert conn is not None
+        # The COMMIT ERR has released the wire. Let a sibling own it before
+        # the transaction coroutine receives that error and tries ROLLBACK.
+        parked: asyncio.Future[_async_bridge._Waiter] = asyncio.get_running_loop().create_future()
+
+        def park(waiter: _async_bridge._Waiter) -> None:
+            parked.set_result(waiter)
+
+        with patch.object(_async_bridge._Waiter, "_wake", park):
+            exiting = asyncio.create_task(manager.__aexit__(None, None, None))
+            waiter = await asyncio.wait_for(parked, 4)
+        ping = asyncio.create_task(conn.ping())
+        await wait_until(received.is_set)
+        waiter._wake()
+        with pytest.raises(SQLAeroError) as caught:
+            await exiting
+        reply.set()
+        assert await ping
+        if not pooled:
+            await conn.close()
+        await pool.close()
+        primary = caught.value
+        assert primary.code == 1064 and primary.is_server_error
+        detail = primary.error_info.additional_errors[0]
+        assert detail.stage == "transaction.rollback" and detail.code == 65546
+        assert not any("No transaction-control command was sent by this exit" in note
+                       for note in primary.__notes__)
+        assert [note for note in primary.__notes__ if "ROLLBACK" in note] == [
+            "ROLLBACK was not attempted because the connection or cursor was busy. "
+            "No rollback request was sent. The in-flight operation was not cancelled."
+        ]
 
     with capture(peer) as settings:
         asyncio.run(run())

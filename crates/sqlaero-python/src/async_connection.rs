@@ -215,18 +215,32 @@ pub(crate) enum Delivery {
     Failed(Failure, &'static str, Option<Progress>),
 }
 #[derive(Default)]
-pub(crate) struct ControlOutcome(Mutex<FailureOutcome>);
+pub(crate) struct ControlOutcome {
+    outcome: Mutex<FailureOutcome>,
+    rollback_sent: Arc<AtomicBool>,
+}
 
 impl ControlOutcome {
-    pub(crate) fn get(&self) -> FailureOutcome {
-        *self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    pub(crate) fn reset(&self) {
+        self.rollback_sent.store(false, SeqCst);
+        self.set(FailureOutcome::NotSent);
     }
-    pub(crate) fn set(&self, outcome: FailureOutcome) {
+    pub(crate) fn get(&self) -> FailureOutcome {
+        let outcome = *self
+            .outcome
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Coroutine destruction can revoke the task before query_async returns.
+        // A first write fills only that gap and never overrides a known reply.
+        if matches!(outcome, FailureOutcome::NotSent) && self.rollback_sent.load(SeqCst) {
+            FailureOutcome::Sending
+        } else {
+            outcome
+        }
+    }
+    fn set(&self, outcome: FailureOutcome) {
         *self
-            .0
+            .outcome
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = outcome;
     }
@@ -1227,6 +1241,11 @@ impl Command {
             }
         }
         let mut query = self.query.take().ok_or(Failure::Inactive)?;
+        if self.kind == Kind::Rollback
+            && let Some(control) = &self.managed_outcome
+        {
+            self.lease.observe_target(control.rollback_sent.clone())?;
+        }
         let response = match self.exchange(&mut query, gate, progress).await {
             Ok(response) => response,
             Err(error) => {

@@ -162,7 +162,7 @@ impl Transaction {
         Ok(operation)
     }
     fn _end(&self, py: Python<'_>, commit: bool) -> PyResult<Py<PyAny>> {
-        self.exit_outcome.set(FailureOutcome::NotSent);
+        self.exit_outcome.reset();
         let kind = if commit { Kind::Commit } else { Kind::Rollback };
         self.command(py, kind, self.exit_outcome.clone())
     }
@@ -234,7 +234,11 @@ impl Transaction {
             if matches!(outcome, FailureOutcome::NotSent)
                 && secondary.is_instance_of::<errors::InterfaceBusyError>()
             {
-                self._busy(py, primary, false);
+                errors::note(
+                    py,
+                    &error,
+                    "ROLLBACK was not attempted because the connection or cursor was busy. No rollback request was sent. The in-flight operation was not cancelled.",
+                );
             } else if !outcome.unknown() || !primary.is(secondary) {
                 transaction::note_rollback_failure(py, &error, outcome);
             }
