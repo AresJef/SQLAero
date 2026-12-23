@@ -173,7 +173,7 @@ enum QueueOutcome {
 
 impl Node {
     fn grant(
-        &self,
+        self: &Arc<Self>,
         grant: Transfer,
         local: Option<Python<'_>>,
     ) -> Option<(Option<Waiter>, Transfer)> {
@@ -203,7 +203,7 @@ impl Node {
         None
     }
 
-    fn notify(&self, future: Py<PyWeakrefReference>, local: Option<Python<'_>>) -> bool {
+    fn notify(self: &Arc<Self>, future: Py<PyWeakrefReference>, local: Option<Python<'_>>) -> bool {
         if self.pid != id() {
             return false;
         }
@@ -213,24 +213,83 @@ impl Node {
         if let Some(py) = local
             && self.owner.get().check(py).is_ok()
         {
-            return future
-                .bind(py)
-                .upgrade()
-                .is_some_and(|f| f.call_method0("_wake").is_ok());
+            let Some(waiter) = future.bind(py).upgrade() else {
+                return false;
+            };
+            return waiter.call_method0("_wake_local").is_ok() || self.retry(py, future);
         }
         Python::try_attach(|py| {
             if async_rt::is_exiting() {
-                return None;
+                return false;
             }
-            let f = future.bind(py).upgrade()?;
-            f.call_method1("_post", (f.getattr("_wake").ok()?,)).ok()?;
-            Some(())
+            let Some(waiter) = future.bind(py).upgrade() else {
+                return false;
+            };
+            Self::post(&waiter).is_ok() || self.retry(py, future)
         })
-        .flatten()
-        .is_some()
+        .unwrap_or(false)
     }
 
-    fn timeout(&self) {
+    fn post(waiter: &Bound<'_, PyAny>) -> PyResult<()> {
+        waiter.call_method1("_post", (waiter.getattr("_wake")?,))?;
+        Ok(())
+    }
+
+    // A failed call can already have enqueued the idempotent wake. Keep the
+    // result owned by the receiver and retry from a shallow worker stack.
+    #[cold]
+    fn retry(self: &Arc<Self>, py: Python<'_>, future: Py<PyWeakrefReference>) -> bool {
+        let Ok(runtime) = async_rt::ensure_runtime(py) else {
+            return false;
+        };
+        let weak = Arc::downgrade(self);
+        runtime
+            .spawn(async move {
+                // Bound persistent loop failures to three reposts. Exhaustion
+                // leaves ownership with the receiver, never a fake cancellation.
+                for _ in 0..3 {
+                    let Some(node) = weak.upgrade() else { return };
+                    if node.pid != id() {
+                        return;
+                    }
+                    let Some(_guard) = async_rt::try_enter_notify() else {
+                        return;
+                    };
+                    let result = Python::try_attach(|py| -> PyResult<bool> {
+                        if async_rt::is_exiting() {
+                            return Ok(false);
+                        }
+                        let Some(waiter) = future.bind(py).upgrade() else {
+                            return Ok(false);
+                        };
+                        if waiter
+                            .call_method0("get_loop")?
+                            .call_method0("is_closed")?
+                            .is_truthy()?
+                        {
+                            return Ok(false);
+                        }
+                        if !matches!(lock(&node.state).outcome, QueueOutcome::Finished) {
+                            Self::post(&waiter)?;
+                        }
+                        Ok(true)
+                    });
+                    match result {
+                        Some(Ok(true)) => return,
+                        Some(Err(_)) => (),
+                        _ => {
+                            node.cancel();
+                            return;
+                        }
+                    }
+                    drop(_guard);
+                    tokio::task::yield_now().await;
+                }
+            })
+            .is_ok()
+    }
+
+    fn timeout(self: &Arc<Self>) {
         let (ticket, future) = {
             let mut state = lock(&self.state);
             if !matches!(state.outcome, QueueOutcome::Waiting) {
@@ -242,8 +301,10 @@ impl Node {
         if let Some(ticket) = ticket {
             self.pool.revoke(ticket, None, Exit::Timeout);
         }
-        if let Some(future) = future {
-            self.notify(future, None);
+        if let Some(future) = future
+            && !self.notify(future, None)
+        {
+            self.cancel();
         }
     }
 
@@ -285,6 +346,20 @@ impl Drop for QueueWait {
 }
 #[pymethods]
 impl QueueWait {
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        visit.call(&self.node.owner)?;
+        let state = lock(&self.node.state);
+        if let Some(future) = &state.future {
+            visit.call(future)?;
+        }
+        if let QueueOutcome::Granted(Grant::Candidate(_, entry, _)) = &state.outcome {
+            visit.call(&entry.value)?;
+        }
+        Ok(())
+    }
+    fn __clear__(&self) {
+        self.node.cancel();
+    }
     fn cancel(&self) {
         self.node.cancel();
     }
@@ -363,6 +438,7 @@ impl QueueWait {
     }
 }
 
+/// A bounded pool of asynchronous MySQL connections bound to one event loop.
 #[pyclass(frozen, module = "sqlaero")]
 pub(crate) struct AsyncPool {
     shared: Arc<Shared>,
@@ -370,7 +446,9 @@ pub(crate) struct AsyncPool {
 impl Drop for AsyncPool {
     fn drop(&mut self) {
         let warn_unclosed = lock(&self.shared.core).warn_on_drop();
-        drop(self.shared.turn(|turn| turn.close()));
+        // Queue nodes may outlive the Python pool. Release its owner edge
+        // when the pool can no longer expose it to cyclic GC.
+        self.__clear__();
         if warn_unclosed {
             warn(c"unclosed AsyncPool");
         }
@@ -583,14 +661,21 @@ impl AsyncPool {
     }
     fn _seal(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         self.shared.bind(py)?;
-        let idle = self.shared.turn(|turn| turn.close());
-        Ok(py_util::tuple_from_values(
+        let (epoch, idle) = self.shared.turn(|turn| (turn.epoch(), turn.close()));
+        let values = py_util::tuple_from_values(
             py,
             idle.into_iter()
                 .map(|entry| Ok(entry.value.into_bound(py).into_any())),
+        )?;
+        Ok(py_util::tuple_from_ready(
+            py,
+            [py_util::int_u64(py, epoch)?.into_any(), values.into_any()],
         )?
         .into_any()
         .unbind())
+    }
+    fn _cancel_close(&self, epoch: u64) {
+        self.shared.turn(|turn| turn.cancel(epoch));
     }
     /// Borrow an AsyncConnection inside a single-use managed transaction.
     fn transaction(slf: &Bound<'_, Self>) -> PyResult<PoolTransaction> {
@@ -757,7 +842,22 @@ impl Request {
         )?
         .into_any())
     }
-    fn publish(&self, py: Python<'_>, slot: Slot, entry: Entry<Conn>) -> PyResult<Option<Conn>> {
+    fn reusable(entry: &Entry<Conn>, probe: bool) -> bool {
+        let native = &entry.value.get().native;
+        !native.is_closed() && (!probe || native.try_command().is_ok())
+    }
+    fn publish(
+        &self,
+        py: Python<'_>,
+        slot: Slot,
+        entry: Entry<Conn>,
+        probe: bool,
+    ) -> PyResult<Option<Conn>> {
+        if !Self::reusable(&entry, probe) {
+            *lock(&self.grant) = Some(Grant::Candidate(slot, entry, probe));
+            self.replace(py)?;
+            return Ok(None);
+        }
         if let Err(kind) = self.budget.check() {
             *lock(&self.grant) = Some(Grant::Candidate(slot, entry, false));
             return Err(errors::timeout(py, kind));
@@ -861,7 +961,7 @@ impl Request {
             Some(Grant::Connect(_)) => dialing
                 .as_ref()
                 .is_none_or(|(_, socket)| cancelled && !socket.load(SeqCst)),
-            Some(Grant::Candidate(_, entry, _)) => !entry.value.get().native.is_closed(),
+            Some(Grant::Candidate(_, entry, probe)) => Self::reusable(entry, *probe),
             _ => false,
         };
         match grant {
@@ -914,7 +1014,7 @@ impl Request {
         match (grant, entry) {
             (Some(Grant::Connect(dial)), Some(entry)) => {
                 match self.pool.turn(|turn| turn.connect_succeeded(dial, entry)) {
-                    Ok(Some((slot, entry))) => self.publish(py, slot, entry),
+                    Ok(Some((slot, entry))) => self.publish(py, slot, entry, false),
                     Ok(None) => Err(inactive(py)),
                     Err(late) => {
                         late.value.get().retire();
@@ -922,7 +1022,9 @@ impl Request {
                     }
                 }
             }
-            (Some(Grant::Candidate(slot, entry, _)), None) => self.publish(py, slot, entry),
+            (Some(Grant::Candidate(slot, entry, probe)), None) => {
+                self.publish(py, slot, entry, probe)
+            }
             (Some(grant), _) => {
                 drop(
                     self.pool

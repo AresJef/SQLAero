@@ -436,3 +436,334 @@ def test_pool_notification_batch_handle(label: str, mode: str) -> None:
         finally:
             loop.close()
     """))
+
+
+def test_deep_close_preserves_queue_outcome() -> None:
+    assert inspect.getdoc(AsyncPool)
+    isolated("""
+        import asyncio, sys
+        import sqlaero.errors
+        assert sys.getrecursionlimit() == 1000
+
+        async def close(pool, depth):
+            if depth:
+                await close(pool, depth - 1)
+            else:
+                await pool.close()
+
+        async def run(depth):
+            pool = sqlaero.AsyncPool(sqlaero.ConnectOptions(user="offline"),
+                                     max_size=1, acquire_timeout=0.05)
+            held = pool._start(False)
+            waiting = asyncio.ensure_future(pool.acquire())
+            await asyncio.sleep(0)
+            assert pool.stats().waiting == 1
+            await close(pool, depth)
+            try:
+                await asyncio.wait_for(waiting, 2)
+            except sqlaero.errors.InterfaceError as error:
+                assert error.code == 65559
+            else:
+                raise AssertionError
+            stats = pool.stats()
+            assert stats.waiting == stats.cancellations == stats.timeouts == 0
+
+        for depth in (0, 986, 987, 988, 989):
+            asyncio.run(run(depth))
+    """)
+
+
+def test_pool_post_recovery() -> None:
+    isolated("""
+        import asyncio
+        from sqlaero import _async_bridge as bridge
+
+        import sqlaero.errors
+
+        async def run(mode):
+            timeout = mode == "timeout"
+            pool = sqlaero.AsyncPool(sqlaero.ConnectOptions(user="offline"),
+                                     max_size=1, acquire_timeout=0.05 if timeout else None)
+            held = pool._start(False)
+            operation = pool._start(False)
+            waiter = bridge._Waiter(operation)
+            post = waiter._post
+            calls = []
+
+            def flaky(callback):
+                calls.append(callback)
+                if len(calls) == 1:
+                    if mode == "posted":
+                        post(callback)
+                    if mode == "cancel":
+                        waiter.cancel("interrupted")
+                    raise MemoryError
+                return post(callback)
+
+            waiter._post = flaky
+            operation.start(waiter)
+            if not timeout:
+                await pool.close()
+            if mode == "cancel":
+                assert waiter.cancelled() and pool.stats().cancellations == 1
+            else:
+                await asyncio.wait_for(waiter, 2)
+                try:
+                    operation.deliver()
+                except sqlaero.errors.SQLAeroError as error:
+                    assert error.code == (65557 if timeout else 65559)
+                else:
+                    raise AssertionError
+                assert pool.stats().cancellations == 0
+                assert len(calls) == 2 or mode == "posted"
+            assert pool.stats().timeouts == int(timeout)
+            assert pool.stats().waiting == 0
+            await pool.close()
+
+        for mode in ("close", "timeout", "posted", "cancel"):
+            asyncio.run(run(mode))
+    """)
+
+
+def test_queue_wait_collects_nonweak_loop() -> None:
+    isolated("""
+        import asyncio, gc
+        from sqlaero import _async_bridge as bridge
+        freed = []
+
+        class Loop:
+            __slots__ = ("pool", "waiter")
+            def __del__(self):
+                freed.append(True)
+            def get_debug(self):
+                return False
+            def call_soon_threadsafe(self, callback):
+                self.waiter = callback
+
+        def abandon(retain_pool):
+            loop = Loop()
+            asyncio._set_running_loop(loop)
+            try:
+                pool = sqlaero.AsyncPool(sqlaero.ConnectOptions(user="offline"),
+                                         max_size=1, acquire_timeout=None)
+                if retain_pool:
+                    loop.pool = pool
+                held = pool._start(False)
+                operation = pool._start(False)
+                loop.waiter = bridge._Waiter(operation)
+                operation.start(loop.waiter)
+            finally:
+                asyncio._set_running_loop(None)
+
+        abandon(True)
+        abandon(False)
+        gc.collect()
+        gc.collect()
+        assert freed == [True, True], freed
+    """)
+
+
+@pytest.mark.parametrize("mode", ["caller", "timeout", "body"])
+def test_close_cancellation_accounting(mode: str) -> None:
+    from unittest.mock import patch
+
+    async def run() -> None:
+        pool = AsyncPool(settings)
+        entered = asyncio.Event()
+
+        async def block(*args: object) -> None:
+            entered.set()
+            await asyncio.Future[None]()
+
+        with patch("sqlaero._async_bridge._command", block):
+            if mode == "body":
+                with pytest.raises(asyncio.CancelledError):
+                    async with pool:
+                        raise asyncio.CancelledError("body")
+                assert not entered.is_set()
+            else:
+                await pool.open()
+                closing = asyncio.create_task(pool.close())
+                await asyncio.wait_for(entered.wait(), 3)
+                if mode == "caller":
+                    closing.cancel("caller")
+                    with pytest.raises(asyncio.CancelledError) as caught:
+                        await closing
+                    assert caught.value.args == ("caller",)
+                else:
+                    await asyncio.wait_for(closing, 4)
+            await pool.close()
+            stats = pool.stats()
+            assert stats.cancellations == int(mode == "caller")
+            assert stats.discards == stats.idle == stats.total == 0
+
+    with capture(silence) as settings:
+        asyncio.run(run())
+
+
+def test_cancel_inflight_pool_probe() -> None:
+    import socket
+    from threading import Event
+    from test_async_cancellation_matrix import quit_only
+
+    sent = Event()
+
+    def probe(peer: socket.socket) -> None:
+        with peer.makefile("rb") as stream:
+            assert stream.read(5) == b"\x01\x00\x00\x00\x0e"
+        sent.set()
+        silence(peer)
+
+    async def run() -> None:
+        pool = AsyncPool(settings, max_size=1)
+        await pool.open()
+        await asyncio.sleep(0.55)
+        acquiring = asyncio.create_task(checkout(pool))
+        await wait_until(sent.is_set)
+        acquiring.cancel("first")
+        asyncio.get_running_loop().call_soon(acquiring.cancel, "second")
+        with pytest.raises(asyncio.CancelledError) as caught:
+            await acquiring
+        assert caught.value.args == ("first",)
+        stats = pool.stats()
+        assert stats.idle == stats.total == 0
+        assert stats.discards == stats.cancellations == 1
+        async with pool.acquire() as fresh:
+            assert not fresh.closed
+        await pool.close()
+
+    with capture(probe, quit_only) as settings:
+        asyncio.run(run())
+
+
+def test_closed_receiver_relays_grant() -> None:
+    isolated("""
+        import asyncio
+        from sqlaero import _async_bridge as bridge
+
+        class Unreachable:
+            def __init__(self):
+                self.loop = asyncio.new_event_loop()
+                self.loop.close()
+            def get_loop(self):
+                return self.loop
+            def _wake(self):
+                raise AssertionError
+            def _post(self, callback):
+                self.loop.call_soon_threadsafe(callback)
+
+        async def run():
+            pool = sqlaero.AsyncPool(sqlaero.ConnectOptions(user="offline"),
+                                     max_size=1, acquire_timeout=None)
+            held = pool._start(False)
+            first = pool._start(False)
+            receiver = Unreachable()
+            first.start(receiver)
+            second = pool._start(False)
+            waiter = bridge._Waiter(second)
+            second.start(waiter)
+            del held
+            await asyncio.wait_for(waiter, 2)
+            request = second.deliver()
+            assert pool.stats().waiting == 0
+            assert pool.stats().cancellations == 1
+            del request
+            await pool.close()
+
+        asyncio.run(run())
+    """)
+
+
+def test_closed_candidate_is_replaced_before_publication() -> None:
+    from unittest.mock import patch
+    from test_async_cancellation_matrix import acknowledge, quit_only
+    import socket
+
+    def probe(peer: socket.socket) -> None:
+        acknowledge(peer, b"\x0e")
+        silence(peer)
+
+    async def run() -> None:
+        from importlib import import_module
+        bridge = import_module("sqlaero._async_bridge")
+        original = bridge._run
+        pool = AsyncPool(settings, max_size=1)
+        initialize = bridge._initialized
+        candidates: list[AsyncConnection] = []
+
+        async def remember(*args: object) -> AsyncConnection:
+            connection = await initialize(*args)
+            candidates.append(connection)
+            return connection
+
+        with patch.object(bridge, "_initialized", remember):
+            await pool.open()
+        previous, = candidates
+        await asyncio.sleep(0.55)
+
+        async def retire_after_ping(*args: object) -> object:
+            result = await original(*args)
+            if result is True:
+                getattr(previous, "_retire")()
+            return result
+
+        with patch.object(bridge, "_run", retire_after_ping):
+            async with pool.acquire() as fresh:
+                assert fresh is not previous and not fresh.closed
+                assert pool.stats().discards == 1
+        await pool.close()
+
+    with capture(probe, quit_only) as settings:
+        asyncio.run(run())
+
+
+def test_deep_local_return_preserves_task_wakeup() -> None:
+    isolated(f"import sys\nsys.path.insert(0, {str(Path(__file__).parent)!r})\n"
+             + inspect.cleandoc("""
+        import asyncio
+        from test_async_cancellation_matrix import (
+            AsyncPool, acknowledge, capture, checkout, quit_only,
+        )
+
+        def server(peer):
+            acknowledge(peer, b"\\x0e")
+            quit_only(peer)
+
+        async def deep(conn, depth):
+            if depth:
+                await deep(conn, depth - 1)
+            else:
+                await conn.close()
+
+        async def run(settings, depth):
+            pool = AsyncPool(settings, max_size=1, acquire_timeout=0.1)
+            held = await pool.acquire()
+            task = asyncio.create_task(checkout(pool))
+            await asyncio.sleep(0)
+            assert pool.stats().waiting == 1
+            try:
+                await deep(held, depth)
+            except RecursionError:
+                # Only exhaustion before handoff is allowed. Unwind and
+                # release the still-owned checkout at normal stack depth.
+                assert not held.closed and pool.stats().waiting == 1, depth
+                await held.close()
+
+            # A timeout must not cancel the Task and mask a lost callback.
+            done, _ = await asyncio.wait([task], timeout=2)
+            if not done:
+                print(depth, pool.stats(), flush=True)
+                os._exit(4)
+            received = task.result()
+            assert pool.stats().acquires == 2 and await received.ping(), depth
+            await received.close()
+            await pool.close()
+            stats = pool.stats()
+            assert stats.total == stats.in_use == stats.waiting == 0, stats
+            assert stats.timeouts == stats.cancellations == 0, stats
+
+        assert sys.getrecursionlimit() == 1000
+        for depth in (0, *range(980, 993)):
+            with capture(server) as settings:
+                asyncio.run(run(settings, depth))
+    """))
