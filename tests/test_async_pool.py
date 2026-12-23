@@ -715,3 +715,55 @@ def test_closed_candidate_is_replaced_before_publication() -> None:
 
     with capture(probe, quit_only) as settings:
         asyncio.run(run())
+
+
+def test_deep_local_return_preserves_task_wakeup() -> None:
+    isolated(f"import sys\nsys.path.insert(0, {str(Path(__file__).parent)!r})\n"
+             + inspect.cleandoc("""
+        import asyncio
+        from test_async_cancellation_matrix import (
+            AsyncPool, acknowledge, capture, checkout, quit_only,
+        )
+
+        def server(peer):
+            acknowledge(peer, b"\\x0e")
+            quit_only(peer)
+
+        async def deep(conn, depth):
+            if depth:
+                await deep(conn, depth - 1)
+            else:
+                await conn.close()
+
+        async def run(settings, depth):
+            pool = AsyncPool(settings, max_size=1, acquire_timeout=0.1)
+            held = await pool.acquire()
+            task = asyncio.create_task(checkout(pool))
+            await asyncio.sleep(0)
+            assert pool.stats().waiting == 1
+            try:
+                await deep(held, depth)
+            except RecursionError:
+                # Only exhaustion before handoff is allowed. Unwind and
+                # release the still-owned checkout at normal stack depth.
+                assert not held.closed and pool.stats().waiting == 1, depth
+                await held.close()
+
+            # A timeout must not cancel the Task and mask a lost callback.
+            done, _ = await asyncio.wait([task], timeout=2)
+            if not done:
+                print(depth, pool.stats(), flush=True)
+                os._exit(4)
+            received = task.result()
+            assert pool.stats().acquires == 2 and await received.ping(), depth
+            await received.close()
+            await pool.close()
+            stats = pool.stats()
+            assert stats.total == stats.in_use == stats.waiting == 0, stats
+            assert stats.timeouts == stats.cancellations == 0, stats
+
+        assert sys.getrecursionlimit() == 1000
+        for depth in (0, *range(980, 993)):
+            with capture(server) as settings:
+                asyncio.run(run(settings, depth))
+    """))

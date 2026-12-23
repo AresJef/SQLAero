@@ -216,7 +216,7 @@ impl Node {
             let Some(waiter) = future.bind(py).upgrade() else {
                 return false;
             };
-            return waiter.call_method0("_wake").is_ok() || self.retry(py, future);
+            return waiter.call_method0("_wake_local").is_ok() || self.retry(py, future);
         }
         Python::try_attach(|py| {
             if async_rt::is_exiting() {
@@ -245,6 +245,8 @@ impl Node {
         let weak = Arc::downgrade(self);
         runtime
             .spawn(async move {
+                // Bound persistent loop failures to three reposts. Exhaustion
+                // leaves ownership with the receiver, never a fake cancellation.
                 for _ in 0..3 {
                     let Some(node) = weak.upgrade() else { return };
                     if node.pid != id() {

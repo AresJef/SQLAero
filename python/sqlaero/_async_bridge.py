@@ -12,6 +12,13 @@ _BoundLoop = _native._BoundLoop
 _AsyncAcquire = _native._AsyncAcquire
 
 
+def _check_wake_stack(remaining: int) -> None:
+    # Exercise the interpreter's own recursion budget without materializing
+    # frame objects. Unwind before entering asyncio's callback scheduler.
+    if remaining:
+        _check_wake_stack(remaining - 1)
+
+
 class _Waiter(asyncio.Future[None]):
     def __init__(self, operation: Any, request: Any = None) -> None:
         super().__init__()
@@ -34,6 +41,13 @@ class _Waiter(asyncio.Future[None]):
             except BaseException as error:
                 self.operation.cancel()
                 self.set_exception(error)
+
+    def _wake_local(self) -> None:
+        # Future.set_result detaches Task wakeups before call_soon builds its
+        # Handle. Probe with room for the scheduler and debug traceback first,
+        # so a recursion failure leaves a pending Future for shallow reposting.
+        _check_wake_stack(16)
+        self._wake()
 
     def _wake(self) -> None:
         if not self.done():
