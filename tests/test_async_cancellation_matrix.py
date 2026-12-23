@@ -6,6 +6,7 @@ from collections.abc import Callable, Generator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from importlib.util import find_spec
+from pathlib import Path
 import socket
 import struct
 import time
@@ -1434,4 +1435,205 @@ def test_pool_failed_ping_settlement(timeout: bool) -> None:
         await pool.close()
 
     with capture(original) as settings:
+        asyncio.run(run())
+
+
+@pytest.mark.parametrize("response", ["header", "eof", "timeout", "ack"])
+@pytest.mark.parametrize("close_first", [False, True])
+def test_pool_unclaimed_settlement(response: str, close_first: bool) -> None:
+    def peer(sock: socket.socket) -> None:
+        if response == "header":
+            expect_command(sock, b"\x03SELECT 1")
+            _send(sock, _rows([column("x")], [(b"1",)])[:2])
+        else:
+            expect_command(sock, b"\x0e")
+            if response == "eof":
+                return
+            if response == "ack":
+                _send(sock, [_ok()])
+                acknowledge(sock, b"\x0e")
+                quit_only(sock)
+                return
+        silence(sock)
+
+    async def run() -> None:
+        pool = AsyncPool(settings, min_size=0, max_size=1, max_waiting=0)
+        conn = await pool.acquire()
+        if response == "timeout":
+            conn.operation_timeout = 0.1
+        posted = Event()
+        loop = asyncio.get_running_loop()
+        post = loop.call_soon_threadsafe
+
+        def notify(*args: Any, **kwargs: Any) -> asyncio.Handle:
+            handle = post(*args, **kwargs)
+            posted.set()
+            return handle
+
+        # Wait for Tokio to post the reply without letting the loop drain it.
+        with patch.object(loop, "call_soon_threadsafe", notify):
+            if response == "header":
+                task = asyncio.create_task(conn.cursor(streaming=True).execute("SELECT 1"))
+            else:
+                task = asyncio.create_task(conn.ping())
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert posted.wait(4) and not task.done()
+        assert conn.closed is (response in ("eof", "timeout"))
+        assert task.cancel("stop")
+        cancelled = int(response == "header")
+        if response == "ack":
+            assert not conn.closed
+            stats(pool, in_use=1, discards=0, cancellations=0)
+        else:
+            assert conn.closed
+            if response == "header":
+                stats(pool, total=0, in_use=0, discards=1, cancellations=1)
+        if close_first:
+            await conn.close()
+        if response == "header":
+            await (await pool.acquire()).close()
+        with pytest.raises(asyncio.CancelledError, match="stop"):
+            await task
+        if response == "ack":
+            healthy = await pool.acquire() if close_first else conn
+            assert await healthy.ping()
+            await healthy.close()
+        await conn.close()
+        stats(pool, in_use=0, discards=int(response != "ack"), cancellations=cancelled,
+              rejections=0, leaks=0)
+        await pool.close()
+
+    with capture(*([peer, quit_only] if response == "header" else [peer])) as settings:
+        asyncio.run(run())
+
+
+@pytest.mark.parametrize("stage", ["unit", "confirmation"])
+def test_pool_reset_init_settlement(stage: str) -> None:
+    import gc
+
+    sent = Event()
+    values = (b"utf8mb4",) * 3 + (
+        b"utf8mb4_0900_ai_ci", b"", b"+00:00", b"30", b"60", b"28800", b"50",
+        b"*", b"1", b"fixture", b"1",
+    )
+    rows = _rows([column(f"f{i}", 253, 255) for i in range(len(values))], [values])
+
+    def initialize(sock: socket.socket, replay: bool = False) -> None:
+        for seed in (b"11", b"12"):
+            expect_command(sock, b"\x03SET @seed=" + seed)
+            last = replay and seed == b"12"
+            if last and stage == "unit":
+                break
+            _send(sock, [_ok()])
+            assert _request(sock).startswith(b"\x03SELECT @@SESSION.character_set_client,")
+            if last:
+                break
+            _send(sock, rows)
+
+    def original(sock: socket.socket) -> None:
+        initialize(sock)
+        dirty(sock)
+        acknowledge(sock, b"\x1f")
+        acknowledge(sock, b"\x02fixture")
+        acknowledge(sock, b"\x1b\x00\x00")
+        _session_settings(sock, b"fixture")
+        initialize(sock, replay=True)
+        sent.set()
+        silence(sock)
+
+    def replacement(sock: socket.socket) -> None:
+        initialize(sock)
+        quit_only(sock)
+
+    async def run() -> None:
+        cfg = settings.replace(database="fixture", init_sql=["SET @seed=11", "SET @seed=12"])
+        pool = AsyncPool(cfg, min_size=0, max_size=1, max_waiting=0)
+        conn = await pool.acquire()
+        await mark_dirty(conn)
+        task = asyncio.create_task(conn.close())
+        await wait_until(sent.is_set)
+        assert task.cancel("stop")
+        stats(pool, total=0, in_use=0, discards=1, cancellations=1)
+        task.cancel("again")
+        await (await pool.acquire()).close()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await conn.close()
+        del conn, task
+        gc.collect()
+        stats(pool, idle=1, in_use=0, discards=1, cancellations=1, leaks=0, rejections=0)
+        await pool.close()
+
+    with capture(original, replacement, database=b"fixture") as settings:
+        asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode", ["truncate", "timeout", "cancel"])
+def test_pool_local_settlement(mode: str, tmp_path: Path) -> None:
+    from test_local_infile import load_sql
+    from test_streaming_state_machine import _read
+
+    path = tmp_path / "source.tsv"
+    path.write_bytes(b"1\tone\n" if mode == "truncate" else b"x" * (16 << 20))
+    uploading = Event()
+    release = Event()
+
+    def advertise(sock: socket.socket, packets: list[bytes], *, first: int = 1) -> None:
+        if first == 0:
+            greeting = bytearray(packets[0])
+            capabilities = greeting.index(0, 1) + 1 + 4 + 8 + 1
+            greeting[capabilities] |= 0x80  # CLIENT_LOCAL_FILES
+            packets = [bytes(greeting)]
+        _send(sock, packets, first=first)
+
+    def peer(sock: socket.socket) -> None:
+        with patch("test_streaming_state_machine._send", advertise):
+            _initialize(sock, True)
+        assert _request(sock).startswith(b"\x03LOAD DATA LOCAL INFILE ")
+        if mode == "truncate":
+            path.write_bytes(b"")
+        _send(sock, [b"\xfblabel"])
+        if mode == "truncate":
+            silence(sock)
+            return
+        # Keep the write pending until cancellation or the operation deadline.
+        first = _read(sock, 5)
+        assert first[3:] == b"\x02x"
+        uploading.set()
+        assert release.wait(5)
+        received = len(first)
+        while chunk := sock.recv(65536):
+            received += len(chunk)
+        assert 0 < received < path.stat().st_size
+
+    async def run() -> None:
+        pool = AsyncPool(settings.replace(local_infile=True), min_size=0, max_size=1)
+        conn = await pool.acquire()
+        if mode == "timeout":
+            conn.operation_timeout = 0.2
+        upload = conn.cursor().load_local(load_sql(), path, ("label",))
+        try:
+            if mode == "cancel":
+                task = asyncio.create_task(upload)
+                await wait_until(uploading.is_set)
+                assert task.cancel("stop")
+                with pytest.raises(asyncio.CancelledError, match="stop"):
+                    await task
+            elif mode == "timeout":
+                with pytest.raises(OperationalTimeoutError) as error:
+                    await upload
+                assert error.value.code == 65544
+            else:
+                with pytest.raises(OSError, match="LOCAL source ended before its opening length"):
+                    await upload
+        finally:
+            release.set()
+        assert conn.closed
+        await conn.close()
+        await conn.close()
+        stats(pool, total=0, in_use=0, discards=1, cancellations=int(mode == "cancel"), leaks=0)
+        await pool.close()
+
+    with capture(peer, raw=True) as settings:
         asyncio.run(run())

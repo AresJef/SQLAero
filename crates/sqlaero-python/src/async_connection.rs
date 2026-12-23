@@ -461,9 +461,9 @@ impl Registration {
         }
     }
 
-    // A cancelled exchange can lose the wire while the borrower retains its
-    // Python handle. Release the slot before propagating cancellation.
-    pub(crate) fn cancel_closed(&self) {
+    // Consume the unique ticket at retirement. A later cancellation or close
+    // cannot reclassify a failed exchange once the ticket is gone.
+    pub(crate) fn discard_closed(&self, cancelled: bool) {
         if self.native.is_closed() {
             let checkout = self
                 .checkout
@@ -471,7 +471,7 @@ impl Registration {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take();
             if let Some(ticket) = checkout {
-                ticket.discard(true);
+                ticket.discard(cancelled);
             }
         }
     }
@@ -534,7 +534,7 @@ impl Drop for AsyncConnection {
 }
 impl AsyncConnection {
     pub(crate) fn cancel_closed(&self) {
-        self.registration.cancel_closed();
+        self.registration.discard_closed(true);
     }
     pub(crate) fn checkout(&self) -> &Mutex<Option<async_pool::Checkout>> {
         &self.registration.checkout
@@ -699,8 +699,8 @@ impl AsyncConnection {
                             facts.multi_statements = None;
                         }
                     }
-                    if outcome.cancelled() {
-                        registration.cancel_closed();
+                    if !outcome.restored() {
+                        registration.discard_closed(outcome.cancelled());
                     }
                     registration.finish_deferred();
                     done.store(false, SeqCst);

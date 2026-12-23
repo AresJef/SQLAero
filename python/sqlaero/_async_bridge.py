@@ -366,10 +366,10 @@ async def _initialized(operation: Any, request: Any = None) -> Any:
     return await _finish_init(connection)
 
 
-async def _finish_init(connection: Any) -> Any:
+async def _finish_init(connection: Any, *, cleanup: Any = None) -> Any:
     try:
         while (operation := connection._initialize()) is not None:
-            await _run(operation)
+            await _run(operation, cleanup=cleanup)
         return connection
     except BaseException:
         connection._retire()
@@ -484,7 +484,7 @@ async def _return(
     try:
         result = await _run(cleanup.start(), cleanup=cleanup)
         if result is not None:
-            await _finish_init(result)
+            await _finish_init(result, cleanup=cleanup)
         cleanup.finish(result)
     except BaseException as error:
         if result is not None:

@@ -302,6 +302,7 @@ struct State {
 }
 
 struct Shared {
+    pooled: Option<Weak<crate::async_connection::Registration>>,
     state: Mutex<State>,
     cancel: Arc<CancelGate>,
     peer: Arc<Peer>,
@@ -495,7 +496,13 @@ impl Shared {
         let waiter = state.waiter.take();
         let outcome = state.outcome.take();
         drop(state);
+        // A confirmed reply can restore its lease, then retire the wire by
+        // dropping the last unread response owner. Settle after both drops.
+        let unclaimed = outcome.is_some();
         drop((waiter, outcome));
+        if unclaimed && let Some(registration) = self.pooled.as_ref().and_then(Weak::upgrade) {
+            registration.discard_closed(true);
+        }
         if let Some(abort) = abort {
             abort.abort();
         }
@@ -595,9 +602,11 @@ impl Operation {
         slot: Option<Arc<SharedOperationSlot>>,
         settling: Arc<AtomicBool>,
     ) -> Self {
+        let pooled = owner.get().pooled.clone();
         Self {
             owner,
             shared: Arc::new(Shared {
+                pooled,
                 state: Mutex::new(State {
                     phase: Phase::PendingAttach,
                     slot,
@@ -667,9 +676,9 @@ impl Operation {
     }
     fn cancelled(&self) {
         if self.owner.get().pid == id()
-            && let Some(registration) = self.owner.get().pooled.as_ref().and_then(Weak::upgrade)
+            && let Some(registration) = self.shared.pooled.as_ref().and_then(Weak::upgrade)
         {
-            registration.cancel_closed();
+            registration.discard_closed(true);
         }
     }
     fn settling(&self) -> bool {

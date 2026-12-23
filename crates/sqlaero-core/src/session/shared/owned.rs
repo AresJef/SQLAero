@@ -192,6 +192,14 @@ impl SharedOperationSlot {
         }
     }
 
+    // Called by the exclusive driver after its current step has unwound.
+    // A concurrent cancellation that sealed first owns settlement instead.
+    fn abort_failed(&self) {
+        if self.gate.complete() || self.state.is_poisoned() {
+            self.settle(false);
+        }
+    }
+
     fn settle(&self, success: bool) {
         let mut guard = match self.state.try_lock() {
             Ok(g) => g,
@@ -558,7 +566,7 @@ impl OwnedLease {
         impl Drop for LocalGuard<'_> {
             fn drop(&mut self) {
                 if !self.delivered && self.job.abort_local() {
-                    self.lease.slot.cancel();
+                    self.lease.slot.abort_failed();
                 }
             }
         }
@@ -828,9 +836,7 @@ impl OwnedLease {
 
 impl Drop for OwnedLease {
     fn drop(&mut self) {
-        if self.slot.gate.complete() || self.slot.state.is_poisoned() {
-            self.slot.settle(false)
-        }
+        self.slot.abort_failed();
     }
 }
 
@@ -843,6 +849,49 @@ mod pause_tests {
     use super::*;
     use crate::transport::socket::Transport;
     use std::net::TcpListener;
+
+    #[test]
+    fn first_terminal_cause_owns_sent_retirement() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                for cancelled in [false, true] {
+                    let transport = Transport::tcp_async(listener.local_addr().unwrap(), None)
+                        .await
+                        .unwrap();
+                    let connection = super::super::tests::connection_with_channel(Channel::new(
+                        transport, false,
+                    ));
+                    let (send, received) = std::sync::mpsc::channel();
+                    let ticket: OperationSettlement<Disposition> =
+                        Box::new(move |outcome| send.send(outcome).unwrap());
+                    let lease = connection.try_owned_tracked(None, ticket).unwrap();
+                    let slot = lease.slot();
+                    slot.step(|op| {
+                        op.sent = true;
+                        Ok(())
+                    })
+                    .unwrap();
+                    if cancelled {
+                        slot.cancel();
+                    }
+                    slot.abort_failed();
+                    slot.cancel();
+                    drop(lease);
+                    assert!(connection.is_closed());
+                    let expected = if cancelled {
+                        Disposition::Cancelled
+                    } else {
+                        Disposition::Failed
+                    };
+                    assert!(received.try_recv().unwrap() == expected);
+                    assert!(received.try_recv().is_err());
+                }
+            });
+    }
 
     #[test]
     fn parked_reset_is_revocable_before_driver_construction() {

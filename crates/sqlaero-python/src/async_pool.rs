@@ -1088,8 +1088,8 @@ impl Cleanup {
             .or_else(|| self.rollback.as_ref().map(|c| c.clone_ref(py)))
             .ok_or_else(|| inactive(py))?;
         conn.get().check(py)?;
-        lock(&self.checkout)
-            .take()
+        let checkout = lock(&self.checkout).take();
+        checkout
             .ok_or_else(|| inactive(py))?
             .give_back(py, conn, true);
         Ok(())
