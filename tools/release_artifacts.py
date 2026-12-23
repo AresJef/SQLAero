@@ -145,6 +145,8 @@ def columnar_cases(backend: str) -> set[tuple[str, str]]:
 
 FEATURE_PROVIDER_NA = {
     'pyarrow': frozenset({
+        *(('tests.test_async_cursor', f'test_arrow_released_with_retained_traceback[{cancel}-{prepared}]')
+          for cancel in (False, True) for prepared in (False, True)),
         ('tests.test_async_wave1_probes', 'test_p3_provider[pyarrow]'),
         ('tests.test_async_bridge', 'test_native_rollover[pyarrow]'),
         ('tests.test_async_bridge', 'test_arrow_export_and_release'),
@@ -823,6 +825,9 @@ def test_totals(path: Path, target: str | None = None, providers: Path | None = 
                 (*identity, skipped.get('message')) in {
                     *(('tests.test_async_pool', f'test_pool_fork[{label}]', 'requires fork')
                       for label in ('84', '97')),
+                    ('tests.test_async_cursor', 'test_split_call_pause[fork]', 'requires fork'),
+                    ('tests.test_async_wave1_probes', 'test_fork_cancels_undelivered_operation', 'requires fork'),
+                    ('tests.test_async_wave1_probes', 'test_fork_ignores_unix_socket_pair', 'requires fork'),
                     ('tests.test_async_wave1_probes', 'test_p2_quiescent_forks', 'requires fork'),
                     ('tests.test_async_runtime', 'test_two_forks_preserve_parent_socket_and_isolate_failure',
                      'requires os.register_at_fork'),

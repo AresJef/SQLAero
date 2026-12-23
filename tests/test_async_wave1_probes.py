@@ -980,7 +980,7 @@ def assert_fork_drops_client(port: int | None) -> None:
                 with socket.fromfd(int(name), socket.AF_INET, socket.SOCK_STREAM) as probe:
                     if probe.getpeername() == ("127.0.0.1", port):
                         found.append(int(name))
-            except OSError:
+            except (OSError, ValueError):
                 continue
         return found
 
@@ -992,6 +992,34 @@ def assert_fork_drops_client(port: int | None) -> None:
         except BaseException:
             os._exit(2)
     assert os.waitpid(pid, 0) == (pid, 0)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")
+def test_fork_ignores_unix_socket_pair(monkeypatch: pytest.MonkeyPatch) -> None:
+    getpeername = socket.socket.getpeername
+
+    def checked_peer(probe: socket.socket) -> Any:
+        address = getpeername(probe)
+        # Some runtimes return a Unix address even when fromfd specified AF_INET.
+        if probe.family == socket.AF_INET and isinstance(address, (str, bytes)):
+            raise ValueError("Invalid address type")
+        return address
+
+    async def run() -> None:
+        async with endpoint() as (port, _, accepted):
+            peer = await bridge._connect(port)
+            try:
+                await accepted
+                left, right = socket.socketpair()  # AF_UNIX on fork-capable platforms.
+                with left, right, monkeypatch.context() as patch:
+                    patch.setattr(socket.socket, "getpeername", checked_peer)
+                    assert_fork_drops_client(port)
+                    left.sendall(b"x")
+                    assert right.recv(1) == b"x"
+            finally:
+                peer.close()
+
+    asyncio.run(run())
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")

@@ -1084,6 +1084,8 @@ def test_shared_provider_collection_na_needs_its_actual_platform_and_abi(
 
 
 @pytest.mark.parametrize(('module', 'name'), [
+    *(('tests.test_async_cursor', f'test_arrow_released_with_retained_traceback[{params}]')
+      for params in ('False-False', 'False-True', 'True-False', 'True-True')),
     ('tests.test_shared_pandas_category', 'test_arrow_labels_revisit_previous_chunks_without_python_value_conversion'),
     ('tests.test_shared_pandas_category', 'test_native_labels_keep_random_codes_missing_and_actual_values[string[pyarrow]]'),
     ('tests.test_shared_pandas_multi', 'test_native_arrow_labels_can_revisit_chunks_in_a_multiindex'),
@@ -1113,6 +1115,10 @@ def test_shared_arrow_case_na_needs_the_fixed_provider_gap(
 
 
 @pytest.mark.parametrize(('module', 'name', 'reason'), [
+    ('tests.test_async_cursor', 'test_arrow_released_with_retained_traceback[False-None]',
+     "could not import 'pyarrow': No module named 'pyarrow'"),
+    ('tests.test_async_cursor', 'test_arrow_released_with_retained_traceback[False-True]',
+     "could not import 'pyarrow': Unexpected ABI loading error"),
     ('tests.test_shared_pandas_category',
      'test_native_labels_keep_random_codes_missing_and_actual_values[int64]',
      "could not import 'pyarrow': No module named 'pyarrow'"),
@@ -1271,8 +1277,13 @@ def test_windows_pool_skips_are_exact_on_both_abis(tmp_path: Path, target: str, 
              for name, reason, suffixes in groups for label in ('84', '97') for suffix in suffixes]
     cases.extend(('tests.test_async_pool', f'test_pool_fork[{label}]', 'requires fork')
                  for label in ('84', '97'))
+    cases.extend([
+        ('tests.test_async_cursor', 'test_split_call_pause[fork]', 'requires fork'),
+        ('tests.test_async_wave1_probes', 'test_fork_cancels_undelivered_operation', 'requires fork'),
+        ('tests.test_async_wave1_probes', 'test_fork_ignores_unix_socket_pair', 'requires fork'),
+    ])
     report, capabilities = feature_report(tmp_path, target, free, cases)
-    assert release_artifacts.test_totals(report, target, capabilities)['skipped'] == 24 + 44 + 2
+    assert release_artifacts.test_totals(report, target, capabilities)['skipped'] == 24 + 44 + 2 + 3
     with pytest.raises(AssertionError, match='Unexpected skipped requirement'):
         release_artifacts.test_totals(report, target)
 
@@ -1288,6 +1299,8 @@ def test_pool_skips_require_windows(tmp_path: Path, target: str) -> None:
 def test_windows_pool_skips_reject_mismatches_and_duplicates(tmp_path: Path) -> None:
     target = 'windows-arm64'
     for case in (
+        ('tests.test_async_cursor', 'test_split_call_pause[cancel]', 'requires fork'),
+        ('tests.test_async_wave1_probes', 'test_fork_cancels_undelivered_operation', 'requires os.register_at_fork'),
         ('tests.test_async_pool', 'test_pool_fork[80]', 'requires fork'),
         ('tests.test_async_pool', 'test_pool_fork[84]', 'requires os.register_at_fork'),
         ('tests.test_other', 'test_fork[84-command]', 'requires fork'),
