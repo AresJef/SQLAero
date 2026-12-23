@@ -3,7 +3,7 @@
 #![deny(unsafe_code)]
 
 use crate::{
-    connection::{Connection, ControlAttempt, OpError},
+    connection::{Connection, ControlAttempt, FailureOutcome, OpError},
     cursor::{CursorCore, CursorHandle},
     errors,
 };
@@ -43,6 +43,27 @@ pub(crate) const DRAIN_FAILED: &str =
     "COMMIT was not attempted because draining the active response failed.";
 pub(crate) const ROLLBACK_UNAVAILABLE: &str = "ROLLBACK was not attempted because the connection is retired; closing does not confirm a rollback.";
 pub(crate) const COMMIT_CONFIRMED: &str = "COMMIT was fully confirmed; the later local failure does not make its outcome unknown. No rollback or repeated commit was sent.";
+
+pub(crate) struct ScopeExit {
+    pub(crate) result: PyResult<bool>,
+    pub(crate) commit_confirmed: bool,
+    pub(crate) interrupted: bool,
+}
+
+/// Record the rollback fact on the primary exception independently of the cleanup error.
+pub(crate) fn note_rollback_failure(py: Python<'_>, primary: &PyErr, outcome: FailureOutcome) {
+    let message = match outcome {
+        FailureOutcome::NotSent => "ROLLBACK was not attempted. No rollback request was sent.",
+        FailureOutcome::Sending | FailureOutcome::AwaitingResponse | FailureOutcome::Paused(_) => {
+            "ROLLBACK outcome is unknown. Sending began without complete confirmation. No rollback was replayed."
+        }
+        FailureOutcome::ServerErr => {
+            "The server returned an error for ROLLBACK. Rollback was not confirmed."
+        }
+        FailureOutcome::Confirmed => ROLLBACK_CONFIRMED,
+    };
+    errors::note(py, primary, message);
+}
 
 impl Transaction {
     pub(crate) fn new(
@@ -93,10 +114,10 @@ impl Transaction {
         lease: &mut CommandLease<'_>,
         budget: &mut IoBudget,
         primary: &PyErr,
-    ) {
+    ) -> bool {
         if connection.native.is_closed() {
             Self::note(py, primary, ROLLBACK_UNAVAILABLE);
-            return;
+            return false;
         }
         if budget.check().is_err() {
             Self::note(
@@ -105,7 +126,7 @@ impl Transaction {
                 "ROLLBACK was not attempted because the existing operation deadline has expired; the unsafe connection was retired without a new cleanup timeout.",
             );
             lease.invalidate();
-            return;
+            return false;
         }
         let mut attempt = ControlAttempt::default();
         let result = connection.control_operation(
@@ -115,18 +136,20 @@ impl Transaction {
             budget,
             &mut attempt,
         );
-        if attempt.confirmed {
+        let Err(error) = result else {
             Self::note(py, primary, ROLLBACK_CONFIRMED);
-        }
-        if let Err(error) = result {
-            if !attempt.confirmed {
-                if matches!(error, OpError::Signal(_)) {
-                    connection.cancel_checkout();
-                }
-                lease.invalidate();
+            return false;
+        };
+        note_rollback_failure(py, primary, attempt.outcome);
+        let interrupted = matches!(error, OpError::Signal(_));
+        if !attempt.confirmed() {
+            if interrupted {
+                connection.cancel_checkout();
             }
-            errors::additional(py, primary, error.into(), "transaction.rollback");
+            lease.invalidate();
         }
+        errors::additional(py, primary, error.into(), "transaction.rollback");
+        interrupted
     }
 }
 impl Drop for Transaction {
@@ -170,7 +193,7 @@ impl Transaction {
         value: &Bound<'_, PyAny>,
         _traceback: &Bound<'_, PyAny>,
     ) -> PyResult<bool> {
-        self.finish_scope(py, value, false)
+        self.finish_scope(py, value, false)?.result
     }
 }
 impl Transaction {
@@ -277,9 +300,9 @@ impl Transaction {
             })();
             if let Err(error) = &entered {
                 let error = error.error();
-                if begin.confirmed {
+                if begin.confirmed() {
                     Self::rollback_after_error(&connection, py, &mut lease, &mut budget, error);
-                } else if begin.started && connection.native.is_closed() {
+                } else if begin.started() && connection.native.is_closed() {
                     Self::note(
                         py,
                         error,
@@ -299,7 +322,7 @@ impl Transaction {
         py: Python<'_>,
         value: &Bound<'_, PyAny>,
         pooled: bool,
-    ) -> PyResult<bool> {
+    ) -> PyResult<ScopeExit> {
         let _operation = self.operation(py)?;
         if !self.owns.load(Ordering::Acquire) || self.finished.swap(true, Ordering::AcqRel) {
             return Err(errors::client(
@@ -323,6 +346,7 @@ impl Transaction {
         let business = (!value.is_none()).then(|| PyErr::from_value(value.clone()));
         let mut primary = business.as_ref().map(|error| error.clone_ref(py));
         let mut commit_confirmed = false;
+        let mut interrupted = false;
         let mut acquired = false;
         let action = if business.is_some() {
             "ROLLBACK"
@@ -349,7 +373,8 @@ impl Transaction {
                 if business.is_none() {
                     Self::note(py, primary, DRAIN_FAILED);
                 }
-                Self::rollback_after_error(&connection, py, &mut lease, budget, primary);
+                interrupted |=
+                    Self::rollback_after_error(&connection, py, &mut lease, budget, primary);
             } else {
                 let mut commit = ControlAttempt::default();
                 let result = connection.control_operation(
@@ -359,19 +384,20 @@ impl Transaction {
                     budget,
                     &mut commit,
                 );
-                commit_confirmed = commit.confirmed;
+                commit_confirmed = commit.confirmed();
                 if let Err(error) = result {
+                    interrupted = matches!(error, OpError::Signal(_));
                     let error = errors::at(py, error.into(), "transaction.commit");
-                    if commit.confirmed {
+                    if commit.confirmed() {
                         Self::note(py, &error, COMMIT_CONFIRMED);
-                    } else if commit.started && connection.native.is_closed() {
+                    } else if commit.started() && connection.native.is_closed() {
                         Self::note(
                             py,
                             &error,
                             "COMMIT entered sending without complete confirmation; commit outcome is unknown. No replay or rollback was sent on the retired connection.",
                         );
                     } else {
-                        if !commit.started {
+                        if !commit.started() {
                             Self::note(py, &error, "COMMIT was not attempted.");
                             if connection.native.is_closed() {
                                 Self::note(
@@ -381,7 +407,8 @@ impl Transaction {
                                 );
                             }
                         }
-                        Self::rollback_after_error(&connection, py, &mut lease, budget, &error);
+                        interrupted |=
+                            Self::rollback_after_error(&connection, py, &mut lease, budget, &error);
                     }
                     return Err(error);
                 }
@@ -454,14 +481,15 @@ impl Transaction {
                 ),
             );
         }
-        if business.is_some() {
-            Ok(false)
-        } else {
-            match primary {
-                Some(error) => Err(error),
-                None => Ok(false),
-            }
-        }
+        let result = match primary {
+            Some(error) if business.is_none() => Err(error),
+            _ => Ok(false),
+        };
+        Ok(ScopeExit {
+            result,
+            commit_confirmed,
+            interrupted,
+        })
     }
 }
 
