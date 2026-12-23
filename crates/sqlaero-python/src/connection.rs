@@ -157,8 +157,15 @@ pub(crate) struct Runtime {
 /// Facts for one concrete internal command, not a guess from transaction flags.
 #[derive(Default)]
 pub(crate) struct ControlAttempt {
-    pub(crate) started: bool,
-    pub(crate) confirmed: bool,
+    pub(crate) outcome: FailureOutcome,
+}
+impl ControlAttempt {
+    pub(crate) fn started(&self) -> bool {
+        !matches!(self.outcome, FailureOutcome::NotSent)
+    }
+    pub(crate) fn confirmed(&self) -> bool {
+        matches!(self.outcome, FailureOutcome::Confirmed)
+    }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CommandRole {
@@ -224,8 +231,9 @@ impl<T: Received> Received for Managed<T> {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(crate) enum FailureOutcome {
+    #[default]
     NotSent,
     Sending,
     AwaitingResponse,
@@ -307,7 +315,7 @@ impl FailureOutcome {
         }
     }
 
-    fn unknown(self) -> bool {
+    pub(crate) fn unknown(self) -> bool {
         matches!(self, Self::Sending | Self::AwaitingResponse)
     }
     pub(crate) fn diagnostic(self) -> &'static str {
@@ -1237,13 +1245,11 @@ impl Connection {
         let job = self.query_job(py, lease, request, true)?;
         OpError::check(py, budget)?;
         if let Err(failure) = self.drive(py, lease, job, budget, CommandRole::InternalControl) {
-            attempt.started = !matches!(failure.outcome, FailureOutcome::NotSent);
-            attempt.confirmed = failure.confirmation().is_some();
+            attempt.outcome = failure.outcome;
             failure.outcome.note_transaction(py, &failure.error, sql);
             return Err(failure.into());
         }
-        attempt.started = true;
-        attempt.confirmed = true;
+        attempt.outcome = FailureOutcome::Confirmed;
         OpError::check(py, budget)?;
         Ok(())
     }

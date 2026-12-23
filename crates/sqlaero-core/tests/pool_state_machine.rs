@@ -760,6 +760,61 @@ use tokio::sync::oneshot;
 
 type AsyncPool = Arc<Mutex<Pool<u8, oneshot::Sender<Grant<u8>>>>>;
 
+/// Owns a queued ticket until synchronous claim or cancellation. Construct
+/// immediately after admission, before yielding. Drop outside the pool lock.
+/// The cancellation callback must settle the ticket and relay any payload
+/// in one transition, then flush notifications after unlocking.
+struct PendingGrant<T, E, F: FnOnce(Waiter, Option<Grant<T, E>>, Exit)> {
+    receiver: tokio::sync::oneshot::Receiver<Grant<T, E>>,
+    pending: Option<(Waiter, F)>,
+}
+
+impl<T, E, F: FnOnce(Waiter, Option<Grant<T, E>>, Exit)> PendingGrant<T, E, F> {
+    /// Arm cancellation for a newly admitted receiver.
+    fn new(
+        receiver: tokio::sync::oneshot::Receiver<Grant<T, E>>,
+        ticket: Waiter,
+        cancel: F,
+    ) -> Self {
+        Self {
+            receiver,
+            pending: Some((ticket, cancel)),
+        }
+    }
+
+    /// Pass both values directly to Turn::claim before any further await.
+    /// Sender loss cancels the ticket and returns None.
+    async fn receive(mut self) -> Option<(Waiter, Grant<T, E>)> {
+        self.wait().await
+    }
+
+    /// Borrow the receiver so a losing select branch can still call timeout.
+    async fn wait(&mut self) -> Option<(Waiter, Grant<T, E>)> {
+        let grant = (&mut self.receiver).await.ok()?;
+        let (ticket, _) = self.pending.take()?;
+        Some((ticket, grant))
+    }
+
+    /// Disarm cancellation and relay any racing grant as a timeout.
+    fn timeout(mut self) {
+        self.settle(Exit::Timeout);
+    }
+
+    fn settle(&mut self, reason: Exit) {
+        if let Some((ticket, cancel)) = self.pending.take() {
+            // After close, either send returns its payload or try_recv owns it.
+            self.receiver.close();
+            cancel(ticket, self.receiver.try_recv().ok(), reason);
+        }
+    }
+}
+
+impl<T, E, F: FnOnce(Waiter, Option<Grant<T, E>>, Exit)> Drop for PendingGrant<T, E, F> {
+    fn drop(&mut self) {
+        self.settle(Exit::Cancelled);
+    }
+}
+
 type ReceiverGuard<F> = PendingGrant<u8, (), F>;
 
 fn guarded(

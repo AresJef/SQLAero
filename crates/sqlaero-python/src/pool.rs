@@ -14,7 +14,10 @@ use pyo3::{
 };
 use sqlaero_core::{
     error::ClientErrorCode,
-    pool::{self, Acquire, Exit, Failure, Grant, Open, PoolConfig, Return, Slot, State, Timing},
+    pool::{
+        self, Acquire, Exit, Failure, Grant, Open, PoolConfig, Publication, Return, Slot, State,
+        Timing,
+    },
     session::{
         initialize::PoolCommand,
         shared::{Claim, Connection as NativeConnection, Physical, PhysicalSession, Settlement},
@@ -448,71 +451,71 @@ impl Shared {
                 self.transition(|turn, _| turn.cancel(epoch));
             }
         };
-        loop {
-            py.check_signals()
-                .map_err(OpError::Signal)
-                .inspect_err(cancel_unowned)?;
-            let mut node = None;
-            let mut expired = Vec::new();
-            let choice = self
-                .transition(|turn, _| {
-                    turn.acquire_with(Instant::now(), &mut expired, || {
-                        SyncWaitNode::register(&mut node)
-                    })
+        py.check_signals()
+            .map_err(OpError::Signal)
+            .inspect_err(cancel_unowned)?;
+        let mut node = None;
+        let mut expired = Vec::new();
+        let choice = self
+            .transition(|turn, _| {
+                turn.acquire_with(Instant::now(), &mut expired, || {
+                    SyncWaitNode::register(&mut node)
                 })
-                .map_err(|_| errors::memory_error(py))?;
-            drop(expired);
-            let choice = match choice {
-                Acquire::RejectWaitLimit => {
-                    return Err(errors::client(
-                        py,
-                        ClientErrorCode::PoolWaitLimit,
-                        "Pool waiting limit reached",
-                    )
-                    .into());
+            })
+            .map_err(|_| errors::memory_error(py))?;
+        drop(expired);
+        let choice = match choice {
+            Acquire::RejectWaitLimit => {
+                return Err(errors::client(
+                    py,
+                    ClientErrorCode::PoolWaitLimit,
+                    "Pool waiting limit reached",
+                )
+                .into());
+            }
+            Acquire::Wait(ticket) => {
+                let node =
+                    node.ok_or_else(|| errors::internal_state(py, "Missing acquisition waiter"))?;
+                let result = self.wait(py, ticket, node, deadline);
+                *queue_timeout = matches!(result, Err(OpError::Failure(_)));
+                match result? {
+                    Grant::Connect(dial) => Acquire::Connect(dial),
+                    Grant::Candidate(slot, item, ping) => Acquire::Candidate(slot, item, ping),
+                    _ => return Err(closed(py).into()),
                 }
-                Acquire::Wait(ticket) => {
-                    let node = node
-                        .ok_or_else(|| errors::internal_state(py, "Missing acquisition waiter"))?;
-                    let result = self.wait(py, ticket, node, deadline);
-                    *queue_timeout = matches!(result, Err(OpError::Failure(_)));
-                    match result? {
-                        Grant::Connect(dial) => Acquire::Connect(dial),
-                        Grant::Candidate(slot, item, ping) => Acquire::Candidate(slot, item, ping),
-                        _ => return Err(closed(py).into()),
+            }
+            immediate => immediate,
+        };
+        let (mut slot, mut physical) = match choice {
+            Acquire::Connect(dial) => self
+                .dial(py, dial, Some(budget))?
+                .ok_or_else(|| closed(py))?,
+            Acquire::Candidate(slot, mut physical, ping) => {
+                if ping && let Err(error) = self.exchange(py, &mut physical, budget, false) {
+                    drop(physical);
+                    if matches!(error, OpError::Signal(_)) {
+                        self.settle(slot, Return::Cancelled, None);
+                        return Err(error);
                     }
-                }
-                immediate => immediate,
-            };
-            let (mut slot, physical) = match choice {
-                Acquire::Connect(dial) => self
-                    .dial(py, dial, Some(budget))?
-                    .ok_or_else(|| closed(py))?,
-                Acquire::Candidate(slot, mut physical, ping) => {
-                    if ping && let Err(error) = self.exchange(py, &mut physical, budget, false) {
-                        drop(physical);
-                        if matches!(error, OpError::Signal(_)) {
-                            self.settle(slot, Return::Cancelled, None);
-                            return Err(error);
-                        }
-                        if let Err(error) = OpError::check(py, budget) {
-                            self.settle(slot, discard_reason(&error), None);
-                            return Err(error);
-                        }
-                        let dial = self
-                            .transition(|turn, _| turn.probe_failed(slot))
-                            .ok_or_else(|| closed(py))?;
-                        self.dial(py, dial, Some(budget))?
-                            .ok_or_else(|| closed(py))?
-                    } else {
-                        (slot, physical)
+                    if let Err(error) = OpError::check(py, budget) {
+                        self.settle(slot, discard_reason(&error), None);
+                        return Err(error);
                     }
+                    let dial = self
+                        .transition(|turn, _| turn.probe_failed(slot))
+                        .ok_or_else(|| closed(py))?;
+                    self.dial(py, dial, Some(budget))?
+                        .ok_or_else(|| closed(py))?
+                } else {
+                    (slot, physical)
                 }
-                _ => return Err(closed(py).into()),
-            };
+            }
+            _ => return Err(closed(py).into()),
+        };
+        loop {
             // A dial or probe can cross the lifetime boundary. Recheck under
             // the publication lock after all fallible wrapper preparation.
-            let expiry = physical.timing.expires_at;
+            let timing = physical.timing;
             let wrapped = (|| {
                 OpError::check(py, budget)?;
                 let conn = connection::checkout(
@@ -533,38 +536,48 @@ impl Shared {
             };
             let native = Arc::downgrade(&conn.get().native);
             let published = self.transition(|turn, active| {
-                active.try_reserve(1)?;
-                if expiry.is_some_and(|end| Instant::now() >= end) {
-                    return Ok::<_, std::collections::TryReserveError>(None);
+                if active.try_reserve(1).is_err() {
+                    return Err(slot);
                 }
-                let delivered = turn.deliver(&mut slot);
-                if delivered {
+                let publication = turn.publish(slot, timing, Instant::now());
+                if matches!(publication, Publication::Delivered(_)) {
                     active.push(native.clone());
                 }
-                Ok(Some(delivered))
+                Ok(publication)
             });
             match published {
-                Ok(Some(true)) => {
+                Ok(Publication::Delivered(slot)) => {
                     *lock(&conn.get().checkout) = Some(Checkout {
                         pool: self.clone(),
                         slot,
+                        epoch,
                         native,
                     });
                     return Ok(conn);
                 }
-                Ok(None) => {
-                    let outcome = detach(py, conn.get())
-                        .map_or(Return::Discard, |entry| Return::Idle(entry, false));
-                    self.settle(slot, outcome, None);
-                    OpError::check(py, budget).inspect_err(cancel_unowned)?;
+                Ok(Publication::Replace(dial)) => {
+                    drop(conn);
+                    if let Err(error) = OpError::check(py, budget) {
+                        drop(self.transition(|turn, _| {
+                            let grant = Grant::Connect(dial);
+                            match error {
+                                OpError::Signal(_) => turn.cancel_unclaimed(grant, Instant::now()),
+                                OpError::Failure(_) => turn.relay_unclaimed(grant, Instant::now()),
+                            }
+                        }));
+                        return Err(error);
+                    }
+                    (slot, physical) = self
+                        .dial(py, dial, Some(budget))?
+                        .ok_or_else(|| closed(py))?;
                 }
-                failed => {
+                Ok(Publication::Closed(slot)) => {
                     self.settle(slot, Return::Discard, None);
-                    return Err(OpError::Failure(if failed.is_err() {
-                        errors::memory_error(py)
-                    } else {
-                        closed(py)
-                    }));
+                    return Err(closed(py).into());
+                }
+                Err(slot) => {
+                    self.settle(slot, Return::Discard, None);
+                    return Err(errors::memory_error(py).into());
                 }
             }
         }
@@ -602,6 +615,7 @@ fn detach(py: Python<'_>, conn: &Connection) -> PyResult<PhysicalSession> {
 pub(crate) struct Checkout {
     pool: Arc<Shared>,
     slot: Slot,
+    epoch: u64,
     native: Weak<NativeConnection>,
 }
 impl Checkout {
@@ -999,7 +1013,7 @@ impl PoolStats {
     fn rejections(&self) -> u64 {
         self.0.rejections
     }
-    /// Signal interruptions of pool operations, including interrupted commands that retire a checkout.
+    /// Synchronous signal interruptions and asynchronous cancellations of pool operations, including commands that retire a checkout.
     #[getter]
     fn cancellations(&self) -> u64 {
         self.0.cancellations
@@ -1078,11 +1092,22 @@ impl PoolTransaction {
                 "No active pool transaction",
             )
         })?;
-        let result = scope.finish_scope(py, value, true);
+        let exit = scope.finish_scope(py, value, true);
         let conn = scope.connection.get();
+        // A retired checkout already accounted for the signal via Return::Cancelled.
+        if exit.as_ref().is_ok_and(|exit| exit.interrupted)
+            && let Some(ticket) = lock(&conn.checkout).as_ref()
+        {
+            ticket.pool.transition(|turn, _| turn.cancel(ticket.epoch));
+        }
+        let confirmed = exit.as_ref().is_ok_and(|exit| exit.commit_confirmed);
+        let result = exit.and_then(|exit| exit.result);
         if let Err(error) = conn.close_impl(py) {
             conn.force_discard();
             if value.is_none() && result.is_ok() {
+                if confirmed {
+                    errors::note(py, &error, crate::transaction::COMMIT_CONFIRMED);
+                }
                 return Err(error);
             }
             let primary = match &result {

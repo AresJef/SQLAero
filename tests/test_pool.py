@@ -10,6 +10,7 @@ from contextlib import contextmanager, nullcontext
 from functools import partial
 import operator
 import gc
+import inspect
 import json
 import os
 import pickle
@@ -154,14 +155,14 @@ def pending(action: Callable[[], object]) -> None:
 
 @contextmanager
 def scripted_pool(script: Callable[[socket.socket], None], *, warm: int = 0,
-                  timeout: float = 3, retry: bool = False) -> Generator[Pool]:
+                  timeout: float = 3, retry: bool = False, database: str | None = None) -> Generator[Pool]:
     with socket.socket() as listener, ThreadPoolExecutor(1) as executor:
         listener.bind(("127.0.0.1", 0))
         listener.listen()
         listener.settimeout(5)
         opts = ConnectOptions(user="fixture", host="127.0.0.1", port=listener.getsockname()[1],
                               ssl=SSL(mode="DISABLED"), multi_statements=True, autocommit=True,
-                              connect_timeout=3, operation_timeout=timeout)
+                              connect_timeout=3, operation_timeout=timeout, database=database)
         pool = Pool(opts, min_size=warm, max_size=max(1, warm))
         original = OperationalError("handler", code=65557, is_server_error=False)
 
@@ -172,7 +173,7 @@ def scripted_pool(script: Callable[[socket.socket], None], *, warm: int = 0,
             with listener.accept()[0] as peer:
                 peer.settimeout(5)
                 if warm != 1:
-                    _initialize(peer, True)
+                    _initialize(peer, True, database=database.encode() if database else None)
                 if warm == 2:
                     with listener.accept()[0] as second:
                         second.settimeout(5)
@@ -347,15 +348,17 @@ def test_borrowed_unsent_start(state: str) -> None:
         assert_settled(pool, 0, 0)
 
 
-@pytest.mark.parametrize("stage", ["start", "pool-start", "precommit", "commit", "rollback"])
+@pytest.mark.parametrize("stage", ["start", "pool-start", "precommit", "commit", "rollback",
+                                    "pool-precommit", "pool-commit", "pool-rollback"])
 def test_transaction_confirmation_signal(stage: str) -> None:
-    managed = stage == "pool-start"
+    managed = stage.startswith("pool-")
+    stage = stage.removeprefix("pool-")
 
     def script(peer: socket.socket) -> None:
         assert _request(peer) == b"\x03START TRANSACTION"
         # Queue SIGINT while the native read is detached. The complete OK
         # must be published before the next Python signal checkpoint.
-        if stage in ("start", "pool-start"):
+        if stage == "start":
             _thread.interrupt_main()
         _send(peer, [_ok(3)])
         action = b"COMMIT" if stage == "commit" else b"ROLLBACK"
@@ -363,7 +366,7 @@ def test_transaction_confirmation_signal(stage: str) -> None:
         if stage in ("commit", "rollback"):
             _thread.interrupt_main()
         _send(peer, [_ok()])
-        if managed:
+        if managed and stage == "start":
             assert not peer.recv(1)
         else:
             assert _request(peer) == b"\x0e"
@@ -398,7 +401,13 @@ def test_transaction_confirmation_signal(stage: str) -> None:
         if conn is not None:
             assert conn.closed is False and conn.ping()
             conn.close()
-        assert_settled(pool, int(managed), int(managed))
+        elif stage != "start":
+            assert pool.stats().idle == 1
+            with pool.acquire() as reused:
+                assert reused.ping()
+        if stage == "precommit":
+            assert not any("COMMIT was fully confirmed" in note for note in notes)
+        assert_settled(pool, int(managed), int(managed and stage == "start"))
 
 
 @pytest.mark.parametrize("stage", ["start", "query", "commit", "rollback", "business", "keyboard"])
@@ -431,6 +440,8 @@ def test_transaction_signal_accounting(stage: str) -> None:
             assert caught.value is business
         else:
             assert isinstance(caught.value, OperationalError) and caught.value.code == 65557
+        if stage == "commit":
+            assert not any("COMMIT was fully confirmed" in note for note in caught.value.__notes__)
         if local:
             with pool.acquire() as reused:
                 assert conn is not None and reused.connection_id == conn.connection_id
@@ -1474,6 +1485,256 @@ def test_clean_crud_keeps_prepared_handle(label: str) -> None:
                     assert pool.stats().resets == pool.stats().discards == 0
         finally:
             setup.execute("DROP TABLE pool_checkout_crud")
+
+
+def test_cancellations_documentation() -> None:
+    doc = inspect.getdoc(PoolStats.cancellations)
+    assert doc and "synchronous signal" in doc.lower() and "asynchronous cancellations" in doc
+
+
+def test_commit_confirmed_before_interrupted_reset() -> None:
+    original = CancelledByHandler("reset")
+
+    def interrupt(_number: int, _frame: FrameType | None) -> None:
+        raise original
+
+    def script(peer: socket.socket) -> None:
+        for sql in (b"START TRANSACTION", b"SET @dirty=1", b"COMMIT AND NO CHAIN NO RELEASE"):
+            assert _request(peer) == b"\x03" + sql
+            _send(peer, [_ok(2 if sql.startswith(b"COMMIT") else 3)])
+        assert _request(peer) == b"\x1f"
+        _thread.interrupt_main()
+        assert not peer.recv(1)
+
+    with scripted_pool(script, database="fixture") as pool:
+        signal.signal(signal.SIGINT, interrupt)
+        with pytest.raises(CancelledByHandler) as caught:
+            with pool.transaction() as conn:
+                conn.cursor().execute("SET @dirty=1")
+        assert caught.value is original
+        assert sum("COMMIT was fully confirmed" in note for note in original.__notes__) == 1
+        assert_settled(pool, 1, 1)
+
+
+@pytest.mark.parametrize("stage", ["before", "awaiting", "server_err", "after"])
+@pytest.mark.parametrize("managed", [False, True])
+@pytest.mark.parametrize("library", [False, True])
+def test_rollback_failure_facts(stage: str, managed: bool, library: bool) -> None:
+    def script(peer: socket.socket) -> None:
+        assert _request(peer) == b"\x03START TRANSACTION"
+        _send(peer, [_ok(3)])
+        if stage != "before":
+            assert _request(peer) == b"\x03ROLLBACK AND NO CHAIN NO RELEASE"
+            if stage == "server_err":
+                _send(peer, [b"\xff\x28\x04#42000rollback rejected"])
+            else:
+                _thread.interrupt_main()
+                if stage == "after":
+                    _send(peer, [_ok()])
+                    assert _request(peer) == b"\x01"
+                    return
+        assert not peer.recv(1)
+
+    facts = {
+        "before": "ROLLBACK was not attempted",
+        "awaiting": "ROLLBACK outcome is unknown",
+        "server_err": "server returned an error for ROLLBACK",
+        "after": "ROLLBACK of the current transaction was confirmed",
+    }
+    with scripted_pool(script) as pool:
+        conn = None if managed else pool.acquire()
+        scope = pool.transaction() if conn is None else conn.transaction()
+        primary = (OperationalError("primary", code=1234, is_server_error=True)
+                   if library else ValueError("primary"))
+        cause = RuntimeError("cause")
+        with pytest.raises(type(primary)) as caught:
+            scope.__enter__()
+            try:
+                raise primary from cause
+            finally:
+                finish = partial(scope.__exit__, type(primary), primary, primary.__traceback__)
+                if stage == "before":
+                    pending(finish)
+                else:
+                    finish()
+        assert caught.value is primary and primary.__cause__ is cause and primary.__context__ is None
+        notes = primary.__notes__
+        assert [key for note in notes for key, fact in facts.items() if fact in note] == [stage]
+        assert sum("Additional failure at transaction.rollback" in note for note in notes) == 1
+        if isinstance(primary, OperationalError):
+            additional = primary.error_info.additional_errors
+            assert len(additional) == 1 and additional[0].stage == "transaction.rollback"
+            assert additional[0].code == (1064 if stage == "server_err" else 65557)
+            assert additional[0].is_server_error is (stage == "server_err")
+        if conn is not None:
+            conn.close()
+        assert_settled(pool, int(stage in ("before", "awaiting") or (managed and stage == "after")),
+                       int(stage != "after"))
+
+
+@pytest.mark.parametrize("managed", [False, True])
+@pytest.mark.parametrize("mode", ["default", "deadline", "reraise"])
+def test_rollback_interruption_reason(managed: bool, mode: str) -> None:
+    primary = ValueError("business")
+    cause = RuntimeError("cause")
+
+    def script(peer: socket.socket) -> None:
+        assert _request(peer) == b"\x03START TRANSACTION"
+        _send(peer, [_ok(3)])
+        if mode == "reraise":
+            assert _request(peer) == b"\x03ROLLBACK AND NO CHAIN NO RELEASE"
+            _thread.interrupt_main()
+        assert not peer.recv(1)
+
+    def handle(_number: int, _frame: FrameType | None) -> None:
+        if mode == "reraise":
+            raise primary
+        # Return normally after consuming the budget at the pre-send check.
+        time.sleep(0.1)
+
+    with scripted_pool(script) as pool:
+        signal.signal(signal.SIGINT, signal.default_int_handler if mode == "default" else handle)
+        conn = None if managed else pool.acquire()
+        scope = pool.transaction() if conn is None else conn.transaction()
+        entered = scope.__enter__()
+        if mode == "deadline":
+            owner = conn if conn is not None else entered
+            assert isinstance(owner, Connection)
+            owner.operation_timeout = 0.05
+        with pytest.raises(ValueError) as caught:
+            try:
+                raise primary from cause
+            finally:
+                finish = partial(scope.__exit__, type(primary), primary, primary.__traceback__)
+                if mode == "reraise":
+                    finish()
+                else:
+                    pending(finish)
+        assert caught.value is primary and primary.__cause__ is cause and primary.__context__ is None
+        notes = primary.__notes__
+        assert sum(note.startswith("ROLLBACK outcome is unknown") for note in notes) == int(mode == "reraise")
+        assert sum(note.startswith("ROLLBACK was not attempted") for note in notes) == int(mode != "reraise")
+        assert sum(note.startswith("Additional failure at transaction.rollback") for note in notes) == 1
+        if mode == "default":
+            assert notes == [
+                "ROLLBACK was not attempted because a signal interrupted cleanup before sending.",
+                "Additional failure at transaction.rollback",
+            ]
+        elif mode == "deadline":
+            assert "signal" not in " ".join(notes).lower()
+            assert "65544" in notes[-1]
+        if conn is not None:
+            conn.close()
+        assert_settled(pool, int(mode != "deadline"), 1)
+
+
+@pytest.mark.parametrize("stage", ["fifo", "race", "ping", "close", "signal", "timeout"])
+def test_expiry_during_publication(stage: str) -> None:
+    lifetime = 1.0 if stage == "ping" else 0.2
+    order: list[str] = []
+    replacing = Event()
+    with socket.socket() as listener, ThreadPoolExecutor(3) as executor:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(5)
+        options = ConnectOptions(user="fixture", host="127.0.0.1", port=listener.getsockname()[1],
+                                 ssl=SSL(mode="DISABLED"), multi_statements=True, autocommit=True)
+        pool = Pool(options, min_size=0, max_size=1, max_lifetime=lifetime,
+                    max_waiting=0 if stage == "race" else None,
+                    acquire_timeout=0.55 if stage == "timeout" else 3)
+
+        def serve() -> None:
+            if stage == "fifo":
+                with listener.accept()[0] as held:
+                    held.settimeout(5)
+                    _initialize(held, True)
+                    assert not held.recv(1)
+            with listener.accept()[0] as old:
+                old.settimeout(5)
+                if stage == "ping":
+                    _initialize(old, True)
+                    assert _request(old) == b"\x0e"
+                    time.sleep(0.55)
+                    _send(old, [_ok()])
+                else:
+                    time.sleep(lifetime + 0.05)
+                    _initialize(old, True)
+                assert not old.recv(1)
+            with listener.accept()[0] as new:
+                new.settimeout(5)
+                replacing.set()
+                if stage in ("timeout", "signal"):
+                    if stage == "signal":
+                        _thread.interrupt_main()
+                    assert not new.recv(1)
+                    return
+                if stage == "close":
+                    pool.close()
+                _initialize(new, True)
+                if stage == "close":
+                    assert not new.recv(1)
+                else:
+                    assert _request(new) == b"\x01"
+
+        def borrow(name: str) -> None:
+            with pool.acquire():
+                order.append(name)
+
+        def compete() -> None:
+            # Try to take any gap between expiry and replacement. A reserved
+            # dial must never expose a free slot to this zero-wait challenger.
+            deadline = time.monotonic() + 4
+            while not replacing.is_set():
+                assert time.monotonic() < deadline
+                if pool.stats().total == 0:
+                    borrow("B")
+                    return
+                time.sleep(0)
+
+        server = executor.submit(serve)
+        try:
+            if stage == "fifo":
+                first = pool.acquire()
+                first.schedule_close()
+                a = executor.submit(borrow, "A")
+                wait_for_queue(pool, 1)
+                b = executor.submit(borrow, "B")
+                wait_for_queue(pool, 2)
+                first.close()
+                a.result(timeout=5)
+                b.result(timeout=5)
+                assert order == ["A", "B"]
+                assert pool.stats().waits == 2 and pool.stats().acquires == 3
+            elif stage == "race":
+                a = executor.submit(borrow, "A")
+                deadline = time.monotonic() + 3
+                while not pool.stats().connecting:
+                    assert time.monotonic() < deadline
+                    time.sleep(0.001)
+                compete()
+                a.result(timeout=5)
+                assert order == ["A"]
+            elif stage == "ping":
+                pool.acquire().close()
+                time.sleep(0.55)
+                borrow("A")
+                assert pool.stats().connects == 2
+            elif stage == "signal":
+                with pytest.raises(KeyboardInterrupt):
+                    pool.acquire()
+                assert pool.stats().cancellations == 1
+            else:
+                with pytest.raises(InterfaceError if stage == "close" else OperationalTimeoutError) as caught:
+                    pool.acquire()
+                assert caught.value.code == (65559 if stage == "close" else 65557)
+                assert pool.stats().timeouts == int(stage == "timeout")
+            stats = pool.stats()
+            assert stats.expirations == 1 and stats.rejections == 0
+            assert stats.waiting == stats.connecting == stats.in_use == stats.leaks == 0
+            assert stats.cancellations == int(stage == "signal")
+        finally:
+            pool.close()
+            server.result(timeout=6)
 
 
 if __name__ == "__main__":
