@@ -1,27 +1,34 @@
-"""Cross-family selectors and delivery against both owned servers."""
+"""Async cursor boundaries on loopback and delivery against both owned servers."""
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
+from importlib import import_module
 from importlib.util import find_spec
 import inspect
 from pathlib import Path
+import socket
+from threading import Event
 from typing import Any, cast
 
 import pytest
 from sqlaero import (
     ArrowCursor, AsyncArrowCursor, AsyncCursor, AsyncDictCursor, AsyncPandasCursor,
-    AsyncPolarsCursor, AsyncSSArrowCursor, AsyncSSCursor, AsyncSSDictCursor,
-    AsyncSSPandasCursor, AsyncSSPolarsCursor, Cursor, CustomEscape, DictCursor,
+    AsyncPolarsCursor, AsyncPool, AsyncSSArrowCursor, AsyncSSCursor, AsyncSSDictCursor,
+    AsyncSSPandasCursor, AsyncSSPolarsCursor, ConnectOptions, Cursor, CustomEscape, DictCursor,
     PandasCursor, PolarsCursor, SSArrowCursor, SSCursor, SSDictCursor, SSPandasCursor,
     SSPolarsCursor, aconnect,
 )
-from sqlaero.errors import InterfaceBusyError, OperationalError, SQLAeroErrorCode
+from sqlaero.errors import IntegrityError, InterfaceBusyError, OperationalError, SQLAeroErrorCode
+from test_async_cancellation_matrix import (
+    DUPLICATE_KEY, capture, duplicate, expect_command, quit_only, refresh, silence, stats, wait_until,
+)
+from test_async_wave1_probes import OK, frame
+from test_buffered_reader import column, packets
 from test_callproc_cursor import Routines, routines as routines
 from test_local_infile import load_sql, local_server as local_server
 from test_pool import options
 from test_public_connection import live, requires_mysql
 
-pytestmark = requires_mysql
 FAMILIES = (
     ((Cursor, SSCursor), (AsyncCursor, AsyncSSCursor), None),
     ((DictCursor, SSDictCursor), (AsyncDictCursor, AsyncSSDictCursor), None),
@@ -31,6 +38,7 @@ FAMILIES = (
 )
 
 
+@requires_mysql
 @pytest.mark.parametrize("label", ["84", "97"])
 def test_cursor_families(label: str) -> None:
     async def run(sync: Any) -> None:
@@ -72,6 +80,7 @@ def test_cursor_families(label: str) -> None:
         asyncio.run(run(sync))
 
 
+@requires_mysql
 @pytest.mark.parametrize("label", ["84", "97"])
 def test_cursor_lifetime_and_cache(label: str) -> None:
     async def run() -> None:
@@ -104,6 +113,7 @@ def test_cursor_lifetime_and_cache(label: str) -> None:
     asyncio.run(run())
 
 
+@requires_mysql
 @pytest.mark.parametrize("label", ["84", "97"])
 def test_stream_pause_resume(label: str) -> None:
     async def run() -> None:
@@ -120,6 +130,7 @@ def test_stream_pause_resume(label: str) -> None:
     asyncio.run(run())
 
 
+@requires_mysql
 @pytest.mark.parametrize("label", ["84", "97"])
 def test_multi_batch_callbacks(label: str) -> None:
     async def run() -> None:
@@ -152,6 +163,7 @@ def test_multi_batch_callbacks(label: str) -> None:
     asyncio.run(run())
 
 
+@requires_mysql
 @pytest.mark.parametrize("prepared", [False, True])
 @pytest.mark.parametrize("streaming", [False, True])
 def test_call_outputs(routines: Routines, prepared: bool, streaming: bool) -> None:
@@ -177,6 +189,7 @@ def test_call_outputs(routines: Routines, prepared: bool, streaming: bool) -> No
     asyncio.run(run())
 
 
+@requires_mysql
 def test_local_sources(local_server: str, tmp_path: Path) -> None:
     async def run() -> None:
         async with aconnect(options(local_server, local_infile=True)) as conn:
@@ -193,3 +206,233 @@ def test_local_sources(local_server: str, tmp_path: Path) -> None:
             assert await cur.fetchall() == ((1, "one"), (2, "two"))
 
     asyncio.run(run())
+
+
+def test_async_cursor_property_docs() -> None:
+    for _, classes, _ in FAMILIES:
+        for cursor in classes:
+            for name in ("closed", "call_output_params", "batch_row_count"):
+                doc = getattr(cursor, name).__doc__
+                assert isinstance(doc, str) and doc.strip() and doc.isascii(), (cursor, name)
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+@pytest.mark.parametrize("state", ["unused", "closed", "eof", "before_send", "unread"])
+def test_stream_cancel_exit(explicit: bool, state: str) -> None:
+    def server(peer: socket.socket) -> None:
+        if state in ("eof", "unread"):
+            expect_command(peer, b"\x03SELECT 1")
+            rows = packets([column("x")], [(b"1",)])
+            for seq, payload in enumerate(rows if state == "eof" else rows[:2], 1):
+                peer.sendall(frame(seq, payload))
+        if state == "unread":
+            silence(peer)
+        else:
+            quit_only(peer)
+
+    async def run(settings: ConnectOptions) -> None:
+        pool = AsyncPool(settings, max_size=1)
+        conn = await pool.acquire()
+        cur = conn.cursor(AsyncSSCursor) if explicit else conn.cursor(streaming=True)
+        yielded = Event()
+
+        async def body() -> None:
+            async with cur:
+                if state == "before_send":
+                    task = asyncio.current_task()
+                    assert task is not None
+                    task.cancel("before_send")
+                    await cur.execute("SELECT 999")
+                    pytest.fail("cancelled operation completed")
+                if state == "closed":
+                    await cur.close()
+                if state in ("eof", "unread"):
+                    await cur.execute("SELECT 1")
+                    if state == "eof":
+                        assert await cur.fetchone() == (1,)
+                        assert await cur.fetchone() is None
+                asyncio.get_running_loop().call_soon(yielded.set)
+                raise asyncio.CancelledError(state)
+
+        async def pooled_body() -> None:
+            async with conn:
+                await body()
+
+        with pytest.raises(asyncio.CancelledError, match=state):
+            if state == "before_send":
+                await asyncio.create_task(pooled_body())
+            elif state == "eof":
+                await pooled_body()
+            else:
+                await body()
+        assert cur.closed and not yielded.is_set()
+        if state == "unread":
+            assert conn.closed
+            stats(pool, in_use=0, idle=0, discards=1, cancellations=1)
+        else:
+            if state in ("unused", "closed"):
+                assert not conn.closed
+                await conn.close()
+            stats(pool, in_use=0, idle=1, discards=0, cancellations=0)
+        await pool.close()
+
+    with capture(server) as settings:
+        asyncio.run(run(settings))
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_idle_stream_cancel_preserves_busy_sibling(explicit: bool) -> None:
+    seen, release = Event(), Event()
+
+    def server(peer: socket.socket) -> None:
+        expect_command(peer, b"\x03SELECT 2")
+        seen.set()
+        assert release.wait(4)
+        for seq, payload in enumerate(packets([column("x")], [(b"2",)]), 1):
+            peer.sendall(frame(seq, payload))
+        quit_only(peer)
+
+    async def run(settings: ConnectOptions) -> None:
+        async with aconnect(settings) as conn:
+            idle = conn.cursor(AsyncSSCursor) if explicit else conn.cursor(streaming=True)
+            other = conn.cursor()
+            task = asyncio.create_task(other.execute("SELECT 2"))
+            await wait_until(seen.is_set)
+            try:
+                with pytest.raises(asyncio.CancelledError):
+                    async with idle:
+                        raise asyncio.CancelledError
+                assert idle.closed and not conn.closed and not task.done()
+            finally:
+                release.set()
+            await task
+            assert await other.fetchone() == (2,)
+
+    with capture(server) as settings:
+        asyncio.run(run(settings))
+
+
+@pytest.mark.parametrize("prepared", [False, True])
+@pytest.mark.parametrize("dirty", [False, True])
+def test_async_args_before_refresh(prepared: bool, dirty: bool) -> None:
+    valid = Event()
+
+    def server(peer: socket.socket) -> None:
+        if dirty:
+            expect_command(peer, b"\x03BAD", DUPLICATE_KEY)
+            assert valid.wait(3)
+            refresh(peer)
+        expect_command(peer, b"\x03DO 1", OK)
+        quit_only(peer)
+
+    async def rows() -> AsyncIterator[int]:
+        yield 1
+
+    class Dual:
+        def __iter__(self) -> Iterator[int]:
+            raise AssertionError("iterated invalid input")
+
+        def __aiter__(self) -> AsyncIterator[int]:
+            raise AssertionError("called __aiter__")
+
+    async def run(settings: ConnectOptions) -> None:
+        async with aconnect(settings) as conn:
+            if dirty:
+                await duplicate(conn)
+            cur: Any = conn.cursor(prepared=prepared)
+            for args in (rows(), Dual()):
+                for method, params in (
+                    (cur.execute, ("DO %s", args)),
+                    (cur.executemany, ("DO %s", args)),
+                    (cur.callproc, ("p", args)),
+                    (cur.load_local, (load_sql(), b"", args)),
+                ):
+                    with pytest.raises(TypeError, match="AsyncIterable"):
+                        await method(*params)
+                    assert not conn.closed
+            valid.set()
+            assert await conn.cursor().execute("DO 1") == 0
+
+    with capture(server, database=b"fixture") as settings:
+        asyncio.run(run(settings))
+
+
+@pytest.mark.parametrize("prepared", [False, True])
+@pytest.mark.parametrize("cancel", [False, True])
+def test_arrow_released_with_retained_traceback(cancel: bool, prepared: bool) -> None:
+    arrow: Any = pytest.importorskip("pyarrow")
+    native: Any = import_module("sqlaero._sqlaero")
+    # One prepared row leaves the final plan live. Text retains a pending batch.
+    data = arrow.chunked_array([[1]] if prepared else [[1], [2], [3]])
+    sent = Event()
+
+    def server(peer: socket.socket) -> None:
+        expect_command(peer, b"\x16DO ?" if prepared else b"\x03DO 1")
+        if cancel:
+            sent.set()
+            silence(peer)
+        else:
+            peer.sendall(frame(1, DUPLICATE_KEY))
+            quit_only(peer)
+
+    async def run(settings: ConnectOptions) -> None:
+        conn = await aconnect(settings)
+        exports, _, releases = native._async_arrow_counts()
+        cur = conn.cursor(prepared=prepared)
+        task = asyncio.create_task(cur.executemany("DO %s", data))
+        if cancel:
+            await wait_until(sent.is_set)
+            task.cancel()
+        with pytest.raises(asyncio.CancelledError if cancel else IntegrityError) as caught:
+            await task
+        retained = caught.value
+        assert retained.__traceback__ is not None
+        if isinstance(retained, IntegrityError):
+            assert retained.code == 1062
+        after, _, dropped = native._async_arrow_counts()
+        assert (after - exports, dropped - releases) == (1, 1)
+        await conn.close()
+
+    with capture(server, database=b"fixture") as settings:
+        asyncio.run(run(settings))
+
+
+def test_load_local_preparation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sendall = socket.socket.sendall
+
+    def advertise_local(peer: socket.socket, data: bytes, flags: int = 0) -> None:
+        # Keep the shared handshake and enable CLIENT_LOCAL_FILES in its greeting.
+        if data[3:5] == b"\x00\x0a":
+            greeting = bytearray(data)
+            # Skip the server version, thread id, auth seed and filler byte.
+            capabilities = data.index(b"\x00", 5) + 1 + 4 + 8 + 1
+            greeting[capabilities] |= 0x80
+            data = bytes(greeting)
+        sendall(peer, data, flags)
+
+    monkeypatch.setattr(socket.socket, "sendall", advertise_local)
+
+    class Probe:
+        calls = 0
+
+        def __fspath__(self) -> str:
+            self.calls += 1
+            return str(tmp_path / "missing.tsv")
+
+    async def run(settings: ConnectOptions) -> None:
+        async with aconnect(settings.replace(local_infile=True)) as conn:
+            cur: Any = conn.cursor()
+            path = Probe()
+            with pytest.raises(TypeError, match="sql must be str"):
+                await cur.load_local(123, path)
+            assert path.calls == 0
+            with pytest.raises(FileNotFoundError) as caught:
+                await cur.load_local(load_sql(), path, ("private-label",))
+            assert path.calls == 1
+            notes = "\n".join(caught.value.__notes__)
+            assert "LOCAL preparation" in notes and "SQL has not been sent" in notes
+            assert "missing.tsv" in notes and "private-label" not in notes
+            assert not conn.closed
+
+    with capture(quit_only) as settings:
+        asyncio.run(run(settings))

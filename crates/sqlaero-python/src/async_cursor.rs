@@ -12,7 +12,10 @@ use pyo3::{
     types::PyTuple,
 };
 use sqlaero_core::{
-    protocol::{framing::WireError, local_infile::Source},
+    protocol::{
+        framing::WireError,
+        local_infile::{LocalError, Source},
+    },
     result::text::StreamEvent,
     session::{
         query::QueryError,
@@ -132,14 +135,17 @@ macro_rules! async_cursor_api {
                         })
                 }
             )*
+            /// Output parameters of the current CALL, or None when unavailable.
             #[getter]
             fn call_output_params<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
                 self.core.call_output_params(py)
             }
+            /// Total row count for the batch, or None when unknown.
             #[getter]
             fn batch_row_count<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
                 self.core.batch_row_count(py)
             }
+            /// Whether the cursor is closed.
             #[getter]
             fn closed(&self) -> bool {
                 self.live.retire.load(SeqCst) || self.core.closed() || (self.core.streaming && self.core.connection.get().native.is_closed())
@@ -248,12 +254,15 @@ macro_rules! async_cursor_api {
                 drop(lock(&self.live.state).take());
             }
             fn _abort_cursor(&self) {
-                if self.core.streaming {
+                let live = lock(&self.live.state).take();
+                if self.core.streaming && live.as_ref().is_some_and(|live| {
+                    live.owner.is_some() || live.split_permit.is_some() || live.slots.load(SeqCst)
+                }) {
                     self._abort();
                 } else {
                     self.core.retire();
-                    drop(lock(&self.live.state).take());
                 }
+                drop(live);
             }
             fn _cleanup(&self, py: Python<'_>, value: &Bound<'_, PyAny>, error: &Bound<'_, PyAny>) {
                 errors::additional(
@@ -969,7 +978,13 @@ impl Driver {
             let budget = conn.runtime(py)?.timeouts.operation();
             let options = core.settings(py)?.options;
             self.snapshot = reader.format.preflight(py, options, conn.output_types())?;
+            if args.get_item(1)?.is_truthy()? {
+                binding::synchronous_args(py, Some(&args.get_item(2)?))?;
+            }
             if method == "load_local" {
+                args.get_item(0)?.cast::<PyString>().map_err(|_| {
+                    PyTypeError::new_err("sql must be str; already encoded bytes are not accepted")
+                })?;
                 if core.prepared {
                     return Err(errors::client(
                         py,
@@ -1156,7 +1171,6 @@ impl Driver {
             } else {
                 None
             };
-            binding::synchronous_args(py, args.as_ref())?;
             if self.stage == "cursor.callproc" {
                 let database = values.get_item(3)?;
                 let modes = values.get_item(4)?;
@@ -1563,7 +1577,17 @@ impl Driver {
                 .map_err(|e| errors::query(py, e))?;
         }
         let input = if matches!(command, Command::Upload(_)) {
-            self.input.take()
+            // Keep the resolved path for diagnostics without repeating __fspath__.
+            if let Some(crate::local::Input::File(path)) = &self.input {
+                let mut owned = std::path::PathBuf::new();
+                owned
+                    .try_reserve_exact(path.as_os_str().len())
+                    .map_err(|_| errors::memory_error(py))?;
+                owned.push(path);
+                Some(crate::local::Input::File(owned))
+            } else {
+                self.input.take()
+            }
         } else {
             None
         };
@@ -1680,7 +1704,27 @@ impl Driver {
                 return Err(crate::statement::prepare_failure(py, error));
             }
             Err(e) => {
-                let error = errors::query_with_codec(py, e, codec);
+                let error = errors::query_with_codec(py, &e, codec);
+                if matches!(command, Command::Upload(_))
+                    && matches!(e, QueryError::Local(LocalError::Source(_)))
+                    && let Some(crate::local::Input::File(path)) = &self.input
+                {
+                    errors::note_format(
+                        py,
+                        &error,
+                        format_args!(
+                            "LOCAL preparation: while preparing LOCAL source {path:?}; SQL has not been sent"
+                        ),
+                    );
+                    errors::note_format(
+                        py,
+                        &error,
+                        format_args!(
+                            "while executing with authorized source=file {path:?}; no file contents are included in this diagnostic"
+                        ),
+                    );
+                    self.stage = "LOCAL preparation";
+                }
                 if let Some((query, ..)) = command.query() {
                     crate::local::failure(py, query, &error);
                 }
@@ -2256,6 +2300,9 @@ impl Driver {
             drop(lock(&self.saved.state).take());
         }
         self.core.reader.finish_operation();
+        // Tracebacks can keep the finished driver alive after the caller catches an error.
+        drop(self.pending.take());
+        drop(self.final_plan.take());
     }
     fn __traverse__(
         &self,
@@ -2279,8 +2326,6 @@ impl Driver {
     }
     fn __clear__(&mut self) {
         self.finish();
-        self.pending = None;
-        self.final_plan = None;
         self.snapshot = None;
         self.args = None;
         self.primary = None;
