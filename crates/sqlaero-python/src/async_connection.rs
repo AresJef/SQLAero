@@ -449,6 +449,18 @@ pub(crate) struct Registration {
     detached: AtomicBool,
 }
 impl Registration {
+    fn retire(&self) {
+        self.native.retire();
+        let active = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .upgrade();
+        if let Some(slot) = active {
+            slot.cancel();
+        }
+    }
+
     // A cancelled exchange can lose the wire while the borrower retains its
     // Python handle. Release the slot before propagating cancellation.
     pub(crate) fn cancel_closed(&self) {
@@ -482,7 +494,7 @@ impl async_rt::ForkTransport for Registration {
             return true;
         }
         if self.native.detach_to_std().is_err() {
-            self.native.retire();
+            self.retire();
             return false;
         }
         self.detached.store(true, SeqCst);
@@ -525,16 +537,7 @@ impl AsyncConnection {
         &self.registration.checkout
     }
     pub(crate) fn retire(&self) {
-        self.native.retire();
-        let active = self
-            .registration
-            .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .upgrade();
-        if let Some(slot) = active {
-            slot.cancel();
-        }
+        self.registration.retire();
     }
     pub(crate) fn schedule_disposal(&self) {
         self.schedule();

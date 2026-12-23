@@ -256,7 +256,7 @@ macro_rules! async_cursor_api {
             fn _abort_cursor(&self) {
                 let live = lock(&self.live.state).take();
                 if self.core.streaming && live.as_ref().is_some_and(|live| {
-                    live.owner.is_some() || live.split_permit.is_some() || live.slots.load(SeqCst)
+                    live.owner.is_some() || live.slots.load(SeqCst)
                 }) {
                     self._abort();
                 } else {
@@ -772,11 +772,9 @@ struct Suspended {
     retire: AtomicBool,
 }
 
-// A split CALL has no unread response owner between its public tail and
-// private SELECT. Keep its owned permit exclusive until nextset or close.
+// The owner protects both unread responses and the gap before private SELECT.
 // The measured user interval is excluded once, on the next public entry.
 struct Live {
-    split_permit: Option<Permit>,
     owner: Option<Arc<OwnedCommand>>,
     command: Option<Command>,
     budget: Option<IoBudget>,
@@ -805,8 +803,7 @@ impl Live {
         let Some(Command::Call(flow)) = &self.command else {
             return false;
         };
-        self.owner.is_some() && flow.has_unread_response()
-            || self.split_permit.is_some() && flow.awaiting_split_output()
+        self.owner.is_some() && (flow.has_unread_response() || flow.awaiting_split_output())
     }
 
     // A set can contribute to the batch long before the enclosing request
@@ -1000,7 +997,6 @@ impl Driver {
             self.permit = Some(Permit::acquire(py, conn, None)?);
             self.action = Action::Execute;
             self.live = Some(Live {
-                split_permit: None,
                 owner: None,
                 command: None,
                 budget: Some(budget),
@@ -1547,7 +1543,7 @@ impl Driver {
             }
             return Err(output::memory(py, &memory));
         }
-        let mut permit = match self.permit.take().or_else(|| live.split_permit.take()) {
+        let mut permit = match self.permit.take() {
             Some(permit) => permit,
             None => Permit::acquire(py, conn, live.owner.as_ref())?,
         };
@@ -2240,19 +2236,18 @@ impl Driver {
                 if let Some(live) = &mut self.live
                     && matches!(&live.command, Some(Command::Call(flow)) if flow.awaiting_split_output())
                 {
-                    live.split_permit = Some(permit);
-                } else {
-                    if permit.cleanup.as_ref().is_some_and(|slots| slots.load(SeqCst))
-                        && !matches!(self.live.as_ref().and_then(|live| live.command.as_ref()),
-                            Some(Command::Call(flow)) if flow.has_unread_response())
-                    {
-                        self.core.connection.get().retire();
-                        return Err(invalid(py));
-                    }
-                    let owner = permit.finish(py)?;
-                    if let Some(live) = &mut self.live {
-                        live.owner = owner;
-                    }
+                    permit.lease.as_mut().ok_or_else(|| invalid(py))?
+                        .pause_between_commands().map_err(|e| errors::query(py, e))?;
+                } else if permit.cleanup.as_ref().is_some_and(|slots| slots.load(SeqCst))
+                    && !matches!(self.live.as_ref().and_then(|live| live.command.as_ref()),
+                        Some(Command::Call(flow)) if flow.has_unread_response())
+                {
+                    self.core.connection.get().retire();
+                    return Err(invalid(py));
+                }
+                let owner = permit.finish(py)?;
+                if let Some(live) = &mut self.live {
+                    live.owner = owner;
                 }
             }
             Ok(value)

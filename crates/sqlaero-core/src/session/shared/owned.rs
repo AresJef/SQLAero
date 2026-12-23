@@ -98,7 +98,9 @@ impl Connection {
             wire,
             target: None,
             cleanup_pending: None,
-            sent: owner.is_some(),
+            sent: owner
+                .as_ref()
+                .is_some_and(|command| command.response_pending),
             healthy: true,
             delivered: false,
             commit: FirstWriteCommit::default(),
@@ -116,7 +118,7 @@ impl Connection {
 }
 
 impl OwnedCommand {
-    /// Re-enter a paused response, already beyond the first write.
+    /// Re-enter an unread response or an exclusive gap between commands.
     /// # Errors
     /// Rejects a completed, busy or retired response.
     pub fn resume_owned(
@@ -274,7 +276,8 @@ impl Operation {
             return Err(WireError::Malformed("unfinished command").into());
         }
         if !resuming {
-            if self.wire.owner.is_some() {
+            // An unsent reservation keeps its key until the first write.
+            if self.sent && self.wire.owner.is_some() {
                 return Err(WireError::Malformed("unread response").into());
             }
             self.commit = FirstWriteCommit::default();
@@ -296,6 +299,26 @@ impl OwnedLease {
     #[must_use]
     pub fn slot(&self) -> Arc<SharedOperationSlot> {
         self.slot.clone()
+    }
+
+    /// Reserve the wire between a completed CALL and its private requests.
+    /// # Errors
+    /// Rejects an unread response, incomplete command or cancelled operation.
+    pub fn pause_between_commands(&mut self) -> Result<(), QueryError> {
+        self.slot.step(|op| {
+            op.begin(false)?;
+            if op.wire.owner.is_none() {
+                let key = Arc::new(());
+                op.wire.owner = Some(key.clone());
+                self.owner = Some(Arc::new(OwnedCommand {
+                    connection: self.slot.connection.clone(),
+                    key,
+                    response_pending: false,
+                    active: AtomicBool::new(true),
+                }));
+            }
+            Ok(())
+        })
     }
 
     /// Publish an unfinished response between calls or return a finished wire.
@@ -544,12 +567,16 @@ impl OwnedLease {
                     if let Some(mut facts) = dirty {
                         facts.mark_changed()
                     }
+                    if let Some(reservation) = self.owner.take() {
+                        reservation.active.store(false, Ordering::Release);
+                    }
                     op.wire.owner = op.commit.stream.take();
                     if let Some(key) = &op.wire.owner {
                         job.response_key = Some(key.clone());
                         self.owner = Some(Arc::new(OwnedCommand {
                             connection: connection.clone(),
                             key: key.clone(),
+                            response_pending: true,
                             active: AtomicBool::new(true),
                         }));
                     }
@@ -750,3 +777,46 @@ impl Drop for OwnedLease {
 #[cfg(test)]
 #[path = "async_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod pause_tests {
+    use super::*;
+    use crate::transport::socket::Transport;
+    use std::net::TcpListener;
+
+    #[test]
+    fn between_commands_restores_wire_and_resumes_unsent() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+                let transport = Transport::tcp_async(listener.local_addr().unwrap(), None)
+                    .await
+                    .unwrap();
+                let connection =
+                    super::super::tests::connection_with_channel(Channel::new(transport, false));
+                let mut lease = connection.try_owned(None).unwrap();
+                lease.pause_between_commands().unwrap();
+                let owner = lease.finish().unwrap().unwrap();
+                assert!(matches!(connection.try_command(), Err(AccessError::Busy)));
+                assert!(connection.try_close_command().unwrap().has_owned_response());
+                let mut resumed = owner.resume_owned(None).unwrap();
+                resumed.stage_next_command().unwrap();
+                resumed
+                    .slot
+                    .step(|op| {
+                        assert!(!op.sent);
+                        Ok(())
+                    })
+                    .unwrap();
+                resumed.slot().cancel();
+                assert!(!connection.is_closed());
+                assert!(matches!(connection.try_command(), Err(AccessError::Busy)));
+                drop(resumed);
+                drop(owner);
+                assert!(connection.is_closed());
+            });
+    }
+}
