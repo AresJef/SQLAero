@@ -319,8 +319,25 @@ def test_pool_notification_batch_size(label: str, size: int) -> None:
                     time.sleep(0.001)
             assert submitted.wait(5), posts
             if 1 < size < 33:
-                # Settlement precedes enqueue. Merged entries have no separate post.
-                time.sleep(0.005)
+                # A successful ping settles and enqueues in the same Tokio poll.
+                # Rendezvous on every worker after settlement so none can still
+                # be between those steps when the owner loop runs Drain.
+                workers = info()["worker_threads"]
+                barrier = threading.Barrier(workers + 1, timeout=5)
+
+                def rendezvous(wake):
+                    barrier.wait()
+                    asyncio.SelectorEventLoop.call_soon_threadsafe(loop, wake)
+
+                peer = native._AsyncPeer(native._scalar_types)
+                probes = [bridge._Waiter(peer.slow(0)) for _ in range(workers)]
+                for probe in probes:
+                    probe._post = rendezvous
+                    probe.start()
+                barrier.wait()
+                await asyncio.wait_for(asyncio.gather(*probes), 5)
+                for probe in probes:
+                    assert probe.operation.deliver() == 0
             await asyncio.wait_for(asyncio.gather(*waiters), 5)
             loop.intercept = False
             with lock:

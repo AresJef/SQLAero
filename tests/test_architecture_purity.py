@@ -552,7 +552,10 @@ def test_type_ignore_guard_checks_only_comments(
 
 
 def test_result_modules_deny_unsafe_code() -> None:
-    modules = ("output", "reader", "call_output", "cursor", "transaction", "types")
+    modules = (
+        "output", "reader", "call_output", "cursor", "transaction", "types",
+        "async_connection", "async_cursor", "async_pool", "async_transaction",
+    )
     files = [PYTHON / f"{module}.rs" for module in modules]
     runtime = [PYTHON / "async_rt.rs", *(PYTHON / "async_rt").rglob("*.rs")]
     runtime.extend([PYTHON / "async_bridge.rs", *(PYTHON / "async_bridge").rglob("*.rs")])

@@ -659,7 +659,9 @@ fn async_cancel_before_next_write_retains_the_confirmed_prefix() {
 fn async_private_cleanup_prevents_reuse_between_requests() {
     run(async {
         let (connection, _peer) = pair().await;
-        let Ok(mut lease) = connection.try_owned(None) else {
+        let initial = connection.try_owned(None);
+        assert!(initial.is_ok());
+        let Ok(mut lease) = initial else {
             return;
         };
         let pending = Arc::new(AtomicBool::new(false));

@@ -316,7 +316,8 @@ Use `async with` and `async for` for async resources and results. Buffered
 results remain readable after connection close. Unread streams retire with
 the connection.
 
-Both connection factories accept all 20 cursor classes and the five selectors
+On both synchronous and asynchronous connections, `conn.cursor()` and
+`conn.transaction()` accept all 20 cursor classes and the five selectors
 `tuple`, `dict`, `pyarrow.Table`, `pandas.DataFrame` and `polars.DataFrame`.
 The connection determines the API. An async connection returns `AsyncCursor`,
 `AsyncDictCursor`, `AsyncArrowCursor`, `AsyncPandasCursor` or `AsyncPolarsCursor`,
