@@ -2262,6 +2262,10 @@ impl Driver {
         {
             let _ = self.publish(py, true);
         }
+        // Dropping the last suspended response owner can retire the wire
+        // after the bridge has already released its reply.
+        self.finish();
+        self.core.connection.get().cancel_closed();
     }
     fn finish(&mut self) {
         if !std::mem::take(&mut self.active) {

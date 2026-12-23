@@ -20,6 +20,8 @@ def _check_wake_stack(remaining: int) -> None:
 
 
 class _Waiter(asyncio.Future[None]):
+    cleanup: Any = None
+
     def __init__(self, operation: Any, request: Any = None) -> None:
         super().__init__()
         self.operation = operation
@@ -30,6 +32,8 @@ class _Waiter(asyncio.Future[None]):
         if self.done():
             return False
         self.operation.cancel()
+        if self.cleanup is not None:
+            self.cleanup.failed(True)
         return super().cancel(msg)
 
     def start(self) -> None:
@@ -54,8 +58,10 @@ class _Waiter(asyncio.Future[None]):
             self.set_result(None)
 
 
-async def _run(operation: Any, request: Any = None) -> Any:
+async def _run(operation: Any, request: Any = None, *, cleanup: Any = None) -> Any:
     waiter = _Waiter(operation, request)
+    if cleanup is not None:
+        waiter.cleanup = cleanup
     handle = None
     try:
         handle = waiter.get_loop().call_soon(waiter.start)
@@ -476,7 +482,7 @@ async def _return(
 
     result = None
     try:
-        result = await _run(cleanup.start())
+        result = await _run(cleanup.start(), cleanup=cleanup)
         if result is not None:
             await _finish_init(result)
         cleanup.finish(result)

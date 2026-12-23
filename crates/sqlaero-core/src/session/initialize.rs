@@ -251,6 +251,7 @@ pub struct SessionSetup {
     cache: super::cache::Cache,
     establish: Option<Establish>,
     authenticated: Option<Authenticated>,
+    parked: Option<crate::transport::asynchronous::Parked>,
     options: Options,
     phase: Phase,
     require_null_schema: bool,
@@ -311,6 +312,7 @@ impl SessionSetup {
         };
         let mut setup = Self {
             establish: None,
+            parked: None,
             authenticated: Some(authenticated),
             options,
             require_null_schema: database.is_none(),
@@ -330,6 +332,7 @@ impl SessionSetup {
     pub fn new(establish: Establish, options: Options) -> Self {
         Self {
             establish: Some(establish),
+            parked: None,
             authenticated: None,
             options,
             require_null_schema: false,
@@ -367,6 +370,28 @@ impl SessionSetup {
         Ok(())
     }
 
+    /// Bind the reset descriptor to the same cancellation gate used by the driver.
+    /// # Errors
+    /// Rejects a missing descriptor, duplicate registration or revoked gate.
+    pub fn park_reset(&mut self, cancel: &CancelGate) -> Result<(), InitializeError> {
+        let Some(auth) = self
+            .authenticated
+            .as_mut()
+            .filter(|_| self.parked.is_none() && matches!(self.phase, Phase::Reset(_)))
+        else {
+            return Err(InitializeError::Confirmation(
+                "expected an unregistered reset",
+            ));
+        };
+        self.parked = Some(
+            cancel
+                .park(&mut auth.channel.transport)
+                .map_err(ChannelError::from)
+                .map_err(ConnectError::from)?,
+        );
+        Ok(())
+    }
+
     /// Drive authentication or reset and the same session probes on Tokio.
     /// Construct this future before scheduling to register the reset socket immediately.
     /// # Errors
@@ -378,10 +403,11 @@ impl SessionSetup {
     ) -> impl Future<Output = Result<Ready, InitializeError>> {
         // Register reset synchronously, before the executor can delay its first poll.
         let guard = cancel.guard();
-        let parked = self
-            .authenticated
-            .as_mut()
-            .map(|auth| cancel.park(&mut auth.channel.transport));
+        let parked = self.parked.take().map(Ok).or_else(|| {
+            self.authenticated
+                .as_mut()
+                .map(|auth| cancel.park(&mut auth.channel.transport))
+        });
         async move {
             let mut guard = guard;
             if let (Some(parked), Some(auth)) = (parked, self.authenticated.as_mut()) {
@@ -1266,6 +1292,7 @@ mod tests {
             }
             peer.write_all(&reply).unwrap();
             let mut job = Initialize {
+                parked: None,
                 establish: None,
                 authenticated: Some(Authenticated {
                     channel: Channel::new(transport, false),

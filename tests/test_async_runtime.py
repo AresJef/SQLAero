@@ -287,3 +287,77 @@ def test_shutdown_waits_for_loop_post(mode: str) -> None:
         finally:
             loop.close()
     """))
+
+
+@pytest.mark.parametrize("closed", [False, True])
+def test_pool_notification_recovery(closed: bool) -> None:
+    from pathlib import Path
+
+    isolated(
+        f"import sys\nsys.path.insert(0, {str(Path(__file__).parent)!r})\n"
+        f"closed = {closed!r}\n"
+        + textwrap.dedent("""
+        import asyncio
+        import threading
+        from sqlaero import _async_bridge as bridge
+        from test_async_cancellation_matrix import capture, acknowledge, silence
+
+        entered = threading.Event()
+        release = threading.Event()
+        checked = threading.Event()
+        failures = []
+        sys.unraisablehook = lambda event: failures.append(str(event.exc_value))
+
+        class Loop(asyncio.SelectorEventLoop):
+            intercept = False
+
+            def call_soon_threadsafe(self, callback, *args, **kwargs):
+                if self.intercept:
+                    self.intercept = False
+                    entered.set()
+                    assert release.wait(5)
+                    if not closed:
+                        raise RuntimeError("post rejected")
+                return super().call_soon_threadsafe(callback, *args, **kwargs)
+
+            def is_closed(self):
+                result = super().is_closed()
+                if result and release.is_set():
+                    checked.set()
+                return result
+
+        def peer(sock):
+            acknowledge(sock, b"\\x0e")
+            silence(sock)
+
+        async def exercise():
+            conn = await pool.acquire()
+            waiter = bridge._Waiter(conn._operation(9, None))
+            loop.intercept = True
+            waiter.start()
+            assert entered.wait(5)
+            if not closed:
+                release.set()
+                await asyncio.wait_for(waiter, 3)
+                assert waiter.operation.deliver() is True
+                await pool.close()
+                await conn.close()
+            return conn, waiter
+
+        with capture(peer) as settings:
+            loop = Loop()
+            pool = sqlaero.AsyncPool(settings, max_size=1)
+            try:
+                conn, waiter = loop.run_until_complete(exercise())
+                if closed:
+                    loop.close()
+                    release.set()
+                    assert checked.wait(5)
+                    assert native._async_exit_test()
+                    conn._abandon(True)
+                assert failures == ([] if closed else ["post rejected"]), failures
+            finally:
+                release.set()
+                loop.close()
+        """)
+    )

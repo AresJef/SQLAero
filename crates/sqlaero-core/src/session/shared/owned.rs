@@ -5,8 +5,39 @@ use crate::transport::asynchronous::{AsyncBlockingGate, CancelGate};
 use crate::transport::channel::Pending;
 use std::task::Poll;
 
-/// Unique settlement callback. True means the wire was restored to its owner.
-pub type OperationSettlement = Box<dyn FnOnce(bool) + Send>;
+/// Unique settlement callback. The default boolean reports wire restoration.
+/// Tracked leases also distinguish cancellation from ordinary retirement.
+pub type OperationSettlement<T = bool> = Box<dyn FnOnce(T) + Send>;
+
+/// Final disposition of the wire when the lease releases its permit.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Disposition {
+    /// The connection can accept another command.
+    Restored,
+    /// A failure or external close retired the connection.
+    Failed,
+    /// Revocation retired an unfinished exchange.
+    Cancelled,
+}
+
+impl Disposition {
+    /// Whether the wire remains usable.
+    #[must_use]
+    pub fn restored(self) -> bool {
+        self == Self::Restored
+    }
+
+    /// Whether cancellation forced physical retirement.
+    #[must_use]
+    pub fn cancelled(self) -> bool {
+        self == Self::Cancelled
+    }
+}
+
+enum Ticket {
+    Wire(OperationSettlement),
+    Tracked(OperationSettlement<Disposition>),
+}
 
 #[derive(Default)]
 struct FirstWriteCommit {
@@ -23,7 +54,7 @@ struct Operation {
     healthy: bool,
     delivered: bool,
     commit: FirstWriteCommit,
-    ticket: Option<OperationSettlement>,
+    ticket: Option<Ticket>,
 }
 
 /// Shared cancellation handle. The slot contains the only movable wire.
@@ -77,14 +108,34 @@ impl Connection {
         self: &Arc<Self>,
         ticket: Option<OperationSettlement>,
     ) -> Result<OwnedLease, AccessError> {
-        self.acquire_owned(None, ticket)
+        self.acquire_owned(None, ticket.map(Ticket::Wire))
+    }
+
+    /// Acquire or resume a lease with a single callback for all terminal outcomes.
+    /// # Errors
+    /// Rejects a foreign, finished, busy or retired command.
+    pub fn try_owned_tracked(
+        self: &Arc<Self>,
+        owner: Option<&Arc<OwnedCommand>>,
+        ticket: OperationSettlement<Disposition>,
+    ) -> Result<OwnedLease, AccessError> {
+        if owner.is_some_and(|command| !Arc::ptr_eq(&command.connection, self)) {
+            return Err(AccessError::Closed);
+        }
+        self.acquire_owned(owner.cloned(), Some(Ticket::Tracked(ticket)))
     }
 
     fn acquire_owned(
         self: &Arc<Self>,
         owner: Option<Arc<OwnedCommand>>,
-        ticket: Option<OperationSettlement>,
+        ticket: Option<Ticket>,
     ) -> Result<OwnedLease, AccessError> {
+        if owner
+            .as_ref()
+            .is_some_and(|command| !command.active.load(Ordering::Acquire))
+        {
+            return Err(AccessError::Closed);
+        }
         let mut lease = self.try_lease(owner.as_ref().map(|o| &o.key), false)?;
         if !lease.info()?.channel.transport.attached() {
             return Err(AccessError::Closed);
@@ -125,10 +176,8 @@ impl OwnedCommand {
         self: &Arc<Self>,
         ticket: Option<OperationSettlement>,
     ) -> Result<OwnedLease, AccessError> {
-        if !self.active.load(Ordering::Acquire) {
-            return Err(AccessError::Closed);
-        }
-        self.connection.acquire_owned(Some(self.clone()), ticket)
+        self.connection
+            .acquire_owned(Some(self.clone()), ticket.map(Ticket::Wire))
     }
 }
 
@@ -155,6 +204,7 @@ impl SharedOperationSlot {
         let Some(operation) = guard.take() else {
             return;
         };
+        let cancelled = self.gate.cancelled() && !self.connection.is_closed();
         drop(guard);
         let reusable = operation.healthy
             && (success
@@ -174,7 +224,17 @@ impl SharedOperationSlot {
             connection: &self.connection,
         });
         if let Some(ticket) = operation.ticket {
-            ticket(!self.connection.is_closed())
+            let disposition = if !self.connection.is_closed() {
+                Disposition::Restored
+            } else if cancelled {
+                Disposition::Cancelled
+            } else {
+                Disposition::Failed
+            };
+            match ticket {
+                Ticket::Wire(callback) => callback(disposition.restored()),
+                Ticket::Tracked(callback) => callback(disposition),
+            }
         }
     }
 
@@ -785,6 +845,49 @@ mod pause_tests {
     use std::net::TcpListener;
 
     #[test]
+    fn parked_reset_is_revocable_before_driver_construction() {
+        use crate::session::initialize::{Initialize, Options};
+        use crate::transport::deadline::TimeoutKind;
+        use std::io::Read;
+        use std::time::Duration;
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let transport = Transport::tcp_async(listener.local_addr().unwrap(), None)
+                    .await
+                    .unwrap();
+                let (mut peer, _) = listener.accept().unwrap();
+                peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let connection =
+                    super::super::tests::connection_with_channel(Channel::new(transport, false));
+                let physical = connection
+                    .try_close_command()
+                    .unwrap()
+                    .take_physical()
+                    .unwrap();
+                let options = Options {
+                    encoding: crate::charset::resolve(None, None).unwrap(),
+                    autocommit: true,
+                    sql_mode: None,
+                    server_timeouts: [None, None, None, None],
+                    result_memory_limit: 65536,
+                };
+                let budget = IoBudget::new(TimeoutKind::Connect, None, None, None);
+                let mut setup =
+                    Initialize::reset(physical.value, options, Some(b"fixture"), budget).unwrap();
+                let cancel = CancelGate::default();
+                setup.park_reset(&cancel).unwrap();
+                cancel.cancel();
+                assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+                drop(setup);
+            });
+    }
+
+    #[test]
     fn between_commands_restores_wire_and_resumes_unsent() {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -802,7 +905,15 @@ mod pause_tests {
                 let owner = lease.finish().unwrap().unwrap();
                 assert!(matches!(connection.try_command(), Err(AccessError::Busy)));
                 assert!(connection.try_close_command().unwrap().has_owned_response());
-                let mut resumed = owner.resume_owned(None).unwrap();
+                let mut resumed = connection
+                    .try_owned_tracked(
+                        Some(&owner),
+                        Box::new(|outcome| {
+                            assert!(outcome.restored());
+                            assert!(!outcome.cancelled());
+                        }),
+                    )
+                    .unwrap();
                 resumed.stage_next_command().unwrap();
                 resumed
                     .slot

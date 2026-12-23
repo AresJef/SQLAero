@@ -316,6 +316,7 @@ async def cleanup(tier: int, mode: str, business: bool) -> None:
                 task = asyncio.create_task(body())
                 await wait_until(seen.is_set)
                 task.cancel()
+                stats(pool, in_use=0, discards=1, cancellations=1)
                 with pytest.raises(asyncio.CancelledError):
                     await task
             else:
@@ -1309,4 +1310,128 @@ def test_local_grant_attachment(early: bool) -> None:
         await pool.close()
 
     with capture(quit_only) as settings:
+        asyncio.run(run())
+
+
+@pytest.mark.parametrize("close_first", [False, True])
+def test_pool_sent_cancel_settlement(close_first: bool) -> None:
+    sent = Event()
+
+    def original(peer: socket.socket) -> None:
+        expect_command(peer, b"\x03DO 1")
+        sent.set()
+        silence(peer)
+
+    async def run() -> None:
+        pool = AsyncPool(settings, min_size=0, max_size=1, max_waiting=0)
+        conn = await pool.acquire()
+        task = asyncio.create_task(conn.cursor().execute("DO 1"))
+        await wait_until(sent.is_set)
+        assert task.cancel("stop")
+        assert conn.closed and not task.done()
+        stats(pool, in_use=0, discards=1, cancellations=1, rejections=0)
+        if close_first:
+            await conn.close()
+        replacement = await pool.acquire()
+        with pytest.raises(asyncio.CancelledError, match="stop"):
+            await task
+        await conn.close()
+        await conn.close()
+        await replacement.close()
+        stats(pool, in_use=0, idle=1, discards=1, cancellations=1, rejections=0, leaks=0)
+        await pool.close()
+
+    with capture(original, quit_only) as settings:
+        asyncio.run(run())
+
+
+def test_pool_unsent_cancel_settlement() -> None:
+    def original(peer: socket.socket) -> None:
+        acknowledge(peer, b"\x0e")
+        quit_only(peer)
+
+    async def run() -> None:
+        pool = AsyncPool(settings, min_size=0, max_size=1)
+        conn = await pool.acquire()
+        task = asyncio.create_task(conn.cursor().execute("DO 1"))
+        await asyncio.sleep(0)
+        assert task.cancel("unsent")
+        with pytest.raises(asyncio.CancelledError, match="unsent"):
+            await task
+        assert not conn.closed and await conn.ping()
+        await conn.close()
+        stats(pool, idle=1, discards=0, cancellations=0)
+        await pool.close()
+
+    with capture(original) as settings:
+        asyncio.run(run())
+
+
+def test_pool_ready_row_cancel_settlement() -> None:
+    import gc
+
+    def original(peer: socket.socket) -> None:
+        expect_command(peer, b"\x03SELECT 1")
+        _send(peer, _rows([column("x")], [(b"1",)])[:-1])
+        silence(peer)
+
+    def replacement(peer: socket.socket) -> None:
+        expect_command(peer, b"\x03SELECT 2")
+        _send(peer, _rows([column("x")], [(b"2",)]))
+        silence(peer)
+
+    async def run() -> None:
+        pool = AsyncPool(settings, min_size=0, max_size=1)
+        conn = await pool.acquire()
+        cur = conn.cursor(streaming=True)
+        await cur.execute("SELECT 1")
+        queued = asyncio.create_task(checkout(pool))
+        await wait_until(lambda: pool.stats().waiting == 1)
+        wake = _async_bridge._Waiter._wake
+
+        def cancel_ready(waiter: _async_bridge._Waiter) -> None:
+            wake(waiter)
+            task.cancel("ready")
+
+        with patch.object(_async_bridge._Waiter, "_wake", cancel_ready):
+            task = asyncio.create_task(cur.fetchone())
+            with pytest.raises(asyncio.CancelledError, match="ready"):
+                await task
+        assert conn.closed and cur.closed
+        stats(pool, in_use=0, waiting=0, discards=1, cancellations=1, leaks=0)
+        other = await asyncio.wait_for(queued, 2)
+        query = other.cursor()
+        await query.execute("SELECT 2")
+        assert await query.fetchone() == (2,)
+        await conn.close()
+        await conn.close()
+        del conn, cur, task
+        gc.collect()
+        stats(pool, in_use=1, waiting=0, discards=1, cancellations=1, leaks=0)
+        await pool.close()
+        await other.close()
+
+    with capture(original, replacement) as settings:
+        asyncio.run(run())
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+def test_pool_failed_ping_settlement(timeout: bool) -> None:
+    def original(peer: socket.socket) -> None:
+        expect_command(peer, b"\x0e")
+        if timeout:
+            silence(peer)
+
+    async def run() -> None:
+        pool = AsyncPool(settings, min_size=0, max_size=1)
+        conn = await pool.acquire()
+        conn.operation_timeout = 0.15
+        assert await conn.ping() is False
+        assert conn.closed
+        await conn.close()
+        await conn.close()
+        stats(pool, in_use=0, discards=1, cancellations=0, leaks=0)
+        await pool.close()
+
+    with capture(original) as settings:
         asyncio.run(run())

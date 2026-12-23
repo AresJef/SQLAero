@@ -381,7 +381,6 @@ impl Notifications {
     fn recover(&self, owner: &Bound<'_, PyAny>, error: PyErr) {
         let entries = std::mem::take(&mut *lock(&self.pending));
         let py = owner.py();
-        error.write_unraisable(py, Some(owner));
         // A live custom loop can reject this post transiently. Retry only
         // the notification through each waiter's original bound method.
         let open = matches!(
@@ -390,6 +389,9 @@ impl Notifications {
                 .and_then(|value| value.is_truthy()),
             Ok(false)
         );
+        if open {
+            error.write_unraisable(py, Some(owner));
+        }
         for entry in entries {
             if let Some(shared) = entry.upgrade() {
                 if open && !async_rt::is_exiting() {
@@ -617,9 +619,13 @@ impl Operation {
     fn start(&self, future: &Bound<'_, PyAny>) -> PyResult<()> {
         let py = future.py();
         self.owner.get().check_owner(py, Some(&self.shared.peer))?;
-        let work = lock(&self.work).take().ok_or_else(invalid)?;
-        if let Task::Probe(work) = &work {
-            work.check(py)?;
+        let mut work = lock(&self.work).take().ok_or_else(invalid)?;
+        match &mut work {
+            Task::Probe(work) => work.check(py)?,
+            Task::Session(Job::Reset(_, setup)) => setup
+                .park_reset(&self.shared.cancel)
+                .map_err(|error| errors::initialize(py, error))?,
+            Task::Session(_) => {}
         }
         let runtime = async_rt::ensure_runtime(py)?;
         static HOOK: OnceLock<()> = OnceLock::new();

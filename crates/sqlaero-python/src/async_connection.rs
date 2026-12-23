@@ -533,6 +533,9 @@ impl Drop for AsyncConnection {
     }
 }
 impl AsyncConnection {
+    pub(crate) fn cancel_closed(&self) {
+        self.registration.cancel_closed();
+    }
     pub(crate) fn checkout(&self) -> &Mutex<Option<async_pool::Checkout>> {
         &self.registration.checkout
     }
@@ -682,25 +685,28 @@ impl AsyncConnection {
         let done = settling.clone();
         let native = self.native.clone();
         let registration = self.registration.clone();
-        let ticket: sqlaero_core::session::shared::OperationSettlement =
-            Box::new(move |restored| {
-                if !restored
-                    && kind != Kind::Close
-                    && let Ok(mut facts) = native.facts.lock()
-                {
-                    facts.invalidate_unconfirmed();
-                    if kind == Kind::SetMultiStatements {
-                        facts.multi_statements = None;
+        let lease = self
+            .native
+            .try_owned_tracked(
+                owner,
+                Box::new(move |outcome| {
+                    if !outcome.restored()
+                        && kind != Kind::Close
+                        && let Ok(mut facts) = native.facts.lock()
+                    {
+                        facts.invalidate_unconfirmed();
+                        if kind == Kind::SetMultiStatements {
+                            facts.multi_statements = None;
+                        }
                     }
-                }
-                registration.finish_deferred();
-                done.store(false, SeqCst);
-            });
-        let lease = match owner {
-            Some(command) => command.resume_owned(Some(ticket)),
-            None => self.native.try_owned(Some(ticket)),
-        }
-        .map_err(|e| errors::access(py, e))?;
+                    if outcome.cancelled() {
+                        registration.cancel_closed();
+                    }
+                    registration.finish_deferred();
+                    done.store(false, SeqCst);
+                }),
+            )
+            .map_err(|e| errors::access(py, e))?;
         *self
             .registration
             .active
