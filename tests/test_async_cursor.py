@@ -5,6 +5,7 @@ from collections.abc import AsyncIterator, Iterator
 from importlib import import_module
 from importlib.util import find_spec
 import inspect
+import os
 from pathlib import Path
 import socket
 from threading import Event
@@ -12,7 +13,7 @@ from typing import Any, cast
 
 import pytest
 from sqlaero import (
-    ArrowCursor, AsyncArrowCursor, AsyncCursor, AsyncDictCursor, AsyncPandasCursor,
+    ArrowCursor, AsyncArrowCursor, AsyncConnection, AsyncCursor, AsyncDictCursor, AsyncPandasCursor,
     AsyncPolarsCursor, AsyncPool, AsyncSSArrowCursor, AsyncSSCursor, AsyncSSDictCursor,
     AsyncSSPandasCursor, AsyncSSPolarsCursor, ConnectOptions, Cursor, CustomEscape, DictCursor,
     PandasCursor, PolarsCursor, SSArrowCursor, SSCursor, SSDictCursor, SSPandasCursor,
@@ -22,7 +23,7 @@ from sqlaero.errors import IntegrityError, InterfaceBusyError, OperationalError,
 from test_async_cancellation_matrix import (
     DUPLICATE_KEY, capture, duplicate, expect_command, quit_only, refresh, silence, stats, wait_until,
 )
-from test_async_wave1_probes import OK, frame
+from test_async_wave1_probes import OK, assert_fork_drops_client, frame
 from test_buffered_reader import column, packets
 from test_callproc_cursor import Routines, routines as routines
 from test_local_infile import load_sql, local_server as local_server
@@ -435,4 +436,99 @@ def test_load_local_preparation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
             assert not conn.closed
 
     with capture(quit_only) as settings:
+        asyncio.run(run(settings))
+
+
+@pytest.mark.parametrize("mode", [
+    "close", "context", "pool_close", "acquire", "transaction", "resume", "cursor_close",
+    pytest.param("fork", marks=pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")),
+])
+def test_split_call_pause(mode: str) -> None:
+    pooled = mode in ("pool_close", "acquire", "transaction")
+
+    def server(peer: socket.socket) -> None:
+        def request() -> bytes:
+            with peer.makefile("rb") as reader:
+                header = reader.read(4)
+                assert len(header) == 4 and header[3] == 0
+                return reader.read(int.from_bytes(header[:3], "little"))
+
+        def send(payloads: list[bytes]) -> None:
+            peer.sendall(b"".join(frame(i, data) for i, data in enumerate(payloads, 1)))
+
+        status = 3 if mode == "transaction" else 2
+        ok = b"\0\0\0" + bytes([status]) + b"\0\0\0"
+        if mode == "transaction":
+            expect_command(peer, b"\x03START TRANSACTION", ok)
+        assert request().startswith(b"\x03SET @")
+        send([ok])
+        assert request().startswith(b"\x03CALL ")
+        business = packets([column("x")], [(b"5",)])
+        business[-1] = b"\xfe\0\0" + bytes([status | 8]) + b"\0\0\0"
+        send([*business, ok])
+        if mode not in ("resume", "fork", "cursor_close"):
+            silence(peer)
+            return
+        command = request()
+        if command.startswith(b"\x03SELECT @"):
+            send(packets([column("a"), column("b")], [(b"7", b"11")]))
+            command = request()
+        assert command.startswith(b"\x03SET @") and command.count(b"NULL") == 2
+        send([OK])
+        expect_command(peer, b"\x03DO 1", OK)
+        quit_only(peer)
+
+    async def pause(conn: AsyncConnection) -> AsyncSSCursor:
+        cur = conn.cursor(AsyncSSCursor)
+        await cur.callproc("managed", (5, None, 10), parameter_modes=("IN", "OUT", "INOUT"))
+        assert await cur.fetchall() == ((5,),)
+        assert await cur.nextset() is True
+        assert cur.description is None and cur.call_output_params is None
+        with pytest.raises(InterfaceBusyError) as busy:
+            await conn.cursor().execute("DO 1")
+        assert busy.value.code == 65546
+        return cur
+
+    async def run(settings: ConnectOptions) -> None:
+        settings = settings.replace(multi_statements=False)
+        if pooled:
+            pool = AsyncPool(settings, max_size=1, acquire_timeout=0.5)
+            if mode == "transaction":
+                # An open stream prevents COMMIT, but must not block pool return.
+                conn = cur = None
+                with pytest.raises(InterfaceBusyError) as exit_error:
+                    async with pool.transaction() as conn:
+                        cur = await pause(conn)
+                assert conn is not None and cur is not None
+                assert exit_error.value.code == 65546
+                assert any("COMMIT was not attempted" in note for note in exit_error.value.__notes__)
+            else:
+                async with pool.acquire() as conn:
+                    cur = await pause(conn)
+                    if mode == "pool_close":
+                        await conn.close()
+            assert conn.closed
+            stats(pool, in_use=0, idle=0, discards=1)
+            async with pool.acquire() as replacement:
+                assert not replacement.closed
+            await pool.close()
+        else:
+            async with aconnect(settings) as conn:
+                cur = await pause(conn)
+                if mode == "close":
+                    await conn.close()
+                if mode == "fork":
+                    assert_fork_drops_client(settings.port)
+                    assert not conn.closed
+                if mode in ("resume", "fork"):
+                    assert await cur.nextset() is None
+                    assert cur.call_output_params == {1: 7, 2: 11}
+                if mode == "cursor_close":
+                    await cur.close()
+                if mode in ("resume", "fork", "cursor_close"):
+                    await conn.cursor().execute("DO 1")
+            assert conn.closed
+        await cur.close()
+
+    with capture(server, *([quit_only] if pooled else [])) as settings:
         asyncio.run(run(settings))

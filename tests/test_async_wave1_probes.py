@@ -963,3 +963,64 @@ def test_operation_releases_waiter_reference(action: str) -> None:
                 assert references(op) == 0
 
     asyncio.run(run())
+
+
+def assert_fork_drops_client(port: int | None) -> None:
+    assert port is not None
+    if sys.platform == "win32":
+        raise NotImplementedError("The fork probe requires Unix")
+
+    def clients() -> list[int]:
+        found: list[int] = []
+        directory = Path("/dev/fd")
+        for name in os.listdir(directory if directory.exists() else "/proc/self/fd"):
+            if not name.isdecimal():
+                continue
+            try:
+                with socket.fromfd(int(name), socket.AF_INET, socket.SOCK_STREAM) as probe:
+                    if probe.getpeername() == ("127.0.0.1", port):
+                        found.append(int(name))
+            except OSError:
+                continue
+        return found
+
+    assert len(clients()) == 1
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os._exit(int(bool(clients())))
+        except BaseException:
+            os._exit(2)
+    assert os.waitpid(pid, 0) == (pid, 0)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")
+def test_fork_cancels_undelivered_operation(monkeypatch: pytest.MonkeyPatch) -> None:
+    from sqlaero import aconnect
+    from test_async_cancellation_matrix import capture, expect_command, silence
+
+    def server(peer: socket.socket) -> None:
+        expect_command(peer, b"\x03DO 1", OK)
+        silence(peer)
+
+    async def run() -> None:
+        with capture(server) as settings:
+            conn = await aconnect(settings)
+            ready = asyncio.Event()
+            # Park the result with its lease outside the runtime. Shutting
+            # down Tokio alone cannot close the descriptor in this slot.
+            def park(waiter: Any) -> None:
+                ready.set()
+
+            monkeypatch.setattr(bridge._Waiter, "_wake", park)
+            task = asyncio.ensure_future(conn.cursor().execute("DO 1"))
+            try:
+                await asyncio.wait_for(ready.wait(), 3)
+                assert_fork_drops_client(settings.port)
+                assert conn.closed
+            finally:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+
+    asyncio.run(run())

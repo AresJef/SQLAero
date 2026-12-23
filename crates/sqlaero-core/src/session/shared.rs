@@ -421,6 +421,7 @@ impl Connection {
         Ok(OwnedCommand {
             connection: Arc::clone(self),
             key,
+            response_pending: true,
             active: AtomicBool::new(true),
         })
     }
@@ -497,6 +498,7 @@ impl Connection {
 pub struct OwnedCommand {
     connection: Arc<Connection>,
     key: Arc<()>,
+    response_pending: bool,
     active: AtomicBool,
 }
 
