@@ -57,6 +57,8 @@ def test_native_secondary_keeps_its_details_on_a_builtin_primary(subclass: bool)
             assert exit_scope() is False
 
         assert primary.__notes__ == [
+            ("ROLLBACK outcome is unknown. Sending began without complete confirmation. No rollback was replayed."
+             if subclass else "The server returned an error for ROLLBACK. Rollback was not confirmed."),
             f"Additional failure at transaction.rollback: 'Server Error [1644]: {detail}'",
         ]
         assert display_calls == 0
@@ -114,6 +116,7 @@ def test_native_secondary_is_captured_without_entering_overridden_display() -> N
     assert additional.cause is not None and additional.cause.message == 'original rollback cause'
     assert additional.traceback is not None and 'Server Error [1644]: rollback failure' in additional.traceback
     assert primary.__notes__ == builtin.__notes__ == [
+        "ROLLBACK outcome is unknown. Sending began without complete confirmation. No rollback was replayed.",
         "Additional failure at transaction.rollback: 'Server Error [1644]: rollback failure'",
     ]
     assert display_calls == 0
@@ -167,6 +170,7 @@ def _check_capture_allocation(wide_code: bool) -> None:
     prefix = 'Server Error [code too large to summarize]: ' if wide_code else 'Server Error [1644]: '
     preview = prefix + '🙂' * (160 - len(prefix))
     assert primary.__notes__ == builtin.__notes__ == [
+        "ROLLBACK outcome is unknown. Sending began without complete confirmation. No rollback was replayed.",
         f"Additional failure at transaction.rollback: {preview!r} [truncated original text]",
     ]
     additional, = primary.error_info.additional_errors

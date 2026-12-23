@@ -1565,10 +1565,67 @@ def test_rollback_failure_facts(stage: str, managed: bool, library: bool) -> Non
             additional = primary.error_info.additional_errors
             assert len(additional) == 1 and additional[0].stage == "transaction.rollback"
             assert additional[0].code == (1064 if stage == "server_err" else 65557)
+            assert additional[0].is_server_error is (stage == "server_err")
         if conn is not None:
             conn.close()
         assert_settled(pool, int(stage in ("before", "awaiting") or (managed and stage == "after")),
                        int(stage != "after"))
+
+
+@pytest.mark.parametrize("managed", [False, True])
+@pytest.mark.parametrize("mode", ["default", "deadline", "reraise"])
+def test_rollback_interruption_reason(managed: bool, mode: str) -> None:
+    primary = ValueError("business")
+    cause = RuntimeError("cause")
+
+    def script(peer: socket.socket) -> None:
+        assert _request(peer) == b"\x03START TRANSACTION"
+        _send(peer, [_ok(3)])
+        if mode == "reraise":
+            assert _request(peer) == b"\x03ROLLBACK AND NO CHAIN NO RELEASE"
+            _thread.interrupt_main()
+        assert not peer.recv(1)
+
+    def handle(_number: int, _frame: FrameType | None) -> None:
+        if mode == "reraise":
+            raise primary
+        # Return normally after consuming the budget at the pre-send check.
+        time.sleep(0.1)
+
+    with scripted_pool(script) as pool:
+        signal.signal(signal.SIGINT, signal.default_int_handler if mode == "default" else handle)
+        conn = None if managed else pool.acquire()
+        scope = pool.transaction() if conn is None else conn.transaction()
+        entered = scope.__enter__()
+        if mode == "deadline":
+            owner = conn if conn is not None else entered
+            assert isinstance(owner, Connection)
+            owner.operation_timeout = 0.05
+        with pytest.raises(ValueError) as caught:
+            try:
+                raise primary from cause
+            finally:
+                finish = partial(scope.__exit__, type(primary), primary, primary.__traceback__)
+                if mode == "reraise":
+                    finish()
+                else:
+                    pending(finish)
+        assert caught.value is primary and primary.__cause__ is cause and primary.__context__ is None
+        notes = primary.__notes__
+        assert sum(note.startswith("ROLLBACK outcome is unknown") for note in notes) == int(mode == "reraise")
+        assert sum(note.startswith("ROLLBACK was not attempted") for note in notes) == int(mode != "reraise")
+        assert sum(note.startswith("Additional failure at transaction.rollback") for note in notes) == 1
+        if mode == "default":
+            assert notes == [
+                "ROLLBACK was not attempted because a signal interrupted cleanup before sending.",
+                "Additional failure at transaction.rollback",
+            ]
+        elif mode == "deadline":
+            assert "signal" not in " ".join(notes).lower()
+            assert "65544" in notes[-1]
+        if conn is not None:
+            conn.close()
+        assert_settled(pool, int(mode != "deadline"), 1)
 
 
 @pytest.mark.parametrize("stage", ["fifo", "race", "ping", "close", "signal", "timeout"])

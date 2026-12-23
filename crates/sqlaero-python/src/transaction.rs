@@ -140,8 +140,18 @@ impl Transaction {
             Self::note(py, primary, ROLLBACK_CONFIRMED);
             return false;
         };
-        note_rollback_failure(py, primary, attempt.outcome);
         let interrupted = matches!(error, OpError::Signal(_));
+        if interrupted && matches!(attempt.outcome, FailureOutcome::NotSent) {
+            Self::note(
+                py,
+                primary,
+                "ROLLBACK was not attempted because a signal interrupted cleanup before sending.",
+            );
+        } else if !attempt.outcome.unknown() || !primary.value(py).is(error.error().value(py)) {
+            // For an unknown outcome, control_operation already annotated the
+            // same exception if the signal handler re-raised the primary.
+            note_rollback_failure(py, primary, attempt.outcome);
+        }
         if !attempt.confirmed() {
             if interrupted {
                 connection.cancel_checkout();

@@ -315,7 +315,7 @@ impl FailureOutcome {
         }
     }
 
-    fn unknown(self) -> bool {
+    pub(crate) fn unknown(self) -> bool {
         matches!(self, Self::Sending | Self::AwaitingResponse)
     }
     pub(crate) fn diagnostic(self) -> &'static str {
