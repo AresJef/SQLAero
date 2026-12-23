@@ -1,15 +1,16 @@
 #![deny(unsafe_code)]
 //! A single-use scope. Only connection-level transactions own a cursor.
 use crate::{
-    async_connection::{AsyncConnection, Kind},
+    async_connection::{AsyncConnection, ControlOutcome, Kind},
     async_cursor::Selection,
+    connection::FailureOutcome,
     errors, transaction,
 };
 use pyo3::{exceptions::PyTypeError, prelude::*};
 use sqlaero_core::error::ClientErrorCode;
 use sqlaero_core::transport::deadline::IoBudget;
 use std::sync::{
-    Mutex,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering::SeqCst},
 };
 
@@ -17,8 +18,9 @@ use std::sync::{
 pub(crate) struct Transaction {
     connection: Py<AsyncConnection>,
     selection: Option<Selection>,
-    entry_ack: std::sync::Arc<AtomicBool>,
-    exit_ack: std::sync::Arc<AtomicBool>,
+    entry_outcome: Arc<ControlOutcome>,
+    exit_outcome: Arc<ControlOutcome>,
+    entering: AtomicBool,
     used: AtomicBool,
     owns: AtomicBool,
     deadline: Mutex<Option<IoBudget>>,
@@ -29,8 +31,9 @@ impl Transaction {
         Self {
             connection,
             selection,
-            entry_ack: std::sync::Arc::default(),
-            exit_ack: std::sync::Arc::default(),
+            entry_outcome: Arc::default(),
+            exit_outcome: Arc::default(),
+            entering: AtomicBool::default(),
             used: AtomicBool::default(),
             owns: AtomicBool::default(),
             deadline: Mutex::default(),
@@ -49,23 +52,21 @@ impl Transaction {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(budget);
     }
     pub(crate) fn cap(&self, py: Python<'_>, budget: &mut IoBudget) -> PyResult<()> {
-        let deadline = self
+        let result = self
             .deadline
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        budget
-            .cap_total(
-                deadline
-                    .as_ref()
-                    .ok_or_else(|| errors::internal_state(py, "Missing transaction budget"))?,
-            )
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|deadline| budget.cap_total(deadline));
+        result
+            .ok_or_else(|| errors::internal_state(py, "Missing transaction budget"))?
             .map_err(|e| errors::timeout(py, e))
     }
     fn command(
         &self,
         py: Python<'_>,
         kind: Kind,
-        ack: std::sync::Arc<AtomicBool>,
+        outcome: Arc<ControlOutcome>,
     ) -> PyResult<Py<PyAny>> {
         let mut budget = self.connection.get().runtime(py)?.timeouts.operation();
         self.cap(py, &mut budget).map_err(|error| {
@@ -78,10 +79,16 @@ impl Transaction {
         })?;
         self.connection
             .get()
-            .managed_command(py, kind, ack, &budget)
+            .managed_command(py, kind, outcome, &budget)
+    }
+    pub(crate) fn claimed(&self) {
+        if self.entering.swap(false, SeqCst) {
+            self.connection.get().entry_pending.store(false, SeqCst);
+        }
     }
     fn release(&self) {
         if self.owns.swap(false, SeqCst) {
+            self.claimed();
             self.connection.get().transaction_scope.store(false, SeqCst);
         }
     }
@@ -135,6 +142,7 @@ impl Transaction {
             conn.open(py)?;
             crate::control::check(py, &budget)?;
             self.set_budget(budget);
+            self.entering.store(true, SeqCst);
             Ok(target)
         })()
         .inspect_err(|_| {
@@ -144,14 +152,19 @@ impl Transaction {
         .map_err(enter_error)
     }
     fn _begin(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        if !self.owns.load(SeqCst) {
+        if !self.entering.load(SeqCst) {
             return Err(errors::internal_state(py, "Inactive transaction entry"));
         }
-        self.command(py, Kind::Begin, self.entry_ack.clone())
+        let operation = self.command(py, Kind::Begin, self.entry_outcome.clone())?;
+        // The operation already owns the wire and cannot start until returned.
+        // Keep siblings out after native settlement until this scope claims it.
+        self.connection.get().entry_pending.store(true, SeqCst);
+        Ok(operation)
     }
     fn _end(&self, py: Python<'_>, commit: bool) -> PyResult<Py<PyAny>> {
+        self.exit_outcome.set(FailureOutcome::NotSent);
         let kind = if commit { Kind::Commit } else { Kind::Rollback };
-        self.command(py, kind, self.exit_ack.clone())
+        self.command(py, kind, self.exit_outcome.clone())
     }
     fn _can_rollback(&self, py: Python<'_>, primary: &Bound<'_, PyAny>) -> bool {
         let note = if self.connection.get().native.is_closed() {
@@ -206,7 +219,7 @@ impl Transaction {
         );
     }
     fn _exit_confirmed(&self) -> bool {
-        self.exit_ack.load(SeqCst)
+        self.exit_outcome.confirmed()
     }
     fn _cleanup(
         &self,
@@ -215,9 +228,20 @@ impl Transaction {
         secondary: &Bound<'_, PyAny>,
         rollback: bool,
     ) {
+        let error = PyErr::from_value(primary.clone());
+        if rollback {
+            let outcome = self.exit_outcome.get();
+            if matches!(outcome, FailureOutcome::NotSent)
+                && secondary.is_instance_of::<errors::InterfaceBusyError>()
+            {
+                self._busy(py, primary, false);
+            } else if !outcome.unknown() || !primary.is(secondary) {
+                transaction::note_rollback_failure(py, &error, outcome);
+            }
+        }
         errors::additional(
             py,
-            &PyErr::from_value(primary.clone()),
+            &error,
             PyErr::from_value(secondary.clone()),
             if rollback {
                 "transaction.rollback"
@@ -227,12 +251,19 @@ impl Transaction {
         );
     }
     fn _revoke(&self, cancelled: bool) {
-        if self.entry_ack.load(SeqCst) {
-            self.connection.get().retire();
+        // Revocation belongs only to this single-use entry. A claimed or
+        // previously revoked scope has no authority over a newer operation.
+        if !self.entering.swap(false, SeqCst) {
+            return;
+        }
+        let conn = self.connection.get();
+        if self.entry_outcome.confirmed() {
+            conn.native.retire();
             if cancelled {
-                self.connection.get().abandon(true);
+                conn.cancel_closed();
             }
         }
+        conn.entry_pending.store(false, SeqCst);
         self.release();
     }
     fn _claim(&self, py: Python<'_>, cursor: Py<PyAny>) -> PyResult<()> {
@@ -241,12 +272,13 @@ impl Transaction {
             .cursor
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cursor);
+        self.claimed();
         Ok(())
     }
     fn _take(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         self.connection.get().check(py)?;
         if self.selection.is_none() {
-            self.reset_budget(py).inspect_err(|_| self._revoke(false))?;
+            self.reset_budget(py).inspect_err(|_| self.__clear__())?;
             return Ok(py.None());
         }
         let cursor = self
@@ -261,7 +293,7 @@ impl Transaction {
                     "Transaction has no active cursor",
                 )
             })?;
-        self.reset_budget(py).inspect_err(|_| self._revoke(false))?;
+        self.reset_budget(py).inspect_err(|_| self.__clear__())?;
         Ok(cursor)
     }
     fn _release(&self) {

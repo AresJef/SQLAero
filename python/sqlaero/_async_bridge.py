@@ -284,7 +284,7 @@ async def _transaction_exit(scope: Any, connection: Any, value: Any) -> None:
                 if not scope._exit_confirmed() and not isinstance(error, _native.InterfaceBusyError):
                     connection._retire()
                 scope._cleanup(primary, error, True)
-            if scope._exit_confirmed():
+            else:
                 scope._confirmed(primary, False)
         if value is None:
             raise primary

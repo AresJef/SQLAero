@@ -1135,6 +1135,7 @@ impl AsyncConnection {
         entering_transaction: bool,
     ) -> PyResult<Option<Cleanup>> {
         self.check(py)?;
+        self.check_entry(py)?;
         if lock(self.checkout()).is_none() {
             return Ok(None);
         }
@@ -1151,6 +1152,7 @@ impl AsyncConnection {
             }
             Err(error) => return Err(errors::access(py, error)),
         };
+        self.check_entry(py)?;
         let Some(ticket) = lock(self.checkout()).take() else {
             return Ok(None);
         };
@@ -1283,7 +1285,13 @@ impl PoolTransaction {
         Py::new(py, Transaction::new(connection, None))
     }
     fn _claim(&self, conn: Conn, scope: Py<Transaction>) {
-        *lock(&self.active) = Some((conn, scope));
+        let mut active = lock(&self.active);
+        let old = active.replace((conn, scope));
+        if let Some((_, scope)) = active.as_ref() {
+            scope.get().claimed();
+        }
+        drop(active);
+        drop(old);
     }
     fn _take(&self, py: Python<'_>) -> PyResult<(Conn, Py<Transaction>)> {
         self.pool.get().shared.bind(py)?;

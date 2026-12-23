@@ -214,6 +214,27 @@ pub(crate) enum Delivery {
     Warnings(Box<Response>, Options, IoBudget),
     Failed(Failure, &'static str, Option<Progress>),
 }
+#[derive(Default)]
+pub(crate) struct ControlOutcome(Mutex<FailureOutcome>);
+
+impl ControlOutcome {
+    pub(crate) fn get(&self) -> FailureOutcome {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    pub(crate) fn set(&self, outcome: FailureOutcome) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = outcome;
+    }
+    pub(crate) fn confirmed(&self) -> bool {
+        matches!(self.get(), FailureOutcome::Confirmed)
+    }
+}
+
 pub(crate) struct Progress {
     kind: Kind,
     codec: Option<OutputCodec>,
@@ -275,7 +296,9 @@ impl Job {
             Self::Reset(..) => "pool.reset",
             Self::Dial(_) => "connect",
             Self::Cursor(_) => "cursor.execute",
-            Self::Command(command) if command.managed_ack.is_some() => command.kind.managed_stage(),
+            Self::Command(command) if command.managed_outcome.is_some() => {
+                command.kind.managed_stage()
+            }
             Self::Command(command) => command.kind.stage(),
         };
         let Some(gate) = async_rt::current_blocking_gate() else {
@@ -517,6 +540,7 @@ pub(crate) struct AsyncConnection {
     state: ConnectionState,
     pub(crate) owner: Py<BoundLoop>,
     registration: Arc<Registration>,
+    pub(crate) entry_pending: AtomicBool,
     pub(crate) capabilities: CapabilityFlags,
     initial: Arc<Mutex<Option<Initialization>>>,
 }
@@ -627,6 +651,7 @@ impl AsyncConnection {
                 state,
                 owner,
                 registration,
+                entry_pending: AtomicBool::default(),
                 capabilities,
                 initial: Arc::new(Mutex::new(initial)),
             },
@@ -674,12 +699,19 @@ impl AsyncConnection {
             self.registration.finish_deferred();
         }
     }
+    pub(crate) fn check_entry(&self, py: Python<'_>) -> PyResult<()> {
+        if self.entry_pending.load(SeqCst) {
+            return Err(errors::access(py, AccessError::Busy));
+        }
+        Ok(())
+    }
     pub(crate) fn acquire_owned(
         &self,
         py: Python<'_>,
         kind: Kind,
         owner: Option<&Arc<sqlaero_core::session::shared::OwnedCommand>>,
     ) -> PyResult<(OwnedLease, Arc<AtomicBool>)> {
+        self.check_entry(py)?;
         self.reattach(py)?;
         let settling = Arc::new(AtomicBool::new(true));
         let done = settling.clone();
@@ -707,6 +739,8 @@ impl AsyncConnection {
                 }),
             )
             .map_err(|e| errors::access(py, e))?;
+        // Cover a BEGIN that acquired and finished between the check and lease.
+        self.check_entry(py)?;
         *self
             .registration
             .active
@@ -773,7 +807,7 @@ impl AsyncConnection {
             multi: None,
             probe: None,
             savepoint: None,
-            managed_ack: None,
+            managed_outcome: None,
             init: Some(Confirmation {
                 query: self.query(py, confirm, false)?,
                 index: initial.index,
@@ -807,11 +841,11 @@ impl AsyncConnection {
         &self,
         py: Python<'_>,
         kind: Kind,
-        ack: Arc<AtomicBool>,
+        outcome: Arc<ControlOutcome>,
         enclosing: &IoBudget,
     ) -> PyResult<Py<PyAny>> {
         self.check(py)?;
-        self.prepare(py, kind, py.None().bind(py), Some(ack), Some(enclosing))
+        self.prepare(py, kind, py.None().bind(py), Some(outcome), Some(enclosing))
             .map_err(|e| errors::at(py, e, kind.managed_stage()))
     }
     pub(crate) fn prepare(
@@ -819,13 +853,13 @@ impl AsyncConnection {
         py: Python<'_>,
         kind: Kind,
         value: &Bound<'_, PyAny>,
-        managed_ack: Option<Arc<AtomicBool>>,
+        managed_outcome: Option<Arc<ControlOutcome>>,
         enclosing: Option<&IoBudget>,
     ) -> PyResult<Py<PyAny>> {
         let runtime = self.runtime(py)?;
         // IoBudget is not Clone. Inherit the pool deadline without imposing
         // operation_timeout. Only return cleanup has directional limits.
-        let mut budget = if managed_ack.is_none() && enclosing.is_some() {
+        let mut budget = if managed_outcome.is_none() && enclosing.is_some() {
             let t = runtime.timeouts;
             if kind == Kind::Ping {
                 IoBudget::new(TimeoutKind::PoolAcquire, None, None, None)
@@ -850,6 +884,7 @@ impl AsyncConnection {
             }
         }
         if kind == Kind::Close {
+            self.check_entry(py)?;
             let lease = self
                 .native
                 .try_close_command()
@@ -861,7 +896,7 @@ impl AsyncConnection {
         }
         let (lease, settling) = self.lease(py, kind)?;
         let mut savepoint = None;
-        let mut probe = if kind == Kind::Begin && managed_ack.is_some() {
+        let mut probe = if kind == Kind::Begin && managed_outcome.is_some() {
             let status = self.facts(py)?.status;
             match status {
                 Some(flags) if flags.contains(StatusFlags::SERVER_STATUS_IN_TRANS) => {
@@ -994,7 +1029,7 @@ impl AsyncConnection {
             options,
             probe,
             savepoint,
-            managed_ack,
+            managed_outcome,
             init: None,
         };
         Ok(Py::new(py, self.submit(py, command, settling))?.into_any())
@@ -1024,7 +1059,7 @@ pub(crate) struct Command {
     query: Option<Query>,
     multi: Option<bool>,
     options: Options,
-    managed_ack: Option<Arc<AtomicBool>>,
+    managed_outcome: Option<Arc<ControlOutcome>>,
     probe: Option<Query>,
     savepoint: Option<PendingSavepoint>,
     init: Option<Confirmation>,
@@ -1070,18 +1105,16 @@ impl Command {
                         progress.outcome =
                             FailureOutcome::classify(&self.native, query, progress.confirmed);
                         progress.executed |= progress.confirmed.is_some();
-                        if progress.confirmed.is_some()
-                            && let Some(ack) = &self.managed_ack
-                        {
-                            ack.store(true, SeqCst);
-                        }
+                    }
+                    if let Some(control) = &self.managed_outcome {
+                        control.set(progress.outcome);
                     }
                     return Err(error.into());
                 }
             };
             if query.is_finished() {
-                if let Some(ack) = &self.managed_ack {
-                    ack.store(true, SeqCst);
+                if let Some(control) = &self.managed_outcome {
+                    control.set(FailureOutcome::Confirmed);
                 }
                 progress.confirmed = Some(CommandConfirmation::from_response(&response));
                 progress.outcome = FailureOutcome::Confirmed;
@@ -1124,9 +1157,9 @@ impl Command {
         }
         while self.lease.release_async(&mut self.budget).await?.is_some() {}
         if let Some(mut probe) = self.probe.take() {
-            let ack = self.managed_ack.take();
+            let control = self.managed_outcome.take();
             let result = self.exchange(&mut probe, gate, progress).await;
-            self.managed_ack = ack;
+            self.managed_outcome = control;
             progress.outcome = FailureOutcome::NotSent;
             progress.confirmed = None;
             progress.executed = false;

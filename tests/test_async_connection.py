@@ -6,15 +6,18 @@ import gc
 import inspect
 from pathlib import Path
 import socket
+from threading import Event
+from typing import Any
+from unittest.mock import patch
 
 import pytest
-from sqlaero import AsyncConnection, SSL, aconnect, connect
-from sqlaero.errors import InterfaceError, OperationalError, SQLAeroError, SQLAeroErrorCode
-from test_async_cancellation_matrix import capture, quit_only
+from sqlaero import AsyncConnection, AsyncPool, SSL, _async_bridge, aconnect, connect
+from sqlaero.errors import InterfaceBusyError, InterfaceError, OperationalError, SQLAeroError, SQLAeroErrorCode
+from test_async_cancellation_matrix import acknowledge, begin, capture, quit_only, silence, wait_until
 from test_buffered_reader import column
 from test_pool import options
 from test_public_connection import ROOT, fixture_port, requires_mysql
-from test_streaming_state_machine import _request, _rows, _send
+from test_streaming_state_machine import _ok, _request, _rows, _send
 
 
 def test_direct_acquisition(tmp_path: Path) -> None:
@@ -149,3 +152,311 @@ def test_savepoints_after_duplicate_key(label: str) -> None:
             await conn.rollback()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("pooled", [False, True])
+@pytest.mark.parametrize("phase", ["claim", "cancel", "before"])
+def test_managed_entry_delivery(pooled: bool, phase: str) -> None:
+    received = Event()
+    respond = Event()
+
+    def peer(sock: socket.socket) -> None:
+        if phase == "before":
+            acknowledge(sock, b"\x0e")
+            quit_only(sock)
+            return
+        if not pooled:
+            assert _request(sock) == b"\x03SELECT 7"
+            _send(sock, _rows([column("x")], [(b"7",)], status=2))
+        begin(sock)
+        if phase == "cancel":
+            silence(sock)
+            return
+        assert _request(sock) == b"\x03DO 5"
+        received.set()
+        assert respond.wait(4)
+        _send(sock, [_ok(3)])
+        acknowledge(sock, b"\x03COMMIT AND NO CHAIN NO RELEASE")
+        if pooled:
+            silence(sock)
+        else:
+            quit_only(sock)
+
+    async def run() -> None:
+        pool = AsyncPool(settings, max_size=1)
+        connections: list[AsyncConnection] = []
+        scopes: list[Any] = []
+        parked: asyncio.Future[_async_bridge._Waiter] = asyncio.get_running_loop().create_future()
+        borrow = _async_bridge._borrow
+        enter = _async_bridge._transaction_enter
+        wake = _async_bridge._Waiter._wake
+
+        async def observe_borrow(source: AsyncPool) -> AsyncConnection:
+            conn = await borrow(source)
+            connections.append(conn)
+            return conn
+
+        async def observe_entry(scope: Any, owner: Any = None) -> Any:
+            scopes.append(scope)
+            return await enter(scope, owner)
+
+        def park(waiter: _async_bridge._Waiter) -> None:
+            if scopes and not parked.done():
+                parked.set_result(waiter)
+            elif phase == "before":
+                start(waiter)
+            else:
+                wake(waiter)
+
+        start = _async_bridge._Waiter.start
+        manager: Any
+        if pooled:
+            manager = pool.transaction()
+        else:
+            connections.append(await aconnect(settings))
+            manager = connections[0].transaction()
+        buffered = None
+        if not pooled and phase != "before":
+            buffered = connections[0].cursor()
+            await buffered.execute("SELECT 7")
+        # Hold BEGIN before dispatch or after native settlement, before delivery.
+        hook = "start" if phase == "before" else "_wake"
+        with (patch.object(_async_bridge, "_borrow", observe_borrow),
+              patch.object(_async_bridge, "_transaction_enter", observe_entry),
+              patch.object(_async_bridge._Waiter, hook, park)):
+            task = asyncio.create_task(manager.__aenter__())
+            waiter = await asyncio.wait_for(parked, 4)
+        conn = connections[0]
+        sibling = conn.cursor()
+        if phase != "before":
+            assert not waiter.operation.settling()
+            if buffered is not None:
+                assert await buffered.fetchone() == (7,)
+            for command in (conn.commit, conn.close, conn.rollback, conn.ping,
+                            lambda: conn.create_savepoint("blocked"),
+                            lambda: sibling.execute("DO 1"),
+                            lambda: sibling.executemany("DO %s", [(1,)]),
+                            lambda: sibling.callproc("blocked"),
+                            lambda: sibling.load_local("LOAD DATA LOCAL INFILE 'x' INTO TABLE t", b"x")):
+                with pytest.raises(InterfaceBusyError) as busy:
+                    await command()
+                assert busy.value.code == 65546
+        if phase == "claim":
+            wake(waiter)
+            await task
+            command_task = asyncio.create_task(sibling.execute("DO 5"))
+            await wait_until(received.is_set)
+            scopes[0]._revoke(True)
+            respond.set()
+            await command_task
+            if pooled:
+                conn.schedule_close()
+            await manager.__aexit__(None, None, None)
+        else:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            if phase == "cancel":
+                assert conn.closed
+                if pooled:
+                    assert pool.stats().discards == pool.stats().cancellations == 1
+            elif pooled:
+                async with pool.acquire() as reused:
+                    assert await reused.ping()
+                assert pool.stats().connects == 1 and pool.stats().discards == 0
+            else:
+                assert await conn.ping()
+        if not pooled:
+            await conn.close()
+        await pool.close()
+
+    with capture(peer) as settings:
+        asyncio.run(run())
+
+
+_ROLLBACK_FACTS = {
+    "before": "ROLLBACK was not attempted because the connection or cursor was busy.",
+    "awaiting": "ROLLBACK outcome is unknown. Sending began without complete confirmation. No rollback was replayed.",
+    "server_err": "The server returned an error for ROLLBACK. Rollback was not confirmed.",
+    "after": "ROLLBACK of the current transaction was confirmed; earlier commits and nontransactional effects are not undone.",
+}
+
+
+@pytest.mark.parametrize("pooled", [False, True])
+@pytest.mark.parametrize("library", [False, True])
+@pytest.mark.parametrize("outcome", list(_ROLLBACK_FACTS))
+def test_managed_rollback_fact(pooled: bool, library: bool, outcome: str) -> None:
+    received = Event()
+    respond = Event()
+
+    def peer(sock: socket.socket) -> None:
+        begin(sock)
+        if outcome == "before":
+            assert _request(sock) == b"\x0e"
+            received.set()
+            assert respond.wait(4)
+            _send(sock, [_ok(3)])
+            if pooled:
+                silence(sock)
+            else:
+                quit_only(sock)
+            return
+        assert _request(sock) == b"\x03ROLLBACK AND NO CHAIN NO RELEASE"
+        if outcome == "awaiting":
+            return
+        if outcome == "server_err":
+            _send(sock, [b"\xff\x6c\x06#45000rollback denied"])
+            silence(sock)
+        else:
+            _send(sock, [_ok()])
+            acknowledge(sock, b"\x0e")
+            quit_only(sock)
+
+    async def run() -> None:
+        pool = AsyncPool(settings, max_size=1)
+        conn = None if pooled else await aconnect(settings)
+        manager: Any = pool.transaction() if conn is None else conn.transaction()
+        primary = (OperationalError("business", code=65537, is_server_error=False)
+                   if library else ValueError("business"))
+        cause = RuntimeError("original")
+        pending = None
+        with pytest.raises(type(primary)) as caught:
+            async with manager as target:
+                if conn is None:
+                    conn = target
+                assert conn is not None
+                if outcome == "before":
+                    pending = asyncio.create_task(conn.ping())
+                    await wait_until(received.is_set)
+                try:
+                    raise cause
+                except RuntimeError:
+                    raise primary from cause
+        assert caught.value is primary
+        assert primary.__cause__ is cause and primary.__context__ is cause
+        notes = primary.__notes__
+        facts = [note for note in notes if "ROLLBACK" in note]
+        assert len(facts) == 1
+        if outcome == "before":
+            assert facts[0].startswith(_ROLLBACK_FACTS[outcome])
+            assert pending is not None
+            respond.set()
+            assert await pending
+        else:
+            assert facts == [_ROLLBACK_FACTS[outcome]]
+        assert conn is not None
+        if outcome != "after":
+            assert any(note.startswith("Additional failure at transaction.rollback") for note in notes)
+            if isinstance(primary, OperationalError):
+                detail = primary.error_info.additional_errors[0]
+                assert detail.stage == "transaction.rollback"
+                assert detail.is_server_error is (outcome == "server_err")
+                assert detail.code == {"before": 65546, "awaiting": 65548, "server_err": 1644}[outcome]
+            if outcome != "before":
+                assert conn.closed
+        elif pooled:
+            async with pool.acquire() as reused:
+                assert await reused.ping()
+            assert pool.stats().connects == 1 and pool.stats().discards == 0
+        else:
+            assert await conn.ping()
+        if not pooled:
+            await conn.close()
+        await pool.close()
+
+    with capture(peer) as settings:
+        asyncio.run(run())
+
+
+@pytest.mark.parametrize("pooled", [False, True])
+def test_managed_commit_error_keeps_rollback_fact(pooled: bool) -> None:
+    def peer(sock: socket.socket) -> None:
+        begin(sock)
+        assert _request(sock) == b"\x03COMMIT AND NO CHAIN NO RELEASE"
+        _send(sock, [b"\xff\x28\x04#42000commit denied"])
+        assert _request(sock) == b"\x03ROLLBACK AND NO CHAIN NO RELEASE"
+        _send(sock, [b"\xff\x6c\x06#45000rollback denied"])
+        silence(sock)
+
+    async def run() -> None:
+        pool = AsyncPool(settings, max_size=1)
+        conn = None if pooled else await aconnect(settings)
+        manager: Any = pool.transaction() if conn is None else conn.transaction()
+        with pytest.raises(SQLAeroError) as caught:
+            async with manager:
+                pass
+        primary = caught.value
+        assert primary.code == 1064 and primary.is_server_error
+        assert primary.__notes__.count(_ROLLBACK_FACTS["server_err"]) == 1
+        detail, = primary.error_info.additional_errors
+        assert detail.stage == "transaction.rollback" and detail.code == 1644 and detail.is_server_error
+        await pool.close()
+
+    with capture(peer) as settings:
+        asyncio.run(run())
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_managed_rollback_local_failure(confirmed: bool) -> None:
+    def peer(sock: socket.socket) -> None:
+        begin(sock)
+        if confirmed:
+            acknowledge(sock, b"\x03ROLLBACK AND NO CHAIN NO RELEASE")
+            quit_only(sock)
+        else:
+            silence(sock)
+
+    async def run() -> None:
+        conn = await aconnect(settings)
+        original = _async_bridge._run
+
+        async def fail(operation: Any) -> None:
+            if confirmed:
+                await original(operation)
+            else:
+                operation.cancel()
+            raise RuntimeError("local failure")
+
+        primary = ValueError("business")
+        with pytest.raises(ValueError) as caught:
+            with patch.object(_async_bridge, "_run", original):
+                async with conn.transaction():
+                    _async_bridge._run = fail
+                    raise primary
+        assert caught.value is primary
+        expected = (_ROLLBACK_FACTS["after"] if confirmed
+                    else "ROLLBACK was not attempted. No rollback request was sent.")
+        assert [note for note in primary.__notes__ if "ROLLBACK" in note] == [expected]
+        assert conn.closed is not confirmed
+        await conn.close()
+
+    with capture(peer) as settings:
+        asyncio.run(run())
+
+
+@pytest.mark.parametrize("business", [False, True])
+def test_managed_drain_error_then_rollback(business: bool) -> None:
+    def peer(sock: socket.socket) -> None:
+        begin(sock)
+        assert _request(sock) == b"\x03ROLLBACK AND NO CHAIN NO RELEASE"
+        _send(sock, [b"\xff\x6c\x06#45000rollback denied"])
+        silence(sock)
+
+    async def run() -> None:
+        conn = await aconnect(settings)
+        drain = OperationalError("drain", code=65537, is_server_error=False)
+        primary = OperationalError("business", code=65537, is_server_error=False) if business else drain
+        with patch.object(_async_bridge, "_cursor", side_effect=drain):
+            with pytest.raises(OperationalError) as caught:
+                async with conn.transaction():
+                    if business:
+                        raise primary
+        assert caught.value is primary and conn.closed
+        assert primary.__notes__.count(_ROLLBACK_FACTS["server_err"]) == 1
+        details = primary.error_info.additional_errors
+        expected = ["transaction.drain"] if business else []
+        assert [detail.stage for detail in details] == [*expected, "transaction.rollback"]
+        assert details[-1].code == 1644 and details[-1].is_server_error
+
+    with capture(peer) as settings:
+        asyncio.run(run())
