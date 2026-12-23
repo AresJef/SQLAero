@@ -54,7 +54,10 @@ async def _run(operation: Any, request: Any = None) -> Any:
         if isinstance(error, _CancelledError):
             # A short native step may still own the settlement ticket.
             while operation.settling():
-                await asyncio.sleep(0)
+                try:
+                    await asyncio.sleep(0)
+                except _CancelledError:
+                    continue
             operation.cancelled()
         raise
     return operation.deliver()
@@ -313,14 +316,16 @@ _hooks += (_cursor, _cursor_enter, _cursor_exit, _transaction_enter, _transactio
 
 
 async def _attempts(iterator: Any) -> Any:
+    first = True
     while (step := iterator._next_attempt()) is not None:
         attempt, delay = step
-        if delay:
+        if not first:
             try:
                 await asyncio.sleep(delay)
             except BaseException:
                 iterator._cancel()
                 raise
+        first = False
         yield attempt
 
 
@@ -394,7 +399,7 @@ async def _pool_open(pool: Any, entering: bool) -> Any:
 
 
 async def _pool_close(pool: Any, value: Any) -> None:
-    idle = pool._seal()
+    epoch, idle = pool._seal()
     if not idle:
         return
     try:
@@ -403,6 +408,9 @@ async def _pool_close(pool: Any, value: Any) -> None:
         timeout = pool.options.connect_timeout
         async with asyncio.timeout(2.0 if timeout is None else min(timeout, 2.0)):
             await asyncio.gather(*(conn.close() for conn in idle), return_exceptions=True)
+    except _CancelledError:
+        pool._cancel_close(epoch)
+        raise
     except TimeoutError:
         pass
     finally:

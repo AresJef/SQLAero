@@ -600,3 +600,27 @@ for callback in (convert, Converter().convert):
     assert native._bind_sql("SELECT %s", (item,)) == [b"\\x03SELECT 9"]
     assert "inspect" not in sys.modules
 """], check=True, timeout=10)
+
+
+def test_repeated_cancel_waits_for_settlement() -> None:
+    async def run() -> None:
+        operation = Mock()
+        task = asyncio.create_task(bridge._run(operation))
+
+        def settling() -> bool:
+            if operation.settling.call_count > 3:
+                return False
+            asyncio.get_running_loop().call_soon(task.cancel, "later")
+            return True
+
+        operation.settling.side_effect = settling
+        await asyncio.sleep(0)
+        task.cancel("original")
+        with pytest.raises(asyncio.CancelledError) as caught:
+            await task
+        assert caught.value.args == ("original",)
+        assert operation.settling.call_count == 4
+        operation.cancelled.assert_called_once_with()
+        operation.deliver.assert_not_called()
+
+    asyncio.run(run())

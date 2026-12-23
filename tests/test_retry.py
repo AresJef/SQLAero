@@ -421,3 +421,46 @@ def test_attempt_entry_across_iterator_modes() -> None:
             await second.__aenter__()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("decorated", [False, True])
+@pytest.mark.parametrize("mode", ["soon", "direct", "timeout"])
+def test_zero_delay_async_retry_yields(decorated: bool, mode: str) -> None:
+    import asyncio
+
+    async def run() -> None:
+        rule = RetryRule(error_types=ValueError)
+        events: list[str] = []
+        loop = asyncio.get_running_loop()
+
+        async def fail() -> None:
+            assert not events, events
+            events.append("first")
+            task = asyncio.current_task()
+            assert task is not None
+            if mode == "soon":
+                loop.call_soon(task.cancel, "stop")
+            elif mode == "direct":
+                task.cancel("stop")
+            raise ValueError
+
+        async def exercise() -> None:
+            loop.call_soon(events.append, "sibling")
+            if decorated:
+                await retry(rule, wait_interval=0, max_attempts=None)(fail)()
+            else:
+                async for attempt in Retry(rule, wait_interval=0, max_attempts=None):
+                    async with attempt:
+                        await fail()
+
+        if mode == "timeout":
+            with pytest.raises(TimeoutError):
+                async with asyncio.timeout(0):
+                    await exercise()
+        else:
+            with pytest.raises(asyncio.CancelledError) as caught:
+                await exercise()
+            assert caught.value.args == ("stop",)
+        assert events == ["first", "sibling"]
+
+    asyncio.run(run())
