@@ -192,6 +192,13 @@ def test_pool_notification_batch(label: str, mode: str) -> None:
                     if len(posts) == 1:
                         entered.set()
                         assert release.wait(5)
+                        if mode == "closed":
+                            try:
+                                return super().call_soon_threadsafe(callback, *args, **kwargs)
+                            except RuntimeError as error:
+                                if self.is_closed() and str(error) == "Event loop is closed":
+                                    post_done.set()
+                                raise
                         if mode == "transient":
                             raise RuntimeError("post rejected")
                     else:
@@ -237,12 +244,13 @@ def test_pool_notification_batch(label: str, mode: str) -> None:
         try:
             retained = loop.run_until_complete(exercise())
             if mode == "closed":
+                post_done = threading.Event()
                 loop.close()
                 release.set()
-                assert reported.wait(5)
+                assert post_done.wait(5)
                 assert native._async_exit_test()
                 assert info()["exiting"] and not info()["initialized"]
-                assert len(failures) == 1 and isinstance(failures[0], RuntimeError), failures
+                assert not failures, failures
         finally:
             release.set()
             loop.close()
