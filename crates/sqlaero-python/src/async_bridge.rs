@@ -5,6 +5,7 @@ mod wire;
 use crate::async_connection::{Delivery, Job};
 use crate::{
     async_rt, errors,
+    providers::{ImportKeys, loaded_module, module_dict, provider_key},
     py_util::once_try_init,
     reader::{OwnedOperation, Reader},
     target::mysql::binding::{Planner, Request},
@@ -13,7 +14,7 @@ use pyo3::{
     class::{PyTraverseError, PyVisit},
     exceptions::{PyRuntimeError, PyRuntimeWarning, PyTypeError},
     prelude::*,
-    types::{PyWeakrefMethods, PyWeakrefReference},
+    types::{PyString, PyWeakrefMethods, PyWeakrefReference},
 };
 use smallvec::SmallVec;
 use sqlaero_core::{
@@ -33,6 +34,26 @@ use std::{
     time::Duration,
 };
 use wire::{Peer, Work};
+
+/// Resolve the current bridge without retaining the module or its hooks.
+pub(crate) fn module(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
+    const NAME: &str = "sqlaero._async_bridge";
+    static KEYS: OnceLock<(Py<PyString>, ImportKeys)> = OnceLock::new();
+    let (name, keys) = once_try_init(&KEYS, || {
+        Ok((provider_key(py, NAME.as_bytes())?, ImportKeys::new(py)?))
+    })?;
+    let modules = module_dict(py);
+    if keys.public_imports(&modules)?
+        && let Some(module) = loaded_module(&modules, name.bind(py))?
+        && !keys.initializing(&module)?
+        // A spec descriptor can replace the public table or its entry.
+        && keys.public_imports(&modules)?
+        && modules.get_item(name.bind(py))?.is_some_and(|current| current.is(&module))
+    {
+        return Ok(module);
+    }
+    py.import(NAME)
+}
 
 fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
     value.lock().unwrap_or_else(PoisonError::into_inner)
@@ -201,8 +222,7 @@ impl Acquire {
     fn __aenter__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
         let py = slf.py();
         let factory = slf.get().consume(py)?;
-        py.import("sqlaero._async_bridge")?
-            .call_method1("_enter", (slf, factory))
+        module(py)?.call_method1("_enter", (slf, factory))
     }
     fn claim(&self, resource: Py<PyAny>) {
         *lock(&self.resource) = Some(resource);
@@ -213,9 +233,7 @@ impl Acquire {
         _value: &Bound<'py, PyAny>,
         _tb: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        slf.py()
-            .import("sqlaero._async_bridge")?
-            .call_method1("_release", (slf, _ty, _value, _tb))
+        module(slf.py())?.call_method1("_release", (slf, _ty, _value, _tb))
     }
     fn release(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let resource = lock(&self.resource)

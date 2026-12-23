@@ -281,8 +281,7 @@ macro_rules! async_cursor_api {
                 Ok(slf)
             }
             fn __aenter__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-                slf.py()
-                    .import("sqlaero._async_bridge")?
+                crate::async_bridge::module(slf.py())?
                     .call_method1("_cursor_enter", (slf,))
             }
             fn __aexit__<'py>(
@@ -291,8 +290,7 @@ macro_rules! async_cursor_api {
                 value: &Bound<'py, PyAny>,
                 _tb: &Bound<'py, PyAny>,
             ) -> PyResult<Bound<'py, PyAny>> {
-                slf.py()
-                    .import("sqlaero._async_bridge")?
+                crate::async_bridge::module(slf.py())?
                     .call_method1("_cursor_exit", (slf, value))
             }
             /// Execute bound SQL and return the first-result count when known.
@@ -305,7 +303,7 @@ macro_rules! async_cursor_api {
                 many: Argument<'py>,
                 itemize: Argument<'py>,
             ) -> PyResult<Bound<'py, PyAny>> {
-                slf.py().import("sqlaero._async_bridge")?.call_method1(
+                crate::async_bridge::module(slf.py())?.call_method1(
                     "_cursor",
                     (
                         slf,
@@ -327,7 +325,7 @@ macro_rules! async_cursor_api {
                 sql: &Bound<'py, PyAny>,
                 args: &Bound<'py, PyAny>,
             ) -> PyResult<Bound<'py, PyAny>> {
-                slf.py().import("sqlaero._async_bridge")?.call_method1(
+                crate::async_bridge::module(slf.py())?.call_method1(
                     "_cursor",
                     (slf, "executemany", sql, true, args, true, true, true, true),
                 )
@@ -341,7 +339,7 @@ macro_rules! async_cursor_api {
                 source: &Bound<'py, PyAny>,
                 args: Argument<'py>,
             ) -> PyResult<Bound<'py, PyAny>> {
-                slf.py().import("sqlaero._async_bridge")?.call_method1(
+                crate::async_bridge::module(slf.py())?.call_method1(
                     "_cursor",
                     (slf, "load_local", sql, args.0.is_some(), args.0, source),
                 )
@@ -356,7 +354,7 @@ macro_rules! async_cursor_api {
                 database: Option<&Bound<'py, PyAny>>,
                 parameter_modes: Option<&Bound<'py, PyAny>>,
             ) -> PyResult<Bound<'py, PyAny>> {
-                slf.py().import("sqlaero._async_bridge")?.call_method1(
+                crate::async_bridge::module(slf.py())?.call_method1(
                     "_cursor",
                     (
                         slf,
@@ -376,8 +374,7 @@ macro_rules! async_cursor_api {
                 value: &Bound<'py, PyAny>,
                 mode: &str,
             ) -> PyResult<Bound<'py, PyAny>> {
-                slf.py()
-                    .import("sqlaero._async_bridge")?
+                crate::async_bridge::module(slf.py())?
                     .call_method1("_cursor", (slf, "scroll", value, mode))
             }
             /// Await the cursor operation on its owning loop.
@@ -386,38 +383,32 @@ macro_rules! async_cursor_api {
                 slf: &Bound<'py, Self>,
                 size: Option<&Bound<'py, PyAny>>,
             ) -> PyResult<Bound<'py, PyAny>> {
-                slf.py()
-                    .import("sqlaero._async_bridge")?
+                crate::async_bridge::module(slf.py())?
                     .call_method1("_cursor", (slf, "fetchmany", size))
             }
             /// Fetch one row or one columnar record.
             fn fetchone<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-                slf.py()
-                    .import("sqlaero._async_bridge")?
+                crate::async_bridge::module(slf.py())?
                     .call_method1("_cursor", (slf, "fetchone"))
             }
             /// Await the cursor operation on its owning loop.
             fn fetchall<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-                slf.py()
-                    .import("sqlaero._async_bridge")?
+                crate::async_bridge::module(slf.py())?
                     .call_method1("_cursor", (slf, "fetchall"))
             }
             /// Await the cursor operation on its owning loop.
             fn close<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-                slf.py()
-                    .import("sqlaero._async_bridge")?
+                crate::async_bridge::module(slf.py())?
                     .call_method1("_cursor", (slf, "close"))
             }
             /// Await the cursor operation on its owning loop.
             fn nextset<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-                slf.py()
-                    .import("sqlaero._async_bridge")?
+                crate::async_bridge::module(slf.py())?
                     .call_method1("_cursor", (slf, "nextset"))
             }
             /// Await the cursor operation on its owning loop.
             fn __anext__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-                slf.py()
-                    .import("sqlaero._async_bridge")?
+                crate::async_bridge::module(slf.py())?
                     .call_method1("_cursor", (slf, "__anext__"))
             }
         }

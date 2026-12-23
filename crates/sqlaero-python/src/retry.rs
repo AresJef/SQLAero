@@ -1,3 +1,4 @@
+#![deny(unsafe_code)]
 //! Retry configuration and attempt boundaries; no implicit database replay.
 
 use crate::{config::Argument, errors, py_util};
@@ -20,15 +21,10 @@ fn entries<'py, T>(
     validate: impl Fn(usize, Bound<'py, PyAny>) -> PyResult<T>,
 ) -> PyResult<Vec<T>> {
     let py = value.py();
-    let tuple = if let Ok(tuple) = value.cast::<PyTuple>() {
-        tuple.clone()
-    } else if let Ok(list) = value.cast::<PyList>() {
-        // Snapshot before signal handlers or concurrent writers can resize the list.
-        // SAFETY: a live list is attached. CPython returns an owned tuple or NULL.
-        unsafe {
-            Bound::<PyAny>::from_owned_ptr_or_err(py, pyo3::ffi::PyList_AsTuple(list.as_ptr()))?
-                .cast_into::<PyTuple>()?
-        }
+    let tuple = if value.is_instance_of::<PyTuple>() || value.is_instance_of::<PyList>() {
+        crate::input::sequence::snapshot_tuple_or_list(value, || {
+            PyTypeError::new_err("expected a tuple or list")
+        })?
     } else {
         py_util::tuple_from_ready(py, [value.clone()])?
     };
@@ -346,8 +342,7 @@ impl Retry {
     }
     fn __aiter__(slf: PyRef<'_, Self>) -> PyResult<Py<PyAny>> {
         let py = slf.py();
-        Ok(py
-            .import("sqlaero._async_bridge")?
+        Ok(crate::async_bridge::module(py)?
             .call_method1("_attempts", (Py::new(py, Self::__iter__(slf))?,))?
             .unbind())
     }
@@ -484,9 +479,7 @@ impl RetryAttempt {
         Ok(slf)
     }
     fn __aenter__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-        slf.py()
-            .import("sqlaero._async_bridge")?
-            .call_method1("_attempt_enter", (slf,))
+        crate::async_bridge::module(slf.py())?.call_method1("_attempt_enter", (slf,))
     }
     fn __aexit__<'py>(
         slf: &Bound<'py, Self>,
@@ -494,9 +487,7 @@ impl RetryAttempt {
         value: &Bound<'py, PyAny>,
         _tb: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        slf.py()
-            .import("sqlaero._async_bridge")?
-            .call_method1("_attempt_exit", (slf, value))
+        crate::async_bridge::module(slf.py())?.call_method1("_attempt_exit", (slf, value))
     }
     fn _enter_mode(&self, py: Python<'_>, asynchronous: bool) -> PyResult<()> {
         let mode = if asynchronous {

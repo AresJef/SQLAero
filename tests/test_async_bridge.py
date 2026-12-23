@@ -1,6 +1,7 @@
 """Loopback tests for the private event-loop and native request boundary."""
 
 import asyncio
+import builtins
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import asynccontextmanager
 from functools import partial
@@ -8,6 +9,7 @@ import gc
 from importlib import import_module
 import inspect
 import pickle
+import socket
 import subprocess
 import sys
 from typing import Any
@@ -15,8 +17,10 @@ from unittest.mock import Mock
 import weakref
 
 import pytest
-from sqlaero import CustomEscape
+from sqlaero import AsyncPool, ConnectOptions, CustomEscape, aconnect
 from sqlaero.errors import InterfaceError, SQLAeroErrorCode
+from sqlaero.retry import Retry, RetryRule
+from test_async_cancellation_matrix import acknowledge, begin, capture, quit_only
 
 bridge: Any = import_module("sqlaero._async_bridge")
 native: Any = import_module("sqlaero._sqlaero")
@@ -622,5 +626,122 @@ def test_repeated_cancel_waits_for_settlement() -> None:
         assert operation.settling.call_count == 4
         operation.cancelled.assert_called_once_with()
         operation.deliver.assert_not_called()
+
+    asyncio.run(run())
+
+
+def test_loaded_bridge_uses_current_hooks_without_imports() -> None:
+    def script(peer: socket.socket) -> None:
+        begin(peer)
+        acknowledge(peer, b"\x03COMMIT AND NO CHAIN NO RELEASE")
+        quit_only(peer)
+
+    async def run() -> None:
+        async with aconnect(settings) as conn:
+            async with conn.transaction():
+                pass
+            async with conn.cursor() as cursor:
+                original = bridge._cursor
+                hook = Mock(wraps=original)
+                try:
+                    bridge._cursor = hook
+                    await cursor.close()
+                    hook.assert_called_once_with(cursor, "close")
+                finally:
+                    bridge._cursor = original
+            assert hook.call_count == 1
+        await AsyncPool(settings).close()
+        attempts = 0
+        async for attempt in Retry(RetryRule(error_types=ValueError)):
+            async with attempt:
+                attempts += 1
+        assert attempts == 1
+
+    imports: list[str] = []
+    original_import = builtins.__import__
+
+    def observe(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == bridge.__name__:
+            imports.append(name)
+        return original_import(name, *args, **kwargs)
+
+    with capture(script) as settings:
+        try:
+            builtins.__import__ = observe
+            asyncio.run(run())
+        finally:
+            builtins.__import__ = original_import
+    assert imports == []
+
+
+@pytest.mark.parametrize("case", [
+    "blocked", "missing", "nonmodule", "initializing", "private_table",
+    "replace_entry", "replace_table", "descriptor_error",
+])
+def test_bridge_import_fallback(case: str) -> None:
+    name = bridge.__name__
+    modules: dict[str, Any] = sys.modules
+    spec = bridge.__spec__
+    initializing = spec._initializing
+    original_import = builtins.__import__
+    imports: list[str] = []
+    pool = AsyncPool(ConnectOptions(user="offline"))
+
+    class ImportObserved(Exception):
+        pass
+
+    def observe(request: str, *args: Any, **kwargs: Any) -> Any:
+        if request == name:
+            imports.append(request)
+            # Avoid re-executing the bridge and changing package attributes.
+            if case not in ("blocked", "replace_entry"):
+                raise ImportObserved
+        return original_import(request, *args, **kwargs)
+
+    class Spec:
+        @property
+        def _initializing(self) -> bool:
+            if case == "descriptor_error":
+                raise RuntimeError("spec failed")
+            if case == "replace_entry":
+                modules[name] = None
+            else:
+                sys.modules = modules.copy()
+            return False
+
+    async def run() -> None:
+        try:
+            builtins.__import__ = observe
+            if case == "blocked":
+                modules[name] = None
+            elif case == "missing":
+                del modules[name]
+            elif case == "nonmodule":
+                modules[name] = object()
+            elif case == "initializing":
+                spec._initializing = True
+            elif case == "private_table":
+                sys.modules = modules.copy()
+            else:
+                bridge.__spec__ = Spec()
+
+            if case == "descriptor_error":
+                with pytest.raises(RuntimeError, match="spec failed"):
+                    await pool.close()
+            elif case in ("blocked", "replace_entry"):
+                with pytest.raises(ModuleNotFoundError) as caught:
+                    await pool.close()
+                assert caught.value.name == name
+            else:
+                with pytest.raises(ImportObserved):
+                    await pool.close()
+        finally:
+            builtins.__import__ = original_import
+            sys.modules = modules
+            modules[name] = bridge
+            bridge.__spec__ = spec
+            spec._initializing = initializing
+        assert imports == ([] if case == "descriptor_error" else [name])
+        await pool.close()
 
     asyncio.run(run())

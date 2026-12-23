@@ -127,9 +127,7 @@ struct Factory {
 #[pymethods]
 impl Factory {
     fn __call__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-        slf.py()
-            .import("sqlaero._async_bridge")?
-            .call_method1("_open", (slf,))
+        crate::async_bridge::module(slf.py())?.call_method1("_open", (slf,))
     }
     fn start(&self, py: Python<'_>) -> PyResult<Operation> {
         let owner = Py::new(py, BoundLoop::new(py)?)?;
@@ -687,9 +685,7 @@ impl AsyncConnection {
         kind: Kind,
         value: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        slf.py()
-            .import("sqlaero._async_bridge")?
-            .call_method1("_command", (slf, kind as u8, value))
+        crate::async_bridge::module(slf.py())?.call_method1("_command", (slf, kind as u8, value))
     }
     fn lease(&self, py: Python<'_>, kind: Kind) -> PyResult<(OwnedLease, Arc<AtomicBool>)> {
         self.acquire_owned(py, kind, None)
@@ -1318,10 +1314,10 @@ macro_rules! async_methods {
                 Ok(crate::async_transaction::Transaction::new(slf.clone().unbind(),Some(selection)))
             }
             fn __aenter__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-                slf.py().import("sqlaero._async_bridge")?.call_method1("_connection_enter", (slf,))
+                crate::async_bridge::module(slf.py())?.call_method1("_connection_enter", (slf,))
             }
             fn __aexit__<'py>(slf: &Bound<'py, Self>, _ty: &Bound<'py, PyAny>, value: &Bound<'py, PyAny>, _tb: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
-                slf.py().import("sqlaero._async_bridge")?.call_method1("_connection_exit", (slf, value))
+                crate::async_bridge::module(slf.py())?.call_method1("_connection_exit", (slf, value))
             }
             fn _check_open(&self, py: Python<'_>) -> PyResult<()> { self.check(py)?; self.open(py) }
             fn _check_loop(&self, py: Python<'_>) -> PyResult<()> { self.check(py) }
@@ -1364,7 +1360,7 @@ macro_rules! async_methods {
             }
             /// Await the MySQL close operation on the owning event loop.
             fn close<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-                slf.py().import("sqlaero._async_bridge")?.call_method1("_close_connection",(slf,crate::async_connection::Kind::Close as u8))
+                crate::async_bridge::module(slf.py())?.call_method1("_close_connection",(slf,crate::async_connection::Kind::Close as u8))
             }
             /// Await the MySQL begin operation on the owning event loop.
             fn begin<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {

@@ -547,20 +547,14 @@ impl AsyncPool {
     }
     /// Warm the minimum size concurrently.
     fn open<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-        slf.py()
-            .import("sqlaero._async_bridge")?
-            .call_method1("_pool_open", (slf, false))
+        crate::async_bridge::module(slf.py())?.call_method1("_pool_open", (slf, false))
     }
     fn __aenter__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-        slf.py()
-            .import("sqlaero._async_bridge")?
-            .call_method1("_pool_open", (slf, true))
+        crate::async_bridge::module(slf.py())?.call_method1("_pool_open", (slf, true))
     }
     /// Seal the pool and close all idle sessions.
     fn close<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-        slf.py()
-            .import("sqlaero._async_bridge")?
-            .call_method1("_pool_close", (slf, slf.py().None()))
+        crate::async_bridge::module(slf.py())?.call_method1("_pool_close", (slf, slf.py().None()))
     }
     fn __aexit__<'py>(
         slf: &Bound<'py, Self>,
@@ -568,18 +562,14 @@ impl AsyncPool {
         value: &Bound<'py, PyAny>,
         _tb: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        slf.py()
-            .import("sqlaero._async_bridge")?
-            .call_method1("_pool_close", (slf, value))
+        crate::async_bridge::module(slf.py())?.call_method1("_pool_close", (slf, value))
     }
     /// Return a single-use awaitable and asynchronous context manager.
     fn acquire(slf: &Bound<'_, Self>) -> PyResult<Acquire> {
         Ok(Acquire::new(slf.getattr("_borrow")?.unbind()))
     }
     fn _borrow<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-        slf.py()
-            .import("sqlaero._async_bridge")?
-            .call_method1("_borrow", (slf,))
+        crate::async_bridge::module(slf.py())?.call_method1("_borrow", (slf,))
     }
     fn _start(&self, py: Python<'_>, opening: bool) -> PyResult<Py<PyAny>> {
         let pool = &self.shared;
@@ -1255,9 +1245,7 @@ pub(crate) struct PoolTransaction {
 #[pymethods]
 impl PoolTransaction {
     fn __aenter__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-        slf.py()
-            .import("sqlaero._async_bridge")?
-            .call_method1("_pool_transaction_enter", (slf,))
+        crate::async_bridge::module(slf.py())?.call_method1("_pool_transaction_enter", (slf,))
     }
     fn __aexit__<'py>(
         slf: &Bound<'py, Self>,
@@ -1265,9 +1253,7 @@ impl PoolTransaction {
         value: &Bound<'py, PyAny>,
         _tb: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        slf.py()
-            .import("sqlaero._async_bridge")?
-            .call_method1("_pool_transaction_exit", (slf, value))
+        crate::async_bridge::module(slf.py())?.call_method1("_pool_transaction_exit", (slf, value))
     }
     fn _preflight(&self, py: Python<'_>) -> PyResult<Py<AsyncPool>> {
         let pool = &self.pool.get().shared;

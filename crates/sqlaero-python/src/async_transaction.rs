@@ -101,9 +101,7 @@ impl Drop for Transaction {
 #[pymethods]
 impl Transaction {
     fn __aenter__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-        slf.py()
-            .import("sqlaero._async_bridge")?
-            .call_method1("_transaction_enter", (slf,))
+        crate::async_bridge::module(slf.py())?.call_method1("_transaction_enter", (slf,))
     }
     fn __aexit__<'py>(
         slf: &Bound<'py, Self>,
@@ -111,7 +109,7 @@ impl Transaction {
         value: &Bound<'py, PyAny>,
         _tb: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        slf.py().import("sqlaero._async_bridge")?.call_method1(
+        crate::async_bridge::module(slf.py())?.call_method1(
             "_transaction_exit",
             (slf, slf.get().connection.bind(slf.py()), value),
         )
