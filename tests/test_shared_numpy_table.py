@@ -11,6 +11,7 @@ import math
 import pytest
 
 from sqlaero import _sqlaero, json_dumps
+from sqlaero.errors import OperationalError, SQLAeroErrorCode
 
 np = pytest.importorskip("numpy")
 
@@ -78,6 +79,8 @@ def test_numpy_boolean_table_conditional_subclass_source(record_property: Callab
     try:
         Child = type("StoredBoolean", (np.bool_,), {})
     except TypeError as error:
+        if "bool" not in str(error) or "acceptable base type" not in str(error):
+            raise
         record_property("verification_boundary", "provider-construction-only")
         record_property("provider_versions", "numpy=" + np.__version__)
         record_property("conditional_subclass_unavailable", str(error))
@@ -257,9 +260,16 @@ def test_numeric_tables_preserve_each_logical_word(dtype: str, layout: str) -> N
         source = np.ndarray(source.shape, dtype=dtype, buffer=bytearray(source.nbytes + 1), offset=1)
         source[:] = values
     expected = [[False, True], [True, False]] * 257 if dtype == "?" else values
-    assert json_dumps(source) == json_dumps(expected)
-    assert _sqlaero._encode_value(source).to_bytes() == _sqlaero._encode_value(expected).to_bytes()
-    assert _sqlaero._encode_native_rows(source, many=True) == _sqlaero._encode_native_rows(expected, many=True)
+    assert json_dumps(source) == json.dumps(expected, separators=(",", ":")).encode()
+    if dtype.startswith("f"):
+        rows = [(b"-0.0e0", b"0.5e0"), (b"-1.25e0", b"2.0e0")]
+    elif dtype == "?":
+        rows = [(b"0", b"1"), (b"1", b"0")]
+    else:
+        rows = [(str(values[0][0]).encode(), b"1"), (str(values[1][0]).encode(), b"0")]
+    sql = [b"(" + left + b"," + right + b")" for left, right in rows]
+    assert _sqlaero._encode_value(source).to_bytes() == b"(" + b",".join(sql * 257) + b")"
+    assert _sqlaero._encode_native_rows(source, many=True) == [left + right for left, right in rows] * 257
 
 
 @pytest.mark.parametrize("dtype", ["f2", "f4", "f8"])
@@ -269,3 +279,43 @@ def test_nonfinite_table_keeps_target_policy(dtype: str) -> None:
     with pytest.raises(ValueError):
         json_dumps(source, allow_nan=False)
     assert _sqlaero._encode_value(source).to_bytes() == b"(" + b",".join([b"(0.5e0,NULL),(NULL,NULL)"] * 32) + b")"
+
+
+@pytest.mark.parametrize("limit", [2056, 2057])
+def test_native_vector_packet_limit_locates_the_actual_position(limit: int) -> None:
+    values = np.full(1050, 1, dtype=np.int64)
+    values[1024] = 1234567890
+    strided = np.empty(2 * len(values), dtype=np.int64)[::2]
+    strided[:] = values
+    for source in (values, strided):
+        with pytest.raises(OperationalError) as caught:
+            _sqlaero._bind_sql("SELECT %s", (source,), limit=limit)
+        error = caught.value
+        assert error.code == SQLAeroErrorCode.RESOURCE_LIMIT
+        assert error.is_server_error is False
+        assert error.__notes__ == [
+            f"failed escape input: {type(source).__name__} (value preview omitted)",
+            "while binding args[0][1024]; current request was not sent",
+        ]
+
+
+@pytest.mark.parametrize(("dtype", "expected"), [
+    ("i8", [-2**63, 2**63 - 1]),
+    ("u8", [0, 2**64 - 1]),
+    ("f8", [-0.0, 8.5]),
+    ("?", [False, True]),
+])
+def test_native_contiguous_and_strided_vectors_reach_both_writers(
+    dtype: str, expected: list[object],
+) -> None:
+    values = expected * 515
+    packed = np.array(values, dtype=dtype)
+    strided = np.empty(2 * len(values), dtype=dtype)[::2]
+    strided[:] = packed
+    pair = {"i8": b"-9223372036854775808,9223372036854775807",
+            "u8": b"0,18446744073709551615", "f8": b"-0.0e0,8.5e0", "?": b"0,1"}[dtype]
+    sql = b"(" + b",".join([pair] * 515) + b")"
+    document = json.dumps(values, separators=(",", ":")).encode()
+    for source in (packed, strided):
+        assert _sqlaero._encode_value(source).to_bytes() == sql
+        assert json_dumps(source) == document

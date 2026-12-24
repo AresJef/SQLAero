@@ -684,6 +684,9 @@ def test_json_encoding_and_embedded_temporal_text_do_not_inherit_mysql_value_pol
     assert json_dumps(wrapped.data)=='{"value":"🙂"}'.encode()
     with pytest.raises(UnicodeEncodeError):
         _sqlaero._bind_sql("SELECT %s",(wrapped,),charset="latin1")
+
+
+def test_numpy_embedded_temporal_text_keeps_nanoseconds() -> None:
     np=pytest.importorskip("numpy")
     timestamp=JSON(np.datetime64("2026-11-12T08:09:10.123456789","ns"))
     assert json_dumps(timestamp.data)==b'"2026-11-12T08:09:10.123456789"'
@@ -894,7 +897,9 @@ def _sparse_two_key_dictionary(
     position = ctypes.c_ssize_t()
     while next_key(source, ctypes.byref(position), None, None):
         positions.append(position.value)
-    assert positions == ([1, 100_002] if first_before_gap else [100_001, 100_002])
+    assert len(positions) == 2 and 0 < positions[0] < positions[1]
+    gap = positions[1] - positions[0] if first_before_gap else positions[0]
+    assert gap > 50_000, positions
     return source
 
 

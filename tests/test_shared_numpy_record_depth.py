@@ -1,14 +1,11 @@
 """Schema storage cannot turn an empty document into recursive native stack work."""
 
-import os
-import pathlib
-import subprocess
-import sys
 from collections.abc import Callable
 
 import pytest
+from tests._support.subprocess_runner import native_probe
 
-from tests._native_signal import private_console_options
+pytest.importorskip("numpy")
 
 
 @pytest.mark.parametrize(("depth", "empty"), [(64, False), (65, False), (256, True), (4096, True)])
@@ -17,24 +14,30 @@ def test_source_schema_depth_is_distinct_from_actual_output_depth(depth: int, em
 import numpy as np
 
 from sqlaero import json_dumps
-dtype=np.dtype('i8')
-for _ in range(depth): dtype=np.dtype([('x',dtype)])
-value=np.empty(0,dtype=dtype) if empty else np.zeros((),dtype=dtype)
-print('SOURCE_READY',np.__version__,flush=True)
-if empty:
-    assert json_dumps(value)==b'[]'
-elif depth==64:
-    assert json_dumps(value)==b'{"x":'*64+b'0'+b'}'*64
+check_import()
+dtype = np.dtype('i8')
+for _ in range(depth):
+    dtype = np.dtype([('x', dtype)])
+value = np.empty(0, dtype=dtype) if empty else np.zeros((), dtype=dtype)
+print('SOURCE_READY', np.__version__, flush=True)
+if empty or depth == 64:
+    expected = b'[]' if empty else b'{"x":' * 64 + b'0' + b'}' * 64
+    actual = json_dumps(value)
+    if actual != expected:
+        raise AssertionError((actual, expected))
 else:
-    try: json_dumps(value)
-    except ValueError as error: assert '64' in str(error)
-    else: raise AssertionError('actual output nesting was not limited')
+    try:
+        json_dumps(value)
+    except ValueError as error:
+        if '64' not in str(error):
+            raise AssertionError(error)
+    else:
+        raise AssertionError('actual output nesting was not limited')
 print('DELIVERED',flush=True)
 """
-    result = subprocess.run([sys.executable, "-c", script], capture_output=True,
-                            text=True, timeout=30, check=False)
-    assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
-    assert "SOURCE_READY" in result.stdout and "DELIVERED" in result.stdout
+    output = native_probe(script)
+    if "SOURCE_READY" not in output or "DELIVERED" not in output:
+        raise AssertionError(output)
 
 
 @pytest.mark.parametrize("kind", ["schema", "records", "single_field"])
@@ -46,6 +49,7 @@ import numpy as np
 import time
 from tests._native_signal import NativeAlarm, native_call_offsets
 from sqlaero import json_dumps
+check_import()
 if kind=='schema':
     dtype=np.dtype('i8')
     for _ in range(4096): dtype=np.dtype([('x',dtype)])
@@ -81,8 +85,10 @@ try:
     try: serialize()
     except MemoryError as error:
         elapsed=time.perf_counter()-started
-        assert error is original and count==3
-        assert 'while serializing JSON at data' in '\\n'.join(error.__notes__)
+        if error is not original or count != 3:
+            raise AssertionError((error, count))
+        if 'while serializing JSON at data' not in '\\n'.join(error.__notes__):
+            raise AssertionError(error.__notes__)
     else:
         elapsed=time.perf_counter()-started
         raise AssertionError('record work did not observe repeated signals')
@@ -90,9 +96,5 @@ finally:
     alarm.close()
     print('record native signal',kind,count,deliveries,elapsed,flush=True)
 """
-    environment = dict(os.environ)
-    environment["PYTHONPATH"] = str(pathlib.Path(__file__).parent.parent) + os.pathsep + environment.get("PYTHONPATH", "")
-    result = subprocess.run([sys.executable, "-c", script], **private_console_options(environment),
-                            capture_output=True, text=True, timeout=30, check=False)
-    record_property('record_subprocess_signal', result.stdout)
-    assert result.returncode == 0, result.stdout + result.stderr
+    output = native_probe(script)
+    record_property("record_subprocess_signal", output)

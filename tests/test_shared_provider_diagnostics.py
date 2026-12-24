@@ -1,13 +1,13 @@
 """Native provider diagnostics retain full original text with bounded work."""
 
 # pyright: reportPrivateUsage=false
-from types import FrameType
+from functools import partial
 from typing import Any
 
 
 import pytest
-from sqlaero import _sqlaero, json_dumps
-from tests._native_signal import NativeAlarm
+from sqlaero import _sqlaero
+from tests._support.provider_control import DEADLINE_NS, check_primitive_control, interrupt_native
 
 pa = pytest.importorskip("pyarrow")
 
@@ -35,8 +35,8 @@ def test_error_payload_reconstruction_uses_the_original_operation_deadline() -> 
     # The incompatible first character reaches encoding failure immediately;
     # the full error payload still has substantial required source work.
     value = pa.array(["🙂" + "a" * (16 * 1024 * 1024)])
-    with pytest.raises(_sqlaero.OperationalTimeoutError):
-        _sqlaero._bind_sql("SELECT %s", value, charset="ascii", timeout_ns=5_000_000)
+    interrupt_native(partial(_sqlaero._bind_sql, "SELECT %s", value, charset="ascii", timeout_ns=DEADLINE_NS), None)
+    assert _sqlaero._bind_sql("SELECT %s", pa.array(["a"]), charset="ascii") == [b"\x03SELECT 'a'"]
 
 
 def test_original_signal_is_preserved_while_reconstructing_the_error_payload() -> None:
@@ -45,16 +45,8 @@ def test_original_signal_is_preserved_while_reconstructing_the_error_payload() -
     original = InterruptedDiagnostic("original diagnostic signal")
     _sqlaero._bind_sql("SELECT %s", pa.array(["a"]), charset="ascii")
     value = pa.array(["🙂" + "a" * (16 * 1024 * 1024)])
-    def interrupt(signum: int, frame: FrameType | None):
-        raise original
-    alarm = NativeAlarm(interrupt)
-    try:
-        alarm.start(0.005)
-        with pytest.raises(InterruptedDiagnostic) as caught:
-            _sqlaero._bind_sql("SELECT %s", value, charset="ascii")
-        assert caught.value is original
-    finally:
-        alarm.close()
+    interrupt_native(partial(_sqlaero._bind_sql, "SELECT %s", value, charset="ascii"), original)
+    assert _sqlaero._bind_sql("SELECT %s", pa.array(["a"]), charset="ascii") == [b"\x03SELECT 'a'"]
 
 
 @pytest.mark.parametrize("provider", ["arrow", "pandas"])
@@ -72,33 +64,4 @@ def test_primitive_provider_blocks_preserve_control(provider: str, layout: str) 
         return pd.Series(pa.chunked_array(chunks), dtype=pd.ArrowDtype(dtype))
 
     short, value = wrap(array[:768]), wrap(array)
-    sql = "SELECT %s"
-    expected = [7] * 768
-    assert _sqlaero._bind_sql(sql, (short,)) == _sqlaero._bind_sql(sql, (expected,))
-    assert json_dumps(short) == b"[" + b"7," * 767 + b"7]"
-
-    original = RuntimeError("original signal during primitive provider consumption")
-
-    def bind(source: Any) -> Any:
-        return _sqlaero._bind_sql(sql, (source,))
-
-    def interrupt(signum: int, frame: FrameType | None) -> None:
-        if frame is not None and frame.f_code in (
-            bind.__code__, test_primitive_provider_blocks_preserve_control.__code__,
-        ):
-            alarm.cancel()
-            raise original
-
-    alarm = NativeAlarm(interrupt)
-    try:
-        for encode in (bind, json_dumps):
-            with pytest.raises(RuntimeError) as caught:
-                alarm.start(0.002, 0.002, wait_ready=True)
-                encode(value)
-            assert caught.value is original
-            assert encode(short) == encode(expected)
-    finally:
-        alarm.close()
-    with pytest.raises(_sqlaero.OperationalTimeoutError):
-        _sqlaero._bind_sql(sql, (value,), timeout_ns=2_000_000)
-    assert _sqlaero._bind_sql(sql, (short,)) == _sqlaero._bind_sql(sql, (expected,))
+    check_primitive_control(short, value)

@@ -124,3 +124,45 @@ probe(*json.loads(sys.argv[4]))
                 os.killpg(process.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+
+
+def native_probe(script: str, *args: str, timeout: int = 30) -> str:
+    """Run installed native work with an explicit import and completion handshake."""
+    from importlib import import_module
+
+    native = import_module("sqlaero._sqlaero")
+    if native.__file__ is None:
+        raise AssertionError("missing installed extension path")
+    prelude = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+native_path, expected_gil = sys.argv[2:4]
+del sys.argv[1:4]
+
+def check_gil(stage):
+    if str(sys._is_gil_enabled()) != expected_gil:
+        raise AssertionError(stage)
+
+check_gil("startup")
+def check_import():
+    from sqlaero import _sqlaero
+    if str(Path(_sqlaero.__file__).resolve()) != native_path:
+        raise AssertionError(_sqlaero.__file__)
+    check_gil("import")
+"""
+    receipt = """
+check_gil("completed")
+print("NATIVE_PROBE_COMPLETE")
+"""
+    result = subprocess.run(
+        # Standard input also accommodates large fault-injection payloads.
+        [sys.executable, "-I", "-B", "-", REPO_ROOT, str(Path(native.__file__).resolve()),
+         str(getattr(sys, "_is_gil_enabled")()), *args],
+        input=prelude + script + receipt, encoding="utf-8", capture_output=True,
+        timeout=timeout, **private_console_options(),
+    )
+    lines = result.stdout.splitlines()
+    if result.returncode != 0 or not lines or lines[-1] != "NATIVE_PROBE_COMPLETE":
+        raise AssertionError((result.returncode, result.stdout, result.stderr))
+    return "\n".join(lines[:-1])

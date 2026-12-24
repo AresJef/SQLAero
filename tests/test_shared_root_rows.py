@@ -151,7 +151,9 @@ def test_selected_rows_count_actual_native_and_python_container_depth(
         value["value"][0] = payload
     else:
         value[0] = payload
-    _sqlaero._escape_projection(value, many=True, itemize=itemize)
+    result = _sqlaero._escape_projection(value, many=True, itemize=itemize)
+    nested = "(" * 62 + "7" + ")" * 62
+    assert result == ([(nested,)] if itemize else [f"({nested})"])
     if structured:
         value["value"][0] = [payload]
     else:

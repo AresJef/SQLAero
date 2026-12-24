@@ -284,6 +284,16 @@ FEATURE_PROVIDER_NA = {
     }),
 }
 
+# Local collection may lack these inputs. Release wheels require all of them,
+# including on platforms without PyArrow or Polars.
+REQUIRED_INPUT_COLLECTION = {
+    'tests.test_shared_provider_control': 'numpy',
+    'tests.test_shared_numpy_temporal_acquisition': 'numpy',
+    'tests.test_shared_numpy_record_depth': 'numpy',
+    'tests.test_shared_numpy_table': 'numpy',
+    'tests.test_shared_pandas_schema': 'pandas',
+}
+
 # Collection has no parametrized node when its actual optional provider is
 # absent. Keep exact module identities; this is not a wildcard test exemption.
 # Columnar output modules import providers per case. Their row, preflight and

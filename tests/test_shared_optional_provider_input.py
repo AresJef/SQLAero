@@ -24,6 +24,7 @@ pytestmark = pytest.mark.optional_provider
 def test_none_provider_entry_does_not_import_or_seed_the_identity_cache(
     provider: str, case: str, expected: bytes,
 ) -> None:
+    # Importing here would populate the provider cache before the cold probe.
     if importlib.util.find_spec(provider) is None:
         pytest.skip(f"{provider} is unavailable")
     check_none_provider_entry(provider, case, expected)
@@ -676,6 +677,7 @@ def test_provider_cannot_observe_a_substitute_sys_owner() -> None:
     check_provider_script("""
         import math
         import numpy as np
+        import pytest
         import sys
         from sqlaero import json_dumps
 
@@ -686,11 +688,8 @@ def test_provider_cannot_observe_a_substitute_sys_owner() -> None:
             sys.getrefcount = math.getrefcount = math.sin
             assert json_dumps(value) == b"7"
             sys.modules = dict(old, numpy=None)
-            json_dumps(value)
-        except TypeError as error:
-            assert "unsupported JSON input" in str(error)
-        else:
-            raise AssertionError("an unrelated module certified sys.modules")
+            with pytest.raises(TypeError, match="unsupported JSON input"):
+                json_dumps(value)
         finally:
             sys.modules = old
             old["sys"] = sys
@@ -847,7 +846,7 @@ def test_provider_rechecks_live_imports_after_readiness(phase: str) -> None:
 
 
 @pytest.mark.parametrize("owner", ["pandas", "arrays"])
-@pytest.mark.parametrize("phase", ["publish", "warm", "dirty", "successor"])
+@pytest.mark.parametrize("phase", ["publish", "prewarmed"])
 @pytest.mark.parametrize("target", ["json", "sql"])
 @pytest.mark.parametrize("change", ["replace", "delete"])
 def test_pandas_revalidates_numpy_exports_before_temporal_read(
@@ -860,59 +859,79 @@ def test_pandas_revalidates_numpy_exports_before_temporal_read(
         import pandas as pd
         from sqlaero import _sqlaero, json_dumps
 
-        owner, phase, target, change = sys.argv[1:]
+        owner, bucket, target, change = sys.argv[1:]
         timestamp = pd.Timestamp("2025-01-01 00:00:00.123456789")
         original = np.datetime_data
-        events = []
 
-        def encode():
-            if target == "json":
-                return json_dumps(timestamp)
-            return _sqlaero._encode_value(timestamp).to_bytes()
+        def exercise(phase):
+            events = []
 
-        expected = (b'"2025-01-01T00:00:00.123456789"' if target == "json"
-                    else b"'2025-01-01 00:00:00.123456'")
+            def encode():
+                if target == "json":
+                    return json_dumps(timestamp)
+                return _sqlaero._encode_value(timestamp).to_bytes()
 
-        def previous(dtype):
-            events.append("stale")
-            return original(dtype)
+            expected = (b'"2025-01-01T00:00:00.123456789"' if target == "json"
+                        else b"'2025-01-01 00:00:00.123456'")
 
-        def replacement(dtype):
-            events.append("read")
-            return original(dtype)
+            def previous(dtype):
+                events.append("stale")
+                return original(dtype)
 
-        class Spec:
-            @property
-            def _initializing(self):
-                if not events:
-                    events.append("rebind")
-                    if change == "delete":
-                        del np.datetime_data
-                    else:
-                        np.datetime_data = replacement
-                return False
+            def replacement(dtype):
+                events.append("read")
+                return original(dtype)
 
-        if phase != "publish":
-            assert encode() == expected
-        if phase == "successor":
-            np.datetime_data = previous
-        if phase == "dirty":
-            np.unrelated = pd.unrelated = True
-        module = pd if owner == "pandas" else pd.arrays
-        module.__spec__ = Spec()
-        if change == "delete":
+            class Spec:
+                @property
+                def _initializing(self):
+                    if not events:
+                        events.append("rebind")
+                        if change == "delete":
+                            del np.datetime_data
+                        else:
+                            np.datetime_data = replacement
+                    return False
+
+            if phase != "publish":
+                assert encode() == expected
+            module = pd if owner == "pandas" else pd.arrays
+            spec = module.__spec__
+            missing = object()
+            saved = [(package, vars(package).get("unrelated", missing)) for package in (np, pd)]
             try:
-                encode()
-            except AttributeError as error:
-                assert "datetime_data" in str(error)
-            else:
-                raise AssertionError("deleted NumPy export was consumed")
-            assert events == ["rebind"]
-        else:
+                if phase == "successor":
+                    np.datetime_data = previous
+                if phase == "dirty":
+                    np.unrelated = pd.unrelated = True
+                module.__spec__ = Spec()
+                if change == "delete":
+                    try:
+                        encode()
+                    except AttributeError as error:
+                        assert "datetime_data" in str(error)
+                    else:
+                        raise AssertionError("deleted NumPy export was consumed")
+                    assert events == ["rebind"]
+                else:
+                    assert encode() == expected
+                    assert events == ["rebind", "read"], events
+            finally:
+                module.__spec__ = spec
+                np.datetime_data = original
+                for package, old in saved:
+                    if old is missing:
+                        vars(package).pop("unrelated", None)
+                    else:
+                        package.unrelated = old
             assert encode() == expected
-            assert events == ["rebind", "read"], events
-        np.datetime_data = original
-        assert encode() == expected
+
+        for phase in (["publish"] if bucket == "publish" else ["warm", "dirty", "successor"]):
+            try:
+                exercise(phase)
+            except Exception as error:
+                error.add_note(str((owner, phase, target, change)))
+                raise
     """, owner, phase, target, change)
 
 

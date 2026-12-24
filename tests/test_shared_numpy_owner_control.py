@@ -2,8 +2,9 @@
 
 import pytest
 from sqlaero import Cursor, DictCursor, SSCursor, SSDictCursor
-from sqlaero.errors import InterfaceBusyError, InterfaceError
+from sqlaero.errors import InterfaceBusyError, InterfaceError, SQLAeroErrorCode
 from tests._support.mysql_env import live, requires_mysql
+from tests._support.providers import check_retirement, retirement_counts
 
 np = pytest.importorskip("numpy")
 
@@ -21,6 +22,7 @@ def test_public_buffer_window_preserves_actual_owner_and_original_error(label: s
         context = connection.transaction(cursor, prepared=prepared)
         current = context.__enter__()
         current.execute("INSERT INTO owner_control VALUES (1)")
+        before = retirement_counts(connection)
         exits: list[InterfaceBusyError] = []
         retired = False
         def retire() -> None:
@@ -74,12 +76,15 @@ def test_public_buffer_window_preserves_actual_owner_and_original_error(label: s
             except Exception as error:
                 caught = error
             assert retired and current.closed and not connection.closed and len(exits) == 1, (caught, owner.acquired, owner.released, source.dtype, source.shape)
+            check_retirement(connection, before)
             assert not owner.later and owner.acquired == 2
             if event == "raise":
                 assert caught is original
                 assert owner.released == 1
             else:
-                assert isinstance(caught, InterfaceError)
+                assert type(caught) is InterfaceError
+                assert caught.code == SQLAeroErrorCode.SESSION_STATE
+                assert not caught.is_server_error
                 assert owner.released == 2
             with connection.cursor() as check:
                 check.execute("SELECT COUNT(*) FROM owner_control")

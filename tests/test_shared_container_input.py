@@ -326,7 +326,6 @@ def test_list_acquisition_preserves_callback_mutation_and_original_failure(targe
 def test_list_item_ownership_survives_concurrent_replacement_and_shrink(target: str) -> None:
     script = textwrap.dedent(r"""
         import json
-        import re
         import sys
         from concurrent.futures import ThreadPoolExecutor
         from threading import Event
@@ -336,37 +335,55 @@ def test_list_item_ownership_survives_concurrent_replacement_and_shrink(target: 
         allowed = {f"v{index:03d}" for index in range(64)}
         source = sorted(allowed)
         stop = Event()
-        started = Event()
+        ready = Event()
+        release = Event()
+        sql_values = {f"'{value}'".encode() for value in allowed}
 
         def mutate() -> None:
-            started.set()
+            source[:] = sorted(allowed)
+            ready.set()
+            if not release.wait(5):
+                raise AssertionError("reader did not observe the full list")
             while not stop.is_set():
                 source[:] = [f"v{index:03d}" for index in range(64)]
                 source[:] = [f"v{index:03d}" for index in range(31, -1, -1)]
                 source.clear()
+                source.append("v000")
 
-        def read() -> None:
+        def read_once() -> int:
+            if target == "json":
+                values = json.loads(json_dumps(source))
+                if not isinstance(values, list) or not all(value in allowed for value in values):
+                    raise AssertionError(values)
+            else:
+                result = _sqlaero._encode_value(source).to_bytes()
+                if not result.startswith(b"(") or not result.endswith(b")"):
+                    raise AssertionError(result)
+                values = result[1:-1].split(b",") if result != b"()" else []
+                if not all(value in sql_values for value in values):
+                    raise AssertionError(values)
+            return len(values)
+
+        def read() -> int:
+            nonempty = 0
             for _ in range(64):
                 try:
-                    result = (json_dumps(source) if target == "json"
-                              else _sqlaero._encode_value(source).to_bytes())
+                    nonempty += read_once() > 0
                 except IndexError:
                     continue
-                if target == "json":
-                    values = json.loads(result)
-                    assert isinstance(values, list)
-                    assert all(value in allowed for value in values)
-                else:
-                    assert re.fullmatch(rb"\((?:'v[0-9]{3}'(?:,'v[0-9]{3}')*)?\)", result), result
+            return nonempty
 
         with ThreadPoolExecutor(max_workers=5) as pool:
             writer = pool.submit(mutate)
-            assert started.wait(5)
             try:
+                if not ready.wait(5) or read_once() != 64:
+                    raise AssertionError("missing nonempty snapshot")
+                release.set()
                 readers = [pool.submit(read) for _ in range(4)]
-                for reader in readers:
-                    reader.result(timeout=15)
+                if sum(reader.result(timeout=15) for reader in readers) == 0:
+                    raise AssertionError("all concurrent reads were empty")
             finally:
+                release.set()
                 stop.set()
             writer.result(timeout=5)
     """)

@@ -2,11 +2,11 @@
 
 # pyright: reportPrivateUsage=false
 from typing import Any
-from types import FrameType
+from functools import partial
 
 
 from decimal import Decimal
-from datetime import datetime, timedelta, tzinfo
+from datetime import datetime
 import gc
 import json
 import struct
@@ -14,7 +14,7 @@ import weakref
 
 import pytest
 from sqlaero import _sqlaero, json_dumps
-from tests._native_signal import NativeAlarm
+from tests._support.provider_control import interrupt_native
 
 pa = pytest.importorskip("pyarrow")
 
@@ -97,25 +97,7 @@ def test_long_native_preparation_preserves_original_signal(kind: str) -> None:
         # itself must return through the shared control boundary.
         source = pa.StructArray.from_arrays([pa.array([], type=pa.int64())] * 16384, names=[f"f{i}" for i in range(16384)])
     original = RuntimeError("original signal during native source preparation")
-    deliveries = 0
-
-    def interrupt(number: int, frame: FrameType | None) -> None:
-        nonlocal deliveries
-        if frame is None or frame.f_code is not test_long_native_preparation_preserves_original_signal.__code__:
-            return
-        deliveries += 1
-        alarm.cancel()
-        raise original
-
-    class Arm(tzinfo):
-        def utcoffset(self, value: Any):
-            alarm.start(0.001, 0.001, wait_ready=True)
-            return timedelta(0)
-
-    alarm = NativeAlarm(interrupt)
-    try:
-        with pytest.raises(RuntimeError) as caught:
-            _sqlaero._bind_sql("SELECT %s,%s", (datetime(2024, 1, 1, tzinfo=Arm()), source))
-        assert caught.value is original and deliveries == 1
-    finally:
-        alarm.close()
+    stamp = datetime(2024, 1, 1)
+    interrupt_native(partial(_sqlaero._bind_sql, "SELECT %s,%s", (stamp, source)), original)
+    assert "args[1]" in "\n".join(original.__notes__)
+    assert _sqlaero._bind_sql("SELECT %s", pa.array([7])) == [b"\x03SELECT 7"]

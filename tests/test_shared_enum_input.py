@@ -5,8 +5,6 @@
 
 from enum import Enum, Flag, IntEnum, IntFlag, StrEnum
 import json
-import os
-from pathlib import Path
 import subprocess
 import sys
 import textwrap
@@ -16,7 +14,7 @@ from types import new_class
 
 import pytest
 
-from tests._native_signal import private_console_options
+from tests._support.subprocess_runner import native_probe
 
 from sqlaero import JSON, Cursor, DictCursor, SSCursor, SSDictCursor, _sqlaero, json_dumps
 from tests._support.mysql_env import live, requires_mysql
@@ -181,18 +179,20 @@ def test_long_enum_chain_checks_signals_inside_the_native_call(
 ) -> None:
     script = "target = " + repr(target) + "\n" + textwrap.dedent("""
         from enum import Enum
-        import time
         from tests._native_signal import NativeAlarm, native_call_offsets
         from sqlaero import _sqlaero, json_dumps
-        started = time.monotonic()
-        Chain = Enum('Chain', {f'V{i}': i for i in range(50000)})
-        owners = list(Chain)
+        check_import()
+        owners = []
+        for group in range(500):
+            chain = Enum(f'Chain{group}', {f'V{i}': i for i in range(100)})
+            owners.extend(chain)
+        if len(owners) != 50_000:
+            raise AssertionError(len(owners))
         previous = 7
         for member in owners:
             member._value_ = previous
             previous = member
         source = previous
-        print('enum source ready', time.monotonic() - started, flush=True)
         original = MemoryError('original signal in transparent native traversal')
         count = 0
         def serialize():
@@ -214,20 +214,18 @@ def test_long_enum_chain_checks_signals_inside_the_native_call(
             try:
                 serialize()
             except MemoryError as error:
-                assert error is original and count == 3
-                print('enum native signal checked', time.monotonic() - started, flush=True)
+                if error is not original or count != 3:
+                    raise AssertionError((error, count))
+                print(target, count)
             else:
                 raise AssertionError('transparent native chain had no growing-work checks')
         finally:
             alarm.close()
-        print('enum alarm closed', time.monotonic() - started, flush=True)
     """)
-    environment = dict(os.environ)
-    environment["PYTHONPATH"] = str(Path(__file__).parent.parent) + os.pathsep + environment.get("PYTHONPATH", "")
-    result = subprocess.run([sys.executable, "-c", script], **private_console_options(environment),
-                            capture_output=True, text=True, timeout=60)
-    record_property('enum_subprocess_stages', result.stdout)
-    assert result.returncode == 0, (result.stdout, result.stderr)
+    output = native_probe(script, timeout=60)
+    record_property("enum_subprocess_stages", output)
+    if output != f"{target} 3":
+        raise AssertionError(output)
 
 
 @requires_mysql

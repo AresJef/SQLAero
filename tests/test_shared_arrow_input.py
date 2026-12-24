@@ -444,8 +444,19 @@ def test_native_label_resource_diagnostics_and_rollback(
     )
     sql = "INSERT INTO r1_packet_labels SELECT 9 WHERE %s IS NOT NULL"
     mode = "NO_BACKSLASH_ESCAPES" if no_backslash else ""
-    [encoded] = _sqlaero._bind_sql("SELECT %s", (text,), charset=charset, no_backslash=no_backslash)
-    width = len(encoded) - len(b"\x03SELECT ")
+    character = {
+        "utf8mb4": b"\xe4\xb8\xad", "utf8mb3": b"\xe4\xb8\xad", "latin1": b"\xe9",
+        "gbk": b"\xd6\xd0", "sjis": b"\x92\x86", "big5": b"\xa4\xa4",
+    }[charset]
+    escaped = b"''\\" if no_backslash else b"\\'\\\\"
+    if charset == "sjis":
+        # MySQL sjis maps the reverse solidus to the two-byte full-width form.
+        escaped = escaped[:2] + b"\x81\x5f"
+    literal = b"'" + (character + escaped) * 2 + b"'"
+    width = len(literal)
+    assert _sqlaero._bind_sql("SELECT %s", (text,), charset=charset, no_backslash=no_backslash) == [
+        b"\x03SELECT " + literal
+    ]
     with live(label, charset=charset, max_allowed_packet="2KB") as connection, connection.cursor() as cursor:
         cursor.execute("SET SESSION sql_mode=%s", (mode,))
         cursor.execute("CREATE TEMPORARY TABLE r1_packet_labels (value INT)")
@@ -453,22 +464,24 @@ def test_native_label_resource_diagnostics_and_rollback(
         prefix = sql.index("%s") + 2  # COM_QUERY byte and opening row parenthesis.
         index, remainder = divmod(2048 - prefix, width + 1)
         assert remainder < width
-        required = prefix + index * (width + 1) + width
+        start = prefix + index * (width + 1)
+        # Cached dictionary values and UTF-8 fast-path literals reserve the
+        # whole cell. Other codecs reserve each escaped fragment in turn.
+        fragments = [1] + [len(character), 2, len(escaped) - 2] * 2 + [1]
+        partial = start
+        for size in fragments:
+            partial += size
+            if partial > 2048:
+                break
 
-        with pytest.raises(OperationalError) as reference:
-            cursor.execute(sql, (plain,))
-        for source in (dictionary, categorical):
+        for source in (plain, dictionary, categorical):
             with pytest.raises(OperationalError) as caught:
                 cursor.execute(sql, (source,))
             error = caught.value
-            assert error.code == SQLAeroErrorCode.RESOURCE_LIMIT
-            if source is dictionary:
-                assert str(error) == (
-                    f"Client Error [65538]: MySQL logical message requires {required} bytes, "
-                    "exceeding the 2048-byte limit"
-                )
-            else:
-                assert str(error) == str(reference.value)
+            assert error.code == SQLAeroErrorCode.RESOURCE_LIMIT and not error.is_server_error
+            required = start + width if source is dictionary or charset == "utf8mb4" else partial
+            assert f"requires {required} bytes" in error.message
+            assert "2048-byte limit" in error.message
             assert error.__notes__ == [
                 f"failed escape input: {type(source).__name__} (value preview omitted)",
                 f"while binding args[0][{index}]; current request was not sent",

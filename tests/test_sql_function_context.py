@@ -1,5 +1,7 @@
 """Context-bound syntax, compatibility functions, and session lock ownership."""
 
+from uuid import uuid4
+
 import pytest
 from sqlaero import Column, Connection, CustomEscape, JSON, sqlfunc, sqltype
 from sqlaero.errors import MySQLErrorCode, ProgrammingError, SQLAeroError
@@ -79,23 +81,23 @@ def test_context_bound_queries(connection: Connection) -> None:
         assert cursor.fetchone() == (-14,)
         assert cursor.description is not None and cursor.description[0][0] == "a'b"
 
-        cursor.execute("DROP TABLE IF EXISTS sqlaero_sqlfunc_ft_test")
+        table = "sqlaero_sqlfunc_ft_test_" + uuid4().hex[:12]
         try:
             cursor.execute(
-                "CREATE TABLE sqlaero_sqlfunc_ft_test (id INT PRIMARY KEY, title TEXT, body TEXT, "
+                f"CREATE TABLE {table} (id INT PRIMARY KEY, title TEXT, body TEXT, "
                 "FULLTEXT KEY ft(title,body)) ENGINE=InnoDB"
             )
             cursor.execute(
-                "INSERT INTO sqlaero_sqlfunc_ft_test VALUES "
+                f"INSERT INTO {table} VALUES "
                 "(1,'Fast bicycle','suitable for trails'), (2,'Red canoe','suitable for lakes')"
             )
             connection.commit()
             match = sqlfunc.MATCH([Column("title"), Column("body")], "+bicycle", mode="IN BOOLEAN MODE")
             assert str(connection.escape(match)) == "MATCH(`title`,`body`) AGAINST('+bicycle' IN BOOLEAN MODE)"
-            cursor.execute("SELECT id FROM sqlaero_sqlfunc_ft_test WHERE %s", match)
+            cursor.execute(f"SELECT id FROM {table} WHERE %s", match)
             assert cursor.fetchall() == ((1,),)
         finally:
-            cursor.execute("DROP TABLE IF EXISTS sqlaero_sqlfunc_ft_test")
+            cursor.execute(f"DROP TABLE IF EXISTS {table}")
 
 
 @requires_mysql
@@ -156,7 +158,7 @@ def test_community_compatibility_calls(connection: Connection) -> None:
 
 @requires_mysql
 def test_session_lock_switches_by_connection(connection: Connection) -> None:
-    name = "sqlaero-sqlfunc-session-lock"
+    name = "sqlaero-sqlfunc-session-lock-" + uuid4().hex[:12]
     with connection.cursor() as owner:
         owner.execute("SELECT VERSION(), CONNECTION_ID()")
         info = owner.fetchone()

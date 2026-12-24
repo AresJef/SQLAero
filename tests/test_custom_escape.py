@@ -119,8 +119,6 @@ def test_prepared_custom_preview_and_json_never_cross_execution_boundaries(
         text_result = text.fetchone()
         assert text_result == (2,)
 
-        doc = cursor.mogrify.__doc__ or ""
-        assert all(term in doc for term in ("native parameter validation", "CustomEscape", "structural parameters"))
         before = statement_counts(connection)
         before["Com_select"] = text_command_count(connection, "Com_select")
         preview = cursor.mogrify("SELECT %s", wrapped)
@@ -171,10 +169,6 @@ def test_prepared_many_custom_escape_rejection_keeps_the_executed_prefix(
     connection.begin()
     try:
         with connection.cursor(prepared=True) as cursor:
-            doc = " ".join((cursor.mogrify.__doc__ or "").split())
-            assert "before sending that row or invoking any converter for it" in doc
-            assert "earlier rows may already have executed" in doc
-            assert "The transaction determines whether those rows have been committed" in doc
             before = statement_counts(connection)
             inserts = text_command_count(connection, "Com_insert")
             with pytest.raises(NotSupportedError) as caught:

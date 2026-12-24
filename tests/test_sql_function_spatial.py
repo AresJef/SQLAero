@@ -160,13 +160,27 @@ def test_vector_basics_and_version_support(connection: Connection) -> None:
         server = cursor.fetchone()
         assert server is not None and isinstance(server[0], str)
         if server[0].startswith("8.4"):
-            for expr in (value, sqlfunc.VECTOR_DIM(b""), sqlfunc.VECTOR_TO_STRING(b"")):
+            for expr, control_sql in (
+                (value, "SELECT STRING_TO_VECTOR('[1.05, -17.8, 32]')"),
+                (sqlfunc.VECTOR_DIM(b""), "SELECT VECTOR_DIM(CAST(X'' AS BINARY))"),
+                (sqlfunc.VECTOR_TO_STRING(b""), "SELECT VECTOR_TO_STRING(CAST(X'' AS BINARY))"),
+            ):
+                with pytest.raises(SQLAeroError) as reference:
+                    cursor.execute(control_sql)
+                assert reference.value.is_server_error and reference.value.code == 1305
+                assert "MySQL SQLSTATE: 42000" in reference.value.__notes__
                 with pytest.raises(SQLAeroError) as caught:
                     cursor.execute("SELECT %s", expr)
-                assert caught.value.is_server_error
+                assert caught.value.is_server_error and caught.value.code == reference.value.code
+                assert "MySQL SQLSTATE: 42000" in caught.value.__notes__
             return
         cursor.execute("SELECT HEX(%s),%s,%s", expressions)
         assert cursor.fetchone() == ("6666863F66668EC100000042", 3, "[1.05000e+00,-1.78000e+01,3.20000e+01]")
+        with pytest.raises(SQLAeroError) as reference:
+            cursor.execute("SELECT STRING_TO_VECTOR('[abc]')")
+        assert reference.value.is_server_error and reference.value.code == 6138
+        assert "MySQL SQLSTATE: HY000" in reference.value.__notes__
         with pytest.raises(SQLAeroError) as caught:
             cursor.execute("SELECT %s", sqlfunc.STRING_TO_VECTOR("[abc]"))
-        assert caught.value.is_server_error
+        assert caught.value.is_server_error and caught.value.code == reference.value.code
+        assert "MySQL SQLSTATE: HY000" in caught.value.__notes__

@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from decimal import Decimal
+from importlib import import_module
 from inspect import signature
 import json
 from typing import Literal
@@ -174,6 +175,7 @@ def test_json_search_large_recipe_preserves_escape_and_path_positions(connection
 
 
 def test_json_bounded_options_keep_unicode_error_precedence() -> None:
+    project = getattr(import_module("sqlaero._sqlaero"), "_escape_projection")
     from typing import Any, cast
 
     class Word(str):
@@ -184,9 +186,11 @@ def test_json_bounded_options_keep_unicode_error_precedence() -> None:
             raise AssertionError("subclass conversion")
 
     for escape in ("", "😀", "!"):
-        sqlfunc.JSON_SEARCH("{}", "one", "x", Word(escape))
-    for policy in ("NuLl", "eRRoR", ("DeFaUlT", 1)):
-        sqlfunc.JSON_VALUE("{}", "$", on_empty=cast(Any, policy))
+        search = sqlfunc.JSON_SEARCH("{}", "one", "x", Word(escape))
+        assert project(search) == f"JSON_SEARCH('{{}}','one','x','{escape}')"
+    for policy, clause in (("NuLl", "NULL"), ("eRRoR", "ERROR"), (("DeFaUlT", 1), "DEFAULT 1")):
+        value = sqlfunc.JSON_VALUE("{}", "$", on_empty=cast(Any, policy))
+        assert project(value) == f"JSON_VALUE(JSON_EXTRACT('{{}}','$'),'$' {clause} ON EMPTY)"
     for invalid in ("", "😀", "界" * 200_000, Word("null")):
         for policy in (invalid, (invalid, 1)):
             with pytest.raises(TypeError, match="on_error"):

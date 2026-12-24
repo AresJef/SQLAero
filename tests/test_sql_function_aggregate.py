@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from datetime import datetime
+from importlib import import_module
 from inspect import signature
 import gc
 import json
@@ -242,7 +243,7 @@ def test_distinct_aggregate_text_and_prepared_preview(connection: Connection, di
             assert cursor.mogrify("SELECT %s", expression) == "SELECT " + sql
 
 
-def test_small_operand_branches_hold_values_in_recipe_order() -> None:
+def test_small_operand_branches_hold_values_directly() -> None:
     column = Column("title")
     cases: tuple[tuple[EscapeInput, list[object]], ...] = (
         (sqlfunc.COUNT(1701), [1701]),
@@ -266,10 +267,12 @@ def test_small_operand_branches_hold_values_in_recipe_order() -> None:
         (sqlfunc.GeometryCollection(column), [column]),
     )
     for expression, values in cases:
-        assert gc.get_referents(expression) == values, type(expression).__name__
+        references = gc.get_referents(expression)
+        assert sorted(map(id, references)) == sorted(map(id, values)), type(expression).__name__
 
 
 def test_window_integer_and_bounded_keyword_contracts() -> None:
+    escape = getattr(import_module("sqlaero._sqlaero"), "_escape_projection")
     from typing import Any, cast
 
     class Word(str):
@@ -293,7 +296,8 @@ def test_window_integer_and_bounded_keyword_contracts() -> None:
         with pytest.raises(TypeError, match="integer literal"):
             sqlfunc.NTILE(cast(Any, invalid))
     for word in ("respect nulls", "RESPECT NULLS", "ReSpEcT Nulls"):
-        sqlfunc.LAG(1, null_treatment=cast(Any, Word(word)))
+        expression = sqlfunc.LAG(1, null_treatment=cast(Any, Word(word)))
+        assert escape(expression) == "LAG(1) RESPECT NULLS"
     for word in ("", "😀", "界" * 200_000):
         with pytest.raises(ValueError, match="null_treatment"):
             sqlfunc.LAG(1, null_treatment=cast(Any, Word(word)))

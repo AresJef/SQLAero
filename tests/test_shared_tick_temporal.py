@@ -7,6 +7,7 @@ import pytest
 from datetime import datetime, timedelta
 from uuid import uuid4
 from sqlaero import JSON, Cursor, DictCursor, SSCursor, SSDictCursor, _sqlaero, json_dumps
+from sqlaero.errors import DataError
 from tests._support.mysql_env import live, requires_mysql
 
 np = pytest.importorskip("numpy")
@@ -48,7 +49,7 @@ def test_scalar_nat_precedes_finite_unit_or_multiplier_admission(kind: str, unit
     assert _sqlaero._encode_value(value).to_bytes() == b"NULL"
     assert json_dumps(value, allow_nan=False) == b"null"
     finite = np.array([1], dtype="i8").view(dtype)[0]
-    with pytest.raises(Exception):
+    with pytest.raises(TypeError if unit == "0ns" else DataError):
         _sqlaero._encode_value(finite)
     with pytest.raises((TypeError, ValueError)):
         json_dumps(finite)

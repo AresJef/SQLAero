@@ -94,7 +94,7 @@ def statement_counts(connection: Connection) -> dict[str, int]:
     return counts
 
 
-def text_command_count(connection: Connection, command: Literal["Com_select", "Com_insert"]) -> int:
+def text_command_count(connection: Connection, command: Literal["Com_select", "Com_insert", "Com_call_procedure"]) -> int:
     with connection.cursor() as observer:
         observer.execute(f"SHOW SESSION STATUS LIKE '{command}'")
         row = observer.fetchone()
@@ -126,3 +126,19 @@ def target_command_counts(connection: Any) -> dict[str, int]:
         if set(result) != {'Com_stmt_prepare', 'Com_call_procedure'}:
             raise AssertionError()
         return result
+
+
+def retirement_counts(connection: Connection) -> dict[str, int]:
+    """Track target commands separately from legitimate prepared cleanup."""
+    counts = statement_counts(connection)
+    counts["Com_insert"] = text_command_count(connection, "Com_insert")
+    counts["Com_call_procedure"] = text_command_count(connection, "Com_call_procedure")
+    return counts
+
+
+def check_retirement(connection: Connection, before: dict[str, int]) -> None:
+    after = retirement_counts(connection)
+    delta = {key: value - before[key] for key, value in after.items()}
+    closes = delta.pop("Com_stmt_close")
+    if closes not in (0, 1) or any(delta.values()):
+        raise AssertionError((delta, closes))

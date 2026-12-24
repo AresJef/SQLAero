@@ -5,6 +5,7 @@ from collections import UserDict, UserList, deque
 from collections.abc import Callable
 import pytest
 from sqlaero import _sqlaero
+from sqlaero.errors import DataError
 
 
 def containers():
@@ -47,7 +48,7 @@ def test_dict_and_list_cross_reference_reports_common_path() -> None:
     data: dict[str, object] = {}
     rows: list[object] = [data]
     data["value"] = rows
-    with pytest.raises(Exception, match="true cycle") as caught:
+    with pytest.raises(DataError, match="true cycle") as caught:
         _sqlaero._bind_sql("SELECT %s", [rows])
     assert any("args[0][0][0]" in note for note in getattr(caught.value, "__notes__", ()))
 
@@ -56,12 +57,12 @@ def test_view_and_tuple_cross_reference_is_a_true_cycle() -> None:
     data: dict[str, object] = {}
     view = data.values()
     data["value"] = (view,)
-    with pytest.raises(Exception, match="true cycle"):
+    with pytest.raises(DataError, match="true cycle"):
         _sqlaero._encode_value(view)
 
 
 def test_range_is_incremental_and_large_start_still_uses_numeric_policy() -> None:
-    with pytest.raises(Exception):
+    with pytest.raises(DataError, match="65-digit"):
         _sqlaero._bind_sql("SELECT %s", range(10**65, 10**65 + 1), many=True)
     assert _sqlaero._encode_value(range(3)).to_bytes() == b"(0,1,2)"
 

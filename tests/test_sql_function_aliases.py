@@ -104,9 +104,16 @@ def test_every_alias_emits_and_runs_the_canonical_operation(connection: Connecti
             control = canonical(*arguments[source])
             assert connection.escape(expression) == connection.escape(control)
             if server[0].startswith("8.4") and source in {"STRING_TO_VECTOR", "VECTOR_TO_STRING"}:
+                control_sql = ("SELECT STRING_TO_VECTOR('[1,2]')" if source == "STRING_TO_VECTOR"
+                               else "SELECT VECTOR_TO_STRING(STRING_TO_VECTOR('[1,2]'))")
+                with pytest.raises(SQLAeroError) as reference:
+                    cursor.execute(control_sql)
+                assert reference.value.is_server_error and reference.value.code == 1305
+                assert "MySQL SQLSTATE: 42000" in reference.value.__notes__
                 with pytest.raises(SQLAeroError) as caught:
                     cursor.execute("SELECT %s", expression)
-                assert caught.value.is_server_error
+                assert caught.value.is_server_error and caught.value.code == reference.value.code
+                assert "MySQL SQLSTATE: 42000" in caught.value.__notes__
                 continue
             if source in {"VAR_POP", "STDDEV_POP"}:
                 query = "SELECT %s,%s FROM (SELECT 1 AS value UNION ALL SELECT 3) v"

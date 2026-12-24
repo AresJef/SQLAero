@@ -529,6 +529,9 @@ def test_columnar_release_cases_are_collected(tmp_path: Path) -> None:
             'has_os_mkfifo': False, 'has_socket_af_unix': False,
         }))
     modules = {module or node for module, node in expected}
+    required = release_artifacts.REQUIRED_INPUT_COLLECTION
+    assert all(('', module) not in expected for module in required)
+    modules.update(required)
     paths = sorted(module.replace('.', '/') + '.py' for module in modules)
     export = tmp_path / 'collection.json'
     script = """
@@ -572,6 +575,9 @@ sys.exit(pytest.main(sys.argv[2:], plugins=[Export()]))
         assert isinstance(call, ast.Call) and ast.unparse(call.func) == 'pytest.importorskip'
         assert isinstance(call.args[0], ast.Constant)
         provider = call.args[0].value
+        module = path.removesuffix('.py').replace('/', '.')
+        if module in required:
+            assert provider == required[module]
         assert provider in ('numpy', 'pandas', 'pyarrow', 'polars') and find_spec(provider) is None
         assert reason == f"Skipped: could not import '{provider}': No module named '{provider}'"
         skipped.add(path)

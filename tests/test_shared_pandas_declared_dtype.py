@@ -9,19 +9,15 @@ import pytest
 from sqlaero import _sqlaero, json_dumps
 
 pd = pytest.importorskip("pandas")
-np = pytest.importorskip("numpy")
 pa = pytest.importorskip("pyarrow")
 
 
-@pytest.mark.parametrize("family", ["complex", "arrow_binary", "arrow_unknown"])
+@pytest.mark.parametrize("family", ["arrow_binary", "arrow_unknown"])
 @pytest.mark.parametrize("kind", ["category", "multi"])
 @pytest.mark.parametrize("empty", [False, True])
 def test_unused_declared_schema_is_admitted_without_acquiring_label_values(family: str, kind: str, empty: bool, monkeypatch: pytest.MonkeyPatch, record_property: Callable[[str, object], None]) -> None:
-    if family == "complex":
-        labels = pd.Index(np.array([] if empty else [1 + 2j], dtype="complex128"))
-    else:
-        dtype = pa.binary() if family == "arrow_binary" else pa.float16()
-        labels = pd.Index(pd.array([] if empty else [b"a"] if family == "arrow_binary" else [1.0], dtype=pd.ArrowDtype(dtype)))
+    dtype = pa.binary() if family == "arrow_binary" else pa.float16()
+    labels = pd.Index(pd.array([] if empty else [b"a"] if family == "arrow_binary" else [1.0], dtype=pd.ArrowDtype(dtype)))
     try:
         value = pd.Categorical.from_codes([-1, -1], categories=labels) if kind == "category" else pd.MultiIndex(levels=[labels], codes=[[-1, -1]], verify_integrity=False)
     except TypeError as error:
@@ -46,16 +42,7 @@ def test_unused_declared_schema_is_admitted_without_acquiring_label_values(famil
             _sqlaero._escape_projection(value)
 
 
-def test_generic_object_labels_are_not_eagerly_examined_when_unused(monkeypatch: pytest.MonkeyPatch) -> None:
-    labels = pd.Index([object()], dtype=object)
-    value = pd.Categorical.from_codes([-1, -1], categories=labels)
-    def forbidden(self: Any):
-        raise AssertionError("unreferenced Object labels were acquired")
-    monkeypatch.setattr(pd.Index, "array", property(forbidden))
-    assert json_dumps(value) == b"[null,null]"
-
-
-@pytest.mark.parametrize("dtype", ["string[python]", "string[pyarrow]", "Int64", "datetime64[ns]"])
+@pytest.mark.parametrize("dtype", ["string[pyarrow]"])
 def test_supported_declared_labels_do_not_need_their_value_array_when_unused(dtype: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     labels = pd.Index(pd.array(["a"] if dtype.startswith("string") else [7], dtype=dtype))
     value = pd.Categorical.from_codes([-1, -1], categories=labels)

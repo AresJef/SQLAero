@@ -151,7 +151,7 @@ def test_fixed_utc_wide_year_avoids_python_calendar_narrowing() -> None:
 
 def test_valid_arrow_minimum_tick_is_not_numpy_nat() -> None:
     value = pa.array([-(2**63)], type=pa.duration("ns"))
-    assert json_dumps(value) != b"[null]"
+    assert json_dumps(value) == b'["-P106751DT85636.854775808S"]'
 
 
 def test_date64_non_integral_day_is_not_silently_rounded() -> None:

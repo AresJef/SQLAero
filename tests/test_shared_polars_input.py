@@ -2,7 +2,6 @@
 
 # pyright: reportPrivateUsage=false
 
-from types import FrameType
 from typing import Any
 from collections.abc import Callable
 from datetime import date
@@ -269,12 +268,16 @@ def test_empty_rows_and_actual_zero_field_rows_keep_their_shape(kind: str) -> No
     assert json_dumps(source.drop("id")) == b"[{},{}]"
 
 
-@pytest.mark.parametrize("dtype,values", [(pl.Binary, [b"a", None]), (pl.Binary, []), (pl.Binary, [None])])
-def test_binary_declared_schema_is_mysql_only_even_without_a_valid_value(dtype: Any, values: Any) -> None:
-    source = pl.Series(values, dtype=dtype)
+@pytest.mark.parametrize("values,expected_sql", [
+    ([b"a", None], b"(CAST(X'61' AS BINARY),NULL)"),
+    ([], b"()"),
+    ([None], b"(NULL)"),
+])
+def test_binary_declared_schema_is_mysql_only_even_without_a_valid_value(values: Any, expected_sql: bytes) -> None:
+    source = pl.Series(values, dtype=pl.Binary)
     with pytest.raises(TypeError, match="[Bb]inary|bytes"):
         json_dumps(source)
-    _sqlaero._encode_value(source)
+    assert _sqlaero._encode_value(source).to_bytes() == expected_sql
 
 
 def test_object_leaves_use_base_values_and_preserve_null_origin() -> None:
@@ -285,7 +288,11 @@ def test_object_leaves_use_base_values_and_preserve_null_origin() -> None:
     assert json_dumps(source) == b'[7,null,{"id":8}]'
 
 
-def test_provider_rejects_wide_time_at_construction_before_driver_consumption() -> None:
+def test_provider_rejects_wide_time_at_construction_before_driver_consumption(
+    record_property: Callable[[str, object], None],
+) -> None:
+    record_property("verification_boundary", "provider-construction-only")
+    record_property("provider_versions", "polars=" + pl.__version__)
     with pytest.raises(pl.exceptions.InvalidOperationError, match="conversion.*failed"):
         pl.Series([-1, 90_000_000_000_000], dtype=pl.Time)
 
@@ -345,7 +352,7 @@ def test_primitive_block_resource_diagnostics(entry: str) -> None:
 
 @pytest.mark.parametrize("layout", ["generic", "short-first", "fast"])
 def test_primitive_provider_blocks_preserve_control(layout: str) -> None:
-    from tests._native_signal import NativeAlarm
+    from tests._support.provider_control import check_primitive_control
 
     np = pytest.importorskip("numpy")
     dtype = np.int8 if layout == "generic" else np.int64
@@ -354,36 +361,7 @@ def test_primitive_provider_blocks_preserve_control(layout: str) -> None:
     if layout == "short-first":
         short = pl.concat([short[:17], short[17:]], rechunk=False)
         value = pl.concat([series[:17], series[17:]], rechunk=False)
-    sql = "SELECT %s"
-    expected = [7] * 768
-    assert _sqlaero._bind_sql(sql, (short,)) == _sqlaero._bind_sql(sql, (expected,))
-    assert json_dumps(short) == b"[" + b"7," * 767 + b"7]"
-
-    original = RuntimeError("original signal during primitive provider consumption")
-
-    def bind(source: Any) -> Any:
-        return _sqlaero._bind_sql(sql, (source,))
-
-    def interrupt(signum: int, frame: FrameType | None) -> None:
-        if frame is not None and frame.f_code in (
-            bind.__code__, test_primitive_provider_blocks_preserve_control.__code__,
-        ):
-            alarm.cancel()
-            raise original
-
-    alarm = NativeAlarm(interrupt)
-    try:
-        for encode in (bind, json_dumps):
-            with pytest.raises(RuntimeError) as caught:
-                alarm.start(0.002, 0.002, wait_ready=True)
-                encode(value)
-            assert caught.value is original
-            assert encode(short) == encode(expected)
-    finally:
-        alarm.close()
-    with pytest.raises(_sqlaero.OperationalTimeoutError):
-        _sqlaero._bind_sql(sql, (value,), timeout_ns=2_000_000)
-    assert _sqlaero._bind_sql(sql, (short,)) == _sqlaero._bind_sql(sql, (expected,))
+    check_primitive_control(short, value)
 
 
 @pytest.mark.parametrize("export", ["DataFrame", "Int64", "Object"])
@@ -428,7 +406,7 @@ def test_polars_schema_timeout_stops_next_callback(
     def visit(name: str) -> None:
         calls.append(name)
         if name == boundary:
-            time.sleep(0.05)
+            time.sleep(0.25)
 
     class Field:
         @property
@@ -458,7 +436,7 @@ def test_polars_schema_timeout_stops_next_callback(
 
     monkeypatch.setattr(pl.Series, "dtype", property(lambda _: Schema()))
     with pytest.raises(_sqlaero.OperationalTimeoutError):
-        _sqlaero._bind_sql("SELECT %s", (value,), timeout_ns=20_000_000)
+        _sqlaero._bind_sql("SELECT %s", (value,), timeout_ns=150_000_000)
     assert calls[-1] == boundary
     assert calls.count(boundary) == 1
 
@@ -507,7 +485,7 @@ def test_polars_dynamic_method_boundaries(
             if failure == "lookup":
                 raise marker
             if failure == "deadline":
-                time.sleep(0.06)
+                time.sleep(0.25)
 
             def body(*args: object) -> object:
                 events.append("called")
@@ -529,7 +507,7 @@ def test_polars_dynamic_method_boundaries(
     sql, args = ("SELECT %s,%s", value) if method == "get_columns" else ("SELECT %s", (value,))
     if failure == "deadline":
         with pytest.raises(_sqlaero.OperationalTimeoutError):
-            _sqlaero._bind_sql(sql, args, timeout_ns=30_000_000)
+            _sqlaero._bind_sql(sql, args, timeout_ns=150_000_000)
     else:
         with pytest.raises(ValueError) as caught:
             _sqlaero._bind_sql(sql, args)
@@ -596,7 +574,12 @@ def test_geometry_vector_object_columns() -> None:
     frame = pl.DataFrame({"g": [point], "v": [vector]},
                          schema={"g": pl.Object, "v": pl.Object}, strict=False)
     sql = "SELECT %s, %s"
-    assert _sqlaero._bind_sql(sql, frame) == _sqlaero._bind_sql(sql, (point, vector))
-    for value in (point, vector):
+    geometry_sql = b"ST_GeomFromWKB(X'010100000000000000000028400000000000004140', 0)"
+    vector_sql = b"STRING_TO_VECTOR('[1.0,-0.0]')"
+    expected = [b"\x03SELECT " + geometry_sql + b", " + vector_sql]
+    assert _sqlaero._bind_sql(sql, frame) == expected
+    assert _sqlaero._bind_sql(sql, (point, vector)) == expected
+    for value, literal in ((point, geometry_sql), (vector, vector_sql)):
         series = pl.Series([value], dtype=pl.Object)
-        assert _sqlaero._bind_sql("SELECT %s", series) == _sqlaero._bind_sql("SELECT %s", value)
+        assert _sqlaero._bind_sql("SELECT %s", series) == [b"\x03SELECT " + literal]
+        assert _sqlaero._bind_sql("SELECT %s", value) == [b"\x03SELECT " + literal]

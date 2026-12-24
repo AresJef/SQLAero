@@ -7,6 +7,7 @@ from typing import Any, cast
 
 import pytest
 from tests._native_signal import NativeAlarm, native_call_offsets
+from tests._support.subprocess_runner import native_probe
 
 from sqlaero import _sqlaero
 
@@ -182,12 +183,10 @@ def test_json_invalid_string_after_work_window_preserves_error(ending: bytes) ->
 @pytest.mark.parametrize('kind', ['unicode', 'containers', 'numbers'])
 def test_json_native_unicode_allocation_failure_is_fallible(kind: str) -> None:
     """Fail native Python allocations in an isolated child, never exhaust RAM."""
-    import subprocess
-    import sys
-
     source = r'''
 import _testcapi
 from sqlaero import _sqlaero
+check_import()
 
 payload: bytes = PAYLOAD
 failures: int = 0
@@ -202,8 +201,10 @@ for offset in range(30):
     except MemoryError:
         failed = True
     failures += int(failed)
-assert failures > 0
-assert _sqlaero._decode_json(b'"ready"') == 'ready'
+if failures == 0:
+    raise AssertionError("no native allocation failure observed")
+if _sqlaero._decode_json(b'"ready"') != 'ready':
+    raise AssertionError("decoder did not recover")
 print('native allocation failures propagated as MemoryError:', failures)
 '''
     payload = {
@@ -212,18 +213,13 @@ print('native allocation failures propagated as MemoryError:', failures)
         'numbers': b'[0.1,1234567,1000000000000000000000000]',
     }[kind]
     source = source.replace('PAYLOAD', repr(payload))
-    # Large fault-injection inputs must not depend on OS command-line limits.
-    result = subprocess.run([sys.executable, '-'], input=source, text=True,
-                            capture_output=True, timeout=15, check=False)
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert 'propagated as MemoryError' in result.stdout
+    output = native_probe(source, timeout=15)
+    if "propagated as MemoryError" not in output:
+        raise AssertionError(output)
 
 
 def test_parallel_json_and_set_construction_with_gc_inspection() -> None:
     """Inspect GC while independent decoders build final strings and tuples."""
-    import subprocess
-    import sys
-
     source = r'''
 from concurrent.futures import ThreadPoolExecutor
 import gc
@@ -231,13 +227,8 @@ import json
 import sys
 from threading import Barrier
 
-def gil_enabled() -> bool:
-    check = getattr(sys, '_is_gil_enabled', None)
-    return True if check is None else bool(check())
-
-initial_gil: bool = gil_enabled()
 from sqlaero import _sqlaero
-assert gil_enabled() is initial_gil, 'extension import changed the GIL state'
+check_import()
 
 # Every storage kind crosses the private Unicode filling work window. Long
 # keys exercise the same path before insertion; escapes exercise jiter's tape.
@@ -251,10 +242,14 @@ barrier: Barrier = Barrier(4, timeout=15)
 
 def decode_worker() -> int:
     barrier.wait()
+    completed = 0
     for _ in range(12):
-        assert _sqlaero._decode_json(payload) == expected
-        assert _sqlaero._decode_field(248, set_payload, decode_set=True) == members
-    return 12
+        if _sqlaero._decode_json(payload) != expected:
+            raise AssertionError("wrong JSON document")
+        if _sqlaero._decode_field(248, set_payload, decode_set=True) != members:
+            raise AssertionError("wrong SET members")
+        completed += 1
+    return completed
 
 with ThreadPoolExecutor(max_workers=3) as pool:
     futures = [pool.submit(decode_worker) for _ in range(3)]
@@ -265,15 +260,14 @@ with ThreadPoolExecutor(max_workers=3) as pool:
             if type(value) is tuple and len(value) == 32:
                 for index in range(len(value)):
                     _ = value[index]
-    assert [future.result(timeout=30) for future in futures] == [12, 12, 12]
-assert gil_enabled() is initial_gil
+    totals = [future.result(timeout=30) for future in futures]
+    if totals != [12, 12, 12]:
+        raise AssertionError(totals)
 print('parallel JSON and SET construction with GC inspection completed')
 '''
-    # Send UTF-8 source bytes without the parent's locale-dependent text codec.
-    result = subprocess.run([sys.executable, '-'], input=source.encode('utf-8'),
-                            capture_output=True, timeout=60, check=False)
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert b'GC inspection completed' in result.stdout
+    output = native_probe(source, timeout=60)
+    if "GC inspection completed" not in output:
+        raise AssertionError(output)
 
 
 def test_long_json_whitespace_keeps_values_and_original_error_positions() -> None:

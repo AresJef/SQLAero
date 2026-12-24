@@ -176,6 +176,7 @@ def test_canonically_similar_source_text_is_not_normalized() -> None:
 def test_temporal_table_target_policies(value: object, sql: str, document: bytes) -> None:
     assert _sqlaero._escape_projection(value) == sql
     assert json_dumps(value) == document
+    assert json_dumps([value]) == b"[" + document + b"]"
 
 
 @pytest.mark.parametrize(("fold", "sql", "document"), [
@@ -191,7 +192,7 @@ def test_datetime_fold_table_uses_the_actual_offset(fold: int, sql: str, documen
 @pytest.mark.parametrize(("constructor", "args"), [(date, (2026, 2, 30)), (time, (25, 0))],
                          ids=["008-05", "010-10"])
 def test_temporal_invalid_source_never_enters_the_library(constructor: Callable[..., Any], args: tuple[int, ...], record_property: Callable[[str, object], None]) -> None:
-    record_property("source_construction_only", "Python date/time constructor rejects the source before SQLAero")
+    record_property("verification_boundary", "python-class-construction-only")
     with pytest.raises(ValueError):
         constructor(*args)
 
@@ -309,3 +310,59 @@ def test_time_table_mysql_ignores_but_json_preserves_offset_callback_error() -> 
     with pytest.raises(MemoryError) as caught:
         json_dumps(source)
     assert caught.value is original
+
+
+@pytest.mark.parametrize(("value", "expected"), [
+    (date(1, 1, 2), b'"0001-01-02"'),
+    (datetime(2026, 11, 12, 8), b'"2026-11-12T08:00:00"'),
+    (datetime(2026, 11, 12, 8, microsecond=120000), b'"2026-11-12T08:00:00.120000"'),
+    (time(8, 1, 2), b'"08:01:02"'),
+    (time(8, 1, 2, 120000), b'"08:01:02.120000"'),
+    (time(8, tzinfo=timezone(timedelta(seconds=30, microseconds=500000))), b'"08:00:00+00:00:30.500000"'),
+])
+def test_standard_temporal_json(value: object, expected: bytes) -> None:
+    assert json_dumps(value) == expected
+    assert json_dumps([value]) == b"[" + expected + b"]"
+
+
+@pytest.mark.parametrize(("base", "args", "expected"), [
+    (date, (2024, 1, 2), b'"2024-01-02"'),
+    (datetime, (2024, 1, 2, 3, 4, 5), b'"2024-01-02T03:04:05"'),
+    (time, (3, 4, 5), b'"03:04:05"'),
+    (timedelta, (1, 2), b'"P1DT2S"'),
+])
+def test_temporal_real_subclasses_ignore_replaced_fields_and_display(base: type, args: tuple[int, ...], expected: bytes) -> None:
+    def forbidden(*_args: object) -> object:
+        raise AssertionError("base storage must not call subclass replacements")
+    attrs: dict[str, object] = {name: property(forbidden) for name in ("year", "month", "day", "hour", "minute", "second", "microsecond", "days", "seconds", "microseconds")}
+    attrs.update(__str__=forbidden, isoformat=forbidden, utcoffset=forbidden)
+    Child = type("Child", (base,), attrs)
+    assert json_dumps(Child(*args)) == expected
+
+
+def test_offset_protocol_keeps_local_fields_and_the_original_error() -> None:
+    calls: list[datetime | None] = []
+    original = MemoryError("original zone error")
+    class Zone(tzinfo):
+        def utcoffset(self, dt: datetime | None) -> timedelta:
+            calls.append(dt)
+            if len(calls) > 2:
+                raise original
+            return timedelta(seconds=-30, microseconds=-500000)
+    zone = Zone()
+    stamp = datetime(2026, 1, 2, 3, tzinfo=zone, fold=1)
+    clock = time(3, tzinfo=zone)
+    assert json_dumps(stamp) == b'"2026-01-02T03:00:00-00:00:30.500000"'
+    assert json_dumps(clock) == b'"03:00:00-00:00:30.500000"'
+    assert calls == [stamp, None]
+    with pytest.raises(MemoryError) as caught:
+        json_dumps(stamp)
+    assert caught.value is original
+
+
+def test_offset_returning_none_is_naive_without_a_fallback() -> None:
+    class Zone(tzinfo):
+        def utcoffset(self, _dt: datetime | None) -> None:
+            return None
+    assert json_dumps(datetime(2026, 1, 2, tzinfo=Zone())) == b'"2026-01-02T00:00:00"'
+    assert json_dumps(time(3, tzinfo=Zone())) == b'"03:00:00"'

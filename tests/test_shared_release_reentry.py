@@ -7,8 +7,9 @@ from uuid import uuid4
 import pytest
 
 from sqlaero import JSON, Cursor, DictCursor, SSCursor, SSDictCursor
-from sqlaero.errors import InterfaceBusyError, InterfaceError
+from sqlaero.errors import InterfaceBusyError, InterfaceError, SQLAeroErrorCode
 from tests._support.mysql_env import live, requires_mysql
+from tests._support.providers import check_retirement, retirement_counts
 
 
 @requires_mysql
@@ -27,6 +28,7 @@ def test_later_source_protocol_is_not_called_after_metadata_finalizer_retires_cu
         later: list[str] = []
         try:
             current.execute(f"INSERT INTO `{name}` VALUES (%s)", (datetime(2024, 1, 1),))
+            before = retirement_counts(connection)
             def finish() -> None:
                 nonlocal retired
                 try:
@@ -59,11 +61,14 @@ def test_later_source_protocol_is_not_called_after_metadata_finalizer_retires_cu
             except Exception as error:
                 caught = error
             assert retired and len(exits) == 1 and current.closed and not connection.closed
+            check_retirement(connection, before)
             with connection.cursor() as check:
                 check.execute(f"SELECT COUNT(*) FROM `{name}`")
                 assert check.fetchone() == (1,)
             assert not later, "a later Python source protocol ran after metadata released and retired the Cursor"
-            assert isinstance(caught, InterfaceError)
+            assert type(caught) is InterfaceError
+            assert caught.code == SQLAeroErrorCode.SESSION_STATE
+            assert not caught.is_server_error
             connection.rollback()
             with connection.cursor() as check:
                 check.execute(f"SELECT COUNT(*) FROM `{name}`")

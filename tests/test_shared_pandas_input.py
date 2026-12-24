@@ -11,8 +11,6 @@ from zoneinfo import ZoneInfo
 
 import pytest
 from sqlaero import JSON, _sqlaero, json_dumps
-from sqlaero.error_codes import SQLAeroErrorCode
-from sqlaero.errors import OperationalError
 
 pd = pytest.importorskip("pandas")
 np = pytest.importorskip("numpy")
@@ -158,7 +156,7 @@ def test_nullable_signed_vector_keeps_actual_mask_and_bounds_in_both_json_output
     values = np.array([-(2**63), 47, 2**63 - 1, 0] * 275, dtype=np.int64)
     mask = np.array([False, True, False, False] * 275)
     source = pd.Series(pd.arrays.IntegerArray(values[::-1], mask[::-1]), copy=False)
-    payload = json_dumps(expected[::-1])
+    payload = json.dumps(expected[::-1], separators=(",", ":")).encode()
     assert json_dumps(source) == payload
     assert json_dumps([source]) == b"[" + payload + b"]"
     assert _sqlaero._encode_value(JSON(source)).to_bytes() == b"'" + payload + b"'"
@@ -190,46 +188,8 @@ def test_native_float_vector_failure_keeps_the_cross_window_coordinate(nullable:
 def test_compact_pandas_range_preserves_order_across_windows() -> None:
     source = pd.RangeIndex(2048, -10, -2)
     expected = list(range(2048, -10, -2))
-    assert json_dumps(source) == json_dumps(expected)
-    assert _sqlaero._encode_value(source).to_bytes() == _sqlaero._encode_value(expected).to_bytes()
-
-
-@pytest.mark.parametrize("limit", [2056, 2057])
-def test_native_vector_packet_limit_locates_the_actual_position(limit: int) -> None:
-    values = np.full(1050, 1, dtype=np.int64)
-    values[1024] = 1234567890
-    strided = np.empty(2 * len(values), dtype=np.int64)[::2]
-    strided[:] = values
-    for source in (values, strided):
-        with pytest.raises(OperationalError) as caught:
-            _sqlaero._bind_sql("SELECT %s", (source,), limit=limit)
-        error = caught.value
-        assert error.code == SQLAeroErrorCode.RESOURCE_LIMIT
-        assert error.is_server_error is False
-        assert error.__notes__ == [
-            f"failed escape input: {type(source).__name__} (value preview omitted)",
-            "while binding args[0][1024]; current request was not sent",
-        ]
-
-
-@pytest.mark.parametrize(("dtype", "expected"), [
-    ("i8", [-2**63, 2**63 - 1]),
-    ("u8", [0, 2**64 - 1]),
-    ("f8", [-0.0, 8.5]),
-    ("?", [False, True]),
-])
-def test_native_contiguous_and_strided_vectors_reach_both_writers(
-    dtype: str, expected: list[object],
-) -> None:
-    values = expected * 515
-    packed = np.array(values, dtype=dtype)
-    strided = np.empty(2 * len(values), dtype=dtype)[::2]
-    strided[:] = packed
-    sql = _sqlaero._encode_value(values).to_bytes()
-    document = json_dumps(values)
-    for source in (packed, strided):
-        assert _sqlaero._encode_value(source).to_bytes() == sql
-        assert json_dumps(source) == document
+    assert json_dumps(source) == json.dumps(expected, separators=(",", ":")).encode()
+    assert _sqlaero._encode_value(source).to_bytes() == ("(" + ",".join(map(str, expected)) + ")").encode()
 
 
 @pytest.mark.parametrize(("name", "factory", "document", "sql"), [

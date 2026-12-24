@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -66,10 +67,12 @@ unsupported: EscapeInput = object()  # error:
     config.write_text(json.dumps({
         "include":[str(positive),str(negative)],
         "extraPaths":[str(Path(sqlaero.__file__).parent.parent)],
-        "typeCheckingMode":"strict","pythonVersion":"3.13",
+        "typeCheckingMode":"strict","pythonVersion": f"{sys.version_info.major}.{sys.version_info.minor}",
     }))
+    pyright = shutil.which("pyright")
+    assert pyright is not None, "pyright is required for installed typing checks"
     result = subprocess.run(
-        ["pyright","--outputjson","--pythonpath",sys.executable,"--project",str(config)],
+        [pyright,"--outputjson","--pythonpath",sys.executable,"--project",str(config)],
         capture_output=True,text=True,timeout=30,check=False,
     )
     report = json.loads(result.stdout)
