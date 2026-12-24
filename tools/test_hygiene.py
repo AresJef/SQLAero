@@ -8,6 +8,7 @@ from dataclasses import asdict, dataclass
 import hashlib
 from io import StringIO
 import json
+import os
 from pathlib import Path
 import re
 import shlex
@@ -83,36 +84,65 @@ def protected(node: ast.expr, names: set[str]) -> bool:
 def writes_protected(call: ast.Call, names: set[str]) -> bool:
     func = call.func
     kwargs = {kw.arg: kw.value for kw in call.keywords}
-    if symbol(func).endswith(".add_argument") and "default" in kwargs:
-        return protected(kwargs["default"], names)
-    methods = {"write_bytes", "write_text", "mkdir", "touch", "open"}
-    if symbol(func) != "open" and not (isinstance(func, ast.Attribute) and func.attr in methods):
-        return False
-    if isinstance(func, ast.Attribute) and symbol(func) not in {"io.open", "os.open"}:
+    name = symbol(func)
+    if name.endswith(".add_argument") and "default" in kwargs:
+        options = [literal(arg) for arg in call.args] + [literal(kwargs.get("dest"))]
+        output = any(re.search(r"(?:^|[-_])(?:out|output|report|destination|dest)(?:[-_]|$)", opt)
+                     or opt == "-o" for opt in options)
+        return output and protected(kwargs["default"], names)
+    if name in {"open", "io.open", "builtins.open", "os.open"}:
+        target = call.args[0] if call.args else kwargs.get("path" if name == "os.open" else "file")
+        args = call.args[1:]
+    elif isinstance(func, ast.Attribute) and func.attr in {"write_bytes", "write_text", "mkdir", "touch", "open"}:
         target, args = func.value, call.args
-    elif call.args:
-        target, args = call.args[0], call.args[1:]
     else:
         return False
-    if symbol(func).split(".")[-1] == "open":
+    if target is None or not protected(target, names):
+        return False
+    if name == "os.open":
+        flags = kwargs.get("flags", args[0] if args else None)
+        writes = {"O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC", "O_APPEND"}
+        return flags is not None and any(symbol(t).split(".")[-1] in writes for t in ast.walk(flags))
+    if name.split(".")[-1] == "open":
         mode = kwargs.get("mode", args[0] if args else None)
-        if not set(literal(mode)).intersection("wax+"):
-            return False
-    return protected(target, names)
+        return bool(set(literal(mode)).intersection("wax+"))
+    return True
 
 
-def silent_returns(body: list[ast.stmt]) -> Iterator[Hit]:
-    for branch in body:
-        if not isinstance(branch, ast.If):
+def bare_return(statement: ast.stmt) -> bool:
+    return isinstance(statement, ast.Return) and (
+        statement.value is None or isinstance(statement.value, ast.Constant) and statement.value.value is None
+    )
+
+
+def noop(statement: ast.stmt) -> bool:
+    if isinstance(statement, ast.Assert):
+        return isinstance(statement.test, ast.Constant) and statement.test.value is True
+    return isinstance(statement, ast.Pass) or (
+        isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Constant)
+    )
+
+
+def silent_returns(body: list[ast.stmt], verified: bool = False) -> Iterator[Hit]:
+    for statement in body:
+        if noop(statement):
             continue
-        for statement in branch.body:
-            if isinstance(statement, ast.Return):
-                value = statement.value
-                if value is None or isinstance(value, ast.Constant) and value.value is None:
-                    yield statement.lineno, "PY-SILENT-RETURN", "untested branch -> verify or report a boundary"
-                break
-            if any(isinstance(item, (ast.Assert, ast.Call)) for item in ast.walk(statement)):
-                break
+        if bare_return(statement):
+            if not verified:
+                yield statement.lineno, "PY-SILENT-RETURN", "untested branch -> verify or report a boundary"
+            break
+        if isinstance(statement, ast.If):
+            yield from silent_returns(statement.body, verified)
+            yield from silent_returns(statement.orelse, verified)
+        elif isinstance(statement, ast.Assert):
+            verified = True
+        elif isinstance(statement, (ast.Expr, ast.With, ast.AsyncWith, ast.Assign)):
+            if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call):
+                method = symbol(statement.value.func).split(".")[-1]
+                if method in {"print", "debug", "info", "warning", "error", "log"}:
+                    continue
+            if any(isinstance(item, ast.Call) for item in ast.walk(statement)):
+                verified = True
 
 
 def is_tests_directory(node: ast.expr) -> bool:
@@ -127,7 +157,7 @@ def is_tests_directory(node: ast.expr) -> bool:
 
 def python_hits(path: Path, source: str) -> Iterator[Hit]:
     tests = path.parts[0] == "tests"
-    module = tests and path.name.startswith("test_")
+    module = tests and (path.name.startswith("test_") or path.name.endswith("_test.py"))
     if module and FRAGMENT.search(path.stem):
         yield 1, "PY-WAVE-FRAGMENT", "development label -> group tests by behavior"
     for token in tokenize.generate_tokens(StringIO(source).readline):
@@ -163,23 +193,37 @@ def python_hits(path: Path, source: str) -> Iterator[Hit]:
     yield from inspect(tree, set())
     if not tests:
         return
+    aliases: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "pytest":
+            for alias in node.names:
+                aliases[alias.asname or alias.name] = "pytest." + alias.name
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "pytest" and alias.asname:
+                    aliases[alias.asname] = "pytest"
+
+    def resolve(expr: ast.expr) -> str:
+        base, dot, rest = symbol(expr).partition(".")
+        return aliases.get(base, base) + dot + rest
+
     for node in ast.walk(tree):
         if module and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
-            if all(isinstance(s, ast.Pass) or isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant)
-                   for s in node.body):
+            if all(noop(s) for s in node.body):
                 yield node.lineno, "PY-EMPTY-TEST", "empty test -> exercise behavior"
             yield from silent_returns(node.body)
         if isinstance(node, ast.ExceptHandler):
             broad = node.type is None or any(
                 symbol(t) in {"Exception", "BaseException"} for t in ast.walk(node.type)
             )
-            if broad and all(isinstance(s, (ast.Pass, ast.Continue)) for s in node.body):
+            if broad and all(isinstance(s, (ast.Pass, ast.Continue)) or bare_return(s)
+                             for s in node.body):
                 yield node.lineno, "PY-BROAD-SWALLOW", "swallowed exception -> narrow or propagate"
-        if isinstance(node, ast.Attribute) and symbol(node) in {"pytest.mark.xfail", "pytest.xfail"}:
+        if isinstance(node, (ast.Attribute, ast.Name)) and resolve(node) in {"pytest.mark.xfail", "pytest.xfail"}:
             yield node.lineno, "PY-XFAIL-BAN", "xfail -> assert the contract"
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             for decorator in node.decorator_list:
-                if symbol(decorator) in {"pytest.mark.skip", "pytest.mark.skipif"}:
+                if resolve(decorator) in {"pytest.mark.skip", "pytest.mark.skipif", "pytest.skipif", "pytest.skip"}:
                     yield decorator.lineno, "PY-UNREASONED-SKIP", "bare skip -> provide reason"
         if module and isinstance(node, (ast.Import, ast.ImportFrom)):
             imports = [a.name for a in node.names]
@@ -189,8 +233,8 @@ def python_hits(path: Path, source: str) -> Iterator[Hit]:
                 yield node.lineno, "PY-CROSS-TEST-IMPORT", "test dependency -> extract shared support"
         if not isinstance(node, ast.Call):
             continue
-        name = symbol(node.func)
-        if name in {"pytest.skip", "pytest.mark.skip", "pytest.mark.skipif", "skipif"}:
+        name = resolve(node.func)
+        if name in {"pytest.skip", "pytest.skipif", "pytest.mark.skip", "pytest.mark.skipif", "skipif"}:
             reason = next((kw.value for kw in node.keywords if kw.arg == "reason"), None)
             if reason is None and node.args and not name.endswith("skipif"):
                 reason = node.args[0]
@@ -205,12 +249,14 @@ def python_hits(path: Path, source: str) -> Iterator[Hit]:
 
 
 RUST_FN = re.compile(
-    r"(?P<attrs>(?:#\s*\[[^\]]*\]\s*)+)(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?"
-    r"fn\s+(?P<name>\w+)\s*\([^;{]*\{"
+    r"(?P<attrs>(?:#\s*\[[^\]]*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?"
+    r"\bfn\s+(?P<name>\w+)\s*\([^;{]*\{"
 )
 TEST_ATTR = re.compile(r"#\s*\[\s*(?:tokio\s*::\s*)?test\b")
 IGNORE = re.compile(r"#\s*\[\s*ignore\b[^\]]*\]")
-REEXEC = re.compile(r"Command\s*::\s*new\s*\([^;]*?\bcurrent_exe\s*\(")
+COMMAND = re.compile(r"\bCommand\s*::\s*new\s*\(\s*&?\s*([^;]+)")
+CURRENT_EXE = re.compile(r"\bcurrent_exe\s*\(")
+WRITE_OPTION = re.compile(r"\.\s*(?:write|append|truncate|create|create_new)\s*\(\s*true\s*\)")
 WRITE = re.compile(r"\b(?:fs::(?:write|create_dir_all)|File::create|OpenOptions::new)\s*\([^;]*")
 LET = re.compile(r"\blet\s+(?:mut\s+)?(\w+)\s*=\s*[^;]+;")
 ASSERTION = re.compile(r"\bassert(?:_eq)?\s*!\s*\([^;]+")
@@ -250,20 +296,32 @@ def rust_hits(source: str, docs: str | None) -> Iterator[Hit]:
             if re.match(r"[abc]_", name):
                 parent = max((pos for pos, close in ends.items() if pos < start - 1 < close), default=-1)
                 groups.setdefault(parent, []).append((name, line(fn.start("name"))))
-        for command in REEXEC.finditer(code, start, end):
-            stop = code.find(";", command.start(), end)
-            if "--exact" not in literals(command.start(), end if stop == -1 else stop):
+        for command in COMMAND.finditer(code, start, end):
+            if "--exact" not in literals(command.start(), command.end()):
+                continue
+            executable = command[1].partition(")")[0].strip()
+            if not CURRENT_EXE.search(executable) and not any(
+                assignment[1] == executable and CURRENT_EXE.search(assignment.group())
+                for assignment in LET.finditer(code, start, command.start())
+            ):
                 continue
             # Ignore status-only assertions, diagnostic strings and comments.
-            stdout = code.find("stdout", command.start(), end)
+            following = COMMAND.search(code, command.end(), end)
+            limit = following.start() if following else end
+            stdout = code.find("stdout", command.start(), limit)
             verified = False
             if stdout >= 0:
-                for assertion in ASSERTION.finditer(code, command.start(), end):
+                for assertion in ASSERTION.finditer(code, command.start(), limit):
                     if assertion.end() <= stdout:
                         continue
-                    values = literals(assertion.start(), assertion.end())
-                    if ("1 passed" in values and ".contains" in assertion.group()
-                            or re.search(r"\bpassed\s*(?:>|!=)\s*0\b", assertion.group())):
+                    condition = assertion.group().partition("(")[2].strip()
+                    if re.search(r"^[\s(]*!|(?:==|,)\s*false\b|!=\s*true\b", condition):
+                        continue
+                    contains = re.search(r"\.\s*contains\s*\(([^)]*)\)", assertion.group())
+                    if contains:
+                        values = literals(assertion.start() + contains.start(1), assertion.start() + contains.end(1))
+                        verified = any(re.fullmatch(r"(?:test result: ok\. )?1 passed;?", v) for v in values)
+                    if verified or re.search(r"\bpassed\s*(?:>|!=)\s*0\b", condition):
                         verified = True
                         break
             if not verified:
@@ -274,6 +332,8 @@ def rust_hits(source: str, docs: str | None) -> Iterator[Hit]:
                 if any("evidence" in Path(v).parts for v in literals(statement.start(), statement.end())):
                     aliases.add(statement[1])
             for write in WRITE.finditer(code, start, end):
+                if write.group().startswith("OpenOptions") and not WRITE_OPTION.search(write.group()):
+                    continue
                 # fs::write's second argument is payload, not the destination.
                 target = write.group().split(",", 1)[0]
                 values = literals(write.start(), write.start() + len(target))
@@ -313,7 +373,8 @@ def check(root: Path) -> list[Finding]:
     docs = guide.read_text(encoding="utf-8") if guide.is_file() else None
     findings = list(doc_hits(root, docs))
     for directory, children, files in root.walk():
-        children[:] = [name for name in children if name not in EXCLUDED]
+        excluded = EXCLUDED if directory == root else {"__pycache__"}
+        children[:] = [name for name in children if name not in excluded]
         for name in files:
             path = directory / name
             relative = path.relative_to(root)
@@ -331,7 +392,7 @@ def check(root: Path) -> list[Finding]:
 
 SUMMARY = re.compile(
     r"test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; "
-    r"(\d+) filtered out(?:; finished in .+)?\s*"
+    r"(\d+) filtered out(?:; finished in \d+(?:\.\d+)?s)?\s*"
 )
 RUNNING = re.compile(r"Running (.+)|Doc-tests (.+)")
 
@@ -517,7 +578,7 @@ def main(argv: list[str]) -> int:
     cargo = commands.add_parser("verify-cargo")
     inputs = cargo.add_mutually_exclusive_group(required=True)
     inputs.add_argument("--input", type=Path)
-    inputs.add_argument("--cmd", nargs=argparse.REMAINDER, help="last option, followed by the runner argv")
+    inputs.add_argument("--cmd", action="store_true", help="last option, followed by the runner argv")
     cargo.add_argument("--require-target", action="append", default=[])
     junit = commands.add_parser("verify-junit")
     junit.add_argument("--xml", type=Path, required=True)
@@ -535,6 +596,11 @@ def main(argv: list[str]) -> int:
         sub.add_argument("--json", action="store_true")
     if argv and argv[0] in {"--self-test", "--verify-cargo", "--verify-junit", "--verify-nogil"}:
         argv[0] = argv[0][2:]
+    # argparse consumes a standalone -- even with REMAINDER. Keep runner argv intact.
+    command: list[str] = []
+    if argv[:1] == ["verify-cargo"] and "--cmd" in argv:
+        split = argv.index("--cmd") + 1
+        command, argv = argv[split:], argv[:split]
     args = parser.parse_args(argv)
     try:
         if args.action == "self-test":
@@ -557,9 +623,12 @@ def main(argv: list[str]) -> int:
             if args.input:
                 log = args.input.read_text(encoding="utf-8")
             else:
-                if not args.cmd or {"--no-run", "--list"}.intersection(args.cmd):
+                if not command or {"--no-run", "--list"}.intersection(command):
                     raise ValueError("expected an executable test command")
-                runner = subprocess.run(args.cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                runner = subprocess.run(
+                    command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                    env={**os.environ, "RUST_TEST_NOCAPTURE": "1"},
+                )
                 log = runner.stdout
                 print(log, file=sys.stderr, end="")
                 runner.check_returncode()

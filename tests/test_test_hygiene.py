@@ -46,7 +46,14 @@ class HygieneTests(unittest.TestCase):
         args = ("check", "--root", str(self.root), "--json")
         for name in hygiene.EXCLUDED:
             self.put(f"{name}/bad.rs", "#[test] fn empty() {}")
+        self.put("crates/src/__pycache__/bad.rs", "#[test] fn empty() {}")
         self.assertEqual(json.loads(self.cli(*args)), [])
+        nested = "crates/sqlaero-python/src/target/mysql/binding/new_tests.rs"
+        probe = self.put(nested, "#[test] #[ignore] fn empty() {}")
+        findings = json.loads(self.cli(*args, status=1))
+        self.assertEqual([(h["path"], h["line"], h["rule"]) for h in findings],
+                         [(nested, 1, "RS-EMPTY-TEST"), (nested, 1, "RS-IGNORE-REASON")])
+        probe.unlink()
         self.put("tests/test_new.py", "\ndef test_new(): ...\n")
         hits = json.loads(self.cli(*args, status=1))
         self.assertEqual([(h["path"], h["line"], h["rule"]) for h in hits],
@@ -89,6 +96,31 @@ class HygieneTests(unittest.TestCase):
         self.expect_hit("tools/check.py", "# pyright: off", 2, "PY-BARE-TYPE-IGNORE")
         self.expect_hit("tools/check.py", "output = ROOT / 'dist'\noutput.mkdir()", 3, "PY-EVIDENCE-DIST-WRITE")
 
+    def test_collection_and_imports(self) -> None:
+        path = "tests/gate_test.py"
+        self.expect_hit(path, "def test_empty(): pass", 2, "PY-EMPTY-TEST")
+        self.expect_hit(path, "def test_empty(): assert True", 2, "PY-EMPTY-TEST")
+        self.expect_hit(path, "def test_empty(): return", 2, "PY-SILENT-RETURN")
+        self.expect_hit(path, "def test_log():\n    if bad: print('missing'); return", 3, "PY-SILENT-RETURN")
+        self.expect_hit(path, "def test_nested():\n    if a:\n        if b: return", 4, "PY-SILENT-RETURN")
+        self.expect_hit(path, "def test_fail():\n    try: assert False\n    except Exception: return",
+                        4, "PY-BROAD-SWALLOW")
+        for imported, use in (("mark", "mark.xfail"), ("mark as m", "m.xfail"),
+                              ("xfail as fail", "fail"), ("xfail", "xfail")):
+            self.expect_hit(path, f"from pytest import {imported}\n{use}('known')", 3, "PY-XFAIL-BAN")
+        for imported, use in (("skip", "skip"), ("skipif as omit", "omit"), ("mark as m", "m.skipif")):
+            self.expect_hit(path, f"from pytest import {imported}\n{use}()", 3, "PY-UNREASONED-SKIP")
+
+    def test_write_intent(self) -> None:
+        path = "tools/paths.py"
+        self.expect_hit(path, "open(file='dist/file', mode='w')", 2, "PY-EVIDENCE-DIST-WRITE")
+        for flag in ("O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC", "O_APPEND"):
+            self.expect_hit(path, f"os.open('evidence/file', flags=os.O_RDONLY | os.{flag})",
+                            2, "PY-EVIDENCE-DIST-WRITE")
+        self.put(path, "parser.add_argument('--input', type=Path, default=Path('evidence/ref.json'))\n"
+                       "os.open('dist/ref', os.O_RDONLY)\nopen(file='evidence/data', mode='r')")
+        self.assertEqual(hygiene.check(self.root), [])
+
     def test_python_controls(self) -> None:
         branches = [
             "assert result", "with pytest.raises(Error):\n            run()",
@@ -97,6 +129,7 @@ class HygieneTests(unittest.TestCase):
         ]
         cases = [f"def test_branch():\n    if missing:\n        {body}\n        return" for body in branches]
         cases.extend([
+            "def test_signal():\n    def handler(sig, frame):\n        if missing: return\n    isolated(handler)",
             "def test_isolated(): isolated(script)", "def test_reject(): _reject(source)",
             "def test_cli(): subprocess.run(cmd, check=True)", "pytest.importorskip('provider')",
             "pytest.mark.skipif(win, reason='requires Unix')", "pytest.skip('ABI lacks primitive')",
@@ -139,6 +172,24 @@ class HygieneTests(unittest.TestCase):
         self.assertEqual([(h.line, h.rule) for h in hygiene.check(self.root)],
                          [(2, "RS-ALPHABETICAL-ORDER"), (3, "RS-ALPHABETICAL-ORDER")])
 
+    def test_rust_helpers(self) -> None:
+        path = "crates/probe/tests/helper.rs"
+        command = 'let o = Command::new(std::env::current_exe()?).args(["--exact", "missing"]).output()?;'
+        self.expect_hit(path, "fn helper() { " + command + " assert!(o.status.success()); }", 2, "RS-REEXEC-ZERO")
+        indirect = command.replace("std::env::current_exe()?", "exe")
+        self.expect_hit(path, "#[test] fn parent() { let exe = current_exe()?; " + indirect + " }",
+                        2, "RS-REEXEC-ZERO")
+        negative = 'assert!(!String::from_utf8_lossy(&o.stdout).contains("1 passed"));'
+        self.expect_hit(path, "fn helper() { " + command + negative + " }", 2, "RS-REEXEC-ZERO")
+        self.expect_hit(path, 'fn helper() { fs::write("evidence/report", data); }', 2, "RS-EVIDENCE-WRITE")
+        for option in ("append", "create", "create_new", "truncate", "write"):
+            self.expect_hit("crates/probe/src/lib.rs", "#[cfg(test)] mod tests { fn save() { "
+                            f'OpenOptions::new().{option}(true).open("evidence/x"); }} }}', 2, "RS-EVIDENCE-WRITE")
+        self.put(path, "fn a_helper() {} fn b_helper() {} fn helper() { " + command +
+                 'assert!(String::from_utf8_lossy(&o.stdout).contains("test result: ok. 1 passed;")); }'
+                 '#[test] fn read() { OpenOptions::new().read(true).write(false).open("evidence/ref"); }')
+        self.assertEqual(hygiene.check(self.root), [])
+
     def test_rust_controls(self) -> None:
         self.put("crates/probe/src/retry.rs", '''
 fn retry() { thread::sleep(delay); }
@@ -180,7 +231,7 @@ const C: &CStr = cr#"#[ignore]"#;
                       ("--min-passed", "2"), ("--runner-exit", "1")):
             self.cli("verify-cargo", *args, *extra, status=1)
         for log in ("", "2 tests, 0 benchmarks", "--no-run\n" + summary, "--list\n" + summary, ignored,
-                    first + summary[:-4], first + summary + second, summary.replace("0 failed", "1 failed"),
+                    summary + "; finished in 0.", first + summary[:-4], first + summary + second, summary.replace("0 failed", "1 failed"),
                     summary.replace("ok.", "FAILED."), marker * 2 + summary, marker + summary.replace("2 passed", "1 passed"),
                     first + summary.replace("2 passed", "3 passed")):
             with self.assertRaises(ValueError, msg=str(log)):
@@ -188,7 +239,14 @@ const C: &CStr = cr#"#[ignore]"#;
         cmd = ("verify-cargo", "--cmd", sys.executable, "-I", "-c")
         self.cli(*cmd, f"print({summary!r})")
         self.cli(*cmd, f"print({summary!r}); raise SystemExit(1)", status=1)
-        self.cli(*cmd, "pass", "--list", status=1)
+        for flag in ("--list", "--no-run"):
+            self.cli(*cmd, f"print({summary!r})", "--", flag, status=1)
+        for flags in (["--nocapture"], ["--show-output"], ["--ignored", "--test-threads=1"]):
+            probe = ("import os, sys\n"
+                     f"if sys.argv[1:] != {['--', *flags]!r}: raise SystemExit(3)\n"
+                     "if os.getenv('RUST_TEST_NOCAPTURE') != '1': raise SystemExit(4)\n"
+                     f"print({summary!r} + '; finished in 0.05s')")
+            self.cli(*cmd, probe, "--", *flags)
 
     def test_junit_accounting(self) -> None:
         def suite(cases: str, tests: int = 1, skipped: int = 0) -> str:

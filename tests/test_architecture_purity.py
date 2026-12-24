@@ -364,8 +364,33 @@ def test_input_only_reads_sources() -> None:
     assert SHIM.is_file(), _site(SHIM, b"", 0, "required C shim missing")
     obsolete = SHIM.with_name("long_export.c")
     assert not obsolete.exists(), _site(obsolete, b"", 0, obsolete.name)
-    _reject([*CRATES.rglob("*.rs"), *(p for p in CRATES.rglob("*.c") if p != SHIM)],
-            re.compile(r"PyDict_Next"))
+    dict_next = re.compile(r"PyDict_Next")
+    _reject(list(CRATES.rglob("*.rs")), dict_next, code_only=True)
+    other_c = [p for p in CRATES.rglob("*.c") if p != SHIM]
+    if other_c:
+        _reject(other_c, dict_next)
+
+
+def test_input_guard_masks_only_rust(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    crates = tmp_path / "crates"
+    python = crates / "binding/src"
+    array = python / "input/numpy/array.rs"
+    array.parent.mkdir(parents=True)
+    shim = python / "input/cpython_shim.c"
+    shim.write_text("PyDict_Next();", encoding="utf-8")
+    (python / "input.rs").touch()
+    monkeypatch.setitem(globals(), "ROOT", tmp_path)
+    monkeypatch.setitem(globals(), "CRATES", crates)
+    monkeypatch.setitem(globals(), "PYTHON", python)
+    monkeypatch.setitem(globals(), "SHIM", shim)
+    array.write_text('// PyDict_Next\nconst NOTE: &str = "PyDict_Next";', encoding="utf-8")
+    test_input_only_reads_sources()
+    for path, text in ((array, "PyDict_Next();"), (python / "other.rs", "PyDict_Next();"),
+                       (python / "other.c", "// PyDict_Next")):
+        path.write_text(text, encoding="utf-8")
+        with pytest.raises(AssertionError, match=re.escape(f"{path.name}:1: PyDict_Next")):
+            test_input_only_reads_sources()
+        path.write_text("", encoding="utf-8")
 
 
 def _reject_provider_path_overrides(path: Path) -> None:
