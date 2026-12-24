@@ -1205,7 +1205,7 @@ mod tests {
             .set_item("password", state.get_item("test_password").unwrap())
             .unwrap();
         kwargs.set_item("database", "sqlaero_test").unwrap();
-        if cfg!(windows) {
+        if cfg!(windows) || std::env::var("SQLAERO_TEST_CALL_FLOW_TCP").as_deref() == Ok("1") {
             kwargs.set_item("host", "127.0.0.1").unwrap();
             let port = state.get_item("port").unwrap().extract::<String>().unwrap();
             kwargs
@@ -1217,6 +1217,11 @@ mod tests {
                     root.join(label).join("data/public_key.pem"),
                 )
                 .unwrap();
+            let tls = PyDict::new(py);
+            tls.set_item("mode", "VERIFY_IDENTITY").unwrap();
+            tls.set_item("ca_file", root.join("tls/ca.pem")).unwrap();
+            let ssl = module.getattr("SSL").unwrap().call((), Some(&tls)).unwrap();
+            kwargs.set_item("ssl", ssl).unwrap();
         } else {
             kwargs
                 .set_item(
