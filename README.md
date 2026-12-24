@@ -77,25 +77,12 @@ python -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements-dev.txt
 maturin develop --release --locked -m crates/sqlaero-python/Cargo.toml
-python -m pytest -q
+python tests/_native_signal.py --pytest -q -m "not mysql and not nogil and not benchmark_tool and not live_net" tests
 pyright
 ```
 
-Running the full integration suite also requires two isolated MySQL fixtures.
-On a macOS development machine, install `mysql@8.4`, `mysql@9.7` and `openssl@4`
-through Homebrew. Explicitly set `SQLAERO_TEST_MYSQL_ROOT` to an owned temporary
-directory and `SQLAERO_NATIVE_MYSQL=1`, then run `python tools/mysql_fixture.py
-prepare` before tests and `python tools/mysql_fixture.py stop` afterward. Tests
-that require a real database refuse to select an implicit user database.
-Linux and Windows use the official MySQL installations selected with
-`SQLAERO_MYSQL_84_ROOT` and `SQLAERO_MYSQL_97_ROOT`; `SQLAERO_OPENSSL` can select
-the OpenSSL executable. CI uses the shared native-environment action for this
-preparation. The utility uses loopback ports and private temporary data, never
-Homebrew services or their default database directories.
-For Windows signal coverage, run `python tests/_native_signal.py --pytest -q
-tests`; the launcher creates a private console before Python starts so real
-control events cannot reach the shell or Actions runner. On POSIX this same
-launcher executes the ordinary pytest command.
+See the [testing guide](docs/testing.md) for installed-wheel verification,
+offline checks, Windows signal isolation and the owned MySQL 8.4 and 9.7 fixtures.
 
 ## Connection options
 

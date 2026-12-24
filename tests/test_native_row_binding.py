@@ -1,33 +1,17 @@
-"""A-lane value-contract, SQL-planning and session-helper regressions."""
+"""Native scalar and row binding contracts."""
 
 # pyright: reportPrivateUsage=false
 
 from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from decimal import Decimal
-from typing import Any, cast
+from typing import Any
 
 import pytest
 from sqlaero import _sqlaero
 
 
-def native_scalar(
-    data: object, *, utc_confirmed: bool = True, limit: int = 67_108_864,
-    charset: str | None = None, no_backslash: bool = False,
-) -> bytes:
-    """Access the private installation probe without extending the public stub."""
-    return cast(bytes, getattr(_sqlaero, "_encode_native_scalar")(
-        data, utc_confirmed=utc_confirmed, limit=limit, charset=charset,
-        no_backslash=no_backslash,
-    ))
-
-
-def native_rows(
-    data: object, *, many: bool = False, itemize: bool = True, charset: str | None = None,
-) -> list[bytes]:
-    """Exercise actual row shape adaptation through an immediate native sink."""
-    return cast(list[bytes], getattr(_sqlaero, "_encode_native_rows")(
-        data, many=many, itemize=itemize, charset=charset,
-    ))
+native_scalar = _sqlaero._encode_native_scalar
+native_rows = _sqlaero._encode_native_rows
 
 
 @pytest.mark.parametrize(("value", "expected"), [
@@ -111,17 +95,6 @@ def test_utf8mb3_reports_original_characters_across_a_long_value_checkpoint(nati
         "utf8mb3", source, 131_073, 131_074,
     )
     assert encode("中文\uffff", charset="utf8mb3") == "'中文\uffff'".encode()
-
-
-def test_utf8mb3_output_retains_strict_and_surrogateescape_policies() -> None:
-    data = b"A" + "😀".encode() + b"B"
-    with pytest.raises(UnicodeDecodeError) as caught:
-        _sqlaero._decode_field(253, data, collation_id=33, decode_text_strict=True)
-    assert caught.value.encoding == "utf8mb3" and caught.value.start == 1
-    assert _sqlaero._decode_field(253, data, collation_id=33, decode_text_strict=False) == (
-        "A\udcf0\udc9f\udc98\udc80B"
-    )
-    assert _sqlaero._decode_field(253, "中文".encode(), collation_id=33) == "中文"
 
 
 @pytest.mark.parametrize(("data", "many", "expected"), [
@@ -213,7 +186,7 @@ def test_structured_numpy_void_field_failure_keeps_original_exception_and_index(
         with pytest.raises(MemoryError) as caught:
             encode(record)
         assert caught.value is original
-        assert "args[1]" in "\n".join(getattr(caught.value, "__notes__", []))
+        assert "args[1]" in "\n".join(caught.value.__notes__)
     record["second"] = 9
     assert native_rows(record) == [b"79"]
     with pytest.raises(TypeError, match="void"):

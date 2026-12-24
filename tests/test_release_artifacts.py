@@ -681,8 +681,8 @@ def test_feature_na_never_hides_permissions_missing_api_or_unrelated_concurrency
 @pytest.mark.parametrize('missing', [False, True])
 def test_new_arrow_cases_require_the_existing_windows_arm64_provider_declaration(tmp_path: Path, missing: bool) -> None:
     cases = [(module, name) for module, name in release_artifacts.FEATURE_PROVIDER_NA['pyarrow']
-             if module in {'tests.test_feature_expansion_a_planner', 'tests.test_feature_expansion_a_escape',
-                           'tests.test_feature_expansion_a'}]
+             if module in {'tests.test_batch_planning', 'tests.test_escape_projection',
+                           'tests.test_native_row_binding'}]
     unavailable = {'pyarrow': 'NO_FIXED_PROVIDER_WHEEL_WINDOWS_ARM64'} if missing else {}
     report, capabilities = feature_report(tmp_path, 'windows-arm64', False,
         [(module, name, "could not import 'pyarrow': No module named 'pyarrow'") for module, name in cases], unavailable)
@@ -705,7 +705,7 @@ def test_feature_na_needs_its_platform_and_real_abi_evidence(tmp_path: Path) -> 
 
 
 def test_new_polars_case_is_na_only_for_the_declared_free_threaded_gap(tmp_path: Path) -> None:
-    case = ('tests.test_feature_expansion_a', 'test_native_rows_consume_provider_columns_directly[polars]',
+    case = ('tests.test_native_row_binding', 'test_native_rows_consume_provider_columns_directly[polars]',
             "could not import 'polars': No module named 'polars'")
     report, capabilities = feature_report(tmp_path, 'macos-arm64', True, [case],
         {'polars': 'NO_FIXED_POLARS_RUNTIME_FREE_THREADED_ABI'})
@@ -1309,7 +1309,7 @@ def test_windows_pool_skips_reject_mismatches_and_duplicates(tmp_path: Path) -> 
     target = 'windows-arm64'
     for case in (
         ('tests.test_async_cursor', 'test_split_call_pause[cancel]', 'requires fork'),
-        ('tests.test_async_wave1_probes', 'test_fork_cancels_undelivered_operation', 'requires os.register_at_fork'),
+        ('tests.test_async_lifecycle', 'test_fork_cancels_undelivered_operation', 'requires os.register_at_fork'),
         ('tests.test_async_pool', 'test_pool_fork[80]', 'requires fork'),
         ('tests.test_async_pool', 'test_pool_fork[84]', 'requires os.register_at_fork'),
         ('tests.test_other', 'test_fork[84-command]', 'requires fork'),

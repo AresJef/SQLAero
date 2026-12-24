@@ -1,11 +1,8 @@
-"""End-to-end Wave 1 cancellation, fork, binding and settlement probes."""
+"""End-to-end cancellation, fork and settlement probes."""
 
 import asyncio
-from collections.abc import AsyncIterator, Coroutine
-from datetime import datetime, timedelta, tzinfo
 import gc
 from importlib import import_module
-import inspect
 import os
 from pathlib import Path
 import selectors
@@ -17,7 +14,6 @@ import sys
 import threading
 import time
 from typing import Any
-from unittest.mock import Mock
 import weakref
 
 import pytest
@@ -48,22 +44,18 @@ async def exchange(peer: Any, reader: asyncio.StreamReader, writer: asyncio.Stre
     await task
 
 
-def cancel_current() -> None:
-    task = asyncio.current_task()
-    assert task is not None
-    task.cancel("local")
-
-
 @pytest.mark.parametrize("eager", [False, True])
 @pytest.mark.parametrize("packet", [1, 2])
-def test_p1_attach_barrier(eager: bool, packet: int) -> None:
+def test_attach_barrier(eager: bool, packet: int) -> None:
     calls: list[int] = []
 
     def convert(value: int) -> str:
         calls.append(value)
         # The second conversion belongs to the first packet's lookahead.
         if len(calls) == 2 * packet - 1:
-            cancel_current()
+            task = asyncio.current_task()
+            assert task is not None
+            task.cancel("local")
         return "1"
 
     async def run() -> None:
@@ -89,7 +81,7 @@ def test_p1_attach_barrier(eager: bool, packet: int) -> None:
 
 
 @pytest.mark.parametrize("mode", ["sigint", "exit", "closed"])
-def test_p1_runner_shutdown(mode: str) -> None:
+def test_runner_shutdown(mode: str) -> None:
     isolated(__file__, mode)
 
 
@@ -134,7 +126,7 @@ def shutdown() -> None:
     assert not pending.done()
 
 
-def test_p1_acquire_ownership(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_acquire_ownership(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.warns(RuntimeWarning, match="unconsumed"):
         unused = bridge._acquire(1)
         del unused
@@ -182,7 +174,7 @@ def test_p1_acquire_ownership(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")
-def test_p2_quiescent_forks() -> None:
+def test_quiescent_forks() -> None:
     isolated(__file__, "fork")
 
 
@@ -321,90 +313,7 @@ def forks() -> None:
             assert os.waitpid(pid, 0) == (pid, 0)
 
 
-async def rollover(
-    source: object, expected: list[bytes], *, change: bool = False,
-    observe: list[object] | None = None,
-) -> None:
-    ends: list[int] = []
-    async with endpoint() as (port, reader, accepted):
-        async with bridge._acquire(port) as peer:
-            writer = await accepted
-            task = asyncio.create_task(bridge._executemany(
-                peer, SQL, source, limit=len(expected[0]), confirmed=ends.append,
-                change_charset="latin1" if change else None,
-            ))
-            for index, payload in enumerate(expected):
-                assert await receive(reader) == payload
-                assert ends == list(range(1, index + 1))
-                if index == 0 and observe is not None:
-                    driver: Any = task.get_coro()
-                    batch = driver.cr_await.cr_frame.f_locals["batch"]
-                    observe.extend(
-                        item for item in gc.get_referents(batch)
-                        if type(item).__name__ == "PyCapsule"
-                    )
-                    del batch, driver
-                writer.write(frame(1, OK))
-            assert await task == len(expected)
-            assert ends == list(range(1, len(expected) + 1))
-            assert peer.state()[5:7] == (len(expected), len(expected))
-        assert await reader.read() == b""
-
-
-def test_p3_replay_and_cancel() -> None:
-    calls: list[str] = []
-
-    def quote(value: str) -> str:
-        calls.append(value)
-        return "'" + value + "'"
-
-    first = b"\x03INSERT t VALUES ('\xc3\xa9')"
-    second = b"\x03INSERT t VALUES ('\xe9')"
-    item = CustomEscape("é", quote)
-    asyncio.run(rollover([item, item], [first, second], change=True))
-    assert calls == ["é", "é"]
-    calls.clear()
-
-    async def run() -> None:
-        async with endpoint() as (port, reader, accepted):
-            async with bridge._acquire(port) as peer:
-                def stop(end: int) -> None:
-                    assert end == 1
-                    assert calls == ["é", "é"]
-                    cancel_current()
-
-                task = asyncio.create_task(bridge._executemany(
-                    peer, SQL, [item] * 3, limit=len(first), confirmed=stop,
-                ))
-                assert await receive(reader) == first
-                (await accepted).write(frame(1, OK))
-                with pytest.raises(asyncio.CancelledError, match="local"):
-                    await task
-                assert calls == ["é", "é"]
-                assert peer.state()[5:7] == (1, 1)
-            assert await reader.read() == b""
-
-    asyncio.run(run())
-
-
-def test_p3_timezone_and_binary() -> None:
-    class Zone(tzinfo):
-        calls = 0
-
-        def utcoffset(self, dt: datetime | None) -> timedelta:
-            self.calls += 1
-            return timedelta(hours=1)
-
-    zone = Zone()
-    value = datetime(2024, 1, 2, 3, 4, 5, tzinfo=zone)
-    asyncio.run(rollover([value] * 3, [b"\x03INSERT t VALUES ('2024-01-02 02:04:05')"] * 3))
-    assert zone.calls == 3
-    source = bytes(range(256)) * 1025
-    payload = b"\x03INSERT t VALUES (CAST(X'" + source.hex().upper().encode() + b"' AS BINARY))"
-    asyncio.run(rollover([source] * 3, [payload] * 3))
-
-
-def test_p3_prepare_snapshot() -> None:
+def test_prepare_snapshot() -> None:
     async def run() -> None:
         async with endpoint() as (port, reader, accepted):
             async with bridge._acquire(port) as peer:
@@ -420,102 +329,6 @@ def test_p3_prepare_snapshot() -> None:
                 await task
 
     asyncio.run(run())
-
-
-def test_p3_callback_guards() -> None:
-    calls: list[int] = []
-
-    def convert(value: int) -> str:
-        calls.append(value)
-        return str(value)
-
-    class Proxy:
-        @property
-        def __code__(self) -> object:
-            raise AssertionError("inspected code")
-
-        @property
-        def __signature__(self) -> object:
-            raise AssertionError("inspected signature")
-
-        def __call__(self, value: int) -> str:
-            return convert(value)
-
-    class AsyncCall:
-        async def __call__(self, value: int) -> str:
-            raise AssertionError(value)
-
-    class Dual(list[int]):
-        async def __aiter__(self) -> AsyncIterator[int]:
-            yield 1
-
-    async def run() -> None:
-        mock = Mock(spec=convert, side_effect=convert)
-        items = [native.CustomEscape(1, mock), native.CustomEscape(2, Proxy())]
-        assert not calls
-        await rollover(items, [b"\x03INSERT t VALUES (1)", b"\x03INSERT t VALUES (2)"])
-        mock.assert_called_once_with(1)
-        assert calls == [1, 2]
-        async with endpoint() as (port, reader, accepted):
-            async with bridge._acquire(port) as peer:
-                await accepted
-                callback = AsyncCall()
-                with pytest.raises(TypeError, match="synchronous"):
-                    await bridge._execute(peer, "SELECT %s", (native.CustomEscape(1, callback),))
-                coroutine = callback(1)
-
-                def unexpected(_: int) -> Coroutine[Any, Any, str]:
-                    return coroutine
-
-                with pytest.raises(TypeError, match="coroutine"):
-                    item = native.CustomEscape(1, unexpected)
-                    await bridge._execute(peer, "SELECT %s", (item,))
-                assert inspect.getcoroutinestate(coroutine) == inspect.CORO_CLOSED
-                with pytest.raises(TypeError, match="AsyncIterable"):
-                    await bridge._executemany(peer, SQL, Dual([1, 2]))
-            assert await reader.read() == b""
-
-    asyncio.run(run())
-
-
-@pytest.mark.parametrize("provider", ["numpy", "pandas", "polars", "pyarrow"])
-def test_p3_provider(provider: str) -> None:
-    module: Any = (
-        pytest.importorskip(provider) if provider in ("pyarrow", "polars")
-        else import_module(provider)
-    )
-    chunks = [[1, 2], [3], [4, 5]]
-    observed: list[object] = []
-    baseline = 0
-    if provider == "pyarrow":
-        module.array([1])
-        gc.collect()
-        baseline = module.total_allocated_bytes()
-        data = module.chunked_array(chunks)
-    elif provider == "polars":
-        data = module.concat([module.Series(chunk) for chunk in chunks], rechunk=False)
-        assert data.n_chunks() == 3
-    elif provider == "numpy":
-        data = module.concatenate(chunks)
-    else:
-        data = module.concat([module.Series(chunk) for chunk in chunks], ignore_index=True)
-    reference = weakref.ref(data)
-    start = native._async_arrow_counts()
-    expected = [f"\x03INSERT t VALUES ({i})".encode() for i in range(1, 6)]
-    asyncio.run(rollover(data, expected, observe=observed if provider == "pyarrow" else None))
-    del data
-    gc.collect()
-    assert reference() is None
-    if provider == "pyarrow":
-        assert len(observed) == 1
-        # Check once with the observer alive, then after capsule destruction.
-        for retained in (True, False):
-            if not retained:
-                observed.clear()
-                gc.collect()
-            assert module.total_allocated_bytes() == baseline
-            exports, pulls, drops = native._async_arrow_counts()
-            assert (exports - start[0], pulls - start[1], drops - start[2]) == (1, 3, 1)
 
 
 async def settle(peer: Any, task: asyncio.Task[Any], reusable: bool) -> None:
@@ -538,7 +351,7 @@ async def settle(peer: Any, task: asyncio.Task[Any], reusable: bool) -> None:
 
 
 @pytest.mark.parametrize("cut", ["set", "stream", "sent", "resume"])
-def test_p4_settlement(cut: str) -> None:
+def test_settlement(cut: str) -> None:
     async def run() -> None:
         async with endpoint() as (port, reader, accepted):
             async with bridge._acquire(port) as peer:
@@ -640,7 +453,7 @@ def closed_loop() -> None:
         asyncio.run(run(tls_context(Path(directory))))
 
 
-def test_p4_tls_preflush(tmp_path: Path) -> None:
+def test_tls_preflush(tmp_path: Path) -> None:
     context = tls_context(tmp_path)
 
     async def run() -> None:
@@ -660,7 +473,7 @@ def test_p4_tls_preflush(tmp_path: Path) -> None:
     asyncio.run(run())
 
 
-def test_p4_blocking_isolation() -> None:
+def test_blocking_isolation() -> None:
     async def run() -> None:
         async with endpoint() as (port, reader, accepted):
             async with bridge._acquire(port) as peer:
@@ -890,7 +703,7 @@ def test_prepare_cancel_write_gate(monkeypatch: pytest.MonkeyPatch) -> None:
                         received.extend(chunk)
                 except ConnectionResetError:
                     # StreamReader raises a pending reset before returning buffered bytes.
-                    received.extend(getattr(reader, "_buffer"))
+                    received.extend(vars(reader)["_buffer"])
                 assert received == b""
                 assert peer.state()[:4] == (False, False, False, 1)
 

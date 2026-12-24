@@ -258,6 +258,26 @@ const C: &CStr = cr#"#[ignore]"#;
 ''')
         self.assertEqual(hygiene.check(self.root), [])
 
+    def test_integration_target_names(self) -> None:
+        source = "#[test] fn works() { run(); }"
+        self.expect_hit("crates/core/tests/query_wave2.rs", source, 1, "RS-WAVE-FRAGMENT")
+        self.put("crates/core/tests/query_planning.rs", source)
+        self.assertEqual(hygiene.check(self.root), [])
+
+    def test_headerless_libtest(self) -> None:
+        log = ("running 1 test\ntest result::decode::tests::exact_value ... ok\n"
+               "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out")
+        path = self.put("libtest.log", log)
+        self.cli("verify-cargo", "--input", str(path), "--require-target", "binary")
+        self.cli("verify-cargo", "--input", str(path), "--require-target", "_sqlaero", status=1)
+        with self.assertRaises(ValueError):
+            hygiene.verify_cargo(log + "\ntest result:truncated", [], 1)
+        for binary in ("_sqlaero-abcde123", "_sqlaero-123456789abcdef0.exe"):
+            self.assertEqual(hygiene.binary_target(binary), "_sqlaero")
+        self.assertEqual(hygiene.binary_target("my-test-abc.exe"), "my-test-abc")
+        self.cli("verify-cargo", "--require-target", Path(sys.executable).name.removesuffix(".exe"),
+                 "--cmd", sys.executable, "-I", "-c", f"print({log!r})")
+
     def test_cargo_accounting(self) -> None:
         summary = "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"
         ignored = summary.replace("2 passed", "0 passed").replace("0 ignored", "2 ignored")

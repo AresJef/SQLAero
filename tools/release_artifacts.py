@@ -194,7 +194,7 @@ FEATURE_PROVIDER_NA = {
     'pyarrow': frozenset({
         *(('tests.test_async_cursor', f'test_arrow_released_with_retained_traceback[{cancel}-{prepared}]')
           for cancel in (False, True) for prepared in (False, True)),
-        ('tests.test_async_wave1_probes', 'test_p3_provider[pyarrow]'),
+        ('tests.test_async_bridge', 'test_provider_rollover_ownership[pyarrow]'),
         ('tests.test_async_bridge', 'test_native_rollover[pyarrow]'),
         ('tests.test_async_bridge', 'test_arrow_export_and_release'),
         ('tests.test_async_bridge', 'test_cancelled_arrow_releases_before_gc'),
@@ -216,13 +216,13 @@ FEATURE_PROVIDER_NA = {
         ('tests.test_columnar_memory_and_ss', 'test_traceback'),
         ('tests.test_columnar_memory_and_ss', 'test_interrupted_bridge'),
         ('tests.test_columnar_memory_and_ss', 'test_unconsumed_capsule'),
-        ('tests.test_feature_expansion_a_planner', 'test_arrow_natural_table_keeps_the_shared_row_role'),
-        ('tests.test_feature_expansion_a_planner', 'test_nested_arrow_cells_publish_actual_writer_roles'),
-        ('tests.test_feature_expansion_a_planner', 'test_prepared_display_rejects_nested_arrow_parameters'),
-        ('tests.test_feature_expansion_a_escape', 'test_arrow_natural_table_projection_uses_shared_shapes'),
-        ('tests.test_feature_expansion_a', 'test_native_rows_consume_provider_columns_directly[pyarrow]'),
-        ('tests.test_feature_expansion_a', 'test_native_rows_keep_dictionary_labels_as_values_and_reject_nested_cells'),
-        ('tests.test_feature_expansion_a', 'test_native_provider_text_and_binary_keep_bounded_fragments_and_error_offsets[pyarrow]'),
+        ('tests.test_batch_planning', 'test_arrow_natural_table_keeps_the_shared_row_role'),
+        ('tests.test_batch_planning', 'test_nested_arrow_cells_publish_actual_writer_roles'),
+        ('tests.test_batch_planning', 'test_prepared_display_rejects_nested_arrow_parameters'),
+        ('tests.test_escape_projection', 'test_arrow_natural_table_projection_uses_shared_shapes'),
+        ('tests.test_native_row_binding', 'test_native_rows_consume_provider_columns_directly[pyarrow]'),
+        ('tests.test_native_row_binding', 'test_native_rows_keep_dictionary_labels_as_values_and_reject_nested_cells'),
+        ('tests.test_native_row_binding', 'test_native_provider_text_and_binary_keep_bounded_fragments_and_error_offsets[pyarrow]'),
         *(('tests.test_binding_time_context_optional', f'{function}[{kind}-{prepared}-{label}]')
           for function in ('test_optional_aware_cells_reject_non_utc_hint_before_target_send',
                            'test_optional_all_null_timezone_columns_still_write_sql_null')
@@ -255,7 +255,7 @@ FEATURE_PROVIDER_NA = {
           for kind in ('decimal', 'zero', 'int', 'string-chunks', 'binary', 'struct')),
     }),
     'polars': frozenset({
-        ('tests.test_async_wave1_probes', 'test_p3_provider[polars]'),
+        ('tests.test_async_bridge', 'test_provider_rollover_ownership[polars]'),
         ('tests.test_async_bridge', 'test_native_rollover[polars]'),
         ('tests.test_async_bridge', 'test_table_stream_survives_column_rollover[polars]'),
         *extended_input_cases('polars'),
@@ -265,7 +265,7 @@ FEATURE_PROVIDER_NA = {
         ('tests.test_public_typing', 'test_installed_columnar_selector[polars-DataFrame-PolarsCursor]'),
         *(('tests.test_columnar_memory_and_ss', f'test_recursive_views[{label}]')
           for label in ('84', '97')),
-        ('tests.test_feature_expansion_a', 'test_native_rows_consume_provider_columns_directly[polars]'),
+        ('tests.test_native_row_binding', 'test_native_rows_consume_provider_columns_directly[polars]'),
         *(('tests.test_binding_time_context_optional', f'{function}[{kind}-{prepared}-{label}]')
           for function in ('test_optional_aware_cells_reject_non_utc_hint_before_target_send',
                            'test_optional_all_null_timezone_columns_still_write_sql_null')
@@ -908,9 +908,9 @@ WINDOWS_NA = {
     **{('tests.test_tls_expansion', name): 'Unix socket transport is unavailable' for name in WINDOWS_TLS_UNIX_NA},
     **{('tests.test_async_pool', f'test_pool_fork[{label}]'): 'requires fork' for label in ('84', '97')},
     ('tests.test_async_cursor', 'test_split_call_pause[fork]'): 'requires fork',
-    ('tests.test_async_wave1_probes', 'test_fork_cancels_undelivered_operation'): 'requires fork',
-    ('tests.test_async_wave1_probes', 'test_fork_ignores_unix_socket_pair'): 'requires fork',
-    ('tests.test_async_wave1_probes', 'test_p2_quiescent_forks'): 'requires fork',
+    ('tests.test_async_lifecycle', 'test_fork_cancels_undelivered_operation'): 'requires fork',
+    ('tests.test_async_lifecycle', 'test_fork_ignores_unix_socket_pair'): 'requires fork',
+    ('tests.test_async_lifecycle', 'test_quiescent_forks'): 'requires fork',
     ('tests.test_async_runtime', 'test_two_forks_preserve_parent_socket_and_isolate_failure'):
     'requires os.register_at_fork',
     ('tests.test_async_runtime', 'test_forked_child_runs_inherited_exit_hook_on_normal_exit'):

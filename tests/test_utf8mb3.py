@@ -7,17 +7,22 @@ from sqlaero import _sqlaero
 from tests._support.mysql_env import live, requires_mysql
 
 
-@pytest.mark.parametrize("strict", [False, True])
-def test_utf8mb3_result_metadata_rejects_four_byte_sequences_or_preserves_bytes(strict: bool) -> None:
-    data = "中😀".encode()
-    decode = getattr(_sqlaero, "_decode_field")
-    if strict:
-        with pytest.raises(UnicodeDecodeError) as failure:
-            decode(253, data, collation_id=33, decode_text_strict=True)
-        assert failure.value.object == data and failure.value.encoding == "utf8mb3"
-        assert (failure.value.start, failure.value.end) == (3, 4)
-    else:
-        assert decode(253, data, collation_id=33, decode_text_strict=False) == "中\udcf0\udc9f\udc98\udc80"
+@pytest.mark.parametrize(("data", "offset", "escaped"), [
+    ("中😀".encode(), 3, "中\udcf0\udc9f\udc98\udc80"),
+    ("A😀B".encode(), 1, "A\udcf0\udc9f\udc98\udc80B"),
+], ids=["multibyte-prefix", "ascii-surrounding"])
+def test_utf8mb3_result_metadata_rejects_four_byte_sequences_or_preserves_bytes(
+    data: bytes, offset: int, escaped: str,
+) -> None:
+    with pytest.raises(UnicodeDecodeError) as failure:
+        _sqlaero._decode_field(253, data, collation_id=33, decode_text_strict=True)
+    assert failure.value.object == data and failure.value.encoding == "utf8mb3"
+    assert (failure.value.start, failure.value.end) == (offset, offset + 1)
+    assert _sqlaero._decode_field(253, data, collation_id=33, decode_text_strict=False) == escaped
+
+
+def test_utf8mb3_default_decodes_bmp_text() -> None:
+    assert _sqlaero._decode_field(253, "中文".encode(), collation_id=33) == "中文"
 
 
 @requires_mysql

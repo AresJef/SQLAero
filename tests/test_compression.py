@@ -2,9 +2,10 @@
 
 # pyright: reportPrivateUsage=false
 
+from collections.abc import Callable
 from enum import IntEnum
 import inspect
-from typing import Any, Never
+from typing import Any, Never, cast
 
 import pytest
 from sqlaero import _sqlaero
@@ -26,12 +27,13 @@ def test_class_and_shorthand_prepare_the_same_native_permissions(value: object, 
 
 
 def test_constructor_requires_keyword_algorithm_and_keeps_exact_default_level() -> None:
-    cls = getattr(_sqlaero, "Compression")
-    for values in ({}, {"zstd_compression_level": 10}):
+    cls = _sqlaero.Compression
+    missing: tuple[dict[str, Any], ...] = ({}, {"zstd_compression_level": 10})
+    for values in missing:
         with pytest.raises(TypeError):
             cls(**values)
     with pytest.raises(TypeError):
-        cls("zstd")
+        cast(Callable[..., _sqlaero.Compression], cls)("zstd")
     signature = inspect.signature(cls)
     assert signature.parameters["algorithms"].kind is inspect.Parameter.KEYWORD_ONLY
     assert signature.parameters["algorithms"].default is inspect.Parameter.empty
@@ -144,3 +146,14 @@ def test_diagnostics_locate_the_same_invalid_native_algorithm_boundary() -> None
         prepared(["zstd", None])
     with pytest.raises(ValueError, match=r"algorithms\[2\]"):
         configured(algorithms=["zstd", "zlib", "invalid"])
+
+
+def test_incremental_permissions_across_csv_and_sequence_work_windows() -> None:
+    names = ['zStD'] * 1024 + [' UNCOMPRESSED ', 'zLib', 'ZSTD']
+    # Place a delimiter on the first byte of the next CSV work window.
+    csv = ' ' * (256 * 1024 - len(names[0])) + ','.join(names)
+    expected = (('zlib', 'zstd', 'uncompressed'), 3)
+    for value in (csv, names, tuple(names)):
+        assert prepared(value) == prepared(configured(algorithms=value)) == expected
+    with pytest.raises(ValueError, match=r'compression\[1027\]: compression algorithm must be'):
+        prepared(names + ['zlib,zstd'])

@@ -101,19 +101,24 @@ def test_client_timeout_rounding_getters_and_failed_setter_preserve_saved_values
     )
     connection = live(label, connect_timeout=2.0, read_timeout=2.25, write_timeout=2.5, operation_timeout=5.75)
     assert type(connection.connect_timeout) is int and connection.connect_timeout == 2
-    for name in CLIENT_TIMEOUTS[1:]:
+    getters = {
+        "read_timeout": lambda: connection.read_timeout,
+        "write_timeout": lambda: connection.write_timeout,
+        "operation_timeout": lambda: connection.operation_timeout,
+    }
+    for name, read in getters.items():
         for value, expected in cases:
             setattr(connection, name, value)
-            actual = getattr(connection, name)
+            actual = read()
             assert actual == expected and type(actual) is type(expected)
         setattr(connection, name, 2.25)
         for invalid, error in [(0.0, ValueError), (1e-10, ValueError), (True, TypeError), (FloatSubclass(1), TypeError)]:
             with pytest.raises(error):
                 setattr(connection, name, invalid)
-            assert getattr(connection, name) == 2.25
+            assert read() == 2.25
     connection.close()
-    for name in CLIENT_TIMEOUTS[1:]:
-        assert getattr(connection, name) == 2.25
+    for name, read in getters.items():
+        assert read() == 2.25
         with pytest.raises(InterfaceError):
             setattr(connection, name, 0.5)
 
@@ -122,15 +127,20 @@ def test_client_timeout_rounding_getters_and_failed_setter_preserve_saved_values
 @pytest.mark.parametrize("label", ["84", "97"])
 def test_server_timeout_setters_keep_their_exact_integer_contract(label: str) -> None:
     with live(label) as connection:
-        for name in SERVER_TIMEOUTS:
-            previous = getattr(connection, name)
-            setter = getattr(connection, "set_" + name)
-            for invalid in (1.0, 0.25, None, True, IntSubclass(1), Code.VALUE, NumberProtocol()):
+        for name, read, setter in (
+            ("net_read_timeout", lambda: connection.net_read_timeout, connection.set_net_read_timeout),
+            ("net_write_timeout", lambda: connection.net_write_timeout, connection.set_net_write_timeout),
+            ("wait_timeout", lambda: connection.wait_timeout, connection.set_wait_timeout),
+            ("innodb_lock_wait_timeout", lambda: connection.innodb_lock_wait_timeout, connection.set_innodb_lock_wait_timeout),
+        ):
+            previous = read()
+            invalid_values: tuple[Any, ...] = (1.0, 0.25, None, True, IntSubclass(1), Code.VALUE, NumberProtocol())
+            for invalid in invalid_values:
                 with pytest.raises(TypeError, match=name):
                     setter(invalid)
-                assert getattr(connection, name) == previous
+                assert read() == previous
             setter(3)
-            assert getattr(connection, name) == 3
+            assert read() == 3
 
 
 @requires_mysql

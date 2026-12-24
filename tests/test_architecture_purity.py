@@ -647,6 +647,7 @@ def test_input_transparency_has_no_target_dispatch() -> None:
 
 
 ACTIVE_DOCS = (
+    ROOT / "docs/testing.md",
     ROOT / "AGENTS.md", ROOT / "README.md", SPEC, DISCUSSION,
     ROOT / "docs/python-boundary-extension-contracts.md",
     ROOT / "docs/共享转码MySQL与JSON全类型输出对照表-20261113.md",

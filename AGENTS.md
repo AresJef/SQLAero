@@ -8,7 +8,7 @@ SQLAero 是 Python 同步 MySQL 客户端（Rust 原生核心 + PyO3 / C shim �
 
 本机可选离线基线清单 `dist/local-development/LOCAL.json` 位于 Git 忽略的 `dist/`，新检出无需此文件。同版本号（如 `0.2.0b4`）不保证源码能力一致，按提交、构建号与 SHA-256 区分。
 
-改 Python 或 Rust 源码后须重编安装再验证：日常快编用 `maturin develop --release --locked -m crates/sqlaero-python/Cargo.toml` 时须知其会覆写当前环境并在 `python/sqlaero/` 落地 `.so`（切回验包或恢复基线前须清掉该 `.so`）；正式验收、验包与比对 `LOCAL.json` 时，统一用 `maturin build --release --locked` 打 wheel 装入 `.local/` 隔离环境，并以 `python -I -B` 核对 `sqlaero._sqlaero.__file__` 与 SHA-256（勿设 `PYTHONPATH=python`）。
+改 Python 或 Rust 源码后须重编安装再验证。日常快编、清理源码树扩展与正式隔离 wheel 的路径和 SHA-256 核验见[测试规范](docs/testing.md)。
 
 | 路径 | 职责边界与稳定共享底座 |
 |---|---|
@@ -26,7 +26,7 @@ SQLAero 是 Python 同步 MySQL 客户端（Rust 原生核心 + PyO3 / C shim �
 
 ## 改动路由与验证门禁
 
-在仓库根目录激活隔离 `.venv` 后执行下表命令。普通测试用 `python -m pytest`，完整信号测试另用下方专用入口。
+在仓库根目录激活隔离 `.venv` 后执行下表命令。分层命令、环境变量与跳过规则以[测试规范](docs/testing.md)为准。
 
 | 改动面 | 必读契约 / 必同步项 | 必跑命令 |
 |---|---|---|
@@ -39,7 +39,7 @@ SQLAero 是 Python 同步 MySQL 客户端（Rust 原生核心 + PyO3 / C shim �
 | 文档与规范改动 | 保持单一权威来源、零死链，保留 `README.md` 中唯一的 [JSON input guide](docs/shared-transcode-json.md) 链接与唯一可执行表达式示例 | `python -m pytest -q tests/test_architecture_purity.py tests/test_release_artifacts.py` |
 
 - **编译、类型与自由线程门禁**：公开 Rust 项文档与 `unsafe` 块的 `// SAFETY:` 须用英文，Python 代码兼容 3.13 strict；严禁加 `#[allow]` / `# type: ignore` 绕过门禁。Rust 合法例外仅用 `#[expect(..., reason = "...")]`（跨平台或多 ABI 用 `#[cfg_attr(..., expect(...))]`）。人工复核须留意本地 `macro_rules!` 体内 panic 与模块内层 `#![allow(..., reason = "...")]` 的 Clippy 覆盖边界。3.14t/3.15t 自由线程须核启动、导入、实算三次 `sys._is_gil_enabled()` 均为 `False`。
-- **隔离数据库与信号**：真实 MySQL 必经 `tools/mysql_fixture.py prepare/stop` 启停双库（8.4 + 9.7，设 `SQLAERO_TEST_MYSQL_ROOT`、`SQLAERO_NATIVE_MYSQL=1`、`SQLAERO_TEST_CALLPROC_PREFIX`，全量 TLS 测试加 `environment` 导出）；信号测试用 `python tests/_native_signal.py --pytest -q tests`。行为断言须用独立预期，验具体错误码、回调/发送次数与真实结果。
+- **隔离数据库与信号**：按[测试规范](docs/testing.md)启停独占双库并使用信号启动器。行为断言须用独立预期，验具体错误码、回调/发送次数与真实结果。
 
 ## 跨模块核心约束
 

@@ -11,7 +11,7 @@ from sqlaero.errors import DataError
 
 
 def escape(data: object, **options: Any) -> object:
-    return getattr(_sqlaero, "_escape_projection")(data, **options)
+    return _sqlaero._escape_projection(data, **options)
 
 
 @pytest.mark.parametrize("many", [False, True])
@@ -65,14 +65,10 @@ def test_projected_range_uses_the_normal_text_output_contract(charset: str) -> N
 def test_range_projection_preserves_fallback_error_positions() -> None:
     with pytest.raises(DataError, match="65-digit exact SQL range") as invalid:
         escape(range(10**65 - 32, 10**65 + 1))
-    assert "while binding args[32]; current request was not sent" in getattr(
-        invalid.value, "__notes__", ()
-    )
+    assert "while binding args[32]; current request was not sent" in invalid.value.__notes__
     with pytest.raises(OverflowError) as too_long:
         escape(range(sys.maxsize + 1))
-    assert "while binding args; current request was not sent" in getattr(
-        too_long.value, "__notes__", ()
-    )
+    assert "while binding args; current request was not sent" in too_long.value.__notes__
 
 
 @pytest.mark.parametrize("root", [[], ()])
@@ -124,10 +120,11 @@ def test_arrow_natural_table_projection_uses_shared_shapes() -> None:
 @pytest.mark.parametrize("no_backslash", [False, True])
 def test_final_text_roundtrips_the_exact_writer_bytes(charset: str, text: str, no_backslash: bool) -> None:
     result = escape(text, charset=charset, no_backslash=no_backslash)
-    original = getattr(_sqlaero, "_encode_scalar")(text, charset=charset, no_backslash=no_backslash)
+    assert isinstance(result, str)
+    original = _sqlaero._encode_scalar(text, charset=charset, no_backslash=no_backslash)
     # Re-encoding unquoted SQL uses the same source codec and preserves every
     # literal syntax byte, including multibyte trail backslashes.
-    rebound = getattr(_sqlaero, "_bind_sql")(result, (), charset=charset, no_backslash=no_backslash)
+    rebound = _sqlaero._bind_sql(result, (), charset=charset, no_backslash=no_backslash)
     assert rebound == [b"\x03" + original]
 
 
@@ -138,7 +135,7 @@ def test_sjis_reports_only_the_specific_nonlossless_auxiliary_text() -> None:
     with pytest.raises(ValueError, match="charset sjis.*losslessly.*no SQL was executed"):
         escape("'", charset="sjis")
     # Input values still use the original canonical encoder and SQL escaping.
-    assert getattr(_sqlaero, "_encode_scalar")("'", charset="sjis") == b"'\\''"
+    assert _sqlaero._encode_scalar("'", charset="sjis") == b"'\\''"
 
 
 def test_auxiliary_roundtrip_validation_keeps_bounded_long_value_checkpoints() -> None:
@@ -185,5 +182,6 @@ def test_sql_syntax_bytes_roundtrip_in_every_available_charset(charset: str, no_
             escape(text, charset=charset)
         return
     result = escape(text, charset=charset, no_backslash=no_backslash)
-    encoded = getattr(_sqlaero, "_encode_scalar")(text, charset=charset, no_backslash=no_backslash)
-    assert getattr(_sqlaero, "_bind_sql")(result, (), charset=charset, no_backslash=no_backslash) == [b"\x03" + encoded]
+    assert isinstance(result, str)
+    encoded = _sqlaero._encode_scalar(text, charset=charset, no_backslash=no_backslash)
+    assert _sqlaero._bind_sql(result, (), charset=charset, no_backslash=no_backslash) == [b"\x03" + encoded]

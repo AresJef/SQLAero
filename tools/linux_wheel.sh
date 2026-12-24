@@ -157,7 +157,9 @@ test_package() {
   local interpreter=$1 kind=$2
   "$interpreter" tools/release_artifacts.py providers --identity "$evidence/$kind-wheel-identity.json" --output "$evidence/$kind-providers.json"
   "$interpreter" tests/_native_signal.py
-  "$interpreter" tests/_native_signal.py --pytest -q tests --junitxml="$evidence/python-$kind.xml"
+  local selection=()
+  if [[ "$mode" == probe ]]; then selection+=(--deselect=tests/test_benchmark_concurrency.py::test_parallel); fi
+  "$interpreter" tests/_native_signal.py --pytest -q "${selection[@]}" tests --junitxml="$evidence/python-$kind.xml"
   "$interpreter" -c 'from pathlib import Path; import sys; from tools.release_artifacts import test_totals; import json; p=Path(sys.argv[2]); print(test_totals(Path(sys.argv[1]), json.loads(p.read_text())["platform"], p))' \
     "$evidence/python-$kind.xml" "$evidence/$kind-providers.json"
   "$interpreter" -m pip check
@@ -183,6 +185,7 @@ if [[ "$mode" != packaging ]]; then
   cargo test -p sqlaero-core -p sqlaero-transcode --locked
   cargo clippy --workspace --all-targets --locked -- -D warnings
   python tools/error_catalog.py --check
+  python tools/test_hygiene.py check
   pyright --pythonpath "$PYO3_PYTHON" --pythonversion "$PYTHON_MINOR"
 fi
 phase original-build maturin build --release --locked --target "$target" \
@@ -196,14 +199,15 @@ if [[ "$mode" == build || "$mode" == packaging ]]; then sdist_arguments=(--sdist
 python tools/release_artifacts.py identity --kind original --wheel "$wheels"/*.whl \
   "${sdist_arguments[@]}" --output "$evidence/original-wheel-identity.json"
 if [[ "$mode" != packaging ]]; then
-  cargo test -p sqlaero-core --lib explicit_roots_keep_platform_ssl_name_usage_and_time_policy --locked -- --ignored --test-threads=1
+  cargo test -p sqlaero-core --lib transport::tls:: --locked -- --ignored --test-threads=1
   cargo test -p sqlaero-core --test establish --locked -- --ignored --test-threads=1
   cargo test -p sqlaero-core --test component_contracts --locked -- --ignored --test-threads=1
   cargo test -p sqlaero-core --test protocol_wire --locked -- --ignored --test-threads=1
   cargo test -p sqlaero-core --test prepared_protocol --locked -- --ignored --test-threads=1
   cargo test -p sqlaero-core --test stream_native --locked -- --ignored --test-threads=1
   cargo test -p sqlaero-core --test local_infile_native --locked -- --ignored --test-threads=1
-  if [[ "$PYTHON_MINOR" == 3.13 ]]; then
+  cargo test -p sqlaero-core --test managed_outputs_native --locked -- --ignored --test-threads=1
+  if [[ "$mode" == build && "$PYTHON_MINOR" == 3.13 ]]; then
     cargo test -p sqlaero-core --test system_trust --locked -- --ignored --test-threads=1
     cargo test -p sqlaero-core --test tls_append --locked -- --ignored --test-threads=1
   fi

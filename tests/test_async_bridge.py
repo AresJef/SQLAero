@@ -2,8 +2,9 @@
 
 import asyncio
 import builtins
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Coroutine
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, tzinfo
 from functools import partial
 import gc
 from importlib import import_module
@@ -21,7 +22,8 @@ from sqlaero import AsyncPool, ConnectOptions, CustomEscape, aconnect
 from sqlaero.errors import InterfaceError, SQLAeroErrorCode
 from sqlaero.retry import Retry, RetryRule
 from tests._support.commands import acknowledge, begin, quit_only
-from tests._support.loopback import capture
+from tests._support.loopback import capture, endpoint
+from tests._support.wire import receive
 
 bridge: Any = import_module("sqlaero._async_bridge")
 native: Any = import_module("sqlaero._sqlaero")
@@ -269,6 +271,187 @@ def test_native_rollover(provider: str) -> None:
     del source
     gc.collect()
     assert ref() is None
+
+
+async def rollover(
+    source: object, expected: list[bytes], *, change: bool = False,
+    observe: list[object] | None = None,
+) -> None:
+    ends: list[int] = []
+    async with endpoint() as (port, reader, accepted):
+        async with bridge._acquire(port) as peer:
+            writer = await accepted
+            task = asyncio.create_task(bridge._executemany(
+                peer, SQL, source, limit=len(expected[0]), confirmed=ends.append,
+                change_charset="latin1" if change else None,
+            ))
+            for index, payload in enumerate(expected):
+                assert await receive(reader) == payload
+                assert ends == list(range(1, index + 1))
+                if index == 0 and observe is not None:
+                    driver: Any = task.get_coro()
+                    batch = driver.cr_await.cr_frame.f_locals["batch"]
+                    observe.extend(
+                        item for item in gc.get_referents(batch)
+                        if type(item).__name__ == "PyCapsule"
+                    )
+                    del batch, driver
+                writer.write(OK)
+            assert await task == len(expected)
+            assert ends == list(range(1, len(expected) + 1))
+            assert peer.state()[5:7] == (len(expected), len(expected))
+        assert await reader.read() == b""
+
+
+def test_replay_and_cancel() -> None:
+    calls: list[str] = []
+
+    def quote(value: str) -> str:
+        calls.append(value)
+        return "'" + value + "'"
+
+    first = b"\x03INSERT t VALUES ('\xc3\xa9')"
+    second = b"\x03INSERT t VALUES ('\xe9')"
+    item = CustomEscape("é", quote)
+    asyncio.run(rollover([item, item], [first, second], change=True))
+    assert calls == ["é", "é"]
+    calls.clear()
+
+    async def run() -> None:
+        async with endpoint() as (port, reader, accepted):
+            async with bridge._acquire(port) as peer:
+                def stop(end: int) -> None:
+                    assert end == 1
+                    assert calls == ["é", "é"]
+                    task = asyncio.current_task()
+                    assert task is not None
+                    task.cancel("local")
+
+                task = asyncio.create_task(bridge._executemany(
+                    peer, SQL, [item] * 3, limit=len(first), confirmed=stop,
+                ))
+                assert await receive(reader) == first
+                (await accepted).write(OK)
+                with pytest.raises(asyncio.CancelledError, match="local"):
+                    await task
+                assert calls == ["é", "é"]
+                assert peer.state()[5:7] == (1, 1)
+            assert await reader.read() == b""
+
+    asyncio.run(run())
+
+
+def test_timezone_and_binary() -> None:
+    class Zone(tzinfo):
+        calls = 0
+
+        def utcoffset(self, dt: datetime | None) -> timedelta:
+            self.calls += 1
+            return timedelta(hours=1)
+
+    zone = Zone()
+    value = datetime(2024, 1, 2, 3, 4, 5, tzinfo=zone)
+    asyncio.run(rollover([value] * 3, [b"\x03INSERT t VALUES ('2024-01-02 02:04:05')"] * 3))
+    assert zone.calls == 3
+    source = bytes(range(256)) * 1025
+    payload = b"\x03INSERT t VALUES (CAST(X'" + source.hex().upper().encode() + b"' AS BINARY))"
+    asyncio.run(rollover([source] * 3, [payload] * 3))
+
+
+def test_loopback_callback_guards() -> None:
+    calls: list[int] = []
+
+    def convert(value: int) -> str:
+        calls.append(value)
+        return str(value)
+
+    class Proxy:
+        @property
+        def __code__(self) -> object:
+            raise AssertionError("inspected code")
+
+        @property
+        def __signature__(self) -> object:
+            raise AssertionError("inspected signature")
+
+        def __call__(self, value: int) -> str:
+            return convert(value)
+
+    class AsyncCall:
+        async def __call__(self, value: int) -> str:
+            raise AssertionError(value)
+
+    class Dual(list[int]):
+        async def __aiter__(self) -> AsyncIterator[int]:
+            yield 1
+
+    async def run() -> None:
+        mock = Mock(spec=convert, side_effect=convert)
+        items = [native.CustomEscape(1, mock), native.CustomEscape(2, Proxy())]
+        assert not calls
+        await rollover(items, [b"\x03INSERT t VALUES (1)", b"\x03INSERT t VALUES (2)"])
+        mock.assert_called_once_with(1)
+        assert calls == [1, 2]
+        async with endpoint() as (port, reader, accepted):
+            async with bridge._acquire(port) as peer:
+                await accepted
+                callback = AsyncCall()
+                with pytest.raises(TypeError, match="synchronous"):
+                    await bridge._execute(peer, "SELECT %s", (native.CustomEscape(1, callback),))
+                coroutine = callback(1)
+
+                def unexpected(_: int) -> Coroutine[Any, Any, str]:
+                    return coroutine
+
+                with pytest.raises(TypeError, match="coroutine"):
+                    item = native.CustomEscape(1, unexpected)
+                    await bridge._execute(peer, "SELECT %s", (item,))
+                assert inspect.getcoroutinestate(coroutine) == inspect.CORO_CLOSED
+                with pytest.raises(TypeError, match="AsyncIterable"):
+                    await bridge._executemany(peer, SQL, Dual([1, 2]))
+            assert await reader.read() == b""
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("provider", ["numpy", "pandas", "polars", "pyarrow"])
+def test_provider_rollover_ownership(provider: str) -> None:
+    module: Any = (
+        pytest.importorskip(provider) if provider in ("pyarrow", "polars")
+        else import_module(provider)
+    )
+    chunks = [[1, 2], [3], [4, 5]]
+    observed: list[object] = []
+    baseline = 0
+    if provider == "pyarrow":
+        module.array([1])
+        gc.collect()
+        baseline = module.total_allocated_bytes()
+        data = module.chunked_array(chunks)
+    elif provider == "polars":
+        data = module.concat([module.Series(chunk) for chunk in chunks], rechunk=False)
+        assert data.n_chunks() == 3
+    elif provider == "numpy":
+        data = module.concatenate(chunks)
+    else:
+        data = module.concat([module.Series(chunk) for chunk in chunks], ignore_index=True)
+    reference = weakref.ref(data)
+    start = native._async_arrow_counts()
+    expected = [f"\x03INSERT t VALUES ({i})".encode() for i in range(1, 6)]
+    asyncio.run(rollover(data, expected, observe=observed if provider == "pyarrow" else None))
+    del data
+    gc.collect()
+    assert reference() is None
+    if provider == "pyarrow":
+        assert len(observed) == 1
+        # Check once with the observer alive, then after capsule destruction.
+        for retained in (True, False):
+            if not retained:
+                observed.clear()
+                gc.collect()
+            assert module.total_allocated_bytes() == baseline
+            exports, pulls, drops = native._async_arrow_counts()
+            assert (exports - start[0], pulls - start[1], drops - start[2]) == (1, 3, 1)
 
 
 def test_pending_cancel_stops_before_third_conversion() -> None:

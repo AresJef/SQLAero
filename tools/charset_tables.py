@@ -13,10 +13,34 @@ from collections.abc import Iterable
 from pathlib import Path
 import re
 
-from mysql_fixture import mysql_command, run
+if __package__:
+    from .mysql_fixture import contains_directory, mysql_command, run
+else:
+    from mysql_fixture import contains_directory, mysql_command, run
 
 ROOT = Path(__file__).resolve().parents[1]
-EVIDENCE = ROOT / "evidence/rust-sync-kernel/charset"
+
+
+def checked_output_dir(path: Path) -> Path:
+    """Reject protected trees even before their first directory exists."""
+    resolved = path.resolve()
+    for name in ("evidence", "dist"):
+        protected = ROOT / name
+        if contains_directory(protected, resolved) or resolved.is_relative_to(protected.resolve()):
+            raise ValueError(f"Protected output directory: {path}")
+    for part in (path.absolute(), *path.absolute().parents, resolved, *resolved.parents):
+        if (part.name.casefold() in {"evidence", "dist"} and part.parent.exists()
+                and part.parent.samefile(ROOT)):
+            raise ValueError(f"Protected output directory: {path}")
+    return resolved
+
+
+def output_file(directory: Path, name: str) -> Path:
+    """Never follow an existing output link into a frozen input tree."""
+    path = directory / name
+    if path.is_symlink() or (path.exists() and path.stat().st_nlink > 1):
+        raise ValueError(f"Linked output file: {path}")
+    return path
 
 
 def single_byte_names() -> list[str]:
@@ -36,7 +60,7 @@ def expression(name: str, byte: int) -> tuple[str, str]:
     return unicode, f"CONVERT({unicode} USING {name})"
 
 
-def collect(label: str, names: list[str]) -> dict[str, list[tuple[int, int] | None]]:
+def collect(label: str, names: list[str], output_dir: Path) -> dict[str, list[tuple[int, int] | None]]:
     """Collect each byte plus its canonical reverse, rejecting server warnings."""
     statements: list[str] = []
     for name in names:
@@ -44,8 +68,7 @@ def collect(label: str, names: list[str]) -> dict[str, list[tuple[int, int] | No
             unicode, reverse = expression(name, byte)
             statements.append(f"SELECT 'M','{name}',{byte},HEX({unicode}),HEX({reverse}); SHOW WARNINGS;")
     raw = run(mysql_command(label), data="\n".join(statements))
-    EVIDENCE.mkdir(parents=True, exist_ok=True)
-    (EVIDENCE / f"single-byte-mysql{label}.tsv").write_text(raw)
+    output_file(output_dir, f"single-byte-mysql{label}.tsv").write_text(raw)
     tables: dict[str, list[tuple[int, int] | None]] = {name: [None] * 256 for name in names}
     active: tuple[str, int] | None = None
     seen: set[tuple[str, int]] = set()
@@ -86,7 +109,7 @@ def collect(label: str, names: list[str]) -> dict[str, list[tuple[int, int] | No
     return tables
 
 
-def emit(names: list[str], tables: dict[str, list[tuple[int, int] | None]]) -> None:
+def emit(output_dir: Path, names: list[str], tables: dict[str, list[tuple[int, int] | None]]) -> None:
     """Emit one static decoder and canonical encoder for each catalog route."""
     lines = [
         "//! Observed MySQL 8.4.13/9.7.4 single-byte mappings; no server source copied.",
@@ -131,10 +154,10 @@ def emit(names: list[str], tables: dict[str, list[tuple[int, int] | None]]) -> N
         "names": names, "observations_per_server": 24 * 256,
         "both_server_mappings_identical": True,
         "generated_sha256": hashlib.sha256(output.read_bytes()).hexdigest(),
-        "raw_sha256": {label: hashlib.sha256((EVIDENCE / f"single-byte-mysql{label}.tsv").read_bytes()).hexdigest() for label in ("84", "97")},
+        "raw_sha256": {label: hashlib.sha256(output_file(output_dir, f"single-byte-mysql{label}.tsv").read_bytes()).hexdigest() for label in ("84", "97")},
         "valid_bytes": {name: sum(entry is not None for entry in tables[name]) for name in names},
     }
-    (EVIDENCE / "single-byte-identity.json").write_text(json.dumps(identity, indent=2) + "\n")
+    output_file(output_dir, "single-byte-identity.json").write_text(json.dumps(identity, indent=2) + "\n")
     print(json.dumps({"routes": len(names), "observations_per_server": 24 * 256, "both_identical": True}))
 
 
@@ -144,19 +167,23 @@ def main() -> None:
     parser.add_argument("--multibyte", action="store_true")
     parser.add_argument("--saved", action="store_true", help="recompile already saved immutable SQL observations")
     parser.add_argument("--lexer", action="store_true", help="compile saved native SQL byte-class observations")
+    parser.add_argument("--input-dir", type=Path, default=ROOT / "evidence/rust-sync-kernel/charset")
+    parser.add_argument("--output-dir", type=Path, default=ROOT / ".local/charset-tables")
     arguments = parser.parse_args()
+    output_dir = checked_output_dir(arguments.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
     if arguments.lexer:
-        lexer_space()
+        lexer_space(arguments.input_dir, output_dir)
         return
     if arguments.multibyte:
-        multibyte(saved=arguments.saved)
+        multibyte(arguments.input_dir, output_dir, saved=arguments.saved)
         return
     names = single_byte_names()
-    first = collect("84", names)
-    second = collect("97", names)
+    first = collect("84", names, output_dir)
+    second = collect("97", names, output_dir)
     if first != second:
         raise RuntimeError("supported MySQL lines disagree; no table emitted")
-    emit(names, first)
+    emit(output_dir, names, first)
 
 
 def sequences(name: str) -> Iterable[bytes]:
@@ -191,10 +218,9 @@ def sequences(name: str) -> Iterable[bytes]:
         yield from sorted(extra)
 
 
-def multibyte(*, saved: bool = False) -> None:
+def multibyte(input_dir: Path, output_dir: Path, *, saved: bool) -> None:
     """Observe complete bounded matrices, retaining forward diagnostics only."""
     names = ["big5", "cp932", "eucjpms", "euckr", "gb18030", "gb2312", "gbk", "sjis", "ujis"]
-    EVIDENCE.mkdir(parents=True, exist_ok=True)
     identity: dict[str, object] = {}
     for name in names:
         candidates = list(sequences(name))
@@ -206,10 +232,12 @@ def multibyte(*, saved: bool = False) -> None:
                 unicode = f"CONVERT({source} USING utf8mb4)"
                 reverse = f"CONVERT({unicode} USING {name})"
                 statements.append(f"SELECT 'M','{encoded.hex()}',HEX({unicode}),HEX({reverse}); SHOW WARNINGS;")
-            raw_path = EVIDENCE / f"{name}-mysql{label}.tsv"
-            raw = raw_path.read_text() if saved else run(mysql_command(label), data="\n".join(statements))
-            if not saved:
-                raw_path.write_text(raw)
+            filename = f"{name}-mysql{label}.tsv"
+            if saved:
+                raw = (input_dir / filename).read_text()
+            else:
+                raw = run(mysql_command(label), data="\n".join(statements))
+                output_file(output_dir, filename).write_text(raw)
             entries: list[tuple[str, str | None, str | None]] = []
             for line in raw.splitlines():
                 fields = line.split("\t")
@@ -232,18 +260,18 @@ def multibyte(*, saved: bool = False) -> None:
             normalized[label] = entries
         if normalized["84"] != normalized["97"]:
             raise RuntimeError(f"supported MySQL lines disagree for {name}")
-        output = EVIDENCE / f"{name}-observed.tsv"
+        output = output_file(output_dir, f"{name}-observed.tsv")
         output.write_text("".join(f"{code}\t{point or '-'}\t{reverse or '-'}\n" for code, point, reverse in normalized["84"]))
         details: dict[str, object] = {"observations_per_server": len(candidates), "valid_single_characters": sum(point is not None for _, point, _ in normalized["84"]), "sha256": hashlib.sha256(output.read_bytes()).hexdigest(), "both_identical": True}
         identity[name] = details
         print(json.dumps({"family": name, **details}), flush=True)
-    (EVIDENCE / "multibyte-identity.json").write_text(json.dumps(identity, indent=2) + "\n")
+    output_file(output_dir, "multibyte-identity.json").write_text(json.dumps(identity, indent=2) + "\n")
 
 
-def lexer_space() -> None:
+def lexer_space(input_dir: Path, output_dir: Path) -> None:
     """Compile native protocol observations, including charset-specific DEL."""
-    first = (EVIDENCE / "lexer-space-mysql84.tsv").read_bytes()
-    second = (EVIDENCE / "lexer-space-mysql97.tsv").read_bytes()
+    first = (input_dir / "lexer-space-mysql84.tsv").read_bytes()
+    second = (input_dir / "lexer-space-mysql97.tsv").read_bytes()
     if first != second:
         raise RuntimeError("supported server lexical byte classes disagree")
     flags: dict[str, list[bool]] = {}
@@ -276,7 +304,7 @@ def lexer_space() -> None:
         output.append("];\n")
     path = ROOT / "crates/sqlaero-core/src/charset/lexer_space.rs"
     path.write_text("\n".join(output))
-    (EVIDENCE / "lexer-space-identity.json").write_text(json.dumps({
+    output_file(output_dir, "lexer-space-identity.json").write_text(json.dumps({
         "observations_per_server": len(seen), "both_identical": True,
         "observed_sha256": hashlib.sha256(first).hexdigest(),
         "generated_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),

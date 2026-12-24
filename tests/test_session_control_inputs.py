@@ -4,7 +4,7 @@
 
 from functools import partial
 from types import FrameType
-from typing import Any, Never
+from typing import Any, Never, Protocol, cast
 import re
 
 import pytest
@@ -12,12 +12,24 @@ from tests._native_signal import NativeAlarm, native_call_offsets
 from sqlaero import CustomEscape, _sqlaero, connect
 
 
+class ControlProbes(Protocol):
+    """Test-only entry points outside the installed public declarations."""
+
+    def _savepoint_request(self, name: object, **options: Any) -> bytes: ...
+    def _prepare_init_sql(self, value: object) -> list[str]: ...
+    def _sql_utf8(self, source: str, **options: Any) -> bytes: ...
+    def _plan_sql(self, sql: str, args: object, **options: Any) -> list[tuple[bytes, int, int, bool]]: ...
+
+
+probes = cast(ControlProbes, _sqlaero)
+
+
 def request(name: object, **options: Any) -> bytes:
-    return getattr(_sqlaero, "_savepoint_request")(name, **options)
+    return probes._savepoint_request(name, **options)
 
 
 def initialize(value: object = None) -> list[str]:
-    return getattr(_sqlaero, "_prepare_init_sql")(value)
+    return probes._prepare_init_sql(value)
 
 
 @pytest.mark.parametrize(("action", "prefix"), [("create", b"SAVEPOINT "),
@@ -114,7 +126,7 @@ def test_control_long_values_keep_original_unicode_positions_and_work_checks() -
 
 
 def test_native_rust_sql_source_encoding_adds_no_quotes_or_command_and_preserves_prefix() -> None:
-    encode = getattr(_sqlaero, "_sql_utf8")
+    encode = probes._sql_utf8
     assert encode("SELECT '中' \\ %s %%") == "SELECT '中' \\ %s %%".encode()
     assert encode("é'\\", charset="latin1", prefix=b"\x03") == b"\x03\xe9'\\"
     assert encode("\\", charset="sjis") == b"\x81\x5f"
@@ -122,7 +134,7 @@ def test_native_rust_sql_source_encoding_adds_no_quotes_or_command_and_preserves
 
 
 def test_native_rust_sql_source_encoding_checks_complete_size_work_and_global_error_offset() -> None:
-    encode = getattr(_sqlaero, "_sql_utf8")
+    encode = probes._sql_utf8
     source = "中" * 100_000 + "😀"
     with pytest.raises(UnicodeEncodeError) as failure:
         encode(source, charset="utf8mb3")
@@ -180,7 +192,7 @@ def interrupt_init_sql(public: bool, size: int) -> bool:
     original = UnicodeEncodeError("handler", source, 0, 1, "callback sentinel")
     prepare = (
         partial(connect, user="audit", host="/invalid", init_sql=source)
-        if public else partial(getattr(_sqlaero, "_prepare_init_sql"), source)
+        if public else partial(probes._prepare_init_sql, source)
     )
 
     def read() -> object:
@@ -219,7 +231,7 @@ def interrupt_init_sql(public: bool, size: int) -> bool:
 def test_long_fixed_template_propagates_the_binding_signal(mode: str) -> None:
     column = "/*" + "x" * (1024 * 1024) + "*/ %s"
     sql = f"INSERT INTO t VALUES (%s, {column})" if mode == "batch" else f"SELECT %s, {column}"
-    planned = getattr(_sqlaero, "_plan_sql")
+    planned = probes._plan_sql
     original = KeyboardInterrupt("binding interrupted")
     callbacks = 0
 

@@ -1,0 +1,204 @@
+# Testing SQLAero
+
+Aligned with **test-craft v1.0.0**.
+
+Run commands from the repository root with the locked Rust toolchain and a
+supported CPython. Use a build with `_testcapi` for allocation-failure tests.
+Install [development requirements](../requirements-dev.txt) and the provider
+packages for the selected ABI. Use the signal launcher even on Windows, where
+it isolates real console events from the shell and the CI runner.
+
+## Build and package identity
+
+For a quick edit cycle, run
+`maturin develop --release --locked -m crates/sqlaero-python/Cargo.toml`.
+This replaces the active installation and leaves a native library under
+`python/sqlaero/`. Remove that generated extension before switching to
+installed-package verification or restoring a baseline. Rebuild after source
+changes. Never point `PYTHONPATH` at the source package for acceptance tests.
+
+For acceptance, use an empty wheel directory and a fresh environment for
+each ABI. Record the commit, interpreter, extension path and digest together.
+The following POSIX commands compare installed bytes with the wheel.
+
+```sh
+maturin build --release --locked --out .local/wheel
+python -m venv .local/installed
+source .local/installed/bin/activate
+python -m pip install -r requirements-dev.txt .local/wheel/*.whl
+export SQLAERO_VERIFY_INSTALLED_WHEEL=1
+python -I -B - <<'PY'
+import hashlib, pathlib, sys, sysconfig, zipfile
+import sqlaero._sqlaero as native
+path = pathlib.Path(native.__file__).resolve()
+wheel, = pathlib.Path(".local/wheel").glob("*.whl")
+digest = hashlib.sha256(path.read_bytes()).hexdigest()
+print(sys.version, sysconfig.get_config_var("SOABI"), path, digest)
+with zipfile.ZipFile(wheel) as archive:
+    if not path.is_relative_to(pathlib.Path(sys.prefix).resolve()) or digest != hashlib.sha256(
+        archive.read("sqlaero/" + path.name)
+    ).hexdigest():
+        raise SystemExit("installed extension mismatch")
+PY
+```
+
+## Offline layers
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test -p sqlaero-core -p sqlaero-transcode --locked
+python tests/_native_signal.py --pytest -q -m "not mysql and not nogil and not benchmark_tool and not live_net" tests
+pyright
+```
+
+The embedded Rust tests need a regular CPython development library and NumPy
+in the selected environment. Install NumPy separately if needed. Use the
+[CI build step](../.github/workflows/ci.yml) on Windows. On POSIX, link the
+test executable to the interpreter library and select the exact Cargo artifact.
+Keep the same shell for the ignored CALL tests below.
+
+```sh
+mkdir -p .local
+export PYO3_PYTHON="$(python -c 'import sys; print(sys.executable)')"
+library=$(python -c 'import pathlib, sysconfig as s; print(pathlib.Path(s.get_config_var("PYTHONFRAMEWORKPREFIX") or s.get_config_var("LIBDIR")) / s.get_config_var("LDLIBRARY"))')
+cargo rustc --locked -p sqlaero-python --profile test --lib --message-format=json-render-diagnostics -- -C "link-arg=$library" > .local/embedded.jsonl
+SQLAERO_EMBEDDED_TEST_BIN=$(python - <<'PY'
+import json
+with open(".local/embedded.jsonl") as lines:
+    binary, = (a["executable"] for a in map(json.loads, lines)
+               if a["reason"] == "compiler-artifact" and a["target"]["name"] == "_sqlaero"
+               and a["profile"]["test"] and a["executable"])
+print(binary)
+PY
+)
+embedded_tests() {
+    PYTHONHOME="$(python -c 'import sys; print(sys.base_prefix)')" \
+    PYTHONPATH="$(python -c 'import os, sysconfig; print(os.pathsep.join(dict.fromkeys(sysconfig.get_path(k) for k in ("purelib", "platlib"))))')" \
+    python -I -B tools/test_hygiene.py verify-cargo --require-target _sqlaero --cmd "$SQLAERO_EMBEDDED_TEST_BIN" "$@"
+}
+embedded_tests --test-threads=1
+```
+
+## Owned MySQL fixtures
+
+Use dedicated MySQL 8.4 and 9.7 installations. On macOS the fixture can locate
+Homebrew `mysql@8.4`, `mysql@9.7` and `openssl@4`. Elsewhere select native
+installations with `SQLAERO_MYSQL_84_ROOT` and `SQLAERO_MYSQL_97_ROOT`.
+`SQLAERO_OPENSSL` selects the OpenSSL executable. Never use a daily server.
+Choose unused loopback ports and a fresh private root. Keep the fixtures
+running for any other selected database layers and always stop them on exit.
+
+```sh
+export SQLAERO_TEST_MYSQL_ROOT="$(mktemp -d)"
+export SQLAERO_TEST_MYSQL_PORT_84=40384 SQLAERO_TEST_MYSQL_PORT_97=40397
+export SQLAERO_NATIVE_MYSQL=1 SQLAERO_TEST_CALLPROC_PREFIX=local_call
+trap 'python tools/mysql_fixture.py stop' EXIT
+python tools/mysql_fixture.py prepare
+python tools/mysql_fixture.py environment --output "$SQLAERO_TEST_MYSQL_ROOT/fixture.env"
+set -a
+. "$SQLAERO_TEST_MYSQL_ROOT/fixture.env"
+set +a
+python tests/_native_signal.py --pytest -q -m "mysql and not serial" tests
+python tests/_native_signal.py --pytest -q -m "mysql and serial" tests
+```
+
+Run serial tests without competing clients. For one combined ordinary run use
+`python tests/_native_signal.py --pytest -q -m "not nogil and not benchmark_tool and not live_net" tests`.
+The root selects fixture state and credentials. Set `SQLAERO_NATIVE_MYSQL=1`
+to match the native CI environment and use a unique routine prefix to isolate
+CALL names. The environment
+export authorizes certificate changes only when `SQLAERO_TEST_MUTABLE_TLS_ROOT`
+matches that root. `SQLAERO_TEST_TLS` overrides the Rust certificate directory
+(default `tls` under the root). Set `SQLAERO_TEST_CALL_FLOW_TCP=1` to exercise
+TCP for embedded CALL tests on Unix. Windows already uses TCP.
+
+## Other layers and skip policy
+
+- On both CPython 3.14t and 3.15t, build and install the matching wheel.
+  Run `python -I -B tools/test_hygiene.py verify-nogil --python "$(command -v python)" --expect-site-packages --wheel .local/wheel/*.whl`
+  and `python tests/_native_signal.py --pytest -q -m nogil tests` with owned
+  fixtures. The GIL must be off at startup, after import and after computation.
+- Install all supported providers for the full run. Exercise missing optional
+  packages in a separate environment with the same wheel. Run
+  `python tests/_native_signal.py --pytest -q -rs -m "optional_provider and not mysql and not nogil" tests`
+  and inspect the individual skip reasons. Check the provider
+  manifest against `tools/release_artifacts.py` before accepting a missing
+  wheel (including PyArrow on Windows ARM64 and Polars on free-threaded builds).
+  Platform skips require the exact node and reason. A missing fixture, an
+  unexpected provider gap or an empty selection cannot certify a layer.
+- Run `python tests/_native_signal.py --pytest -q -m benchmark_tool tests` with
+  owned fixtures for tool and recipe checks. The installed-wheel flag also
+  verifies the package location in the TLS recipe. PR probes omit the
+  eight concurrent performance trials but retain the Windows parallel-tool skip baseline.
+- Reserve external `live_net` probes for full validation with outbound TLS and
+  native system trust. The Rust commands below own the public endpoint tests.
+  Set `SQLAERO_TEST_CHARSETS` to the frozen observation directory for the
+  read-only codec matrix. Charset generation reads saved inputs through
+  `--input-dir` and writes observations and identities to `.local/charset-tables`
+  by default. Regeneration can replace Rust tables and is separate from testing.
+
+## Rust ignored tests
+
+Each row owns all listed functions in that file. Run the entire target with
+one test thread. The embedded command uses the executable selected above.
+
+| Layer | Source under crates | Command | Functions |
+|---|---|---|---|
+| Owned fixtures | `sqlaero-core/src/transport/tls/info.rs` | `cargo test -p sqlaero-core --lib transport::tls:: --locked -- --ignored --test-threads=1` | `complete_and_resumed_engine_snapshots_own_original_peer_material` |
+| Owned fixtures | `sqlaero-core/src/transport/tls.rs` | `cargo test -p sqlaero-core --lib transport::tls:: --locked -- --ignored --test-threads=1` | `explicit_roots_keep_platform_ssl_name_usage_and_time_policy`, `appended_roots_preserve_native_name_usage_time_and_unknown_root_rejections` |
+| Saved observations | `sqlaero-core/tests/codec_matrix.rs` | `cargo test -p sqlaero-core --test codec_matrix --locked -- --ignored --test-threads=1` | `strict_native_routes_match_all_observed_multibyte_values_and_canonical_encodings`, `all_single_byte_positions_match_actual_server_values_and_reverse_choices` |
+| Owned fixtures | `sqlaero-core/tests/component_contracts.rs` | `cargo test -p sqlaero-core --test component_contracts --locked -- --ignored --test-threads=1` | `encrypted_pkcs8_and_positive_key_matching_use_public_interfaces`, `declared_pem_formats_and_modern_encryption_are_decoded_natively`, `explicit_roots_replace_the_store_and_system_verifier_constructs`, `apple_ca_only_policy_validates_without_a_hostname` |
+| Owned fixtures | `sqlaero-core/tests/establish.rs` | `cargo test -p sqlaero-core --test establish --locked -- --ignored --test-threads=1` | `real_cold_and_warm_authentication_uses_the_same_native_path`, `invalid_identity_and_unsafe_full_authentication_fail_without_downgrade`, `encrypted_client_key_is_used_when_mysql_requires_x509`, `tls12_negotiates_and_tls13_minimum_never_downgrades`, `native_call_preserves_all_sets_and_the_terminal_ok_on_the_same_channel`, `pooled_results_release_rows_without_invalidating_metadata_and_discard_boundedly`, `json_results_expose_actual_metadata_and_transmitted_encoding`, `native_queries_keep_empty_null_unicode_large_rows_and_recover_after_server_err`, `initialization_confirms_utc_encoding_timeouts_and_server_limit`, `command_ownership_and_close_preserve_confirmed_local_facts`, `native_numeric_literals_keep_mysql_approximate_and_exact_categories`, `all_client_charsets_quote_complete_values_in_both_real_sql_modes`, `native_template_and_value_writers_keep_sql_data_separate_on_the_server`, `dash_comment_space_classification_matches_mysql_for_supported_encodings`, `tracked_session_roles_change_independently_after_actual_confirmations`, `actual_error_text_bytes_under_results_encodings_are_preserved`, `pooled_reset_replays_settings_database_and_tracking_on_the_same_wire`, `standalone_handoff_cannot_restore_pool_eligibility_through_reset`, `dirty_requests_are_isolated_even_if_mysql_omits_tracking`, `clean_commands_and_transaction_status_do_not_require_reset`, `uncertain_null_schema_and_invalid_delivery_are_never_published`, `prepared_execution_and_late_cursor_release_follow_the_physical_owner`, `pending_dial_does_not_evict_live_idle_connection`, `reset_restores_both_multi_statement_modes_before_reuse`, `init_schema_is_a_delivery_baseline_not_a_login_default` |
+| Owned fixtures | `sqlaero-core/tests/local_infile_native.rs` | `cargo test -p sqlaero-core --test local_infile_native --locked -- --ignored --test-threads=1` | `real_local_uses_only_the_opened_source_and_preserves_actual_final_responses` |
+| Owned fixtures | `sqlaero-core/tests/managed_outputs_native.rs` | `cargo test -p sqlaero-core --test managed_outputs_native --locked -- --ignored --test-threads=1` | `real_managed_call_retains_business_sets_output_status_tracking_and_tail` |
+| Owned fixtures | `sqlaero-core/tests/prepared_protocol.rs` | `cargo test -p sqlaero-core --test prepared_protocol --locked -- --ignored --test-threads=1` | `real_prepared_parameters_preserve_native_values_long_chunks_and_reusable_handles`, `real_binary_select_uses_native_fields_and_server_current_metadata`, `real_prepared_call_preserves_business_sets_out_marker_and_final_status`, `real_compression_preserves_text_prepared_tls_and_actual_negotiated_status` |
+| Owned fixtures | `sqlaero-core/tests/protocol_wire.rs` | `cargo test -p sqlaero-core --test protocol_wire --locked -- --ignored --test-threads=1` | `both_mysql_lines_provide_a_valid_protocol_10_greeting` |
+| Owned fixtures | `sqlaero-core/tests/stream_native.rs` | `cargo test -p sqlaero-core --test stream_native --locked -- --ignored --test-threads=1` | `real_stream_text_binary_and_multiple_sets_share_the_original_channel`, `real_stream_prepared_call_reports_only_actual_out_parameter_markers`, `real_set_option_changes_multi_sql_without_affecting_calls_or_transaction_status` |
+| live_net | `sqlaero-core/tests/system_trust.rs` | `cargo test -p sqlaero-core --test system_trust --locked -- --ignored --test-threads=1` | `system_ca_and_identity_policies_accept_the_real_pypi_certificate` |
+| live_net | `sqlaero-core/tests/tls_append.rs` | `cargo test -p sqlaero-core --test tls_append --locked -- --ignored --test-threads=1` | `appended_private_roots_retain_a_real_public_ca_path` |
+| Owned fixtures | `sqlaero-python/src/call/flow.rs` | `embedded_tests call::flow::tests:: --ignored --test-threads=1` | `real_text_combined_split_and_prepared_preserve_business_output_and_cleanup`, `real_call_error_cleans_once_and_cleanup_error_preserves_confirmed_values`, `capacity_preflight_splits_without_toggling_multi_statements`, `private_codec_changes_do_not_reinterpret_the_public_header`, `in_only_calls_do_not_allocate_slots_and_prepared_direction_mismatch_is_late`, `compressed_call_sequences_reuse_the_common_driver` |
+
+## Hygiene and evidence
+
+Run the static check before committing and calibrate the checker after edits.
+Capture the actual runner status immediately, including failures.
+
+```sh
+python -I -B tools/test_hygiene.py check
+python -I -B tools/test_hygiene.py --self-test
+python -O -I -S -B tools/test_hygiene.py --self-test
+python -I -B tools/test_hygiene.py verify-cargo --cmd cargo test -p sqlaero-core -p sqlaero-transcode --locked
+mkdir -p .local
+# POSIX with all applicable provider wheels installed.
+python - <<'PY'
+import json
+from pathlib import Path
+from tools.release_artifacts import UNIX_BASELINE
+rows = [[module, name, reason] for (module, name), reason in UNIX_BASELINE.items()]
+Path(".local/approved-skips.json").write_text(json.dumps(rows), encoding="utf-8")
+PY
+status=0
+python tests/_native_signal.py --pytest -q -m "not mysql and not nogil and not benchmark_tool and not live_net" --junitxml=.local/offline.xml tests || status=$?
+python -I -B tools/test_hygiene.py verify-junit --xml .local/offline.xml --runner-exit "$status" --allow-skips-json .local/approved-skips.json
+```
+
+Supply an independently reviewed JSON list of exact `[classname, name, message]`
+triples for the selected platform, or omit the skip option when none apply.
+For archived Rust logs use `verify-cargo --input FILE --runner-exit STATUS`.
+Require each intended target with `--require-target`. A headerless saved log
+uses `binary`. Counts exclude explicit Rust NA markers. Keep failed logs,
+investigate the first failure and rerun the affected layer. If a test exposes
+a production defect, stop and get the source fixed before claiming a pass.
+Never relax assertions, add broad exemptions or treat skipped cases as passes.
+
+### 5A traceability
+
+For every deletion, merge or rename, record one row per collected case,
+including parameter IDs. Compare both collections and account for every
+addition and removal. Merge only after comparing the independent expected
+values, effects, error order, ownership and recovery behavior.
+
+| Original file and node | Input and preconditions | Destination file and node | Preserved assertions and merge rationale | Run, ABI and evidence |
+|---|---|---|---|---|
+| Old parameterized ID | Fixture and boundary | New parameterized ID | Exact result and side effects | Command, counts and log |

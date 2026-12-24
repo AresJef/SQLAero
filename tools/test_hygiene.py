@@ -383,6 +383,9 @@ def check(root: Path) -> list[Finding]:
             if path.is_symlink():
                 continue
             if path.suffix == ".rs":
+                if relative.full_match("crates/*/tests/*.rs") and FRAGMENT.search(path.stem):
+                    findings.append(Finding(relative.as_posix(), 1, "RS-WAVE-FRAGMENT",
+                                            "development label -> group tests by behavior"))
                 hits = rust_hits(path.read_text(encoding="utf-8"), docs)
             elif path.suffix == ".py" and relative.parts[0] in {"tools", "tests"}:
                 hits = python_hits(relative, path.read_text(encoding="utf-8"))
@@ -399,7 +402,11 @@ SUMMARY = re.compile(
 RUNNING = re.compile(r"Running (.+)|Doc-tests (.+)")
 
 
-def verify_cargo(log: str, required: list[str], minimum: int) -> dict[str, Any]:
+def binary_target(binary: str) -> str:
+    return re.sub(r"-[0-9a-f]{8,}$", "", binary.removesuffix(".exe"))
+
+
+def verify_cargo(log: str, required: list[str], minimum: int, default_target: str = "binary") -> dict[str, Any]:
     targets: list[dict[str, Any]] = []
     target: str | None = None
     running: int | None = None
@@ -411,7 +418,7 @@ def verify_cargo(log: str, required: list[str], minimum: int) -> dict[str, Any]:
                 raise ValueError("incomplete target before " + line)
             label = header[1] or header[2]
             binary = label.rsplit(" (", 1)[-1].rstrip(")").replace("\\", "/").split("/")[-1]
-            target = re.sub(r"-[0-9a-f]{8,}$", "", binary.removesuffix(".exe"))
+            target = binary_target(binary)
             if header[2]:
                 target = "doctest:" + target
         elif count := re.fullmatch(r"running (\d+) tests?", line):
@@ -423,7 +430,7 @@ def verify_cargo(log: str, required: list[str], minimum: int) -> dict[str, Any]:
             if not marker or marker[1] in omissions or line.count("SQLAERO_RUST_NA:") != 1:
                 raise ValueError("invalid or duplicate NA marker")
             omissions.add(marker[1])
-        elif line.startswith("test result"):
+        elif line.startswith("test result:") and not line.startswith("test result::"):
             match = SUMMARY.fullmatch(line)
             if not match:
                 raise ValueError("missing or failed libtest summary: " + line)
@@ -432,7 +439,7 @@ def verify_cargo(log: str, required: list[str], minimum: int) -> dict[str, Any]:
                 running is not None and running != passed + failed + ignored + measured
             ):
                 raise ValueError("inconsistent libtest counts")
-            targets.append(dict(target=target or "binary", raw_passed=passed, na_deducted=len(omissions),
+            targets.append(dict(target=target or default_target, raw_passed=passed, na_deducted=len(omissions),
                                 effective_passed=passed - len(omissions), ignored_only=bool(ignored and not passed)))
             target = running = None
             omissions.clear()
@@ -634,7 +641,8 @@ def main(argv: list[str]) -> int:
                 log = runner.stdout
                 print(log, file=sys.stderr, end="")
                 runner.check_returncode()
-            report = verify_cargo(log, args.require_target, args.min_passed)
+            default_target = binary_target(Path(command[0]).name) if command else "binary"
+            report = verify_cargo(log, args.require_target, args.min_passed, default_target)
         elif args.action == "verify-junit":
             allowed = allowed_skips(args.allow_skips_json) if args.allow_skips_json else None
             report = verify_junit(args.xml, args.allow_skip_reason, allowed, args.min_passed, args.max_boundary_ratio)

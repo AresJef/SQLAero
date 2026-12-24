@@ -195,6 +195,7 @@ jobs:
           cargo test -p sqlaero-core -p sqlaero-transcode --locked
           cargo clippy --workspace --all-targets --locked -- -D warnings
           python tools/error_catalog.py --check
+          python tools/test_hygiene.py check
           pyright --pythonversion "${{ matrix.python.minor }}"
       - name: Build the original native wheel
         id: native-build
@@ -255,19 +256,31 @@ jobs:
           if sys.platform == "win32":
               env["PATH"] = str(base) + os.pathsep + env["PATH"]
           subprocess.run([executable, "--test-threads=1"], check=True, env=env)
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as output:
+              print(f"SQLAERO_EMBEDDED_TEST_BIN={executable}", file=output)
+              for key in ("PYTHONHOME", "PYTHONPATH"):
+                  print(f"SQLAERO_EMBEDDED_{key}={env[key]}", file=output)
           PY
       - name: Prepare and verify the owned native servers
         if: runner.os != 'Linux'
         run: |
           set -euo pipefail
           python tools/mysql_fixture.py prepare > validation-evidence/mysql-instances.json
-          cargo test -p sqlaero-core --lib explicit_roots_keep_platform_ssl_name_usage_and_time_policy --locked -- --ignored --test-threads=1
+          if [[ "${{ matrix.python.flavor }}" == gil ]]; then
+            (
+              export PYTHONHOME="$SQLAERO_EMBEDDED_PYTHONHOME" PYTHONPATH="$SQLAERO_EMBEDDED_PYTHONPATH"
+              if [[ "$RUNNER_OS" == Windows ]]; then export PATH="$(cygpath -u "$PYTHONHOME"):$PATH"; fi
+              "$SQLAERO_EMBEDDED_TEST_BIN" call::flow::tests:: --ignored --test-threads=1
+            )
+          fi
+          cargo test -p sqlaero-core --lib transport::tls:: --locked -- --ignored --test-threads=1
           cargo test -p sqlaero-core --test establish --locked -- --ignored --test-threads=1
           cargo test -p sqlaero-core --test component_contracts --locked -- --ignored --test-threads=1
           cargo test -p sqlaero-core --test protocol_wire --locked -- --ignored --test-threads=1
           cargo test -p sqlaero-core --test prepared_protocol --locked -- --ignored --test-threads=1
           cargo test -p sqlaero-core --test stream_native --locked -- --ignored --test-threads=1
           cargo test -p sqlaero-core --test local_infile_native --locked -- --ignored --test-threads=1
+          cargo test -p sqlaero-core --test managed_outputs_native --locked -- --ignored --test-threads=1
       - name: Verify real system trust on each platform
         if: matrix.python.runtime == '3.13' && runner.os != 'Linux'
         run: |
@@ -280,6 +293,14 @@ jobs:
           set -euo pipefail
           python tests/_native_signal.py
           python tests/_native_signal.py --pytest -q tests --junitxml=validation-evidence/python-original.xml
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          from tools.release_artifacts import test_totals
+          providers = Path("validation-evidence/original-providers.json")
+          platform = json.loads(providers.read_text(encoding="utf-8"))["platform"]
+          print(test_totals(Path("validation-evidence/python-original.xml"), platform, providers))
+          PY
           python -m pip check
       - name: Record the fixed diagnostic performance batches
         if: matrix.python.runtime == '3.13' && runner.os != 'Linux'
@@ -342,6 +363,11 @@ jobs:
           subprocess.run([str(python), 'tools/release_artifacts.py', 'identity', '--kind', 'sdist', '--wheel', str(wheels[0]), '--sdist', str(source), '--output', 'validation-evidence/sdist-wheel-identity.json'], check=True)
           subprocess.run([str(python), 'tools/release_artifacts.py', 'providers', '--identity', 'validation-evidence/sdist-wheel-identity.json', '--output', 'validation-evidence/sdist-providers.json'], check=True)
           subprocess.run([str(python), 'tests/_native_signal.py', '--pytest', '-q', 'tests', '--junitxml=validation-evidence/python-sdist.xml'], check=True)
+          import json
+          from tools.release_artifacts import test_totals
+          providers = Path("validation-evidence/sdist-providers.json")
+          platform = json.loads(providers.read_text(encoding="utf-8"))["platform"]
+          print(test_totals(Path("validation-evidence/python-sdist.xml"), platform, providers))
           subprocess.run([str(python), '-m', 'pip', 'check'], check=True)
           PY
       - name: Stop only this job's owned servers

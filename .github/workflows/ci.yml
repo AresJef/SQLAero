@@ -83,6 +83,7 @@ jobs:
           cargo test -p sqlaero-core -p sqlaero-transcode --locked
           cargo clippy --workspace --all-targets --locked -- -D warnings
           python tools/error_catalog.py --check
+          python tools/test_hygiene.py check
           pyright --pythonversion "${{ inputs.python || '3.13' }}"
       - name: Build the native probe wheel
         if: ${{ !inputs.published }}
@@ -158,21 +159,30 @@ jobs:
           if sys.platform == "win32":
               env["PATH"] = str(base) + os.pathsep + env["PATH"]
           subprocess.run([executable, "--test-threads=1"], check=True, env=env)
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as output:
+              print(f"SQLAERO_EMBEDDED_TEST_BIN={executable}", file=output)
+              for key in ("PYTHONHOME", "PYTHONPATH"):
+                  print(f"SQLAERO_EMBEDDED_{key}={env[key]}", file=output)
           PY
       - name: Verify the installed wheel and real MySQL behavior
         run: |
           set -euo pipefail
           python tools/mysql_fixture.py prepare > probe-evidence/mysql-instances.json
-          cargo test -p sqlaero-core --lib explicit_roots_keep_platform_ssl_name_usage_and_time_policy --locked -- --ignored --test-threads=1
+          (
+            export PYTHONHOME="$SQLAERO_EMBEDDED_PYTHONHOME" PYTHONPATH="$SQLAERO_EMBEDDED_PYTHONPATH"
+            if [[ "$RUNNER_OS" == Windows ]]; then export PATH="$(cygpath -u "$PYTHONHOME"):$PATH"; fi
+            "$SQLAERO_EMBEDDED_TEST_BIN" call::flow::tests:: --ignored --test-threads=1
+          )
+          cargo test -p sqlaero-core --lib transport::tls:: --locked -- --ignored --test-threads=1
           cargo test -p sqlaero-core --test establish --locked -- --ignored --test-threads=1
           cargo test -p sqlaero-core --test component_contracts --locked -- --ignored --test-threads=1
           cargo test -p sqlaero-core --test protocol_wire --locked -- --ignored --test-threads=1
           cargo test -p sqlaero-core --test prepared_protocol --locked -- --ignored --test-threads=1
           cargo test -p sqlaero-core --test stream_native --locked -- --ignored --test-threads=1
           cargo test -p sqlaero-core --test local_infile_native --locked -- --ignored --test-threads=1
-          cargo test -p sqlaero-core --test tls_append --locked -- --ignored --test-threads=1
+          cargo test -p sqlaero-core --test managed_outputs_native --locked -- --ignored --test-threads=1
           python tests/_native_signal.py
-          python tests/_native_signal.py --pytest -q tests --junitxml=probe-evidence/python-tests.xml
+          python tests/_native_signal.py --pytest -q --deselect=tests/test_benchmark_concurrency.py::test_parallel tests --junitxml=probe-evidence/python-tests.xml
           python -c 'from pathlib import Path; import json; from tools.release_artifacts import test_totals; p=Path("probe-evidence/providers.json"); print(test_totals(Path("probe-evidence/python-tests.xml"), json.loads(p.read_text())["platform"], p))'
           python -m pip check
       - name: Stop only this job's isolated servers

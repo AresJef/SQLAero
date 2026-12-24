@@ -1,4 +1,4 @@
-"""Public thin-command behavior on the A lane's owned MySQL sessions."""
+"""Public thin-command behavior on owned MySQL sessions."""
 
 import pytest
 import sqlaero
@@ -10,13 +10,13 @@ from tests._support.mysql_env import live, requires_mysql
 @pytest.mark.parametrize("label", ["84", "97"])
 def test_show_warnings_uses_current_diagnostics_without_changing_business_cursor(label: str) -> None:
     with live(label) as connection, connection.cursor() as business, connection.cursor() as diagnostic:
-        assert getattr(connection, "show_warnings")() == ()
+        assert connection.show_warnings() == ()
         business.execute("SELECT 10 AS id UNION ALL SELECT 20")
         assert business.fetchone() == (10,)
         columns, description = business.columns, business.description
         counts = (business.row_count, business.warning_count, business.lastrowid)
         diagnostic.execute("SELECT CAST('not-a-number' AS UNSIGNED)")
-        result: tuple[tuple[str, int, str], ...] = getattr(connection, "show_warnings")()
+        result: tuple[tuple[str, int, str], ...] = connection.show_warnings()
         assert type(result) is tuple and len(result) == 1
         level, code, message = result[0]
         assert type(level) is str and type(code) is int and type(message) is str
@@ -37,12 +37,12 @@ def test_show_warnings_after_error_reads_its_actual_metadata_without_a_prequery(
         with pytest.raises(DatabaseError) as failure:
             cursor.execute("SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO=1644, MESSAGE_TEXT='诊断消息'")
         assert failure.value.code == 1644 and failure.value.is_server_error is True
-        result = getattr(connection, "show_warnings")()
+        result = connection.show_warnings()
         assert result == (("Error", 1644, "诊断消息"),)
     connection.close()
     assert result == (("Error", 1644, "诊断消息"),)
     with pytest.raises(InterfaceError):
-        getattr(connection, "show_warnings")()
+        connection.show_warnings()
 
 
 @requires_mysql
@@ -53,27 +53,27 @@ def test_savepoint_api_preserves_native_transaction_and_cursor_state(label: str)
         connection.begin()
         cursor.execute("INSERT a_savepoint_data VALUES (1)")
         name = " x`'; SET @injected=1;# "
-        assert getattr(connection, "create_savepoint")(name) is None
+        assert connection.create_savepoint(name) is None
         cursor.execute("INSERT a_savepoint_data VALUES (2)")
-        assert getattr(connection, "rollback_to_savepoint")(name) is None
+        assert connection.rollback_to_savepoint(name) is None
         cursor.execute("SELECT v FROM a_savepoint_data ORDER BY v")
         assert cursor.fetchall() == ((1,),)
         cursor.execute("INSERT a_savepoint_data VALUES (2)")
-        assert getattr(connection, "create_savepoint")(name) is None
+        assert connection.create_savepoint(name) is None
         cursor.execute("INSERT a_savepoint_data VALUES (3)")
-        assert getattr(connection, "rollback_to_savepoint")(name) is None
+        assert connection.rollback_to_savepoint(name) is None
         cursor.execute("SELECT v FROM a_savepoint_data ORDER BY v")
         assert cursor.fetchone() == (1,)
         columns, description = cursor.columns, cursor.description
-        assert getattr(connection, "release_savepoint")(name) is None
+        assert connection.release_savepoint(name) is None
         assert cursor.columns is columns and cursor.description == description
         assert cursor.fetchone() == (2,)
         with pytest.raises(DatabaseError) as failure:
-            getattr(connection, "rollback_to_savepoint")(name)
+            connection.rollback_to_savepoint(name)
         assert failure.value.code == 1305 and failure.value.is_server_error is True
         connection.commit()
         with pytest.raises(DatabaseError) as failure:
-            getattr(connection, "rollback_to_savepoint")(name)
+            connection.rollback_to_savepoint(name)
         assert failure.value.code == 1305
         cursor.execute("SELECT @injected")
         assert cursor.fetchone() == (None,)
@@ -83,9 +83,9 @@ def test_savepoint_api_preserves_native_transaction_and_cursor_state(label: str)
 @pytest.mark.parametrize("label", ["84", "97"])
 def test_savepoint_success_without_a_transaction_does_not_promise_a_retained_marker(label: str) -> None:
     with live(label, autocommit=True) as connection:
-        assert getattr(connection, "create_savepoint")("ephemeral") is None
+        assert connection.create_savepoint("ephemeral") is None
         with pytest.raises(DatabaseError) as failure:
-            getattr(connection, "rollback_to_savepoint")("ephemeral")
+            connection.rollback_to_savepoint("ephemeral")
         assert failure.value.code == 1305
 
 
@@ -144,21 +144,21 @@ def test_savepoint_rollback_retains_target_and_removes_later_markers(label: str)
         cursor.execute("CREATE TEMPORARY TABLE a_savepoint_order (v INT)")
         connection.begin()
         cursor.execute("INSERT a_savepoint_order VALUES (1)")
-        getattr(connection, "create_savepoint")("earlier")
+        connection.create_savepoint("earlier")
         cursor.execute("INSERT a_savepoint_order VALUES (2)")
         cursor.execute("SAVEPOINT later")
         cursor.execute("INSERT a_savepoint_order VALUES (3)")
-        getattr(connection, "rollback_to_savepoint")("earlier")
+        connection.rollback_to_savepoint("earlier")
         with pytest.raises(DatabaseError) as failure:
-            getattr(connection, "rollback_to_savepoint")("later")
+            connection.rollback_to_savepoint("later")
         assert failure.value.code == 1305 and failure.value.is_server_error is True
         cursor.execute("INSERT a_savepoint_order VALUES (4)")
-        getattr(connection, "rollback_to_savepoint")("earlier")
+        connection.rollback_to_savepoint("earlier")
         cursor.execute("SELECT v FROM a_savepoint_order ORDER BY v")
         assert cursor.fetchall() == ((1,),)
         connection.rollback()
         with pytest.raises(DatabaseError) as failure:
-            getattr(connection, "release_savepoint")("earlier")
+            connection.release_savepoint("earlier")
         assert failure.value.code == 1305 and failure.value.is_server_error is True
         cursor.execute("SELECT v FROM a_savepoint_order")
         assert cursor.fetchall() == ()
@@ -173,13 +173,13 @@ def test_savepoint_ddl_lifetime_comes_from_mysql_and_keeps_implicit_commit_data(
         try:
             connection.begin()
             cursor.execute("INSERT a_savepoint_ddl VALUES (1)")
-            getattr(connection, "create_savepoint")("before_ddl")
+            connection.create_savepoint("before_ddl")
             cursor.execute("CREATE TEMPORARY TABLE a_savepoint_temp (v INT)")
-            assert getattr(connection, "rollback_to_savepoint")("before_ddl") is None
+            assert connection.rollback_to_savepoint("before_ddl") is None
             cursor.execute("ALTER TABLE a_savepoint_ddl ADD COLUMN extra INT DEFAULT 0")
-            for action in ("rollback_to_savepoint", "release_savepoint"):
+            for action in (connection.rollback_to_savepoint, connection.release_savepoint):
                 with pytest.raises(DatabaseError) as failure:
-                    getattr(connection, action)("before_ddl")
+                    action("before_ddl")
                 assert failure.value.code == 1305 and failure.value.is_server_error is True
             connection.rollback()
             cursor.execute("SELECT v,extra FROM a_savepoint_ddl")
@@ -194,7 +194,7 @@ def test_session_helpers_reject_unread_stream_without_draining_it_and_reject_clo
     from sqlaero.errors import InterfaceBusyError
 
     connection = live(label, autocommit=False)
-    actions = ("create_savepoint", "rollback_to_savepoint", "release_savepoint")
+    actions = (connection.create_savepoint, connection.rollback_to_savepoint, connection.release_savepoint)
     try:
         connection.begin()
         stream: sqlaero.SSCursor = connection.cursor(sqlaero.SSCursor)
@@ -204,19 +204,19 @@ def test_session_helpers_reject_unread_stream_without_draining_it_and_reject_clo
             columns, description = stream.columns, stream.description
             for action in actions:
                 with pytest.raises(InterfaceBusyError):
-                    getattr(connection, action)("busy_marker")
+                    action("busy_marker")
             with pytest.raises(InterfaceBusyError):
-                getattr(connection, "show_warnings")()
+                connection.show_warnings()
             assert stream.columns is columns and stream.description == description
             assert stream.fetchall() == ((2,), (3,))
         finally:
             stream.close()
-        assert getattr(connection, "create_savepoint")("after_stream") is None
-        assert getattr(connection, "release_savepoint")("after_stream") is None
+        assert connection.create_savepoint("after_stream") is None
+        assert connection.release_savepoint("after_stream") is None
     finally:
         connection.close()
     for action in actions:
         with pytest.raises(InterfaceError):
-            getattr(connection, action)("closed_marker")
+            action("closed_marker")
     with pytest.raises(InterfaceError):
-        getattr(connection, "show_warnings")()
+        connection.show_warnings()

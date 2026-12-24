@@ -1,4 +1,4 @@
-//! Independent A-lane encoding and SQL-planning contracts.
+//! UTF-8 repertoire and batch VALUES planning contracts.
 
 use sqlaero_core::bind::{
     batch::Layout,

@@ -1,4 +1,4 @@
-"""Run P6 in a fresh interpreter so startup and extension import are observable."""
+"""Run async stress tests in a fresh interpreter so startup and extension import are observable."""
 
 # pyright: reportPrivateUsage=false
 import asyncio
