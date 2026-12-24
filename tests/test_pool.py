@@ -12,13 +12,11 @@ import operator
 import gc
 import inspect
 import os
-from pathlib import Path
 import pickle
 import signal
 import socket
 from threading import Barrier, Event
 import stat
-import subprocess
 import sys
 import time
 from types import FrameType
@@ -34,6 +32,7 @@ from sqlaero.errors import (
 )
 from tests._support.mysql_env import options, label as label, ROOT, live, requires_mysql
 from tests._support.providers import statement_counts
+from tests._support.subprocess_runner import supervised_fork
 from tests._support.timing import NativeAlarm, wait_until
 from tests._support.wire import (
     column, initialize as _initialize, ok as _ok, request as _request, rows as _rows, send as _send,
@@ -893,9 +892,7 @@ def test_disconnect(label: str) -> None:
 @pytest.mark.parametrize("first", ["command", "ping", "stream", "stats", "acquire"])
 def test_fork(label: str, first: str) -> None:
     # Other tests may have initialized background threads in optional libraries.
-    command = [sys.executable, "-B", "-m", "tests.test_pool", label]
-    root = Path(__file__).resolve().parent.parent
-    subprocess.run([*command, first], cwd=root, check=True, timeout=15)
+    supervised_fork(__name__, "fork_in_fresh_process", label, first)
 
 
 def open_sockets() -> set[tuple[int, int]]:
@@ -1720,7 +1717,3 @@ def test_expiry_during_publication(stage: str) -> None:
         finally:
             pool.close()
             server.result(timeout=6)
-
-
-if __name__ == "__main__":
-    fork_in_fresh_process(sys.argv[1], sys.argv[2])

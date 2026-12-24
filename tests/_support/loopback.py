@@ -112,7 +112,8 @@ async def endpoint(*, allow_reset: bool = False) -> AsyncGenerator[tuple[int, as
     accepted: asyncio.Future[asyncio.StreamWriter] = asyncio.get_running_loop().create_future()
 
     def connected(source: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        assert source is reader
+        if source is not reader:
+            raise AssertionError()
         accepted.set_result(writer)
 
     loop = asyncio.get_running_loop()
@@ -134,7 +135,8 @@ async def endpoint(*, allow_reset: bool = False) -> AsyncGenerator[tuple[int, as
 
 
 def assert_fork_drops_client(port: int | None) -> None:
-    assert port is not None
+    if port is None:
+        raise AssertionError()
     if sys.platform == "win32":
         raise NotImplementedError("The fork probe requires Unix")
 
@@ -152,13 +154,16 @@ def assert_fork_drops_client(port: int | None) -> None:
                 continue
         return found
 
-    assert len(clients()) == 1
+    if len(clients()) != 1:
+        raise AssertionError()
     from threading import active_count
-    assert active_count() == 1
+    if active_count() != 1:
+        raise AssertionError()
     pid = os.fork()
     if pid == 0:
         try:
             os._exit(int(bool(clients())))
         except BaseException:
             os._exit(2)
-    assert os.waitpid(pid, 0) == (pid, 0)
+    if os.waitpid(pid, 0) != (pid, 0):
+        raise AssertionError()

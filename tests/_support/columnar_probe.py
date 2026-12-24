@@ -19,26 +19,32 @@ def rejected(db: Any, factory: Any, missing: str, extra: str) -> None:
             else:
                 with db.cursor(factory) as cur:
                     cur.execute("SELECT 1")
-        assert error.value.name == missing
-        assert f"pip install 'sqlaero[{extra}]'" in str(error.value)
-    assert questions(db) == before + 1
+        if error.value.name != missing:
+            raise AssertionError()
+        if f"pip install 'sqlaero[{extra}]'" not in str(error.value):
+            raise AssertionError()
+    if questions(db) != before + 1:
+        raise AssertionError()
 
 
 def exercise(label: str, scenario: str, optional: set[str]) -> None:
     import sqlaero
 
-    assert optional.isdisjoint(sys.modules)
+    if not optional.isdisjoint(sys.modules):
+        raise AssertionError()
     modules: dict[str, Any] = sys.modules
     with live(label) as conn:
         db: Any = conn
         with db.cursor() as row:
             row.execute("SELECT 1")
-            assert row.fetchone() == (1,)
+            if row.fetchone() != (1,):
+                raise AssertionError()
         for factory in (db.cursor, db.transaction):
             for name in ("Table", "DataFrame"):
                 with pytest.raises(TypeError):
                     factory(type(name, (), {}))
-        assert optional.isdisjoint(sys.modules)
+        if not optional.isdisjoint(sys.modules):
+            raise AssertionError()
         if scenario == "missing":
             modules["pyarrow"] = None
             modules["polars"] = None
@@ -51,8 +57,10 @@ def exercise(label: str, scenario: str, optional: set[str]) -> None:
                 before = questions(db)
                 with pytest.raises(ModuleNotFoundError, match=r"sqlaero\[vector\]") as absent:
                     cur.execute("SELECT 1")
-                assert absent.value.name == "numpy"
-                assert questions(db) == before + 1
+                if absent.value.name != "numpy":
+                    raise AssertionError()
+                if questions(db) != before + 1:
+                    raise AssertionError()
             del sys.modules["numpy"]
             __import__("pandas")
             rejected(db, sqlaero.PandasCursor, "pyarrow", "pandas")
@@ -67,7 +75,10 @@ def exercise(label: str, scenario: str, optional: set[str]) -> None:
                 cur.execute("SELECT 1 AS value")
                 batch = cur.fetchall()
                 if scenario == "Arrow":
-                    assert "pandas" not in sys.modules
+                    if "pandas" in sys.modules:
+                        raise AssertionError()
                 if scenario == "Polars":
-                    assert "numpy" not in sys.modules and sys.modules["pyarrow"] is None
-                assert rows(batch, scenario) == [(1,)]
+                    if "numpy" in modules or modules["pyarrow"] is not None:
+                        raise AssertionError()
+                if rows(batch, scenario) != [(1,)]:
+                    raise AssertionError()

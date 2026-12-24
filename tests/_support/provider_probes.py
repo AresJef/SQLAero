@@ -38,7 +38,8 @@ def check_none_provider_entry(provider: str, case: str, expected: bytes) -> None
         builtins.__import__ = no_provider_import
         try:
             reject_unknown()
-            assert sys.modules[name] is None
+            if sys.modules[name] is not None:
+                raise AssertionError()
         finally:
             builtins.__import__ = original_import
             if saved is None:
@@ -56,13 +57,16 @@ def check_none_provider_entry(provider: str, case: str, expected: bytes) -> None
                 # to construct a dtype, which can call its own import hook.
                 reject_unknown()
             else:
-                assert json_dumps(source) == bytes.fromhex(expected)
-            assert ("numpy.ma" in sys.modules) == had_mask_module
+                if json_dumps(source) != bytes.fromhex(expected):
+                    raise AssertionError()
+            if ("numpy.ma" in sys.modules) != had_mask_module:
+                raise AssertionError()
         finally:
             builtins.__import__ = original_import
 
         if name == "polars":
-            assert json_dumps(source) == bytes.fromhex(expected)
+            if json_dumps(source) != bytes.fromhex(expected):
+                raise AssertionError()
         if name == "numpy":
             ma = importlib.import_module("numpy.ma")
             source = ma.array([True, False], mask=[False, True])
@@ -71,8 +75,10 @@ def check_none_provider_entry(provider: str, case: str, expected: bytes) -> None
             sys.modules["numpy.ma"] = None
             builtins.__import__ = no_provider_import
             try:
-                assert json_dumps(source) == b"[true,null]"
-                assert sys.modules["numpy.ma"] is None
+                if json_dumps(source) != b"[true,null]":
+                    raise AssertionError()
+                if sys.modules["numpy.ma"] is not None:
+                    raise AssertionError()
             finally:
                 builtins.__import__ = original_import
                 sys.modules["numpy.ma"] = ma
@@ -93,7 +99,8 @@ def check_optional_provider_unready(name: str, state: str, *, warm: bool) -> Non
         from sqlaero import _sqlaero, json_dumps
 
         name, state, mode = sys.argv[1:]
-        assert name not in sys.modules
+        if name in sys.modules:
+            raise AssertionError()
         attribute_reads = []
 
         def unexpected_attribute(attribute):
@@ -132,13 +139,17 @@ def check_optional_provider_unready(name: str, state: str, *, warm: bool) -> Non
             return original_import(module, *args, **kwargs)
 
         def encode_unrelated():
-            assert json_dumps(uuid) == b'"' + text + b'"'
-            assert json_dumps(E.A) == b"7"
-            assert _sqlaero._encode_value(uuid).to_bytes() == b"'" + text + b"'"
+            if json_dumps(uuid) != b'"' + text + b'"':
+                raise AssertionError()
+            if json_dumps(E.A) != b"7":
+                raise AssertionError()
+            if _sqlaero._encode_value(uuid).to_bytes() != b"'" + text + b"'":
+                raise AssertionError()
             try:
                 json_dumps(object())
             except TypeError as error:
-                assert "unsupported JSON input" in str(error)
+                if "unsupported JSON input" not in str(error):
+                    raise AssertionError()
             else:
                 raise AssertionError("an unknown source should be rejected")
 
@@ -147,8 +158,10 @@ def check_optional_provider_unready(name: str, state: str, *, warm: bool) -> Non
         builtins.__import__ = no_provider_import
         try:
             encode_unrelated()
-            assert sys.modules[name] is entry
-            assert attribute_reads == []
+            if sys.modules[name] is not entry:
+                raise AssertionError()
+            if attribute_reads != []:
+                raise AssertionError()
         finally:
             builtins.__import__ = original_import
             sys.meta_path.remove(finder)
@@ -158,8 +171,10 @@ def check_optional_provider_unready(name: str, state: str, *, warm: bool) -> Non
 
         provider = importlib.import_module(name)
         source = provider.Series([7]) if name == "pandas" else provider.array([7])
-        assert json_dumps(source) == b"[7]"
-        assert _sqlaero._encode_value(source).to_bytes() == b"(7)"
+        if json_dumps(source) != b"[7]":
+            raise AssertionError()
+        if _sqlaero._encode_value(source).to_bytes() != b"(7)":
+            raise AssertionError()
         # Exercise a warm lookup against the very same module and export
         # while the import flag is set.
         if state == "initializing":
@@ -177,14 +192,17 @@ def check_optional_provider_unready(name: str, state: str, *, warm: bool) -> Non
                 pass
             else:
                 raise AssertionError("the unready provider used a warm catalog")
-            assert sys.modules[name] is entry
-            assert attribute_reads == []
+            if sys.modules[name] is not entry:
+                raise AssertionError()
+            if attribute_reads != []:
+                raise AssertionError()
         finally:
             builtins.__import__ = original_import
             if state == "initializing":
                 spec._initializing = saved_flag
             sys.modules[name] = provider
-        assert json_dumps(source) == b"[7]"
+        if json_dumps(source) != b"[7]":
+            raise AssertionError()
     """, name, state, "warm" if warm else "cold")
 
 
@@ -206,22 +224,27 @@ def check_optional_provider_reload(name: str, change: str) -> None:
         original = importlib.import_module(name)
         old = source(original)
         expected = (b"[7]", b"(7)")
-        assert encode(old) == expected
+        if encode(old) != expected:
+            raise AssertionError()
         if name == "pandas":
             first_na, first_nat = original.NA, original.NaT
             first_timestamp = original.Timestamp("2024-01-01T00:00:00.000000007")
             timestamp = (b'"2024-01-01T00:00:00.000000007"', b"'2024-01-01 00:00:00'")
-            assert encode(first_timestamp) == timestamp
+            if encode(first_timestamp) != timestamp:
+                raise AssertionError()
 
         if change == "reload":
             current = importlib.reload(original)
-            assert current is original
+            if current is not original:
+                raise AssertionError()
         else:
             del sys.modules[name]
             current = importlib.import_module(name)
-            assert current is not original
+            if current is original:
+                raise AssertionError()
         current_value = source(current)
-        assert encode(current_value) == expected
+        if encode(current_value) != expected:
+            raise AssertionError()
 
         # Both packages can reuse native exports from retained submodules.
         # Force a distinct export identity after the actual reload/reimport.
@@ -239,16 +262,22 @@ def check_optional_provider_reload(name: str, change: str) -> None:
                 saved = current.NA, current.NaT, current.Timestamp
                 current.NA, current.NaT, current.Timestamp = object(), object(), current.Timedelta
                 try:
-                    assert encode(current.NA) == (b"null", b"NULL")
-                    assert encode(current.NaT) == (b"null", b"NULL")
-                    assert encode(first_na) == (b"null", b"NULL")
-                    assert encode(first_nat) == (b"null", b"NULL")
-                    assert encode(first_timestamp) == timestamp
+                    if encode(current.NA) != (b"null", b"NULL"):
+                        raise AssertionError()
+                    if encode(current.NaT) != (b"null", b"NULL"):
+                        raise AssertionError()
+                    if encode(first_na) != (b"null", b"NULL"):
+                        raise AssertionError()
+                    if encode(first_nat) != (b"null", b"NULL"):
+                        raise AssertionError()
+                    if encode(first_timestamp) != timestamp:
+                        raise AssertionError()
                 finally:
                     current.NA, current.NaT, current.Timestamp = saved
         finally:
             setattr(current, export, canonical)
-        assert encode(current_value) == expected
+        if encode(current_value) != expected:
+            raise AssertionError()
     """, name, change)
 
 
@@ -265,7 +294,8 @@ def check_provider_import_pause(name: str) -> None:
         from sqlaero import _sqlaero, json_dumps
 
         name = sys.argv[1]
-        assert name not in sys.modules
+        if name in sys.modules:
+            raise AssertionError()
         ready, resume = Event(), Event()
 
         class PausedLoader(abc.Loader):
@@ -277,7 +307,8 @@ def check_provider_import_pause(name: str) -> None:
 
             def exec_module(self, module):
                 ready.set()
-                assert resume.wait(10), "paused import was not released"
+                if not resume.wait(10):
+                    raise AssertionError("paused import was not released")
                 self.loader.exec_module(module)
 
         class PauseImport(abc.MetaPathFinder):
@@ -296,29 +327,39 @@ def check_provider_import_pause(name: str) -> None:
         with ThreadPoolExecutor(max_workers=1) as pool:
             imported = pool.submit(import_module, name)
             try:
-                assert ready.wait(10), "provider did not reach its real loader"
+                if not ready.wait(10):
+                    raise AssertionError("provider did not reach its real loader")
                 pending = sys.modules[name]
-                assert pending.__spec__._initializing
+                if not pending.__spec__._initializing:
+                    raise AssertionError()
                 uuid = UUID(int=0)
                 text = b"00000000-0000-0000-0000-000000000000"
-                assert json_dumps(uuid) == b'"' + text + b'"'
-                assert json_dumps(E.A) == b"7"
-                assert _sqlaero._encode_value(uuid).to_bytes() == b"'" + text + b"'"
+                if json_dumps(uuid) != b'"' + text + b'"':
+                    raise AssertionError()
+                if json_dumps(E.A) != b"7":
+                    raise AssertionError()
+                if _sqlaero._encode_value(uuid).to_bytes() != b"'" + text + b"'":
+                    raise AssertionError()
                 try:
                     json_dumps(object())
                 except TypeError as error:
-                    assert "unsupported JSON input" in str(error)
+                    if "unsupported JSON input" not in str(error):
+                        raise AssertionError()
                 else:
                     raise AssertionError("an unknown source should be rejected")
-                assert sys.modules[name] is pending and pending.__spec__._initializing
+                if not (sys.modules[name] is pending and pending.__spec__._initializing):
+                    raise AssertionError()
             finally:
                 resume.set()
             provider = imported.result(10)
         sys.meta_path.remove(finder)
-        assert provider is pending and not provider.__spec__._initializing
+        if not (provider is pending and not provider.__spec__._initializing):
+            raise AssertionError()
         value = provider.Series([7]) if name == "pandas" else provider.array([7])
-        assert json_dumps(value) == b"[7]"
-        assert _sqlaero._encode_value(value).to_bytes() == b"(7)"
+        if json_dumps(value) != b"[7]":
+            raise AssertionError()
+        if _sqlaero._encode_value(value).to_bytes() != b"(7)":
+            raise AssertionError()
     """, name)
 
 
@@ -340,18 +381,23 @@ def check_native_provider_reload(name: str, change: str) -> None:
         module = importlib.import_module(name)
         old = source(module)
         expected = (b"[7,8]", b"(7,8)")
-        assert encode(old) == expected
+        if encode(old) != expected:
+            raise AssertionError()
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message="The NumPy module was reloaded")
             if change == "reload":
                 current = importlib.reload(module)
-                assert current is module
+                if current is not module:
+                    raise AssertionError()
             else:
                 del sys.modules[name]
                 current = importlib.import_module(name)
-                assert current is not module
-        assert encode(source(current)) == expected
-        assert encode(old) == expected
+                if current is module:
+                    raise AssertionError()
+        if encode(source(current)) != expected:
+            raise AssertionError()
+        if encode(old) != expected:
+            raise AssertionError()
     """, name, change)
 
 
@@ -409,25 +455,30 @@ def check_provider_descriptor(module: str, storage: str, setup: str) -> None:
             try:
                 json_dumps(value)
             except TypeError as error:
-                assert "unsupported JSON input" in str(error)
+                if "unsupported JSON input" not in str(error):
+                    raise AssertionError()
             else:
                 raise AssertionError("initializing dependency was consumed")
-            assert not reads
+            if reads:
+                raise AssertionError()
 
         set_flag(True)
         reject()
         set_flag(False)
-        assert json_dumps(value) == expected
+        if json_dumps(value) != expected:
+            raise AssertionError()
         set_flag(True)
         reject()
         set_flag(False)
-        assert json_dumps(value) == expected
+        if json_dumps(value) != expected:
+            raise AssertionError()
         set_flag(True)
         original = vars(target).pop(export)
         reject()
         setattr(target, export, original)
         set_flag(False)
-        assert json_dumps(value) == expected and not reads
+        if not (json_dumps(value) == expected and not reads):
+            raise AssertionError()
     """, module, storage)
 
 
@@ -440,12 +491,14 @@ def check_provider_public_table(warm: bool, setup: str) -> None:
     """ + setup + """
         def verify():
             for value, expected in values:
-                assert json_dumps(value) == expected
+                if json_dumps(value) != expected:
+                    raise AssertionError()
         def reject(value):
             try:
                 json_dumps(value)
             except TypeError as error:
-                assert "unsupported JSON input" in str(error)
+                if "unsupported JSON input" not in str(error):
+                    raise AssertionError()
             else:
                 raise AssertionError("stale provider")
         def unexpected(key):
@@ -470,13 +523,15 @@ def check_provider_public_table(warm: bool, setup: str) -> None:
                     reject(value)
                 old[name] = saved
                 delattr(package, key)
-                assert json_dumps(value) == b"[7]"
+                if json_dumps(value) != b"[7]":
+                    raise AssertionError()
                 old[name] = None
                 reject(value)
             finally:
                 old[name] = saved
                 setattr(package, key, saved)
-            assert json_dumps(value) == b"[7]"
+            if json_dumps(value) != b"[7]":
+                raise AssertionError()
         verify()
     """, str(warm))
 
@@ -501,20 +556,23 @@ def check_provider_rebinding(module: str, setup: str) -> None:
     """ + setup + """
         target = sys.modules[name]
         target.__spec__ = spec
-        assert json_dumps(value) == expected
+        if json_dumps(value) != expected:
+            raise AssertionError()
         # Force a rescan even when dictionary watchers are available.
         target.changed = True
         spec.enabled = True
         try:
             json_dumps(value)
         except TypeError as error:
-            assert "unsupported JSON input" in str(error)
+            if "unsupported JSON input" not in str(error):
+                raise AssertionError()
         else:
             raise AssertionError("spec rebound sys.modules")
         finally:
             sys.modules = original
         spec.enabled = False
-        assert json_dumps(value) == expected
+        if json_dumps(value) != expected:
+            raise AssertionError()
     """, module)
 
 
@@ -540,12 +598,16 @@ def check_provider_member(member: object, document: bytes, mysql: bytes | None =
     vector[0], vector[1] = member, Outer.X
     for value in (member, Outer.X, Double.X, box(member), box(Outer.X), vector):
         expected = b"[" + document + b"," + document + b"]" if value is vector else document
-        assert json_dumps(value) == expected
+        if json_dumps(value) != expected:
+            raise AssertionError()
         quoted = expected.replace(b'"', b'\\"')
-        assert _sqlaero._bind_sql("SELECT %s", JSON(value)) == [b"\x03SELECT '" + quoted + b"'"]
+        if _sqlaero._bind_sql("SELECT %s", JSON(value)) != [b"\x03SELECT '" + quoted + b"'"]:
+            raise AssertionError()
         if mysql is not None and value is not vector:
-            assert _sqlaero._encode_value(value).to_bytes() == mysql
-            assert _sqlaero._encode_native_rows((value,)) == [mysql]
+            if _sqlaero._encode_value(value).to_bytes() != mysql:
+                raise AssertionError()
+            if _sqlaero._encode_native_rows((value,)) != [mysql]:
+                raise AssertionError()
 
 
 def complete_names_case(kind: str) -> None:
@@ -568,4 +630,5 @@ def complete_names_case(kind: str) -> None:
     for operation in (json_dumps, _sqlaero._escape_projection):
         with pytest.raises(TypeError, match="Polars.*contains NUL.*before export"):
             operation(source)
-    assert (source.to_dicts() if kind in ("frame", "object_frame") else source.to_list()) == expected
+    if (source.to_dicts() if kind in ("frame", "object_frame") else source.to_list()) != expected:
+        raise AssertionError()

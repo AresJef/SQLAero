@@ -25,7 +25,8 @@ def lifecycle_connection(
     """Trace real handles and optionally inject one PREPARE or EXECUTE error."""
     from sqlaero import SSL
 
-    assert code in (None, 1243, 1615, 1461)
+    if code not in (None, 1243, 1615, 1461):
+        raise AssertionError()
     events: list[tuple[str, int]] = []
     stop = Event()
     with socket.socket() as listener, ThreadPoolExecutor(max_workers=1) as executor:
@@ -48,7 +49,8 @@ def lifecycle_connection(
                         try:
                             header = read(peer, 4)
                             size = int.from_bytes(header[:3], 'little')
-                            assert size < 1024 * 1024, 'fixed lifecycle packets exceed relay bound'
+                            if size >= 1024 * 1024:
+                                raise AssertionError('fixed lifecycle packets exceed relay bound')
                             payload = read(peer, size)
                         except EOFError:
                             return
@@ -65,7 +67,8 @@ def lifecycle_connection(
                                 preparing = True
                                 events.append(('prepare request', 0))
                             elif header[3] == 0 and payload[:1] in (b'\x17', b'\x19'):
-                                assert len(payload) >= 5
+                                if len(payload) < 5:
+                                    raise AssertionError()
                                 identifier = int.from_bytes(payload[1:5], 'little')
                                 if payload[0] == 0x19:
                                     events.append(('close', identifier))
@@ -86,12 +89,15 @@ def lifecycle_connection(
                             server.sendall(header + payload)
                         else:
                             if preparing:
-                                assert header[3] == 1
+                                if header[3] != 1:
+                                    raise AssertionError()
                                 if payload[:1] == b'\xff':
-                                    assert len(payload) >= 9
+                                    if len(payload) < 9:
+                                        raise AssertionError()
                                     events.append(('prepare ERR', int.from_bytes(payload[1:3], 'little')))
                                 else:
-                                    assert len(payload) >= 12 and payload[:1] == b'\x00'
+                                    if not (len(payload) >= 12 and payload[:1] == b'\x00'):
+                                        raise AssertionError()
                                     events.append(('prepare', int.from_bytes(payload[1:5], 'little')))
                                 preparing = False
                             client.sendall(header + payload)

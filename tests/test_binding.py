@@ -4,13 +4,14 @@
 
 from datetime import datetime, timedelta, tzinfo
 from enum import Enum
+from functools import partial
 import re
 import subprocess
 import sys
 import time
 from types import FrameType
 import pytest
-from tests._native_signal import NativeAlarm
+from tests._native_signal import NativeAlarm, native_call_offsets
 from sqlaero import _sqlaero
 from sqlaero._sqlaero import DataError, OperationalError, ProgrammingError, OperationalTimeoutError
 
@@ -222,22 +223,57 @@ def test_large_scalar_fragments_keep_exact_contents(source: str | bytes) -> None
 
 @pytest.mark.parametrize("kind", ["text", "bytes"])
 def test_large_binding_checks_the_original_operation_deadline(kind: str) -> None:
-    calls = 0
-
     class Expire(tzinfo):
         def utcoffset(self, dt: datetime | None) -> timedelta:
-            nonlocal calls
-            calls += 1
             time.sleep(0.04)
             return timedelta(0)
 
-    for size in (256 << 10, 1 << 20, 4 << 20):
-        source = "'" * size if kind == "text" else b"'" * size
-        with pytest.raises(OperationalTimeoutError) as caught:
-            _sqlaero._bind_sql("SELECT %s,%s", [datetime(2024, 1, 1, tzinfo=Expire()), source],
-                               timeout_ns=20_000_000)
-        assert caught.value.code == 65544
-    assert calls == 3
+    with pytest.raises(OperationalTimeoutError) as caught:
+        _sqlaero._bind_sql("SELECT %s", [datetime(2024, 1, 1, tzinfo=Expire())],
+                           timeout_ns=20_000_000)
+    assert caught.value.code == 65544 and not caught.value.is_server_error
+    assert "while binding args[0]; current request was not sent" in caught.value.__notes__
+
+    class Arm(tzinfo):
+        def utcoffset(self, dt: datetime | None) -> timedelta:
+            alarm.start(0.001, 0.001, wait_ready=True)
+            return timedelta(0)
+
+    def bind() -> None:
+        operation()
+
+    offsets = native_call_offsets(bind.__code__)
+
+    def delay(_number: int, frame: FrameType | None) -> None:
+        nonlocal entered
+        if frame is not None and frame.f_code is bind.__code__ and frame.f_lasti in offsets:
+            alarm.cancel()
+            entered = True
+            time.sleep(0.15)
+
+    alarm = NativeAlarm(delay)
+    try:
+        for size in (1, 4, 16, 31, 31):
+            entered = False
+            source = ("'" if kind == "text" else b"'") * (size << 20)
+            operation = partial(_sqlaero._bind_sql, "SELECT %s,%s",
+                                [datetime(2024, 1, 1, tzinfo=Arm()), source],
+                                timeout_ns=100_000_000)
+            try:
+                bind()
+            except OperationalTimeoutError as error:
+                assert error.code == 65544 and not error.is_server_error
+                if "while binding args[0]; current request was not sent" in error.__notes__:
+                    continue
+                assert entered
+                assert "while binding args[1]; current request was not sent" in error.__notes__
+                break
+            finally:
+                alarm.cancel()
+        else:
+            pytest.fail("deadline never interrupted the large scalar")
+    finally:
+        alarm.close()
 
 
 class InterruptedBinding(Exception):

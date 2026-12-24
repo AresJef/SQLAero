@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -16,7 +17,8 @@ def run_with_gil(probe: str) -> None:
     """Run the same publication assertions with a GIL on free-threaded builds."""
     setup = """
 import sys
-assert getattr(sys, '_is_gil_enabled', lambda: True)()
+if not getattr(sys, '_is_gil_enabled', lambda: True)():
+    raise AssertionError()
 sys.path.insert(0, sys.argv[1])
 """
     subprocess.run(
@@ -50,8 +52,10 @@ info = native._async_runtime_info
         [sys.executable, "-I", "-B", "-c", prelude + textwrap.dedent(script)],
         timeout=20, capture_output=True, text=True, check=False, **private_console_options(),
     )
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "Exception ignored" not in result.stderr, result.stderr
+    if result.returncode != 0:
+        raise AssertionError(result.stdout + result.stderr)
+    if "Exception ignored" in result.stderr:
+        raise AssertionError(result.stderr)
 
 
 def isolated_file(path: str, mode: str) -> None:
@@ -60,7 +64,8 @@ def isolated_file(path: str, mode: str) -> None:
         timeout=25, capture_output=True, text=True, **private_console_options(),
     )
     print(result.stdout)
-    assert result.returncode == 0 and not result.stderr, result.stdout + result.stderr
+    if not (result.returncode == 0 and not result.stderr):
+        raise AssertionError(result.stdout + result.stderr)
 
 
 def isolated_columnar(label: str, scenario: str) -> None:
@@ -68,9 +73,11 @@ def isolated_columnar(label: str, scenario: str) -> None:
 import sys
 sys.path.insert(0, sys.argv[1])
 optional = {'pyarrow', 'pandas', 'polars', 'numpy'}
-assert optional.isdisjoint(sys.modules)
+if not optional.isdisjoint(sys.modules):
+    raise AssertionError()
 import sqlaero
-assert optional.isdisjoint(sys.modules)
+if not optional.isdisjoint(sys.modules):
+    raise AssertionError()
 from tests._support.columnar_probe import exercise
 exercise(sys.argv[2], sys.argv[3], optional)
 """
@@ -85,29 +92,33 @@ def check_provider_script(script: str, *args: str) -> None:
         [sys.executable, "-I", "-B", "-c", textwrap.dedent(script), *args],
         capture_output=True, text=True, timeout=30, **private_console_options(),
     )
-    assert result.returncode == 0, result.stdout + result.stderr
+    if result.returncode != 0:
+        raise AssertionError(result.stdout + result.stderr)
 
 
-def supervised_fork(module: str, probe: str, port: int | None = None) -> None:
+def supervised_fork(module: str, probe: str, *args: int | str | None) -> None:
     """Keep fork and all descendants in a disposable Unix process group."""
     import os
     import signal
 
     if sys.platform == "win32":
         raise NotImplementedError("requires fork")
+    if None in args:
+        raise AssertionError("missing fork probe argument")
     script = """
-import importlib, sys, threading
+import importlib, json, sys, threading
 sys.path.insert(0, sys.argv[1])
 probe = getattr(importlib.import_module("tests." + sys.argv[2].split(".")[-1]), sys.argv[3])
-assert threading.active_count() == 1
-probe(*(int(value) for value in sys.argv[4:]))
+if threading.active_count() != 1:
+    raise AssertionError()
+probe(*json.loads(sys.argv[4]))
 """
-    command = [sys.executable, "-I", "-B", "-c", script, REPO_ROOT, module, probe]
-    if port is not None:
-        command.append(str(port))
+    command = [sys.executable, "-I", "-B", "-c", script, REPO_ROOT, module, probe, json.dumps(args)]
     with subprocess.Popen(command, start_new_session=True) as process:
         try:
-            assert process.wait(timeout=15) == 0
+            returncode = process.wait(timeout=15)
+            if returncode != 0:
+                raise AssertionError(f"fork probe {probe} exited with {returncode}")
         finally:
             try:
                 os.killpg(process.pid, signal.SIGKILL)

@@ -29,15 +29,21 @@ def kind(backend: str, streaming: bool) -> Any:
 def columnar_rows(batch: Any, backend: str) -> list[tuple[Any, ...]]:
     module = provider(backend)
     if backend == "Arrow":
-        assert type(batch) is module.Table
-        assert all(field.nullable for field in batch.schema)
+        if type(batch) is not module.Table:
+            raise AssertionError()
+        if not all(field.nullable for field in batch.schema):
+            raise AssertionError()
         return list(zip(*(col.to_pylist() for col in batch.columns), strict=True))
-    assert type(batch) is module.DataFrame
+    if type(batch) is not module.DataFrame:
+        raise AssertionError()
     if backend == "Polars":
         return batch.rows()
-    assert isinstance(batch.index, module.RangeIndex)
-    assert (batch.index.start, batch.index.stop, batch.index.step) == (0, len(batch), 1)
-    assert all(isinstance(dtype, module.ArrowDtype) for dtype in batch.dtypes)
+    if not isinstance(batch.index, module.RangeIndex):
+        raise AssertionError()
+    if (batch.index.start, batch.index.stop, batch.index.step) != (0, len(batch), 1):
+        raise AssertionError()
+    if not all(isinstance(dtype, module.ArrowDtype) for dtype in batch.dtypes):
+        raise AssertionError()
     return list(zip(*(col.array.__arrow_array__().to_pylist()
                       for _, col in batch.items()), strict=True))
 
@@ -70,14 +76,18 @@ def statement_counts(connection: Connection) -> dict[str, int]:
     """Keep raw server counts and distinguish client PREPARE from reprepare."""
     counts: dict[str, int] = {}
     with connection.cursor() as observer:
-        assert observer.execute(
+        count = observer.execute(
             "SHOW SESSION STATUS WHERE Variable_name IN "
             "('Com_stmt_prepare','Com_stmt_reprepare','Com_stmt_execute','Com_stmt_close')"
-        ) == 4
+        )
+        if count != 4:
+            raise AssertionError(count)
         for name, value in observer.fetchall():
-            assert isinstance(name, str) and isinstance(value, str)
+            if not (isinstance(name, str) and isinstance(value, str)):
+                raise AssertionError()
             counts[name] = int(value)
-    assert counts.keys() == {'Com_stmt_prepare', 'Com_stmt_reprepare', 'Com_stmt_execute', 'Com_stmt_close'}
+    if counts.keys() != {'Com_stmt_prepare', 'Com_stmt_reprepare', 'Com_stmt_execute', 'Com_stmt_close'}:
+        raise AssertionError()
     # MySQL increments both raw counters for one internal reprepare. These
     # sessions never issue SQL PREPARE, so their difference counts client work.
     counts['Client_stmt_prepare'] = counts['Com_stmt_prepare'] - counts['Com_stmt_reprepare']
@@ -88,9 +98,11 @@ def text_command_count(connection: Connection, command: Literal["Com_select", "C
     with connection.cursor() as observer:
         observer.execute(f"SHOW SESSION STATUS LIKE '{command}'")
         row = observer.fetchone()
-        assert row is not None and row[0] == command
+        if not (row is not None and row[0] == command):
+            raise AssertionError()
         value = row[1]
-        assert isinstance(value, str)
+        if not isinstance(value, str):
+            raise AssertionError()
         return int(value)
     raise AssertionError(f"Unable to read {command} from the MySQL session")
 
@@ -111,5 +123,6 @@ def target_command_counts(connection: Any) -> dict[str, int]:
         observer.execute("SHOW SESSION STATUS WHERE Variable_name IN "
                          "('Com_stmt_prepare','Com_call_procedure')")
         result = {name: int(value) for name, value in observer.fetchall()}
-        assert set(result) == {'Com_stmt_prepare', 'Com_call_procedure'}
+        if set(result) != {'Com_stmt_prepare', 'Com_call_procedure'}:
+            raise AssertionError()
         return result

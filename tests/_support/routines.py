@@ -48,11 +48,16 @@ def formatted(kind: CursorType, name: str, *values: Any) -> tuple[Any, ...]:
 
 
 def readonly_outputs(cursor: Any, expected: dict[int, Any]) -> Mapping[int, Any]:
-    outputs = cast(Mapping[int, Any], cursor.call_output_params)
-    assert isinstance(outputs, Mapping)
-    assert tuple(outputs) == tuple(expected)
-    assert dict(outputs) == expected
-    assert cursor.call_output_params is outputs
+    raw = cursor.call_output_params
+    if not isinstance(raw, Mapping):
+        raise AssertionError("CALL output parameters must be a mapping")
+    outputs = cast(Mapping[int, Any], raw)
+    if tuple(outputs) != tuple(expected):
+        raise AssertionError()
+    if dict(outputs) != expected:
+        raise AssertionError()
+    if cursor.call_output_params is not outputs:
+        raise AssertionError()
     with pytest.raises(TypeError):
         cast(Any, outputs)[999] = 'cannot mutate'
     with pytest.raises(AttributeError):

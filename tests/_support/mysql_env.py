@@ -90,10 +90,12 @@ def certificate_serial(path: Path) -> int:
     from tools.mysql_fixture import run
 
     openssl = os.environ.get('SQLAERO_OPENSSL') or shutil.which('openssl')
-    assert openssl is not None, 'select the existing native OpenSSL fixture tool'
+    if openssl is None:
+        raise AssertionError('select the existing native OpenSSL fixture tool')
     serial = run([openssl, 'x509', '-in', str(path), '-noout', '-serial']).strip()
     prefix, separator, hexadecimal = serial.partition('=')
-    assert prefix == 'serial' and separator == '=' and '\n' not in hexadecimal
+    if not (prefix == 'serial' and separator == '=' and '\n' not in hexadecimal):
+        raise AssertionError()
     return int(hexadecimal, 16)
 
 
@@ -128,13 +130,15 @@ def local_server(request: pytest.FixtureRequest) -> Iterator[str]:
     """Temporarily enable LOCAL only on the explicitly selected owned instance."""
     label = str(request.param)
     original = admin_sql(label, 'SELECT @@GLOBAL.local_infile')
-    assert original in {'0', '1'}
+    if original not in {'0', '1'}:
+        raise AssertionError()
     try:
         admin_sql(label, 'SET GLOBAL local_infile=ON')
         yield label
     finally:
         admin_sql(label, f'SET GLOBAL local_infile={original}')
-        assert admin_sql(label, 'SELECT @@GLOBAL.local_infile') == original
+        if admin_sql(label, 'SELECT @@GLOBAL.local_infile') != original:
+            raise AssertionError()
 
 
 def load_sql(table: str = 'local_rows') -> str:

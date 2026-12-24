@@ -18,7 +18,8 @@ def deny_ca_read(member: Path) -> Generator[None, None, None]:
         identity = subprocess.run(['whoami.exe', '/user', '/fo', 'csv', '/nh'],
                                   capture_output=True, timeout=8, check=True)
         sid = identity.stdout.split(b',')[-1].strip().strip(b'"').decode('ascii')
-        assert sid.startswith('S-1-') and all(part.isdecimal() for part in sid.split('-')[1:])
+        if not (sid.startswith('S-1-') and all(part.isdecimal() for part in sid.split('-')[1:])):
+            raise AssertionError()
         saved = member.with_suffix('.acl')
         restored = member.with_suffix('.restored-acl')
 
@@ -37,7 +38,8 @@ def deny_ca_read(member: Path) -> Generator[None, None, None]:
         finally:
             acl('.', '/restore', saved.name)
             acl(member.name, '/save', restored.name)
-            assert restored.read_bytes() == original_acl, 'the owned file DACL was not restored exactly'
+            if restored.read_bytes() != original_acl:
+                raise AssertionError('the owned file DACL was not restored exactly')
     else:
         original_mode = member.stat().st_mode
         try:

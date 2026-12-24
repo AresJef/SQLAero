@@ -19,7 +19,8 @@ def frame(sequence: int, payload: bytes) -> bytes:
 
 async def receive(reader: asyncio.StreamReader, sequence: int = 0) -> bytes:
     header = await reader.readexactly(4)
-    assert header[3] == sequence
+    if header[3] != sequence:
+        raise AssertionError()
     return await reader.readexactly(int.from_bytes(header[:3], "little"))
 
 
@@ -75,7 +76,8 @@ def request(
     peer: socket.socket, *, seq: int = 0, on_packet: Callable[[bytes], None] | None = None,
 ) -> bytes:
     header = read(peer, 4)
-    assert header[3] == seq
+    if header[3] != seq:
+        raise AssertionError()
     payload = read(peer, int.from_bytes(header[:3], "little"))
     if on_packet is not None:
         on_packet(payload)
@@ -122,14 +124,18 @@ def initialize(
 def session_settings(
     peer: socket.socket, database: bytes | None, expect_no_settings: bool = False,
 ) -> None:
-    assert request(peer) == b'\x03SELECT @@SESSION.max_allowed_packet,DATABASE()'
+    if request(peer) != b'\x03SELECT @@SESSION.max_allowed_packet,DATABASE()':
+        raise AssertionError()
     send(peer, rows([column('packet'), column('database')], [(b'1048576', database)]))
     if expect_no_settings:
-        assert peer.recv(1) == b''
+        if peer.recv(1) != b'':
+            raise AssertionError()
         return
-    assert request(peer).startswith(b'\x03SET SESSION ')
+    if not request(peer).startswith(b'\x03SET SESSION '):
+        raise AssertionError()
     send(peer, [ok()])
-    assert request(peer).startswith(b'\x03SELECT @@SESSION.autocommit,')
+    if not request(peer).startswith(b'\x03SELECT @@SESSION.autocommit,'):
+        raise AssertionError()
     values = (
         b'1', b'+00:00', b'', b'utf8mb4', b'utf8mb4', b'utf8mb4', b'utf8mb4_0900_ai_ci',
         b'30', b'60', b'28800', b'50', b'1048576', b'*', b'1', b'1',

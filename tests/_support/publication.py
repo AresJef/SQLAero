@@ -33,16 +33,19 @@ def _client_holds_gil(
     start = perf_counter()
     while not holding[0]:
         elapsed = perf_counter() - start
-        assert elapsed < 5, 'client did not acquire the GIL'
+        if elapsed >= 5:
+            raise AssertionError('client did not acquire the GIL')
         # CALL needs its last byte before the next 100 ms read checkpoint.
         # Spin briefly in this separate process, then yield on a slow handoff.
         if not call:
             sleep(0.001)
         elif elapsed >= 0.050:
             sleep(0)
-    assert holding[0] == 1
+    if holding[0] != 1:
+        raise AssertionError()
     yield
-    assert holding[0] == 1, 'GIL hold ended during response send'
+    if holding[0] != 1:
+        raise AssertionError('GIL hold ended during response send')
 
 
 def _send_while_held(
@@ -100,7 +103,8 @@ publication_server(int(sys.argv[2]), sys.argv[3], sys.argv[4])
                     port = int.from_bytes(read(control, 2), 'little')
 
                     def hold() -> None:
-                        assert read(control, 4) == b'HOLD'
+                        if read(control, 4) != b'HOLD':
+                            raise AssertionError()
                         # A socket acknowledgement could release the GIL. This byte store
                         # and the subsequent loop retain it across native receipt.
                         stop = perf_counter() + hold_seconds
@@ -119,7 +123,9 @@ publication_server(int(sys.argv[2]), sys.argv[3], sys.argv[4])
                         future = executor.submit(hold)
                         yield connection, control
                         future.result(timeout=wait_timeout)
-                assert server.wait(timeout=wait_timeout) == 0
+                returncode = server.wait(timeout=wait_timeout)
+                if returncode != 0:
+                    raise AssertionError(returncode)
             finally:
                 if server.poll() is None:
                     server.kill()
@@ -132,27 +138,36 @@ def _exit_peer(channel: socket.socket, control: socket.socket, holding: mmap.mma
         row = b'\x00\x00' + value.to_bytes(4, 'little')
         return [b'\x01', column(name), row, b'\xfe' + ok(status)[1:]]
 
-    assert request(channel) == b'\x03START TRANSACTION'
+    if request(channel) != b'\x03START TRANSACTION':
+        raise AssertionError()
     send(channel, [ok(3)])
-    assert request(channel) == b'\x16CALL `give`(?)'
+    if request(channel) != b'\x16CALL `give`(?)':
+        raise AssertionError()
     send(channel, [b'\x00' + statement + b'\x00\x00\x01\x00\x00\x00\x00', column('param')])
-    assert request(channel).startswith(b'\x17' + statement)
+    if not request(channel).startswith(b'\x17' + statement):
+        raise AssertionError()
     send(channel, [*result('business', 31, 11), *result('hidden', 7, 0x100b), ok(3)])
     # Transaction control is the first safe boundary for the one-shot CALL.
-    assert request(channel) == b'\x19' + statement
+    if request(channel) != b'\x19' + statement:
+        raise AssertionError()
     action = b'ROLLBACK' if rollback else b'COMMIT'
-    assert request(channel) == b'\x03' + action + b' AND NO CHAIN NO RELEASE'
+    if request(channel) != b'\x03' + action + b' AND NO CHAIN NO RELEASE':
+        raise AssertionError()
 
     _send_while_held(channel, control, holding, ok())
     control.settimeout(2)
-    assert read(control, 4) == b'EXIT'
+    if read(control, 4) != b'EXIT':
+        raise AssertionError()
     if select.select([channel], [], [], 0.1)[0]:
-        assert channel.recv(1, socket.MSG_PEEK) == b'', 'packet sent after exit deadline'
+        if channel.recv(1, socket.MSG_PEEK) != b'':
+            raise AssertionError('packet sent after exit deadline')
         raise EOFError('connection closed before the wire check')
     control.sendall(b'WIRE')
-    assert request(channel) == b'\x0e'
+    if request(channel) != b'\x0e':
+        raise AssertionError()
     send(channel, [ok()])
-    assert request(channel) == b'\x01'
+    if request(channel) != b'\x01':
+        raise AssertionError()
 
 
 def _publication_peer(
@@ -160,25 +175,32 @@ def _publication_peer(
 ) -> None:
     if command in ('more-results', 'server-err'):
         more = command == 'more-results'
-        assert request(peer) == b'\x03CALL p()'
+        if request(peer) != b'\x03CALL p()':
+            raise AssertionError()
         response = ok(AUTOCOMMIT | _MORE) if more else b'\xff\x28\x04#42000controlled error'
         _send_while_held(peer, control, holding, response)
         if more:
-            assert peer.recv(1) == b''
+            if peer.recv(1) != b'':
+                raise AssertionError()
             return
     elif command == 'batch':
         for number in (1, 2):
-            assert request(peer) == f'\x03UPDATE t SET v={number}'.encode()
+            if request(peer) != f'\x03UPDATE t SET v={number}'.encode():
+                raise AssertionError()
             send(peer, [bytes([0, number, 0, AUTOCOMMIT, 0, 1, 0, 0])])
-        assert request(peer) == b'\x03UPDATE t SET v=3'
+        if request(peer) != b'\x03UPDATE t SET v=3':
+            raise AssertionError()
         _send_while_held(peer, control, holding, bytes([0, 5, 0, AUTOCOMMIT, 0, 2, 0, 0]))
     elif command == 'insert':
-        assert request(peer) == b'\x03INSERT INTO t SELECT * FROM src'
+        if request(peer) != b'\x03INSERT INTO t SELECT * FROM src':
+            raise AssertionError()
         _send_while_held(peer, control, holding, bytes([0, 5, 11, AUTOCOMMIT, 0, 2, 0, 0]))
     else:
-        assert request(peer) == b'\x16CALL `give`(?)'
+        if request(peer) != b'\x16CALL `give`(?)':
+            raise AssertionError()
         send(peer, [b'\x00' + STATEMENT + b'\x00\x00\x01\x00\x00\x00\x00', column('param')])
-        assert request(peer).startswith(b'\x17' + STATEMENT)
+        if not request(peer).startswith(b'\x17' + STATEMENT):
+            raise AssertionError()
         out_status = AUTOCOMMIT | _MORE | 0x1000  # SERVER_PS_OUT_PARAMS
         send(peer, [b'\x01', column('value'), b'\x00\x00\x07\x00\x00\x00',
                      b'\xfe' + ok(out_status)[1:]])
@@ -188,7 +210,8 @@ def _publication_peer(
         frame = len(response).to_bytes(3, 'little') + bytes([5]) + response
         # Session tracking adds an empty info field. Schedule all ten gaps from
         # one origin so a late wakeup never shifts the remaining deadlines.
-        assert len(frame) == 12
+        if len(frame) != 12:
+            raise AssertionError()
         start = perf_counter()
         peer.sendall(frame[:1])
         for index in range(1, len(frame) - 1):
@@ -200,7 +223,10 @@ def _publication_peer(
             peer.sendall(frame[-1:])
 
     if command == 'call':
-        assert request(peer) == b'\x19' + STATEMENT
-    assert request(peer) == b'\x0e'
+        if request(peer) != b'\x19' + STATEMENT:
+            raise AssertionError()
+    if request(peer) != b'\x0e':
+        raise AssertionError()
     send(peer, [ok()])
-    assert request(peer) == b'\x01'
+    if request(peer) != b'\x01':
+        raise AssertionError()

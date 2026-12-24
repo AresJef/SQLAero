@@ -725,14 +725,23 @@ async def call_deadline(
     received: list[bytes] = []
     gate_delivery = combined and not streaming and point in ("business", "output")
     receiving, sent = Event(), Event()
+    response_ready = Event()
     timeout = 0.12
 
     def checkpoint() -> None:
-        assert receiving.wait(3), "driver never reached the target response"
+        if not receiving.wait(3):
+            raise AssertionError("driver never reached the target response")
 
     def peer(sock: socket.socket) -> None:
+        try:
+            respond(sock)
+        finally:
+            response_ready.set()
+
+    def respond(sock: socket.socket) -> None:
         request = _request(sock)
-        assert request.startswith(b"\x03SET @") and (b"CALL " in request) == combined
+        if not request.startswith(b"\x03SET @") or (b"CALL " in request) != combined:
+            raise AssertionError(("unexpected CALL initialization", request))
         sequence = 1
 
         def send(frames: list[bytes]) -> None:
@@ -763,6 +772,7 @@ async def call_deadline(
                 checkpoint()
                 send(output)
         sent.set()
+        response_ready.set()
         while True:
             data = sock.recv(4096)
             if not data:
@@ -777,7 +787,7 @@ async def call_deadline(
         action = cur.callproc("managed", (5, None), parameter_modes=("IN", "OUT"))
         stage = "cursor.callproc"
         if streaming and point in ("business", "output"):
-            await action
+            await asyncio.wait_for(action, 5)
             if point == "business":
                 assert await cur.fetchall() == ()
             assert cur.call_output_params is None
@@ -799,18 +809,29 @@ async def call_deadline(
             if starts == target:
                 receiving.set()
 
+        delivery_errors: list[BaseException] = []
+
         def delay_response(waiter: _async_bridge._Waiter) -> None:
             nonlocal wakes
             wakes += 1
-            if wakes == target:
-                assert sent.wait(3)
-                time.sleep(timeout + 0.04)
-            wake(waiter)
+            try:
+                if wakes == target:
+                    if not response_ready.wait(3) or not sent.is_set():
+                        raise AssertionError("peer did not send the target CALL response")
+                    time.sleep(timeout + 0.04)
+            except BaseException as error:
+                delivery_errors.append(error)
+            finally:
+                wake(waiter)
 
         try:
             with patch.object(_async_bridge._Waiter, "start", start_response), \
                     patch.object(_async_bridge._Waiter, "_wake", delay_response):
-                await action
+                try:
+                    await asyncio.wait_for(action, 5)
+                finally:
+                    if delivery_errors:
+                        raise delivery_errors[0]
         except SQLAeroError as e:
             notes = [
                 n
@@ -876,14 +897,21 @@ def test_parallel_open_eof(close: bool, good: int) -> None:
 
             def collect(waiter: _async_bridge._Waiter) -> None:
                 failures.append(waiter)
-                if len(failures) == 3:
-                    for failed in failures:
+                if len(failures) >= 3:
+                    release_failures()
+
+            def release_failures() -> None:
+                for failed in failures:
+                    if not failed.done():
                         wake(failed)
 
             with patch.object(_async_bridge._Waiter, "_wake", collect):
-                gate.set()
-                with pytest.raises(SQLAeroError) as exc:
-                    await asyncio.wait_for(t, 4)
+                try:
+                    gate.set()
+                    with pytest.raises(SQLAeroError) as exc:
+                        await asyncio.wait_for(t, 4)
+                finally:
+                    release_failures()
             assert len(failures) == 3
             assert exc.value.code == 65548
             stats(
