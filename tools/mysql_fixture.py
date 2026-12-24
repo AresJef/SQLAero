@@ -32,6 +32,13 @@ if any(not 1 <= port <= 65535 for _, port in VERSIONS.values()):
 REPOSITORY = Path(__file__).resolve().parents[1]
 
 
+def contains_directory(parent: Path, path: Path) -> bool:
+    """Compare resolved ancestors by identity, including aliases of existing directories."""
+    if parent.exists():
+        return any(part.exists() and part.samefile(parent) for part in (path, *path.parents))
+    return False
+
+
 def fixture_root() -> Path:
     """Reject unsafe roots before any fixture operation, including diagnostics."""
     configured = os.environ.get('SQLAERO_TEST_MYSQL_ROOT')
@@ -39,10 +46,23 @@ def fixture_root() -> Path:
         raise ValueError('SQLAERO_TEST_MYSQL_ROOT must not be empty')
     root = _DEFAULT_ROOT if configured is None else Path(configured).absolute()
     resolved = root.resolve()
-    if (root.is_symlink() or Path.cwd().resolve().is_relative_to(resolved)
-            or REPOSITORY.is_relative_to(resolved)
-            or any(resolved.is_relative_to((REPOSITORY / name).resolve()) for name in ('evidence', 'dist'))):
+    if root.is_symlink() or contains_directory(resolved, Path.cwd()) or contains_directory(resolved, REPOSITORY):
         raise ValueError(f'Unsafe SQLAERO_TEST_MYSQL_ROOT: {root}')
+    for name in ('evidence', 'dist'):
+        protected = REPOSITORY / name
+        if contains_directory(protected, resolved) or resolved.is_relative_to(protected.resolve()):
+            raise ValueError(f'Unsafe SQLAERO_TEST_MYSQL_ROOT: {root}')
+        if not protected.exists():
+            # The first creation has no inode yet. Probe case handling in this checkout.
+            for part in (resolved, *resolved.parents):
+                if part.name.casefold() != name or not part.parent.exists() or not part.parent.samefile(REPOSITORY):
+                    continue
+                probe = REPOSITORY / 'tools'
+                if not probe.exists():
+                    probe = REPOSITORY
+                alias = probe.with_name(probe.name.swapcase())
+                if part.name == name or (alias.exists() and alias.samefile(probe)):
+                    raise ValueError(f'Unsafe SQLAERO_TEST_MYSQL_ROOT: {root}')
     return resolved
 
 

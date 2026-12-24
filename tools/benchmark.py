@@ -591,8 +591,23 @@ def required_path(variable: str) -> Path:
 def output_directory(path: str | Path) -> Path:
     directory = Path(path).resolve()
     for name in ("evidence", "dist"):
-        if directory.is_relative_to((ROOT / name).resolve()):
+        protected = ROOT / name
+        if directory.is_relative_to(protected.resolve()):
             raise ValueError(f"Benchmark output cannot write to read-only {name}: {directory}")
+        ancestors = (directory, *directory.parents)
+        if protected.exists():
+            if any(part.exists() and part.samefile(protected) for part in ancestors):
+                raise ValueError(f"Benchmark output cannot write to read-only {name}: {directory}")
+            continue
+        for part in ancestors:
+            if part.name.casefold() == name and part.parent.exists() and part.parent.samefile(ROOT):
+                # Probe a real sibling when the protected directory has no inode yet.
+                probe = ROOT / 'tools'
+                if not probe.exists():
+                    probe = ROOT
+                alias = probe.with_name(probe.name.swapcase())
+                if part.name == name or (alias.exists() and alias.samefile(probe)):
+                    raise ValueError(f"Benchmark output cannot write to read-only {name}: {directory}")
     return directory
 
 

@@ -4,6 +4,7 @@ Synthetic members test metadata selection only. Native loading and real
 architecture/libc compatibility are checked by each installed CI interpreter.
 """
 
+import ast
 import base64
 from collections.abc import Mapping
 import csv
@@ -540,7 +541,7 @@ class Export:
 
     def pytest_collectreport(self, report):
         if report.skipped:
-            self.skipped.append(report.nodeid)
+            self.skipped.append([report.nodeid, *report.longrepr])
 
     def pytest_collection_finish(self, session):
         results = {'nodes': [item.nodeid for item in session.items], 'skipped': self.skipped}
@@ -555,15 +556,26 @@ sys.exit(pytest.main(sys.argv[2:], plugins=[Export()]))
         cwd=release_artifacts.ROOT, capture_output=True, text=True,
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    collected: dict[str, list[str]] = json.loads(export.read_text())
-    nodes = set(collected['nodes'])
+    collected = json.loads(export.read_text())
+    nodes: set[str] = set(collected['nodes'])
     files = {node.split('::')[0] for node in nodes}
-    # When a provider is unavailable pytest reports the module instead of its cases.
-    missing = {module.replace('.', '/') + '.py'
-               for provider, modules in release_artifacts.PROVIDER_COLLECTION_NA.items()
-               if find_spec(provider) is None for module in modules}
-    skipped = set(collected['skipped'])
-    assert skipped == missing
+    # A local checkout may lack any optional backend. Verify pytest's actual
+    # skip site and cause without granting these exceptions to release builds.
+    skipped: set[str] = set()
+    for path, source, line, reason in collected['skipped']:
+        module_path = release_artifacts.ROOT / path
+        assert module_path.samefile(source)
+        imports = ast.parse(module_path.read_bytes()).body
+        statement = next(item for item in imports if item.lineno == line)
+        assert isinstance(statement, (ast.Assign, ast.Expr))
+        call = statement.value
+        assert isinstance(call, ast.Call) and ast.unparse(call.func) == 'pytest.importorskip'
+        assert isinstance(call.args[0], ast.Constant)
+        provider = call.args[0].value
+        assert provider in ('numpy', 'pandas', 'pyarrow', 'polars') and find_spec(provider) is None
+        assert reason == f"Skipped: could not import '{provider}': No module named '{provider}'"
+        skipped.add(path)
+    assert not files.intersection(skipped)
     assert files | skipped == set(paths)
     for module, name in sorted(expected):
         path = (module or name).replace('.', '/') + '.py'

@@ -169,3 +169,67 @@ def test_unsafe_root_is_rejected_before_fixture_operations(
 def test_unset_root_selects_the_private_default(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv('SQLAERO_TEST_MYSQL_ROOT', raising=False)
     assert mysql_fixture.fixture_root().name.startswith('sqlaero-mysql-')
+
+
+def test_fixture_ancestors_use_directory_identity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repository = tmp_path / 'projects/checkout'
+    current = tmp_path / 'away/current'
+    current.mkdir(parents=True)
+    repository.mkdir(parents=True)
+    monkeypatch.chdir(current)
+    monkeypatch.setattr(mysql_fixture, 'REPOSITORY', repository)
+    for original in (current, current.parent, repository, repository.parent):
+        alias = original.with_name(original.name.upper())
+        alias.mkdir(exist_ok=True)
+        monkeypatch.setenv('SQLAERO_TEST_MYSQL_ROOT', str(alias))
+        if alias.samefile(original):
+            with pytest.raises(ValueError, match='Unsafe'):
+                mysql_fixture.fixture_root()
+        else:
+            assert mysql_fixture.fixture_root() == alias.resolve()
+
+
+@pytest.mark.parametrize('name', ['evidence', 'dist'])
+def test_read_only_trees_follow_filesystem_aliases_before_creation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str,
+) -> None:
+    from tools import benchmark
+
+    checkout = tmp_path / 'checkout'
+    (checkout / 'tools').mkdir(parents=True)
+    monkeypatch.setattr(mysql_fixture, 'REPOSITORY', checkout)
+    monkeypatch.setattr(benchmark, 'ROOT', checkout)
+    monkeypatch.chdir(tmp_path)
+    protected = checkout / name
+    alias = checkout / name.upper()
+    probe = checkout / 'Probe'
+    probe.mkdir()
+    insensitive = (checkout / 'probe').exists() and (checkout / 'probe').samefile(probe)
+
+    def check(path: Path, forbidden: bool) -> None:
+        monkeypatch.setenv('SQLAERO_TEST_MYSQL_ROOT', str(path))
+        if forbidden:
+            with pytest.raises(ValueError, match='Unsafe'):
+                mysql_fixture.fixture_root()
+            for command in ('calibrate', 'run', 'summarize', 'smoke', 'parallel'):
+                with pytest.raises(ValueError, match='read-only'):
+                    benchmark.parse_args([command, '--output', str(path)])
+        else:
+            assert mysql_fixture.fixture_root() == path.resolve()
+            assert benchmark.output_directory(path) == path.resolve()
+
+    check(protected, True)
+    check(alias / 'new', insensitive)
+    assert not protected.exists() and not alias.exists()
+    protected.mkdir()
+    alias.mkdir(exist_ok=True)
+    assert alias.samefile(protected) == insensitive
+    for base in (protected, alias):
+        check(base, base.samefile(protected))
+        check(base / 'new/sub', base.samefile(protected))
+    if sys.platform != 'win32':
+        link = tmp_path / 'link'
+        link.symlink_to(protected, target_is_directory=True)
+        check(link / 'new/sub', True)
+    check(checkout / '.local/run', False)
+    assert not (protected / 'new').exists()
