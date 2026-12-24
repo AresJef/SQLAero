@@ -283,16 +283,13 @@ mod tests {
             now,
             TimeoutKind::Operation,
             None,
-            Some(Duration::from_millis(1)),
+            Some(Duration::ZERO),
             None,
         );
-        budget.read_wait = Some(now + Duration::from_secs(1));
+        budget.read_wait = Some(now);
         assert_eq!(budget.check(), Ok(()));
-        assert_eq!(
-            budget.check_at(Direction::Read, now + Duration::from_secs(2)),
-            Err(TimeoutKind::Read)
-        );
-        assert_eq!(budget.read_wait, Some(now + Duration::from_secs(1)));
+        assert_eq!(budget.check_io(Direction::Read), Err(TimeoutKind::Read));
+        assert_eq!(budget.read_wait, Some(now));
     }
 
     #[test]
@@ -305,7 +302,8 @@ mod tests {
             Some(Duration::from_millis(100)),
             None,
         );
-        stream.read_wait = Some(now);
+        let read_start = now + Duration::from_nanos(1);
+        stream.read_wait = Some(read_start);
         // Keep distinct origins so a reset to the outer start is observable.
         std::thread::sleep(Duration::from_millis(1));
         let outer_start = Instant::now();
@@ -319,7 +317,7 @@ mod tests {
         stream.cap_total(&outer).unwrap();
         assert_eq!(stream.started, now);
         assert_eq!(stream.read, Some(Duration::from_millis(100)));
-        assert_eq!(stream.read_wait, Some(now));
+        assert_eq!(stream.read_wait, Some(read_start));
         assert_eq!(
             stream.total_remaining(outer_start).unwrap(),
             Some(Duration::from_secs(1))
