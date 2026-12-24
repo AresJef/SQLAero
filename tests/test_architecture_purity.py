@@ -10,6 +10,8 @@ from urllib.parse import unquote
 
 import pytest
 
+from tools._rust_lexer import rust_code as _rust_code
+
 
 ROOT = Path(__file__).resolve().parent.parent
 CRATES = ROOT / "crates"
@@ -19,11 +21,6 @@ SPEC = ROOT / "docs/共享转码与Escape核心开发规范.md"
 DISCUSSION = ROOT / "docs/后续功能扩展讨论稿-20261111.md"
 SHIM = PYTHON / "input/cpython_shim.c"
 
-RUST_NON_CODE = re.compile(
-    r'//[^\n]*|/\*|\b(?:br|cr|r)(?P<hashes>\#*)"'
-    r"""|"(?:[^"\\]|\\[\s\S])*"|(?:\bb)?'(?:[^'\\\n]|\\(?:u\{[0-9a-fA-F_]+\}|x[0-9a-fA-F]{2}|[^\n]))'"""
-)
-BLOCK_BOUNDARY = re.compile(r"/\*|\*/")
 TARGET_IDENTIFIER = re.compile(r"\b\w*(?:mysql|json)\w*\b", re.IGNORECASE)
 IDENTIFIER = r"(?:r#)?[^\W\d]\w*"
 PATH_TOKEN = re.compile(rf"{IDENTIFIER}|::|[{{}},*]")
@@ -57,37 +54,16 @@ JSON_WRITER_PATHS: ForbiddenPaths = (
 CORE_JSON_PATHS: ForbiddenPaths = (("crate",),)
 CHARSET_PATHS: ForbiddenPaths = (("bind",),)
 WRITER_FFI = re.compile(r"\bunsafe\b|Py_GIL_DISABLED|with_critical_section")
+MODES_GUARD = re.compile(
+    r"\bfn\s+modes\s*\((?:(?!\bfn\b)[\s\S])*?\bif\s*"
+    r"(?P<condition>!\s*value\s*\.\s*is_exact_instance_of\s*::\s*<\s*PyList\s*>\s*\(\s*\)"
+    r"\s*&&\s*!\s*value\s*\.\s*is_exact_instance_of\s*::\s*<\s*PyTuple\s*>\s*\(\s*\))\s*\{"
+)
 BINDING_ACCESS = re.compile(
     rf"\bis_exact_instance_of\s*::\s*<\s*(?:\(\s*)*(?:::\s*)?"
     rf"(?:{IDENTIFIER}\s*::\s*)*(?:r#)?Py(?:List|Tuple)\s*(?:\)\s*)*,?\s*>"
     r"|\.\s*(?P<token>as_slice)\s*\(\s*\)"
 )
-
-
-def _rust_code(source: str) -> str:
-    """Mask comments and literals while preserving source offsets."""
-    parts: list[str] = []
-    offset = 0
-    while (token := RUST_NON_CODE.search(source, offset)) is not None:
-        end = token.end()
-        if token.group() == "/*":
-            depth = 1
-            for boundary in BLOCK_BOUNDARY.finditer(source, end):
-                depth += 1 if boundary.group() == "/*" else -1
-                if depth == 0:
-                    end = boundary.end()
-                    break
-            else:
-                end = len(source)
-        elif (hashes := token.group("hashes")) is not None:
-            closing = '"' + hashes
-            close_at = source.find(closing, end)
-            end = len(source) if close_at == -1 else close_at + len(closing)
-        parts.append(source[offset:token.start()])
-        parts.append(re.sub(r"[^\n]", " ", source[token.start():end]))
-        offset = end
-    parts.append(source[offset:])
-    return "".join(parts)
 
 
 def _use_paths(tree: str, start: int) -> Iterator[RustPath]:
@@ -158,7 +134,7 @@ def _reject(
     *,
     code_only: bool = False,
     forbidden_paths: ForbiddenPaths = (),
-    allowed_line: tuple[Path, str] | None = None,
+    modes_path: Path | None = None,
 ) -> None:
     assert paths, _site(ROOT, b"", 0, "no files to scan")
     violations: list[str] = []
@@ -171,13 +147,11 @@ def _reject(
         if forbidden_paths:
             hits.update(_path_hits(source, code, forbidden_paths))
         if pattern is not None:
+            guard = MODES_GUARD.search(code) if path == modes_path else None
             for match in pattern.finditer(code if code_only else source):
                 start = match.start("token") if match.groupdict().get("token") else match.start()
-                if allowed_line is not None and path == allowed_line[0]:
-                    line_start = code.rfind("\n", 0, start) + 1
-                    line = code[line_start:].partition("\n")[0]
-                    if line.strip() == allowed_line[1]:
-                        continue
+                if guard and guard.start("condition") <= start < guard.end("condition"):
+                    continue
                 offset = len(source[:start].encode("utf-8"))
                 hits.add((offset, " ".join(match.group().split())))
         violations.extend(_site(path, raw, offset, hit) for offset, hit in sorted(hits))
@@ -313,6 +287,23 @@ def test_binding_access_ignores_comment_slots(
         _reject([path], BINDING_ACCESS, code_only=True)
 
 
+def test_modes_guard_only_admits_the_paired_option_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(globals(), "ROOT", tmp_path)
+    path = tmp_path / "call.rs"
+    guard = (
+        "if !value.is_exact_instance_of::<PyList>() /* option */ &&\n"
+        "    !value.is_exact_instance_of::<PyTuple>() { return; }"
+    )
+    path.write_text("fn modes() {" + guard + "}", encoding="utf-8")
+    _reject([path], BINDING_ACCESS, code_only=True, modes_path=path)
+    for source in ("fn bind() {" + guard + "}", "fn modes() {" + guard + " value.as_slice(); }"):
+        path.write_text(source, encoding="utf-8")
+        with pytest.raises(AssertionError, match=r"call\.rs:"):
+            _reject([path], BINDING_ACCESS, code_only=True, modes_path=path)
+
+
 def test_html_source_links_check_the_destination(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -368,8 +359,8 @@ def test_input_only_reads_sources() -> None:
         r"sqlaero_core|"
         r"RefCell|PyDict_Next|during escape|CustomEscape|SQLFunction|SQLInterval|"
         r"Py_3_1[0-9]|PY_VERSION_HEX"
-    ), forbidden_paths=INPUT_PATHS)
-    _reject([PYTHON / "input/numpy/array.rs"], re.compile(r"Py_GIL_DISABLED"))
+    ), code_only=True, forbidden_paths=INPUT_PATHS)
+    _reject([PYTHON / "input/numpy/array.rs"], re.compile(r"Py_GIL_DISABLED"), code_only=True)
     assert SHIM.is_file(), _site(SHIM, b"", 0, "required C shim missing")
     obsolete = SHIM.with_name("long_export.c")
     assert not obsolete.exists(), _site(obsolete, b"", 0, obsolete.name)
@@ -553,6 +544,7 @@ def test_type_ignore_guard_checks_only_comments(
 
 def test_result_modules_deny_unsafe_code() -> None:
     modules = (
+        "providers", "connect_options", "retry", "vector",
         "output", "reader", "call_output", "cursor", "transaction", "types",
         "async_connection", "async_cursor", "async_pool", "async_transaction",
     )
@@ -567,7 +559,12 @@ def test_result_modules_deny_unsafe_code() -> None:
     for path in files:
         code = _rust_code(path.read_text(encoding="utf-8"))
         assert code.lstrip().startswith("#![deny(unsafe_code)]"), path
-    _reject(files, re.compile(r"\bunsafe\b"), code_only=True)
+    # Child modules inherit deny from their parent, including test modules.
+    for module in ("output", "reader"):
+        files.extend((PYTHON / module).rglob("*.rs"))
+    _reject(files, re.compile(
+        r"\bunsafe\b|\ballow\s*\([^)]*\bunsafe_code\b"
+    ), code_only=True)
 
 
 def test_json_writer_has_no_ffi_or_mysql_coupling() -> None:
@@ -588,8 +585,7 @@ def test_mysql_writer_leaves_ffi_and_container_access_to_input() -> None:
         code_only=True,
         # CALL validates the separate parameter_modes option as an exact
         # list or tuple. Its parameter values still go through shared input.
-        allowed_line=(binding / "call.rs",
-                      "if !value.is_exact_instance_of::<PyList>() && !value.is_exact_instance_of::<PyTuple>() {"),
+        modes_path=binding / "call.rs",
     )
 
 

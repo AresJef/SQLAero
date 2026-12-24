@@ -1,0 +1,257 @@
+"""Standard-library calibration suite shared by pytest and the isolated CLI."""
+
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from typing import Any
+import unittest
+from zipfile import ZipFile
+
+from tools import test_hygiene as hygiene
+
+
+class HygieneTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.put("pyproject.toml", '[tool.pytest.ini_options]\naddopts = "--strict-markers"')
+        self.put("docs/testing.md", "# test-craft v1.0.0\nmanaged_test")
+        self.put("tests/test_architecture_purity.py", 'ACTIVE_DOCS = (ROOT / "docs/testing.md",)')
+
+    def put(self, name: str, text: str) -> Path:
+        path = self.root / name
+        path.parent.mkdir(exist_ok=True, parents=True)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def cli(self, *args: str, status: int = 0) -> str:
+        result = subprocess.run(
+            [sys.executable, "-O", "-I", "-S", "-B", hygiene.__file__, *args],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, status, (args, result.stdout, result.stderr))
+        return result.stdout
+
+    def expect_hit(self, name: str, source: str, line: int, rule: str) -> None:
+        path = self.put(name, "\n" + source)
+        hits = hygiene.check(self.root)
+        self.assertEqual([(h.path, h.line, h.rule) for h in hits], [(name, line, rule)], source)
+        path.unlink()
+
+    def test_untracked_and_document_contracts(self) -> None:
+        args = ("check", "--root", str(self.root), "--json")
+        for name in hygiene.EXCLUDED:
+            self.put(f"{name}/bad.rs", "#[test] fn empty() {}")
+        self.assertEqual(json.loads(self.cli(*args)), [])
+        self.put("tests/test_new.py", "\ndef test_new(): ...\n")
+        hits = json.loads(self.cli(*args, status=1))
+        self.assertEqual([(h["path"], h["line"], h["rule"]) for h in hits],
+                         [("tests/test_new.py", 2, "PY-EMPTY-TEST")])
+        self.put("tests/test_architecture_purity.py", '# ACTIVE_DOCS = ("docs/testing.md",)')
+        self.put("pyproject.toml", "# --strict-markers")
+        self.put("docs/testing.md", "old")
+        self.assertEqual([(h.path, h.line) for h in hygiene.check(self.root) if h.rule == "DOC-SINGLE-SOURCE"],
+                         [("docs/testing.md", 1), ("pyproject.toml", 1), ("tests/test_architecture_purity.py", 1)])
+
+    def test_python_violations(self) -> None:
+        examples = {
+            "PY-EMPTY-TEST": ["def test_a(): pass", "async def test_a(): 'doc'; ...; 42"],
+            "PY-BROAD-SWALLOW": ["try: work()\nexcept: pass", "try: work()\nexcept Exception: pass",
+                                 "try: work()\nexcept BaseException: continue"],
+            "PY-UNREASONED-SKIP": ["pytest.skip()", "pytest.mark.skip('  ')", "pytest.mark.skipif(bad)",
+                                   "skipif(MISSING_API, reason='retired')", "pytest.skip('pre-API build')"],
+            "PY-SILENT-RETURN": ["def test_bad():\n    if missing: return"],
+            "PY-XFAIL-BAN": ["pytest.xfail('broken')", "pytest.mark.xfail()"],
+            "PY-BARE-TYPE-IGNORE": ["# type: ignore", "# pyright: ignore", "# pyright: basic",
+                                    "# pyright: off", "# type: ignore[]", "# type: ignore[x] # pyright: ignore"],
+            "PY-CROSS-TEST-IMPORT": [
+                "import test_other", "from test_other import f", "from tests import test_other",
+                "importlib.import_module('tests.test_other')", "import_module('test_other')",
+                "sys.path.insert(0, str(Path(__file__).parent))", "sys.path.insert(0, 'tests')",
+            ],
+            "PY-EVIDENCE-DIST-WRITE": [
+                "Path('evidence/file').write_text('x')", "open('dist/file', 'wb')",
+                "parser.add_argument('--output', default=ROOT / 'dist')",
+            ],
+            "PY-MACHINE-PATH": ["root = '" + prefix + "'" for prefix in (
+                "/" + "Users/name", "/private/tmp/" + "sqlaero-mysql-501", "/private/tmp/" + "sqlaero-d-unselected",
+            )],
+        }
+        for rule, cases in examples.items():
+            for source in cases:
+                self.expect_hit("tests/test_probe.py", source, source.count("\n") + 2, rule)
+        for suffix in ("wave2", "p6_more", "expansion_a", "ticket123", "issue45"):
+            self.expect_hit(f"tests/test_probe_{suffix}.py", "", 1, "PY-WAVE-FRAGMENT")
+        self.expect_hit("tools/check.py", "# pyright: off", 2, "PY-BARE-TYPE-IGNORE")
+        self.expect_hit("tools/check.py", "output = ROOT / 'dist'\noutput.mkdir()", 3, "PY-EVIDENCE-DIST-WRITE")
+
+    def test_python_controls(self) -> None:
+        branches = [
+            "assert result", "with pytest.raises(Error):\n            run()",
+            "subprocess.run(['sudo', '-u', 'nobody', 'probe'], check=True)", "run_with_gil(probe)",
+            "record_property('verification_boundary', reason)", "pytest.fail('unsupported')",
+        ]
+        cases = [f"def test_branch():\n    if missing:\n        {body}\n        return" for body in branches]
+        cases.extend([
+            "def test_isolated(): isolated(script)", "def test_reject(): _reject(source)",
+            "def test_cli(): subprocess.run(cmd, check=True)", "pytest.importorskip('provider')",
+            "pytest.mark.skipif(win, reason='requires Unix')", "pytest.skip('ABI lacks primitive')",
+            "sys.path.insert(0, str(Path(__file__).parent.parent))",
+            "from tests._support.peer import server", "from tests import _native_signal", "import tools.helper",
+            "try: sys.settrace(trace); sys.getrefcount(obj); Py_tp_clear(obj)\nfinally: sys.settrace(None)",
+            "time.sleep(0.5); time.sleep(1)", "for i in range(5): asyncio.sleep(0)",
+            "x = 1 # type: ignore[arg-type]", "x = 1 # pyright: ignore[reportPrivateUsage]",
+            "source = '# pyright: basic  # type: ignore'", "Path('/private/tmp') / f'sqlaero-mysql-{_USER}'",
+            "shutil.which('brew')", "Path('evidence/file').read_text()", "open('dist/index', 'rb')",
+            "(tmp_path / 'dist').mkdir()", "with pytest.raises(ValueError): reject(ROOT / 'evidence')",
+        ])
+        for source in cases:
+            self.assertEqual(list(hygiene.python_hits(Path("tests/test_probe.py"), source)), [], source)
+
+    def test_rust_violations(self) -> None:
+        examples = {
+            "RS-EMPTY-TEST": ["#[test] fn bad() { /* empty */ }", "#[tokio::test] async fn bad() {assert!(true);}"],
+            "RS-IGNORE-REASON": [
+                f'#[test] #[ignore{reason}] fn unmanaged() {{ run(); }}'
+                for reason in ("", ' = " "', ' = "C\'s fixture"', ' = "real fixture"')
+            ],
+            "RS-REEXEC-ZERO": [
+                '#[test] fn child() { Command::new(current_exe()?).arg("--exact").status()?; }',
+                '#[test] fn child() { let o = Command::new(current_exe()?).arg("--exact").output()?; '
+                'assert!(o.status.success()); /* o.stdout.contains("1 passed") */ }',
+            ],
+            "RS-EVIDENCE-WRITE": [
+                '#[test] fn save() { let dir = root.join("../../evidence/data"); fs::write(dir.join("x"), data); }',
+                '#[test] fn save() { fs::write("evidence/x", data); }',
+                '#[test] fn save() { File::create("evidence/y"); }',
+                '#[test] fn save() { OpenOptions::new().write(true).open("evidence/z"); }',
+            ],
+        }
+        for rule, cases in examples.items():
+            for source in cases:
+                self.expect_hit("crates/unit.rs", source, 2, rule)
+        ordered = "#[cfg(test)] mod tests {\n#[test] fn a_one(){run();}\n#[test] fn b_two(){run();}\n}"
+        self.put("crates/ordered.rs", ordered)
+        self.assertEqual([(h.line, h.rule) for h in hygiene.check(self.root)],
+                         [(2, "RS-ALPHABETICAL-ORDER"), (3, "RS-ALPHABETICAL-ORDER")])
+
+    def test_rust_controls(self) -> None:
+        self.put("crates/probe/src/retry.rs", '''
+fn retry() { thread::sleep(delay); }
+#[test] fn a_valid_name() { attempt()?; }
+#[test] fn other() { do_work().unwrap(); }
+#[test] fn peer() { spawn(|| { if eof { return; } }); }
+#[test] #[ignore = "requires fixture"] fn managed_test() { run(); }
+#[test] fn commands() {
+    Command::new("openssl").output()?;
+    Command::new("mysql").status()?;
+    Command::new("kill").status()?;
+    let child = Command::new(std::env::current_exe()?).arg("--exact").output()?;
+    assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
+}
+// #[ignore] fn fake() { }
+/* /* #[ignore] */ #[test] fn fake() {} */
+const CODE: &str = r##"#[ignore] #[test] fn fake() { Command::new(current_exe()).arg("--exact"); }"##;
+const BYTE: &[u8] = br#"#[ignore]"#;
+const C: &CStr = cr#"#[ignore]"#;
+''')
+        self.assertEqual(hygiene.check(self.root), [])
+
+    def test_cargo_accounting(self) -> None:
+        summary = "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"
+        ignored = summary.replace("2 passed", "0 passed").replace("0 ignored", "2 ignored")
+        marker = "SQLAERO_RUST_NA:module::test:missing primitive\n"
+        first = "Running unittests src/lib.rs (target/debug/deps/core-abcdef1234)\nrunning 2 tests\n"
+        second = "\nRunning tests/live.rs (target/debug/deps/live-abcdef1234)\n"
+        valid = first + marker + summary + second + ignored
+        path = self.put("cargo.log", valid)
+        args = ("--input", str(path), "--json")
+        report = json.loads(self.cli("--verify-cargo", *args, "--require-target", "core"))
+        self.assertEqual((report["raw_passed"], report["na_deducted"], report["effective_passed"]), (2, 1, 1))
+        self.assertTrue(report["targets"][1]["ignored_only"])
+        with self.assertRaises(ValueError):
+            hygiene.verify_cargo(first + marker + summary.replace("2 passed", "1 passed").replace(
+                "0 ignored", "1 ignored") + second + summary, ["core"], 1)
+        for extra in (("--require-target", "live"), ("--require-target", "absent"),
+                      ("--min-passed", "2"), ("--runner-exit", "1")):
+            self.cli("verify-cargo", *args, *extra, status=1)
+        for log in ("", "2 tests, 0 benchmarks", "--no-run\n" + summary, "--list\n" + summary, ignored,
+                    first + summary[:-4], first + summary + second, summary.replace("0 failed", "1 failed"),
+                    summary.replace("ok.", "FAILED."), marker * 2 + summary, marker + summary.replace("2 passed", "1 passed"),
+                    first + summary.replace("2 passed", "3 passed")):
+            with self.assertRaises(ValueError, msg=str(log)):
+                hygiene.verify_cargo(log, [], 1)
+        cmd = ("verify-cargo", "--cmd", sys.executable, "-I", "-c")
+        self.cli(*cmd, f"print({summary!r})")
+        self.cli(*cmd, f"print({summary!r}); raise SystemExit(1)", status=1)
+        self.cli(*cmd, "pass", "--list", status=1)
+
+    def test_junit_accounting(self) -> None:
+        def suite(cases: str, tests: int = 1, skipped: int = 0) -> str:
+            return (f'<testsuites><testsuite tests="{tests}" failures="0" errors="0" skipped="{skipped}">'
+                    f'{cases}</testsuite></testsuites>')
+
+        passed = '<testcase name="ok"/>'
+        skip = '<testcase classname="module" name="skip"><skipped message="ABI"/></testcase>'
+        boundary = ('<testcase name="boundary"><properties>'
+                    '<property name="verification_boundary" value="provider"/></properties></testcase>')
+        valid = suite(passed + skip + boundary, 3, 1)
+        path = self.put("cases.xml", valid)
+        args = ("--xml", str(path), "--json")
+        allow = self.put("allow.json", '[["module","skip","ABI"]]')
+        exact = ("--allow-skips-json", str(allow))
+        report = json.loads(self.cli("--verify-junit", *args, *exact))
+        self.assertEqual(report, dict(tests=3, skipped=1, actual_passed=2, boundary_only=1, effective_passed=1))
+        self.cli("verify-junit", *args, "--allow-skip-reason", "ABI")
+        self.cli("verify-junit", *args, status=1)
+        for extra in (("--max-boundary-ratio", "0.49"), ("--min-passed", "2"), ("--runner-exit", "2")):
+            self.cli("verify-junit", *args, *exact, *extra, status=1)
+        for field in ("module", "skip", "ABI"):
+            self.put("allow.json", json.dumps([["changed" if k == field else k for k in ("module", "skip", "ABI")]]))
+            self.cli("verify-junit", *args, *exact, status=1)
+        negatives = [
+            suite("", 0), suite(boundary), suite(passed * 2, 2), suite(passed, 2), suite(passed, 1, 1),
+            suite("".join(skip.replace('name="skip"', f'name="{n}"') for n in range(13)), 13, 13),
+            suite(passed).replace('errors="0"', 'errors="1"'), suite(passed).replace('failures="0"', 'failures="1"'),
+            suite(passed).replace("<testsuites>", '<testsuites tests="3">'),
+            suite(passed).replace("</testsuites>", "<wrapper><testcase/></wrapper></testsuites>"),
+        ]
+        negatives.append(suite('<testcase name="bad" xpassed="true"/>'))
+        for mark in ("<error/>", "<failure/>", "<xfail/>", "<xpassed/>", '<skipped type="pytest.xfail"/>'):
+            negatives.append(suite(f'<testcase name="bad">{mark}</testcase>'))
+        for xml in negatives:
+            with self.assertRaises(ValueError, msg=str(xml)):
+                hygiene.verify_junit(self.put("cases.xml", xml), ["ABI"], None, 1, 1.0)
+        self.put("cases.xml", "<broken")
+        self.cli("verify-junit", *args, status=1)
+        path.unlink()
+        self.cli("verify-junit", *args, status=1)
+
+    def test_nogil_identity(self) -> None:
+        suffix = "sqlaero/_sqlaero.cpython-315t-darwin.so"
+        extension = self.put("site-packages/" + suffix, "native")
+        wheel = self.root / "probe.whl"
+        with ZipFile(wheel, "w") as archive:
+            archive.write(extension, suffix)
+        report: dict[str, Any] = dict(gil=[False] * 3, extension=str(extension), version="3.15.1",
+                                      soabi="cpython-315t-darwin", sha256=hashlib.sha256(b"native").hexdigest())
+        self.assertEqual(hygiene.verify_nogil(report, wheel, True), report)
+        for states in ([True, False, False], [False, True, False], [False, False, True], [False] * 2, [0] * 3):
+            with self.assertRaises(ValueError, msg=str(states)):
+                hygiene.verify_nogil(dict(report, gil=states), wheel, True)
+        for changes in (dict(soabi="cpython-313-darwin"), dict(version=""), dict(sha256="wrong"),
+                        dict(extension=str(self.put("lib/" + suffix, "native")))):
+            with self.assertRaises(ValueError, msg=str(changes)):
+                hygiene.verify_nogil({**report, **changes}, wheel, True)
+        with self.assertRaises(ValueError):
+            hygiene.verify_nogil(dict(report, extension=str(self.put("python/" + suffix, "native"))), wheel, False)
+        for member in (suffix, "missing"):
+            with ZipFile(wheel, "w") as archive:
+                archive.writestr(member, b"different")
+            with self.assertRaises(ValueError):
+                hygiene.verify_nogil(report, wheel, True)
+        self.cli("--verify-nogil", "--python", str(self.root / "missing"), status=1)
