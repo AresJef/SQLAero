@@ -18,6 +18,16 @@ def pytest_sessionstart(session: pytest.Session) -> None:
     check_gil()
 
 
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Mark shared server mutations before pytest evaluates -m expressions."""
+    for item in items:
+        uses_local = isinstance(item, pytest.Function) and "local_server" in item.fixturenames
+        if uses_local or item.get_closest_marker("mutable_tls") is not None:
+            if item.get_closest_marker("serial") is None:
+                item.add_marker(pytest.mark.serial)
+
+
 def pytest_sessionfinish(session: pytest.Session) -> None:
     check_gil()
 

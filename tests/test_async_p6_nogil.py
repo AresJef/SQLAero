@@ -12,10 +12,14 @@ import sys
 import sysconfig
 from threading import Barrier
 
+NATIVE_MYSQL = os.environ.get("SQLAERO_NATIVE_MYSQL") == "1"
+
 if __name__ != "__main__":
     import pytest
 
     pytestmark = [pytest.mark.nogil, pytest.mark.heavy]
+    if NATIVE_MYSQL:
+        pytestmark.append(pytest.mark.mysql)
 
 THREADS = 6
 ROUNDS = 12
@@ -108,7 +112,7 @@ def stress() -> None:
 
     with capture(*([script] * THREADS)) as settings:
         exercise(settings, "loopback")
-    if os.environ.get("SQLAERO_NATIVE_MYSQL") == "1":
+    if NATIVE_MYSQL:
         for label in ("84", "97"):
             exercise(options(label), label)
 
