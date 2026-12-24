@@ -9,9 +9,8 @@ import json
 import pytest
 from sqlaero import Column, Connection, CustomEscape, sqlfunc
 from sqlaero.typing import EscapeInput
-
-from test_custom_escape import text_command_count
-from test_public_connection import connection as connection, requires_mysql
+from tests._support.mysql_env import connection as connection, requires_mysql
+from tests._support.providers import text_command_count
 
 
 @requires_mysql

@@ -7,7 +7,7 @@ from typing import TypeAlias
 import pytest
 import sqlaero
 from sqlaero.errors import DataError, InterfaceBusyError, InterfaceError, NotSupportedError
-from test_public_connection import live, requires_mysql
+from tests._support.mysql_env import live, requires_mysql
 
 
 CursorFactory: TypeAlias = (

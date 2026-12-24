@@ -6,7 +6,7 @@ import subprocess
 import sys
 
 import pytest
-from test_public_connection import requires_mysql
+from tests._support.mysql_env import requires_mysql
 
 
 @requires_mysql
@@ -35,7 +35,7 @@ class DecimalSource:
 decimal.Decimal = DecimalSource
 import sqlaero
 from sqlaero.errors import InterfaceError, InterfaceBusyError
-from test_public_connection import live
+from tests._support.mysql_env import live
 before = getattr(sys, '_is_gil_enabled', lambda: True)()
 with live(label) as connection:
     with connection.cursor() as setup:
@@ -70,7 +70,7 @@ with live(label) as connection:
 assert getattr(sys, '_is_gil_enabled', lambda: True)() == before
 """
     environment = dict(os.environ)
-    environment["PYTHONPATH"] = str(pathlib.Path(__file__).parent) + os.pathsep + environment.get("PYTHONPATH", "")
+    environment["PYTHONPATH"] = str(pathlib.Path(__file__).parent.parent) + os.pathsep + environment.get("PYTHONPATH", "")
     result = subprocess.run([sys.executable, "-c", script], env=environment,
                             capture_output=True, text=True, timeout=20, check=False)
     assert result.returncode == 0, result.stdout + result.stderr

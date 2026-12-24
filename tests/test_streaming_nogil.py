@@ -14,14 +14,17 @@ from typing import Any, cast
 import pytest
 import sqlaero
 from sqlaero import _sqlaero
-from test_public_connection import live, requires_mysql
+from tests._support.mysql_env import live, mysql_marks
 
 
 def gil_enabled() -> bool:
     return cast(Callable[[], bool], getattr(sys, "_is_gil_enabled"))()
 
 
-pytestmark = [requires_mysql, pytest.mark.skipif(gil_enabled(), reason="requires a verified GIL-disabled package")]
+pytestmark = [
+    pytest.mark.nogil, *mysql_marks,
+    pytest.mark.skipif(gil_enabled(), reason="requires a verified GIL-disabled package"),
+]
 
 
 def test_native_identity_retains_a_disabled_gil() -> None:
@@ -61,7 +64,7 @@ from sqlaero import _sqlaero
 decimal.Decimal = NativeDecimal
 assert sys._is_gil_enabled() is False, 'native import enabled the GIL'
 sys.path.insert(0, sys.argv[1])
-from test_public_connection import live
+from tests._support.mysql_env import live
 from sqlaero.errors import InterfaceBusyError, InterfaceError
 
 label, case = sys.argv[2:4]
@@ -226,7 +229,7 @@ print(json.dumps({'case':case,'label':label,'gil':False,'native':str(native),
 @pytest.mark.parametrize("case", ["atomic", "busy", "independent", "closed-complete", "closed-incomplete"])
 def test_nogil_real_materialization_and_ownership_overlap(label: str, case: str) -> None:
     result = subprocess.run(
-        [sys.executable, "-c", CHILD, str(Path(__file__).parent), label, case],
+        [sys.executable, "-c", CHILD, str(Path(__file__).parent.parent), label, case],
         text=True, capture_output=True, timeout=25, check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr

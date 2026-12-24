@@ -19,8 +19,8 @@ import time
 import pytest
 from sqlaero import Connection, SSL
 from sqlaero.errors import OperationalTimeoutError, SQLAeroError
-from test_public_connection import ROOT, fixture_port, live, requires_mysql
-
+from tests._support.mysql_env import ROOT, fixture_port, live, requires_mysql
+from tests._support.wire import read as _receive
 
 QUERY = b"SELECT 7 AS d_budget_value"
 COMMIT = b"COMMIT AND NO CHAIN NO RELEASE"
@@ -39,16 +39,6 @@ class _Trace:
 
     def names(self) -> list[str]:
         return [name for name, _ in self.events]
-
-
-def _receive(peer: socket.socket, size: int) -> bytes:
-    result = bytearray()
-    while len(result) < size:
-        block = peer.recv(size - len(result))
-        if not block:
-            raise EOFError('the owned test connection ended')
-        result.extend(block)
-    return bytes(result)
 
 
 @contextmanager
@@ -241,7 +231,7 @@ def test_confirmed_commit_err_and_needed_rollback_share_exit_remaining_budget(
 
 
 def test_commit_deadline_before_send_reports_no_attempt_after_acquisition() -> None:
-    from test_public_connection import run_scripted_peer
+    from tests._support.subprocess_runner import run_scripted_peer
 
     run_scripted_peer(r"""
 import pytest
@@ -274,7 +264,7 @@ with _connection(peer) as connection:
 def test_synchronized_drain_failure_before_rollback(
     local: bool, rollback_err: bool, business: bool,
 ) -> None:
-    from test_public_connection import run_scripted_peer
+    from tests._support.subprocess_runner import run_scripted_peer
 
     case = f'local, rollback_err, business = {local}, {rollback_err}, {business}\n'
     run_scripted_peer(case + r"""
@@ -331,12 +321,13 @@ with _connection(peer) as client:
 @pytest.mark.parametrize('streaming', [False, True], ids=['buffered', 'streaming'])
 @pytest.mark.parametrize('rollback', [False, True], ids=['commit', 'rollback'])
 def test_confirmed_exit_deadline_defers_prepared_call_close(streaming: bool, rollback: bool) -> None:
-    from test_streaming_state_machine import run_with_gil
+    from tests._support.subprocess_runner import run_with_gil
 
     case = f'streaming, rollback = {streaming}, {rollback}\n'
     run_with_gil(case + r"""
 import pytest
-from test_streaming_state_machine import publication_connection, _read
+from tests._support.publication import publication_connection
+from tests._support.wire import read as _read
 from sqlaero.errors import OperationalTimeoutError
 
 sys.setswitchinterval(5.0)

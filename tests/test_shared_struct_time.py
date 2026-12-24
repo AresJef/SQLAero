@@ -11,7 +11,7 @@ import pytest
 
 from sqlaero import Cursor, DictCursor, SSCursor, SSDictCursor, _sqlaero, json_dumps
 from sqlaero.errors import InterfaceError, SQLAeroErrorCode
-from test_public_connection import live, requires_mysql
+from tests._support.mysql_env import live, requires_mysql
 
 
 FIELDS = ("tm_year", "tm_mon", "tm_mday", "tm_hour", "tm_min", "tm_sec",

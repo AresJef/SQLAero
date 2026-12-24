@@ -20,15 +20,12 @@ from sqlaero import (
     SSPolarsCursor, aconnect,
 )
 from sqlaero.errors import IntegrityError, InterfaceBusyError, OperationalError, SQLAeroErrorCode
-from test_async_cancellation_matrix import (
-    DUPLICATE_KEY, capture, duplicate, expect_command, quit_only, refresh, silence, stats, wait_until,
-)
-from test_async_wave1_probes import OK, assert_fork_drops_client, frame
-from test_buffered_reader import column, packets
-from test_callproc_cursor import Routines, routines as routines
-from test_local_infile import load_sql, local_server as local_server
-from test_pool import options
-from test_public_connection import live, requires_mysql
+from tests._support.commands import DUPLICATE_KEY, duplicate, expect_command, quit_only, refresh, silence, stats
+from tests._support.loopback import capture, assert_fork_drops_client
+from tests._support.mysql_env import load_sql, local_server as local_server, options, live, requires_mysql
+from tests._support.routines import Routines, routines as routines
+from tests._support.timing import wait_until_async as wait_until
+from tests._support.wire import OK, frame, column, packets
 
 FAMILIES = (
     ((Cursor, SSCursor), (AsyncCursor, AsyncSSCursor), None),
@@ -398,21 +395,7 @@ def test_arrow_released_with_retained_traceback(cancel: bool, prepared: bool) ->
         asyncio.run(run(settings))
 
 
-def test_load_local_preparation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    sendall = socket.socket.sendall
-
-    def advertise_local(peer: socket.socket, data: bytes, flags: int = 0) -> None:
-        # Keep the shared handshake and enable CLIENT_LOCAL_FILES in its greeting.
-        if data[3:5] == b"\x00\x0a":
-            greeting = bytearray(data)
-            # Skip the server version, thread id, auth seed and filler byte.
-            capabilities = data.index(b"\x00", 5) + 1 + 4 + 8 + 1
-            greeting[capabilities] |= 0x80
-            data = bytes(greeting)
-        sendall(peer, data, flags)
-
-    monkeypatch.setattr(socket.socket, "sendall", advertise_local)
-
+def test_load_local_preparation(tmp_path: Path) -> None:
     class Probe:
         calls = 0
 
@@ -435,7 +418,7 @@ def test_load_local_preparation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
             assert "missing.tsv" in notes and "private-label" not in notes
             assert not conn.closed
 
-    with capture(quit_only) as settings:
+    with capture(quit_only, capabilities=0x80) as settings:
         asyncio.run(run(settings))
 
 

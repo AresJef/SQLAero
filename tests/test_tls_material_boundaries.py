@@ -18,17 +18,13 @@ from types import FrameType
 from typing import Literal, cast
 
 import pytest
-from _native_signal import NativeAlarm, native_call_offsets
+from tests._native_signal import NativeAlarm, native_call_offsets
 from sqlaero import SSL, TLSCertificate
-from test_tls_expansion import ROOT, live, requires_mysql
 from tools.mysql_fixture import mysql_command, run
-
+from tests._support.mysql_env import requires_mutable_tls, ROOT, tls_live as live, requires_mysql
+from tests._support.permissions import deny_ca_read as _deny_ca_read
 
 Source = Literal['file', 'dir']
-requires_mutable_tls = pytest.mark.skipif(
-    os.environ.get('SQLAERO_TEST_MUTABLE_TLS_ROOT') != str(ROOT),
-    reason='requires explicit opt-in to reload the selected owned fixture TLS',
-)
 _DNS_COUNT = 15000
 _WIDE_LEAF_SERIAL = 0x0102030405060708090A0B0C0D0E0F1011121314
 
@@ -87,44 +83,6 @@ print('special CA object rejected before stream reading')
             assert result.stdout.strip() == 'special CA object rejected before stream reading'
 
 
-@contextmanager
-def _deny_ca_read(member: Path) -> Generator[None, None, None]:
-    if os.name == 'nt':
-        # Preserve this one owned file's exact DACL. Deny only read-data to the
-        # current SID, retaining the owner's ability to restore its permissions.
-        # https://learn.microsoft.com/windows-server/administration/windows-commands/icacls
-        identity = subprocess.run(['whoami.exe', '/user', '/fo', 'csv', '/nh'],
-                                  capture_output=True, timeout=8, check=True)
-        sid = identity.stdout.split(b',')[-1].strip().strip(b'"').decode('ascii')
-        assert sid.startswith('S-1-') and all(part.isdecimal() for part in sid.split('-')[1:])
-        saved = member.with_suffix('.acl')
-        restored = member.with_suffix('.restored-acl')
-
-        def acl(*arguments: str) -> None:
-            subprocess.run(['icacls.exe', *arguments, '/q'], cwd=member.parent,
-                           capture_output=True, timeout=8, check=True)
-
-        # Prepare only this newly created owned file's baseline. Protection
-        # prevents restore from adding inherited ACEs from the parent directory.
-        acl(member.name, '/inheritancelevel:d')
-        acl(member.name, '/save', saved.name)
-        original_acl = saved.read_bytes()
-        try:
-            acl(member.name, '/deny', f'*{sid}:(RD)')
-            yield
-        finally:
-            acl('.', '/restore', saved.name)
-            acl(member.name, '/save', restored.name)
-            assert restored.read_bytes() == original_acl, 'the owned file DACL was not restored exactly'
-    else:
-        original_mode = member.stat().st_mode
-        try:
-            member.chmod(0)
-            yield
-        finally:
-            member.chmod(original_mode)
-
-
 def _assert_unreadable_ca(source: Source, member: Path) -> None:
     assert _policy(source, member) is not None
     with _deny_ca_read(member):
@@ -166,14 +124,14 @@ assert os.geteuid() != 0
 if sysconfig.get_config_var('Py_GIL_DISABLED'):
     assert not sys._is_gil_enabled()
 sys.path.insert(0, sys.argv[3])
-from test_tls_material_boundaries import _assert_unreadable_ca
+from tests.test_tls_material_boundaries import _assert_unreadable_ca
 _assert_unreadable_ca(sys.argv[1], Path(sys.argv[2]))
 if sysconfig.get_config_var('Py_GIL_DISABLED'):
     assert not sys._is_gil_enabled()
 print('nonroot permission boundary and restoration verified')
 '''
             child = subprocess.run([sys.executable, '-c', code, source, str(member),
-                                    str(Path(__file__).resolve().parent)],
+                                    str(Path(__file__).resolve().parent.parent)],
                                    user=identity.pw_uid, group=identity.pw_gid, extra_groups=[],
                                    capture_output=True, text=True, timeout=8, check=False)
             assert child.returncode == 0, child.stdout + child.stderr
@@ -255,6 +213,7 @@ def _signed_chain(tmp_path: Path) -> tuple[bytes, bytes]:
 
 
 @requires_mysql
+@pytest.mark.mutable_tls
 @requires_mutable_tls
 @pytest.mark.parametrize('label', ['84', '97'])
 def test_actual_peer_chain_order_is_original_material_not_a_completed_trust_path(
@@ -315,6 +274,7 @@ def _large_san_peer(tmp_path: Path, *, dns_count: int = _DNS_COUNT, ip_count: in
 
 
 @requires_mysql
+@pytest.mark.mutable_tls
 @requires_mutable_tls
 def test_real_signal_during_cold_tls_names_preserves_original_exception_and_retry(
     tmp_path: Path, record_property: Callable[[str, object], None],
@@ -464,6 +424,7 @@ def test_real_signal_during_cold_tls_names_preserves_original_exception_and_retr
 
 
 @requires_mysql
+@pytest.mark.mutable_tls
 @requires_mutable_tls
 def test_real_signal_during_cold_certificate_str_preserves_original_exception_and_retry(
     tmp_path: Path, record_property: Callable[[str, object], None],
@@ -528,6 +489,7 @@ def test_real_signal_during_cold_certificate_str_preserves_original_exception_an
 
 
 @requires_mysql
+@pytest.mark.mutable_tls
 @requires_mutable_tls
 @pytest.mark.parametrize(('dns_count', 'ip_count'), [(_DNS_COUNT, 0), (1, 1000), (0, 1), (2, 2)])
 def test_san_display_uses_exact_small_tuples_and_large_count_with_complete_property_guidance(

@@ -15,11 +15,11 @@ import weakref
 import pytest
 from sqlaero import AsyncConnection, AsyncPool, SSL, _async_bridge, aconnect, connect
 from sqlaero.errors import InterfaceBusyError, InterfaceError, OperationalError, SQLAeroError, SQLAeroErrorCode
-from test_async_cancellation_matrix import acknowledge, begin, capture, quit_only, silence, wait_until
-from test_buffered_reader import column
-from test_pool import options
-from test_public_connection import ROOT, fixture_port, requires_mysql
-from test_streaming_state_machine import _ok, _request, _rows, _send
+from tests._support.commands import acknowledge, begin, quit_only, silence
+from tests._support.loopback import capture
+from tests._support.mysql_env import options, ROOT, fixture_port, requires_mysql
+from tests._support.timing import wait_until_async as wait_until
+from tests._support.wire import column, ok as _ok, request as _request, rows as _rows, send as _send
 
 
 def test_direct_acquisition(tmp_path: Path) -> None:

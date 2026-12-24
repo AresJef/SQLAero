@@ -15,10 +15,13 @@ from types import SimpleNamespace
 
 import pytest
 
-pytestmark = pytest.mark.skipif(
-    sys.platform == "win32",
-    reason="Parallel performance observations require POSIX resource snapshots and are measured on macOS",
-)
+pytestmark = [
+    pytest.mark.benchmark_tool,
+    pytest.mark.skipif(
+        sys.platform == "win32",
+        reason="Parallel performance observations require POSIX resource snapshots and are measured on macOS",
+    ),
+]
 
 
 @pytest.fixture

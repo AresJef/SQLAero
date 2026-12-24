@@ -6,7 +6,7 @@ import pytest
 
 from sqlaero import Connection
 from sqlaero.errors import ProgrammingError
-from test_public_connection import connection as connection, requires_mysql
+from tests._support.mysql_env import connection as connection, requires_mysql
 
 
 @requires_mysql

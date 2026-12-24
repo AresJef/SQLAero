@@ -113,6 +113,7 @@ def test_later_bad_row_aborts_the_probe_instead_of_returning_a_success_prefix() 
         _sqlaero._bind_sql("INSERT t VALUES (%s)", [1, 2, object()], many=True)
 
 
+@pytest.mark.mysql
 @pytest.mark.skipif(os.environ.get("SQLAERO_NATIVE_MYSQL") != "1", reason="explicit isolated native MySQL fixture")
 @pytest.mark.parametrize("label", ["84", "97"])
 def test_native_mysql_executes_merged_rows_and_reports_actual_counts(label: str) -> None:

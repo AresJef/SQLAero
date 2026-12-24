@@ -7,7 +7,7 @@ from enum import Enum
 import re
 from types import FrameType
 import pytest
-from _native_signal import NativeAlarm
+from tests._native_signal import NativeAlarm
 from sqlaero import _sqlaero
 from sqlaero._sqlaero import DataError, OperationalError, ProgrammingError, OperationalTimeoutError
 
@@ -511,7 +511,7 @@ def test_list_subclass_uses_live_slots_after_leaving_compact_integers() -> None:
 
 
 def test_nested_zero_column_table_checks_signals_within_rows() -> None:
-    from _native_signal import native_call_offsets
+    from tests._native_signal import native_call_offsets
 
     np = pytest.importorskip("numpy")
     assert _sqlaero._bind_sql("SELECT %s", (np.empty((2, 0)),)) == [b"\x03SELECT ((),())"]

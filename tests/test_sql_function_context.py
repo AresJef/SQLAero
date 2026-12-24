@@ -4,8 +4,7 @@ import pytest
 from sqlaero import Column, Connection, CustomEscape, JSON, sqlfunc, sqltype
 from sqlaero.errors import MySQLErrorCode, ProgrammingError, SQLAeroError
 from sqlaero.typing import EscapeInput
-
-from test_public_connection import connection as connection, live, requires_mysql
+from tests._support.mysql_env import connection as connection, live, requires_mysql
 
 
 def test_contextual_functions_reject_invalid_roles() -> None:

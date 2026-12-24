@@ -14,7 +14,7 @@ import weakref
 
 import pytest
 from sqlaero import _sqlaero, json_dumps
-from _native_signal import NativeAlarm
+from tests._native_signal import NativeAlarm
 
 pa = pytest.importorskip("pyarrow")
 

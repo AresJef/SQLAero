@@ -20,7 +20,8 @@ import pytest
 from sqlaero import AsyncPool, ConnectOptions, CustomEscape, aconnect
 from sqlaero.errors import InterfaceError, SQLAeroErrorCode
 from sqlaero.retry import Retry, RetryRule
-from test_async_cancellation_matrix import acknowledge, begin, capture, quit_only
+from tests._support.commands import acknowledge, begin, quit_only
+from tests._support.loopback import capture
 
 bridge: Any = import_module("sqlaero._async_bridge")
 native: Any = import_module("sqlaero._sqlaero")

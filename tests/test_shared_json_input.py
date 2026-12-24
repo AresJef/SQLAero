@@ -2,7 +2,6 @@
 
 # pyright: reportPrivateUsage=false
 
-
 import gc
 import inspect
 import json
@@ -20,12 +19,12 @@ from uuid import UUID
 
 import pytest
 
-from _native_signal import private_console_options
+from tests._native_signal import private_console_options
 
 from sqlaero import JSON, Cursor, DictCursor, SSCursor, SSDictCursor, json_dumps
 from sqlaero import _sqlaero
-from test_public_connection import live, requires_mysql
-
+from tests._support.mysql_env import live, requires_mysql
+from tests._support.provider_probes import check_provider_member as _check_provider_member
 
 OBJECT_CHAIN_PROBE = """
     from concurrent.futures import ThreadPoolExecutor
@@ -541,7 +540,7 @@ def test_large_integer_returns_to_signal_control_during_native_work() -> None:
     # distinguish growing native work from one entry/final signal check.
     script = textwrap.dedent("""
         import sys
-        from _native_signal import NativeAlarm, native_call_offsets
+        from tests._native_signal import NativeAlarm, native_call_offsets
         from sqlaero import json_dumps
         value = 1 << 2_000_000
         original = RuntimeError('original integer signal')
@@ -575,7 +574,7 @@ def test_large_integer_returns_to_signal_control_during_native_work() -> None:
     free = not cast(Callable[[], bool], getattr(sys, "_is_gil_enabled"))()
     script = "sysconfig_free = " + repr(free) + "\n" + script
     env = dict(os.environ)
-    env["PYTHONPATH"] = str(Path(__file__).parent) + os.pathsep + env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = str(Path(__file__).parent.parent) + os.pathsep + env.get("PYTHONPATH", "")
     result = subprocess.run([sys.executable, "-c", script], **private_console_options(env),
                             capture_output=True, text=True, timeout=15)
     assert result.returncode == 0, (result.stdout, result.stderr)
@@ -982,7 +981,7 @@ def test_range_keeps_exact_order_and_integer_boundaries(values: range) -> None:
 def test_range_reports_signal_at_a_native_element() -> None:
     from types import FrameType
 
-    from _native_signal import NativeAlarm, native_call_offsets
+    from tests._native_signal import NativeAlarm, native_call_offsets
 
     value = range(10_000_000, -10_000_000, -1)
     original = RuntimeError("original range signal")
@@ -1030,34 +1029,6 @@ def test_namedtuple_and_struct_time_emit_names_in_field_order() -> None:
         b'{"tm_year":2024,"tm_mon":2,"tm_mday":29,"tm_hour":1,"tm_min":2,'
         b'"tm_sec":3,"tm_wday":3,"tm_yday":60,"tm_isdst":0,"tm_zone":"UTC","tm_gmtoff":0}'
     )
-
-
-def _check_provider_member(member: object, document: bytes, mysql: bytes | None = None) -> None:
-    from enum import Enum
-
-    np = pytest.importorskip("numpy")
-
-    class Outer(Enum):
-        X = member
-
-    class Double(Enum):
-        X = Outer.X
-
-    def box(value: object) -> Any:
-        array = np.empty((), dtype=object)
-        array[()] = value
-        return array
-
-    vector = np.empty(2, dtype=object)
-    vector[0], vector[1] = member, Outer.X
-    for value in (member, Outer.X, Double.X, box(member), box(Outer.X), vector):
-        expected = b"[" + document + b"," + document + b"]" if value is vector else document
-        assert json_dumps(value) == expected
-        quoted = expected.replace(b'"', b'\\"')
-        assert _sqlaero._bind_sql("SELECT %s", JSON(value)) == [b"\x03SELECT '" + quoted + b"'"]
-        if mysql is not None and value is not vector:
-            assert _sqlaero._encode_value(value).to_bytes() == mysql
-            assert _sqlaero._encode_native_rows((value,)) == [mysql]
 
 
 def test_numpy_provider_members_keep_mask_and_record_before_enum() -> None:

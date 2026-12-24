@@ -6,10 +6,8 @@ from datetime import datetime, timezone
 import base64
 import gc
 import hashlib
-import json
 import os
 from pathlib import Path
-import shutil
 from threading import Barrier
 from typing import Any, cast
 import weakref
@@ -17,41 +15,9 @@ import weakref
 import pytest
 import sqlaero
 from sqlaero.errors import DataError, OperationalError, SQLAeroErrorCode
-
-
-ROOT = Path(os.environ.get('SQLAERO_TEST_MYSQL_ROOT', '/private/tmp/sqlaero-d-unselected'))
-requires_mysql = pytest.mark.skipif('SQLAERO_TEST_MYSQL_ROOT' not in os.environ,
-                                   reason='requires explicitly selected owned MySQL fixtures')
-
-
-def certificate_serial(path: Path) -> int:
-    """Read the original certificate's exact serial using the fixture's OpenSSL."""
-    from tools.mysql_fixture import run
-
-    openssl = os.environ.get('SQLAERO_OPENSSL') or shutil.which('openssl')
-    assert openssl is not None, 'select the existing native OpenSSL fixture tool'
-    serial = run([openssl, 'x509', '-in', str(path), '-noout', '-serial']).strip()
-    prefix, separator, hexadecimal = serial.partition('=')
-    assert prefix == 'serial' and separator == '=' and '\n' not in hexadecimal
-    return int(hexadecimal, 16)
-
-
-def live(label: str, **overrides: Any) -> sqlaero.Connection:
-    """Use task-private credentials without exporting them to test diagnostics."""
-    state: dict[str, Any] = json.loads((ROOT / label / 'state.json').read_text())
-    settings: dict[str, Any] = {
-        'user': 'sqlaero', 'password': state['test_password'],
-        'database': 'sqlaero_test', 'host': '127.0.0.1',
-        'port': int(state['port']), 'operation_timeout': 5,
-        'ssl': sqlaero.SSL(ca_file=ROOT / 'tls/ca.pem'),
-    }
-    settings.update(overrides)
-    if settings.get('unix_socket') is not None:
-        if 'host' not in overrides:
-            settings.pop('host')
-        if 'port' not in overrides:
-            settings.pop('port')
-    return sqlaero.connect(**settings)
+from tests._support.mysql_env import (
+    certificate_serial, tls_live as live, ROOT, requires_mysql, requires_mutable_tls,
+)
 
 
 def concurrent_read(read: Callable[[], Any]) -> list[Any]:
@@ -393,8 +359,9 @@ def test_all_ca_sources_accept_explanation_text_and_duplicate_valid_cas(
     connection.close()
 
 
-@pytest.mark.skipif(os.environ.get('SQLAERO_TEST_MUTABLE_TLS_ROOT') != str(ROOT),
-                    reason='requires explicit opt-in to reload the selected owned fixture TLS')
+@requires_mysql
+@pytest.mark.mutable_tls
+@requires_mutable_tls
 def test_bad_san_from_actual_peer_is_local_and_content_exceptions_are_not_cached(tmp_path: Path) -> None:
     """Reload only an explicitly selected owned server, always restoring it."""
     from tools.mysql_fixture import mysql_command, run
@@ -451,8 +418,9 @@ def test_bad_san_from_actual_peer_is_local_and_content_exceptions_are_not_cached
     assert server.read_bytes() == original
 
 
-@pytest.mark.skipif(os.environ.get('SQLAERO_TEST_MUTABLE_TLS_ROOT') != str(ROOT),
-                    reason='requires explicit opt-in to reload the selected owned fixture TLS')
+@requires_mysql
+@pytest.mark.mutable_tls
+@requires_mutable_tls
 @pytest.mark.parametrize(('server_version', 'minimum', 'maximum'), [
     ('TLSv1.2', 'TLSv1.3', None),
     ('TLSv1.3', 'TLSv1.2', 'TLSv1.2'),

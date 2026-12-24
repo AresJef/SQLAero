@@ -5,7 +5,7 @@ from uuid import UUID, uuid4
 import pytest
 
 from sqlaero import JSON, Cursor, DictCursor, SSCursor, SSDictCursor
-from test_public_connection import live, requires_mysql
+from tests._support.mysql_env import live, requires_mysql
 
 
 @requires_mysql

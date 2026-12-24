@@ -1,11 +1,11 @@
 """Polars uses shared native facts, complete names, and actual base storage."""
 
 # pyright: reportPrivateUsage=false
+
 from types import FrameType
 from typing import Any
 from collections.abc import Callable
 from datetime import date
-
 
 from decimal import Decimal
 import json
@@ -13,27 +13,30 @@ import os
 import subprocess
 import sys
 import pytest
+
 from sqlaero import _sqlaero, json_dumps
 from sqlaero.errors import OperationalError, SQLAeroErrorCode
+
+pytestmark = pytest.mark.optional_provider
 
 pl = pytest.importorskip("polars")
 
 
 def test_none_provider_entry_does_not_import_or_seed_the_identity_cache() -> None:
-    from test_shared_optional_provider_input import check_none_provider_entry
+    from tests._support.provider_probes import check_none_provider_entry
 
     check_none_provider_entry("polars", "provider.Series([1, 2])", b"[1,2]")
 
 
 @pytest.mark.parametrize("change", ["reload", "reimport"])
 def test_native_provider_reload_keeps_series_usable(change: str) -> None:
-    from test_shared_optional_provider_input import check_native_provider_reload
+    from tests._support.provider_probes import check_native_provider_reload
 
     check_native_provider_reload("polars", change)
 
 
 def test_initializing_numpy_does_not_interfere_with_polars() -> None:
-    from test_shared_optional_provider_input import check_provider_script
+    from tests._support.subprocess_runner import check_provider_script
 
     pytest.importorskip("numpy")
     check_provider_script("""
@@ -88,9 +91,8 @@ def test_initializing_numpy_does_not_interfere_with_polars() -> None:
     """)
 
 
-
 def test_cold_provider_export_change_during_catalog_preparation_is_rechecked() -> None:
-    from test_shared_optional_provider_input import check_provider_script
+    from tests._support.subprocess_runner import check_provider_script
 
     check_provider_script("""
         import polars as pl
@@ -118,7 +120,6 @@ def test_cold_provider_export_change_during_catalog_preparation_is_rechecked() -
         assert guesses == [Alternate]
         assert _sqlaero._encode_value(source).to_bytes() == b"(7,8)"
     """)
-
 
 
 @pytest.mark.parametrize(("source","sql","document"),[
@@ -233,28 +234,9 @@ def test_supported_real_subclasses_ignore_replacement_storage_and_conversion_hoo
 def test_unsafe_nul_name_export_is_rejected_before_entering_producer_callback(kind: str) -> None:
     # A faulty producer export can abort at its C callback. Keep this source
     # boundary counterexample in an isolated process so other cases finish.
-    code = "from tests.test_shared_polars_input import complete_names_case; complete_names_case(" + repr(kind) + ")"
-    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=20)
+    code = "from tests._support.provider_probes import complete_names_case; complete_names_case(" + repr(kind) + ")"
+    result = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True, timeout=20)
     assert result.returncode == 0, result.stderr
-
-
-def complete_names_case(kind: str) -> None:
-    dtype = pl.Struct([pl.Field("a\0x", pl.Int64), pl.Field("a\0y", pl.Int64)])
-    row = {"a\0x": 7, "a\0y": 8}
-    if kind in ("frame", "object_frame"):
-        source = pl.DataFrame([pl.Series("a\0x", [7]), pl.Series("a\0y", [8], dtype=pl.Object if kind == "object_frame" else pl.Int64)])
-        expected = [row]
-    else:
-        dtype = dtype if kind == "struct" else pl.List(dtype) if kind == "list" else pl.Array(dtype, 1)
-        source = pl.Series([row] if kind == "struct" else [[row]], dtype=dtype)
-        expected = [row] if kind == "struct" else [[row]]
-    # User-approved source limit: the current Polars exporter aborts on these
-    # names. The table/Struct examples above describe actual source values;
-    # they must be rejected, never truncated or turned into different values.
-    for operation in (json_dumps, _sqlaero._escape_projection):
-        with pytest.raises(TypeError, match="Polars.*contains NUL.*before export"):
-            operation(source)
-    assert (source.to_dicts() if kind in ("frame", "object_frame") else source.to_list()) == expected
 
 
 @pytest.mark.parametrize("empty", [False, True])
@@ -324,7 +306,8 @@ def test_unapproved_declared_schema_is_not_admitted_by_empty_or_null_values(size
         _sqlaero._encode_value(source)
 
 
-@pytest.mark.parametrize("entry", ["thin", "84", "97"])
+@pytest.mark.parametrize("entry", ["thin", pytest.param("84", marks=pytest.mark.mysql),
+                                    pytest.param("97", marks=pytest.mark.mysql)])
 def test_primitive_block_resource_diagnostics(entry: str) -> None:
     if entry != "thin" and "SQLAERO_TEST_MYSQL_ROOT" not in os.environ:
         pytest.skip("requires explicitly selected owned MySQL fixtures")
@@ -354,7 +337,7 @@ def test_primitive_block_resource_diagnostics(entry: str) -> None:
     if entry == "thin":
         verify(lambda value: _sqlaero._bind_sql(sql, (value,), limit=2048))
     else:
-        from test_public_connection import live
+        from tests._support.mysql_env import live
 
         with live(entry, max_allowed_packet="2KB") as connection, connection.cursor() as cursor:
             verify(lambda value: cursor.mogrify(sql, (value,)))
@@ -362,7 +345,7 @@ def test_primitive_block_resource_diagnostics(entry: str) -> None:
 
 @pytest.mark.parametrize("layout", ["generic", "short-first", "fast"])
 def test_primitive_provider_blocks_preserve_control(layout: str) -> None:
-    from _native_signal import NativeAlarm
+    from tests._native_signal import NativeAlarm
 
     np = pytest.importorskip("numpy")
     dtype = np.int8 if layout == "generic" else np.int64
@@ -481,7 +464,7 @@ def test_polars_schema_timeout_stops_next_callback(
 
 
 def test_polars_cold_frame_requires_a_published_binding() -> None:
-    from test_shared_optional_provider_input import check_provider_script
+    from tests._support.subprocess_runner import check_provider_script
 
     check_provider_script("""
         import polars as pl
@@ -577,7 +560,7 @@ def test_polars_object_item_is_resolved_for_each_row(monkeypatch: pytest.MonkeyP
 def test_polars_member_is_cloned_once_per_reached_value(monkeypatch: pytest.MonkeyPatch) -> None:
     from enum import Enum
 
-    from test_shared_json_input import _check_provider_member
+    from tests._support.provider_probes import check_provider_member as _check_provider_member
 
     class Frame(pl.DataFrame, Enum):
         def __new__(cls, n: int) -> Any:

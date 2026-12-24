@@ -5,9 +5,7 @@ from typing import SupportsFloat, TypeAlias, cast
 import pytest
 import sqlaero
 from sqlaero.errors import DataError
-
-from test_public_connection import connection as connection, requires_mysql
-
+from tests._support.mysql_env import connection as connection, requires_mysql
 
 CursorClass: TypeAlias = type[sqlaero.Cursor] | type[sqlaero.DictCursor]
 CursorFactory: TypeAlias = None | type[tuple[object, ...]] | type[dict[str, object]] | CursorClass

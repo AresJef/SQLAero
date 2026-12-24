@@ -4,7 +4,6 @@ from concurrent.futures import ThreadPoolExecutor
 import copy
 from functools import partial
 import inspect
-import json
 import os
 from pathlib import Path
 import pickle
@@ -17,8 +16,8 @@ from typing import Any
 from urllib.parse import quote
 
 import pytest
-from _native_signal import private_console_options
-from test_public_connection import ROOT, fixture_port, requires_mysql
+from tests._native_signal import private_console_options
+from tests._support.mysql_env import ROOT, fixture_port, fixture_state, requires_mysql
 
 from sqlaero import Compression, ConnectOptions, Connection, SSL, connect
 from sqlaero.errors import NotSupportedError, OperationalError, OperationalTimeoutError, SQLAeroErrorCode
@@ -396,7 +395,7 @@ def test_interrupt_inside_native_call(kind: str) -> None:
     source = """
 import sys
 sys.path.insert(0, sys.argv[1])
-from _native_signal import NativeAlarm, native_call_offsets
+from tests._native_signal import NativeAlarm, native_call_offsets
 from functools import partial
 from sqlaero import ConnectOptions
 
@@ -432,7 +431,7 @@ try:
 finally:
     alarm.close()
 """
-    subprocess.run([sys.executable, "-I", "-B", "-c", source, str(Path(__file__).parent), kind],
+    subprocess.run([sys.executable, "-I", "-B", "-c", source, str(Path(__file__).parent.parent), kind],
                    timeout=30, check=True, **private_console_options())
 
 
@@ -548,7 +547,7 @@ def test_concurrent_cold_properties() -> None:
 
 
 def fixture_options(label: str) -> ConnectOptions:
-    state = json.loads((ROOT / label / "state.json").read_text())
+    state = fixture_state(label)
     return ConnectOptions(user="sqlaero", password=state["test_password"], database="sqlaero_test",
                           port=fixture_port(label), operation_timeout=10,
                           ssl=SSL(mode="VERIFY_CA", ca_file=ROOT / "tls/ca.pem"))
@@ -601,7 +600,7 @@ def test_live_reuse(label: str, tmp_path: Path) -> None:
 @requires_mysql
 @pytest.mark.parametrize("label", ["84", "97"])
 def test_live_url_and_anonymous_tls(label: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    password = json.loads((ROOT / label / "state.json").read_text())["test_password"]
+    password = fixture_state(label)["test_password"]
     base = ConnectOptions.from_url(
         f"mysql://sqlaero@127.0.0.1:{fixture_port(label)}/sqlaero_test?ssl_mode=REQUIRED"
     ).replace(password=password, operation_timeout=10)

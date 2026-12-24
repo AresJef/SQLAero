@@ -8,7 +8,7 @@ from typing import Any, Never
 import re
 
 import pytest
-from _native_signal import NativeAlarm, native_call_offsets
+from tests._native_signal import NativeAlarm, native_call_offsets
 from sqlaero import CustomEscape, _sqlaero, connect
 
 

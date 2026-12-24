@@ -10,10 +10,10 @@ from uuid import uuid4
 import pytest
 import sqlaero
 from sqlaero.errors import InterfaceError, NotSupportedError, OperationalError, SQLAeroErrorCode
-from test_columnar_outputs import BACKENDS, kind, provider, rows, schema
-from test_public_connection import live, requires_mysql
+from tests._support.mysql_env import live, mysql_marks
+from tests._support.providers import BACKENDS, kind, provider, columnar_rows as rows, schema
 
-pytestmark = [requires_mysql, pytest.mark.parametrize("label", ["84", "97"])]
+pytestmark = [*mysql_marks, pytest.mark.parametrize("label", ["84", "97"])]
 POINT = struct.pack("<BIdd", 1, 1, 1.0, 2.0)
 RAW = struct.pack("<fff", 1.5, -0.0, 3.0)
 LINE = ((1., 2.), (3., 4.))

@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING, Any, cast
 import pytest
 import sqlaero
 from sqlaero import SSL
-from test_public_connection import ROOT, fixture_port, live, requires_mysql
+from tests._support.mysql_env import ROOT, fixture_port, live, requires_mysql
 
 if TYPE_CHECKING:
     from sqlaero import Compression

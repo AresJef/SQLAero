@@ -1,6 +1,6 @@
 """Public connection/cursor composition against the owned MySQL fixtures."""
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import inspect
@@ -12,9 +12,13 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
-from _native_signal import NativeAlarm, native_call_offsets
+from tests._native_signal import NativeAlarm, native_call_offsets
 from sqlaero import Connection, Cursor, SSL, connect
 from sqlaero.errors import InterfaceError, ProgrammingError
+from tests._support.mysql_env import (
+    fixture_port, fixture_state, live, connection as connection, ROOT, requires_mysql,
+)
+from tests._support.subprocess_runner import run_scripted_peer
 
 _JSON_SIGNAL_IDS = count(7812394560000)
 
@@ -123,41 +127,6 @@ def test_initial_err_uses_unnegotiated_protocol_format(
     assert caught.value.error_info.stage == 'connect'
     if server_error:
         assert caught.value.message == 'Too many connections'
-
-
-ROOT = Path(os.environ.get('SQLAERO_TEST_MYSQL_ROOT', '/private/tmp/sqlaero-mysql-501'))
-requires_mysql = pytest.mark.skipif('SQLAERO_TEST_MYSQL_ROOT' not in os.environ,
-                                   reason='requires explicitly selected owned MySQL fixtures')
-
-
-def fixture_port(label: str) -> int:
-    """Use the actual owned instance instead of assuming its default port."""
-    return int(json.loads((ROOT / label / 'state.json').read_text())['port'])
-
-
-def live(label: str, **overrides: Any) -> Connection:
-    """Read private fixture credentials without printing or persisting them."""
-    secret: dict[str, str] = json.loads((ROOT / label / 'state.json').read_text())
-    settings: dict[str, Any] = {
-        'user': 'sqlaero', 'password': secret['test_password'], 'database': 'sqlaero_test',
-        'operation_timeout': 5,
-    }
-    if os.name == 'nt':
-        settings.update(host='127.0.0.1', port=int(secret['port']),
-                        ssl=SSL(ca_file=ROOT / 'tls/ca.pem'))
-    else:
-        settings['unix_socket'] = ROOT / f'{label}.sock'
-    settings.update(overrides)
-    return connect(**settings)
-
-
-@pytest.fixture(params=['84', '97'])
-def connection(request: pytest.FixtureRequest) -> Iterator[Connection]:
-    value = live(str(request.param))
-    try:
-        yield value
-    finally:
-        value.close()
 
 
 @requires_mysql
@@ -904,7 +873,7 @@ def test_cross_thread_transaction_exit_cannot_consume_an_entry_waiting_for_its_a
     from sqlaero.errors import InterfaceBusyError
 
     label = '84' if connection.server_version.startswith('8.') else '97'
-    secret: dict[str, str] = json.loads((ROOT / label / 'state.json').read_text())
+    secret: dict[str, str] = fixture_state(label)
     armed, paused, resume, stopped = Event(), Event(), Event(), Event()
     with socket.socket() as listener, ThreadPoolExecutor(max_workers=2) as executor:
         listener.bind(('127.0.0.1', 0))
@@ -960,7 +929,7 @@ import sys
 import time
 import weakref
 sys.path.insert(0, TEST_HELPERS)
-from test_public_connection import live
+from tests._support.mysql_env import live
 from sqlaero.errors import ErrorInfo, SQLAeroError
 
 with live(LABEL) as connection, live(LABEL) as observer, ThreadPoolExecutor(max_workers=1) as executor:
@@ -998,7 +967,7 @@ with live(LABEL) as connection, live(LABEL) as observer, ThreadPoolExecutor(max_
         assert pending.result(timeout=5) == 1
 print('retired diagnostic callback completed without holding its state lock')
 '''
-    source = source.replace('LABEL', repr(label)).replace('TEST_HELPERS', repr(str(Path(__file__).resolve().parent)))
+    source = source.replace('LABEL', repr(label)).replace('TEST_HELPERS', repr(str(Path(__file__).resolve().parent.parent)))
     result = subprocess.run([sys.executable, '-'], input=source, text=True,
                             capture_output=True, timeout=20, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -1330,7 +1299,7 @@ def test_real_itemize_many_shapes_preserve_all_results_and_counts(connection: Co
                          ids=['tls-buffer-boundary', 'framing-work-boundary', 'multi-step'])
 def test_verified_tls_resumes_large_requests_without_losing_bytes(label: str, size: int) -> None:
     """Exercise TLS backpressure even when the platform normally uses a socket."""
-    secret: dict[str, str] = json.loads((ROOT / label / 'state.json').read_text())
+    secret: dict[str, str] = fixture_state(label)
     with live(label, host='127.0.0.1', port=int(secret['port']), unix_socket=None,
               ssl=SSL(ca_file=ROOT / 'tls/ca.pem'), operation_timeout=20) as value:
         info = value.tls_info
@@ -1685,7 +1654,7 @@ def test_direct_commit_lost_confirmation_reports_unknown_without_replay(label: s
 
     observed: list[str] = []
     with live(label) as observer, socket.socket() as listener, ThreadPoolExecutor(max_workers=1) as executor:
-        state: dict[str, str] = json.loads((ROOT / label / 'state.json').read_text())
+        state: dict[str, str] = fixture_state(label)
         listener.bind(('127.0.0.1', 0))
         endpoint = listener.getsockname()
         listener.listen(1)
@@ -1766,7 +1735,7 @@ from pathlib import Path
 from types import FrameType
 from typing import Any
 from sqlaero import SSL, connect
-from _native_signal import NativeAlarm
+from tests._native_signal import NativeAlarm
 from sqlaero.errors import OperationalError
 root = Path(sys.argv[1]); label = sys.argv[2]; mode = sys.argv[3]
 secret: dict[str, str] = json.loads((root / label / 'state.json').read_text())
@@ -1814,7 +1783,7 @@ finally:
     else: timer.cancel(); timer.join()
     connection.close()
 '''
-    code = 'import sys; sys.path.insert(0, ' + repr(str(Path(__file__).resolve().parent)) + ')\n' + code
+    code = 'import sys; sys.path.insert(0, ' + repr(str(Path(__file__).resolve().parent.parent)) + ')\n' + code
     completed = subprocess.run([sys.executable, '-c', code, str(ROOT), label, mode],
                                capture_output=True, text=True, timeout=8, check=False,
                                creationflags=subprocess.CREATE_NEW_CONSOLE if os.name == 'nt' else 0,
@@ -1868,20 +1837,6 @@ def test_connect_rejects_oversized_server_timeout_before_tcp(name: str) -> None:
         listener.setblocking(False)
         with pytest.raises(BlockingIOError):
             listener.accept()
-
-
-def run_scripted_peer(probe: str) -> None:
-    """Bound native lock and wire waits with an independent process deadline."""
-    import subprocess
-
-    setup = """
-import sys
-sys.path.insert(0, sys.argv[1])
-from test_buffered_reader import column, length
-from test_streaming_state_machine import _connection, _ok, _request, _send
-"""
-    subprocess.run([sys.executable, '-I', '-B', '-c', setup + probe, str(Path(__file__).parent)],
-                   check=True, timeout=20)
 
 
 def test_context_error_constructor_can_read_autocommit() -> None:

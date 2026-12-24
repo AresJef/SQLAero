@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, tzinfo
 import pytest
 
 from sqlaero import Cursor, DictCursor, SSCursor, SSDictCursor, _sqlaero, json_dumps
-from test_public_connection import live, requires_mysql
+from tests._support.mysql_env import live, requires_mysql
 
 np = pytest.importorskip("numpy")
 

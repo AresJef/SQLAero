@@ -10,7 +10,7 @@ import sys
 
 import pytest
 from sqlaero import _sqlaero
-from test_public_connection import requires_mysql
+from tests._support.mysql_env import requires_mysql
 
 
 @requires_mysql
@@ -29,11 +29,11 @@ def test_numpy_protocol_reentry_stops_before_later_callbacks_or_wire(
                               native=str(pathlib.Path(_sqlaero.__file__).resolve())))
     script = """
 import json, pathlib, sys
-sys.path.insert(0, str(pathlib.Path.cwd() / 'tests'))
+sys.path.insert(0, str(pathlib.Path.cwd()))
 import numpy as np
 import sqlaero
 from sqlaero.errors import InterfaceBusyError, InterfaceError
-from test_public_connection import live
+from tests._support.mysql_env import live
 options = json.loads(sys.argv[1])
 assert str(pathlib.Path(sqlaero._sqlaero.__file__).resolve()) == options['native']
 gil = sys._is_gil_enabled() if hasattr(sys, '_is_gil_enabled') else True

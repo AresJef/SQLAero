@@ -10,7 +10,6 @@ No public LOCAL PASS follows from those native tests alone.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
 from decimal import Decimal
 from enum import IntEnum
 import io
@@ -20,35 +19,20 @@ from typing import TYPE_CHECKING
 from uuid import uuid4
 
 import pytest
+
 from sqlaero import (
     ArrowCursor, Connection, Cursor, DictCursor, PandasCursor, PolarsCursor,
     SSArrowCursor, SSCursor, SSDictCursor, SSPandasCursor, SSPolarsCursor,
 )
 from sqlaero.errors import InterfaceError, NotSupportedError, SQLAeroError
-from test_public_connection import live, requires_mysql
-from tools.mysql_fixture import mysql_command, run as fixture_command
+from tests._support.mysql_env import (
+    admin_sql as admin, local_server as local_server, load_sql, live, requires_mysql,
+)
+
+pytestmark = pytest.mark.serial
 
 if TYPE_CHECKING:
     from sqlaero.typing import PathInput
-
-
-def admin(label: str, sql: str) -> str:
-    """Reuse the private fixture's credential-redacting administration bridge."""
-    return fixture_command(mysql_command(label), data=sql).strip()
-
-
-@pytest.fixture(scope='module', params=['84', '97'])
-def local_server(request: pytest.FixtureRequest) -> Iterator[str]:
-    """Temporarily enable LOCAL only on the explicitly selected owned instance."""
-    label = str(request.param)
-    original = admin(label, 'SELECT @@GLOBAL.local_infile')
-    assert original in {'0', '1'}
-    try:
-        admin(label, 'SET GLOBAL local_infile=ON')
-        yield label
-    finally:
-        admin(label, f'SET GLOBAL local_infile={original}')
-        assert admin(label, 'SELECT @@GLOBAL.local_infile') == original
 
 
 def cursor_for(connection: Connection, kind: str) -> Cursor | DictCursor | SSCursor | SSDictCursor:
@@ -61,11 +45,6 @@ def cursor_for(connection: Connection, kind: str) -> Cursor | DictCursor | SSCur
         return connection.cursor(streaming=True)
     assert kind == 'ss-dict'
     return connection.cursor(dict, streaming=True)
-
-
-def load_sql(table: str = 'local_rows') -> str:
-    """The filename marker binds a SQL label and never the actual source path."""
-    return f'LOAD DATA LOCAL INFILE %s INTO TABLE {table} CHARACTER SET utf8mb4'
 
 
 def make_table(connection: Connection, *, binary: bool = False) -> None:
@@ -609,7 +588,7 @@ def test_optional_source_types(local_server: str, provider: str) -> None:
 @requires_mysql
 def test_load_user_variables_are_reset_on_pool_return(local_server: str) -> None:
     from sqlaero import Pool
-    from test_pool import options
+    from tests._support.mysql_env import options
 
     table = 'local_pool_' + uuid4().hex
     with live(local_server) as owner, owner.cursor() as setup:

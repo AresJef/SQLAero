@@ -9,7 +9,7 @@ import pytest
 from sqlaero import Connection, sqlfunc
 from sqlaero.typing import EscapeInput
 
-from test_public_connection import connection as connection, requires_mysql
+from tests._support.mysql_env import connection as connection, requires_mysql
 
 
 NUMERIC: tuple[tuple[str, tuple[object, ...], str, object, tuple[str, ...]], ...] = (

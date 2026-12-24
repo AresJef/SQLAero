@@ -7,7 +7,7 @@ import pytest
 from datetime import datetime, timedelta
 from uuid import uuid4
 from sqlaero import JSON, Cursor, DictCursor, SSCursor, SSDictCursor, _sqlaero, json_dumps
-from test_public_connection import live, requires_mysql
+from tests._support.mysql_env import live, requires_mysql
 
 np = pytest.importorskip("numpy")
 

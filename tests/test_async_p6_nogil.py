@@ -12,6 +12,11 @@ import sys
 import sysconfig
 from threading import Barrier
 
+if __name__ != "__main__":
+    import pytest
+
+    pytestmark = [pytest.mark.nogil, pytest.mark.heavy]
+
 THREADS = 6
 ROUNDS = 12
 
@@ -28,11 +33,12 @@ def stress() -> None:
     from sqlaero import AsyncPool, ConnectOptions
     from sqlaero.retry import Retry, RetryRule
     imported = gil()
-    sys.path.insert(0, str(Path(__file__).parent))
-    from test_async_cancellation_matrix import capture, checkout, wait_until
-    from test_buffered_reader import column
-    from test_pool import options
-    from test_streaming_state_machine import _ok, _request, _rows, _send
+    sys.path.insert(0, str(Path(__file__).parent.parent))
+    from tests._support.loopback import capture
+    from tests._support.commands import checkout
+    from tests._support.timing import wait_until_async as wait_until
+    from tests._support.mysql_env import options
+    from tests._support.wire import column, ok as _ok, request as _request, rows as _rows, send as _send
 
     def script(peer: socket.socket) -> None:
         for _ in range(ROUNDS):

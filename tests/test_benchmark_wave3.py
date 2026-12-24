@@ -8,8 +8,9 @@ import sys
 from typing import Any
 
 import pytest
-from test_local_infile import local_server as local_server
-from test_public_connection import requires_mysql
+from tests._support.mysql_env import local_server as local_server, requires_mysql
+
+pytestmark = pytest.mark.benchmark_tool
 
 TOOLS = Path(__file__).resolve().parents[1] / "tools"
 

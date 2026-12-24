@@ -17,7 +17,9 @@ from typing import Any
 import zlib
 
 import pytest
-from test_local_infile import local_server as local_server
+from tests._support.mysql_env import local_server as local_server
+
+pytestmark = pytest.mark.benchmark_tool
 
 
 @pytest.fixture
@@ -80,6 +82,7 @@ def test_tls_inputs_are_six_cpu_recipes_without_changing_network_inputs(runner: 
             runner.target(case, None, object(), {})
 
 
+@pytest.mark.mysql
 @pytest.mark.skipif('SQLAERO_TEST_MYSQL_ROOT' not in os.environ,
                     reason='requires explicitly selected owned MySQL fixtures')
 def test_tls_six_recipes_use_installed_native_and_owned_mysql_oracles(
@@ -135,6 +138,7 @@ def test_tls_six_recipes_use_installed_native_and_owned_mysql_oracles(
         record_property('tls_recipe_completed', completed)
 
 
+@pytest.mark.mysql
 @pytest.mark.skipif("SQLAERO_TEST_MYSQL_ROOT" not in os.environ,
                     reason="requires explicitly selected owned MySQL fixtures")
 @pytest.mark.parametrize("recipe", ["local/N10000", "prepared/first/R1"])

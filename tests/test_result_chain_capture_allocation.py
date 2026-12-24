@@ -7,6 +7,7 @@ import sys
 import pytest
 
 
+@pytest.mark.mysql
 @pytest.mark.skipif('SQLAERO_TEST_MYSQL_ROOT' not in os.environ,
                     reason='requires explicitly selected owned MySQL fixtures')
 def test_capture_allocation_never_replaces_immediate_unicode_failure() -> None:

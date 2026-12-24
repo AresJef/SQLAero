@@ -16,10 +16,10 @@ from types import new_class
 
 import pytest
 
-from _native_signal import private_console_options
+from tests._native_signal import private_console_options
 
 from sqlaero import JSON, Cursor, DictCursor, SSCursor, SSDictCursor, _sqlaero, json_dumps
-from test_public_connection import live, requires_mysql
+from tests._support.mysql_env import live, requires_mysql
 
 
 class Values(Enum):
@@ -182,7 +182,7 @@ def test_long_enum_chain_checks_signals_inside_the_native_call(
     script = "target = " + repr(target) + "\n" + textwrap.dedent("""
         from enum import Enum
         import time
-        from _native_signal import NativeAlarm, native_call_offsets
+        from tests._native_signal import NativeAlarm, native_call_offsets
         from sqlaero import _sqlaero, json_dumps
         started = time.monotonic()
         Chain = Enum('Chain', {f'V{i}': i for i in range(50000)})
@@ -223,7 +223,7 @@ def test_long_enum_chain_checks_signals_inside_the_native_call(
         print('enum alarm closed', time.monotonic() - started, flush=True)
     """)
     environment = dict(os.environ)
-    environment["PYTHONPATH"] = str(Path(__file__).parent) + os.pathsep + environment.get("PYTHONPATH", "")
+    environment["PYTHONPATH"] = str(Path(__file__).parent.parent) + os.pathsep + environment.get("PYTHONPATH", "")
     result = subprocess.run([sys.executable, "-c", script], **private_console_options(environment),
                             capture_output=True, text=True, timeout=60)
     record_property('enum_subprocess_stages', result.stdout)

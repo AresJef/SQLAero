@@ -6,28 +6,16 @@ from inspect import signature
 import json
 from pathlib import Path
 from threading import Barrier
-from typing import Literal, get_args, get_origin, get_type_hints
+from typing import get_args, get_origin, get_type_hints
 from uuid import uuid4
 
 import pytest
 from sqlaero import Connection, CustomEscape, JSON, json_dumps, sqlfunc, sqlintv
 from sqlaero import _sqlaero  # pyright: ignore[reportPrivateUsage]
 from sqlaero.errors import InterfaceBusyError, InterfaceError, NotSupportedError, ProgrammingError
-
-from test_feature_expansion_a_planner import plan
-from test_prepared_cursor import statement_counts
-from test_public_connection import connection as connection, live, requires_mysql
-
-
-def text_command_count(connection: Connection, command: Literal["Com_select", "Com_insert"]) -> int:
-    with connection.cursor() as observer:
-        observer.execute(f"SHOW SESSION STATUS LIKE '{command}'")
-        row = observer.fetchone()
-        assert row is not None and row[0] == command
-        value = row[1]
-        assert isinstance(value, str)
-        return int(value)
-    raise AssertionError(f"Unable to read {command} from the MySQL session")
+from tests._support.mysql_env import connection as connection, live, requires_mysql
+from tests._support.native import plan
+from tests._support.providers import text_command_count, statement_counts
 
 
 def test_custom_escape_constructor_keeps_read_only_references() -> None:

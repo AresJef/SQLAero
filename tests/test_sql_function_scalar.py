@@ -10,7 +10,7 @@ import pytest
 from sqlaero import Connection, sqlfunc
 from sqlaero.typing import EscapeInput
 
-from test_public_connection import connection as connection, requires_mysql
+from tests._support.mysql_env import connection as connection, requires_mysql
 
 
 EXAMPLE_UUID = UUID("934411c6-928d-11ed-a1eb-0242ac120002")

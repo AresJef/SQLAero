@@ -4,7 +4,7 @@ import pytest
 
 from sqlaero import SSCursor, SSDictCursor
 from sqlaero.errors import OperationalTimeoutError, SQLAeroError
-from test_public_connection import live, requires_mysql
+from tests._support.mysql_env import live, requires_mysql
 
 
 @requires_mysql

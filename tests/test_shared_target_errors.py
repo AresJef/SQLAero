@@ -10,7 +10,7 @@ import pytest
 
 from sqlaero import Cursor, DictCursor, SSCursor, SSDictCursor, _sqlaero, json_dumps
 from sqlaero.errors import OperationalError, SQLAeroErrorCode
-from test_public_connection import live, requires_mysql
+from tests._support.mysql_env import live, requires_mysql
 
 
 @pytest.mark.parametrize(("missing", "coordinates", "diagnostic"), [
@@ -91,7 +91,8 @@ def _primitive_vector(provider: str) -> tuple[Any, Sequence[object], int]:
 
 
 @pytest.mark.parametrize("provider", ["pandas", "pandas-bool"])
-@pytest.mark.parametrize("entry", ["thin", "84", "97"])
+@pytest.mark.parametrize("entry", ["thin", pytest.param("84", marks=pytest.mark.mysql),
+                                    pytest.param("97", marks=pytest.mark.mysql)])
 def test_primitive_block_resource_diagnostics(provider: str, entry: str) -> None:
     if entry != "thin" and "SQLAERO_TEST_MYSQL_ROOT" not in os.environ:
         pytest.skip("requires explicitly selected owned MySQL fixtures")

@@ -15,8 +15,8 @@ import pytest
 from sqlaero import Cursor, DictCursor, SSCursor, SSDictCursor, JSON
 from sqlaero import _sqlaero
 from sqlaero.errors import InterfaceBusyError, InterfaceError, SQLAeroErrorCode
-from test_public_connection import live, requires_mysql
-from _native_signal import NativeAlarm
+from tests._support.mysql_env import live, requires_mysql
+from tests._native_signal import NativeAlarm
 
 
 @pytest.mark.parametrize("kind", ["text", "bytes", "range"])

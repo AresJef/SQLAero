@@ -2,9 +2,6 @@
 # pyright: reportPrivateUsage=false
 
 import asyncio
-from collections.abc import Callable, Generator
-from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager
 from importlib.util import find_spec
 from pathlib import Path
 import socket
@@ -15,85 +12,19 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
-from sqlaero import AsyncConnection, AsyncPool, ConnectOptions, CustomEscape, SSL, aconnect
+from sqlaero import AsyncConnection, AsyncPool, ConnectOptions, CustomEscape, aconnect
 from sqlaero import AsyncArrowCursor, _async_bridge, errors
 from sqlaero.errors import InterfaceError, OperationalTimeoutError, SQLAeroError
-from test_buffered_reader import column
-from test_streaming_state_machine import _initialize, _session_settings, _ok, _request, _rows, _send
-
-
-@contextmanager
-def capture(
-    *scripts: Callable[[socket.socket], None], raw: bool = False, database: bytes | None = None,
-) -> Generator[ConnectOptions]:
-    with socket.socket() as listener, ThreadPoolExecutor(len(scripts) + 1) as workers:
-        listener.bind(("127.0.0.1", 0))
-        listener.listen()
-        listener.settimeout(8)
-
-        def handle(slot: Future[socket.socket], script: Callable[[socket.socket], None]) -> None:
-            with slot.result() as peer:
-                peer.settimeout(8)
-                if not raw:
-                    _initialize(peer, True, database=database)
-                script(peer)
-
-        slots = [Future[socket.socket]() for _ in scripts]
-        started = Event()
-
-        def serve() -> None:
-            try:
-                started.set()
-                for slot in slots:
-                    # A failed thread start can leave serve queued for a released handler.
-                    if slot.cancelled():
-                        return
-                    conn, _ = listener.accept()
-                    slot.set_result(conn)
-            finally:
-                for slot in slots:
-                    slot.cancel()
-            for job in jobs:
-                job.result()
-
-        try:
-            # Reserve every handler before short-lived peers can return workers to the pool.
-            jobs = [workers.submit(handle, slot, script) for slot, script in zip(slots, scripts)]
-            server = workers.submit(serve)
-            # Keep startup cleanup active until serve has entered its try block.
-            if not started.wait(8):
-                raise TimeoutError("loopback server did not start")
-        except BaseException:
-            # Submission can be interrupted before serve can release waiting handlers.
-            for slot in slots:
-                slot.cancel()
-            raise
-
-        yield ConnectOptions(user="fixture", port=listener.getsockname()[1],
-                             ssl=SSL(mode="DISABLED"), operation_timeout=5)
-        server.result()
-
-
-def silence(peer: socket.socket) -> None:
-    tail = bytearray()
-    while chunk := peer.recv(4096):
-        tail.extend(chunk)
-    assert tail == b""
-
-
-def quit_only(peer: socket.socket) -> None:
-    assert _request(peer) == b"\x01"
-    silence(peer)
-
-
-async def wait_until(ready: Callable[[], bool]) -> None:
-    async with asyncio.timeout(4):
-        while not ready():
-            await asyncio.sleep(0.001)
-
-
-async def checkout(pool: AsyncPool) -> AsyncConnection:
-    return await pool.acquire()
+from tests._support.commands import (
+    silence, quit_only, checkout, acknowledge, begin, expect_command, DUPLICATE_KEY, refresh, duplicate,
+    stats,
+)
+from tests._support.loopback import capture
+from tests._support.timing import wait_until_async as wait_until
+from tests._support.wire import (
+    column, initialize as _initialize, session_settings as _session_settings, ok as _ok, request as _request,
+    rows as _rows, send as _send,
+)
 
 
 @pytest.mark.parametrize("kind", ["transaction", "pool_transaction", "stream", "pool_stream",
@@ -257,15 +188,6 @@ def test_rollback_failure_preserves_primary() -> None:
 
     with capture(script) as settings:
         asyncio.run(run(settings))
-
-def acknowledge(p: socket.socket, b: bytes, status: int = 2) -> None:
-    got = _request(p)
-    assert got == b, (got, b)
-    _send(p, [_ok(status)])
-
-
-def begin(p: socket.socket) -> None:
-    acknowledge(p, b"\x03START TRANSACTION", 3)
 
 
 def dirty(p: socket.socket, st: int = 2) -> None:
@@ -482,36 +404,6 @@ def test_return_local_errors() -> None:
                 await pool.close()
 
     asyncio.run(run())
-
-
-def expect_command(
-    peer: socket.socket, expected: bytes, response: bytes | None = None
-) -> None:
-    got = _request(peer)
-    assert got == expected, (got, expected)
-    if response:
-        _send(peer, [response])
-
-
-DUPLICATE_KEY = b"\xff\x26\x04#23000duplicate"
-
-
-def refresh(p: socket.socket, err: bool = False) -> None:
-    got = _request(p)
-    assert got.startswith(b"\x03SELECT @@SESSION.character_set_client,"), got
-    vals = (b"utf8mb4",) * 3 + (b"utf8mb4_0900_ai_ci", b"", b"+00:00")
-    _send(
-        p,
-        [DUPLICATE_KEY]
-        if err
-        else _rows([column(f"f{i}") for i in range(6)], [vals], status=3),
-    )
-
-
-async def duplicate(c: AsyncConnection) -> None:
-    with pytest.raises(SQLAeroError) as e:
-        await c.cursor().execute("BAD")
-    assert e.value.code == 1062
 
 
 def test_savepoints() -> None:
@@ -979,12 +871,6 @@ def test_parallel_open_eof(close: bool, good: int) -> None:
             await p.close()
 
     asyncio.run(run())
-
-
-def stats(pool: AsyncPool, **expected: int) -> None:
-    snapshot = pool.stats()
-    for name, value in expected.items():
-        assert getattr(snapshot, name) == value, (name, snapshot)
 
 
 def test_late_open_after_reopen() -> None:
@@ -1571,25 +1457,16 @@ def test_pool_reset_init_settlement(stage: str) -> None:
 
 @pytest.mark.parametrize("mode", ["truncate", "timeout", "cancel"])
 def test_pool_local_settlement(mode: str, tmp_path: Path) -> None:
-    from test_local_infile import load_sql
-    from test_streaming_state_machine import _read
+    from tests._support.mysql_env import load_sql
+    from tests._support.wire import read as _read
 
     path = tmp_path / "source.tsv"
     path.write_bytes(b"1\tone\n" if mode == "truncate" else b"x" * (16 << 20))
     uploading = Event()
     release = Event()
 
-    def advertise(sock: socket.socket, packets: list[bytes], *, first: int = 1) -> None:
-        if first == 0:
-            greeting = bytearray(packets[0])
-            capabilities = greeting.index(0, 1) + 1 + 4 + 8 + 1
-            greeting[capabilities] |= 0x80  # CLIENT_LOCAL_FILES
-            packets = [bytes(greeting)]
-        _send(sock, packets, first=first)
-
     def peer(sock: socket.socket) -> None:
-        with patch("test_streaming_state_machine._send", advertise):
-            _initialize(sock, True)
+        _initialize(sock, True, capabilities=0x80)
         assert _request(sock).startswith(b"\x03LOAD DATA LOCAL INFILE ")
         if mode == "truncate":
             path.write_bytes(b"")

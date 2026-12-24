@@ -7,6 +7,7 @@ import sys
 import pytest
 
 
+@pytest.mark.mysql
 @pytest.mark.skipif('SQLAERO_TEST_MYSQL_ROOT' not in os.environ,
                     reason='requires explicitly selected owned MySQL fixtures')
 @pytest.mark.parametrize('kind', ['unicode', 'native', 'unavailable'])

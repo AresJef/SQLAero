@@ -14,13 +14,12 @@ from uuid import uuid4
 import pytest
 import sqlaero
 from sqlaero.errors import InterfaceBusyError, OperationalTimeoutError, SQLAeroError
-from test_callproc_cursor import (
-    IDS, PREFIX, Routines, drain, formatted, quote, readonly_outputs, scalar,
-    session_variables, streaming,
+from tests._support.mysql_env import live, mysql_marks
+from tests._support.providers import drain
+from tests._support.routines import (
+    IDS, PREFIX, Routines, formatted, quote, readonly_outputs, scalar, session_variables, streaming,
+    routines as routines,
 )
-from test_callproc_cursor import routines as routines
-from test_public_connection import live, requires_mysql
-
 
 CursorType: TypeAlias = (
     type[sqlaero.Cursor] | type[sqlaero.DictCursor]
@@ -28,7 +27,7 @@ CursorType: TypeAlias = (
 )
 CursorValue: TypeAlias = sqlaero.Cursor | sqlaero.DictCursor | sqlaero.SSCursor | sqlaero.SSDictCursor
 KINDS: tuple[CursorType, ...] = (sqlaero.Cursor, sqlaero.DictCursor, sqlaero.SSCursor, sqlaero.SSDictCursor)
-pytestmark = requires_mysql
+pytestmark = mysql_marks
 
 
 @pytest.mark.parametrize('kind', KINDS)

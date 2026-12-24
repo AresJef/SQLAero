@@ -10,7 +10,7 @@ import pytest
 from sqlaero import Connection
 from sqlaero.errors import InterfaceError, SQLAeroErrorCode
 from sqlaero.typing import EscapeInput
-from test_public_connection import live, requires_mysql
+from tests._support.mysql_env import live, requires_mysql
 
 
 AWARE = datetime(2024, 1, 2, 3, 4, 5, 123456, tzinfo=timezone(timedelta(hours=8)))

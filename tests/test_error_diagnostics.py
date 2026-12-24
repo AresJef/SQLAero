@@ -1,5 +1,9 @@
 """Immutable diagnostic ownership, real Python chains, and safe display."""
 
+from collections.abc import Generator
+from contextlib import contextmanager
+import socket
+from threading import Event
 from concurrent.futures import ThreadPoolExecutor
 import errno
 import gc
@@ -9,10 +13,12 @@ import tracemalloc
 import weakref
 
 import pytest
+from sqlaero import Connection
 from sqlaero.errors import ErrorInfo, SQLAeroError
 
-from _native_signal import NativeAlarm
-from test_streaming_state_machine import rollback_failure_peer
+from tests._native_signal import NativeAlarm
+from tests._support.loopback import connection as _connection
+from tests._support.wire import IN_TRANSACTION as _IN_TRANSACTION, ok as _ok, request as _request, send as _send
 
 
 @pytest.mark.parametrize('subclass', [False, True], ids=['server-error', 'native-subclass'])
@@ -132,14 +138,14 @@ def test_native_secondary_note_and_snapshot_bound_capture_allocation(wide_code: 
             from pathlib import Path
             import subprocess
             import sys
-            from _native_signal import private_console_options
+            from tests._native_signal import private_console_options
 
             subprocess.run(
                 [sys.executable, '-I', '-B', '-c',
                  'import sys; sys.path.insert(0, sys.argv[1]); '
-                 'from test_error_diagnostics import _check_capture_allocation; '
+                 'from tests.test_error_diagnostics import _check_capture_allocation; '
                  '_check_capture_allocation(sys.argv[2] == "True")',
-                 str(Path(__file__).parent), str(wide_code)],
+                 str(Path(__file__).parent.parent), str(wide_code)],
                 **private_console_options(), check=True, timeout=30,
             )
         else:
@@ -378,7 +384,7 @@ from functools import partial
 import sys
 from typing import Any
 sys.path.insert(0, TEST_HELPERS)
-from test_buffered_reader import column, packets
+from tests._support.wire import column, packets
 from sqlaero import connect
 from sqlaero._sqlaero import _prepare_encoder, _rows_from_packets
 from sqlaero.errors import SQLAeroError
@@ -464,7 +470,7 @@ else:
     verify(prepare()())
 print('shared boundary allocation failures propagated as MemoryError:', failures)
 '''
-    source = source.replace('KIND', repr(kind)).replace('TEST_HELPERS', repr(str(Path(__file__).resolve().parent)))
+    source = source.replace('KIND', repr(kind)).replace('TEST_HELPERS', repr(str(Path(__file__).resolve().parent.parent)))
     result = subprocess.run([sys.executable, '-'], input=source, text=True,
                             capture_output=True, timeout=20, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -1134,7 +1140,7 @@ def test_five_thousand_preexisting_causes_survive_the_dynamic_limit() -> None:
 @pytest.mark.parametrize('phase', ['capture', 'traceback'])
 def test_native_diagnostic_signal_checkpoint_interrupts_and_allows_retry(phase: str) -> None:
     from contextlib import closing
-    from _native_signal import NativeAlarm, native_call_offsets
+    from tests._native_signal import NativeAlarm, native_call_offsets
 
     target: object
     attribute = 'error_info' if phase == 'capture' else 'traceback'
@@ -1392,3 +1398,20 @@ def test_snapshot_code_display_exceeds_python_decimal_limit(sign: int) -> None:
     assert str(error) == f'Error [{spelling}]: wide'
     assert f'code={spelling},' in str(info)
     assert f'code={spelling},' in repr(info)
+
+
+@contextmanager
+def rollback_failure_peer(response: bytes | None) -> Generator[tuple[Connection, Event]]:
+    rollback_received = Event()
+
+    def script(peer: socket.socket) -> None:
+        assert _request(peer) == b'\x03START TRANSACTION'
+        _send(peer, [_ok(_IN_TRANSACTION)])
+        assert _request(peer) == b'\x03ROLLBACK AND NO CHAIN NO RELEASE'
+        rollback_received.set()
+        if response is not None:
+            _send(peer, [response])
+        assert peer.recv(1) == b''
+
+    with _connection(script) as connection:
+        yield connection, rollback_received

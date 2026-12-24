@@ -9,7 +9,7 @@ import pytest
 
 from sqlaero import JSON, Cursor, DictCursor, SSCursor, SSDictCursor, _sqlaero, json_dumps
 from sqlaero.errors import OperationalError, SQLAeroErrorCode
-from test_public_connection import live, requires_mysql
+from tests._support.mysql_env import live, requires_mysql
 
 
 def test_utf8_packet_capacity_stops_before_a_later_json_source_protocol() -> None:

@@ -9,10 +9,8 @@ import pytest
 from sqlaero import Connection, CustomEscape, sqlfunc, sqlintv
 from sqlaero import _sqlaero  # pyright: ignore[reportPrivateUsage]
 from sqlaero.typing import EscapeInput
-
-from test_custom_escape import text_command_count
-from test_public_connection import connection as connection, requires_mysql
-
+from tests._support.mysql_env import connection as connection, requires_mysql
+from tests._support.providers import text_command_count
 
 CASES: tuple[tuple[str, tuple[object, ...], str], ...] = (
     ("ADDDATE", ("2026-11-27", 2), "ADDDATE('2026-11-27',2)"),

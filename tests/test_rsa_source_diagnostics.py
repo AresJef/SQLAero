@@ -14,7 +14,7 @@ from sqlaero import SSL, connect
 from sqlaero.errors import ErrorInfo, OperationalError, SQLAeroErrorCode
 
 # Reuse the existing exact Windows DACL/POSIX mode restoration boundary.
-from test_tls_material_boundaries import _deny_ca_read  # pyright: ignore[reportPrivateUsage]
+from tests._support.permissions import deny_ca_read as _deny_ca_read
 
 
 _MALFORMED = b'OWNED_MALFORMED_RSA_PEM_SENTINEL'
@@ -118,12 +118,12 @@ from pathlib import Path
 import sys
 assert os.geteuid() != 0
 sys.path.insert(0, sys.argv[2])
-from test_rsa_source_diagnostics import _assert_permission_failure
+from tests.test_rsa_source_diagnostics import _assert_permission_failure
 _assert_permission_failure(Path(sys.argv[1]))
 print('RSA permission source and restoration verified')
 '''
             child = subprocess.run([sys.executable, '-c', code, str(member),
-                                    str(Path(__file__).resolve().parent)],
+                                    str(Path(__file__).resolve().parent.parent)],
                                    user=identity.pw_uid, group=identity.pw_gid, extra_groups=[],
                                    capture_output=True, text=True, timeout=8, check=False)
             assert child.returncode == 0, child.stdout + child.stderr

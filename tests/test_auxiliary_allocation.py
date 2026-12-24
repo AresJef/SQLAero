@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 import sqlaero
-from test_public_connection import requires_mysql
+from tests._support.mysql_env import requires_mysql
 
 
 CHILD = r'''
@@ -30,7 +30,7 @@ assert bool(gil_enabled()) is (not free_threaded)
 import sqlaero
 native = sys.modules['sqlaero._sqlaero']
 from sqlaero.errors import InterfaceBusyError
-from test_public_connection import live
+from tests._support.mysql_env import live
 assert bool(gil_enabled()) is (not free_threaded)
 kind, expected_hash = sys.argv[1:3]
 native_path = Path(native.__file__).resolve()
@@ -127,7 +127,7 @@ def test_python_output_allocation_faults_remain_retryable_and_preserve_unread_wi
     native_hash = hashlib.sha256(Path(native.__file__).read_bytes()).hexdigest()
     environment = os.environ.copy()
     environment["PYTHONPATH"] = os.pathsep.join((str(Path(sqlaero.__file__).resolve().parent.parent),
-                                                str(Path(__file__).resolve().parent)))
+                                                str(Path(__file__).resolve().parent.parent)))
     environment["PYTHONIOENCODING"] = "utf-8"
     result = subprocess.run([sys.executable, "-", kind, native_hash], input=CHILD, text=True,
                             encoding="utf-8", capture_output=True, timeout=45, check=False,

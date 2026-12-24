@@ -19,20 +19,20 @@ from typing import Any, cast
 import weakref
 
 import pytest
-from _native_signal import NativeAlarm, native_call_offsets
-from test_callproc_cursor import Routines, routines as routines, target_command_counts
-from test_public_connection import live, requires_mysql
-from test_shared_optional_provider_input import (
-    check_optional_provider_reload,
-    check_optional_provider_unready,
-    check_provider_descriptor,
-    check_provider_import_pause,
-    check_provider_public_table,
-    check_provider_rebinding,
-    check_provider_script,
-)
+
+from tests._native_signal import NativeAlarm, native_call_offsets
 
 from sqlaero import _sqlaero, json_dumps
+from tests._support.mysql_env import live, requires_mysql
+from tests._support.provider_probes import (
+    check_optional_provider_reload, check_optional_provider_unready, check_provider_descriptor,
+    check_provider_import_pause, check_provider_public_table, check_provider_rebinding,
+)
+from tests._support.providers import target_command_counts
+from tests._support.routines import Routines, routines as routines
+from tests._support.subprocess_runner import check_provider_script
+
+pytestmark = pytest.mark.optional_provider
 
 pa = pytest.importorskip("pyarrow")
 

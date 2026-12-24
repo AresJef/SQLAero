@@ -1,21 +1,14 @@
 """Offline protocol boundaries for stream navigation and transaction cleanup."""
 
 import _thread
-from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
 from datetime import datetime, timedelta, tzinfo
 import gc
-import mmap
 import operator
-from pathlib import Path
-import select
 import signal
 import socket
 import struct
-import subprocess
 import sys
-from tempfile import NamedTemporaryFile
 from threading import Event
 from time import perf_counter, sleep
 from types import FrameType
@@ -29,137 +22,17 @@ from sqlaero.errors import (
     SQLAeroError, SQLAeroErrorCode,
 )
 
-from _native_signal import NativeAlarm, private_console_options
-from test_buffered_reader import column, packets
+from tests._native_signal import NativeAlarm
+from tests._support.commands import deferred_statement_closes as _deferred_statement_closes
+from tests._support.loopback import connection as _connection
+from tests._support.publication import publication_connection
+from tests._support.subprocess_runner import run_with_gil
+from tests._support.wire import (
+    AUTOCOMMIT as _AUTOCOMMIT, IN_TRANSACTION as _IN_TRANSACTION, STATEMENT as _STATEMENT, send as _send,
+    request as _request, ok as _ok, rows as _rows, initialize as _initialize, column,
+)
 
-
-_AUTOCOMMIT = 2
-_IN_TRANSACTION = 3
 _MORE = 8
-_STATEMENT = (17).to_bytes(4, 'little')
-
-
-def _send(peer: socket.socket, payloads: list[bytes], *, first: int = 1) -> None:
-    peer.sendall(b''.join(
-        len(payload).to_bytes(3, 'little') + bytes([sequence % 256]) + payload
-        for sequence, payload in enumerate(payloads, first)
-    ))
-
-
-def _read(peer: socket.socket, size: int) -> bytes:
-    data = bytearray()
-    while len(data) < size:
-        part = peer.recv(size - len(data))
-        if not part:
-            raise EOFError('scripted peer ended before the expected packet')
-        data.extend(part)
-    return bytes(data)
-
-
-def _request(peer: socket.socket, *, seq: int = 0) -> bytes:
-    header = _read(peer, 4)
-    assert header[3] == seq
-    return _read(peer, int.from_bytes(header[:3], 'little'))
-
-
-def _ok(status: int = _AUTOCOMMIT) -> bytes:
-    return b'\x00\x00\x00' + status.to_bytes(2, 'little') + b'\x00\x00\x00'
-
-
-def _rows(
-    columns: list[bytes], rows: list[tuple[bytes | None, ...]], *, status: int = _AUTOCOMMIT,
-) -> list[bytes]:
-    result = packets(columns, rows)
-    result[-1] = b'\xfe' + _ok(status)[1:]
-    return result
-
-
-def _initialize(
-    peer: socket.socket, multi: bool, *, expect_no_settings: bool = False, database: bytes | None = None,
-) -> None:
-    # Protocol 4.1, secure connection, plugin auth, session tracking, and
-    # deprecated EOF. Requests are asserted before any scripted response.
-    capabilities = 0x019EA200
-    if database is not None:
-        capabilities |= 8
-    if multi:
-        capabilities |= 0x00010000
-    greeting = (
-        b'\x0a8.4.0\x00\x01\x00\x00\x00abcdefgh\x00'
-        + (capabilities & 0xffff).to_bytes(2, 'little')
-        + b'\xff\x02\x00'
-        + (capabilities >> 16).to_bytes(2, 'little')
-        + b'\x15' + bytes(10) + b'ijklmnopqrst\x00caching_sha2_password\x00'
-    )
-    _send(peer, [greeting], first=0)
-    _request(peer, seq=1)
-    _send(peer, [_ok()], first=2)
-    _session_settings(peer, database, expect_no_settings)
-
-
-def _session_settings(
-    peer: socket.socket, database: bytes | None, expect_no_settings: bool = False,
-) -> None:
-    assert _request(peer) == b'\x03SELECT @@SESSION.max_allowed_packet,DATABASE()'
-    _send(peer, _rows([column('packet'), column('database')], [(b'1048576', database)]))
-    if expect_no_settings:
-        assert peer.recv(1) == b''
-        return
-    assert _request(peer).startswith(b'\x03SET SESSION ')
-    _send(peer, [_ok()])
-    assert _request(peer).startswith(b'\x03SELECT @@SESSION.autocommit,')
-    values = (
-        b'1', b'+00:00', b'', b'utf8mb4', b'utf8mb4', b'utf8mb4', b'utf8mb4_0900_ai_ci',
-        b'30', b'60', b'28800', b'50', b'1048576', b'*', b'1', b'1',
-    )
-    _send(peer, _rows([column(f'f{i}', 253, 255) for i in range(len(values))], [values]))
-
-
-@contextmanager
-def _connection(
-    script: Callable[[socket.socket], None], *, multi: bool = True, limit: int = 32 * 1024,
-    send_limit: int = 64 * 1024 * 1024, statement_cache_size: int = 0,
-) -> Generator[Connection]:
-    # Fixed packet scripts expect one-shot handles unless they opt into reuse.
-    with socket.socket() as listener, ThreadPoolExecutor(max_workers=1) as executor:
-        listener.bind(('127.0.0.1', 0))
-        listener.listen(1)
-        listener.settimeout(5)
-
-        def run() -> None:
-            with listener.accept()[0] as peer:
-                peer.settimeout(5)
-                _initialize(peer, multi)
-                script(peer)
-
-        future = executor.submit(run)
-        try:
-            with connect(
-                user='fixture', host='127.0.0.1', port=listener.getsockname()[1],
-                ssl=SSL(mode='DISABLED'), multi_statements=multi, autocommit=True,
-                operation_timeout=3, connect_timeout=3, result_memory_limit=limit, max_allowed_packet=send_limit,
-                statement_cache_size=statement_cache_size,
-            ) as connection:
-                yield connection
-        finally:
-            future.result(timeout=6)
-
-
-@contextmanager
-def rollback_failure_peer(response: bytes | None) -> Generator[tuple[Connection, Event]]:
-    rollback_received = Event()
-
-    def script(peer: socket.socket) -> None:
-        assert _request(peer) == b'\x03START TRANSACTION'
-        _send(peer, [_ok(_IN_TRANSACTION)])
-        assert _request(peer) == b'\x03ROLLBACK AND NO CHAIN NO RELEASE'
-        rollback_received.set()
-        if response is not None:
-            _send(peer, [response])
-        assert peer.recv(1) == b''
-
-    with _connection(script) as connection:
-        yield connection, rollback_received
 
 
 @pytest.mark.parametrize('pause_first', [False, True])
@@ -382,36 +255,6 @@ def test_ping_reports_availability_and_preserves_protocol_errors(disconnect: boo
         assert connection.closed and not connection.ping()
 
 
-@contextmanager
-def _deferred_statement_closes(
-    script: Callable[[socket.socket], None],
-) -> Generator[Connection]:
-    ready = Event()
-    prepared = False
-
-    def prepared_peer(peer: socket.socket) -> None:
-        peer.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        assert _request(peer) == b'\x16DO ?'
-        _send(peer, [b'\x00' + _STATEMENT + b'\x00\x00\x01\x00\x00\x00\x00', column('param')])
-        assert _request(peer).startswith(b'\x17' + _STATEMENT)
-        _send(peer, [_ok()])
-        # An abortive close can discard the last unread OK on Winsock.
-        ready.wait()
-        if prepared:
-            script(peer)
-
-    with _connection(prepared_peer, statement_cache_size=0) as connection:
-        try:
-            cursor = connection.cursor(prepared=True)
-            cursor.execute('DO %s', (7,))
-            del cursor
-            assert not connection.closed
-            prepared = True
-        finally:
-            ready.set()
-        yield connection
-
-
 def test_ping_retires_when_flushing_a_deferred_close_hits_a_disconnect() -> None:
     reset = Event()
 
@@ -483,198 +326,6 @@ def test_ping_preserves_the_signal_exception_after_deferred_close() -> None:
         signal.signal(signal.SIGINT, previous)
 
 
-def run_with_gil(probe: str) -> None:
-    """Run the same publication assertions with a GIL on free-threaded builds."""
-    setup = """
-import sys
-assert getattr(sys, '_is_gil_enabled', lambda: True)()
-sys.path.insert(0, sys.argv[1])
-"""
-    subprocess.run(
-        [sys.executable, '-X', 'gil=1', '-I', '-B', '-c', setup + probe, str(Path(__file__).parent)],
-        check=True, timeout=20, **private_console_options(),
-    )
-
-
-@contextmanager
-def _client_holds_gil(
-    control: socket.socket, holding: mmap.mmap, *, call: bool = False,
-) -> Generator[None]:
-    control.sendall(b'HOLD')
-    start = perf_counter()
-    while not holding[0]:
-        elapsed = perf_counter() - start
-        assert elapsed < 5, 'client did not acquire the GIL'
-        # CALL needs its last byte before the next 100 ms read checkpoint.
-        # Spin briefly in this separate process, then yield on a slow handoff.
-        if not call:
-            sleep(0.001)
-        elif elapsed >= 0.050:
-            sleep(0)
-    assert holding[0] == 1
-    yield
-    assert holding[0] == 1, 'GIL hold ended during response send'
-
-
-def _send_while_held(
-    peer: socket.socket, control: socket.socket, holding: mmap.mmap, response: bytes,
-) -> None:
-    with _client_holds_gil(control, holding):
-        _send(peer, [response])
-
-
-def publication_server(port: int, path: str, command: str) -> None:
-    with socket.create_connection(('127.0.0.1', port), timeout=10) as control, socket.socket() as listener:
-        listener.bind(('127.0.0.1', 0))
-        listener.listen(1)
-        listener.settimeout(5)
-        control.sendall(listener.getsockname()[1].to_bytes(2, 'little'))
-        with open(path, 'rb') as file, mmap.mmap(file.fileno(), 1, access=mmap.ACCESS_READ) as holding:
-            with listener.accept()[0] as peer:
-                peer.settimeout(5)
-                peer.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                _initialize(peer, True)
-                if command in ('commit', 'rollback'):
-                    _exit_peer(peer, control, holding, command == 'rollback')
-                else:
-                    _publication_peer(peer, control, holding, command)
-
-
-@contextmanager
-def publication_connection(
-    command: str, *, interrupt: bool = False, limit: int = 32 * 1024,
-) -> Generator[tuple[Connection, socket.socket]]:
-    """Send the final response from a separate interpreter only after the holder owns the GIL."""
-    # Hold past the operation deadline even if the prefix arrives immediately.
-    hold_seconds = 1.9 if command == 'call' else 0.75
-    wait_timeout = 10 if command == 'call' else 5
-    setup = """
-import sys
-sys.path.insert(0, sys.argv[1])
-from test_streaming_state_machine import publication_server
-publication_server(int(sys.argv[2]), sys.argv[3], sys.argv[4])
-"""
-    with NamedTemporaryFile(delete_on_close=False) as file, socket.socket() as listener:
-        file.write(b'\0')
-        file.flush()
-        listener.bind(('127.0.0.1', 0))
-        listener.listen(1)
-        listener.settimeout(10)
-        args = [sys.executable, '-I', '-B', '-c', setup, str(Path(__file__).parent),
-                str(listener.getsockname()[1]), file.name, command]
-        with subprocess.Popen(args, **private_console_options()) as server:
-            try:
-                with listener.accept()[0] as control, mmap.mmap(file.fileno(), 1) as holding:
-                    control.settimeout(10)
-                    port = int.from_bytes(_read(control, 2), 'little')
-
-                    def hold() -> None:
-                        assert _read(control, 4) == b'HOLD'
-                        # A socket acknowledgement could release the GIL. This byte store
-                        # and the subsequent loop retain it across native receipt.
-                        stop = perf_counter() + hold_seconds
-                        holding[0] = 1
-                        while perf_counter() < stop:
-                            pass
-                        holding[0] = 2
-                        if interrupt:
-                            _thread.interrupt_main()
-
-                    with ThreadPoolExecutor(max_workers=1) as executor, connect(
-                        user='fixture', host='127.0.0.1', port=port, ssl=SSL(mode='DISABLED'),
-                        multi_statements=True, autocommit=True, operation_timeout=3, connect_timeout=3,
-                        result_memory_limit=limit, max_allowed_packet=64 * 1024 * 1024, statement_cache_size=0,
-                    ) as connection:
-                        future = executor.submit(hold)
-                        yield connection, control
-                        future.result(timeout=wait_timeout)
-                assert server.wait(timeout=wait_timeout) == 0
-            finally:
-                if server.poll() is None:
-                    server.kill()
-
-
-def _exit_peer(channel: socket.socket, control: socket.socket, holding: mmap.mmap, rollback: bool) -> None:
-    statement = (17).to_bytes(4, 'little')
-
-    def result(name: str, value: int, status: int) -> list[bytes]:
-        row = b'\x00\x00' + value.to_bytes(4, 'little')
-        return [b'\x01', column(name), row, b'\xfe' + _ok(status)[1:]]
-
-    assert _request(channel) == b'\x03START TRANSACTION'
-    _send(channel, [_ok(3)])
-    assert _request(channel) == b'\x16CALL `give`(?)'
-    _send(channel, [b'\x00' + statement + b'\x00\x00\x01\x00\x00\x00\x00', column('param')])
-    assert _request(channel).startswith(b'\x17' + statement)
-    _send(channel, [*result('business', 31, 11), *result('hidden', 7, 0x100b), _ok(3)])
-    # Transaction control is the first safe boundary for the one-shot CALL.
-    assert _request(channel) == b'\x19' + statement
-    action = b'ROLLBACK' if rollback else b'COMMIT'
-    assert _request(channel) == b'\x03' + action + b' AND NO CHAIN NO RELEASE'
-
-    _send_while_held(channel, control, holding, _ok())
-    control.settimeout(2)
-    assert _read(control, 4) == b'EXIT'
-    if select.select([channel], [], [], 0.1)[0]:
-        assert channel.recv(1, socket.MSG_PEEK) == b'', 'packet sent after exit deadline'
-        raise EOFError('connection closed before the wire check')
-    control.sendall(b'WIRE')
-    assert _request(channel) == b'\x0e'
-    _send(channel, [_ok()])
-    assert _request(channel) == b'\x01'
-
-
-def _publication_peer(
-    peer: socket.socket, control: socket.socket, holding: mmap.mmap, command: str,
-) -> None:
-    if command in ('more-results', 'server-err'):
-        more = command == 'more-results'
-        assert _request(peer) == b'\x03CALL p()'
-        response = _ok(_AUTOCOMMIT | _MORE) if more else b'\xff\x28\x04#42000controlled error'
-        _send_while_held(peer, control, holding, response)
-        if more:
-            assert peer.recv(1) == b''
-            return
-    elif command == 'batch':
-        for number in (1, 2):
-            assert _request(peer) == f'\x03UPDATE t SET v={number}'.encode()
-            _send(peer, [bytes([0, number, 0, _AUTOCOMMIT, 0, 1, 0, 0])])
-        assert _request(peer) == b'\x03UPDATE t SET v=3'
-        _send_while_held(peer, control, holding, bytes([0, 5, 0, _AUTOCOMMIT, 0, 2, 0, 0]))
-    elif command == 'insert':
-        assert _request(peer) == b'\x03INSERT INTO t SELECT * FROM src'
-        _send_while_held(peer, control, holding, bytes([0, 5, 11, _AUTOCOMMIT, 0, 2, 0, 0]))
-    else:
-        assert _request(peer) == b'\x16CALL `give`(?)'
-        _send(peer, [b'\x00' + _STATEMENT + b'\x00\x00\x01\x00\x00\x00\x00', column('param')])
-        assert _request(peer).startswith(b'\x17' + _STATEMENT)
-        out_status = _AUTOCOMMIT | _MORE | 0x1000  # SERVER_PS_OUT_PARAMS
-        _send(peer, [b'\x01', column('value'), b'\x00\x00\x07\x00\x00\x00',
-                     b'\xfe' + _ok(out_status)[1:]])
-        # Keep the second native read progressing below the 100 ms control
-        # interval. Only the last byte can complete the public CALL terminator.
-        ok = _ok()
-        frame = len(ok).to_bytes(3, 'little') + bytes([5]) + ok
-        # Session tracking adds an empty info field. Schedule all ten gaps from
-        # one origin so a late wakeup never shifts the remaining deadlines.
-        assert len(frame) == 12
-        start = perf_counter()
-        peer.sendall(frame[:1])
-        for index in range(1, len(frame) - 1):
-            remaining = start + index * 0.010 - perf_counter()
-            if remaining > 0:
-                sleep(remaining)
-            peer.sendall(frame[index:index + 1])
-        with _client_holds_gil(control, holding, call=True):
-            peer.sendall(frame[-1:])
-
-    if command == 'call':
-        assert _request(peer) == b'\x19' + _STATEMENT
-    assert _request(peer) == b'\x0e'
-    _send(peer, [_ok()])
-    assert _request(peer) == b'\x01'
-
-
 @pytest.mark.parametrize('dictionary', [False, True])
 @pytest.mark.parametrize('interrupt', [False, True], ids=['deadline', 'signal'])
 @pytest.mark.parametrize('command', ['insert', 'batch', 'call'])
@@ -683,7 +334,7 @@ def test_stream_publication_preserves_confirmed_prefix(
 ) -> None:
     if not getattr(sys, '_is_gil_enabled', lambda: True)():
         run_with_gil(
-            'from test_streaming_state_machine import test_stream_publication_preserves_confirmed_prefix as probe\n'
+            'from tests.test_streaming_state_machine import test_stream_publication_preserves_confirmed_prefix as probe\n'
             f'probe({command!r}, {interrupt}, {dictionary})'
         )
         return
@@ -741,7 +392,7 @@ def test_stream_publication_preserves_confirmed_prefix(
 def test_stream_publication_does_not_confirm_an_incomplete_command(more: bool) -> None:
     if not getattr(sys, '_is_gil_enabled', lambda: True)():
         run_with_gil(
-            'from test_streaming_state_machine import test_stream_publication_does_not_confirm_an_incomplete_command as probe\n'
+            'from tests.test_streaming_state_machine import test_stream_publication_does_not_confirm_an_incomplete_command as probe\n'
             f'probe({more})'
         )
         return
@@ -1100,6 +751,6 @@ def race_close_with_timeout_read() -> None:
 
 def test_close_releases_runtime_before_detaching() -> None:
     run_with_gil("""
-from test_streaming_state_machine import race_close_with_timeout_read
+from tests.test_streaming_state_machine import race_close_with_timeout_read
 race_close_with_timeout_read()
 """)

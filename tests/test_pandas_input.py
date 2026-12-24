@@ -3,6 +3,7 @@
 # pyright: reportPrivateUsage=false
 
 import pytest
+
 import subprocess
 import sys
 from time import sleep
@@ -10,6 +11,8 @@ from typing import Any, Never, cast
 
 from sqlaero import _sqlaero, json_dumps
 from sqlaero._sqlaero import DataError, ProgrammingError
+
+pytestmark = pytest.mark.optional_provider
 
 pd = pytest.importorskip("pandas")
 np = pytest.importorskip("numpy")
@@ -1075,7 +1078,7 @@ def test_pandas_nullable_native_blocks_keep_the_original_signal_exception(reques
     import json
     import time
     from types import FrameType
-    from _native_signal import NativeAlarm
+    from tests._native_signal import NativeAlarm
     pytest.importorskip("pyarrow")
     # A real Windows console event may arrive after a 100k input has finished.
     # Keep one bounded call long enough to exercise native work, without

@@ -4,20 +4,22 @@ The direct-CALL control verifies these task-owned routines and server field
 behavior. It is fixture evidence, not evidence that callproc is implemented.
 """
 
-from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Generator, Mapping
+from contextlib import contextmanager
 from decimal import Decimal
 from functools import partial
-from itertools import count
-import os
-from typing import Any, TypeAlias, cast
-from uuid import uuid4
+from typing import Any, Literal, TypeAlias, cast
 
 import pytest
 import sqlaero
+from sqlaero import Connection
 from sqlaero.errors import InterfaceBusyError, SQLAeroError
-from test_public_connection import live, requires_mysql
-
+from tests._support.mysql_env import live, requires_mysql
+from tests._support.providers import drain, target_command_counts
+from tests._support.routines import (
+    IDS, quote, scalar, streaming, formatted, readonly_outputs, session_variables, Routines,
+    routines as routines,
+)
 
 CursorType: TypeAlias = (
     type[sqlaero.Cursor] | type[sqlaero.DictCursor]
@@ -32,147 +34,6 @@ MISSING_API = tuple(
 requires_callproc = pytest.mark.skipif(
     bool(MISSING_API), reason='pre-API installed build: callproc/output property not registered',
 )
-PREFIX = os.environ.get('SQLAERO_TEST_CALLPROC_PREFIX') or ('dcpd_' + uuid4().hex[:12])
-IDS = count(1000)
-
-
-def quote(name: str) -> str:
-    return '`' + name.replace('`', '``') + '`'
-
-
-def scalar(connection: Any, sql: str) -> Any:
-    with connection.cursor() as cur:
-        cur.execute(sql)
-        return cur.fetchone()[0]
-
-
-def drain(cursor: Any) -> list[tuple[tuple[str, ...] | None, Any, int | None]]:
-    result: list[tuple[tuple[str, ...] | None, Any, int | None]] = []
-    while True:
-        names = None if cursor.description is None else cursor.columns.names
-        rows = None if names is None else cursor.fetchall()
-        result.append((names, rows, cursor.row_count))
-        if cursor.nextset() is None:
-            return result
-
-
-def streaming(kind: CursorType) -> bool:
-    return kind in (sqlaero.SSCursor, sqlaero.SSDictCursor)
-
-
-def formatted(kind: CursorType, name: str, *values: Any) -> tuple[Any, ...]:
-    if kind in (sqlaero.DictCursor, sqlaero.SSDictCursor):
-        return tuple({name: value} for value in values)
-    return tuple((value,) for value in values)
-
-
-def readonly_outputs(cursor: Any, expected: dict[int, Any]) -> Mapping[int, Any]:
-    outputs = cast(Mapping[int, Any], cursor.call_output_params)
-    assert isinstance(outputs, Mapping)
-    assert tuple(outputs) == tuple(expected)
-    assert dict(outputs) == expected
-    assert cursor.call_output_params is outputs
-    with pytest.raises(TypeError):
-        outputs[999] = 'cannot mutate'  # type: ignore[index]
-    with pytest.raises(AttributeError):
-        cursor.call_output_params = {}  # type: ignore[misc]
-    return outputs
-
-
-def session_variables(connection: Any) -> dict[str, Any]:
-    """Observe this session only, without guessing any driver's private names."""
-    with connection.cursor() as cur:
-        cur.execute('SELECT v.VARIABLE_NAME,v.VARIABLE_VALUE '
-                    'FROM performance_schema.user_variables_by_thread AS v '
-                    'JOIN performance_schema.threads AS t ON t.THREAD_ID=v.THREAD_ID '
-                    'WHERE t.PROCESSLIST_ID=CONNECTION_ID() ORDER BY v.VARIABLE_NAME')
-        return dict(cur.fetchall())
-
-
-@dataclass
-class Routines:
-    label: str
-    database: str
-    names: dict[str, str]
-    table: str
-    quoted_database: str | None
-    database_error: str | None
-    typed: tuple[object, ...] | None = None
-    variables_error: str | None = None
-
-    def qualified(self, name: str) -> str:
-        return quote(self.database) + '.' + quote(self.names[name])
-
-
-@pytest.fixture(scope='module', params=('84', '97'))
-def routines(request: pytest.FixtureRequest) -> Iterator[Routines]:
-    if 'SQLAERO_TEST_MYSQL_ROOT' not in os.environ:
-        pytest.skip('requires explicitly selected owned MySQL fixtures')
-    label = str(request.param)
-    names = {key: PREFIX + '_' + key for key in (
-        'pure', 'zero', 'null', 'echo', 'adjust', 'typed', 'sparse', 'failure', 'receipt', 'quoted',
-    )}
-    names['quoted'] += '`name.with.dot'
-    table = PREFIX + '_receipts'
-    created: list[str] = []
-    quoted_database = None
-    database_error = None
-    with live(label) as setup, setup.cursor() as cur:
-        database = scalar(setup, 'SELECT DATABASE()')
-        prefix = quote(database) + '.'
-        cur.execute(f'DROP TABLE IF EXISTS {prefix}{quote(table)}')
-        cur.execute(f'CREATE TABLE {prefix}{quote(table)} (v INT PRIMARY KEY) ENGINE=InnoDB')
-        bodies = {
-            'pure': '(IN a BIGINT, IN b BIGINT) BEGIN SELECT a+b AS value UNION ALL SELECT a+b+1; SELECT b AS second; END',
-            'zero': '() BEGIN SELECT 42 AS value; END',
-            'null': '(IN a BIGINT) BEGIN SELECT a IS NULL AS value; END',
-            'echo': '(IN a VARBINARY(64)) BEGIN SELECT a AS value; END',
-            'adjust': '(IN n BIGINT, OUT result BIGINT, INOUT counter BIGINT) BEGIN SELECT n AS value; SET result=n*2; SET counter=COALESCE(counter,0)+1; SELECT counter AS second; END',
-            'typed': "(OUT d DECIMAL(12,2), OUT j JSON, OUT day_value DATE, OUT binary_value VARBINARY(4), OUT nullable_value INT) BEGIN SET d=12.50; SET j=JSON_OBJECT('v',1); SET day_value='2024-02-29'; SET binary_value=X'00FF'; SET nullable_value=NULL; END",
-            'sparse': '(IN assign_value INT, OUT result BIGINT) BEGIN IF assign_value THEN SET result=99; END IF; SELECT assign_value AS value; END',
-            'failure': "(IN n INT, OUT result INT) BEGIN SET result=444; SELECT n AS value; SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO=1644, MESSAGE_TEXT='dcpd original CALL failure'; END",
-            'receipt': f'(IN n INT, OUT result INT) BEGIN INSERT INTO {prefix}{quote(table)} VALUES(n); SET result=n*2; SELECT n AS value; END',
-            'quoted': '() BEGIN SELECT 73 AS value; END',
-        }
-        try:
-            for key, body in bodies.items():
-                name = prefix + quote(names[key])
-                cur.execute(f'DROP PROCEDURE IF EXISTS {name}')
-                cur.execute(f'CREATE PROCEDURE {name} {body}')
-                created.append(name)
-            candidate = PREFIX + '`database'
-            try:
-                cur.execute(f'CREATE DATABASE {quote(candidate)}')
-            except SQLAeroError as error:
-                if error.code not in (1044, 1142, 1227):
-                    raise
-                database_error = f'CREATE DATABASE unavailable: {type(error).__name__} code={error.code}'
-            else:
-                quoted_database = candidate
-                name = quote(candidate) + '.' + quote(names['zero'])
-                cur.execute(f'CREATE PROCEDURE {name} {bodies["zero"]}')
-            bundle = Routines(label, database, names, table, quoted_database, database_error)
-            slots = [f'@{quote(PREFIX + "_control_" + str(i))}' for i in range(5)]
-            cur.execute('SET ' + ','.join(f'{slot}=NULL' for slot in slots))
-            cur.execute(f'CALL {bundle.qualified("typed")}({",".join(slots)})')
-            drain(cur)
-            cur.decode_json = True
-            cur.execute('SELECT ' + ','.join(slots))
-            bundle.typed = cur.fetchone()
-            cur.execute('SET ' + ','.join(f'{slot}=NULL' for slot in slots))
-            try:
-                session_variables(setup)
-            except SQLAeroError as error:
-                if error.code not in (1044, 1142, 1227):
-                    raise
-                bundle.variables_error = f'performance_schema variable inspection unavailable: {type(error).__name__} code={error.code}'
-            yield bundle
-        finally:
-            for name in reversed(created):
-                cur.execute(f'DROP PROCEDURE IF EXISTS {name}')
-            if quoted_database is not None:
-                cur.execute(f'DROP DATABASE IF EXISTS {quote(quoted_database)}')
-            cur.execute(f'DROP TABLE IF EXISTS {prefix}{quote(table)}')
 
 
 def test_public_callproc_surface_is_registered_on_all_four_cursor_classes() -> None:
@@ -562,16 +423,6 @@ def out_placeholder_arguments(source: str, receipt: int) -> object:
     raise AssertionError(f'Unknown test source: {source}')
 
 
-def target_command_counts(connection: Any) -> dict[str, int]:
-    """Observe real target commands using a separate ordinary text Cursor."""
-    with connection.cursor() as observer:
-        observer.execute("SHOW SESSION STATUS WHERE Variable_name IN "
-                         "('Com_stmt_prepare','Com_call_procedure')")
-        result = {name: int(value) for name, value in observer.fetchall()}
-        assert set(result) == {'Com_stmt_prepare', 'Com_call_procedure'}
-        return result
-
-
 @requires_mysql
 @requires_callproc
 @pytest.mark.parametrize('kind', KINDS)
@@ -705,7 +556,6 @@ def test_server_slot_values_are_cleared_and_names_reused_without_touching_user_v
 
 @pytest.mark.parametrize('invalid_output', [False, True])
 def test_combined_stream_cleanup_after_confirmed_call_tail(invalid_output: bool) -> None:
-    from test_column_metadata import zero_row_call_peer
 
     with (
         zero_row_call_peer('bad_width' if invalid_output else 'ok') as connection,
@@ -740,7 +590,6 @@ def test_combined_stream_cleanup_after_confirmed_call_tail(invalid_output: bool)
 
 
 def test_zero_row_business_end_does_not_confirm_a_failed_call() -> None:
-    from test_column_metadata import zero_row_call_peer
 
     with zero_row_call_peer('call_error') as connection, connection.cursor(streaming=True) as cur:
         cur.callproc('managed', (5, None), parameter_modes=('IN', 'OUT'))
@@ -753,3 +602,39 @@ def test_zero_row_business_end_does_not_confirm_a_failed_call() -> None:
         assert 'private cleanup confirmed=true' in notes
         assert cur.call_output_params is None
         assert connection.ping()
+
+
+@contextmanager
+def zero_row_call_peer(outcome: Literal['ok', 'bad_width', 'call_error']) -> Generator[Connection]:
+    """Serve a zero-row business result, a CALL tail and private output metadata."""
+    import socket
+    from tests._support.wire import column
+    from tests._support.loopback import connection as _connection
+    from tests._support.wire import ok as _ok, request as _request, rows as _rows, send as _send
+
+    def script(peer: socket.socket) -> None:
+        command = _request(peer)
+        assert command.startswith(b'\x03SET @') and command.count(b'CALL ') == 1
+        assert b'SELECT @' in command and command.count(b'SET @') == 2
+        more = 2 | 8  # AUTOCOMMIT and MORE_RESULTS_EXISTS
+        business = _rows([column('business')], [], status=more)
+        if outcome == 'call_error':
+            _send(peer, [_ok(more), *business, b'\xff\x6c\x06#45000CALL failed'])
+            cleanup = _request(peer)
+            assert cleanup.startswith(b'\x03SET @') and cleanup.endswith(b'=NULL')
+            _send(peer, [_ok()])
+        else:
+            if outcome == 'bad_width':
+                output = _rows([column('a'), column('b')], [(None, b'7')], status=more)
+            else:
+                output = _rows([column('a')], [(None,)], status=more)
+            _send(peer, [_ok(more), *business, _ok(more), *output, _ok()])
+        assert _request(peer) == b'\x0e'
+        _send(peer, [_ok()])
+        if outcome != 'call_error':
+            assert _request(peer) == b'\x03CALL `pure`()'
+            _send(peer, [_ok()])
+        assert _request(peer) == b'\x01'
+
+    with _connection(script) as connection:
+        yield connection

@@ -1,5 +1,7 @@
 """R05 retained boundaries preserve frame-free original error facts."""
 
+from collections.abc import Callable
+import socket
 from contextlib import closing
 from types import FrameType
 from typing import Self, cast
@@ -7,12 +9,11 @@ import gc
 import weakref
 
 import pytest
-from _native_signal import NativeAlarm
+from tests._native_signal import NativeAlarm
 from sqlaero import Connection
 from sqlaero.errors import InterfaceError, ProgrammingError, SQLAeroError, SQLAeroErrorCode
 
-from test_public_connection import connection as connection, live, requires_mysql
-from test_error_constructor import replay_after_first_result, replay_twice
+from tests._support.mysql_env import connection as connection, live, requires_mysql
 
 
 @requires_mysql
@@ -469,3 +470,45 @@ def test_saved_type_name_uses_intrinsic_unicode_length(oversized: bool) -> None:
     else:
         assert type(replay) is Named
         assert replay.args == ('hello',)
+
+
+def replay_after_first_result(original: Exception) -> Exception:
+    return replay_twice(original)[0]
+
+
+def replay_twice(
+    original: Exception, before_replay: Callable[[], None] | None = None,
+) -> tuple[Exception, Exception]:
+    """Exercise the installed cursor with a scripted first response and a failing second input."""
+    from sqlaero import CustomEscape
+    from tests._support.wire import column
+    from tests._support.loopback import connection as _connection
+    from tests._support.wire import request as _request, rows as _rows, send as _send
+
+    def script(peer: socket.socket) -> None:
+        assert _request(peer) == b'\x03SELECT 7'
+        _send(peer, _rows([column('value')], [(b'7',)]))
+        assert _request(peer) == b'\x01'
+
+    calls = 0
+
+    def fail(_value: int) -> str:
+        nonlocal calls
+        calls += 1
+        raise original
+
+    with _connection(script) as client, client.cursor() as cur:
+        with pytest.raises(type(original)) as immediate:
+            cur.executemany('SELECT %s', [(7,), (CustomEscape(8, fail),)])
+        assert immediate.value is original
+        assert cur.fetchall() == ((7,),)
+        if before_replay is not None:
+            before_replay()
+        with pytest.raises(Exception) as first:
+            cur.nextset()
+        with pytest.raises(Exception) as second:
+            cur.nextset()
+        assert calls == 1
+        assert first.value is not second.value
+        return first.value, second.value
+    raise AssertionError('the scripted cursor suppressed its failure')

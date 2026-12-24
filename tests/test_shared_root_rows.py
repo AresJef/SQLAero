@@ -11,7 +11,7 @@ import pytest
 from sqlaero import Cursor, DictCursor, SSCursor, SSDictCursor
 from sqlaero import _sqlaero, json_dumps
 from sqlaero.errors import SQLAeroError
-from test_public_connection import live, requires_mysql
+from tests._support.mysql_env import live, requires_mysql
 
 np = pytest.importorskip("numpy")
 

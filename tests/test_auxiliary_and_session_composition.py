@@ -9,10 +9,10 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
-from _native_signal import NativeAlarm, native_call_offsets
+from tests._native_signal import NativeAlarm, native_call_offsets
 from sqlaero import Connection
 from sqlaero.errors import OperationalTimeoutError
-from test_public_connection import live, requires_mysql
+from tests._support.mysql_env import live, requires_mysql
 
 
 KINDS = ("tuple", "dict", "stream_tuple", "stream_dict")

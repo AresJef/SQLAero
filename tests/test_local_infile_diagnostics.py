@@ -17,16 +17,16 @@ from threading import Event
 from typing import cast
 from types import FrameType
 
-from _native_signal import NativeAlarm
+from tests._native_signal import NativeAlarm
 from sqlaero.errors import OperationalTimeoutError
 
 import pytest
 from sqlaero import Connection, SSL
-from test_local_infile import load_sql, local_server as local_server
 # Deliberately reuse the existing finite test helper rather than copy its I/O.
-from test_prepared_lifecycle_context import _receive  # pyright: ignore[reportPrivateUsage]
-from test_public_connection import ROOT, fixture_port, live, requires_mysql
-
+from tests._support.mysql_env import (
+    load_sql, local_server as local_server, ROOT, fixture_port, live, requires_mysql,
+)
+from tests._support.wire import read as _receive
 
 CANARY = 'D_LOCAL_CANARY_17'
 ROW = b'1\tD_LOCAL_CANARY_17\n'

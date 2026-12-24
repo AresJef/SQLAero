@@ -10,17 +10,16 @@ from typing import TypeAlias, cast
 import pytest
 import sqlaero
 from sqlaero.errors import InterfaceBusyError
-from test_callproc_cursor import Routines, drain, formatted, readonly_outputs
-from test_callproc_cursor import routines as routines
-from test_public_connection import live, requires_mysql
-
+from tests._support.mysql_env import live, mysql_marks
+from tests._support.providers import drain
+from tests._support.routines import Routines, formatted, readonly_outputs, routines as routines
 
 BufferedType: TypeAlias = type[sqlaero.Cursor] | type[sqlaero.DictCursor]
 StreamingType: TypeAlias = type[sqlaero.SSCursor] | type[sqlaero.SSDictCursor]
 BUFFERED: tuple[BufferedType, ...] = (sqlaero.Cursor, sqlaero.DictCursor)
 STREAMING: tuple[StreamingType, ...] = (sqlaero.SSCursor, sqlaero.SSDictCursor)
 THREAD_WAIT = 15.0
-pytestmark = requires_mysql
+pytestmark = mysql_marks
 
 
 def gil_state() -> bool:

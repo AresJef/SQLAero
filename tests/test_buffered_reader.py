@@ -9,36 +9,13 @@ from types import FrameType
 from datetime import time
 from typing import Any, cast
 import pytest
-from _native_signal import NativeAlarm, native_call_offsets
+from tests._native_signal import NativeAlarm, native_call_offsets
 from sqlaero._sqlaero import _Rows, _rows_from_packets, DataError, InterfaceBusyError, InterfaceError
+from tests._support.wire import column, packets
 
 # Hosted macOS may deliver a real timer after its requested 1 ms. Keep both
 # native signal tests long enough to exercise interruption inside the fetch.
 _SIGNAL_FETCH_ROWS: int = 1_000_000
-
-
-def length(data: bytes) -> bytes:
-    count = len(data)
-    if count < 251:
-        return bytes([count]) + data
-    if count < 65536:
-        return b"\xfc" + count.to_bytes(2, "little") + data
-    if count < 1 << 24:
-        return b"\xfd" + count.to_bytes(3, "little") + data
-    return b"\xfe" + count.to_bytes(8, "little") + data
-
-
-def column(name: str, type_code: int = 3, collation_id: int = 63) -> bytes:
-    labels = (b"def", b"db", b"t", b"t", name.encode(), name.encode())
-    return b"".join(length(item) for item in labels) + b"\x0c" + collation_id.to_bytes(2, "little") + (255).to_bytes(4, "little") + bytes([type_code, 0, 0, 0, 0, 0])
-
-
-def packets(columns: list[bytes], rows: list[tuple[bytes | None, ...]]) -> list[bytes]:
-    count = len(columns)
-    header = bytes([count]) if count < 251 else b'\xfc' + count.to_bytes(2, 'little')
-    return [header, *columns,
-            *(b"".join(b"\xfb" if value is None else length(value) for value in row) for row in rows),
-            b"\xfe\x00\x00\x02\x00\x00\x00"]
 
 
 def reader(rows: list[tuple[bytes | None, ...]]) -> _Rows:
@@ -420,7 +397,7 @@ import _testcapi
 import sys
 from collections.abc import Callable
 sys.path.insert(0, sys.argv[1])
-from test_buffered_reader import column, packets
+from tests._support.wire import column, packets
 from sqlaero._sqlaero import _Rows, _rows_from_packets
 
 width: int = 32
@@ -461,7 +438,7 @@ assert any(inner for _, inner, _ in observed), 'no failure inside the first wide
 assert any(outer for _, _, outer in observed), 'no failure after an earlier row completed'
 print('wide inner and outer allocation failures preserved position and recovered')
 '''
-    result = subprocess.run([sys.executable, '-', str(Path(__file__).resolve().parent)],
+    result = subprocess.run([sys.executable, '-', str(Path(__file__).resolve().parent.parent)],
                             input=source, text=True, capture_output=True, timeout=20, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
     assert 'allocation failures preserved position and recovered' in result.stdout
@@ -486,8 +463,11 @@ def gil_enabled() -> bool:
 
 initial_gil: bool = gil_enabled()
 sys.path.insert(0, sys.argv[1])
-from _native_signal import NativeAlarm
-from test_buffered_reader import Interrupted, column, packets
+from tests._native_signal import NativeAlarm
+class Interrupted(Exception):
+    pass
+
+from tests._support.wire import column, packets
 from sqlaero._sqlaero import _rows_from_packets
 assert gil_enabled() is initial_gil, 'extension import changed the GIL state'
 
@@ -579,7 +559,7 @@ print('wide partial row and batch survived signal and parallel GC inspection')
         # sharing the pytest console would deliver its event to the parent too.
         environment['SQLAERO_TEST_PRIVATE_CONSOLE'] = '1'
         creationflags = subprocess.CREATE_NEW_CONSOLE
-    result = subprocess.run([sys.executable, '-', str(Path(__file__).resolve().parent)],
+    result = subprocess.run([sys.executable, '-', str(Path(__file__).resolve().parent.parent)],
                             input=source, text=True, capture_output=True, timeout=45,
                             env=environment, creationflags=creationflags, check=False)
     assert result.returncode == 0, result.stdout + result.stderr

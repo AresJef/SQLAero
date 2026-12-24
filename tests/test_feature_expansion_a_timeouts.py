@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 from sqlaero import connect
 from sqlaero.errors import InterfaceError, OperationalTimeoutError
-from test_public_connection import live, requires_mysql
+from tests._support.mysql_env import live, requires_mysql
 
 CLIENT_TIMEOUTS = ("connect_timeout", "read_timeout", "write_timeout", "operation_timeout")
 SERVER_TIMEOUTS = ("net_read_timeout", "net_write_timeout", "wait_timeout", "innodb_lock_wait_timeout")

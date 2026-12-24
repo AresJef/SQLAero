@@ -5,9 +5,8 @@ from decimal import Decimal
 import pytest
 from sqlaero import Column, Connection, sqlfunc
 from sqlaero.errors import InterfaceError, OperationalError
-
-from test_feature_expansion_a_planner import plan
-from test_public_connection import connection as connection, requires_mysql
+from tests._support.mysql_env import connection as connection, requires_mysql
+from tests._support.native import plan
 
 
 def test_column_checks_components_and_sum_option() -> None:

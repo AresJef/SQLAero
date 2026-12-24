@@ -16,6 +16,8 @@ import pytest
 
 from sqlaero import _sqlaero
 
+pytestmark = pytest.mark.optional_provider
+
 pl = pytest.importorskip("polars")
 
 

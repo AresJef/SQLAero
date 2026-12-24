@@ -6,8 +6,8 @@ public connection. Public execute's incremental handoff is checked separately.
 
 import pytest
 from sqlaero.errors import DataError
-from test_feature_expansion_a_planner import plan
-from test_public_connection import live, requires_mysql
+from tests._support.mysql_env import live, requires_mysql
+from tests._support.native import plan
 
 
 @requires_mysql

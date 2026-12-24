@@ -11,8 +11,8 @@ from functools import partial
 import operator
 import gc
 import inspect
-import json
 import os
+from pathlib import Path
 import pickle
 import signal
 import socket
@@ -27,34 +27,20 @@ import warnings
 
 import pytest
 
-from _native_signal import NativeAlarm
 from sqlaero import Connection, ConnectOptions, Pool, PoolStats, SSL
 from sqlaero.errors import (
     InterfaceBusyError, InterfaceError, OperationalError, OperationalTimeoutError, SQLAeroError,
 )
-from test_buffered_reader import column
-from test_streaming_state_machine import _initialize, _ok, _request, _rows, _send
-from test_prepared_cursor import statement_counts
-from test_public_connection import ROOT, live, requires_mysql
-
-
-def options(label: str, **changes: Any) -> ConnectOptions:
-    state = json.loads((ROOT / label / "state.json").read_text())
-    settings: dict[str, Any] = dict(user="sqlaero", password=state["test_password"],
-                                    database="sqlaero_test", operation_timeout=5)
-    if sys.platform == "win32":
-        settings.update(port=int(state["port"]), ssl=SSL(ca_file=ROOT / "tls/ca.pem"))
-    else:
-        settings.update(unix_socket=ROOT / f"{label}.sock")
-    settings.update(changes)
-    return ConnectOptions(**settings)
+from tests._support.mysql_env import options, label as label, ROOT, live, requires_mysql
+from tests._support.providers import statement_counts
+from tests._support.timing import NativeAlarm, wait_until
+from tests._support.wire import (
+    column, initialize as _initialize, ok as _ok, request as _request, rows as _rows, send as _send,
+)
 
 
 def wait_for_queue(pool: Pool, count: int) -> None:
-    deadline = time.monotonic() + 3
-    while pool.stats().waiting != count:
-        assert time.monotonic() < deadline, pool.stats()
-        time.sleep(0.002)
+    wait_until(lambda: pool.stats().waiting == count, diagnostic=pool.stats)
 
 
 class CancelledByHandler(Exception):
@@ -601,11 +587,6 @@ def test_pool_configuration() -> None:
         assert not any(issubclass(w.category, ResourceWarning) for w in seen)
 
 
-@pytest.fixture(params=["84", "97"])
-def label(request: pytest.FixtureRequest) -> str:
-    return str(request.param)
-
-
 @requires_mysql
 def test_lifetime_and_handoff(label: str) -> None:
     pool = Pool(options(label), min_size=3)
@@ -909,10 +890,12 @@ def test_disconnect(label: str) -> None:
 @pytest.mark.parametrize("first", ["command", "ping", "stream", "stats"])
 def test_fork(label: str, first: str) -> None:
     # Other tests may have initialized background threads in optional libraries.
-    subprocess.run([sys.executable, __file__, label, first], check=True, timeout=15)
+    command = [sys.executable, "-B", "-m", "tests.test_pool", label]
+    root = Path(__file__).resolve().parent.parent
+    subprocess.run([*command, first], cwd=root, check=True, timeout=15)
     if first == "stats":
         # Keep the Windows fork skips stable while testing both pool entry points.
-        subprocess.run([sys.executable, __file__, label, "acquire"], check=True, timeout=15)
+        subprocess.run([*command, "acquire"], cwd=root, check=True, timeout=15)
 
 
 def open_sockets() -> set[tuple[int, int]]:

@@ -1,11 +1,8 @@
 """Exercise installed scalar writers against the owned MySQL fixtures."""
 
-from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AbstractContextManager
 from enum import Enum
 from importlib import import_module
-import socket
 import struct
 import subprocess
 import sys
@@ -17,12 +14,11 @@ from uuid import uuid4
 
 import pytest
 
-from _native_signal import NativeAlarm, native_call_offsets
-from sqlaero import Column, Connection, CustomEscape, Geometry, JSON, Vector, json_dumps, sqlfunc
+from tests._native_signal import NativeAlarm, native_call_offsets
+from sqlaero import Column, CustomEscape, Geometry, JSON, Vector, json_dumps, sqlfunc
 from sqlaero.errors import InterfaceBusyError, NotSupportedError, OperationalError, OperationalTimeoutError
-from test_columnar_optional_deps import questions
-from test_prepared_cursor import statement_counts
-from test_public_connection import live, requires_mysql
+from tests._support.mysql_env import live, requires_mysql
+from tests._support.providers import questions, statement_counts
 
 both = pytest.mark.parametrize("label", ["84", "97"])
 charsets = pytest.mark.parametrize("charset", ["utf8mb4", "latin1", "binary"])
@@ -456,26 +452,19 @@ def test_large_geometry_interrupt(label: str) -> None:
 
 
 @requires_mysql
-def test_vector_execute_wire_type(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_vector_execute_wire_type() -> None:
     """A VECTOR column can coerce BLOB too. Check the actual parameter tag."""
-    relay = import_module("test_prepared_lifecycle_context")
-    lifecycle: Callable[[str, None], AbstractContextManager[
-        tuple[Connection, list[tuple[str, int]]]
-    ]] = relay.lifecycle_connection
-    receive: Callable[[socket.socket, int], bytes] = relay._receive
-    with lifecycle("97", None) as (db, events), db.cursor(prepared=True) as cur:
-        executions: list[bytes] = []
+    from tests._support.lifecycle import lifecycle_connection
 
-        def observe(peer: socket.socket, size: int) -> bytes:
-            data = receive(peer, size)
-            if size > 10 and data[0] == 0x17:
-                executions.append(data)
-            return data
+    executions: list[bytes] = []
 
-        with monkeypatch.context() as patch:
-            patch.setattr(relay, "_receive", observe)
-            for dimension in (62, 63, 16383):
-                cur.execute("DO %s", Vector.from_bytes(TINY * dimension))
+    def observe(payload: bytes) -> None:
+        if len(payload) > 10 and payload[0] == 0x17:
+            executions.append(payload)
+
+    with lifecycle_connection("97", None, on_packet=observe) as (db, events), db.cursor(prepared=True) as cur:
+        for dimension in (62, 63, 16383):
+            cur.execute("DO %s", Vector.from_bytes(TINY * dimension))
         assert [kind for kind, _ in events].count("execute") == len(executions) == 3
         for packet, dimension in zip(executions, (62, 63, 16383), strict=True):
             size = 4 * dimension

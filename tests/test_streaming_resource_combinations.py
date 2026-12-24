@@ -16,12 +16,11 @@ from uuid import uuid4
 import pytest
 from sqlaero import Connection, _sqlaero
 from sqlaero.errors import InterfaceBusyError, OperationalError
-from test_public_connection import live, requires_mysql
-from test_streaming_resource_recovery import (
-    PACKET_LIMIT, PAYLOAD_BYTES, RESULT_LIMIT, ROWS,
-    assert_one_execution, assert_resource_error, consume_small_batches,
+from tests._support.mysql_env import live, requires_mysql
+from tests._support.streaming import (
+    PACKET_LIMIT, PAYLOAD_BYTES, RESULT_LIMIT, ROWS, assert_one_execution, assert_resource_error,
+    consume_small_batches,
 )
-
 
 PRIVATE_CALL_PREFIX = "_sqlaero_call_"
 
@@ -210,7 +209,7 @@ from sqlaero import _sqlaero
 decimal.Decimal = NativeDecimal
 assert sys._is_gil_enabled() is False
 sys.path.insert(0, sys.argv[1])
-from test_public_connection import live
+from tests._support.mysql_env import live
 from sqlaero.errors import InterfaceBusyError, OperationalError, SQLAeroErrorCode
 
 label = sys.argv[2]
@@ -296,12 +295,13 @@ print(json.dumps({'label':label,'gil_before':before,'gil_after':sys._is_gil_enab
 
 
 @requires_mysql
+@pytest.mark.nogil
 @pytest.mark.skipif(cast(Callable[[], bool], getattr(sys, "_is_gil_enabled"))(),
                     reason="requires a verified GIL-disabled package")
 @pytest.mark.parametrize("label", ["84", "97"])
 def test_nogil_paused_prepared_rows_keep_atomic_ownership_during_concurrent_gc(label: str) -> None:
     result = subprocess.run(
-        [sys.executable, "-c", NOGIL_OWNER, str(Path(__file__).resolve().parent), label],
+        [sys.executable, "-c", NOGIL_OWNER, str(Path(__file__).resolve().parent.parent), label],
         text=True, capture_output=True, timeout=25, check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr

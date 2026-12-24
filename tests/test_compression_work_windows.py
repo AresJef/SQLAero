@@ -1,8 +1,7 @@
 """Check incremental compression permissions across parser checkpoints."""
 
 import pytest
-
-from test_feature_expansion_a_compression import configured, prepared
+from tests._support.native import configured, prepared
 
 
 def test_incremental_permissions_across_csv_and_sequence_work_windows() -> None:

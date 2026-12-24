@@ -18,8 +18,8 @@ from typing import TypeAlias
 import pytest
 from sqlaero import Connection, Cursor, DictCursor, SSCursor, SSDictCursor, SSL
 from sqlaero.errors import OperationalError, SQLAeroError, SQLAeroErrorCode
-from test_public_connection import ROOT, fixture_port, live, requires_mysql
-
+from tests._support.mysql_env import ROOT, fixture_port, live, requires_mysql
+from tests._support.wire import read as _receive
 
 CursorType: TypeAlias = Cursor | DictCursor | SSCursor | SSDictCursor
 READER_LIMIT = 52 * 1024
@@ -116,17 +116,6 @@ class _AckTrace:
     rewritten: int = 0
     info_bytes: int = 0
     status: int | None = None
-
-
-def _receive(peer: socket.socket, size: int) -> bytes:
-    """Reuse the existing lifecycle relay's bounded complete-packet read."""
-    data = bytearray()
-    while len(data) < size:
-        block = peer.recv(size - len(data))
-        if not block:
-            raise EOFError("the owned ACK relay ended before a complete packet")
-        data.extend(block)
-    return bytes(data)
 
 
 @contextmanager

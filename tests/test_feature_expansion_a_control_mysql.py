@@ -3,7 +3,7 @@
 import pytest
 import sqlaero
 from sqlaero.errors import DatabaseError, InterfaceError, SQLAeroError
-from test_public_connection import live, requires_mysql
+from tests._support.mysql_env import live, requires_mysql
 
 
 @requires_mysql

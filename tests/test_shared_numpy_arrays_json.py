@@ -7,7 +7,7 @@ import json
 from collections.abc import Callable
 
 import pytest
-from _native_signal import private_console_options
+from tests._native_signal import private_console_options
 
 from sqlaero import JSON, _sqlaero, json_dumps
 
@@ -247,7 +247,7 @@ def test_typed_array_long_native_work_preserves_original_signal(
     script = "shape = " + repr(shape) + "\n" + """
 import numpy as np
 import time
-from _native_signal import NativeAlarm, native_call_offsets
+from tests._native_signal import NativeAlarm, native_call_offsets
 from sqlaero import json_dumps
 if shape == 'masked':
     value = np.ma.array(np.arange(1000000, dtype='i8'), mask=True)
@@ -295,7 +295,7 @@ finally:
     print('typed native signal', shape, count, deliveries, elapsed, flush=True)
 """
     environment = dict(os.environ)
-    environment["PYTHONPATH"] = str(pathlib.Path(__file__).parent) + os.pathsep + environment.get("PYTHONPATH", "")
+    environment["PYTHONPATH"] = str(pathlib.Path(__file__).parent.parent) + os.pathsep + environment.get("PYTHONPATH", "")
     result = subprocess.run([sys.executable, "-c", script], **private_console_options(environment),
                             capture_output=True, text=True, timeout=20, check=False)
     record_property('typed_array_subprocess_signal', result.stdout)

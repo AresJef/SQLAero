@@ -178,7 +178,7 @@ import sys
 from typing import Callable
 
 sys.path.insert(0, sys.argv[1])
-from test_buffered_reader import column, packets
+from tests._support.wire import column, packets
 from sqlaero import _sqlaero
 from sqlaero._sqlaero import _Rows
 
@@ -214,7 +214,7 @@ failures: int = sum(probe(offset) for offset in range(30))
 assert failures > 0
 print('SET allocation failures propagated as MemoryError:', failures)
 '''
-    result = subprocess.run([sys.executable, '-', str(Path(__file__).resolve().parent)],
+    result = subprocess.run([sys.executable, '-', str(Path(__file__).resolve().parent.parent)],
                             input=source, text=True, capture_output=True, timeout=15, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
     assert 'propagated as MemoryError' in result.stdout

@@ -2,16 +2,10 @@
 
 # pyright: reportPrivateUsage=false
 
-from typing import Any
-
 import pytest
-from sqlaero import _sqlaero
 from sqlaero.errors import DataError, DatabaseError, NotSupportedError, OperationalError
-from test_buffered_reader import column, packets
-
-
-def decode(source: list[bytes], **options: Any) -> tuple[tuple[str, int, str], ...]:
-    return getattr(_sqlaero, "_warnings_from_packets")(source, **options)
+from tests._support.native import decode
+from tests._support.wire import column, packets
 
 
 def columns(collation: int = 255) -> list[bytes]:

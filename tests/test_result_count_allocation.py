@@ -7,6 +7,7 @@ import sys
 import pytest
 
 
+@pytest.mark.mysql
 @pytest.mark.skipif("SQLAERO_TEST_MYSQL_ROOT" not in os.environ,
                     reason="requires the explicitly selected owned MySQL fixture")
 @pytest.mark.parametrize("kind", ["execute", "rowcount", "row_count", "affected_rows", "batch_row_count"])

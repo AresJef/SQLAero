@@ -6,9 +6,9 @@ from decimal import Decimal, ROUND_HALF_UP, localcontext
 import pytest
 from sqlaero import Cursor
 
-from test_public_connection import live, requires_mysql
 from sqlaero.errors import DataError
 from sqlaero.typing import EscapeInput
+from tests._support.mysql_env import live, requires_mysql
 
 
 @requires_mysql

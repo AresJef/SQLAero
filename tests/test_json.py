@@ -6,7 +6,7 @@ import math
 from typing import Any, cast
 
 import pytest
-from _native_signal import NativeAlarm, native_call_offsets
+from tests._native_signal import NativeAlarm, native_call_offsets
 
 from sqlaero import _sqlaero
 

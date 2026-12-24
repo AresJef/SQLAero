@@ -8,7 +8,7 @@ from sqlaero import Column, Connection, sqlfunc
 from sqlaero.errors import SQLAeroError
 from sqlaero.typing import EscapeInput
 
-from test_public_connection import connection as connection, requires_mysql
+from tests._support.mysql_env import connection as connection, requires_mysql
 
 
 POINT = "POINT(1 1)"

@@ -4,21 +4,11 @@
 
 from enum import IntEnum
 import inspect
-from typing import TYPE_CHECKING, Any, Never
+from typing import Any, Never
 
 import pytest
 from sqlaero import _sqlaero
-
-if TYPE_CHECKING:
-    from sqlaero import Compression
-
-
-def configured(**values: Any) -> "Compression":
-    return getattr(_sqlaero, "Compression")(**values)
-
-
-def prepared(value: object = None) -> tuple[tuple[str, ...], int]:
-    return getattr(_sqlaero, "_parse_compression")(value)
+from tests._support.native import configured, prepared
 
 
 @pytest.mark.parametrize(("value", "names"), [

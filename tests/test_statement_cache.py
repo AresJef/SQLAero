@@ -7,15 +7,11 @@ import pytest
 
 from sqlaero import ConnectOptions, Connection, Pool
 from sqlaero.errors import OperationalError, SQLAeroError
-from test_pool import options
-from test_prepared_cursor import statement_counts
-from test_prepared_lifecycle_context import lifecycle_connection
-from test_public_connection import live, requires_mysql
+from tests._support.lifecycle import lifecycle_connection
+from tests._support.mysql_env import options, live, requires_mysql, label as label
+from tests._support.providers import statement_counts
 
-
-@pytest.fixture(params=["84", "97"])
-def label(request: pytest.FixtureRequest) -> str:
-    return str(request.param)
+pytestmark = pytest.mark.serial
 
 
 def test_cache_options() -> None:

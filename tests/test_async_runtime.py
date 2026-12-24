@@ -1,27 +1,12 @@
 """Exercise native process callbacks only in fresh, isolated interpreters."""
 
 import os
-import subprocess
-import sys
 import textwrap
 
 import pytest
+from tests._support.subprocess_runner import isolated
 
-
-def isolated(script: str) -> None:
-    prelude = """
-import os
-import socket
-import sqlaero
-from sqlaero import _sqlaero as native
-info = native._async_runtime_info
-"""
-    result = subprocess.run(
-        [sys.executable, "-I", "-B", "-c", prelude + textwrap.dedent(script)],
-        timeout=20, capture_output=True, text=True, check=False,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "Exception ignored" not in result.stderr, result.stderr
+pytestmark = pytest.mark.heavy
 
 
 def test_sync_never_starts_runtime() -> None:
@@ -294,13 +279,14 @@ def test_pool_notification_recovery(closed: bool) -> None:
     from pathlib import Path
 
     isolated(
-        f"import sys\nsys.path.insert(0, {str(Path(__file__).parent)!r})\n"
+        f"import sys\nsys.path.insert(0, {str(Path(__file__).parent.parent)!r})\n"
         f"closed = {closed!r}\n"
         + textwrap.dedent("""
         import asyncio
         import threading
         from sqlaero import _async_bridge as bridge
-        from test_async_cancellation_matrix import capture, acknowledge, silence
+        from tests._support.loopback import capture
+        from tests._support.commands import acknowledge, silence
 
         entered = threading.Event()
         release = threading.Event()

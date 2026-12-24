@@ -2,7 +2,6 @@
 
 # pyright: reportPrivateUsage=false
 
-
 from typing import Any
 from collections.abc import Callable
 
@@ -18,7 +17,9 @@ import pytest
 
 from sqlaero import _sqlaero, json_dumps
 from sqlaero.errors import OperationalError, SQLAeroErrorCode
-from test_public_connection import live, requires_mysql
+from tests._support.mysql_env import live, requires_mysql
+
+pytestmark = pytest.mark.optional_provider
 
 pa = pytest.importorskip("pyarrow")
 
@@ -392,7 +393,8 @@ def test_json_arrow_dictionary_tokens_follow_each_chunk_labels() -> None:
     ).encode()
 
 
-@pytest.mark.parametrize("entry", ["thin", "84", "97"])
+@pytest.mark.parametrize("entry", ["thin", pytest.param("84", marks=pytest.mark.mysql),
+                                    pytest.param("97", marks=pytest.mark.mysql)])
 def test_primitive_block_resource_diagnostics(entry: str) -> None:
     if entry != "thin" and "SQLAERO_TEST_MYSQL_ROOT" not in os.environ:
         pytest.skip("requires explicitly selected owned MySQL fixtures")

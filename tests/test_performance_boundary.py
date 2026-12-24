@@ -14,6 +14,8 @@ import pytest
 from sqlaero import _sqlaero
 from tools.benchmark import Case, collect, fingerprint, network_target, quality, target
 
+pytestmark = pytest.mark.benchmark_tool
+
 
 @pytest.mark.parametrize("version", [None, "TLSv1.3"])
 def test_connection_validation_fingerprint_accepts_both_public_tls_contracts(version: str | None) -> None:

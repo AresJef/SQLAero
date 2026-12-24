@@ -9,10 +9,11 @@ from pathlib import Path
 import pytest
 from sqlaero import AsyncConnection, AsyncPool
 from sqlaero.errors import OperationalError, OperationalTimeoutError
-from test_async_cancellation_matrix import capture, checkout, silence, wait_until
-from test_async_runtime import isolated
-from test_pool import options
-from test_public_connection import requires_mysql
+from tests._support.commands import checkout, silence
+from tests._support.loopback import capture
+from tests._support.mysql_env import options, requires_mysql
+from tests._support.subprocess_runner import isolated
+from tests._support.timing import wait_until_async as wait_until
 
 
 def test_cold_stats() -> None:
@@ -97,13 +98,14 @@ def test_pool_delivery(label: str) -> None:
 def test_pool_fork(label: str) -> None:
     isolated(f"""
         import sys, asyncio, traceback, warnings, pytest
-        sys.path.insert(0, {str(Path(__file__).parent)!r})
-        from test_pool import options
+        from sqlaero.errors import InterfaceError
+        sys.path.insert(0, {str(Path(__file__).parent.parent)!r})
+        from tests._support.mysql_env import options
         pool = sqlaero.AsyncPool(options({label!r}), min_size=2, max_size=2)
 
         async def child(old):
             assert old.closed and pool.stats().total == 0
-            with pytest.raises(sqlaero.errors.InterfaceError) as caught:
+            with pytest.raises(InterfaceError) as caught:
                 await old.ping()
             assert caught.value.code == 65560
             async with pool.acquire() as fresh:
@@ -161,12 +163,12 @@ def test_leak_from_thread_wakes_waiter(label: str) -> None:
 @pytest.mark.parametrize("mode", ["cancel", "closed", "transient"])
 def test_pool_notification_batch(label: str, mode: str) -> None:
     isolated(f"label = {label!r}\nmode = {mode!r}\n"
-             f"import sys\nsys.path.insert(0, {str(Path(__file__).parent)!r})\n"
+             f"import sys\nsys.path.insert(0, {str(Path(__file__).parent.parent)!r})\n"
              + inspect.cleandoc("""
         import asyncio
         import threading
         from sqlaero import _async_bridge as bridge
-        from test_pool import options
+        from tests._support.mysql_env import options
 
         settings = options(label)
         pool = sqlaero.AsyncPool(settings, max_size=33)
@@ -262,13 +264,13 @@ def test_pool_notification_batch(label: str, mode: str) -> None:
 @pytest.mark.parametrize("size", [1, 4, 5, 32, 33])
 def test_pool_notification_batch_size(label: str, size: int) -> None:
     isolated(f"label = {label!r}\nsize = {size}\n"
-             f"import sys\nsys.path.insert(0, {str(Path(__file__).parent)!r})\n"
+             f"import sys\nsys.path.insert(0, {str(Path(__file__).parent.parent)!r})\n"
              + inspect.cleandoc("""
         import asyncio
         import threading
         import time
         from sqlaero import _async_bridge as bridge
-        from test_pool import options
+        from tests._support.mysql_env import options
 
         lock = threading.Lock()
         submitted = threading.Event()
@@ -374,14 +376,14 @@ def test_pool_notification_batch_size(label: str, size: int) -> None:
 @pytest.mark.parametrize("mode", ["late", "drop"])
 def test_pool_notification_batch_handle(label: str, mode: str) -> None:
     isolated(f"label = {label!r}\nmode = {mode!r}\n"
-             f"import sys\nsys.path.insert(0, {str(Path(__file__).parent)!r})\n"
+             f"import sys\nsys.path.insert(0, {str(Path(__file__).parent.parent)!r})\n"
              + inspect.cleandoc("""
         import asyncio
         import gc
         import threading
         import weakref
         from sqlaero import _async_bridge as bridge
-        from test_pool import options
+        from tests._support.mysql_env import options
 
         failures = []
         errors = []
@@ -629,7 +631,7 @@ def test_close_cancellation_accounting(mode: str) -> None:
 def test_cancel_inflight_pool_probe() -> None:
     import socket
     from threading import Event
-    from test_async_cancellation_matrix import quit_only
+    from tests._support.commands import quit_only
 
     sent = Event()
 
@@ -701,7 +703,7 @@ def test_closed_receiver_relays_grant() -> None:
 
 def test_closed_candidate_is_replaced_before_publication() -> None:
     from unittest.mock import patch
-    from test_async_cancellation_matrix import acknowledge, quit_only
+    from tests._support.commands import acknowledge, quit_only
     import socket
 
     def probe(peer: socket.socket) -> None:
@@ -743,12 +745,12 @@ def test_closed_candidate_is_replaced_before_publication() -> None:
 
 
 def test_deep_local_return_preserves_task_wakeup() -> None:
-    isolated(f"import sys\nsys.path.insert(0, {str(Path(__file__).parent)!r})\n"
+    isolated(f"import sys\nsys.path.insert(0, {str(Path(__file__).parent.parent)!r})\n"
              + inspect.cleandoc("""
         import asyncio
-        from test_async_cancellation_matrix import (
-            AsyncPool, acknowledge, capture, checkout, quit_only,
-        )
+        from sqlaero import AsyncPool
+        from tests._support.commands import acknowledge, checkout, quit_only
+        from tests._support.loopback import capture
 
         def server(peer):
             acknowledge(peer, b"\\x0e")

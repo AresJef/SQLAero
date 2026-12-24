@@ -12,7 +12,7 @@ from sqlaero.errors import (
     InterfaceBusyError, InterfaceError, OperationalError, OperationalTimeoutError,
     SQLAeroError, SQLAeroErrorCode,
 )
-from test_public_connection import live, requires_mysql
+from tests._support.mysql_env import live, requires_mysql
 
 
 StreamingCursor = SSCursor | SSDictCursor

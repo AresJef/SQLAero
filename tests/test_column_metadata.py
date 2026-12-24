@@ -2,13 +2,12 @@
 
 # pyright: reportPrivateUsage=false
 
-from collections.abc import Generator, Sequence
-from contextlib import contextmanager
-from typing import Literal
+
+from collections.abc import Sequence
 import pytest
-from sqlaero import ColumnInfo, Columns, Connection
+from sqlaero import ColumnInfo, Columns
 from sqlaero._sqlaero import _Rows, _rows_from_packets
-from test_buffered_reader import length, packets
+from tests._support.wire import length, packets
 
 
 def field(
@@ -186,7 +185,7 @@ def test_key_tuple_gc_reentry_reuses_complete_values() -> None:
 def test_cold_key_preparation_survives_signal_reentry_or_interruption(interrupt: bool) -> None:
     import dis
     from types import FrameType
-    from _native_signal import NativeAlarm
+    from tests._native_signal import NativeAlarm
 
     # Real-format metadata stresses the existing progress boundary; this is a
     # private malformed-server robustness fixture, not a legal SQL alias claim.
@@ -355,45 +354,11 @@ def test_column_lookup_rejects_bool_and_string_subclasses_before_key_preparation
         _ = columns.keys
 
 
-@contextmanager
-def zero_row_call_peer(outcome: Literal['ok', 'bad_width', 'call_error']) -> Generator[Connection]:
-    """Serve a zero-row business result, a CALL tail and private output metadata."""
-    import socket
-    from test_buffered_reader import column
-    from test_streaming_state_machine import _connection, _ok, _request, _rows, _send
-
-    def script(peer: socket.socket) -> None:
-        command = _request(peer)
-        assert command.startswith(b'\x03SET @') and command.count(b'CALL ') == 1
-        assert b'SELECT @' in command and command.count(b'SET @') == 2
-        more = 2 | 8  # AUTOCOMMIT and MORE_RESULTS_EXISTS
-        business = _rows([column('business')], [], status=more)
-        if outcome == 'call_error':
-            _send(peer, [_ok(more), *business, b'\xff\x6c\x06#45000CALL failed'])
-            cleanup = _request(peer)
-            assert cleanup.startswith(b'\x03SET @') and cleanup.endswith(b'=NULL')
-            _send(peer, [_ok()])
-        else:
-            if outcome == 'bad_width':
-                output = _rows([column('a'), column('b')], [(None, b'7')], status=more)
-            else:
-                output = _rows([column('a')], [(None,)], status=more)
-            _send(peer, [_ok(more), *business, _ok(more), *output, _ok()])
-        assert _request(peer) == b'\x0e'
-        _send(peer, [_ok()])
-        if outcome != 'call_error':
-            assert _request(peer) == b'\x03CALL `pure`()'
-            _send(peer, [_ok()])
-        assert _request(peer) == b'\x01'
-
-    with _connection(script) as connection:
-        yield connection
-
-
 @pytest.mark.parametrize(("width", "kib"), [(128, 48), (128, 64), (1024, 320), (1024, 384), (1024, 512)])
 def test_sparse_metadata_under_result_limit(width: int, kib: int) -> None:
     import socket
-    from test_streaming_state_machine import _connection, _request, _rows, _send
+    from tests._support.loopback import connection as _connection
+    from tests._support.wire import request as _request, rows as _rows, send as _send
 
     names = tuple(f"f{i}" for i in range(width))
     sql = "SELECT " + ",".join(f"1 AS {name}" for name in names) + " WHERE 0"

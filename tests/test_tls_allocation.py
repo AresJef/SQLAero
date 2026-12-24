@@ -5,9 +5,10 @@ import subprocess
 import sys
 
 import pytest
-from test_tls_expansion import ROOT, certificate_serial
+from tests._support.mysql_env import ROOT, certificate_serial
 
 
+@pytest.mark.mysql
 @pytest.mark.skipif('SQLAERO_TEST_MYSQL_ROOT' not in os.environ,
                     reason='requires explicitly selected owned MySQL fixtures')
 @pytest.mark.parametrize('kind', [

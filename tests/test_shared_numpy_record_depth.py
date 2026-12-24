@@ -8,7 +8,7 @@ from collections.abc import Callable
 
 import pytest
 
-from _native_signal import private_console_options
+from tests._native_signal import private_console_options
 
 
 @pytest.mark.parametrize(("depth", "empty"), [(64, False), (65, False), (256, True), (4096, True)])
@@ -44,7 +44,7 @@ def test_record_schema_and_payload_work_preserve_original_repeated_signal(
     script = f"kind={kind!r}\n" + """
 import numpy as np
 import time
-from _native_signal import NativeAlarm, native_call_offsets
+from tests._native_signal import NativeAlarm, native_call_offsets
 from sqlaero import json_dumps
 if kind=='schema':
     dtype=np.dtype('i8')
@@ -91,7 +91,7 @@ finally:
     print('record native signal',kind,count,deliveries,elapsed,flush=True)
 """
     environment = dict(os.environ)
-    environment["PYTHONPATH"] = str(pathlib.Path(__file__).parent) + os.pathsep + environment.get("PYTHONPATH", "")
+    environment["PYTHONPATH"] = str(pathlib.Path(__file__).parent.parent) + os.pathsep + environment.get("PYTHONPATH", "")
     result = subprocess.run([sys.executable, "-c", script], **private_console_options(environment),
                             capture_output=True, text=True, timeout=30, check=False)
     record_property('record_subprocess_signal', result.stdout)

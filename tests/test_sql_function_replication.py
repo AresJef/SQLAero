@@ -8,7 +8,7 @@ from sqlaero import Connection, sqlfunc
 from sqlaero.errors import SQLAeroError
 from sqlaero.typing import EscapeInput
 
-from test_public_connection import connection as connection, requires_mysql
+from tests._support.mysql_env import connection as connection, requires_mysql
 
 
 MEMBER = "f2a34740-cc6b-41d7-89d5-e28e360e8b84"

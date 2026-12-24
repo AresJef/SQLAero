@@ -16,7 +16,7 @@ import pytest
 
 from sqlaero._sqlaero import DataError, InterfaceError, OperationalError, OperationalTimeoutError, SQLAeroError
 from sqlaero import _sqlaero
-from _native_signal import NativeAlarm, native_call_offsets
+from tests._native_signal import NativeAlarm, native_call_offsets
 
 
 @pytest.mark.parametrize("length", [16381, 16382, 16383])

@@ -2,56 +2,19 @@
 
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
-from importlib import import_module
 from socket import socket
 from typing import Any
 from uuid import uuid4
 
 import pytest
-import sqlaero
 from sqlaero.errors import DataError, InterfaceError, NotSupportedError, SQLAeroErrorCode
-from test_public_connection import live, requires_mysql
-from test_buffered_reader import column
+from tests._support.mysql_env import live, mysql_marks
+from tests._support.providers import BACKENDS, provider, kind, columnar_rows as rows, schema
+from tests._support.wire import column
 
-BACKENDS = ("Arrow", "Pandas", "Polars")
-pytestmark = [requires_mysql, pytest.mark.parametrize("label", ["84", "97"]),
+pytestmark = [pytest.mark.optional_provider, *mysql_marks, pytest.mark.parametrize("label", ["84", "97"]),
               pytest.mark.parametrize("prepared", [False, True]),
               pytest.mark.parametrize("backend", BACKENDS)]
-
-
-def provider(backend: str) -> Any:
-    if backend == "Polars":
-        return pytest.importorskip("polars")
-    arrow = pytest.importorskip("pyarrow")
-    return arrow if backend == "Arrow" else pytest.importorskip("pandas")
-
-
-def kind(backend: str, streaming: bool) -> Any:
-    return getattr(sqlaero, ("SS" if streaming else "") + backend + "Cursor")
-
-
-def rows(batch: Any, backend: str) -> list[tuple[Any, ...]]:
-    module = provider(backend)
-    if backend == "Arrow":
-        assert type(batch) is module.Table
-        assert all(field.nullable for field in batch.schema)
-        return list(zip(*(col.to_pylist() for col in batch.columns), strict=True))
-    assert type(batch) is module.DataFrame
-    if backend == "Polars":
-        return batch.rows()
-    assert isinstance(batch.index, module.RangeIndex)
-    assert (batch.index.start, batch.index.stop, batch.index.step) == (0, len(batch), 1)
-    assert all(isinstance(dtype, module.ArrowDtype) for dtype in batch.dtypes)
-    return list(zip(*(col.array.__arrow_array__().to_pylist()
-                      for _, col in batch.items()), strict=True))
-
-
-def schema(batch: Any, backend: str) -> tuple[tuple[str, ...], list[Any]]:
-    if backend == "Arrow":
-        return tuple(batch.column_names), batch.schema.types
-    if backend == "Pandas":
-        return tuple(batch.columns), [dtype.pyarrow_dtype for dtype in batch.dtypes]
-    return tuple(batch.columns), batch.dtypes
 
 
 def test_fetch(label: str, prepared: bool, backend: str) -> None:
@@ -273,23 +236,23 @@ def test_invalid_content(label: str, prepared: bool, backend: str) -> None:
 
     # The servers reject malformed introducer literals with ER_INVALID_CHARACTER_STRING.
     # Use the existing packet peer to deliver an actual invalid field to the decoder.
-    wire = import_module("test_streaming_state_machine")
+    from tests._support import loopback, wire
 
     def script(peer: socket) -> None:
         field = column("bad", 253, 255)
         if prepared:
-            assert wire._request(peer) == b"\x16SELECT ?"
-            wire._send(peer, [b"\x00" + wire._STATEMENT + b"\x01\x00\x01\x00\x00\x00\x00",
+            assert wire.request(peer) == b"\x16SELECT ?"
+            wire.send(peer, [b"\x00" + wire.STATEMENT + b"\x01\x00\x01\x00\x00\x00\x00",
                               column("param"), field])
-            assert wire._request(peer).startswith(b"\x17" + wire._STATEMENT)
-            wire._send(peer, [b"\x01", field, b"\x00\x00\x03A\xffB", b"\xfe" + wire._ok()[1:]])
-            assert wire._request(peer) == b"\x19" + wire._STATEMENT
+            assert wire.request(peer).startswith(b"\x17" + wire.STATEMENT)
+            wire.send(peer, [b"\x01", field, b"\x00\x00\x03A\xffB", b"\xfe" + wire.ok()[1:]])
+            assert wire.request(peer) == b"\x19" + wire.STATEMENT
         else:
-            assert wire._request(peer) == b"\x03SELECT 1"
-            wire._send(peer, wire._rows([field], [(b"A\xffB",)]))
-        assert wire._request(peer) == b"\x01"
+            assert wire.request(peer) == b"\x03SELECT 1"
+            wire.send(peer, wire.rows([field], [(b"A\xffB",)]))
+        assert wire.request(peer) == b"\x01"
 
-    with wire._connection(script) as peer_db:
+    with loopback.connection(script) as peer_db:
         db = peer_db
         with db.cursor(kind(backend, False), prepared=prepared) as cur:
             cur.decode_text_strict = False

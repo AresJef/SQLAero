@@ -8,9 +8,9 @@ from types import FrameType
 
 import pytest
 
-from _native_signal import NativeAlarm, native_call_offsets
+from tests._native_signal import NativeAlarm, native_call_offsets
 from sqlaero.errors import OperationalError
-from test_public_connection import live, requires_mysql
+from tests._support.mysql_env import live, requires_mysql
 
 
 native = import_module("sqlaero._sqlaero")

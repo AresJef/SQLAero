@@ -8,7 +8,7 @@ the initial ASCII HEX/collation query independently confirms that value.
 import pytest
 from sqlaero import Columns
 from sqlaero.errors import NotSupportedError, SQLAeroErrorCode
-from test_public_connection import live, requires_mysql
+from tests._support.mysql_env import live, requires_mysql
 from uuid import uuid4
 
 

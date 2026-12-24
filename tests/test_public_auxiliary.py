@@ -4,8 +4,7 @@ from typing import Any, cast
 
 import pytest
 from sqlaero import Connection
-
-from test_public_connection import connection as connection, live, requires_mysql
+from tests._support.mysql_env import connection as connection, live, requires_mysql
 
 
 @requires_mysql

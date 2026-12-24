@@ -12,6 +12,8 @@ import pytest
 from sqlaero import _sqlaero
 from sqlaero._sqlaero import DataError, ProgrammingError
 
+pytestmark = pytest.mark.optional_provider
+
 np = pytest.importorskip("numpy")
 
 
@@ -880,7 +882,7 @@ def test_numpy_deadline_calibration_keeps_real_timeout_checks_after_zero_cpu_del
 def test_numpy_long_fixed_width_value_preserves_the_actual_signal_exception(kind: str) -> None:
     from datetime import datetime, timedelta, tzinfo
     from types import FrameType
-    from _native_signal import NativeAlarm
+    from tests._native_signal import NativeAlarm
     class InterruptedArray(Exception):
         pass
     original = InterruptedArray("original NumPy signal")

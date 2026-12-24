@@ -10,9 +10,8 @@ import pytest
 from sqlaero import Connection, CustomEscape, JSON, json_dumps, sqlfunc, sqlintv
 from sqlaero import _sqlaero  # pyright: ignore[reportPrivateUsage]
 from sqlaero.errors import DataError, NotSupportedError, OperationalError
-
-from test_prepared_cursor import statement_counts
-from test_public_connection import connection as connection, requires_mysql
+from tests._support.mysql_env import connection as connection, requires_mysql
+from tests._support.providers import statement_counts
 
 
 def test_expression_construction_checks_static_roles() -> None:

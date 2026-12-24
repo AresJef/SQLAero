@@ -9,7 +9,8 @@ import pytest
 
 from sqlaero import SSL
 from sqlaero.errors import DataError, InterfaceError, OperationalError, ProgrammingError
-from test_public_connection import fixture_port, live, requires_mysql, run_scripted_peer
+from tests._support.mysql_env import fixture_port, live, requires_mysql
+from tests._support.subprocess_runner import run_scripted_peer
 
 
 def closed_peer_query(
@@ -80,8 +81,8 @@ def closed_peer_query(
 ])
 def test_plain_query_after_peer_close(transport: str, disposition: str) -> None:
     run_scripted_peer(f"""
-from test_streaming_state_machine import _initialize
-from test_streaming_edges import closed_peer_query
+from tests._support.wire import initialize as _initialize
+from tests.test_streaming_edges import closed_peer_query
 closed_peer_query({transport!r}, {disposition!r}, _initialize)
 """)
 

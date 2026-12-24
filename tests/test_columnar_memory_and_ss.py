@@ -15,18 +15,20 @@ from typing import Any
 import weakref
 
 import pytest
+
 import sqlaero
 from sqlaero.errors import (
     DataError, InterfaceBusyError, InterfaceError, NotSupportedError, OperationalError,
     OperationalTimeoutError, SQLAeroErrorCode,
 )
-from _native_signal import NativeAlarm, native_call_offsets
-from test_buffered_reader import column, length
-from test_columnar_optional_deps import questions
-from test_columnar_outputs import BACKENDS, kind, provider, rows
-from test_public_connection import live, requires_mysql
+from tests._native_signal import NativeAlarm, native_call_offsets
+from tests._support import commands, loopback, wire
+from tests._support.mysql_env import live, requires_mysql
+from tests._support.providers import questions, BACKENDS, kind, provider, columnar_rows as rows
+from tests._support.wire import column, length
 
-wire = import_module("test_streaming_state_machine")
+pytestmark = pytest.mark.optional_provider
+
 BLOBS = ("WITH RECURSIVE t(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM t WHERE i<10) "
          "SELECT i, CAST(REPEAT('x',IF(i=1,1,65536)) AS BINARY) AS b FROM t")
 MEMBERS = [f"m{i}" for i in range(64)]
@@ -256,14 +258,14 @@ def test_deferred_close(missing: bool, monkeypatch: pytest.MonkeyPatch) -> None:
         assert finished.wait(5)
         assert not select.select([peer], [], [], 0.1)[0], "preflight flushed deferred CLOSE"
         checked.set()
-        assert wire._request(peer) == b"\x19" + wire._STATEMENT
-        assert wire._request(peer) == b"\x0e"
-        wire._send(peer, [wire._ok()])
-        assert wire._request(peer) == b"\x01"
+        assert wire.request(peer) == b"\x19" + wire.STATEMENT
+        assert wire.request(peer) == b"\x0e"
+        wire.send(peer, [wire.ok()])
+        assert wire.request(peer) == b"\x01"
 
     if missing:
         monkeypatch.setitem(sys.modules, "pyarrow", None)
-    with wire._deferred_statement_closes(script) as conn:
+    with commands.deferred_statement_closes(script) as conn:
         try:
             invalid_operations(conn, missing)
         finally:
@@ -273,9 +275,9 @@ def test_deferred_close(missing: bool, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def blob_peer(peer: socket) -> None:
-    assert wire._request(peer) == b"\x03SELECT payload"
-    wire._send(peer, wire._rows([column("payload", 252)], [(b"x" * 16384,)]))
-    assert wire._request(peer) == b"\x01"
+    assert wire.request(peer) == b"\x03SELECT payload"
+    wire.send(peer, wire.rows([column("payload", 252)], [(b"x" * 16384,)]))
+    assert wire.request(peer) == b"\x01"
 
 
 def test_traceback(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -293,7 +295,7 @@ def test_traceback(monkeypatch: pytest.MonkeyPatch) -> None:
                 raise ValueError("retained table", len(table))
             return reader.from_batches(table.schema, table.to_batches())
 
-    with wire._connection(blob_peer, limit=128 << 10) as conn:
+    with loopback.connection(blob_peer, limit=128 << 10) as conn:
         with conn.cursor(sqlaero.ArrowCursor) as cur:
             with monkeypatch.context() as patch:
                 patch.setattr(pa, "RecordBatchReader", RetainingReader)
@@ -335,14 +337,14 @@ def check_stream_traceback_after_scroll(pa: Any, monkeypatch: pytest.MonkeyPatch
             return reader.from_batches(table.schema, table.to_batches())
 
     def script(peer: socket) -> None:
-        assert wire._request(peer) == b"\x03SELECT x"
+        assert wire.request(peer) == b"\x03SELECT x"
         values = [(b"A",), (b"B" * 12_000,), (b"C" * 15_000,)]
-        wire._send(peer, wire._rows([column("x", 252)], values))
-        assert wire._request(peer) == b"\x03SELECT 1"
-        wire._send(peer, wire._rows([column("n")], [(b"1",)]))
-        assert wire._request(peer) == b"\x01"
+        wire.send(peer, wire.rows([column("x", 252)], values))
+        assert wire.request(peer) == b"\x03SELECT 1"
+        wire.send(peer, wire.rows([column("n")], [(b"1",)]))
+        assert wire.request(peer) == b"\x01"
 
-    with wire._connection(script, limit=42_000) as conn:
+    with loopback.connection(script, limit=42_000) as conn:
         with conn.cursor(sqlaero.SSArrowCursor) as cur:
             with monkeypatch.context() as patch:
                 patch.setattr(pa, "RecordBatchReader", RetainingReader)
@@ -372,12 +374,12 @@ def expect_disconnect(peer: socket) -> None:
 
 def test_empty_queue_receive_limit() -> None:
     def script(peer: socket) -> None:
-        assert wire._request(peer) == b"\x03SELECT x"
-        wire._send(peer, wire._rows([column("x", 252)], [(b"A",), (b"B" * 15_000,)]))
+        assert wire.request(peer) == b"\x03SELECT x"
+        wire.send(peer, wire.rows([column("x", 252)], [(b"A",), (b"B" * 15_000,)]))
         expect_disconnect(peer)
 
     # The 15,003-byte packet fits, but its RowBatch copy cannot coexist with it.
-    with wire._connection(script, limit=24_000) as conn:
+    with loopback.connection(script, limit=24_000) as conn:
         cur = conn.cursor(sqlaero.SSCursor)
         cur.execute("SELECT x")
         assert cur.fetchone() == (b"A",) and not conn.closed
@@ -409,11 +411,11 @@ def check_unfinished_local_fetch_timeout(pa: Any, monkeypatch: pytest.MonkeyPatc
             return consumer
 
     def script(peer: socket) -> None:
-        assert wire._request(peer) == b"\x03SELECT x"
-        wire._send(peer, wire._rows([column("x", 252)], [(b"A",), (b"B",), (b"C",)]))
+        assert wire.request(peer) == b"\x03SELECT x"
+        wire.send(peer, wire.rows([column("x", 252)], [(b"A",), (b"B",), (b"C",)]))
         expect_disconnect(peer)
 
-    with wire._connection(script, limit=1_000_000) as conn:
+    with loopback.connection(script, limit=1_000_000) as conn:
         conn.operation_timeout = 0.5
         cur = conn.cursor(sqlaero.SSArrowCursor)
         with monkeypatch.context() as patch:
@@ -471,8 +473,9 @@ def test_interrupted_bridge(monkeypatch: pytest.MonkeyPatch) -> None:
             return consumer
 
     alarm = NativeAlarm(interrupt)
+    delivered: Any = None
     try:
-        with wire._connection(blob_peer, limit=256 << 10) as conn:
+        with loopback.connection(blob_peer, limit=256 << 10) as conn:
             with conn.cursor(sqlaero.ArrowCursor) as cur:
                 with monkeypatch.context() as patch:
                     patch.setattr(pa, "RecordBatchReader", InterruptingReader)
@@ -507,7 +510,7 @@ def test_unconsumed_capsule(monkeypatch: pytest.MonkeyPatch) -> None:
                 raise MemoryError("consumer declined stream")
             return reader.from_stream(export)
 
-    with wire._connection(blob_peer, limit=128 << 10) as conn:
+    with loopback.connection(blob_peer, limit=128 << 10) as conn:
         with conn.cursor(sqlaero.ArrowCursor) as cur:
             with monkeypatch.context() as patch:
                 patch.setattr(pa, "RecordBatchReader", AbandoningReader)
@@ -526,15 +529,16 @@ def test_zero_does_not_read(backend: str) -> None:
     release = Event()
 
     def script(peer: socket) -> None:
-        assert wire._request(peer) == b"\x03SELECT n"
-        packets = wire._rows([column("n")], [(b"1",)])
-        wire._send(peer, packets[:2])
+        assert wire.request(peer) == b"\x03SELECT n"
+        packets = wire.rows([column("n")], [(b"1",)])
+        wire.send(peer, packets[:2])
         assert release.wait(5), "fetchmany(0) waited for row data"
-        wire._send(peer, packets[2:], first=3)
-        assert wire._request(peer) == b"\x01"
+        wire.send(peer, packets[2:], first=3)
+        assert wire.request(peer) == b"\x01"
 
-    with wire._connection(script, limit=128 << 10) as conn:
-        with conn.cursor(kind(backend, True)) as cur:
+    with loopback.connection(script, limit=128 << 10) as conn:
+        db: Any = conn
+        with db.cursor(kind(backend, True)) as cur:
             cur.execute("SELECT n")
             try:
                 assert rows(cur.fetchmany(0), backend) == []
@@ -553,7 +557,7 @@ def send_segmented_rows(peer: socket, large: int, extra: int) -> None:
 
     def burst(packets: list[bytes], delay: float = 0.25) -> None:
         nonlocal sequence
-        wire._send(peer, packets, first=sequence)
+        wire.send(peer, packets, first=sequence)
         sequence += len(packets)
         sleep(delay)
 
@@ -565,8 +569,8 @@ def send_segmented_rows(peer: socket, large: int, extra: int) -> None:
     burst([prefix] + [empty] * 16_000, 1.5)
     burst([empty] * 1_000, 0.4)
     burst([length(b"\xe9" * large)], 0.4)
-    last = wire._rows([column("x", 252, collation_id=8)], [(b"c" * extra,)])
-    wire._send(peer, last[2:], first=sequence)
+    last = wire.rows([column("x", 252, collation_id=8)], [(b"c" * extra,)])
+    wire.send(peer, last[2:], first=sequence)
 
 
 def check_latin1_tail(*, extra: int, retire: bool = False, segmented: bool = False) -> None:
@@ -578,24 +582,24 @@ def check_latin1_tail(*, extra: int, retire: bool = False, segmented: bool = Fal
         limit, large = 3_035_000, 259_000
 
     def script(peer: socket) -> None:
-        assert wire._request(peer) == b"\x03SELECT x"
+        assert wire.request(peer) == b"\x03SELECT x"
         if segmented:
             send_segmented_rows(peer, large, extra)
         else:
             values = [(b"a",), (b"b" * second,), (b"\xe9" * large,)]
             if extra:
                 values.append((b"c" * extra,))
-            wire._send(peer, wire._rows([column("x", 252, collation_id=8)], values))
+            wire.send(peer, wire.rows([column("x", 252, collation_id=8)], values))
         if retire:
             expect_disconnect(peer)
         else:
-            assert wire._request(peer) == b"\x0e"
-            wire._send(peer, [wire._ok()])
-            assert wire._request(peer) == b"\x03SELECT 1"
-            wire._send(peer, wire._rows([column("n")], [(b"1",)]))
-            assert wire._request(peer) == b"\x01"
+            assert wire.request(peer) == b"\x0e"
+            wire.send(peer, [wire.ok()])
+            assert wire.request(peer) == b"\x03SELECT 1"
+            wire.send(peer, wire.rows([column("n")], [(b"1",)]))
+            assert wire.request(peer) == b"\x01"
 
-    with wire._connection(script, limit=limit) as conn:
+    with loopback.connection(script, limit=limit) as conn:
         if segmented:
             conn.operation_timeout = 30
             conn.read_timeout = 30
@@ -679,12 +683,12 @@ def test_slow_import_preserves_deferred_close(operation: str, monkeypatch: pytes
         assert finished.wait(10)
         assert not select.select([peer], [], [], 0.1)[0], "preflight sent a command"
         checked.set()
-        assert wire._request(peer) == b"\x19" + wire._STATEMENT
-        assert wire._request(peer) == b"\x03START TRANSACTION"
-        wire._send(peer, [wire._ok(wire._IN_TRANSACTION)])
-        assert wire._request(peer) == b"\x03COMMIT AND NO CHAIN NO RELEASE"
-        wire._send(peer, [wire._ok()])
-        assert wire._request(peer) == b"\x01"
+        assert wire.request(peer) == b"\x19" + wire.STATEMENT
+        assert wire.request(peer) == b"\x03START TRANSACTION"
+        wire.send(peer, [wire.ok(wire.IN_TRANSACTION)])
+        assert wire.request(peer) == b"\x03COMMIT AND NO CHAIN NO RELEASE"
+        wire.send(peer, [wire.ok()])
+        assert wire.request(peer) == b"\x01"
 
     class SlowArrow(Loader):
         called = False
@@ -701,7 +705,7 @@ def test_slow_import_preserves_deferred_close(operation: str, monkeypatch: pytes
             module.Table = type("Table", (), {})
             module.RecordBatchReader = type("Reader", (), {"from_stream": staticmethod(int)})
 
-    with wire._deferred_statement_closes(script) as conn:
+    with commands.deferred_statement_closes(script) as conn:
         cur = conn.cursor(sqlaero.ArrowCursor)
         tx = conn.transaction(sqlaero.ArrowCursor)
         action = {
@@ -747,14 +751,14 @@ def test_unfinished_vector_stops_at_expired_first_callback(monkeypatch: pytest.M
         return original(raw, dtype)
 
     def script(peer: socket) -> None:
-        assert wire._request(peer) == b"\x03SELECT v"
-        wire._send(peer, wire._rows(
+        assert wire.request(peer) == b"\x03SELECT v"
+        wire.send(peer, wire.rows(
             [column("v", 242), column("n", 3)],
             [(first, b"bad"), (bytes(4), b"1"), (b"", b"2")],
         ))
         expect_disconnect(peer)
 
-    with wire._connection(script, limit=1_000_000) as conn:
+    with loopback.connection(script, limit=1_000_000) as conn:
         conn.operation_timeout = 0.25
         cur = conn.cursor(sqlaero.SSCursor)
         cur.decode_vector = True
@@ -811,9 +815,9 @@ def test_geometry_scan_interruption(target: str, monkeypatch: pytest.MonkeyPatch
         return cur.fetchone()
 
     def script(peer: socket) -> None:
-        assert wire._request(peer) == b"\x03SELECT g"
-        wire._send(peer, wire._rows([column("g", 255)], [(bytes(4) + polygon + b"x",)]))
-        assert wire._request(peer) == b"\x01"
+        assert wire.request(peer) == b"\x03SELECT g"
+        wire.send(peer, wire.rows([column("g", 255)], [(bytes(4) + polygon + b"x",)]))
+        assert wire.request(peer) == b"\x01"
 
     def check() -> None:
         try:
@@ -834,7 +838,7 @@ def test_geometry_scan_interruption(target: str, monkeypatch: pytest.MonkeyPatch
         assert children is parent.geometries and len(children) == 1 and children[0].is_empty
         assert children[0].wkb == polygon
     else:
-        with wire._connection(script, limit=96 << 20) as conn:
+        with loopback.connection(script, limit=96 << 20) as conn:
             cur = conn.cursor(sqlaero.ArrowCursor if target == "column" else sqlaero.Cursor)
             cur.decode_geometry = True
             cur.execute("SELECT g")

@@ -1,8 +1,7 @@
 """End-to-end Wave 1 cancellation, fork, binding and settlement probes."""
 
 import asyncio
-from collections.abc import AsyncGenerator, AsyncIterator, Coroutine
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Coroutine
 from datetime import datetime, timedelta, tzinfo
 import gc
 from importlib import import_module
@@ -22,55 +21,24 @@ from unittest.mock import Mock
 import weakref
 
 import pytest
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
 from sqlaero import CustomEscape
 from sqlaero.errors import InterfaceError, SQLAeroErrorCode
+from tests._support.loopback import endpoint, assert_fork_drops_client
+from tests._support.subprocess_runner import isolated_file as isolated
+from tests._support.wire import OK, frame, receive
 
 bridge: Any = import_module("sqlaero._async_bridge")
 native: Any = import_module("sqlaero._sqlaero")
 SQL = "INSERT t VALUES (%s)"
-OK = b"\0\0\0\x02\0\0\0"
 EOF = b"\xfe\0\0\x02\0"
 COLUMN = b"\x03def\0\0\0\x01x\0\x0c\x2d\0\x80\0\0\0\xfd\0\0\0\0\0"
 
 
-def frame(sequence: int, payload: bytes) -> bytes:
-    return len(payload).to_bytes(3, "little") + bytes([sequence]) + payload
-
-
 HEADER = frame(1, b"\1") + frame(2, COLUMN) + frame(3, EOF)
-
-
-async def receive(reader: asyncio.StreamReader, sequence: int = 0) -> bytes:
-    header = await reader.readexactly(4)
-    assert header[3] == sequence
-    return await reader.readexactly(int.from_bytes(header[:3], "little"))
-
-
-@asynccontextmanager
-async def endpoint(*, allow_reset: bool = False) -> AsyncGenerator[tuple[int, asyncio.StreamReader, asyncio.Future[asyncio.StreamWriter]]]:
-    reader = asyncio.StreamReader()
-    accepted: asyncio.Future[asyncio.StreamWriter] = asyncio.get_running_loop().create_future()
-
-    def connected(source: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        assert source is reader
-        accepted.set_result(writer)
-
-    loop = asyncio.get_running_loop()
-    async with await loop.create_server(
-        lambda: asyncio.StreamReaderProtocol(reader, connected), "127.0.0.1", 0
-    ) as server:
-        async with asyncio.timeout(8):
-            try:
-                yield server.sockets[0].getsockname()[1], reader, accepted
-            finally:
-                if accepted.done():
-                    writer = accepted.result()
-                    writer.close()
-                    try:
-                        await writer.wait_closed()
-                    except ConnectionResetError:
-                        if not allow_reset:
-                            raise
 
 
 async def exchange(peer: Any, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -120,18 +88,9 @@ def test_p1_attach_barrier(eager: bool, packet: int) -> None:
     asyncio.run(run())
 
 
-def isolated(mode: str) -> None:
-    result = subprocess.run(
-        [sys.executable, "-I", "-B", "-W", "error", __file__, mode],
-        timeout=25, capture_output=True, text=True,
-    )
-    print(result.stdout)
-    assert result.returncode == 0 and not result.stderr, result.stdout + result.stderr
-
-
 @pytest.mark.parametrize("mode", ["sigint", "exit", "closed"])
 def test_p1_runner_shutdown(mode: str) -> None:
-    isolated(mode)
+    isolated(__file__, mode)
 
 
 async def interrupt() -> None:
@@ -224,7 +183,7 @@ def test_p1_acquire_ownership(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")
 def test_p2_quiescent_forks() -> None:
-    isolated("fork")
+    isolated(__file__, "fork")
 
 
 def fd_count() -> int:
@@ -965,35 +924,6 @@ def test_operation_releases_waiter_reference(action: str) -> None:
     asyncio.run(run())
 
 
-def assert_fork_drops_client(port: int | None) -> None:
-    assert port is not None
-    if sys.platform == "win32":
-        raise NotImplementedError("The fork probe requires Unix")
-
-    def clients() -> list[int]:
-        found: list[int] = []
-        directory = Path("/dev/fd")
-        for name in os.listdir(directory if directory.exists() else "/proc/self/fd"):
-            if not name.isdecimal():
-                continue
-            try:
-                with socket.fromfd(int(name), socket.AF_INET, socket.SOCK_STREAM) as probe:
-                    if probe.getpeername() == ("127.0.0.1", port):
-                        found.append(int(name))
-            except (OSError, ValueError):
-                continue
-        return found
-
-    assert len(clients()) == 1
-    pid = os.fork()
-    if pid == 0:
-        try:
-            os._exit(int(bool(clients())))
-        except BaseException:
-            os._exit(2)
-    assert os.waitpid(pid, 0) == (pid, 0)
-
-
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")
 def test_fork_ignores_unix_socket_pair(monkeypatch: pytest.MonkeyPatch) -> None:
     getpeername = socket.socket.getpeername
@@ -1025,7 +955,8 @@ def test_fork_ignores_unix_socket_pair(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")
 def test_fork_cancels_undelivered_operation(monkeypatch: pytest.MonkeyPatch) -> None:
     from sqlaero import aconnect
-    from test_async_cancellation_matrix import capture, expect_command, silence
+    from tests._support.loopback import capture
+    from tests._support.commands import expect_command, silence
 
     def server(peer: socket.socket) -> None:
         expect_command(peer, b"\x03DO 1", OK)

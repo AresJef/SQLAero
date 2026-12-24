@@ -10,45 +10,14 @@ from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from decimal import Decimal
 from enum import IntEnum
 import math
-from typing import TYPE_CHECKING
 from uuid import uuid4
 
 import pytest
 import sqlaero
-from sqlaero import Connection, Cursor
+from sqlaero import Connection
 from sqlaero.errors import DataError, IntegrityError, InterfaceError, NotSupportedError, ProgrammingError
-from test_public_connection import connection as connection, requires_mysql
-
-if TYPE_CHECKING:
-    from sqlaero import DictCursor
-
-
-def buffered(connection: Connection, dictionary: bool, *, prepared: bool = True) -> Cursor | DictCursor:
-    """Select the public row family without inventing another Cursor class."""
-    return connection.cursor(dict if dictionary else tuple, prepared=prepared)
-
-
-def row(dictionary: bool, **values: object) -> tuple[object, ...] | dict[str, object]:
-    """Spell identical expected data in the two public row representations."""
-    return values if dictionary else tuple(values.values())
-
-
-def statement_counts(connection: Connection) -> dict[str, int]:
-    """Keep raw server counts and distinguish client PREPARE from reprepare."""
-    counts: dict[str, int] = {}
-    with connection.cursor() as observer:
-        assert observer.execute(
-            "SHOW SESSION STATUS WHERE Variable_name IN "
-            "('Com_stmt_prepare','Com_stmt_reprepare','Com_stmt_execute','Com_stmt_close')"
-        ) == 4
-        for name, value in observer.fetchall():
-            assert isinstance(name, str) and isinstance(value, str)
-            counts[name] = int(value)
-    assert counts.keys() == {'Com_stmt_prepare', 'Com_stmt_reprepare', 'Com_stmt_execute', 'Com_stmt_close'}
-    # MySQL increments both raw counters for one internal reprepare. These
-    # sessions never issue SQL PREPARE, so their difference counts client work.
-    counts['Client_stmt_prepare'] = counts['Com_stmt_prepare'] - counts['Com_stmt_reprepare']
-    return counts
+from tests._support.mysql_env import connection as connection, requires_mysql
+from tests._support.providers import buffered, row, statement_counts
 
 
 class IntegerFlag(IntEnum):
@@ -588,7 +557,7 @@ def test_prepared_zero_date_uses_common_strict_and_canonical_fallback_policies(
 
 
 def test_prepared_cache_separates_tracked_modes() -> None:
-    from test_public_connection import run_scripted_peer
+    from tests._support.subprocess_runner import run_scripted_peer
 
     run_scripted_peer(r"""
 def peer(channel) -> None:

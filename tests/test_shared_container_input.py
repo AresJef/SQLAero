@@ -15,7 +15,7 @@ import sys
 import textwrap
 from concurrent.futures import ThreadPoolExecutor
 
-from _native_signal import private_console_options
+from tests._native_signal import private_console_options
 
 from sqlaero import _sqlaero, json_dumps
 
@@ -74,7 +74,7 @@ def test_range_keeps_exact_values_and_target_shapes(source: range) -> None:
 def test_long_range_projection_propagates_a_signal_at_its_current_position() -> None:
     script = textwrap.dedent(r"""
         import re
-        from _native_signal import NativeAlarm, native_call_offsets
+        from tests._native_signal import NativeAlarm, native_call_offsets
         from sqlaero import _sqlaero
 
         source = range(4_000_000)
@@ -112,7 +112,7 @@ def test_long_range_projection_propagates_a_signal_at_its_current_position() -> 
         assert _sqlaero._escape_projection(range(33)) == tuple(map(str, range(33)))
     """)
     env = dict(os.environ)
-    env["PYTHONPATH"] = str(Path(__file__).parent) + os.pathsep + env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = str(Path(__file__).parent.parent) + os.pathsep + env.get("PYTHONPATH", "")
     result = subprocess.run(
         [sys.executable, "-c", script], **private_console_options(env),
         capture_output=True, text=True, timeout=15
@@ -233,7 +233,7 @@ def test_shared_stable_subclass_containers_have_independent_concurrent_outputs()
 def test_long_key_work_returns_to_signal_checks_without_publishing_a_prefix() -> None:
     script = textwrap.dedent("""
         import sys
-        from _native_signal import NativeAlarm, native_call_offsets
+        from tests._native_signal import NativeAlarm, native_call_offsets
         from sqlaero import json_dumps
         # Allow many 1 ms ticks even on fast hosts. Bound the key to 24 MB
         # and its UTF-8 payload to 48 MB in the time-limited subprocess.
@@ -265,7 +265,7 @@ def test_long_key_work_returns_to_signal_checks_without_publishing_a_prefix() ->
             alarm.close()
     """)
     env = dict(os.environ)
-    env["PYTHONPATH"] = str(Path(__file__).parent) + os.pathsep + env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = str(Path(__file__).parent.parent) + os.pathsep + env.get("PYTHONPATH", "")
     result = subprocess.run([sys.executable, "-c", script], **private_console_options(env), capture_output=True, text=True, timeout=15)
     assert result.returncode == 0, (result.stdout, result.stderr)
 

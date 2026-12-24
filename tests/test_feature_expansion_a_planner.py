@@ -8,10 +8,7 @@ from typing import Any
 import pytest
 from sqlaero import _sqlaero
 from sqlaero.errors import OperationalError, ProgrammingError
-
-
-def plan(sql: str, *args: object, **options: Any) -> list[tuple[bytes, int, int, bool]]:
-    return getattr(_sqlaero, "_plan_sql")(sql, *args, **options)
+from tests._support.native import plan
 
 
 def test_omitted_arguments_keep_original_template_and_empty_source_range() -> None:
