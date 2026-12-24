@@ -22,45 +22,62 @@ pytestmark = pytest.mark.skipif(
 
 
 @pytest.fixture
-def runner() -> Any:
+def runner(monkeypatch: pytest.MonkeyPatch) -> Any:
     path = Path(__file__).resolve().parents[1] / 'tools/benchmark.py'
     spec = importlib.util.spec_from_file_location('_parallel_boundary_benchmark', path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
+    monkeypatch.setitem(sys.modules, spec.name, module)
     spec.loader.exec_module(module)
     return module
 
 
 @pytest.mark.parametrize('case_ids,extra', [
-    (['escape/none/v0/scalar'], ['--threads', '3']),
-    (['escape/none/v0/scalar'], ['--calls', '0']),
-    (['escape/none/v0/scalar'], ['--calls', '-1']),
-    (['escape/none/v0/scalar'], ['--calls', '1.5']),
-    (['escape/none/v0/scalar'], ['--cycles', '0']),
-    (['escape/none/v0/scalar'], ['--python-work', '-1']),
-    (['escape/none/v0/scalar'], ['--seconds', 'nan']),
-    (['escape/none/v0/scalar'], ['--seconds', 'inf']),
-    (['escape/none/v0/scalar', 'escape/bool/v0/scalar'], []),
-    (['escape/none/v0/scalar'], ['--prefix', 'escape/']),
-    (['escape/none/v0/scalar'], ['--legacy']),
-    (['connect/84/unix/disabled/full'], []),
-    (['decode-json/ascii-small'], []), (['does-not-exist'], []), ([], []),
+    pytest.param(['escape/none/v0/scalar'], ['--threads', '3'], id='invalid-threads'),
+    pytest.param(['escape/none/v0/scalar'], ['--calls', '0'], id='zero-calls'),
+    pytest.param(['escape/none/v0/scalar'], ['--calls', '-1'], id='negative-calls'),
+    pytest.param(['escape/none/v0/scalar'], ['--calls', '1.5'], id='fractional-calls'),
+    pytest.param(['escape/none/v0/scalar'], ['--cycles', '0'], id='zero-cycles'),
+    pytest.param(['escape/none/v0/scalar'], ['--python-work', '-1'], id='negative-python-work'),
+    pytest.param(['escape/none/v0/scalar'], ['--seconds', 'nan'], id='nan-budget'),
+    pytest.param(['escape/none/v0/scalar'], ['--seconds', 'inf'], id='infinite-budget'),
+    pytest.param(['escape/none/v0/scalar', 'escape/bool/v0/scalar'], [], id='multiple-cases'),
+    pytest.param(['escape/none/v0/scalar'], ['--prefix', 'escape/'], id='prefix'),
+    pytest.param(['escape/none/v0/scalar'], ['--legacy'], id='legacy'),
+    pytest.param(['connect/84/unix/disabled/full'], [], id='connect-family'),
+    pytest.param(['decode-json/ascii-small'], [], id='decode-family'),
+    pytest.param(['does-not-exist'], [], id='unknown-case'),
+    pytest.param([], [], id='missing-case'),
 ])
 def test_parallel_cli_rejects_invalid_requests_before_import_or_output(
-    runner: Any, tmp_path: Path, case_ids: list[str], extra: list[str],
+    runner: Any, tmp_path: Path, case_ids: list[str], extra: list[str], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     output = tmp_path / 'unused'
-    command = [sys.executable, runner.__file__, 'parallel', '--threads', '1',
-               '--calls', '1', '--cycles', '1', '--output', str(output), *extra]
+    command = ['parallel', '--threads', '1', '--calls', '1', '--cycles', '1', '--output', str(output), *extra]
     for case_id in case_ids:
         command.extend(['--case', case_id])
-    result = subprocess.run(command, capture_output=True, text=True, timeout=10)
-    assert result.returncode != 0
-    assert "invalid choice: 'parallel'" not in result.stderr
-    assert 'Traceback' not in result.stderr or 'ValueError' in result.stderr
+
+    def unexpected_import(package: str | None) -> None:
+        pytest.fail('Invalid parallel request reached native import')
+
+    monkeypatch.setattr(runner, 'load_native', unexpected_import)
+    if extra in (['--threads', '3'], ['--calls', '1.5']):
+        with pytest.raises(SystemExit) as error:
+            runner.parse_args(command)
+        assert error.value.code == 2
+    else:
+        with pytest.raises(ValueError):
+            runner.parallel(runner.parse_args(command))
     assert not output.exists()
-    assert 'ModuleNotFoundError' not in result.stderr
+
+    # Exercise both argparse and post-parse rejection through the real entry.
+    if extra == ['--threads', '3'] or case_ids == ['does-not-exist']:
+        result = subprocess.run([sys.executable, '-B', runner.__file__, *command],
+                                capture_output=True, text=True, timeout=30)
+        assert result.returncode != 0
+        assert ('--threads' if extra else 'Unknown case ID') in result.stderr
+        assert 'ModuleNotFoundError' not in result.stderr
+        assert not output.exists()
 
 
 def test_free_threaded_entry_rejects_enabled_gil_before_loading_package(
@@ -179,6 +196,7 @@ def test_parallel_worker_failure_aborts_peers_and_closes_sessions(
 def test_parallel_timeout_releases_barriers_and_reports_in_flight_work(
     runner: Any, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    entered = threading.Event()
     release = threading.Event()
     closed = threading.Event()
 
@@ -188,13 +206,19 @@ def test_parallel_timeout_releases_barriers_and_reports_in_flight_work(
                 closed.set()
 
         sessions['private'] = Connection()
-        release.wait(timeout=2)
+        entered.set()
+        release.wait(timeout=10)
         return runner.Task(lambda: 42)
 
+    def expired_after_entry() -> float:
+        assert entered.wait(timeout=5)
+        return 1.0
+
     monkeypatch.setattr(runner, 'target', target)
+    monkeypatch.setattr(runner, 'time', SimpleNamespace(monotonic=expired_after_entry))
     try:
         result = runner.parallel_trial(runner.Case('bind/test', (), 'bind'), None,
-                                       1, 1, 0, 1, time.monotonic() + 0.05)
+                                       1, 1, 0, 1, 1.0)
         assert result['complete'] is False and result['alive_workers'] == [0]
         assert 'total_calls' not in result
         assert any(error['type'] == 'TimeoutError' for error in result['errors'])

@@ -4,6 +4,8 @@ import json
 from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
+import runpy
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -135,3 +137,35 @@ def test_missing_openssl_is_a_preparation_failure_without_download(
     monkeypatch.setattr(mysql_fixture.shutil, 'which', missing)
     with pytest.raises(RuntimeError, match='SQLAERO_OPENSSL'):
         mysql_fixture.openssl_program()
+
+
+@pytest.mark.parametrize('location', [
+    '', '   ', '.', '..', 'repository', 'ancestor', 'evidence/data', 'dist/data',
+])
+def test_unsafe_root_is_rejected_before_fixture_operations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, location: str,
+) -> None:
+    repository = tmp_path / 'projects/checkout'
+    cwd = tmp_path / 'other' / 'work'
+    cwd.mkdir(parents=True)
+    script = repository / 'tools/mysql_fixture.py'
+    script.parent.mkdir(parents=True)
+    script.write_bytes(Path(mysql_fixture.__file__).read_bytes())
+    monkeypatch.chdir(cwd)
+    monkeypatch.setattr(sys, 'argv', [str(script), 'stop'])
+    roots = {'repository': repository, 'ancestor': repository.parent,
+             'evidence/data': repository / 'evidence/data', 'dist/data': repository / 'dist/data'}
+    monkeypatch.setenv('SQLAERO_TEST_MYSQL_ROOT', str(roots.get(location, location)))
+
+    def unexpected_write(*args: object, **kwargs: object) -> None:
+        pytest.fail('Unsafe fixture root reached a filesystem mutation')
+
+    monkeypatch.setattr(Path, 'mkdir', unexpected_write)
+    monkeypatch.setattr(Path, 'chmod', unexpected_write)
+    with pytest.raises(ValueError, match='SQLAERO_TEST_MYSQL_ROOT'):
+        runpy.run_path(str(script), run_name='__main__')
+
+
+def test_unset_root_selects_the_private_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv('SQLAERO_TEST_MYSQL_ROOT', raising=False)
+    assert mysql_fixture.fixture_root().name.startswith('sqlaero-mysql-')

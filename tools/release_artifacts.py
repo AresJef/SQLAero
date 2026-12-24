@@ -62,21 +62,11 @@ RUNTIMES = tuple((python, python) for python in PYTHONS) + (
     ('cp314', 'cp314t'), ('cp315', 'cp315t'),
 )
 WINDOWS_PARALLEL_NA = frozenset({
-    'test_parallel_cli_rejects_invalid_requests_before_import_or_output[case_ids0-extra0]',
-    'test_parallel_cli_rejects_invalid_requests_before_import_or_output[case_ids1-extra1]',
-    'test_parallel_cli_rejects_invalid_requests_before_import_or_output[case_ids2-extra2]',
-    'test_parallel_cli_rejects_invalid_requests_before_import_or_output[case_ids3-extra3]',
-    'test_parallel_cli_rejects_invalid_requests_before_import_or_output[case_ids4-extra4]',
-    'test_parallel_cli_rejects_invalid_requests_before_import_or_output[case_ids5-extra5]',
-    'test_parallel_cli_rejects_invalid_requests_before_import_or_output[case_ids6-extra6]',
-    'test_parallel_cli_rejects_invalid_requests_before_import_or_output[case_ids7-extra7]',
-    'test_parallel_cli_rejects_invalid_requests_before_import_or_output[case_ids8-extra8]',
-    'test_parallel_cli_rejects_invalid_requests_before_import_or_output[case_ids9-extra9]',
-    'test_parallel_cli_rejects_invalid_requests_before_import_or_output[case_ids10-extra10]',
-    'test_parallel_cli_rejects_invalid_requests_before_import_or_output[case_ids11-extra11]',
-    'test_parallel_cli_rejects_invalid_requests_before_import_or_output[case_ids12-extra12]',
-    'test_parallel_cli_rejects_invalid_requests_before_import_or_output[case_ids13-extra13]',
-    'test_parallel_cli_rejects_invalid_requests_before_import_or_output[case_ids14-extra14]',
+    *(f'test_parallel_cli_rejects_invalid_requests_before_import_or_output[{case}]'
+      for case in ('invalid-threads', 'zero-calls', 'negative-calls', 'fractional-calls',
+                   'zero-cycles', 'negative-python-work', 'nan-budget', 'infinite-budget',
+                   'multiple-cases', 'prefix', 'legacy', 'connect-family', 'decode-family',
+                   'unknown-case', 'missing-case')),
     'test_free_threaded_entry_rejects_enabled_gil_before_loading_package',
     'test_parallel_consumptive_tasks_are_private_and_cleanup_follows_stop',
     'test_parallel_worker_failure_aborts_peers_and_closes_sessions[preparation]',
@@ -143,6 +133,59 @@ def columnar_cases(backend: str) -> set[tuple[str, str]]:
     return cases
 
 
+def extended_input_cases(provider: str) -> set[tuple[str, str]]:
+    module = 'tests.test_extended_input_mysql'
+    sources = ('arrow', 'pandas-category-pyarrow') if provider == 'pyarrow' else ('polars',)
+    cases = {(module, f'{name}[{source}-{label}]')
+             for source in sources for label in ('84', '97')
+             for name in ('test_typed_table_rollover_preserves_every_actual_row',
+                          'test_typed_rows_use_confirmed_changed_quoting_context')}
+    for label in ('84', '97'):
+        cases.add((module, f'test_natural_table_source_uses_public_cursor_batch_and_actual_rows[{sources[0]}-{label}]'))
+        if provider == 'polars':
+            cases.add((module, f'test_typed_later_callback_failure_keeps_original_and_confirmed_prefix[polars-{label}]'))
+        else:
+            cases.add((module, f'test_arrow_decimal256_signed_boundaries_round_trip_exactly_through_mysql[{label}]'))
+            cases.add((module, f'test_nullable_primitive_blocks_keep_actual_values_across_statement_rollover[{label}]'))
+            for itemize in (False, True):
+                for kind in ('batch', 'table'):
+                    cases.add((module, f'test_binary_arrow_schema_metadata_keeps_the_actual_inserted_values[{itemize}-{kind}-{label}]'))
+    return cases
+
+
+PANDAS_ARROW_NA = frozenset({
+    *(f'test_series_rejects_dtype_spoofing_before_storage_protocols[{kind}]' for kind in ('arrow', 'categorical')),
+    *(f'test_pandas_arrow_subclass_uses_one_base_export[{kind}]' for kind in ('array', 'chunked', 'lookalike')),
+    'test_pandas_standalone_string_storage_preserves_text_and_missing[pyarrow]',
+    'test_pandas_standalone_arrow_extension_array_reuses_native_arrow',
+    'test_pandas_arrow_nested_array_uses_shared_many_row_policy',
+    'test_pandas_arrow_to_pandas_zero_copy_numpy_columns_keep_the_native_owner',
+    *(f'test_pandas_nullable_arrow_bridge_keeps_optional_module_states[{state}]' for state in ('loaded', 'later')),
+    *(f'test_pandas_nullable_native_storage_needs_no_python_block_conversion[{size}]' for size in (1023, 1024, 1025)),
+    *(f'test_pandas_nullable_boolean_strides_keep_data_and_mask_bit_boundaries[{reverse}]' for reverse in (False, True)),
+    'test_pandas_nullable_unaligned_floating_storage_keeps_mask_and_exact_value',
+    *(f'test_pandas_nullable_all_missing_blocks_never_use_valid_looking_payload[{kind}]'
+      for kind in ('integer', 'floating', 'boolean')),
+    *(f'test_pandas_nullable_native_float_keeps_subnormals_extremes_and_invalid_slots[{params}]'
+      for params in ('float32-1.401298464324817e-45-3.4028234663852886e+38-expected0',
+                     'float64-5e-324-1.7976931348623157e+308-expected1')),
+    *(f'test_pandas_nullable_storage_bypasses_replacement_export_and_mask_errors[{error}]'
+      for error in ('MemoryError', 'KeyboardInterrupt')),
+    'test_pandas_nullable_multiple_native_blocks_need_no_python_conversion',
+    *(f'test_pandas_nullable_real_subclass_uses_actual_data_and_mask[{fail}]' for fail in (False, True)),
+    'test_pandas_nullable_native_blocks_keep_the_original_signal_exception',
+    *(f'test_pandas_all_seven_direct_arrays_keep_empty_schema_and_all_missing_values[{kind}]'
+      for kind in ('arrow_string', 'arrow_array')),
+    *(f'test_pandas_standard_categorical_labels_keep_all_four_binding_roles[{many}-{itemize}-pyarrow-35]'
+      for many in (False, True) for itemize in (False, True)),
+    *(f'test_pandas_category_only_encodes_referenced_native_string_labels[{used}-pyarrow]' for used in (False, True)),
+    *(f'test_pandas_arrow_category_nonmonotonic_codes_do_not_rewind_a_stream[{chunked}]' for chunked in (False, True)),
+    'test_pandas_dataframe_arrow_columns_keep_distinct_chunk_boundaries_and_slices',
+    *(f'test_pandas_metadata_timeout_stops_before_next_protocol[{stage}]'
+      for stage in ('storage_len', 'storage_dtype', 'export')),
+})
+
+
 FEATURE_PROVIDER_NA = {
     'pyarrow': frozenset({
         *(('tests.test_async_cursor', f'test_arrow_released_with_retained_traceback[{cancel}-{prepared}]')
@@ -154,6 +197,13 @@ FEATURE_PROVIDER_NA = {
         ('tests.test_async_bridge', 'test_arrow_capsule_observer_does_not_delay_release'),
         ('tests.test_async_bridge', 'test_table_stream_survives_column_rollover[pyarrow]'),
         ('tests.test_async_bridge', 'test_table_stream_survives_column_rollover[pandas]'),
+        *extended_input_cases('pyarrow'),
+        *(('tests.test_pandas_input', name) for name in PANDAS_ARROW_NA),
+        *(('tests.test_numpy_input', name) for name in (
+            'test_numpy_native_capsule_owner_has_a_bounded_valid_region',
+            'test_numpy_python_base_cannot_impersonate_a_native_capsule_owner',
+            'test_numpy_arrow_array_direct_zero_copy_view_keeps_its_native_buffer_owner',
+            'test_numpy_primitive_runs_keep_the_arrow_owners_physical_bounds')),
         *columnar_cases('Arrow'),
         *columnar_cases('Pandas'),
         *(('tests.test_local_infile', f'test_optional_source_types[{label}-pyarrow]')
@@ -204,6 +254,7 @@ FEATURE_PROVIDER_NA = {
         ('tests.test_async_wave1_probes', 'test_p3_provider[polars]'),
         ('tests.test_async_bridge', 'test_native_rollover[polars]'),
         ('tests.test_async_bridge', 'test_table_stream_survives_column_rollover[polars]'),
+        *extended_input_cases('polars'),
         *columnar_cases('Polars'),
         *(('tests.test_local_infile', f'test_optional_source_types[{label}-polars]')
           for label in ('84', '97')),
@@ -269,18 +320,23 @@ def license_materials() -> dict[str, str]:
     """Hash actual source materials and reject broken or empty notice links."""
     notices = ROOT / 'THIRD_PARTY_NOTICES.md'
     links = re.findall(r'\]\((licenses/third-party/[^)]+)\)', notices.read_text(encoding='utf-8'))
-    assert links, 'The third-party inventory has no original-text links'
+    if not links:
+        raise AssertionError('The third-party inventory has no original-text links')
     for name in links:
         path = ROOT / name
-        assert path.resolve().is_relative_to((ROOT / 'licenses/third-party').resolve()), name
-        assert path.is_file() and path.stat().st_size > 0, ('Missing license material', name)
+        if not path.resolve().is_relative_to((ROOT / 'licenses/third-party').resolve()):
+            raise AssertionError(name)
+        if not (path.is_file() and path.stat().st_size > 0):
+            raise AssertionError(('Missing license material', name))
     paths = [ROOT / 'LICENSE', notices,
              *sorted((ROOT / 'licenses/third-party').rglob('*'))]
     result: dict[str, str] = {}
     for path in paths:
-        assert not path.is_symlink(), ('License material must be an owned file', path)
+        if path.is_symlink():
+            raise AssertionError(('License material must be an owned file', path))
         if path.is_file():
-            assert path.stat().st_size > 0, path
+            if path.stat().st_size <= 0:
+                raise AssertionError(path)
             result[path.relative_to(ROOT).as_posix()] = digest(path)
     return result
 
@@ -297,23 +353,31 @@ def source_notices(targets: list[str], output: Path, *, quiet: bool = False) -> 
     if (ROOT / 'crates/sqlaero-python/src/input/cpython_shim.c').is_file():
         vendor = ROOT / 'third-party/pythoncapi-compat'
         source = json.loads((vendor / 'SOURCE.json').read_text(encoding='utf-8'))
-        assert source['repository'] == 'https://github.com/python/pythoncapi-compat', source
-        assert re.fullmatch(r'[0-9a-f]{40}', source['commit']), source
-        assert source['license'] == '0BSD', source
+        if source['repository'] != 'https://github.com/python/pythoncapi-compat':
+            raise AssertionError(source)
+        if not re.fullmatch(r'[0-9a-f]{40}', source['commit']):
+            raise AssertionError(source)
+        if source['license'] != '0BSD':
+            raise AssertionError(source)
         for name, expected in source['files'].items():
             original = vendor / name
-            assert original.resolve().is_relative_to(vendor.resolve()), original
-            assert digest(original) == expected, ('Vendored header provenance mismatch', original)
+            if not original.resolve().is_relative_to(vendor.resolve()):
+                raise AssertionError(original)
+            if digest(original) != expected:
+                raise AssertionError(('Vendored header provenance mismatch', original))
         shipped = ROOT / 'licenses/third-party/pythoncapi-compat-d3ebabf'
-        assert json.loads((shipped / 'PROVENANCE.json').read_text(encoding='utf-8')) == source
-        assert digest(shipped / 'COPYING') == digest(vendor / 'COPYING')
+        if json.loads((shipped / 'PROVENANCE.json').read_text(encoding='utf-8')) != source:
+            raise AssertionError('Shipped header provenance differs from vendor')
+        if digest(shipped / 'COPYING') != digest(vendor / 'COPYING'):
+            raise AssertionError('Shipped COPYING differs from vendor')
         vendored_headers['pythoncapi-compat'] = source
     inventory: dict[tuple[str, str], tuple[str, str]] = {}
     for line in (ROOT / 'THIRD_PARTY_NOTICES.md').read_text(encoding='utf-8').splitlines():
         fields = [field.strip() for field in line.split('|')]
         if len(fields) == 6 and fields[1] not in ('Package', '---'):
             key = fields[1], fields[2]
-            assert key not in inventory, ('Duplicate third-party entry', key)
+            if key in inventory:
+                raise AssertionError(('Duplicate third-party entry', key))
             inventory[key] = fields[3], fields[4]
     locked = {(item['name'], item['version']): item
               for item in tomllib.loads((ROOT / 'Cargo.lock').read_text(encoding='utf-8'))['package']}
@@ -322,16 +386,21 @@ def source_notices(targets: list[str], output: Path, *, quiet: bool = False) -> 
     for path in (ROOT / 'licenses/third-party').glob('*/SOURCE.json'):
         source = json.loads(path.read_text(encoding='utf-8'))
         key = source['package'], source['version']
-        assert source['crate_sha256'] == locked[key]['checksum'], ('Crate provenance mismatch', key)
-        assert inventory[key][0] == source['declared_license'], ('License expression mismatch', key)
+        if source['crate_sha256'] != locked[key]['checksum']:
+            raise AssertionError(('Crate provenance mismatch', key))
+        if inventory[key][0] != source['declared_license']:
+            raise AssertionError(('License expression mismatch', key))
         for material in source['materials']:
             original = path.parent / material['path']
-            assert original.resolve().is_relative_to(path.parent.resolve()), original
-            assert digest(original) == material['sha256'], ('Original text changed', original)
+            if not original.resolve().is_relative_to(path.parent.resolve()):
+                raise AssertionError(original)
+            if digest(original) != material['sha256']:
+                raise AssertionError(('Original text changed', original))
     graphs: dict[str, list[list[str]]] = {}
     union: set[tuple[str, str]] = set()
     for target in targets:
-        assert target in RUST_TARGETS, target
+        if target not in RUST_TARGETS:
+            raise AssertionError(target)
         process = subprocess.run([
             os.environ.get('CARGO', 'cargo'), 'tree', '--locked',
             '-p', 'sqlaero-python', '--target', target, '--edges', 'normal,build',
@@ -339,18 +408,22 @@ def source_notices(targets: list[str], output: Path, *, quiet: bool = False) -> 
         ], cwd=ROOT, check=True, capture_output=True, text=True)
         packages = {(match[1], match[2]) for line in process.stdout.splitlines()
                     if (match := re.match(r'^([\w-]+) v([^\s]+)', line)) is not None}
-        assert ('sqlaero-python', rust_version) in packages, ('No production graph', target)
+        if ('sqlaero-python', rust_version) not in packages:
+            raise AssertionError(('No production graph', target))
         packages -= {('sqlaero-python', rust_version), ('sqlaero-core', rust_version),
                      ('sqlaero-transcode', rust_version)}
-        assert packages, target
+        if not packages:
+            raise AssertionError(target)
         for key in packages:
-            assert key in locked, ('Graph package is not locked', target, key)
-            assert key in inventory, ('Missing third-party inventory entry', target, key)
+            if key not in locked:
+                raise AssertionError(('Graph package is not locked', target, key))
+            if key not in inventory:
+                raise AssertionError(('Missing third-party inventory entry', target, key))
             prefix = f'licenses/third-party/{key[0]}-{key[1]}/'
             links = re.findall(r'\]\(([^)]+)\)', inventory[key][1])
             originals = [name for name in links if name.startswith(prefix) and not name.endswith('/SOURCE.json')]
-            assert originals and all(name in materials for name in originals), (
-                'Missing original license texts', target, key)
+            if not (originals and all(name in materials for name in originals)):
+                raise AssertionError(('Missing original license texts', target, key))
         union.update(packages)
         graphs[target] = [list(key) for key in sorted(packages)]
     result = {'cargo_lock_sha256': digest(ROOT / 'Cargo.lock'),
@@ -369,36 +442,44 @@ def python_bounds(value: str) -> list[str]:
 
 def verify_metadata(parsed: Message, project: dict[str, Any]) -> None:
     """Check the exact metadata emitted for this project's four optional groups."""
-    assert parsed.get_all('Name') == [project['name']] == ['sqlaero']
-    assert parsed.get_all('Version') == [project['version']]
+    if not (parsed.get_all('Name') == [project['name']] == ['sqlaero']):
+        raise AssertionError('Unexpected distribution name')
+    if parsed.get_all('Version') != [project['version']]:
+        raise AssertionError('Unexpected distribution version')
     bounds = parsed.get_all('Requires-Python', [])
-    assert len(bounds) == 1 and python_bounds(bounds[0]) == python_bounds(project['requires-python']) == [
-        '<3.16', '>=3.13'], bounds
+    if not (len(bounds) == 1 and python_bounds(bounds[0]) == python_bounds(project['requires-python']) == [
+        '<3.16', '>=3.13']):
+        raise AssertionError(bounds)
     classifiers = sorted(parsed.get_all('Classifier', []))
-    assert classifiers == sorted(project['classifiers']), classifiers
+    if classifiers != sorted(project['classifiers']):
+        raise AssertionError(classifiers)
     prefix = 'Programming Language :: Python :: '
     minors = [item.removeprefix(prefix) for item in classifiers if item.startswith(prefix + '3.')]
-    assert minors == ['3.13', '3.14', '3.15'], minors
+    if minors != ['3.13', '3.14', '3.15']:
+        raise AssertionError(minors)
     extras: dict[str, list[str]] = project['optional-dependencies']
-    assert sorted(parsed.get_all('Provides-Extra', [])) == sorted(extras) == [
-        'arrow', 'pandas', 'polars', 'vector']
+    if not (sorted(parsed.get_all('Provides-Extra', [])) == sorted(extras) == [
+        'arrow', 'pandas', 'polars', 'vector']):
+        raise AssertionError('Unexpected optional dependency groups')
     expected = sorted((group, requirement) for group, requirements in extras.items()
                       for requirement in requirements)
     actual: list[tuple[str, str]] = []
     for requirement in parsed.get_all('Requires-Dist', []):
         package, _, marker = requirement.partition(';')
         match = re.fullmatch(r"""extra\s*==\s*(['"])(\w+)\1""", marker.strip())
-        assert match, requirement
+        if not match:
+            raise AssertionError(requirement)
         actual.append((match[2], package.strip()))
-    assert sorted(actual) == expected, actual
+    if sorted(actual) != expected:
+        raise AssertionError(actual)
 
 
 def verify_release_members(names: list[str]) -> None:
     """Reject Claude instructions and local configuration at any archive depth."""
     for name in names:
         parts = PurePosixPath(name).parts
-        assert not {'.claude', 'CLAUDE.md', 'CLAUDE.local.md'}.intersection(parts), (
-            'Unexpected Claude member', name)
+        if {'.claude', 'CLAUDE.md', 'CLAUDE.local.md'}.intersection(parts):
+            raise AssertionError(('Unexpected Claude member', name))
 
 
 def sdist_record(path: Path) -> dict[str, Any]:
@@ -408,36 +489,44 @@ def sdist_record(path: Path) -> dict[str, Any]:
         verify_release_members(archive.getnames())
         prefix = f'sqlaero-{release_version()}/'
         for name in ('pyproject.toml', 'PKG-INFO', 'Cargo.lock'):
-            assert archive.getmember(prefix + name).isfile(), name
+            if not archive.getmember(prefix + name).isfile():
+                raise AssertionError(name)
         config = archive.extractfile(prefix + 'pyproject.toml')
         metadata = archive.extractfile(prefix + 'PKG-INFO')
-        assert config is not None and metadata is not None
+        if config is None or metadata is None:
+            raise AssertionError('Missing sdist configuration or metadata')
         with config, metadata:
             parsed = BytesParser().parse(metadata)
             verify_metadata(parsed, release_project())
             verify_metadata(parsed, tomllib.load(config)['project'])
         readme = archive.extractfile(prefix + 'README.md')
-        assert readme is not None
+        if readme is None:
+            raise AssertionError('Missing sdist README')
         with readme:
             link, = re.findall(r'\[JSON input guide\]\(([^)]+)\)', readme.read().decode('utf-8'))
         guide_member = (PurePosixPath('README.md').parent / link).as_posix()
-        assert guide_member == JSON_GUIDE, ('Unexpected sdist JSON guide link', link)
+        if guide_member != JSON_GUIDE:
+            raise AssertionError(('Unexpected sdist JSON guide link', link))
         guide = archive.extractfile(prefix + guide_member)
-        assert guide is not None, ('Missing sdist JSON guide', guide_member)
+        if guide is None:
+            raise AssertionError(('Missing sdist JSON guide', guide_member))
         with guide:
             guide_bytes = guide.read()
-        assert guide_bytes == (ROOT / JSON_GUIDE).read_bytes(), ('sdist JSON guide differs from source', guide_member)
+        if guide_bytes != (ROOT / JSON_GUIDE).read_bytes():
+            raise AssertionError(('sdist JSON guide differs from source', guide_member))
         for name, sha in (expected | musl_license_materials()).items():
             member = archive.getmember(prefix + name)
-            assert member.isfile(), ('Expected a regular sdist license file', name)
+            if not member.isfile():
+                raise AssertionError(('Expected a regular sdist license file', name))
             stream = archive.extractfile(member)
-            assert stream is not None
+            if stream is None:
+                raise AssertionError('Missing license stream')
             with stream:
                 hashed = hashlib.sha256()
                 while chunk := stream.read(1024 * 1024):
                     hashed.update(chunk)
-                assert hashed.hexdigest() == sha, (
-                    'sdist license differs from source', name)
+                if hashed.hexdigest() != sha:
+                    raise AssertionError(('sdist license differs from source', name))
     return {'file': path.name, 'sha256': digest(path), 'bytes': path.stat().st_size,
             'license_file_count': len(expected), 'json_guide_member': guide_member,
             'json_guide_sha256': hashlib.sha256(guide_bytes).hexdigest()}
@@ -452,22 +541,27 @@ def musl_license_materials() -> dict[str, str]:
 def libgcc_component(archive: zipfile.ZipFile, directory: str, target: str) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Relate the repaired ELF member to its audited Alpine package and SBOM."""
     source = json.loads((ROOT / MUSL_LICENSE_DIR / 'SOURCE.json').read_bytes())
-    assert digest(ROOT / MUSL_LICENSE_DIR / 'APKBUILD') == source['alpine_recipe_sha256']
+    if digest(ROOT / MUSL_LICENSE_DIR / 'APKBUILD') != source['alpine_recipe_sha256']:
+        raise AssertionError('Unexpected Alpine recipe hash')
     architecture = target.removeprefix('linux-musl-')
     expected = source['architectures'][architecture]
     member, = (name for name in archive.namelist()
                if re.fullmatch(r'sqlaero\.libs/libgcc_s-[0-9a-f]+\.so\.1', name))
     sha = hashlib.sha256(archive.read(member)).hexdigest()
-    assert sha == expected['repaired_wheel_member_sha256'], ('Unverified Alpine libgcc bytes', target, member, sha)
-    assert member == f"sqlaero.libs/libgcc_s-{expected['apk_library_sha256'][:8]}.so.1", member
+    if sha != expected['repaired_wheel_member_sha256']:
+        raise AssertionError(('Unverified Alpine libgcc bytes', target, member, sha))
+    if member != f"sqlaero.libs/libgcc_s-{expected['apk_library_sha256'][:8]}.so.1":
+        raise AssertionError(member)
     sbom_path = f'{directory}/sboms/auditwheel.cdx.json'
     sbom = json.loads(archive.read(sbom_path))
     component, = (item for item in sbom['components'] if item['name'] == 'libgcc')
     purl = f"pkg:apk/alpine/libgcc@{source['version']}"
-    assert component['purl'] == purl and component['version'] == source['version']
+    if not (component['purl'] == purl and component['version'] == source['version']):
+        raise AssertionError('Incorrect libgcc SBOM component')
     parent = sbom['metadata']['component']['bom-ref']
     parent_dependencies, = (item['dependsOn'] for item in sbom['dependencies'] if item['ref'] == parent)
-    assert component['bom-ref'] in parent_dependencies, ('SBOM does not link libgcc to the wheel', member)
+    if component['bom-ref'] not in parent_dependencies:
+        raise AssertionError(('SBOM does not link libgcc to the wheel', member))
     record = dict(member=member, sha256=sha, sbom=sbom_path, version=source['version'], purl=purl,
                   expression=source['libgcc_license_expression'])
     return record, sbom, component
@@ -483,18 +577,22 @@ def verify_wheel_record(archive: zipfile.ZipFile, directory: str) -> None:
     """Check all archive files and hashes in a musllinux wheel's RECORD."""
     record = f'{directory}/RECORD'
     members = [entry.filename for entry in archive.infolist() if not entry.is_dir()]
-    assert len(members) == len(set(members)), 'Duplicate wheel member'
+    if len(members) != len(set(members)):
+        raise AssertionError('Duplicate wheel member')
     rows = list(csv.reader(io.StringIO(archive.read(record).decode('utf-8'))))
-    assert len(rows) == len(members) and {row[0] for row in rows} == set(members), record
+    if not (len(rows) == len(members) and {row[0] for row in rows} == set(members)):
+        raise AssertionError(record)
     for name, digest_value, size in rows:
         expected = (name, '', '') if name == record else record_row(name, archive.read(name))
-        assert (name, digest_value, size) == expected, ('Invalid wheel RECORD row', name)
+        if (name, digest_value, size) != expected:
+            raise AssertionError(('Invalid wheel RECORD row', name))
 
 
 def add_musl_licenses(path: Path) -> None:
     """Add the verified libgcc materials after the existing musl wheel repair."""
     tag = path.stem.rsplit('-', 1)[1]
-    assert tag.startswith('musllinux_1_2_'), path
+    if not tag.startswith('musllinux_1_2_'):
+        raise AssertionError(path)
     materials = musl_license_materials()
     with TemporaryDirectory(dir=path.parent) as temporary:
         staged = Path(temporary) / path.name
@@ -506,9 +604,11 @@ def add_musl_licenses(path: Path) -> None:
             component['licenses'] = [{'expression': libgcc['expression']}]
             component['hashes'] = [{'alg': 'SHA-256', 'content': libgcc['sha256']}]
             header, separator, body = archive.read(metadata).partition(b'\n\n')
-            assert separator
+            if not separator:
+                raise AssertionError('Missing wheel metadata separator')
             original_license = b'License-Expression: MIT'
-            assert header.splitlines().count(original_license) == 1, metadata
+            if header.splitlines().count(original_license) != 1:
+                raise AssertionError(metadata)
             archive_license = f"License-Expression: MIT AND ({libgcc['expression']})".encode('ascii')
             header = header.replace(original_license, archive_license)
             declared = b''.join(f'\nLicense-File: {name}'.encode('ascii') for name in materials)
@@ -526,7 +626,8 @@ def add_musl_licenses(path: Path) -> None:
                         rows.append(record_row(member.filename, data))
             for name in materials:
                 member_name = f'{directory}/licenses/{name}'
-                assert member_name not in archive.namelist(), member_name
+                if member_name in archive.namelist():
+                    raise AssertionError(member_name)
                 data = (ROOT / name).read_bytes()
                 output.writestr(member_name, data)
                 rows.append(record_row(member_name, data))
@@ -540,9 +641,12 @@ def add_musl_licenses(path: Path) -> None:
 def wheel_record(path: Path) -> dict[str, Any]:
     """Check ABI, platform, metadata and the single native member of a wheel."""
     name, package_version, python, abi, tag = path.stem.split('-')
-    assert name == 'sqlaero' and package_version == release_version(), path.name
-    assert (python, abi) in RUNTIMES, (python, abi)
-    assert tag in TAG_PLATFORMS, tag
+    if not (name == 'sqlaero' and package_version == release_version()):
+        raise AssertionError(path.name)
+    if (python, abi) not in RUNTIMES:
+        raise AssertionError((python, abi))
+    if tag not in TAG_PLATFORMS:
+        raise AssertionError(tag)
     target = TAG_PLATFORMS[tag]
     with zipfile.ZipFile(path) as archive:
         names = archive.namelist()
@@ -550,7 +654,8 @@ def wheel_record(path: Path) -> dict[str, Any]:
         native = [entry for entry in names
                   if entry.startswith('sqlaero/_sqlaero') and entry.endswith(('.so', '.pyd'))]
         metadata = [entry for entry in names if entry.endswith('.dist-info/METADATA')]
-        assert len(native) == len(metadata) == 1, (native, metadata)
+        if not (len(native) == len(metadata) == 1):
+            raise AssertionError((native, metadata))
         parsed = BytesParser().parsebytes(archive.read(metadata[0]))
         verify_metadata(parsed, release_project())
         materials = license_materials()
@@ -558,9 +663,12 @@ def wheel_record(path: Path) -> dict[str, Any]:
         if target.startswith('linux-musl-'):
             directory = metadata[0].rsplit('/', 1)[0]
             libgcc, _, component = libgcc_component(archive, directory, target)
-            assert parsed['License-Expression'] == f"MIT AND ({libgcc['expression']})", path.name
-            assert component.get('licenses') == [{'expression': libgcc['expression']}], libgcc
-            assert component.get('hashes') == [{'alg': 'SHA-256', 'content': libgcc['sha256']}], libgcc
+            if parsed['License-Expression'] != f"MIT AND ({libgcc['expression']})":
+                raise AssertionError(path.name)
+            if component.get('licenses') != [{'expression': libgcc['expression']}]:
+                raise AssertionError(libgcc)
+            if component.get('hashes') != [{'alg': 'SHA-256', 'content': libgcc['sha256']}]:
+                raise AssertionError(libgcc)
             verify_wheel_record(archive, directory)
             runtime_materials = musl_license_materials()
             materials.update(runtime_materials)
@@ -568,12 +676,12 @@ def wheel_record(path: Path) -> dict[str, Any]:
                           sbom_sha256=hashlib.sha256(archive.read(libgcc['sbom'])).hexdigest(),
                           record_sha256=hashlib.sha256(archive.read(f'{directory}/RECORD')).hexdigest())
         declared = parsed.get_all('License-File', [])
-        assert len(declared) == len(set(declared)) and set(declared) == set(materials), (
-            'Wheel License-File declarations differ from source', path.name)
+        if not (len(declared) == len(set(declared)) and set(declared) == set(materials)):
+            raise AssertionError(('Wheel License-File declarations differ from source', path.name))
         prefix = metadata[0].rsplit('/', 1)[0] + '/licenses/'
         for name, sha in materials.items():
-            assert hashlib.sha256(archive.read(prefix + name)).hexdigest() == sha, (
-                'Wheel license differs from source', path.name, name)
+            if hashlib.sha256(archive.read(prefix + name)).hexdigest() != sha:
+                raise AssertionError(('Wheel license differs from source', path.name, name))
         native_hash = hashlib.sha256(archive.read(native[0])).hexdigest()
     record: dict[str, Any] = {'file': path.name, 'sha256': digest(path), 'bytes': path.stat().st_size,
             'version': package_version, 'python': python, 'abi': abi, 'platform': target,
@@ -594,42 +702,55 @@ def installed(wheel: Path, output: Path, kind: str, sdist: Path | None) -> None:
     from packaging.tags import Tag, sys_tags
 
     record = wheel_record(wheel)
-    assert Tag(str(record['python']), str(record['abi']),
-               PLATFORM_TAGS[str(record['platform'])]) in sys_tags(), wheel.name
+    if (Tag(str(record['python']), str(record['abi']),
+               PLATFORM_TAGS[str(record['platform'])]) not in sys_tags()):
+        raise AssertionError(wheel.name)
     free_threaded = bool(sysconfig.get_config_var('Py_GIL_DISABLED'))
-    assert str(record['abi']).endswith('t') == free_threaded, record
+    if str(record['abi']).endswith('t') != free_threaded:
+        raise AssertionError(record)
     gil_enabled = cast(Callable[[], bool], getattr(sys, '_is_gil_enabled'))
     before_import = bool(gil_enabled())
-    assert before_import is not free_threaded, 'Interpreter has an unexpected GIL mode'
+    if before_import is free_threaded:
+        raise AssertionError('Interpreter has an unexpected GIL mode')
     package = import_module('sqlaero')
     native = import_module('sqlaero._sqlaero')
-    assert bool(gil_enabled()) == before_import, 'Extension import changed the GIL mode'
+    if bool(gil_enabled()) != before_import:
+        raise AssertionError('Extension import changed the GIL mode')
     location = Path(cast(str, native.__file__)).resolve()
     package_location = Path(cast(str, package.__file__)).resolve()
     prefix = Path(sys.prefix).resolve()
-    assert location.is_relative_to(prefix) and package_location.is_relative_to(prefix), location
-    assert digest(location) == record['native_sha256'], location
-    assert version('sqlaero') == record['version']
+    if not (location.is_relative_to(prefix) and package_location.is_relative_to(prefix)):
+        raise AssertionError(location)
+    if digest(location) != record['native_sha256']:
+        raise AssertionError(location)
+    if version('sqlaero') != record['version']:
+        raise AssertionError('Installed version mismatch')
     package_files = distribution('sqlaero')
     metadata_file = next(file for file in package_files.files or ()
                          if str(file).endswith('.dist-info/METADATA'))
     license_root = Path(str(package_files.locate_file(metadata_file))).parent / 'licenses'
     for name, sha in license_materials().items():
-        assert digest(license_root / name) == sha, ('Installed license differs from source', name)
+        if digest(license_root / name) != sha:
+            raise AssertionError(('Installed license differs from source', name))
     if libgcc := record.get('musl_libgcc'):
         libgcc = cast(dict[str, Any], libgcc)
         for name, sha in libgcc['license_files'].items():
-            assert digest(license_root / name) == sha, ('Installed libgcc license differs from source', name)
+            if digest(license_root / name) != sha:
+                raise AssertionError(('Installed libgcc license differs from source', name))
         library = (location.parent.parent / libgcc['member']).resolve()
-        assert library.is_relative_to(prefix) and digest(library) == libgcc['sha256'], library
+        if not (library.is_relative_to(prefix) and digest(library) == libgcc['sha256']):
+            raise AssertionError(library)
         maps = Path('/proc/self/maps').read_text(encoding='utf-8').splitlines()
         loaded = {parts[5] for line in maps if len(parts := line.split(maxsplit=5)) == 6}
-        assert str(library) in loaded, ('Bundled libgcc is not loaded', library)
+        if str(library) not in loaded:
+            raise AssertionError(('Bundled libgcc is not loaded', library))
         libgcc['loaded_path'] = str(library)
-    assert record['python'] == f'cp{sys.version_info.major}{sys.version_info.minor}'
+    if record['python'] != f'cp{sys.version_info.major}{sys.version_info.minor}':
+        raise AssertionError('Interpreter version mismatch')
     machine = platform.machine().lower()
-    assert machine in ({'arm64', 'aarch64'} if str(record['platform']).endswith(('arm64', 'aarch64'))
-                       else {'amd64', 'x86_64'}), machine
+    if machine not in ({'arm64', 'aarch64'} if str(record['platform']).endswith(('arm64', 'aarch64'))
+                       else {'amd64', 'x86_64'}):
+        raise AssertionError(machine)
     record.update(kind=kind, executable=sys.executable, prefix=str(prefix),
                   package=str(package_location), native=str(location), python_version=sys.version,
                   machine=machine, operating_system=platform.platform(),
@@ -652,16 +773,21 @@ def installed(wheel: Path, output: Path, kind: str, sdist: Path | None) -> None:
 
 def extract(path: Path, destination: Path, expected: str) -> None:
     """Extract only the exact canonical sdist into a fresh independent directory."""
-    assert digest(path) == expected, 'canonical sdist hash mismatch'
+    if digest(path) != expected:
+        raise AssertionError('canonical sdist hash mismatch')
     sdist_record(path)
-    assert not destination.exists(), destination
+    if destination.exists():
+        raise AssertionError(destination)
     destination.mkdir(parents=True)
     with tarfile.open(path) as archive:
         archive.extractall(destination, filter='data')
     roots = list(destination.iterdir())
-    assert len(roots) == 1 and roots[0].is_dir(), roots
-    assert (roots[0] / 'Cargo.lock').is_file()
-    assert (roots[0] / 'third-party/jiter/src/lib.rs').is_file()
+    if not (len(roots) == 1 and roots[0].is_dir()):
+        raise AssertionError(roots)
+    if not (roots[0] / 'Cargo.lock').is_file():
+        raise AssertionError('Missing Cargo.lock')
+    if not (roots[0] / 'third-party/jiter/src/lib.rs').is_file():
+        raise AssertionError('Missing vendored jiter')
     print(roots[0].resolve().as_posix())
 
 
@@ -673,7 +799,8 @@ def download(package_version: str, manifest_path: Path, destination: Path, outpu
     a source fallback when the requested platform wheel is unavailable.
     """
     release: dict[str, Any] = json.loads(manifest_path.read_text(encoding='utf-8'))
-    assert package_version == release['version'] == release_version()
+    if not (package_version == release['version'] == release_version()):
+        raise AssertionError('Release version mismatch')
     destination.mkdir(parents=True, exist_ok=True)
     for attempt in range(6):
         result = subprocess.run([
@@ -687,13 +814,25 @@ def download(package_version: str, manifest_path: Path, destination: Path, outpu
             result.check_returncode()
         time.sleep(10)
     wheels = list(destination.glob('*.whl'))
-    assert len(wheels) == 1, wheels
+    if len(wheels) != 1:
+        raise AssertionError(wheels)
     wheel = wheels[0]
     record = next(row for row in release['wheels'] if row['file'] == wheel.name)
-    assert digest(wheel) == record['sha256'], 'PyPI wheel differs from the tested bundle'
+    if digest(wheel) != record['sha256']:
+        raise AssertionError('PyPI wheel differs from the tested bundle')
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps({'index': 'https://pypi.org/simple', 'file': wheel.name,
                                   'sha256': record['sha256']}, indent=2) + '\n', encoding='utf-8')
+
+
+def provider_gaps(target: str, free: bool) -> dict[str, str]:
+    """Return the only missing wheels permitted by the platform and ABI."""
+    unavailable: dict[str, str] = {}
+    if target == 'windows-arm64':
+        unavailable['pyarrow'] = 'NO_FIXED_PROVIDER_WHEEL_WINDOWS_ARM64'
+    if free:
+        unavailable['polars'] = 'NO_FIXED_POLARS_RUNTIME_FREE_THREADED_ABI'
+    return unavailable
 
 
 def prepare_providers(identity: Path, output: Path) -> None:
@@ -706,15 +845,13 @@ def prepare_providers(identity: Path, output: Path) -> None:
     record: dict[str, Any] = json.loads(identity.read_text(encoding='utf-8'))
     target = str(record['platform'])
     free = bool(sysconfig.get_config_var('Py_GIL_DISABLED'))
-    assert target in PLATFORM_TAGS and free == bool(record['free_threaded'])
+    if not (target in PLATFORM_TAGS and free == bool(record['free_threaded'])):
+        raise AssertionError('Unexpected platform or ABI')
     gil = cast(Callable[[], bool], getattr(sys, '_is_gil_enabled'))
-    assert bool(gil()) is not free
+    if bool(gil()) is free:
+        raise AssertionError('Unexpected GIL mode')
     packages = {'numpy': '2.5.4', 'pandas': '3.1.0', 'pyarrow': '26.0.0', 'polars': '2.1.0'}
-    unavailable: dict[str, str] = {}
-    if target == 'windows-arm64':
-        unavailable['pyarrow'] = 'NO_FIXED_PROVIDER_WHEEL_WINDOWS_ARM64'
-    if free:
-        unavailable['polars'] = 'NO_FIXED_POLARS_RUNTIME_FREE_THREADED_ABI'
+    unavailable = provider_gaps(target, free)
     required = {name: selected for name, selected in packages.items() if name not in unavailable}
     output.parent.mkdir(parents=True, exist_ok=True)
     pip_report = output.with_suffix('.pip.json')
@@ -727,10 +864,12 @@ def prepare_providers(identity: Path, output: Path) -> None:
         module = import_module(name)
         actual = str(getattr(module, '__version__'))
         after = bool(gil())
-        assert actual == selected and before is after is not free, (name, actual, before, after)
+        if not (actual == selected and before is after is not free):
+            raise AssertionError((name, actual, before, after))
         loaded[name] = {'version': actual, 'gil_before': before, 'gil_after': after}
     for name in unavailable:
-        assert find_spec(name) is None, ('Unexpected provider changes the frozen capability context', name)
+        if find_spec(name) is not None:
+            raise AssertionError(('Unexpected provider changes the frozen capability context', name))
     result = {'platform': target, 'free_threaded': free, 'packages': loaded,
               'unavailable': unavailable, 'pip_report_sha256': digest(pip_report),
               'has_os_mkfifo': hasattr(os, 'mkfifo'),
@@ -739,116 +878,120 @@ def prepare_providers(identity: Path, output: Path) -> None:
     print(json.dumps(result))
 
 
-def test_totals(path: Path, target: str | None = None, providers: Path | None = None) -> dict[str, int]:
-    """Read the actual JUnit outcome rather than inferring tests from filenames."""
-    root = ElementTree.parse(path).getroot()
-    suites = [root] if root.tag == 'testsuite' else list(root.findall('testsuite'))
-    totals = {name: sum(int(suite.get(name, '0')) for suite in suites)
-              for name in ('tests', 'failures', 'errors', 'skipped')}
-    assert totals['tests'] > 0 and totals['failures'] == totals['errors'] == 0, (path, totals)
+Identity = tuple[str, str]
+
+WINDOWS_BASELINE = {
+    ('tests.test_benchmark_parallel', name):
+    'Parallel performance observations require POSIX resource snapshots and are measured on macOS'
+    for name in WINDOWS_PARALLEL_NA
+}
+UNIX_BASELINE = {
+    ('tests.test_public_connection', 'test_windows_unix_socket_is_rejected_without_tcp_fallback'):
+    'Windows explicitly rejects the Unix-only transport',
+}
+WINDOWS_NA = {
+    **{('tests.test_pool', name): reason for name, reason in WINDOWS_POOL_NA},
+    **{('tests.test_tls_expansion', name): 'Unix socket transport is unavailable' for name in WINDOWS_TLS_UNIX_NA},
+    **{('tests.test_async_pool', f'test_pool_fork[{label}]'): 'requires fork' for label in ('84', '97')},
+    ('tests.test_async_cursor', 'test_split_call_pause[fork]'): 'requires fork',
+    ('tests.test_async_wave1_probes', 'test_fork_cancels_undelivered_operation'): 'requires fork',
+    ('tests.test_async_wave1_probes', 'test_fork_ignores_unix_socket_pair'): 'requires fork',
+    ('tests.test_async_wave1_probes', 'test_p2_quiescent_forks'): 'requires fork',
+    ('tests.test_async_runtime', 'test_two_forks_preserve_parent_socket_and_isolate_failure'):
+    'requires os.register_at_fork',
+    ('tests.test_async_runtime', 'test_forked_child_runs_inherited_exit_hook_on_normal_exit'):
+    'requires os.register_at_fork',
+}
+
+
+def allowed_skips(target: str | None, capabilities: dict[str, Any] | None) -> dict[Identity, str]:
+    """Select exact JUnit identities and reasons from verified runtime capabilities."""
     windows = target in ('windows-x86_64', 'windows-arm64')
-    free: bool | None = None
-    unavailable: dict[str, str] = {}
-    mkfifo_absent = False
-    af_unix_absent = False
-    if providers is not None:
-        capabilities: dict[str, Any] = json.loads(providers.read_text(encoding='utf-8'))
-        assert target is None or capabilities['platform'] == target
-        assert capabilities['platform'] in PLATFORMS
-        assert type(capabilities['free_threaded']) is bool
-        free = capabilities['free_threaded']
-        unavailable = capabilities['unavailable']
-        mkfifo_absent = capabilities.get('has_os_mkfifo') is False
-        af_unix_absent = capabilities.get('has_socket_af_unix') is False
-        assert set(unavailable) <= {'polars', 'pyarrow'}
-        if 'polars' in unavailable:
-            assert capabilities['free_threaded'] is True
-            assert unavailable['polars'] == 'NO_FIXED_POLARS_RUNTIME_FREE_THREADED_ABI'
-        if 'pyarrow' in unavailable:
-            assert capabilities['platform'] == 'windows-arm64'
-            assert unavailable['pyarrow'] == 'NO_FIXED_PROVIDER_WHEEL_WINDOWS_ARM64'
-    baseline_skips = 0
-    seen: set[tuple[str | None, str | None]] = set()
-    for case in root.iter('testcase'):
-        skipped = case.find('skipped')
-        if skipped is not None:
-            identity = (case.get('classname'), case.get('name'))
-            unix_socket = (not windows and identity == (
-                'tests.test_public_connection',
-                'test_windows_unix_socket_is_rejected_without_tcp_fallback')
-                and skipped.get('message') == 'Windows explicitly rejects the Unix-only transport')
-            parallel = (windows and identity[0] == 'tests.test_benchmark_parallel'
-                        and identity[1] in WINDOWS_PARALLEL_NA
-                        and skipped.get('message') == 'Parallel performance observations require '
-                        'POSIX resource snapshots and are measured on macOS')
-            module_skip = (identity[0] == '' and skipped.get('message') == 'collection skipped'
-                           and any(provider in unavailable and identity[1] in modules
-                                   for provider, modules in PROVIDER_COLLECTION_NA.items()))
-            arrow_case = ('pyarrow' in unavailable
-                          and identity[0] in ('tests.test_numpy_input', 'tests.test_pandas_input', 'tests.test_extended_input_mysql')
-                          and skipped.get('message', '').startswith("could not import 'pyarrow':"))
-            polars_case = ('polars' in unavailable
-                           and identity[0] == 'tests.test_extended_input_mysql'
-                           and skipped.get('message', '').startswith("could not import 'polars':"))
-            joint_release = ('pyarrow' in unavailable
-                             and identity[0] == 'tests.test_polars_input'
-                             and identity[1] in {
-                                 'test_c_array_consumption_owns_both_releases_on_every_exit[success]',
-                                 'test_c_array_consumption_owns_both_releases_on_every_exit[early-schema-failure]',
-                                 'test_c_array_consumption_owns_both_releases_on_every_exit[repeat-consumption]',
-                                 'test_c_array_consumption_owns_both_releases_on_every_exit[cached-dictionary-success]',
-                                 'test_c_array_consumption_owns_both_releases_on_every_exit[cached-dictionary-encoding-failure]',
-                             }
-                             and skipped.get('message') == 'C Array release observation needs both optional providers')
-            nogil_only = (free is False
-                          and ((identity[0] == 'tests.test_streaming_nogil' and identity[1] in NOGIL_ONLY_NA)
-                               or identity in RESOURCE_NOGIL_ONLY_NA)
-                          and skipped.get('message') == 'requires a verified GIL-disabled package')
-            tls_unix = (free is not None and windows and identity[0] == 'tests.test_tls_expansion'
-                        and identity[1] in WINDOWS_TLS_UNIX_NA
-                        and skipped.get('message') == 'Unix socket transport is unavailable')
-            # A real absent CPython primitive can exempt only its exact two
-            # Windows source forms. Permissions and available primitives run.
-            tls_primitive = (free is not None and windows
-                and identity[0] == 'tests.test_tls_material_boundaries'
-                and ((mkfifo_absent and identity[1] in {
-                    'test_special_ca_object_is_rejected_without_waiting_for_stream_contents[fifo-file]',
-                    'test_special_ca_object_is_rejected_without_waiting_for_stream_contents[fifo-dir]',
-                } and skipped.get('message') == 'CPython does not expose os.mkfifo')
-                or (af_unix_absent and identity[1] in {
-                    'test_special_ca_object_is_rejected_without_waiting_for_stream_contents[socket-file]',
-                    'test_special_ca_object_is_rejected_without_waiting_for_stream_contents[socket-dir]',
-                } and skipped.get('message') == 'CPython does not expose socket.AF_UNIX')))
-            pool_primitive = (free is not None and windows and identity[0] == 'tests.test_pool'
-                              and (identity[1], skipped.get('message')) in WINDOWS_POOL_NA)
-            wave1_fork = (free is not None and windows and (
-                (*identity, skipped.get('message')) in {
-                    *(('tests.test_async_pool', f'test_pool_fork[{label}]', 'requires fork')
-                      for label in ('84', '97')),
-                    ('tests.test_async_cursor', 'test_split_call_pause[fork]', 'requires fork'),
-                    ('tests.test_async_wave1_probes', 'test_fork_cancels_undelivered_operation', 'requires fork'),
-                    ('tests.test_async_wave1_probes', 'test_fork_ignores_unix_socket_pair', 'requires fork'),
-                    ('tests.test_async_wave1_probes', 'test_p2_quiescent_forks', 'requires fork'),
-                    ('tests.test_async_runtime', 'test_two_forks_preserve_parent_socket_and_isolate_failure',
-                     'requires os.register_at_fork'),
-                    ('tests.test_async_runtime', 'test_forked_child_runs_inherited_exit_hook_on_normal_exit',
-                     'requires os.register_at_fork'),
-                }))
-            feature_provider = any(
-                provider in unavailable and identity in cases
-                and skipped.get('message') == f"could not import '{provider}': No module named '{provider}'"
-                for provider, cases in FEATURE_PROVIDER_NA.items()
-            )
-            baseline_skips += int(unix_socket or parallel)
-            assert (unix_socket or parallel or module_skip or arrow_case or polars_case
-                    or joint_release or nogil_only or tls_unix or tls_primitive or pool_primitive
-                    or wave1_fork or feature_provider), (
-                        'Unexpected skipped requirement', path, case.attrib, skipped.attrib)
-            assert identity not in seen, ('Duplicate skipped requirement', path, identity)
-            seen.add(identity)
-    assert len(seen) == totals['skipped'], ('Skipped total differs from cases', path, totals)
-    if providers is not None:
-        assert baseline_skips == (len(WINDOWS_PARALLEL_NA) if windows else 1), (path, baseline_skips)
+    allowed = (WINDOWS_BASELINE if windows else UNIX_BASELINE).copy()
+    if capabilities is None:
+        return allowed
+    platform_name = capabilities['platform']
+    free = capabilities['free_threaded']
+    unavailable = capabilities['unavailable']
+    if platform_name not in PLATFORMS or (target is not None and platform_name != target):
+        raise AssertionError(('Invalid provider platform', platform_name, target))
+    if type(free) is not bool or not isinstance(unavailable, dict):
+        raise AssertionError('Invalid provider capabilities')
+    if not free:
+        nogil = {('tests.test_streaming_nogil', name) for name in NOGIL_ONLY_NA}
+        nogil.update(RESOURCE_NOGIL_ONLY_NA)
+        allowed.update(dict.fromkeys(nogil, 'requires a verified GIL-disabled package'))
+    if windows:
+        allowed.update(WINDOWS_NA)
+        for flag, kind, primitive in (('has_os_mkfifo', 'fifo', 'os.mkfifo'),
+                                      ('has_socket_af_unix', 'socket', 'socket.AF_UNIX')):
+            if capabilities.get(flag) is False:
+                for form in ('file', 'dir'):
+                    name = f'test_special_ca_object_is_rejected_without_waiting_for_stream_contents[{kind}-{form}]'
+                    allowed['tests.test_tls_material_boundaries', name] = f'CPython does not expose {primitive}'
+    permitted = provider_gaps(platform_name, free)
+    for provider, gap in cast(dict[str, str], unavailable).items():
+        if provider not in permitted or gap != permitted[provider]:
+            raise AssertionError(('Invalid provider gap', provider, gap))
+        if provider == 'pyarrow':
+            for mode in ('success', 'early-schema-failure', 'repeat-consumption',
+                         'cached-dictionary-success', 'cached-dictionary-encoding-failure'):
+                name = f'test_c_array_consumption_owns_both_releases_on_every_exit[{mode}]'
+                allowed['tests.test_polars_input', name] = 'C Array release observation needs both optional providers'
+        for module in PROVIDER_COLLECTION_NA[provider]:
+            allowed['', module] = 'collection skipped'
+        allowed.update(dict.fromkeys(FEATURE_PROVIDER_NA[provider],
+                                     f"could not import '{provider}': No module named '{provider}'"))
+    return allowed
+
+
+def test_totals(path: Path, target: str | None = None, providers: Path | None = None) -> dict[str, int]:
+    """Reconcile each suite with its actual cases and require at least one pass."""
+    root = ElementTree.parse(path).getroot()
+    capabilities = json.loads(providers.read_text(encoding='utf-8')) if providers is not None else None
+    allowed = allowed_skips(target, capabilities)
+    seen: set[Identity] = set()
+    skipped: set[Identity] = set()
+    fields = ('tests', 'failures', 'errors', 'skipped')
+
+    def visit(suite: ElementTree.Element) -> dict[str, int]:
+        totals: dict[str, int] = {field: 0 for field in fields}
+        for child in suite:
+            if child.tag in ('testsuite', 'testsuites'):
+                nested = visit(child)
+                for field in fields:
+                    totals[field] += nested[field]
+            elif child.tag == 'testcase' and suite.tag == 'testsuite':
+                identity = (child.get('classname', ''), child.get('name', ''))
+                if child.find('.//failure') is not None or child.find('.//error') is not None:
+                    raise AssertionError(('Failed testcase', path, identity))
+                omissions = child.findall('skipped')
+                if omissions:
+                    if len(omissions) != 1 or identity not in allowed or allowed[identity] != omissions[0].get('message'):
+                        raise AssertionError(('Unexpected skipped requirement', path, identity, omissions[0].attrib))
+                    if identity in skipped:
+                        raise AssertionError(('Duplicate skipped requirement', path, identity))
+                    skipped.add(identity)
+                    totals['skipped'] += 1
+                if identity in seen:
+                    raise AssertionError(('Duplicate testcase', path, identity))
+                seen.add(identity)
+                totals['tests'] += 1
+        if suite.tag == 'testsuite' or any(field in suite.attrib for field in fields):
+            for field in fields:
+                value = suite.get(field, '')
+                if not re.fullmatch('[0-9]+', value) or int(value) != totals[field]:
+                    raise AssertionError(('Inconsistent JUnit count', path, field, value, totals[field]))
+        return totals
+
+    if root.tag not in ('testsuite', 'testsuites'):
+        raise AssertionError(('Unexpected JUnit root', path, root.tag))
+    totals = visit(root)
+    if totals['tests'] != sum(1 for _ in root.iter('testcase')) or totals['tests'] <= totals['skipped']:
+        raise AssertionError(('Expected passing testcases in suites', path, totals))
+    baseline = WINDOWS_BASELINE if target in ('windows-x86_64', 'windows-arm64') else UNIX_BASELINE
+    if providers is not None and not skipped.issuperset(baseline):
+        raise AssertionError(('Missing platform skips', path, baseline.keys() - skipped))
     return totals
 
 
@@ -859,50 +1002,68 @@ def manifest(directory: Path, identities: Path, output: Path, free_threaded: boo
     files = sorted(path for path in directory.iterdir() if path.is_file())
     wheels = [wheel_record(path) for path in files if path.suffix == '.whl']
     sdists = [path for path in files if path.name.endswith('.tar.gz')]
-    assert len(files) == len(expected) + 1 and len(wheels) == len(expected) and len(sdists) == 1, [p.name for p in files]
-    assert sdists[0].name == f'sqlaero-{release_version()}.tar.gz'
+    if not (len(files) == len(expected) + 1 and len(wheels) == len(expected) and len(sdists) == 1):
+        raise AssertionError([p.name for p in files])
+    if sdists[0].name != f'sqlaero-{release_version()}.tar.gz':
+        raise AssertionError('Unexpected sdist filename')
     source_record = sdist_record(sdists[0])
-    assert {(str(row['platform']), str(row['python']), str(row['abi'])) for row in wheels} == expected
+    if {(str(row['platform']), str(row['python']), str(row['abi'])) for row in wheels} != expected:
+        raise AssertionError('Incomplete wheel matrix')
     source_hash = digest(sdists[0])
+    materials = license_materials()
     evidence: list[dict[str, Any]] = []
     commits: set[str] = set()
     for kind in ('original', 'sdist'):
         paths = list(identities.rglob(f'{kind}-wheel-identity.json'))
-        assert len(paths) == len(expected), (kind, paths)
+        if len(paths) != len(expected):
+            raise AssertionError((kind, paths))
         seen: set[tuple[str, str, str]] = set()
         for path in paths:
             record: dict[str, Any] = json.loads(path.read_text(encoding='utf-8'))
             key = (str(record['platform']), str(record['python']), str(record['abi']))
-            assert key not in seen and key in expected and record['kind'] == kind
+            if key in seen or key not in expected or record['kind'] != kind:
+                raise AssertionError('Unexpected or duplicate wheel identity')
             seen.add(key)
             commits.add(str(record['source_commit']))
-            assert record['sdist_sha256'] == source_hash, path
+            if record['sdist_sha256'] != source_hash:
+                raise AssertionError(path)
             notices_path = path.with_name(f'{kind}-notices.json')
-            assert notices_path.is_file(), ('Missing native production-dependency evidence', notices_path)
-            assert digest(notices_path) == record['production_notices_sha256'], notices_path
+            if not notices_path.is_file():
+                raise AssertionError(('Missing native production-dependency evidence', notices_path))
+            if digest(notices_path) != record['production_notices_sha256']:
+                raise AssertionError(notices_path)
             notices = json.loads(notices_path.read_text(encoding='utf-8'))
-            assert set(notices['graphs']) == {RUST_TARGET_FOR_PLATFORM[key[0]]}, notices_path
-            assert notices['cargo_lock_sha256'] == record['cargo_lock_sha256'], notices_path
-            assert notices['license_files'] == license_materials(), notices_path
+            if set(notices['graphs']) != {RUST_TARGET_FOR_PLATFORM[key[0]]}:
+                raise AssertionError(notices_path)
+            if notices['cargo_lock_sha256'] != record['cargo_lock_sha256']:
+                raise AssertionError(notices_path)
+            if notices['license_files'] != materials:
+                raise AssertionError(notices_path)
             if kind == 'original':
                 match = next(row for row in wheels if (row['platform'], row['python'], row['abi']) == key)
-                assert match['sha256'] == record['sha256'] and match['native_sha256'] == record['native_sha256']
+                if not (match['sha256'] == record['sha256'] and match['native_sha256'] == record['native_sha256']):
+                    raise AssertionError('Wheel identity hash mismatch')
             provider_path = path.with_name(f'{kind}-providers.json')
-            assert not free_threaded or provider_path.is_file(), ('40-runtime validation requires actual provider evidence', provider_path)
+            if free_threaded and not provider_path.is_file():
+                raise AssertionError(('40-runtime validation requires actual provider evidence', provider_path))
             provider_evidence = provider_path if provider_path.is_file() else None
             totals = test_totals(path.with_name(f'python-{kind}.xml'), target=key[0], providers=provider_evidence)
             if provider_evidence is None:
-                assert totals['skipped'] == (len(WINDOWS_PARALLEL_NA) if key[0].startswith('windows-') else 1), (path, totals)
+                if totals['skipped'] != (len(WINDOWS_PARALLEL_NA) if key[0].startswith('windows-') else 1):
+                    raise AssertionError((path, totals))
             free = key[2].endswith('t')
-            assert record['free_threaded'] is free and record['gil_enabled'] is (not free), path
+            if not (record['free_threaded'] is free and record['gil_enabled'] is (not free)):
+                raise AssertionError(path)
             providers = None
             if provider_evidence is not None:
                 providers = json.loads(provider_evidence.read_text(encoding='utf-8'))
-                assert providers['free_threaded'] is free, provider_evidence
+                if providers['free_threaded'] is not free:
+                    raise AssertionError(provider_evidence)
             evidence.append({'kind': kind, 'platform': key[0], 'python': key[1], 'abi': key[2],
                              'wheel_sha256': record['sha256'],
                              'tests': totals, 'providers': providers})
-    assert len(commits) == 1, commits
+    if len(commits) != 1:
+        raise AssertionError(commits)
     result = {'version': release_version(), 'source_commit': next(iter(commits)),
               'wheels': wheels, 'sdist': source_record, 'evidence': evidence}
     output.write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')

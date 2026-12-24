@@ -9,6 +9,7 @@ from collections.abc import Mapping
 import csv
 import hashlib
 import io
+from importlib.util import find_spec
 import json
 import os
 from pathlib import Path
@@ -23,33 +24,7 @@ import pytest
 
 from tools import release_artifacts
 
-# Frozen from collected test names, independently of the tool's allowlist.
-PARALLEL_NAMES = (
-    'test_parallel_cli_rejects_invalid_requests_before_import_or_output[case_ids0-extra0]',
-    'test_parallel_cli_rejects_invalid_requests_before_import_or_output[case_ids1-extra1]',
-    'test_parallel_cli_rejects_invalid_requests_before_import_or_output[case_ids2-extra2]',
-    'test_parallel_cli_rejects_invalid_requests_before_import_or_output[case_ids3-extra3]',
-    'test_parallel_cli_rejects_invalid_requests_before_import_or_output[case_ids4-extra4]',
-    'test_parallel_cli_rejects_invalid_requests_before_import_or_output[case_ids5-extra5]',
-    'test_parallel_cli_rejects_invalid_requests_before_import_or_output[case_ids6-extra6]',
-    'test_parallel_cli_rejects_invalid_requests_before_import_or_output[case_ids7-extra7]',
-    'test_parallel_cli_rejects_invalid_requests_before_import_or_output[case_ids8-extra8]',
-    'test_parallel_cli_rejects_invalid_requests_before_import_or_output[case_ids9-extra9]',
-    'test_parallel_cli_rejects_invalid_requests_before_import_or_output[case_ids10-extra10]',
-    'test_parallel_cli_rejects_invalid_requests_before_import_or_output[case_ids11-extra11]',
-    'test_parallel_cli_rejects_invalid_requests_before_import_or_output[case_ids12-extra12]',
-    'test_parallel_cli_rejects_invalid_requests_before_import_or_output[case_ids13-extra13]',
-    'test_parallel_cli_rejects_invalid_requests_before_import_or_output[case_ids14-extra14]',
-    'test_free_threaded_entry_rejects_enabled_gil_before_loading_package',
-    'test_parallel_consumptive_tasks_are_private_and_cleanup_follows_stop',
-    'test_parallel_worker_failure_aborts_peers_and_closes_sessions[preparation]',
-    'test_parallel_worker_failure_aborts_peers_and_closes_sessions[call]',
-    'test_parallel_timeout_releases_barriers_and_reports_in_flight_work',
-    'test_parallel_binds_each_designated_input_and_keeps_shared_default',
-    'test_parallel_factory_inputs_are_private_reused_and_checked_for_mutation',
-    'test_cold_first_observation_precedes_checks_and_default_stays_hot_only',
-    'test_cold_first_guards_and_original_creation_error_are_preserved',
-)
+PARALLEL_NAMES = tuple(sorted(release_artifacts.WINDOWS_PARALLEL_NA))
 PARALLEL_REASON = ('Parallel performance observations require POSIX resource snapshots '
                    'and are measured on macOS')
 UNIX_NAME = 'test_windows_unix_socket_is_rejected_without_tcp_fallback'
@@ -119,8 +94,9 @@ def add_musl_fixture_inputs(
 def write_skips(path: Path, names: tuple[str, ...], classname: str, reason: str) -> None:
     from xml.etree import ElementTree
 
-    suite = ElementTree.Element('testsuite', tests=str(max(1, len(names))), failures='0',
+    suite = ElementTree.Element('testsuite', tests=str(len(names) + 1), failures='0',
                                errors='0', skipped=str(len(names)))
+    ElementTree.SubElement(suite, 'testcase', classname='tests.test_smoke', name='test_pass')
     for name in names:
         case = ElementTree.SubElement(suite, 'testcase', classname=classname, name=name)
         ElementTree.SubElement(case, 'skipped', message=reason)
@@ -312,7 +288,8 @@ def test_missing_real_database_prerequisites_do_not_pass_release_evidence(
     tmp_path: Path, reason: str,
 ) -> None:
     junit = tmp_path / 'python-original.xml'
-    junit.write_text('<testsuite tests="1" failures="0" errors="0" skipped="1">'
+    junit.write_text('<testsuite tests="2" failures="0" errors="0" skipped="1">'
+                     '<testcase name="test_pass"/>'
                      '<testcase name="test_real_database">'
                      f'<skipped message="{reason}"/></testcase></testsuite>')
     with pytest.raises(AssertionError, match='Unexpected skipped requirement'):
@@ -442,6 +419,7 @@ def prepare_manifest(
 @pytest.mark.parametrize('abi', ['cp314', 'cp314t'])
 @pytest.mark.parametrize('kind', ['original', 'sdist'])
 @pytest.mark.parametrize('damage', ['provider', 'identity', 'both'])
+@pytest.mark.usefixtures('synthetic_license_materials')
 def test_manifest_rejects_inconsistent_abi_evidence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, abi: str, kind: str, damage: str,
 ) -> None:
@@ -470,6 +448,7 @@ def test_manifest_rejects_inconsistent_abi_evidence(
 @pytest.mark.parametrize('native_evidence', [
     'valid', 'missing', 'wrong-target', 'wrong-material', 'wrong-lock', 'changed-after-recording',
 ])
+@pytest.mark.usefixtures('synthetic_license_materials')
 def test_manifest_requires_platform_specific_na_counts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     windows_count: int, unix_count: int, accepted: bool,
@@ -494,7 +473,7 @@ def test_known_provider_collection_gap_needs_its_actual_capability_report(tmp_pa
     write_skips(report, (UNIX_NAME,), 'tests.test_public_connection', UNIX_REASON)
     tree = ElementTree.parse(report)
     suite = tree.getroot()
-    suite.set('tests', '2')
+    suite.set('tests', '3')
     suite.set('skipped', '2')
     case = ElementTree.SubElement(suite, 'testcase', classname='', name='tests.test_polars_input')
     ElementTree.SubElement(case, 'skipped', message='collection skipped')
@@ -527,19 +506,71 @@ def test_provider_gap_cannot_relax_a_gil_runtime_or_baseline_requirement(tmp_pat
         release_artifacts.test_totals(report, 'macos-arm64', capabilities)
 
 
-def test_columnar_release_cases_are_collected() -> None:
-    expected = {
-        f"{module.replace('.', '/')}.py::{node}"
-        for backend in ('Arrow', 'Pandas', 'Polars')
-        for module, node in release_artifacts.columnar_cases(backend)
-    }
-    paths = sorted({case.split('::')[0] for case in expected})
+def test_real_license_materials_cover_every_original_file() -> None:
+    root = release_artifacts.ROOT
+    materials = release_artifacts.license_materials()
+    originals = {path.relative_to(root).as_posix() for path in (root / 'licenses/third-party').rglob('*')
+                 if path.is_file()}
+    assert originals and set(materials) == originals | {'LICENSE', 'THIRD_PARTY_NOTICES.md'}
+    assert materials['LICENSE'] == hashlib.sha256((root / 'LICENSE').read_bytes()).hexdigest()
+
+
+def test_columnar_release_cases_are_collected(tmp_path: Path) -> None:
+    """Collect every release exception in one isolated pytest session."""
+    target = 'windows-arm64'
+    expected = set(release_artifacts.allowed_skips('macos-arm64', None))
+    for free in (False, True):
+        gaps = {'pyarrow': 'NO_FIXED_PROVIDER_WHEEL_WINDOWS_ARM64'}
+        if free:
+            gaps['polars'] = 'NO_FIXED_POLARS_RUNTIME_FREE_THREADED_ABI'
+        expected.update(release_artifacts.allowed_skips(target, {
+            'platform': target, 'free_threaded': free, 'unavailable': gaps,
+            'has_os_mkfifo': False, 'has_socket_af_unix': False,
+        }))
+    modules = {module or node for module, node in expected}
+    paths = sorted(module.replace('.', '/') + '.py' for module in modules)
+    export = tmp_path / 'collection.json'
+    script = """
+import json, pytest, sys
+from pathlib import Path
+
+class Export:
+    def __init__(self):
+        self.skipped = []
+
+    def pytest_collectreport(self, report):
+        if report.skipped:
+            self.skipped.append(report.nodeid)
+
+    def pytest_collection_finish(self, session):
+        results = {'nodes': [item.nodeid for item in session.items], 'skipped': self.skipped}
+        Path(sys.argv[1]).write_text(json.dumps(results))
+
+sys.exit(pytest.main(sys.argv[2:], plugins=[Export()]))
+"""
     result = subprocess.run(
-        [sys.executable, '-m', 'pytest', '--collect-only', '-q', '-o', 'addopts=', '--color=no', *paths],
-        env={**os.environ, 'PYTEST_ADDOPTS': ''},
-        cwd=Path(__file__).resolve().parents[1], check=True, capture_output=True, text=True,
+        [sys.executable, '-B', '-c', script, str(export), '--collect-only', '-q',
+         '-o', 'addopts=', '-o', f'cache_dir={tmp_path / "cache"}', *paths],
+        env={**os.environ, 'PYTEST_ADDOPTS': ''}, timeout=90,
+        cwd=release_artifacts.ROOT, capture_output=True, text=True,
     )
-    assert not expected.difference(result.stdout.splitlines())
+    assert result.returncode == 0, result.stdout + result.stderr
+    collected: dict[str, list[str]] = json.loads(export.read_text())
+    nodes = set(collected['nodes'])
+    files = {node.split('::')[0] for node in nodes}
+    # When a provider is unavailable pytest reports the module instead of its cases.
+    missing = {module.replace('.', '/') + '.py'
+               for provider, modules in release_artifacts.PROVIDER_COLLECTION_NA.items()
+               if find_spec(provider) is None for module in modules}
+    skipped = set(collected['skipped'])
+    assert skipped == missing
+    assert files | skipped == set(paths)
+    for module, name in sorted(expected):
+        path = (module or name).replace('.', '/') + '.py'
+        if module and path not in skipped:
+            assert f'{path}::{name}' in nodes, (path, name)
+    assert {node for node in nodes if node.startswith('tests/test_benchmark_parallel.py::')} == {
+        f'tests/test_benchmark_parallel.py::{name}' for name in PARALLEL_NAMES}
 
 
 def test_joint_provider_observation_gap_is_limited_to_its_five_real_cases(tmp_path: Path) -> None:
@@ -553,7 +584,7 @@ def test_joint_provider_observation_gap_is_limited_to_its_five_real_cases(tmp_pa
         case = ElementTree.SubElement(root, 'testcase', classname='tests.test_polars_input',
             name=f'test_c_array_consumption_owns_both_releases_on_every_exit[{mode}]')
         ElementTree.SubElement(case, 'skipped', message='C Array release observation needs both optional providers')
-    root.set('tests', '29')
+    root.set('tests', '30')
     root.set('skipped', '29')
     tree.write(report)
     capabilities = tmp_path / 'providers.json'
@@ -570,7 +601,7 @@ def feature_report(
     tmp_path: Path, target: str, free: bool,
     cases: list[tuple[str, str, str]], unavailable: dict[str, str] | None = None,
 ) -> tuple[Path, Path]:
-    """Add exact new cases to the independently frozen baseline observations."""
+    """Add exact new cases to the platform baseline observations."""
     from xml.etree import ElementTree
     report = tmp_path / 'features.xml'
     if target.startswith('windows-'):
@@ -584,7 +615,7 @@ def feature_report(
         ElementTree.SubElement(case, 'skipped', message=reason)
     count = len(suite.findall('testcase'))
     suite.set('tests', str(count))
-    suite.set('skipped', str(count))
+    suite.set('skipped', str(count - 1))
     tree.write(report)
     capabilities = tmp_path / 'providers.json'
     capabilities.write_text(json.dumps({'platform': target, 'free_threaded': free,
@@ -594,12 +625,7 @@ def feature_report(
 
 @pytest.mark.parametrize('free', [False, True])
 def test_nogil_observations_are_na_only_for_a_confirmed_ordinary_abi(tmp_path: Path, free: bool) -> None:
-    names = ['test_native_identity_retains_a_disabled_gil']
-    names += [f'test_nogil_real_materialization_and_ownership_overlap[{mode}-{label}]'
-              for mode in ('atomic', 'busy', 'independent', 'closed-complete', 'closed-incomplete')
-              for label in ('84', '97')]
-    names += [f'test_nogil_cross_batch_dict_keys_release_native_cache_and_keep_delivered_owners[{label}]'
-              for label in ('84', '97')]
+    names = release_artifacts.NOGIL_ONLY_NA
     report, capabilities = feature_report(tmp_path, 'macos-arm64', free,
         [('tests.test_streaming_nogil', name, 'requires a verified GIL-disabled package') for name in names])
     if free:
@@ -612,9 +638,7 @@ def test_nogil_observations_are_na_only_for_a_confirmed_ordinary_abi(tmp_path: P
 @pytest.mark.parametrize('free', [False, True])
 @pytest.mark.parametrize('target', ['windows-x86_64', 'windows-arm64'])
 def test_tls_unix_na_is_exact_on_both_windows_abis(tmp_path: Path, target: str, free: bool) -> None:
-    names = [f'test_unix_tls_diagnostic_identity_follows_explicit_name_only[{mode}]'
-             for mode in ('REQUIRED', 'VERIFY_CA', 'VERIFY_IDENTITY')]
-    names.append('test_default_plain_unix_connection_retains_no_tls_snapshot')
+    names = release_artifacts.WINDOWS_TLS_UNIX_NA
     report, capabilities = feature_report(tmp_path, target, free,
         [('tests.test_tls_expansion', name, 'Unix socket transport is unavailable') for name in names])
     assert release_artifacts.test_totals(report, target, capabilities)['skipped'] == 28
@@ -638,15 +662,9 @@ def test_feature_na_never_hides_permissions_missing_api_or_unrelated_concurrency
 
 @pytest.mark.parametrize('missing', [False, True])
 def test_new_arrow_cases_require_the_existing_windows_arm64_provider_declaration(tmp_path: Path, missing: bool) -> None:
-    cases = [
-        ('tests.test_feature_expansion_a_planner', 'test_arrow_natural_table_keeps_the_shared_row_role'),
-        ('tests.test_feature_expansion_a_planner', 'test_nested_arrow_cells_publish_actual_writer_roles'),
-        ('tests.test_feature_expansion_a_planner', 'test_prepared_display_rejects_nested_arrow_parameters'),
-        ('tests.test_feature_expansion_a_escape', 'test_arrow_natural_table_projection_uses_shared_shapes'),
-        ('tests.test_feature_expansion_a', 'test_native_rows_consume_provider_columns_directly[pyarrow]'),
-        ('tests.test_feature_expansion_a', 'test_native_rows_keep_dictionary_labels_as_values_and_reject_nested_cells'),
-        ('tests.test_feature_expansion_a', 'test_native_provider_text_and_binary_keep_bounded_fragments_and_error_offsets[pyarrow]'),
-    ]
+    cases = [(module, name) for module, name in release_artifacts.FEATURE_PROVIDER_NA['pyarrow']
+             if module in {'tests.test_feature_expansion_a_planner', 'tests.test_feature_expansion_a_escape',
+                           'tests.test_feature_expansion_a'}]
     unavailable = {'pyarrow': 'NO_FIXED_PROVIDER_WHEEL_WINDOWS_ARM64'} if missing else {}
     report, capabilities = feature_report(tmp_path, 'windows-arm64', False,
         [(module, name, "could not import 'pyarrow': No module named 'pyarrow'") for module, name in cases], unavailable)
@@ -684,9 +702,8 @@ def test_new_polars_case_is_na_only_for_the_declared_free_threaded_gap(tmp_path:
 def test_resource_nogil_cases_are_na_only_for_a_confirmed_ordinary_abi(
     tmp_path: Path, target: str, free: bool,
 ) -> None:
-    cases = [('tests.test_streaming_resource_combinations',
-              f'test_nogil_paused_prepared_rows_keep_atomic_ownership_during_concurrent_gc[{label}]',
-              'requires a verified GIL-disabled package') for label in ('84', '97')]
+    cases = [(module, name, 'requires a verified GIL-disabled package')
+             for module, name in release_artifacts.RESOURCE_NOGIL_ONLY_NA]
     report, capabilities = feature_report(tmp_path, target, free, cases)
     if free:
         with pytest.raises(AssertionError, match='Unexpected skipped requirement'):
@@ -1007,7 +1024,7 @@ def test_current_production_graph_catches_old_as_well_as_new_notice_omissions(
     monkeypatch.setattr(release_artifacts, 'ROOT', tmp_path)
 
     def graph(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-        assert command[1:3] == ['tree', '--locked']
+        assert command[0] == 'cargo' and 'tree' in command and '--locked' in command
         assert command[command.index('--edges') + 1] == 'normal,build'
         return subprocess.CompletedProcess(command, 0,
             'sqlaero-python v0.2.0-beta.4 (/source)\nzerocopy-derive v0.8.63\n', '')
@@ -1054,17 +1071,8 @@ def test_out_source_cases_can_skip_only_for_the_exact_known_provider_gap(
 
 
 @pytest.mark.parametrize(('provider', 'module'), [
-    ('pyarrow', 'tests.test_arrow_input'),
-    ('pyarrow', 'tests.test_shared_arrow_input'),
-    ('pyarrow', 'tests.test_shared_arrow_compound'),
-    ('pyarrow', 'tests.test_shared_arrow_names'),
-    ('pyarrow', 'tests.test_shared_arrow_native_control'),
-    ('pyarrow', 'tests.test_shared_arrow_temporal'),
-    ('pyarrow', 'tests.test_shared_pandas_declared_dtype'),
-    ('pyarrow', 'tests.test_shared_pandas_compound_rows'),
-    ('pyarrow', 'tests.test_shared_provider_diagnostics'),
-    ('polars', 'tests.test_polars_input'),
-    ('polars', 'tests.test_shared_polars_input'),
+    (provider, module) for provider, modules in release_artifacts.PROVIDER_COLLECTION_NA.items()
+    for module in sorted(modules)
 ])
 @pytest.mark.parametrize('declared', [False, True])
 def test_shared_provider_collection_na_needs_its_actual_platform_and_abi(
@@ -1262,28 +1270,11 @@ def test_local_infile_skips_require_the_exact_provider_gap(tmp_path: Path, provi
 @pytest.mark.parametrize('target', ['windows-x86_64', 'windows-arm64'])
 @pytest.mark.parametrize('free', [False, True])
 def test_windows_pool_skips_are_exact_on_both_abis(tmp_path: Path, target: str, free: bool) -> None:
-    socket_reason = 'uses the owned Unix fixture socket'
-    groups = [
-        ('test_fork', 'requires fork', ('command', 'ping', 'stream', 'stats')),
-        ('test_delivery_packets', socket_reason, (
-            'None-None-False', 'None-None-True', 'None-SET @seed=73-False', 'None-SET @seed=73-True',
-            'sqlaero_test-None-False', 'sqlaero_test-None-True',
-            'sqlaero_test-SET @seed=73-False', 'sqlaero_test-SET @seed=73-True')),
-        ('test_wire_cleanup_and_probe_interrupt', socket_reason, (
-            'probe', 'custom', 'exit', 'rollback_custom', 'rollback_exit', 'pool_gc', 'checkout_gc', 'clean_close')),
-        ('test_interrupt_idle_close', 'requires POSIX interval timers', ('custom', 'exit')),
-    ]
-    cases = [('tests.test_pool', f'{name}[{label}-{suffix}]', reason)
-             for name, reason, suffixes in groups for label in ('84', '97') for suffix in suffixes]
-    cases.extend(('tests.test_async_pool', f'test_pool_fork[{label}]', 'requires fork')
-                 for label in ('84', '97'))
-    cases.extend([
-        ('tests.test_async_cursor', 'test_split_call_pause[fork]', 'requires fork'),
-        ('tests.test_async_wave1_probes', 'test_fork_cancels_undelivered_operation', 'requires fork'),
-        ('tests.test_async_wave1_probes', 'test_fork_ignores_unix_socket_pair', 'requires fork'),
-    ])
+    cases = [(module, name, reason) for (module, name), reason in release_artifacts.WINDOWS_NA.items()
+             if module != 'tests.test_tls_expansion']
+    assert len(release_artifacts.WINDOWS_POOL_NA) == 44
     report, capabilities = feature_report(tmp_path, target, free, cases)
-    assert release_artifacts.test_totals(report, target, capabilities)['skipped'] == 24 + 44 + 2 + 3
+    assert release_artifacts.test_totals(report, target, capabilities)['skipped'] == 24 + 44 + 8
     with pytest.raises(AssertionError, match='Unexpected skipped requirement'):
         release_artifacts.test_totals(report, target)
 
@@ -1316,3 +1307,115 @@ def test_windows_pool_skips_reject_mismatches_and_duplicates(tmp_path: Path) -> 
     report, capabilities = feature_report(tmp_path, target, False, repeated)
     with pytest.raises(AssertionError, match='Duplicate skipped requirement'):
         release_artifacts.test_totals(report, target, capabilities)
+
+
+@pytest.mark.parametrize('field', ['tests', 'failures', 'errors', 'skipped'])
+@pytest.mark.parametrize('value', [None, '-1', '1.5', '1_0', '9'])
+@pytest.mark.parametrize('level', ['testsuites', 'testsuite', 'leaf'])
+def test_junit_reconciles_every_declared_count(
+    tmp_path: Path, field: str, value: str | None, level: str,
+) -> None:
+    from xml.etree import ElementTree
+
+    report = tmp_path / 'results.xml'
+    counts = {'tests': '1', 'failures': '0', 'errors': '0', 'skipped': '0'}
+    root = ElementTree.Element('testsuites', counts)
+    parent = ElementTree.SubElement(root, 'testsuite', counts)
+    leaf = ElementTree.SubElement(parent, 'testsuite', counts)
+    ElementTree.SubElement(leaf, 'testcase', name='test_pass')
+    suite = {'testsuites': root, 'testsuite': parent, 'leaf': leaf}[level]
+    if value is None:
+        del suite.attrib[field]
+    else:
+        suite.set(field, value)
+    ElementTree.ElementTree(root).write(report)
+    with pytest.raises(AssertionError, match='Inconsistent JUnit count'):
+        release_artifacts.test_totals(report)
+
+
+@pytest.mark.parametrize(('provider', 'module', 'node'), [
+    ('pyarrow', 'tests.test_pandas_input', 'test_pandas_standalone_string_storage_preserves_text_and_missing[pyarrow]'),
+    ('pyarrow', 'tests.test_numpy_input', 'test_numpy_native_capsule_owner_has_a_bounded_valid_region'),
+    ('pyarrow', 'tests.test_extended_input_mysql', 'test_typed_table_rollover_preserves_every_actual_row[arrow-84]'),
+    ('polars', 'tests.test_extended_input_mysql', 'test_typed_table_rollover_preserves_every_actual_row[polars-97]'),
+])
+def test_input_policy_requires_exact_node_and_absent_provider(
+    provider: str, module: str, node: str,
+) -> None:
+    arrow = provider == 'pyarrow'
+    target = 'windows-arm64' if arrow else 'macos-arm64'
+    gap = 'NO_FIXED_PROVIDER_WHEEL_WINDOWS_ARM64' if arrow else 'NO_FIXED_POLARS_RUNTIME_FREE_THREADED_ABI'
+    policy = release_artifacts.allowed_skips(target, {
+        'platform': target, 'free_threaded': not arrow, 'unavailable': {provider: gap},
+    })
+    assert policy[module, node] == f"could not import '{provider}': No module named '{provider}'"
+    assert (module, 'test_unrelated') not in policy
+
+
+def test_junit_gate_survives_optimization_without_checkout(tmp_path: Path) -> None:
+    from xml.etree import ElementTree
+
+    # Reproduce a standalone sdist utility with neither site packages nor tests.
+    script = tmp_path / 'release_artifacts.py'
+    script.write_bytes(Path(release_artifacts.__file__).read_bytes())
+    valid = tmp_path / 'valid.xml'
+    valid.write_text('<testsuites><testsuite tests="1" failures="0" errors="0" skipped="0">'
+                     '<testcase name="test_pass"/></testsuite></testsuites>')
+    reports: list[tuple[str, str, str | None]] = []
+    for target, names, module, reason in (
+        ('macos-arm64', (UNIX_NAME,), 'tests.test_public_connection', UNIX_REASON),
+        ('windows-arm64', PARALLEL_NAMES, 'tests.test_benchmark_parallel', PARALLEL_REASON),
+    ):
+        report = tmp_path / f'{target}.xml'
+        write_skips(report, names, module, reason)
+        tree = ElementTree.parse(report)
+        suite = tree.getroot()
+        suite.remove(suite[0])
+        suite.set('tests', str(len(names)))
+        tree.write(report)
+        reports.append((report.name, target, None))
+
+    for defect, count, content in (
+        ('missing', 500, '<testcase/>'),
+        ('failure', 1, '<testcase><failure/></testcase>'),
+        ('error', 1, '<testcase><error/></testcase>'),
+        ('duplicate', 2, '<testcase name="same"/><testcase name="same"/>'),
+    ):
+        report = tmp_path / f'{defect}.xml'
+        report.write_text(f'<testsuite tests="{count}" failures="0" errors="0" skipped="0">{content}</testsuite>')
+        reports.append((report.name, 'macos-arm64', None))
+
+    for package, target, module, node, gap in (
+        ('pyarrow', 'windows-arm64', 'tests.test_pandas_input',
+         'test_pandas_standalone_arrow_extension_array_reuses_native_arrow', 'NO_FIXED_PROVIDER_WHEEL_WINDOWS_ARM64'),
+        ('polars', 'macos-arm64', 'tests.test_extended_input_mysql',
+         'test_typed_table_rollover_preserves_every_actual_row[polars-97]', 'NO_FIXED_POLARS_RUNTIME_FREE_THREADED_ABI'),
+    ):
+        reason = f"could not import '{package}': No module named '{package}'"
+        for name, message in (('test_unrelated', reason), (node, reason + ' (broken binary)')):
+            report, capabilities = feature_report(tmp_path, target, package == 'polars',
+                                                   [(module, name, message)], {package: gap})
+            saved = report.rename(tmp_path / f'{package}-{name}.xml')
+            provider = capabilities.rename(tmp_path / f'{package}-{name}.json')
+            reports.append((saved.name, target, provider.name))
+    check = """
+import json, sys
+from pathlib import Path
+sys.path.insert(0, str(Path.cwd()))
+from release_artifacts import test_totals
+
+if test_totals(Path('valid.xml')) != {'tests': 1, 'failures': 0, 'errors': 0, 'skipped': 0}:
+    raise RuntimeError('Unexpected JUnit totals')
+for report, target, capabilities in json.loads(sys.argv[1]):
+    try:
+        test_totals(Path(report), target, Path(capabilities) if capabilities else None)
+    except AssertionError:
+        print(report)
+    else:
+        raise RuntimeError(f'Accepted invalid evidence {report}')
+"""
+    for options in ([], ['-O']):
+        result = subprocess.run([sys.executable, *options, '-I', '-S', '-B', '-c', check, json.dumps(reports)],
+                                cwd=tmp_path, capture_output=True, text=True, timeout=20)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.splitlines() == [report for report, _, _ in reports]

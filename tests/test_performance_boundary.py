@@ -28,6 +28,19 @@ def test_connection_validation_fingerprint_accepts_both_public_tls_contracts(ver
     assert fingerprint(legacy()) == fingerprint(current())
 
 
+@pytest.mark.parametrize("configured", [None, "", "   "])
+def test_network_recipe_requires_an_explicit_fixture(
+    monkeypatch: pytest.MonkeyPatch, configured: str | None,
+) -> None:
+    if configured is None:
+        monkeypatch.delenv("SQLAERO_TEST_MYSQL_ROOT", raising=False)
+    else:
+        monkeypatch.setenv("SQLAERO_TEST_MYSQL_ROOT", configured)
+    case = Case("connect/84/unix/disabled/full", {"server": "84", "transport": "unix"}, "connect")
+    with pytest.raises(ValueError, match="SQLAERO_TEST_MYSQL_ROOT"):
+        network_target(case, None, {})
+
+
 @pytest.mark.parametrize("current", [False, True])
 def test_connection_measurement_prepares_each_public_key_contract(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, current: bool,

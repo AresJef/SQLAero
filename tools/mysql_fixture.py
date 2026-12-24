@@ -23,7 +23,6 @@ from typing import Any
 _USER = str(os.getuid()) if os.name == 'posix' else getpass.getuser()
 _DEFAULT_ROOT = Path('/private/tmp' if os.name == 'posix' and Path('/private/tmp').is_dir()
                      else tempfile.gettempdir()) / f'sqlaero-mysql-{_USER}'
-ROOT = Path(os.environ.get('SQLAERO_TEST_MYSQL_ROOT', str(_DEFAULT_ROOT))).absolute()
 VERSIONS: dict[str, tuple[str, int]] = {
     '84': ('8.4', int(os.environ.get('SQLAERO_TEST_MYSQL_PORT_84', '13384'))),
     '97': ('9.7', int(os.environ.get('SQLAERO_TEST_MYSQL_PORT_97', '13397'))),
@@ -31,6 +30,23 @@ VERSIONS: dict[str, tuple[str, int]] = {
 if any(not 1 <= port <= 65535 for _, port in VERSIONS.values()):
     raise ValueError('Fixture ports must be integers in 1..=65535')
 REPOSITORY = Path(__file__).resolve().parents[1]
+
+
+def fixture_root() -> Path:
+    """Reject unsafe roots before any fixture operation, including diagnostics."""
+    configured = os.environ.get('SQLAERO_TEST_MYSQL_ROOT')
+    if configured is not None and not configured.strip():
+        raise ValueError('SQLAERO_TEST_MYSQL_ROOT must not be empty')
+    root = _DEFAULT_ROOT if configured is None else Path(configured).absolute()
+    resolved = root.resolve()
+    if (root.is_symlink() or Path.cwd().resolve().is_relative_to(resolved)
+            or REPOSITORY.is_relative_to(resolved)
+            or any(resolved.is_relative_to((REPOSITORY / name).resolve()) for name in ('evidence', 'dist'))):
+        raise ValueError(f'Unsafe SQLAERO_TEST_MYSQL_ROOT: {root}')
+    return resolved
+
+
+ROOT = fixture_root()
 
 
 def program(label: str, name: str) -> Path:

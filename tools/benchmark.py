@@ -41,7 +41,6 @@ from typing import Any, Callable, TextIO, cast
 resource: Any = None if os.name == 'nt' else importlib.import_module('resource')
 
 ROOT = Path(__file__).resolve().parents[1]
-FROZEN = ROOT / "experimental/rust/list_rust.so"
 Call = Callable[[], object]
 JSON_BOUNDARIES = {
     "json-native": "production Python adapter and Rust JSON writer to a native owner; prepared types, no builtin bytes copy",
@@ -582,8 +581,23 @@ def load_native(package: str | None) -> Any:
     return importlib.import_module("sqlaero._sqlaero")
 
 
+def required_path(variable: str) -> Path:
+    value = os.environ.get(variable)
+    if not value or not value.strip():
+        raise ValueError(f"Set {variable} to an explicit path")
+    return Path(value).resolve()
+
+
+def output_directory(path: str | Path) -> Path:
+    directory = Path(path).resolve()
+    for name in ("evidence", "dist"):
+        if directory.is_relative_to((ROOT / name).resolve()):
+            raise ValueError(f"Benchmark output cannot write to read-only {name}: {directory}")
+    return directory
+
+
 def load_legacy() -> Any:
-    spec = importlib.util.spec_from_file_location("list_rust", FROZEN)
+    spec = importlib.util.spec_from_file_location("list_rust", required_path("SQLAERO_BENCHMARK_LEGACY"))
     if spec is None or spec.loader is None:
         raise RuntimeError("Frozen v23 native loader is unavailable")
     module = importlib.util.module_from_spec(spec)
@@ -665,7 +679,7 @@ def wave_cases(features: list[Case] | None = None) -> list[Case]:
 
 
 def wave_pool(spec: dict[str, Any], native: Any, size: int) -> Any:
-    fixture = Path(os.environ["SQLAERO_TEST_MYSQL_ROOT"])
+    fixture = required_path("SQLAERO_TEST_MYSQL_ROOT")
     pool = native.Pool(native.ConnectOptions(**feature_settings(spec, native, fixture)),
                        min_size=size, max_size=size)
     pool.open()
@@ -914,7 +928,7 @@ def target(case: Case, native: Any, legacy: Any | None, sessions: dict[str, Any]
 def network_target(case: Case, native: Any, sessions: dict[str, Any]) -> Task:
     """Use real public API calls; query preparation is never hidden in fetch."""
     spec = cast(dict[str, Any], case.value)
-    fixture = Path(os.environ.get("SQLAERO_TEST_MYSQL_ROOT", "/private/tmp/sqlaero-mysql-501"))
+    fixture = required_path("SQLAERO_TEST_MYSQL_ROOT")
     label, transport = str(spec["server"]), str(spec["transport"])
     secret = json.loads((fixture / label / "state.json").read_text())
     settings: dict[str, Any] = {"user": "sqlaero", "password": secret["test_password"],
@@ -1131,7 +1145,7 @@ def tls_target(case: Case, native: Any, sessions: dict[str, Any]) -> Task:
     """Prepare real TLS facts and independent fixed-fixture oracles untimed."""
     spec = cast(dict[str, Any], case.value)
     recipe = str(spec["recipe"])
-    fixture = Path(os.environ.get("SQLAERO_TEST_MYSQL_ROOT", "/private/tmp/sqlaero-mysql-501"))
+    fixture = required_path("SQLAERO_TEST_MYSQL_ROOT")
     ca = fixture / "tls/ca.pem"
     memory = recipe == "ssl/ca-memory"
     policy: dict[str, Any] = {
@@ -1214,7 +1228,7 @@ def feature_settings(spec: dict[str, Any], native: Any, fixture: Path) -> dict[s
 
 
 def feature_connection(spec: dict[str, Any], native: Any, sessions: dict[str, Any]) -> Any:
-    fixture = Path(os.environ.get("SQLAERO_TEST_MYSQL_ROOT", "/private/tmp/sqlaero-mysql-501"))
+    fixture = required_path("SQLAERO_TEST_MYSQL_ROOT")
     key = spec.get("session_key") or feature_session_key(spec, fixture)
     if key not in sessions:
         settings = feature_settings(spec, native, fixture)
@@ -1493,7 +1507,7 @@ def worker(package: str | None, with_legacy: bool, warmup_calls: int = 16) -> No
              "before_import": before_import, "after_import": after_import,
              "module": native.__file__, "artifact_sha256": digest(Path(native.__file__)),
              "clock": calibration, "inputs": [case.identity() for case in collection.values()],
-             "legacy_sha256": digest(FROZEN) if with_legacy else None,
+             "legacy_sha256": digest(required_path("SQLAERO_BENCHMARK_LEGACY")) if with_legacy else None,
              "warmup_calls": warmup_calls, "warmup_wall_cap_ns": 2_000_000}
     print(json.dumps({"ready": ready}), flush=True)
     for line in sys.stdin:
@@ -1782,7 +1796,7 @@ def collect(args: argparse.Namespace) -> None:
         raise ValueError(f"Unknown or inapplicable case IDs: {sorted(missing)}")
     if not selected:
         raise ValueError("No applicable cases selected")
-    directory = Path(args.output).resolve()
+    directory = output_directory(args.output)
     directory.mkdir(parents=True, exist_ok=True)
     parameters: dict[str, int] = {}
     output_contracts: dict[str, Any] = {}
@@ -1802,7 +1816,7 @@ def collect(args: argparse.Namespace) -> None:
     existing: set[tuple[int, str, str]] = set()
     contract = {"runner_sha256": digest(Path(__file__)), "phase": args.command,
                 "python": sys.version, "machine": platform.machine(),
-                "A": {"legacy_sha256": digest(FROZEN)} if args.legacy else package_identity(args.reference),
+                "A": {"legacy_sha256": digest(required_path("SQLAERO_BENCHMARK_LEGACY"))} if args.legacy else package_identity(args.reference),
                 "B": package_identity(args.candidate), "cycles": args.cycles,
                 "minimum_ms": args.minimum_ms, "target_ms": args.target_ms,
                 "warmup_calls": args.warmup_calls, "warmup_wall_cap_ns": 2_000_000,
@@ -1981,8 +1995,7 @@ def collect(args: argparse.Namespace) -> None:
 
 def summarize(directory: Path) -> None:
     """Resample whole real cycles, retaining both within-cycle order slots."""
-    # Existing frozen development NumPy is a statistics-only dependency.
-    sys.path.append(str(ROOT / "experimental/.runtime/python/lib/python3.13/site-packages"))
+    directory = output_directory(directory)
     np: Any = importlib.import_module("numpy")
     rows = [cast(dict[str, Any], json.loads(line))
             for line in (directory / "groups.jsonl").read_text().splitlines()]
@@ -2037,6 +2050,7 @@ def smoke(directory: Path, seconds: float) -> None:
     CI uses this diagnostic only. It does not claim statistical stability or
     replace formal macOS paired measurements and their quality contract.
     """
+    directory = output_directory(directory)
     native = importlib.import_module('sqlaero._sqlaero')
     native_file = native.__file__
     if native_file is None:
@@ -2334,7 +2348,7 @@ def parallel(args: argparse.Namespace) -> None:
     package = package_identity(args.package or str(Path(native.__file__).resolve().parent.parent))
     if Path(native.__file__).resolve() != Path(str(package['artifact'])).resolve():
         raise RuntimeError('The loaded extension differs from the requested package identity')
-    directory = Path(args.output).resolve()
+    directory = output_directory(args.output)
     if (directory / 'parallel-contract.json').exists() or (directory / 'parallel-trials.jsonl').exists():
         raise ValueError('Preserve this parallel run and use a new output directory')
     directory.mkdir(parents=True, exist_ok=True)
@@ -2382,14 +2396,14 @@ def parallel(args: argparse.Namespace) -> None:
             raise RuntimeError(f'Parallel cycle {cycle} failed; preserve its unfiltered trial record')
 
 
-def main() -> None:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("worker", "list", "calibrate", "run", "summarize", "smoke", "parallel"))
-    parser.add_argument("--output", default="evidence/rust-sync-kernel/performance/preflight")
+    parser.add_argument("--output", default=".local/performance/preflight")
     parser.add_argument("--package")
     parser.add_argument("--reference")
     parser.add_argument("--candidate")
-    parser.add_argument("--legacy", action="store_true")
+    parser.add_argument("--legacy", action="store_true", help="Use the extension selected by SQLAERO_BENCHMARK_LEGACY")
     parser.add_argument("--prefix", action="append", default=[])
     parser.add_argument("--case", action="append", default=[], help="Select an exact case ID without prefix expansion")
     parser.add_argument("--config")
@@ -2405,7 +2419,13 @@ def main() -> None:
                         help="Pure Python integer additions before each parallel task call")
     parser.add_argument("--independent-inputs", action="store_true",
                         help="Prepare a fresh existing factory input per parallel thread before timing")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    args.output = output_directory(args.output)
+    return args
+
+
+def main() -> None:
+    args = parse_args()
     if resource is None and args.command not in ('list', 'smoke'):
         raise RuntimeError('Formal resource-based performance measurement is supported on the macOS development host')
     if args.command == "parallel":

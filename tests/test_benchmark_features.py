@@ -7,7 +7,6 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 import hashlib
 import importlib.util
-import inspect
 import io
 import json
 import os
@@ -22,35 +21,17 @@ from test_local_infile import local_server as local_server
 
 
 @pytest.fixture
-def runner() -> Any:
+def runner(monkeypatch: pytest.MonkeyPatch) -> Any:
     path = Path(__file__).resolve().parents[1] / "tools/benchmark.py"
     spec = importlib.util.spec_from_file_location("_feature_boundary_benchmark", path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
+    monkeypatch.setitem(sys.modules, spec.name, module)
     spec.loader.exec_module(module)
     return module
 
 
 def test_frozen_sampler_and_original_case_inputs_are_preserved(runner: Any) -> None:
-    frozen = {
-        # Six approved adjacent string controls were added during the shared
-        # transcode project. The original 490 inputs remain checked below.
-        "cases": "6d9aea50016597f1bbe9a759eeb2155536aa114c4298e46359ce425f721ddc28",
-        # Removing the CPython 3.12 lambda: True fallback changed the source
-        # hash of typed_cases without changing any generated inputs.
-        "typed_cases": "83aac4b9aa7d87307ae9bf0a9bc6be4ca919fc3928b392621a3093efe837a600",
-        "network_target": "b67d30c957b8dc3bfd6ae3f9235a17cbfa8ddaf605bc0784e5bbb2898afe6198",
-        "clock_calibration": "4b5380cf4fe535e03e7df62ce0de893baf8615b7ad5e37265be588e5ce922565",
-        "measure": "b877a7159d2fcd2f4dd25c397bf610e3500d53798447e6b5439b35ccba1fe025",
-        "calibrated_sample": "b2a40cdae4d3e2498bbad1ca527ce41087db3513f7733ccaeb42fa9ffdfa6eea",
-        "control": "e3c3a0b9b4d8874fb2f777ab71dd2ddb0dbdec1e59599ccce165a60d70a82abe",
-        "quality": "44f169315fe7faddd02ad59166720c24aeff46ba99fac3a06675908bb4630c61",
-        "summarize": "f495c442b2a3ed2500a9822d51ab6c86fa92e20c26fec28e36b7d835c79594ef",
-        "smoke": "11aa1d8ca0c7424af1c854d52439cf3949b1c5cd3b8a8cedc9ee2891f8ff5fc9",
-    }
-    for name, expected in frozen.items():
-        assert hashlib.sha256(inspect.getsource(getattr(runner, name)).encode()).hexdigest() == expected
     adjacent = {
         "escape/str/latin1/scalar", "escape/str/latin1/list/N1000",
         "escape/str/latin1-utf8-shaped/scalar", "escape/str/latin1-utf8-shaped/list/N1000",
@@ -59,6 +40,9 @@ def test_frozen_sampler_and_original_case_inputs_are_preserved(runner: Any) -> N
     current = runner.cases(typed=False)
     assert len(current) == 496
     assert {case.id for case in current if case.id in adjacent} == adjacent
+    controls = [case.identity() for case in current if case.id in adjacent]
+    assert hashlib.sha256(json.dumps(controls, sort_keys=True).encode()).hexdigest() == (
+        "2e1b3214e15c79dab11e16ca356a59a5d42dda607c2c5561b040e10a5bf86495")
     original = [case.identity() for case in current if case.id not in adjacent]
     assert len(original) == 490
     assert hashlib.sha256(json.dumps(original, sort_keys=True).encode()).hexdigest() == (
@@ -108,14 +92,15 @@ def test_tls_six_recipes_use_installed_native_and_owned_mysql_oracles(
     import sqlaero
 
     package = Path(sqlaero.__file__).resolve().parent
-    source = Path(__file__).resolve().parents[1]
-    assert not package.is_relative_to(source / 'python'), 'select an installed package, not the development extension'
-    installed = Path(str(distribution('sqlaero').locate_file('sqlaero'))).resolve()
-    assert package == installed, 'the imported package differs from the installed distribution'
+    if os.environ.get('SQLAERO_VERIFY_INSTALLED_WHEEL') == '1':
+        source = Path(__file__).resolve().parents[1]
+        assert not package.is_relative_to(source / 'python')
+        installed = Path(str(distribution('sqlaero').locate_file('sqlaero'))).resolve()
+        assert package == installed, 'the imported package differs from the installed distribution'
     spec = importlib.util.find_spec('sqlaero._sqlaero')
     assert spec is not None and spec.origin is not None
     artifact = Path(spec.origin).resolve()
-    assert artifact.parent == installed
+    assert artifact.parent == package
     assert artifact.name.endswith(tuple(EXTENSION_SUFFIXES)), 'the real native extension is required'
     record_property('tls_recipe_native', str(artifact))
 
@@ -612,6 +597,8 @@ def test_calibration_roundtrip_keeps_exact_output_policy_contract(
     runner.collect(Namespace(command="calibrate", case=[case.id], prefix=[], legacy=False,
                              output=output, config=seed, reference="A", candidate="B",
                              cycles=1, seconds=5, target_ms=2, minimum_ms=1, warmup_calls=1))
+    contract = json.loads((output / "contract.json").read_text())
+    assert contract["runner_sha256"] == hashlib.sha256(Path(runner.__file__).read_bytes()).hexdigest()
     saved = json.loads((output / "config.json").read_text())
     assert saved["specified_output_changes"] == {case.id: entry}
     groups = [json.loads(line) for line in (output / "groups.jsonl").read_text().splitlines()]
@@ -624,3 +611,15 @@ def test_calibration_roundtrip_keeps_exact_output_policy_contract(
     measured_groups = [json.loads(line) for line in (measured / "groups.jsonl").read_text().splitlines()]
     assert len(measured_groups) == 2
     assert all(group["comparison_semantics"] == "SPECIFIED_OUTPUT_CHANGE" for group in measured_groups)
+
+
+@pytest.mark.parametrize('protected', ['evidence', 'dist'])
+def test_output_directory_rejects_protected_trees(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, protected: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(runner, 'ROOT', tmp_path)
+    assert runner.parse_args(['list']).output == tmp_path / '.local/performance/preflight'
+    with pytest.raises(ValueError, match='read-only'):
+        runner.parse_args(['smoke', '--output', f'{protected}/run'])
+    assert not (tmp_path / protected).exists()

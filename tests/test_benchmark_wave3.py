@@ -40,11 +40,11 @@ def test_catalog() -> None:
 
 
 @pytest.fixture
-def runner() -> Any:
+def runner(monkeypatch: pytest.MonkeyPatch) -> Any:
     spec = importlib.util.spec_from_file_location("wave_benchmark", TOOLS / "benchmark.py")
     assert spec and spec.loader
     runner = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = runner
+    monkeypatch.setitem(sys.modules, spec.name, runner)
     spec.loader.exec_module(runner)
     return runner
 
@@ -52,9 +52,28 @@ def runner() -> Any:
 @requires_mysql
 def test_recipes(local_server: str, runner: Any) -> None:
     native = runner.load_native(None)
-    for case in runner.wave_cases():
-        if case.value["server"] != local_server:
-            continue
+    cases = [case for case in runner.wave_cases() if case.value["server"] == local_server]
+    expected = {
+        *(f"pool/{local_server}/{mode}" for mode in
+          ("clean-checkout", "rollback-return", "reset-return", "acquire-select")),
+        *(f"concurrent/{local_server}/{mode}" for mode in ("dedicated-select", "pool-select")),
+        f"pool-contention/{local_server}/pool-contended",
+        *(f"local-memory/{local_server}/{mode}/N10000" for mode in ("bytes", "file")),
+        *(f"cache/{local_server}/{mode}{size}" for mode in ("text/cache", "prepared/cache", "prepared/churn")
+          for size in (0, 64)),
+        *(f"spatial/{local_server}/geometry/{mode}" for mode in ("decoded", "raw", "write")),
+    }
+    if local_server == "97":
+        expected.update(f"spatial/97/vector/{mode}" for mode in ("raw", "write"))
+        if importlib.util.find_spec("numpy"):
+            expected.add("spatial/97/vector/decoded")
+    for package, provider in (("pyarrow", "Arrow"), ("pandas", "Pandas"), ("polars", "Polars")):
+        if importlib.util.find_spec(package) and (package != "pandas" or importlib.util.find_spec("pyarrow")):
+            expected.update(f"columnar/{local_server}/{prefix}{provider}Cursor/{kind}/R1000"
+                            for prefix in ("", "SS") for kind in ("numeric", "text", "temporal", "mixed"))
+    assert cases and len(cases) == len(expected)
+    assert {case.id for case in cases} == expected
+    for case in cases:
         sessions: dict[str, Any] = {}
         try:
             task = runner.target(case, native, None, sessions)
