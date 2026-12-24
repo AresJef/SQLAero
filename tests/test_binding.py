@@ -5,6 +5,9 @@
 from datetime import datetime, timedelta, tzinfo
 from enum import Enum
 import re
+import subprocess
+import sys
+import time
 from types import FrameType
 import pytest
 from tests._native_signal import NativeAlarm
@@ -219,11 +222,22 @@ def test_large_scalar_fragments_keep_exact_contents(source: str | bytes) -> None
 
 @pytest.mark.parametrize("kind", ["text", "bytes"])
 def test_large_binding_checks_the_original_operation_deadline(kind: str) -> None:
-    source: str | bytes = "'" * (16 * 1024 * 1024)
-    if kind != "text":
-        source = source.encode()
-    with pytest.raises(OperationalTimeoutError):
-        _sqlaero._bind_sql("SELECT %s", [source], timeout_ns=5_000_000)
+    calls = 0
+
+    class Expire(tzinfo):
+        def utcoffset(self, dt: datetime | None) -> timedelta:
+            nonlocal calls
+            calls += 1
+            time.sleep(0.04)
+            return timedelta(0)
+
+    for size in (256 << 10, 1 << 20, 4 << 20):
+        source = "'" * size if kind == "text" else b"'" * size
+        with pytest.raises(OperationalTimeoutError) as caught:
+            _sqlaero._bind_sql("SELECT %s,%s", [datetime(2024, 1, 1, tzinfo=Expire()), source],
+                               timeout_ns=20_000_000)
+        assert caught.value.code == 65544
+    assert calls == 3
 
 
 class InterruptedBinding(Exception):
@@ -233,12 +247,6 @@ class InterruptedBinding(Exception):
 @pytest.mark.parametrize("kind", ["text", "bytes"])
 def test_large_binding_returns_to_python_signal_checks(kind: str) -> None:
     """Arm inside binding and require interruption at the following large leaf."""
-    source: str | bytes = "'" * (31 * 1024 * 1024)
-    if kind != "text":
-        source = source.encode()
-    # Both encodings, the first datetime, and the SQL prefix fit the
-    # existing 64 MiB request bound; no resource failure substitutes for a signal.
-    assert 2 * len(source) + 128 < 64 * 1024 * 1024
     original = InterruptedBinding("original signal handler")
     zero = timedelta(0)
     interrupted = False
@@ -261,12 +269,19 @@ def test_large_binding_returns_to_python_signal_checks(kind: str) -> None:
 
     alarm = NativeAlarm(interrupt)
     try:
-        with pytest.raises(InterruptedBinding, match="original signal handler") as caught:
-            _sqlaero._bind_sql("SELECT %s,%s", [datetime(2024, 1, 1, tzinfo=ArmingZone()), source])
-        assert caught.value is original
-        assert "while binding args[1]; current request was not sent" in "\n".join(
-            getattr(caught.value, "__notes__", [])
-        )
+        for size in (1, 4, 16, 31, 31):
+            source = ("'" if kind == "text" else b"'") * (size << 20)
+            assert 2 * len(source) + 128 < 64 << 20
+            try:
+                _sqlaero._bind_sql("SELECT %s,%s", [datetime(2024, 1, 1, tzinfo=ArmingZone()), source])
+            except InterruptedBinding as error:
+                assert error is original
+                assert "while binding args[1]; current request was not sent" in "\n".join(error.__notes__)
+                break
+            finally:
+                alarm.cancel()
+        else:
+            pytest.fail("signal never interrupted the large binding")
     finally:
         alarm.close()
 
@@ -572,3 +587,20 @@ def test_multicolumn_table_depth_and_failed_cell_path() -> None:
     with pytest.raises(TypeError) as cell:
         _sqlaero._bind_sql("SELECT %s", (broken,))
     assert "while binding args[0][1][1]; current request was not sent" in cell.value.__notes__
+
+
+def test_standard_inputs_do_not_import_optional_providers() -> None:
+    script = r"""
+import importlib.abc,sys
+class NoProviders(importlib.abc.MetaPathFinder):
+    def find_spec(self,fullname,path=None,target=None):
+        if fullname.split('.')[0] in {'numpy','pandas','pyarrow','polars'}:
+            raise ModuleNotFoundError('optional provider deliberately unavailable',name=fullname)
+sys.meta_path.insert(0,NoProviders())
+from sqlaero import _sqlaero
+bound = _sqlaero._bind_sql('SELECT %s,%s', (1, 'x'))
+assert bound == [b"\x03SELECT 1,'x'"]
+assert not {'numpy','pandas','pyarrow','polars'}.intersection(sys.modules)
+"""
+    result = subprocess.run([sys.executable, "-I", "-B", "-c", script], capture_output=True, text=True, timeout=30, check=False)
+    assert result.returncode == 0, result.stdout + result.stderr

@@ -1,16 +1,16 @@
 """R05 retained boundaries preserve frame-free original error facts."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 import socket
-from contextlib import closing
+from contextlib import closing, contextmanager
 from types import FrameType
-from typing import Self, cast
+from typing import Self
 import gc
 import weakref
 
 import pytest
 from tests._native_signal import NativeAlarm
-from sqlaero import Connection
+from sqlaero import Connection, Cursor, CustomEscape
 from sqlaero.errors import InterfaceError, ProgrammingError, SQLAeroError, SQLAeroErrorCode
 
 from tests._support.mysql_env import connection as connection, live, requires_mysql
@@ -38,9 +38,9 @@ def test_retained_unicode_encode_error_preserves_structure_and_notes() -> None:
 @requires_mysql
 def test_retained_native_error_keeps_execution_and_position_notes(connection: Connection) -> None:
     with connection.cursor() as cur:
-        with pytest.raises(Exception) as immediate:
+        with pytest.raises(ProgrammingError) as immediate:
             cur.execute('SELECT 7 AS trusted; SELECT * FROM sqlaero_absent_saved_failure')
-        original = cast(SQLAeroError, immediate.value)
+        original = immediate.value
         assert original.code == 1146
         notes = tuple(original.__notes__)
         assert any('request 0, result set 1' in note for note in notes)
@@ -111,59 +111,37 @@ def test_oversized_unicode_object_reports_retained_diagnostic_limit() -> None:
             assert any('confirmed 1 commands' in note for note in error.__notes__)
 
 
-@requires_mysql
-def test_retained_custom_state_is_not_kept_alive(connection: Connection) -> None:
-    cur = connection.cursor()
-
+def test_retained_custom_state_is_not_kept_alive() -> None:
     class Payload:
         pass
 
     class Sentinel(LookupError):
         pass
 
-    def fail() -> weakref.ReferenceType[Payload]:
-        payload = Payload()
-        error = Sentinel('state requires the original object')
-        # This custom instance state is intentionally outside the exception API.
-        setattr(error, 'payload', payload)
-
-        def interrupt(_number: int, _frame: FrameType | None) -> None:
-            raise error
-
-        with closing(NativeAlarm(interrupt)) as alarm:
-            alarm.start(0.1)
-            with pytest.raises(Sentinel) as immediate:
-                cur.execute('SELECT 13 AS trusted; DO SLEEP(1)')
-            assert getattr(immediate.value, 'payload') is payload
+    with scripted_result() as cur:
+        def fail() -> weakref.ReferenceType[Payload]:
+            payload = Payload()
+            error = Sentinel('state requires the original object')
+            setattr(error, 'payload', payload)
+            fail_second(cur, error)
+            assert getattr(error, 'payload') is payload
             return weakref.ref(payload)
 
-    reference = fail()
-    gc.collect()
-    assert reference() is None
-    assert cur.fetchall() == ((13,),)
-    with pytest.raises(InterfaceError, match='custom exception attributes') as boundary:
-        cur.nextset()
-    assert 'state requires the original object' in boundary.value.message
-    cur.close()
+        reference = fail()
+        gc.collect()
+        assert reference() is None
+        with pytest.raises(InterfaceError, match='custom exception attributes') as boundary:
+            cur.nextset()
+        assert 'state requires the original object' in boundary.value.message
 
 
-@requires_mysql
-def test_retained_type_cycle_is_visible_to_python_gc(connection: Connection) -> None:
+def test_retained_type_cycle_is_visible_to_python_gc() -> None:
     def cycle() -> weakref.ReferenceType[type[LookupError]]:
-        cur = connection.cursor()
+        with scripted_result() as cur:
+            class Sentinel(LookupError):
+                owner = cur
 
-        class Sentinel(LookupError):
-            owner = cur
-
-        error = Sentinel('type to cursor cycle')
-
-        def interrupt(_number: int, _frame: FrameType | None) -> None:
-            raise error
-
-        with closing(NativeAlarm(interrupt)) as alarm:
-            alarm.start(0.1)
-            with pytest.raises(Sentinel):
-                cur.execute('SELECT 17 AS trusted; DO SLEEP(1)')
+            fail_second(cur, Sentinel('type to cursor cycle'))
             return weakref.ref(Sentinel)
 
     reference = cycle()
@@ -171,9 +149,8 @@ def test_retained_type_cycle_is_visible_to_python_gc(connection: Connection) -> 
     assert reference() is None
 
 
-@requires_mysql
-@pytest.mark.parametrize('kind', ['slots', 'display', 'args', 'os-fields', 'exit-code', 'getattribute', 'library'])
-def test_unreconstructible_state_is_explicit_at_retained_boundary(connection: Connection, kind: str) -> None:
+@pytest.mark.parametrize('kind', ['slots', 'display', 'args', 'exit-code', 'getattribute'])
+def test_unreconstructible_state_is_explicit_at_retained_boundary(kind: str) -> None:
     class WithSlots(LookupError):
         __slots__ = ('payload',)
 
@@ -194,46 +171,24 @@ def test_unreconstructible_state_is_explicit_at_retained_boundary(connection: Co
         original = WithDisplay('display state')
     elif kind == 'args':
         original = LookupError(object())
-    elif kind == 'os-fields':
-        original = OSError(5, 'original IO cause', '/original/path')
     elif kind == 'exit-code':
         original = SystemExit(42)
-    elif kind == 'getattribute':
-        original = WithAccess('safe intrinsic original reason')
     else:
-        original = ProgrammingError('known original database reason', code=1146, is_server_error=True)
-        # Deliberate custom state on the otherwise standard library exception.
-        setattr(original, 'payload', object())
+        original = WithAccess('safe intrinsic original reason')
 
-    def interrupt(_number: int, _frame: FrameType | None) -> None:
-        raise original
-
-    with closing(NativeAlarm(interrupt)) as alarm:
-        with connection.cursor() as cur:
-            alarm.start(0.1)
-            with pytest.raises(type(original)) as immediate:
-                cur.execute('SELECT 19 AS trusted; DO SLEEP(1)')
-            alarm.cancel()
-            assert immediate.value is original
-            assert cur.fetchall() == ((19,),)
-            with pytest.raises(InterfaceError) as boundary:
-                cur.nextset()
-            assert type(original).__name__ in boundary.value.message
-            assert 'local diagnostic limitation, not a new database failure' in boundary.value.message
-            if kind == 'getattribute':
-                assert 'safe intrinsic original reason' in boundary.value.message
-            if kind == 'os-fields':
-                assert 'original IO cause' in boundary.value.message
-            if kind == 'library':
-                assert 'known original database reason' in boundary.value.message
-                assert 'original code=Some(1146), is_server_error=Some(true)' in boundary.value.message
-            if kind != 'getattribute':
-                assert any('result set 1' in note for note in boundary.value.__notes__)
+    replay = replay_after_first_result(original)
+    assert isinstance(replay, InterfaceError)
+    assert replay.code == SQLAeroErrorCode.SESSION_STATE
+    assert type(original).__name__ in replay.message
+    assert 'local diagnostic limitation, not a new database failure' in replay.message
+    if kind == 'getattribute':
+        assert 'safe intrinsic original reason' in replay.message
+    else:
+        assert any('confirmed 1 commands' in note for note in replay.__notes__)
 
 
-@requires_mysql
 @pytest.mark.parametrize('kind', ['os-object', 'os-many-args', 'str-subclass', 'negative-code', 'wide-code'])
-def test_retained_failure_skips_argument_display_and_keeps_full_code(connection: Connection, kind: str) -> None:
+def test_retained_failure_skips_argument_display_and_keeps_full_code(kind: str) -> None:
     calls = 0
 
     class EvilObj:
@@ -261,42 +216,15 @@ def test_retained_failure_skips_argument_display_and_keeps_full_code(connection:
         setattr(original, 'payload', object())
     args = original.args
 
-    def interrupt(_number: int, _frame: FrameType | None) -> None:
-        raise original
-
-    with closing(NativeAlarm(interrupt)) as alarm, connection.cursor() as cur:
-        alarm.start(0.1)
-        with pytest.raises(type(original)) as immediate:
-            cur.execute('SELECT 23 AS trusted; DO SLEEP(1)')
-        alarm.cancel()
-        assert immediate.value is original
-        assert cur.fetchall() == ((23,),)
-        with pytest.raises(InterfaceError) as boundary:
-            cur.nextset()
-        assert boundary.value.code == SQLAeroErrorCode.SESSION_STATE
-        if code is None:
-            assert 'non-text exception arguments' in boundary.value.message
-        else:
-            assert f'original code=Some({code})' in boundary.value.message
-
+    replay = replay_after_first_result(original)
+    assert isinstance(replay, InterfaceError)
+    assert replay.code == SQLAeroErrorCode.SESSION_STATE
+    if code is None:
+        assert 'non-text exception arguments' in replay.message
+    else:
+        assert f'original code=Some({code})' in replay.message
     assert calls == 0
     assert original.args is args
-
-
-def test_native_result_chain_uses_only_the_saved_python_failure_boundary() -> None:
-    from pathlib import Path
-    import re
-
-    root = Path(__file__).resolve().parents[1] / 'crates'
-    chain = (root / 'sqlaero-core/src/result/chain.rs').read_text()
-    assert not re.search(r'\b(?:struct Failure|fn fail|fn failure)\b', chain)
-    binding = root / 'sqlaero-python/src'
-    for name in ('connection.rs', 'cursor.rs', 'stream.rs', 'call/flow.rs'):
-        source = (binding / name).read_text()
-        assert 'Arc<QueryError>' not in source
-        assert 'Arc::new(error)' not in source
-        assert 'native_failure' not in source
-        assert not re.search(r'\b(?:chain\.fail|pending\.failure)\(', source)
 
 
 @pytest.mark.parametrize('provided', [False, True])
@@ -322,11 +250,12 @@ def test_saved_structured_os_error_reports_first_reason() -> None:
 
 
 def test_saved_unavailable_library_failure_preserves_execution_notes() -> None:
-    original = SQLAeroError('x' * 3800, code=1146, is_server_error=True)
+    original = ProgrammingError('known original database reason' + 'x' * 3770, code=1146, is_server_error=True)
     setattr(original, 'payload', object())
     replay = replay_after_first_result(original)
     assert isinstance(replay, InterfaceError)
     assert 'custom exception attributes' in replay.message
+    assert 'known original database reason' in replay.message
     assert 'original code=Some(1146), is_server_error=Some(true)' in replay.message
     assert any('confirmed 1 commands' in note for note in original.__notes__)
     assert replay.__notes__ == original.__notes__
@@ -472,15 +401,13 @@ def test_saved_type_name_uses_intrinsic_unicode_length(oversized: bool) -> None:
         assert replay.args == ('hello',)
 
 
-def replay_after_first_result(original: Exception) -> Exception:
+def replay_after_first_result(original: BaseException) -> Exception:
     return replay_twice(original)[0]
 
 
-def replay_twice(
-    original: Exception, before_replay: Callable[[], None] | None = None,
-) -> tuple[Exception, Exception]:
+@contextmanager
+def scripted_result() -> Generator[Cursor]:
     """Exercise the installed cursor with a scripted first response and a failing second input."""
-    from sqlaero import CustomEscape
     from tests._support.wire import column
     from tests._support.loopback import connection as _connection
     from tests._support.wire import request as _request, rows as _rows, send as _send
@@ -490,6 +417,12 @@ def replay_twice(
         _send(peer, _rows([column('value')], [(b'7',)]))
         assert _request(peer) == b'\x01'
 
+    with _connection(script) as client:
+        # Leave the retained chain attached when testing cursor/type cycles.
+        yield client.cursor()
+
+
+def fail_second(cur: Cursor, original: BaseException) -> None:
     calls = 0
 
     def fail(_value: int) -> str:
@@ -497,18 +430,24 @@ def replay_twice(
         calls += 1
         raise original
 
-    with _connection(script) as client, client.cursor() as cur:
-        with pytest.raises(type(original)) as immediate:
-            cur.executemany('SELECT %s', [(7,), (CustomEscape(8, fail),)])
-        assert immediate.value is original
-        assert cur.fetchall() == ((7,),)
+    with pytest.raises(type(original)) as immediate:
+        cur.executemany('SELECT %s', [(7,), (CustomEscape(8, fail),)])
+    assert calls == 1 and immediate.value is original
+    assert cur.fetchall() == ((7,),)
+
+
+def replay_twice(
+    original: BaseException, before_replay: Callable[[], None] | None = None,
+) -> tuple[Exception, Exception]:
+    with scripted_result() as cur:
+        fail_second(cur, original)
         if before_replay is not None:
             before_replay()
-        with pytest.raises(Exception) as first:
+        with pytest.raises((type(original), InterfaceError)) as first:
             cur.nextset()
-        with pytest.raises(Exception) as second:
+        with pytest.raises((type(original), InterfaceError)) as second:
             cur.nextset()
-        assert calls == 1
+        assert isinstance(first.value, Exception) and isinstance(second.value, Exception)
         assert first.value is not second.value
         return first.value, second.value
     raise AssertionError('the scripted cursor suppressed its failure')

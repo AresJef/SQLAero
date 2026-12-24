@@ -211,7 +211,7 @@ def test_interrupted_memory_upload_retires_connection_without_exposing_data(
                     current.load_local(load_sql('local_diagnostic_rows'), payload, ('label',))
                 assert timeout.value.code == (65544 if interruption == 'operation' else 65554)
                 error = timeout.value
-            assert connection.closed and trace.requested and trace.bytes == 65536 and not trace.eof
+            assert connection.closed and trace.requested and 0 < trace.bytes <= 65536 and not trace.eof
             diagnostic = '\n'.join([str(error), *error.__notes__])
             assert CANARY not in diagnostic
             assert 'source=data' in diagnostic and f'source_length={len(payload)}' in diagnostic

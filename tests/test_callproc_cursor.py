@@ -1,4 +1,4 @@
-"""N07 text-callproc acceptance; pre-API builds expose one explicit RED only.
+"""Text callproc acceptance for all four cursor classes.
 
 The direct-CALL control verifies these task-owned routines and server field
 behavior. It is fixture evidence, not evidence that callproc is implemented.
@@ -27,17 +27,12 @@ CursorType: TypeAlias = (
 )
 CursorValue: TypeAlias = sqlaero.Cursor | sqlaero.DictCursor | sqlaero.SSCursor | sqlaero.SSDictCursor
 KINDS: tuple[CursorType, ...] = (sqlaero.Cursor, sqlaero.DictCursor, sqlaero.SSCursor, sqlaero.SSDictCursor)
-MISSING_API = tuple(
-    f'{kind.__name__}.{name}' for kind in KINDS
-    for name in ('callproc', 'call_output_params') if not hasattr(kind, name)
-)
-requires_callproc = pytest.mark.skipif(
-    bool(MISSING_API), reason='pre-API installed build: callproc/output property not registered',
-)
 
 
 def test_public_callproc_surface_is_registered_on_all_four_cursor_classes() -> None:
-    assert not MISSING_API, 'missing confirmed public callproc surface: ' + ', '.join(MISSING_API)
+    for kind in KINDS:
+        assert callable(kind.callproc)
+        assert hasattr(kind, 'call_output_params')
 
 
 @requires_mysql
@@ -68,7 +63,6 @@ def test_fixture_direct_call_controls_and_actual_text_output_fields(routines: Ro
 
 
 @requires_mysql
-@requires_callproc
 @pytest.mark.parametrize('kind', KINDS)
 def test_pure_in_results_tail_and_confirmed_empty_mapping(routines: Routines, kind: CursorType) -> None:
     with live(routines.label) as connection, connection.cursor(kind) as cur:
@@ -85,7 +79,6 @@ def test_pure_in_results_tail_and_confirmed_empty_mapping(routines: Routines, ki
 
 
 @requires_mysql
-@requires_callproc
 @pytest.mark.parametrize('kind', KINDS)
 def test_explicit_out_inout_positions_snapshot_and_no_hidden_sets(routines: Routines, kind: CursorType) -> None:
     with live(routines.label) as connection, connection.cursor(kind) as cur:
@@ -110,7 +103,6 @@ def test_explicit_out_inout_positions_snapshot_and_no_hidden_sets(routines: Rout
 
 
 @requires_mysql
-@requires_callproc
 @pytest.mark.parametrize('kind', KINDS)
 def test_none_is_input_without_inferred_direction_and_inout_accepts_null(routines: Routines, kind: CursorType) -> None:
     with live(routines.label) as connection, connection.cursor(kind) as cur:
@@ -127,7 +119,6 @@ def test_none_is_input_without_inferred_direction_and_inout_accepts_null(routine
 
 
 @requires_mysql
-@requires_callproc
 @pytest.mark.parametrize('kind', KINDS)
 def test_omitted_args_are_zero_positions_and_text_bytes_are_single_values(routines: Routines, kind: CursorType) -> None:
     with live(routines.label) as connection, connection.cursor(kind) as cur:
@@ -145,7 +136,6 @@ def test_omitted_args_are_zero_positions_and_text_bytes_are_single_values(routin
 
 
 @requires_mysql
-@requires_callproc
 @pytest.mark.parametrize('kind', KINDS)
 def test_direct_execute_call_does_not_create_managed_outputs(routines: Routines, kind: CursorType) -> None:
     with live(routines.label) as connection, connection.cursor(kind) as cur:
@@ -159,7 +149,6 @@ def test_direct_execute_call_does_not_create_managed_outputs(routines: Routines,
 
 
 @requires_mysql
-@requires_callproc
 @pytest.mark.parametrize('kind', KINDS)
 @pytest.mark.parametrize('multi', [False, True])
 def test_initialization_reuse_and_old_native_outputs_are_independent(routines: Routines, kind: CursorType, multi: bool) -> None:
@@ -181,7 +170,6 @@ def test_initialization_reuse_and_old_native_outputs_are_independent(routines: R
 
 
 @requires_mysql
-@requires_callproc
 @pytest.mark.parametrize('kind', KINDS)
 def test_unassigned_out_is_null_instead_of_previous_slot_value(routines: Routines, kind: CursorType) -> None:
     with live(routines.label) as connection, connection.cursor(kind) as cur:
@@ -192,7 +180,6 @@ def test_unassigned_out_is_null_instead_of_previous_slot_value(routines: Routine
 
 
 @requires_mysql
-@requires_callproc
 @pytest.mark.parametrize('kind', KINDS)
 def test_actual_output_decode_policy_is_captured_before_later_option_changes(routines: Routines, kind: CursorType) -> None:
     assert routines.typed is not None, 'direct text-field fixture control must run first'
@@ -209,7 +196,6 @@ def test_actual_output_decode_policy_is_captured_before_later_option_changes(rou
 
 
 @requires_mysql
-@requires_callproc
 @pytest.mark.parametrize('kind', KINDS)
 def test_close_and_business_exception_preserve_confirmed_outputs(routines: Routines, kind: CursorType) -> None:
     with live(routines.label) as connection:
@@ -226,7 +212,6 @@ def test_close_and_business_exception_preserve_confirmed_outputs(routines: Routi
 
 
 @requires_mysql
-@requires_callproc
 @pytest.mark.parametrize('kind', KINDS)
 @pytest.mark.parametrize('rollback', [False, True])
 def test_transaction_receipt_and_closed_output_are_separate_facts(routines: Routines, kind: CursorType, rollback: bool) -> None:
@@ -252,7 +237,6 @@ def test_transaction_receipt_and_closed_output_are_separate_facts(routines: Rout
 
 
 @requires_mysql
-@requires_callproc
 @pytest.mark.parametrize('kind', KINDS)
 def test_failed_call_keeps_real_error_prefix_and_never_publishes_output(routines: Routines, kind: CursorType) -> None:
     with live(routines.label) as connection, connection.cursor(kind) as cur:
@@ -273,7 +257,6 @@ def test_failed_call_keeps_real_error_prefix_and_never_publishes_output(routines
 
 
 @requires_mysql
-@requires_callproc
 @pytest.mark.parametrize('kind', [sqlaero.SSCursor, sqlaero.SSDictCursor])
 def test_business_primary_survives_later_call_error_on_exit(routines: Routines, kind: CursorType) -> None:
     connection = live(routines.label)
@@ -292,7 +275,6 @@ def test_business_primary_survives_later_call_error_on_exit(routines: Routines, 
 
 
 @requires_mysql
-@requires_callproc
 @pytest.mark.parametrize('kind', KINDS)
 def test_raw_routine_name_and_explicit_database_are_quoted_separately(routines: Routines, kind: CursorType) -> None:
     class Name(str):
@@ -307,10 +289,8 @@ def test_raw_routine_name_and_explicit_database_are_quoted_separately(routines: 
 
 
 @requires_mysql
-@requires_callproc
 def test_database_identifier_with_backtick_when_fixture_privilege_allows(routines: Routines) -> None:
-    if routines.quoted_database is None:
-        pytest.skip(routines.database_error or 'fixture cannot create quoted database')
+    assert routines.quoted_database is not None, routines.database_error
     with live(routines.label) as connection, connection.cursor() as cur:
         before = scalar(connection, 'SELECT DATABASE()')
         cur.callproc(routines.names['zero'], database=routines.quoted_database)
@@ -319,7 +299,6 @@ def test_database_identifier_with_backtick_when_fixture_privilege_allows(routine
 
 
 @requires_mysql
-@requires_callproc
 def test_strict_preparation_failure_preserves_old_mapping_and_results(routines: Routines) -> None:
     class NotName:
         def __str__(self) -> str:
@@ -354,15 +333,15 @@ def test_strict_preparation_failure_preserves_old_mapping_and_results(routines: 
 
 
 @requires_mysql
-@requires_callproc
 def test_multirow_table_is_rejected_before_call(routines: Routines) -> None:
     np = pytest.importorskip('numpy')
     with live(routines.label) as connection, connection.cursor() as cur:
         cur.execute('SELECT 91 AS untouched')
         columns = cur.columns
-        with pytest.raises(Exception) as caught:
+        commands = target_command_counts(connection)
+        with pytest.raises(ValueError, match='callproc accepts one parameter row; a multirow source'):
             cur.callproc(routines.names['null'], np.array([[1], [2]], dtype=np.int64))
-        assert getattr(caught.value, 'is_server_error', None) is not True
+        assert target_command_counts(connection) == commands
         assert cur.columns is columns and cur.fetchone() == (91,)
 
 
@@ -424,7 +403,6 @@ def out_placeholder_arguments(source: str, receipt: int) -> object:
 
 
 @requires_mysql
-@requires_callproc
 @pytest.mark.parametrize('kind', KINDS)
 @pytest.mark.parametrize('prepared', [False, True])
 @pytest.mark.parametrize('source', [
@@ -462,7 +440,6 @@ def test_out_requires_literal_none_before_target_send(
 
 
 @requires_mysql
-@requires_callproc
 @pytest.mark.parametrize('kind', KINDS)
 @pytest.mark.parametrize('prepared', [False, True])
 @pytest.mark.parametrize('source', [
@@ -497,7 +474,6 @@ def test_literal_none_out_survives_shared_source_preparation(
 
 
 @requires_mysql
-@requires_callproc
 def test_output_mapping_allocation_failure_is_atomic_and_retryable(routines: Routines) -> None:
     from importlib import import_module
     capi = cast(Any, import_module('_testcapi'))
@@ -530,11 +506,9 @@ def test_output_mapping_allocation_failure_is_atomic_and_retryable(routines: Rou
 
 
 @requires_mysql
-@requires_callproc
 @pytest.mark.parametrize('multi', [False, True])
 def test_server_slot_values_are_cleared_and_names_reused_without_touching_user_vars(routines: Routines, multi: bool) -> None:
-    if routines.variables_error is not None:
-        pytest.skip(routines.variables_error)
+    assert routines.variables_error is None, routines.variables_error
     with live(routines.label, multi_statements=multi) as connection, connection.cursor() as cur:
         cur.execute('SET @dcpd_user_sentinel=123')
         before = session_variables(connection)

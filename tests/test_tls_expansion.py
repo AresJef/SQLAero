@@ -14,9 +14,9 @@ import weakref
 
 import pytest
 import sqlaero
-from sqlaero.errors import DataError, OperationalError, SQLAeroErrorCode
+from sqlaero.errors import DataError, OperationalError, SQLAeroError, SQLAeroErrorCode
 from tests._support.mysql_env import (
-    certificate_serial, tls_live as live, ROOT, requires_mysql, requires_mutable_tls,
+    admin_sql, certificate_serial, tls_live as live, ROOT, requires_mysql, requires_mutable_tls,
 )
 
 
@@ -234,6 +234,9 @@ def test_directory_failure_is_complete_and_old_policy_keeps_its_snapshot(tmp_pat
 
 
 @requires_mysql
+@requires_mutable_tls
+@pytest.mark.mutable_tls
+@pytest.mark.serial
 @pytest.mark.parametrize('cert_source', ['file', 'data'])
 @pytest.mark.parametrize('key_source', ['file', 'data'])
 def test_client_identity_sources_mix_files_and_memory(cert_source: str, key_source: str) -> None:
@@ -245,8 +248,31 @@ def test_client_identity_sources_mix_files_and_memory(cert_source: str, key_sour
                                       else (ROOT / 'tls/client.pem').read_bytes())
     settings['key_' + key_source] = (ROOT / 'tls/client-key-encrypted.pem' if key_source == 'file'
                                     else (ROOT / 'tls/client-key-encrypted.pem').read_text())
-    connection = live('84', ssl=sqlaero.SSL(**settings))
-    connection.close()
+    host = ''
+    with live('84') as control, control.cursor() as cursor:
+        cursor.execute('SELECT CURRENT_USER()')
+        row = cursor.fetchone()
+        assert row is not None
+        account = row[0]
+        assert isinstance(account, str)
+        assert account in ('sqlaero@localhost', 'sqlaero@127.0.0.1')
+        host = account.split('@')[1]
+    assert host
+    query = f"SELECT CONCAT('[',ssl_type,']') FROM mysql.user WHERE User='sqlaero' AND Host='{host}'"
+    original = admin_sql('84', query)
+    restore = {'[]': 'NONE', '[ANY]': 'SSL', '[X509]': 'X509'}[original]
+    alter = f"ALTER USER 'sqlaero'@'{host}' REQUIRE "
+    try:
+        admin_sql('84', alter + 'X509')
+        assert admin_sql('84', query) == '[X509]'
+        with pytest.raises(SQLAeroError) as denied:
+            live('84')
+        assert denied.value.code == 1045 and denied.value.is_server_error
+        with live('84', ssl=sqlaero.SSL(**settings)) as authenticated:
+            assert authenticated.ping()
+    finally:
+        admin_sql('84', alter + restore)
+        assert admin_sql('84', query) == original
 
 
 @requires_mysql
@@ -309,8 +335,10 @@ def test_custom_trust_modes_accept_owned_private_ca(mode: str | None) -> None:
 
 @requires_mysql
 def test_append_without_custom_material_keeps_real_system_validation() -> None:
-    with pytest.raises(OperationalError):
+    with pytest.raises(OperationalError) as caught:
         live('84', ssl=sqlaero.SSL(ca_mode='append'))
+    assert caught.value.code == SQLAeroErrorCode.TLS and not caught.value.is_server_error
+    assert caught.value.error_info.stage == 'connect' and caught.value.error_info.cause is not None
 
 
 @requires_mysql
@@ -326,13 +354,13 @@ def test_explicit_bad_rsa_material_is_not_ignored_on_tls_or_fast_authentication(
         live('84', server_public_key_path=ROOT / '84/data/public_key.pem')
 
 
-@requires_mysql
 @pytest.mark.parametrize('source', ['file', 'data', 'dir'])
 @pytest.mark.parametrize('label', ['PUBLIC KEY', 'PRIVATE KEY', 'UNRECOGNIZED TEST MATERIAL'])
 def test_all_ca_sources_reject_foreign_blocks_without_exposing_contents(
     tmp_path: Path, source: str, label: str,
 ) -> None:
-    contents = ((ROOT / 'tls/ca.pem').read_bytes()
+    anchors = Path(__file__).resolve().parents[1] / 'crates/sqlaero-core/tests/fixtures/tls-diagnostics/anchors.pem'
+    contents = (anchors.read_bytes()
                 + f'-----BEGIN {label}-----\nU0VDUkVUX01BUktFUg==\n-----END {label}-----\n'.encode())
     member = tmp_path / 'active.pem'
     member.write_bytes(contents)

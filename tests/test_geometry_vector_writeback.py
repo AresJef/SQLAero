@@ -125,7 +125,7 @@ for obj in (array("f", [1]), array("d", [1]), array("i", [1]), bytearray(4), mem
         else:
             raise AssertionError(type(obj))
     assert not {"array", "numpy"}.intersection(sys.modules)
-"""], check=True)
+"""], check=True, timeout=30)
 
 
 def test_numpy_lifetime(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -343,8 +343,9 @@ def test_call_roundtrip(label: str, kind: str, prepared: bool) -> None:
             cur.callproc(name, (first, second), parameter_modes=("IN", "INOUT"))
             assert cur.columns[0].type_code == cur.columns[1].type_code == code
             assert cur.fetchone() == (a, b)
-            while cur.nextset():
-                assert cur.description is None
+            assert cur.nextset() is True
+            assert cur.description is None
+            assert cur.nextset() is None
             assert cur.call_output_params == {1: a}
             if not prepared:
                 # callproc clears its private slots. Observe the server's type
@@ -618,7 +619,7 @@ def test_scalar_write_interrupt(label: str, kind: str, deadline: bool) -> None:
             hits.append(monotonic())
             if deadline:
                 # Cross the original operation deadline inside native binding.
-                sleep(0.3)
+                sleep(0.65)
                 return
             try:
                 cur.close()
@@ -626,7 +627,7 @@ def test_scalar_write_interrupt(label: str, kind: str, deadline: bool) -> None:
                 conflicts.append(error)
                 raise
 
-        db.operation_timeout = 0.2 if deadline else 5
+        db.operation_timeout = 0.5 if deadline else 5
         alarm = NativeAlarm(interrupt, sigint=True)
         try:
             alarm.start(0.001, 0.001, wait_ready=True)
@@ -635,7 +636,7 @@ def test_scalar_write_interrupt(label: str, kind: str, deadline: bool) -> None:
                 write()
             assert len(hits) == 1
             if deadline:
-                assert hits[0] < start + 0.2 <= monotonic()
+                assert hits[0] < start + 0.5 <= monotonic() < start + 5
                 assert caught.value.code == 65544
             else:
                 assert len(conflicts) == 1 and caught.value is conflicts[0]

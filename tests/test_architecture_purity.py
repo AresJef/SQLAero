@@ -832,3 +832,14 @@ def test_heading_with_inline_code(tmp_path: Path) -> None:
         "## Using `JSON` input\n## `JSON` output\n~~~\n## Example\n~~~\n", encoding="utf-8",
     )
     assert _doc_anchors(page) == {"using-json-input", "json-output"}
+
+
+def test_native_result_chain_uses_only_the_saved_python_failure_boundary() -> None:
+    chain = _rust_code((CORE / 'result/chain.rs').read_text(encoding='utf-8'))
+    assert not re.search(r'\b(?:struct Failure|fn fail|fn failure)\b', chain)
+    for name in ('connection.rs', 'cursor.rs', 'stream.rs', 'call/flow.rs'):
+        source = _rust_code((PYTHON / name).read_text(encoding='utf-8'))
+        assert 'Arc<QueryError>' not in source
+        assert 'Arc::new(error)' not in source
+        assert 'native_failure' not in source
+        assert not re.search(r'\b(?:chain\.fail|pending\.failure)\(', source)

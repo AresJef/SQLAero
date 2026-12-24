@@ -8,15 +8,17 @@ from uuid import uuid4
 
 import pytest
 from sqlaero.errors import DataError, InterfaceError, NotSupportedError, SQLAeroErrorCode
-from tests._support.mysql_env import live, mysql_marks
+from tests._support.mysql_env import live, requires_mysql
 from tests._support.providers import BACKENDS, provider, kind, columnar_rows as rows, schema
 from tests._support.wire import column
 
-pytestmark = [pytest.mark.optional_provider, *mysql_marks, pytest.mark.parametrize("label", ["84", "97"]),
+pytestmark = [pytest.mark.optional_provider,
               pytest.mark.parametrize("prepared", [False, True]),
               pytest.mark.parametrize("backend", BACKENDS)]
 
 
+@requires_mysql
+@pytest.mark.parametrize("label", ["84", "97"])
 def test_fetch(label: str, prepared: bool, backend: str) -> None:
     module = provider(backend)
     selector = module.Table if backend == "Arrow" else module.DataFrame
@@ -81,6 +83,8 @@ def test_fetch(label: str, prepared: bool, backend: str) -> None:
                 assert rows(batch, backend) == [(1, 2, 3)]
 
 
+@requires_mysql
+@pytest.mark.parametrize("label", ["84", "97"])
 def test_nextset(label: str, prepared: bool, backend: str) -> None:
     provider(backend)
     name = "sets_" + uuid4().hex
@@ -99,8 +103,9 @@ def test_nextset(label: str, prepared: bool, backend: str) -> None:
                     assert schema(first, backend)[0] == ("a",)
                     assert schema(second, backend)[0] == ("b",)
                     assert schema(first, backend)[1] != schema(second, backend)[1]
-                    while cur.nextset():
-                        assert cur.description is None
+                    assert cur.nextset() is True
+                    assert cur.description is None
+                    assert cur.nextset() is None
         finally:
             ddl.execute(f"DROP PROCEDURE {name}")
 
@@ -124,6 +129,8 @@ def expected_types(backend: str, decoded: bool) -> list[Any]:
             pa.string(), pa.string(), pa.string(), pa.binary(), pa.null()]
 
 
+@requires_mysql
+@pytest.mark.parametrize("label", ["84", "97"])
 def test_mapping(label: str, prepared: bool, backend: str) -> None:
     provider(backend)
     with live(label) as conn, conn.cursor() as ddl:
@@ -164,6 +171,8 @@ def test_mapping(label: str, prepared: bool, backend: str) -> None:
                     assert cur.fetchone() is None
 
 
+@requires_mysql
+@pytest.mark.parametrize("label", ["84", "97"])
 def test_precision(label: str, prepared: bool, backend: str) -> None:
     provider(backend)
     # A rejected streaming header may retire its still-unread response.
@@ -213,6 +222,8 @@ def test_precision(label: str, prepared: bool, backend: str) -> None:
                     assert rows(batch, backend) == ([] if empty else [(float(value),)])
 
 
+@requires_mysql
+@pytest.mark.parametrize("label", ["84", "97"])
 def test_invalid_content(label: str, prepared: bool, backend: str) -> None:
     provider(backend)
     with live(label, decode_date_strict=False, decode_text_strict=False) as conn:
@@ -234,6 +245,10 @@ def test_invalid_content(label: str, prepared: bool, backend: str) -> None:
             assert bad_date.value.code == SQLAeroErrorCode.DECODE_CONTENT
             assert "row 0, column 0" in str(bad_date.value.__notes__)
 
+
+
+def test_invalid_utf8(prepared: bool, backend: str) -> None:
+    provider(backend)
     # The servers reject malformed introducer literals with ER_INVALID_CHARACTER_STRING.
     # Use the existing packet peer to deliver an actual invalid field to the decoder.
     from tests._support import loopback, wire
@@ -253,7 +268,7 @@ def test_invalid_content(label: str, prepared: bool, backend: str) -> None:
         assert wire.request(peer) == b"\x01"
 
     with loopback.connection(script) as peer_db:
-        db = peer_db
+        db: Any = peer_db
         with db.cursor(kind(backend, False), prepared=prepared) as cur:
             cur.decode_text_strict = False
             cur.execute("SELECT %s", (1,))

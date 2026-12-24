@@ -18,6 +18,7 @@ import json
 import os
 from pathlib import Path
 import sqlaero
+from sqlaero.errors import InterfaceError, SQLAeroErrorCode
 import sys
 import sysconfig
 
@@ -32,6 +33,7 @@ bounded_call = getattr(_testcapi, 'call_with_nomemory', None)
 with sqlaero.connect(host='127.0.0.1', port=int(state['port']), user='sqlaero',
                      password=state['test_password'], database='sqlaero_test',
                      charset='latin1', ssl=sqlaero.SSL(ca_file=root/'tls/ca.pem')) as connection:
+    restored = limited = 0
     original_failures = 0
     resource_failures = 0
     for offset in range(64):
@@ -51,14 +53,29 @@ with sqlaero.connect(host='127.0.0.1', port=int(state['port']), user='sqlaero',
             except UnicodeEncodeError as original:
                 original_failures += 1
                 assert (original.encoding, original.object, original.start, original.end) == ('latin1', '\U0001f600', 0, 1)
+                trusted = cur.fetchall()
+                assert trusted == (('ok',),)
+                try:
+                    cur.nextset()
+                except InterfaceError as error:
+                    assert error.code == SQLAeroErrorCode.SESSION_STATE
+                    assert not error.is_server_error
+                    limited += 1
+                except UnicodeEncodeError as replay:
+                    assert replay.args == original.args
+                    restored += 1
+                else:
+                    raise AssertionError('retained encoding failure lost')
             else:
                 raise AssertionError('encoding failure claimed success')
-    assert original_failures > 0 and resource_failures > 0
+    assert limited > 0 and restored > 0 and limited + restored == original_failures
+    print('limited, restored:', limited, restored)
+    assert resource_failures > 0 and original_failures + resource_failures == 64
 print('capture keeps the immediate original cause', original_failures, resource_failures)
 if sysconfig.get_config_var('Py_GIL_DISABLED'):
     assert not sys._is_gil_enabled()
 '''
-    result = subprocess.run([sys.executable, '-'], input=source, text=True,
+    result = subprocess.run([sys.executable, '-I', '-B', '-'], input=source, text=True,
                             capture_output=True, timeout=30, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
     assert 'capture keeps the immediate original cause' in result.stdout

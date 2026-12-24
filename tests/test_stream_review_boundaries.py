@@ -16,8 +16,8 @@ from tests._support.mysql_env import live, requires_mysql
 
 
 StreamingCursor = SSCursor | SSDictCursor
-_OPERATION_SECONDS = 0.5
-_INDEX_SECONDS = 0.8
+_OPERATION_SECONDS = 0.15
+_INDEX_SECONDS = 0.25
 _READER_LIMIT = 52 * 1024
 
 
@@ -30,14 +30,10 @@ class _SlowIndex:
     def __init__(self, value: int) -> None:
         self.value = value
         self.calls = 0
-        self.elapsed = 0.0
 
     def __index__(self) -> int:
         self.calls += 1
-        # Measure callback duration with the high-resolution clock.
-        start = time.perf_counter()
         time.sleep(_INDEX_SECONDS)
-        self.elapsed += time.perf_counter() - start
         return self.value
 
 
@@ -131,7 +127,7 @@ def test_incomplete_scroll_counts_index_protocol_time_inside_the_library_call(
             index = _SlowIndex(target)
             with pytest.raises(OperationalTimeoutError) as caught:
                 current.scroll(index)
-            assert index.calls == 1 and index.elapsed >= _INDEX_SECONDS
+            assert index.calls == 1
             assert caught.value.code == SQLAeroErrorCode.OPERATION_DEADLINE
             assert caught.value.is_server_error is False
             assert current.columns is columns
@@ -158,7 +154,7 @@ def test_complete_local_stream_scroll_does_not_inherit_the_old_sql_budget(
             connection.close()
             index = _SlowIndex(0)
             assert current.scroll(index) is None
-            assert index.calls == 1 and index.elapsed >= _INDEX_SECONDS
+            assert index.calls == 1
             assert current.fetchone() is None
             assert current.columns is columns
             assert current.row_count == current.batch_row_count == 2

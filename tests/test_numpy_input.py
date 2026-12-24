@@ -215,7 +215,8 @@ import threading
 before = getattr(sys, '_is_gil_enabled', lambda: True)()
 import numpy as np
 from sqlaero import _sqlaero
-assert getattr(sys, '_is_gil_enabled', lambda: True)() == before
+observed = sys._is_gil_enabled()
+assert observed is before
 barrier = threading.Barrier(4)
 integer = np.uint64(2**64 - 1)
 fraction = np.float32(0.1)
@@ -223,15 +224,19 @@ def run(index):
     barrier.wait(timeout=10)
     encoder = _sqlaero._prepare_encoder()
     for _ in range(64):
-        assert encoder.encode(integer).to_bytes() == b'18446744073709551615'
-        assert float(encoder.encode(fraction).to_bytes()).hex() == float(fraction).hex()
+        encoded = encoder.encode(integer).to_bytes()
+        assert encoded == b'18446744073709551615'
+        encoded = encoder.encode(fraction).to_bytes()
+        assert float(encoded).hex() == float(fraction).hex()
     return index
 with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-    assert sorted(pool.map(run, range(4))) == list(range(4))
-assert getattr(sys, '_is_gil_enabled', lambda: True)() == before
+    completed = sorted(pool.map(run, range(4)))
+    assert completed == list(range(4))
+observed = sys._is_gil_enabled()
+assert observed is before
 """
     result = subprocess.run(
-        [sys.executable, "-c", script],
+        [sys.executable, "-I", "-B", "-c", script],
         capture_output=True,
         text=True,
         timeout=30,
@@ -594,22 +599,6 @@ finally:
     np.uint64=saved
     np.__getattr__=original
 assert _sqlaero._encode_value(value).to_bytes()==b'7'
-"""
-    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=30, check=False)
-    assert result.returncode == 0, result.stdout + result.stderr
-
-
-def test_standard_inputs_do_not_import_optional_providers() -> None:
-    script = r"""
-import importlib.abc,sys
-class NoProviders(importlib.abc.MetaPathFinder):
-    def find_spec(self,fullname,path=None,target=None):
-        if fullname.split('.')[0] in {'numpy','pandas','pyarrow','polars'}:
-            raise ModuleNotFoundError('optional provider deliberately unavailable',name=fullname)
-sys.meta_path.insert(0,NoProviders())
-from sqlaero import _sqlaero
-assert _sqlaero._bind_sql('SELECT %s,%s',(1,'x'))==[b"\x03SELECT 1,'x'"]
-assert not {'numpy','pandas','pyarrow','polars'}.intersection(sys.modules)
 """
     result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=30, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -1019,7 +1008,8 @@ import concurrent.futures,sys,threading
 before=getattr(sys,'_is_gil_enabled',lambda:True)()
 import numpy as np
 from sqlaero import _sqlaero
-assert getattr(sys,'_is_gil_enabled',lambda:True)()==before
+observed = sys._is_gil_enabled()
+assert observed is before
 source=np.arange(1025,dtype=np.int64)
 expected=b'('+b','.join(str(i).encode('ascii') for i in range(1025))+b')'
 barrier=threading.Barrier(4)
@@ -1027,13 +1017,16 @@ def run(index):
     encoder=_sqlaero._prepare_encoder()
     barrier.wait(timeout=10)
     for _ in range(4):
-        assert encoder.encode(source).to_bytes()==expected
+        encoded = encoder.encode(source).to_bytes()
+        assert encoded == expected
     return index
 with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-    assert sorted(pool.map(run,range(4)))==list(range(4))
-assert getattr(sys,'_is_gil_enabled',lambda:True)()==before
+    completed = sorted(pool.map(run, range(4)))
+    assert completed == list(range(4))
+observed = sys._is_gil_enabled()
+assert observed is before
 """
-    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=30, check=False)
+    result = subprocess.run([sys.executable, "-I", "-B", "-c", script], capture_output=True, text=True, timeout=30, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
 
 

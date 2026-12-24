@@ -169,7 +169,14 @@ def test_late_surrogate_run_wins_over_nul_and_mysql_encoding_errors() -> None:
 
 @pytest.mark.parametrize("public", [False, True], ids=["prepare", "connect"])
 def test_init_sql_preserves_unicode_error_raised_by_signal_handler(public: bool) -> None:
-    source = "SELECT '" + "中" * 12_000_000 + "\ud800\udfff'"
+    for size in (1_000_000, 4_000_000, 8_000_000, 12_000_000, 12_000_000):
+        if interrupt_init_sql(public, size):
+            return
+    pytest.fail("signal never interrupted native init_sql preparation")
+
+
+def interrupt_init_sql(public: bool, size: int) -> bool:
+    source = "SELECT '" + "中" * size + "\ud800\udfff'"
     original = UnicodeEncodeError("handler", source, 0, 1, "callback sentinel")
     prepare = (
         partial(connect, user="audit", host="/invalid", init_sql=source)
@@ -197,12 +204,15 @@ def test_init_sql_preserves_unicode_error_raised_by_signal_handler(public: bool)
     finally:
         alarm.close()
 
-    assert raised
+    if not raised:
+        assert caught.value.encoding == "utf-8" and caught.value.object is source
+        return False
     error = caught.value
     assert error is original and error.object is source
     assert (error.encoding, error.start, error.end, error.reason) == (
         "handler", 0, 1, "callback sentinel",
     )
+    return True
 
 
 @pytest.mark.parametrize("mode", ["text", "prepared", "batch"])

@@ -1,6 +1,7 @@
 """Offline TLS configuration and publication of normalized versions."""
 
 from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 import os
 from pathlib import Path
 
@@ -11,7 +12,10 @@ from sqlaero import SSL
 def test_tls_version_cache_publishes_one_identity() -> None:
     config = SSL(mode='DISABLED', min_tls_version='TLSv1.2', max_tls_version='TLSv1.3')
 
+    ready = Barrier(4, timeout=5)
+
     def versions(_: int) -> tuple[str, str | None]:
+        ready.wait()
         return config.min_tls_version, config.max_tls_version
 
     with ThreadPoolExecutor(max_workers=4) as pool:

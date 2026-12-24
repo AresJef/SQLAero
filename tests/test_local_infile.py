@@ -12,8 +12,10 @@ from __future__ import annotations
 
 from decimal import Decimal
 from enum import IntEnum
+import errno
 import io
 import os
+import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -235,6 +237,10 @@ def test_ordinary_symlink_resolution_is_allowed(local_server: str, tmp_path: Pat
     try:
         link.symlink_to(source)
     except OSError as error:
+        if sys.platform != "win32" or (
+            getattr(error, "winerror", None) != 1314 and error.errno not in (errno.EPERM, errno.EACCES)
+        ):
+            raise
         pytest.skip(f'platform does not permit creating this test symlink: {error}')
     with live(local_server, local_infile=True) as connection:
         make_table(connection)

@@ -11,6 +11,7 @@ from collections.abc import Callable
 from pathlib import Path
 import subprocess
 import sys
+import tomllib
 from typing import Any
 
 import pytest
@@ -19,6 +20,7 @@ import sqlaero
 from sqlaero import Connection, Cursor, error_codes, retry, sqlfunc, sqlintv, sqltype
 
 
+PYTHON_VERSION = f"{sys.version_info.major}.{sys.version_info.minor}"
 COLUMNAR_EXPORTS = (
     "ArrowCursor", "SSArrowCursor", "PandasCursor", "SSPandasCursor",
     "PolarsCursor", "SSPolarsCursor", "Geometry", "Vector",
@@ -84,16 +86,18 @@ import sys
 import sqlaero
 import sqlaero.typing
 assert not {"pyarrow", "pandas", "polars", "numpy"}.intersection(sys.modules)
-"""], check=True)
+"""], check=True, timeout=30)
 
 
-@pytest.mark.parametrize("cursor", ["ArrowCursor", "PandasCursor", "PolarsCursor"])
-def test_columnar_selector_protocol(tmp_path: Path, cursor: str) -> None:
-    """Exercise both factories and both wrong families even without provider stubs."""
-    _check_columnar_selector(
-        tmp_path, cursor, selector_import=f"from sqlaero.typing import {cursor}Selector",
-        selector="selector", parameter=f"selector: {cursor}Selector",
-    )
+def test_columnar_selector_protocol(tmp_path: Path) -> None:
+    """Check the three selector families without optional provider imports."""
+    cursors = ("ArrowCursor", "PandasCursor", "PolarsCursor")
+    for cursor in cursors:
+        write_selector_cases(
+            tmp_path, cursor, selector_import=f"from sqlaero.typing import {cursor}Selector",
+            selector="selector", parameter=f"selector: {cursor}Selector",
+        )
+    check_selectors(tmp_path, cursors)
 
 
 @pytest.mark.parametrize(("provider", "selector", "cursor"), [
@@ -119,13 +123,14 @@ def test_installed_columnar_selector(
         except metadata.PackageNotFoundError:
             typed = False
     if typed:
-        _check_columnar_selector(
+        write_selector_cases(
             tmp_path, cursor, selector_import=f"import {provider} as provider",
             selector=f"provider.{selector}",
         )
+        check_selectors(tmp_path, (cursor,))
 
 
-def _check_columnar_selector(
+def write_selector_cases(
     tmp_path: Path, cursor: str, *, selector_import: str, selector: str, parameter: str = "",
 ) -> None:
     template = Path(__file__).with_name("typechecking") / "columnar_provider.py.txt"
@@ -133,7 +138,7 @@ def _check_columnar_selector(
         selector_import=selector_import, selector=selector, cursor=cursor,
         parameter=f", {parameter}" if parameter else "",
     )
-    (tmp_path / "provider.py").write_text(consumer, encoding="utf-8")
+    (tmp_path / f"{cursor}_provider.py").write_text(consumer, encoding="utf-8")
     other_selectors = [
         name + "Selector" for name in COLUMNAR_EXPORTS
         if name.endswith("Cursor") and not name.startswith("SS") and name != cursor
@@ -144,10 +149,13 @@ def _check_columnar_selector(
         f"def reject({parameter}) -> None:",
         *(f"    _wrong_{name}: {name} = {selector}" for name in other_selectors),
     ]
-    (tmp_path / "negative.py").write_text("\n".join(negative), encoding="utf-8")
+    (tmp_path / f"{cursor}_negative.py").write_text("\n".join(negative), encoding="utf-8")
+
+
+def check_selectors(tmp_path: Path, cursors: tuple[str, ...]) -> None:
     configuration = tmp_path / "pyrightconfig.json"
     configuration.write_text(json.dumps({
-        "include": ["provider.py", "negative.py"], "typeCheckingMode": "strict", "pythonVersion": "3.13",
+        "include": ["*.py"], "typeCheckingMode": "strict", "pythonVersion": PYTHON_VERSION,
         "extraPaths": [str(Path(sqlaero.__file__).parent.parent)],
     }))
     result = subprocess.run(
@@ -156,10 +164,10 @@ def _check_columnar_selector(
     )
     report: dict[str, Any] = json.loads(result.stdout)
     diagnostics = report["generalDiagnostics"]
-    assert result.returncode == 1 and len(diagnostics) == 2, result.stdout + result.stderr
-    assert all(Path(entry["file"]).name == "negative.py"
-               and entry["rule"] == "reportAssignmentType" for entry in diagnostics), result.stdout
-    assert {entry["range"]["start"]["line"] for entry in diagnostics} == {3, 4}, result.stdout
+    assert result.returncode == 1 and len(diagnostics) == 2 * len(cursors), result.stdout + result.stderr
+    assert all(entry["rule"] == "reportAssignmentType" for entry in diagnostics), result.stdout
+    actual = {(Path(entry["file"]).name, entry["range"]["start"]["line"]) for entry in diagnostics}
+    assert actual == {(f"{cursor}_negative.py", line) for cursor in cursors for line in (3, 4)}, result.stdout
 
 
 def test_installed_sqlfunc_stub_matches_runtime_aliases() -> None:
@@ -188,7 +196,7 @@ def test_installed_stub_declares_runtime_all(module: Any) -> None:
     assert ast.literal_eval(export_list.value) == module.__all__
 
 
-def test_installed_types_reject_forbidden_construction_and_subclassing(tmp_path: Path) -> None:
+def write_construction_cases(tmp_path: Path) -> set[int]:
     """Use the real Pyright executable, not string checks on the stub source."""
     positive = '''# pyright: reportPrivateUsage=false
 from typing import Literal, assert_type
@@ -241,31 +249,17 @@ class ApplicationError(SQLAeroError):
     negative = imports + [f'{name}()' for name in constructors]
     negative += [f'class Invalid{name}({name}): pass' for name in final_classes]
     negative.append(READ_ONLY_CASE)
-    (tmp_path / 'positive.py').write_text(positive)
+    (tmp_path / 'construction_positive.py').write_text(positive)
     sample = Path(__file__).with_name('typechecking') / 'columnar_positive.py'
     (tmp_path / 'columnar.py').write_text(sample.read_text(encoding='utf-8'))
-    (tmp_path / 'negative.py').write_text('\n'.join(negative) + '\n')
-    settings = {'include': ['positive.py', 'columnar.py', 'negative.py'], 'typeCheckingMode': 'strict',
-                'pythonVersion': f'{sys.version_info.major}.{sys.version_info.minor}',
-                'extraPaths': [str(Path(sqlaero.__file__).parent.parent)]}
-    configuration = tmp_path / 'pyrightconfig.json'
-    configuration.write_text(json.dumps(settings))
-    result = subprocess.run(['pyright', '--outputjson', '--pythonpath', sys.executable,
-                             '--project', str(configuration)], text=True, capture_output=True,
-                            timeout=30, check=False)
-    report: dict[str, Any] = json.loads(result.stdout)
-    errors = [entry for entry in report['generalDiagnostics'] if entry['severity'] == 'error']
-    expected_count = len(constructors) + len(final_classes) + 1
-    assert result.returncode == 1 and len(errors) == expected_count, result.stdout + result.stderr
-    assert all(Path(entry['file']).name == 'negative.py' for entry in errors), result.stdout
-    assert {entry['range']['start']['line'] for entry in errors} == set(
-        range(len(imports), len(imports) + expected_count)
-    ), result.stdout
+    (tmp_path / 'construction_negative.py').write_text('\n'.join(negative) + '\n')
+    count = len(constructors) + len(final_classes) + 1
+    return set(range(len(imports), len(imports) + count))
 
 
-def test_installed_escape_alias_keeps_optional_families_and_rejects_forbidden_roots(tmp_path: Path) -> None:
+def write_escape_cases(tmp_path: Path) -> None:
     """Check the installed stub, including an environment without provider imports."""
-    (tmp_path / "positive.py").write_text('''from datetime import datetime
+    (tmp_path / "escape_positive.py").write_text('''from datetime import datetime
 from decimal import Decimal
 from sqlaero import Cursor
 def accepted(cursor: Cursor, integers: list[int], mapping: dict[str, int]) -> None:
@@ -282,33 +276,16 @@ def accepted(cursor: Cursor, integers: list[int], mapping: dict[str, int]) -> No
     cursor.execute("SELECT %s", mapping.items())
     cursor.execute("SELECT %s", range(3), many=True)
 ''')
-    (tmp_path / "negative.py").write_text('''from sqlaero import Cursor
+    (tmp_path / "escape_negative.py").write_text('''from sqlaero import Cursor
 class Unsupported: pass
 def rejected(cursor: Cursor) -> None:
     cursor.execute("SELECT %s", bytearray(b"x"))
     cursor.execute("SELECT %s", memoryview(b"x"))
     cursor.execute("SELECT %s", Unsupported())
 ''')
-    configuration = tmp_path / "pyrightconfig.json"
-    configuration.write_text(json.dumps({
-        "include": ["positive.py", "negative.py"], "typeCheckingMode": "strict",
-        "pythonVersion": f"{sys.version_info.major}.{sys.version_info.minor}",
-        "extraPaths": [str(Path(sqlaero.__file__).parent.parent)],
-    }))
-    result = subprocess.run(
-        ["pyright", "--outputjson", "--pythonpath", sys.executable, "--project", str(configuration)],
-        text=True, capture_output=True, timeout=30, check=False,
-    )
-    report: dict[str, Any] = json.loads(result.stdout)
-    errors = [entry for entry in report["generalDiagnostics"] if entry["severity"] == "error"]
-    assert result.returncode == 1 and len(errors) == 3, result.stdout + result.stderr
-    assert all(Path(entry["file"]).name == "negative.py" for entry in errors), result.stdout
-    assert {entry["range"]["start"]["line"] for entry in errors} == {3, 4, 5}
 
 
-def test_installed_json_value_returning_matches_the_runtime_targets(
-    tmp_path: Path, record_property: Callable[[str, object], None],
-) -> None:
+def write_json_cases(tmp_path: Path) -> set[int]:
     descriptors = {
         "FLOAT": "FLOAT(10)",
         "DOUBLE": "DOUBLE()",
@@ -337,28 +314,56 @@ def test_installed_json_value_returning_matches_the_runtime_targets(
         'sqlfunc.JSON_VALUE("{}", "$.price", returning=sqltype.JSON({}))',
         'sqlfunc.JSON_VALUE("{}", 3)',
     ]
-    for name, lines in (("positive.py", positive), ("negative.py", negative)):
+    for name, lines in (("json_positive.py", positive), ("json_negative.py", negative)):
         (tmp_path / name).write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    return set(range(1, len(negative)))
+
+
+def test_installed_consumer_contracts(tmp_path: Path, record_property: Callable[[str, object], None]) -> None:
+    construction = write_construction_cases(tmp_path)
+    write_escape_cases(tmp_path)
+    json_lines = write_json_cases(tmp_path)
+    samples = Path(__file__).with_name("typechecking")
+    for name in ("async_positive.py", "async_negative.py"):
+        source = samples / (name + ".txt" if "negative" in name else name)
+        (tmp_path / name).write_bytes(source.read_bytes())
+    async_source = (tmp_path / "async_negative.py").read_text(encoding="utf-8")
+    async_lines = {index for index, line in enumerate(async_source.splitlines()) if line.endswith("# reject")}
 
     configuration = tmp_path / "pyrightconfig.json"
     configuration.write_text(json.dumps({
-        "include": ["positive.py", "negative.py"], "typeCheckingMode": "strict",
-        "pythonVersion": f"{sys.version_info.major}.{sys.version_info.minor}",
+        "include": sorted(path.name for path in tmp_path.glob("*.py")),
+        "typeCheckingMode": "strict", "pythonVersion": PYTHON_VERSION,
         "extraPaths": [str(Path(sqlaero.__file__).parent.parent)],
     }), encoding="utf-8")
     result = subprocess.run(
         ["pyright", "--outputjson", "--pythonpath", sys.executable, "--project", str(configuration)],
-        text=True, capture_output=True, timeout=30, check=False,
+        text=True, capture_output=True, timeout=45, check=False,
     )
-    report: dict[str, Any] = json.loads(result.stdout)
-    diagnostics = report["generalDiagnostics"]
     record_property("f4_installed_stub", str(Path(sqlaero.__file__).with_name("sqlfunc.pyi")))
     record_property("f4_pyright_report", result.stdout)
-    assert result.returncode == 1 and len(diagnostics) == len(negative) - 1, result.stdout + result.stderr
-    assert all(Path(entry["file"]).name == "negative.py" and entry["severity"] == "error"
-               and entry["rule"] == "reportArgumentType" for entry in diagnostics), result.stdout
-    assert {entry["range"]["start"]["line"] for entry in diagnostics} == set(range(1, len(negative)))
+    assert result.returncode == 1, result.stdout + result.stderr
+    expected = {
+        "construction_negative.py": construction,
+        "escape_negative.py": {3, 4, 5},
+        "json_negative.py": json_lines,
+        "async_negative.py": async_lines,
+    }
+    observed: dict[str, list[int]] = {name: [] for name in expected}
+    for entry in json.loads(result.stdout)["generalDiagnostics"]:
+        name = Path(entry["file"]).name
+        assert name in expected and entry["severity"] == "error", result.stdout
+        if name == "json_negative.py":
+            assert entry["rule"] == "reportArgumentType", result.stdout
+        observed[name].append(entry["range"]["start"]["line"])
+    for name, lines in expected.items():
+        assert set(observed[name]) == lines, result.stdout
+        if name != "async_negative.py":
+            assert len(observed[name]) == len(lines), result.stdout
 
+
+def test_installed_json_value_returning_matches_the_runtime_targets() -> None:
     for target in (sqltype.FLOAT, sqltype.DOUBLE, sqltype.DECIMAL(10, 2), sqltype.SIGNED,
                    sqltype.UNSIGNED, sqltype.DATE, sqltype.TIME(6), sqltype.DATETIME(6),
                    sqltype.YEAR, sqltype.CHAR(5), sqltype.JSON):
@@ -419,7 +424,7 @@ def accepted(cursor: Cursor) -> None:
     configuration = tmp_path / "pyrightconfig.json"
     configuration.write_text(json.dumps({
         "include": ["providers.py"], "typeCheckingMode": "strict",
-        "pythonVersion": f"{sys.version_info.major}.{sys.version_info.minor}",
+        "pythonVersion": PYTHON_VERSION,
         "extraPaths": [str(Path(sqlaero.__file__).parent.parent)],
     }))
     result = subprocess.run(
@@ -525,9 +530,9 @@ def bind(cur: Cursor, raw: bytes) -> None:
     configuration = tmp_path / "pyrightconfig.json"
     configuration.write_text(json.dumps({
         "include": ["positive.py", "negative.py"], "typeCheckingMode": "strict",
-        "venvPath": ".", "venv": "empty", "pythonVersion": "3.13",
+        "venvPath": ".", "venv": "empty", "pythonVersion": PYTHON_VERSION,
     }))
-    (tmp_path / "empty/lib/python3.13/site-packages").mkdir(parents=True)
+    (tmp_path / f"empty/lib/python{PYTHON_VERSION}/site-packages").mkdir(parents=True)
     result = subprocess.run(["pyright", "--outputjson", "--project", str(configuration)],
                             text=True, capture_output=True, timeout=30)
     diagnostics = json.loads(result.stdout)["generalDiagnostics"]
@@ -585,7 +590,8 @@ def test_connect_options_stub_matches_native_signatures() -> None:
 def test_pool_public_exports() -> None:
     from sqlaero import _sqlaero
 
-    assert metadata.version("sqlaero") == "0.2.0b7"
+    project = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    assert metadata.version("sqlaero") == tomllib.loads(project.read_text(encoding="utf-8"))["project"]["version"]
     assert len(set(sqlaero.__all__)) == len(sqlaero.__all__) == 43
     stub = Path(sqlaero.__file__).with_name("_sqlaero.pyi")
     stats, = [item for item in ast.parse(stub.read_text(encoding="utf-8")).body
@@ -627,27 +633,3 @@ def test_async_public_exports() -> None:
                  "_async_runtime_info", "_async_bridge"):
         assert name not in sqlaero.__all__
     assert error_codes.SQLAeroErrorCode.ASYNC_EVENT_LOOP == 65560
-
-
-def test_installed_async_protocols(tmp_path: Path) -> None:
-    samples = Path(__file__).with_name("typechecking")
-    positive = (samples / "async_positive.py").read_text(encoding="utf-8")
-    negative = (samples / "async_negative.py.txt").read_text(encoding="utf-8")
-    (tmp_path / "positive.py").write_text(positive, encoding="utf-8")
-    (tmp_path / "negative.py").write_text(negative, encoding="utf-8")
-    configuration = tmp_path / "pyrightconfig.json"
-    configuration.write_text(json.dumps({
-        "include": ["positive.py", "negative.py"],
-        "typeCheckingMode": "strict", "pythonVersion": "3.13",
-        "extraPaths": [str(Path(sqlaero.__file__).parent.parent)],
-    }), encoding="utf-8")
-    result = subprocess.run(
-        ["pyright", "--outputjson", "--pythonpath", sys.executable, "--project", str(configuration)],
-        text=True, capture_output=True, timeout=30, check=False,
-    )
-    assert result.returncode == 1, result.stdout + result.stderr
-    diagnostics = json.loads(result.stdout)["generalDiagnostics"]
-    assert all(Path(item["file"]).name == "negative.py" for item in diagnostics), result.stdout
-    expected = {index for index, line in enumerate(negative.splitlines()) if line.endswith("# reject")}
-    rejected = {item["range"]["start"]["line"] for item in diagnostics if item["severity"] == "error"}
-    assert rejected == expected, result.stdout

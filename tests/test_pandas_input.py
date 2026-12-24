@@ -750,7 +750,8 @@ import concurrent.futures,sys,threading
 before = getattr(sys, '_is_gil_enabled', lambda: True)()
 import pandas as pd
 from sqlaero import _sqlaero
-assert getattr(sys, '_is_gil_enabled', lambda: True)() == before
+observed = sys._is_gil_enabled()
+assert observed is before
 value = pd.Series(pd.array([1,None,3],dtype='Int64'))
 sources = [(value, [b'\x03SELECT 1',b'\x03SELECT NULL',b'\x03SELECT 3'])]
 sources.append((
@@ -774,13 +775,16 @@ def run(index):
     barrier.wait(timeout=10)
     for _ in range(16):
         for source, expected in sources:
-            assert _sqlaero._bind_sql('SELECT %s',source,many=True,itemize=False) == expected
+            bound = _sqlaero._bind_sql('SELECT %s', source, many=True, itemize=False)
+            assert bound == expected
     return index
 with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-    assert sorted(pool.map(run,range(4))) == list(range(4))
-assert getattr(sys, '_is_gil_enabled', lambda: True)() == before
+    completed = sorted(pool.map(run, range(4)))
+    assert completed == list(range(4))
+observed = sys._is_gil_enabled()
+assert observed is before
 """
-    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=30, check=False)
+    result = subprocess.run([sys.executable, "-I", "-B", "-c", script], capture_output=True, text=True, timeout=30, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
 
 
@@ -1071,6 +1075,46 @@ def test_pandas_nullable_block_preparation_uses_the_original_operation_deadline(
         _sqlaero._bind_sql("SELECT %s,%s", [datetime(2024, 1, 1, tzinfo=Zone()), value], timeout_ns=50_000_000)
     assert caught.value.is_server_error is False
     assert calls == [1]
+
+
+def test_pandas_deadline_during_second_nullable_argument() -> None:
+    from datetime import datetime, timedelta, tzinfo
+    import time
+    from types import FrameType
+    from tests._native_signal import NativeAlarm, native_call_offsets
+
+    value = pd.array(np.arange(2_000_000, dtype=np.int64), dtype="Int64")
+    entered = False
+
+    class Arm(tzinfo):
+        def utcoffset(self, dt: datetime | None) -> timedelta:
+            alarm.start(0.001, 0.001, wait_ready=True)
+            return timedelta(0)
+
+    from functools import partial
+    operation = partial(_sqlaero._bind_sql, "SELECT %s,%s", [datetime(2024, 1, 1, tzinfo=Arm()), value],
+                        timeout_ns=100_000_000)
+
+    def bind() -> None:
+        operation()
+
+    offsets = native_call_offsets(bind.__code__)
+
+    def delay(_number: int, frame: FrameType | None) -> None:
+        nonlocal entered
+        if frame is not None and frame.f_code is bind.__code__ and frame.f_lasti in offsets:
+            alarm.cancel()
+            entered = True
+            time.sleep(0.15)
+
+    alarm = NativeAlarm(delay)
+    try:
+        with pytest.raises(_sqlaero.OperationalTimeoutError) as caught:
+            bind()
+        assert entered and caught.value.code == 65544 and not caught.value.is_server_error
+        assert any("while binding args[1]" in note for note in caught.value.__notes__)
+    finally:
+        alarm.close()
 
 
 def test_pandas_nullable_native_blocks_keep_the_original_signal_exception(request: pytest.FixtureRequest) -> None:

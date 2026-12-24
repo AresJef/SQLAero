@@ -527,16 +527,18 @@ def test_polars_unsupported_schema_fails_even_when_empty(dtype: object) -> None:
 
 def test_polars_native_path_does_not_need_pyarrow_python_package() -> None:
     result = subprocess.run(
-        [sys.executable, "-c", "\n".join([
+        [sys.executable, "-I", "-B", "-c", "\n".join([
             "import sys",
             "sys.modules['pyarrow'] = None",
             "import polars as pl",
             "from sqlaero import _sqlaero",
-            "assert _sqlaero._encode_value(pl.Series([1,None,3])).to_bytes() == b'(1,NULL,3)'",
-            "assert _sqlaero._bind_sql('SELECT %s',pl.DataFrame({'x':[1,2]})) == [b'\\x03SELECT 1',b'\\x03SELECT 2']",
+            "encoded = _sqlaero._encode_value(pl.Series([1,None,3])).to_bytes()",
+            "assert encoded == b'(1,NULL,3)'",
+            "bound = _sqlaero._bind_sql('SELECT %s',pl.DataFrame({'x':[1,2]}))",
+            "assert len(bound) == 2 and bound == [b'\\x03SELECT 1',b'\\x03SELECT 2']",
             "assert sys.modules.get('pyarrow') is None",
         ])],
-        check=False,
+        check=False, timeout=30,
         capture_output=True,
         text=True,
     )

@@ -2,7 +2,6 @@
 
 import hashlib
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -30,6 +29,7 @@ assert bool(gil_enabled()) is (not free_threaded)
 import sqlaero
 native = sys.modules['sqlaero._sqlaero']
 from sqlaero.errors import InterfaceBusyError
+sys.path.insert(0, sys.argv[3])
 from tests._support.mysql_env import live
 assert bool(gil_enabled()) is (not free_threaded)
 kind, expected_hash = sys.argv[1:3]
@@ -44,7 +44,7 @@ successes: list[int] = []
 source = [(1024, "中'\\"), (1025, 'plain'), (1026, None)]
 literal = "'中\\'\\\\'"
 
-with live('84') as connection, connection.cursor(prepared=kind == 'prepared') as business:
+with live(sys.argv[4]) as connection, connection.cursor(prepared=kind == 'prepared') as business:
     with connection.cursor() as setup:
         setup.execute("SET SESSION sql_mode=''")
     business.execute('SELECT 41 AS v UNION ALL SELECT 42')
@@ -120,18 +120,15 @@ print(json.dumps({'kind': kind, 'pid': __import__('os').getpid(), 'free_threaded
 
 
 @requires_mysql
+@pytest.mark.parametrize("label", ["84", "97"])
 @pytest.mark.parametrize("kind", ["escape", "text", "prepared"])
-def test_python_output_allocation_faults_remain_retryable_and_preserve_unread_wire(kind: str) -> None:
+def test_python_output_allocation_faults_remain_retryable_and_preserve_unread_wire(kind: str, label: str) -> None:
     """Exercise 64 single faults with the same owner in an isolated interpreter."""
-    native: Any = sys.modules["sqlaero._sqlaero"]
+    native: Any = sys.modules[sqlaero.__name__ + "._sqlaero"]
     native_hash = hashlib.sha256(Path(native.__file__).read_bytes()).hexdigest()
-    environment = os.environ.copy()
-    environment["PYTHONPATH"] = os.pathsep.join((str(Path(sqlaero.__file__).resolve().parent.parent),
-                                                str(Path(__file__).resolve().parent.parent)))
-    environment["PYTHONIOENCODING"] = "utf-8"
-    result = subprocess.run([sys.executable, "-", kind, native_hash], input=CHILD, text=True,
-                            encoding="utf-8", capture_output=True, timeout=45, check=False,
-                            env=environment)
+    root = str(Path(__file__).resolve().parents[1])
+    result = subprocess.run([sys.executable, "-I", "-B", "-", kind, native_hash, root, label],
+                            input=CHILD, text=True, encoding="utf-8", capture_output=True, timeout=45)
     assert result.returncode == 0, result.stdout + result.stderr
     record: dict[str, Any] = json.loads(result.stdout.splitlines()[-1])
     assert record["kind"] == kind and record["failed_offsets"]

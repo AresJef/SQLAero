@@ -33,7 +33,9 @@ def _policy(source: Source, member: Path) -> SSL:
     return SSL(ca_file=member) if source == 'file' else SSL(ca_dir=member.parent)
 
 
-@requires_mysql
+ANCHORS = Path(__file__).resolve().parents[1] / 'crates/sqlaero-core/tests/fixtures/tls-diagnostics/anchors.pem'
+
+
 @pytest.mark.parametrize('source', ['file', 'dir'])
 @pytest.mark.parametrize('kind', ['fifo', 'socket'])
 def test_special_ca_object_is_rejected_without_waiting_for_stream_contents(
@@ -44,9 +46,9 @@ def test_special_ca_object_is_rejected_without_waiting_for_stream_contents(
     if kind == 'socket' and not hasattr(socket, 'AF_UNIX'):
         pytest.skip('CPython does not expose socket.AF_UNIX')
     # A short owned directory also stays within native Unix socket path limits.
-    with TemporaryDirectory(prefix='ca-', dir=ROOT) as directory:
+    with TemporaryDirectory(prefix='ca-') as directory:
         parent = Path(directory)
-        (parent / 'valid.pem').write_bytes((ROOT / 'tls/ca.pem').read_bytes())
+        (parent / 'valid.pem').write_bytes(ANCHORS.read_bytes())
         member = parent / 'special.pem'
         with ExitStack() as cleanup:
             if kind == 'fifo':
@@ -97,12 +99,11 @@ def _assert_unreadable_ca(source: Source, member: Path) -> None:
     assert _policy(source, member) is not None
 
 
-@requires_mysql
 @pytest.mark.parametrize('source', ['file', 'dir'])
 def test_actual_unreadable_ca_preserves_permission_error_and_member_path(
     tmp_path: Path, source: Source,
 ) -> None:
-    ca = (ROOT / 'tls/ca.pem').read_bytes()
+    ca = ANCHORS.read_bytes()
     if os.name == 'posix' and os.geteuid() == 0:
         import pwd
         identity = pwd.getpwnam('nobody')

@@ -726,19 +726,19 @@ def test_resource_nogil_cases_are_na_only_for_a_confirmed_ordinary_abi(
 
 
 @pytest.mark.parametrize(('module', 'name', 'reason'), [
-    ('tests.test_streaming_resource_combinations',
-     'test_nogil_paused_prepared_rows_keep_atomic_ownership_during_concurrent_gc[84]',
-     'requires a verified GIL-disabled package changed'),
-    ('tests.test_streaming_resource_combinations',
-     'test_nogil_paused_prepared_rows_keep_atomic_ownership_during_concurrent_gc[97]',
-     'requires explicitly selected owned MySQL fixtures'),
-    ('tests.test_streaming_resource_combinations',
-     'test_nogil_paused_prepared_rows_keep_atomic_ownership_during_concurrent_gc[98]',
-     'requires a verified GIL-disabled package'),
     ('tests.test_streaming_nogil',
      'test_nogil_paused_prepared_rows_keep_atomic_ownership_during_concurrent_gc[84]',
+     'requires a verified GIL-disabled package changed'),
+    ('tests.test_streaming_nogil',
+     'test_nogil_paused_prepared_rows_keep_atomic_ownership_during_concurrent_gc[97]',
+     'requires explicitly selected owned MySQL fixtures'),
+    ('tests.test_streaming_nogil',
+     'test_nogil_paused_prepared_rows_keep_atomic_ownership_during_concurrent_gc[98]',
      'requires a verified GIL-disabled package'),
-    ('tests.test_streaming_resource_combinations', 'test_unknown_resource_skip',
+    ('tests.test_streaming_resource_combinations',
+     'test_nogil_paused_prepared_rows_keep_atomic_ownership_during_concurrent_gc[84]',
+     'requires a verified GIL-disabled package'),
+    ('tests.test_streaming_nogil', 'test_unknown_resource_skip',
      'requires a verified GIL-disabled package'),
 ])
 def test_resource_nogil_na_rejects_wrong_reason_module_or_unknown_case(
@@ -753,7 +753,7 @@ def test_resource_nogil_na_rejects_wrong_reason_module_or_unknown_case(
 def test_resource_nogil_na_requires_an_exact_boolean_abi_declaration(
     tmp_path: Path, invalid_free: object,
 ) -> None:
-    case = ('tests.test_streaming_resource_combinations',
+    case = ('tests.test_streaming_nogil',
             'test_nogil_paused_prepared_rows_keep_atomic_ownership_during_concurrent_gc[84]',
             'requires a verified GIL-disabled package')
     report, capabilities = feature_report(tmp_path, 'macos-arm64', False, [case])
@@ -1284,9 +1284,9 @@ def test_local_infile_skips_require_the_exact_provider_gap(tmp_path: Path, provi
 def test_windows_pool_skips_are_exact_on_both_abis(tmp_path: Path, target: str, free: bool) -> None:
     cases = [(module, name, reason) for (module, name), reason in release_artifacts.WINDOWS_NA.items()
              if module != 'tests.test_tls_expansion']
-    assert len(release_artifacts.WINDOWS_POOL_NA) == 44
+    assert len(release_artifacts.WINDOWS_POOL_NA) == 46
     report, capabilities = feature_report(tmp_path, target, free, cases)
-    assert release_artifacts.test_totals(report, target, capabilities)['skipped'] == 24 + 44 + 8
+    assert release_artifacts.test_totals(report, target, capabilities)['skipped'] == 24 + 46 + 8
     with pytest.raises(AssertionError, match='Unexpected skipped requirement'):
         release_artifacts.test_totals(report, target)
 
@@ -1309,7 +1309,7 @@ def test_windows_pool_skips_reject_mismatches_and_duplicates(tmp_path: Path) -> 
         ('tests.test_other', 'test_fork[84-command]', 'requires fork'),
         ('tests.test_pool', 'test_fork[84-unknown]', 'requires fork'),
         ('tests.test_pool', 'test_fork[84-command]', 'requires POSIX interval timers'),
-        ('tests.test_pool', 'test_interrupt_idle_close[97-exit]', 'requires POSIX interval timers changed'),
+        ('tests.test_pool', 'test_interrupt_idle_close[97-exit]', 'requires POSIX interval timers'),
         ('tests.test_pool', 'test_pool_configuration', 'uses the owned Unix fixture socket'),
     ):
         report, capabilities = feature_report(tmp_path, target, False, [case])

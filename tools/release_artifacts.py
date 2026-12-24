@@ -86,7 +86,7 @@ NOGIL_ONLY_NA = frozenset({
       for label in ('84', '97')),
 })
 RESOURCE_NOGIL_ONLY_NA = frozenset({
-    ('tests.test_streaming_resource_combinations',
+    ('tests.test_streaming_nogil',
      f'test_nogil_paused_prepared_rows_keep_atomic_ownership_during_concurrent_gc[{label}]')
     for label in ('84', '97')
 })
@@ -98,14 +98,14 @@ WINDOWS_TLS_UNIX_NA = frozenset({
 
 WINDOWS_POOL_NA = frozenset({
     *((f'test_fork[{label}-{first}]', 'requires fork')
-      for label in ('84', '97') for first in ('command', 'ping', 'stream', 'stats')),
+      for label in ('84', '97') for first in ('command', 'ping', 'stream', 'stats', 'acquire')),
     *((f'test_delivery_packets[{label}-{database}-{init}-{multi}]', 'uses the owned Unix fixture socket')
       for label in ('84', '97') for database in ('None', 'sqlaero_test')
       for init in ('None', 'SET @seed=73') for multi in (False, True)),
     *((f'test_wire_cleanup_and_probe_interrupt[{label}-{mode}]', 'uses the owned Unix fixture socket')
       for label in ('84', '97') for mode in ('probe', 'custom', 'exit', 'rollback_custom',
                                             'rollback_exit', 'pool_gc', 'checkout_gc', 'clean_close')),
-    *((f'test_interrupt_idle_close[{label}-{kind}]', 'requires POSIX interval timers')
+    *((f'test_interrupt_idle_close[{label}-{kind}]', 'requires Unix socket and POSIX thread-directed SIGINT')
       for label in ('84', '97') for kind in ('custom', 'exit')),
 })
 
@@ -115,6 +115,10 @@ def columnar_cases(backend: str) -> set[tuple[str, str]]:
     memory = 'tests.test_columnar_memory_and_ss'
     geometry = 'tests.test_geometry_vector_decode'
     cases = {(memory, f'test_zero_does_not_read[{backend}]')}
+    for prepared in (False, True):
+        cases.add(('tests.test_columnar_outputs', f'test_invalid_utf8[{prepared}-{backend}]'))
+    if backend == 'Arrow':
+        cases.update((memory, f'test_latin1_tail[{extra}]') for extra in (0, 100_000, 1, 1_048_572))
     for label in ('84', '97'):
         for factory in (f'{backend}Cursor', f'SS{backend}Cursor'):
             cases.add(('tests.test_local_infile',

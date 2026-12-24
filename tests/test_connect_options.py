@@ -344,7 +344,7 @@ for key in dir(o):
     if not key.startswith("_"):
         getattr(o, key)
 assert not {"pathlib", "pyarrow", "pandas", "polars", "numpy"}.intersection(sys.modules)
-"""], env=dict(os.environ, SSL_CERT_FILE=str(tmp_path / "missing"), SSL_CERT_DIR=str(tmp_path)), check=True)
+"""], env=dict(os.environ, SSL_CERT_FILE=str(tmp_path / "missing"), SSL_CERT_DIR=str(tmp_path)), check=True, timeout=30)
 
 
 def test_direct_error_order(tmp_path: Path) -> None:
@@ -360,11 +360,11 @@ def test_direct_error_order(tmp_path: Path) -> None:
 
     class SlowPath:
         def __fspath__(self) -> str:
-            time.sleep(1.05)
+            time.sleep(0.08)
             return str(tmp_path / "missing")
 
     with pytest.raises(OperationalTimeoutError) as caught:
-        direct(user="u", server_public_key=SlowPath(), connect_timeout=1, local_infile=1)
+        direct(user="u", server_public_key=SlowPath(), connect_timeout=0.05, local_infile=1)
     assert caught.value.code == SQLAeroErrorCode.CONNECT_DEADLINE
     assert caught.value.error_info.stage == "connect"
 

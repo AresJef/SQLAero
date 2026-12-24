@@ -4,6 +4,7 @@ import asyncio
 import gc
 import inspect
 import os
+import socket
 from pathlib import Path
 
 import pytest
@@ -158,19 +159,34 @@ def test_leak_from_thread_wakes_waiter(label: str) -> None:
     asyncio.run(run(), debug=True)
 
 
-@requires_mysql
-@pytest.mark.parametrize("label", ["84", "97"])
+def notification_probe(size: int, mode: str, script: str, label: str | None = None) -> None:
+    from tests._support.commands import acknowledge, quit_only
+
+    if label is not None:
+        isolated(f"import sys\nsys.path.insert(0, {str(Path(__file__).resolve().parents[1])!r})\n"
+                 f"from tests._support.mysql_env import options\nsettings = options({label!r})\n" + script)
+        return
+
+    def ping(peer: socket.socket) -> None:
+        acknowledge(peer, b"\x0e")
+        if mode in ("closed", "drop"):
+            silence(peer)
+        else:
+            quit_only(peer)
+
+    scripts = [ping, silence] if mode == "drop" else [ping] * size
+    with capture(*scripts) as settings:
+        isolated(f"settings = sqlaero.ConnectOptions(user='fixture', port={settings.port}, "
+                 "ssl=sqlaero.SSL(mode='DISABLED'), operation_timeout=5)\n" + script)
+
+
 @pytest.mark.parametrize("mode", ["cancel", "closed", "transient"])
-def test_pool_notification_batch(label: str, mode: str) -> None:
-    isolated(f"label = {label!r}\nmode = {mode!r}\n"
-             f"import sys\nsys.path.insert(0, {str(Path(__file__).parent.parent)!r})\n"
-             + inspect.cleandoc("""
+def test_pool_notification_batch(mode: str) -> None:
+    notification_probe(33, mode, f"mode = {mode!r}\nimport sys\n" + inspect.cleandoc("""
         import asyncio
         import threading
         from sqlaero import _async_bridge as bridge
-        from tests._support.mysql_env import options
 
-        settings = options(label)
         pool = sqlaero.AsyncPool(settings, max_size=33)
         entered = threading.Event()
         overflow = threading.Event()
@@ -259,18 +275,23 @@ def test_pool_notification_batch(label: str, mode: str) -> None:
     """))
 
 
+@pytest.mark.parametrize("size", [1, 4, 5, 32, 33])
+def test_pool_notification_batch_size(size: int) -> None:
+    notification_size(size)
+
+
 @requires_mysql
 @pytest.mark.parametrize("label", ["84", "97"])
-@pytest.mark.parametrize("size", [1, 4, 5, 32, 33])
-def test_pool_notification_batch_size(label: str, size: int) -> None:
-    isolated(f"label = {label!r}\nsize = {size}\n"
-             f"import sys\nsys.path.insert(0, {str(Path(__file__).parent.parent)!r})\n"
-             + inspect.cleandoc("""
+def test_notification_mysql_smoke(label: str) -> None:
+    notification_size(4, label)
+
+
+def notification_size(size: int, label: str | None = None) -> None:
+    notification_probe(size, "size", f"size = {size}\nimport sys\n" + inspect.cleandoc("""
         import asyncio
         import threading
         import time
         from sqlaero import _async_bridge as bridge
-        from tests._support.mysql_env import options
 
         lock = threading.Lock()
         submitted = threading.Event()
@@ -313,7 +334,7 @@ def test_pool_notification_batch_size(label: str, size: int) -> None:
         group = set()
 
         async def exercise():
-            pool = sqlaero.AsyncPool(options(label), max_size=size)
+            pool = sqlaero.AsyncPool(settings, max_size=size)
             connections = [await pool.acquire() for _ in range(size)]
             waiters = [Waiter(conn._operation(9, None)) for conn in connections]
             group.update(waiters)
@@ -368,22 +389,17 @@ def test_pool_notification_batch_size(label: str, size: int) -> None:
             assert pool.stats().leaks == pool.stats().total == 0
 
         asyncio.run(exercise(), loop_factory=lambda: loop)
-    """))
+    """), label)
 
 
-@requires_mysql
-@pytest.mark.parametrize("label", ["84", "97"])
 @pytest.mark.parametrize("mode", ["late", "drop"])
-def test_pool_notification_batch_handle(label: str, mode: str) -> None:
-    isolated(f"label = {label!r}\nmode = {mode!r}\n"
-             f"import sys\nsys.path.insert(0, {str(Path(__file__).parent.parent)!r})\n"
-             + inspect.cleandoc("""
+def test_pool_notification_batch_handle(mode: str) -> None:
+    notification_probe(2, mode, f"mode = {mode!r}\nimport sys\n" + inspect.cleandoc("""
         import asyncio
         import gc
         import threading
         import weakref
         from sqlaero import _async_bridge as bridge
-        from tests._support.mysql_env import options
 
         failures = []
         errors = []
@@ -412,7 +428,7 @@ def test_pool_notification_batch_handle(label: str, mode: str) -> None:
 
         loop = Loop()
         loop.set_exception_handler(lambda loop, context: errors.append(context))
-        pool = sqlaero.AsyncPool(options(label), max_size=2)
+        pool = sqlaero.AsyncPool(settings, max_size=2)
 
         async def exercise():
             connections = [await pool.acquire() for _ in range(2)]
@@ -470,7 +486,11 @@ def test_deep_close_preserves_queue_outcome() -> None:
     isolated("""
         import asyncio, sys
         import sqlaero.errors
-        assert sys.getrecursionlimit() == 1000
+        def remaining(depth=0):
+            try:
+                return remaining(depth + 1)
+            except RecursionError:
+                return depth
 
         async def close(pool, depth):
             if depth:
@@ -495,8 +515,12 @@ def test_deep_close_preserves_queue_outcome() -> None:
             stats = pool.stats()
             assert stats.waiting == stats.cancellations == stats.timeouts == 0
 
-        for depth in (0, 986, 987, 988, 989):
-            asyncio.run(run(depth))
+        async def exercise():
+            limit = remaining()
+            for depth in (0, *(limit - margin for margin in (7, 6, 5, 4))):
+                await run(depth)
+
+        asyncio.run(exercise())
     """)
 
 
@@ -704,7 +728,6 @@ def test_closed_receiver_relays_grant() -> None:
 def test_closed_candidate_is_replaced_before_publication() -> None:
     from unittest.mock import patch
     from tests._support.commands import acknowledge, quit_only
-    import socket
 
     def probe(peer: socket.socket) -> None:
         acknowledge(peer, b"\x0e")
@@ -728,15 +751,19 @@ def test_closed_candidate_is_replaced_before_publication() -> None:
         previous, = candidates
         await asyncio.sleep(0.55)
 
-        async def retire_after_ping(*args: object) -> object:
-            result = await original(*args)
-            if result is True:
+        retired = False
+
+        async def retire_after_ping(*args: object, **kwargs: object) -> object:
+            nonlocal retired
+            result = await original(*args, **kwargs)
+            if not retired and len(args) == 2 and args[1] is not None and result is True:
+                retired = True
                 getattr(previous, "_retire")()
             return result
 
         with patch.object(bridge, "_run", retire_after_ping):
             async with pool.acquire() as fresh:
-                assert fresh is not previous and not fresh.closed
+                assert retired and fresh is not previous and not fresh.closed
                 assert pool.stats().discards == 1
         await pool.close()
 
@@ -789,7 +816,11 @@ def test_deep_local_return_preserves_task_wakeup() -> None:
             assert stats.total == stats.in_use == stats.waiting == 0, stats
             assert stats.timeouts == stats.cancellations == 0, stats
 
-        assert sys.getrecursionlimit() == 1000
+        def remaining(depth=0):
+            try:
+                return remaining(depth + 1)
+            except RecursionError:
+                return depth
         for depth in (0, *range(980, 993)):
             with capture(server) as settings:
                 asyncio.run(run(settings, depth))

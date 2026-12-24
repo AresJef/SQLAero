@@ -285,7 +285,16 @@ cases = {
 }
 code, raw, options = cases[kind]
 operation = partial(_decode_binary_field, code, raw, **options)
-expected = operation()
+from datetime import date, datetime, time, timedelta
+from decimal import Decimal
+expected = {
+    'signed': -(2 ** 63), 'unsigned': 2 ** 64 - 1, 'float': 0.1,
+    'date': date(2024, 2, 29), 'datetime': datetime(2026, 11, 5, 12, 34, 56, 123456),
+    'duration': -timedelta(days=1, hours=1, microseconds=1),
+    'clock': time(23, 59, 59, 999999), 'fallback': '0000-00-00 00:00:00.000000',
+    'decimal': Decimal('1234.5600'), 'set': ('aa',) * 32, 'json': {'n': [9007199254740993, 'text']},
+}[kind]
+assert operation() == expected
 enable = _testcapi.set_nomemory
 disable = _testcapi.remove_mem_hooks
 native_call = getattr(_testcapi, 'call_with_nomemory', None)
@@ -310,7 +319,7 @@ if sysconfig.get_config_var('Py_GIL_DISABLED'):
     assert not sys._is_gil_enabled()
 print('binary output MemoryError retained:', kind, failures)
 '''.replace('KIND', repr(kind))
-    result = subprocess.run([sys.executable, '-'], input=source, text=True,
+    result = subprocess.run([sys.executable, '-I', '-B', '-'], input=source, text=True,
                             capture_output=True, timeout=20, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
     assert 'binary output MemoryError retained:' in result.stdout

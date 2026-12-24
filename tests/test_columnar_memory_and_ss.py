@@ -25,7 +25,7 @@ from tests._native_signal import NativeAlarm, native_call_offsets
 from tests._support import commands, loopback, wire
 from tests._support.mysql_env import live, requires_mysql
 from tests._support.providers import questions, BACKENDS, kind, provider, columnar_rows as rows
-from tests._support.wire import column, length
+from tests._support.wire import column
 
 pytestmark = pytest.mark.optional_provider
 
@@ -53,11 +53,6 @@ def test_prefix(label: str, prepared: bool, backend: str) -> None:
     if backend == "Arrow" and not prepared:
         for reject_json in (True, False):
             check_transaction_preflight_retry(label, module, reject_json=reject_json)
-        if label == "84":
-            check_latin1_tail(extra=240_000, segmented=True)
-        check_latin1_tail(extra=0)
-        check_latin1_tail(extra=100_000)
-        check_latin1_tail(extra=1, retire=True)
     deliveries: list[list[Any]] = []
     with live(label, result_memory_limit=524288) as conn:
         db: Any = conn
@@ -548,38 +543,27 @@ def test_zero_does_not_read(backend: str) -> None:
             assert cur.fetchone() is None
 
 
+WINDOW = 256 << 10
+EMPTY_ROWS = 17_000
+
+
 def send_segmented_rows(peer: socket, large: int, extra: int) -> None:
-    # Match the native segmented_tail fixture. Stay below the 256 KiB
-    # control threshold per burst and cross the 100 ms interval between them.
-    prefix = length(b"b" * 124_996)
-    empty = length(b"")
-    sequence = 1
-
-    def burst(packets: list[bytes], delay: float = 0.25) -> None:
-        nonlocal sequence
-        wire.send(peer, packets, first=sequence)
-        sequence += len(packets)
-        sleep(delay)
-
-    burst([b"\x01", column("x", 252, collation_id=8), length(b"a")])
-    for _ in range(4):
-        burst([prefix, prefix])
-    burst([empty, prefix, prefix])
-    burst([prefix, prefix])
-    burst([prefix] + [empty] * 16_000, 1.5)
-    burst([empty] * 1_000, 0.4)
-    burst([length(b"\xe9" * large)], 0.4)
-    last = wire.rows([column("x", 252, collation_id=8)], [(b"c" * extra,)])
-    wire.send(peer, last[2:], first=sequence)
+    # The empty prefix and Latin-1 tail share a reader quantum. The next
+    # framed row spans four quanta and cannot grow the same raw batch.
+    values = [(b"a",)] + [(b"",)] * EMPTY_ROWS + [(b"\xe9" * large,), (b"c" * extra,)]
+    wire.send(peer, wire.rows([column("x", 252, collation_id=8)], values))
 
 
-def check_latin1_tail(*, extra: int, retire: bool = False, segmented: bool = False) -> None:
+@pytest.mark.parametrize("extra", [0, 100_000, 1, 4 * WINDOW - 4])
+def test_latin1_tail(extra: int) -> None:
+    provider("Arrow")
+    retire = extra == 1
+    segmented = extra == 4 * WINDOW - 4
     limit = 4_200_000 if retire else 2380 << 10
     second = 1 if retire else 200 << 10
     large = 1_500_000 if retire else 768 << 10
-
     if segmented:
-        limit, large = 3_035_000, 259_000
+        limit, large = 10 * WINDOW + WINDOW // 4, 224 << 10
 
     def script(peer: socket) -> None:
         assert wire.request(peer) == b"\x03SELECT x"
@@ -606,12 +590,12 @@ def check_latin1_tail(*, extra: int, retire: bool = False, segmented: bool = Fal
         with conn.cursor(sqlaero.SSArrowCursor) as cur:
             cur.execute("SELECT x")
             with pytest.raises(OperationalError) as pause:
-                cur.fetchmany(17_017 if segmented else 3)
+                cur.fetchmany(EMPTY_ROWS + 3 if segmented else 3)
             assert pause.value.code == SQLAeroErrorCode.RESOURCE_LIMIT and not conn.closed
             if segmented:
                 # Consume only the prefix. Reading the tail directly can leave
                 # its batch's deferred pause pending against an empty queue.
-                cur.scroll(17_015)
+                cur.scroll(EMPTY_ROWS + 1)
             else:
                 assert rows(cur.fetchone(), "Arrow") == [("a",)]
                 assert rows(cur.fetchone(), "Arrow") == [("b" * second,)]
@@ -666,12 +650,15 @@ def check_polars_handover(label: str, pl: Any) -> None:
             saved.clear()
             gc.collect()
             assert rows(cur.fetchall(), "Polars") == [(i, MEMBERS) for i in range(1, 901)]
-            registry = getattr(weakref.finalize, "_registry")
-            before = set(registry)
             cur.scroll(0, mode="absolute")
             frames = [cur.fetchmany(9) for _ in range(100)]
             assert all(frame.shape == (9, 2) for frame in frames)
-            assert set(registry) <= before
+            references = [weakref.ref(frame) for frame in frames]
+            frames.clear()
+            gc.collect()
+            assert all(reference() is None for reference in references)
+            cur.scroll(0, mode="absolute")
+            assert rows(cur.fetchall(), "Polars") == [(i, MEMBERS) for i in range(1, 901)]
 
 
 @pytest.mark.parametrize("operation", ["transaction", "execute", "executemany", "callproc"])

@@ -4,6 +4,8 @@
 
 
 from collections.abc import Sequence
+from typing import Any, cast
+
 import pytest
 from sqlaero import ColumnInfo, Columns
 from sqlaero._sqlaero import _Rows, _rows_from_packets
@@ -76,7 +78,7 @@ def test_item_slice_iteration_and_snapshot_lifetime() -> None:
     with pytest.raises(ValueError):
         columns[::0]
     with pytest.raises(TypeError):
-        columns[1.5]  # type: ignore[index]
+        cast(Any, columns)[1.5]
     saved = columns[0]
     description = value.description
     assert description is value.description
@@ -156,7 +158,13 @@ def test_concurrent_cold_key_readers_reuse_one_complete_publication(
 def test_key_tuple_gc_reentry_reuses_complete_values() -> None:
     import gc
 
-    source = result([field(b'id')] * 512)
+    from tests._native_signal import NativeAlarm
+    from types import FrameType
+
+    # CPython can defer automatic GC until the next Python safe point.
+    # Force one inside the native getter, while the key cache is still cold.
+    label = b'id' * 8192
+    source = result([field(label)] * 512)
     columns = source.columns
     observed: list[tuple[str, ...]] = []
     active = False
@@ -165,20 +173,35 @@ def test_key_tuple_gc_reentry_reuses_complete_values() -> None:
         if active and phase == 'start' and not observed:
             observed.append(columns.keys)
 
+    def allocate(_number: int, _frame: FrameType | None) -> None:
+        if active and not observed:
+            pressure: list[list[int]] = [[] for _ in range(32)]
+            assert len(pressure) == 32
+
+    alarm = NativeAlarm(allocate)
+    enabled = gc.isenabled()
     old = gc.get_threshold()
     gc.collect()
     gc.callbacks.append(observe)
     try:
+        gc.enable()
         gc.set_threshold(1, 1, 1)
+        alarm.start(0.001, 0.001, wait_ready=True)
         active = True
         keys = columns.keys
+        active = False
         gc.collect()
         assert observed and all(value is keys for value in observed)
     finally:
         active = False
+        alarm.close()
         gc.callbacks.remove(observe)
         gc.set_threshold(*old)
-    assert keys is columns.keys and keys[0] == 'id.1' and keys[-1] == 'id.512'
+        if enabled:
+            gc.enable()
+        else:
+            gc.disable()
+    assert keys is columns.keys and keys[0] == label.decode() + '.1' and keys[-1] == label.decode() + '.512'
 
 
 @pytest.mark.parametrize('interrupt', [False, True])

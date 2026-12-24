@@ -1,20 +1,11 @@
 """Resource pauses retain prepared, compressed and managed CALL ownership."""
 
-# Native artifact identity is checked without adding a public diagnostic API.
-# pyright: reportPrivateUsage=false
-
-from collections.abc import Callable, Generator
+from collections.abc import Generator
 from contextlib import contextmanager
-import hashlib
-import json
-from pathlib import Path
-import subprocess
-import sys
-from typing import Any, cast
 from uuid import uuid4
 
 import pytest
-from sqlaero import Connection, _sqlaero
+from sqlaero import Connection
 from sqlaero.errors import InterfaceBusyError, OperationalError
 from tests._support.mysql_env import live, requires_mysql
 from tests._support.streaming import (
@@ -178,134 +169,3 @@ def test_call_resource_pause_keeps_outputs_pending_and_private_stages_ordered(
         assert columns.names == ("ordinal", "payload", "visits")
         cursor.close()
         assert cursor.call_output_params is outputs and dict(outputs) == {1: ROWS * 2, 2: 42}
-
-
-NOGIL_OWNER = r'''from __future__ import annotations
-from concurrent.futures import ThreadPoolExecutor
-import decimal
-from decimal import Decimal as NativeDecimal
-import gc
-import hashlib
-import json
-from pathlib import Path
-import sys
-from threading import Event
-from typing import Callable
-
-before = sys._is_gil_enabled()
-assert before is False
-action: Callable[[str], None] | None = None
-
-class GateDecimal:
-    def __new__(cls: type[GateDecimal], value: str) -> NativeDecimal:
-        callback = action
-        if callback is not None:
-            callback(value)
-        return NativeDecimal(value)
-
-decimal.Decimal = GateDecimal
-import sqlaero
-from sqlaero import _sqlaero
-decimal.Decimal = NativeDecimal
-assert sys._is_gil_enabled() is False
-sys.path.insert(0, sys.argv[1])
-from tests._support.mysql_env import live
-from sqlaero.errors import InterfaceBusyError, OperationalError, SQLAeroErrorCode
-
-label = sys.argv[2]
-native = Path(_sqlaero.__file__)
-native_before = hashlib.sha256(native.read_bytes()).hexdigest()
-entered, release = Event(), Event()
-original = MemoryError('original post-resource-pause Decimal output failure')
-
-def fail_second(value: str) -> None:
-    if NativeDecimal(value) == 2:
-        entered.set()
-        assert release.wait(5), 'observer did not release real second-field conversion'
-        raise original
-
-with live(label, compression='zstd', result_memory_limit=65536,
-          total_result_memory_limit=524288, max_received_packet=16384) as connection:
-    with connection.cursor() as setup:
-        setup.execute('SET @a_resource_visits=0')
-    cursor = connection.cursor(streaming=True, prepared=True)
-    cursor.execute('WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<%s) '
-                   'SELECT 975312000+n AS marker,CAST(n AS DECIMAL(10,0)) AS d,'
-                   "REPEAT('x',%s) AS payload,(@a_resource_visits:=@a_resource_visits+1) AS visits "
-                   'FROM seq ORDER BY n', (128,4096))
-    columns = cursor.columns
-    try:
-        cursor.fetchall()
-    except OperationalError as error:
-        assert error.code == SQLAeroErrorCode.RESOURCE_LIMIT and error.is_server_error is False
-    else:
-        raise AssertionError('the large native accumulation must hit its configured quota')
-    assert not connection.closed and cursor.scroll(0, mode='absolute') is None
-    action = fail_second
-    busy = 0
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        future = executor.submit(cursor.fetchmany, 2)
-        try:
-            assert entered.wait(5), 'no overlap with the actual second Decimal conversion'
-            gc.collect()
-            for candidate in gc.get_objects():
-                if type(candidate) is tuple and len(candidate) == 4:
-                    if type(candidate[0]) is int and candidate[0] == 975312002:
-                        raise AssertionError('unfinished native row became visible to concurrent GC')
-                if type(candidate) is tuple and len(candidate) == 2:
-                    first = candidate[0]
-                    if type(first) is tuple and len(first) == 4 and first[0] == 975312001:
-                        raise AssertionError('unfinished outer result became visible to concurrent GC')
-            for operation in (cursor.fetchone, lambda: cursor.fetchmany(1), cursor.close):
-                try:
-                    operation()
-                except InterfaceBusyError:
-                    busy += 1
-                else:
-                    raise AssertionError('same-Cursor operation entered during atomic conversion')
-            with live(label) as independent, independent.cursor() as observer:
-                observer.execute('SELECT 41')
-                assert observer.fetchone() == (41,)
-            assert cursor.columns is columns
-        finally:
-            action = None
-            release.set()
-        try:
-            future.result(timeout=5)
-        except MemoryError as error:
-            assert error is original
-            assert any('row 1' in note and 'position remains 0' in note
-                       for note in getattr(error, '__notes__', ()))
-        else:
-            raise AssertionError('the original output MemoryError was lost')
-    assert busy == 3 and cursor.scroll(0, mode='absolute') is None
-    for ordinal in range(1,129):
-        assert cursor.fetchmany(1) == ((975312000+ordinal,NativeDecimal(ordinal),'x'*4096,ordinal),)
-    assert cursor.fetchone() is None and cursor.row_count == 128
-    with connection.cursor() as observer:
-        observer.execute('SELECT @a_resource_visits')
-        assert observer.fetchone() == (128,), 'quota or output recovery replayed the SQL'
-    cursor.close()
-assert sys._is_gil_enabled() is False
-native_after = hashlib.sha256(native.read_bytes()).hexdigest()
-assert native_after == native_before
-print(json.dumps({'label':label,'gil_before':before,'gil_after':sys._is_gil_enabled(),
-                  'sha256':native_after,'same_cursor_busy':busy}))
-'''
-
-
-@requires_mysql
-@pytest.mark.nogil
-@pytest.mark.skipif(cast(Callable[[], bool], getattr(sys, "_is_gil_enabled"))(),
-                    reason="requires a verified GIL-disabled package")
-@pytest.mark.parametrize("label", ["84", "97"])
-def test_nogil_paused_prepared_rows_keep_atomic_ownership_during_concurrent_gc(label: str) -> None:
-    result = subprocess.run(
-        [sys.executable, "-c", NOGIL_OWNER, str(Path(__file__).resolve().parent.parent), label],
-        text=True, capture_output=True, timeout=25, check=False,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    report: dict[str, Any] = json.loads(result.stdout.strip().splitlines()[-1])
-    assert report["label"] == label and report["gil_before"] is report["gil_after"] is False
-    assert report["same_cursor_busy"] == 3
-    assert report["sha256"] == hashlib.sha256(Path(_sqlaero.__file__).read_bytes()).hexdigest()

@@ -3,6 +3,8 @@
 
 from datetime import datetime, timedelta, tzinfo
 from decimal import Decimal, ROUND_HALF_UP, localcontext
+from uuid import uuid4
+
 import pytest
 from sqlaero import Cursor
 
@@ -225,17 +227,18 @@ def test_multi_index_owned_signed_tuple_uses_public_cursor_and_current_context(l
         cursor.execute("SELECT id,value FROM multi_leaf_probe ORDER BY pos")
         assert cursor.fetchall() == expected
         cursor.execute("TRUNCATE TABLE multi_leaf_probe")
-        cursor.execute("DROP PROCEDURE IF EXISTS sqlaero_multi_change_context")
-        cursor.execute("CREATE PROCEDURE sqlaero_multi_change_context(IN input_id BIGINT,IN input_value VARCHAR(128)) "
+        identifier = f"sqlaero_multi_change_context_{uuid4().hex[:12]}"
+        cursor.execute(f"DROP PROCEDURE IF EXISTS {identifier}")
+        cursor.execute(f"CREATE PROCEDURE {identifier}(IN input_id BIGINT,IN input_value VARCHAR(128)) "
                        "BEGIN INSERT INTO multi_leaf_probe(id,value) VALUES(input_id,input_value); "
                        "SET SESSION sql_mode='NO_BACKSLASH_ESCAPES'; END")
         try:
             cursor.execute("SET SESSION sql_mode=''")
-            cursor.execute("CALL sqlaero_multi_change_context%s", source, many=True, itemize=False)
+            cursor.execute(f"CALL {identifier}%s", source, many=True, itemize=False)
             cursor.execute("SELECT id,value FROM multi_leaf_probe ORDER BY pos")
             assert cursor.fetchall() == expected
         finally:
-            cursor.execute("DROP PROCEDURE IF EXISTS sqlaero_multi_change_context")
+            cursor.execute(f"DROP PROCEDURE IF EXISTS {identifier}")
 
 
 @requires_mysql
@@ -370,14 +373,15 @@ def test_typed_rows_use_confirmed_changed_quoting_context(label: str, provider: 
         source = pl.concat([pl.Series(values[:1]), pl.Series(values[1:])], rechunk=False)
     with live(label) as connection, connection.cursor() as cursor:
         cursor.execute("CREATE TEMPORARY TABLE typed_context_probe (id INT AUTO_INCREMENT PRIMARY KEY,value VARCHAR(128))")
-        cursor.execute("DROP PROCEDURE IF EXISTS sqlaero_typed_change_context")
-        cursor.execute("CREATE PROCEDURE sqlaero_typed_change_context(IN input_value VARCHAR(128)) "
+        identifier = f"sqlaero_typed_change_context_{uuid4().hex[:12]}"
+        cursor.execute(f"DROP PROCEDURE IF EXISTS {identifier}")
+        cursor.execute(f"CREATE PROCEDURE {identifier}(IN input_value VARCHAR(128)) "
                        "BEGIN INSERT INTO typed_context_probe(value) VALUES(input_value); "
                        "SET SESSION sql_mode='NO_BACKSLASH_ESCAPES'; END")
         try:
             cursor.execute("SET SESSION sql_mode='' ")
-            cursor.execute("CALL sqlaero_typed_change_context(%s)", source, many=True)
+            cursor.execute(f"CALL {identifier}(%s)", source, many=True)
             cursor.execute("SELECT value FROM typed_context_probe ORDER BY id")
             assert cursor.fetchall() == tuple((value,) for value in values)
         finally:
-            cursor.execute("DROP PROCEDURE IF EXISTS sqlaero_typed_change_context")
+            cursor.execute(f"DROP PROCEDURE IF EXISTS {identifier}")

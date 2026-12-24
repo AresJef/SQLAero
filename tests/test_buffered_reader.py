@@ -124,7 +124,7 @@ def test_zero_rows_and_no_row_result_are_distinct() -> None:
 def test_fetch_size_validation_never_changes_position(size: object) -> None:
     value = reader([(b"1",)])
     with pytest.raises((TypeError, ValueError)):
-        value.fetchmany(size)  # type: ignore[arg-type]
+        value.fetchmany(cast(Any, size))
     assert value.position == 0
     assert value.fetchmany(10**10000) == ((1,),)
 

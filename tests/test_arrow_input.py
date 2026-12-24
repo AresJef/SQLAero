@@ -1391,62 +1391,75 @@ def test_arrow_secondary_lookup_never_invokes_lazy_exports(export: str) -> None:
     """, export)
 
 
-@pytest.mark.parametrize("warm", [False, True])
-@pytest.mark.parametrize("export", ["Array", "ChunkedArray", "RecordBatch", "Table", "Int64Array"])
-def test_arrow_dual_export_impostors_never_enter_protocol(export: str, warm: bool) -> None:
+DUAL_EXPORTS = ("Array", "ChunkedArray", "RecordBatch", "Table", "Int64Array")
+
+
+@pytest.mark.heavy
+@pytest.mark.parametrize("export", [*DUAL_EXPORTS, "warm"])
+def test_arrow_dual_export_impostors_never_enter_protocol(export: str) -> None:
     check_provider_script("""
         import sys
         import pyarrow as pa
         from sqlaero import json_dumps
 
-        name, warm = sys.argv[1:]
-        value = {
-            "Array": pa.array([7]),
-            "Int64Array": pa.array([7]),
-            "Table": pa.table({"n": [7]}),
-            "RecordBatch": pa.record_batch({"n": [7]}),
-            "ChunkedArray": pa.chunked_array([[7]]),
-        }[name]
-        expected = b'[{"n":7}]' if name in ("RecordBatch", "Table") else b"[7]"
-        calls = []
-        def forbidden(*args):
-            calls.append("entered")
-            raise AssertionError("provider protocol entered")
+        warm = sys.argv[1] == "warm"
 
-        class Proxy:
-            is_cpu = num_rows = num_columns = schema = property(forbidden)
-            __arrow_c_stream__ = __arrow_c_array__ = forbidden
-            __len__ = forbidden
+        def exercise(name):
+            value = {
+                "Array": pa.array([7]),
+                "Int64Array": pa.array([7]),
+                "Table": pa.table({"n": [7]}),
+                "RecordBatch": pa.record_batch({"n": [7]}),
+                "ChunkedArray": pa.chunked_array([[7]]),
+            }[name]
+            expected = b'[{"n":7}]' if name in ("RecordBatch", "Table") else b"[7]"
+            calls = []
+            def forbidden(*args):
+                calls.append("entered")
+                raise AssertionError("provider protocol entered")
 
-        Proxy.__name__, Proxy.__module__ = name, "pyarrow.lib"
-        def reject(source):
-            try:
-                json_dumps(source)
-            except TypeError as error:
-                assert "unsupported JSON input" in str(error)
-            else:
-                raise AssertionError("impostor or obsolete source admitted")
-            assert calls == []
+            class Proxy:
+                is_cpu = num_rows = num_columns = schema = property(forbidden)
+                __arrow_c_stream__ = __arrow_c_array__ = forbidden
+                __len__ = forbidden
 
-        if warm == "True":
-            assert json_dumps(value) == expected
-        native = vars(pa)[name]
-        assert vars(pa.lib)[name] is native
-        setattr(pa, name, Proxy)
-        setattr(pa.lib, name, Proxy)
-        reject(Proxy())
-        reject(value)
-        setattr(pa, name, native)
-        setattr(pa.lib, name, native)
-        assert json_dumps(value) == expected
-        for owner in (pa, pa.lib):
-            owner.__getattr__ = forbidden
-            delattr(owner, name)
+            Proxy.__name__, Proxy.__module__ = name, "pyarrow.lib"
+            def reject(source):
+                try:
+                    json_dumps(source)
+                except TypeError as error:
+                    assert "unsupported JSON input" in str(error)
+                else:
+                    raise AssertionError("impostor or obsolete source admitted")
+                assert calls == []
+
+            if warm:
+                assert json_dumps(value) == expected
+            native = vars(pa)[name]
+            assert vars(pa.lib)[name] is native
+            setattr(pa, name, Proxy)
+            setattr(pa.lib, name, Proxy)
+            reject(Proxy())
             reject(value)
-            setattr(owner, name, native)
+            setattr(pa, name, native)
+            setattr(pa.lib, name, native)
             assert json_dumps(value) == expected
-        assert not calls
-    """, export, str(warm))
+            for owner in (pa, pa.lib):
+                previous = vars(owner).get("__getattr__")
+                owner.__getattr__ = forbidden
+                delattr(owner, name)
+                reject(value)
+                setattr(owner, name, native)
+                if previous is None:
+                    del owner.__getattr__
+                else:
+                    owner.__getattr__ = previous
+                assert json_dumps(value) == expected
+            assert not calls
+
+        for name in sys.argv[2:]:
+            exercise(name)
+    """, export, *(DUAL_EXPORTS if export == "warm" else (export,)))
 
 
 @pytest.mark.parametrize("warm", [False, True])

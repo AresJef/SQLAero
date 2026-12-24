@@ -4,7 +4,6 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import json
-import os
 from pathlib import Path
 import socket
 import subprocess
@@ -12,14 +11,13 @@ import sys
 import sysconfig
 from threading import Barrier
 
-NATIVE_MYSQL = os.environ.get("SQLAERO_NATIVE_MYSQL") == "1"
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-if __name__ != "__main__":
-    import pytest
+import pytest
+from tests._support.mysql_env import requires_mysql
 
-    pytestmark = [pytest.mark.nogil, pytest.mark.heavy]
-    if NATIVE_MYSQL:
-        pytestmark.append(pytest.mark.mysql)
+pytestmark = [pytest.mark.nogil, pytest.mark.heavy]
 
 THREADS = 6
 ROUNDS = 12
@@ -37,7 +35,6 @@ def stress() -> None:
     from sqlaero import AsyncPool, ConnectOptions
     from sqlaero.retry import Retry, RetryRule
     imported = gil()
-    sys.path.insert(0, str(Path(__file__).parent.parent))
     from tests._support.loopback import capture
     from tests._support.commands import checkout
     from tests._support.timing import wait_until_async as wait_until
@@ -46,14 +43,17 @@ def stress() -> None:
 
     def script(peer: socket.socket) -> None:
         for _ in range(ROUNDS):
-            assert _request(peer) == b"\x03START TRANSACTION"
+            start = _request(peer)
+            assert start == b"\x03START TRANSACTION"
             _send(peer, [_ok(3)])
             query = _request(peer)
             assert query.startswith(b"\x03SELECT ")
             _send(peer, _rows([column("n")], [(query[8:],)], status=3))
-            assert _request(peer) == b"\x03COMMIT AND NO CHAIN NO RELEASE"
+            commit = _request(peer)
+            assert commit == b"\x03COMMIT AND NO CHAIN NO RELEASE"
             _send(peer, [_ok()])
-        assert _request(peer) == b"\x01"
+        quit_command = _request(peer)
+        assert quit_command == b"\x01"
 
     def exercise(settings: ConnectOptions, label: str) -> None:
         pools = [AsyncPool(settings, min_size=1, max_size=1) for _ in range(THREADS)]
@@ -94,7 +94,8 @@ def stress() -> None:
                                     raise ValueError
                                 async with conn.cursor(streaming=True) as cur:
                                     await cur.execute(f"SELECT {expected}")
-                                    assert await cur.fetchall() == ((expected,),)
+                                    result = await cur.fetchall()
+                                    assert result == ((expected,),)
                                     values.append(expected)
                         assert attempts == 2
                 stats = pool.stats()
@@ -106,19 +107,42 @@ def stress() -> None:
 
         with ThreadPoolExecutor(THREADS) as executor:
             jobs = [executor.submit(asyncio.run, work(index)) for index in range(THREADS)]
-            assert [n for job in jobs for n in job.result()] == list(range(THREADS * ROUNDS))
+            completed = [n for job in jobs for n in job.result()]
+            assert completed == list(range(THREADS * ROUNDS))
         print(json.dumps(dict(label=label, threads=THREADS, rounds=ROUNDS,
-                              gil=[startup, imported, *during], transactions=THREADS * ROUNDS)))
+                              gil=[startup, imported, *during], transactions=len(completed))))
 
-    with capture(*([script] * THREADS)) as settings:
-        exercise(settings, "loopback")
-    if NATIVE_MYSQL:
+    if sys.argv[1] == "loopback":
+        with capture(*([script] * THREADS)) as settings:
+            exercise(settings, "loopback")
+    else:
         for label in ("84", "97"):
             exercise(options(label), label)
 
 
+def check_stress(mode: str, labels: list[str]) -> None:
+    result = subprocess.run([sys.executable, "-I", "-B", __file__, mode],
+                            capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, result.stdout + result.stderr
+    records = [json.loads(line) for line in result.stdout.splitlines()]
+    expected_gil = sys._is_gil_enabled()
+    assert [record["label"] for record in records] == labels
+    for record in records:
+        assert record["transactions"] == 72 and record["threads"] == 6 and record["rounds"] == 12
+        assert len(record["gil"]) == 3
+        assert all(value is expected_gil for value in record["gil"])
+        if sysconfig.get_config_var("Py_GIL_DISABLED"):
+            assert all(value is False for value in record["gil"])
+    print(result.stdout.strip())
+
+
 def test_multiloop() -> None:
-    subprocess.run([sys.executable, "-I", "-B", __file__], check=True, timeout=120)
+    check_stress("loopback", ["loopback"])
+
+
+@requires_mysql
+def test_multiloop_mysql() -> None:
+    check_stress("mysql", ["84", "97"])
 
 
 if __name__ == "__main__":

@@ -323,37 +323,44 @@ with _connection(peer) as client:
 def test_confirmed_exit_deadline_defers_prepared_call_close(streaming: bool, rollback: bool) -> None:
     from tests._support.subprocess_runner import run_with_gil
 
-    case = f'streaming, rollback = {streaming}, {rollback}\n'
-    run_with_gil(case + r"""
-import pytest
-from tests._support.publication import publication_connection
-from tests._support.wire import read as _read
-from sqlaero.errors import OperationalTimeoutError
+    if not getattr(sys, "_is_gil_enabled", lambda: True)():
+        run_with_gil(
+            "from tests.test_streaming_transaction_budget import "
+            "test_confirmed_exit_deadline_defers_prepared_call_close as probe\n"
+            f"probe({streaming}, {rollback})"
+        )
+        return
+    from tests._support.publication import publication_connection
+    from tests._support.wire import read as _read
 
-sys.setswitchinterval(5.0)
-command = 'rollback' if rollback else 'commit'
-with publication_connection(command, limit=1024 * 1024) as (client, control):
-    original = RuntimeError('business')
-    with pytest.raises(RuntimeError if rollback else OperationalTimeoutError) as caught:
-        with client.transaction(streaming=streaming, prepared=True) as cursor:
-            cursor.callproc('give', (None,), parameter_modes=('OUT',))
-            columns = cursor.columns
-            assert columns.names == ('business',)
-            client.operation_timeout = 0.6
+    previous = sys.getswitchinterval()
+    try:
+        sys.setswitchinterval(5.0)
+        command = 'rollback' if rollback else 'commit'
+        with publication_connection(command, limit=1024 * 1024) as (client, control):
+            original = RuntimeError('business')
+            cursor = columns = None
+            with pytest.raises(RuntimeError if rollback else OperationalTimeoutError) as caught:
+                with client.transaction(streaming=streaming, prepared=True) as cursor:
+                    cursor.callproc('give', (None,), parameter_modes=('OUT',))
+                    columns = cursor.columns
+                    assert columns.names == ('business',)
+                    client.operation_timeout = 0.6
+                    if rollback:
+                        raise original
+            control.settimeout(2)
+            control.sendall(b'EXIT')
+            notes = '\n'.join(caught.value.__notes__)
             if rollback:
-                raise original
-    control.settimeout(2)
-    control.sendall(b'EXIT')
-    notes = '\n'.join(caught.value.__notes__)
-    if rollback:
-        assert caught.value is original
-        assert 'ROLLBACK of the current transaction was confirmed' in notes
-        assert 'transaction.rollback' in notes and '65544' in notes
-    else:
-        assert caught.value.code == 65544
-        assert 'COMMIT was fully confirmed' in notes
-    assert cursor.closed and cursor.columns is columns
-    assert cursor.call_output_params == {0: 7}
-    assert _read(control, 4) == b'WIRE'
-    assert client.ping()
-""")
+                assert caught.value is original
+                assert 'ROLLBACK of the current transaction was confirmed' in notes
+                assert 'transaction.rollback' in notes and '65544' in notes
+            else:
+                assert isinstance(caught.value, OperationalTimeoutError) and caught.value.code == 65544
+                assert 'COMMIT was fully confirmed' in notes
+            assert cursor is not None and cursor.closed and cursor.columns is columns
+            assert cursor.call_output_params == {0: 7}
+            assert _read(control, 4) == b'WIRE'
+            assert client.ping()
+    finally:
+        sys.setswitchinterval(previous)

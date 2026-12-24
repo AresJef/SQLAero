@@ -137,7 +137,8 @@ def test_forward_scroll_never_decodes_skipped_rows_and_keeps_actual_out_of_range
 @pytest.mark.parametrize("label", ["84", "97"])
 def test_decode_failure_keeps_native_row_and_does_not_replay_sql(label: str) -> None:
     with live(label, sql_mode="") as connection, connection.cursor(streaming=True) as cursor:
-        cursor.execute("SELECT CAST('0000-00-00' AS DATE) AS v")
+        cursor.execute("SET @decode_visits=0")
+        cursor.execute("SELECT CAST('0000-00-00' AS DATE) AS v, (@decode_visits:=@decode_visits+1)")
         columns = cursor.columns
         for _ in range(2):
             with pytest.raises(DataError) as caught:
@@ -145,6 +146,9 @@ def test_decode_failure_keeps_native_row_and_does_not_replay_sql(label: str) -> 
             assert any("row 0" in note and "position remains 0" in note for note in caught.value.__notes__)
             assert cursor.columns is columns
         cursor.close()
+        with connection.cursor() as observer:
+            observer.execute("SELECT @decode_visits")
+            assert observer.fetchone() == (1,)
         assert connection.ping() is True
 
 

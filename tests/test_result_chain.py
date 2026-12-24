@@ -5,7 +5,7 @@ from typing import SupportsIndex, cast
 import pytest
 
 from sqlaero import Connection
-from sqlaero.errors import ProgrammingError
+from sqlaero.errors import ProgrammingError, SQLAeroErrorCode
 from tests._support.mysql_env import connection as connection, requires_mysql
 
 
@@ -65,8 +65,9 @@ def test_local_preflight_failure_does_not_replace_old_chain(connection: Connecti
     with connection.cursor() as cur:
         cur.execute("SELECT 1 AS first; SELECT 2 AS second")
         old_columns = cur.columns
-        with pytest.raises(Exception):
+        with pytest.raises(ProgrammingError, match="current request was not sent") as caught:
             cur.execute("SELECT %s", [])
+        assert caught.value.code == SQLAeroErrorCode.PARAMETER_COUNT and not caught.value.is_server_error
         assert cur.columns is old_columns
         assert cur.fetchone() == (1,)
         assert cur.nextset() is True

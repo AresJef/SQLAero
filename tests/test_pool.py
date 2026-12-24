@@ -24,6 +24,7 @@ import time
 from types import FrameType
 from typing import Any, cast
 import warnings
+from uuid import uuid4
 
 import pytest
 
@@ -225,10 +226,11 @@ def test_close_during_warmup_signal() -> None:
 @pytest.mark.parametrize("failure", [False, True])
 def test_concurrent_open(failure: bool) -> None:
     ready = Barrier(3, timeout=3)
+    entered: list[Event] = [Event() for _ in range(3)]
 
     def script(peer: socket.socket) -> None:
-        # Hold the one handshake open while both followers join the generation.
-        time.sleep(0.2)
+        for event in entered:
+            assert event.wait(3)
         if failure:
             _send(peer, [b"\xff\x15\x04#28000access denied"], first=0)
         else:
@@ -236,11 +238,12 @@ def test_concurrent_open(failure: bool) -> None:
             assert _request(peer) == b"\x01"
 
     with scripted_pool(script, warm=1) as pool, ThreadPoolExecutor(3) as executor:
-        def attempt() -> None:
+        def attempt(index: int) -> None:
             ready.wait()
+            entered[index].set()
             pool.open()
 
-        jobs = [executor.submit(attempt) for _ in range(3)]
+        jobs = [executor.submit(attempt, index) for index in range(3)]
         if not failure:
             for job in jobs:
                 job.result(timeout=5)
@@ -272,7 +275,6 @@ def test_open_follower_retries_cancelled_warmup() -> None:
     def script(peer: socket.socket) -> None:
         accepted.set()
         assert following.wait(3)
-        time.sleep(0.2)
         _thread.interrupt_main()
         assert not peer.recv(1)
 
@@ -817,8 +819,9 @@ def test_busy_close_during_transaction_return(label: str, server_error: bool) ->
 def test_busy_exit(label: str, business: bool) -> None:
     with live(label) as observer, Pool(options(label), max_size=1, acquire_timeout=2) as pool:
         check = observer.cursor()
-        check.execute("DROP TABLE IF EXISTS pool_busy")
-        check.execute("CREATE TABLE pool_busy (n INT) ENGINE=InnoDB")
+        identifier = f"pool_busy_{uuid4().hex[:12]}"
+        check.execute(f"DROP TABLE IF EXISTS {identifier}")
+        check.execute(f"CREATE TABLE {identifier} (n INT) ENGINE=InnoDB")
         try:
             with ThreadPoolExecutor(1) as executor:
                 conn = work = None
@@ -827,11 +830,11 @@ def test_busy_exit(label: str, business: bool) -> None:
                     with pool.transaction() as conn:
                         assert isinstance(conn, Connection)
                         cursor = conn.cursor()
-                        cursor.execute("INSERT INTO pool_busy VALUES (1)")
-                        work = executor.submit(cursor.execute, "SELECT GET_LOCK('pool_busy',0), SLEEP(0.5)")
+                        cursor.execute(f"INSERT INTO {identifier} VALUES (1)")
+                        work = executor.submit(cursor.execute, f"SELECT GET_LOCK('{identifier}',0), SLEEP(0.5)")
                         deadline = time.monotonic() + 2
                         while True:
-                            check.execute("SELECT IS_USED_LOCK('pool_busy')")
+                            check.execute(f"SELECT IS_USED_LOCK('{identifier}')")
                             if check.fetchone() == (conn.connection_id,):
                                 break
                             assert time.monotonic() < deadline
@@ -854,7 +857,7 @@ def test_busy_exit(label: str, business: bool) -> None:
                     pass
                 stats = pool.stats()
                 assert (stats.in_use, stats.discards, stats.leaks) == (0, 1, 0)
-                check.execute("SELECT COUNT(*) FROM pool_busy")
+                check.execute(f"SELECT COUNT(*) FROM {identifier}")
                 assert check.fetchone() == (0,)
                 with pool.transaction() as fresh:
                     assert fresh.connection_id != conn.connection_id
@@ -863,7 +866,7 @@ def test_busy_exit(label: str, business: bool) -> None:
                             pytest.fail("nested transaction")
                     fresh.commit()
         finally:
-            check.execute("DROP TABLE pool_busy")
+            check.execute(f"DROP TABLE {identifier}")
 
 
 @requires_mysql
@@ -887,15 +890,12 @@ def test_disconnect(label: str) -> None:
 
 @requires_mysql
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")
-@pytest.mark.parametrize("first", ["command", "ping", "stream", "stats"])
+@pytest.mark.parametrize("first", ["command", "ping", "stream", "stats", "acquire"])
 def test_fork(label: str, first: str) -> None:
     # Other tests may have initialized background threads in optional libraries.
     command = [sys.executable, "-B", "-m", "tests.test_pool", label]
     root = Path(__file__).resolve().parent.parent
     subprocess.run([*command, first], cwd=root, check=True, timeout=15)
-    if first == "stats":
-        # Keep the Windows fork skips stable while testing both pool entry points.
-        subprocess.run([*command, "acquire"], cwd=root, check=True, timeout=15)
 
 
 def open_sockets() -> set[tuple[int, int]]:
@@ -1056,43 +1056,45 @@ def test_interrupt(label: str, stage: str, kind: str) -> None:
 def test_partial_warmup_retry_and_commit(label: str) -> None:
     with live(label) as admin:
         cur = admin.cursor()
-        cur.execute("DROP TABLE IF EXISTS pool_warm")
-        cur.execute("CREATE TABLE pool_warm (n INT PRIMARY KEY) ENGINE=InnoDB")
-        pool = Pool(options(label, init_sql="INSERT INTO pool_warm VALUES (1)"), min_size=2)
+        identifier = f"pool_warm_{uuid4().hex[:12]}"
+        cur.execute(f"DROP TABLE IF EXISTS {identifier}")
+        cur.execute(f"CREATE TABLE {identifier} (n INT PRIMARY KEY) ENGINE=InnoDB")
+        pool = Pool(options(label, init_sql=f"INSERT INTO {identifier} VALUES (1)"), min_size=2)
         try:
             with pytest.raises(SQLAeroError) as duplicate:
                 pool.open()
             assert duplicate.value.code == 1062
             assert pool.stats().total == 0 and pool.stats().connect_errors == 1
-            cur.execute("ALTER TABLE pool_warm DROP PRIMARY KEY")
+            cur.execute(f"ALTER TABLE {identifier} DROP PRIMARY KEY")
             pool.open()
             assert pool.stats().idle == 2
             pool.open()
             assert pool.stats().connects == 3
             with pool.transaction() as conn:
-                conn.cursor().execute("INSERT INTO pool_warm VALUES (2)")
+                conn.cursor().execute(f"INSERT INTO {identifier} VALUES (2)")
             with pytest.raises(LookupError):
                 with pool.transaction() as conn:
-                    conn.cursor().execute("INSERT INTO pool_warm VALUES (3)")
+                    conn.cursor().execute(f"INSERT INTO {identifier} VALUES (3)")
                     raise LookupError
-            cur.execute("SELECT n FROM pool_warm WHERE n>1")
+            cur.execute(f"SELECT n FROM {identifier} WHERE n>1")
             assert cur.fetchall() == ((2,),)
         finally:
             pool.close()
-            cur.execute("DROP TABLE pool_warm")
+            cur.execute(f"DROP TABLE {identifier}")
 
 
 @requires_mysql
 def test_call_and_lazy_transaction(label: str) -> None:
     with live(label) as admin:
         cur = admin.cursor()
-        cur.execute("DROP PROCEDURE IF EXISTS pool_dirty")
-        cur.execute("CREATE PROCEDURE pool_dirty() SET @secret=77")
+        identifier = f"pool_dirty_{uuid4().hex[:12]}"
+        cur.execute(f"DROP PROCEDURE IF EXISTS {identifier}")
+        cur.execute(f"CREATE PROCEDURE {identifier}() SET @secret=77")
         pool = Pool(options(label), min_size=3)
         try:
             with pool.transaction() as conn:
                 assert pool.stats().total == 1
-                conn.cursor().execute("CALL pool_dirty()")
+                conn.cursor().execute(f"CALL {identifier}()")
             assert pool.stats().resets == 1
             with pool.acquire() as fresh:
                 cursor = fresh.cursor()
@@ -1100,7 +1102,7 @@ def test_call_and_lazy_transaction(label: str) -> None:
                 assert cursor.fetchone() == (None,)
         finally:
             pool.close()
-            cur.execute("DROP PROCEDURE pool_dirty")
+            cur.execute(f"DROP PROCEDURE {identifier}")
 
 
 def unix_socket() -> socket.socket:
@@ -1145,7 +1147,6 @@ def relay(
 def test_delivery_packets(
     label: str, multi: bool, init: str | None, database: str | None,
 ) -> None:
-    from uuid import uuid4
 
     endpoint = ROOT / f"{uuid4().hex}.sock"
     sent = bytearray()
@@ -1214,7 +1215,6 @@ def test_delivery_packets(
 @pytest.mark.parametrize("mode", ["probe", "custom", "exit", "rollback_custom", "rollback_exit", "pool_gc", "checkout_gc", "clean_close"])
 def test_wire_cleanup_and_probe_interrupt(label: str, mode: str) -> None:
     """Count bytes after warmup or pause just the probe reply on a real session."""
-    from uuid import uuid4
 
     endpoint = ROOT / f"{uuid4().hex}.sock"
     rollback = mode.startswith("rollback_")
@@ -1304,9 +1304,8 @@ def pool_socket(endpoint: str) -> socket.socket:
 def test_interrupt_idle_close(label: str, kind: str) -> None:
     """Send SIGINT only after the pool is sealed and QUIT processing has begun."""
     if sys.platform == "win32":
-        pytest.skip("requires POSIX interval timers")
+        pytest.skip("requires Unix socket and POSIX thread-directed SIGINT")
     from threading import get_ident
-    from uuid import uuid4
 
     endpoint = ROOT / f"{uuid4().hex}.sock"
     pool = Pool(options(label, unix_socket=endpoint), min_size=0, max_size=3)
@@ -1395,11 +1394,12 @@ def test_version_comment_session_isolation(
     label: str, prepared: bool, streaming: bool,
 ) -> None:
     with live(label) as admin, admin.cursor() as setup:
-        setup.execute("DROP PROCEDURE IF EXISTS pool_checkout_vars")
-        setup.execute("CREATE PROCEDURE pool_checkout_vars() SELECT 42 INTO @test")
+        identifier = f"pool_checkout_vars_{uuid4().hex[:12]}"
+        setup.execute(f"DROP PROCEDURE IF EXISTS {identifier}")
+        setup.execute(f"CREATE PROCEDURE {identifier}() SELECT 42 INTO @test")
         try:
             disable = "SET SESSION session_track_state_change=OFF, session_track_system_variables=''"
-            call = "CALL sqlaero_test.pool_checkout_vars()"
+            call = f"CALL sqlaero_test.{identifier}()"
             statements = [
                 f"/*!99999 SELECT {body} */ {command}"
                 for body in ("1", "/*+ MAX_EXECUTION_TIME(1000) */ 1", "/* note */ 1")
@@ -1417,14 +1417,15 @@ def test_version_comment_session_isolation(
                 statements.extend(
                     f"/*!50000 SELECT '*/' AS x */; {command}" for command in (call, disable)
                 )
-            for sql in statements:
-                for database in ("sqlaero_test", None):
-                    with Pool(options(label, database=database), max_size=1) as pool:
+            for database in ("sqlaero_test", None):
+                with Pool(options(label, database=database), max_size=1) as pool:
+                    for sql in statements:
+                        before = pool.stats()
                         with pool.acquire() as conn:
                             with conn.cursor(prepared=prepared, streaming=streaming) as cur:
                                 cur.execute(sql)
-                        assert pool.stats().resets == int(database is not None)
-                        assert pool.stats().discards == int(database is None)
+                        assert pool.stats().resets - before.resets == int(database is not None)
+                        assert pool.stats().discards - before.discards == int(database is None)
                         with pool.acquire() as other:
                             assert (other.connection_id == conn.connection_id) == (database is not None)
                             cur = other.cursor()
@@ -1435,14 +1436,15 @@ def test_version_comment_session_isolation(
                             )
                             assert cur.fetchone() == (None, 1, 1)
         finally:
-            setup.execute("DROP PROCEDURE pool_checkout_vars")
+            setup.execute(f"DROP PROCEDURE {identifier}")
 
 
 @requires_mysql
 def test_clean_crud_keeps_prepared_handle(label: str) -> None:
     with live(label) as admin, admin.cursor() as setup:
-        setup.execute("DROP TABLE IF EXISTS pool_checkout_crud")
-        setup.execute("CREATE TABLE pool_checkout_crud (n INT)")
+        identifier = f"pool_checkout_crud_{uuid4().hex[:12]}"
+        setup.execute(f"DROP TABLE IF EXISTS {identifier}")
+        setup.execute(f"CREATE TABLE {identifier} (n INT)")
         try:
             with Pool(options(label), max_size=1) as pool:
                 for index in range(2):
@@ -1462,12 +1464,12 @@ def test_clean_crud_keeps_prepared_handle(label: str) -> None:
                             ):
                                 crud.execute(statement)
                                 assert crud.fetchone() == (1,)
-                            crud.execute("INSERT INTO pool_checkout_crud VALUES (1)")
-                            crud.execute("UPDATE pool_checkout_crud SET n=2")
-                            crud.execute("DELETE FROM pool_checkout_crud")
+                            crud.execute(f"INSERT INTO {identifier} VALUES (1)")
+                            crud.execute(f"UPDATE {identifier} SET n=2")
+                            crud.execute(f"DELETE FROM {identifier}")
                     assert pool.stats().resets == pool.stats().discards == 0
         finally:
-            setup.execute("DROP TABLE pool_checkout_crud")
+            setup.execute(f"DROP TABLE {identifier}")
 
 
 def test_cancellations_documentation() -> None:

@@ -34,31 +34,49 @@ async def listener(*, hold: bool = False) -> AsyncGenerator[tuple[int, list[byte
     packets: list[bytes] = []
     closed = asyncio.Event()
 
+    tasks: list[asyncio.Task[None]] = []
+
     async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
-            while header := await reader.readexactly(4):
+            while True:
+                try:
+                    header = await reader.readexactly(4)
+                except asyncio.IncompleteReadError as error:
+                    if error.partial:
+                        raise
+                    break
+                assert header[3] == 0
                 packets.append(await reader.readexactly(int.from_bytes(header[:3], "little")))
                 if hold:
                     continue
                 writer.write(OK)
                 await writer.drain()
-        except asyncio.IncompleteReadError as error:
-            assert not error.partial
         finally:
             writer.close()
-            await writer.wait_closed()
-            closed.set()
+            try:
+                await writer.wait_closed()
+            finally:
+                closed.set()
 
-    async with await asyncio.start_server(serve, "127.0.0.1", 0) as server:
+    def accept(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        tasks.append(asyncio.create_task(serve(reader, writer)))
+
+    async with await asyncio.start_server(accept, "127.0.0.1", 0) as server:
         try:
             yield server.sockets[0].getsockname()[1], packets, closed
         finally:
             # Let the loop dispatch an accepted socket even if the peer was
             # closed immediately after connect, before the first command.
-            await asyncio.wait_for(closed.wait(), 2)
-            server.close()
-            server.close_clients()
-            await server.wait_closed()
+            try:
+                await asyncio.wait_for(closed.wait(), 2)
+            finally:
+                server.close()
+                server.close_clients()
+                await server.wait_closed()
+                results = await asyncio.gather(*tasks, return_exceptions=True)
+                for result in results:
+                    if isinstance(result, BaseException):
+                        raise result
 
 
 def test_bound_loop_identity_and_local_completion() -> None:

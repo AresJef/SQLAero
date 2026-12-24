@@ -3,12 +3,12 @@
 # pyright: reportPrivateUsage=false
 
 from datetime import datetime, timedelta, tzinfo
-import os
 import subprocess
 
 import pytest
 from sqlaero import CustomEscape, _sqlaero
 from sqlaero._sqlaero import OperationalError, ProgrammingError
+from tests._support.mysql_env import requires_mysql
 from tools.mysql_fixture import mysql_command
 
 
@@ -113,8 +113,7 @@ def test_later_bad_row_aborts_the_probe_instead_of_returning_a_success_prefix() 
         _sqlaero._bind_sql("INSERT t VALUES (%s)", [1, 2, object()], many=True)
 
 
-@pytest.mark.mysql
-@pytest.mark.skipif(os.environ.get("SQLAERO_NATIVE_MYSQL") != "1", reason="explicit isolated native MySQL fixture")
+@requires_mysql
 @pytest.mark.parametrize("label", ["84", "97"])
 def test_native_mysql_executes_merged_rows_and_reports_actual_counts(label: str) -> None:
     statements = [b"CREATE TEMPORARY TABLE sqlaero_batch (id INT PRIMARY KEY, name VARCHAR(100));"]
@@ -133,7 +132,7 @@ def test_native_mysql_executes_merged_rows_and_reports_actual_counts(label: str)
     ))
     statements.extend([b"SELECT ROW_COUNT();", b"SELECT id,HEX(name) FROM sqlaero_batch ORDER BY id;"])
     result = subprocess.run(mysql_command(label) + ["--default-character-set=utf8mb4", "sqlaero_test"],
-                            input=b"\n".join(statements), capture_output=True, check=False)
+                            input=b"\n".join(statements), timeout=30, capture_output=True, check=False)
     assert result.returncode == 0, result.stderr.decode(errors="replace")
     expected = ["3", "4", "4", "1\t41", "2\t42", "3\t" + "中文'\\".encode().hex().upper()]
     assert result.stdout.decode().splitlines() == expected

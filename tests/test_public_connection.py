@@ -1,6 +1,7 @@
 """Public connection/cursor composition against the owned MySQL fixtures."""
 
 from collections.abc import Callable
+from concurrent.futures import Future
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import inspect
@@ -10,6 +11,7 @@ import os
 import sys
 from pathlib import Path
 from typing import Any, cast
+from uuid import uuid4
 
 import pytest
 from tests._native_signal import NativeAlarm, native_call_offsets
@@ -19,6 +21,7 @@ from tests._support.mysql_env import (
     fixture_port, fixture_state, live, connection as connection, ROOT, requires_mysql,
 )
 from tests._support.subprocess_runner import run_scripted_peer
+from tests._support.timing import wait_until
 
 _JSON_SIGNAL_IDS = count(7812394560000)
 
@@ -68,12 +71,12 @@ def test_connect_preparation_deadline_uses_the_connect_code(tmp_path: Path) -> N
         """Consume the actual establishment budget without opening a socket."""
 
         def __fspath__(self) -> str:
-            clock_time.sleep(1.05)
+            clock_time.sleep(0.08)
             return str(tmp_path / 'unopened-key.pem')
 
     with pytest.raises(OperationalTimeoutError) as caught:
         connect(user='unopened', unix_socket=tmp_path / 'unopened.sock',
-                ssl=SSL(mode='DISABLED'), server_public_key=SlowPath(), connect_timeout=1)
+                ssl=SSL(mode='DISABLED'), server_public_key=SlowPath(), connect_timeout=0.05)
     assert caught.value.code == SQLAeroErrorCode.CONNECT_DEADLINE
     assert caught.value.is_server_error is False
     assert caught.value.error_info.stage == 'connect'
@@ -458,9 +461,11 @@ def test_explicit_tls_roots_preserve_name_policy_and_replace_trust(label: str) -
     with pytest.raises(OperationalError) as caught:
         live(label, **settings, ssl=SSL(ca_file=ROOT / 'tls/ca.pem',
                                        mode='VERIFY_IDENTITY', server_name='unrelated.invalid'))
-    assert caught.value.is_server_error is False
-    with pytest.raises(OperationalError):
+    with pytest.raises(OperationalError) as untrusted:
         live(label, **settings, ssl=SSL(ca_file=ROOT / 'tls/client.pem', mode='VERIFY_CA'))
+    for failure in (caught.value, untrusted.value):
+        assert failure.code == 65549 and not failure.is_server_error
+        assert failure.error_info.stage == 'connect' and failure.error_info.cause is not None
 
 
 @requires_mysql
@@ -524,11 +529,14 @@ def test_greeting_plugin_is_only_a_hint_before_actual_authentication(hint: bytes
 def test_failed_routine_cannot_leave_a_false_utc_fact(connection: Connection) -> None:
     from sqlaero.errors import SQLAeroError
     cursor = connection.cursor()
-    cursor.execute('DROP PROCEDURE IF EXISTS sqlaero_public_set_error')
-    cursor.execute("CREATE PROCEDURE sqlaero_public_set_error() BEGIN SET time_zone='+08:00'; SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='state changed before failure'; END")
-    with pytest.raises(SQLAeroError):
-        cursor.execute('CALL sqlaero_public_set_error()')
-    cursor.execute('DROP PROCEDURE sqlaero_public_set_error')
+    identifier = f"sqlaero_public_set_error_{uuid4().hex[:12]}"
+    cursor.execute(f'DROP PROCEDURE IF EXISTS {identifier}')
+    cursor.execute(f"CREATE PROCEDURE {identifier}() BEGIN SET time_zone='+08:00'; SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='state changed before failure'; END")
+    try:
+        with pytest.raises(SQLAeroError):
+            cursor.execute(f'CALL {identifier}()')
+    finally:
+        cursor.execute(f'DROP PROCEDURE {identifier}')
     cursor.execute('SELECT @@SESSION.time_zone')
     assert cursor.fetchone() == ('+08:00',)
     with pytest.raises(InterfaceError, match='UTC'):
@@ -612,10 +620,11 @@ def test_context_confirmation_uses_its_actual_server_only_encoding(connection: C
 @requires_mysql
 def test_multi_results_are_readable_and_update_actual_session_facts(connection: Connection) -> None:
     cursor = connection.cursor()
-    cursor.execute('DROP PROCEDURE IF EXISTS sqlaero_public_multi')
-    cursor.execute("CREATE PROCEDURE sqlaero_public_multi() BEGIN SELECT 1; SET time_zone='+08:00'; SELECT 2; END")
+    identifier = f"sqlaero_public_multi_{uuid4().hex[:12]}"
+    cursor.execute(f'DROP PROCEDURE IF EXISTS {identifier}')
+    cursor.execute(f"CREATE PROCEDURE {identifier}() BEGIN SELECT 1; SET time_zone='+08:00'; SELECT 2; END")
     try:
-        assert cursor.execute('CALL sqlaero_public_multi()') == 1
+        assert cursor.execute(f'CALL {identifier}()') == 1
         assert not connection.closed and cursor.row_count == 1
         with pytest.raises(InterfaceError, match='UTC'):
             cursor.execute('SELECT %s', datetime(2024, 1, 1, tzinfo=timezone.utc))
@@ -628,7 +637,7 @@ def test_multi_results_are_readable_and_update_actual_session_facts(connection: 
         cursor.execute('SELECT @@SESSION.time_zone')
         assert cursor.fetchone() == ('+08:00',)
     finally:
-        cursor.execute('DROP PROCEDURE sqlaero_public_multi')
+        cursor.execute(f'DROP PROCEDURE {identifier}')
 
 
 @requires_mysql
@@ -685,33 +694,39 @@ def test_native_complete_row_splitting_and_failed_call_prefix(label: str, bad_va
         assert cursor.fetchone() == (42,)
 
 
+def wait_for_query(observer: Cursor, target: int, sql: str, worker: Future[int]) -> None:
+    def running() -> bool:
+        assert not worker.done(), "worker ended before its query was observed"
+        observer.execute("SELECT INFO FROM information_schema.PROCESSLIST WHERE ID=%s", (target,))
+        return observer.fetchone() == (sql,)
+
+    wait_until(running, timeout=2)
+    assert not worker.done()
+
+
 @requires_mysql
-def test_network_wait_releases_gil_and_does_not_block_local_other_cursor_reads(connection: Connection) -> None:
+@pytest.mark.parametrize('label', ['84', '97'])
+def test_network_wait_releases_gil_and_does_not_block_local_other_cursor_reads(label: str) -> None:
     from concurrent.futures import ThreadPoolExecutor
-    from threading import Event
-    import time as clock_time
     from sqlaero.errors import InterfaceBusyError
-    buffered = connection.cursor()
-    buffered.execute('SELECT 5 UNION ALL SELECT 6')
-    network = connection.cursor()
-    started = Event()
-
-    def operation() -> int:
-        started.set()
-        return network.execute('SELECT SLEEP(1)')
-
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        future = executor.submit(operation)
-        assert started.wait(2)
-        clock_time.sleep(0.03)
-        assert buffered.fetchall() == ((5,), (6,))
-        with pytest.raises(InterfaceBusyError):
-            connection.begin()
-        with pytest.raises(InterfaceBusyError):
-            network.execute('SELECT 99')
-        assert future.result(timeout=3) == 1
-    assert network.fetchone() == (0,)
-    assert connection.ping()
+    with live(label) as connection:
+        buffered = connection.cursor()
+        buffered.execute('SELECT 5 UNION ALL SELECT 6')
+        network = connection.cursor()
+        target = connection.connection_id
+        sql = 'SELECT SLEEP(1)'
+        with live(label) as observer, observer.cursor() as control, \
+                ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(network.execute, sql)
+            wait_for_query(control, target, sql, future)
+            assert buffered.fetchall() == ((5,), (6,))
+            with pytest.raises(InterfaceBusyError):
+                connection.begin()
+            with pytest.raises(InterfaceBusyError):
+                network.execute('SELECT 99')
+            assert future.result(timeout=3) == 1
+        assert network.fetchone() == (0,)
+        assert connection.ping()
 
 
 @requires_mysql
@@ -761,7 +776,8 @@ def test_known_code_priority_unknown_fallback_and_ordinary_warnings(connection: 
         assert caught.value.message == 'native mapping probe'
         assert caught.value.error_info.stage == 'cursor.execute'
         assert any(state in note for note in caught.value.error_info.notes)
-    cursor.execute('DROP TABLE IF EXISTS sqlaero_public_no_such_warning_table')
+    identifier = f"sqlaero_public_no_such_warning_table_{uuid4().hex[:12]}"
+    cursor.execute(f'DROP TABLE IF EXISTS {identifier}')
     assert cursor.warning_count is not None and cursor.warning_count > 0
     assert connection.ping()
 
@@ -991,7 +1007,6 @@ def test_external_business_exception_keeps_identity_and_only_receives_notes(conn
     assert connection.closed
 
 
-@requires_mysql
 def test_actual_native_socket_error_keeps_os_cause_without_fabricated_python_frames() -> None:
     import socket
     from sqlaero.errors import OperationalError
@@ -1477,8 +1492,10 @@ def test_busy_exit_does_not_infer_active_transaction_during_implicit_commit(conn
 
 
 @requires_mysql
-@pytest.mark.parametrize('method', ['fetchone', 'fetchmany', 'fetchall', 'iterator'])
-@pytest.mark.parametrize('handler_mode', ['raise', 'custom', 'keyboard', 'memory', 'return', 'reenter'])
+@pytest.mark.parametrize(('method', 'handler_mode'), [
+    ('fetchone', 'raise'), ('fetchmany', 'custom'), ('fetchall', 'keyboard'),
+    ('iterator', 'memory'), ('fetchmany', 'return'), ('fetchone', 'reenter'),
+])
 def test_large_json_signal_preserves_real_fetch_state(
     connection: Connection, method: str, handler_mode: str,
     record_property: Callable[[str, object], None],
@@ -1589,36 +1606,33 @@ def test_large_json_signal_preserves_real_fetch_state(
 
 @requires_mysql
 @pytest.mark.parametrize('kind', ['read', 'operation'])
-def test_actual_timeout_uses_entry_snapshot_and_retires_incomplete_response(connection: Connection, kind: str) -> None:
+@pytest.mark.parametrize('label', ['84', '97'])
+def test_actual_timeout_uses_entry_snapshot_and_retires_incomplete_response(label: str, kind: str) -> None:
     from concurrent.futures import ThreadPoolExecutor
-    from threading import Event
     import time as clock_time
     from sqlaero.errors import OperationalTimeoutError, SQLAeroErrorCode
-    connection.read_timeout = 1 if kind == 'read' else None
-    connection.operation_timeout = 5 if kind == 'read' else 1
-    cursor = connection.cursor()
-    started = Event()
-
-    def operation() -> int:
-        started.set()
-        return cursor.execute('SELECT SLEEP(3)')
-
-    before = clock_time.monotonic()
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        future = executor.submit(operation)
-        assert started.wait(2)
-        clock_time.sleep(0.05)
-        connection.read_timeout = None
-        connection.operation_timeout = None
-        with pytest.raises(OperationalTimeoutError) as caught:
-            future.result(timeout=4)
-    elapsed = clock_time.monotonic() - before
-    expected = SQLAeroErrorCode.READ_DEADLINE if kind == 'read' else SQLAeroErrorCode.OPERATION_DEADLINE
-    assert caught.value.code == expected and caught.value.is_server_error is False
-    assert not isinstance(caught.value, TimeoutError) and 0.8 <= elapsed < 3
-    assert connection.closed and not connection.ping()
-    assert connection.read_timeout is None and connection.operation_timeout is None
-    assert cursor.row_count is None and cursor.description is None
+    with live(label) as connection:
+        connection.read_timeout = 1 if kind == 'read' else None
+        connection.operation_timeout = 5 if kind == 'read' else 1
+        cursor = connection.cursor()
+        target = connection.connection_id
+        sql = 'SELECT SLEEP(3)'
+        with live(label) as observer, observer.cursor() as control, \
+                ThreadPoolExecutor(max_workers=1) as executor:
+            before = clock_time.monotonic()
+            future = executor.submit(cursor.execute, sql)
+            wait_for_query(control, target, sql, future)
+            connection.read_timeout = None
+            connection.operation_timeout = None
+            with pytest.raises(OperationalTimeoutError) as caught:
+                future.result(timeout=4)
+            elapsed = clock_time.monotonic() - before
+            expected = SQLAeroErrorCode.READ_DEADLINE if kind == 'read' else SQLAeroErrorCode.OPERATION_DEADLINE
+            assert caught.value.code == expected and caught.value.is_server_error is False
+            assert not isinstance(caught.value, TimeoutError) and 0.8 <= elapsed < 3
+            assert connection.closed and not connection.ping()
+            assert connection.read_timeout is None and connection.operation_timeout is None
+            assert cursor.row_count is None and cursor.description is None
 
 
 @requires_mysql

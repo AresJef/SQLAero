@@ -86,3 +86,30 @@ def check_provider_script(script: str, *args: str) -> None:
         capture_output=True, text=True, timeout=30, **private_console_options(),
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def supervised_fork(module: str, probe: str, port: int | None = None) -> None:
+    """Keep fork and all descendants in a disposable Unix process group."""
+    import os
+    import signal
+
+    if sys.platform == "win32":
+        raise NotImplementedError("requires fork")
+    script = """
+import importlib, sys, threading
+sys.path.insert(0, sys.argv[1])
+probe = getattr(importlib.import_module("tests." + sys.argv[2].split(".")[-1]), sys.argv[3])
+assert threading.active_count() == 1
+probe(*(int(value) for value in sys.argv[4:]))
+"""
+    command = [sys.executable, "-I", "-B", "-c", script, REPO_ROOT, module, probe]
+    if port is not None:
+        command.append(str(port))
+    with subprocess.Popen(command, start_new_session=True) as process:
+        try:
+            assert process.wait(timeout=15) == 0
+        finally:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass

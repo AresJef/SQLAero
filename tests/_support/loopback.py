@@ -153,6 +153,8 @@ def assert_fork_drops_client(port: int | None) -> None:
         return found
 
     assert len(clients()) == 1
+    from threading import active_count
+    assert active_count() == 1
     pid = os.fork()
     if pid == 0:
         try:

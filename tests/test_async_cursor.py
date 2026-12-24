@@ -22,6 +22,7 @@ from sqlaero import (
 from sqlaero.errors import IntegrityError, InterfaceBusyError, OperationalError, SQLAeroErrorCode
 from tests._support.commands import DUPLICATE_KEY, duplicate, expect_command, quit_only, refresh, silence, stats
 from tests._support.loopback import capture, assert_fork_drops_client
+from tests._support.subprocess_runner import supervised_fork
 from tests._support.mysql_env import load_sql, local_server as local_server, options, live, requires_mysql
 from tests._support.routines import Routines, routines as routines
 from tests._support.timing import wait_until_async as wait_until
@@ -427,6 +428,15 @@ def test_load_local_preparation(tmp_path: Path) -> None:
     pytest.param("fork", marks=pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")),
 ])
 def test_split_call_pause(mode: str) -> None:
+    split_call(mode)
+
+
+def fork_split_call(port: int) -> None:
+    from sqlaero import SSL
+    split_call("fork", ConnectOptions(user="fixture", port=port, ssl=SSL(mode="DISABLED"), operation_timeout=5))
+
+
+def split_call(mode: str, remote: ConnectOptions | None = None) -> None:
     pooled = mode in ("pool_close", "acquire", "transaction")
 
     def server(peer: socket.socket) -> None:
@@ -513,5 +523,11 @@ def test_split_call_pause(mode: str) -> None:
             assert conn.closed
         await cur.close()
 
+    if remote is not None:
+        asyncio.run(run(remote))
+        return
     with capture(server, *([quit_only] if pooled else [])) as settings:
-        asyncio.run(run(settings))
+        if mode == "fork":
+            supervised_fork(__name__, "fork_split_call", settings.port)
+        else:
+            asyncio.run(run(settings))

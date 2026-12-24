@@ -8,7 +8,7 @@ import sys
 import pytest
 
 from sqlaero import SSL
-from sqlaero.errors import DataError, InterfaceError, OperationalError, ProgrammingError
+from sqlaero.errors import DataError, InterfaceError, OperationalError, ProgrammingError, SQLAeroErrorCode
 from tests._support.mysql_env import fixture_port, live, requires_mysql
 from tests._support.subprocess_runner import run_scripted_peer
 
@@ -25,7 +25,6 @@ def closed_peer_query(
     from types import FrameType
 
     from sqlaero import connect
-    from sqlaero.errors import SQLAeroErrorCode
 
     signals = 0
 
@@ -139,6 +138,7 @@ def test_single_message_exceeding_result_capacity_retires_unfinished_stream(labe
     with pytest.raises(OperationalError) as immediate:
         cursor.fetchone()
     assert immediate.value.is_server_error is False
+    assert immediate.value.code == SQLAeroErrorCode.RESOURCE_LIMIT
     assert connection.closed
     assert cursor.row_count is None and cursor.batch_row_count is None
     assert cursor.columns is columns
@@ -194,7 +194,7 @@ def test_closed_decode_cache_requires_the_entire_set_to_be_complete(label: str, 
 def test_failed_later_binding_keeps_trusted_ss_prefix_local_after_close(label: str) -> None:
     connection = live(label)
     cursor = connection.cursor(streaming=True)
-    with pytest.raises(Exception) as immediate:
+    with pytest.raises(TypeError) as immediate:
         cursor.executemany('SELECT %s AS value', [(7,), (object(),)])
     original = immediate.value
     assert cursor.row_count == 1 and cursor.batch_row_count is None

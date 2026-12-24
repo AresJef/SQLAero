@@ -21,6 +21,7 @@ def test_successful_transaction_drains_before_commit_and_closes_only_owned_curso
         assert cursor.closed and cursor.columns is metadata
         assert cursor.row_count == cursor.batch_row_count == 2
         assert connection.closed is False
+        connection.rollback()
         with connection.cursor() as check:
             check.execute("SELECT v FROM ss_tx ORDER BY v")
             assert check.fetchall() == ((1,), (2,))

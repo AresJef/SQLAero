@@ -219,8 +219,9 @@ def test_vector_out(label: str, backend: str, monkeypatch: pytest.MonkeyPatch) -
                         patch.undo()
                         batch = cur.fetchall()
                         patch.setitem(sys.modules, "numpy", None)
-                    while cur.nextset():
-                        assert cur.description is None
+                    assert cur.nextset() is True
+                    assert cur.description is None
+                    assert cur.nextset() is None
                     if label == "97":
                         with pytest.raises(ModuleNotFoundError) as absent:
                             _ = cur.call_output_params
@@ -246,8 +247,9 @@ def test_vector_out(label: str, backend: str, monkeypatch: pytest.MonkeyPatch) -
                     initial = sqlaero.Vector([9, 8, 7])
                     cur.callproc(name, (None, initial), parameter_modes=("OUT", "INOUT"))
                     assert rows(cur.fetchall(), backend) == [(7,)]
-                    while cur.nextset():
-                        assert cur.description is None
+                    assert cur.nextset() is True
+                    assert cur.description is None
+                    assert cur.nextset() is None
                     check_array(cur.call_output_params[1], RAW)
                     assert initial.values == (9., 8., 7.)
         finally:

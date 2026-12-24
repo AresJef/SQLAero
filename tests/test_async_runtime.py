@@ -222,7 +222,7 @@ def test_forked_child_runs_inherited_exit_hook_on_normal_exit() -> None:
     """)
 
 
-@pytest.mark.parametrize("mode", ["slow", "fast", "closed"])
+@pytest.mark.parametrize("mode", [pytest.param("slow", marks=pytest.mark.heavy), "fast", "closed"])
 def test_shutdown_waits_for_loop_post(mode: str) -> None:
     isolated(f"mode = {mode!r}\n" + textwrap.dedent("""
         import asyncio

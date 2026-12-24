@@ -28,7 +28,7 @@ if __name__ == "__main__":
 from sqlaero import CustomEscape
 from sqlaero.errors import InterfaceError, SQLAeroErrorCode
 from tests._support.loopback import endpoint, assert_fork_drops_client
-from tests._support.subprocess_runner import isolated_file as isolated
+from tests._support.subprocess_runner import isolated_file as isolated, supervised_fork
 from tests._support.wire import OK, frame, receive
 
 bridge: Any = import_module("sqlaero._async_bridge")
@@ -665,11 +665,18 @@ def test_p4_blocking_isolation() -> None:
         async with endpoint() as (port, reader, accepted):
             async with bridge._acquire(port) as peer:
                 writer = await accepted
-                slow = [asyncio.create_task(bridge._slow(peer, 600)) for _ in range(16)]
-                await asyncio.sleep(0.05)
-                # A short blocking job must queue behind the sixteen sleepers.
-                queued = asyncio.create_task(bridge._slow(peer, 1))
-                await asyncio.sleep(0.03)
+                submitted = asyncio.Event()
+                slow = [bridge._Waiter(peer.slow(600)) for _ in range(16)]
+
+                def submit() -> None:
+                    for waiter in slow:
+                        waiter.start()
+                    submitted.set()
+
+                asyncio.get_running_loop().call_soon(submit)
+                await asyncio.wait_for(submitted.wait(), 2)
+                queued = bridge._Waiter(peer.slow(1))
+                queued.start()
                 assert not queued.done()
                 start = time.monotonic()
                 await exchange(peer, reader, writer)
@@ -682,7 +689,7 @@ def test_p4_blocking_isolation() -> None:
                     assert task.cancel()
                 await asyncio.gather(*slow, return_exceptions=True)
                 assert all(task.cancelled() for task in slow)
-                await asyncio.sleep(0.65)
+                assert await asyncio.wait_for(bridge._slow(peer, 1), 3) == 0
             assert await reader.read() == b""
 
     asyncio.run(run())
@@ -925,7 +932,11 @@ def test_operation_releases_waiter_reference(action: str) -> None:
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")
-def test_fork_ignores_unix_socket_pair(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_fork_ignores_unix_socket_pair() -> None:
+    supervised_fork(__name__, "fork_socket_pair")
+
+
+def fork_socket_pair() -> None:
     getpeername = socket.socket.getpeername
 
     def checked_peer(probe: socket.socket) -> Any:
@@ -941,7 +952,7 @@ def test_fork_ignores_unix_socket_pair(monkeypatch: pytest.MonkeyPatch) -> None:
             try:
                 await accepted
                 left, right = socket.socketpair()  # AF_UNIX on fork-capable platforms.
-                with left, right, monkeypatch.context() as patch:
+                with left, right, pytest.MonkeyPatch.context() as patch:
                     patch.setattr(socket.socket, "getpeername", checked_peer)
                     assert_fork_drops_client(port)
                     left.sendall(b"x")
@@ -953,8 +964,7 @@ def test_fork_ignores_unix_socket_pair(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")
-def test_fork_cancels_undelivered_operation(monkeypatch: pytest.MonkeyPatch) -> None:
-    from sqlaero import aconnect
+def test_fork_cancels_undelivered_operation() -> None:
     from tests._support.loopback import capture
     from tests._support.commands import expect_command, silence
 
@@ -962,8 +972,17 @@ def test_fork_cancels_undelivered_operation(monkeypatch: pytest.MonkeyPatch) -> 
         expect_command(peer, b"\x03DO 1", OK)
         silence(peer)
 
+    with capture(server) as settings:
+        supervised_fork(__name__, "fork_undelivered", settings.port)
+
+
+def fork_undelivered(port: int) -> None:
+    from sqlaero import ConnectOptions, SSL, aconnect
+
+    settings = ConnectOptions(user="fixture", port=port, ssl=SSL(mode="DISABLED"), operation_timeout=5)
+
     async def run() -> None:
-        with capture(server) as settings:
+        with pytest.MonkeyPatch.context() as monkeypatch:
             conn = await aconnect(settings)
             ready = asyncio.Event()
             # Park the result with its lease outside the runtime. Shutting

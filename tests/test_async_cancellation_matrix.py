@@ -440,9 +440,15 @@ def test_savepoints() -> None:
                             with pytest.raises(error):
                                 invalid: Any = name
                                 await op(invalid)
-                        task = asyncio.create_task(op("cancel"))
-                        await asyncio.sleep(0)
-                        task.cancel()
+                        queued = asyncio.Event()
+
+                        def hold_start(_waiter: object) -> None:
+                            queued.set()
+
+                        with patch.object(_async_bridge._Waiter, "start", hold_start):
+                            task = asyncio.create_task(op("cancel"))
+                            await asyncio.wait_for(queued.wait(), 3)
+                            task.cancel()
                         with pytest.raises(asyncio.CancelledError):
                             await task
                         assert not c.closed
@@ -516,7 +522,6 @@ def test_ping_after_deferred_statement_close(reset: bool) -> None:
         cur = c.cursor(prepared=True)
         await cur.execute("DO 1")
         await wait_until(done.is_set)
-        await asyncio.sleep(0.04)
         assert await c.ping() is (not reset)
         assert c.closed is reset
         await c.close()
@@ -718,6 +723,12 @@ async def call_deadline(
     point: str, streaming: bool, combined: bool, close: bool = False
 ) -> None:
     received: list[bytes] = []
+    gate_delivery = combined and not streaming and point in ("business", "output")
+    receiving, sent = Event(), Event()
+    timeout = 0.12
+
+    def checkpoint() -> None:
+        assert receiving.wait(3), "driver never reached the target response"
 
     def peer(sock: socket.socket) -> None:
         request = _request(sock)
@@ -730,7 +741,7 @@ async def call_deadline(
             sequence += len(frames)
 
         if point == "init":
-            time.sleep(0.15)
+            checkpoint()
         send([_ok(10 if combined else 2)])
         if point != "init":
             if not combined:
@@ -739,7 +750,7 @@ async def call_deadline(
             if point == "business":
                 send(_rows([column("x")], [], status=10))
             if point in ("business", "tail"):
-                time.sleep(0.15)
+                checkpoint()
             send([_ok(10 if combined else 2)])
             if point == "output":
                 if not combined:
@@ -749,8 +760,9 @@ async def call_deadline(
                 if combined and streaming:
                     send(output[:-1])
                     output = output[-1:]
-                time.sleep(0.15)
+                checkpoint()
                 send(output)
+        sent.set()
         while True:
             data = sock.recv(4096)
             if not data:
@@ -759,7 +771,7 @@ async def call_deadline(
 
     with capture(peer) as opts:
         c = await aconnect(
-            opts.replace(multi_statements=combined, operation_timeout=0.4)
+            opts.replace(multi_statements=combined, operation_timeout=timeout)
         )
         cur = c.cursor(streaming=streaming)
         action = cur.callproc("managed", (5, None), parameter_modes=("IN", "OUT"))
@@ -771,28 +783,33 @@ async def call_deadline(
             assert cur.call_output_params is None
             action = cur.close() if close else cur.nextset()
             stage = "cursor.close" if close else "cursor.nextset"
-        gate_delivery = combined and not streaming and point in ("business", "output")
-        wakes = 0
+        # SET, business result, and OUT each have a delivery. A streaming
+        # continuation starts after its prefix was already delivered.
+        target = {"init": 1, "tail": 2, "business": 3, "output": 3}[point]
+        if streaming and point in ("business", "output"):
+            target = 3 if combined and point == "output" else 1
+        starts = wakes = 0
+        start = _async_bridge._Waiter.start
+        wake = _async_bridge._Waiter._wake
+
+        def start_response(waiter: _async_bridge._Waiter) -> None:
+            nonlocal starts
+            start(waiter)
+            starts += 1
+            if starts == target:
+                receiving.set()
+
+        def delay_response(waiter: _async_bridge._Waiter) -> None:
+            nonlocal wakes
+            wakes += 1
+            if wakes == target:
+                assert sent.wait(3)
+                time.sleep(timeout + 0.04)
+            wake(waiter)
+
         try:
-            if gate_delivery:
-                # Let SET and the next buffered response reach the driver before
-                # stalling the third delivery on the event loop across the deadline.
-                original_wake = _async_bridge._Waiter._wake
-
-                def delay_third(self: _async_bridge._Waiter) -> None:
-                    nonlocal wakes
-                    wakes += 1
-                    if wakes == 3:
-                        time.sleep(0.65)
-                    original_wake(self)
-
-                _async_bridge._Waiter._wake = delay_third
-                try:
-                    await action
-                finally:
-                    _async_bridge._Waiter._wake = original_wake
-            else:
-                asyncio.get_running_loop().call_later(0.03, time.sleep, 0.65)
+            with patch.object(_async_bridge._Waiter, "start", start_response), \
+                    patch.object(_async_bridge._Waiter, "_wake", delay_response):
                 await action
         except SQLAeroError as e:
             notes = [
@@ -802,6 +819,7 @@ async def call_deadline(
             ]
             output: Any = cur.call_output_params
             ping = await c.ping()
+            assert starts == wakes == target and sent.is_set()
             assert e.code == 65544 and e.error_info.stage == stage
             assert c.closed is True and ping is False
             assert len(notes) == 1 and "private cleanup confirmed=false" in notes[0]
@@ -851,11 +869,22 @@ def test_parallel_open_eof(close: bool, good: int) -> None:
             await wait_until(lambda: len(ready) == 3 and p.stats().idle == good)
             if close:
                 await p.close()
-            gate.set()
-            # Let all three peers report EOF before the loop publishes the first failure.
-            time.sleep(0.12)
-            with pytest.raises(SQLAeroError) as exc:
-                await t
+            # A socket close alone cannot prove that Tokio delivered the EOF.
+            # Publish all three completed handshakes in the same loop turn.
+            failures: list[_async_bridge._Waiter] = []
+            wake = _async_bridge._Waiter._wake
+
+            def collect(waiter: _async_bridge._Waiter) -> None:
+                failures.append(waiter)
+                if len(failures) == 3:
+                    for failed in failures:
+                        wake(failed)
+
+            with patch.object(_async_bridge._Waiter, "_wake", collect):
+                gate.set()
+                with pytest.raises(SQLAeroError) as exc:
+                    await asyncio.wait_for(t, 4)
+            assert len(failures) == 3
             assert exc.value.code == 65548
             stats(
                 p,
@@ -1240,9 +1269,15 @@ def test_pool_unsent_cancel_settlement() -> None:
     async def run() -> None:
         pool = AsyncPool(settings, min_size=0, max_size=1)
         conn = await pool.acquire()
-        task = asyncio.create_task(conn.cursor().execute("DO 1"))
-        await asyncio.sleep(0)
-        assert task.cancel("unsent")
+        queued = asyncio.Event()
+
+        def hold_start(_waiter: object) -> None:
+            queued.set()
+
+        with patch.object(_async_bridge._Waiter, "start", hold_start):
+            task = asyncio.create_task(conn.cursor().execute("DO 1"))
+            await asyncio.wait_for(queued.wait(), 3)
+            assert task.cancel("unsent")
         with pytest.raises(asyncio.CancelledError, match="unsent"):
             await task
         assert not conn.closed and await conn.ping()
@@ -1362,9 +1397,17 @@ def test_pool_unclaimed_settlement(response: str, close_first: bool) -> None:
                 task = asyncio.create_task(conn.cursor(streaming=True).execute("SELECT 1"))
             else:
                 task = asyncio.create_task(conn.ping())
-            await asyncio.sleep(0)
-            await asyncio.sleep(0)
-            assert posted.wait(4) and not task.done()
+            started = asyncio.Event()
+            start = _async_bridge._Waiter.start
+
+            def observe(waiter: _async_bridge._Waiter) -> None:
+                start(waiter)
+                started.set()
+
+            with patch.object(_async_bridge._Waiter, "start", observe):
+                async with asyncio.timeout(3):
+                    await started.wait()
+                assert posted.wait(4) and not task.done()
         assert conn.closed is (response in ("eof", "timeout"))
         assert task.cancel("stop")
         cancelled = int(response == "header")
