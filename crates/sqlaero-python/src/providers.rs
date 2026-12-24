@@ -512,7 +512,7 @@ impl Drop for AllocationProbe<'_> {
 }
 
 #[cfg(test)]
-pub(crate) use tests::skip_missing_pyarrow;
+pub(crate) use tests::{Slot, skip_missing_pyarrow, skip_missing_pyarrow_na};
 
 #[cfg(test)]
 mod tests {
@@ -526,6 +526,30 @@ mod tests {
         }
         let util = py.import("importlib.util")?;
         Ok(util.call_method1("find_spec", ("pyarrow",))?.is_none())
+    }
+
+    fn na_marker(test: &str) -> String {
+        format!("SQLAERO_RUST_NA:{test}:windows-aarch64-no-pyarrow")
+    }
+
+    pub(crate) fn skip_missing_pyarrow_na(py: Python<'_>) -> PyResult<bool> {
+        if !skip_missing_pyarrow(py)? {
+            return Ok(false);
+        }
+        let thread = std::thread::current();
+        eprintln!(
+            "{}",
+            na_marker(thread.name().expect("named libtest thread"))
+        );
+        Ok(true)
+    }
+
+    #[test]
+    fn missing_pyarrow_marker_preserves_full_test_path() {
+        assert_eq!(
+            na_marker("output::columnar::tests::example"),
+            "SQLAERO_RUST_NA:output::columnar::tests::example:windows-aarch64-no-pyarrow"
+        );
     }
 
     #[pyclass]
@@ -547,14 +571,14 @@ mod tests {
     }
 
     /// Restore interpreter state on assertion failure as well as success.
-    struct Slot<'py> {
+    pub(crate) struct Slot<'py> {
         modules: Bound<'py, PyDict>,
         name: &'static str,
         previous: Option<Bound<'py, PyAny>>,
     }
 
     impl<'py> Slot<'py> {
-        fn install(module: &Bound<'py, PyModule>, name: &'static str) -> Self {
+        pub(crate) fn install(module: &Bound<'py, PyAny>, name: &'static str) -> Self {
             let modules = module_dict(module.py());
             let previous = modules.get_item(name).unwrap();
             modules.set_item(name, module).unwrap();
@@ -569,9 +593,9 @@ mod tests {
     impl Drop for Slot<'_> {
         fn drop(&mut self) {
             if let Some(value) = &self.previous {
-                self.modules.set_item(self.name, value).unwrap();
+                let _ = self.modules.set_item(self.name, value);
             } else {
-                self.modules.del_item(self.name).unwrap();
+                let _ = self.modules.del_item(self.name);
             }
         }
     }

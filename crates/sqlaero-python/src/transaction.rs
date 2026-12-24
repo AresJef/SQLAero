@@ -539,12 +539,14 @@ def reject(context, expected, code=None):
     raise AssertionError("unexpected transaction entry")
 
 class ArrowLoader:
+    calls = 0
     def find_spec(self, fullname, path, target=None):
         if fullname == "pyarrow":
             return spec_from_loader(fullname, self)
     def create_module(self, spec):
         return None
     def exec_module(self, module):
+        self.calls += 1
         if failure is not None:
             raise failure
         module.__version__ = version
@@ -559,21 +561,25 @@ sys.meta_path.insert(0, loader)
 try:
     conn.decode_json = True
     reject(tx, m.NotSupportedError, 65556)
+    assert loader.calls == 0
     conn.decode_json = False
     failure = ModuleNotFoundError(name="pyarrow")
     assert reject(tx, ModuleNotFoundError).name == "pyarrow"
+    assert loader.calls == 1
     for failure in (ModuleNotFoundError(name="dependency"), KeyboardInterrupt()):
         assert reject(tx, type(failure)) is failure
+    assert loader.calls == 3
     failure = None
     delay_import = False
     version = "17.0.0"
     reject(tx, m.NotSupportedError, 65556)
+    assert loader.calls == 4
     sys.modules.pop("pyarrow")
     delay_import = True
     version = "18.0.0"
     conn.operation_timeout = 0.02
     reject(tx, m.OperationalTimeoutError, 65544)
-    assert not conn.closed
+    assert loader.calls == 5 and not conn.closed
 finally:
     sys.meta_path.remove(loader)
     sys.modules.pop("pyarrow", None)

@@ -803,15 +803,13 @@ for a in (v, empty):
                     ClientErrorCode::DecodeContent as u32
                 );
             }
-            let capi = py.import("_testcapi")?;
-            let enable = capi.getattr("set_nomemory")?;
-            let disable = capi.getattr("remove_mem_hooks")?;
+            let probe = crate::providers::AllocationProbe::new(py)?;
             let data = vec![0_u8; WORK_BYTES + 4];
             let budget = control::Control::unlimited();
             for control in [None, Some(&budget as &dyn Checkpoint)] {
-                enable.call1((0, 1))?;
-                let result = field_checked(py, &data, plan, &types, None, control);
-                disable.call0()?;
+                let (result, ignored) =
+                    probe.run(0, || field_checked(py, &data, plan, &types, None, control))?;
+                assert!(!ignored);
                 assert!(result.unwrap_err().is_instance_of::<PyMemoryError>(py));
                 let array = field_checked(py, &data, plan, &types, None, control)?;
                 assert_eq!(array.len()?, data.len() / 4);

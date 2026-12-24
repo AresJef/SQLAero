@@ -1169,6 +1169,15 @@ mod tests {
             None,
         )
     }
+    fn configure_call_peer(lease: &mut CommandLease<'_>) {
+        use sqlaero_core::protocol::CapabilityFlags;
+        lease.session().unwrap().capabilities = CapabilityFlags::CLIENT_PROTOCOL_41
+            | CapabilityFlags::CLIENT_DEPRECATE_EOF
+            | CapabilityFlags::CLIENT_SESSION_TRACK
+            | CapabilityFlags::CLIENT_MULTI_RESULTS
+            | CapabilityFlags::CLIENT_PS_MULTI_RESULTS;
+    }
+
     fn connected(py: Python<'_>, label: &str, multi: bool) -> Py<Connection> {
         connected_compressed(py, label, multi, None)
     }
@@ -1196,12 +1205,26 @@ mod tests {
             .set_item("password", state.get_item("test_password").unwrap())
             .unwrap();
         kwargs.set_item("database", "sqlaero_test").unwrap();
-        kwargs
-            .set_item(
-                "unix_socket",
-                root.join(format!("{label}.sock")).to_str().unwrap(),
-            )
-            .unwrap();
+        if cfg!(windows) {
+            kwargs.set_item("host", "127.0.0.1").unwrap();
+            let port = state.get_item("port").unwrap().extract::<String>().unwrap();
+            kwargs
+                .set_item("port", port.parse::<u16>().unwrap())
+                .unwrap();
+            kwargs
+                .set_item(
+                    "server_public_key",
+                    root.join(label).join("data/public_key.pem"),
+                )
+                .unwrap();
+        } else {
+            kwargs
+                .set_item(
+                    "unix_socket",
+                    root.join(format!("{label}.sock")).to_str().unwrap(),
+                )
+                .unwrap();
+        }
         kwargs.set_item("operation_timeout", 5).unwrap();
         kwargs.set_item("multi_statements", multi).unwrap();
         if let Some(compression) = compression {
@@ -1215,6 +1238,45 @@ mod tests {
             .extract()
             .unwrap()
     }
+    // A separate session can clean up even when the CALL retires its connection.
+    struct Procedure<'py> {
+        observer: Bound<'py, Connection>,
+        name: String,
+    }
+
+    impl<'py> Procedure<'py> {
+        fn new(py: Python<'py>, label: &str, kind: &str) -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let prefix =
+                std::env::var("SQLAERO_TEST_CALLPROC_PREFIX").unwrap_or_else(|_| "c_flow".into());
+            assert!(
+                prefix
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            );
+            Self {
+                observer: connected(py, label, false).into_bound(py),
+                name: format!("{prefix}_{kind}_{}_{id}", std::process::id()),
+            }
+        }
+    }
+
+    impl Drop for Procedure<'_> {
+        fn drop(&mut self) {
+            let sql = format!("DROP PROCEDURE IF EXISTS {}", self.name);
+            let result = self
+                .observer
+                .call_method0("cursor")
+                .and_then(|cursor| cursor.call_method1("execute", (sql,)));
+            if let Err(error) = result {
+                eprintln!("failed to drop {}: {error}", self.name);
+            }
+            let _ = self.observer.call_method0("close");
+        }
+    }
+
     fn sql(
         py: Python<'_>,
         connection: &Connection,
@@ -1363,7 +1425,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires C's two owned MySQL fixtures and CP313 embedded test runner"]
+    #[ignore = "requires isolated MySQL 8.4 and 9.7 fixtures"]
     fn real_text_combined_split_and_prepared_preserve_business_output_and_cleanup() {
         Python::initialize();
         Python::attach(|py| {
@@ -1375,23 +1437,21 @@ mod tests {
                             let connection = owner.borrow(py);
                             let mut operation = budget();
                             let mut lease = connection.acquire(py, &mut operation).unwrap();
+                            let procedure = Procedure::new(py, label, "ok");
+                            let name = &procedure.name;
                             sql(
                                 py,
                                 &connection,
                                 &mut lease,
-                                "DROP PROCEDURE IF EXISTS c_flow_ok",
-                            );
-                            sql(
-                                py,
-                                &connection,
-                                &mut lease,
-                                "CREATE PROCEDURE c_flow_ok(IN a BIGINT,OUT b BIGINT,INOUT c BIGINT) BEGIN SELECT a AS n WHERE FALSE; SELECT a AS n; SELECT a AS n UNION ALL SELECT a+1 UNION ALL SELECT a+2; SET b=-9223372036854775808; SET c=c+1; END",
+                                &format!(
+                                    "CREATE PROCEDURE {name}(IN a BIGINT,OUT b BIGINT,INOUT c BIGINT) BEGIN SELECT a AS n WHERE FALSE; SELECT a AS n; SELECT a AS n UNION ALL SELECT a+1 UNION ALL SELECT a+2; SET b=-9223372036854775808; SET c=c+1; END"
+                                ),
                             );
                             let (native, prefix) = native_call(
                                 py,
                                 &connection,
                                 &mut lease,
-                                "c_flow_ok",
+                                name,
                                 prepared,
                                 &mut operation,
                             );
@@ -1461,7 +1521,6 @@ mod tests {
                             eprintln!(
                                 "MySQL {label} prepared={prepared} multi={multi} streaming={streaming}: business 0/1/3+tail, exact native outputs, cleanup confirmed"
                             );
-                            sql(py, &connection, &mut lease, "DROP PROCEDURE c_flow_ok");
                             drop(lease);
                             drop(connection);
                             owner.bind(py).call_method0("close").unwrap();
@@ -1473,7 +1532,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires C's two owned MySQL fixtures and CP313 embedded test runner"]
+    #[ignore = "requires isolated MySQL 8.4 and 9.7 fixtures"]
     fn real_call_error_cleans_once_and_cleanup_error_preserves_confirmed_values() {
         Python::initialize();
         Python::attach(|py| {
@@ -1484,12 +1543,8 @@ mod tests {
                         let connection = owner.borrow(py);
                         let mut operation = budget();
                         let mut lease = connection.acquire(py, &mut operation).unwrap();
-                        sql(
-                            py,
-                            &connection,
-                            &mut lease,
-                            "DROP PROCEDURE IF EXISTS c_flow_error",
-                        );
+                        let procedure = Procedure::new(py, label, "error");
+                        let name = &procedure.name;
                         let body = if cleanup_error {
                             "SET b=99; SET c=c+1;"
                         } else {
@@ -1500,17 +1555,11 @@ mod tests {
                             &connection,
                             &mut lease,
                             &format!(
-                                "CREATE PROCEDURE c_flow_error(IN a BIGINT,OUT b BIGINT,INOUT c BIGINT) BEGIN {body} END"
+                                "CREATE PROCEDURE {name}(IN a BIGINT,OUT b BIGINT,INOUT c BIGINT) BEGIN {body} END"
                             ),
                         );
-                        let (mut native, prefix) = native_call(
-                            py,
-                            &connection,
-                            &mut lease,
-                            "c_flow_error",
-                            false,
-                            &mut operation,
-                        );
+                        let (mut native, prefix) =
+                            native_call(py, &connection, &mut lease, name, false, &mut operation);
                         if cleanup_error {
                             native.cleanup = Some(b"\x03THIS IS NOT SQL".to_vec());
                         }
@@ -1576,21 +1625,10 @@ mod tests {
                                 panic!("cleaned slots")
                             };
                             assert_eq!(numbers(&rows), [vec![1, 1]]);
-                            sql(py, &connection, &mut lease, "DROP PROCEDURE c_flow_error");
                         }
                         drop(lease);
                         drop(connection);
                         owner.bind(py).call_method0("close").unwrap();
-                        if cleanup_error {
-                            let observer = connected(py, label, false);
-                            let connection = observer.borrow(py);
-                            let mut operation = budget();
-                            let mut lease = connection.acquire(py, &mut operation).unwrap();
-                            sql(py, &connection, &mut lease, "DROP PROCEDURE c_flow_error");
-                            drop(lease);
-                            drop(connection);
-                            observer.bind(py).call_method0("close").unwrap();
-                        }
                     }
                 }
             }
@@ -1598,24 +1636,22 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires C's fixture for host state and a controlled native socket peer"]
     fn complete_native_out_requires_a_confirmed_tail_even_after_err_truncation_or_expiry() {
         use sqlaero_core::protocol::framing::{self, Sequence};
-        use sqlaero_core::transport::channel::{Channel, ControlStep};
-        use sqlaero_core::transport::deadline::Direction;
-        use sqlaero_core::transport::socket::Transport;
+        use sqlaero_core::transport::channel::ControlStep;
         use std::io::Write;
-        use std::net::TcpListener;
         Python::initialize();
         Python::attach(|py| {
             for streaming in [false, true] {
                 for tail in 0..3 {
                     let truncated = tail == 1;
                     let expired = tail == 2;
-                    let owner = connected(py, "84", false);
+                    let (owner, mut socket) =
+                        crate::connection::tests::connected_pair_with_limit(py, LIMIT);
                     let connection = owner.borrow(py);
                     let mut operation = budget();
                     let mut lease = connection.acquire(py, &mut operation).unwrap();
+                    configure_call_peer(&mut lease);
                     let (context, ansi, _) = connection.context(py).unwrap();
                     let proc_name = PyString::new(py, "c_flow_controlled");
                     let args = py.eval(c"(5,None,10)", None, None).unwrap();
@@ -1660,10 +1696,7 @@ mod tests {
                         &operation,
                     )
                     .unwrap();
-                    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-                    let address = listener.local_addr().unwrap();
                     let server = std::thread::spawn(move || {
-                        let (mut socket, _) = listener.accept().unwrap();
                         socket
                             .set_read_timeout(Some(Duration::from_secs(3)))
                             .unwrap();
@@ -1713,20 +1746,13 @@ mod tests {
                             .unwrap();
                         }
                     });
-                    let mut channel = Channel::new(Transport::tcp(address).unwrap(), false);
-                    while !channel.connected().unwrap() {
-                        channel.wait(Direction::Write, &mut operation).unwrap();
-                    }
+                    let channel = &mut lease.session().unwrap().channel;
                     loop {
                         let internal = if streaming {
                             match flow
                                 .state
                                 .current
-                                .advance_managed_stream(
-                                    &mut channel,
-                                    &mut operation,
-                                    NonZeroUsize::MIN,
-                                )
+                                .advance_managed_stream(channel, &mut operation, NonZeroUsize::MIN)
                                 .unwrap()
                             {
                                 ControlStep::Ready(Managed::InternalOutput { .. }) => true,
@@ -1737,7 +1763,7 @@ mod tests {
                             match flow
                                 .state
                                 .current
-                                .advance_managed(&mut channel, &mut operation)
+                                .advance_managed(channel, &mut operation)
                                 .unwrap()
                             {
                                 ControlStep::Ready(Managed::InternalOutput { .. }) => true,
@@ -1771,11 +1797,7 @@ mod tests {
                         let result = if streaming {
                             flow.state
                                 .current
-                                .advance_managed_stream(
-                                    &mut channel,
-                                    &mut operation,
-                                    NonZeroUsize::MIN,
-                                )
+                                .advance_managed_stream(channel, &mut operation, NonZeroUsize::MIN)
                                 .map(|step| match step {
                                     ControlStep::Control => (),
                                     _ => panic!("no successful CALL tail"),
@@ -1783,7 +1805,7 @@ mod tests {
                         } else {
                             flow.state
                                 .current
-                                .advance_managed(&mut channel, &mut operation)
+                                .advance_managed(channel, &mut operation)
                                 .map(|step| match step {
                                     ControlStep::Control => (),
                                     _ => panic!("no successful CALL tail"),
@@ -1832,7 +1854,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires C's two owned MySQL fixtures"]
+    #[ignore = "requires isolated MySQL 8.4 and 9.7 fixtures"]
     fn capacity_preflight_splits_without_toggling_multi_statements() {
         Python::initialize();
         Python::attach(|py| {
@@ -1842,27 +1864,19 @@ mod tests {
                     let connection = owner.borrow(py);
                     let mut operation = budget();
                     let mut lease = connection.acquire(py, &mut operation).unwrap();
+                    let procedure = Procedure::new(py, label, "capacity");
+                    let name = &procedure.name;
                     sql(
                         py,
                         &connection,
                         &mut lease,
-                        "DROP PROCEDURE IF EXISTS c_flow_capacity",
-                    );
-                    sql(
-                        py,
-                        &connection,
-                        &mut lease,
-                        "CREATE PROCEDURE c_flow_capacity(IN a BIGINT,OUT b BIGINT,INOUT c BIGINT) BEGIN SET b=a; SET c=c+1; END",
+                        &format!(
+                            "CREATE PROCEDURE {name}(IN a BIGINT,OUT b BIGINT,INOUT c BIGINT) BEGIN SET b=a; SET c=c+1; END"
+                        ),
                     );
                     let options_before = option_counter(py, &connection, &mut lease);
-                    let (native, _) = native_call(
-                        py,
-                        &connection,
-                        &mut lease,
-                        "c_flow_capacity",
-                        false,
-                        &mut operation,
-                    );
+                    let (native, _) =
+                        native_call(py, &connection, &mut lease, name, false, &mut operation);
                     let limit = [
                         native.initialize.as_ref().unwrap().len(),
                         native.call.bytes.len(),
@@ -1924,12 +1938,6 @@ mod tests {
                         option_counter(py, &connection, &mut lease),
                         options_before + 2
                     );
-                    sql(
-                        py,
-                        &connection,
-                        &mut lease,
-                        "DROP PROCEDURE c_flow_capacity",
-                    );
                     drop(lease);
                     drop(connection);
                     owner.bind(py).call_method0("close").unwrap();
@@ -1939,7 +1947,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires C's two owned MySQL fixtures"]
+    #[ignore = "requires isolated MySQL 8.4 and 9.7 fixtures"]
     fn private_codec_changes_do_not_reinterpret_the_public_header() {
         Python::initialize();
         Python::attach(|py| {
@@ -1950,20 +1958,18 @@ mod tests {
                         let connection = owner.borrow(py);
                         let mut operation = budget();
                         let mut lease = connection.acquire(py, &mut operation).unwrap();
+                        let procedure = Procedure::new(py, label, "codec");
+                        let name = &procedure.name;
                         sql(
                             py,
                             &connection,
                             &mut lease,
-                            "DROP PROCEDURE IF EXISTS c_flow_codec",
-                        );
-                        sql(
-                            py,
-                            &connection,
-                            &mut lease,
-                            "CREATE PROCEDURE c_flow_codec(OUT b TEXT) BEGIN SELECT 'é' AS `é`; SET SESSION character_set_results='latin1'; SET b='ö'; END",
+                            &format!(
+                                "CREATE PROCEDURE {name}(OUT b TEXT) BEGIN SELECT 'é' AS `é`; SET SESSION character_set_results='latin1'; SET b='ö'; END"
+                            ),
                         );
                         let prefix = super::super::slot_prefix(py, &connection).unwrap();
-                        let name = PyString::new(py, "c_flow_codec");
+                        let name = PyString::new(py, name);
                         let args = py.eval(c"(None,)", None, None).unwrap();
                         let modes = py.eval(c"('OUT',)", None, None).unwrap();
                         let (context, ansi, _) = connection.context(py).unwrap();
@@ -2026,7 +2032,6 @@ mod tests {
                             b"\xf6"
                         );
                         assert!(output.is_ready());
-                        sql(py, &connection, &mut lease, "DROP PROCEDURE c_flow_codec");
                         drop(lease);
                         drop(connection);
                         owner.bind(py).call_method0("close").unwrap();
@@ -2037,7 +2042,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires C's two owned MySQL fixtures"]
+    #[ignore = "requires isolated MySQL 8.4 and 9.7 fixtures"]
     fn in_only_calls_do_not_allocate_slots_and_prepared_direction_mismatch_is_late() {
         Python::initialize();
         Python::attach(|py| {
@@ -2052,16 +2057,14 @@ mod tests {
                             let connection = owner.borrow(py);
                             let mut operation = budget();
                             let mut lease = connection.acquire(py, &mut operation).unwrap();
-                            sql(
-                                py,
-                                &connection,
-                                &mut lease,
-                                "DROP PROCEDURE IF EXISTS c_flow_in",
-                            );
+                            let procedure = Procedure::new(py, label, "in");
+                            let name = &procedure.name;
                             let source = if mismatch {
-                                "CREATE PROCEDURE c_flow_in(IN a BIGINT,OUT b BIGINT,INOUT c BIGINT) BEGIN SELECT a; SET b=99; SET c=c+1; END"
+                                &format!(
+                                    "CREATE PROCEDURE {name}(IN a BIGINT,OUT b BIGINT,INOUT c BIGINT) BEGIN SELECT a; SET b=99; SET c=c+1; END"
+                                )
                             } else {
-                                "CREATE PROCEDURE c_flow_in(IN a BIGINT) SELECT a"
+                                &format!("CREATE PROCEDURE {name}(IN a BIGINT) SELECT a")
                             };
                             sql(py, &connection, &mut lease, source);
                             let args = if mismatch {
@@ -2071,7 +2074,7 @@ mod tests {
                             };
                             let (context, ansi, _) = connection.context(py).unwrap();
                             let mut native = NativeCall::new(
-                                &PyString::new(py, "c_flow_in"),
+                                &PyString::new(py, name),
                                 Some(&args),
                                 None,
                                 None,
@@ -2170,22 +2173,9 @@ mod tests {
                                 assert_eq!(result.len().unwrap(), 0);
                             }
                             assert!(connection.call_slots.get().is_none());
-                            if !mismatch {
-                                sql(py, &connection, &mut lease, "DROP PROCEDURE c_flow_in");
-                            }
                             drop(lease);
                             drop(connection);
                             owner.bind(py).call_method0("close").unwrap();
-                            if mismatch {
-                                let observer = connected(py, label, false);
-                                let connection = observer.borrow(py);
-                                let mut operation = budget();
-                                let mut lease = connection.acquire(py, &mut operation).unwrap();
-                                sql(py, &connection, &mut lease, "DROP PROCEDURE c_flow_in");
-                                drop(lease);
-                                drop(connection);
-                                observer.bind(py).call_method0("close").unwrap();
-                            }
                         }
                     }
                 }
@@ -2194,7 +2184,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires C's two owned MySQL fixtures"]
+    #[ignore = "requires isolated MySQL 8.4 and 9.7 fixtures"]
     fn compressed_call_sequences_reuse_the_common_driver() {
         Python::initialize();
         Python::attach(|py| {
@@ -2217,26 +2207,18 @@ mod tests {
                 let connection = owner.borrow(py);
                 let mut operation = budget();
                 let mut lease = connection.acquire(py, &mut operation).unwrap();
+                let procedure = Procedure::new(py, label, "compressed");
+                let name = &procedure.name;
                 sql(
                     py,
                     &connection,
                     &mut lease,
-                    "DROP PROCEDURE IF EXISTS c_flow_compressed",
+                    &format!(
+                        "CREATE PROCEDURE {name}(IN a BIGINT,OUT b BIGINT,INOUT c BIGINT) BEGIN SELECT REPEAT('x',30000); SET b=a; SET c=c+1; END"
+                    ),
                 );
-                sql(
-                    py,
-                    &connection,
-                    &mut lease,
-                    "CREATE PROCEDURE c_flow_compressed(IN a BIGINT,OUT b BIGINT,INOUT c BIGINT) BEGIN SELECT REPEAT('x',30000); SET b=a; SET c=c+1; END",
-                );
-                let (native, _) = native_call(
-                    py,
-                    &connection,
-                    &mut lease,
-                    "c_flow_compressed",
-                    prepared,
-                    &mut operation,
-                );
+                let (native, _) =
+                    native_call(py, &connection, &mut lease, name, prepared, &mut operation);
                 let output = Output::new(
                     py,
                     &native.output_positions,
@@ -2276,12 +2258,6 @@ mod tests {
                 );
                 assert!(flow.call_completed() && flow.synchronized() && output.is_ready());
                 assert_eq!(numbers(output.rows.get().unwrap()), [vec![5, 11]]);
-                sql(
-                    py,
-                    &connection,
-                    &mut lease,
-                    "DROP PROCEDURE c_flow_compressed",
-                );
                 drop(lease);
                 drop(connection);
                 owner.bind(py).call_method0("close").unwrap();
@@ -2290,23 +2266,20 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires C's fixture host and its existing controlled native peer"]
     fn host_publication_failure_preserves_the_actual_no_row_call_tail_kind() {
         use sqlaero_core::protocol::framing::{self, Sequence};
-        use sqlaero_core::transport::channel::Channel;
-        use sqlaero_core::transport::deadline::Direction as IoDirection;
-        use sqlaero_core::transport::socket::Transport;
-        use std::net::TcpListener;
         Python::initialize();
         Python::attach(|py| {
             for streaming in [false, true] {
                 for kind in 0..3 {
                     let zero_row_business = kind == 1;
                     let combined = kind == 2;
-                    let owner = connected(py, "84", combined);
+                    let (owner, mut socket) =
+                        crate::connection::tests::connected_pair_with_limit(py, LIMIT);
                     let connection = owner.borrow(py);
                     let mut operation = budget();
                     let mut lease = connection.acquire(py, &mut operation).unwrap();
+                    configure_call_peer(&mut lease);
                     let (context, ansi, _) = connection.context(py).unwrap();
                     let args = py.eval(c"(5,None,10)", None, None).unwrap();
                     let modes = py.eval(c"('IN','OUT','INOUT')", None, None).unwrap();
@@ -2367,10 +2340,7 @@ mod tests {
                         &operation,
                     )
                     .unwrap();
-                    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-                    let address = listener.local_addr().unwrap();
                     let server = std::thread::spawn(move || {
-                        let (mut socket, _) = listener.accept().unwrap();
                         socket
                             .set_read_timeout(Some(Duration::from_secs(3)))
                             .unwrap();
@@ -2459,15 +2429,7 @@ mod tests {
                         tail.extend_from_slice(&changes);
                         framing::write_message(&mut socket, &tail, &mut sequence, LIMIT).unwrap();
                     });
-                    let mut channel = Channel::new(Transport::tcp(address).unwrap(), false);
-                    while !channel.connected().unwrap() {
-                        channel.wait(IoDirection::Write, &mut operation).unwrap();
-                    }
-                    // Keep the existing ownership, facts, capabilities and
-                    // driver, replacing only this test connection's transport.
-                    // No second I/O driver or fabricated DriveFailure is used.
-                    let old = std::mem::replace(&mut lease.session().unwrap().channel, channel);
-                    drop(old);
+
                     let failure = loop {
                         let role = if flow.state.phase == Phase::Initialize {
                             CommandRole::InternalControl

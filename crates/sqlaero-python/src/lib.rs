@@ -236,118 +236,156 @@ fn _sqlaero(module: &Bound<'_, PyModule>) -> PyResult<()> {
 }
 
 #[cfg(test)]
-fn in_fresh_process(test: &str, case: &str) -> bool {
-    if let Ok(mode) = std::env::var("SQLAERO_S3A_COLD") {
-        return mode == case;
+fn in_fresh_process<T: std::fmt::Display>(
+    cases: impl IntoIterator<Item = T>,
+    run: impl Fn(T) -> PyResult<()>,
+) -> PyResult<()> {
+    const CASE: &str = "SQLAERO_FRESH_PROCESS_CASE";
+    let thread = std::thread::current();
+    let test = thread.name().expect("named libtest thread");
+    let selected = std::env::var_os(CASE);
+    for case in cases {
+        let key = format!("{test}:{case}");
+        let receipt = format!("SQLAERO_FRESH_CASE_DONE:{key}");
+        if let Some(target) = &selected {
+            if target == key.as_str() {
+                run(case)?;
+                println!("\n{receipt}");
+                return Ok(());
+            }
+            continue;
+        }
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", test, "--test-threads=1", "--nocapture"])
+            .env(CASE, &key)
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success()
+                && stdout.contains("test result: ok. 1 passed;")
+                && stdout.contains("test result: ok. 1 passed; 0 failed; 0 ignored;")
+                && stdout.lines().any(|line| line == receipt),
+            "{key} exited with {}\n{stdout}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr),
+        );
     }
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", test, "--test-threads=1", "--nocapture"])
-        .env("SQLAERO_S3A_COLD", case)
-        .status()
-        .unwrap();
-    assert!(status.success(), "{case}: {status}");
-    false
+    assert!(
+        selected.is_none(),
+        "unknown {CASE} for {test}: {selected:?}"
+    );
+    Ok(())
 }
 
 #[cfg(test)]
 #[test]
 fn r1_registration_oom() -> PyResult<()> {
-    for case in [
-        "cold_cursor",
-        "cold_geometry",
-        "cold_vector",
-        "cold_connect_options",
-        "warm",
-    ] {
-        if !in_fresh_process("r1_registration_oom", case) {
-            continue;
-        }
-        Python::initialize();
-        Python::attach(|py| -> PyResult<()> {
-            let probe = providers::AllocationProbe::new(py)?;
-            let warm = case == "warm";
-            if warm {
-                _sqlaero(&PyModule::new(py, "warm")?)?;
-            }
-            let mut failures = [0; 4];
-            for offset in 0..=if warm { 8 } else { 0 } {
-                for (index, (cold, name)) in [
-                    ("cold_cursor", "ArrowCursor"),
-                    ("cold_geometry", "Geometry"),
-                    ("cold_vector", "Vector"),
-                    ("cold_connect_options", "ConnectOptions"),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    if !warm && case != cold {
-                        continue;
-                    }
-                    let module = PyModule::new(py, "registration")?;
-                    let register = || match name {
-                        "ArrowCursor" => register_cursor::<cursor::ArrowCursor>(&module),
-                        "Geometry" => register_class::<output::geometry::Geometry>(&module),
-                        "ConnectOptions" => {
-                            register_class::<connect_options::ConnectOptions>(&module)
+    in_fresh_process(
+        [
+            "cold_cursor",
+            "cold_geometry",
+            "cold_vector",
+            "cold_connect_options",
+            "warm",
+        ],
+        |case| {
+            Python::initialize();
+            Python::attach(|py| -> PyResult<()> {
+                let probe = providers::AllocationProbe::new(py)?;
+                let warm = case == "warm";
+                if warm {
+                    _sqlaero(&PyModule::new(py, "warm")?)?;
+                }
+                let mut failures = [0; 4];
+                for offset in 0..=if warm { 8 } else { 0 } {
+                    for (index, (cold, name)) in [
+                        ("cold_cursor", "ArrowCursor"),
+                        ("cold_geometry", "Geometry"),
+                        ("cold_vector", "Vector"),
+                        ("cold_connect_options", "ConnectOptions"),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        if !warm && case != cold {
+                            continue;
                         }
-                        _ => register_class::<vector::Vector>(&module),
-                    };
-                    let (result, ignored) = probe.run(offset, register)?;
-                    assert!(!ignored);
-                    if let Err(error) = result {
-                        failures[index] += 1;
-                        assert!(
-                            error
-                                .get_type(py)
-                                .is(py.get_type::<pyo3::exceptions::PyMemoryError>()),
-                            "{case} {offset} {error:?}"
-                        );
-                        register()?;
-                    } else {
-                        assert!(warm);
-                    }
-                    assert!(module.hasattr(name)?);
-                    assert_eq!(module.index()?.extract::<Vec<String>>()?, [name]);
-                }
-            }
-            if warm {
-                assert!(failures.iter().all(|&n| n > 0));
-            }
-            let module = PyModule::new(py, "retry")?;
-            _sqlaero(&module)?;
-            assert!(!module.hasattr("_ArrowStreamExport")?);
-            for suffix in [
-                "Cursor",
-                "DictCursor",
-                "ArrowCursor",
-                "PolarsCursor",
-                "PandasCursor",
-            ] {
-                for prefix in ["", "SS"] {
-                    let cls = module.getattr(format!("{prefix}{suffix}"))?;
-                    if !matches!(suffix, "Cursor" | "DictCursor") {
-                        assert!(
-                            cls.getattr("__doc__")?
-                                .extract::<String>()?
-                                .contains("10_000")
-                        );
-                    }
-                    for method in ["fetchmany", "arraysize", "__iter__", "__next__"] {
-                        assert!(
-                            cls.getattr(method)?
-                                .getattr("__doc__")?
-                                .extract::<String>()?
-                                .contains(if method == "arraysize" {
-                                    "total_result_memory_limit"
-                                } else {
-                                    "arraysize"
-                                })
-                        );
+                        let module = PyModule::new(py, "registration")?;
+                        let register = || match name {
+                            "ArrowCursor" => register_cursor::<cursor::ArrowCursor>(&module),
+                            "Geometry" => register_class::<output::geometry::Geometry>(&module),
+                            "ConnectOptions" => {
+                                register_class::<connect_options::ConnectOptions>(&module)
+                            }
+                            _ => register_class::<vector::Vector>(&module),
+                        };
+                        let (result, ignored) = probe.run(offset, register)?;
+                        assert!(!ignored);
+                        if let Err(error) = result {
+                            failures[index] += 1;
+                            assert!(
+                                error
+                                    .get_type(py)
+                                    .is(py.get_type::<pyo3::exceptions::PyMemoryError>()),
+                                "{case} {offset} {error:?}"
+                            );
+                            register()?;
+                        } else {
+                            assert!(warm);
+                        }
+                        assert!(module.hasattr(name)?);
+                        assert_eq!(module.index()?.extract::<Vec<String>>()?, [name]);
                     }
                 }
+                if warm {
+                    assert!(failures.iter().all(|&n| n > 0));
+                }
+                let module = PyModule::new(py, "retry")?;
+                _sqlaero(&module)?;
+                assert!(!module.hasattr("_ArrowStreamExport")?);
+                Ok(())
+            })
+        },
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn cursor_fetch_docstrings() -> PyResult<()> {
+    Python::initialize();
+    Python::attach(|py| {
+        let module = PyModule::new(py, "docs")?;
+        _sqlaero(&module)?;
+        for suffix in [
+            "Cursor",
+            "DictCursor",
+            "ArrowCursor",
+            "PolarsCursor",
+            "PandasCursor",
+        ] {
+            for prefix in ["", "SS"] {
+                let cls = module.getattr(format!("{prefix}{suffix}"))?;
+                if !matches!(suffix, "Cursor" | "DictCursor") {
+                    assert!(
+                        cls.getattr("__doc__")?
+                            .extract::<String>()?
+                            .contains("10_000")
+                    );
+                }
+                for method in ["fetchmany", "arraysize", "__iter__", "__next__"] {
+                    assert!(
+                        cls.getattr(method)?
+                            .getattr("__doc__")?
+                            .extract::<String>()?
+                            .contains(if method == "arraysize" {
+                                "total_result_memory_limit"
+                            } else {
+                                "arraysize"
+                            })
+                    );
+                }
             }
-            Ok(())
-        })?;
-    }
-    Ok(())
+        }
+        Ok(())
+    })
 }

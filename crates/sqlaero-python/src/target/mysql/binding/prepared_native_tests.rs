@@ -734,12 +734,10 @@ fn spatial_call_rejects_oversize_in_and_inout_at_the_input_slot() -> PyResult<()
 
 #[test]
 fn spatial_cold_numpy_and_interoperability() -> PyResult<()> {
-    if !crate::in_fresh_process(
-        "target::mysql::binding::prepared_native_tests::spatial_cold_numpy_and_interoperability",
-        "spatial_cold_numpy",
-    ) {
-        return Ok(());
-    }
+    crate::in_fresh_process(["spatial_cold_numpy"], |_| check_spatial_numpy())
+}
+
+fn check_spatial_numpy() -> PyResult<()> {
     Python::initialize();
     Python::attach(|py| {
         let env = spatial(py)?;

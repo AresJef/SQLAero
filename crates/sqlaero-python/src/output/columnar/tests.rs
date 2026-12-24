@@ -181,12 +181,16 @@ fn check_frame(py: Python<'_>, object: &Bound<'_, PyAny>, script: &std::ffi::CSt
     py.run(script, Some(&globals), None)
 }
 #[test]
-fn a_arrow_all_types_no_pandas_and_multiple_batches() -> PyResult<()> {
+fn arrow_all_types_no_pandas_and_multiple_batches() -> PyResult<()> {
     Python::initialize();
+    if Python::attach(crate::providers::skip_missing_pyarrow_na)? {
+        return Ok(());
+    }
+    crate::in_fresh_process(["arrow"], |_| check_arrow_batches())
+}
+
+fn check_arrow_batches() -> PyResult<()> {
     Python::attach(|py| {
-        if crate::providers::skip_missing_pyarrow(py)? {
-            return Ok(());
-        }
         let modules = py.import("sys")?.getattr("modules")?;
         assert!(!modules.contains("pandas")?);
         let api = crate::errors::output_capability(py, providers::load_pyarrow_output(py))?;
@@ -246,7 +250,7 @@ if len(t)==3:
     })
 }
 #[test]
-fn b_polars_without_pyarrow_and_recursive_set_budget() -> PyResult<()> {
+fn polars_without_pyarrow_and_recursive_set_budget() -> PyResult<()> {
     Python::initialize();
     Python::attach(|py| {
         let modules = py.import("sys")?.getattr("modules")?;
@@ -330,10 +334,10 @@ if len(t):
     })
 }
 #[test]
-fn c_pandas_arrow_backed_and_range_index() -> PyResult<()> {
+fn pandas_arrow_backed_and_range_index() -> PyResult<()> {
     Python::initialize();
     Python::attach(|py| {
-        if crate::providers::skip_missing_pyarrow(py)? {
+        if crate::providers::skip_missing_pyarrow_na(py)? {
             return Ok(());
         }
         let api = crate::errors::output_capability(py, providers::load_pandas_output(py))?;
@@ -372,7 +376,7 @@ if len(t):
 fn traceback_retains_real_arrow_buffers_until_gc() -> PyResult<()> {
     Python::initialize();
     Python::attach(|py| {
-        if crate::providers::skip_missing_pyarrow(py)? {
+        if crate::providers::skip_missing_pyarrow_na(py)? {
             return Ok(());
         }
         let batch = one(spec(3), b"42", 128);
@@ -630,7 +634,7 @@ fn strict_cell_failures_preserve_location_and_quota() -> PyResult<()> {
 fn mixed_wire_ranges_and_empty_set() -> PyResult<()> {
     Python::initialize();
     Python::attach(|py| {
-        if crate::providers::skip_missing_pyarrow(py)? {
+        if crate::providers::skip_missing_pyarrow_na(py)? {
             return Ok(());
         }
         let cols = [spec(9), spec(4), spec(10), spec(248)];
@@ -1120,12 +1124,10 @@ fn live_charges_release_once() {
 
 #[test]
 fn polars_weakref_oom() -> PyResult<()> {
-    if !crate::in_fresh_process(
-        "output::columnar::tests::polars_weakref_oom",
-        "polars_weakref",
-    ) {
-        return Ok(());
-    }
+    crate::in_fresh_process(["polars_weakref"], |_| check_polars_weakref())
+}
+
+fn check_polars_weakref() -> PyResult<()> {
     Python::initialize();
     Python::attach(|py| {
         let pool = Pool::new(LIMIT);

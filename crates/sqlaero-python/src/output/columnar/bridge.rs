@@ -376,6 +376,15 @@ fn validate_schema(
 #[cfg(test)]
 #[test]
 fn r1_cold_export_oom() -> PyResult<()> {
+    Python::initialize();
+    if Python::attach(crate::providers::skip_missing_pyarrow_na)? {
+        return Ok(());
+    }
+    crate::in_fresh_process(["bridge"], |_| check_cold_export_oom())
+}
+
+#[cfg(test)]
+fn check_cold_export_oom() -> PyResult<()> {
     use super::{RowSlice, builder};
     use sqlaero_core::{
         charset::output::OutputCodec,
@@ -385,13 +394,6 @@ fn r1_cold_export_oom() -> PyResult<()> {
             text::{Receiver, Response},
         },
     };
-    Python::initialize();
-    if Python::attach(crate::providers::skip_missing_pyarrow)? {
-        return Ok(());
-    }
-    if !crate::in_fresh_process("output::columnar::bridge::r1_cold_export_oom", "bridge") {
-        return Ok(());
-    }
     Python::attach(|py| {
         let api = crate::errors::output_capability(py, crate::providers::load_pyarrow_output(py))?;
         let mut receiver = Receiver::isolated(

@@ -316,7 +316,7 @@ fn final_deadline_check_after_a_real_output_callback_keeps_native_rows() {
         let original = decimal.getattr("Decimal").unwrap();
         let namespace = PyDict::new(py);
         namespace.set_item("original", &original).unwrap();
-        py.run(c"import time\nclass SlowDecimal:\n def __new__(cls, value):\n  time.sleep(0.02)\n  return original(value)", Some(&namespace), None).unwrap();
+        py.run(c"import time\ncalls = []\nclass SlowDecimal:\n def __new__(cls, value):\n  calls.append(value)\n  time.sleep(0.12)\n  return original(value)", Some(&namespace), None).unwrap();
         let slow = namespace.get_item("SlowDecimal").unwrap().unwrap();
         let types = OutputTypes::new(slow.cast_into().unwrap().unbind());
         let reader = Reader::empty(Py::new(py, types).unwrap());
@@ -335,15 +335,25 @@ fn final_deadline_check_after_a_real_output_callback_keeps_native_rows() {
         cache.push(rows).unwrap();
         let short = IoBudget::new(
             TimeoutKind::Operation,
-            Some(Duration::from_millis(5)),
+            Some(Duration::from_millis(50)),
             None,
             None,
         );
-        assert!(
-            reader
-                .stream_read(py, &mut cache, Some(1), true, &short, || Ok(()))
-                .is_err()
+        let error = reader
+            .stream_read(py, &mut cache, Some(1), true, &short, || Ok(()))
+            .unwrap_err();
+        assert!(error.is_instance_of::<errors::OperationalTimeoutError>(py));
+        assert_eq!(
+            error
+                .value(py)
+                .getattr("code")
+                .unwrap()
+                .extract::<u32>()
+                .unwrap(),
+            65544
         );
+        let calls = namespace.get_item("calls").unwrap().unwrap();
+        assert_eq!(calls.extract::<Vec<String>>().unwrap(), ["1.2"]);
         assert_eq!((cache.available(), cache.position()), (1, 0));
         assert_eq!(reader.lock(py).unwrap().position, 0);
     });

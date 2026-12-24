@@ -676,24 +676,19 @@ del parent
     fn invalid_srid_under_allocation_failure() -> PyResult<()> {
         // The first extraction error can initialize PyO3's cached diagnostic names.
         // Keep every input and allocation offset cold.
-        for index in 0..7 {
-            for offset in -1..=8 {
-                if !crate::in_fresh_process(
-                    "output::geometry::tests::invalid_srid_under_allocation_failure",
-                    &format!("srid-{index}-{offset}"),
-                ) {
-                    continue;
-                }
-                Python::initialize();
-                return Python::attach(|py| {
-                    let module = PyModule::new(py, "sqlaero._sqlaero")?;
-                    crate::_sqlaero(&module)?;
-                    let globals = PyDict::new(py);
-                    globals.set_item("Geometry", module.getattr("Geometry")?)?;
-                    globals.set_item("index", index)?;
-                    globals.set_item("offset", offset)?;
-                    py.run(
-                        c"
+        crate::in_fresh_process(0..70, |case| {
+            let index = case / 10;
+            let offset = case % 10 - 1;
+            Python::initialize();
+            Python::attach(|py| {
+                let module = PyModule::new(py, "sqlaero._sqlaero")?;
+                crate::_sqlaero(&module)?;
+                let globals = PyDict::new(py);
+                globals.set_item("Geometry", module.getattr("Geometry")?)?;
+                globals.set_item("index", index)?;
+                globals.set_item("offset", offset)?;
+                py.run(
+                    c"
 import _testcapi, struct
 build = Geometry.from_wkb
 point = struct.pack('<BIdd', 1, 1, 2., 3.)
@@ -718,13 +713,11 @@ if type(failure) is not MemoryError:
     assert type(failure) is expected, failure
     assert str(failure) == message, failure
 ",
-                        Some(&globals),
-                        None,
-                    )
-                });
-            }
-        }
-        Ok(())
+                    Some(&globals),
+                    None,
+                )
+            })
+        })
     }
 
     #[test]
@@ -760,22 +753,11 @@ for build, data in ((Geometry.from_wkb, point), (Geometry.from_raw, bytes(4)+poi
     #[cfg(unix)]
     #[test]
     fn pending_scan_checks_sigint_before_invalid_tail() -> PyResult<()> {
-        use std::process::Command;
-        // Initialize Python on this test thread and isolate the process signal handler.
-        const CHILD: &str = "SQLAERO_GEOMETRY_SIGNAL_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let output = Command::new(std::env::current_exe()?)
-                .args([
-                    "--exact",
-                    "output::geometry::tests::pending_scan_checks_sigint_before_invalid_tail",
-                    "--nocapture",
-                ])
-                .env(CHILD, "1")
-                .output()?;
-            assert!(output.status.success(), "{output:?}");
-            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
-            return Ok(());
-        }
+        crate::in_fresh_process(["sigint"], |_| check_pending_signal())
+    }
+
+    #[cfg(unix)]
+    fn check_pending_signal() -> PyResult<()> {
         Python::initialize();
         Python::attach(|py| {
             py.run(
@@ -810,7 +792,7 @@ for build, data in ((Geometry.from_wkb, point), (Geometry.from_raw, bytes(4)+poi
                 data.push(255);
                 let input = PyBytes::new(py, &data);
                 assert!(
-                    Command::new("/bin/kill")
+                    std::process::Command::new("/bin/kill")
                         .arg("-INT")
                         .arg(std::process::id().to_string())
                         .status()?

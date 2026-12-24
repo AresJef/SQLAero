@@ -201,14 +201,42 @@ fn mode_validation_is_exact_and_does_not_call_conversion_hooks() {
     Python::initialize();
     Python::attach(|py| {
         let args = py.eval(c"(None,)", None, None).unwrap();
-        let cases = [c"'OUT'", c"iter(['OUT'])", c"type('L',(list,),{'__iter__':lambda s:(_ for _ in ()).throw(AssertionError())})(['OUT'])", c"[1]", c"[' OUT']", c"['OUTPUT']", c"[]", c"['IN','OUT']"];
-        for source in cases {
-            let modes = py.eval(source, None, None).unwrap();
-            assert!(
-                call(py, Some(&args), Some(&modes), PlanMode::Text, 4096).is_err(),
-                "{source:?}"
-            );
+        use pyo3::exceptions::{PyTypeError, PyValueError};
+        let globals = PyDict::new(py);
+        py.run(
+            c"
+calls = []
+class Trap(list):
+    def __iter__(self):
+        calls.append('iter')
+        raise AssertionError('must not iterate')
+",
+            Some(&globals),
+            None,
+        )
+        .unwrap();
+        let type_error = py.get_type::<PyTypeError>();
+        let value_error = py.get_type::<PyValueError>();
+        for (source, expected) in [
+            (c"'OUT'", &type_error),
+            (c"iter(['OUT'])", &type_error),
+            (c"Trap(['OUT'])", &type_error),
+            (c"[1]", &type_error),
+            (c"[' OUT']", &value_error),
+            (c"['OUTPUT']", &value_error),
+            (c"[]", &value_error),
+            (c"['IN','OUT']", &value_error),
+        ] {
+            let modes = py.eval(source, Some(&globals), None).unwrap();
+            let error = call(py, Some(&args), Some(&modes), PlanMode::Text, 4096)
+                .err()
+                .unwrap();
+            assert!(error.get_type(py).is(expected), "{source:?}: {error}");
         }
+        assert_eq!(
+            globals.get_item("calls").unwrap().unwrap().len().unwrap(),
+            0
+        );
         for mode in [PlanMode::Text, PlanMode::PreparedNative] {
             let modes = PyList::new(py, ["OUT"]).unwrap().into_any();
             let bad = py.eval(c"(7,)", None, None).unwrap();

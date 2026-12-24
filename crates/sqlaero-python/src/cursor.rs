@@ -295,6 +295,10 @@ pub(crate) struct SSArrowCursor {
 
 #[cfg(test)]
 impl SSArrowCursor {
+    pub(crate) fn test_reader(&self) -> &Reader {
+        &self.core.reader
+    }
+
     pub(crate) fn expire_stream_budget(&self, py: Python<'_>) -> PyResult<()> {
         let mut held = self.core.hold_stream(py)?.unwrap();
         held.get(py)?.budget = IoBudget::new(
@@ -3011,13 +3015,6 @@ conn.operation_timeout = 2
     fn columnar_time_units_match_provider_storage() -> PyResult<()> {
         use std::io::Write;
 
-        // Keep pandas out of the parent interpreter for the Arrow cold-import tests.
-        if !crate::in_fresh_process(
-            "cursor::tests::columnar_time_units_match_provider_storage",
-            "columnar_time_units",
-        ) {
-            return Ok(());
-        }
         Python::initialize();
         Python::attach(|py| {
             crate::_sqlaero(&PyModule::new(py, "time_native")?)?;

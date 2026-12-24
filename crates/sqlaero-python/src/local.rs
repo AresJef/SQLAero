@@ -310,9 +310,10 @@ mod tests {
     fn expired_budget_precedes_user_protocol_and_filesystem_open() {
         Python::initialize();
         Python::attach(|py| {
-            let trap = py.eval(c"type('Trap', (), {'__fspath__': lambda self: (_ for _ in ()).throw(AssertionError('must not call'))})()", None, None).unwrap();
+            let trap = py.eval(c"type('Trap', (), {'calls': [], '__fspath__': lambda self: self.calls.append(1)})()", None, None).unwrap();
             let error = Input::resolve(py, &trap, &expired()).err().unwrap();
             assert!(error.to_string().contains("operation deadline"));
+            assert_eq!(trap.getattr("calls").unwrap().len().unwrap(), 0);
             let error = open(py, Path::new("/does-not-exist/a-local-file"), &expired())
                 .err()
                 .unwrap();
@@ -327,15 +328,34 @@ mod tests {
     fn path_protocol_work_remains_in_the_original_operation_budget() {
         Python::initialize();
         Python::attach(|py| {
-            let slow = py.eval(c"type('Slow', (), {'__fspath__': lambda self: (__import__('time').sleep(0.02), 'file')[1]})()", None, None).unwrap();
+            let module = PyModule::from_code(
+                py,
+                c"
+import time
+class Slow:
+    calls = 0
+    def __fspath__(self):
+        self.calls += 1
+        time.sleep(0.12)
+        return 'file'
+",
+                c"slow_path.py",
+                c"slow_path",
+            )
+            .unwrap();
+            let slow = module.getattr("Slow").unwrap().call0().unwrap();
             let limited = IoBudget::new(
                 TimeoutKind::Operation,
-                Some(Duration::from_millis(1)),
+                Some(Duration::from_millis(50)),
                 None,
                 None,
             );
             let error = Input::resolve(py, &slow, &limited).err().unwrap();
             assert!(error.to_string().contains("operation deadline"));
+            assert_eq!(
+                slow.getattr("calls").unwrap().extract::<usize>().unwrap(),
+                1
+            );
         });
     }
 

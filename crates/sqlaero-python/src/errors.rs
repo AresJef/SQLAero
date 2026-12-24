@@ -1352,6 +1352,20 @@ mod tests {
             static REJECT_SIZE: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
         }
 
+        struct ResetRejection;
+        impl Drop for ResetRejection {
+            fn drop(&mut self) {
+                REJECT_SIZE.set((0, 0));
+            }
+        }
+
+        fn rejecting<T>(size: usize, action: impl FnOnce() -> T) -> (T, usize) {
+            let _reset = ResetRejection;
+            REJECT_SIZE.set((size, 0));
+            let result = action();
+            (result, REJECT_SIZE.get().1)
+        }
+
         // SAFETY: all real allocations and deallocations use System with the
         // original layout. A test-local filter simulates allocation failure.
         unsafe impl GlobalAlloc for ScopedFailure {
@@ -1395,14 +1409,7 @@ mod tests {
             let message = PyString::from_bytes(py, b"wide").unwrap();
             let constructor = py.get_type::<SQLAeroError>();
             let construct = || constructor.call((&message,), Some(&kwargs));
-            let with_rejection = |size| {
-                REJECT_SIZE.with(|state| state.set((size, 0)));
-                let result = construct();
-                let (_, hits) = REJECT_SIZE.with(|state| state.replace((0, 0)));
-                (result, hits)
-            };
-
-            let (failed, hits) = with_rejection(516);
+            let (failed, hits) = rejecting(516, construct);
             assert_eq!(hits, 1);
             assert!(
                 failed
@@ -1412,7 +1419,7 @@ mod tests {
 
             // The previous num-bigint handoff repacked the 129 u32 digits
             // to 65 u64 digits. Denying that size must have no effect now.
-            let (constructed, hits) = with_rejection(520);
+            let (constructed, hits) = rejecting(520, construct);
             assert_eq!(hits, 0);
             for recovered in [constructed.unwrap(), construct().unwrap()] {
                 assert!(
@@ -1423,9 +1430,7 @@ mod tests {
                 );
             }
             let source = SignedInteger::from_python(original.as_any()).unwrap();
-            REJECT_SIZE.with(|state| state.set((516, 0)));
-            let failed_copy = source.try_clone(py);
-            let (_, hits) = REJECT_SIZE.with(|state| state.replace((0, 0)));
+            let (failed_copy, hits) = rejecting(516, || source.try_clone(py));
             assert_eq!(hits, 1);
             assert!(
                 failed_copy

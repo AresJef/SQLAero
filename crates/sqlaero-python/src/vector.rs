@@ -342,9 +342,10 @@ mod tests {
 
     // Give each probe its own import table and allocation hooks.
     fn run(name: &str, script: &CStr) -> PyResult<()> {
-        if !crate::in_fresh_process(&format!("vector::tests::{name}"), name) {
-            return Ok(());
-        }
+        crate::in_fresh_process([name], |_| run_script(script))
+    }
+
+    fn run_script(script: &CStr) -> PyResult<()> {
         Python::initialize();
         Python::attach(|py| {
             let module = PyModule::new(py, "sqlaero._sqlaero")?;
@@ -379,9 +380,10 @@ def bits(data):
     }
 
     fn registry_probe(name: &str, script: &CStr) -> PyResult<()> {
-        if !crate::in_fresh_process(&format!("vector::tests::{name}"), name) {
-            return Ok(());
-        }
+        crate::in_fresh_process([name], |_| registry_probe_script(script))
+    }
+
+    fn registry_probe_script(script: &CStr) -> PyResult<()> {
         Python::initialize();
         Python::attach(|py| {
             let globals = PyDict::new(py);
@@ -719,8 +721,14 @@ for raw in (bytearray(4), Derived(4)):
 import _testcapi, operator
 start, stop = _testcapi.set_nomemory, _testcapi.remove_mem_hooks
 v = Vector([1,2,3])
-for action, value in ((operator.attrgetter('values'), v), (operator.attrgetter('bytes'), v),
-                      (repr, v), (Vector, v), (Vector.from_bytes, v.bytes)):
+raw = struct.pack('<3f', 1, 2, 3)
+for action, value, expected in (
+    (operator.attrgetter('values'), v, (1., 2., 3.)),
+    (operator.attrgetter('bytes'), v, raw),
+    (repr, v, 'Vector(dimension=3)'),
+    (Vector, v, None),
+    (Vector.from_bytes, v.bytes, None),
+):
     failure = None
     start(0,1)
     try:
@@ -730,7 +738,11 @@ for action, value in ((operator.attrgetter('values'), v), (operator.attrgetter('
     finally:
         stop()
     assert failure is MemoryError, (action, failure)
-    assert action(value) == action(value)
+    result = action(value)
+    if expected is None:
+        assert result.dimension == 3 and result.values == (1., 2., 3.) and result.bytes == raw
+    else:
+        assert result == expected
 assert v.values is v.values and v.values == (1.,2.,3.)
 ",
         )
