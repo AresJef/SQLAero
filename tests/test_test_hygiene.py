@@ -111,6 +111,52 @@ class HygieneTests(unittest.TestCase):
         for imported, use in (("skip", "skip"), ("skipif as omit", "omit"), ("mark as m", "m.skipif")):
             self.expect_hit(path, f"from pytest import {imported}\n{use}()", 3, "PY-UNREASONED-SKIP")
 
+    def test_preconditions_do_not_verify_return_branches(self) -> None:
+        path = "tests/test_regress.py"
+        self.put(path, """import importlib.util, os, shutil
+from pathlib import Path
+
+def test_env():
+    live = os.getenv("SQLAERO_NATIVE_MYSQL")
+    if not live:
+        return
+    assert False
+
+def test_spec():
+    spec = importlib.util.find_spec("nonexistent_pkg_xyz")
+    if spec is None:
+        return
+    assert False
+
+def test_tool():
+    tool = shutil.which("nonexistent_tool_xyz")
+    if not tool:
+        print("missing tool")
+        return
+    assert False
+
+def test_fixture():
+    p = Path("/nonexistent/fixture")
+    if not p.exists():
+        return
+    assert False
+""")
+        hits = json.loads(self.cli("check", "--root", str(self.root), "--json", status=1))
+        self.assertEqual([(h["path"], h["line"], h["rule"]) for h in hits],
+                         [(path, line, "PY-SILENT-RETURN") for line in (7, 13, 20, 26)])
+        self.expect_hit(path, """def test_alternatives():
+    value = probe()
+    if value:
+        assert valid(value)
+    elif value is None:
+        logging.warning("missing")
+        return
+    else:
+        record_property("verification_boundary", "unsupported")
+        return""", 8, "PY-SILENT-RETURN")
+        self.expect_hit(path, "def test_else():\n    obj = Fixture()\n    if obj: check(obj)\n    else: return",
+                        5, "PY-SILENT-RETURN")
+
     def test_write_intent(self) -> None:
         path = "tools/paths.py"
         self.expect_hit(path, "open(file='dist/file', mode='w')", 2, "PY-EVIDENCE-DIST-WRITE")

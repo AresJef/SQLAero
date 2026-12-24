@@ -123,7 +123,9 @@ def noop(statement: ast.stmt) -> bool:
     )
 
 
-def silent_returns(body: list[ast.stmt], verified: bool = False) -> Iterator[Hit]:
+def silent_returns(body: list[ast.stmt]) -> Iterator[Hit]:
+    """Count verification only on the branch that contains the return."""
+    verified = False
     for statement in body:
         if noop(statement):
             continue
@@ -132,14 +134,14 @@ def silent_returns(body: list[ast.stmt], verified: bool = False) -> Iterator[Hit
                 yield statement.lineno, "PY-SILENT-RETURN", "untested branch -> verify or report a boundary"
             break
         if isinstance(statement, ast.If):
-            yield from silent_returns(statement.body, verified)
-            yield from silent_returns(statement.orelse, verified)
+            yield from silent_returns(statement.body)
+            yield from silent_returns(statement.orelse)
         elif isinstance(statement, ast.Assert):
             verified = True
         elif isinstance(statement, (ast.Expr, ast.With, ast.AsyncWith, ast.Assign)):
             if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call):
                 method = symbol(statement.value.func).split(".")[-1]
-                if method in {"print", "debug", "info", "warning", "error", "log"}:
+                if method in {"print", "debug", "info", "warning", "error", "critical", "exception", "log"}:
                     continue
             if any(isinstance(item, ast.Call) for item in ast.walk(statement)):
                 verified = True
