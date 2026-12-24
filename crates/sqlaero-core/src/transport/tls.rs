@@ -926,6 +926,10 @@ impl rustls::client::danger::ServerCertVerifier for PolicyVerifier {
 }
 
 #[cfg(test)]
+#[path = "../../tests/common/cleanup.rs"]
+pub(crate) mod cleanup;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::session::connect::Endpoint;
@@ -1425,6 +1429,7 @@ mod tests {
                 .as_nanos()
         ));
         fs::create_dir(&directory).unwrap();
+        let cleanup = cleanup::Cleanup::new(|| fs::remove_dir_all(&directory));
         assert!(matches!(
             prepare_directory_roots(&directory),
             Err(DirectoryError::Empty(_))
@@ -1456,6 +1461,6 @@ mod tests {
         assert!(
             matches!(prepare_directory_roots(&directory), Err(DirectoryError::Material { path, .. }) if path.ends_with("a.pem"))
         );
-        fs::remove_dir_all(directory).unwrap();
+        cleanup.remove();
     }
 }

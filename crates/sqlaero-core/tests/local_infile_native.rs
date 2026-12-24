@@ -1,152 +1,27 @@
 //! Actual LOCAL uploads over the existing plain/TLS/compressed channel.
 
-use sqlaero_core::charset;
 use sqlaero_core::protocol::CapabilityFlags;
 use sqlaero_core::protocol::local_infile::{Source, SourceKind, UploadProgress};
 use sqlaero_core::result::text::{Response, ResultError, StreamEvent};
-use sqlaero_core::session::connect::{
-    Authenticated, ConnectParams, ConnectTls, Endpoint, Establish,
-};
-use sqlaero_core::session::initialize::{Initialize, InitializeError, Options};
+use sqlaero_core::session::connect::Authenticated;
 use sqlaero_core::session::query::{Query, QueryError};
 use sqlaero_core::transport::channel::ControlStep;
-use sqlaero_core::transport::deadline::{IoBudget, TimeoutKind};
-use sqlaero_core::transport::{compression, tls};
+use sqlaero_core::transport::compression;
+use sqlaero_core::transport::deadline::IoBudget;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use zeroize::Zeroizing;
 
-const LIMIT: usize = 16 * 1024 * 1024;
-fn connect_mode(label: &str, compression: compression::Options, secure: bool) -> Authenticated {
-    try_connect_mode(label, compression, secure).unwrap()
-}
-
-fn try_connect_mode(
-    label: &str,
-    compression: compression::Options,
-    secure: bool,
-) -> Result<Authenticated, InitializeError> {
-    let root = PathBuf::from(
-        std::env::var_os("SQLAERO_TEST_MYSQL_ROOT").expect("set the task-owned fixture path"),
-    );
-    let state: mysql_common::serde_json::Value = mysql_common::serde_json::from_slice(
-        &std::fs::read(root.join(label).join("state.json")).unwrap(),
-    )
-    .unwrap();
-    let parameters = ConnectParams {
-        endpoint: if secure || cfg!(windows) {
-            Endpoint::Tcp {
-                keepalive: Some(60),
-                host: "127.0.0.1".to_owned(),
-                port: state["port"].as_str().unwrap().parse().unwrap(),
-            }
-        } else {
-            Endpoint::Unix(root.join(format!("{label}.sock")))
-        },
-        user: "sqlaero".to_owned(),
-        password: Zeroizing::new(state["test_password"].as_str().unwrap().as_bytes().to_vec()),
-        database: Some("sqlaero_test".to_owned()),
-        tls: secure.then(|| ConnectTls {
-            minimum: tls::Version::Tls12,
-            maximum: None,
-            config: tls::client_config(
-                tls::Mode::VerifyIdentity,
-                tls::Version::Tls12,
-                None,
-                tls::CaMode::Replace,
-                Some(tls::certificates(&std::fs::read(root.join("tls/ca.pem")).unwrap()).unwrap()),
-                None,
-            )
-            .unwrap()
-            .unwrap(),
-            name: "127.0.0.1".to_owned().try_into().unwrap(),
-        }),
-        server_public_key: (cfg!(windows) && !secure).then(|| {
-            sqlaero_core::session::connect::PublicKeySource::Path(
-                root.join(label).join("data/public_key.pem"),
-            )
-        }),
-        compression,
-        multi_statements: false,
-        local_infile: true,
-        connect_timeout: Some(Duration::from_secs(5)),
-        read_timeout: Some(Duration::from_secs(15)),
-        write_timeout: Some(Duration::from_secs(15)),
-        max_send: LIMIT,
-        max_receive: LIMIT,
-    };
-    let options = Options {
-        encoding: charset::resolve(None, None).unwrap(),
-        autocommit: true,
-        sql_mode: None,
-        server_timeouts: [None, None, None, None],
-        result_memory_limit: LIMIT,
-    };
-    let mut job = Initialize::new(Establish::new(parameters)?, options);
-    loop {
-        match job.advance()? {
-            ControlStep::Ready(ready) => return Ok(ready.transport),
-            ControlStep::Control => (),
-        }
-    }
-}
-
-// Match the existing isolated fixture's administration mechanism. Permit all
-// supported algorithms so restoration still works when raw transport is denied.
-fn fixture_sql(label: &str, sql: &str) -> Result<String, String> {
-    let root = PathBuf::from(std::env::var_os("SQLAERO_TEST_MYSQL_ROOT").unwrap());
-    let state: mysql_common::serde_json::Value = mysql_common::serde_json::from_slice(
-        &std::fs::read(root.join(label).join("state.json")).map_err(|error| error.to_string())?,
-    )
-    .map_err(|error| error.to_string())?;
-    let mut child = Command::new(state["mysql"].as_str().unwrap())
-        .arg(format!(
-            "--defaults-file={}",
-            root.join(label).join("root.cnf").display()
-        ))
-        .args([
-            "--no-login-paths",
-            "--batch",
-            "--skip-column-names",
-            "--compression-algorithms=zlib,zstd,uncompressed",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| error.to_string())?;
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(sql.as_bytes())
-        .map_err(|error| error.to_string())?;
-    let output = child
-        .wait_with_output()
-        .map_err(|error| error.to_string())?;
-    if !output.status.success() {
-        return Err(format!(
-            "isolated fixture administration failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        ));
-    }
-    String::from_utf8(output.stdout).map_err(|error| error.to_string())
-}
-
+pub mod common;
+use common::{LIMIT, fixture_sql};
 fn budget() -> IoBudget {
-    IoBudget::new(
-        TimeoutKind::Operation,
-        Some(Duration::from_secs(30)),
-        Some(Duration::from_secs(15)),
-        Some(Duration::from_secs(15)),
-    )
+    common::operation_budget(30, 15)
 }
 
+fn connect_mode(label: &str, compression: compression::Options, secure: bool) -> Authenticated {
+    common::connect(label, compression, secure, true)
+}
 fn query(connection: &mut Authenticated, request: Vec<u8>) -> Result<Response, QueryError> {
     let mut query = Query::new(request, connection.capabilities, LIMIT, LIMIT, LIMIT)?;
     let mut budget = budget();
@@ -173,17 +48,8 @@ struct LocalFile {
 }
 impl LocalFile {
     fn new(bytes: &[u8]) -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let root = PathBuf::from(std::env::var_os("SQLAERO_TEST_MYSQL_ROOT").unwrap());
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = root.join(format!(
-            "C导入🙂-{}-{nonce}-{}.tsv",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
+        let path =
+            std::env::temp_dir().join(format!("导入🙂-{}.tsv", common::unique_name("local")));
         let file = Self {
             original: path.with_extension("opened"),
             path,
@@ -412,17 +278,11 @@ fn local_server_errors(label: &str) {
     sql(&mut connection, "DO 1").unwrap();
     fixture_sql(label, "SET GLOBAL local_infile=ON").unwrap();
 
-    sql(
-        &mut connection,
-        "DROP TABLE IF EXISTS c_local_trigger_error",
-    )
-    .unwrap();
-    sql(
-        &mut connection,
-        "CREATE TABLE c_local_trigger_error(id INT)",
-    )
-    .unwrap();
-    fixture_sql(label, "CREATE TRIGGER sqlaero_test.c_local_error BEFORE INSERT ON sqlaero_test.c_local_trigger_error FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='actual LOCAL trigger failure'").unwrap();
+    let name = common::unique_name("c_local_trigger_error");
+    let cleanup =
+        common::RestoreSql::new(label, format!("DROP TABLE IF EXISTS sqlaero_test.{name}"));
+    sql(&mut connection, &format!("CREATE TABLE {name}(id INT)")).unwrap();
+    fixture_sql(label, &format!("CREATE TRIGGER sqlaero_test.{name}_trg BEFORE INSERT ON sqlaero_test.{name} FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='actual LOCAL trigger failure'")).unwrap();
     let operation = budget();
     let source = Source::open(&file.path).unwrap();
     operation.check().unwrap();
@@ -430,7 +290,7 @@ fn local_server_errors(label: &str) {
         &mut connection,
         source,
         &[],
-        "LOAD DATA LOCAL INFILE 'error-after-upload' INTO TABLE c_local_trigger_error",
+        &format!("LOAD DATA LOCAL INFILE 'error-after-upload' INTO TABLE {name}"),
         operation,
     );
     let Err(QueryError::Result(ResultError::Server(error))) = result else {
@@ -441,11 +301,11 @@ fn local_server_errors(label: &str) {
     assert!(progress.eof_flushed);
     assert_eq!(progress.flushed_bytes, file.path.metadata().unwrap().len());
     sql(&mut connection, "DO 1").unwrap();
-    sql(&mut connection, "DROP TABLE c_local_trigger_error").unwrap();
+    cleanup.restore();
 }
 
 #[test]
-#[ignore = "requires C's two owned MySQL fixtures and changes/restores only their LOCAL setting"]
+#[ignore = "requires two owned MySQL fixtures and changes/restores only their LOCAL setting"]
 fn real_local_uses_only_the_opened_source_and_preserves_actual_final_responses() {
     for label in ["84", "97"] {
         let original = fixture_sql(label, "SELECT @@GLOBAL.local_infile")

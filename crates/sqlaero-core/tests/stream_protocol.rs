@@ -991,9 +991,22 @@ fn managed_capacity_pause_requires_an_already_public_business_header() {
 }
 
 #[test]
-fn a_capacity_pause_does_not_restart_the_original_operation_budget() {
+fn resuming_a_capacity_pause_with_an_already_expired_budget_fails() {
+    check_pause_expiry(false);
+}
+
+#[test]
+fn the_live_operation_budget_expires_during_a_capacity_pause() {
+    check_pause_expiry(true);
+}
+
+fn check_pause_expiry(expire_during_pause: bool) {
     for binary in [false, true] {
         let (mut channel, mut budget, server) = capacity_response(binary, None);
+        let lifetime = Duration::from_millis(500);
+        if expire_during_pause {
+            budget = IoBudget::new(TimeoutKind::Operation, Some(lifetime), None, None);
+        }
         let mut query = Query::new(
             request(binary),
             CapabilityFlags::CLIENT_PROTOCOL_41 | CapabilityFlags::CLIENT_DEPRECATE_EOF,
@@ -1023,7 +1036,13 @@ fn a_capacity_pause_does_not_restart_the_original_operation_budget() {
         }
         assert!(query.resource_paused());
         drop(prefix);
-        budget = IoBudget::new(TimeoutKind::Operation, Some(Duration::ZERO), None, None);
+        if expire_during_pause {
+            assert_eq!(budget.check(), Ok(()));
+            std::thread::sleep(lifetime);
+            assert_eq!(budget.check(), Err(TimeoutKind::Operation));
+        } else {
+            budget = IoBudget::new(TimeoutKind::Operation, Some(Duration::ZERO), None, None);
+        }
         let error = match query.advance_stream(&mut channel, &mut budget, NonZeroUsize::MIN) {
             Err(error) => error,
             Ok(_) => panic!("expired original budget"),

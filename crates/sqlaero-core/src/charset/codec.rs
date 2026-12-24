@@ -633,16 +633,23 @@ mod tests {
     use super::*;
     use crate::charset::resolve;
     #[test]
-    fn complete_utf8_literal_matches_verified_fragment_for_every_byte_character() {
+    fn complete_utf8_literal_matches_mysql_escaping_for_every_byte_character() {
         let codec = Codec::new(resolve(None, None).unwrap().charset);
         for no_backslash in [false, true] {
             for marker in 0..=255_u8 {
                 let value = format!("abcdefghijklmnop{}abcdefghijklmnop", char::from(marker));
-                let mut expected = vec![b'\''];
-                codec
-                    .literal_fragment(&value, &mut expected, no_backslash, 1024)
-                    .unwrap();
-                expected.push(b'\'');
+                let escaped = match (no_backslash, marker) {
+                    (true, b'\'') => "''".to_owned(),
+                    (false, 0) => r"\0".to_owned(),
+                    (false, b'\n') => r"\n".to_owned(),
+                    (false, b'\r') => r"\r".to_owned(),
+                    (false, 26) => r"\Z".to_owned(),
+                    (false, b'\\') => r"\\".to_owned(),
+                    (false, b'\'') => r"\'".to_owned(),
+                    (false, b'"') => "\\\"".to_owned(),
+                    _ => char::from(marker).to_string(),
+                };
+                let expected = format!("'abcdefghijklmnop{escaped}abcdefghijklmnop'").into_bytes();
                 let mut actual = Vec::new();
                 codec
                     .literal(&value, &mut actual, no_backslash, expected.len())

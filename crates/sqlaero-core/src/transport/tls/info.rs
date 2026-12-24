@@ -317,16 +317,14 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the owned fixture certificate"]
     fn malformed_san_does_not_disable_unrelated_details_or_raw_exports() {
         use x509_parser::nom::Parser;
         use x509_parser::oid_registry::OID_X509_EXT_SUBJECT_ALT_NAME;
         use x509_parser::prelude::*;
-        let fixture =
-            std::path::PathBuf::from(std::env::var_os("SQLAERO_TEST_MYSQL_ROOT").unwrap());
-        let mut chain =
-            super::super::certificates(&std::fs::read(fixture.join("tls/server.pem")).unwrap())
-                .unwrap();
+        let mut chain = super::super::certificates(include_bytes!(
+            "../../../tests/fixtures/tls-diagnostics/rich.pem"
+        ))
+        .unwrap();
         let original = chain.remove(0);
         let (_, parsed) = X509CertificateParser::new()
             .with_deep_parse_extensions(false)
@@ -341,7 +339,13 @@ mod tests {
         der[offset] = 0x31;
         let certificate = Certificate::new(der.clone().into());
         let details = certificate.details().unwrap();
-        assert!(details.subject.as_ref().unwrap().contains("SQLAero server"));
+        assert!(
+            details
+                .subject
+                .as_ref()
+                .unwrap()
+                .contains("db.example.invalid")
+        );
         assert!(details.dns_names.is_err());
         assert!(details.ip_addresses.is_err());
         assert!(!details.is_ca.as_ref().unwrap());
@@ -427,7 +431,9 @@ mod tests {
             )
             .unwrap();
             assert_eq!(snapshot.session_reused, resumed);
-            assert_eq!(snapshot.cipher_id, 0x1302);
+            let negotiated = u16::from(server.negotiated_cipher_suite().unwrap().suite());
+            assert_eq!(snapshot.cipher_id, negotiated);
+            assert!([0x1301, 0x1302, 0x1303].contains(&negotiated));
             assert_eq!(snapshot.version, Version::Tls13);
             drop(client);
             drop(server);

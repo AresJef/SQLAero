@@ -7,68 +7,20 @@ use sqlaero_core::protocol::prepared::{Close, Parameters, Prepare, Statement};
 use sqlaero_core::protocol::{CapabilityFlags, StatusFlags, binary};
 use sqlaero_core::result::text::{Response, RowBatch, StreamEvent};
 use sqlaero_core::result::value::FieldValue;
-use sqlaero_core::session::connect::{Authenticated, ConnectParams, Endpoint, Establish};
-use sqlaero_core::session::initialize::{Initialize, Options};
+use sqlaero_core::session::connect::Authenticated;
 use sqlaero_core::session::query::{Managed, Query};
 use sqlaero_core::transport::channel::ControlStep;
 use sqlaero_core::transport::compression;
-use sqlaero_core::transport::deadline::{IoBudget, TimeoutKind};
 use sqlaero_transcode::value::{Consumer, ScalarRef};
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
-use std::time::Duration;
-use zeroize::Zeroizing;
 
-const LIMIT: usize = 16 * 1024 * 1024;
-fn budget() -> IoBudget {
-    IoBudget::new(
-        TimeoutKind::Operation,
-        Some(Duration::from_secs(10)),
-        Some(Duration::from_secs(3)),
-        Some(Duration::from_secs(3)),
-    )
-}
+pub mod common;
+use common::{LIMIT, budget};
 fn connect(label: &str, algorithm: &str) -> Authenticated {
-    let root =
-        PathBuf::from(std::env::var_os("SQLAERO_TEST_MYSQL_ROOT").expect("select owned fixtures"));
-    let state: mysql_common::serde_json::Value = mysql_common::serde_json::from_slice(
-        &std::fs::read(root.join(label).join("state.json")).unwrap(),
-    )
-    .unwrap();
-    let parameters = ConnectParams {
-        endpoint: Endpoint::Unix(root.join(format!("{label}.sock"))),
-        user: "sqlaero".to_owned(),
-        password: Zeroizing::new(state["test_password"].as_str().unwrap().as_bytes().to_vec()),
-        database: Some("sqlaero_test".to_owned()),
-        tls: None,
-        server_public_key: None,
-        compression: compression::Options::new(
-            compression::Algorithms::from_csv(algorithm).unwrap(),
-            3,
-        )
-        .unwrap(),
-        multi_statements: false,
-        local_infile: false,
-        connect_timeout: Some(Duration::from_secs(5)),
-        read_timeout: Some(Duration::from_secs(3)),
-        write_timeout: Some(Duration::from_secs(3)),
-        max_send: LIMIT,
-        max_receive: LIMIT,
-    };
-    let options = Options {
-        encoding: charset::resolve(None, None).unwrap(),
-        autocommit: true,
-        sql_mode: None,
-        server_timeouts: [None, None, None, None],
-        result_memory_limit: LIMIT,
-    };
-    let mut job = Initialize::new(Establish::new(parameters).unwrap(), options);
-    loop {
-        match job.advance().unwrap() {
-            ControlStep::Ready(ready) => return ready.transport,
-            ControlStep::Control => (),
-        }
-    }
+    let options =
+        compression::Options::new(compression::Algorithms::from_csv(algorithm).unwrap(), 3)
+            .unwrap();
+    common::connect(label, options, false, false)
 }
 fn sql(connection: &mut Authenticated, source: &str) -> Response {
     let mut bytes = vec![3];
@@ -135,7 +87,7 @@ fn close(connection: &mut Authenticated, statement: Statement) {
 }
 
 #[test]
-#[ignore = "requires C's two owned MySQL fixtures; run with one test thread"]
+#[ignore = "requires two owned MySQL fixtures; run with one test thread"]
 fn real_managed_call_retains_business_sets_output_status_tracking_and_tail() {
     for label in ["84", "97"] {
         for algorithm in ["uncompressed", "zlib", "zstd"] {
@@ -143,17 +95,20 @@ fn real_managed_call_retains_business_sets_output_status_tracking_and_tail() {
             assert!(connection.capabilities.contains(
                 CapabilityFlags::CLIENT_DEPRECATE_EOF | CapabilityFlags::CLIENT_SESSION_TRACK
             ));
-            sql(&mut connection, "DROP PROCEDURE IF EXISTS c_managed_native");
+            let name = common::unique_name("c_managed_native");
+            let cleanup = common::RestoreSql::procedure(label, &name);
             sql(
                 &mut connection,
-                "CREATE PROCEDURE c_managed_native(IN a BIGINT,OUT b BIGINT,INOUT c BIGINT) BEGIN SELECT a AS same_name WHERE FALSE; SELECT a AS same_name; SELECT a AS same_name UNION ALL SELECT a+1 UNION ALL SELECT a+2; SET b=-9223372036854775808; SET c=c+1; SET SESSION time_zone='+01:00'; END",
+                &format!(
+                    "CREATE PROCEDURE {name}(IN a BIGINT,OUT b BIGINT,INOUT c BIGINT) BEGIN SELECT a AS same_name WHERE FALSE; SELECT a AS same_name; SELECT a AS same_name UNION ALL SELECT a+1 UNION ALL SELECT a+2; SET b=-9223372036854775808; SET c=c+1; SET SESSION time_zone='+01:00'; END"
+                ),
             );
             sql(
                 &mut connection,
                 "CREATE TEMPORARY TABLE c_managed_tx(n INT) ENGINE=InnoDB",
             );
             sql(&mut connection, "INSERT INTO c_managed_tx VALUES(1)");
-            let statement = prepare(&mut connection, "CALL c_managed_native(?,?,?)");
+            let statement = prepare(&mut connection, &format!("CALL {name}(?,?,?)"));
             for streaming in [false, true] {
                 sql(&mut connection, "SET SESSION time_zone='+00:00'");
                 sql(&mut connection, "START TRANSACTION");
@@ -298,7 +253,7 @@ fn real_managed_call_retains_business_sets_output_status_tracking_and_tail() {
                 sql(&mut connection, "ROLLBACK");
             }
             close(&mut connection, statement);
-            sql(&mut connection, "DROP PROCEDURE c_managed_native");
+            cleanup.restore();
             sql(&mut connection, "DO 1");
         }
     }

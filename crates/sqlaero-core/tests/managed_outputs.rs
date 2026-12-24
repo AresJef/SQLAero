@@ -59,6 +59,20 @@ fn set(values: &[i64], output: bool, legacy: bool) -> Vec<Vec<u8>> {
 fn final_ok() -> Vec<u8> {
     vec![0, 0, 0, 2, 0, 0, 0]
 }
+fn connected(address: std::net::SocketAddr) -> Channel {
+    let mut channel = Channel::new(Transport::tcp(address).unwrap(), false);
+    let mut connect = IoBudget::new(
+        TimeoutKind::Connect,
+        Some(Duration::from_secs(3)),
+        None,
+        None,
+    );
+    while !channel.connected().unwrap() {
+        channel.wait(Direction::Write, &mut connect).unwrap();
+    }
+    channel
+}
+
 fn peer(packets: Vec<Vec<u8>>, legacy: bool) -> (Query, Channel, IoBudget, JoinHandle<()>) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let address = listener.local_addr().unwrap();
@@ -73,16 +87,14 @@ fn peer(packets: Vec<Vec<u8>>, legacy: bool) -> (Query, Channel, IoBudget, JoinH
             framing::write_message(&mut socket, &packet, &mut sequence, 4096).unwrap();
         }
     });
-    let mut channel = Channel::new(Transport::tcp(address).unwrap(), false);
-    let mut budget = IoBudget::new(
+    let channel = connected(address);
+    let budget = IoBudget::new(
         TimeoutKind::Operation,
         Some(Duration::from_secs(2)),
         None,
         None,
     );
-    while !channel.connected().unwrap() {
-        channel.wait(Direction::Write, &mut budget).unwrap();
-    }
+
     let mut capabilities =
         CapabilityFlags::CLIENT_PROTOCOL_41 | CapabilityFlags::CLIENT_PS_MULTI_RESULTS;
     if !legacy {
@@ -351,16 +363,14 @@ fn managed_header_waits_for_two_rows_but_never_for_the_third() {
     });
     let (result, delivered) = mpsc::channel();
     let client = std::thread::spawn(move || {
-        let mut channel = Channel::new(Transport::tcp(address).unwrap(), false);
+        let mut channel = connected(address);
         let mut budget = IoBudget::new(
             TimeoutKind::Operation,
             Some(Duration::from_secs(2)),
             None,
             None,
         );
-        while !channel.connected().unwrap() {
-            channel.wait(Direction::Write, &mut budget).unwrap();
-        }
+
         let mut query = Query::new(
             request(),
             CapabilityFlags::CLIENT_PROTOCOL_41 | CapabilityFlags::CLIENT_DEPRECATE_EOF,
@@ -378,7 +388,10 @@ fn managed_header_waits_for_two_rows_but_never_for_the_third() {
     });
     sent_rows.recv_timeout(Duration::from_secs(1)).unwrap();
     assert!(
-        delivered.recv_timeout(Duration::from_millis(50)).is_err(),
+        matches!(
+            delivered.recv_timeout(Duration::from_millis(50)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ),
         "one row is still ambiguous"
     );
     release.send(()).unwrap();
@@ -559,16 +572,14 @@ fn lookahead_uses_original_deadline_and_completed_output_survives_later_timeout(
             }
             wait.recv_timeout(Duration::from_secs(2)).unwrap();
         });
-        let mut channel = Channel::new(Transport::tcp(address).unwrap(), false);
+        let mut channel = connected(address);
         let mut budget = IoBudget::new(
             TimeoutKind::Operation,
-            Some(Duration::from_millis(50)),
+            Some(Duration::from_millis(500)),
             None,
             None,
         );
-        while !channel.connected().unwrap() {
-            channel.wait(Direction::Write, &mut budget).unwrap();
-        }
+
         let mut query = Query::new(
             request(),
             CapabilityFlags::CLIENT_PROTOCOL_41 | CapabilityFlags::CLIENT_DEPRECATE_EOF,
@@ -623,6 +634,7 @@ fn two_large_lookahead_rows_keep_shared_pool_limits_and_control_yields() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let address = listener.local_addr().unwrap();
     let (release, wait) = mpsc::channel();
+    let (sent, written) = mpsc::channel();
     let server = std::thread::spawn(move || {
         let (mut socket, _) = listener.accept().unwrap();
         let mut sequence = Sequence::default();
@@ -636,6 +648,7 @@ fn two_large_lookahead_rows_keep_shared_pool_limits_and_control_yields() {
         for payload in [vec![1], column, row.clone()] {
             framing::write_message(&mut socket, &payload, &mut sequence, LIMIT).unwrap();
         }
+        sent.send(()).unwrap();
         wait.recv_timeout(Duration::from_secs(3)).unwrap();
         framing::write_message(&mut socket, &row, &mut sequence, LIMIT).unwrap();
         framing::write_message(
@@ -646,16 +659,14 @@ fn two_large_lookahead_rows_keep_shared_pool_limits_and_control_yields() {
         )
         .unwrap();
     });
-    let mut channel = Channel::new(Transport::tcp(address).unwrap(), false);
+    let mut channel = connected(address);
     let mut budget = IoBudget::new(
         TimeoutKind::Operation,
         Some(Duration::from_secs(2)),
         None,
         None,
     );
-    while !channel.connected().unwrap() {
-        channel.wait(Direction::Write, &mut budget).unwrap();
-    }
+
     let pool = Pool::new(LIMIT);
     let mut query = Query::with_pool(
         request(),
@@ -671,12 +682,21 @@ fn two_large_lookahead_rows_keep_shared_pool_limits_and_control_yields() {
     .unwrap()
     .with_managed_outputs(1)
     .unwrap();
-    assert!(matches!(
-        query
-            .advance_managed_stream(&mut channel, &mut budget, NonZeroUsize::MIN)
-            .unwrap(),
-        ControlStep::Control
-    ));
+    // The first advance sends the request. A control yield alone does not
+    // prove that the peer has sent the complete first row.
+    loop {
+        budget.check().unwrap();
+        assert!(matches!(
+            query
+                .advance_managed_stream(&mut channel, &mut budget, NonZeroUsize::MIN)
+                .unwrap(),
+            ControlStep::Control
+        ));
+        if pool.used() > 100_000 {
+            written.recv_timeout(Duration::from_secs(1)).unwrap();
+            break;
+        }
+    }
     assert!(
         !query.at_stream_boundary(),
         "ambiguous native prefix is not a public header"
@@ -786,16 +806,14 @@ fn completed_output_survives_a_corrupt_compressed_tail_without_false_confirmatio
             codec.finish_response().unwrap();
             socket.write_all(&wire).unwrap();
         });
-        let mut channel = Channel::new(Transport::tcp(address).unwrap(), false);
+        let mut channel = connected(address);
         let mut budget = IoBudget::new(
             TimeoutKind::Operation,
             Some(Duration::from_secs(2)),
             None,
             None,
         );
-        while !channel.connected().unwrap() {
-            channel.wait(Direction::Write, &mut budget).unwrap();
-        }
+
         channel.enable_compression(algorithm, 3).unwrap();
         let mut query = Query::new(
             request(),

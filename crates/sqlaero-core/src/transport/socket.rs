@@ -606,8 +606,10 @@ fn check_plain_writes(socket: Socket, mut peer: impl Read) {
     assert_eq!(&bytes, b"headbody");
     drop(peer);
 
+    let deadline = std::time::Instant::now() + timeout;
     // A TCP FIN can allow one more local send before the reset arrives.
     loop {
+        assert!(std::time::Instant::now() < deadline, "peer reset timed out");
         match writer.write_parts(b"head", b"body") {
             Ok(n) => assert!(n > 0),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}

@@ -3,18 +3,13 @@
 use rustls::RootCertStore;
 use rustls::client::WebPkiServerVerifier;
 use sqlaero_core::transport::tls;
-use std::path::PathBuf;
+pub mod common;
+use common::tls_dir as fixture;
 use std::process::Command;
 use std::sync::Arc;
 
-fn fixture() -> PathBuf {
-    std::env::var_os("SQLAERO_TEST_TLS")
-        .map(PathBuf::from)
-        .expect("set SQLAERO_TEST_TLS to the isolated fixture certificate directory")
-}
-
 #[test]
-#[ignore = "requires the isolated TLS fixture; run explicitly with SQLAERO_TEST_TLS"]
+#[ignore = "requires the isolated TLS fixture"]
 fn encrypted_pkcs8_and_positive_key_matching_use_public_interfaces() {
     let directory = fixture();
     let provider = tls::provider();
@@ -48,6 +43,7 @@ fn declared_pem_formats_and_modern_encryption_are_decoded_natively() {
     let directory = fixture();
     let output = directory.join(format!("key-formats-{}", std::process::id()));
     std::fs::create_dir(&output).unwrap();
+    let cleanup = common::cleanup::Cleanup::new(|| std::fs::remove_dir_all(&output));
     let openssl = std::env::var_os("SQLAERO_OPENSSL").unwrap_or_else(|| "openssl".into());
     let run = |arguments: &[&str]| {
         let result = Command::new(&openssl)
@@ -136,11 +132,11 @@ fn declared_pem_formats_and_modern_encryption_are_decoded_natively() {
         .key_provider
         .load_private_key(parsed)
         .unwrap();
-    std::fs::remove_dir_all(output).unwrap();
+    cleanup.remove();
 }
 
 #[test]
-#[ignore = "requires the isolated TLS fixture; run explicitly with SQLAERO_TEST_TLS"]
+#[ignore = "requires the isolated TLS fixture"]
 fn explicit_roots_replace_the_store_and_system_verifier_constructs() {
     let provider = tls::provider();
     let ca = std::fs::read(fixture().join("ca.pem")).unwrap();
@@ -157,7 +153,7 @@ fn explicit_roots_replace_the_store_and_system_verifier_constructs() {
 
 #[cfg(target_vendor = "apple")]
 #[test]
-#[ignore = "requires the isolated TLS fixture; run explicitly with SQLAERO_TEST_TLS"]
+#[ignore = "requires the isolated TLS fixture"]
 fn apple_ca_only_policy_validates_without_a_hostname() {
     use security_framework::certificate::SecCertificate;
     use security_framework::policy::SecPolicy;

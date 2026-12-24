@@ -4,6 +4,7 @@ use crate::session::state::{Baseline, CheckoutChange};
 use crate::transport::compression::Algorithm;
 use crate::transport::deadline::{Direction, TimeoutKind};
 use crate::transport::socket::Transport;
+use crate::transport::tls::cleanup;
 use mysql_common::constants::StatusFlags;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -430,12 +431,13 @@ fn async_local_file_chunks_and_prepared_exchange() {
         );
         let path = std::env::temp_dir().join(format!("sqlaero-async-{}", std::process::id()));
         let mut file = std::fs::File::create_new(&path).unwrap();
+        let cleanup = cleanup::Cleanup::new(|| std::fs::remove_file(&path));
         file.write_all(&vec![7; 65536 + 123]).unwrap();
         drop(file);
         let source = Source::open_async(path.clone(), &mut budget(), &gate, &CancelGate::default())
             .await
             .unwrap();
-        std::fs::remove_file(path).unwrap();
+        cleanup.remove();
         let mut job = Query::new(
             b"\x03LOAD".to_vec(),
             CapabilityFlags::CLIENT_PROTOCOL_41 | CapabilityFlags::CLIENT_LOCAL_FILES,
@@ -1177,6 +1179,7 @@ fn async_local_terminal_truncation_timeout_and_cancellation() {
                 std::process::id()
             ));
             let mut file = std::fs::File::create_new(&path).unwrap();
+            let cleanup = cleanup::Cleanup::new(|| std::fs::remove_file(&path));
             file.write_all(&[7; 123]).unwrap();
             let gate = AsyncBlockingGate::new(16);
             let source =
@@ -1187,7 +1190,7 @@ fn async_local_terminal_truncation_timeout_and_cancellation() {
                 file.set_len(0).unwrap()
             }
             drop(file);
-            std::fs::remove_file(path).unwrap();
+            cleanup.remove();
             let mut job = Query::new(
                 b"\x03LOAD".to_vec(),
                 CapabilityFlags::CLIENT_PROTOCOL_41 | CapabilityFlags::CLIENT_LOCAL_FILES,
@@ -1384,11 +1387,12 @@ fn async_local_partial_read_retains_only_confirmed_prefix() {
         let path =
             std::env::temp_dir().join(format!("sqlaero-partial-file-{}", std::process::id()));
         let mut file = std::fs::File::create_new(&path).unwrap();
+        let cleanup = cleanup::Cleanup::new(|| std::fs::remove_file(&path));
         file.write_all(&[7; 123]).unwrap();
         let source = Source::open(&path).unwrap();
         file.set_len(50).unwrap();
         drop(file);
-        std::fs::remove_file(path).unwrap();
+        cleanup.remove();
         let server = std::thread::spawn(move || {
             let mut seq = Sequence::default();
             assert_eq!(

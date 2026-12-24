@@ -102,15 +102,19 @@ fn async_tcp_mode_checks_timeout_and_detached_failure_isolation() {
     });
 }
 #[cfg(unix)]
+#[path = "common/cleanup.rs"]
+mod cleanup;
+#[cfg(unix)]
 #[test]
 fn async_unix_survives_detach_and_reattach() {
     use std::os::unix::net::UnixListener;
     let path = std::env::temp_dir().join(format!("sql-async-{}.sock", std::process::id()));
     let listener = UnixListener::bind(&path).unwrap();
+    let cleanup = cleanup::Cleanup::new(|| std::fs::remove_file(&path));
     runtime().block_on(async {
         let mut client = Transport::unix_async(&path).await.unwrap();
         let (mut peer, _) = listener.accept().unwrap();
-        std::fs::remove_file(path).unwrap();
+        cleanup.remove();
         client.detach_to_std().unwrap();
         peer.write_all(b"u").unwrap();
         client.reattach_tokio().unwrap();

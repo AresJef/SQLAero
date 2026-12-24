@@ -4,8 +4,7 @@ use sqlaero_core::protocol::{framing, packets};
 use sqlaero_core::transport::deadline::{Direction, IoBudget, TimeoutKind};
 use sqlaero_core::transport::socket::Transport;
 use std::net::SocketAddr;
-#[cfg(unix)]
-use std::path::PathBuf;
+pub mod common;
 use std::time::Duration;
 
 fn greeting(mut transport: Transport, prefix: &[u8]) {
@@ -48,19 +47,9 @@ fn greeting(mut transport: Transport, prefix: &[u8]) {
 #[test]
 #[ignore = "requires the two isolated local MySQL servers"]
 fn both_mysql_lines_provide_a_valid_protocol_10_greeting() {
-    #[cfg(unix)]
-    let root = std::env::var_os("SQLAERO_TEST_MYSQL_ROOT")
-        .map(PathBuf::from)
-        .expect("set SQLAERO_TEST_MYSQL_ROOT to the isolated fixture directory");
-    for (label, default_port, prefix) in [
-        ("84", 13384, b"8.4.".as_slice()),
-        ("97", 13397, b"9.7.".as_slice()),
-    ] {
-        let port = match std::env::var(format!("SQLAERO_TEST_MYSQL_PORT_{label}")) {
-            Ok(value) => value.parse::<u16>().expect("fixture port must be u16"),
-            Err(std::env::VarError::NotPresent) => default_port,
-            Err(error) => panic!("invalid fixture port: {error}"),
-        };
+    let root = common::root();
+    for (label, prefix) in [("84", b"8.4.".as_slice()), ("97", b"9.7.".as_slice())] {
+        let port = common::port(label, &common::state(&root, label));
         let address = SocketAddr::from(([127, 0, 0, 1], port));
         greeting(Transport::tcp(address).unwrap(), prefix);
         #[cfg(unix)]

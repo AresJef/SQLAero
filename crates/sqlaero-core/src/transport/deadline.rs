@@ -280,41 +280,50 @@ mod tests {
     fn absent_total_does_not_check_or_reset_directional_waits() {
         let now = Instant::now();
         let mut budget = IoBudget::starting_at(
-            now - Duration::from_secs(2),
+            now,
             TimeoutKind::Operation,
             None,
             Some(Duration::from_millis(1)),
             None,
         );
-        budget.read_wait = Some(now - Duration::from_secs(1));
+        budget.read_wait = Some(now + Duration::from_secs(1));
         assert_eq!(budget.check(), Ok(()));
-        assert_eq!(budget.check_io(Direction::Read), Err(TimeoutKind::Read));
-        assert_eq!(budget.read_wait, Some(now - Duration::from_secs(1)));
+        assert_eq!(
+            budget.check_at(Direction::Read, now + Duration::from_secs(2)),
+            Err(TimeoutKind::Read)
+        );
+        assert_eq!(budget.read_wait, Some(now + Duration::from_secs(1)));
     }
 
     #[test]
     fn enclosing_total_caps_without_refreshing_spent_or_directional_time() {
         let now = Instant::now();
         let mut stream = IoBudget::starting_at(
-            now - Duration::from_secs(2),
+            now,
             TimeoutKind::Operation,
             Some(Duration::from_secs(10)),
             Some(Duration::from_millis(100)),
             None,
         );
-        stream.read_wait = Some(now - Duration::from_millis(40));
+        stream.read_wait = Some(now);
+        // Keep distinct origins so a reset to the outer start is observable.
+        std::thread::sleep(Duration::from_millis(1));
+        let outer_start = Instant::now();
         let outer = IoBudget::starting_at(
-            now,
+            outer_start,
             TimeoutKind::Operation,
             Some(Duration::from_secs(1)),
             None,
             None,
         );
         stream.cap_total(&outer).unwrap();
-        assert_eq!(stream.started, now - Duration::from_secs(2));
+        assert_eq!(stream.started, now);
         assert_eq!(stream.read, Some(Duration::from_millis(100)));
-        assert_eq!(stream.read_wait, Some(now - Duration::from_millis(40)));
-        assert!(stream.total_remaining(now).unwrap().unwrap() <= Duration::from_secs(1));
+        assert_eq!(stream.read_wait, Some(now));
+        assert_eq!(
+            stream.total_remaining(outer_start).unwrap(),
+            Some(Duration::from_secs(1))
+        );
         assert_eq!(stream.check_io(Direction::Write), Ok(()));
     }
 
@@ -329,9 +338,9 @@ mod tests {
             None,
         );
         let outer = IoBudget::starting_at(
-            now - Duration::from_secs(2),
+            now,
             TimeoutKind::Operation,
-            Some(Duration::from_secs(1)),
+            Some(Duration::ZERO),
             None,
             None,
         );

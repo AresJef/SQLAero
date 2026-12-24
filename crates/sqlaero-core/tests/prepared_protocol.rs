@@ -7,101 +7,22 @@ use sqlaero_core::protocol::prepared::{Close, Parameters, Prepare, Statement};
 use sqlaero_core::protocol::{CapabilityFlags, StatusFlags, binary};
 use sqlaero_core::result::text::{Response, ResultError};
 use sqlaero_core::result::value::{FieldValue, RowEncoding};
-use sqlaero_core::session::connect::{
-    Authenticated, ConnectParams, ConnectTls, Endpoint, Establish,
-};
-use sqlaero_core::session::initialize::{Initialize, Options};
+use sqlaero_core::session::connect::Authenticated;
 use sqlaero_core::session::query::{Query, QueryError};
 use sqlaero_core::transport::channel::ControlStep;
-use sqlaero_core::transport::deadline::{IoBudget, TimeoutKind};
-use sqlaero_core::transport::{compression, tls};
+use sqlaero_core::transport::compression;
 use sqlaero_transcode::temporal::{Clock, Date};
 use sqlaero_transcode::value::{Consumer, ScalarRef};
-use std::path::PathBuf;
-use std::time::Duration;
-use zeroize::Zeroizing;
 
-const LIMIT: usize = 16 * 1024 * 1024;
-
+pub mod common;
+use common::{LIMIT, budget};
 fn connect(label: &str) -> Authenticated {
     connect_mode(label, compression::Options::default(), false)
 }
 
 fn connect_mode(label: &str, compression: compression::Options, secure: bool) -> Authenticated {
-    let root = PathBuf::from(
-        std::env::var_os("SQLAERO_TEST_MYSQL_ROOT").expect("set the task-owned fixture path"),
-    );
-    let state: mysql_common::serde_json::Value = mysql_common::serde_json::from_slice(
-        &std::fs::read(root.join(label).join("state.json")).unwrap(),
-    )
-    .unwrap();
-    let parameters = ConnectParams {
-        endpoint: if secure || cfg!(windows) {
-            Endpoint::Tcp {
-                keepalive: Some(60),
-                host: "127.0.0.1".to_owned(),
-                port: state["port"].as_str().unwrap().parse().unwrap(),
-            }
-        } else {
-            Endpoint::Unix(root.join(format!("{label}.sock")))
-        },
-        user: "sqlaero".to_owned(),
-        password: Zeroizing::new(state["test_password"].as_str().unwrap().as_bytes().to_vec()),
-        database: Some("sqlaero_test".to_owned()),
-        tls: secure.then(|| ConnectTls {
-            minimum: tls::Version::Tls12,
-            maximum: None,
-            config: tls::client_config(
-                tls::Mode::VerifyIdentity,
-                tls::Version::Tls12,
-                None,
-                tls::CaMode::Replace,
-                Some(tls::certificates(&std::fs::read(root.join("tls/ca.pem")).unwrap()).unwrap()),
-                None,
-            )
-            .unwrap()
-            .unwrap(),
-            name: "127.0.0.1".to_owned().try_into().unwrap(),
-        }),
-        server_public_key: (cfg!(windows) && !secure).then(|| {
-            sqlaero_core::session::connect::PublicKeySource::Path(
-                root.join(label).join("data/public_key.pem"),
-            )
-        }),
-        compression,
-        multi_statements: false,
-        local_infile: false,
-        connect_timeout: Some(Duration::from_secs(5)),
-        read_timeout: Some(Duration::from_secs(3)),
-        write_timeout: Some(Duration::from_secs(3)),
-        max_send: LIMIT,
-        max_receive: LIMIT,
-    };
-    let options = Options {
-        encoding: charset::resolve(None, None).unwrap(),
-        autocommit: true,
-        sql_mode: None,
-        server_timeouts: [None, None, None, None],
-        result_memory_limit: LIMIT,
-    };
-    let mut job = Initialize::new(Establish::new(parameters).unwrap(), options);
-    loop {
-        match job.advance().unwrap() {
-            ControlStep::Ready(ready) => return ready.transport,
-            ControlStep::Control => (),
-        }
-    }
+    common::connect(label, compression, secure, false)
 }
-
-fn budget() -> IoBudget {
-    IoBudget::new(
-        TimeoutKind::Operation,
-        Some(Duration::from_secs(10)),
-        Some(Duration::from_secs(3)),
-        Some(Duration::from_secs(3)),
-    )
-}
-
 fn context() -> Context {
     Context {
         codec: Codec::new(charset::resolve(None, None).unwrap().charset),
@@ -165,7 +86,7 @@ fn close(connection: &mut Authenticated, statement: Statement) {
 }
 
 #[test]
-#[ignore = "requires C's two isolated MySQL fixtures; run with one test thread"]
+#[ignore = "requires two isolated MySQL fixtures; run with one test thread"]
 fn real_prepared_parameters_preserve_native_values_long_chunks_and_reusable_handles() {
     for label in ["84", "97"] {
         let mut connection = connect(label);
@@ -321,7 +242,7 @@ fn real_prepared_parameters_preserve_native_values_long_chunks_and_reusable_hand
 }
 
 #[test]
-#[ignore = "requires C's two isolated MySQL fixtures; run with one test thread"]
+#[ignore = "requires two isolated MySQL fixtures; run with one test thread"]
 fn real_binary_select_uses_native_fields_and_server_current_metadata() {
     for label in ["84", "97"] {
         let mut connection = connect(label);
@@ -399,7 +320,7 @@ fn real_binary_select_uses_native_fields_and_server_current_metadata() {
 }
 
 #[test]
-#[ignore = "requires C's two isolated MySQL fixtures; run with one test thread"]
+#[ignore = "requires two isolated MySQL fixtures; run with one test thread"]
 fn real_prepared_call_preserves_business_sets_out_marker_and_final_status() {
     for label in ["84", "97"] {
         for (algorithm, secure) in [
@@ -417,14 +338,10 @@ fn real_prepared_call_preserves_business_sets_out_marker_and_final_status() {
                     .capabilities
                     .contains(CapabilityFlags::CLIENT_PS_MULTI_RESULTS)
             );
-            sql(
-                &mut connection,
-                "DROP PROCEDURE IF EXISTS c_prepared_protocol_call",
-            )
-            .unwrap();
-            sql(&mut connection, "CREATE PROCEDURE c_prepared_protocol_call(IN n INT, OUT v BIGINT, INOUT counter INT) BEGIN SELECT n AS r1; SELECT n+1 AS r2; SET v=-9223372036854775808; SET counter=counter+1; END").unwrap();
-            let statement =
-                prepare(&mut connection, "CALL c_prepared_protocol_call(?,?,?)").unwrap();
+            let name = common::unique_name("c_prepared_protocol_call");
+            let cleanup = common::RestoreSql::procedure(label, &name);
+            sql(&mut connection, &format!("CREATE PROCEDURE {name}(IN n INT, OUT v BIGINT, INOUT counter INT) BEGIN SELECT n AS r1; SELECT n+1 AS r2; SET v=-9223372036854775808; SET counter=counter+1; END")).unwrap();
+            let statement = prepare(&mut connection, &format!("CALL {name}(?,?,?)")).unwrap();
             let mut parameters =
                 Parameters::new(statement.id, statement.parameters, LIMIT).unwrap();
             for value in [ScalarRef::Signed(5), ScalarRef::Null, ScalarRef::Signed(10)] {
@@ -500,14 +417,14 @@ fn real_prepared_call_preserves_business_sets_out_marker_and_final_status() {
                     .contains(StatusFlags::SERVER_MORE_RESULTS_EXISTS)
             );
             close(&mut connection, statement);
-            sql(&mut connection, "DROP PROCEDURE c_prepared_protocol_call").unwrap();
+            cleanup.restore();
             sql(&mut connection, "DO 1").unwrap();
         }
     }
 }
 
 #[test]
-#[ignore = "requires C's two isolated MySQL fixtures; run with one test thread"]
+#[ignore = "requires two isolated MySQL fixtures; run with one test thread"]
 fn real_compression_preserves_text_prepared_tls_and_actual_negotiated_status() {
     for label in ["84", "97"] {
         for secure in [false, true] {

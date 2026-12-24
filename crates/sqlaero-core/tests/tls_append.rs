@@ -26,6 +26,14 @@ fn unavailable_system_source_cannot_fall_back_to_explicit_roots() {
             "isolated native root-source check failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains("test result: ok. 1 passed;"));
+        assert!(stdout.contains("1 passed; 0 failed; 0 ignored;"));
+        assert!(
+            stdout.contains(
+                "test unavailable_system_source_cannot_fall_back_to_explicit_roots ... ok"
+            )
+        );
         return;
     }
     let roots = tls::certificates(include_bytes!("fixtures/tls-diagnostics/anchors.pem")).unwrap();

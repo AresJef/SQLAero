@@ -2,53 +2,19 @@
 
 use sqlaero_core::protocol::auth::AuthPath;
 use sqlaero_core::session::connect::{
-    Authenticated, ConnectError, ConnectParams, ConnectTls, Endpoint, Establish,
+    Authenticated, ConnectError, ConnectParams, ConnectTls, Establish,
 };
 use sqlaero_core::transport::channel::ControlStep;
 use sqlaero_core::transport::tls::{self, Mode, Version};
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+pub mod common;
+use common::{RestoreSql, fixture_sql, root, tls_dir};
+use sqlaero_core::transport::channel::ChannelError;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use zeroize::Zeroizing;
 
-fn root() -> PathBuf {
-    std::env::var_os("SQLAERO_TEST_MYSQL_ROOT")
-        .map(PathBuf::from)
-        .expect("set SQLAERO_TEST_MYSQL_ROOT to the isolated fixture directory")
-}
-
-fn root_sql(root: &Path, label: &str, sql: &str) {
-    let state: mysql_common::serde_json::Value = mysql_common::serde_json::from_slice(
-        &std::fs::read(root.join(label).join("state.json")).unwrap(),
-    )
-    .unwrap();
-    let mut child = Command::new(state["mysql"].as_str().unwrap())
-        .arg(format!(
-            "--defaults-file={}",
-            root.join(label).join("root.cnf").display()
-        ))
-        .args(["--no-login-paths", "--batch", "--skip-column-names"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(sql.as_bytes())
-        .unwrap();
-    let result = child.wait_with_output().unwrap();
-    assert!(
-        result.status.success(),
-        "isolated fixture administration failed: {}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-}
-
+// Preserve verified loopback TLS for command tests without Unix sockets.
 fn configuration(
     root: &Path,
     label: &str,
@@ -56,75 +22,44 @@ fn configuration(
     mode: Option<Mode>,
     name: &str,
 ) -> ConnectParams {
-    // Command/state tests need the fixture's supported local channel. On
-    // Windows use verified loopback TLS; explicit Unix rejection is covered
-    // separately at the public connection boundary.
-    let (local, mode) = if local && !cfg!(unix) {
-        (false, mode.or(Some(Mode::VerifyIdentity)))
+    let mode = if local && cfg!(windows) {
+        mode.or(Some(Mode::VerifyIdentity))
     } else {
-        (local, mode)
+        mode
     };
-    let values: mysql_common::serde_json::Value = mysql_common::serde_json::from_slice(
-        &std::fs::read(root.join(label).join("state.json")).unwrap(),
-    )
-    .unwrap();
-    let password = values["test_password"]
-        .as_str()
-        .unwrap()
-        .as_bytes()
-        .to_vec();
-    let prepared = mode.map(|mode| {
-        let roots = if mode == Mode::Required {
-            None
-        } else {
-            Some(tls::certificates(&std::fs::read(root.join("tls/ca.pem")).unwrap()).unwrap())
+    common::configuration(root, label, local, mode, name)
+}
+
+fn require_mutable_tls(root: &Path) {
+    let authorized = std::env::var_os("SQLAERO_TEST_MUTABLE_TLS_ROOT")
+        .filter(|path| !path.is_empty())
+        .expect("set SQLAERO_TEST_MUTABLE_TLS_ROOT before changing TLS");
+    assert_eq!(
+        std::fs::canonicalize(authorized).expect("invalid SQLAERO_TEST_MUTABLE_TLS_ROOT"),
+        root.canonicalize().unwrap(),
+        "SQLAERO_TEST_MUTABLE_TLS_ROOT must match SQLAERO_TEST_MYSQL_ROOT"
+    );
+}
+
+fn restore_requirements(label: &str) -> RestoreSql {
+    let mut restore = String::new();
+    for host in ["localhost", "127.0.0.1"] {
+        let original = fixture_sql(
+            label,
+            &format!("SELECT ssl_type FROM mysql.user WHERE user='sqlaero' AND host='{host}'"),
+        )
+        .unwrap();
+        let requirement = match original.lines().next() {
+            Some("") => "NONE",
+            Some("ANY") => "SSL",
+            Some("X509") => "X509",
+            _ => panic!("cannot safely restore missing or custom SSL requirements for {host}"),
         };
-        ConnectTls {
-            minimum: tls::Version::Tls12,
-            maximum: None,
-            config: tls::client_config(
-                mode,
-                Version::Tls12,
-                None,
-                tls::CaMode::Replace,
-                roots,
-                None,
-            )
-            .unwrap()
-            .unwrap(),
-            name: name.to_owned().try_into().unwrap(),
-        }
-    });
-    ConnectParams {
-        endpoint: if local {
-            Endpoint::Unix(root.join(format!("{label}.sock")))
-        } else {
-            Endpoint::Tcp {
-                keepalive: Some(60),
-                host: "127.0.0.1".to_owned(),
-                port: values["port"].as_str().unwrap().parse().unwrap(),
-            }
-        },
-        user: "sqlaero".to_owned(),
-        password: Zeroizing::new(password),
-        database: Some("sqlaero_test".to_owned()),
-        tls: prepared,
-        server_public_key: if !local && mode.is_none() {
-            Some(sqlaero_core::session::connect::PublicKeySource::Path(
-                root.join(label).join("data/public_key.pem"),
-            ))
-        } else {
-            None
-        },
-        compression: Default::default(),
-        multi_statements: false,
-        local_infile: false,
-        connect_timeout: Some(Duration::from_secs(5)),
-        read_timeout: Some(Duration::from_secs(2)),
-        write_timeout: Some(Duration::from_secs(2)),
-        max_send: 64 * 1024 * 1024,
-        max_receive: 64 * 1024 * 1024,
+        restore.push_str(&format!(
+            "ALTER USER 'sqlaero'@'{host}' REQUIRE {requirement};"
+        ));
     }
+    RestoreSql::new(label, restore)
 }
 
 fn establish(parameters: ConnectParams) -> Result<Authenticated, ConnectError> {
@@ -155,7 +90,7 @@ fn real_cold_and_warm_authentication_uses_the_same_native_path() {
                 // TCP authentication and all applicable TLS modes still run.
                 continue;
             }
-            root_sql(&root, label, "FLUSH PRIVILEGES;");
+            fixture_sql(label, "FLUSH PRIVILEGES;").unwrap();
             let cold = establish(configuration(&root, label, local, mode, name)).unwrap();
             assert_eq!(cold.metadata.auth_path, AuthPath::Full);
             assert_eq!(cold.channel.tls_version().is_some(), mode.is_some());
@@ -169,20 +104,56 @@ fn real_cold_and_warm_authentication_uses_the_same_native_path() {
     }
 }
 
+fn assert_trust_failure(params: ConnectParams, wrong_name: bool) {
+    let Err(ConnectError::TlsHandshake {
+        source: ChannelError::Tls(error),
+        ..
+    }) = establish(params)
+    else {
+        panic!("expected a certificate rejection during TLS negotiation");
+    };
+    // SecTrust returns a platform diagnostic rather than a rustls certificate code.
+    if cfg!(target_vendor = "apple") {
+        assert!(
+            matches!(error,rustls::Error::General(ref message) if !message.is_empty()),
+            "{error:?}"
+        );
+    } else if wrong_name {
+        assert!(
+            matches!(
+                error,
+                rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::NotValidForNameContext { .. }
+                        | rustls::CertificateError::NotValidForName
+                )
+            ),
+            "{error:?}"
+        );
+    } else {
+        assert!(
+            matches!(
+                error,
+                rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer)
+            ),
+            "{error:?}"
+        );
+    }
+}
+
 #[test]
 #[ignore = "requires both isolated MySQL servers and their private fixture files; run this binary with one test thread"]
 fn invalid_identity_and_unsafe_full_authentication_fail_without_downgrade() {
     let root = root();
     for label in ["84", "97"] {
-        assert!(
-            establish(configuration(
+        assert_trust_failure(
+            configuration(
                 &root,
                 label,
                 false,
                 Some(Mode::VerifyIdentity),
-                "deliberately-wrong.example"
-            ))
-            .is_err()
+                "deliberately-wrong.example",
+            ),
+            true,
         );
         let mut bad_roots =
             configuration(&root, label, false, Some(Mode::VerifyIdentity), "127.0.0.1");
@@ -195,7 +166,7 @@ fn invalid_identity_and_unsafe_full_authentication_fail_without_downgrade() {
                 None,
                 tls::CaMode::Replace,
                 Some(
-                    tls::certificates(&std::fs::read(root.join("tls/client.pem")).unwrap())
+                    tls::certificates(&std::fs::read(tls_dir().join("client.pem")).unwrap())
                         .unwrap(),
                 ),
                 None,
@@ -204,8 +175,8 @@ fn invalid_identity_and_unsafe_full_authentication_fail_without_downgrade() {
             .unwrap(),
             name: "127.0.0.1".to_owned().try_into().unwrap(),
         });
-        assert!(establish(bad_roots).is_err());
-        root_sql(&root, label, "FLUSH PRIVILEGES;");
+        assert_trust_failure(bad_roots, false);
+        fixture_sql(label, "FLUSH PRIVILEGES;").unwrap();
         let mut no_key = configuration(&root, label, false, None, "127.0.0.1");
         no_key.server_public_key = None;
         assert!(matches!(
@@ -230,12 +201,13 @@ fn invalid_identity_and_unsafe_full_authentication_fail_without_downgrade() {
 #[ignore = "requires both isolated MySQL servers and their private fixture files; run this binary with one test thread"]
 fn encrypted_client_key_is_used_when_mysql_requires_x509() {
     let root = root();
+    require_mutable_tls(&root);
     let provider = tls::provider();
-    let password = std::fs::read(root.join("tls/key-password")).unwrap();
+    let password = std::fs::read(tls_dir().join("key-password")).unwrap();
     let identity = tls::signing_identity(
-        tls::certificates(&std::fs::read(root.join("tls/client.pem")).unwrap()).unwrap(),
+        tls::certificates(&std::fs::read(tls_dir().join("client.pem")).unwrap()).unwrap(),
         tls::private_key(
-            &std::fs::read(root.join("tls/client-key-encrypted.pem")).unwrap(),
+            &std::fs::read(tls_dir().join("client-key-encrypted.pem")).unwrap(),
             Some(&password),
         )
         .unwrap(),
@@ -243,18 +215,7 @@ fn encrypted_client_key_is_used_when_mysql_requires_x509() {
     )
     .unwrap();
     for label in ["84", "97"] {
-        root_sql(
-            &root,
-            label,
-            "ALTER USER 'sqlaero'@'127.0.0.1' REQUIRE X509; ALTER USER 'sqlaero'@'localhost' REQUIRE X509;",
-        );
-        let missing_identity = establish(configuration(
-            &root,
-            label,
-            false,
-            Some(Mode::VerifyIdentity),
-            "127.0.0.1",
-        ));
+        let missing = configuration(&root, label, false, Some(Mode::VerifyIdentity), "127.0.0.1");
         let mut parameters =
             configuration(&root, label, false, Some(Mode::VerifyIdentity), "127.0.0.1");
         parameters.tls = Some(ConnectTls {
@@ -265,21 +226,30 @@ fn encrypted_client_key_is_used_when_mysql_requires_x509() {
                 Version::Tls12,
                 None,
                 tls::CaMode::Replace,
-                Some(tls::certificates(&std::fs::read(root.join("tls/ca.pem")).unwrap()).unwrap()),
+                Some(tls::certificates(&std::fs::read(tls_dir().join("ca.pem")).unwrap()).unwrap()),
                 Some(Arc::clone(&identity)),
             )
             .unwrap()
             .unwrap(),
             name: "127.0.0.1".to_owned().try_into().unwrap(),
         });
-        let authenticated = establish(parameters);
-        root_sql(
-            &root,
+        let restore = restore_requirements(label);
+        fixture_sql(
             label,
-            "ALTER USER 'sqlaero'@'127.0.0.1' REQUIRE NONE; ALTER USER 'sqlaero'@'localhost' REQUIRE NONE;",
-        );
-        assert!(authenticated.is_ok());
-        assert!(missing_identity.is_err());
+            "ALTER USER 'sqlaero'@'127.0.0.1' REQUIRE X509; \
+             ALTER USER 'sqlaero'@'localhost' REQUIRE X509;",
+        )
+        .unwrap();
+        let missing_identity = establish(missing);
+        let authenticated = establish(parameters);
+        restore.restore();
+        authenticated.unwrap();
+        match missing_identity {
+            Err(ConnectError::Auth(sqlaero_core::protocol::auth::AuthError::Server(error))) => {
+                assert_eq!(error.error_code(), 1045)
+            }
+            _ => panic!("missing client identity must fail authentication"),
+        }
     }
 }
 
@@ -287,19 +257,10 @@ fn encrypted_client_key_is_used_when_mysql_requires_x509() {
 #[ignore = "requires isolated MySQL administration; run this binary with one test thread"]
 fn tls12_negotiates_and_tls13_minimum_never_downgrades() {
     let root = root();
+    require_mutable_tls(&root);
     for label in ["84", "97"] {
-        root_sql(
-            &root,
-            label,
-            "SET GLOBAL tls_version='TLSv1.2'; ALTER INSTANCE RELOAD TLS;",
-        );
-        let compatible = establish(configuration(
-            &root,
-            label,
-            false,
-            Some(Mode::VerifyIdentity),
-            "127.0.0.1",
-        ));
+        let compatible =
+            configuration(&root, label, false, Some(Mode::VerifyIdentity), "127.0.0.1");
         let mut only13 =
             configuration(&root, label, false, Some(Mode::VerifyIdentity), "127.0.0.1");
         only13.tls = Some(ConnectTls {
@@ -310,24 +271,46 @@ fn tls12_negotiates_and_tls13_minimum_never_downgrades() {
                 Version::Tls13,
                 None,
                 tls::CaMode::Replace,
-                Some(tls::certificates(&std::fs::read(root.join("tls/ca.pem")).unwrap()).unwrap()),
+                Some(tls::certificates(&std::fs::read(tls_dir().join("ca.pem")).unwrap()).unwrap()),
                 None,
             )
             .unwrap()
             .unwrap(),
             name: "127.0.0.1".to_owned().try_into().unwrap(),
         });
-        let rejected = establish(only13);
-        root_sql(
-            &root,
-            label,
-            "SET GLOBAL tls_version='TLSv1.2,TLSv1.3'; ALTER INSTANCE RELOAD TLS;",
+        let original = fixture_sql(label, "SELECT @@GLOBAL.tls_version").unwrap();
+        let original = original.trim();
+        assert!(
+            original
+                .split(',')
+                .all(|v| matches!(v, "TLSv1.2" | "TLSv1.3"))
         );
+        let restore = RestoreSql::new(
+            label,
+            format!("SET GLOBAL tls_version='{original}'; ALTER INSTANCE RELOAD TLS;"),
+        );
+        fixture_sql(
+            label,
+            "SET GLOBAL tls_version='TLSv1.2'; ALTER INSTANCE RELOAD TLS;",
+        )
+        .unwrap();
+        let compatible = establish(compatible);
+        let rejected = establish(only13);
+        restore.restore();
         assert_eq!(
             compatible.unwrap().channel.tls_version(),
             Some(rustls::ProtocolVersion::TLSv1_2)
         );
-        assert!(rejected.is_err());
+        assert!(matches!(
+            rejected,
+            Err(ConnectError::TlsHandshake {
+                minimum: Version::Tls13,
+                source: ChannelError::Tls(rustls::Error::AlertReceived(
+                    rustls::AlertDescription::ProtocolVersion
+                )),
+                ..
+            })
+        ));
     }
 }
 
@@ -387,15 +370,17 @@ fn native_call_preserves_all_sets_and_the_terminal_ok_on_the_same_channel() {
 
     let root = root();
     for label in ["84", "97"] {
-        root_sql(
-            &root,
+        let name = common::unique_name("sqlaero_parallel_sets");
+        let cleanup = RestoreSql::procedure(label, &name);
+        fixture_sql(
             label,
-            "DROP PROCEDURE IF EXISTS sqlaero_test.sqlaero_parallel_sets;\nDELIMITER $$\nCREATE PROCEDURE sqlaero_test.sqlaero_parallel_sets() BEGIN SELECT 42 AS `first_number`; SELECT 'second' AS `label`; END$$\nDELIMITER ;\n",
-        );
+            &format!("DELIMITER $$\nCREATE PROCEDURE sqlaero_test.{name}() \
+                      BEGIN SELECT 42 AS `first_number`; SELECT 'second' AS `label`; END$$\nDELIMITER ;\n"),
+        ).unwrap();
         let mut connection =
             establish(configuration(&root, label, true, None, "localhost")).unwrap();
         let mut job = Query::new(
-            b"\x03CALL sqlaero_test.sqlaero_parallel_sets()".to_vec(),
+            format!("\x03CALL sqlaero_test.{name}()").into_bytes(),
             connection.capabilities,
             connection.max_send,
             connection.max_receive,
@@ -453,11 +438,7 @@ fn native_call_preserves_all_sets_and_the_terminal_ok_on_the_same_channel() {
             Some(b"42".as_slice()),
             "new requests do not mutate old native owners"
         );
-        root_sql(
-            &root,
-            label,
-            "DROP PROCEDURE sqlaero_test.sqlaero_parallel_sets;\n",
-        );
+        cleanup.restore();
     }
 }
 
@@ -537,7 +518,16 @@ fn json_results_expose_actual_metadata_and_transmitted_encoding() {
     for label in ["84", "97"] {
         let mut connection =
             establish(configuration(&root, label, true, None, "localhost")).unwrap();
-        for charset in ["utf8mb4", "latin1", "cp1251", "gb18030"] {
+        for (charset, collation, expected) in [
+            (
+                "utf8mb4",
+                255,
+                b"{\"x\": \"\xc3\xa9\xd0\xaf\xe4\xb8\xad\"}".as_slice(),
+            ),
+            ("latin1", 8, b"{\"x\": \"\xe9??\"}"),
+            ("cp1251", 51, b"{\"x\": \"?\xdf?\"}"),
+            ("gb18030", 248, b"{\"x\": \"\xa8\xa6\xa7\xc1\xd6\xd0\"}"),
+        ] {
             query(&mut connection, &format!("SET NAMES {charset}")).unwrap();
             let Response::Rows(rows) = query(
                 &mut connection,
@@ -547,10 +537,9 @@ fn json_results_expose_actual_metadata_and_transmitted_encoding() {
                 panic!("expected JSON rows")
             };
             let data = rows.row(0).unwrap()[0].get(&rows.bytes).unwrap().unwrap();
-            println!(
-                "{label} charset={charset} type={} collation={} data={data:?}",
-                rows.columns[0].type_code, rows.columns[0].collation_id
-            );
+            assert_eq!(rows.columns[0].type_code, 245, "{label}/{charset}");
+            assert_eq!(rows.columns[0].collation_id, collation, "{label}/{charset}");
+            assert_eq!(data, expected, "{label}/{charset}");
         }
     }
 }
@@ -1061,13 +1050,10 @@ fn dash_comment_space_classification_matches_mysql_for_supported_encodings() {
     let root = root();
     let mut mismatches = Vec::new();
     let mut all = Vec::new();
-    let evidence =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../evidence/rust-sync-kernel/charset");
-    std::fs::create_dir_all(&evidence).unwrap();
     for label in ["84", "97"] {
         let mut connection =
             establish(configuration(&root, label, true, None, "localhost")).unwrap();
-        let mut observations = String::new();
+        let mut observations = Vec::new();
         for name in CLIENT_CHARSETS {
             query(&mut connection, &format!("SET NAMES {name}")).unwrap();
             let codec = Codec::new(charset::resolve(Some(name), None).unwrap().charset);
@@ -1112,17 +1098,13 @@ fn dash_comment_space_classification_matches_mysql_for_supported_encodings() {
                     Err(QueryError::Result(ResultError::Server(_))) => false,
                     _ => panic!("unexpected comment-classification response"),
                 };
-                observations.push_str(&format!("{name}\t{byte:02X}\t{}\n", u8::from(comment)));
+                observations.push((name, byte, comment));
                 if codec.comment_space(byte) != comment {
                     mismatches.push(format!("{label}/{name}/0x{byte:02X}"));
                 }
             }
         }
-        std::fs::write(
-            evidence.join(format!("lexer-space-mysql{label}.tsv")),
-            &observations,
-        )
-        .unwrap();
+        assert_eq!(observations.len(), 9144);
         for ending in ['\n', '\r'] {
             let sql = format!("SELECT 7--{ending}%s");
             let active = match query(&mut connection, &sql) {
@@ -1299,8 +1281,17 @@ fn actual_error_text_bytes_under_results_encodings_are_preserved() {
     for label in ["84", "97"] {
         let mut connection =
             establish(configuration(&root, label, true, None, "localhost")).unwrap();
-        for encoding in [
-            "utf8mb4", "latin1", "utf16", "utf16le", "ucs2", "utf32", "binary", "NULL",
+        let utf8 = "Unknown column 'é' in 'field list'".as_bytes();
+        // The wire ERR message ends at the first NUL of a wide encoding.
+        for (encoding, expected) in [
+            ("utf8mb4", utf8),
+            ("latin1", b"Unknown column '\xe9' in 'field list'"),
+            ("utf16", b""),
+            ("utf16le", b"U"),
+            ("ucs2", b""),
+            ("utf32", b""),
+            ("binary", utf8),
+            ("NULL", utf8),
         ] {
             query(
                 &mut connection,
@@ -1309,12 +1300,7 @@ fn actual_error_text_bytes_under_results_encodings_are_preserved() {
             .unwrap();
             match query(&mut connection, "SELECT `é`") {
                 Err(QueryError::Result(ResultError::Server(error))) => {
-                    println!(
-                        "MySQL {label} {encoding}: code {}, raw length {}, bytes {:?}",
-                        error.error_code(),
-                        error.message_ref().len(),
-                        error.message_ref()
-                    );
+                    assert_eq!(error.message_ref(), expected, "{label}/{encoding}");
                     assert_eq!(error.error_code(), 1054);
                 }
                 _ => panic!("expected the actual missing-column ERR"),
@@ -1592,16 +1578,21 @@ mod checkout {
     #[ignore = "requires both isolated MySQL servers"]
     fn dirty_requests_are_isolated_even_if_mysql_omits_tracking() {
         for label in ["84", "97"] {
-            root_sql(
-                &root(),
+            let name = common::unique_name("checkout_vars");
+            let cleanup = RestoreSql::procedure(label, &name);
+            fixture_sql(
                 label,
-                "DROP PROCEDURE IF EXISTS sqlaero_test.checkout_vars;\nDELIMITER $$\nCREATE PROCEDURE sqlaero_test.checkout_vars() BEGIN SELECT 1; SELECT 42 INTO @test; SELECT 2; END$$\nDELIMITER ;\n",
-            );
+                &format!(
+                    "DELIMITER $$\nCREATE PROCEDURE sqlaero_test.{name}() \
+                      BEGIN SELECT 1; SELECT 42 INTO @test; SELECT 2; END$$\nDELIMITER ;\n"
+                ),
+            )
+            .unwrap();
             for statement in [
                 "SELECT 42 INTO @test",
                 "SELECT @test:=42",
-                "CALL sqlaero_test.checkout_vars()",
-                "/*!99999 SELECT 1 */ CALL sqlaero_test.checkout_vars()",
+                &format!("CALL sqlaero_test.{name}()"),
+                &format!("/*!99999 SELECT 1 */ CALL sqlaero_test.{name}()"),
                 "/*!99999 SELECT 1 */ SET SESSION session_track_state_change=OFF, session_track_system_variables=''",
                 "SELECT 1; SELECT 42 INTO @test",
                 "/*!80000 SET @test=42 */",
@@ -1635,7 +1626,7 @@ mod checkout {
             }
             let disable =
                 "SET SESSION session_track_state_change=OFF, session_track_system_variables=''";
-            let call = "CALL sqlaero_test.checkout_vars()";
+            let call = format!("CALL sqlaero_test.{name}()");
             for statement in [
                 format!("/*!99999 SELECT /*+ MAX_EXECUTION_TIME(1000) */ 1 */ {disable}"),
                 format!("/*!99999 SELECT /*+ MAX_EXECUTION_TIME(1000) */ 1 */ {call}"),
@@ -1678,18 +1669,17 @@ mod checkout {
                     }
                 }
             }
-            root_sql(&root(), label, "DROP PROCEDURE sqlaero_test.checkout_vars;");
+            cleanup.restore();
         }
     }
     #[test]
     #[ignore = "requires both isolated MySQL servers"]
     fn clean_commands_and_transaction_status_do_not_require_reset() {
         for label in ["84", "97"] {
-            root_sql(
-                &root(),
-                label,
-                "DROP TABLE IF EXISTS sqlaero_test.checkout_crud; CREATE TABLE sqlaero_test.checkout_crud (n INT);",
-            );
+            let name = common::unique_name("checkout_crud");
+            let cleanup =
+                RestoreSql::new(label, format!("DROP TABLE IF EXISTS sqlaero_test.{name}"));
+            fixture_sql(label, &format!("CREATE TABLE sqlaero_test.{name} (n INT);")).unwrap();
             let connection = connect(label, true, true);
             for statement in [
                 "SELECT 'a@b',@@version",
@@ -1699,9 +1689,9 @@ mod checkout {
                 "/*!50000 SELECT 'ok' */",
                 "SELECT /*+ MAX_EXECUTION_TIME(1000) */ 1",
                 "SELECT 1 /* @ignored */; SELECT 2",
-                "INSERT INTO checkout_crud VALUES (1)",
-                "UPDATE checkout_crud SET n=2",
-                "DELETE FROM checkout_crud",
+                &format!("INSERT INTO {name} VALUES (1)"),
+                &format!("UPDATE {name} SET n=2"),
+                &format!("DELETE FROM {name}"),
             ] {
                 sql(&connection, statement);
                 assert_eq!(plan(&connection), ReturnPlan::ReuseClean, "{statement}");
@@ -1710,7 +1700,7 @@ mod checkout {
             assert_eq!(plan(&connection), ReturnPlan::Rollback);
             sql(&connection, "ROLLBACK");
             assert_eq!(plan(&connection), ReturnPlan::ReuseClean);
-            root_sql(&root(), label, "DROP TABLE sqlaero_test.checkout_crud;");
+            cleanup.restore();
         }
     }
     #[test]
