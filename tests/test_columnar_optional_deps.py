@@ -17,6 +17,7 @@ from tests._support.subprocess_runner import isolated_columnar as isolated
 mysql_labels = pytest.mark.parametrize("label", ["84", "97"])
 
 
+@pytest.mark.optional_provider
 @requires_mysql
 @mysql_labels
 def test_missing(label: str) -> None:
