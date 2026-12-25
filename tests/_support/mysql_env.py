@@ -29,7 +29,7 @@ def _mutable_tls_enabled() -> bool:
 
 
 _selected_root = os.environ.get("SQLAERO_TEST_MYSQL_ROOT", "")
-ROOT = Path(_selected_root).resolve() if _selected_root.strip() else Path()
+ROOT = Path(_selected_root).absolute() if _selected_root.strip() else Path()
 mysql_marks = [
     pytest.mark.mysql,
     pytest.mark.skipif(not _selected_root.strip(),

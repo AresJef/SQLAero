@@ -32,6 +32,7 @@ def test_bad_enum_has_one_escape_note_and_one_position_in_both_binding_paths() -
         ]
 
 
+@pytest.mark.optional_provider
 def test_object_scalar_delegates_escape_diagnostics_once() -> None:
     np = pytest.importorskip("numpy")
 
@@ -561,6 +562,7 @@ def test_list_subclass_uses_live_slots_after_leaving_compact_integers() -> None:
     )
 
 
+@pytest.mark.optional_provider
 def test_nested_zero_column_table_checks_signals_within_rows() -> None:
     from tests._native_signal import native_call_offsets
 
@@ -607,6 +609,7 @@ def test_nested_zero_column_table_checks_signals_within_rows() -> None:
         return
 
 
+@pytest.mark.optional_provider
 def test_multicolumn_table_depth_and_failed_cell_path() -> None:
     np = pytest.importorskip("numpy")
     table = np.array([[1, 2], [3, 4]])

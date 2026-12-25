@@ -1145,7 +1145,7 @@ def test_delivery_packets(
     label: str, multi: bool, init: str | None, database: str | None,
 ) -> None:
 
-    endpoint = ROOT / f"{uuid4().hex}.sock"
+    endpoint = ROOT / f"{uuid4().hex[:12]}.sock"
     sent = bytearray()
     capture = Event()
     capture.set()
@@ -1213,7 +1213,7 @@ def test_delivery_packets(
 def test_wire_cleanup_and_probe_interrupt(label: str, mode: str) -> None:
     """Count bytes after warmup or pause just the probe reply on a real session."""
 
-    endpoint = ROOT / f"{uuid4().hex}.sock"
+    endpoint = ROOT / f"{uuid4().hex[:12]}.sock"
     rollback = mode.startswith("rollback_")
     interrupt = rollback or mode in ("probe", "custom", "exit")
     warmed = Event()
@@ -1304,7 +1304,7 @@ def test_interrupt_idle_close(label: str, kind: str) -> None:
         pytest.skip("requires Unix socket and POSIX thread-directed SIGINT")
     from threading import get_ident
 
-    endpoint = ROOT / f"{uuid4().hex}.sock"
+    endpoint = ROOT / f"{uuid4().hex[:12]}.sock"
     pool = Pool(options(label, unix_socket=endpoint), min_size=0, max_size=3)
     warmed = Event()
     paused = Event()

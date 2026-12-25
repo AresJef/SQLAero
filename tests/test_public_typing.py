@@ -100,6 +100,7 @@ def test_columnar_selector_protocol(tmp_path: Path) -> None:
     check_selectors(tmp_path, cursors)
 
 
+@pytest.mark.optional_provider
 @pytest.mark.parametrize(("provider", "selector", "cursor"), [
     ("pyarrow", "Table", "ArrowCursor"),
     ("pandas", "DataFrame", "PandasCursor"),
@@ -387,6 +388,7 @@ def test_decode_and_close_docs_explain_both_values_and_deadline_boundaries() -> 
                                           'operation_timeout', 'cleanup', 'budget')), close
 
 
+@pytest.mark.optional_provider
 def test_installed_escape_alias_accepts_typed_numpy_and_pandas_families(tmp_path: Path) -> None:
     """Use real provider stubs, including the distinct NA and NaT singleton types."""
     pytest.importorskip("numpy")

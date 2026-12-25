@@ -261,7 +261,9 @@ def test_environment_export_enables_mutable_tls_for_same_directory(
     assert exported['SQLAERO_TEST_MUTABLE_TLS_ROOT'] == str(expected)
     monkeypatch.setenv('SQLAERO_TEST_MUTABLE_TLS_ROOT', str(expected))
     env = runpy.run_path(str(MYSQL_ENV))
-    assert env['ROOT'] == expected
+    assert env['ROOT'].samefile(expected)
+    if alias == 'symlink':
+        assert env['ROOT'] == root.absolute()
     assert env['requires_mutable_tls'].args[0] is False
 
 
