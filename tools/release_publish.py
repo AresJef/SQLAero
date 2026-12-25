@@ -84,8 +84,11 @@ class GitHub:
     def get(self, path: str) -> Any:
         return json.loads(self.transport('GET', self.root + path, None, 'application/vnd.github+json'))
 
-    def download(self, path: str, accept: str = BINARY) -> bytes:
+    def download(self, path: str, accept: str) -> bytes:
         return self.transport('GET', self.root + path, None, accept)
+
+    def download_artifact(self, artifact_id: int) -> bytes:
+        return self.download(f'/actions/artifacts/{artifact_id}/zip', 'application/vnd.github+json')
 
     def pages(self, path: str, key: str = '') -> list[Record]:
         rows: list[Record] = []
@@ -174,7 +177,7 @@ class GitHub:
             category = 'real_failure'
             if result == 'success' and not bad and any(job['conclusion'] == 'success' for job in jobs):
                 category = 'effective_success'
-            elif result == 'cancelled' and bad and all(self.unacquired(job, sha) for job in bad):
+            elif result in ('cancelled', 'failure') and bad and all(self.unacquired(job, sha) for job in bad):
                 category = 'exempt_unacquired'
             details = [dict(id=job['id'], conclusion=job['conclusion'], runner_name=job['runner_name'],
                             labels=job['labels'], step_count=len(job['steps']), check_run_url=job['check_run_url'])
@@ -308,7 +311,7 @@ def preflight(github: GitHub, run_id: int, sha: str, work: Path) -> Record:
             ids[name] = artifact['id']
     require(len(set(ids.values())) == 2, 'Missing or aliased artifacts')
     empty_directory(work)
-    unpack(github.download(f"/actions/artifacts/{ids['release-manifest']}/zip"), work, {MANIFEST, SUMS})
+    unpack(github.download_artifact(ids['release-manifest']), work, {MANIFEST, SUMS})
     manifest = json.loads((work / MANIFEST).read_bytes())
     files = manifest_files(manifest, sha)
     info = metadata(manifest['version'])
@@ -317,7 +320,7 @@ def preflight(github: GitHub, run_id: int, sha: str, work: Path) -> Record:
     require(len(sums) == len(files) and set(sums) == {f"{row['sha256']}  {name}" for name, row in files.items()},
             'SHA256SUMS mismatch')
     directory = work / DISTRIBUTIONS
-    unpack(github.download(f'/actions/artifacts/{ids[DISTRIBUTIONS]}/zip'), directory, set(files))
+    unpack(github.download_artifact(ids[DISTRIBUTIONS]), directory, set(files))
     check_local(directory, files)
     notes = github.download(f"/contents/{info['notes_path']}?ref={sha}", 'application/vnd.github.raw+json')
     require(notes.decode().strip(), 'Empty release notes')
@@ -380,13 +383,19 @@ def normalize(body: str) -> str:
 
 def find_release(github: GitHub, desired: Record) -> Record | None:
     releases = github.pages('/releases')
-    require(all(isinstance(row['tag_name'], str) and row['tag_name'] for row in releases),
-            'Malformed release listing')
-    matches = [row for row in releases if row['tag_name'] == desired['tag_name']]
+    matches: list[Record] = []
+    for row in releases:
+        tag = row.get('tag_name')
+        require(type(row.get('draft')) is bool, 'Malformed release listing')
+        if row['draft'] and tag is None:
+            continue
+        require(isinstance(tag, str) and (row['draft'] or tag), 'Malformed release listing')
+        if tag == desired['tag_name']:
+            matches.append(row)
     if not matches:
         return None
     release = matches[0]
-    require(len(matches) == 1 and positive(release['id']) and type(release['draft']) is bool
+    require(len(matches) == 1 and positive(release['id'])
             and release['name'] == desired['name'] and release['prerelease'] is desired['prerelease']
             and normalize(release['body']) == normalize(desired['body'])
             and release.get('target_commitish') == desired['target_commitish'],
@@ -403,7 +412,7 @@ def missing_assets(github: GitHub, release_id: int, assets: dict[str, Record]) -
                 f'Unexpected or incomplete asset: {name}')
         checksum = asset.get('digest')
         if checksum is None:
-            data = github.download(f"/releases/assets/{asset['id']}")
+            data = github.download(f"/releases/assets/{asset['id']}", BINARY)
             require(len(data) == asset['size'], f'Truncated asset: {name}')
             checksum = 'sha256:' + hashlib.sha256(data).hexdigest()
         require(checksum == 'sha256:' + assets[name]['sha256'], f'Asset digest mismatch: {name}')

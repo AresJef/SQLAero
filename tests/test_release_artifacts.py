@@ -1504,6 +1504,14 @@ class OfflineRelease:
 
     def transport(self, method: str, url: str, data: bytes | None, accept: str) -> bytes:
         path = url.removeprefix(ROOT_API)
+        if path == PYPI:
+            assert accept == 'application/json'
+        elif path.startswith(('https://files.pythonhosted.org/', '/releases/assets/')):
+            assert accept == 'application/octet-stream'
+        elif path.startswith('/contents/'):
+            assert accept == 'application/vnd.github.raw+json'
+        else:
+            assert accept == 'application/vnd.github+json'
         if method == 'GET':
             self.reads.append(path)
             result = self.replies[path]
@@ -1523,7 +1531,8 @@ class OfflineRelease:
             self.releases.append(dict(id=91, **json.loads(data)))
         elif path == '/releases/91':
             assert method == 'PATCH' and json.loads(data) == {'draft': False} and len(self.assets) == 43
-            self.releases[0]['draft'] = False
+            release = next(row for row in self.releases if row.get('id') == 91)
+            release['draft'] = False
         else:
             assert method == 'POST' and path.startswith(f'https://uploads.github.com/repos/{REPO}/releases/91/assets?name=')
             asset_id = len(self.assets) + 100
@@ -1569,10 +1578,13 @@ def test_reject_green_reruns_and_excess_failures(history: tuple[str, ...]) -> No
     'wrong_app', 'wrong_sha', 'wrong_id', 'no_annotations', 'count', 'no_failure', 'wrong_path', 'mixed',
     'missing_phrase', 'success_only', 'late_cancel', 'split_cancel',
 ])
-def test_cancelled_attempt_requires_positive_hosted_evidence(case: str) -> None:
-    api = OfflineRelease('cancelled', 'success')
+@pytest.mark.parametrize('result', ['cancelled', 'failure'])
+def test_unacquired_exemption_requires_positive_hosted_evidence(case: str, result: str) -> None:
+    api = OfflineRelease(result, 'success') if result == 'cancelled' else OfflineRelease(
+        result, 'failure', 'failure', 'success')
     page = api.replies[RUN + '/attempts/1/jobs?per_page=100&page=1']
     job = page['jobs'][0]
+    job['conclusion'] = 'cancelled'
     check = api.replies[CHECK]
     annotations = api.replies[CHECK + '/annotations?per_page=100&page=1']
     annotation = annotations[0]
@@ -1618,7 +1630,11 @@ def test_cancelled_attempt_requires_positive_hosted_evidence(case: str) -> None:
         annotations.extend([dict(message='pending')] * 99)
         api.replies[CHECK + '/annotations?per_page=100&page=2'] = [dict(message='higher priority')]
         check['output']['annotations_count'] = 101
-    assert api.audit()[0]['classification'] == 'real_failure'
+    if result == 'cancelled':
+        assert api.audit()[0]['classification'] == 'real_failure'
+    else:
+        with pytest.raises(ValueError):
+            api.audit()
     assert not api.writes
 
 
@@ -1803,9 +1819,30 @@ def published(tmp_path: Path, candidate: tuple[OfflineRelease, Row]) -> tuple[Of
     return api, plan
 
 
+def test_untagged_drafts_are_untouched(tmp_path: Path, candidate: tuple[OfflineRelease, Row]) -> None:
+    api, plan = candidate
+    api.releases.extend([dict(draft=True, tag_name=''), dict(draft=True, tag_name=None)])
+    publish.publish_github(api.client, plan, tmp_path)
+    assert api.releases[:2] == [dict(draft=True, tag_name=''), dict(draft=True, tag_name=None)]
+    assert api.releases[2]['tag_name'] == TAG and api.releases[2]['draft'] is False
+    assert len(api.assets) == 43
+
+
+@pytest.mark.parametrize('draft, tag', [(False, ''), (False, None), (True, 1), (1, 'other')])
+def test_malformed_listing_blocks_writes(
+    tmp_path: Path, candidate: tuple[OfflineRelease, Row], draft: object, tag: object,
+) -> None:
+    api, plan = candidate
+    api.releases.append(dict(draft=draft, tag_name=tag))
+    with pytest.raises(ValueError):
+        publish.publish_github(api.client, plan, tmp_path)
+    assert not api.writes
+
+
 def test_resume_partial_draft_with_legacy_digests(tmp_path: Path, published: tuple[OfflineRelease, Row]) -> None:
     api, plan = published
     api.releases[0]['draft'] = True
+    api.releases.extend([dict(draft=True, tag_name=''), dict(draft=True, tag_name=None)])
     del api.assets[0]['digest']
     absent = [api.assets.pop()['name'] for _ in range(2)]
     publish.publish_github(api.client, plan, tmp_path)
@@ -1973,7 +2010,9 @@ def test_verify_pypi_bounds_retries_and_rejects_conflicts(candidate: tuple[Offli
     assert api.reads.count(PYPI) == expected and len(delays) == expected - 1 and not api.writes
 
 
-@pytest.mark.parametrize('case', ['symlink', 'hardlink', 'parent_link', 'dist', 'evidence'])
+@pytest.mark.parametrize('case', [
+    'hardlink', 'dist', 'evidence', *(['symlink', 'parent_link'] if sys.platform != 'win32' else []),
+])
 def test_publish_outputs_reject_protected_paths(tmp_path: Path, case: str) -> None:
     target = tmp_path / 'original'
     target.write_bytes(b'unchanged')
@@ -1992,14 +2031,25 @@ def test_publish_outputs_reject_protected_paths(tmp_path: Path, case: str) -> No
     assert target.read_bytes() == b'unchanged' and not (tmp_path / 'new').exists()
 
 
-def test_all_cancelled_jobs_need_positive_evidence_on_every_page() -> None:
+@pytest.mark.parametrize('result', ['cancelled', 'failure'])
+def test_all_cancelled_jobs_need_positive_evidence_on_every_page(
+    tmp_path: Path, bundle: tuple[OfflineRelease, Row, dict[str, bytes]], result: str,
+) -> None:
     api = OfflineRelease('cancelled', 'failure', 'failure', 'success')
+    api.replies[RUN + '/attempts/1']['conclusion'] = result
+    source, manifest, files = bundle
+    artifacts = RUN + '/artifacts?per_page=100&page=1'
+    api.replies[artifacts] = source.replies[artifacts]
+    prepare_archives(api, manifest, files)
     page = api.replies[RUN + '/attempts/1/jobs?per_page=100&page=1']
     job = page['jobs'][0]
     page.update(total_count=101, jobs=[dict(job, id=i, conclusion='success') for i in range(100, 199)] + [job])
     second = dict(job, id=200, runner_name='', labels=['macos-26-intel'])
     api.replies[RUN + '/attempts/1/jobs?per_page=100&page=2'] = dict(total_count=101, jobs=[second])
-    assert api.audit()[0]['classification'] == 'exempt_unacquired'
+    audit = api.audit()
+    assert [row['classification'] for row in audit] == [
+        'exempt_unacquired', 'real_failure', 'real_failure', 'effective_success']
+    assert publish.preflight(api.client, 42, COMMIT, tmp_path)['audit'] == audit
     second['runner_name'] = 'assigned'
     with pytest.raises(ValueError):
         api.audit()
@@ -2095,8 +2145,9 @@ def test_artifact_redirect_drops_github_authorization(monkeypatch: pytest.Monkey
         response = opener.return_value.__enter__.return_value
         response.status = 200
         response.read.return_value = b'archive'
-        assert publish.GitHub(REPO).download('/actions/artifacts/10/zip') == b'archive'
+        assert publish.GitHub(REPO).download_artifact(10) == b'archive'
     first: Request = opener.call_args.args[0]
+    assert first.get_header('Accept') == 'application/vnd.github+json'
     assert first.get_header('Authorization') == 'Bearer offline-token'
     redirect = HTTPRedirectHandler().redirect_request(
         first, io.BytesIO(), 302, 'Found', HTTPMessage(), 'https://storage.example.invalid/archive')

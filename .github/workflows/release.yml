@@ -27,6 +27,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      checks: read
     outputs:
       version: ${{ steps.plan.outputs.version }}
       tag: ${{ steps.plan.outputs.tag }}
