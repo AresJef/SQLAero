@@ -454,11 +454,31 @@ def test_columnar_docs_match_installed_stub() -> None:
     classes = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
 
     def check(runtime: Any, node: ast.ClassDef | ast.FunctionDef, *phrases: str) -> None:
-        actual = " ".join((inspect.getdoc(runtime) or "").split())
+        core = {
+            "Connection": ("buffered Cursor", "independent"),
+            "cursor": ("Selection", "streaming", "prepared"),
+            "transaction": ("transaction", "streaming", "prepared"),
+            "close": ("COM_QUIT", "cleanup", "budget"),
+            "result_memory_limit": ("construction peak", "RowBatch"),
+            "total_result_memory_limit": ("construction peak", "RowBatch"),
+            "call_output_params": ("row decoding", "NumPy", "VECTOR"),
+            "decode_json": ("JSON", "reject decode_json=True"),
+            "decode_geometry": ("Geometry", "struct"),
+            "decode_vector": ("NumPy", "list<float32>"),
+            "decode_set": ("SET", "tuples", "lists"),
+            "decode_bit": ("BIT", "unsigned big-endian"),
+            "use_decimal": ("Decimal", "floating-point"),
+            "use_timedelta": ("datetime.time", "time64[us]", "Polars"),
+            "decode_text_strict": ("surrogateescape", "rows"),
+            "decode_date_strict": ("invalid dates", "str"),
+        }
+        if node.name.endswith("Cursor"):
+            assert_summary(runtime, phrases[0], "decode_json=False", "strict", "10_000")
+        else:
+            assert_summary(runtime, *core[node.name])
         expected = " ".join((ast.get_docstring(node) or "").split())
-        assert actual == expected, node.name
         for phrase in phrases:
-            assert phrase in actual, (node.name, phrase)
+            assert phrase in expected, (node.name, phrase)
 
     for cls in (sqlaero.Geometry, sqlaero.Vector):
         declaration = classes[cls.__name__]
@@ -646,3 +666,333 @@ def test_async_public_exports() -> None:
                  "_async_runtime_info", "_async_bridge"):
         assert name not in sqlaero.__all__
     assert error_codes.SQLAeroErrorCode.ASYNC_EVENT_LOOP == 65560
+
+
+type Declaration = ast.FunctionDef | ast.AsyncFunctionDef
+PACKAGE = Path(sqlaero.__file__).parent
+
+
+def installed_tree(filename: str) -> ast.Module:
+    path = PACKAGE / filename
+    return ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+
+
+def assert_summary(runtime: Any, *terms: str) -> None:
+    doc = runtime.__doc__
+    assert isinstance(doc, str) and doc.strip() and doc.isascii(), runtime
+    assert 1 <= len(doc.strip().splitlines()) <= 2, (runtime, doc)
+    for term in terms:
+        assert term in doc, (runtime, term, doc)
+
+
+def test_root_and_submodule_ownership() -> None:
+    from sqlaero import _sqlaero, errors
+
+    modules = {"sqlfunc", "sqlintv", "sqltype"}
+    native = set(sqlaero.__all__) - modules
+    assert len(native) == 40
+    for filename in ("__init__.py", "__init__.pyi"):
+        imports = [
+            (node.module, alias.name, alias.asname or alias.name)
+            for node in installed_tree(filename).body
+            if isinstance(node, ast.ImportFrom) and node.level == 1
+            for alias in node.names
+        ]
+        assert len(imports) == len(set(imports)) == 43
+        assert set(imports) == {(None if name in modules else "_sqlaero", name, name)
+                                for name in sqlaero.__all__}
+
+    declarations = installed_tree("_sqlaero.pyi").body
+    public = {node.name for node in declarations
+              if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+              and not node.name.startswith("_")}
+    auxiliary = set(getattr(errors, "__all__")) | {"Retry", "RetryRule", "RetryAttempt"}
+    assert public == native | (auxiliary - set(error_codes.__all__))
+    assert {name for name in dir(_sqlaero) if not name.startswith("_")} == native | auxiliary
+    for module in modules:
+        assert getattr(sqlaero, module).__name__ == f"sqlaero.{module}"
+        assert any(isinstance(node, ast.AnnAssign) and ast.unparse(node.target) == f"_{module}"
+                   and ast.unparse(node.annotation) == "ModuleType" for node in declarations)
+        for name in getattr(sqlaero, module).__all__:
+            value = getattr(getattr(sqlaero, module), name)
+            if module == "sqltype" and name == "JSON":
+                assert value is sqlaero.JSON
+            else:
+                canonical = "GEOMETRYCOLLECTION" if module == "sqltype" and name == "GEOMCOLLECTION" else name
+                assert value is getattr(getattr(_sqlaero, f"_{module}"), canonical)
+    for owner in (sqlaero, errors, retry):
+        for name in getattr(owner, "__all__"):
+            if name in modules:
+                continue
+            value = getattr(owner, name)
+            assert value.__module__ == owner.__name__, name
+            if value is not retry.retry:
+                assert value is getattr(_sqlaero, name), name
+
+
+def test_async_private_surface() -> None:
+    from sqlaero import _sqlaero
+    from tests.conftest import PROBE_SYMBOLS
+
+    present = {name for name in PROBE_SYMBOLS if hasattr(_sqlaero, name)}
+    assert len(PROBE_SYMBOLS) == 5 and present in (set(), set(PROBE_SYMBOLS))
+    classes = [getattr(sqlaero, name) for name in sqlaero.__all__ if name.startswith("Async")]
+    classes.append(retry.RetryAttempt)
+    assert len(classes) == 13
+    private = {f"{cls.__name__}.{name}" for cls in classes for name in dir(cls)
+               if name.startswith("_") and not name.startswith("__")}
+    assert private == ({"AsyncConnection._abandon", "AsyncConnection._retire", "AsyncPool._start"}
+                       if present else set())
+
+
+def parameter_shape(node: Declaration) -> list[tuple[str, int, bool]]:
+    args = node.args
+    param = inspect.Parameter
+    positional = [(arg.arg, param.POSITIONAL_ONLY) for arg in args.posonlyargs]
+    positional.extend((arg.arg, param.POSITIONAL_OR_KEYWORD) for arg in args.args)
+    required = len(positional) - len(args.defaults)
+    params: list[tuple[str, int, bool]] = [
+        (name, kind, index >= required) for index, (name, kind) in enumerate(positional)
+    ]
+    if args.vararg:
+        params.append((args.vararg.arg, param.VAR_POSITIONAL, False))
+    params.extend((arg.arg, param.KEYWORD_ONLY, default is not None)
+                  for arg, default in zip(args.kwonlyargs, args.kw_defaults, strict=True))
+    if args.kwarg:
+        params.append((args.kwarg.arg, param.VAR_KEYWORD, False))
+    return params
+
+
+def check_signature(runtime: Any, declaration: Declaration, *, method: bool) -> None:
+    expected = parameter_shape(declaration)
+    actual = [(p.name, p.kind, p.default is not inspect.Parameter.empty)
+              for p in inspect.signature(runtime).parameters.values()]
+    if method:
+        receiver, *expected = expected
+        assert receiver[0] in ("self", "cls") and not receiver[2]
+        if receiver[0] == "self" and declaration.name != "__init__":
+            assert actual.pop(0) == ("self", inspect.Parameter.POSITIONAL_ONLY, False)
+    if declaration.name in ("cursor", "transaction") and expected:
+        # Overloads narrow the selector and require streaming for Literal modes.
+        args = declaration.args
+        selector = args.args[1].annotation
+        mode = args.kwonlyargs[0].annotation
+        assert selector and mode
+        assert expected == [
+            ("cursor", inspect.Parameter.POSITIONAL_OR_KEYWORD,
+             ast.unparse(selector) in ("_TupleFactory", "_TupleBufferedFactory")),
+            ("streaming", inspect.Parameter.KEYWORD_ONLY, not ast.unparse(mode).startswith("Literal[")),
+            ("prepared", inspect.Parameter.KEYWORD_ONLY, True),
+        ]
+        expected = [(name, kind, True) for name, kind, _ in expected]
+    if declaration.name in ("__exit__", "__aexit__"):
+        assert [arg.arg for arg in declaration.args.posonlyargs] == ["self", "typ", "value", "traceback"]
+        assert expected == [(name, inspect.Parameter.POSITIONAL_ONLY, False)
+                            for name in ("typ", "value", "traceback")]
+    assert actual == expected, (runtime, actual, expected)
+
+
+def test_native_declarations() -> None:
+    from sqlaero import _sqlaero
+
+    tree = installed_tree("_sqlaero.pyi")
+    classes = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
+    public = {name for name in sqlaero.__all__ if inspect.isclass(getattr(sqlaero, name))}
+    public.update(name for name in classes if not name.startswith("_"))
+    summarized = {"Connection", "Pool", "PoolStats", "JSON", "Retry", "RetryRule", "RetryAttempt",
+                  "AsyncConnection", "AsyncPool"}
+    managers = {"_Transaction", "_PoolTransaction", "_AsyncAcquire", "_AsyncTransaction", "_AsyncPoolTransaction"}
+    for name in sorted(public | managers):
+        cls = getattr(_sqlaero, name)
+        declaration = classes[name]
+        hierarchy = [declaration]
+        for item in hierarchy:
+            for base in item.bases:
+                parent = base.value if isinstance(base, ast.Subscript) else base
+                if isinstance(parent, ast.Name) and parent.id in classes and classes[parent.id] not in hierarchy:
+                    hierarchy.append(classes[parent.id])
+        nodes = [fn for base in hierarchy for fn in base.body
+                 if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))]
+        properties = {fn.name for fn in nodes if any(ast.unparse(d) == "property" for d in fn.decorator_list)}
+        methods = {fn.name for fn in nodes if not fn.name.startswith("_")} - properties
+        if name in public:
+            inherited = set(dir(BaseException)) if issubclass(cls, BaseException) else set[str]()
+            members = {key: getattr(cls, key) for key in dir(cls)
+                       if not key.startswith("_") and key not in inherited}
+            if name in summarized or name.endswith("Cursor"):
+                assert_summary(cls)
+                for value in members.values():
+                    assert_summary(value)
+            assert properties == {key for key, value in members.items() if inspect.isdatadescriptor(value)}, name
+            assert methods == {key for key, value in members.items() if callable(value)}, name
+            assert properties | methods == set(members), name
+        constructors = [fn for fn in nodes if fn.name in ("__init__", "__new__")]
+        if name in public and not issubclass(cls, Warning):
+            assert len(constructors) == 1, name
+        contexts = {"__enter__", "__exit__", "__aenter__", "__aexit__"}
+        assert contexts.intersection(dir(cls)) == contexts.intersection(fn.name for fn in nodes), name
+        for fn in nodes:
+            if fn.name in properties:
+                continue
+            if fn.name in ("__init__", "__new__"):
+                if any(arg.arg == "_factory_only" for arg in fn.args.posonlyargs):
+                    # Never is the typing sentinel for construction by a factory only.
+                    assert ast.unparse(fn.args) == "cls, _factory_only: Never, /"
+                    if name in public:
+                        assert cls.__text_signature__ is None
+                        with pytest.raises(TypeError):
+                            cls()
+                    continue
+                target = cls
+            elif fn.name.startswith("_") and fn.name not in contexts | {
+                "__anext__", "__aiter__", "__await__", "__replace__", "__next__",
+            }:
+                continue
+            else:
+                target = getattr(cls, fn.name)
+            check_signature(target, fn, method=True)
+    # connect and aconnect combine two mutually exclusive overloads, checked above.
+    dumps, = [fn for fn in tree.body if isinstance(fn, ast.FunctionDef) and fn.name == "json_dumps"]
+    check_signature(sqlaero.json_dumps, dumps, method=False)
+    for target in (sqlaero.json_dumps, sqlaero.JSON, sqlaero.connect, sqlaero.aconnect):
+        assert_summary(target)
+
+
+def test_context_keyword_rejection() -> None:
+    import asyncio
+    from tests._support.commands import quit_only
+    from tests._support.loopback import capture
+
+    def reject(obj: Any, name: str) -> None:
+        method = getattr(obj, name)
+        with pytest.raises(TypeError):
+            method(typ=None, value=None, traceback=None)
+        with pytest.raises(TypeError):
+            method(None, None, traceback=None)
+
+    rule = retry.RetryRule(error_types=ValueError)
+    attempt = next(iter(retry.Retry(rule)))
+    reject(attempt, "__exit__")
+    reject(attempt, "__aexit__")
+    with capture(quit_only, quit_only) as options:
+        pool = sqlaero.Pool(options)
+        reject(pool, "__exit__")
+        reject(pool.transaction(), "__exit__")
+        pool.close()
+        with sqlaero.connect(options) as connection:
+            reject(connection, "__exit__")
+            reject(connection.transaction(), "__exit__")
+            for name in sqlaero.__all__:
+                if name.endswith("Cursor") and not name.startswith("Async"):
+                    with getattr(connection, "cursor")(getattr(sqlaero, name)) as cursor:
+                        reject(cursor, "__exit__")
+
+        async def run() -> None:
+            pool = sqlaero.AsyncPool(options)
+            reject(pool, "__aexit__")
+            reject(pool.transaction(), "__aexit__")
+            await pool.close()
+            acquisition = sqlaero.aconnect(options)
+            reject(acquisition, "__aexit__")
+            async with acquisition as connection:
+                reject(connection, "__aexit__")
+                reject(connection.transaction(), "__aexit__")
+                for name in sqlaero.__all__:
+                    if name.startswith("Async") and name.endswith("Cursor"):
+                        async with getattr(connection, "cursor")(getattr(sqlaero, name)) as cursor:
+                            reject(cursor, "__aexit__")
+
+        asyncio.run(run())
+
+
+def test_retry_declarations() -> None:
+    import pickle
+
+    rule = retry.RetryRule(error_types=ValueError)
+    policy = retry.Retry(rule)
+    for value in (rule, policy, next(iter(policy))):
+        with pytest.raises(TypeError):
+            pickle.dumps(value)
+    implementation, stub = (installed_tree(filename) for filename in ("retry.py", "retry.pyi"))
+    functions: list[ast.FunctionDef] = []
+    for tree in (implementation, stub):
+        fn, = [node for node in tree.body if isinstance(node, ast.FunctionDef) and not node.name.startswith("_")]
+        assert fn.name == "retry"
+        functions.append(fn)
+        check_signature(retry.retry, fn, method=False)
+        imports = {alias.asname or alias.name: alias.name for node in tree.body
+                   if isinstance(node, ast.ImportFrom) and node.module == "_sqlaero" for alias in node.names}
+        assert imports == {name: name for name in ("Retry", "RetryRule", "RetryAttempt")}
+    source, declaration = functions
+    assert ast.dump(source.args) == ast.dump(declaration.args)
+    assert source.returns and declaration.returns and ast.dump(source.returns) == ast.dump(declaration.returns)
+    assert ast.get_docstring(implementation) == ast.get_docstring(stub) == inspect.getdoc(retry)
+    assert ast.get_docstring(source) == ast.get_docstring(declaration) == inspect.getdoc(retry.retry)
+    for term in ("iscoroutinefunction", "@retry", "async def", "cancellation"):
+        assert term in (ast.get_docstring(source) or "")
+    for term in ("RetryRule", "RetryAttempt", "Retry", "pickle", "TypeError"):
+        assert term in (ast.get_docstring(stub) or "")
+
+
+def test_async_documentation() -> None:
+    from sqlaero import _sqlaero
+
+    def bridge_doc(node: ast.ClassDef | Declaration) -> None:
+        doc = " ".join((ast.get_docstring(node) or "").split())
+        assert doc.isascii() and all(word in doc for word in (
+            "Rust", "awaitable", "inspect.iscoroutinefunction", "False", "async def", "@retry",
+        )), node.name
+
+    tree = installed_tree("_sqlaero.pyi")
+    async_functions = [node for node in ast.walk(tree) if isinstance(node, ast.AsyncFunctionDef)]
+    assert len(async_functions) == 42
+    checked: set[ast.AsyncFunctionDef] = set()
+    cursor_types = [getattr(sqlaero, name) for name in sqlaero.__all__
+                    if name.startswith("Async") and name.endswith("Cursor")]
+    assert len(cursor_types) == 10
+    constraints = {
+
+        "__anext__": ("StopAsyncIteration",),
+        "open": ("minimum",),
+        "close": ("close",),
+        "commit": ("commit",),
+        "rollback": ("rollback",),
+        "execute": ("count",),
+        "fetchmany": ("arraysize",),
+        "load_local": ("LOAD DATA LOCAL",),
+        "callproc": ("OUT/INOUT",),
+        "ping": ("reconnecting",),
+    }
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == "aconnect":
+            bridge_doc(node)
+        if not isinstance(node, ast.ClassDef):
+            continue
+        if node.name in ("RetryRule", "Retry", "RetryAttempt"):
+            doc = ast.get_docstring(node) or ""
+            assert "pickle" in doc and "TypeError" in doc
+        if not node.name.lstrip("_").startswith("Async") and node.name != "RetryAttempt":
+            continue
+        bridge_doc(node)
+        targets = cursor_types if node.name == "_AsyncCursorCore" else [getattr(_sqlaero, node.name)]
+        for cls in targets:
+            assert_summary(cls)
+            for fn in node.body:
+                if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                if isinstance(fn, ast.AsyncFunctionDef):
+                    checked.add(fn)
+                    bridge_doc(fn)
+                    runtime = getattr(cls, fn.name)
+                    assert not inspect.iscoroutinefunction(runtime)
+                    assert_summary(runtime)
+                    terms = constraints.get(fn.name, ())
+                    if fn.name == "__aexit__":
+                        terms = ("commit", "roll back", "cancellation") if node.name == "_AsyncTransaction" else ("exception",)
+                    for term in terms:
+                        assert term.lower() in runtime.__doc__.lower(), (cls, fn.name, term)
+                elif any(ast.unparse(d) == "property" for d in fn.decorator_list):
+                    details = ast.get_docstring(fn)
+                    assert details and details.isascii() and len(details.split()) >= 5, fn.name
+                    assert_summary(getattr(cls, fn.name))
+    assert checked == set(async_functions)

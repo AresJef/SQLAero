@@ -861,22 +861,27 @@ impl Pool {
             }),
         })
     }
+    /// Immutable connection settings shared by new sessions.
     #[getter]
     fn options(&self, py: Python<'_>) -> Py<ConnectOptions> {
         self.shared.options.clone_ref(py)
     }
+    /// Minimum number of connections requested during warmup.
     #[getter]
     fn min_size(&self) -> usize {
         self.shared.config.min_size
     }
+    /// Maximum number of concurrent pool slots.
     #[getter]
     fn max_size(&self) -> usize {
         self.shared.config.max_size
     }
+    /// Maximum queued borrowers, or None for no queue limit.
     #[getter]
     fn max_waiting(&self) -> Option<usize> {
         self.shared.config.max_waiting
     }
+    /// Whether the pool has stopped accepting checkouts.
     #[getter]
     fn closed(&self) -> bool {
         self.shared.snapshot().0 == State::Closed
@@ -912,13 +917,16 @@ impl Pool {
         slf.open(slf.py())?;
         Ok(slf)
     }
+    /// Close the pool and preserve the primary exception.
+    #[pyo3(signature = (typ, value, traceback, /))]
     fn __exit__(
         &self,
         py: Python<'_>,
-        _ty: &Bound<'_, PyAny>,
+        typ: &Bound<'_, PyAny>,
         value: &Bound<'_, PyAny>,
-        _tb: &Bound<'_, PyAny>,
+        traceback: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
+        let _ = (typ, traceback);
         match self.close(py) {
             Err(error) if !value.is_none() => {
                 errors::additional(py, &PyErr::from_value(value.clone()), error, "pool.close");
@@ -945,14 +953,17 @@ impl Pool {
     fn __reduce_ex__(&self, py: Python<'_>, _protocol: &Bound<'_, PyAny>) -> PyResult<()> {
         self.__reduce__(py)
     }
+    /// Checkout timeout in seconds, or None for no deadline.
     #[getter]
     fn acquire_timeout<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         config::timeout_object(py, self.shared.config.acquire_timeout)
     }
+    /// Idle expiry in seconds, or None to disable idle expiry.
     #[getter]
     fn max_idle_time<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         config::timeout_object(py, self.shared.config.max_idle_time)
     }
+    /// Session lifetime in seconds, or None to disable age expiry.
     #[getter]
     fn max_lifetime<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         config::timeout_object(py, self.shared.config.max_lifetime)
@@ -998,42 +1009,52 @@ impl PoolStats {
     fn __reduce_ex__(&self, py: Python<'_>, _protocol: &Bound<'_, PyAny>) -> PyResult<()> {
         self.__reduce__(py)
     }
+    /// Current total number of pool slots.
     #[getter]
     fn total(&self) -> usize {
         self.0.total
     }
+    /// Sessions available for checkout.
     #[getter]
     fn idle(&self) -> usize {
         self.0.idle
     }
+    /// Sessions currently checked out.
     #[getter]
     fn in_use(&self) -> usize {
         self.0.in_use
     }
+    /// Sessions currently being established.
     #[getter]
     fn connecting(&self) -> usize {
         self.0.connecting
     }
+    /// Borrowers currently queued.
     #[getter]
     fn waiting(&self) -> usize {
         self.0.waiting
     }
+    /// Successful checkouts.
     #[getter]
     fn acquires(&self) -> u64 {
         self.0.acquires
     }
+    /// Requests that entered the wait queue.
     #[getter]
     fn waits(&self) -> u64 {
         self.0.waits
     }
+    /// Cumulative time spent waiting in seconds.
     #[getter]
     fn wait_seconds(&self) -> f64 {
         self.0.wait_seconds
     }
+    /// Checkout requests that timed out.
     #[getter]
     fn timeouts(&self) -> u64 {
         self.0.timeouts
     }
+    /// Requests rejected at the queue limit.
     #[getter]
     fn rejections(&self) -> u64 {
         self.0.rejections
@@ -1043,26 +1064,32 @@ impl PoolStats {
     fn cancellations(&self) -> u64 {
         self.0.cancellations
     }
+    /// Successful physical connections.
     #[getter]
     fn connects(&self) -> u64 {
         self.0.connects
     }
+    /// Failed connection attempts.
     #[getter]
     fn connect_errors(&self) -> u64 {
         self.0.connect_errors
     }
+    /// Successful session resets.
     #[getter]
     fn resets(&self) -> u64 {
         self.0.resets
     }
+    /// Sessions discarded by the pool.
     #[getter]
     fn discards(&self) -> u64 {
         self.0.discards
     }
+    /// Sessions retired by expiry policy.
     #[getter]
     fn expirations(&self) -> u64 {
         self.0.expirations
     }
+    /// Leaked checkouts detected by the pool.
     #[getter]
     fn leaks(&self) -> u64 {
         self.0.leaks
@@ -1111,13 +1138,16 @@ impl PoolTransaction {
         drop(old);
         Ok(conn)
     }
+    /// Finish the transaction and return the checkout, preserving the primary exception.
+    #[pyo3(signature = (typ, value, traceback, /))]
     fn __exit__(
         &self,
         py: Python<'_>,
-        _ty: &Bound<'_, PyAny>,
+        typ: &Bound<'_, PyAny>,
         value: &Bound<'_, PyAny>,
-        _tb: &Bound<'_, PyAny>,
+        traceback: &Bound<'_, PyAny>,
     ) -> PyResult<bool> {
+        let _ = (typ, traceback);
         let scope = lock(&self.scope).take();
         let scope = scope.ok_or_else(|| {
             errors::client(

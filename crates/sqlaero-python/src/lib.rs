@@ -103,11 +103,15 @@ fn publish_function(
     function: Bound<'_, pyo3::types::PyCFunction>,
 ) -> PyResult<()> {
     let name = errors::attribute(&function, c"__name__")?;
-    publish(
-        module,
-        name.cast::<PyString>()?.to_str()?,
-        function.as_any(),
-    )
+    let name = name.cast::<PyString>()?.to_str()?;
+    if !name.starts_with('_') {
+        let py = module.py();
+        function.setattr(
+            PyString::from_bytes(py, b"__module__")?,
+            PyString::from_bytes(py, b"sqlaero")?,
+        )?;
+    }
+    publish(module, name, function.as_any())
 }
 
 // CPython's generated slot wrappers replace Rust method documentation
@@ -151,12 +155,10 @@ fn _sqlaero(module: &Bound<'_, PyModule>) -> PyResult<()> {
     prewarm(py)?;
     errors::register(module)?;
     async_bridge::register(module)?;
-    let aconnect = wrap_pyfunction!(async_connection::aconnect, module)?;
-    aconnect.setattr(
-        PyString::from_bytes(py, b"__module__")?,
-        PyString::from_bytes(py, b"sqlaero")?,
+    publish_function(
+        module,
+        wrap_pyfunction!(async_connection::aconnect, module)?,
     )?;
-    publish_function(module, aconnect)?;
     async_cursor::register(module)?;
     crate::register_private::<async_pool::AsyncPool>(module)?;
     crate::register_private::<async_pool::PoolTransaction>(module)?;

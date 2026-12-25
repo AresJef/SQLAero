@@ -72,7 +72,7 @@ command_kinds! {
     SetInnodbLockWaitTimeout => set_innodb_lock_wait_timeout,
 }
 
-/// Freeze connection arguments without opening a socket or capturing a loop.
+/// Return a single-use awaitable acquisition without opening a socket or capturing a loop.
 #[pyfunction]
 #[pyo3(signature=(*args, **kwargs),text_signature="(options=..., /, *, user=..., password=None, host='127.0.0.1', port=3306, database=None, unix_socket=None, ssl=None, server_public_key=None, compression=None, multi_statements=True, local_infile=False, charset=None, collation=None, autocommit=True, sql_mode=None, init_sql=None, connect_timeout=10, read_timeout=None, write_timeout=None, operation_timeout=None, tcp_keepalive=60, net_read_timeout=None, net_write_timeout=None, wait_timeout=None, innodb_lock_wait_timeout=None, decode_json=False, decode_geometry=False, decode_vector=False, decode_set=False, decode_bit=False, use_decimal=True, use_timedelta=True, decode_text_strict=True, decode_date_strict=True, max_allowed_packet='64MB', max_received_packet='64MB', result_memory_limit='256MB', total_result_memory_limit='512MB', statement_cache_size=64)")]
 pub(crate) fn aconnect<'py>(
@@ -1377,10 +1377,14 @@ macro_rules! async_methods {
                     .map_err(|error| errors::at(slf.py(),error,"transaction.enter"))?;
                 Ok(crate::async_transaction::Transaction::new(slf.clone().unbind(),Some(selection)))
             }
+            /// Enter the connection context on its owning loop.
             fn __aenter__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
                 crate::async_connection::enter(slf)
             }
-            fn __aexit__<'py>(slf: &Bound<'py, Self>, _ty: &Bound<'py, PyAny>, value: &Bound<'py, PyAny>, _tb: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+            /// Close or return the connection and preserve the primary exception.
+            #[pyo3(signature = (typ, value, traceback, /))]
+            fn __aexit__<'py>(slf: &Bound<'py, Self>, typ: &Bound<'py, PyAny>, value: &Bound<'py, PyAny>, traceback: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+                let _ = (typ, traceback);
                 crate::async_connection::exit(slf,value)
             }
             #[cfg(feature = "internal-probes")]
@@ -1412,7 +1416,7 @@ macro_rules! async_methods {
                 self.retire();
                 self.leak();
             }
-            /// Await the MySQL close operation on the owning event loop.
+            /// Return a pooled session or close the connection on its owning event loop.
             fn close<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
                 Self::coroutine(slf,crate::async_connection::Kind::Close,None)
             }
@@ -1448,7 +1452,7 @@ macro_rules! async_methods {
             fn show_warnings<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
                 Self::coroutine(slf, crate::async_connection::Kind::ShowWarnings, None)
             }
-            /// Await the MySQL ping operation on the owning event loop.
+            /// Ping the server on the owning event loop without reconnecting.
             fn ping<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
                 Self::coroutine(slf, crate::async_connection::Kind::Ping, None)
             }

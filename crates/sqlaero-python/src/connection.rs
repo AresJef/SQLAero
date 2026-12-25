@@ -1796,12 +1796,7 @@ macro_rules! connection_api {
                 self.__reduce__(py)
             }
 
-            /// Encode supported values locally as SQL str fragments, parameter
-            /// tuples or row lists. many and itemize are exact bool. This uses
-            /// the last confirmed encoding reference, including while busy or
-            /// closed, and never executes SQL or changes any Cursor result.
-            /// No SQL deadline or result-memory quota applies. Strings that
-            /// cannot round-trip losslessly through that encoding raise ValueError.
+            /// Encode values locally as SQL fragments without sending a command.
             #[pyo3(signature=(data,*,many=Argument::default(),itemize=Argument::default()))]
             #[pyo3(text_signature="($self, data, *, many=False, itemize=True)")]
             pub(crate) fn escape<'py>(&self, py: Python<'py>, data: &Bound<'py, PyAny>, many: Argument<'_>, itemize: Argument<'_>) -> PyResult<Bound<'py, PyAny>> { self.escape_impl(py, data, many, itemize) }
@@ -1827,28 +1822,13 @@ macro_rules! connection_api {
             #[getter] fn server_version(&self) -> &str { &self.native.metadata.version }
             /// Actual server connection ID; remains readable after close.
             #[getter] fn connection_id(&self) -> u32 { self.native.metadata.connection_id }
-            /// Actual negotiated LOCAL upload capability; strict opt-in at
-            /// connect, default False. Each upload also requires its own
-            /// load_local source. Reading performs no I/O and remains
-            /// valid after close; this grants no server-selected file access.
+            /// Whether the connection negotiated LOCAL uploads at startup.
             #[getter] fn local_infile(&self) -> bool { self.local_infile}
-            /// Actual negotiated compression as an immutable cached snapshot,
-            /// or None when uncompressed. This is independent of the original
-            /// permission configuration, sends no SQL and remains readable
-            /// after close. The zstd level is None for a zlib snapshot.
+            /// Negotiated compression snapshot, or None for an uncompressed session.
             #[getter] fn compression(&self, py: Python<'_>) -> PyResult<Option<Py<crate::compression::Compression>>> { self.compression_impl(py) }
-            /// Actual immutable TLS diagnostics, or None for a plain channel.
-            /// Facts and peer certificates remain available after close. Details
-            /// are decoded lazily and successful Python representations reused.
-            /// Access sends no SQL and never needs the network command lease.
+            /// Immutable TLS diagnostics, or None for a plain channel.
             #[getter] fn tls_info(&self, py: Python<'_>) -> PyResult<Option<Py<crate::tls_info::TlsInfo>>> { self.tls_info_impl(py) }
-            /// Client-side establishment timeout in seconds. None disables
-            /// its total limit. Read-only after creation and readable after close.
-            /// Default 10; exact positive int/float or None, excluding bool and numeric
-            /// subclasses. Minimum 1ns, nearest nanosecond with ties-to-even.
-            /// Whole saved seconds read as int and subsecond values as float. Invalid type/value
-            /// raises TypeError/ValueError. Covers configuration, authentication
-            /// and required initialization, without an extra network cleanup grace.
+            /// Client establishment timeout in seconds, or None to disable it.
             #[getter] fn connect_timeout<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> { self.connect_timeout_impl(py) }
             /// TCP idle seconds before probing, or None for Unix or disabled probes.
             /// Read-only and available after close.
@@ -1856,41 +1836,13 @@ macro_rules! connection_api {
             fn tcp_keepalive<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, pyo3::types::PyInt>>> {
                 self.tcp_keepalive.map(|n| crate::py_util::int_u64(py,n.into())).transpose()
             }
-            /// Client-side read wait without progress, in seconds. None
-            /// disables it. Local assignment affects only subsequent operations,
-            /// sends no SQL, and is rejected after this connection is retired.
-            /// Default None; exact positive int/float or None, excluding bool and numeric
-            /// subclasses. Minimum 1ns, nearest nanosecond with ties-to-even.
-            /// Whole saved seconds read as int and subsecond values as float. Invalid type/value
-            /// raises TypeError/ValueError. Progress restarts only this interval;
-            /// readiness does not. Does not cap a complete response. Saved values
-            /// remain readable after close; expiry does not prove SQL cancellation.
+            /// Client read timeout in seconds without progress, or None for no read deadline.
             #[getter] fn read_timeout<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> { self.read_timeout_impl(py) }
             #[setter] fn set_read_timeout(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<()> { self.set_read_timeout_impl(py, value) }
-            /// Client-side write wait without progress, in seconds. None
-            /// disables it; actual progress restarts only this wait interval.
-            /// Local assignment affects subsequent operations, sends no SQL,
-            /// and fails after close while the saved value remains readable.
-            /// Default None; exact positive int/float or None, excluding bool and numeric
-            /// subclasses. Minimum 1ns, nearest nanosecond with ties-to-even.
-            /// Whole saved seconds read as int and subsecond values as float. Invalid type/value
-            /// raises TypeError/ValueError. Does not cap a complete upload; the
-            /// connect/operation deadline may expire earlier. Expiry does not
-            /// prove server cancellation or confirmed transaction rollback.
+            /// Client write timeout in seconds without progress, or None for no write deadline.
             #[getter] fn write_timeout<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> { self.write_timeout_impl(py) }
             #[setter] fn set_write_timeout(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<()> { self.set_write_timeout_impl(py, value) }
-            /// Client-side total timeout for one operation in seconds,
-            /// beginning before binding and shared by all batches and internal
-            /// confirmations. Progress does not restart it. None disables it.
-            /// Local assignment affects subsequent operations and sends no SQL;
-            /// after close modification fails but the saved value stays readable.
-            /// Default None; exact positive int/float or None, excluding bool and numeric
-            /// subclasses. Minimum 1ns, nearest nanosecond with ties-to-even.
-            /// Whole saved seconds read as int and subsecond values as float. Invalid type/value
-            /// raises TypeError/ValueError. Includes request preparation, reception
-            /// and state/result publication, but not buffered fetching or user
-            /// transaction-block code. Expiry grants no new network cleanup period
-            /// and does not prove SQL cancellation or confirmed rollback.
+            /// Total operation budget in seconds, or None for no overall deadline.
             #[getter] fn operation_timeout<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> { self.operation_timeout_impl(py) }
             #[setter] fn set_operation_timeout(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<()> { self.set_operation_timeout_impl(py, value) }
             /// Configured client send limit in bytes; server/protocol limits may
@@ -1898,51 +1850,24 @@ macro_rules! connection_api {
             #[getter] fn max_allowed_packet(&self) -> usize { self.configured_send }
             /// Configured client logical receive limit in bytes, readable after close.
             #[getter] fn max_received_packet(&self) -> usize { self.max_receive }
-            /// Native per-result capacity limit in bytes, readable after close.
-            /// The limit covers the construction peak, retained RowBatch buffers
-            /// and buffers held by live failed-export tracebacks. Independent
-            /// outputs leave connection accounting on successful handover.
+            /// Per-result byte limit covering construction peak and retained RowBatch buffers.
             #[getter] fn result_memory_limit(&self) -> usize { self.result_limit }
-            /// Aggregate native result capacity limit in bytes, readable after close.
-            /// The limit covers the construction peak, retained RowBatch buffers
-            /// and buffers held by live failed-export tracebacks. Independent
-            /// outputs leave connection accounting on successful handover.
+            /// Connection byte limit for retained RowBatch buffers and concurrent construction peaks.
             #[getter] fn total_result_memory_limit(&self) -> usize { self.total_result_limit }
             /// Maximum SQL entries per physical connection. Zero disables caching. Readable after close.
             #[getter] fn statement_cache_size(&self) -> u16 { self.statement_cache_size }
             /// Confirmed MySQL autocommit mode; no network read is performed.
             /// Unknown facts raise InterfaceError, including after close.
             #[getter] fn autocommit(&self, py: Python<'_>) -> PyResult<bool> { self.autocommit_impl(py) }
-            /// Confirmed permission for multiple statements in one text
-            /// request. This is read-only and remains readable after close
-            /// when known. It does not disable a CALL's multiple results or
-            /// the separate prepared-statement protocol. Unknown raises
-            /// InterfaceError; reading never sends a command.
+            /// Confirmed permission for multiple statements in one text request.
             #[getter] fn multi_statements(&self, py: Python<'_>) -> PyResult<bool> { self.multi_statements_impl(py) }
-            /// MySQL server-side session seconds for waiting for more uploaded
-            /// client data. The initial actual value is read even when omitted
-            /// from connect. Cached reads send no SQL and remain valid after
-            /// close; unknown facts raise InterfaceError rather than return stale data.
-            /// connect(None) preserves then confirms the actual server default;
-            /// it does not disable the server timeout. Reading sends no SQL.
+            /// MySQL session timeout in seconds for reading more data from the client.
             #[getter] fn net_read_timeout(&self, py: Python<'_>) -> PyResult<u64> { self.server_timeout(py, 0, "net_read_timeout") }
-            /// MySQL server-side session seconds for writing to this client;
-            /// distinct from client-side write_timeout. Reliable cached reads
-            /// remain available after close and never send SQL. Unknown raises InterfaceError.
-            /// connect(None) preserves then confirms the actual server default;
-            /// it does not disable the server timeout. Reading sends no SQL.
+            /// MySQL session timeout in seconds for writing data to the client.
             #[getter] fn net_write_timeout(&self, py: Python<'_>) -> PyResult<u64> { self.server_timeout(py, 1, "net_write_timeout") }
-            /// MySQL server-side session idle timeout in whole seconds. This
-            /// cached fact is not a client operation timer or a live health check.
-            /// Reliable values remain readable after close; unknown raises InterfaceError.
-            /// connect(None) preserves then confirms the actual server default;
-            /// it does not disable the server timeout. Reading sends no SQL.
+            /// MySQL session idle timeout in whole seconds.
             #[getter] fn wait_timeout(&self, py: Python<'_>) -> PyResult<u64> { self.server_timeout(py, 2, "wait_timeout") }
-            /// MySQL server-side InnoDB row-lock wait timeout in whole seconds;
-            /// it does not control metadata locks or guarantee transaction rollback.
-            /// Reliable cached values remain readable after close; unknown raises InterfaceError.
-            /// connect(None) preserves then confirms the actual server default;
-            /// it does not disable the server timeout. Reading sends no SQL.
+            /// MySQL session timeout in seconds for InnoDB row locks.
             #[getter] fn innodb_lock_wait_timeout(&self, py: Python<'_>) -> PyResult<u64> { self.server_timeout(py, 3, "innodb_lock_wait_timeout") }
 
             $($methods)*
@@ -1953,101 +1878,40 @@ use crate::async_connection::AsyncConnection;
 macro_rules! connection_classes {
     ($($options:tt)*) => {
         connection_api!(Connection, {
-            /// Read the current MySQL warning area explicitly as ordered
-            /// (Level: str, Code: int, Message: str) tuples. This sends exactly
-            /// SHOW WARNINGS, preserves existing Cursor results and never tries
-            /// to reconstruct historical warnings. A busy connection is refused.
-            /// Only messages still retained by MySQL can be returned.
+            /// Send SHOW WARNINGS and return ordered (level, code, message) tuples for retained warnings.
             fn show_warnings<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> { self.show_warnings_impl(py) }
-            /// Create or replace one backtick-quoted MySQL savepoint. No local
-            /// savepoint registry or automatic transaction boundary is added.
-            /// Success alone does not guarantee a retained savepoint: MySQL
-            /// may end transactions through autocommit or implicit DDL commits.
+            /// Create or replace a quoted MySQL savepoint in the current transaction.
             fn create_savepoint(&self, py: Python<'_>, name: &Bound<'_, PyAny>) -> PyResult<()> { self.create_savepoint_impl(py, name) }
             /// Roll back the current transaction to one quoted savepoint.
             /// MySQL decides whether the name exists; its error is preserved.
             fn rollback_to_savepoint(&self, py: Python<'_>, name: &Bound<'_, PyAny>) -> PyResult<()> { self.rollback_to_savepoint_impl(py, name) }
             /// Release one quoted savepoint without committing the transaction.
             fn release_savepoint(&self, py: Python<'_>, name: &Bound<'_, PyAny>) -> PyResult<()> { self.release_savepoint_impl(py, name) }
-            /// Create a cursor without sending SQL. Decode defaults are copied now. Later
-            /// changes to the connection leave this cursor unchanged.
-            ///
-            /// Choose None (tuple rows), tuple, dict, a built-in SQLAero cursor class or the
-            /// exact already imported pyarrow.Table, pandas.DataFrame or polars.DataFrame
-            /// class. Selection imports no packages. streaming=None preserves the class mode
-            /// (buffered by default). An exact bool selects streaming (True) or buffered
-            /// (False) within the format. prepared requires an exact bool and fixes the
-            /// cursor protocol to prepared (True) or text (False). Execution loads required
-            /// packages on demand and checks minimum versions before sending SQL.
+            /// Create a local cursor with current decode defaults. Selection imports no packages.
+            /// Choose streaming and prepared modes for rows, pyarrow.Table, pandas.DataFrame or polars.DataFrame.
             #[pyo3(signature=(cursor=None,*,streaming=None,prepared=Argument::default()))]
             #[pyo3(text_signature="($self, cursor=None, *, streaming=None, prepared=False)")]
             fn cursor(slf: PyRef<'_, Self>, py: Python<'_>, cursor: Option<&Bound<'_, PyAny>>, streaming: Option<&Bound<'_, PyAny>>, prepared: Argument<'_>) -> PyResult<Py<PyAny>> { Self::cursor_impl(slf, py, cursor, streaming, prepared) }
-            /// Return a managed transaction. Entry copies current decode defaults and checks
-            /// required packages and minimum versions on demand before BEGIN.
-            ///
-            /// Choose None (tuple rows), tuple, dict, a built-in SQLAero cursor class or the
-            /// exact already imported pyarrow.Table, pandas.DataFrame or polars.DataFrame
-            /// class. Selection imports no packages. streaming=None preserves the class mode
-            /// (buffered by default). An exact bool selects streaming (True) or buffered
-            /// (False) within the format. prepared requires an exact bool and fixes the
-            /// cursor protocol to prepared (True) or text (False). Existing transactions and
-            /// managed scopes are rejected. Manual boundaries remain allowed. Exit drains the
-            /// cursor, commits on success or rolls back on failure, then closes the cursor
-            /// under the shared cleanup deadline. Only the current transaction is ended.
+            /// Create a managed transaction with a selected cursor. Selection imports no packages.
+            /// Choose streaming and prepared modes for rows, pyarrow.Table, pandas.DataFrame or polars.DataFrame.
             #[pyo3(signature=(cursor=None,*,streaming=None,prepared=Argument::default()))]
             #[pyo3(text_signature="($self, cursor=None, *, streaming=None, prepared=False)")]
             fn transaction(slf: PyRef<'_, Self>, py: Python<'_>, cursor: Option<&Bound<'_, PyAny>>, streaming: Option<&Bound<'_, PyAny>>, prepared: Argument<'_>) -> PyResult<crate::transaction::Transaction> { Self::transaction_impl(slf, py, cursor, streaming, prepared) }
-            /// Return a pooled connection or retire a standalone connection.
-            /// Pool cleanup uses connect_timeout. For standalone connections, an idle unread stream is
-            /// retired locally without draining or sending a new command. On
-            /// a synchronized idle channel, COM_QUIT is sent without a response.
-            /// Only write_timeout and operation_timeout apply; read_timeout is not used.
-            /// If both applicable limits are None, there is no library-imposed deadline.
-            /// Sending failure still performs local transport cleanup and keeps the connection retired.
-            /// Timeout or interruption grants no fresh network budget or cleanup grace.
-            /// Repeated completed close returns None; overlapping operations raise InterfaceBusyError.
+            /// Return a pooled session or close an idle channel with COM_QUIT. Return None.
+            /// The cleanup budget respects read_timeout, write_timeout and operation_timeout.
             fn close(&self, py: Python<'_>) -> PyResult<()> { self.close_impl(py) }
-            /// Change the protocol permission using COM_SET_OPTION, accepting
-            /// exact bool only. The saved value changes only on a complete
-            /// acknowledgement. A confirmed equal value sends no command, but
-            /// still rejects closed connections and overlapping/unread work.
-            /// Requests are never replayed after an unknown response.
+            /// Change multi-statement permission with COM_SET_OPTION using an exact bool.
             fn set_multi_statements(&self, py: Python<'_>, enabled: &Bound<'_, PyAny>) -> PyResult<()> { self.set_multi_statements_impl(py, enabled) }
             /// Change server SESSION autocommit after acquiring command ownership.
             /// A reliably confirmed same value sends no request and is not a ping.
             fn set_autocommit(&self, py: Python<'_>, enabled: &Bound<'_, PyAny>) -> PyResult<()> { self.set_autocommit_impl(py, enabled) }
-            /// Set MySQL SESSION net_read_timeout to a positive whole-second
-            /// int. None/bool/float are rejected. Reliable same-value updates
-            /// acquire command ownership but send no SQL; changes use the shared
-            /// operation deadline and cache the server's actual confirmed value.
-            /// Invalid type/value raises TypeError/ValueError; 0/negative fail.
-            /// Server-specific upper bounds/normalization are decided by MySQL.
-            /// Reliable same-value updates send no SQL after lifecycle/ownership
-            /// checks. Closed/busy calls raise InterfaceError/InterfaceBusyError.
+            /// Set MySQL SESSION net_read_timeout in positive whole seconds.
             fn set_net_read_timeout(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<()> { self.set_server_timeout(py, value, 0, "net_read_timeout", "connection.set_net_read_timeout") }
             /// Set MySQL SESSION net_write_timeout in positive whole seconds.
-            /// Only int is accepted, excluding bool/None. A true change sends
-            /// one SET and stores the server-confirmed value; closed/busy calls fail.
-            /// Invalid type/value raises TypeError/ValueError; 0/negative fail.
-            /// Server-specific upper bounds/normalization are decided by MySQL.
-            /// Reliable same-value updates send no SQL after lifecycle/ownership
-            /// checks. Closed/busy calls raise InterfaceError/InterfaceBusyError.
             fn set_net_write_timeout(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<()> { self.set_server_timeout(py, value, 1, "net_write_timeout", "connection.set_net_write_timeout") }
-            /// Set MySQL SESSION wait_timeout using a positive int in whole
-            /// seconds, excluding bool/None. A true change sends one SET, with
-            /// actual server normalization retained. Closed/busy operations fail.
-            /// Invalid type/value raises TypeError/ValueError; 0/negative fail.
-            /// Server-specific upper bounds/normalization are decided by MySQL.
-            /// Reliable same-value updates send no SQL after lifecycle/ownership
-            /// checks. Closed/busy calls raise InterfaceError/InterfaceBusyError.
+            /// Set MySQL SESSION wait_timeout in positive whole seconds.
             fn set_wait_timeout(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<()> { self.set_server_timeout(py, value, 2, "wait_timeout", "connection.set_wait_timeout") }
-            /// Set MySQL SESSION innodb_lock_wait_timeout using a positive
-            /// whole-second int, excluding bool/None. Changes send one SET and
-            /// retain actual confirmed server values; closed/busy operations fail.
-            /// Invalid type/value raises TypeError/ValueError; 0/negative fail.
-            /// Server-specific upper bounds/normalization are decided by MySQL.
-            /// Reliable same-value updates send no SQL after lifecycle/ownership
-            /// checks. Closed/busy calls raise InterfaceError/InterfaceBusyError.
+            /// Set MySQL SESSION innodb_lock_wait_timeout in positive whole seconds.
             fn set_innodb_lock_wait_timeout(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<()> { self.set_server_timeout(py, value, 3, "innodb_lock_wait_timeout", "connection.set_innodb_lock_wait_timeout") }
             /// Send START TRANSACTION. Repeating this follows MySQL semantics,
             /// which may commit an existing transaction before opening another.
@@ -2059,87 +1923,30 @@ macro_rules! connection_classes {
             /// Actively send COM_PING without reconnecting or replaying SQL.
             fn ping(&self, py: Python<'_>) -> PyResult<bool> { self.ping_impl(py) }
             fn __enter__<'py>(slf: PyRef<'py, Self>, py: Python<'py>) -> PyResult<PyRef<'py, Self>> { Self::enter_context(slf, py) }
-            fn __exit__(&self, py: Python<'_>, _typ: &Bound<'_, PyAny>, value: &Bound<'_, PyAny>, _traceback: &Bound<'_, PyAny>) -> PyResult<bool> { self.exit_context(py, value) }
+            /// Close or return the connection and preserve the primary exception.
+            #[pyo3(signature = (typ, value, traceback, /))]
+            fn __exit__(&self, py: Python<'_>, typ: &Bound<'_, PyAny>, value: &Bound<'_, PyAny>, traceback: &Bound<'_, PyAny>) -> PyResult<bool> {
+                let _ = (typ, traceback);
+                self.exit_context(py, value)
+            }
 
         }, $($options)*);
         crate::async_connection::async_methods!(connection_api, $($options)*);
     }
 }
 connection_classes! {
-    (decode_json,set_decode_json,"Default False. Row cursors return JSON text as str. True parses JSON fields into Python values. Malformed, incomplete or out-of-range JSON raises DataError without text fallback. TEXT is unaffected. All columnar cursors reject decode_json=True with NotSupportedError before sending SQL. Use decode_json=False for UTF-8 string columns or a row cursor for Python objects. SQL NULL remains None in rows and null in columns.\n\nThis local default is copied only to new Cursors; existing Cursors and results do not change. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
-    (decode_geometry,set_decode_geometry,"Default False returns GEOMETRY as bytes in rows and binary in columns. True returns a read-only Geometry in rows and Arrow struct<srid: uint32, wkb: binary> in columns.\n\nThis local default is copied only to new Cursors; existing Cursors and results do not change. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
-    (decode_vector,set_decode_vector,"Default False returns VECTOR as bytes in rows and binary in columns. True returns a read-only 1D numpy.ndarray[float32] in rows and checks NumPy before sending SQL. Columnar output uses Arrow list<float32> without requiring NumPy. Even for a columnar CALL, call_output_params uses row decoding and requires NumPy on first access to a native VECTOR output with decode_vector=True.\n\nThis local default is copied only to new Cursors; existing Cursors and results do not change. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
-    (decode_set,set_decode_set,"Default False returns SET text. With True, row cursors return an ordered tuple[str, ...] and columnar cursors return ordered list[str] values (Arrow list<utf8>). An empty raw SET field yields () in rows or [] in columns. Only comma-delimited empty members are preserved. SQL NULL remains None in rows and null in columns.\n\nThis local default is copied only to new Cursors; existing Cursors and results do not change. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
-    (decode_bit,set_decode_bit,"Default False preserves exact BIT bytes including leading zeros (bytes in rows, binary in columns). True interprets BIT as unsigned big-endian integers (int in rows, uint64 in columnar output), never bool. Invalid BIT contents raise DataError. SQL NULL remains None in rows and null in columns.\n\nThis local default is copied only to new Cursors; existing Cursors and results do not change. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
-    (use_decimal,set_use_decimal,"Default True returns exact decimal.Decimal values in rows. Exact columnar output requires reliable precision and scale and uses Decimal128 up to precision 38 or Decimal256 up to 76. Polars cannot represent Decimal256. False uses correctly rounded binary64 (float in rows, float64 in columns), potentially losing precision. Invalid or non-finite values raise DataError. SQL NULL remains None in rows and null in columns.\n\nThis local default is copied only to new Cursors; existing Cursors and results do not change. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
-    (use_timedelta,set_use_timedelta,"Default True returns MySQL TIME as datetime.timedelta in rows or duration[us] in columnar output, including negative and multi-day durations. With False, rows return datetime.time, Arrow and pandas use time64[us], and Polars uses Time (nanosecond storage, microsecond input precision). In this mode, negative values and durations of at least 24 hours raise DataError. SQL NULL remains None in rows and null in columns.\n\nThis local default is copied only to new Cursors; existing Cursors and results do not change. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
-    (decode_text_strict,set_decode_text_strict,"Default True raises UnicodeDecodeError for invalid text bytes in rows. False preserves undecodable bytes in rows through surrogateescape without replacement characters. All columnar text must be valid UTF-8 after decoding. Invalid text raises a decoding error even with False, with no surrogateescape fallback. Use CAST(... AS BINARY) for raw bytes. Binary fields and input encoding are unaffected. SQL NULL remains None in rows and null in columns.\n\nThis local default is copied only to new Cursors; existing Cursors and results do not change. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
-    (decode_date_strict,set_decode_date_strict,"Default True raises DataError for zero or unrepresentable DATE/DATETIME values. With False, row cursors return str for these dates. Text protocol preserves the received spelling. Binary protocol formats the components using the reported fractional precision (e.g. '0000-00-00 00:00:00.000000' at precision 6). Inconsistent precision or components outside the canonical display format raise DataError. Malformed wire values still raise protocol errors. Valid row values retain date/datetime types. All columnar cursors strictly validate calendar dates and raise DataError for zero or unrepresentable dates without string fallback. Use CAST(... AS CHAR) for text or CAST(... AS BINARY) for bytes. TIME follows use_timedelta. SQL NULL remains None in rows and null in columns.\n\nThis local default is copied only to new Cursors; existing Cursors and results do not change. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
+    (decode_json,set_decode_json,"Default False preserves JSON text. True parses rows only. All columnar cursors reject decode_json=True. Exact bool for new cursors. Readable after close."),
+    (decode_geometry,set_decode_geometry,"Default False keeps bytes. True returns Geometry in rows or a struct in columns. Exact bool for new cursors. Readable after close."),
+    (decode_vector,set_decode_vector,"Default False keeps bytes. True returns NumPy arrays in rows or list<float32> in columns. Exact bool for new cursors. Readable after close."),
+    (decode_set,set_decode_set,"Default False preserves SET text. True returns tuples in rows or columnar lists. Exact bool for new cursors. Readable after close."),
+    (decode_bit,set_decode_bit,"Default False preserves BIT bytes. True returns unsigned big-endian integers (columnar uint64). Exact bool for new cursors. Readable after close."),
+    (use_decimal,set_use_decimal,"Default True preserves Decimal precision within columnar limits. False returns floating-point values. Exact bool for new cursors. Readable after close."),
+    (use_timedelta,set_use_timedelta,"Default True returns durations. False uses datetime.time or columnar time.\nArrow and pandas use time64[us]. Polars uses Time (nanosecond storage, microsecond input precision). Exact bool for new cursors. Readable after close."),
+    (decode_text_strict,set_decode_text_strict,"Default True requires valid text, always required for columnar output. False allows surrogateescape in rows only. Exact bool for new cursors. Readable after close."),
+    (decode_date_strict,set_decode_date_strict,"Default True rejects invalid dates, as does columnar output. False allows str fallback in rows only. Exact bool for new cursors. Readable after close."),
 }
 
-/// Connect synchronously after strict boundary validation. Pass one ConnectOptions
-/// positionally or configure by keyword; default TCP is 127.0.0.1:3306 with VERIFY_IDENTITY, while an
-/// explicit Unix socket defaults to plain local transport. Initialization
-/// confirms UTC, encoding, autocommit and server timeout values before return.
-///
-/// tcp_keepalive accepts exact int seconds from 1 through 32767 (default 60)
-/// or None to disable TCP probes. The interval is 10 seconds with the OS retry count.
-/// Omit tcp_keepalive for Unix sockets.
-///
-/// The four client timeouts accept exact positive int/float seconds or None,
-/// excluding bool and numeric subclasses, with nearest nanosecond rounding
-/// (ties-to-even) and a 1ns minimum. Server timeouts accept exact positive int
-/// seconds or None. Type/value errors raise TypeError/ValueError.
-/// Client connect_timeout defaults to 10 and
-/// covers this entire call; None disables that limit. Client read_timeout and
-/// write_timeout default to None and bound network waits without progress.
-/// Client operation_timeout defaults to None and bounds each later complete
-/// command, not buffered fetching or user transaction-block code. Expiry does
-/// not establish server cancellation and grants no new network-cleanup grace.
-///
-/// MySQL server-side SESSION net_read_timeout (upload), net_write_timeout
-/// (download), wait_timeout (idle) and innodb_lock_wait_timeout (InnoDB row lock)
-/// all default to None: preserve the server setting, then confirm its actual
-/// value. Supplied values are applied during initialization; MySQL decides any
-/// version-specific upper limit or normalization. Later remote changes use
-/// explicit set_* methods; three local runtime timeouts use property assignment.
-///
-/// multi_statements defaults to True and requires an exact bool; later changes
-/// use set_multi_statements(). local_infile defaults to False and requires an
-/// exact bool. An upload also needs an explicit load_local source; a server-supplied filename never authorizes a local file by itself.
-///
-/// compression accepts an algorithm CSV str, list[str], tuple[str, ...], a
-/// reusable Compression configuration, or None to disable compression. Shorthand
-/// zstd uses level 3; a different level requires Compression. Uncompressed
-/// fallback is allowed only when explicitly listed. This does not weaken TLS.
-/// Connection.compression reports an independent snapshot of the actual
-/// negotiated compression, or None when no compression is active.
-///
-/// Explicit utf8mb3 selects BMP-only UTF-8; utf8 and utf-8 still select utf8mb4.
-/// Binary parameter and result roles remain binary regardless of this charset.
-///
-/// init_sql accepts None, one nonempty SQL str, or a finite list/tuple of nonempty
-/// SQL str. It runs after normal initialization under the original connect
-/// deadline. Each statement and all its results are processed and discarded;
-/// strings are not split at semicolons. Confirmed final settings and transaction
-/// state are retained without an automatic commit or rollback. Required final
-/// UTC/session conditions still apply. Failure stops later steps and does not
-/// undo effects that were already committed.
-///
-/// server_public_key is an explicitly trusted RSA SubjectPublicKeyInfo PEM
-/// source. str and PathLike values are paths; top-level bytes are PEM contents,
-/// even if they look like a filename. A PathLike returning bytes remains a path.
-/// None supplies no key. Invalid explicit material fails preparation even when
-/// TLS or fast authentication would not use it. No content guessing, DER/PKCS#1
-/// conversion or automatic network key fetching occurs. This key does not
-/// encrypt later SQL/results or independently verify the server's identity.
-/// The old server_public_key_path keyword is no longer accepted; use
-/// server_public_key instead. See SSL and Compression for their configuration
-/// contracts, and Connection.tls_info for actual negotiated TLS facts.
-///
-/// decode_geometry and decode_vector accept exact bool values copied to new cursors.
-/// Default False returns GEOMETRY as bytes in rows and binary in columns. True returns a read-only Geometry in rows and Arrow struct<srid: uint32, wkb: binary> in columns.
-/// Default False returns VECTOR as bytes in rows and binary in columns. True returns a read-only 1D numpy.ndarray[float32] in rows and checks NumPy before sending SQL. Columnar output uses Arrow list<float32> without requiring NumPy.
+/// Connect synchronously with one positional ConnectOptions or keyword settings including user.
 #[pyfunction]
 #[pyo3(pass_module,signature=(*args, **kwargs),text_signature="(options=..., /, *, user=..., password=None, host='127.0.0.1', port=3306, database=None, unix_socket=None, ssl=None, server_public_key=None, compression=None, multi_statements=True, local_infile=False, charset=None, collation=None, autocommit=True, sql_mode=None, init_sql=None, connect_timeout=10, read_timeout=None, write_timeout=None, operation_timeout=None, tcp_keepalive=60, net_read_timeout=None, net_write_timeout=None, wait_timeout=None, innodb_lock_wait_timeout=None, decode_json=False, decode_geometry=False, decode_vector=False, decode_set=False, decode_bit=False, use_decimal=True, use_timedelta=True, decode_text_strict=True, decode_date_strict=True, max_allowed_packet='64MB', max_received_packet='64MB', result_memory_limit='256MB', total_result_memory_limit='512MB', statement_cache_size=64)")]
 pub(crate) fn connect<'py>(

@@ -4,20 +4,8 @@ use crate::config;
 use pyo3::class::{PyTraverseError, PyVisit};
 use pyo3::prelude::*;
 
-/// Wrap data as one lazy JSON text parameter.
-///
-/// data and allow_nan are read-only; mutable contents may change between calls.
-/// Every Escape call serializes current contents without caching a document.
-/// Keep mutable/provider storage stable during a call, including with NoGIL.
-///
-/// Serialization is connection-independent UTF-8. Escape then applies the
-/// actual MySQL encoding and quoting to that one text value. It is not a SQL
-/// fragment or a native MySQL JSON parameter; SQL determines interpretation.
-///
-/// allow_nan is an exact bool: True maps nonfinite float/Decimal to null;
-/// False raises ValueError. Real missing values remain null. Nested JSON
-/// wrappers are rejected; pass their data explicitly.
-#[pyclass(name = "JSON", module = "sqlaero._sqlaero")]
+/// Bind current data lazily as one JSON text parameter. Each call serializes the payload anew.
+#[pyclass(name = "JSON", module = "sqlaero")]
 pub(crate) struct Json {
     data: Option<Py<PyAny>>,
     allow_nan: bool,

@@ -246,11 +246,7 @@ impl CursorFormat {
     }
 }
 
-/// Independent buffered tuple rows; default Connection.cursor() result.
-///
-/// Complete owned results remain locally fetchable after Connection close;
-/// this Cursor's own close forbids further fetch. Current-set rows remain
-/// available for backward scroll after EOF until abandoned or replaced.
+/// Buffered tuple Cursor with independent reads after connection close.
 #[pyclass(frozen, module = "sqlaero")]
 pub(crate) struct Cursor {
     core: CursorCore,
@@ -260,9 +256,7 @@ pub(crate) struct Cursor {
 pub(crate) struct DictCursor {
     core: CursorCore,
 }
-/// Tuple rows received incrementally from the original native response.
-/// Prepared callproc with explicit OUT/INOUT may look ahead at most two native
-/// rows to identify the actual output flag; ordinary queries return at headers.
+/// Stream tuple rows incrementally from the original response.
 #[pyclass(frozen, module = "sqlaero")]
 pub(crate) struct SSCursor {
     core: CursorCore,
@@ -273,21 +267,13 @@ pub(crate) struct SSDictCursor {
     core: CursorCore,
 }
 /// Buffered pyarrow.Table results. Default arraysize = 10_000.
-/// fetchone() returns one row in this format or None at EOF.
-/// fetchmany() and fetchall() preserve the full schema for zero rows.
-/// Iteration yields batches of up to arraysize rows.
-/// Use decode_json=False for UTF-8 JSON strings. Text and calendar dates
-/// are always strict, even when row fallback options are enabled.
+/// fetchone reads one row. fetchmany and fetchall retain schema. Use decode_json=False and strict text and dates.
 #[pyclass(frozen, module = "sqlaero")]
 pub(crate) struct ArrowCursor {
     core: CursorCore,
 }
 /// Streaming pyarrow.Table results. Default arraysize = 10_000.
-/// fetchone() returns one row in this format or None at EOF.
-/// fetchmany() and fetchall() preserve the full schema for zero rows.
-/// Iteration yields batches of up to arraysize rows.
-/// Use decode_json=False for UTF-8 JSON strings. Text and calendar dates
-/// are always strict, even when row fallback options are enabled.
+/// fetchone reads one row. fetchmany and fetchall retain schema. Use decode_json=False and strict text and dates.
 #[pyclass(frozen, module = "sqlaero")]
 pub(crate) struct SSArrowCursor {
     core: CursorCore,
@@ -310,44 +296,26 @@ impl SSArrowCursor {
         Ok(())
     }
 }
-/// Buffered pandas.DataFrame results. Default arraysize = 10_000.
-/// Requires pyarrow at runtime and uses only Arrow-backed dtypes.
-/// fetchone() returns one row in this format or None at EOF.
-/// fetchmany() and fetchall() preserve the full schema for zero rows.
-/// Iteration yields batches of up to arraysize rows.
-/// Use decode_json=False for UTF-8 JSON strings. Text and calendar dates
-/// are always strict, even when row fallback options are enabled.
+/// Buffered pandas.DataFrame results. Requires pyarrow and Arrow-backed dtypes. Default arraysize = 10_000.
+/// fetchone reads one row. fetchmany and fetchall retain schema. Use decode_json=False and strict text and dates.
 #[pyclass(frozen, module = "sqlaero")]
 pub(crate) struct PandasCursor {
     core: CursorCore,
 }
-/// Streaming pandas.DataFrame results. Default arraysize = 10_000.
-/// Requires pyarrow at runtime and uses only Arrow-backed dtypes.
-/// fetchone() returns one row in this format or None at EOF.
-/// fetchmany() and fetchall() preserve the full schema for zero rows.
-/// Iteration yields batches of up to arraysize rows.
-/// Use decode_json=False for UTF-8 JSON strings. Text and calendar dates
-/// are always strict, even when row fallback options are enabled.
+/// Streaming pandas.DataFrame results. Requires pyarrow and Arrow-backed dtypes. Default arraysize = 10_000.
+/// fetchone reads one row. fetchmany and fetchall retain schema. Use decode_json=False and strict text and dates.
 #[pyclass(frozen, module = "sqlaero")]
 pub(crate) struct SSPandasCursor {
     core: CursorCore,
 }
 /// Buffered polars.DataFrame results. Default arraysize = 10_000.
-/// fetchone() returns one row in this format or None at EOF.
-/// fetchmany() and fetchall() preserve the full schema for zero rows.
-/// Iteration yields batches of up to arraysize rows.
-/// Use decode_json=False for UTF-8 JSON strings. Text and calendar dates
-/// are always strict, even when row fallback options are enabled.
+/// fetchone reads one row. fetchmany and fetchall retain schema. Use decode_json=False and strict text and dates.
 #[pyclass(frozen, module = "sqlaero")]
 pub(crate) struct PolarsCursor {
     core: CursorCore,
 }
 /// Streaming polars.DataFrame results. Default arraysize = 10_000.
-/// fetchone() returns one row in this format or None at EOF.
-/// fetchmany() and fetchall() preserve the full schema for zero rows.
-/// Iteration yields batches of up to arraysize rows.
-/// Use decode_json=False for UTF-8 JSON strings. Text and calendar dates
-/// are always strict, even when row fallback options are enabled.
+/// fetchone reads one row. fetchmany and fetchall retain schema. Use decode_json=False and strict text and dates.
 #[pyclass(frozen, module = "sqlaero")]
 pub(crate) struct SSPolarsCursor {
     core: CursorCore,
@@ -2528,15 +2496,15 @@ impl CursorCore {
 }
 
 macro_rules! cursor_options { ($callback:ident)=>{$callback! {
-    (decode_json,set_decode_json,"Default False. Row cursors return JSON text as str. True parses JSON fields into Python values. Malformed, incomplete or out-of-range JSON raises DataError without text fallback. TEXT is unaffected. All columnar cursors reject decode_json=True with NotSupportedError before sending SQL. Use decode_json=False for UTF-8 string columns or a row cursor for Python objects. SQL NULL remains None in rows and null in columns.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
-    (decode_geometry,set_decode_geometry,"Default False returns GEOMETRY as bytes in rows and binary in columns. True returns a read-only Geometry in rows and Arrow struct<srid: uint32, wkb: binary> in columns.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
-    (decode_vector,set_decode_vector,"Default False returns VECTOR as bytes in rows and binary in columns. True returns a read-only 1D numpy.ndarray[float32] in rows and checks NumPy before sending SQL. Columnar output uses Arrow list<float32> without requiring NumPy. Even for a columnar CALL, call_output_params uses row decoding and requires NumPy on first access to a native VECTOR output with decode_vector=True.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
-    (decode_set,set_decode_set,"Default False returns SET text. With True, row cursors return an ordered tuple[str, ...] and columnar cursors return ordered list[str] values (Arrow list<utf8>). An empty raw SET field yields () in rows or [] in columns. Only comma-delimited empty members are preserved. SQL NULL remains None in rows and null in columns.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
-    (decode_bit,set_decode_bit,"Default False preserves exact BIT bytes including leading zeros (bytes in rows, binary in columns). True interprets BIT as unsigned big-endian integers (int in rows, uint64 in columnar output), never bool. Invalid BIT contents raise DataError. SQL NULL remains None in rows and null in columns.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
-    (use_decimal,set_use_decimal,"Default True returns exact decimal.Decimal values in rows. Exact columnar output requires reliable precision and scale and uses Decimal128 up to precision 38 or Decimal256 up to 76. Polars cannot represent Decimal256. False uses correctly rounded binary64 (float in rows, float64 in columns), potentially losing precision. Invalid or non-finite values raise DataError. SQL NULL remains None in rows and null in columns.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
-    (use_timedelta,set_use_timedelta,"Default True returns MySQL TIME as datetime.timedelta in rows or duration[us] in columnar output, including negative and multi-day durations. With False, rows return datetime.time, Arrow and pandas use time64[us], and Polars uses Time (nanosecond storage, microsecond input precision). In this mode, negative values and durations of at least 24 hours raise DataError. SQL NULL remains None in rows and null in columns.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
-    (decode_text_strict,set_decode_text_strict,"Default True raises UnicodeDecodeError for invalid text bytes in rows. False preserves undecodable bytes in rows through surrogateescape without replacement characters. All columnar text must be valid UTF-8 after decoding. Invalid text raises a decoding error even with False, with no surrogateescape fallback. Use CAST(... AS BINARY) for raw bytes. Binary fields and input encoding are unaffected. SQL NULL remains None in rows and null in columns.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
-    (decode_date_strict,set_decode_date_strict,"Default True raises DataError for zero or unrepresentable DATE/DATETIME values. With False, row cursors return str for these dates. Text protocol preserves the received spelling. Binary protocol formats the components using the reported fractional precision (e.g. '0000-00-00 00:00:00.000000' at precision 6). Inconsistent precision or components outside the canonical display format raise DataError. Malformed wire values still raise protocol errors. Valid row values retain date/datetime types. All columnar cursors strictly validate calendar dates and raise DataError for zero or unrepresentable dates without string fallback. Use CAST(... AS CHAR) for text or CAST(... AS BINARY) for bytes. TIME follows use_timedelta. SQL NULL remains None in rows and null in columns.\n\nThe initial value is copied from Connection. Changes apply only to subsequent executions; existing results keep their execution-time snapshot. Exact bool assignment only; other types raise TypeError. Reads and assignments send no SQL. Saved values remain readable after close, but assignment after close raises InterfaceError."),
+    (decode_json,set_decode_json,"Default False preserves JSON text. True parses rows only. All columnar cursors reject decode_json=True. Exact bool for future results. Readable after close."),
+    (decode_geometry,set_decode_geometry,"Default False keeps bytes. True returns Geometry in rows or a struct in columns. Exact bool for future results. Readable after close."),
+    (decode_vector,set_decode_vector,"Default False keeps bytes. True returns NumPy arrays in rows or list<float32> in columns. Exact bool for future results. Readable after close."),
+    (decode_set,set_decode_set,"Default False preserves SET text. True returns tuples in rows or columnar lists. Exact bool for future results. Readable after close."),
+    (decode_bit,set_decode_bit,"Default False preserves BIT bytes. True returns unsigned big-endian integers (columnar uint64). Exact bool for future results. Readable after close."),
+    (use_decimal,set_use_decimal,"Default True preserves Decimal precision within columnar limits. False returns floating-point values. Exact bool for future results. Readable after close."),
+    (use_timedelta,set_use_timedelta,"Default True returns durations. False uses datetime.time or columnar time.\nArrow and pandas use time64[us]. Polars uses Time (nanosecond storage, microsecond input precision). Exact bool for future results. Readable after close."),
+    (decode_text_strict,set_decode_text_strict,"Default True requires valid text, always required for columnar output. False allows surrogateescape in rows only. Exact bool for future results. Readable after close."),
+    (decode_date_strict,set_decode_date_strict,"Default True rejects invalid dates, as does columnar output. False allows str fallback in rows only. Exact bool for future results. Readable after close."),
 }}; }
 #[path = "async_cursor.rs"]
 pub(crate) mod async_cursor;
@@ -2564,40 +2532,7 @@ macro_rules! cursor_api {
                 self.__reduce__(py)
             }
 
-            /// Preview every complete planned request without sending SQL or advancing results.
-            ///
-            /// One request returns str. Multiple requests return list[str] in send order,
-            /// including automatic VALUES chunks or repeated full templates. The many
-            /// flag alone does not determine the shape. Output is never truncated or
-            /// joined into extra SQL. Omitted args and explicit None have their usual
-            /// execute meanings. Unrepresentable lossless text raises ValueError.
-            ///
-            /// With prepared=True on the cursor, ordinary parameters use
-            /// native parameter validation and wire limits. Displayed SQL length can
-            /// differ from the native payload length. Both mogrify() and execute()
-            /// reject Geometry locally with NotSupportedError (65551), even inside
-            /// an expression.
-            /// On MySQL 9.7, mogrify() renders a Vector containing subnormal float32
-            /// values as STRING_TO_VECTOR(...) for display only. Do not replay it as
-            /// text SQL. execute() sends the Vector as a binary MYSQL_TYPE_VECTOR
-            /// parameter. On MySQL 8.4, both methods reject prepared Vector parameters
-            /// locally with NotSupportedError (65551).
-            ///
-            /// Prepared previews can render SQL functions, intervals and CustomEscape
-            /// as text, calling the converter once per visited position. Actual prepared
-            /// execution rejects a row with structural parameters locally, before
-            /// sending that row or invoking any converter for it. With executemany,
-            /// earlier rows may already have executed. The transaction determines
-            /// whether those rows have been committed.
-            ///
-            /// The preview captures the latest complete confirmed Connection state
-            /// once, including encoding, SQL mode and logical send limit. Busy state,
-            /// unread streams, closure and unknown current facts alone do not block it.
-            /// It occupies no execution or fetch state and uses no SQL deadlines or
-            /// result-memory quotas. Unsafe text-binding context changes within a
-            /// request trigger the same local rejection as execute(), including in
-            /// readable prepared previews. Later sends may differ if facts change.
-            /// A preview does not confirm execution.
+            /// Preview complete SQL requests as str or list[str] without sending or advancing results.
             #[pyo3(signature=(sql,args=Argument::default(),*,many=Argument::default(),itemize=Argument::default()))]
             #[pyo3(text_signature="($self, sql, args=..., *, many=False, itemize=True)")]
             fn mogrify<'py>(&self,py:Python<'py>,sql:&Bound<'py,PyAny>,args:Argument<'py>,many:Argument<'_>,itemize:Argument<'_>)->PyResult<Bound<'py,PyAny>> { self.core.mogrify(py, sql, args, many, itemize) }
@@ -2609,209 +2544,51 @@ macro_rules! cursor_api {
             fn $set(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<()> {
                 self.core.set_decode_option(py, value, stringify!($name), |options, value| options.$name = value)
             })*
-            /// Execute one SQL operation. SS returns None while a required
-            /// first-result count is unknown; this is not execution failure.
-            /// SS server routines must keep character_set_results stable within
-            /// an unread row result. A detected change raises NotSupportedError
-            /// at its real terminator with received count facts preserved;
-            /// an unfinished response is retired. Use buffered Cursor/DictCursor
-            /// for internal charset changes. Header-time detection and withdrawal
-            /// of previously delivered values/metadata cannot be guaranteed.
-            /// Omitted args sends original SQL; explicit None binds one NULL.
-            /// many/itemize are exact bool and keyword-only. All request chunks
-            /// share one deadline. Confirmed prefixes never imply a commit.
-            /// In text mode, an actual batch automatically merges approved
-            /// INSERT/REPLACE VALUES shapes when their complete original groups
-            /// fit the encoded request limit. Other SQL uses the full template
-            /// separately for each input row. There is no public merge switch.
-            /// For example, VALUES (%s) with rows [(1,), (2,)] can become one
-            /// VALUES (1),(2) statement. If capacity permits only two complete
-            /// input groups, five groups require 2+2+1 statements; an original
-            /// multi-group input is not cut into smaller pieces to make it fit.
-            /// Actual grouping determines MySQL's default/expression evaluation,
-            /// statement errors and transaction boundaries, result-set count,
-            /// warnings and insert IDs. It is not universally equivalent to
-            /// executing one statement per source row. Counts do not prove a
-            /// commit, and fewer requests alone do not prove a speedup.
-            /// Text directives after a statement changing input charset,
-            /// sql_mode or time_zone, or after opaque CALL/EXECUTE, fail locally
-            /// before the request sends. Run and confirm that statement first,
-            /// then bind the next request. Hidden routine mutations are not
-            /// predicted by a general SQL interpreter.
-            /// Escape validates supported built-in values, approved real
-            /// subclasses, containers and optional NumPy/Pandas/Arrow/Polars
-            /// inputs. One-dimensional sources follow many/itemize; tables
-            /// supply logical rows even when many=False. Providers are not
-            /// imported by this API. bytearray and memoryview are rejected.
-            /// datetime.time keeps its clock fields and microseconds, ignores
-            /// tzinfo and never calls timezone methods; 00:30+01:00 remains
-            /// 00:30:00. Aware datetime, in contrast, is normalized to UTC.
-            /// Keep args and all nested mutable values unchanged until this
-            /// call returns. Each constructed Rust request owns stable bytes;
-            /// batch construction does not provide an atomic snapshot of all inputs.
-            /// Use load_local for an authorized LOAD DATA LOCAL INFILE.
+            /// Execute bound SQL and return the first result count, or None while streaming an unknown count.
             #[pyo3(signature=(sql,args=Argument::default(),*,many=Argument::default(),itemize=Argument::default()))]
             #[pyo3(text_signature="($self, sql, args=..., *, many=False, itemize=True)")]
             fn execute<'py>(&self,py:Python<'py>,sql:&Bound<'_,PyAny>,args:Argument<'_>,many:Argument<'_>,itemize:Argument<'_>)->PyResult<Bound<'py,PyAny>> { self.core.execute(py, sql, args, many, itemize) }
 
-            /// Upload one regular file or immutable bytes with a single text
-            /// LOAD DATA LOCAL INFILE and return the affected row count.
-            /// Requires local_infile=True. The SQL label never selects the source.
-            /// Keep file contents stable until return. PathLike always means a path.
+            /// Upload a regular file or immutable bytes with one text LOAD DATA LOCAL request.
             #[pyo3(signature=(sql,source,args=Argument::default()))]
             #[pyo3(text_signature="($self, sql, source, args=...)")]
             fn load_local<'py>(&self, py: Python<'py>, sql: &Bound<'_, PyAny>, source: &Bound<'_, PyAny>, args: Argument<'_>) -> PyResult<Bound<'py, PyAny>> {
                 self.core.run(py, sql, args, &Argument::default(), &Argument::default(), Some(source))
                     .map_err(|error| errors::at(py, error, "cursor.load_local"))
             }
-            /// Call one stored procedure using one shared-Escape parameter row.
-            /// proc_name and optional database are nonempty raw str identifiers,
-            /// quoted separately; NUL is invalid and a dot is not a separator.
-            /// Omitted args=() has zero positions; explicit None has one NULL.
-            /// Multirow sources are rejected. Keep mutable inputs stable until
-            /// return; the input is not rewritten or made into an atomic snapshot.
-            /// parameter_modes is keyword-only: None means all IN, otherwise
-            /// an exact list/tuple of case-insensitive IN/OUT/INOUT strings has
-            /// one entry per position. OUT requires the literal Python None;
-            /// another value adapting to SQL NULL is not that placeholder.
-            /// INOUT accepts a NULL initial value; None never infers direction.
-            /// Mode/count and OUT-value errors fail before target PREPARE/CALL.
-            /// MySQL defines the actual signature: it is not queried in advance,
-            /// a disagreement may fail after send, and no call is auto-replayed.
-            ///
-            /// Pure IN, for report(IN year_value, IN month_value):
-            ///     cur.callproc('report', (2026, 11))
-            /// Buffered IN/OUT/INOUT, for adjust(IN n, OUT result, INOUT counter):
-            ///     cur.callproc('adjust', (5, None, 10),
-            ///                  parameter_modes=('IN', 'OUT', 'INOUT'))
-            ///     outputs = cur.call_output_params  # original keys 1 and 2
-            /// Invalid: parameter_modes=('IN',) mismatches that three-value row.
-            /// Invalid: (5, 7, 10) with OUT at position 1 must raise ValueError;
-            /// use the literal None, not 7 or a non-None NULL-adapting value.
-            ///
-            /// Buffered calls finish native reception before return and return
-            /// the first public result count. SS returns None while that count
-            /// is unknown, without forcing full result buffering for outputs.
-            /// Only prepared SS callproc declaring OUT/INOUT may look ahead up
-            /// to two native rows or the set terminator to identify real OUT.
-            /// Ordinary queries, direct execute CALL and no-output calls keep
-            /// their header-time return. Finish every public set, including OKs:
-            ///     while True:
-            ///         if ss.description is not None:
-            ///             for row in ss:
-            ///                 consume(row)
-            ///         if ss.nextset() is None:
-            ///             break
-            ///     outputs = ss.call_output_params
-            /// Explicit close/context/transaction exit may also finish within
-            /// the original remaining budget. The getter sends no SQL: None is
-            /// unready, {} is confirmed no OUT, and {1: None} is a real NULL.
-            ///
-            /// Output follows actual server fields and this operation's frozen
-            /// Decode options, not a guessed procedure declaration. For example,
-            /// a reported nonbinary text OUT '2024-02-29' stays str rather than
-            /// date; a binary field stays bytes. decode_json does not parse an
-            /// ordinary text field merely because the procedure declared JSON.
-            /// Text user-variable assignment may lose declared precision/scale.
-            /// With use_decimal=True, an actual decimal payload '12.5' becomes
-            /// Decimal('12.5'), not a reconstructed declared Decimal('12.50').
-            /// Prepared OUT may retain native date/JSON metadata and then uses
-            /// the relevant Decode options. Text output management adds internal
-            /// communication; prepared OUT uses no output user-variable bridge.
-            /// The _sqlaero_call_ variable namespace is reserved: applications
-            /// and routines must not read/write it. This is not isolation from
-            /// deliberate access. Clearing slots to NULL neither deletes them
-            /// nor promises secure erasure. Cleanup keeps the primary failure
-            /// and real execution/transaction facts; it does not replay CALL.
+            /// Call one stored procedure and expose confirmed OUT/INOUT values through call_output_params.
             #[pyo3(signature=(proc_name,args=Argument::default(),*,database=None,parameter_modes=None))]
             #[pyo3(text_signature="($self, proc_name, args=(), *, database=None, parameter_modes=None)")]
             fn callproc<'py>(&self,py:Python<'py>,proc_name:&Bound<'_,PyAny>,args:Argument<'_>,database:Option<&Bound<'_,PyAny>>,parameter_modes:Option<&Bound<'_,PyAny>>)->PyResult<Bound<'py,PyAny>> { self.core.callproc(py, proc_name, args, database, parameter_modes) }
-            /// Execute using the same native many=True,itemize=True operation.
-            /// Input value and timezone rules are the same as execute().
-            /// Text VALUES merging is automatic for approved shapes and limits;
-            /// actual grouped/split statements determine defaults, errors,
-            /// transaction boundaries, sets, warnings and IDs as execute explains.
-            /// Keep args and all nested mutable values unchanged until this
-            /// call returns. Each constructed Rust request owns stable bytes;
-            /// batch construction does not provide an atomic snapshot of all inputs.
+            /// Execute a batch with many=True and itemize=True, returning the first result count when known.
             fn executemany<'py>(&self,py:Python<'py>,sql:&Bound<'_,PyAny>,args:&Bound<'_,PyAny>)->PyResult<Bound<'py,PyAny>> { self.core.executemany(py, sql, args) }
-            /// Advance to the next actual result set, discarding unread rows of
-            /// the current set. True selects a set; None confirms normal end.
-            /// Buffered sets are already native-owned. A stored failure boundary
-            /// raises its original cause rather than claiming natural exhaustion.
+            /// Discard unread rows and advance to the next result set. Return True or None at the end.
             fn nextset(&self,py:Python<'_>)->PyResult<Option<bool>> { self.core.nextset(py) }
-            /// Reliable sum of each actual request's first result count in this
-            /// call, not a count per source row or a sum of every nextset().
-            /// Actual zero is 0; None means a required contribution or an
-            /// unattempted request is still unknown, not a known prefix subtotal.
-            /// Before handoff, local failure keeps the old operation's value.
-            /// After handoff, only this call's confirmed contributions count;
-            /// a fully known sum survives a later noncontributing-set failure.
-            /// Failure does not prove that SQL was unexecuted or uncommitted,
-            /// and a count does not prove commit. fetch/nextset may confirm a
-            /// missing contribution once, never double-count it. The getter is
-            /// local and does not drain or refresh a deadline. Reliable saved
-            /// counts remain readable after Cursor/Connection close; unknown
-            /// stays None. Keeping counts does not retain whole row buffers.
+            /// Sum of first-result counts across actual batch requests, or None when unknown.
             #[getter] fn batch_row_count<'py>(&self,py:Python<'py>)->PyResult<Bound<'py,PyAny>> { self.core.batch_row_count(py) }
-            /// Confirmed OUT/INOUT values by original callproc argument position; no I/O.
-            ///
-            /// None means not ready; a confirmed pure-IN call gives an empty read-only
-            /// mapping. A contained None is SQL NULL. Direct execute CALL does not infer
-            /// managed outputs. Decode errors retain actual policy failures; valid native
-            /// outputs can first materialize after close. Old returned mappings remain
-            /// independent after later calls, and reading this property never drains SS.
-            /// Successful reads reuse the mapping. Confirmed outputs retain their
-            /// execution-time settings and remain readable after failed cleanup.
-            /// Even for a columnar CALL, call_output_params uses row decoding and
-            /// requires NumPy on first access to a native VECTOR output with
-            /// decode_vector=True.
+            /// Confirmed CALL outputs by argument position use row decoding even for columnar cursors.
+            /// A native VECTOR with decode_vector=True requires NumPy on first access.
             #[getter] fn call_output_params<'py>(&self,py:Python<'py>)->PyResult<Bound<'py,PyAny>> { self.core.call_output_params(py) }
-            /// Move within the current set; success returns None. value uses
-            /// __index__ (bool excluded); mode is relative by default or absolute.
-            /// Buffered results allow both directions, including exact EOF;
-            /// position 0 is valid for an empty SELECT. Invalid range raises
-            /// IndexError, with buffered position unchanged. SS only moves
-            /// forward: an unsuccessful skip may already have consumed rows,
-            /// so its actual position is retained rather than rolled back.
-            /// A protocol exception is preserved. If it returns normally after
-            /// retiring this Cursor, navigation raises InterfaceError before a
-            /// new position is committed. No replay, nextset or clipping occurs.
+            /// Move within the current result by relative offset or absolute index. Streams only move forward.
             #[pyo3(signature=(value,mode="relative"))]
             fn scroll(&self,py:Python<'_>,value:&Bound<'_,PyAny>,mode:&str)->PyResult<()> { self.core.scroll(py, value, mode) }
-            /// Return the next row in this Cursor format, or None when a valid result is exhausted.
-            /// Buffered fetching remains valid after its Connection is closed,
-            /// as long as this Cursor stays open, and needs no network access.
-            /// SS may continue its original response; no SQL is reissued.
+            /// Return one row in the selected format, or None at the end of a valid result.
             fn fetchone<'py>(&self,py:Python<'py>)->PyResult<Bound<'py,PyAny>> { self.core.fetchone(py) }
-            /// Return at most size rows atomically. size=None uses arraysize (row default 1, columnar default 10_000).
-            /// size=0 reads no packets and does not advance. At zero or EOF, row cursors return ()
-            /// and columnar cursors return zero rows with the full schema.
-            /// Zero preserves the position but still requires a current result.
-            /// Failed conversion leaves the complete original position unchanged.
-            /// An SS resource error states whether its native response was
-            /// safely retained for an explicit smaller fetch or release of
-            /// other result owners. No partial batch or fresh deadline is given.
-            /// Unsafe receive failures instead retire the incomplete Connection.
+            /// Fetch at most size rows atomically. size=None uses arraysize.
+            /// At size=0 or EOF return an empty batch with the columnar schema intact.
             #[pyo3(signature=(size=None))]
             fn fetchmany<'py>(&self,py:Python<'py>,size:Option<&Bound<'py,PyAny>>)->PyResult<Bound<'py,PyAny>> { self.core.fetchmany(py, size) }
-            /// Return all remaining rows in this Cursor format atomically.
-            /// No SQL is reissued. SS follows fetchmany's explicit safe-resource
-            /// continuation rule; failures never return a partial batch.
+            /// Fetch all remaining rows atomically in the selected cursor format.
             fn fetchall<'py>(&self,py:Python<'py>)->PyResult<Bound<'py,PyAny>> { self.core.fetchall(py) }
-            /// Close only this Cursor, retaining readable local metadata,
-            /// counters and configuration. SS drains unread data under the
-            /// original budget; unsafe cleanup retires its Connection.
+            /// Close this cursor and retain local metadata. Further fetches fail.
             pub(crate) fn close(&self,py:Python<'_>)->PyResult<()> { self.core.close(py) }
             /// True after this Cursor has been permanently retired locally.
             #[getter] fn closed(&self)->bool { self.core.closed() }
             /// Fixed native prepared-execution policy selected at creation.
             /// This is readable after close and does not imply an active handle.
             #[getter] fn prepared(&self)->bool { self.core.prepared() }
-            /// Positive fetchmany(None) size. Row cursors default to 1 (PEP 249), columnar cursors to 10_000.
-            /// Reduce arraysize for wide rows to fit result_memory_limit and total_result_memory_limit.
-            /// Local assignment sends no SQL, never changes existing decode
-            /// policy, and fails after this Cursor is closed. Readable after close.
+            /// Positive fetchmany default (PEP 249 rows: 1, columnar: 10_000).
+            /// Reduce it to fit result_memory_limit and total_result_memory_limit.
             #[getter] fn arraysize(&self,py:Python<'_>)->PyResult<Py<PyInt>>{ self.core.arraysize(py) }
             #[setter] fn set_arraysize(&self,py:Python<'_>,value:&Bound<'_,PyAny>)->PyResult<()> { self.core.set_arraysize(py, value) }
             /// PEP 249 row count, or -1 if not known. Readable after close.
@@ -2838,7 +2615,12 @@ macro_rules! cursor_api {
             /// Iterate one row at a time or in columnar batches of up to arraysize rows until StopIteration.
             fn _cursor_next<'py>(&self,py:Python<'py>)->PyResult<Bound<'py,PyAny>> { self.core.next_row(py) }
             fn __enter__<'py>(slf:PyRef<'py,Self>,py:Python<'py>)->PyResult<PyRef<'py,Self>>{slf.core.reader.open(py)?;Ok(slf)}
-            fn __exit__(&self,py:Python<'_>,_typ:&Bound<'_,PyAny>,value:&Bound<'_,PyAny>,_traceback:&Bound<'_,PyAny>)->PyResult<bool>{ self.core.exit(py, value) }
+            /// Close the cursor and preserve the primary exception.
+            #[pyo3(signature = (typ, value, traceback, /))]
+            fn __exit__(&self,py:Python<'_>,typ:&Bound<'_,PyAny>,value:&Bound<'_,PyAny>,traceback:&Bound<'_,PyAny>)->PyResult<bool>{
+                let _ = (typ, traceback);
+                self.core.exit(py, value)
+            }
         }
     }
 }
@@ -3105,7 +2887,9 @@ classes = {n.name: n for n in ast.parse(stub).body if isinstance(n, ast.ClassDef
 def check(obj, node, words):
     doc = ' '.join(obj.__doc__.split())
     assert all(word in doc for word in words), (node.name, doc)
-    assert doc == ' '.join(ast.get_docstring(node).split()), (node.name, doc)
+    assert 1 <= len(obj.__doc__.splitlines()) <= 2, (node.name, doc)
+    details = ' '.join(ast.get_docstring(node).split())
+    assert all(word in details for word in words), (node.name, details)
 for cls in (m.Connection, m.Cursor):
     check(cls, classes[cls.__name__], ('Cursor',))
 for cls in (m.Connection, m.Cursor, m.ArrowCursor, m.SSArrowCursor):

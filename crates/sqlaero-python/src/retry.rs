@@ -47,9 +47,7 @@ fn entries<'py, T>(
     Ok(values)
 }
 
-/// Immutable AND condition: any listed type and any listed code must match.
-/// None omits a condition; at least one nonempty condition is required. Code
-/// matching reads only an actual SQLAeroError's code, never OSError.errno/text.
+/// Match all specified conditions against one exception. At least one condition is required.
 #[pyclass(module = "sqlaero.retry")]
 pub(crate) struct RetryRule {
     types: Option<Py<PyTuple>>,
@@ -499,9 +497,7 @@ impl RetryIterator {
     }
 }
 
-/// One attempt produced by Retry. Success stops iteration; only a matching
-/// ordinary Exception with remaining attempts is suppressed. Control-flow
-/// exceptions and the final original error propagate without retry history.
+/// Suppress only matching exceptions with attempts remaining. Final errors and cancellation propagate.
 #[pyclass(module = "sqlaero.retry")]
 pub(crate) struct RetryAttempt {
     owner: Option<Py<Retry>>,
@@ -526,6 +522,7 @@ impl RetryAttempt {
         slf.enter_mode(slf.py(), false)?;
         Ok(slf)
     }
+    /// Enter one asynchronous retry attempt.
     fn __aenter__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
         AttemptFlow {
             attempt: slf.clone().unbind(),
@@ -533,25 +530,31 @@ impl RetryAttempt {
         }
         .drive(slf.py())
     }
+    /// Suppress a matching exception only when another retry remains. Cancellation propagates.
+    #[pyo3(signature = (typ, value, traceback, /))]
     fn __aexit__<'py>(
         slf: &Bound<'py, Self>,
-        _typ: &Bound<'py, PyAny>,
+        typ: &Bound<'py, PyAny>,
         value: &Bound<'py, PyAny>,
-        _tb: &Bound<'py, PyAny>,
+        traceback: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let _ = (typ, traceback);
         AttemptFlow {
             attempt: slf.clone().unbind(),
             value: Some(value.clone().unbind()),
         }
         .drive(slf.py())
     }
+    /// Suppress a matching exception only when another retry remains. Cancellation propagates.
+    #[pyo3(signature = (typ, value, traceback, /))]
     fn __exit__(
         &self,
         py: Python<'_>,
-        _typ: &Bound<'_, PyAny>,
+        typ: &Bound<'_, PyAny>,
         value: &Bound<'_, PyAny>,
-        _traceback: &Bound<'_, PyAny>,
+        traceback: &Bound<'_, PyAny>,
     ) -> PyResult<bool> {
+        let _ = (typ, traceback);
         self.exit_mode(py, value, false)
     }
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {

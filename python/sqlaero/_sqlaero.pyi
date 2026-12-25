@@ -1027,7 +1027,7 @@ class Connection:
         ...
     def ping(self) -> bool: ...
     def __enter__(self) -> Connection: ...
-    def __exit__(self, typ: object, value: object, traceback: object) -> bool: ...
+    def __exit__(self, typ: object, value: object, traceback: object, /) -> bool: ...
     @property
     def closed(self) -> bool:
         """Irreversible local retirement, not server transaction confirmation."""
@@ -1655,7 +1655,7 @@ class _CursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
         """
         ...
     def __enter__(self) -> Self: ...
-    def __exit__(self, typ: object, value: object, traceback: object) -> bool: ...
+    def __exit__(self, typ: object, value: object, traceback: object, /) -> bool: ...
     @property
     def prepared(self) -> bool:
         """Creation-time protocol choice; read-only and readable after close."""
@@ -2424,7 +2424,15 @@ def connect(*,
     ...
 
 @overload
-def aconnect(options: ConnectOptions, /) -> _AsyncAcquire: ...
+def aconnect(options: ConnectOptions, /) -> _AsyncAcquire:
+    """Use one positional ConnectOptions snapshot. Return a single-use acquisition without
+    opening a socket. Await it on the running loop or use async with. Cancellation propagates
+    and pending resources are released.
+
+    The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap the
+    call in async def before applying @retry.
+    """
+    ...
 @overload
 def aconnect(*,
     user: str,
@@ -2466,71 +2474,253 @@ def aconnect(*,
     result_memory_limit: int | str = '256MB',
     total_result_memory_limit: int | str = '512MB',
     statement_cache_size: int = 64,
-) -> _AsyncAcquire: ...
+) -> _AsyncAcquire:
+    """Supply user and connection keywords as for connect. Timeouts are seconds and packet and
+    memory limits accept byte counts or size strings. Invalid settings fail during
+    preparation. Return a single-use acquisition without opening a socket. Await it on the
+    running loop or use async with. Cancellation propagates and pending resources are
+    released.
+
+    The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap the
+    call in async def before applying @retry.
+    """
+    ...
 
 @final
 class _AsyncAcquire:
-    """Single-use acquisition by await or async with."""
+    """Single-use acquisition from aconnect or AsyncPool.acquire. Await once and close explicitly
+    in finally, or use async with for automatic cleanup. Reuse fails even after an
+    unsuccessful acquisition.
+
+    Native async methods return Rust-backed awaitables. inspect.iscoroutinefunction returns
+    False for these methods. Wrap the awaited call in async def before applying @retry.
+    """
     def __new__(cls, _factory_only: Never, /) -> Self: ...
-    def __await__(self) -> Generator[Any, None, AsyncConnection]: ...
-    async def __aenter__(self) -> AsyncConnection: ...
-    async def __aexit__(self, typ: object, value: object, traceback: object, /) -> None: ...
+    def __await__(self) -> Generator[Any, None, AsyncConnection]:
+        """Consume the acquisition once and yield the connection on completion. Close that
+        connection explicitly in finally when using await.
+        """
+        ...
+    async def __aenter__(self) -> AsyncConnection:
+        """Start acquisition on the running loop and return the connection. Reusing this owner
+        fails. Cancellation abandons the pending acquisition.
+
+        The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
+        the call in async def before applying @retry.
+        """
+        ...
+    async def __aexit__(self, typ: object, value: object, traceback: object, /) -> None:
+        """Close or return the acquired connection. Pass the exception type, value and traceback
+        positionally. Return None without suppressing the primary error. Cancellation skips
+        network cleanup.
+
+        The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
+        the call in async def before applying @retry.
+        """
+        ...
 
 _AsyncCursorT = TypeVar("_AsyncCursorT", bound="_AsyncCursorCore[Any, Any, Any]", covariant=True)
 
 @final
 class _AsyncTransaction(Generic[_AsyncCursorT]):
+    """A single-use transaction on an existing connection. Entry yields the selected cursor. Exit
+    closes the cursor and settles the transaction without closing a healthy connection.
+
+    Native async methods return Rust-backed awaitables. inspect.iscoroutinefunction returns
+    False for these methods. Wrap the awaited call in async def before applying @retry.
+    """
     def __new__(cls, _factory_only: Never, /) -> Self: ...
-    async def __aenter__(self) -> _AsyncCursorT: ...
-    async def __aexit__(self, typ: object, value: object, traceback: object, /) -> None: ...
+    async def __aenter__(self) -> _AsyncCursorT:
+        """Begin a transaction and return the selected cursor. Check output dependencies before
+        BEGIN. A busy connection rejects entry.
+
+        The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
+        the call in async def before applying @retry.
+        """
+        ...
+    async def __aexit__(self, typ: object, value: object, traceback: object, /) -> None:
+        """Close the cursor, commit on success or roll back on ordinary failure. Pass the
+        exception type, value and traceback positionally. Return None without suppressing the
+        primary error. Cancellation skips network cleanup.
+
+        The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
+        the call in async def before applying @retry.
+        """
+        ...
 
 @final
 class AsyncPool:
-    """A loop-bound asyncio pool with lazy checkout and optional explicit warmup."""
+    """A pool bound to the first running event loop that uses it. Pass immutable options and size
+    limits. Checkout is lazy and queued borrowers wait in FIFO order. Use separate checkouts
+    for concurrent commands. A foreign loop raises InterfaceError. Closing wakes waiters and
+    lets outstanding checkouts finish.
+
+    Native async methods return Rust-backed awaitables. inspect.iscoroutinefunction returns
+    False for these methods. Wrap the awaited call in async def before applying @retry.
+    """
     def __new__(cls, options: ConnectOptions, /, *, min_size: int = 1, max_size: int = 10,
                 acquire_timeout: int | float | None = 30, max_idle_time: int | float | None = 600,
-                max_lifetime: int | float | None = 3600, max_waiting: int | None = None) -> Self: ...
+                max_lifetime: int | float | None = 3600, max_waiting: int | None = None) -> Self:
+        """Create a lazy pool from positional options. Bound concurrent slots with max_size and
+        queued borrowers with max_waiting. Time limits use seconds. Invalid limits fail before
+        checkout.
+        """
+        ...
     @property
-    def options(self) -> ConnectOptions: ...
+    def options(self) -> ConnectOptions:
+        """Immutable settings for every new physical connection. Reading this snapshot never
+        starts a checkout.
+        """
+        ...
     @property
-    def min_size(self) -> int: ...
+    def min_size(self) -> int:
+        """Number of sessions requested by open during warmup. Lazy checkout does not require
+        prior warmup.
+        """
+        ...
     @property
-    def max_size(self) -> int: ...
+    def max_size(self) -> int:
+        """Upper bound on pool slots, including connections in progress. Additional borrowers may
+        have to queue.
+        """
+        ...
     @property
-    def max_waiting(self) -> int | None: ...
+    def max_waiting(self) -> int | None:
+        """Maximum number of queued borrowers. None leaves the queue unbounded. Excess requests
+        are rejected.
+        """
+        ...
     @property
-    def closed(self) -> bool: ...
+    def closed(self) -> bool:
+        """Whether the pool has been sealed against new acquisitions. Existing borrowers may
+        still be active.
+        """
+        ...
     @property
-    def acquire_timeout(self) -> int | float | None: ...
+    def acquire_timeout(self) -> int | float | None:
+        """Checkout budget in seconds, or None for no checkout deadline. This does not change
+        command timeouts.
+        """
+        ...
     @property
-    def max_idle_time(self) -> int | float | None: ...
+    def max_idle_time(self) -> int | float | None:
+        """Idle expiry threshold in seconds. None disables idle expiry without changing the
+        lifetime limit.
+        """
+        ...
     @property
-    def max_lifetime(self) -> int | float | None: ...
-    async def open(self) -> None: ...
-    async def close(self) -> None: ...
-    def acquire(self) -> _AsyncAcquire: ...
-    def transaction(self) -> _AsyncPoolTransaction: ...
-    def stats(self) -> PoolStats: ...
-    async def __aenter__(self) -> Self: ...
-    async def __aexit__(self, typ: object, value: object, traceback: object, /) -> None: ...
+    def max_lifetime(self) -> int | float | None:
+        """Maximum session age in seconds. None disables age expiry. An active borrower can still
+        finish.
+        """
+        ...
+    async def open(self) -> None:
+        """Warm min_size connections concurrently and return None. Concurrent callers share the
+        warmup on the owning loop. A failed warmup may be retried.
+
+        The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
+        the call in async def before applying @retry.
+        """
+        ...
+    async def close(self) -> None:
+        """Permanently stop checkout, wake waiters and close idle sessions concurrently. Return
+        None without waiting for borrowed sessions to finish. Cancellation propagates.
+
+        The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
+        the call in async def before applying @retry.
+        """
+        ...
+    def acquire(self) -> _AsyncAcquire:
+        """Return a single-use acquisition. Await it or enter it with async with on the pool
+        loop. Checkout can fail on timeout, queue rejection or closure.
+        """
+        ...
+    def transaction(self) -> _AsyncPoolTransaction:
+        """Return a single-use async context that checks out a connection and starts a
+        transaction on entry. Exit returns the session after settlement or retires it.
+        """
+        ...
+    def stats(self) -> PoolStats:
+        """Return an immutable PoolStats snapshot without network I/O. Subsequent checkout and
+        cancellation events do not change this snapshot.
+        """
+        ...
+    async def __aenter__(self) -> Self:
+        """Await shared warmup and return this pool on its owning loop. A closed pool rejects
+        entry.
+
+        The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
+        the call in async def before applying @retry.
+        """
+        ...
+    async def __aexit__(self, typ: object, value: object, traceback: object, /) -> None:
+        """Seal the pool and release idle connections. Borrowed sessions may finish
+        independently. Pass the exception type, value and traceback positionally. Return None
+        without suppressing the primary error. Cancellation skips network cleanup.
+
+        The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
+        the call in async def before applying @retry.
+        """
+        ...
 
 @final
 class _AsyncPoolTransaction:
+    """A single-use checkout and transaction. Entry yields the borrowed connection. Exit settles
+    the transaction and returns or retires the session.
+
+    Native async methods return Rust-backed awaitables. inspect.iscoroutinefunction returns
+    False for these methods. Wrap the awaited call in async def before applying @retry.
+    """
     def __new__(cls, _factory_only: Never, /) -> Self: ...
-    async def __aenter__(self) -> AsyncConnection: ...
-    async def __aexit__(self, typ: object, value: object, traceback: object, /) -> None: ...
+    async def __aenter__(self) -> AsyncConnection:
+        """Acquire a connection and begin a transaction. Return the connection only after
+        successful entry. Failure releases or retires the checkout.
+
+        The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
+        the call in async def before applying @retry.
+        """
+        ...
+    async def __aexit__(self, typ: object, value: object, traceback: object, /) -> None:
+        """Commit on success or roll back on ordinary failure, then return or retire the
+        checkout. Pass the exception type, value and traceback positionally. Return None
+        without suppressing the primary error. Cancellation skips network cleanup.
+
+        The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
+        the call in async def before applying @retry.
+        """
+        ...
 
 
 @final
 class AsyncConnection:
-    """A connection bound to the event loop that acquired it."""
-    def schedule_close(self) -> None: ...
+    """A MySQL session bound to the acquiring event loop. A foreign loop raises InterfaceError
+    and overlapping commands raise InterfaceBusyError immediately. Cancellation propagates and
+    retires a session with an unconfirmed request. It cannot establish whether a commit
+    succeeded.
+
+    Native async methods return Rust-backed awaitables. inspect.iscoroutinefunction returns
+    False for these methods. Wrap the awaited call in async def before applying @retry.
+    """
+    def schedule_close(self) -> None:
+        """Mark this session for disposal on return without sending SQL. The operation is
+        synchronous and has no effect after close.
+        """
+        ...
     @property
-    def close_scheduled(self) -> bool: ...
+    def close_scheduled(self) -> bool:
+        """Whether disposal on return was requested. This local flag does not confirm that the
+        connection has closed.
+        """
+        ...
     def __new__(cls, _factory_only: Never, /) -> Self: ...
     @overload
     def cursor(self, cursor: _TupleFactory = None, *, streaming: Literal[True],
-                   prepared: bool = False) -> AsyncSSCursor: ...
+                   prepared: bool = False) -> AsyncSSCursor:
+        """Create a local cursor synchronously. The selector chooses row or columnar output,
+        streaming overrides its mode and prepared selects the native protocol. Decode defaults
+        are copied now. Selection imports no packages.
+        """
+        ...
     @overload
     def cursor(self, cursor: _TupleFactory = None, *, streaming: Literal[False],
                    prepared: bool = False) -> AsyncCursor: ...
@@ -2605,7 +2795,12 @@ class AsyncConnection:
                    prepared: bool = False) -> AsyncPolarsCursor | AsyncSSPolarsCursor: ...
     @overload
     def transaction(self, cursor: _TupleFactory = None, *, streaming: Literal[True],
-                   prepared: bool = False) -> _AsyncTransaction[AsyncSSCursor]: ...
+                   prepared: bool = False) -> _AsyncTransaction[AsyncSSCursor]:
+        """Return a single-use async transaction context for the selected cursor, streaming mode
+        and prepared protocol. Entry copies decode defaults and checks output dependencies
+        before BEGIN. Ordinary exceptions trigger rollback.
+        """
+        ...
     @overload
     def transaction(self, cursor: _TupleFactory = None, *, streaming: Literal[False],
                    prepared: bool = False) -> _AsyncTransaction[AsyncCursor]: ...
@@ -2678,195 +2873,925 @@ class AsyncConnection:
     @overload
     def transaction(self, cursor: _PolarsFactory, *, streaming: bool | None = None,
                    prepared: bool = False) -> _AsyncTransaction[AsyncPolarsCursor | AsyncSSPolarsCursor]: ...
-    async def close(self) -> None: ...
-    async def begin(self) -> None: ...
-    async def commit(self) -> None: ...
-    async def rollback(self) -> None: ...
-    async def set_autocommit(self, enabled: bool) -> None: ...
+    async def close(self) -> None:
+        """Return a pooled session or close a standalone connection and return None. Buffered
+        cursors retain complete results. Cancellation skips network cleanup and retires
+        sessions that require it.
+
+        Use the owning loop. Overlapping commands raise InterfaceBusyError.
+
+        The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
+        the call in async def before applying @retry.
+        """
+        ...
+    async def begin(self) -> None:
+        """Send START TRANSACTION and return None on confirmation. MySQL can commit an existing
+        transaction when BEGIN is repeated.
+
+        Use the owning loop. Overlapping commands raise InterfaceBusyError.
+
+        The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
+        the call in async def before applying @retry.
+        """
+        ...
+    async def commit(self) -> None:
+        """Commit the current transaction and return None on confirmation. Cancellation or a lost
+        response cannot prove that the commit failed. Never replay automatically.
+
+        Use the owning loop. Overlapping commands raise InterfaceBusyError.
+
+        The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
+        the call in async def before applying @retry.
+        """
+        ...
+    async def rollback(self) -> None:
+        """Roll back the current transaction and return None on confirmation. An earlier implicit
+        commit cannot be undone.
+
+        Use the owning loop. Overlapping commands raise InterfaceBusyError.
+
+        The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
+        the call in async def before applying @retry.
+        """
+        ...
+    async def set_autocommit(self, enabled: bool) -> None:
+        """Set session autocommit using an exact bool. Return None after confirmation. Enabling
+        it may commit an active transaction.
+
+        Use the owning loop. Overlapping commands raise InterfaceBusyError.
+
+        The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
+        the call in async def before applying @retry.
+        """
+        ...
     def escape(self, data: EscapeInput, *, many: bool = False,
-               itemize: bool = True) -> str | tuple[str, ...] | list[str | tuple[str, ...]]: ...
-    async def create_savepoint(self, name: str) -> None: ...
-    async def rollback_to_savepoint(self, name: str) -> None: ...
-    async def release_savepoint(self, name: str) -> None: ...
-    async def show_warnings(self) -> tuple[tuple[str, int, str], ...]: ...
-    async def ping(self) -> bool: ...
-    async def __aenter__(self) -> AsyncConnection: ...
-    async def __aexit__(self, typ: object, value: object, traceback: object, /) -> None: ...
+               itemize: bool = True) -> str | tuple[str, ...] | list[str | tuple[str, ...]]:
+        """Encode data synchronously without sending SQL. many selects batches and itemize
+        controls positional expansion. Return a fragment, tuple or list matching the input
+        shape. Unsupported inputs raise TypeError.
+        """
+        ...
+    async def create_savepoint(self, name: str) -> None:
+        """Create or replace the quoted savepoint name and return None. MySQL determines whether
+        it survives the current transaction boundary.
+
+        Use the owning loop. Overlapping commands raise InterfaceBusyError.
+
+        The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
+        the call in async def before applying @retry.
+        """
+        ...
+    async def rollback_to_savepoint(self, name: str) -> None:
+        """Roll back to the quoted name without ending the transaction. Return None or propagate
+        the server error for an unknown savepoint.
+
+        Use the owning loop. Overlapping commands raise InterfaceBusyError.
+
+        The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
+        the call in async def before applying @retry.
+        """
+        ...
+    async def release_savepoint(self, name: str) -> None:
+        """Release the quoted name without committing. Return None or propagate the server error
+        for an unknown savepoint.
+
+        Use the owning loop. Overlapping commands raise InterfaceBusyError.
+
+        The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
+        the call in async def before applying @retry.
+        """
+        ...
+    async def show_warnings(self) -> tuple[tuple[str, int, str], ...]:
+        """Send SHOW WARNINGS and return retained (level, code, message) tuples in server order.
+        Existing cursor results are preserved. No history is reconstructed.
+
+        Use the owning loop. Overlapping commands raise InterfaceBusyError.
+
+        The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
+        the call in async def before applying @retry.
+        """
+        ...
+    async def ping(self) -> bool:
+        """Send COM_PING and return True on a successful response. Connection failures propagate
+        without reconnecting or replaying SQL.
+
+        Use the owning loop. Overlapping commands raise InterfaceBusyError.
+
+        The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
+        the call in async def before applying @retry.
+        """
+        ...
+    async def __aenter__(self) -> AsyncConnection:
+        """Return this open connection on its owning loop. Entry does not begin a transaction.
+        Closed connections raise InterfaceError.
+
+        The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
+        the call in async def before applying @retry.
+        """
+        ...
+    async def __aexit__(self, typ: object, value: object, traceback: object, /) -> None:
+        """Close a standalone connection or return a pooled session. Pass the exception type,
+        value and traceback positionally. Return None without suppressing the primary error.
+        Cancellation skips network cleanup.
+
+        The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
+        the call in async def before applying @retry.
+        """
+        ...
     @property
-    def closed(self) -> bool: ...
+    def closed(self) -> bool:
+        """Irreversible local retirement, not server transaction confirmation. Reading this local
+        value sends no SQL.
+        """
+        ...
     @property
-    def server_version(self) -> str: ...
+    def server_version(self) -> str:
+        """Actual handshake version, still readable after close. Reading this local value sends
+        no SQL.
+        """
+        ...
     @property
-    def connection_id(self) -> int: ...
+    def connection_id(self) -> int:
+        """Actual server connection identity, still readable after close. Reading this local
+        value sends no SQL.
+        """
+        ...
     @property
-    def tls_info(self) -> TLSInfo | None: ...
+    def tls_info(self) -> TLSInfo | None:
+        """Owned actual TLS facts, or None for plain transport; readable after close.
+
+        Access performs no SQL or network I/O. The snapshot records negotiated facts and
+        configured bounds; certificate details remain lazy.
+        """
+        ...
     @property
-    def compression(self) -> Compression | None: ...
+    def compression(self) -> Compression | None:
+        """Cached actual zlib/zstd snapshot; None when transport is uncompressed.
+
+        The input configuration is unchanged. Reading after close remains valid and does not
+        query the server or retain the network transport.
+        """
+        ...
     @property
-    def multi_statements(self) -> bool: ...
-    async def set_multi_statements(self, enabled: bool) -> None: ...
+    def multi_statements(self) -> bool:
+        """Confirmed multi-statement permission; unknown facts raise InterfaceError.
+
+        Read-only and readable after close. This does not disable CALL results.
+        """
+        ...
+    async def set_multi_statements(self, enabled: bool) -> None:
+        """Set text multi-statement permission with an exact bool and return None. The confirmed
+        value changes only after successful COM_SET_OPTION.
+
+        Use the owning loop. Overlapping commands raise InterfaceBusyError.
+
+        The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
+        the call in async def before applying @retry.
+        """
+        ...
     @property
-    def local_infile(self) -> bool: ...
+    def local_infile(self) -> bool:
+        """Confirmed client upload capability; read-only, still readable after close.
+
+        This alone never authorizes a file or changes the server global option.
+        """
+        ...
     @property
-    def net_read_timeout(self) -> int: ...
-    async def set_net_read_timeout(self, value: int) -> None: ...
+    def net_read_timeout(self) -> int:
+        """MySQL server-side SESSION whole seconds for waiting for more client upload data.
+
+        Omitting the setting preserves the server default. Cached
+        reads send no SQL and remain readable after close. An unknown fact raises
+        InterfaceError instead of returning stale data.
+        """
+        ...
+    async def set_net_read_timeout(self, value: int) -> None:
+        """Set MySQL SESSION net_read_timeout in positive whole seconds. Return None on
+        confirmation. Invalid values fail locally and server errors propagate.
+
+        Use the owning loop. Overlapping commands raise InterfaceBusyError.
+
+        The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
+        the call in async def before applying @retry.
+        """
+        ...
     @property
-    def net_write_timeout(self) -> int: ...
-    async def set_net_write_timeout(self, value: int) -> None: ...
+    def net_write_timeout(self) -> int:
+        """MySQL server-side SESSION whole seconds for writing result data to this client.
+
+        Omitting the setting preserves the server default. Cached
+        reads send no SQL and remain readable after close. An unknown fact raises
+        InterfaceError instead of returning stale data.
+        """
+        ...
+    async def set_net_write_timeout(self, value: int) -> None:
+        """Set MySQL SESSION net_write_timeout in positive whole seconds. Return None on
+        confirmation. Invalid values fail locally and server errors propagate.
+
+        Use the owning loop. Overlapping commands raise InterfaceBusyError.
+
+        The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
+        the call in async def before applying @retry.
+        """
+        ...
     @property
-    def wait_timeout(self) -> int: ...
-    async def set_wait_timeout(self, value: int) -> None: ...
+    def wait_timeout(self) -> int:
+        """MySQL server-side SESSION whole seconds for session idle time.
+
+        Omitting the setting preserves the server default. Cached
+        reads send no SQL and remain readable after close. An unknown fact raises
+        InterfaceError instead of returning stale data.
+        """
+        ...
+    async def set_wait_timeout(self, value: int) -> None:
+        """Set MySQL SESSION wait_timeout in positive whole seconds. Return None on confirmation.
+        Invalid values fail locally and server errors propagate.
+
+        Use the owning loop. Overlapping commands raise InterfaceBusyError.
+
+        The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
+        the call in async def before applying @retry.
+        """
+        ...
     @property
-    def innodb_lock_wait_timeout(self) -> int: ...
-    async def set_innodb_lock_wait_timeout(self, value: int) -> None: ...
+    def innodb_lock_wait_timeout(self) -> int:
+        """MySQL server-side SESSION whole seconds for an InnoDB row lock, not a metadata lock.
+
+        Omitting the setting preserves the server default. Cached
+        reads send no SQL and remain readable after close. An unknown fact raises
+        InterfaceError instead of returning stale data.
+        """
+        ...
+    async def set_innodb_lock_wait_timeout(self, value: int) -> None:
+        """Set MySQL SESSION innodb_lock_wait_timeout in positive whole seconds. Return None on
+        confirmation. Invalid values fail locally and server errors propagate.
+
+        Use the owning loop. Overlapping commands raise InterfaceBusyError.
+
+        The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
+        the call in async def before applying @retry.
+        """
+        ...
     @property
-    def autocommit(self) -> bool: ...
+    def autocommit(self) -> bool:
+        """Last reliable MySQL autocommit fact; unknown raises InterfaceError. Reading this local
+        value sends no SQL.
+        """
+        ...
     @property
-    def connect_timeout(self) -> int | float | None: ...
+    def connect_timeout(self) -> int | float | None:
+        """Client-side whole-call establishment seconds; default 10, None disables.
+
+        Exact built-in int/float seconds only; bool/subclasses and other types raise
+        TypeError. Positive finite values round to nearest nanosecond with ties to even;
+        values below 1 ns, zero and negative values raise ValueError. Covers preparation,
+        dialing, authentication and initialization; no extra network cleanup grace. Read-only
+        after creation, readable after close.
+        """
+        ...
     @property
-    def read_timeout(self) -> int | float | None: ...
+    def read_timeout(self) -> int | float | None:
+        """Client-side maximum network read wait without progress, in seconds.
+
+        Default None disables; exact positive int/float seconds or None. Bad type/value raises
+        TypeError/ValueError. Actual progress restarts this interval; readiness does not.
+        Local assignment sends no SQL and affects subsequent operations. An existing SS
+        response retains its execute-time timeout snapshot. Not a total-response timer.
+        Readable after close; modification then fails. Expiry does not establish SQL
+        cancellation or confirmed rollback.
+        """
+        ...
     @read_timeout.setter
     def read_timeout(self, value: int | float | None) -> None: ...
     @property
-    def write_timeout(self) -> int | float | None: ...
+    def write_timeout(self) -> int | float | None:
+        """Client-side maximum network write wait without progress, in seconds.
+
+        Default None disables; exact positive int/float seconds or None. Bad type/value raises
+        TypeError/ValueError. Actual progress restarts this interval, not the total
+        upload/operation deadline. Local assignment affects subsequent commands and sends no
+        SQL. Saved value is readable after close; modification fails. An existing SS response
+        retains its execute-time timeout snapshot. Expiry does not establish SQL cancellation
+        or confirmed rollback.
+        """
+        ...
     @write_timeout.setter
     def write_timeout(self, value: int | float | None) -> None: ...
     @property
-    def operation_timeout(self) -> int | float | None: ...
+    def operation_timeout(self) -> int | float | None:
+        """Client-side total limit shared by an operation's batches, in seconds.
+
+        Default None disables; exact positive int/float or None, with TypeError/ValueError on
+        invalid type/value. Covers binding, necessary internal confirmation, sending, complete
+        reception and state/result publication; progress does not reset it. Does not time
+        buffered fetch or transaction-body user code. Assignment affects new operations
+        without SQL; readable after close, modification fails. No new network cleanup grace or
+        implied rollback.
+        """
+        ...
     @operation_timeout.setter
     def operation_timeout(self, value: int | float | None) -> None: ...
     @property
-    def tcp_keepalive(self) -> int | None: ...
+    def tcp_keepalive(self) -> int | None:
+        """TCP idle seconds before probing, or None for Unix sockets or disabled probes. This
+        read-only snapshot survives close.
+        """
+        ...
     @property
-    def max_allowed_packet(self) -> int: ...
+    def max_allowed_packet(self) -> int:
+        """Configured client logical-send byte limit, readable after close. Reading this local
+        value sends no SQL.
+        """
+        ...
     @property
-    def max_received_packet(self) -> int: ...
+    def max_received_packet(self) -> int:
+        """Configured client logical-receive byte limit, readable after close. Reading this local
+        value sends no SQL.
+        """
+        ...
     @property
-    def result_memory_limit(self) -> int: ...
+    def result_memory_limit(self) -> int:
+        """Native per-result capacity limit in bytes, readable after close. The limit covers the
+        construction peak, retained RowBatch buffers and buffers held by live failed-export
+        tracebacks. Independent outputs leave connection accounting on successful handover.
+        """
+        ...
     @property
-    def statement_cache_size(self) -> int: ...
+    def statement_cache_size(self) -> int:
+        """Maximum SQL entries per physical connection. Zero disables caching. Readable after
+        close. Reading this local value sends no SQL.
+        """
+        ...
     @property
-    def total_result_memory_limit(self) -> int: ...
+    def total_result_memory_limit(self) -> int:
+        """Aggregate native result capacity limit in bytes, readable after close. The limit
+        covers the construction peak, retained RowBatch buffers and buffers held by live
+        failed-export tracebacks. Independent outputs leave connection accounting on
+        successful handover.
+        """
+        ...
     @property
-    def decode_json(self) -> bool: ...
+    def decode_json(self) -> bool:
+        """Default False. Row cursors return JSON text as str. True parses JSON fields into
+        Python values. Malformed, incomplete or out-of-range JSON raises DataError without
+        text fallback. TEXT is unaffected. All columnar cursors reject decode_json=True with
+        NotSupportedError before sending SQL. Use decode_json=False for UTF-8 string columns
+        or a row cursor for Python objects. SQL NULL remains None in rows and null in columns.
+
+        This local default is copied only to new Cursors; existing Cursors and results do not
+        change. Exact bool assignment only; other types raise TypeError. Reads and assignments
+        send no SQL. Saved values remain readable after close, but assignment after close
+        raises InterfaceError.
+        """
+        ...
     @decode_json.setter
     def decode_json(self, value: bool) -> None: ...
     @property
-    def decode_geometry(self) -> bool: ...
+    def decode_geometry(self) -> bool:
+        """Default False returns GEOMETRY as bytes in rows and binary in columns. True returns a
+        read-only Geometry in rows and Arrow struct<srid: uint32, wkb: binary> in columns.
+
+        This local default is copied only to new Cursors; existing Cursors and results do not
+        change. Exact bool assignment only; other types raise TypeError. Reads and assignments
+        send no SQL. Saved values remain readable after close, but assignment after close
+        raises InterfaceError.
+        """
+        ...
     @decode_geometry.setter
     def decode_geometry(self, value: bool) -> None: ...
     @property
-    def decode_vector(self) -> bool: ...
+    def decode_vector(self) -> bool:
+        """Default False returns VECTOR as bytes in rows and binary in columns. True returns a
+        read-only 1D numpy.ndarray[float32] in rows and checks NumPy before sending SQL.
+        Columnar output uses Arrow list<float32> without requiring NumPy. Even for a columnar
+        CALL, call_output_params uses row decoding and requires NumPy on first access to a
+        native VECTOR output with decode_vector=True.
+
+        This local default is copied only to new Cursors; existing Cursors and results do not
+        change. Exact bool assignment only; other types raise TypeError. Reads and assignments
+        send no SQL. Saved values remain readable after close, but assignment after close
+        raises InterfaceError.
+        """
+        ...
     @decode_vector.setter
     def decode_vector(self, value: bool) -> None: ...
     @property
-    def decode_set(self) -> bool: ...
+    def decode_set(self) -> bool:
+        """Default False returns SET text. With True, row cursors return an ordered tuple[str,
+        ...] and columnar cursors return ordered list[str] values (Arrow list<utf8>). An empty
+        raw SET field yields () in rows or [] in columns. Only comma-delimited empty members
+        are preserved. SQL NULL remains None in rows and null in columns.
+
+        This local default is copied only to new Cursors; existing Cursors and results do not
+        change. Exact bool assignment only; other types raise TypeError. Reads and assignments
+        send no SQL. Saved values remain readable after close, but assignment after close
+        raises InterfaceError.
+        """
+        ...
     @decode_set.setter
     def decode_set(self, value: bool) -> None: ...
     @property
-    def decode_bit(self) -> bool: ...
+    def decode_bit(self) -> bool:
+        """Default False preserves exact BIT bytes including leading zeros (bytes in rows, binary
+        in columns). True interprets BIT as unsigned big-endian integers (int in rows, uint64
+        in columnar output), never bool. Invalid BIT contents raise DataError. SQL NULL
+        remains None in rows and null in columns.
+
+        This local default is copied only to new Cursors; existing Cursors and results do not
+        change. Exact bool assignment only; other types raise TypeError. Reads and assignments
+        send no SQL. Saved values remain readable after close, but assignment after close
+        raises InterfaceError.
+        """
+        ...
     @decode_bit.setter
     def decode_bit(self, value: bool) -> None: ...
     @property
-    def use_decimal(self) -> bool: ...
+    def use_decimal(self) -> bool:
+        """Default True returns exact decimal.Decimal values in rows. Exact columnar output
+        requires reliable precision and scale and uses Decimal128 up to precision 38 or
+        Decimal256 up to 76. Polars cannot represent Decimal256. False uses correctly rounded
+        binary64 (float in rows, float64 in columns), potentially losing precision. Invalid or
+        non-finite values raise DataError. SQL NULL remains None in rows and null in columns.
+
+        This local default is copied only to new Cursors; existing Cursors and results do not
+        change. Exact bool assignment only; other types raise TypeError. Reads and assignments
+        send no SQL. Saved values remain readable after close, but assignment after close
+        raises InterfaceError.
+        """
+        ...
     @use_decimal.setter
     def use_decimal(self, value: bool) -> None: ...
     @property
-    def use_timedelta(self) -> bool: ...
+    def use_timedelta(self) -> bool:
+        """Default True returns MySQL TIME as datetime.timedelta in rows or duration[us] in
+        columnar output, including negative and multi-day durations. With False, rows return
+        datetime.time, Arrow and pandas use time64[us], and Polars uses Time (nanosecond
+        storage, microsecond input precision). In this mode, negative values and durations of
+        at least 24 hours raise DataError. SQL NULL remains None in rows and null in columns.
+
+        This local default is copied only to new Cursors; existing Cursors and results do not
+        change. Exact bool assignment only; other types raise TypeError. Reads and assignments
+        send no SQL. Saved values remain readable after close, but assignment after close
+        raises InterfaceError.
+        """
+        ...
     @use_timedelta.setter
     def use_timedelta(self, value: bool) -> None: ...
     @property
-    def decode_text_strict(self) -> bool: ...
+    def decode_text_strict(self) -> bool:
+        """Default True raises UnicodeDecodeError for invalid text bytes in rows. False preserves
+        undecodable bytes in rows through surrogateescape without replacement characters. All
+        columnar text must be valid UTF-8 after decoding. Invalid text raises a decoding error
+        even with False, with no surrogateescape fallback. Use CAST(... AS BINARY) for raw
+        bytes. Binary fields and input encoding are unaffected. SQL NULL remains None in rows
+        and null in columns.
+
+        This local default is copied only to new Cursors; existing Cursors and results do not
+        change. Exact bool assignment only; other types raise TypeError. Reads and assignments
+        send no SQL. Saved values remain readable after close, but assignment after close
+        raises InterfaceError.
+        """
+        ...
     @decode_text_strict.setter
     def decode_text_strict(self, value: bool) -> None: ...
     @property
-    def decode_date_strict(self) -> bool: ...
+    def decode_date_strict(self) -> bool:
+        """Default True raises DataError for zero or unrepresentable DATE/DATETIME values. With
+        False, row cursors return str for these dates. Text protocol preserves the received
+        spelling. Binary protocol formats the components using the reported fractional
+        precision (e.g. '0000-00-00 00:00:00.000000' at precision 6). Inconsistent precision
+        or components outside the canonical display format raise DataError. Malformed wire
+        values still raise protocol errors. Valid row values retain date/datetime types. All
+        columnar cursors strictly validate calendar dates and raise DataError for zero or
+        unrepresentable dates without string fallback. Use CAST(... AS CHAR) for text or
+        CAST(... AS BINARY) for bytes. TIME follows use_timedelta. SQL NULL remains None in
+        rows and null in columns.
+
+        This local default is copied only to new Cursors; existing Cursors and results do not
+        change. Exact bool assignment only; other types raise TypeError. Reads and assignments
+        send no SQL. Saved values remain readable after close, but assignment after close
+        raises InterfaceError.
+        """
+        ...
     @decode_date_strict.setter
     def decode_date_strict(self, value: bool) -> None: ...
 
 class _AsyncCursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
-    """Shared async cursor operations and local settings."""
+    """Shared cursor operations on the acquiring loop. Overlapping operations on this cursor
+    raise InterfaceBusyError. Buffered reads keep their own position without taking the
+    connection command lease. An incomplete stream depends on its original connection.
+
+    Native async methods return Rust-backed awaitables. inspect.iscoroutinefunction returns
+    False for these methods. Wrap the awaited call in async def before applying @retry.
+    """
     def __new__(cls, _factory_only: Never, /) -> Self: ...
     async def execute(self, sql: str, args: EscapeInput = ..., *, many: bool = False,
-                      itemize: bool = True) -> _ExecutionCountT: ...
-    async def load_local(self, sql: str, source: PathInput | bytes, args: EscapeInput = ...) -> int: ...
-    async def executemany(self, sql: str, args: EscapeInput) -> _ExecutionCountT: ...
+                      itemize: bool = True) -> _ExecutionCountT:
+        """Bind args to sql and return the first result count, or None for an unknown streaming
+        count. many selects a batch and itemize controls positional expansion. Omitted args
+        differ from an explicit SQL NULL. An unconfirmed request retires the session on
+        cancellation.
+
+        Use the owning loop. Overlapping operations on this cursor raise InterfaceBusyError.
+
+        The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
+        the call in async def before applying @retry.
+        """
+        ...
+    async def load_local(self, sql: str, source: PathInput | bytes, args: EscapeInput = ...) -> int:
+        """Upload a regular file path or immutable bytes for one LOAD DATA LOCAL statement. Bind
+        args to sql and return the affected count. The connection must have opted into
+        local_infile. Cancellation cannot undo received data.
+
+        Use the owning loop. Overlapping operations on this cursor raise InterfaceBusyError.
+
+        The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
+        the call in async def before applying @retry.
+        """
+        ...
+    async def executemany(self, sql: str, args: EscapeInput) -> _ExecutionCountT:
+        """Execute sql with args as a batch using many=True and itemize=True. Return the first
+        result count when known. Earlier requests may already have executed if a later request
+        fails.
+
+        Use the owning loop. Overlapping operations on this cursor raise InterfaceBusyError.
+
+        The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
+        the call in async def before applying @retry.
+        """
+        ...
     def mogrify(self, sql: str, args: EscapeInput = ..., *, many: bool = False,
-                itemize: bool = True) -> str | list[str]: ...
+                itemize: bool = True) -> str | list[str]:
+        """Preview sql with args using the same many and itemize rules as execute. Return one str
+        or a list in request order without sending SQL or advancing the cursor. Prepared
+        previews are for display only.
+        """
+        ...
     async def callproc(self, proc_name: str, args: object = (), *, database: str | None = None,
-                       parameter_modes: list[str] | tuple[str, ...] | None = None) -> _ExecutionCountT: ...
-    async def nextset(self) -> Literal[True] | None: ...
-    async def scroll(self, value: SupportsIndex, mode: Literal["relative", "absolute"] = "relative") -> None: ...
-    async def fetchone(self) -> _SingleT | None: ...
-    async def fetchmany(self, size: int | None = None) -> _BatchT: ...
-    async def fetchall(self) -> _BatchT: ...
-    async def close(self) -> None: ...
-    def __aiter__(self) -> Self: ...
-    async def __anext__(self) -> _SingleT: ...
-    async def __aenter__(self) -> Self: ...
-    async def __aexit__(self, typ: object, value: object, traceback: object, /) -> None: ...
+                       parameter_modes: list[str] | tuple[str, ...] | None = None) -> _ExecutionCountT:
+        """Call proc_name with one argument row and optional database qualifier. parameter_modes
+        describes IN, OUT and INOUT positions. Return the first result count when known. Read
+        confirmed outputs from call_output_params.
+
+        Use the owning loop. Overlapping operations on this cursor raise InterfaceBusyError.
+
+        The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
+        the call in async def before applying @retry.
+        """
+        ...
+    async def nextset(self) -> Literal[True] | None:
+        """Discard unread current-set rows and switch in order; True or terminal None.
+
+        An independent no-row OK is still a set. A trustworthy failure boundary raises its
+        original error, never terminal None. Earlier complete sets remain readable according
+        to the result/lifecycle rules.
+
+        Use the owning loop. Overlapping operations on this cursor raise InterfaceBusyError.
+
+        The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
+        the call in async def before applying @retry.
+        """
+        ...
+    async def scroll(self, value: SupportsIndex, mode: Literal["relative", "absolute"] = "relative") -> None:
+        """Move within the current set; success is None, invalid range is IndexError.
+
+        value uses the integer index protocol, excluding bool at runtime. Valid positions
+        include exact EOF and position zero for a zero-row SELECT. Buffered classes can move
+        backward/forward, including after EOF. SS only moves forward; if its target exceeds
+        EOF, actual skipped progress remains. Other failures during a real SS skip also retain
+        consumed progress. Failed buffered range checks leave the position unchanged. No SQL
+        replay, implicit nextset, extra cursor mode flag or silent clipping is performed.
+        Index-protocol exceptions keep their original cause. If a normally returning protocol
+        retires the Cursor, InterfaceError rejects navigation before committing a new
+        position; it cannot return a false success.
+
+        Use the owning loop. Overlapping operations on this cursor raise InterfaceBusyError.
+
+        The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
+        the call in async def before applying @retry.
+        """
+        ...
+    async def fetchone(self) -> _SingleT | None:
+        """Return the next row in this Cursor format, or None when a valid result is exhausted.
+        Buffered fetching remains valid after its Connection is closed, as long as this Cursor
+        stays open, and needs no network access. SS may continue its original response; no SQL
+        is reissued.
+
+        Use the owning loop. Overlapping operations on this cursor raise InterfaceBusyError.
+
+        The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
+        the call in async def before applying @retry.
+        """
+        ...
+    async def fetchmany(self, size: int | None = None) -> _BatchT:
+        """Return at most size rows atomically. size=None uses arraysize (row default 1, columnar
+        default 10_000). size=0 reads no packets and does not advance. At zero or EOF, row
+        cursors return () and columnar cursors return zero rows with the full schema. Zero
+        preserves the position but still requires a current result. Failed conversion leaves
+        the complete original position unchanged. An SS resource error states whether its
+        native response was safely retained for an explicit smaller fetch or release of other
+        result owners. No partial batch or fresh deadline is given. Unsafe receive failures
+        instead retire the incomplete Connection.
+
+        Use the owning loop. Overlapping operations on this cursor raise InterfaceBusyError.
+
+        The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
+        the call in async def before applying @retry.
+        """
+        ...
+    async def fetchall(self) -> _BatchT:
+        """Return all remaining rows in this Cursor format atomically. No SQL is reissued. SS
+        follows fetchmany's explicit safe-resource continuation rule; failures never return a
+        partial batch.
+
+        Use the owning loop. Overlapping operations on this cursor raise InterfaceBusyError.
+
+        The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
+        the call in async def before applying @retry.
+        """
+        ...
+    async def close(self) -> None:
+        """Release this cursor and return None. Metadata remains readable but further fetches
+        fail. Cancellation skips draining and retires an unsafe stream.
+
+        Use the owning loop. Overlapping operations on this cursor raise InterfaceBusyError.
+
+        The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
+        the call in async def before applying @retry.
+        """
+        ...
+    def __aiter__(self) -> Self:
+        """Return this cursor as its own async iterator. Iteration shares the current fetch
+        position and does not restart the result.
+        """
+        ...
+    async def __anext__(self) -> _SingleT:
+        """Return the next row or a columnar batch of up to arraysize rows. Raise
+        StopAsyncIteration at exhaustion. Streaming can require network reads.
+
+        Use the owning loop. Overlapping operations on this cursor raise InterfaceBusyError.
+
+        The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
+        the call in async def before applying @retry.
+        """
+        ...
+    async def __aenter__(self) -> Self:
+        """Return this open cursor on its owning loop without executing SQL. A closed cursor
+        raises InterfaceError.
+
+        The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
+        the call in async def before applying @retry.
+        """
+        ...
+    async def __aexit__(self, typ: object, value: object, traceback: object, /) -> None:
+        """Close the cursor and release its active stream. Pass the exception type, value and
+        traceback positionally. Return None without suppressing the primary error.
+        Cancellation skips network cleanup.
+
+        The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
+        the call in async def before applying @retry.
+        """
+        ...
     @property
-    def prepared(self) -> bool: ...
+    def prepared(self) -> bool:
+        """Creation-time protocol choice; read-only and readable after close. Reading this local
+        value sends no SQL.
+        """
+        ...
     @property
-    def batch_row_count(self) -> int | None: ...
+    def batch_row_count(self) -> int | None:
+        """Reliable sum of the first result count of each actual user request.
+
+        Applies to ordinary and batch calls. A required contribution which cannot be confirmed
+        makes the total None; a genuine total of zero is 0. Confirmed prefix contributions are
+        preserved in failure diagnostics. Failure of a later noncontributing set does not
+        erase an already complete total. Additional sets/internal commands do not contribute.
+        Fetch/nextset can finish a contribution, but never count it twice; reading this getter
+        sends no SQL and does not drain results. The count is not proof of overall success or
+        commit. This is separate from current-set row_count and remains readable after close
+        without retaining row buffers. A new execution replaces it only at the real handoff; a
+        pre-handoff local error preserves the previous value.
+        """
+        ...
     @property
-    def call_output_params(self) -> Mapping[int, Any] | None: ...
+    def call_output_params(self) -> Mapping[int, Any] | None:
+        """Confirmed OUT/INOUT values by original callproc argument position; no I/O.
+
+        None means not ready; a confirmed pure-IN call gives an empty read-only mapping. A
+        contained None is SQL NULL. Direct execute CALL does not infer managed outputs. Decode
+        errors retain actual policy failures; valid native outputs can first materialize after
+        close. Old returned mappings remain independent after later calls, and reading this
+        property never drains SS. Successful reads reuse the mapping. Confirmed outputs retain
+        their execution-time settings and remain readable after failed cleanup. Even for a
+        columnar CALL, call_output_params uses row decoding and requires NumPy on first access
+        to a native VECTOR output with decode_vector=True.
+        """
+        ...
     @property
-    def closed(self) -> bool: ...
+    def closed(self) -> bool:
+        """Whether this Cursor itself has been permanently retired. Reading this local value
+        sends no SQL.
+        """
+        ...
     @property
-    def arraysize(self) -> int: ...
+    def arraysize(self) -> int:
+        """Positive fetchmany(None) size. Row cursors default to 1 (PEP 249), columnar cursors to
+        10_000. Reduce arraysize for wide rows to fit result_memory_limit and
+        total_result_memory_limit. Local assignment sends no SQL, never changes existing
+        decode policy, and fails after this Cursor is closed. Readable after close.
+        """
+        ...
     @arraysize.setter
     def arraysize(self, value: int) -> None: ...
     @property
-    def rowcount(self) -> int: ...
+    def rowcount(self) -> int:
+        """Current-set row count, or PEP 249's -1 when unknown; readable after close. Reading
+        this local value sends no SQL.
+        """
+        ...
     @property
-    def row_count(self) -> int | None: ...
+    def row_count(self) -> int | None:
+        """Current-set row count, or None when unknown; readable after close. Reading this local
+        value sends no SQL.
+        """
+        ...
     @property
-    def affected_rows(self) -> int | None: ...
+    def affected_rows(self) -> int | None:
+        """Alias of row_count; readable after close. Reading this local value sends no SQL.
+        """
+        ...
     @property
-    def lastrowid(self) -> int | None: ...
+    def lastrowid(self) -> int | None:
+        """Current-set actual insert ID, or None; readable after close. Reading this local value
+        sends no SQL.
+        """
+        ...
     @property
-    def last_row_id(self) -> int | None: ...
+    def last_row_id(self) -> int | None:
+        """Alias of lastrowid; readable after close. Reading this local value sends no SQL.
+        """
+        ...
     @property
-    def warning_count(self) -> int | None: ...
+    def warning_count(self) -> int | None:
+        """Current-set actual warning count, or None before reliable completion. Reading this
+        local value sends no SQL.
+        """
+        ...
     @property
-    def columns(self) -> Columns: ...
+    def columns(self) -> Columns:
+        """Immutable execution-time metadata, available lazily after close. Reading this local
+        value sends no SQL.
+        """
+        ...
     @property
-    def description(self) -> Description | None: ...
+    def description(self) -> Description | None:
+        """PEP 249 metadata, or None without a current row result. Reading this local value sends
+        no SQL.
+        """
+        ...
     @property
-    def decode_json(self) -> bool: ...
+    def decode_json(self) -> bool:
+        """Default False. Row cursors return JSON text as str. True parses JSON fields into
+        Python values. Malformed, incomplete or out-of-range JSON raises DataError without
+        text fallback. TEXT is unaffected. All columnar cursors reject decode_json=True with
+        NotSupportedError before sending SQL. Use decode_json=False for UTF-8 string columns
+        or a row cursor for Python objects. SQL NULL remains None in rows and null in columns.
+
+        The initial value is copied from Connection. Changes apply only to subsequent
+        executions; existing results keep their execution-time snapshot. Exact bool assignment
+        only; other types raise TypeError. Reads and assignments send no SQL. Saved values
+        remain readable after close, but assignment after close raises InterfaceError.
+        """
+        ...
     @decode_json.setter
     def decode_json(self, value: bool) -> None: ...
     @property
-    def decode_geometry(self) -> bool: ...
+    def decode_geometry(self) -> bool:
+        """Default False returns GEOMETRY as bytes in rows and binary in columns. True returns a
+        read-only Geometry in rows and Arrow struct<srid: uint32, wkb: binary> in columns.
+
+        The initial value is copied from Connection. Changes apply only to subsequent
+        executions; existing results keep their execution-time snapshot. Exact bool assignment
+        only; other types raise TypeError. Reads and assignments send no SQL. Saved values
+        remain readable after close, but assignment after close raises InterfaceError.
+        """
+        ...
     @decode_geometry.setter
     def decode_geometry(self, value: bool) -> None: ...
     @property
-    def decode_vector(self) -> bool: ...
+    def decode_vector(self) -> bool:
+        """Default False returns VECTOR as bytes in rows and binary in columns. True returns a
+        read-only 1D numpy.ndarray[float32] in rows and checks NumPy before sending SQL.
+        Columnar output uses Arrow list<float32> without requiring NumPy. Even for a columnar
+        CALL, call_output_params uses row decoding and requires NumPy on first access to a
+        native VECTOR output with decode_vector=True.
+
+        The initial value is copied from Connection. Changes apply only to subsequent
+        executions; existing results keep their execution-time snapshot. Exact bool assignment
+        only; other types raise TypeError. Reads and assignments send no SQL. Saved values
+        remain readable after close, but assignment after close raises InterfaceError.
+        """
+        ...
     @decode_vector.setter
     def decode_vector(self, value: bool) -> None: ...
     @property
-    def decode_set(self) -> bool: ...
+    def decode_set(self) -> bool:
+        """Default False returns SET text. With True, row cursors return an ordered tuple[str,
+        ...] and columnar cursors return ordered list[str] values (Arrow list<utf8>). An empty
+        raw SET field yields () in rows or [] in columns. Only comma-delimited empty members
+        are preserved. SQL NULL remains None in rows and null in columns.
+
+        The initial value is copied from Connection. Changes apply only to subsequent
+        executions; existing results keep their execution-time snapshot. Exact bool assignment
+        only; other types raise TypeError. Reads and assignments send no SQL. Saved values
+        remain readable after close, but assignment after close raises InterfaceError.
+        """
+        ...
     @decode_set.setter
     def decode_set(self, value: bool) -> None: ...
     @property
-    def decode_bit(self) -> bool: ...
+    def decode_bit(self) -> bool:
+        """Default False preserves exact BIT bytes including leading zeros (bytes in rows, binary
+        in columns). True interprets BIT as unsigned big-endian integers (int in rows, uint64
+        in columnar output), never bool. Invalid BIT contents raise DataError. SQL NULL
+        remains None in rows and null in columns.
+
+        The initial value is copied from Connection. Changes apply only to subsequent
+        executions; existing results keep their execution-time snapshot. Exact bool assignment
+        only; other types raise TypeError. Reads and assignments send no SQL. Saved values
+        remain readable after close, but assignment after close raises InterfaceError.
+        """
+        ...
     @decode_bit.setter
     def decode_bit(self, value: bool) -> None: ...
     @property
-    def use_decimal(self) -> bool: ...
+    def use_decimal(self) -> bool:
+        """Default True returns exact decimal.Decimal values in rows. Exact columnar output
+        requires reliable precision and scale and uses Decimal128 up to precision 38 or
+        Decimal256 up to 76. Polars cannot represent Decimal256. False uses correctly rounded
+        binary64 (float in rows, float64 in columns), potentially losing precision. Invalid or
+        non-finite values raise DataError. SQL NULL remains None in rows and null in columns.
+
+        The initial value is copied from Connection. Changes apply only to subsequent
+        executions; existing results keep their execution-time snapshot. Exact bool assignment
+        only; other types raise TypeError. Reads and assignments send no SQL. Saved values
+        remain readable after close, but assignment after close raises InterfaceError.
+        """
+        ...
     @use_decimal.setter
     def use_decimal(self, value: bool) -> None: ...
     @property
-    def use_timedelta(self) -> bool: ...
+    def use_timedelta(self) -> bool:
+        """Default True returns MySQL TIME as datetime.timedelta in rows or duration[us] in
+        columnar output, including negative and multi-day durations. With False, rows return
+        datetime.time, Arrow and pandas use time64[us], and Polars uses Time (nanosecond
+        storage, microsecond input precision). In this mode, negative values and durations of
+        at least 24 hours raise DataError. SQL NULL remains None in rows and null in columns.
+
+        The initial value is copied from Connection. Changes apply only to subsequent
+        executions; existing results keep their execution-time snapshot. Exact bool assignment
+        only; other types raise TypeError. Reads and assignments send no SQL. Saved values
+        remain readable after close, but assignment after close raises InterfaceError.
+        """
+        ...
     @use_timedelta.setter
     def use_timedelta(self, value: bool) -> None: ...
     @property
-    def decode_text_strict(self) -> bool: ...
+    def decode_text_strict(self) -> bool:
+        """Default True raises UnicodeDecodeError for invalid text bytes in rows. False preserves
+        undecodable bytes in rows through surrogateescape without replacement characters. All
+        columnar text must be valid UTF-8 after decoding. Invalid text raises a decoding error
+        even with False, with no surrogateescape fallback. Use CAST(... AS BINARY) for raw
+        bytes. Binary fields and input encoding are unaffected. SQL NULL remains None in rows
+        and null in columns.
+
+        The initial value is copied from Connection. Changes apply only to subsequent
+        executions; existing results keep their execution-time snapshot. Exact bool assignment
+        only; other types raise TypeError. Reads and assignments send no SQL. Saved values
+        remain readable after close, but assignment after close raises InterfaceError.
+        """
+        ...
     @decode_text_strict.setter
     def decode_text_strict(self, value: bool) -> None: ...
     @property
-    def decode_date_strict(self) -> bool: ...
+    def decode_date_strict(self) -> bool:
+        """Default True raises DataError for zero or unrepresentable DATE/DATETIME values. With
+        False, row cursors return str for these dates. Text protocol preserves the received
+        spelling. Binary protocol formats the components using the reported fractional
+        precision (e.g. '0000-00-00 00:00:00.000000' at precision 6). Inconsistent precision
+        or components outside the canonical display format raise DataError. Malformed wire
+        values still raise protocol errors. Valid row values retain date/datetime types. All
+        columnar cursors strictly validate calendar dates and raise DataError for zero or
+        unrepresentable dates without string fallback. Use CAST(... AS CHAR) for text or
+        CAST(... AS BINARY) for bytes. TIME follows use_timedelta. SQL NULL remains None in
+        rows and null in columns.
+
+        The initial value is copied from Connection. Changes apply only to subsequent
+        executions; existing results keep their execution-time snapshot. Exact bool assignment
+        only; other types raise TypeError. Reads and assignments send no SQL. Saved values
+        remain readable after close, but assignment after close raises InterfaceError.
+        """
+        ...
     @decode_date_strict.setter
     def decode_date_strict(self, value: bool) -> None: ...
 
@@ -2874,113 +3799,139 @@ class _AsyncCursorCore(Generic[_SingleT, _BatchT, _ExecutionCountT]):
 class AsyncCursor(_AsyncCursorCore[tuple[object, ...], tuple[tuple[object, ...], ...], int]):
     """Independent buffered tuple rows; default AsyncConnection.cursor() result.
 
-    Complete owned results remain locally fetchable after Connection close;
-    this Cursor's own close forbids further fetch. Current-set rows remain
-    available for backward scroll after EOF until abandoned or replaced.
+    Complete owned results remain locally fetchable after Connection close; this Cursor's own
+    close forbids further fetch. Current-set rows remain available for backward scroll after
+    EOF until abandoned or replaced.
+
+    Native async methods return Rust-backed awaitables. inspect.iscoroutinefunction returns
+    False for these methods. Wrap the awaited call in async def before applying @retry.
     """
 
 @final
 class AsyncDictCursor(_AsyncCursorCore[dict[str, object], tuple[dict[str, object], ...], int]):
     """Buffered rows are independent mutable dicts using unique Columns.keys.
 
-    Batch fetch outer containers remain tuple. Immutable key strings can be
-    shared by result, and editing one row never changes another. The buffered
-    lifetime/scroll rules are identical to the tuple row family.
+    Batch fetch outer containers remain tuple. Immutable key strings can be shared by result,
+    and editing one row never changes another. The buffered lifetime/scroll rules are
+    identical to the tuple row family.
+
+    Native async methods return Rust-backed awaitables. inspect.iscoroutinefunction returns
+    False for these methods. Wrap the awaited call in async def before applying @retry.
     """
 
 @final
 class AsyncSSCursor(_AsyncCursorCore[tuple[object, ...], tuple[tuple[object, ...], ...], int | None]):
     """Forward-only tuple rows; a streaming request returns at complete metadata.
 
-    No row is prefetched to learn its count. Prepared callproc with explicit
-    OUT/INOUT alone may inspect up to two native rows for the real output flag.
-    Unread response ownership prevents
-    another command without blocking. Explicit close can drain safely; abandoning
-    its last reader retires the connection. Connection close does not drain it.
-    Server routines must keep character_set_results stable within an unread
-    row result.
+    No row is prefetched to learn its count. Prepared callproc with explicit OUT/INOUT alone
+    may inspect up to two native rows for the real output flag. Unread response ownership
+    prevents another command without blocking. Explicit close can drain safely; abandoning its
+    last reader retires the connection. Connection close does not drain it. Server routines
+    must keep character_set_results stable within an unread row result.
+
+    Native async methods return Rust-backed awaitables. inspect.iscoroutinefunction returns
+    False for these methods. Wrap the awaited call in async def before applying @retry.
     """
 
 @final
 class AsyncSSDictCursor(_AsyncCursorCore[dict[str, object], tuple[dict[str, object], ...], int | None]):
     """Forward-only independent dict rows; shares the SS lifetime/count contract.
 
-    Per-row keys follow Columns.keys, batch fetch outer containers are tuple,
-    and fetchall still materializes every remaining Python row.
+    Per-row keys follow Columns.keys, batch fetch outer containers are tuple, and fetchall
+    still materializes every remaining Python row.
+
+    Native async methods return Rust-backed awaitables. inspect.iscoroutinefunction returns
+    False for these methods. Wrap the awaited call in async def before applying @retry.
     """
 
 
 @final
 class AsyncArrowCursor(_AsyncCursorCore[Any, Any, int]):
-    """Buffered pyarrow.Table results. Default arraysize = 10_000.
-    fetchone() returns one row in this format or None at EOF.
-    fetchmany() and fetchall() preserve the full schema for zero rows.
-    Async iteration yields batches of up to arraysize rows.
-    Use decode_json=False for UTF-8 JSON strings. Text and calendar dates
-    are always strict, even when row fallback options are enabled.
+    """Buffered pyarrow.Table results. Default arraysize = 10_000. fetchone() returns one row in
+    this format or None at EOF. fetchmany() and fetchall() preserve the full schema for zero
+    rows. Async iteration yields batches of up to arraysize rows. Use decode_json=False for
+    UTF-8 JSON strings. Text and calendar dates are always strict, even when row fallback
+    options are enabled.
+
+    Native async methods return Rust-backed awaitables. inspect.iscoroutinefunction returns
+    False for these methods. Wrap the awaited call in async def before applying @retry.
     """
 
 @final
 class AsyncSSArrowCursor(_AsyncCursorCore[Any, Any, int | None]):
-    """Streaming pyarrow.Table results. Default arraysize = 10_000.
-    fetchone() returns one row in this format or None at EOF.
-    fetchmany() and fetchall() preserve the full schema for zero rows.
-    Async iteration yields batches of up to arraysize rows.
-    Use decode_json=False for UTF-8 JSON strings. Text and calendar dates
-    are always strict, even when row fallback options are enabled.
+    """Streaming pyarrow.Table results. Default arraysize = 10_000. fetchone() returns one row in
+    this format or None at EOF. fetchmany() and fetchall() preserve the full schema for zero
+    rows. Async iteration yields batches of up to arraysize rows. Use decode_json=False for
+    UTF-8 JSON strings. Text and calendar dates are always strict, even when row fallback
+    options are enabled.
+
+    Native async methods return Rust-backed awaitables. inspect.iscoroutinefunction returns
+    False for these methods. Wrap the awaited call in async def before applying @retry.
     """
 
 @final
 class AsyncPandasCursor(_AsyncCursorCore[Any, Any, int]):
-    """Buffered pandas.DataFrame results. Default arraysize = 10_000.
-    Requires pyarrow at runtime and uses only Arrow-backed dtypes.
-    fetchone() returns one row in this format or None at EOF.
-    fetchmany() and fetchall() preserve the full schema for zero rows.
-    Async iteration yields batches of up to arraysize rows.
-    Use decode_json=False for UTF-8 JSON strings. Text and calendar dates
-    are always strict, even when row fallback options are enabled.
+    """Buffered pandas.DataFrame results. Default arraysize = 10_000. Requires pyarrow at runtime
+    and uses only Arrow-backed dtypes. fetchone() returns one row in this format or None at
+    EOF. fetchmany() and fetchall() preserve the full schema for zero rows. Async iteration
+    yields batches of up to arraysize rows. Use decode_json=False for UTF-8 JSON strings. Text
+    and calendar dates are always strict, even when row fallback options are enabled.
+
+    Native async methods return Rust-backed awaitables. inspect.iscoroutinefunction returns
+    False for these methods. Wrap the awaited call in async def before applying @retry.
     """
 
 @final
 class AsyncSSPandasCursor(_AsyncCursorCore[Any, Any, int | None]):
-    """Streaming pandas.DataFrame results. Default arraysize = 10_000.
-    Requires pyarrow at runtime and uses only Arrow-backed dtypes.
-    fetchone() returns one row in this format or None at EOF.
-    fetchmany() and fetchall() preserve the full schema for zero rows.
-    Async iteration yields batches of up to arraysize rows.
-    Use decode_json=False for UTF-8 JSON strings. Text and calendar dates
-    are always strict, even when row fallback options are enabled.
+    """Streaming pandas.DataFrame results. Default arraysize = 10_000. Requires pyarrow at
+    runtime and uses only Arrow-backed dtypes. fetchone() returns one row in this format or
+    None at EOF. fetchmany() and fetchall() preserve the full schema for zero rows. Async
+    iteration yields batches of up to arraysize rows. Use decode_json=False for UTF-8 JSON
+    strings. Text and calendar dates are always strict, even when row fallback options are
+    enabled.
+
+    Native async methods return Rust-backed awaitables. inspect.iscoroutinefunction returns
+    False for these methods. Wrap the awaited call in async def before applying @retry.
     """
 
 @final
 class AsyncPolarsCursor(_AsyncCursorCore[Any, Any, int]):
-    """Buffered polars.DataFrame results. Default arraysize = 10_000.
-    fetchone() returns one row in this format or None at EOF.
-    fetchmany() and fetchall() preserve the full schema for zero rows.
-    Async iteration yields batches of up to arraysize rows.
-    Use decode_json=False for UTF-8 JSON strings. Text and calendar dates
-    are always strict, even when row fallback options are enabled.
+    """Buffered polars.DataFrame results. Default arraysize = 10_000. fetchone() returns one row
+    in this format or None at EOF. fetchmany() and fetchall() preserve the full schema for
+    zero rows. Async iteration yields batches of up to arraysize rows. Use decode_json=False
+    for UTF-8 JSON strings. Text and calendar dates are always strict, even when row fallback
+    options are enabled.
+
+    Native async methods return Rust-backed awaitables. inspect.iscoroutinefunction returns
+    False for these methods. Wrap the awaited call in async def before applying @retry.
     """
 
 @final
 class AsyncSSPolarsCursor(_AsyncCursorCore[Any, Any, int | None]):
-    """Streaming polars.DataFrame results. Default arraysize = 10_000.
-    fetchone() returns one row in this format or None at EOF.
-    fetchmany() and fetchall() preserve the full schema for zero rows.
-    Async iteration yields batches of up to arraysize rows.
-    Use decode_json=False for UTF-8 JSON strings. Text and calendar dates
-    are always strict, even when row fallback options are enabled.
+    """Streaming polars.DataFrame results. Default arraysize = 10_000. fetchone() returns one row
+    in this format or None at EOF. fetchmany() and fetchall() preserve the full schema for
+    zero rows. Async iteration yields batches of up to arraysize rows. Use decode_json=False
+    for UTF-8 JSON strings. Text and calendar dates are always strict, even when row fallback
+    options are enabled.
+
+    Native async methods return Rust-backed awaitables. inspect.iscoroutinefunction returns
+    False for these methods. Wrap the awaited call in async def before applying @retry.
     """
 
 class _Transaction(Generic[_CursorT]):
     """Private managed scope preserving its selected native Cursor type."""
     def __enter__(self) -> _CursorT: ...
-    def __exit__(self, typ: object, value: object, traceback: object) -> bool: ...
+    def __exit__(self, typ: object, value: object, traceback: object, /) -> bool: ...
 
 
 @final
 class RetryRule:
-    """Read-only AND condition; separate rules are ORed by Retry."""
+    """Require every specified condition to match the primary exception. Supply at least one
+    nonempty condition. Codes match SQLAeroError codes only. Retry combines separate rules
+    with OR.
+
+    This object cannot be pickled. pickle raises TypeError.
+    """
     def __init__(self, *, error_types: ErrorTypesInput | None = None,
                  error_codes: ErrorCodesInput | None = None) -> None: ...
     @property
@@ -2994,7 +3945,12 @@ class RetryRule:
 
 @final
 class Retry:
-    """Reusable read-only retry configuration; traversals have independent state."""
+    """Reusable read-only policy with independent counters and backoff per traversal. Use for
+    with a synchronous context or async for with async with. Only the caller can decide
+    whether replay is safe.
+
+    This object cannot be pickled. pickle raises TypeError.
+    """
     def __init__(self, *rules: RetryRule, max_attempts: int | None = 3,
                  wait_interval: int | float = 1.0, wait_multiplier: int | float = 1.0,
                  max_wait_interval: int | float = 10.0, wait_jitter: bool = False) -> None: ...
@@ -3027,11 +3983,33 @@ class Retry:
 
 @final
 class RetryAttempt:
-    """Context yielded by Retry; no public constructor is provided."""
+    """One context yielded by Retry. Enter it once in the mode of its traversal. Success ends
+    iteration and the final original exception propagates unchanged.
+
+    This object cannot be pickled. pickle raises TypeError.
+
+    Native async methods return Rust-backed awaitables. inspect.iscoroutinefunction returns
+    False for these methods. Wrap the awaited call in async def before applying @retry.
+    """
     def __new__(cls, _factory_only: Never, /) -> Self: ...
     def __enter__(self) -> RetryAttempt: ...
-    def __exit__(self, exc_type: type[BaseException] | None,
-                 exc: BaseException | None, traceback: TracebackType | None) -> bool: ...
-    async def __aenter__(self) -> RetryAttempt: ...
-    async def __aexit__(self, exc_type: type[BaseException] | None,
-                        exc: BaseException | None, traceback: TracebackType | None, /) -> bool: ...
+    def __exit__(self, typ: type[BaseException] | None,
+                 value: BaseException | None, traceback: TracebackType | None, /) -> bool: ...
+    async def __aenter__(self) -> RetryAttempt:
+        """Return this attempt for one asynchronous context. Reentry or mixing synchronous and
+        asynchronous traversal modes is invalid.
+
+        The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
+        the call in async def before applying @retry.
+        """
+        ...
+    async def __aexit__(self, typ: type[BaseException] | None,
+                        value: BaseException | None, traceback: TracebackType | None, /) -> bool:
+        """Pass the exception type, value and traceback positionally. Return True only for a
+        matching exception with another attempt available. Cancellation and final errors
+        propagate unchanged.
+
+        The Rust bridge returns an awaitable. inspect.iscoroutinefunction returns False. Wrap
+        the call in async def before applying @retry.
+        """
+        ...

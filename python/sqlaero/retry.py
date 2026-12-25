@@ -1,8 +1,9 @@
-"""Explicit outer retry policies; SQL execution never retries implicitly.
+"""Explicit outer retry policies. SQL execution never retries implicitly.
 
 Rules are AND within one rule and OR across rules. Only the current primary
 exception matches. The caller owns replay safety, fresh connections and all
-external side effects; a matching code does not establish transaction safety.
+external side effects. A matching code does not establish transaction safety.
+RetryRule, Retry and RetryAttempt cannot be pickled. pickle raises TypeError.
 """
 
 from collections.abc import Callable
@@ -27,12 +28,17 @@ def retry(
 ) -> Callable[[Callable[P, R]], Callable[P, R]]:
     """Retry an entire decorated call with its original parameters/return type.
 
-    At least one explicit rule is required. max_attempts includes the first;
+    At least one explicit rule is required. max_attempts includes the first.
     None is unlimited. Waiting accepts finite nonnegative seconds (including
     zero), uses a multiplier >= 1 and always has a finite cap. Jitter samples
-    zero through the capped base. Configuration is validated once here; each
+    zero through the capped base. Configuration is validated once here. Each
     invocation gets independent native state. Final/unmatched/control-flow
     exceptions propagate unchanged, without accumulated retry notes/history.
+
+    Async backoff uses asyncio.sleep and propagates cancellation. Rust methods
+    return awaitables but inspect.iscoroutinefunction returns False for them.
+    Wrap the awaited operation in an async def function before applying @retry.
+    Only repeat work that is safe even if the previous outcome is unknown.
     """
     configuration = Retry(
         *rules, max_attempts=max_attempts, wait_interval=wait_interval,

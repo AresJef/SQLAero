@@ -510,34 +510,42 @@ impl AsyncPool {
             }),
         })
     }
+    /// Immutable connection settings shared by new sessions.
     #[getter]
     fn options(&self, py: Python<'_>) -> Py<ConnectOptions> {
         self.shared.options.clone_ref(py)
     }
+    /// Minimum number of connections requested during warmup.
     #[getter]
     fn min_size(&self) -> usize {
         self.shared.config.min_size
     }
+    /// Maximum number of concurrent pool slots.
     #[getter]
     fn max_size(&self) -> usize {
         self.shared.config.max_size
     }
+    /// Maximum queued borrowers, or None for no queue limit.
     #[getter]
     fn max_waiting(&self) -> Option<usize> {
         self.shared.config.max_waiting
     }
+    /// Whether the pool has stopped accepting checkouts.
     #[getter]
     fn closed(&self) -> bool {
         self.shared.snapshot().0 == State::Closed
     }
+    /// Checkout timeout in seconds, or None for no deadline.
     #[getter]
     fn acquire_timeout<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         config::timeout_object(py, self.shared.config.acquire_timeout)
     }
+    /// Idle expiry in seconds, or None to disable idle expiry.
     #[getter]
     fn max_idle_time<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         config::timeout_object(py, self.shared.config.max_idle_time)
     }
+    /// Session lifetime in seconds, or None to disable age expiry.
     #[getter]
     fn max_lifetime<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         config::timeout_object(py, self.shared.config.max_lifetime)
@@ -584,6 +592,7 @@ impl AsyncPool {
     fn open<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
         PoolFlow::start(slf, PoolPhase::Open(false), None)
     }
+    /// Warm the pool and return it on its owning loop.
     fn __aenter__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
         PoolFlow::start(slf, PoolPhase::Open(true), None)
     }
@@ -591,12 +600,15 @@ impl AsyncPool {
     fn close<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
         PoolFlow::start(slf, PoolPhase::Close, None)
     }
+    /// Close the pool and preserve the primary exception.
+    #[pyo3(signature = (typ, value, traceback, /))]
     fn __aexit__<'py>(
         slf: &Bound<'py, Self>,
-        _typ: &Bound<'py, PyAny>,
+        typ: &Bound<'py, PyAny>,
         value: &Bound<'py, PyAny>,
-        _tb: &Bound<'py, PyAny>,
+        traceback: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let _ = (typ, traceback);
         PoolFlow::start(slf, PoolPhase::Close, Some(value))
     }
     /// Return a single-use awaitable and asynchronous context manager.
@@ -1261,6 +1273,7 @@ impl AsyncConnection {
     }
 }
 
+/// Single-use transaction that returns its checkout to the pool on exit.
 #[pyclass(frozen, name = "_AsyncPoolTransaction", module = "sqlaero._sqlaero")]
 pub(crate) struct PoolTransaction {
     pool: Py<AsyncPool>,
@@ -1269,15 +1282,19 @@ pub(crate) struct PoolTransaction {
 }
 #[pymethods]
 impl PoolTransaction {
+    /// Check out a connection and begin its managed transaction.
     fn __aenter__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
         PoolTransactionFlow::start(slf, None)
     }
+    /// Finish the transaction and return the checkout, preserving the primary exception.
+    #[pyo3(signature = (typ, value, traceback, /))]
     fn __aexit__<'py>(
         slf: &Bound<'py, Self>,
-        _typ: &Bound<'py, PyAny>,
+        typ: &Bound<'py, PyAny>,
         value: &Bound<'py, PyAny>,
-        _tb: &Bound<'py, PyAny>,
+        traceback: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let _ = (typ, traceback);
         PoolTransactionFlow::start(slf, Some(value))
     }
     #[cfg(feature = "internal-probes")]

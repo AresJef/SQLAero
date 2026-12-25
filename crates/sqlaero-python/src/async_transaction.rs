@@ -15,6 +15,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering::SeqCst},
 };
 
+/// Single-use managed transaction yielding the selected asynchronous cursor.
 #[pyclass(frozen, name = "_AsyncTransaction", module = "sqlaero._sqlaero")]
 pub(crate) struct Transaction {
     connection: Py<AsyncConnection>,
@@ -101,15 +102,19 @@ impl Drop for Transaction {
 }
 #[pymethods]
 impl Transaction {
+    /// Begin the managed transaction and return its cursor.
     fn __aenter__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
         enter(slf)
     }
+    /// Commit on success or roll back on ordinary errors. Cancellation skips network cleanup.
+    #[pyo3(signature = (typ, value, traceback, /))]
     fn __aexit__<'py>(
         slf: &Bound<'py, Self>,
-        _typ: &Bound<'py, PyAny>,
+        typ: &Bound<'py, PyAny>,
         value: &Bound<'py, PyAny>,
-        _tb: &Bound<'py, PyAny>,
+        traceback: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let _ = (typ, traceback);
         exit(slf, value)
     }
     #[cfg(feature = "internal-probes")]

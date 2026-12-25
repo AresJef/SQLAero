@@ -171,10 +171,8 @@ macro_rules! async_cursor_api {
             fn prepared(&self) -> bool {
                 self.core.prepared()
             }
-            /// Positive fetchmany(None) size. Row cursors default to 1 (PEP 249), columnar cursors to 10_000.
-            /// Reduce arraysize for wide rows to fit result_memory_limit and total_result_memory_limit.
-            /// Local assignment sends no SQL, never changes existing decode
-            /// policy, and fails after this Cursor is closed. Readable after close.
+            /// Positive fetchmany default (PEP 249 rows: 1, columnar: 10_000).
+            /// Reduce it to fit result_memory_limit and total_result_memory_limit.
             #[getter]
             fn arraysize(&self, py: Python<'_>) -> PyResult<Py<PyInt>> {
                 self.core.arraysize(py)
@@ -254,15 +252,19 @@ macro_rules! async_cursor_api {
                 slf.core.connection.get().check(slf.py())?;
                 Ok(slf)
             }
+            /// Enter the open cursor context.
             fn __aenter__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
                 CursorFlow::start(slf.as_any(), "enter", [], None)
             }
+            /// Close the cursor and preserve the primary exception.
+            #[pyo3(signature = (typ, value, traceback, /))]
             fn __aexit__<'py>(
                 slf: &Bound<'py, Self>,
-                _ty: &Bound<'py, PyAny>,
+                typ: &Bound<'py, PyAny>,
                 value: &Bound<'py, PyAny>,
-                _tb: &Bound<'py, PyAny>,
+                traceback: &Bound<'py, PyAny>,
             ) -> PyResult<Bound<'py, PyAny>> {
+                let _ = (typ, traceback);
                 CursorFlow::start(slf.as_any(), "close", [], Some(value))
             }
             /// Execute bound SQL and return the first-result count when known.
@@ -286,7 +288,7 @@ macro_rules! async_cursor_api {
                     optional(py, itemize.0),
                 ], None)
             }
-            /// Await the cursor operation on its owning loop.
+            /// Execute a batch and return its first result count when known.
             #[pyo3(signature=(sql, args))]
             fn executemany<'py>(
                 slf: &Bound<'py, Self>,
@@ -304,7 +306,7 @@ macro_rules! async_cursor_api {
                     present,
                 ], None)
             }
-            /// Await the cursor operation on its owning loop.
+            /// Upload a local file or bytes using one LOAD DATA LOCAL request.
             #[pyo3(text_signature = "($self, sql, source, args=...)")]
             #[pyo3(signature=(sql, source, args=Argument::default()))]
             fn load_local<'py>(
@@ -321,7 +323,7 @@ macro_rules! async_cursor_api {
                     source.clone(),
                 ], None)
             }
-            /// Await the cursor operation on its owning loop.
+            /// Call a stored procedure and retain confirmed OUT/INOUT values.
             #[pyo3(text_signature = "($self, proc_name, args=(), *, database=None, parameter_modes=None)")]
             #[pyo3(signature=(proc_name, args=Argument::default(), *, database=None, parameter_modes=None))]
             fn callproc<'py>(
@@ -340,7 +342,7 @@ macro_rules! async_cursor_api {
                     optional(py, parameter_modes.cloned()),
                 ], None)
             }
-            /// Await the cursor operation on its owning loop.
+            /// Move by relative offset or absolute index within the current result.
             #[pyo3(signature=(value, mode=Argument::default()), text_signature = "($self, value, mode='relative')")]
             fn scroll<'py>(
                 slf: &Bound<'py, Self>,
@@ -357,7 +359,7 @@ macro_rules! async_cursor_api {
                 }
                 CursorFlow::start(slf.as_any(), "scroll", [value.clone(), mode], None)
             }
-            /// Await the cursor operation on its owning loop.
+            /// Fetch up to size rows, using arraysize when size is None.
             #[pyo3(signature=(size=None))]
             fn fetchmany<'py>(
                 slf: &Bound<'py, Self>,
@@ -377,7 +379,7 @@ macro_rules! async_cursor_api {
                 }
                 CursorFlow::start(slf.as_any(), "fetchone", [], None)
             }
-            /// Await the cursor operation on its owning loop.
+            /// Fetch all remaining rows in the selected format.
             fn fetchall<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
                 if !slf.get().core.streaming {
                     let method = PyString::from_bytes(slf.py(), b"fetchall")?;
@@ -385,15 +387,15 @@ macro_rules! async_cursor_api {
                 }
                 CursorFlow::start(slf.as_any(), "fetchall", [], None)
             }
-            /// Await the cursor operation on its owning loop.
+            /// Close the cursor and release any active stream.
             fn close<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
                 CursorFlow::start(slf.as_any(), "close", [], None)
             }
-            /// Await the cursor operation on its owning loop.
+            /// Advance to the next result set or return None.
             fn nextset<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
                 CursorFlow::start(slf.as_any(), "nextset", [], None)
             }
-            /// Await the cursor operation on its owning loop.
+            /// Return the next row or columnar batch, or raise StopAsyncIteration.
             fn __anext__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
                 if !slf.get().core.streaming {
                     let method = PyString::from_bytes(slf.py(), b"__anext__")?;

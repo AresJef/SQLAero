@@ -533,23 +533,7 @@ fn serialize_stream_checked<S: Utf8Sink>(
     serialize_checked(value, types, options, budget, Output::streaming(sink)).map(|_| ())
 }
 
-/// Return one complete compact UTF-8 JSON document as built-in bytes.
-///
-/// No Connection, SQL mode, SQL timeout or MySQL packet quota is consulted.
-/// allow_nan is a keyword-only exact bool: True maps nonfinite float/Decimal
-/// to null; False raises ValueError. Real missing values remain null. Pass
-/// wrapped.data rather than JSON wrappers. Subclasses use actual base storage.
-///
-/// Decimal uses representation-preserving strings; temporal precision and
-/// array/object/table structure follow the documented target policy.
-/// Unsupported types raise TypeError; cycles, excessive output nesting and
-/// colliding keys raise ValueError; actual surrogate codepoints raise
-/// UnicodeEncodeError. Original source/signal exceptions propagate unchanged.
-/// No partial document is returned.
-///
-/// Keep mutable/provider storage stable. Native work checks signals
-/// cooperatively; necessary public source/ownership calls can be atomic.
-/// This does not promise an instant cancellation delay.
+/// Encode one compact UTF-8 JSON document as bytes. Nonfinite numbers become null unless allow_nan=False.
 #[pyfunction]
 #[pyo3(pass_module, signature = (data, *, allow_nan=config::Argument::default()), text_signature = "($module, data, *, allow_nan=True)")]
 pub(crate) fn json_dumps<'py>(

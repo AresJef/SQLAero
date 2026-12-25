@@ -200,6 +200,7 @@ impl BoundLoop {
     }
 }
 
+/// Single-use connection acquisition by await or async context entry.
 #[pyclass(frozen, name = "_AsyncAcquire", module = "sqlaero._sqlaero")]
 pub(crate) struct Acquire {
     consumed: AtomicBool,
@@ -248,6 +249,7 @@ impl Acquire {
     fn __await__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         acquire(self.consume(py)?.bind(py))?.call_method0(PyString::from_bytes(py, b"__await__")?)
     }
+    /// Acquire a connection once and retain it for context exit.
     fn __aenter__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
         let py = slf.py();
         let factory = slf.get().consume(py)?;
@@ -262,16 +264,19 @@ impl Acquire {
         let old = lock(&self.resource).replace(resource);
         drop(old);
     }
+    /// Close or return the acquired connection without suppressing the primary exception.
+    #[pyo3(signature = (typ, value, traceback, /))]
     fn __aexit__<'py>(
         slf: &Bound<'py, Self>,
-        _ty: &Bound<'py, PyAny>,
-        _value: &Bound<'py, PyAny>,
-        _tb: &Bound<'py, PyAny>,
+        typ: &Bound<'py, PyAny>,
+        value: &Bound<'py, PyAny>,
+        traceback: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let _ = (typ, traceback);
         Acquisition {
             owner: slf.clone().unbind(),
             factory: None,
-            exit: Some(_value.clone().unbind()),
+            exit: Some(value.clone().unbind()),
         }
         .drive(slf.py())
     }

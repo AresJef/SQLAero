@@ -204,13 +204,16 @@ impl Transaction {
     fn __enter__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         self.begin_scope(py, false).map_err(PyErr::from)
     }
+    /// Commit on success or roll back on error and preserve the primary exception.
+    #[pyo3(signature = (typ, value, traceback, /))]
     fn __exit__(
         &self,
         py: Python<'_>,
-        _typ: &Bound<'_, PyAny>,
+        typ: &Bound<'_, PyAny>,
         value: &Bound<'_, PyAny>,
-        _traceback: &Bound<'_, PyAny>,
+        traceback: &Bound<'_, PyAny>,
     ) -> PyResult<bool> {
+        let _ = (typ, traceback);
         self.finish_scope(py, value, false)?.result
     }
 }
