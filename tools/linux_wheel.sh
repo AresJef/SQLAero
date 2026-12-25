@@ -121,6 +121,8 @@ export CARGO_HOME=/tmp/sqlaero-cargo RUSTUP_HOME=/tmp/sqlaero-rustup
 abi="cp${PYTHON_MINOR/./}-cp${PYTHON_MINOR/./}${abi_suffix}"
 test -x "/opt/python/$abi/bin/python"
 export PATH="$CARGO_HOME/bin:/opt/python/$abi/bin:$PATH"
+curl --proto '=https' --tlsv1.2 --fail --silent --show-error https://sh.rustup.rs -o /tmp/sqlaero-rustup.sh
+sh /tmp/sqlaero-rustup.sh -y --profile minimal --default-toolchain 1.99.1 --component clippy,rustfmt --no-modify-path
 python -m venv /tmp/sqlaero-original
 export PATH="/tmp/sqlaero-original/bin:$PATH" PYO3_PYTHON=/tmp/sqlaero-original/bin/python
 export CARGO_TARGET_DIR=/tmp/sqlaero-target-original
@@ -138,6 +140,7 @@ for minor, suffix in [('313', ''), ('314', ''), ('315', ''), ('314', 't'), ('315
     versions[minor + suffix] = subprocess.check_output([executable, '-c', 'import sys; print(sys.version)'], text=True).strip()
 Path(os.environ['EVIDENCE_DIR'], 'python-toolchains.json').write_text(json.dumps(versions, indent=2))
 PY
+rustc -vV > "$evidence/toolchain.txt"
 
 # These few coarse phase records complement Actions step times when container
 # work shares one outer step. Failed phases remain failures, never zero times.
@@ -172,10 +175,6 @@ if [[ "$mode" == pypi ]]; then
   phase pypi-test test_package python pypi
   exit
 fi
-
-curl --proto '=https' --tlsv1.2 --fail --silent --show-error https://sh.rustup.rs -o /tmp/sqlaero-rustup.sh
-sh /tmp/sqlaero-rustup.sh -y --profile minimal --default-toolchain 1.99.1 --component clippy,rustfmt --no-modify-path
-rustc -vV > "$evidence/toolchain.txt"
 
 if [[ "$mode" != packaging ]]; then
   if [[ "${RUN_STATIC_CHECKS:-1}" == 1 ]]; then

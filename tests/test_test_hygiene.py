@@ -7,6 +7,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import tomllib
 from typing import Any
 import unittest
 from zipfile import ZipFile
@@ -461,6 +462,15 @@ class WorkflowTests(unittest.TestCase):
 
     def test_linux_pypi_exits_before_build_checks(self) -> None:
         start = self.linux.index('if [[ "$mode" == pypi ]]; then')
+        # Installed-wheel identity runs cargo tree to verify production notices.
+        toolchain = tomllib.loads((hygiene.ROOT / "rust-toolchain.toml").read_text(encoding="utf-8"))
+        channel = toolchain["toolchain"]["channel"]
+        self.assertRegex(
+            self.linux[:start],
+            r'(?ms)^export PATH="\$CARGO_HOME/bin:.*?^curl [^\n]*https://sh\.rustup\.rs -o (\S+)$'
+            rf'.*?^sh \1 [^\n]*--default-toolchain {re.escape(channel)}(?=\s)'
+            r'.*?^rustc -vV > "\$evidence/toolchain\.txt"$',
+        )
         end = self.linux.index("\nfi\n", start)
         branch = self.linux[start:end]
         position = 0
@@ -470,7 +480,6 @@ class WorkflowTests(unittest.TestCase):
         ):
             position = branch.index(command, position) + len(command)
         self.assertRegex(branch[position:], r"^\s+exit\s*$")
-        self.assertNotIn("sh.rustup.rs", self.linux[:end])
         for command in (
             'if [[ "$mode" != packaging ]]',
             "cargo fmt", "cargo test", "cargo clippy", "pyright", "maturin build",
@@ -492,12 +501,16 @@ class WorkflowTests(unittest.TestCase):
             for job_id, job in jobs.items():
                 header, *steps = re.split(r"(?m)^      - ", job)
                 self.assertTrue(steps, job_id)
-                job_name = re.search(r"(?m)^    name: (.+)$", header)
+                job_name = re.search(r"""(?m)^    ["']?name["']? *: *(.+)$""", header)
                 names = [job_name[1] if job_name else job_id]
                 for step in steps:
-                    name = re.search(r"(?m)^(?:        )?name: (.+)$", step)
+                    name = re.search(r"""(?m)^(?:        )?["']?name["']? *: *(.+)$""", step)
                     names.append(name[1] if name else step.splitlines()[0])
                 for name in names:
+                    self.assertNotRegex(
+                        name, r"^\s*(?:[!&]\S+\s+)*[>|]",
+                        f"{workflow}/{job_id}: use a single-line job or step name for write-signal checks",
+                    )
                     normalized = re.sub(r"[-_]+", " ", name.strip().strip("'\""))
                     self.assertNotRegex(normalized, strong_name, (workflow, job_id, name))
 
