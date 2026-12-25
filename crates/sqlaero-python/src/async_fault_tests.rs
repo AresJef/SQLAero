@@ -224,6 +224,29 @@ fn unexpected_probe_fault_signals_internal_error() -> PyResult<()> {
     })
 }
 
+std::thread_local! {
+    static JOB_SIZE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn record_job_layout<T: Future>(job: &Pin<Box<T>>) {
+    assert_eq!(size_of_val(job), size_of::<usize>());
+    JOB_SIZE.set(size_of::<T>());
+}
+
+#[pyfunction]
+fn start_without_job_memory(
+    operation: &Bound<'_, PyAny>,
+    waiter: &Bound<'_, PyAny>,
+) -> PyResult<()> {
+    // The preceding checkout spawned the same future on this loop thread.
+    let size = JOB_SIZE.get();
+    assert_ne!(size, 0);
+    let (result, hits) =
+        crate::errors::tests::rejecting(size, || operation.call_method1("start", (waiter,)));
+    assert_eq!(hits, 1);
+    result.map(drop)
+}
+
 static CASE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 static PARKED: AtomicBool = AtomicBool::new(false);
 static RELEASE: AtomicBool = AtomicBool::new(false);
@@ -276,7 +299,9 @@ pub(crate) async fn before_command(kind: crate::async_connection::Kind) {
 #[test]
 fn physical_handoff_and_cleanup_diagnostics() -> PyResult<()> {
     crate::in_fresh_process(
-        ["parked", "clean", "complete", "rollback", "posts"],
+        [
+            "parked", "clean", "complete", "rollback", "posts", "job_oom",
+        ],
         |case| {
             CASE.set(case).unwrap();
             Python::initialize();
@@ -296,6 +321,10 @@ fn physical_handoff_and_cleanup_diagnostics() -> PyResult<()> {
                     wrap_pyfunction!(crate::async_bridge::batch_probe, py)?,
                 )?;
                 globals.set_item("shutdown", wrap_pyfunction!(shutdown, py)?)?;
+                globals.set_item(
+                    "start_without_job_memory",
+                    wrap_pyfunction!(start_without_job_memory, py)?,
+                )?;
                 globals.set_item("parked", wrap_pyfunction!(parked, py)?)?;
                 globals.set_item("resume_release", wrap_pyfunction!(resume_release, py)?)?;
                 py.run(
@@ -307,6 +336,29 @@ import sqlaero as s
 from sqlaero import _async_bridge as bridge
 from tests._support.loopback import capture
 from tests._support.commands import begin, silence, quit_only, acknowledge
+
+async def job_oom():
+    pool = s.AsyncPool(settings, max_size=1)
+    async with pool.acquire() as conn:
+        op = conn._ping_operation()
+        try:
+            start_without_job_memory(op, bridge._Waiter(op))
+        except MemoryError as error:
+            assert type(error) is MemoryError and error.__traceback__ is not None
+            saved = error
+        else:
+            raise AssertionError('job allocation succeeded')
+        assert not op.settling()
+        await conn.close()
+        assert pool.stats().in_use == pool.stats().leaks == 0
+        other = await pool.acquire()
+    assert not other.closed and pool.stats().in_use == 1
+    assert await other.ping()
+    await other.close()
+    assert pool.stats().idle == 1
+    assert pool.stats().in_use == pool.stats().leaks == 0
+    assert pool.stats().connects == 1 and saved.__traceback__ is not None
+    await pool.close()
 
 async def cancellation():
     pool = s.AsyncPool(settings, max_size=1)
@@ -370,7 +422,13 @@ def usable(peer):
     acknowledge(peer, b'\\x03DO 1')
     silence(peer)
 
-if case in ('parked', 'clean'):
+if case == 'job_oom':
+    def reused(peer):
+        acknowledge(peer, b'\\x0e')
+        quit_only(peer)
+    with capture(reused) as settings:
+        asyncio.run(asyncio.wait_for(job_oom(), 5))
+elif case in ('parked', 'clean'):
     with capture(*([silence, usable] if case == 'parked' else [usable])) as settings:
         asyncio.run(asyncio.wait_for(cancellation(), 5))
 elif case == 'complete':

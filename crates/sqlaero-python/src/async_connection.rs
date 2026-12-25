@@ -1511,6 +1511,23 @@ struct ConnectionFlow {
     value: Option<Py<PyAny>>,
 }
 async_bridge::stepper!(ConnectionStep, ConnectionFlow, owner, value);
+
+pub(crate) fn pooled_close<'py>(
+    owner: &Bound<'py, AsyncConnection>,
+    primary: &mut Option<Py<PyAny>>,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let pooled = owner
+        .get()
+        .checkout()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_some();
+    if !pooled {
+        return Ok(None);
+    }
+    async_pool::return_connection(owner, primary.take(), false, false).map(Some)
+}
+
 pub(crate) fn exit<'py>(
     conn: &Bound<'py, AsyncConnection>,
     value: &Bound<'py, PyAny>,
@@ -1587,19 +1604,9 @@ impl ConnectionFlow {
                     };
                     if kind == Kind::Close {
                         conn.check(py)?;
-                        let pooled = conn
-                            .checkout()
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .is_some();
-                        if pooled {
+                        if let Some(work) = pooled_close(owner, &mut self.value)? {
                             self.phase = Phase::Reply;
-                            return async_bridge::wait(async_pool::return_connection(
-                                owner,
-                                self.value.take(),
-                                false,
-                                false,
-                            )?);
+                            return async_bridge::wait(work);
                         }
                         if exiting
                             && self

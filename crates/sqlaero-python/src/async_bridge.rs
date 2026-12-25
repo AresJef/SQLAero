@@ -1000,19 +1000,24 @@ impl Operation {
         let notifications = self.owner.get().notifications.clone();
         let failure = self.shared.clone();
         let success = weak.clone();
+        let job = crate::py_util::boxed(py, async move {
+            match work {
+                #[cfg(feature = "internal-probes")]
+                Task::Probe(work, mut output) => {
+                    *output = Some(wire::drive(&weak, *work).await);
+                    Outcome::Probe(output)
+                }
+                Task::Session(job) => Outcome::Session(job.drive(&cancel).await),
+            }
+        })
+        .inspect_err(|_| self.shared.revoke())?;
+        let job = Box::into_pin(job);
+        #[cfg(test)]
+        async_rt::fault_tests::record_job_layout(&job);
         let handle = runtime
             .spawn(
                 ownership,
-                async move {
-                    match work {
-                        #[cfg(feature = "internal-probes")]
-                        Task::Probe(work, mut output) => {
-                            *output = Some(wire::drive(&weak, *work).await);
-                            Outcome::Probe(output)
-                        }
-                        Task::Session(job) => Outcome::Session(job.drive(&cancel).await),
-                    }
-                },
+                job,
                 move |outcome| {
                     if let Some(shared) = success.upgrade() {
                         #[cfg(test)]
@@ -1515,6 +1520,11 @@ impl Acquisition {
             if let Ok(connection) =
                 resource.cast_bound::<crate::async_connection::AsyncConnection>(py)
             {
+                let mut primary = (!value.is_none(py)).then(|| value.clone_ref(py));
+                if let Some(work) = crate::async_connection::pooled_close(connection, &mut primary)?
+                {
+                    return wait(work);
+                }
                 return wait(crate::async_connection::exit(connection, value.bind(py))?);
             }
             #[cfg(feature = "internal-probes")]

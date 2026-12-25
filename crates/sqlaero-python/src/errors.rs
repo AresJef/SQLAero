@@ -1451,7 +1451,7 @@ fn register_codes(module: &Bound<'_, PyModule>) -> PyResult<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io;
 
@@ -1592,7 +1592,7 @@ mod tests {
         }
     }
 
-    fn rejecting<T>(size: usize, action: impl FnOnce() -> T) -> (T, usize) {
+    pub(crate) fn rejecting<T>(size: usize, action: impl FnOnce() -> T) -> (T, usize) {
         let _reset = ResetRejection;
         REJECT_SIZE.set((size, 0));
         let result = action();
