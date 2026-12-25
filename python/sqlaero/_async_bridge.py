@@ -50,10 +50,10 @@ class _Waiter(asyncio.Future[None]):
 
 
 async def _run(operation: Any, request: Any = None, *, cleanup: Any = None) -> Any:
-    waiter = _Waiter(operation, request)
-    waiter.cleanup = cleanup
     handle = None
     try:
+        waiter = _Waiter(operation, request)
+        waiter.cleanup = cleanup
         handle = waiter.get_loop().call_soon(waiter.start)
         await waiter
     except BaseException as error:
@@ -83,7 +83,7 @@ async def _drive(state: Any) -> Any:
             else:
                 reply = await (_run(work) if isinstance(work, _native._AsyncOperation) else work)
         except BaseException as error:
-            if isinstance(work, _native._PoolWait):
+            if isinstance(work, _native._PoolWait) or isinstance(work, _native._AsyncOperation):
                 work.cancel()
             work = state.step(None, error)
         else:
