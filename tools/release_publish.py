@@ -127,29 +127,29 @@ class GitHub:
             return False
         hosted = False
         for row in annotations:
-            if any(CANCEL.search(row.get(field) or '') for field in ('message', 'title', 'raw_details')):
+            text = ' '.join(row.get(field) or '' for field in ('message', 'title', 'raw_details'))
+            if CANCEL.search(text):
                 return False
             if (row.get('annotation_level') == 'failure' and row.get('path') == '.github'
                     and 'not acquired by runner of type hosted' in (row.get('message') or '').lower()):
                 hosted = True
         return hosted
 
-    def audit(self, run_id: int, sha: str) -> tuple[str, list[Record]]:
+    def current_run(self, run_id: int, sha: str) -> tuple[str, int]:
         require(positive(run_id) and re.fullmatch('[0-9a-f]{40}', sha), 'Invalid build identity')
+        run = self.get(f'/actions/runs/{run_id}')
+        branch = run['head_branch']
+        require(run['id'] == run_id and run['repository']['full_name'] == self.repo
+                and run['path'].partition('@')[0] == WORKFLOW
+                and run['event'] in ('workflow_dispatch', 'push')
+                and (branch == 'main' or (branch.startswith('v') and VERSION.fullmatch(branch[1:])))
+                and run['head_sha'] == sha and run['status'] == 'completed'
+                and run['conclusion'] == 'success' and positive(run['run_attempt']), 'Untrusted build run')
+        return branch, run['run_attempt']
+
+    def audit(self, run_id: int, sha: str) -> tuple[str, list[Record]]:
         path = f'/actions/runs/{run_id}'
-
-        def current() -> tuple[str, int]:
-            run = self.get(path)
-            branch = run['head_branch']
-            require(run['id'] == run_id and run['repository']['full_name'] == self.repo
-                    and run['path'].partition('@')[0] == WORKFLOW
-                    and run['event'] in ('workflow_dispatch', 'push')
-                    and (branch == 'main' or (branch.startswith('v') and VERSION.fullmatch(branch[1:])))
-                    and run['head_sha'] == sha and run['status'] == 'completed'
-                    and run['conclusion'] == 'success' and positive(run['run_attempt']), 'Untrusted build run')
-            return branch, run['run_attempt']
-
-        branch, last = current()
+        branch, last = self.current_run(run_id, sha)
         audit: list[Record] = []
         seen: set[int] = set()
         for number in range(1, last + 1):
@@ -180,7 +180,7 @@ class GitHub:
                             labels=job['labels'], step_count=len(job['steps']), check_run_url=job['check_run_url'])
                        for job in jobs]
             audit.append(dict(run_attempt=number, conclusion=result, classification=category, jobs=details))
-        require(current() == (branch, last), 'Run changed during audit')
+        require(self.current_run(run_id, sha) == (branch, last), 'Run changed during audit')
         validate_history(audit, last)
         return branch, audit
 
@@ -322,10 +322,12 @@ def preflight(github: GitHub, run_id: int, sha: str, work: Path) -> Record:
     notes = github.download(f"/contents/{info['notes_path']}?ref={sha}", 'application/vnd.github.raw+json')
     require(notes.decode().strip(), 'Empty release notes')
     write(work / info['notes_path'], notes)
-    return dict(**info, repo=github.repo, build_run_id=run_id, build_run_attempt=len(audit),
-                expected_sha=sha, notes_sha256=hashlib.sha256(notes).hexdigest(), artifact_ids=ids,
-                github_assets=[*files.values(), local_record(work / MANIFEST), local_record(work / SUMS)],
-                pypi_files=list(files.values()), audit=audit)
+    plan = dict(**info, repo=github.repo, build_run_id=run_id, build_run_attempt=len(audit),
+                 expected_sha=sha, notes_sha256=hashlib.sha256(notes).hexdigest(), artifact_ids=ids,
+                 github_assets=[*files.values(), local_record(work / MANIFEST), local_record(work / SUMS)],
+                 pypi_files=list(files.values()), audit=audit)
+    require(github.current_run(run_id, sha) == (branch, len(audit)), 'Run changed during preflight')
+    return plan
 
 
 def plan_files(plan: Record) -> dict[str, Record]:
@@ -387,7 +389,7 @@ def find_release(github: GitHub, desired: Record) -> Record | None:
     require(len(matches) == 1 and positive(release['id']) and type(release['draft']) is bool
             and release['name'] == desired['name'] and release['prerelease'] is desired['prerelease']
             and normalize(release['body']) == normalize(desired['body'])
-            and (not release['draft'] or release['target_commitish'] == desired['target_commitish']),
+            and release.get('target_commitish') == desired['target_commitish'],
             'Conflicting GitHub Release')
     return release
 
@@ -488,6 +490,10 @@ def pypi_files(transport: Transport, version: str, files: dict[str, Record]) -> 
 
 
 def prepare_pypi(plan: Record, directory: Path, stage: Path, transport: Transport = request) -> Record:
+    work = directory.parent.resolve()
+    destination = stage.resolve()
+    require(not destination.is_relative_to(work) and not work.is_relative_to(destination),
+            'PyPI staging and preflight directories must be separate')
     files = plan_files(plan)
     check_local(directory, files)
     found = pypi_files(transport, plan['version'], files)

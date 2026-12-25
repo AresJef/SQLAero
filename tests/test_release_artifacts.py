@@ -10,6 +10,7 @@ from collections.abc import Mapping
 import csv
 from email.message import Message
 import hashlib
+from http.client import HTTPMessage
 import io
 from importlib.util import find_spec
 import json
@@ -21,7 +22,9 @@ import sys
 import tarfile
 import tomllib
 from typing import Any
+from unittest.mock import patch
 from urllib.error import HTTPError
+from urllib.request import HTTPRedirectHandler, Request
 from zipfile import ZipFile, ZipInfo
 
 import pytest
@@ -1564,7 +1567,7 @@ def test_reject_green_reruns_and_excess_failures(history: tuple[str, ...]) -> No
 @pytest.mark.parametrize('case', [
     'manual', 'concurrency', 'raw_details', 'runner', 'steps', 'unsupported', 'empty_labels', 'other_repo',
     'wrong_app', 'wrong_sha', 'wrong_id', 'no_annotations', 'count', 'no_failure', 'wrong_path', 'mixed',
-    'missing_phrase', 'success_only', 'late_cancel',
+    'missing_phrase', 'success_only', 'late_cancel', 'split_cancel',
 ])
 def test_cancelled_attempt_requires_positive_hosted_evidence(case: str) -> None:
     api = OfflineRelease('cancelled', 'success')
@@ -1575,6 +1578,8 @@ def test_cancelled_attempt_requires_positive_hosted_evidence(case: str) -> None:
     annotation = annotations[0]
     if case == 'manual':
         annotation['message'] += ' manually cancelled'
+    elif case == 'split_cancel':
+        annotation.update(title='Cancelled', raw_details='by operator')
     elif case == 'concurrency':
         annotation['title'] = 'Superseded by newer request'
     elif case == 'raw_details':
@@ -1877,12 +1882,14 @@ def index_rows(plan: Row) -> list[Row]:
 
 
 @pytest.mark.parametrize('present', [0, 17, 41])
-def test_stage_only_missing_pypi_files(tmp_path: Path, candidate: tuple[OfflineRelease, Row], present: int) -> None:
+def test_stage_only_missing_pypi_files(
+    tmp_path: Path, tmp_path_factory: pytest.TempPathFactory, candidate: tuple[OfflineRelease, Row], present: int,
+) -> None:
     api, plan = candidate
     rows = index_rows(plan)
     if present:
         api.replies[PYPI] = dict(urls=rows[:present])
-    stage = tmp_path / 'upload'
+    stage = tmp_path_factory.mktemp('pypi') / 'upload'
     local = tmp_path / 'validated-distributions'
     result = publish.prepare_pypi(plan, local, stage, api.transport)
     missing = sorted(row['filename'] for row in rows[present:])
@@ -1894,10 +1901,12 @@ def test_stage_only_missing_pypi_files(tmp_path: Path, candidate: tuple[OfflineR
 
 @pytest.mark.parametrize('case', ['hash', 'extra', 'duplicate', 'invalid', 'timeout', 'offline', '403', '429',
                                   '503', 'changed', 'extra_local', 'subdir'])
-def test_pypi_uncertainty_never_stages_files(tmp_path: Path, candidate: tuple[OfflineRelease, Row], case: str) -> None:
+def test_pypi_uncertainty_never_stages_files(
+    tmp_path: Path, tmp_path_factory: pytest.TempPathFactory, candidate: tuple[OfflineRelease, Row], case: str,
+) -> None:
     api, plan = candidate
     local = tmp_path / 'validated-distributions'
-    stage = tmp_path / 'upload'
+    stage = tmp_path_factory.mktemp('pypi') / 'upload'
     rows = index_rows(plan)
     api.replies[PYPI] = dict(urls=rows)
     if case == 'hash':
@@ -2017,3 +2026,78 @@ def test_draft_stays_private_if_final_readback_changes(
     with pytest.raises(ValueError):
         publish.publish_github(api.client, plan, tmp_path)
     assert len(api.writes) == 45 and api.releases[0]['draft'] is True
+
+
+@pytest.mark.parametrize('target', ['b' * 40, 'main', None])
+@pytest.mark.parametrize('missing_asset', [False, True])
+def test_public_release_requires_exact_target_before_reuse_or_upload(
+    tmp_path: Path, published: tuple[OfflineRelease, Row], target: str | None, missing_asset: bool,
+) -> None:
+    api, plan = published
+    release = api.releases[0]
+    assert release['draft'] is False and len(api.assets) == 43
+    if target is None:
+        del release['target_commitish']
+    else:
+        release['target_commitish'] = target
+    if missing_asset:
+        api.assets.pop()
+    with pytest.raises(ValueError):
+        publish.publish_github(api.client, plan, tmp_path)
+    assert not api.writes
+
+
+@pytest.mark.parametrize('resource', ['/actions/artifacts/10/zip', NOTES])
+@pytest.mark.parametrize('change', [
+    dict(run_attempt=2, status='in_progress', conclusion=None), dict(run_attempt=2),
+    dict(head_branch=TAG), dict(head_sha='b' * 40), dict(status='queued'), dict(conclusion='failure'),
+])
+def test_preflight_cli_rejects_run_drift_during_download(
+    tmp_path: Path, bundle: tuple[OfflineRelease, Row, dict[str, bytes]], monkeypatch: pytest.MonkeyPatch,
+    resource: str, change: Row,
+) -> None:
+    api, manifest, files = bundle
+    prepare_archives(api, manifest, files)
+    payload = api.replies[resource]
+
+    def download() -> bytes:
+        api.replies[RUN].update(change)
+        return payload
+
+    api.replies[resource] = download
+    def client(repo: str) -> publish.GitHub:
+        assert repo == REPO
+        return api.client
+
+    monkeypatch.setattr(publish, 'GitHub', client)
+    monkeypatch.setattr(sys, 'argv', ['release_publish.py', 'preflight', '--repo', REPO, '--build-run-id', '42',
+                                      '--expected-sha', COMMIT, '--work-dir', str(tmp_path)])
+    with pytest.raises(ValueError):
+        publish.main()
+    assert resource in api.reads and not api.writes
+    assert not (tmp_path / 'publish-plan.json').exists()
+
+
+@pytest.mark.parametrize('relative', ['.', '..', 'upload', 'validated-distributions', 'validated-distributions/upload'])
+def test_pypi_staging_requires_separate_directory(
+    tmp_path: Path, candidate: tuple[OfflineRelease, Row], relative: str,
+) -> None:
+    api, plan = candidate
+    local = tmp_path / 'validated-distributions'
+    with pytest.raises(ValueError):
+        publish.prepare_pypi(plan, local, tmp_path / relative, api.transport)
+    assert PYPI not in api.reads and len(list(local.iterdir())) == 41
+
+
+def test_artifact_redirect_drops_github_authorization(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv('GH_TOKEN', 'offline-token')
+    with patch.object(publish, 'urlopen') as opener:
+        response = opener.return_value.__enter__.return_value
+        response.status = 200
+        response.read.return_value = b'archive'
+        assert publish.GitHub(REPO).download('/actions/artifacts/10/zip') == b'archive'
+    first: Request = opener.call_args.args[0]
+    assert first.get_header('Authorization') == 'Bearer offline-token'
+    redirect = HTTPRedirectHandler().redirect_request(
+        first, io.BytesIO(), 302, 'Found', HTTPMessage(), 'https://storage.example.invalid/archive')
+    assert redirect is not None and not redirect.has_header('Authorization')
