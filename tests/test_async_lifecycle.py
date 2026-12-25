@@ -392,7 +392,7 @@ def tls_context(tmp_path: Path) -> ssl.SSLContext:
         os.environ.get("SQLAERO_OPENSSL", "openssl"), "req", "-x509", "-newkey",
         "rsa:2048", "-nodes", "-keyout", str(key), "-out", str(cert),
         "-days", "1", "-subj", "/CN=localhost",
-    ], check=True, capture_output=True)
+    ], check=True, capture_output=True, timeout=30)
     context.load_cert_chain(cert, key)
     return context
 

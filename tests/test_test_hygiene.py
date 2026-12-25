@@ -31,7 +31,7 @@ class HygieneTests(unittest.TestCase):
     def cli(self, *args: str, status: int = 0) -> str:
         result = subprocess.run(
             [sys.executable, "-O", "-I", "-S", "-B", hygiene.__file__, *args],
-            capture_output=True, text=True,
+            capture_output=True, text=True, timeout=30,
         )
         self.assertEqual(result.returncode, status, (args, result.stdout, result.stderr))
         return result.stdout
@@ -76,6 +76,8 @@ class HygieneTests(unittest.TestCase):
             "PY-BARE-TYPE-IGNORE": ["# type: ignore", "# pyright: ignore", "# pyright: basic",
                                     "# pyright: off", "# type: ignore[]", "# type: ignore[x] # pyright: ignore"],
             "PY-CROSS-TEST-IMPORT": [
+                "subprocess.run([sys.executable, '-c', 'from tests.test_other import f'])",
+                "subprocess.Popen(args=('python', '-c', 'import tests.test_other as mod'))",
                 "import test_other", "from test_other import f", "from tests import test_other",
                 "importlib.import_module('tests.test_other')", "import_module('test_other')",
                 "sys.path.insert(0, str(Path(__file__).parent))", "sys.path.insert(0, 'tests')",
@@ -203,7 +205,17 @@ def test_fixture():
                 '#[test] fn child() { let o = Command::new(current_exe()?).arg("--exact").output()?; '
                 'assert!(o.status.success()); /* o.stdout.contains("1 passed") */ }',
             ],
+            "RS-SILENT-RETURN": [
+                '#[test] fn bad() { if std::env::var_os("LIVE").is_none() { return; } run(); }',
+            ],
+            "RS-MACHINE-PATH": [
+                'const ROOT: &str = "/' + 'Users/name";',
+                'fn local() { let path = r"/private/tmp/' + 'sqlaero-mysql-501"; }',
+            ],
             "RS-EVIDENCE-WRITE": [
+                '#[test] fn save() { fs::write("dist/out", data); }',
+                r'fn save() { let dir = r"..\dist\run"; File::create(dir); }',
+                r'fn save() { fs::create_dir_all(r"evidence\run"); }',
                 '#[test] fn save() { let dir = root.join("../../evidence/data"); fs::write(dir.join("x"), data); }',
                 '#[test] fn save() { fs::write("evidence/x", data); }',
                 '#[test] fn save() { File::create("evidence/y"); }',
@@ -236,9 +248,23 @@ def test_fixture():
                  '#[test] fn read() { OpenOptions::new().read(true).write(false).open("evidence/ref"); }')
         self.assertEqual(hygiene.check(self.root), [])
 
+    def test_subprocess_controls(self) -> None:
+        self.put("tests/test_process.py", """
+example = 'import tests.test_other'
+subprocess.run(['python', '-c', 'from tests.test_process import helper'])
+subprocess.run(['python', '-c', '# from tests.test_other import f'])
+subprocess.Popen(['python', '-c', 'print("import tests.test_other")'])
+subprocess.check_call(['python', '-c', 'import tests._support.commands'])
+""")
+        self.assertEqual(hygiene.check(self.root), [])
+
     def test_rust_controls(self) -> None:
         self.put("crates/probe/src/retry.rs", '''
 fn retry() { thread::sleep(delay); }
+fn save() { fs::write("scratch", "dist/payload"); fs::read("dist/ref"); }
+#[test] fn checked() { assert!(ready()); if std::env::var_os("LIVE").is_none() { return; } }
+#[test] fn reported() { if std::env::var_os("LIVE").is_none() { println!("SQLAERO_RUST_NA:case:why"); return; } }
+#[test] fn branch() { if value.is_none() { return; } run(); }
 #[test] fn a_valid_name() { attempt()?; }
 #[test] fn other() { do_work().unwrap(); }
 #[test] fn peer() { spawn(|| { if eof { return; } }); }
@@ -330,7 +356,7 @@ const C: &CStr = cr#"#[ignore]"#;
         exact = ("--allow-skips-json", str(allow))
         report = json.loads(self.cli("--verify-junit", *args, *exact))
         self.assertEqual(report, dict(tests=3, skipped=1, actual_passed=2, boundary_only=1, effective_passed=1))
-        self.cli("verify-junit", *args, "--allow-skip-reason", "ABI")
+        self.cli("verify-junit", *args, "--allow-skip-reason", "ABI", status=2)
         self.cli("verify-junit", *args, status=1)
         for extra in (("--max-boundary-ratio", "0.49"), ("--min-passed", "2"), ("--runner-exit", "2")):
             self.cli("verify-junit", *args, *exact, *extra, status=1)
@@ -349,7 +375,7 @@ const C: &CStr = cr#"#[ignore]"#;
             negatives.append(suite(f'<testcase name="bad">{mark}</testcase>'))
         for xml in negatives:
             with self.assertRaises(ValueError, msg=str(xml)):
-                hygiene.verify_junit(self.put("cases.xml", xml), ["ABI"], None, 1, 1.0)
+                hygiene.verify_junit(self.put("cases.xml", xml), {("module", "skip", "ABI")}, 1, 1.0)
         self.put("cases.xml", "<broken")
         self.cli("verify-junit", *args, status=1)
         path.unlink()

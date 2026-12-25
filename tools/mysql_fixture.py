@@ -48,10 +48,17 @@ def fixture_root() -> Path:
     resolved = root.resolve()
     if root.is_symlink() or contains_directory(resolved, Path.cwd()) or contains_directory(resolved, REPOSITORY):
         raise ValueError(f'Unsafe SQLAERO_TEST_MYSQL_ROOT: {root}')
+    check_destination(root, 'SQLAERO_TEST_MYSQL_ROOT')
+    return resolved
+
+
+def check_destination(path: Path, option: str = '--output') -> None:
+    """Reject writes under protected checkout directories, including aliases."""
+    resolved = path.resolve()
     for name in ('evidence', 'dist'):
         protected = REPOSITORY / name
         if contains_directory(protected, resolved) or resolved.is_relative_to(protected.resolve()):
-            raise ValueError(f'Unsafe SQLAERO_TEST_MYSQL_ROOT: {root}')
+            raise ValueError(f'Unsafe {option}: {path}')
         if not protected.exists():
             # The first creation has no inode yet. Probe case handling in this checkout.
             for part in (resolved, *resolved.parents):
@@ -62,8 +69,7 @@ def fixture_root() -> Path:
                     probe = REPOSITORY
                 alias = probe.with_name(probe.name.swapcase())
                 if part.name == name or (alias.exists() and alias.samefile(probe)):
-                    raise ValueError(f'Unsafe SQLAERO_TEST_MYSQL_ROOT: {root}')
-    return resolved
+                    raise ValueError(f'Unsafe {option}: {path}')
 
 
 ROOT = fixture_root()
@@ -116,13 +122,16 @@ def run(command: list[str], *, data: str | None = None) -> str:
 
 def diagnostics(destination: Path) -> None:
     """Export only known logs, never account state, option files or private keys."""
+    check_destination(destination)
     destination.mkdir(parents=True, exist_ok=True)
     for label in VERSIONS:
         for name in ('initialize.log', 'server.log', 'launcher.log'):
             path = ROOT / label / name
             if path.is_file():
                 text = path.read_text(encoding='utf-8', errors='replace')
-                (destination / f'mysql-{label}-{name}').write_text(redact(text), encoding='utf-8')
+                output = destination / f'mysql-{label}-{name}'
+                check_destination(output)
+                output.write_text(redact(text), encoding='utf-8')
 
 
 def write_private(path: Path, content: str) -> None:
@@ -143,6 +152,7 @@ def openssl_program() -> str:
 
 def feature_environment(output: Path) -> None:
     """Opt in only this owned fixture to mutable TLS tests in the Actions job."""
+    check_destination(output)
     openssl = openssl_program()
     with output.open('a', encoding='utf-8') as stream:
         stream.write(f'SQLAERO_OPENSSL={openssl}\n')
@@ -382,13 +392,15 @@ def main() -> None:
             parser.error('diagnostics requires --output')
         diagnostics(arguments.output)
         return
+    if arguments.action == 'environment':
+        if arguments.output is None:
+            parser.error('environment requires --output')
+        check_destination(arguments.output)
     ROOT.mkdir(mode=0o700, exist_ok=True)
     if ROOT.is_symlink() or (os.name == 'posix' and ROOT.stat().st_uid != os.getuid()):
         raise RuntimeError('Fixture root must be owned by the current user and not be a symlink')
     ROOT.chmod(0o700)
     if arguments.action == 'environment':
-        if arguments.output is None:
-            parser.error('environment requires --output')
         feature_environment(arguments.output)
         return
     if arguments.action == 'clients':

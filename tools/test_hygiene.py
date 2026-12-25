@@ -38,6 +38,7 @@ DIRECTIVE = re.compile(
     r"#\s*(?:(?:type|pyright)\s*:\s*ignore\b(?!\s*\[[\w.-]+(?:\s*,\s*[\w.-]+)*\])"
     r"|pyright\s*:\s*(?:basic|off)\b)"
 )
+PROTECTED = re.compile(r"(?:^|[/\\])(?:evidence|dist)(?:[/\\]|$)")
 CROSS = re.compile(r"^(?:tests\.)?test_")
 type Hit = tuple[int, str, str]
 
@@ -78,7 +79,7 @@ def protected(node: ast.expr, names: set[str]) -> bool:
         return protected(node.func.value, names) or any(protected(arg, names) for arg in node.args)
     if isinstance(node, ast.Call) and symbol(node.func) in {"Path", "pathlib.Path", "str", "os.path.join"}:
         return any(protected(arg, names) for arg in node.args)
-    return bool(re.search(r"(?:^|[/\\])(?:evidence|dist)(?:[/\\]|$)", literal(node)))
+    return bool(PROTECTED.search(literal(node)))
 
 
 def writes_protected(call: ast.Call, names: set[str]) -> bool:
@@ -157,6 +158,32 @@ def is_tests_directory(node: ast.expr) -> bool:
     return literal(node).rstrip("/").split("/")[-1] == "tests"
 
 
+def subprocess_import(call: ast.Call, path: Path) -> bool:
+    command = call.args[0] if call.args else next((kw.value for kw in call.keywords if kw.arg == "args"), None)
+    if command is None:
+        return False
+    current = ".".join(path.with_suffix("").parts)
+    parts = command.elts if isinstance(command, (ast.List, ast.Tuple)) else [command]
+    for part in parts:
+        script = literal(part)
+        if "tests.test_" not in script:
+            continue
+        try:
+            tree = ast.parse(script)
+        except (SyntaxError, ValueError):
+            continue
+        for statement in ast.walk(tree):
+            if isinstance(statement, ast.ImportFrom):
+                imports = [statement.module or ""]
+            elif isinstance(statement, ast.Import):
+                imports = [alias.name for alias in statement.names]
+            else:
+                continue
+            if any(name.startswith("tests.test_") and name != current for name in imports):
+                return True
+    return False
+
+
 def python_hits(path: Path, source: str) -> Iterator[Hit]:
     tests = path.parts[0] == "tests"
     module = tests and (path.name.startswith("test_") or path.name.endswith("_test.py"))
@@ -197,13 +224,13 @@ def python_hits(path: Path, source: str) -> Iterator[Hit]:
         return
     aliases: dict[str, str] = {}
     for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module == "pytest":
+        if isinstance(node, ast.ImportFrom) and node.module in {"pytest", "subprocess"}:
             for alias in node.names:
-                aliases[alias.asname or alias.name] = "pytest." + alias.name
+                aliases[alias.asname or alias.name] = f"{node.module}.{alias.name}"
         elif isinstance(node, ast.Import):
             for alias in node.names:
-                if alias.name == "pytest" and alias.asname:
-                    aliases[alias.asname] = "pytest"
+                if alias.name in {"pytest", "subprocess"} and alias.asname:
+                    aliases[alias.asname] = alias.name
 
     def resolve(expr: ast.expr) -> str:
         base, dot, rest = symbol(expr).partition(".")
@@ -243,6 +270,10 @@ def python_hits(path: Path, source: str) -> Iterator[Hit]:
             if (reason is None or isinstance(reason, ast.Constant) and not literal(reason).strip()
                     or "pre-API" in literal(reason) or any(symbol(t) == "MISSING_API" for t in ast.walk(node))):
                 yield node.lineno, "PY-UNREASONED-SKIP", "missing or retired reason -> document prerequisite"
+        if module and name in {
+            "subprocess.run", "subprocess.Popen", "subprocess.call", "subprocess.check_call", "subprocess.check_output",
+        } and subprocess_import(node, path):
+            yield node.lineno, "PY-CROSS-TEST-IMPORT", "subprocess test import -> extract shared support"
         if module and node.args:
             if name in {"importlib.import_module", "import_module"} and CROSS.match(literal(node.args[0])):
                 yield node.lineno, "PY-CROSS-TEST-IMPORT", "dynamic test import -> extract shared support"
@@ -253,6 +284,10 @@ def python_hits(path: Path, source: str) -> Iterator[Hit]:
 RUST_FN = re.compile(
     r"(?P<attrs>(?:#\s*\[[^\]]*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?"
     r"\bfn\s+(?P<name>\w+)\s*\([^;{]*\{"
+)
+SILENT_ENV_RETURN = re.compile(
+    r"\s*(if\s+std\s*::\s*env\s*::\s*var_os\s*\([^()]*\)\s*\.\s*is_none\s*\(\s*\)"
+    r"\s*\{\s*return\s*;\s*\})"
 )
 TEST_ATTR = re.compile(r"#\s*\[\s*(?:tokio\s*::\s*)?test\b")
 IGNORE = re.compile(r"#\s*\[\s*ignore\b[^\]]*\]")
@@ -281,6 +316,10 @@ def rust_hits(source: str, docs: str | None) -> Iterator[Hit]:
     def literals(start: int, end: int) -> list[str]:
         return [value for pos, value in strings.items() if start <= pos < end]
 
+    for offset, value in strings.items():
+        if MACHINE.search(value):
+            yield line(offset), "RS-MACHINE-PATH", "local path -> derive from environment"
+
     groups: dict[int, list[tuple[str, int]]] = {}
     for fn in RUST_FN.finditer(code):
         name = fn["name"]
@@ -293,6 +332,8 @@ def rust_hits(source: str, docs: str | None) -> Iterator[Hit]:
                     or docs is not None and not re.search(rf"\b{re.escape(name)}\b", docs)):
                 yield line(ignore.start()), "RS-IGNORE-REASON", f"{name} -> give reason and list in testing guide"
         if TEST_ATTR.search(fn["attrs"]):
+            if silent := SILENT_ENV_RETURN.match(body):
+                yield line(start + silent.start(1)), "RS-SILENT-RETURN", "missing environment -> report prerequisite"
             if re.fullmatch(r"\s*(?:assert\s*!\s*\(\s*true\s*,?\s*\)\s*;?\s*)?", body):
                 yield line(fn.start("name")), "RS-EMPTY-TEST", "empty test -> exercise behavior"
             if re.match(r"[abc]_", name):
@@ -328,10 +369,10 @@ def rust_hits(source: str, docs: str | None) -> Iterator[Hit]:
                         break
             if not verified:
                 yield line(command.start()), "RS-REEXEC-ZERO", "exact re-exec -> check stdout for one pass"
-        if "evidence" in source[start:end]:
+        if any(name in source[start:end] for name in ("evidence", "dist")):
             aliases: set[str] = set()
             for statement in LET.finditer(code, start, end):
-                if any("evidence" in Path(v).parts for v in literals(statement.start(), statement.end())):
+                if any(PROTECTED.search(v) for v in literals(statement.start(), statement.end())):
                     aliases.add(statement[1])
             for write in WRITE.finditer(code, start, end):
                 if write.group().startswith("OpenOptions") and not WRITE_OPTION.search(write.group()):
@@ -339,7 +380,7 @@ def rust_hits(source: str, docs: str | None) -> Iterator[Hit]:
                 # fs::write's second argument is payload, not the destination.
                 target = write.group().split(",", 1)[0]
                 values = literals(write.start(), write.start() + len(target))
-                if (any("evidence" in Path(v).parts for v in values)
+                if (any(PROTECTED.search(v) for v in values)
                         or aliases.intersection(re.findall(r"\b\w+\b", target))):
                     yield line(write.start()), "RS-EVIDENCE-WRITE", "protected output -> use scratch path"
     for group in groups.values():
@@ -478,7 +519,7 @@ def allowed_skips(path: Path) -> set[Skip]:
     return result
 
 
-def verify_junit(path: Path, reasons: list[str], allowed: set[Skip] | None,
+def verify_junit(path: Path, allowed: set[Skip],
                  minimum: int, ratio: float) -> dict[str, int]:
     root = ET.parse(path).getroot()
     if root.tag not in {"testsuites", "testsuite"} or not 0 <= ratio <= 1:
@@ -510,8 +551,7 @@ def verify_junit(path: Path, reasons: list[str], allowed: set[Skip] | None,
                 skips = case.findall(".//skipped")
                 if skips:
                     message = skips[0].get("message", "")
-                    authorized = (*key, message) in allowed if allowed is not None else message in reasons
-                    if len(skips) != 1 or not authorized:
+                    if len(skips) != 1 or (*key, message) not in allowed:
                         raise ValueError(f"unauthorized skip {key}: {message}")
                     counts["skipped"] += 1
                 elif case.find(".//property[@name='verification_boundary']") is not None:
@@ -591,7 +631,6 @@ def main(argv: list[str]) -> int:
     cargo.add_argument("--require-target", action="append", default=[])
     junit = commands.add_parser("verify-junit")
     junit.add_argument("--xml", type=Path, required=True)
-    junit.add_argument("--allow-skip-reason", action="append", default=[])
     junit.add_argument("--allow-skips-json", type=Path, help="list of [classname, name, message] triples")
     junit.add_argument("--max-boundary-ratio", type=float, default=1.0)
     nogil = commands.add_parser("verify-nogil")
@@ -644,8 +683,8 @@ def main(argv: list[str]) -> int:
             default_target = binary_target(Path(command[0]).name) if command else "binary"
             report = verify_cargo(log, args.require_target, args.min_passed, default_target)
         elif args.action == "verify-junit":
-            allowed = allowed_skips(args.allow_skips_json) if args.allow_skips_json else None
-            report = verify_junit(args.xml, args.allow_skip_reason, allowed, args.min_passed, args.max_boundary_ratio)
+            allowed: set[Skip] = allowed_skips(args.allow_skips_json) if args.allow_skips_json else set()
+            report = verify_junit(args.xml, allowed, args.min_passed, args.max_boundary_ratio)
         else:
             result = subprocess.run([args.python, "-I", "-B", "-c", PROBE], stdout=subprocess.PIPE,
                                     text=True, check=True)

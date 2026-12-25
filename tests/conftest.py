@@ -11,7 +11,8 @@ def check_gil() -> None:
     enabled = getattr(sys, "_is_gil_enabled", None)
     forced = getattr(sys, "_xoptions", {}).get("gil") == "1"
     if enabled is not None and sysconfig.get_config_var("Py_GIL_DISABLED") == 1 and not forced:
-        assert enabled() is False, "a free-threaded test enabled the GIL"
+        if enabled() is not False:
+            raise AssertionError("a free-threaded test enabled the GIL")
 
 
 def pytest_sessionstart(session: pytest.Session) -> None:

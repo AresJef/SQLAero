@@ -233,3 +233,107 @@ def test_read_only_trees_follow_filesystem_aliases_before_creation(
         check(link / 'new/sub', True)
     check(checkout / '.local/run', False)
     assert not (protected / 'new').exists()
+
+
+MYSQL_ENV = Path(__file__).resolve().parent / '_support/mysql_env.py'
+
+
+@pytest.mark.parametrize('alias', ['relative', 'symlink'] if sys.platform != 'win32' else ['relative'])
+def test_environment_export_enables_mutable_tls_for_same_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, alias: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    parent = tmp_path / 'fixtures'
+    parent.mkdir()
+    if alias == 'symlink':
+        link = tmp_path / 'alias'
+        link.symlink_to(parent, target_is_directory=True)
+        root = link / 'owned'
+    else:
+        root = Path('fixtures/owned')
+    monkeypatch.setenv('SQLAERO_TEST_MYSQL_ROOT', str(root))
+    monkeypatch.setenv('SQLAERO_OPENSSL', sys.executable)
+    output = tmp_path / 'github-env'
+    monkeypatch.setattr(sys, 'argv', [mysql_fixture.__file__, 'environment', '--output', str(output)])
+    runpy.run_path(mysql_fixture.__file__, run_name='__main__')
+    exported = dict(line.split('=', 1) for line in output.read_text().splitlines())
+    expected = (parent / 'owned').resolve()
+    assert exported['SQLAERO_TEST_MUTABLE_TLS_ROOT'] == str(expected)
+    monkeypatch.setenv('SQLAERO_TEST_MUTABLE_TLS_ROOT', str(expected))
+    env = runpy.run_path(str(MYSQL_ENV))
+    assert env['ROOT'] == expected
+    assert env['requires_mutable_tls'].args[0] is False
+
+
+@pytest.mark.parametrize(('root', 'mutable'), [
+    (None, '.'), ('', '.'), (' ', ' '), ('owned', ''), ('owned', None), ('owned', 'owned/sub'),
+    ('owned', 'other'),
+])
+def test_mutable_tls_requires_two_explicit_matching_roots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, root: str | None, mutable: str | None,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / 'owned').mkdir()
+    (tmp_path / 'other').mkdir()
+    for name, value in [('SQLAERO_TEST_MYSQL_ROOT', root), ('SQLAERO_TEST_MUTABLE_TLS_ROOT', mutable)]:
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    env = runpy.run_path(str(MYSQL_ENV))
+    assert env['requires_mutable_tls'].args[0] is True
+    if not root or not root.strip():
+        with pytest.raises(RuntimeError):
+            env['fixture_state']('84')
+
+
+@pytest.mark.parametrize('action', ['diagnostics', 'environment'])
+@pytest.mark.parametrize('name', ['evidence', 'dist'])
+def test_fixture_output_rejects_protected_aliases_before_writing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, action: str, name: str,
+) -> None:
+    checkout = tmp_path / 'checkout'
+    checkout.mkdir()
+    protected = checkout / name
+    owned = tmp_path / 'owned'
+    monkeypatch.setattr(mysql_fixture, 'REPOSITORY', checkout)
+    monkeypatch.setattr(mysql_fixture, 'ROOT', owned)
+    monkeypatch.setenv('SQLAERO_OPENSSL', sys.executable)
+
+    def export(output: Path) -> None:
+        monkeypatch.setattr(sys, 'argv', ['mysql_fixture.py', action, '--output', str(output)])
+        mysql_fixture.main()
+
+    with pytest.raises(ValueError, match='--output'):
+        export(protected / 'new')
+    assert not protected.exists() and not owned.exists()
+    protected.mkdir()
+    aliases = [protected]
+    upper = checkout / name.upper()
+    if upper.exists() and upper.samefile(protected):
+        aliases.append(upper)
+    if sys.platform != 'win32':
+        link = tmp_path / 'alias'
+        link.symlink_to(protected, target_is_directory=True)
+        aliases.append(link)
+    for base in aliases:
+        with pytest.raises(ValueError, match='--output'):
+            export(base / 'new')
+        assert not (protected / 'new').exists() and not owned.exists()
+
+    logs = owned / '84'
+    logs.mkdir(parents=True)
+    (logs / 'server.log').write_text('ready')
+    external = tmp_path / 'external'
+    export(external)
+    if action == 'environment':
+        assert f'SQLAERO_TEST_MUTABLE_TLS_ROOT={owned}\n' in external.read_text()
+    else:
+        report = external / 'mysql-84-server.log'
+        assert report.read_text() == 'ready'
+        if sys.platform != 'win32':
+            report.unlink()
+            report.symlink_to(protected / 'log')
+            with pytest.raises(ValueError, match='--output'):
+                export(external)
+            assert not (protected / 'log').exists()

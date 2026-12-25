@@ -14,10 +14,27 @@ import pytest
 if TYPE_CHECKING:
     from sqlaero import Connection, ConnectOptions
 
-ROOT = Path(os.environ.get("SQLAERO_TEST_MYSQL_ROOT", ""))
+
+def _resolved_root(variable: str) -> Path | None:
+    raw = os.environ.get(variable, "")
+    if not raw.strip():
+        return None
+    try:
+        return Path(raw).resolve()
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def _mutable_tls_enabled() -> bool:
+    root = _resolved_root("SQLAERO_TEST_MYSQL_ROOT")
+    return root is not None and root == _resolved_root("SQLAERO_TEST_MUTABLE_TLS_ROOT")
+
+
+_selected_root = _resolved_root("SQLAERO_TEST_MYSQL_ROOT")
+ROOT = _selected_root or Path()
 mysql_marks = [
     pytest.mark.mysql,
-    pytest.mark.skipif(not os.environ.get("SQLAERO_TEST_MYSQL_ROOT"),
+    pytest.mark.skipif(_selected_root is None,
                        reason="requires explicitly selected owned MySQL fixtures"),
 ]
 
@@ -29,7 +46,7 @@ def requires_mysql[F: Callable[..., object]](function: F) -> F:
 
 
 def fixture_state(label: str) -> dict[str, Any]:
-    if not os.environ.get("SQLAERO_TEST_MYSQL_ROOT"):
+    if _selected_root is None or not os.environ.get("SQLAERO_TEST_MYSQL_ROOT", "").strip():
         raise RuntimeError("select an owned MySQL fixture first")
     return json.loads((ROOT / label / "state.json").read_text())
 
@@ -113,7 +130,7 @@ def tls_live(label: str, **overrides: Any) -> Connection:
 
 
 requires_mutable_tls = pytest.mark.skipif(
-    os.environ.get('SQLAERO_TEST_MUTABLE_TLS_ROOT') != str(ROOT),
+    not _mutable_tls_enabled(),
     reason='requires explicit opt-in to reload the selected owned fixture TLS',
 )
 

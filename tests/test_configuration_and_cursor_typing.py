@@ -47,7 +47,7 @@ def test_installed_final_types_match_the_contract(
     configuration.write_text(json.dumps({
         "include": [positive.name, negative.name],
         "extraPaths": [str(Path(sqlaero.__file__).parent.parent)],
-        "typeCheckingMode": "strict", "pythonVersion": "3.13",
+        "typeCheckingMode": "strict", "pythonVersion": f"{sys.version_info.major}.{sys.version_info.minor}",
     }))
     result = subprocess.run(
         ["pyright", "--outputjson", "--pythonpath", sys.executable, "--project", str(configuration)],

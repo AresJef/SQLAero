@@ -821,7 +821,9 @@ def test_deep_local_return_preserves_task_wakeup() -> None:
                 return remaining(depth + 1)
             except RecursionError:
                 return depth
-        for depth in (0, *range(980, 993)):
+
+        limit = remaining()
+        for depth in (0, *(limit - margin for margin in range(17, 4, -1))):
             with capture(server) as settings:
                 asyncio.run(run(settings, depth))
     """))
