@@ -173,12 +173,9 @@ jobs:
         if: ${{ !inputs.published }}
         run: |
           set -euo pipefail
-          split=$(python -c 'from tools.release_artifacts import split_probe_builds; print(int(split_probe_builds()))')
-          if [[ "$split" == 1 ]]; then
-            maturin build --release --locked --features internal-probes --interpreter python --out internal-wheels
-            python -m pip install --force-reinstall --no-deps internal-wheels/*.whl
-            python tools/release_artifacts.py identity --kind original --wheel internal-wheels/*.whl --output probe-evidence/internal/identity.json
-          fi
+          maturin build --release --locked --features internal-probes --interpreter python --out internal-wheels
+          python -m pip install --force-reinstall --no-deps internal-wheels/*.whl
+          python tools/release_artifacts.py identity --kind original --wheel internal-wheels/*.whl --output probe-evidence/internal/identity.json
           python tests/_native_signal.py --pytest -q --internal-probes tests/test_async_*.py --junitxml=probe-evidence/internal.xml
           python tools/release_artifacts.py probe-results --xml probe-evidence/internal.xml --providers probe-evidence/providers.json --allow-skips probe-evidence/internal-skips.json
           python -I -B tools/test_hygiene.py verify-junit --xml probe-evidence/internal.xml --allow-skips-json probe-evidence/internal-skips.json

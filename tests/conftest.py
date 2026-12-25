@@ -7,8 +7,6 @@ import sysconfig
 
 import pytest
 
-from tools.release_artifacts import split_probe_builds
-
 PROBE_SYMBOLS = ("_async_exit_test", "_async_start", "_async_loopback", "_AsyncPeer", "_AsyncBatch")
 
 
@@ -33,26 +31,24 @@ def check_gil() -> None:
 
 def pytest_sessionstart(session: pytest.Session) -> None:
     check_gil()
-    if split_probe_builds():
-        check_probe_symbols(import_module("sqlaero._sqlaero"), session.config.getoption("--internal-probes") is True)
-        check_gil()
+    check_probe_symbols(import_module("sqlaero._sqlaero"), session.config.getoption("--internal-probes") is True)
+    check_gil()
 
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     """Mark shared server mutations before pytest evaluates -m expressions."""
     probes = config.getoption("--internal-probes")
-    if probes or split_probe_builds():
-        selected: list[pytest.Item] = []
-        deselected: list[pytest.Item] = []
-        for item in items:
-            internal = item.get_closest_marker("internal_probe") is not None
-            if internal == probes:
-                selected.append(item)
-            else:
-                deselected.append(item)
-        config.hook.pytest_deselected(items=deselected)
-        items[:] = selected
+    selected: list[pytest.Item] = []
+    deselected: list[pytest.Item] = []
+    for item in items:
+        internal = item.get_closest_marker("internal_probe") is not None
+        if internal == probes:
+            selected.append(item)
+        else:
+            deselected.append(item)
+    config.hook.pytest_deselected(items=deselected)
+    items[:] = selected
     for item in items:
         uses_local = isinstance(item, pytest.Function) and "local_server" in item.fixturenames
         if uses_local or item.get_closest_marker("mutable_tls") is not None:

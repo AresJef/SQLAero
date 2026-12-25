@@ -412,13 +412,10 @@ def prepare_manifest(
                 report: dict[str, object] = {'platform': target, 'free_threaded': free, 'unavailable': {}}
                 (folder / f'{kind}-providers.json').write_text(json.dumps(report))
             names = PARALLEL_NAMES[:windows_count] if target.startswith('windows-') else (UNIX_NAME,)[:unix_count]
-            passes = release_artifacts.RELEASE_CASES.copy()
-            if not release_artifacts.split_probe_builds():
-                passes.update(release_artifacts.PROBE_CASES)
             write_skips(folder / f'python-{kind}.xml', names,
                         'tests.test_benchmark_parallel' if target.startswith('windows-')
                         else 'tests.test_public_connection',
-                        PARALLEL_REASON if target.startswith('windows-') else UNIX_REASON, passes)
+                        PARALLEL_REASON if target.startswith('windows-') else UNIX_REASON, release_artifacts.RELEASE_CASES)
 
     def wheel_record(path: Path) -> dict[str, object]:
         return records[path.name]
@@ -589,7 +586,7 @@ sys.exit(pytest.main(sys.argv[2:], plugins=[Export()]))
     nodes: set[str] = set(collected['nodes'])
     assert len(nodes) == len(collected['nodes'])
     probes = set[str](collected['probes'])
-    selected = nodes - probes if release_artifacts.split_probe_builds() else nodes
+    selected = nodes - probes
     assert set(collected['selected']) == selected
 
     def node_ids(cases: set[tuple[str, str]]) -> set[str]:
@@ -1176,10 +1173,9 @@ def test_shared_arrow_case_na_needs_the_fixed_provider_gap(
     if (module, name) in release_artifacts.PROBE_CASES:
         policy = release_artifacts.allowed_skips('windows-arm64', json.loads(capabilities.read_text()), probes=True)
         assert (policy.get((module, name)) == reason) == declared
-        if release_artifacts.split_probe_builds():
-            with pytest.raises(AssertionError, match='Unexpected skipped requirement'):
-                release_artifacts.test_totals(report, 'windows-arm64', capabilities)
-            return
+        with pytest.raises(AssertionError, match='Unexpected skipped requirement'):
+            release_artifacts.test_totals(report, 'windows-arm64', capabilities)
+        return
     if declared:
         assert release_artifacts.test_totals(report, 'windows-arm64', capabilities)['skipped'] == len(PARALLEL_NAMES) + 1
     else:
@@ -1339,9 +1335,8 @@ def test_windows_pool_skips_are_exact_on_both_abis(tmp_path: Path, target: str, 
              if module != 'tests.test_tls_expansion']
     assert len(release_artifacts.WINDOWS_POOL_NA) == 46
     assert len(cases) == 46 + 8
-    if release_artifacts.split_probe_builds():
-        cases = [case for case in cases if case[:2] not in release_artifacts.PROBE_CASES]
-        assert len(cases) == 46 + 4
+    cases = [case for case in cases if case[:2] not in release_artifacts.PROBE_CASES]
+    assert len(cases) == 46 + 4
     report, capabilities = feature_report(tmp_path, target, free, cases)
     assert release_artifacts.test_totals(report, target, capabilities)['skipped'] == 24 + len(cases)
     with pytest.raises(AssertionError, match='Unexpected skipped requirement'):
@@ -2200,19 +2195,18 @@ def test_artifact_redirect_drops_github_authorization(monkeypatch: pytest.Monkey
 
 
 def test_probe_build_contract(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    manifest = tmp_path / 'crates/sqlaero-python/Cargo.toml'
-    manifest.parent.mkdir(parents=True)
+    # The standalone report reader must enforce the same policy without a checkout.
     monkeypatch.setattr(release_artifacts, 'ROOT', tmp_path)
-    manifest.write_text('[features]\n# internal-probes = []\n')
-    assert not release_artifacts.split_probe_builds()
-    manifest.write_text('[features]\ninternal-probes = []\n')
-    assert release_artifacts.split_probe_builds()
     report = tmp_path / 'release.xml'
     write_skips(report, (), '', '', release_artifacts.RELEASE_CASES)
     assert release_artifacts.test_totals(report, full_suite=True)['tests'] == 271
     write_skips(report, (), '', '', release_artifacts.RELEASE_CASES | release_artifacts.PROBE_CASES)
     with pytest.raises(AssertionError):
         release_artifacts.test_totals(report, full_suite=True)
+    with pytest.raises(AssertionError, match='Probe cases in release suite'):
+        release_artifacts.test_totals(report)
+    with pytest.raises(AssertionError, match='Incorrect probe suite'):
+        release_artifacts.test_totals(report, probes=True)
     symbols = {name: object() for name in (
         '_async_exit_test', '_async_start', '_async_loopback', '_AsyncPeer', '_AsyncBatch')}
     conftest.check_probe_symbols(SimpleNamespace(), False)
@@ -2252,7 +2246,9 @@ def test_probe_skips_require_exact_platform_and_provider(tmp_path: Path) -> None
     probes = release_artifacts.allowed_skips(target, capabilities, probes=True)
     assert not release.keys() & probes.keys()
     default = release_artifacts.allowed_skips(target, capabilities)
-    assert default == (release if release_artifacts.split_probe_builds() else release | probes)
+    assert default == release
+    assert not default.keys() & release_artifacts.PROBE_CASES
+    assert probes.keys() <= release_artifacts.PROBE_CASES
     assert len(probes) == 4 + 11 + 3
     assert probes['tests.test_async_runtime', 'test_two_forks_preserve_parent_socket_and_isolate_failure'] == (
         'requires os.register_at_fork')

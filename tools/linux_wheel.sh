@@ -220,17 +220,14 @@ if [[ "$mode" != packaging ]]; then
 fi
 if [[ "$mode" == probe ]]; then
   if [[ "${RUN_INTERNAL_PROBES:-0}" == 1 ]]; then
-    split=$(python -c 'from tools.release_artifacts import split_probe_builds; print(int(split_probe_builds()))')
-    if [[ "$split" == 1 ]]; then
-      phase internal-build maturin build --release --locked --target "$target" --features internal-probes \
-        --compatibility "$compatibility" --interpreter python --out internal-wheels
-      if [[ "$LINUX_LIBC" == musl ]]; then
-        python tools/release_artifacts.py add-musl-licenses --wheel internal-wheels/*.whl
-      fi
-      python -m pip install --force-reinstall --no-deps internal-wheels/*.whl
-      python tools/release_artifacts.py identity --kind original --wheel internal-wheels/*.whl \
-        --output "$evidence/internal/identity.json"
+    phase internal-build maturin build --release --locked --target "$target" --features internal-probes \
+      --compatibility "$compatibility" --interpreter python --out internal-wheels
+    if [[ "$LINUX_LIBC" == musl ]]; then
+      python tools/release_artifacts.py add-musl-licenses --wheel internal-wheels/*.whl
     fi
+    python -m pip install --force-reinstall --no-deps internal-wheels/*.whl
+    python tools/release_artifacts.py identity --kind original --wheel internal-wheels/*.whl \
+      --output "$evidence/internal/identity.json"
     python tests/_native_signal.py --pytest -q --internal-probes tests/test_async_*.py \
       --junitxml="$evidence/internal.xml"
     python tools/release_artifacts.py probe-results --xml "$evidence/internal.xml" \

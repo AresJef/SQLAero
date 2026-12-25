@@ -647,6 +647,7 @@ def test_input_transparency_has_no_target_dispatch() -> None:
 
 
 ACTIVE_DOCS = (
+    ROOT / "docs/rust-boundary-and-typing-standards.md",
     ROOT / "docs/testing.md",
     ROOT / "AGENTS.md", ROOT / "README.md", SPEC, DISCUSSION,
     ROOT / "docs/python-boundary-extension-contracts.md",

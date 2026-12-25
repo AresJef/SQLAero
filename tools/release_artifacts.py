@@ -895,12 +895,6 @@ def prepare_providers(identity: Path, output: Path) -> None:
 Identity = tuple[str, str]
 
 
-def split_probe_builds() -> bool:
-    """Select the test contract from the checkout, independently of the installed wheel."""
-    manifest = ROOT / 'crates/sqlaero-python/Cargo.toml'
-    return 'internal-probes' in tomllib.loads(manifest.read_text(encoding='utf-8')).get('features', {})
-
-
 # Independent JUnit identities include parameter IDs so a missing case cannot
 # be offset by an extra pass in another module or build.
 PROBE_CASES: set[Identity] = {
@@ -1237,25 +1231,17 @@ def _all_skips(target: str | None, capabilities: dict[str, Any] | None) -> dict[
 
 
 def allowed_skips(target: str | None, capabilities: dict[str, Any] | None, *,
-                  probes: bool | None = None) -> dict[Identity, str]:
-    """Default to the checkout's release policy, combined until the feature exists."""
+                  probes: bool = False) -> dict[Identity, str]:
+    """Return only the selected track's approved skips. Release is the default."""
     allowed = _all_skips(target, capabilities)
-    if probes is None:
-        if not (ROOT / 'crates/sqlaero-python/Cargo.toml').is_file() or not split_probe_builds():
-            return allowed
-        probes = False
     return {case: reason for case, reason in allowed.items() if (case in PROBE_CASES) == probes}
 
 
 def test_totals(path: Path, target: str | None = None, providers: Path | None = None, *,
-                probes: bool | None = None, full_suite: bool = False) -> dict[str, int]:
+                probes: bool = False, full_suite: bool = False) -> dict[str, int]:
     """Reconcile each suite with its actual cases and require at least one pass."""
     root = ElementTree.parse(path).getroot()
     capabilities = json.loads(providers.read_text(encoding='utf-8')) if providers is not None else None
-    # Standalone readers of partial reports can run without a checkout.
-    checkout = (ROOT / 'crates/sqlaero-python/Cargo.toml').is_file()
-    if probes is None and (full_suite or checkout) and split_probe_builds():
-        probes = False
     allowed = allowed_skips(target, capabilities, probes=probes)
     seen: set[Identity] = set()
     skipped: set[Identity] = set()
@@ -1301,12 +1287,10 @@ def test_totals(path: Path, target: str | None = None, providers: Path | None = 
         if seen != PROBE_CASES or skipped != allowed.keys():
             raise AssertionError(('Incorrect probe suite', PROBE_CASES - seen, seen - PROBE_CASES,
                                   allowed.keys() - skipped))
-    elif probes is False and seen & PROBE_CASES:
+    elif seen & PROBE_CASES:
         raise AssertionError(('Probe cases in release suite', seen & PROBE_CASES))
-    if full_suite and not probes:
-        required = RELEASE_CASES if probes is False else RELEASE_CASES | PROBE_CASES
-        if not required <= seen:
-            raise AssertionError(('Missing required cases', required - seen))
+    if full_suite and not probes and not RELEASE_CASES <= seen:
+        raise AssertionError(('Missing required cases', RELEASE_CASES - seen))
     if not probes and providers is not None and not skipped.issuperset(baseline):
         raise AssertionError(('Missing platform skips', path, baseline.keys() - skipped))
     return totals

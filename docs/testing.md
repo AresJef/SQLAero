@@ -42,6 +42,59 @@ with zipfile.ZipFile(wheel) as archive:
 PY
 ```
 
+## Release and internal probe wheels
+
+Follow the [Rust boundary and typing standards](rust-boundary-and-typing-standards.md).
+Use separate environments, wheel directories and JUnit reports for the two
+tracks on each ABI. Run the default wheel above without `--internal-probes`.
+Pytest checks all five native symbols before collection and selects only
+the matching cases. A mismatched wheel is an error even for a partial run.
+
+For a complete release run with the owned servers below, record the
+installed identity and provider capabilities before testing. Validate the
+combined release XML with `test_totals` and the independent skip policy.
+
+```sh
+python tools/release_artifacts.py identity --kind original --wheel .local/wheel/*.whl --output .local/release/identity.json
+python tools/release_artifacts.py providers --identity .local/release/identity.json --output .local/release/providers.json
+python tests/_native_signal.py --pytest -q tests --junitxml=.local/release/tests.xml
+python - <<'PY'
+import json
+from pathlib import Path
+from tools.release_artifacts import allowed_skips, test_totals
+root = Path(".local/release")
+providers = root / "providers.json"
+caps = json.loads(providers.read_text())
+target = caps["platform"]
+print(test_totals(root / "tests.xml", target, providers, full_suite=True))
+rows = [[*case, reason] for case, reason in allowed_skips(target, caps).items()]
+(root / "skips.json").write_text(json.dumps(rows))
+PY
+python -I -B tools/test_hygiene.py verify-junit --xml .local/release/tests.xml --allow-skips-json .local/release/skips.json
+```
+
+With the same ABI and owned servers, use a fresh environment for probes.
+Run each command only after its predecessor succeeds. Keep these wheels
+out of the release directory.
+
+```sh
+python -m venv .local/probe-env
+source .local/probe-env/bin/activate
+python -m pip install -r requirements-dev.txt
+maturin build --release --locked --features internal-probes --interpreter python --out .local/probe-wheels
+python -m pip install --no-deps .local/probe-wheels/*.whl
+python tools/release_artifacts.py identity --kind original --wheel .local/probe-wheels/*.whl --output .local/probes/identity.json
+python tools/release_artifacts.py providers --identity .local/probes/identity.json --output .local/probes/providers.json
+python tests/_native_signal.py --pytest -q --internal-probes tests/test_async_*.py --junitxml=.local/probes/tests.xml
+python tools/release_artifacts.py probe-results --xml .local/probes/tests.xml --providers .local/probes/providers.json --allow-skips .local/probes/skips.json
+python -I -B tools/test_hygiene.py verify-junit --xml .local/probes/tests.xml --allow-skips-json .local/probes/skips.json
+```
+
+The standalone reader defaults to release even without a checkout.
+`probes=True` requires the exact probe set. `probe-results` applies this
+policy and writes only the platform and provider skips for that track.
+Never combine the two reports or their skip lists.
+
 ## Offline layers
 
 ```sh

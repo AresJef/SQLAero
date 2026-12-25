@@ -65,7 +65,7 @@ Git 忽略的 `dist/` 不跨 worktree 共享，新检出无需离线基线清单
 
 ## 后续功能范围与讨论边界
 
-- **有效活规格**：[共享转码规范](docs/共享转码与Escape核心开发规范.md) + [全类型对照表](docs/共享转码MySQL与JSON全类型输出对照表-20261113.md)、[边界扩展契约](docs/python-boundary-extension-contracts.md)、[三项表达式规格](docs/后续功能扩展讨论稿-20261111.md)、[字符集实现路线](docs/charset-implementation-routes.md)。
+- **有效活规格**：[共享转码规范](docs/共享转码与Escape核心开发规范.md) + [全类型对照表](docs/共享转码MySQL与JSON全类型输出对照表-20261113.md)、[边界扩展契约](docs/python-boundary-extension-contracts.md)、[三项表达式规格](docs/后续功能扩展讨论稿-20261111.md)、[字符集实现路线](docs/charset-implementation-routes.md)、[Rust 边界与类型规范](docs/rust-boundary-and-typing-standards.md)。
 - **历史定稿基线**：[连接重建定稿](docs/connection-reconstruction-research.md) 的连接内核 D01–D13 与边界契约 Decode D01–D12 分属两套编号。
 - **未来范围与永久取消护栏**：见[未来功能归档](docs/后续未实现功能复盘-20261111.md)。永久取消项不实现/不主动重提（除非用户重开）；“未来保留”不展开；新需求逐题 A/B 确认后定稿。
 - **表模型与视图三项强制提醒**：设计 `Table`/`Column` 提醒重议 [`JSON_TABLE`](docs/后续功能扩展讨论稿-20261111.md#json-table-revisit)；设计 `Column`/`Table`/`Database` 提醒重议 [`sqlaero.sqlschema`](docs/后续功能扩展讨论稿-20261111.md#python-rust-package-layout)；设计视图提醒重议 [`JSON_DUALITY_OBJECT`](docs/后续功能扩展讨论稿-20261111.md#json-duality-view-revisit)。

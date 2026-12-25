@@ -526,12 +526,7 @@ jobs:
       - name: Build and verify the internal wheel
         run: |
           set -euo pipefail
-          split=$(python -c 'from tools.release_artifacts import split_probe_builds; print(int(split_probe_builds()))')
-          if [[ "$split" == 1 ]]; then
-            maturin build --release --locked --features internal-probes --interpreter python --out internal-wheels
-          else
-            maturin build --release --locked --interpreter python --out internal-wheels
-          fi
+          maturin build --release --locked --features internal-probes --interpreter python --out internal-wheels
           python -m pip install --no-deps internal-wheels/*.whl
           python tools/release_artifacts.py identity --kind original --wheel internal-wheels/*.whl --output probe-evidence/identity.json
           python tools/release_artifacts.py providers --identity probe-evidence/identity.json --output probe-evidence/providers.json
