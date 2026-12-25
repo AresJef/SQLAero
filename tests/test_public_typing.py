@@ -765,8 +765,8 @@ def parameter_shape(node: Declaration) -> list[tuple[str, int, bool]]:
 
 def check_signature(runtime: Any, declaration: Declaration, *, method: bool) -> None:
     expected = parameter_shape(declaration)
-    actual = [(p.name, p.kind, p.default is not inspect.Parameter.empty)
-              for p in inspect.signature(runtime).parameters.values()]
+    parameters = inspect.signature(runtime).parameters
+    actual = [(p.name, p.kind, p.default is not inspect.Parameter.empty) for p in parameters.values()]
     if method:
         receiver, *expected = expected
         assert receiver[0] in ("self", "cls") and not receiver[2]
@@ -790,6 +790,22 @@ def check_signature(runtime: Any, declaration: Declaration, *, method: bool) -> 
         assert expected == [(name, inspect.Parameter.POSITIONAL_ONLY, False)
                             for name in ("typ", "value", "traceback")]
     assert actual == expected, (runtime, actual, expected)
+
+    # Only explicit defaults are comparable in narrowed selector overloads.
+    # Positional defaults correspond to the trailing positional parameters.
+    args = declaration.args
+    positional = args.posonlyargs + args.args
+    first = len(positional) - len(args.defaults)
+    defaults = [*zip(positional[first:], args.defaults, strict=True),
+                *zip(args.kwonlyargs, args.kw_defaults, strict=True)]
+    for argument, expression in defaults:
+        if expression is None:
+            continue
+        declared = ast.literal_eval(expression)
+        observed = parameters[argument.arg].default
+        assert type(observed) is type(declared) and observed == declared, (
+            runtime, argument.arg, observed, declared,
+        )
 
 
 def test_native_declarations() -> None:
@@ -934,6 +950,16 @@ def test_retry_declarations() -> None:
         assert term in (ast.get_docstring(stub) or "")
 
 
+def check_details(node: ast.ClassDef | Declaration, *terms: str) -> None:
+    """Require operation semantics independently of the shared async boilerplate."""
+    paragraphs = [" ".join(part.split()) for part in (ast.get_docstring(node) or "").split("\n\n")]
+    details = " ".join(part for part in paragraphs
+                       if "inspect.iscoroutinefunction" not in part and not part.startswith("Use the owning loop"))
+    assert details.strip() and details.isascii(), node.name
+    for term in terms:
+        assert term.casefold() in details.casefold(), (node.name, term, details)
+
+
 def test_async_documentation() -> None:
     from sqlaero import _sqlaero
 
@@ -950,8 +976,68 @@ def test_async_documentation() -> None:
     cursor_types = [getattr(sqlaero, name) for name in sqlaero.__all__
                     if name.startswith("Async") and name.endswith("Cursor")]
     assert len(cursor_types) == 10
+    ping = ("COM_PING", "True", "False", "closed", "disconnect", "times out",
+            "InterfaceBusyError", "protocol", "never reconnect", "replay")
+    operations = {
+        "open": ("min_size", "warmup", "None"),
+        "begin": ("START TRANSACTION", "None"),
+        "commit": ("commit", "confirmation", "None"),
+        "rollback": ("roll back", "transaction", "None"),
+        "set_autocommit": ("autocommit", "bool", "None"),
+        "create_savepoint": ("savepoint", "name", "None"),
+        "rollback_to_savepoint": ("roll back", "savepoint", "None"),
+        "release_savepoint": ("release", "savepoint", "None"),
+        "show_warnings": ("SHOW WARNINGS", "tuples"),
+        "ping": ping,
+        "set_multi_statements": ("COM_SET_OPTION", "bool", "None"),
+        "execute": ("sql", "count", "many", "itemize", "None"),
+        "executemany": ("batch", "count", "many=True"),
+        "load_local": ("LOAD DATA LOCAL", "local_infile", "count"),
+        "callproc": ("parameter_modes", "call_output_params", "count"),
+        "nextset": ("set", "True", "None"),
+        "scroll": ("position", "IndexError", "None"),
+        "fetchone": ("row", "None"),
+        "fetchmany": ("size", "arraysize", "EOF"),
+        "fetchall": ("remaining", "rows"),
+        "__anext__": ("arraysize", "StopAsyncIteration"),
+    }
+    # Context entry, settlement and close differ by resource owner.
+    entry = {
+        "_AsyncAcquire": ("acquisition", "connection"),
+        "_AsyncTransaction": ("transaction", "cursor"),
+        "_AsyncPoolTransaction": ("connection", "transaction"),
+        "AsyncPool": ("warmup", "pool"),
+        "AsyncConnection": ("connection", "InterfaceError"),
+        "_AsyncCursorCore": ("cursor", "InterfaceError"),
+        "RetryAttempt": ("attempt", "asynchronous"),
+    }
+    exit_terms = {
+        "_AsyncAcquire": ("connection", "None"),
+        "_AsyncTransaction": ("cursor", "commit", "roll back", "None"),
+        "_AsyncPoolTransaction": ("checkout", "commit", "roll back", "None"),
+        "AsyncPool": ("pool", "idle", "None"),
+        "AsyncConnection": ("connection", "pooled", "None"),
+        "_AsyncCursorCore": ("cursor", "stream", "None"),
+        "RetryAttempt": ("True", "matching", "cancellation"),
+    }
+    close = {
+        "AsyncPool": ("checkout", "idle", "None"),
+        "AsyncConnection": ("pooled", "standalone", "None"),
+        "_AsyncCursorCore": ("cursor", "fetch", "None"),
+    }
+    contexts = {"__aenter__": entry, "__aexit__": exit_terms, "close": close}
+    class_terms = {
+        "JSON": ("lazy", "allow_nan", "null", "ValueError"),
+        "Connection": ("synchronous", "buffered"),
+        "AsyncConnection": ("event loop", "InterfaceBusyError", "cancellation"),
+        "Pool": ("checkout", "warmup"),
+        "AsyncPool": ("event loop", "checkout", "FIFO"),
+        "PoolStats": ("pool", "counters"),
+        "RetryRule": ("condition", "exception"),
+        "Retry": ("backoff", "traversal"),
+        "RetryAttempt": ("context", "exception"),
+    }
     constraints = {
-
         "__anext__": ("StopAsyncIteration",),
         "open": ("minimum",),
         "close": ("close",),
@@ -964,10 +1050,30 @@ def test_async_documentation() -> None:
         "ping": ("reconnecting",),
     }
     for node in tree.body:
-        if isinstance(node, ast.FunctionDef) and node.name == "aconnect":
-            bridge_doc(node)
+        if isinstance(node, ast.FunctionDef) and not node.name.startswith("_"):
+            if node.name == "aconnect":
+                bridge_doc(node)
+                check_details(node, "single-use", "acquisition", "async with",
+                              "ConnectOptions" if node.args.posonlyargs else "user")
+            elif node.name == "connect":
+                check_details(node, "connection", "options" if node.args.posonlyargs else "MySQL")
+            elif node.name == "json_dumps":
+                check_details(node, "UTF-8", "bytes", "allow_nan", "null", "ValueError")
         if not isinstance(node, ast.ClassDef):
             continue
+        if node.name.endswith("Cursor"):
+            family = node.name.removeprefix("Async")
+            if family in ("Cursor", "DictCursor", "SSCursor", "SSDictCursor"):
+                check_details(node, "forward-only" if family.startswith("SS") else "buffered",
+                              "dict" if "Dict" in family else "tuple")
+            else:
+                check_details(node, "streaming" if family.startswith("SS") else "buffered",
+                              "arraysize", "decode_json=False")
+        elif not node.name.startswith("_"):
+            check_details(node, *class_terms.get(node.name, ()))
+        if node.name == "Connection":
+            method, = [fn for fn in node.body if isinstance(fn, ast.FunctionDef) and fn.name == "ping"]
+            check_details(method, *ping)
         if node.name in ("RetryRule", "Retry", "RetryAttempt"):
             doc = ast.get_docstring(node) or ""
             assert "pickle" in doc and "TypeError" in doc
@@ -981,8 +1087,16 @@ def test_async_documentation() -> None:
                 if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     continue
                 if isinstance(fn, ast.AsyncFunctionDef):
-                    checked.add(fn)
-                    bridge_doc(fn)
+                    if fn not in checked:
+                        checked.add(fn)
+                        bridge_doc(fn)
+                        if fn.name in contexts:
+                            required = contexts[fn.name][node.name]
+                        elif fn.name.startswith("set_") and fn.name.endswith("_timeout"):
+                            required = (fn.name.removeprefix("set_"), "seconds", "None")
+                        else:
+                            required = operations[fn.name]
+                        check_details(fn, *required)
                     runtime = getattr(cls, fn.name)
                     assert not inspect.iscoroutinefunction(runtime)
                     assert_summary(runtime)
@@ -992,7 +1106,11 @@ def test_async_documentation() -> None:
                     for term in terms:
                         assert term.lower() in runtime.__doc__.lower(), (cls, fn.name, term)
                 elif any(ast.unparse(d) == "property" for d in fn.decorator_list):
-                    details = ast.get_docstring(fn)
-                    assert details and details.isascii() and len(details.split()) >= 5, fn.name
+                    if fn.name.startswith(("decode_", "use_")):
+                        check_details(fn, "Default", "True", "False", "bool", "close")
+                    elif fn.name.endswith("_timeout") or fn.name in ("max_idle_time", "max_lifetime"):
+                        check_details(fn, "seconds")
+                    else:
+                        check_details(fn)
                     assert_summary(getattr(cls, fn.name))
     assert checked == set(async_functions)

@@ -1025,7 +1025,13 @@ class Connection:
         deadlines and resource rules apply. Returned values remain independent.
         """
         ...
-    def ping(self) -> bool: ...
+    def ping(self) -> bool:
+        """Send COM_PING and return True on a successful response. Return False if the
+        connection is closed, the peer disconnects or the probe times out. A busy
+        connection raises InterfaceBusyError. Protocol errors propagate. This method
+        never reconnects or replays SQL.
+        """
+        ...
     def __enter__(self) -> Connection: ...
     def __exit__(self, typ: object, value: object, traceback: object, /) -> bool: ...
     @property
@@ -2972,8 +2978,10 @@ class AsyncConnection:
         """
         ...
     async def ping(self) -> bool:
-        """Send COM_PING and return True on a successful response. Connection failures propagate
-        without reconnecting or replaying SQL.
+        """Send COM_PING and return True on a successful response. Return False if the
+        connection is closed, the peer disconnects or the probe times out. A busy
+        connection raises InterfaceBusyError. Protocol errors propagate. This method
+        never reconnects or replays SQL.
 
         Use the owning loop. Overlapping commands raise InterfaceBusyError.
 
