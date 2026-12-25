@@ -724,7 +724,13 @@ impl AsyncConnection {
         self.check_entry(py)?;
         self.reattach(py)?;
         let settling = Arc::new(AtomicBool::new(true));
-        let done = settling.clone();
+        struct Settlement(Arc<AtomicBool>);
+        impl Drop for Settlement {
+            fn drop(&mut self) {
+                self.0.store(false, SeqCst);
+            }
+        }
+        let done = Settlement(settling.clone());
         let native = self.native.clone();
         let registration = self.registration.clone();
         let lease = self
@@ -732,6 +738,7 @@ impl AsyncConnection {
             .try_owned_tracked(
                 owner,
                 Box::new(move |outcome| {
+                    let _done = done;
                     if !outcome.restored()
                         && kind != Kind::Close
                         && let Ok(mut facts) = native.facts.lock()
@@ -745,7 +752,6 @@ impl AsyncConnection {
                         registration.discard_closed(outcome.cancelled());
                     }
                     registration.finish_deferred();
-                    done.store(false, SeqCst);
                 }),
             )
             .map_err(|e| errors::access(py, e))?;

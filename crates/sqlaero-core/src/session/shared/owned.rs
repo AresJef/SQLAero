@@ -61,6 +61,8 @@ struct Operation {
 pub struct SharedOperationSlot {
     connection: Arc<Connection>,
     gate: CancelGate,
+    fault: AtomicBool,
+    driver: Mutex<Option<DriverState>>,
     state: Mutex<Option<Operation>>,
 }
 
@@ -161,6 +163,8 @@ impl Connection {
             slot: Arc::new(SharedOperationSlot {
                 connection: self.clone(),
                 gate: CancelGate::default(),
+                fault: AtomicBool::new(false),
+                driver: Mutex::default(),
                 state: Mutex::new(Some(operation)),
             }),
             owner,
@@ -181,7 +185,61 @@ impl OwnedCommand {
     }
 }
 
+#[derive(Default)]
+struct DriverState {
+    settlement: Option<bool>,
+}
+
+struct DriverGuard<'a>(&'a SharedOperationSlot);
+
+impl Drop for DriverGuard<'_> {
+    fn drop(&mut self) {
+        let slot = self.0;
+        if std::thread::panicking() {
+            slot.mark_failed();
+        }
+        let pending = slot
+            .driver
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(success) = pending.and_then(|state| state.settlement) {
+            slot.settle(success);
+        }
+    }
+}
+
 impl SharedOperationSlot {
+    /// Hold settlement until the exclusive driver's poll or destruction returns.
+    /// Cancellation still seals immediately and never waits for the driver.
+    pub fn drive<T>(&self, action: impl FnOnce() -> T) -> T {
+        *self
+            .driver
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(DriverState::default());
+        let _guard = DriverGuard(self);
+        action()
+    }
+
+    fn mark_failed(&self) {
+        self.fault.store(true, Ordering::Release);
+        self.connection.retire();
+    }
+
+    /// Seal the failed operation and retire its physical session before release.
+    pub fn retire_failed(&self) {
+        self.mark_failed();
+        self.gate.seal();
+        self.settle(false);
+        self.gate.wake_waiters();
+    }
+
+    /// Whether an unexpected driver fault retired this lease.
+    #[must_use]
+    pub fn failed(&self) -> bool {
+        self.fault.load(Ordering::Acquire)
+    }
+
     /// Seal first, then claim immediately or hand off to the current short step.
     pub fn cancel(&self) {
         if self.gate.seal() {
@@ -195,12 +253,26 @@ impl SharedOperationSlot {
     // Called by the exclusive driver after its current step has unwound.
     // A concurrent cancellation that sealed first owns settlement instead.
     fn abort_failed(&self) {
-        if self.gate.complete() || self.state.is_poisoned() {
+        if std::thread::panicking() {
+            self.retire_failed();
+        } else if self.gate.complete() || self.state.is_poisoned() {
             self.settle(false);
         }
     }
 
     fn settle(&self, success: bool) {
+        if std::thread::panicking() {
+            self.mark_failed();
+        }
+        if let Some(driver) = self
+            .driver
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+        {
+            driver.settlement.get_or_insert(success);
+            return;
+        }
         let mut guard = match self.state.try_lock() {
             Ok(g) => g,
             Err(TryLockError::WouldBlock) => return,
@@ -214,7 +286,11 @@ impl SharedOperationSlot {
         };
         let cancelled = self.gate.cancelled() && !self.connection.is_closed();
         drop(guard);
-        let reusable = operation.healthy
+        let permit = WirePermit {
+            connection: &self.connection,
+        };
+        let reusable = !self.failed()
+            && operation.healthy
             && (success
                 || !operation
                     .cleanup_pending
@@ -228,20 +304,26 @@ impl SharedOperationSlot {
             self.connection.retire();
             drop(operation.wire);
         }
-        drop(WirePermit {
-            connection: &self.connection,
-        });
+        drop(permit);
         if let Some(ticket) = operation.ticket {
-            let disposition = if !self.connection.is_closed() {
+            let disposition = if self.failed() {
+                Disposition::Failed
+            } else if !self.connection.is_closed() {
                 Disposition::Restored
             } else if cancelled {
                 Disposition::Cancelled
             } else {
                 Disposition::Failed
             };
-            match ticket {
+            let notify = move || match ticket {
                 Ticket::Wire(callback) => callback(disposition.restored()),
                 Ticket::Tracked(callback) => callback(disposition),
+            };
+            if std::thread::panicking() {
+                // Keep the original unwind authoritative even if cleanup fails.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(notify));
+            } else {
+                notify();
             }
         }
     }

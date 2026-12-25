@@ -1981,3 +1981,86 @@ fn async_ticketed_delivery_races_cancellation() {
         }
     });
 }
+
+#[test]
+fn driver_unwind_blocks_close_and_reuse_even_when_cancel_seals_first() {
+    run(async {
+        for sent in [false, true] {
+            let (connection, _peer) = pair().await;
+            let count = Arc::new(AtomicUsize::new(0));
+            let lease = connection.try_owned(ticket(&count, false)).unwrap();
+            let slot = lease.slot();
+            slot.step(|operation| {
+                operation.sent = sent;
+                Ok(())
+            })
+            .unwrap();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                slot.drive(|| {
+                    let _lease = lease;
+                    std::thread::scope(|scope| {
+                        scope.spawn(|| {
+                            slot.cancel();
+                            assert!(matches!(
+                                connection.try_close_command(),
+                                Err(AccessError::Busy)
+                            ));
+                            assert!(matches!(connection.try_owned(None), Err(AccessError::Busy)));
+                        });
+                    });
+                    panic!("driver failure");
+                });
+            }));
+            assert!(result.is_err());
+            assert!(slot.failed() && connection.is_closed());
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+            assert!(matches!(
+                connection.try_owned(None),
+                Err(AccessError::Closed)
+            ));
+        }
+    });
+}
+
+#[test]
+fn driver_drop_fault_after_finish_prevents_restoration() {
+    struct Crash;
+    impl Drop for Crash {
+        fn drop(&mut self) {
+            panic!("destructor failure");
+        }
+    }
+    run(async {
+        let (connection, _peer) = pair().await;
+        let count = Arc::new(AtomicUsize::new(0));
+        let lease = connection.try_owned(ticket(&count, false)).unwrap();
+        let slot = lease.slot();
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            slot.drive(|| {
+                let _crash = Crash;
+                lease.finish().unwrap();
+            });
+        }));
+        assert!(failed.is_err());
+        assert!(slot.failed() && connection.is_closed());
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    });
+}
+
+#[test]
+fn unsent_driver_cancellation_restores_after_poll() {
+    run(async {
+        let (connection, _peer) = pair().await;
+        let count = Arc::new(AtomicUsize::new(0));
+        let lease = connection.try_owned(ticket(&count, true)).unwrap();
+        let slot = lease.slot();
+        slot.drive(|| {
+            slot.cancel();
+            assert_eq!(count.load(Ordering::SeqCst), 0);
+        });
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert!(!slot.failed());
+        connection.try_owned(None).unwrap().finish().unwrap();
+        drop(lease);
+    });
+}

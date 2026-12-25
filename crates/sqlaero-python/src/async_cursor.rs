@@ -491,7 +491,9 @@ impl Permit {
 impl Drop for Permit {
     fn drop(&mut self) {
         if let Some(lease) = self.lease.take() {
-            if self.cleanup.as_ref().is_some_and(|flag| flag.load(SeqCst)) {
+            if std::thread::panicking() {
+                lease.slot().retire_failed();
+            } else if self.cleanup.as_ref().is_some_and(|flag| flag.load(SeqCst)) {
                 lease.slot().cancel();
             } else {
                 let _ = lease.finish();

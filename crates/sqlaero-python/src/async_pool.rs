@@ -1,7 +1,7 @@
 #![deny(unsafe_code)]
 //! Loop-owned pool operations over the shared FIFO state machine.
 use crate::{
-    async_bridge::{Acquire, BoundLoop, Operation},
+    async_bridge::{self, Acquire, BoundLoop, Operation, Wake},
     async_connection::{self, AsyncConnection, Job, Kind},
     async_rt,
     async_transaction::Transaction,
@@ -15,7 +15,6 @@ use pyo3::{
     class::{PyTraverseError, PyVisit},
     exceptions::{PyException, PyResourceWarning, PyValueError},
     prelude::*,
-    types::{PyWeakrefMethods, PyWeakrefReference},
 };
 use sqlaero_core::{
     error::ClientErrorCode,
@@ -158,7 +157,8 @@ struct Node {
 #[derive(Default)]
 struct QueueState {
     ticket: Option<Waiter>,
-    future: Option<Py<PyWeakrefReference>>,
+    future: Option<async_bridge::Waiter>,
+    notified: bool,
     timer: Option<AbortHandle>,
     outcome: QueueOutcome,
 }
@@ -168,6 +168,7 @@ enum QueueOutcome {
     Waiting,
     Granted(Transfer),
     TimedOut,
+    Fault,
     Finished,
 }
 
@@ -177,159 +178,140 @@ impl Node {
         grant: Transfer,
         local: Option<Python<'_>>,
     ) -> Option<(Option<Waiter>, Transfer)> {
-        let (future, timer) = {
+        let (waiting, timer) = {
             let mut state = lock(&self.state);
             if !matches!(state.outcome, QueueOutcome::Waiting) {
                 return Some((None, grant));
             }
             state.outcome = QueueOutcome::Granted(grant);
-            (state.future.take(), state.timer.take())
+            (state.future.is_some(), state.timer.take())
         };
         if let Some(timer) = timer {
             timer.abort();
         }
-        if let Some(future) = future
-            && !self.notify(future, local)
-        {
-            // Return failed posts to the iterative dispatcher, even when
-            // a closed loop has an entire queue of unreachable receivers.
-            let mut state = lock(&self.state);
-            if let QueueOutcome::Granted(grant) =
-                std::mem::replace(&mut state.outcome, QueueOutcome::Finished)
-            {
-                return Some((state.ticket.take(), grant));
+        let local = local.filter(|py| self.owner.get().check(*py).is_ok());
+        if waiting && !async_bridge::notify(self, local) {
+            // Preserve iterative dispatch for a queue full of dead receivers.
+            let old = self.take(true)?;
+            if let QueueOutcome::Granted(grant) = old.outcome {
+                return Some((old.ticket, grant));
             }
         }
         None
     }
 
-    fn notify(self: &Arc<Self>, future: Py<PyWeakrefReference>, local: Option<Python<'_>>) -> bool {
-        if self.pid != id() {
-            return false;
-        }
-        let Some(_guard) = async_rt::try_enter_notify() else {
-            return false;
-        };
-        if let Some(py) = local
-            && self.owner.get().check(py).is_ok()
-        {
-            let Some(waiter) = future.bind(py).upgrade() else {
-                return false;
-            };
-            return waiter.call_method0("_wake_local").is_ok() || self.retry(py, future);
-        }
-        Python::try_attach(|py| {
-            if async_rt::is_exiting() {
-                return false;
-            }
-            let Some(waiter) = future.bind(py).upgrade() else {
-                return false;
-            };
-            Self::post(&waiter).is_ok() || self.retry(py, future)
-        })
-        .unwrap_or(false)
-    }
-
-    fn post(waiter: &Bound<'_, PyAny>) -> PyResult<()> {
-        waiter.call_method1("_post", (waiter.getattr("_wake")?,))?;
-        Ok(())
-    }
-
-    // A failed call can already have enqueued the idempotent wake. Keep the
-    // result owned by the receiver and retry from a shallow worker stack.
-    #[cold]
-    fn retry(self: &Arc<Self>, py: Python<'_>, future: Py<PyWeakrefReference>) -> bool {
-        let Ok(runtime) = async_rt::ensure_runtime(py) else {
-            return false;
-        };
-        let weak = Arc::downgrade(self);
-        runtime
-            .spawn(async move {
-                // Bound persistent loop failures to three reposts. Exhaustion
-                // leaves ownership with the receiver, never a fake cancellation.
-                for _ in 0..3 {
-                    let Some(node) = weak.upgrade() else { return };
-                    if node.pid != id() {
-                        return;
-                    }
-                    let Some(_guard) = async_rt::try_enter_notify() else {
-                        return;
-                    };
-                    let result = Python::try_attach(|py| -> PyResult<bool> {
-                        if async_rt::is_exiting() {
-                            return Ok(false);
-                        }
-                        let Some(waiter) = future.bind(py).upgrade() else {
-                            return Ok(false);
-                        };
-                        if waiter
-                            .call_method0("get_loop")?
-                            .call_method0("is_closed")?
-                            .is_truthy()?
-                        {
-                            return Ok(false);
-                        }
-                        if !matches!(lock(&node.state).outcome, QueueOutcome::Finished) {
-                            Self::post(&waiter)?;
-                        }
-                        Ok(true)
-                    });
-                    match result {
-                        Some(Ok(true)) => return,
-                        Some(Err(_)) => (),
-                        _ => {
-                            node.cancel();
-                            return;
-                        }
-                    }
-                    drop(_guard);
-                    tokio::task::yield_now().await;
-                }
-            })
-            .is_ok()
-    }
-
     fn timeout(self: &Arc<Self>) {
-        let (ticket, future) = {
+        let ticket = {
             let mut state = lock(&self.state);
             if !matches!(state.outcome, QueueOutcome::Waiting) {
                 return;
             }
             state.outcome = QueueOutcome::TimedOut;
-            (state.ticket.take(), state.future.take())
+            state.ticket.take()
         };
         if let Some(ticket) = ticket {
             self.pool.revoke(ticket, None, Exit::Timeout);
         }
-        if let Some(future) = future
-            && !self.notify(future, None)
-        {
-            self.cancel();
+        if !async_bridge::notify(self, None) {
+            self.abandon();
         }
     }
 
-    // A dispatch already removed from the FIFO either sees Finished and
-    // relays its own payload, or we take that payload here, never both.
-    fn cancel(&self) {
-        let old = {
-            let mut state = lock(&self.state);
-            std::mem::replace(
-                &mut *state,
-                QueueState {
-                    outcome: QueueOutcome::Finished,
-                    ..QueueState::default()
-                },
-            )
-        };
+    fn take(&self, unconfirmed_only: bool) -> Option<QueueState> {
+        let mut state = lock(&self.state);
+        if matches!(state.outcome, QueueOutcome::Finished) || (unconfirmed_only && state.notified) {
+            return None;
+        }
+        Some(std::mem::replace(
+            &mut *state,
+            QueueState {
+                outcome: QueueOutcome::Finished,
+                ..QueueState::default()
+            },
+        ))
+    }
+
+    fn release(&self, old: QueueState) {
         if let Some(timer) = old.timer {
-            timer.abort();
+            timer.abort()
         }
         if let Some(ticket) = old.ticket {
             let grant = match old.outcome {
+                QueueOutcome::Granted(Grant::Candidate(slot, entry, _))
+                    if entry.value.get().native.is_closed() =>
+                {
+                    entry.value.get().retire();
+                    self.pool.release(slot, Return::Discard);
+                    None
+                }
                 QueueOutcome::Granted(grant) => Some(grant),
                 _ => None,
             };
             self.pool.revoke(ticket, grant, Exit::Cancelled);
+        }
+    }
+    fn cancel(&self) {
+        if let Some(old) = self.take(false) {
+            self.release(old)
+        }
+    }
+}
+
+impl Wake for Node {
+    fn pid(&self) -> u32 {
+        self.pid
+    }
+    fn pending(&self) -> Option<async_bridge::Waiter> {
+        let state = lock(&self.state);
+        if state.notified
+            || matches!(
+                state.outcome,
+                QueueOutcome::Waiting | QueueOutcome::Finished
+            )
+        {
+            return None;
+        }
+        state.future.clone()
+    }
+    fn confirm(&self) -> bool {
+        let mut state = lock(&self.state);
+        if state.notified
+            || matches!(
+                state.outcome,
+                QueueOutcome::Waiting | QueueOutcome::Finished
+            )
+        {
+            return false;
+        }
+        state.notified = true;
+        true
+    }
+    fn abandon(&self) {
+        if let Some(old) = self.take(true) {
+            self.release(old)
+        }
+    }
+    fn fault(self: Arc<Self>) {
+        let old = {
+            let mut state = lock(&self.state);
+            if state.notified
+                || matches!(state.outcome, QueueOutcome::Finished | QueueOutcome::Fault)
+            {
+                return;
+            }
+            let future = state.future.take();
+            std::mem::replace(
+                &mut *state,
+                QueueState {
+                    future,
+                    outcome: QueueOutcome::Fault,
+                    ..QueueState::default()
+                },
+            )
+        };
+        self.release(old);
+        if !async_bridge::notify(&self, None) {
+            self.abandon()
         }
     }
 }
@@ -350,7 +332,7 @@ impl QueueWait {
         visit.call(&self.node.owner)?;
         let state = lock(&self.node.state);
         if let Some(future) = &state.future {
-            visit.call(future)?;
+            visit.call(future.as_ref())?;
         }
         if let QueueOutcome::Granted(Grant::Candidate(_, entry, _)) = &state.outcome {
             visit.call(&entry.value)?;
@@ -367,13 +349,11 @@ impl QueueWait {
         let py = future.py();
         let node = &self.node;
         node.owner.get().check(py)?;
-        let reference = PyWeakrefReference::new(future)?.unbind();
-        let runtime = self
-            .timeout
-            .map(|_| async_rt::ensure_runtime(py))
-            .transpose()?;
+        let reference = async_bridge::bind_waiter(future, node)?;
+        let runtime = async_rt::ensure_runtime(py)?;
         let mut state = lock(&node.state);
-        if matches!(state.outcome, QueueOutcome::Granted(_)) {
+        if matches!(state.outcome, QueueOutcome::Granted(_)) && state.future.is_none() {
+            state.future = Some(reference);
             drop(state);
             future.call_method0("_wake")?;
             return Ok(());
@@ -384,18 +364,31 @@ impl QueueWait {
         }
         state.future = Some(reference);
         drop(state);
-        if let (Some(runtime), Some(duration)) = (runtime, self.timeout) {
+        if let Some(duration) = self.timeout {
             let start = node.start;
             let weak = Arc::downgrade(node);
-            let handle = runtime.spawn(async move {
-                tokio::time::sleep(duration.saturating_sub(start.elapsed())).await;
-                if let Some(node) = weak.upgrade() {
-                    node.timeout();
-                }
-            })?;
+            let failure = weak.clone();
+            let shutdown = async_bridge::OnShutdown(weak.clone());
+            let handle = runtime.spawn(
+                None,
+                async move {
+                    let _shutdown = shutdown;
+                    tokio::time::sleep(duration.saturating_sub(start.elapsed())).await;
+                },
+                move |()| {
+                    if let Some(node) = weak.upgrade() {
+                        node.timeout()
+                    }
+                },
+                move || {
+                    if let Some(node) = failure.upgrade() {
+                        node.fault()
+                    }
+                },
+            )?;
             let mut state = lock(&node.state);
             if matches!(state.outcome, QueueOutcome::Waiting) {
-                state.timer = Some(handle.abort_handle());
+                state.timer = Some(handle);
             } else {
                 drop(state);
                 handle.abort();
@@ -408,11 +401,7 @@ impl QueueWait {
         node.owner.get().check(py)?;
         let (ticket, grant) = {
             let mut state = lock(&node.state);
-            if matches!(state.outcome, QueueOutcome::TimedOut) {
-                drop(state);
-                return Err(errors::timeout(py, TimeoutKind::PoolAcquire));
-            }
-            if !matches!(state.outcome, QueueOutcome::Granted(_)) {
+            if !state.notified {
                 drop(state);
                 return Err(inactive(py));
             }
@@ -421,6 +410,11 @@ impl QueueWait {
                 std::mem::replace(&mut state.outcome, QueueOutcome::Finished),
             )
         };
+        match grant {
+            QueueOutcome::TimedOut => return Err(errors::timeout(py, TimeoutKind::PoolAcquire)),
+            QueueOutcome::Fault => return Err(async_rt::internal(py)),
+            _ => {}
+        }
         let (Some(ticket), QueueOutcome::Granted(grant)) = (ticket, grant) else {
             return Err(inactive(py));
         };
@@ -805,6 +799,7 @@ struct Request {
     pool: Arc<Shared>,
     grant: Mutex<Option<Transfer>>,
     dialing: Mutex<Option<(Timing, Arc<AtomicBool>)>>,
+    probe_slot: Mutex<Option<Arc<sqlaero_core::session::shared::SharedOperationSlot>>>,
     budget: IoBudget,
 }
 impl Request {
@@ -827,6 +822,7 @@ impl Request {
                 pool,
                 grant: Mutex::new(Some(grant)),
                 dialing: Mutex::default(),
+                probe_slot: Mutex::default(),
                 budget,
             },
         )?
@@ -904,11 +900,20 @@ impl Request {
             _ => return Ok(None),
         };
         conn.get().check(py)?;
-        conn.get()
-            .prepare(py, Kind::Ping, py.None().bind(py), None, Some(&self.budget))
-            .map(Some)
+        let operation =
+            conn.get()
+                .prepare(py, Kind::Ping, py.None().bind(py), None, Some(&self.budget))?;
+        let slot = operation.cast_bound::<Operation>(py)?.get().slot();
+        *lock(&self.probe_slot) = slot;
+        Ok(Some(operation))
     }
     fn replace(&self, py: Python<'_>) -> PyResult<()> {
+        if lock(&self.probe_slot)
+            .take()
+            .is_some_and(|slot| slot.failed())
+        {
+            return Err(async_rt::internal(py));
+        }
         let Some(Grant::Candidate(slot, entry, _)) = lock(&self.grant).take() else {
             return Err(inactive(py));
         };
@@ -1065,7 +1070,7 @@ pub(crate) struct Cleanup {
 }
 impl Drop for Cleanup {
     fn drop(&mut self) {
-        self.failed(false);
+        self.discard(false);
     }
 }
 #[pymethods]
@@ -1084,7 +1089,21 @@ impl Cleanup {
             .give_back(py, conn, true);
         Ok(())
     }
-    fn failed(&self, cancelled: bool) {
+    fn failed(&self, py: Python<'_>, cancelled: bool) -> PyResult<()> {
+        self.discard(cancelled);
+        if !cancelled {
+            let error = py.import("sys")?.call_method0("exception")?;
+            if let Ok(native) = error.extract::<PyRef<'_, errors::SQLAeroError>>()
+                && matches!(native.code(), Some(py_util::SignedInteger::Small(code)) if *code == ClientErrorCode::InternalState as i128)
+            {
+                return Err(PyErr::from_value(error.clone()));
+            }
+        }
+        Ok(())
+    }
+}
+impl Cleanup {
+    fn discard(&self, cancelled: bool) {
         let ticket = lock(&self.checkout).take();
         if let Some(ticket) = ticket {
             if let Some(conn) = &self.rollback {

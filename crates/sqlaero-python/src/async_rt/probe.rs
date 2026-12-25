@@ -9,7 +9,7 @@ use sqlaero_core::transport::{
 use std::io::{Read, Write};
 use std::sync::Condvar;
 
-fn run<T: Send + 'static>(
+pub(super) fn run<T: Send + 'static>(
     py: Python<'_>,
     task: impl Future<Output = T> + Send + 'static,
 ) -> PyResult<T> {
@@ -18,18 +18,28 @@ fn run<T: Send + 'static>(
     // inherited across fork. A fresh condition variable belongs to this call.
     let result = Arc::new((Mutex::new(None), Condvar::new()));
     let sender = result.clone();
-    rt.spawn(async move {
-        let value = task.await;
-        *lock(&sender.0) = Some(value);
-        sender.1.notify_one();
-    })?;
+    let failure = result.clone();
+    rt.spawn(
+        None,
+        task,
+        move |value| {
+            *lock(&sender.0) = Some(Ok(value));
+            sender.1.notify_one();
+        },
+        move || {
+            *lock(&failure.0) = Some(Err(()));
+            failure.1.notify_one();
+        },
+    )?;
     py.detach(move || {
         let (mut value, _) = result
             .1
             .wait_timeout_while(lock(&result.0), TIMEOUT, |slot| slot.is_none())
             .unwrap_or_else(PoisonError::into_inner);
-        value.take().ok_or_else(unavailable)
+        value.take()
     })
+    .ok_or_else(unavailable)?
+    .map_err(|()| internal(py))
 }
 
 #[pyfunction]
@@ -153,6 +163,6 @@ pub(crate) fn _async_exit_test(py: Python<'_>) -> PyResult<bool> {
         && REVOKED.load(SeqCst)
         && NOTIFYING.load(SeqCst) == 0
         && try_enter_notify().is_none()
-        && rt.spawn(async {}).is_err()
+        && rt.spawn(None, async {}, |()| {}, || {}).is_err()
         && ensure_runtime(py).is_err())
 }

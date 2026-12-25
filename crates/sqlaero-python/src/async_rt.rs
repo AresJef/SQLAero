@@ -10,11 +10,18 @@ use pyo3::{
     sync::MutexExt,
     types::{PyCFunction, PyDict},
 };
+use sqlaero_core::session::shared::SharedOperationSlot;
 use sqlaero_core::transport::asynchronous::AsyncBlockingGate;
-use std::process::id;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant};
+use std::{
+    future::poll_fn,
+    panic::{AssertUnwindSafe, catch_unwind},
+    pin::{Pin, pin},
+    process::id,
+    task::Poll,
+};
 use tokio::runtime::{Builder, Runtime};
 
 const BLOCKING: usize = 16;
@@ -45,22 +52,148 @@ impl PidRuntime {
         &self,
         connection: &sqlaero_core::session::shared::Connection,
     ) -> PyResult<()> {
-        let runtime = lock(&self.runtime);
-        let _entered = runtime.as_ref().ok_or_else(unavailable)?.enter();
+        let handle = lock(&self.runtime).as_ref().map(|rt| rt.handle().clone());
+        let _entered = handle.as_ref().ok_or_else(unavailable)?.enter();
         connection.reattach_tokio().map_err(|_| unavailable())
     }
 
-    pub(crate) fn spawn<F>(&self, task: F) -> PyResult<tokio::task::JoinHandle<F::Output>>
+    pub(crate) fn spawn<F, C, H>(
+        &self,
+        slot: Option<Arc<SharedOperationSlot>>,
+        future: F,
+        complete: C,
+        failed: H,
+    ) -> Result<tokio::task::AbortHandle, Unavailable>
     where
         F: Future + Send + 'static,
         F::Output: Send + 'static,
+        C: FnOnce(F::Output) + Send + 'static,
+        H: FnOnce() + Send + 'static,
     {
-        if self.pid != id() {
-            return Err(unavailable());
+        let task = Task {
+            future: Some(future),
+            slot,
+            failed: Some(failed),
+        };
+        if self.pid != id() || !open() {
+            return Err(Unavailable);
         }
-        let runtime = lock(&self.runtime);
-        check_open()?;
-        Ok(runtime.as_ref().ok_or_else(unavailable)?.spawn(task))
+        let handle = lock(&self.runtime)
+            .as_ref()
+            .map(|rt| rt.handle().clone())
+            .ok_or(Unavailable)?;
+        catch_unwind(AssertUnwindSafe(|| {
+            handle.spawn(task.run(complete)).abort_handle()
+        }))
+        .map_err(|_| Unavailable)
+    }
+}
+
+pub(crate) struct Unavailable;
+impl From<Unavailable> for PyErr {
+    fn from(_: Unavailable) -> Self {
+        unavailable()
+    }
+}
+
+pub(crate) fn internal(py: Python<'_>) -> PyErr {
+    crate::errors::client(
+        py,
+        sqlaero_core::error::ClientErrorCode::InternalState,
+        "asynchronous task failed",
+    )
+}
+
+pub(crate) fn open() -> bool {
+    !is_exiting() && !PAUSED.load(SeqCst)
+}
+
+// The task owns the fault callback even before its first poll. Once pinned,
+// the release guard destroys the future in place on cancellation as well.
+struct Task<F, H: FnOnce()> {
+    future: Option<F>,
+    slot: Option<Arc<SharedOperationSlot>>,
+    failed: Option<H>,
+}
+
+impl<F, H: FnOnce()> Task<F, H> {
+    fn guarded<T>(&self, action: impl FnOnce() -> T) -> std::thread::Result<T> {
+        catch_unwind(AssertUnwindSafe(|| match &self.slot {
+            Some(slot) => slot.drive(action),
+            None => action(),
+        }))
+    }
+
+    fn fault(&mut self) {
+        if let Some(failed) = self.failed.take() {
+            if let Some(slot) = &self.slot {
+                let _ = catch_unwind(AssertUnwindSafe(|| slot.retire_failed()));
+            }
+            let _ = catch_unwind(AssertUnwindSafe(failed));
+        }
+    }
+
+    async fn run(mut self, complete: impl FnOnce(F::Output))
+    where
+        F: Future,
+    {
+        let future = pin!(self.future.take());
+        let mut guard = Release {
+            task: &mut self,
+            future,
+        };
+        let result = poll_fn(|cx| {
+            let guard = &mut guard;
+            let poll = guard.task.guarded(|| {
+                let Some(future) = guard.future.as_mut().as_pin_mut() else {
+                    return Poll::Ready(None);
+                };
+                let polled = catch_unwind(AssertUnwindSafe(|| future.poll(cx)));
+                let Ok(polled) = polled else {
+                    if let Some(slot) = &guard.task.slot {
+                        slot.retire_failed();
+                    }
+                    return Poll::Ready(None);
+                };
+                let output = std::task::ready!(polled);
+                // A destructor panic unwinds through the slot's driver guard
+                // before the outer catch can publish a successful completion.
+                guard.future.set(None);
+                Poll::Ready(Some(output))
+            });
+            poll.unwrap_or(Poll::Ready(None))
+        })
+        .await;
+        if let Some(output) = result
+            && catch_unwind(AssertUnwindSafe(|| complete(output))).is_ok()
+        {
+            guard.task.failed = None;
+        } else {
+            guard.task.fault();
+        }
+    }
+}
+
+struct Release<'a, F, H: FnOnce()> {
+    task: &'a mut Task<F, H>,
+    future: Pin<&'a mut Option<F>>,
+}
+
+impl<F, H: FnOnce()> Drop for Release<'_, F, H> {
+    fn drop(&mut self) {
+        if self.future.is_some() && self.task.guarded(|| self.future.set(None)).is_err() {
+            self.task.fault();
+        }
+    }
+}
+
+impl<F, H: FnOnce()> Drop for Task<F, H> {
+    fn drop(&mut self) {
+        if let Some(future) = self.future.take()
+            && self.guarded(|| drop(future)).is_err()
+        {
+            self.fault();
+        }
     }
 }
 
@@ -107,10 +240,16 @@ pub(crate) fn origin_pid() -> Option<u32> {
 }
 
 pub(crate) fn current_blocking_gate() -> Option<Arc<AsyncBlockingGate>> {
-    let slot = CURRENT.read().unwrap_or_else(PoisonError::into_inner);
-    slot.as_ref()
-        .filter(|rt| rt.pid == id() && check_open().is_ok())
-        .map(|rt| rt.gate.clone())
+    current().map(|rt| rt.gate.clone())
+}
+
+pub(crate) fn current() -> Option<Arc<PidRuntime>> {
+    CURRENT
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .filter(|rt| rt.pid == id() && open())
+        .cloned()
 }
 
 fn parallelism() -> usize {
@@ -118,16 +257,16 @@ fn parallelism() -> usize {
 }
 
 pub(crate) fn ensure_runtime(py: Python<'_>) -> PyResult<Arc<PidRuntime>> {
-    {
-        let slot = CURRENT.read().unwrap_or_else(PoisonError::into_inner);
-        check_open()?;
-        if let Some(rt) = slot.as_ref().filter(|rt| rt.pid == id()) {
-            return Ok(rt.clone());
-        }
+    if let Some(rt) = current() {
+        return Ok(rt);
     }
+    check_open()?;
     install_callbacks(py)?;
     let mut slot = CURRENT.write().unwrap_or_else(PoisonError::into_inner);
-    check_open()?;
+    if !open() {
+        drop(slot);
+        return Err(unavailable());
+    }
     if let Some(old) = slot.take() {
         if old.pid == id() {
             *slot = Some(old.clone());
@@ -231,7 +370,10 @@ pub(crate) trait ForkTransport: Send + Sync {
 
 pub(crate) fn register_transport(py: Python<'_>, entry: Weak<dyn ForkTransport>) -> PyResult<()> {
     let mut entries = lock(&TRANSPORTS);
-    check_open()?;
+    if !open() {
+        drop(entries);
+        return Err(unavailable());
+    }
     if entries.len() == entries.capacity() {
         entries.retain(|weak| weak.strong_count() != 0);
     }
@@ -292,7 +434,10 @@ fn after_child() {
 
 pub(crate) fn register_exit_hook(py: Python<'_>, hook: fn()) -> PyResult<()> {
     let mut hooks = lock(&EXIT_HOOKS);
-    check_open()?;
+    if !open() {
+        drop(hooks);
+        return Err(unavailable());
+    }
     if hooks.try_reserve(1).is_err() {
         drop(hooks);
         return Err(memory_error(py));
@@ -315,7 +460,7 @@ impl Drop for NotifyGuard {
 pub(crate) fn try_enter_notify() -> Option<NotifyGuard> {
     NOTIFYING.fetch_add(1, SeqCst);
     let guard = NotifyGuard(id());
-    check_open().is_ok().then_some(guard)
+    open().then_some(guard)
 }
 
 #[pyfunction]
@@ -362,3 +507,7 @@ pub(super) fn _async_runtime_info(py: Python<'_>) -> PyResult<Bound<'_, PyDict>>
 }
 
 pub(super) use probe::{_async_exit_test, _async_loopback, _async_start};
+
+#[cfg(test)]
+#[path = "async_fault_tests.rs"]
+mod fault_tests;

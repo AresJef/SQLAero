@@ -308,6 +308,7 @@ enum Task {
     Session(Job),
 }
 enum Outcome {
+    Fault,
     Probe(Box<wire::Outcome>),
     Session(Box<Delivery>),
 }
@@ -316,10 +317,161 @@ struct State {
     slot: Option<Arc<SharedOperationSlot>>,
     abort: Option<tokio::task::AbortHandle>,
     outcome: Option<Outcome>,
-    waiter: Option<Py<PyWeakrefReference>>,
+    waiter: Option<Waiter>,
+}
+
+pub(crate) type Waiter = Arc<Py<PyWeakrefReference>>;
+
+pub(crate) trait Wake: Send + Sync + 'static {
+    fn pid(&self) -> u32;
+    fn pending(&self) -> Option<Waiter>;
+    fn confirm(&self) -> bool;
+    fn abandon(&self);
+    fn fault(self: Arc<Self>);
+}
+
+// Preserve the bound _wake callback, including custom loop and local stack
+// checks. Its call to set_result is the loop's acknowledgement boundary.
+#[pyclass(frozen)]
+struct Confirm(Weak<dyn Wake>);
+
+#[pymethods]
+impl Confirm {
+    fn __call__(&self, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        let py = value.py();
+        let Some(target) = self.0.upgrade() else {
+            return Ok(());
+        };
+        if target.pid() != id() || async_rt::is_exiting() {
+            return Ok(());
+        }
+        let Some(waiter) = target.pending().and_then(|weak| weak.bind(py).upgrade()) else {
+            return Ok(());
+        };
+        if !running(py)?.is(waiter.call_method0("get_loop")?) {
+            return Err(wrong_loop(py));
+        }
+        let setter = waiter.get_type().getattr("set_result")?;
+        if target.confirm() {
+            setter.call1((waiter, value))?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn bind_waiter(future: &Bound<'_, PyAny>, target: &Arc<impl Wake>) -> PyResult<Waiter> {
+    let weak = Arc::new(PyWeakrefReference::new(future)?.unbind());
+    let confirm = Confirm(Arc::downgrade(target) as Weak<dyn Wake>);
+    future.setattr("set_result", Py::new(future.py(), confirm)?)?;
+    Ok(weak)
+}
+
+// None is terminal (lost receiver, closed loop or shutdown). Only a rejected
+// post to a live receiver warrants another attempt.
+fn post(target: &dyn Wake, retry: bool) -> Option<bool> {
+    if target.pid() != id() {
+        return None;
+    }
+    let _guard = async_rt::try_enter_notify()?;
+    Python::try_attach(|py| {
+        if async_rt::is_exiting() {
+            return None;
+        }
+        let waiter = target.pending()?.bind(py).upgrade()?;
+        if retry
+            && waiter
+                .call_method0("get_loop")
+                .ok()?
+                .call_method0("is_closed")
+                .ok()?
+                .is_truthy()
+                .ok()?
+        {
+            return None;
+        }
+        let wake = waiter.getattr("_wake").ok()?;
+        let post = waiter.getattr("_post").ok()?;
+        target.pending()?;
+        if async_rt::is_exiting() {
+            return None;
+        }
+        Some(post.call1((wake,)).is_ok())
+    })
+    .flatten()
+}
+
+// Runtime shutdown can drop a queued retry or timer without polling it.
+pub(crate) struct OnShutdown<T: Wake>(pub(crate) Weak<T>);
+
+impl<T: Wake> Drop for OnShutdown<T> {
+    fn drop(&mut self) {
+        if !async_rt::open()
+            && let Some(target) = self.0.upgrade()
+            && target.pid() == id()
+        {
+            target.abandon();
+        }
+    }
+}
+
+pub(crate) fn notify<T: Wake>(target: &Arc<T>, local: Option<Python<'_>>) -> bool {
+    if target.pid() != id() || async_rt::is_exiting() {
+        return false;
+    }
+    if let Some(py) = local {
+        let Some(waiter) = target.pending().and_then(|weak| weak.bind(py).upgrade()) else {
+            return false;
+        };
+        if waiter.call_method0("_wake_local").is_ok() {
+            return true;
+        }
+    } else {
+        match post(target.as_ref(), false) {
+            Some(true) => return true,
+            None => return false,
+            Some(false) => {}
+        }
+    }
+    if target.pending().is_none() {
+        return false;
+    }
+    let Some(runtime) = async_rt::current() else {
+        return false;
+    };
+    let weak = Arc::downgrade(target);
+    let fault = weak.clone();
+    let shutdown = OnShutdown(weak.clone());
+    runtime
+        .spawn(
+            None,
+            async move {
+                let _shutdown = shutdown;
+                for _ in 0..3 {
+                    let Some(target) = weak.upgrade() else { return };
+                    match post(target.as_ref(), true) {
+                        Some(true) => return,
+                        Some(false) => {}
+                        None => break,
+                    }
+                    drop(target);
+                    tokio::task::yield_now().await;
+                }
+                if let Some(target) = weak.upgrade() {
+                    target.abandon()
+                }
+            },
+            |()| {},
+            move || {
+                if let Some(target) = fault.upgrade() {
+                    target.fault()
+                }
+            },
+        )
+        .is_ok()
 }
 
 struct Shared {
+    pid: u32,
     pooled: Option<Weak<crate::async_connection::Registration>>,
     state: Mutex<State>,
     cancel: Arc<CancelGate>,
@@ -416,7 +568,7 @@ impl Notifications {
                 if open && !async_rt::is_exiting() {
                     shared.post();
                 } else {
-                    shared.revoke();
+                    shared.abandon();
                 }
             }
         }
@@ -426,7 +578,7 @@ impl Notifications {
         let entries = std::mem::take(&mut *lock(&self.pending));
         for entry in entries {
             if let Some(shared) = entry.upgrade() {
-                shared.revoke();
+                shared.abandon();
             }
         }
     }
@@ -477,9 +629,7 @@ impl Drain {
                 continue;
             };
             if valid
-                && let Some(future) = shared
-                    .take_waiter()
-                    .and_then(|weak| weak.bind(py).upgrade())
+                && let Some(future) = shared.pending().and_then(|weak| weak.bind(py).upgrade())
                 && !shared.cancel.cancelled()
             {
                 match future.call_method0("_wake") {
@@ -487,7 +637,7 @@ impl Drain {
                     Err(error) => error.write_unraisable(py, Some(&future)),
                 }
             }
-            shared.revoke();
+            shared.abandon();
         }
         if valid { Ok(()) } else { Err(wrong_loop(py)) }
     }
@@ -495,7 +645,13 @@ impl Drain {
 
 impl Shared {
     fn revoke(&self) {
+        self.release(false);
+    }
+    fn release(&self, unconfirmed_only: bool) {
         let mut state = lock(&self.state);
+        if unconfirmed_only && state.phase != Phase::Confirmed {
+            return;
+        }
         // Once attached, the slot is immutable. Seal it before publishing
         // revocation, without holding the bridge lock across settlement.
         if matches!(state.phase, Phase::PendingAttach | Phase::Running)
@@ -508,12 +664,12 @@ impl Shared {
         if matches!(state.phase, Phase::Delivered | Phase::Revoked) {
             return;
         }
-        self.cancel.cancel();
         state.phase = Phase::Revoked;
         let abort = state.abort.take();
         let waiter = state.waiter.take();
         let outcome = state.outcome.take();
         drop(state);
+        self.cancel.cancel();
         // A confirmed reply can restore its lease, then retire the wire by
         // dropping the last unread response owner. Settle after both drops.
         let unclaimed = outcome.is_some();
@@ -548,30 +704,53 @@ impl Shared {
         self.post();
     }
 
-    fn take_waiter(&self) -> Option<Py<PyWeakrefReference>> {
-        let mut state = lock(&self.state);
-        if state.phase != Phase::Confirmed || async_rt::is_exiting() {
+    fn post(self: &Arc<Self>) {
+        if !notify(self, None) {
+            self.abandon()
+        }
+    }
+}
+
+impl Wake for Shared {
+    fn pid(&self) -> u32 {
+        self.pid
+    }
+    fn pending(&self) -> Option<Waiter> {
+        let state = lock(&self.state);
+        if state.phase != Phase::Confirmed || self.cancel.cancelled() {
             return None;
         }
-        state.phase = Phase::Notified;
-        state.waiter.take()
+        state.waiter.clone()
     }
-
-    fn post(&self) {
-        let posted = Python::try_attach(|py| {
-            let waiter = self.take_waiter()?;
-            let future = waiter.bind(py).upgrade()?;
-            let post = future.getattr("_post").ok()?;
-            let wake = future.getattr("_wake").ok()?;
-            if self.cancel.cancelled() || async_rt::is_exiting() {
-                return None;
-            }
-            post.call1((wake,)).ok()?;
-            Some(())
-        });
-        if posted.flatten().is_none() {
-            self.revoke();
+    fn confirm(&self) -> bool {
+        let mut state = lock(&self.state);
+        if state.phase != Phase::Confirmed {
+            return false;
         }
+        state.phase = Phase::Notified;
+        true
+    }
+    fn abandon(&self) {
+        self.release(true)
+    }
+    fn fault(self: Arc<Self>) {
+        let (slot, old) = {
+            let mut state = lock(&self.state);
+            if !matches!(state.phase, Phase::Running | Phase::Confirmed) {
+                return;
+            }
+            state.phase = Phase::Running;
+            (state.slot.clone(), state.outcome.take())
+        };
+        if let Some(slot) = slot {
+            slot.retire_failed();
+        }
+        self.peer.close();
+        if let Some(registration) = self.pooled.as_ref().and_then(Weak::upgrade) {
+            registration.discard_closed(false);
+        }
+        drop(old);
+        self.complete(Outcome::Fault, None);
     }
 }
 
@@ -587,6 +766,9 @@ impl Drop for Operation {
     }
 }
 impl Operation {
+    pub(crate) fn slot(&self) -> Option<Arc<SharedOperationSlot>> {
+        lock(&self.shared.state).slot.clone()
+    }
     fn new(owner: Py<BoundLoop>, peer: Arc<Peer>, work: Work, revoke_peer: bool) -> Self {
         Self::build(
             owner,
@@ -624,6 +806,7 @@ impl Operation {
         Self {
             owner,
             shared: Arc::new(Shared {
+                pid: id(),
                 pooled,
                 state: Mutex::new(State {
                     phase: Phase::PendingAttach,
@@ -646,7 +829,8 @@ impl Operation {
     fn start(&self, future: &Bound<'_, PyAny>) -> PyResult<()> {
         let py = future.py();
         self.owner.get().check_owner(py, Some(&self.shared.peer))?;
-        let mut work = lock(&self.work).take().ok_or_else(invalid)?;
+        let work = lock(&self.work).take();
+        let mut work = work.ok_or_else(invalid)?;
         match &mut work {
             Task::Probe(work) => work.check(py)?,
             Task::Session(Job::Reset(_, setup)) => setup
@@ -657,7 +841,7 @@ impl Operation {
         let runtime = async_rt::ensure_runtime(py)?;
         static HOOK: OnceLock<()> = OnceLock::new();
         once_try_init(&HOOK, || async_rt::register_exit_hook(py, revoke_all))?;
-        let waiter = PyWeakrefReference::new(future)?.unbind();
+        let waiter = bind_waiter(future, &self.shared)?;
         let weak = Arc::downgrade(&self.shared);
         let mut state = lock(&self.shared.state);
         if state.phase != Phase::PendingAttach {
@@ -666,6 +850,11 @@ impl Operation {
         }
         {
             let mut active = lock(&ACTIVE);
+            if async_rt::is_exiting() {
+                drop(active);
+                drop(state);
+                return Err(invalid());
+            }
             if active.len() == active.capacity() {
                 active.retain(|entry| entry.strong_count() > 0);
             }
@@ -678,18 +867,38 @@ impl Operation {
         }
         state.phase = Phase::Running;
         state.waiter = Some(waiter);
+        let slot = state.slot.clone();
+        drop(state);
         let cancel = self.shared.cancel.clone();
         let notifications = self.owner.get().notifications.clone();
-        let handle = runtime.spawn(async move {
-            let outcome = match work {
-                Task::Probe(work) => Outcome::Probe(Box::new(wire::drive(&weak, *work).await)),
-                Task::Session(job) => Outcome::Session(Box::new(job.drive(&cancel).await)),
-            };
-            if let Some(shared) = weak.upgrade() {
-                shared.complete(outcome, notifications);
-            }
-        })?;
-        state.abort = Some(handle.abort_handle());
+        let failure = self.shared.clone();
+        let success = weak.clone();
+        let handle = runtime
+            .spawn(
+                slot,
+                async move {
+                    match work {
+                        Task::Probe(work) => {
+                            Outcome::Probe(Box::new(wire::drive(&weak, *work).await))
+                        }
+                        Task::Session(job) => Outcome::Session(Box::new(job.drive(&cancel).await)),
+                    }
+                },
+                move |outcome| {
+                    if let Some(shared) = success.upgrade() {
+                        shared.complete(outcome, notifications);
+                    }
+                },
+                move || failure.fault(),
+            )
+            .inspect_err(|_| self.shared.revoke())?;
+        let mut state = lock(&self.shared.state);
+        if state.phase == Phase::Running {
+            state.abort = Some(handle);
+        } else if state.phase == Phase::Revoked {
+            drop(state);
+            handle.abort();
+        }
         Ok(())
     }
     fn cancelled(&self) {
@@ -719,6 +928,7 @@ impl Operation {
         };
         drop(waiter);
         let (count, pending) = match outcome.ok_or_else(invalid)? {
+            Outcome::Fault => return Err(async_rt::internal(py)),
             Outcome::Session(result) => return result.deliver(py, self.owner.clone_ref(py)),
             Outcome::Probe(result) => *result,
         }
@@ -733,7 +943,7 @@ impl Operation {
     }
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
         visit.call(&self.owner)?;
-        visit.call(&lock(&self.shared.state).waiter)
+        visit.call(lock(&self.shared.state).waiter.as_deref())
     }
     fn __clear__(&self) {
         self.cancel();
