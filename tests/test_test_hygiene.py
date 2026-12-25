@@ -459,6 +459,48 @@ class WorkflowTests(unittest.TestCase):
         sections = re.split(r"(?m)^  ([\w-]+): *$", self.workflows[workflow].split("\njobs:\n")[1])
         return dict(zip(sections[1::2], sections[2::2], strict=True))
 
+    def test_linux_pypi_exits_before_build_checks(self) -> None:
+        start = self.linux.index('if [[ "$mode" == pypi ]]; then')
+        end = self.linux.index("\nfi\n", start)
+        branch = self.linux[start:end]
+        position = 0
+        for command in (
+            "phase pypi-download", "phase pypi-install", "identity --kind pypi",
+            "phase pypi-test test_package python pypi",
+        ):
+            position = branch.index(command, position) + len(command)
+        self.assertRegex(branch[position:], r"^\s+exit\s*$")
+        self.assertNotIn("sh.rustup.rs", self.linux[:end])
+        for command in (
+            'if [[ "$mode" != packaging ]]',
+            "cargo fmt", "cargo test", "cargo clippy", "pyright", "maturin build",
+        ):
+            self.assertLess(end, self.linux.index(command), command)
+
+    def test_read_only_workflow_names(self) -> None:
+        # Mirror check_ci_retry.py's STRONG_NAME and history normalization.
+        strong_name = re.compile(
+            r"\b(?:publish\w*|deploy\w*|upload (?:release|assets?|to (?:pypi|npm))|"
+            r"(?:push|create|upload) (?:git |docker )?(?:tags?|images?|releases?)|"
+            r"git push|docker push|release (?:create|upload|assets?|publish|to)|"
+            r"gh release|twine upload|terraform apply|pulumi up|helm upgrade|kubectl apply)\b|^release$",
+            re.I,
+        )
+        for workflow in ("ci", "gil-nogil-validation", "pypi-verify"):
+            jobs = self.jobs(workflow)
+            self.assertTrue(jobs)
+            for job_id, job in jobs.items():
+                header, *steps = re.split(r"(?m)^      - ", job)
+                self.assertTrue(steps, job_id)
+                job_name = re.search(r"(?m)^    name: (.+)$", header)
+                names = [job_name[1] if job_name else job_id]
+                for step in steps:
+                    name = re.search(r"(?m)^(?:        )?name: (.+)$", step)
+                    names.append(name[1] if name else step.splitlines()[0])
+                for name in names:
+                    normalized = re.sub(r"[-_]+", " ", name.strip().strip("'\""))
+                    self.assertNotRegex(normalized, strong_name, (workflow, job_id, name))
+
     def test_native_test_commands(self) -> None:
         common = ["sqlaero_core sqlaero_transcode", "sqlaero_core", "establish", "component_contracts",
                   "protocol_wire", "prepared_protocol", "stream_native", "local_infile_native", "managed_outputs_native"]

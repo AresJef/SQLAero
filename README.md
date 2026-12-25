@@ -8,13 +8,15 @@ request rather than generated as per-value Python SQL strings.
 
 SQLAero 0.2.0b7 targets MySQL 8.4 and 9.7
 on regular CPython 3.13–3.15 and free-threaded CPython 3.14t and 3.15t.
-Both builds share the same API and
-Rust core. The 40-way release matrix covers macOS arm64 / x86_64, Windows
-x86_64 / arm64 and Linux glibc / musl on x86_64 / aarch64. Each job tests an
-original wheel and an independent rebuild of the canonical source distribution.
-The workflow publishes 41 files (40 original wheels and one sdist). Another
-40 post-publish verification jobs download the exact version from PyPI,
-verify its identity and repeat the applicable integration tests.
+Both builds share the same API and Rust core. `ci.yml` runs native probes.
+The 40-way validation matrix in `gil-nogil-validation.yml` covers macOS
+arm64 / x86_64, Windows x86_64 / arm64 and Linux glibc / musl on x86_64 /
+aarch64. Each job tests an original wheel and an independent rebuild of the
+canonical source distribution.
+Validation produces 41 files (40 original wheels and one sdist). The manual
+`release.yml` workflow publishes them. Separately, 40 jobs in `pypi-verify.yml`
+download the exact version from PyPI, verify its identity and repeat the
+applicable integration tests.
 
 Both APIs include streaming and dictionary Cursors, ordered
 multiple results, native prepared execution, protocol compression, explicit

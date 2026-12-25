@@ -106,9 +106,7 @@ PY
   exit
 fi
 [[ "$side" == container ]]
-if [[ "$mode" != packaging ]]; then
-  "$SQLAERO_TEST_MYSQL_ROOT/docker-cli" version --format '{{.Client.Version}}'
-fi
+[[ "$mode" == packaging ]] || "$SQLAERO_TEST_MYSQL_ROOT/docker-cli" version --format '{{.Client.Version}}'
 if [[ "$LINUX_LIBC" == musl ]]; then
   apk add --no-cache ca-certificates curl tzdata nodejs patchelf openssl
 else
@@ -123,8 +121,6 @@ export CARGO_HOME=/tmp/sqlaero-cargo RUSTUP_HOME=/tmp/sqlaero-rustup
 abi="cp${PYTHON_MINOR/./}-cp${PYTHON_MINOR/./}${abi_suffix}"
 test -x "/opt/python/$abi/bin/python"
 export PATH="$CARGO_HOME/bin:/opt/python/$abi/bin:$PATH"
-curl --proto '=https' --tlsv1.2 --fail --silent --show-error https://sh.rustup.rs -o /tmp/sqlaero-rustup.sh
-sh /tmp/sqlaero-rustup.sh -y --profile minimal --default-toolchain 1.99.1 --component clippy,rustfmt --no-modify-path
 python -m venv /tmp/sqlaero-original
 export PATH="/tmp/sqlaero-original/bin:$PATH" PYO3_PYTHON=/tmp/sqlaero-original/bin/python
 export CARGO_TARGET_DIR=/tmp/sqlaero-target-original
@@ -142,7 +138,6 @@ for minor, suffix in [('313', ''), ('314', ''), ('315', ''), ('314', 't'), ('315
     versions[minor + suffix] = subprocess.check_output([executable, '-c', 'import sys; print(sys.version)'], text=True).strip()
 Path(os.environ['EVIDENCE_DIR'], 'python-toolchains.json').write_text(json.dumps(versions, indent=2))
 PY
-rustc -vV > "$evidence/toolchain.txt"
 
 # These few coarse phase records complement Actions step times when container
 # work shares one outer step. Failed phases remain failures, never zero times.
@@ -167,6 +162,21 @@ test_package() {
   "$interpreter" -m pip check
 }
 
+if [[ "$mode" == pypi ]]; then
+  phase pypi-download python tools/release_artifacts.py download \
+    --version "$RELEASE_VERSION" --manifest release-manifest.json --destination "$wheels" \
+    --output "$evidence/pypi-download.json"
+  phase pypi-install python -m pip install --no-deps "$wheels"/*.whl
+  python tools/release_artifacts.py identity --kind pypi --wheel "$wheels"/*.whl \
+    --output "$evidence/pypi-wheel-identity.json"
+  phase pypi-test test_package python pypi
+  exit
+fi
+
+curl --proto '=https' --tlsv1.2 --fail --silent --show-error https://sh.rustup.rs -o /tmp/sqlaero-rustup.sh
+sh /tmp/sqlaero-rustup.sh -y --profile minimal --default-toolchain 1.99.1 --component clippy,rustfmt --no-modify-path
+rustc -vV > "$evidence/toolchain.txt"
+
 if [[ "$mode" != packaging ]]; then
   if [[ "${RUN_STATIC_CHECKS:-1}" == 1 ]]; then
     cargo fmt --all --check
@@ -181,25 +191,17 @@ if [[ "$mode" != packaging ]]; then
   cargo clippy --workspace --all-targets --locked -- -D warnings
   pyright --pythonpath "$PYO3_PYTHON" --pythonversion "$PYTHON_MINOR"
 fi
-if [[ "$mode" == pypi ]]; then
-  phase pypi-download python tools/release_artifacts.py download \
-    --version "$RELEASE_VERSION" --manifest release-manifest.json --destination "$wheels" \
-    --output "$evidence/pypi-download.json"
-  phase pypi-install python -m pip install --no-deps "$wheels"/*.whl
-  python tools/release_artifacts.py identity --kind pypi --wheel "$wheels"/*.whl \
-    --output "$evidence/pypi-wheel-identity.json"
-else
-  phase original-build maturin build --release --locked --target "$target" \
-    --compatibility "$compatibility" --interpreter python --out "$wheels"
-  if [[ "$LINUX_LIBC" == musl ]]; then
-    python tools/release_artifacts.py add-musl-licenses --wheel "$wheels"/*.whl
-  fi
-  phase original-install python -m pip install --no-deps "$wheels"/*.whl
-  sdist_arguments=()
-  if [[ "$mode" == build || "$mode" == packaging ]]; then sdist_arguments=(--sdist source-dist/*.tar.gz); fi
-  python tools/release_artifacts.py identity --kind original --wheel "$wheels"/*.whl \
-    "${sdist_arguments[@]}" --output "$evidence/original-wheel-identity.json"
+
+phase original-build maturin build --release --locked --target "$target" \
+  --compatibility "$compatibility" --interpreter python --out "$wheels"
+if [[ "$LINUX_LIBC" == musl ]]; then
+  python tools/release_artifacts.py add-musl-licenses --wheel "$wheels"/*.whl
 fi
+phase original-install python -m pip install --no-deps "$wheels"/*.whl
+sdist_arguments=()
+if [[ "$mode" == build || "$mode" == packaging ]]; then sdist_arguments=(--sdist source-dist/*.tar.gz); fi
+python tools/release_artifacts.py identity --kind original --wheel "$wheels"/*.whl \
+  "${sdist_arguments[@]}" --output "$evidence/original-wheel-identity.json"
 if [[ "$mode" != packaging ]]; then
   if [[ "${RUN_CORE_TESTS:-1}" == 1 ]]; then
     python -I -B tools/test_hygiene.py verify-cargo --require-target sqlaero_core --cmd cargo test -p sqlaero-core --lib transport::tls:: --locked -- --ignored --test-threads=1
@@ -214,10 +216,6 @@ if [[ "$mode" != packaging ]]; then
   if [[ "$mode" == build && "$PYTHON_MINOR" == 3.13 ]]; then
     python -I -B tools/test_hygiene.py verify-cargo --require-target system_trust --cmd cargo test -p sqlaero-core --test system_trust --locked -- --ignored --test-threads=1
     python -I -B tools/test_hygiene.py verify-cargo --require-target tls_append --cmd cargo test -p sqlaero-core --test tls_append --locked -- --ignored --test-threads=1
-  fi
-  if [[ "$mode" == pypi ]]; then
-    phase pypi-test test_package python pypi
-    exit
   fi
   phase original-test test_package python original
 fi

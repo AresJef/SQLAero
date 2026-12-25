@@ -69,7 +69,7 @@ jobs:
         if: ${{ !inputs.published }}
         run: |
           maturin build --release --locked --interpreter python --out probe-wheels
-      - name: Download the exact published project version
+      - name: Download the exact PyPI project version
         if: inputs.published
         env:
           GH_TOKEN: ${{ github.token }}
@@ -211,7 +211,7 @@ jobs:
         uses: ./.github/actions/native-environment
       - name: Select only this job's owned mutable TLS fixture
         run: python tools/mysql_fixture.py environment --output "$GITHUB_ENV"
-      - name: Read the published project manifest
+      - name: Read the PyPI release manifest
         if: inputs.published
         env:
           GH_TOKEN: ${{ github.token }}
