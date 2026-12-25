@@ -79,7 +79,7 @@ if sysconfig.get_config_var('Py_GIL_DISABLED'):
     assert not sys._is_gil_enabled()
 print('special CA object rejected before stream reading')
 '''
-            result = subprocess.run([sys.executable, '-c', code, source, str(member)],
+            result = subprocess.run([sys.executable, '-I', '-B', '-c', code, source, str(member)],
                                     capture_output=True, text=True, timeout=8, check=False)
             assert result.returncode == 0, result.stdout + result.stderr
             assert result.stdout.strip() == 'special CA object rejected before stream reading'
@@ -131,7 +131,7 @@ if sysconfig.get_config_var('Py_GIL_DISABLED'):
     assert not sys._is_gil_enabled()
 print('nonroot permission boundary and restoration verified')
 '''
-            child = subprocess.run([sys.executable, '-c', code, source, str(member),
+            child = subprocess.run([sys.executable, '-I', '-B', '-c', code, source, str(member),
                                     str(Path(__file__).resolve().parent.parent)],
                                    user=identity.pw_uid, group=identity.pw_gid, extra_groups=[],
                                    capture_output=True, text=True, timeout=8, check=False)

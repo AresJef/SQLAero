@@ -855,15 +855,18 @@ sys.meta_path.insert(0,NoArrow())
 import pandas as pd
 from sqlaero import _sqlaero
 assert 'pyarrow' not in sys.modules
-assert _sqlaero._encode_value(pd.NA).to_bytes() == b'NULL'
+encoded = _sqlaero._encode_value(pd.NA).to_bytes()
+assert encoded == b'NULL'
 for value in (pd.Series([1,2]),pd.Index([1,2]),pd.array([1,None],dtype='Int64')):
     expected = [b'\x03SELECT 1',b'\x03SELECT NULL'] if len(value) == 2 and value.dtype.name == 'Int64' else [b'\x03SELECT 1',b'\x03SELECT 2']
-    assert _sqlaero._bind_sql('SELECT %s',value,many=True) == expected
+    bound = _sqlaero._bind_sql('SELECT %s',value,many=True)
+    assert bound == expected
 text=pd.array(['a',None],dtype=pd.StringDtype(storage='python'))
-assert _sqlaero._bind_sql('SELECT %s',text,many=True) == [b"\x03SELECT 'a'",b'\x03SELECT NULL']
+bound = _sqlaero._bind_sql('SELECT %s',text,many=True)
+assert bound == [b"\x03SELECT 'a'",b'\x03SELECT NULL']
 assert 'pyarrow' not in sys.modules
 """
-    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=30, check=False)
+    result = subprocess.run([sys.executable, "-I", "-B", "-c", script], capture_output=True, text=True, timeout=30, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
 
 
@@ -899,7 +902,8 @@ def guarded_import(name,*args,**kwargs):
 builtins.__import__ = guarded_import
 value = pd.array([1,None,3]*12,dtype='Int64')
 expected = [b'\x03SELECT 1',b'\x03SELECT NULL',b'\x03SELECT 3']*12
-assert _sqlaero._bind_sql('SELECT %s',value,many=True) == expected
+bound = _sqlaero._bind_sql('SELECT %s',value,many=True)
+assert bound == expected
 if state == 'none':
     assert 'pyarrow' in sys.modules and sys.modules['pyarrow'] is None
 elif state != 'loaded':
@@ -908,10 +912,11 @@ if state == 'later':
     builtins.__import__ = original_import
     import pyarrow
     builtins.__import__ = guarded_import
-    assert _sqlaero._bind_sql('SELECT %s',value,many=True) == expected
+    bound = _sqlaero._bind_sql('SELECT %s',value,many=True)
+    assert bound == expected
 assert getattr(sys, '_is_gil_enabled', lambda: True)() == before
 """
-    result = subprocess.run([sys.executable, "-c", script, state], capture_output=True, text=True, timeout=30, check=False)
+    result = subprocess.run([sys.executable, "-I", "-B", "-c", script, state], capture_output=True, text=True, timeout=30, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
 
 
@@ -1180,7 +1185,8 @@ def missing(name):
     raise AttributeError(name)
 del pd.Int8Dtype
 pd.__getattr__=missing
-assert _sqlaero._encode_value(1).to_bytes()==b'1'
+encoded = _sqlaero._encode_value(1).to_bytes()
+assert encoded == b'1'
 try:
     _sqlaero._bind_sql('SELECT %s',value,many=True)
 except RuntimeError as error:
@@ -1191,9 +1197,10 @@ finally:
     pd.Int8Dtype=saved
     if original is None: del pd.__getattr__
     else: pd.__getattr__=original
-assert _sqlaero._bind_sql('SELECT %s',value,many=True)==[b'\x03SELECT 7',b'\x03SELECT 8']
+bound = _sqlaero._bind_sql('SELECT %s',value,many=True)
+assert bound == [b'\x03SELECT 7',b'\x03SELECT 8']
 """
-    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=30, check=False)
+    result = subprocess.run([sys.executable, "-I", "-B", "-c", script], capture_output=True, text=True, timeout=30, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
 
 
@@ -1586,7 +1593,7 @@ else:
     raise AssertionError('a new read must reject the replaced allocation')
 assert calls==[1]
 """
-    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=30, check=False)
+    result = subprocess.run([sys.executable, "-I", "-B", "-c", script], capture_output=True, text=True, timeout=30, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
 
 

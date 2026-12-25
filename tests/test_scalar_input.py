@@ -372,7 +372,8 @@ decimal.Decimal = chosen
 from sqlaero import _sqlaero
 
 value = chosen("123.00")
-assert _sqlaero._encode_value(value).to_bytes() == b"123.00"
+encoded = _sqlaero._encode_value(value).to_bytes()
+assert encoded == b"123.00"
 assert calls == ["tuple"], calls
 
 original = KeyboardInterrupt("actual live as_tuple failure")
@@ -389,7 +390,7 @@ else:
 assert calls == ["tuple", "failure"], calls
 '''
     completed = subprocess.run(
-        [sys.executable, "-c", script, provider],
+        [sys.executable, "-I", "-B", "-c", script, provider],
         capture_output=True, text=True, timeout=20, check=False,
     )
     assert completed.returncode == 0, completed.stdout + completed.stderr

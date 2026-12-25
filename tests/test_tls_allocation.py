@@ -124,7 +124,7 @@ if sysconfig.get_config_var('Py_GIL_DISABLED'):
     assert not sys._is_gil_enabled(), 'TLS allocation work changed the NoGIL mode'
 print('TLS allocation boundary preserved:', kind, failures, successes)
 '''
-    result = subprocess.run([sys.executable, '-', kind, str(expected_serial)], input=source, text=True,
+    result = subprocess.run([sys.executable, '-I', '-B', '-', kind, str(expected_serial)], input=source, text=True,
                             capture_output=True, timeout=45, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
     assert 'TLS allocation boundary preserved:' in result.stdout

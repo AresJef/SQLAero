@@ -7,7 +7,6 @@ from collections.abc import Callable
 from decimal import Decimal, DecimalTuple, localcontext
 from concurrent.futures import ThreadPoolExecutor
 import json
-import os
 import pathlib
 import random
 import subprocess
@@ -123,6 +122,8 @@ def test_long_coefficient_parse_and_output_preserve_repeated_native_signal_error
 from decimal import Decimal
 import json
 import time
+import sys
+sys.path.insert(0, sys.argv[1])
 from tests._native_signal import NativeAlarm, native_call_offsets
 from sqlaero import json_dumps, _sqlaero
 value = Decimal('1.' + '0' * digits)
@@ -166,12 +167,13 @@ finally:
     print(json.dumps({'target': target, 'digits': digits, 'native_callbacks': count,
                       'all_deliveries': deliveries, 'preflight_deliveries': preflight_deliveries,
                       'elapsed_seconds': elapsed}), flush=True)
-assert json_dumps(Decimal('1.20')) == b'"1.20"'
+actual = json_dumps(Decimal('1.20'))
+assert actual == b'"1.20"'
 """
-    environment = dict(os.environ)
-    environment["PYTHONPATH"] = str(pathlib.Path(__file__).parent.parent) + os.pathsep + environment.get("PYTHONPATH", "")
-    result = subprocess.run([sys.executable, "-c", script], **private_console_options(environment),
-                            capture_output=True, text=True, timeout=20, check=False)
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", script, str(pathlib.Path(__file__).resolve().parent.parent)],
+        capture_output=True, text=True, timeout=20, check=False, **private_console_options(),
+    )
     record_property('decimal_signal_diagnostic', result.stdout)
     assert result.returncode == 0, result.stdout + result.stderr
 

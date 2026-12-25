@@ -444,7 +444,8 @@ def verify(result: Any) -> None:
     elif kind == 'error-code':
         assert result.code == codes[-1] and type(result.code) is int
     elif kind == 'escape':
-        assert result.to_bytes() == str(codes[-2]).encode()
+        encoded = result.to_bytes()
+        assert encoded == str(codes[-2]).encode()
     elif kind == 'config':
         assert isinstance(result, ValueError)
         assert 'connect_timeout' in str(result) and 'represented safely' in str(result)
@@ -471,7 +472,7 @@ else:
 print('shared boundary allocation failures propagated as MemoryError:', failures)
 '''
     source = source.replace('KIND', repr(kind)).replace('TEST_HELPERS', repr(str(Path(__file__).resolve().parent.parent)))
-    result = subprocess.run([sys.executable, '-'], input=source, text=True,
+    result = subprocess.run([sys.executable, '-I', '-B', '-'], input=source, text=True,
                             capture_output=True, timeout=20, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
     assert 'propagated as MemoryError' in result.stdout
@@ -624,7 +625,7 @@ else:
     verify(operation())
 print('allocation boundary preserved:', kind, failures, successes)
 '''.replace('KIND', repr(kind))
-    result = subprocess.run([sys.executable, '-'], input=source.encode('utf-8'),
+    result = subprocess.run([sys.executable, '-I', '-B', '-'], input=source.encode('utf-8'),
                             capture_output=True, timeout=30, check=False)
     assert result.returncode == 0, (result.stdout + result.stderr).decode('utf-8', 'replace')
     assert b'allocation boundary preserved:' in result.stdout
@@ -679,7 +680,8 @@ expected = str(value).encode('ascii')
 operation = partial(_prepare_encoder().encode, value)
 enable = _testcapi.set_nomemory
 disable = _testcapi.remove_mem_hooks
-assert operation().to_bytes() == expected
+encoded = operation().to_bytes()
+assert encoded == expected
 try:
     try:
         # All arguments, native entry and caches are ready. The first Python
@@ -693,10 +695,11 @@ except MemoryError:
     pass
 else:
     raise AssertionError('unsigned fallback swallowed the allocation failure')
-assert operation().to_bytes() == expected
+encoded = operation().to_bytes()
+assert encoded == expected
 print('unsigned fallback preserved MemoryError and recovered')
 '''
-    result = subprocess.run([sys.executable, '-'], input=source, text=True,
+    result = subprocess.run([sys.executable, '-I', '-B', '-'], input=source, text=True,
                             capture_output=True, timeout=20, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
     assert 'preserved MemoryError and recovered' in result.stdout
@@ -830,7 +833,8 @@ class RootType(type):
     def __getattribute__(cls, name: str) -> Any:
         if name == '__qualname__' and watch.is_set():
             reader_borrowed.set()
-            assert allow_reader.wait(5), 'diagnostic reader was not released'
+            if not allow_reader.wait(5):
+                raise AssertionError('diagnostic reader was not released')
         return super().__getattribute__(name)
 
 class Root(SQLAeroError, metaclass=RootType):
@@ -839,7 +843,8 @@ class Root(SQLAeroError, metaclass=RootType):
 class Cause(Exception):
     def __str__(self) -> str:
         cause_started.set()
-        assert allow_cause.wait(5), 'cause capture was not released'
+        if not allow_cause.wait(5):
+            raise AssertionError('cause capture was not released')
         return 'private cause'
 
 root = Root('construction-private-root')
@@ -857,16 +862,19 @@ thread = Thread(target=capture, daemon=True)
 reader: Thread | None = None
 thread.start()
 try:
-    assert cause_started.wait(5), 'capture did not reach its Python cause boundary'
+    if not cause_started.wait(5):
+        raise AssertionError('capture did not reach its Python cause boundary')
     partial = [value for value in gc.get_objects()
                if type(value) is ErrorInfo and value.message == 'construction-private-root']
     if partial:
         watch.set()
         reader = Thread(target=lambda: repr(partial[0]), daemon=True)
         reader.start()
-        assert reader_borrowed.wait(5), 'partial diagnostic could not be observed'
+        if not reader_borrowed.wait(5):
+            raise AssertionError('partial diagnostic could not be observed')
     allow_cause.set()
-    assert capture_done.wait(5), 'capture did not complete'
+    if not capture_done.wait(5):
+        raise AssertionError('capture did not complete')
 finally:
     allow_cause.set()
     allow_reader.set()
@@ -880,7 +888,7 @@ assert finished[0].cause.message == 'private cause' and finished[0].context is N
 assert gc.is_tracked(finished[0]) and gc.is_tracked(finished[0].cause)
 print('snapshot graph published only after all relationship writes')
 '''
-    result = subprocess.run([sys.executable, '-'], input=source, text=True,
+    result = subprocess.run([sys.executable, '-I', '-B', '-'], input=source, text=True,
                             capture_output=True, timeout=20, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
     assert 'graph published only after all relationship writes' in result.stdout

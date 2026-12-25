@@ -6,7 +6,6 @@ import gc
 import inspect
 import json
 import math
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -206,6 +205,7 @@ SCALAR_ENUM_PROBE = """
 """
 
 
+@pytest.mark.optional_provider
 def test_deep_numpy_object_chains_share_stack_safe_encoding() -> None:
     pytest.importorskip("numpy")
     child = subprocess.run(
@@ -215,6 +215,7 @@ def test_deep_numpy_object_chains_share_stack_safe_encoding() -> None:
     assert child.returncode == 0, f"exit={child.returncode}\n{child.stdout}{child.stderr}"
 
 
+@pytest.mark.optional_provider
 def test_wrapped_scalar_enum_preserves_native_value_and_callback_count() -> None:
     pytest.importorskip("numpy")
     child = subprocess.run(
@@ -336,6 +337,7 @@ def test_json_object_backfills_a_long_exact_key() -> None:
     assert sys.getrefcount(long_key) == references
 
 
+@pytest.mark.optional_provider
 def test_json_chunk_keeps_nonfinite_error_at_the_provider_index() -> None:
     np = pytest.importorskip("numpy")
     values = np.ones(300, dtype="float64")
@@ -540,6 +542,7 @@ def test_large_integer_returns_to_signal_control_during_native_work() -> None:
     # distinguish growing native work from one entry/final signal check.
     script = textwrap.dedent("""
         import sys
+        sys.path.insert(0, sys.argv[1])
         from tests._native_signal import NativeAlarm, native_call_offsets
         from sqlaero import json_dumps
         value = 1 << 2_000_000
@@ -573,10 +576,10 @@ def test_large_integer_returns_to_signal_control_during_native_work() -> None:
     # Import mode must stay unchanged; do not turn the GIL on to pass the probe.
     free = not cast(Callable[[], bool], getattr(sys, "_is_gil_enabled"))()
     script = "sysconfig_free = " + repr(free) + "\n" + script
-    env = dict(os.environ)
-    env["PYTHONPATH"] = str(Path(__file__).parent.parent) + os.pathsep + env.get("PYTHONPATH", "")
-    result = subprocess.run([sys.executable, "-c", script], **private_console_options(env),
-                            capture_output=True, text=True, timeout=15)
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", script, str(Path(__file__).resolve().parent.parent)],
+        capture_output=True, text=True, timeout=15, **private_console_options(),
+    )
     assert result.returncode == 0, (result.stdout, result.stderr)
 
 
@@ -686,6 +689,7 @@ def test_json_encoding_and_embedded_temporal_text_do_not_inherit_mysql_value_pol
         _sqlaero._bind_sql("SELECT %s",(wrapped,),charset="latin1")
 
 
+@pytest.mark.optional_provider
 def test_numpy_embedded_temporal_text_keeps_nanoseconds() -> None:
     np=pytest.importorskip("numpy")
     timestamp=JSON(np.datetime64("2026-11-12T08:09:10.123456789","ns"))
@@ -1036,6 +1040,7 @@ def test_namedtuple_and_struct_time_emit_names_in_field_order() -> None:
     )
 
 
+@pytest.mark.optional_provider
 def test_numpy_provider_members_keep_mask_and_record_before_enum() -> None:
     from enum import Enum
 
@@ -1082,6 +1087,7 @@ def test_numpy_provider_members_keep_mask_and_record_before_enum() -> None:
     _check_provider_member(Plain.X, b"92", b"55")
 
 
+@pytest.mark.optional_provider
 def test_pandas_provider_members_keep_real_container_storage() -> None:
     from enum import Enum
 

@@ -122,7 +122,7 @@ from tests.test_rsa_source_diagnostics import _assert_permission_failure
 _assert_permission_failure(Path(sys.argv[1]))
 print('RSA permission source and restoration verified')
 '''
-            child = subprocess.run([sys.executable, '-c', code, str(member),
+            child = subprocess.run([sys.executable, '-I', '-B', '-c', code, str(member),
                                     str(Path(__file__).resolve().parent.parent)],
                                    user=identity.pw_uid, group=identity.pw_gid, extra_groups=[],
                                    capture_output=True, text=True, timeout=8, check=False)

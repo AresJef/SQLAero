@@ -424,7 +424,8 @@ def probe(offset: int) -> tuple[bool, bool, bool]:
         notes = '\n'.join(getattr(error, '__notes__', []))
         partial_inner = any(f'row 0, column {index};' in notes for index in range(1, width))
         partial_outer = any(f'row {row}, column ' in notes for row in range(1, count))
-        assert fetch() == expected
+        fetched = fetch()
+        assert fetched == expected
         failed = True
     else:
         assert result == expected
@@ -438,7 +439,7 @@ assert any(inner for _, inner, _ in observed), 'no failure inside the first wide
 assert any(outer for _, _, outer in observed), 'no failure after an earlier row completed'
 print('wide inner and outer allocation failures preserved position and recovered')
 '''
-    result = subprocess.run([sys.executable, '-', str(Path(__file__).resolve().parent.parent)],
+    result = subprocess.run([sys.executable, '-I', '-B', '-', str(Path(__file__).resolve().parent.parent)],
                             input=source, text=True, capture_output=True, timeout=20, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
     assert 'allocation failures preserved position and recovered' in result.stdout
@@ -491,7 +492,8 @@ original = Interrupted('stop inside a wide row and unfinished batch')
 def inspect_gc() -> None:
     ready.set()
     try:
-        assert inspect_now.wait(15), 'no in-field signal observation'
+        if not inspect_now.wait(15):
+            raise AssertionError('no in-field signal observation')
         gc.collect()
         for temporary in gc.get_objects():
             if type(temporary) is tuple:
@@ -521,14 +523,16 @@ def interrupt(_signum: int, _frame: FrameType | None) -> None:
                 alarm.start(0)
                 del candidate, temporary
                 inspect_now.set()
-                assert inspected.wait(10), 'parallel GC did not finish'
+                if not inspected.wait(10):
+                    raise AssertionError('parallel GC did not finish')
                 if failures:
                     raise failures[0]
                 raise original
 
 inspector = Thread(target=inspect_gc, daemon=True)
 inspector.start()
-assert ready.wait(5)
+if not ready.wait(5):
+    raise AssertionError('GC observer did not start')
 alarm = NativeAlarm(interrupt)
 caught: BaseException | None = None
 try:
@@ -559,7 +563,7 @@ print('wide partial row and batch survived signal and parallel GC inspection')
         # sharing the pytest console would deliver its event to the parent too.
         environment['SQLAERO_TEST_PRIVATE_CONSOLE'] = '1'
         creationflags = subprocess.CREATE_NEW_CONSOLE
-    result = subprocess.run([sys.executable, '-', str(Path(__file__).resolve().parent.parent)],
+    result = subprocess.run([sys.executable, '-I', '-B', '-', str(Path(__file__).resolve().parent.parent)],
                             input=source, text=True, capture_output=True, timeout=45,
                             env=environment, creationflags=creationflags, check=False)
     assert result.returncode == 0, result.stdout + result.stderr

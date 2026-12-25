@@ -202,7 +202,8 @@ def probe(offset: int) -> bool:
     except MemoryError as error:
         assert not hasattr(error, 'error_info')
         assert reader.position == 0
-        assert fetch() == expected
+        fetched = fetch()
+        assert fetched == expected
         failed = True
     else:
         assert result == expected
@@ -214,7 +215,7 @@ failures: int = sum(probe(offset) for offset in range(30))
 assert failures > 0
 print('SET allocation failures propagated as MemoryError:', failures)
 '''
-    result = subprocess.run([sys.executable, '-', str(Path(__file__).resolve().parent.parent)],
+    result = subprocess.run([sys.executable, '-I', '-B', '-', str(Path(__file__).resolve().parent.parent)],
                             input=source, text=True, capture_output=True, timeout=15, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
     assert 'propagated as MemoryError' in result.stdout
@@ -245,10 +246,11 @@ for offset in range(30):
         failed = True
     failures += int(failed)
 assert failures > 0
-assert _sqlaero._decode_field(248, payload, decode_set=True) == expected
+actual = _sqlaero._decode_field(248, payload, decode_set=True)
+assert actual == expected
 print('private field allocation failures propagated as MemoryError:', failures)
 '''
-    result = subprocess.run([sys.executable, '-'], input=source, text=True,
+    result = subprocess.run([sys.executable, '-I', '-B', '-'], input=source, text=True,
                             capture_output=True, timeout=15, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
     assert 'propagated as MemoryError' in result.stdout

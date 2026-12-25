@@ -155,13 +155,14 @@ with sqlaero.connect(host='127.0.0.1', port=int(state['port']), user='sqlaero',
             else:
                 raise AssertionError('resource failure poisoned the boundary')
     with connection.cursor() as other:
-        assert other.execute('SELECT 1') == 1
+        affected = other.execute('SELECT 1')
+        assert affected == 1
 assert failures > 0, (kind, failures)
 if sysconfig.get_config_var('Py_GIL_DISABLED'):
     assert not sys._is_gil_enabled()
 print('retained boundary resource exceptions and retry preserved', kind, failures)
 '''.replace('KIND', repr(kind))
-    result = subprocess.run([sys.executable, '-'], input=source, text=True,
+    result = subprocess.run([sys.executable, '-I', '-B', '-'], input=source, text=True,
                             capture_output=True, timeout=30, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
     assert 'retained boundary resource exceptions and retry preserved' in result.stdout
@@ -200,7 +201,8 @@ with sqlaero.connect(host='127.0.0.1', port=int(state['port']), user='sqlaero',
         if kind == 'execute':
             operation = partial(cursor.execute, sql)
         else:
-            assert cursor.execute(sql) == 1200
+            affected = cursor.execute(sql)
+            assert affected == 1200
             operation = partial(getattr, cursor, kind)
         # Static cached integers cannot be made allocating by gc.collect().
         # The count above avoids that cache; also clear any thread-local integer
@@ -216,9 +218,10 @@ with sqlaero.connect(host='127.0.0.1', port=int(state['port']), user='sqlaero',
         except BaseException as error:
             failure = error
         assert type(failure) is MemoryError, type(failure)
-        assert cursor.rowcount == cursor.row_count == cursor.affected_rows == 1200
-        assert cursor.batch_row_count == 1200
-        assert cursor.fetchone() == (1,)
+        counts = cursor.rowcount, cursor.row_count, cursor.affected_rows, cursor.batch_row_count
+        assert counts == (1200, 1200, 1200, 1200), counts
+        fetched = cursor.fetchone()
+        assert fetched == (1,)
         if kind == 'execute':
             try:
                 cursor.nextset()
@@ -227,11 +230,14 @@ with sqlaero.connect(host='127.0.0.1', port=int(state['port']), user='sqlaero',
             else:
                 raise AssertionError('failed count publication must retain a failure boundary')
         else:
-            assert cursor.nextset() is None
+            next_result = cursor.nextset()
+            assert next_result is None
         with connection.cursor() as other:
-            assert other.execute('SELECT 9') == 1
-            assert other.fetchone() == (9,)
+            affected = other.execute('SELECT 9')
+            assert affected == 1
+            fetched = other.fetchone()
+            assert fetched == (9,)
 '''.replace("KIND", repr(kind))
-    result = subprocess.run([sys.executable, "-c", source], capture_output=True, text=True,
+    result = subprocess.run([sys.executable, "-I", "-B", "-c", source], capture_output=True, text=True,
                             timeout=45, check=False)
     assert result.returncode == 0, result.stdout + result.stderr

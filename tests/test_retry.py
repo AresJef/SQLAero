@@ -191,7 +191,7 @@ else:
     raise AssertionError('retry validation did not recover')
 print('original allocation error preserved; normal range rejection recovered')
 '''.replace('NAME', repr(name))
-    result = subprocess.run([sys.executable, '-'], input=source, text=True,
+    result = subprocess.run([sys.executable, '-I', '-B', '-'], input=source, text=True,
                             capture_output=True, timeout=20, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
     assert 'normal range rejection recovered' in result.stdout

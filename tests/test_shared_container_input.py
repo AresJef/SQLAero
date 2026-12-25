@@ -8,7 +8,6 @@ import json
 
 
 import pytest
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -74,6 +73,8 @@ def test_range_keeps_exact_values_and_target_shapes(source: range) -> None:
 def test_long_range_projection_propagates_a_signal_at_its_current_position() -> None:
     script = textwrap.dedent(r"""
         import re
+        import sys
+        sys.path.insert(0, sys.argv[1])
         from tests._native_signal import NativeAlarm, native_call_offsets
         from sqlaero import _sqlaero
 
@@ -109,13 +110,12 @@ def test_long_range_projection_propagates_a_signal_at_its_current_position() -> 
                 raise AssertionError("long range did not observe its pending signal")
         finally:
             alarm.close()
-        assert _sqlaero._escape_projection(range(33)) == tuple(map(str, range(33)))
+        actual = _sqlaero._escape_projection(range(33))
+        assert actual == tuple(map(str, range(33)))
     """)
-    env = dict(os.environ)
-    env["PYTHONPATH"] = str(Path(__file__).parent.parent) + os.pathsep + env.get("PYTHONPATH", "")
     result = subprocess.run(
-        [sys.executable, "-c", script], **private_console_options(env),
-        capture_output=True, text=True, timeout=15
+        [sys.executable, "-I", "-B", "-c", script, str(Path(__file__).resolve().parent.parent)],
+        capture_output=True, text=True, timeout=15, **private_console_options(),
     )
     assert result.returncode == 0, (result.stdout, result.stderr)
 
@@ -233,6 +233,7 @@ def test_shared_stable_subclass_containers_have_independent_concurrent_outputs()
 def test_long_key_work_returns_to_signal_checks_without_publishing_a_prefix() -> None:
     script = textwrap.dedent("""
         import sys
+        sys.path.insert(0, sys.argv[1])
         from tests._native_signal import NativeAlarm, native_call_offsets
         from sqlaero import json_dumps
         # Allow many 1 ms ticks even on fast hosts. Bound the key to 24 MB
@@ -264,9 +265,10 @@ def test_long_key_work_returns_to_signal_checks_without_publishing_a_prefix() ->
         finally:
             alarm.close()
     """)
-    env = dict(os.environ)
-    env["PYTHONPATH"] = str(Path(__file__).parent.parent) + os.pathsep + env.get("PYTHONPATH", "")
-    result = subprocess.run([sys.executable, "-c", script], **private_console_options(env), capture_output=True, text=True, timeout=15)
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", script, str(Path(__file__).resolve().parent.parent)],
+        capture_output=True, text=True, timeout=15, **private_console_options(),
+    )
     assert result.returncode == 0, (result.stdout, result.stderr)
 
 

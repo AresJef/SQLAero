@@ -80,7 +80,7 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         future.result(timeout=20)
 assert getattr(sys, '_is_gil_enabled', lambda: True)() == before
 '''
-    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=30)
+    result = subprocess.run([sys.executable, "-I", "-B", "-c", script], capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stdout + result.stderr
 
 
@@ -93,7 +93,8 @@ from sqlaero import _sqlaero as native
 
 state = getattr(sys, '_is_gil_enabled', lambda: True)()
 encoder = native._prepare_encoder()
-assert encoder.encode(np.int64(7)).to_bytes() == b'7'
+encoded = encoder.encode(np.int64(7)).to_bytes()
+assert encoded == b'7'
 original = MemoryError('actual allocation-owner callback')
 calls = []
 class Owner:
@@ -126,11 +127,12 @@ else:
     raise AssertionError('the actual allocation-owner protocol was skipped')
 assert calls == ['base']
 owner.failing = False
-assert encoder.encode(value).to_bytes() == expected
+encoded = encoder.encode(value).to_bytes()
+assert encoded == expected
 assert getattr(sys, '_is_gil_enabled', lambda: True)() == state
 '''
     completed = subprocess.run(
-        [sys.executable, "-c", script, kind], capture_output=True, text=True, timeout=20,
+        [sys.executable, "-I", "-B", "-c", script, kind], capture_output=True, text=True, timeout=20,
     )
     assert completed.returncode == 0, completed.stdout + completed.stderr
 
@@ -511,7 +513,7 @@ else:
     raise AssertionError('changed allocation must not be silently reused')
 assert calls == [1]
 """.replace("RECORD_MODE", str(record))
-    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=30, check=False)
+    result = subprocess.run([sys.executable, "-I", "-B", "-c", script], capture_output=True, text=True, timeout=30, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
 
 
@@ -588,7 +590,8 @@ def missing(name):
     return original(name)
 del np.uint64
 np.__getattr__=missing
-assert _sqlaero._encode_value(1).to_bytes()==b'1'
+encoded = _sqlaero._encode_value(1).to_bytes()
+assert encoded == b'1'
 try:
     _sqlaero._encode_value(value)
 except RuntimeError as error:
@@ -598,9 +601,10 @@ else:
 finally:
     np.uint64=saved
     np.__getattr__=original
-assert _sqlaero._encode_value(value).to_bytes()==b'7'
+encoded = _sqlaero._encode_value(value).to_bytes()
+assert encoded == b'7'
 """
-    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=30, check=False)
+    result = subprocess.run([sys.executable, "-I", "-B", "-c", script], capture_output=True, text=True, timeout=30, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
 
 
@@ -611,7 +615,8 @@ from sqlaero import _sqlaero
 value=np.datetime64(1,'s')
 original=np.datetime_data
 np.datetime_data=0
-assert _sqlaero._encode_value(1).to_bytes()==b'1'
+encoded = _sqlaero._encode_value(1).to_bytes()
+assert encoded == b'1'
 try:
     _sqlaero._encode_value(value)
 except TypeError as error:
@@ -620,9 +625,10 @@ else:
     raise AssertionError('noncallable provider function must be rejected')
 finally:
     np.datetime_data=original
-assert _sqlaero._encode_value(value).to_bytes()==b"'1970-01-01 00:00:01'"
+encoded = _sqlaero._encode_value(value).to_bytes()
+assert encoded == b"'1970-01-01 00:00:01'"
 """
-    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=30, check=False)
+    result = subprocess.run([sys.executable, "-I", "-B", "-c", script], capture_output=True, text=True, timeout=30, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
 
 

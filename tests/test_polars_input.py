@@ -605,9 +605,10 @@ finally:
         delattr(pl,'__getattr__')
     else:
         pl.__getattr__=original_getattr
-assert encoder.encode(value).to_bytes()==b'(7)'
+encoded = encoder.encode(value).to_bytes()
+assert encoded == b'(7)'
 """.replace("STAGE", repr(stage))
-    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=30, check=False)
+    result = subprocess.run([sys.executable, "-I", "-B", "-c", script], capture_output=True, text=True, timeout=30, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
 
 
@@ -632,9 +633,10 @@ try:
     assert sys.modules.get('polars') is None
 finally:
     sys.modules['polars']=module
-assert encoder.encode(value).to_bytes()==b'(7)'
+encoded = encoder.encode(value).to_bytes()
+assert encoded == b'(7)'
 """.replace("MISSING", str(missing_module))
-    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=30, check=False)
+    result = subprocess.run([sys.executable, "-I", "-B", "-c", script], capture_output=True, text=True, timeout=30, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
 
 
@@ -666,7 +668,8 @@ try:
     with ThreadPoolExecutor(max_workers=4) as workers:
         result=list(workers.map(lambda _:encoder.encode(value).to_bytes(),range(4)))
     assert result==[b'(7)']*4 and reads==[1]*4, (result, reads)
-    assert encoder.encode(value).to_bytes()==b'(7)'
+    encoded = encoder.encode(value).to_bytes()
+    assert encoded == b'(7)'
     assert reads==[1]*4, 'positive cache must not rebuild dtype identities'
 finally:
     pl.UInt16=saved
@@ -675,7 +678,7 @@ finally:
     else:
         pl.__getattr__=original_getattr
 """
-    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=30, check=False)
+    result = subprocess.run([sys.executable, "-I", "-B", "-c", script], capture_output=True, text=True, timeout=30, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
 
 

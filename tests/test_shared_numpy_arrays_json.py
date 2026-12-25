@@ -11,6 +11,8 @@ from tests._native_signal import private_console_options
 
 from sqlaero import JSON, _sqlaero, json_dumps
 
+pytestmark = pytest.mark.optional_provider
+
 np = pytest.importorskip("numpy")
 
 
@@ -205,10 +207,12 @@ class Unit(str):
         raise AssertionError('must read actual Unicode value')
 np.datetime_data = lambda dtype: (Unit('D'), 1)
 value = np.array([1], dtype='i8').view('M8[D]')
-assert sqlaero.json_dumps(value) == b'["1970-01-02T00:00:00"]'
-assert sqlaero._sqlaero._encode_value(value).to_bytes() == b"('1970-01-02 00:00:00')"
+actual = sqlaero.json_dumps(value)
+assert actual == b'["1970-01-02T00:00:00"]'
+encoded = sqlaero._sqlaero._encode_value(value).to_bytes()
+assert encoded == b"('1970-01-02 00:00:00')"
 """
-    result = subprocess.run([sys.executable, "-c", script, str(pathlib.Path(_sqlaero.__file__).resolve())],
+    result = subprocess.run([sys.executable, "-I", "-B", "-c", script, str(pathlib.Path(_sqlaero.__file__).resolve())],
                             capture_output=True, text=True, timeout=30, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
 
@@ -240,13 +244,14 @@ def test_stable_typed_arrays_have_independent_concurrent_readers() -> None:
 def test_typed_array_long_native_work_preserves_original_signal(
     shape: str, record_property: Callable[[str, object], None],
 ) -> None:
-    import os
     import pathlib
     import subprocess
     import sys
     script = "shape = " + repr(shape) + "\n" + """
 import numpy as np
 import time
+import sys
+sys.path.insert(0, sys.argv[1])
 from tests._native_signal import NativeAlarm, native_call_offsets
 from sqlaero import json_dumps
 if shape == 'masked':
@@ -294,10 +299,10 @@ finally:
     alarm.close()
     print('typed native signal', shape, count, deliveries, elapsed, flush=True)
 """
-    environment = dict(os.environ)
-    environment["PYTHONPATH"] = str(pathlib.Path(__file__).parent.parent) + os.pathsep + environment.get("PYTHONPATH", "")
-    result = subprocess.run([sys.executable, "-c", script], **private_console_options(environment),
-                            capture_output=True, text=True, timeout=20, check=False)
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", script, str(pathlib.Path(__file__).resolve().parent.parent)],
+        capture_output=True, text=True, timeout=20, check=False, **private_console_options(),
+    )
     record_property('typed_array_subprocess_signal', result.stdout)
     assert result.returncode == 0, result.stdout + result.stderr
 

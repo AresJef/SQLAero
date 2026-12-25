@@ -959,7 +959,8 @@ with live(LABEL) as connection, live(LABEL) as observer, ThreadPoolExecutor(max_
     check = observer.cursor()
     name = f'sqlaero_snapshot_weakref_{connection.connection_id}'
     check.execute('SELECT GET_LOCK(%s, 0)', name)
-    assert check.fetchone() == (1,)
+    fetched = check.fetchone()
+    assert fetched == (1,)
     statement = f"SELECT GET_LOCK('{name}', 30)"
     worker = connection.cursor()
     pending = executor.submit(worker.execute, statement)
@@ -970,21 +971,28 @@ with live(LABEL) as connection, live(LABEL) as observer, ThreadPoolExecutor(max_
             row = check.fetchone()
             if row and row[0] == statement:
                 break
-            assert time.monotonic() < deadline, 'no real in-flight command observed'
+            if time.monotonic() >= deadline:
+                raise AssertionError('no real in-flight command observed')
             time.sleep(0.001)
-        assert connection.__exit__(SQLAeroError, primary, None) is False
-        assert previous() is None and len(refreshed) == 1
+        suppressed = connection.__exit__(SQLAeroError, primary, None)
+        assert suppressed is False
+        retired = previous()
+        assert retired is None and len(refreshed) == 1
         assert refreshed[0].additional_errors == ()
-        assert any('connection.close' in note for note in refreshed[0].notes)
-        assert tuple(item.stage for item in primary.error_info.additional_errors) == ('connection.close',)
+        notes = refreshed[0].notes
+        assert any('connection.close' in note for note in notes)
+        stages = tuple(item.stage for item in primary.error_info.additional_errors)
+        assert stages == ('connection.close',)
     finally:
         check.execute('SELECT RELEASE_LOCK(%s)', name)
-        assert check.fetchone() == (1,)
-        assert pending.result(timeout=5) == 1
+        fetched = check.fetchone()
+        assert fetched == (1,)
+        affected = pending.result(timeout=5)
+        assert affected == 1
 print('retired diagnostic callback completed without holding its state lock')
 '''
     source = source.replace('LABEL', repr(label)).replace('TEST_HELPERS', repr(str(Path(__file__).resolve().parent.parent)))
-    result = subprocess.run([sys.executable, '-'], input=source, text=True,
+    result = subprocess.run([sys.executable, '-I', '-B', '-'], input=source, text=True,
                             capture_output=True, timeout=20, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
     assert 'callback completed without holding its state lock' in result.stdout
@@ -1785,8 +1793,10 @@ except BaseException as error:
         assert error is original and isinstance(error, OperationalError) and error.code == 777888
     else:
         assert isinstance(error, KeyboardInterrupt)
-    assert connection.closed and not connection.ping()
-    assert cursor.row_count is None and retained.fetchone() == (7,)
+    if not connection.closed or connection.ping():
+        raise AssertionError('interrupted connection is still open')
+    if cursor.row_count is not None or retained.fetchone() != (7,):
+        raise AssertionError('unexpected interrupted or retained cursor state')
     proof: dict[str, Any] = {'label': label, 'mode': mode, 'elapsed': elapsed,
                              'exception': type(error).__name__, 'closed': connection.closed}
     print(json.dumps(proof))
@@ -1798,7 +1808,7 @@ finally:
     connection.close()
 '''
     code = 'import sys; sys.path.insert(0, ' + repr(str(Path(__file__).resolve().parent.parent)) + ')\n' + code
-    completed = subprocess.run([sys.executable, '-c', code, str(ROOT), label, mode],
+    completed = subprocess.run([sys.executable, '-I', '-B', '-c', code, str(ROOT), label, mode],
                                capture_output=True, text=True, timeout=8, check=False,
                                creationflags=subprocess.CREATE_NEW_CONSOLE if os.name == 'nt' else 0,
                                env={**os.environ, 'SQLAERO_TEST_PRIVATE_CONSOLE': '1'})
