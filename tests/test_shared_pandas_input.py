@@ -12,6 +12,8 @@ from zoneinfo import ZoneInfo
 import pytest
 from sqlaero import JSON, _sqlaero, json_dumps
 
+pytestmark = pytest.mark.optional_provider
+
 pd = pytest.importorskip("pandas")
 np = pytest.importorskip("numpy")
 

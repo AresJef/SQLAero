@@ -332,6 +332,7 @@ def test_strict_preparation_failure_preserves_old_mapping_and_results(routines: 
         assert cur.fetchone() == (5,)
 
 
+@pytest.mark.optional_provider
 @requires_mysql
 def test_multirow_table_is_rejected_before_call(routines: Routines) -> None:
     np = pytest.importorskip('numpy')
@@ -409,11 +410,21 @@ def out_placeholder_arguments(source: str, receipt: int) -> object:
     'decimal-NaN', 'decimal-Infinity', 'decimal--Infinity', 'decimal-sNaN',
     'float-nan', 'integer', 'json-null', 'json-invalid-payload',
     'enum-null', 'enum-invalid-payload',
-    'numpy-NaT', 'numpy-timedelta-NaT', 'numpy-object-NaT',
-    'numpy-record-NaT', 'numpy-masked-null', 'numpy-masked-hidden-none', 'numpy-masked-record-null',
-    'pandas-NA', 'pandas-NaT', 'pandas-nullable',
-    'arrow-null', 'arrow-list-containing-null', 'arrow-struct-containing-null',
-    'arrow-dictionary-list', 'polars-null',
+    pytest.param('numpy-NaT', marks=pytest.mark.optional_provider),
+    pytest.param('numpy-timedelta-NaT', marks=pytest.mark.optional_provider),
+    pytest.param('numpy-object-NaT', marks=pytest.mark.optional_provider),
+    pytest.param('numpy-record-NaT', marks=pytest.mark.optional_provider),
+    pytest.param('numpy-masked-null', marks=pytest.mark.optional_provider),
+    pytest.param('numpy-masked-hidden-none', marks=pytest.mark.optional_provider),
+    pytest.param('numpy-masked-record-null', marks=pytest.mark.optional_provider),
+    pytest.param('pandas-NA', marks=pytest.mark.optional_provider),
+    pytest.param('pandas-NaT', marks=pytest.mark.optional_provider),
+    pytest.param('pandas-nullable', marks=pytest.mark.optional_provider),
+    pytest.param('arrow-null', marks=pytest.mark.optional_provider),
+    pytest.param('arrow-list-containing-null', marks=pytest.mark.optional_provider),
+    pytest.param('arrow-struct-containing-null', marks=pytest.mark.optional_provider),
+    pytest.param('arrow-dictionary-list', marks=pytest.mark.optional_provider),
+    pytest.param('polars-null', marks=pytest.mark.optional_provider),
 ])
 def test_out_requires_literal_none_before_target_send(
     routines: Routines, kind: CursorType, prepared: bool, source: str,
@@ -443,8 +454,13 @@ def test_out_requires_literal_none_before_target_send(
 @pytest.mark.parametrize('kind', KINDS)
 @pytest.mark.parametrize('prepared', [False, True])
 @pytest.mark.parametrize('source', [
-    'tuple', 'list', 'numpy-object', 'numpy-record', 'numpy-masked-object', 'numpy-masked-record',
-    'pandas-object', 'polars-object',
+    'tuple', 'list',
+    pytest.param('numpy-object', marks=pytest.mark.optional_provider),
+    pytest.param('numpy-record', marks=pytest.mark.optional_provider),
+    pytest.param('numpy-masked-object', marks=pytest.mark.optional_provider),
+    pytest.param('numpy-masked-record', marks=pytest.mark.optional_provider),
+    pytest.param('pandas-object', marks=pytest.mark.optional_provider),
+    pytest.param('polars-object', marks=pytest.mark.optional_provider),
 ])
 def test_literal_none_out_survives_shared_source_preparation(
     routines: Routines, kind: CursorType, prepared: bool, source: str,

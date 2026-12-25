@@ -245,6 +245,7 @@ def test_pending_row_context(charset: str) -> None:
     asyncio.run(run())
 
 
+@pytest.mark.optional_provider
 @pytest.mark.parametrize("provider", ["numpy", "pyarrow", "pandas", "polars"])
 def test_native_rollover(provider: str) -> None:
     module: Any = (
@@ -414,6 +415,7 @@ def test_loopback_callback_guards() -> None:
     asyncio.run(run())
 
 
+@pytest.mark.optional_provider
 @pytest.mark.parametrize("provider", ["numpy", "pandas", "polars", "pyarrow"])
 def test_provider_rollover_ownership(provider: str) -> None:
     module: Any = (
@@ -508,6 +510,7 @@ def test_cancel_before_first_write_settles_once(stream: bool) -> None:
     asyncio.run(run())
 
 
+@pytest.mark.optional_provider
 def test_arrow_export_and_release() -> None:
     pa: Any = pytest.importorskip("pyarrow")
 
@@ -574,6 +577,7 @@ def test_later_attach_cancel_and_reuse() -> None:
     asyncio.run(run())
 
 
+@pytest.mark.optional_provider
 def test_cancelled_arrow_releases_before_gc() -> None:
     pa: Any = pytest.importorskip("pyarrow")
 
@@ -595,6 +599,7 @@ def test_cancelled_arrow_releases_before_gc() -> None:
     asyncio.run(run())
 
 
+@pytest.mark.optional_provider
 @pytest.mark.parametrize("provider", ["pyarrow", "pandas", "polars"])
 def test_table_stream_survives_column_rollover(provider: str) -> None:
     numbers = [1, 2, 3, 4]
@@ -632,6 +637,7 @@ def test_table_stream_survives_column_rollover(provider: str) -> None:
     asyncio.run(run())
 
 
+@pytest.mark.optional_provider
 def test_arrow_capsule_observer_does_not_delay_release() -> None:
     pa: Any = pytest.importorskip("pyarrow")
     pa.array([1])

@@ -13,6 +13,7 @@ from sqlaero.typing import EscapeInput
 from tests._support.mysql_env import live, requires_mysql
 
 
+@pytest.mark.optional_provider
 @requires_mysql
 @pytest.mark.parametrize("label", ["84", "97"])
 @pytest.mark.parametrize("kind", ["batch", "table"])
@@ -35,6 +36,7 @@ def test_binary_arrow_schema_metadata_keeps_the_actual_inserted_values(
         assert cursor.fetchall() == ((None,), (1,), (2,))
 
 
+@pytest.mark.optional_provider
 @requires_mysql
 @pytest.mark.parametrize("label", ["84", "97"])
 @pytest.mark.parametrize("many", [False, True])
@@ -53,6 +55,7 @@ def test_zero_field_record_executes_one_real_default_row(
         assert cursor.fetchall() == ((1, 7),)
 
 
+@pytest.mark.optional_provider
 @requires_mysql
 @pytest.mark.parametrize("label", ["84", "97"])
 @pytest.mark.parametrize("kind", ["numpy", "pandas"])
@@ -110,6 +113,7 @@ def test_high_scale_decimal_literal_round_trip_and_target_scale(label: str, use_
         assert cursor.fetchall() == tuple((value,) for value in expected)
 
 
+@pytest.mark.optional_provider
 @requires_mysql
 @pytest.mark.parametrize("label", ["84", "97"])
 def test_arrow_decimal256_signed_boundaries_round_trip_exactly_through_mysql(label: str) -> None:
@@ -129,6 +133,7 @@ def test_arrow_decimal256_signed_boundaries_round_trip_exactly_through_mysql(lab
         assert all(row[0] is None or isinstance(row[0], Decimal) for row in actual)
 
 
+@pytest.mark.optional_provider
 @requires_mysql
 @pytest.mark.parametrize("label", ["84", "97"])
 @pytest.mark.parametrize("truncate", [False, True])
@@ -150,6 +155,7 @@ def test_source_nanoseconds_are_truncated_before_mysql_for_both_server_modes(lab
         assert cursor.fetchone() == (datetime(2024, 1, 2, 3, 4, 5, microsecond), timedelta(microseconds=microsecond))
 
 
+@pytest.mark.optional_provider
 @requires_mysql
 @pytest.mark.parametrize("label", ["84", "97"])
 @pytest.mark.parametrize("provider", ["numpy", "pandas", "arrow", "polars"])
@@ -208,6 +214,7 @@ def current_insert_ack(cursor: Cursor) -> int:
     return count
 
 
+@pytest.mark.optional_provider
 @requires_mysql
 @pytest.mark.parametrize("label", ["84", "97"])
 def test_multi_index_owned_signed_tuple_uses_public_cursor_and_current_context(label: str) -> None:
@@ -241,6 +248,7 @@ def test_multi_index_owned_signed_tuple_uses_public_cursor_and_current_context(l
             cursor.execute(f"DROP PROCEDURE IF EXISTS {identifier}")
 
 
+@pytest.mark.optional_provider
 @requires_mysql
 @pytest.mark.parametrize("label", ["84", "97"])
 def test_nullable_primitive_blocks_keep_actual_values_across_statement_rollover(label: str) -> None:
@@ -272,6 +280,7 @@ def test_nullable_primitive_blocks_keep_actual_values_across_statement_rollover(
         assert cursor.fetchall() == expected
 
 
+@pytest.mark.optional_provider
 @requires_mysql
 @pytest.mark.parametrize("label", ["84", "97"])
 @pytest.mark.parametrize("provider", ["numpy", "pandas", "arrow", "polars", "pandas-category-python", "pandas-category-pyarrow"])
@@ -293,6 +302,7 @@ def test_typed_table_rollover_preserves_every_actual_row(label: str, provider: s
         assert cursor.fetchall() == tuple(rows)
 
 
+@pytest.mark.optional_provider
 @requires_mysql
 @pytest.mark.parametrize("label", ["84", "97"])
 @pytest.mark.parametrize("provider", ["numpy", "pandas", "polars"])
@@ -338,6 +348,7 @@ def test_typed_later_callback_failure_keeps_original_and_confirmed_prefix(label:
             assert observer.fetchone() == (42,)
 
 
+@pytest.mark.optional_provider
 @requires_mysql
 @pytest.mark.parametrize("label", ["84", "97"])
 @pytest.mark.parametrize("provider", ["numpy", "pandas", "arrow", "polars", "pandas-category-python", "pandas-category-pyarrow"])

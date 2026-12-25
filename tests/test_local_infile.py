@@ -381,7 +381,14 @@ def test_local_source_rejects_nonpaths_and_never_accepts_python_file_readers(
 
 
 @requires_mysql
-@pytest.mark.parametrize('combination', ['many', 'multi-sql', 'select', 'server-file', 'prepared', 'special-comment'])
+@pytest.mark.parametrize('combination', [
+    pytest.param('many', marks=pytest.mark.optional_provider),
+    'multi-sql',
+    'select',
+    'server-file',
+    'prepared',
+    'special-comment',
+])
 def test_upload_is_only_one_plain_text_local_load(
     local_server: str, tmp_path: Path, combination: str,
 ) -> None:
@@ -534,8 +541,13 @@ type CursorClass = type[
 
 @requires_mysql
 @pytest.mark.parametrize('factory', [
-    Cursor, DictCursor, SSCursor, SSDictCursor, ArrowCursor, SSArrowCursor,
-    PandasCursor, SSPandasCursor, PolarsCursor, SSPolarsCursor,
+    Cursor, DictCursor, SSCursor, SSDictCursor,
+    pytest.param(ArrowCursor, marks=pytest.mark.optional_provider),
+    pytest.param(SSArrowCursor, marks=pytest.mark.optional_provider),
+    pytest.param(PandasCursor, marks=pytest.mark.optional_provider),
+    pytest.param(SSPandasCursor, marks=pytest.mark.optional_provider),
+    pytest.param(PolarsCursor, marks=pytest.mark.optional_provider),
+    pytest.param(SSPolarsCursor, marks=pytest.mark.optional_provider),
 ])
 def test_every_cursor_completes_file_and_memory_uploads(
     local_server: str, tmp_path: Path, factory: CursorClass,
@@ -572,6 +584,7 @@ def test_every_cursor_completes_file_and_memory_uploads(
                     current.load_local(load_sql(), invalid, ('label',))
 
 
+@pytest.mark.optional_provider
 @requires_mysql
 @pytest.mark.parametrize('provider', ['numpy', 'pandas', 'polars', 'pyarrow'])
 def test_optional_source_types(local_server: str, provider: str) -> None:

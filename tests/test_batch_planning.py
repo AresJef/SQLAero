@@ -118,6 +118,7 @@ def test_prepared_display_plans_rows_without_text_values_merging() -> None:
     ]
 
 
+@pytest.mark.optional_provider
 def test_natural_table_and_zero_field_record_keep_the_shared_row_roles() -> None:
     np: Any = pytest.importorskip("numpy")
     pd: Any = pytest.importorskip("pandas")
@@ -130,6 +131,7 @@ def test_natural_table_and_zero_field_record_keep_the_shared_row_roles() -> None
     assert plan("SELECT 1", np.empty((1,), dtype=[])[0]) == [(b"\x03SELECT 1", 0, 1, True)]
 
 
+@pytest.mark.optional_provider
 def test_arrow_natural_table_keeps_the_shared_row_role() -> None:
     pa: Any = pytest.importorskip("pyarrow")
     assert plan("INSERT t VALUES (%s,%s)", pa.table({"a": [1, 3], "b": [2, 4]})) == [
@@ -181,6 +183,7 @@ def test_mixed_whole_row_and_scalar_values_flush_in_input_order() -> None:
     ]
 
 
+@pytest.mark.optional_provider
 def test_native_object_cells_publish_actual_writer_roles() -> None:
     np: Any = pytest.importorskip("numpy")
     pd: Any = pytest.importorskip("pandas")
@@ -202,6 +205,7 @@ def test_native_object_cells_publish_actual_writer_roles() -> None:
         ]
 
 
+@pytest.mark.optional_provider
 def test_nested_arrow_cells_publish_actual_writer_roles() -> None:
     pa: Any = pytest.importorskip("pyarrow")
     source = pa.array([[1, 2], [3, 4]])
@@ -250,6 +254,7 @@ def test_prepared_display_rejects_active_raw_question_without_rejecting_literals
     ]
 
 
+@pytest.mark.optional_provider
 def test_prepared_display_native_structures_and_empty_roles_match_parameter_sink() -> None:
     np: Any = pytest.importorskip("numpy")
     from sqlaero.errors import NotSupportedError
@@ -270,6 +275,7 @@ def test_prepared_display_native_structures_and_empty_roles_match_parameter_sink
         plan("SELECT %s", np.empty(1, dtype=[])[0], itemize=False, prepared=True)
 
 
+@pytest.mark.optional_provider
 def test_prepared_display_rejects_nested_arrow_parameters() -> None:
     pa: Any = pytest.importorskip("pyarrow")
     from sqlaero.errors import NotSupportedError

@@ -48,9 +48,14 @@ PY
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test -p sqlaero-core -p sqlaero-transcode --locked
-python tests/_native_signal.py --pytest -q -m "not mysql and not nogil and not benchmark_tool and not live_net" tests
+python tests/_native_signal.py --pytest -q -m "not mysql and not nogil and not benchmark_tool and not live_net and not heavy" tests
 pyright
 ```
+
+The pytest command above runs the quick offline checks. Run the heavy offline
+tests separately with
+`python tests/_native_signal.py --pytest -q -m "heavy and not mysql and not nogil and not benchmark_tool and not live_net" tests`.
+For a single full offline run, remove `and not heavy` from the quick command.
 
 The embedded Rust tests need a regular CPython development library and NumPy
 in the selected environment. Install NumPy separately if needed. Use the
@@ -99,11 +104,12 @@ python tools/mysql_fixture.py environment --output "$SQLAERO_TEST_MYSQL_ROOT/fix
 set -a
 . "$SQLAERO_TEST_MYSQL_ROOT/fixture.env"
 set +a
-python tests/_native_signal.py --pytest -q -m "mysql and not serial" tests
-python tests/_native_signal.py --pytest -q -m "mysql and serial" tests
+python tests/_native_signal.py --pytest -q -m "mysql and not serial and not benchmark_tool and not nogil and not live_net" tests
+python tests/_native_signal.py --pytest -q -m "mysql and serial and not benchmark_tool and not nogil and not live_net" tests
 ```
 
-Run serial tests without competing clients. For one combined ordinary run use
+Run serial tests without competing clients. To run both MySQL groups together
+with the full offline suite (including heavy tests), use
 `python tests/_native_signal.py --pytest -q -m "not nogil and not benchmark_tool and not live_net" tests`.
 The root selects fixture state and credentials. Set `SQLAERO_NATIVE_MYSQL=1`
 to match the native CI environment and use a unique routine prefix to isolate
@@ -168,7 +174,7 @@ Capture the actual runner status immediately, including failures.
 python -I -B tools/test_hygiene.py check
 python -I -B tools/test_hygiene.py --self-test
 python -O -I -S -B tools/test_hygiene.py --self-test
-python -I -B tools/test_hygiene.py verify-cargo --cmd cargo test -p sqlaero-core -p sqlaero-transcode --locked
+python -I -B tools/test_hygiene.py verify-cargo --require-target sqlaero_core --require-target sqlaero_transcode --cmd cargo test -p sqlaero-core -p sqlaero-transcode --locked
 mkdir -p .local
 # POSIX with all applicable provider wheels installed.
 python - <<'PY'
@@ -179,7 +185,7 @@ rows = [[module, name, reason] for (module, name), reason in UNIX_BASELINE.items
 Path(".local/approved-skips.json").write_text(json.dumps(rows), encoding="utf-8")
 PY
 status=0
-python tests/_native_signal.py --pytest -q -m "not mysql and not nogil and not benchmark_tool and not live_net" --junitxml=.local/offline.xml tests || status=$?
+python tests/_native_signal.py --pytest -q -m "not mysql and not nogil and not benchmark_tool and not live_net and not heavy" --junitxml=.local/offline.xml tests || status=$?
 python -I -B tools/test_hygiene.py verify-junit --xml .local/offline.xml --runner-exit "$status" --allow-skips-json .local/approved-skips.json
 ```
 

@@ -9,6 +9,8 @@ from threading import Barrier
 import pytest
 from sqlaero import JSON, _sqlaero, json_dumps
 
+pytestmark = pytest.mark.optional_provider
+
 pa = pytest.importorskip("pyarrow")
 
 

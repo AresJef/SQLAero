@@ -8,6 +8,8 @@ from collections.abc import Callable
 import pytest
 from sqlaero import _sqlaero, json_dumps
 
+pytestmark = pytest.mark.optional_provider
+
 pd = pytest.importorskip("pandas")
 pa = pytest.importorskip("pyarrow")
 

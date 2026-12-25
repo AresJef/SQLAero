@@ -3,6 +3,8 @@
 import pytest
 from tests._support.subprocess_runner import native_probe
 
+pytestmark = pytest.mark.optional_provider
+
 pytest.importorskip("numpy")
 
 

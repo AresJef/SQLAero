@@ -77,12 +77,12 @@ python -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements-dev.txt
 maturin develop --release --locked -m crates/sqlaero-python/Cargo.toml
-python tests/_native_signal.py --pytest -q -m "not mysql and not nogil and not benchmark_tool and not live_net" tests
+python tests/_native_signal.py --pytest -q -m "not mysql and not nogil and not benchmark_tool and not live_net and not heavy" tests
 pyright
 ```
 
 See the [testing guide](docs/testing.md) for installed-wheel verification,
-offline checks, Windows signal isolation and the owned MySQL 8.4 and 9.7 fixtures.
+heavy offline tests, Windows signal isolation and the owned MySQL 8.4 and 9.7 fixtures.
 
 ## Connection options
 

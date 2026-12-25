@@ -232,6 +232,7 @@ def test_struct_time_table_index_protocol_is_not_a_json_object_conversion() -> N
         json_dumps(value)
 
 
+@pytest.mark.optional_provider
 def test_struct_time_table_keeps_numpy_integer_values() -> None:
     np = pytest.importorskip("numpy")
     value = struct_time((np.int64(2024), *_STRUCT_PARTS[1:]))

@@ -6,8 +6,6 @@ import textwrap
 import pytest
 from tests._support.subprocess_runner import isolated
 
-pytestmark = pytest.mark.heavy
-
 
 def test_sync_never_starts_runtime() -> None:
     isolated("""

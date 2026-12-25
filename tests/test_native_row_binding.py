@@ -67,6 +67,7 @@ def test_native_scalar_sink_reads_actual_subclass_base_values() -> None:
         assert native_scalar(value) == expected
 
 
+@pytest.mark.optional_provider
 def test_native_scalar_sink_preserves_numpy_temporal_precision_and_nulls() -> None:
     np: Any = pytest.importorskip("numpy")
     for value, expected in [
@@ -120,6 +121,7 @@ def test_native_rows_reject_fragments_without_parsing_escaped_sql() -> None:
         native_rows([bytearray(b"unsupported")])
 
 
+@pytest.mark.optional_provider
 def test_native_rows_read_numpy_vectors_tables_records_and_temporal_ticks() -> None:
     np: Any = pytest.importorskip("numpy")
     assert native_rows(np.array([1, 2], dtype="int64")) == [b"12"]
@@ -134,12 +136,14 @@ def test_native_rows_read_numpy_vectors_tables_records_and_temporal_ticks() -> N
     assert native_rows(np.empty((2, 0), dtype="int64")) == [b"", b""]
 
 
+@pytest.mark.optional_provider
 def test_structured_numpy_void_uses_the_final_record_shape_contract() -> None:
     np: Any = pytest.importorskip("numpy")
     record = np.array([(1, 2)], dtype=[("a", "i8"), ("b", "i8")])[0]
     assert native_rows(record, many=True) == [b"1", b"2"]
 
 
+@pytest.mark.optional_provider
 @pytest.mark.parametrize("many", [False, True])
 def test_structured_numpy_void_keeps_schema_order_and_parent_ownership(many: bool) -> None:
     import gc
@@ -159,6 +163,7 @@ def test_structured_numpy_void_keeps_schema_order_and_parent_ownership(many: boo
         assert _sqlaero._bind_sql("VALUES %s", record, itemize=False) == [b"\x03VALUES (7,'ab')"]
 
 
+@pytest.mark.optional_provider
 @pytest.mark.parametrize("many", [False, True])
 def test_structured_numpy_void_zero_fields_stay_one_real_parameter_row(many: bool) -> None:
     np: Any = pytest.importorskip("numpy")
@@ -168,6 +173,7 @@ def test_structured_numpy_void_zero_fields_stay_one_real_parameter_row(many: boo
     assert _sqlaero._encode_value(record).to_bytes() == b"()"
 
 
+@pytest.mark.optional_provider
 def test_structured_numpy_void_field_failure_keeps_original_exception_and_index() -> None:
     np: Any = pytest.importorskip("numpy")
     original = MemoryError("actual void field conversion failure")
@@ -193,6 +199,7 @@ def test_structured_numpy_void_field_failure_keeps_original_exception_and_index(
         native_rows(np.void(b"raw"))
 
 
+@pytest.mark.optional_provider
 @pytest.mark.parametrize("provider", ["pandas", "polars", "pyarrow"])
 def test_native_rows_consume_provider_columns_directly(provider: str) -> None:
     module: Any = pytest.importorskip(provider)
@@ -205,6 +212,7 @@ def test_native_rows_consume_provider_columns_directly(provider: str) -> None:
     assert native_rows(data) == [b"1'x'", b"2'y'"]
 
 
+@pytest.mark.optional_provider
 def test_native_rows_keep_dictionary_labels_as_values_and_reject_nested_cells() -> None:
     pa: Any = pytest.importorskip("pyarrow")
     data = pa.DictionaryArray.from_arrays(pa.array([0, 1] * 20), pa.array(["A", "B"]))
@@ -215,6 +223,7 @@ def test_native_rows_keep_dictionary_labels_as_values_and_reject_nested_cells() 
         native_rows(pa.table({"nested": [[1], [2]]}))
 
 
+@pytest.mark.optional_provider
 @pytest.mark.parametrize("provider", ["numpy", "pyarrow"])
 def test_native_provider_text_and_binary_keep_bounded_fragments_and_error_offsets(provider: str) -> None:
     module: Any = pytest.importorskip(provider)

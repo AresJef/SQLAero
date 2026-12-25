@@ -17,6 +17,8 @@ from sqlaero import Cursor, DictCursor, SSCursor, SSDictCursor
 from sqlaero.errors import InterfaceError, SQLAeroErrorCode
 from tests._support.mysql_env import live, requires_mysql
 
+pytestmark = pytest.mark.optional_provider
+
 pa = pytest.importorskip("pyarrow")
 
 

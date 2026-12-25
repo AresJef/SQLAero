@@ -8,6 +8,8 @@ from typing import Any, cast
 import pytest
 from sqlaero import _sqlaero, json_dumps
 
+pytestmark = pytest.mark.optional_provider
+
 pd=pytest.importorskip("pandas")
 np=pytest.importorskip("numpy")
 

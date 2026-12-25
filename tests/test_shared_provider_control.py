@@ -7,6 +7,8 @@ import pytest
 from tests._support.mysql_env import requires_mysql
 from tests._support.subprocess_runner import native_probe
 
+pytestmark = pytest.mark.optional_provider
+
 pytest.importorskip("numpy")
 
 CURSORS = ("Cursor", "DictCursor", "SSCursor", "SSDictCursor")

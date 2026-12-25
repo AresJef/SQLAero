@@ -80,6 +80,7 @@ def assert_local_context_failure(error: InterfaceError) -> None:
     assert "SET_VAR" in notes and "time_zone" in notes and "SQL character" in notes
 
 
+@pytest.mark.optional_provider
 @requires_mysql
 @pytest.mark.parametrize("label", ["84", "97"])
 @pytest.mark.parametrize("prepared", [False, True])
@@ -101,6 +102,7 @@ def test_optional_aware_cells_reject_non_utc_hint_before_target_send(
             assert observer.fetchone() == (0,)
 
 
+@pytest.mark.optional_provider
 @requires_mysql
 @pytest.mark.parametrize("label", ["84", "97"])
 @pytest.mark.parametrize("prepared", [False, True])
@@ -119,6 +121,7 @@ def test_optional_aware_cells_reject_an_unconfirmed_system_timezone_hint(
         assert target_counts(connection) == before
 
 
+@pytest.mark.optional_provider
 @requires_mysql
 @pytest.mark.parametrize("label", ["84", "97"])
 @pytest.mark.parametrize("prepared", [False, True])
@@ -136,6 +139,7 @@ def test_optional_all_null_timezone_columns_still_write_sql_null(
             assert observer.fetchall() == ((None, "+00:00"), (None, "+00:00"))
 
 
+@pytest.mark.optional_provider
 @requires_mysql
 @pytest.mark.parametrize("label", ["84", "97"])
 @pytest.mark.parametrize("prepared", [False, True])
@@ -174,6 +178,7 @@ class OffsetProtocol(tzinfo):
         return "optional-provider-offset"
 
 
+@pytest.mark.optional_provider
 @requires_mysql
 @pytest.mark.parametrize("label", ["84", "97"])
 @pytest.mark.parametrize("prepared", [False, True])

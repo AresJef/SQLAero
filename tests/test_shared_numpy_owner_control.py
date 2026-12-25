@@ -6,6 +6,8 @@ from sqlaero.errors import InterfaceBusyError, InterfaceError, SQLAeroErrorCode
 from tests._support.mysql_env import live, requires_mysql
 from tests._support.providers import check_retirement, retirement_counts
 
+pytestmark = pytest.mark.optional_provider
+
 np = pytest.importorskip("numpy")
 
 

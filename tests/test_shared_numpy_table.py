@@ -13,6 +13,8 @@ import pytest
 from sqlaero import _sqlaero, json_dumps
 from sqlaero.errors import OperationalError, SQLAeroErrorCode
 
+pytestmark = pytest.mark.optional_provider
+
 np = pytest.importorskip("numpy")
 
 INTEGERS = [

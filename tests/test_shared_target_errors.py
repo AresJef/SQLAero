@@ -90,6 +90,7 @@ def _primitive_vector(provider: str) -> tuple[Any, Sequence[object], int]:
     return pd.Series(values, dtype="Float32"), values, 6
 
 
+@pytest.mark.optional_provider
 @pytest.mark.parametrize("provider", ["pandas", "pandas-bool"])
 @pytest.mark.parametrize("entry", ["thin", pytest.param("84", marks=pytest.mark.mysql),
                                     pytest.param("97", marks=pytest.mark.mysql)])

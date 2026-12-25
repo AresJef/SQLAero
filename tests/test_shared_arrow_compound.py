@@ -10,6 +10,8 @@ import pytest
 from sqlaero import _sqlaero, json_dumps
 from tests._support.mysql_env import live, requires_mysql
 
+pytestmark = pytest.mark.optional_provider
+
 pa = pytest.importorskip("pyarrow")
 
 

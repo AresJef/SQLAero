@@ -9,6 +9,8 @@ from sqlaero.errors import SQLAeroError
 from sqlaero import Cursor, DictCursor, SSCursor, SSDictCursor
 from tests._support.mysql_env import live, requires_mysql
 
+pytestmark = pytest.mark.optional_provider
+
 np = pytest.importorskip("numpy")
 
 

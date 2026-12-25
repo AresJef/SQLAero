@@ -148,6 +148,7 @@ def test_root_and_child_strategies_survive_packet_rollover() -> None:
         assert _sqlaero._bind_sql("SELECT 1", empty, many=True) == [b"\x03SELECT 1"]
 
 
+@pytest.mark.optional_provider
 def test_numpy_rows_survive_packet_rollover() -> None:
     np = pytest.importorskip("numpy")
     expected = [b"\x03INSERT t VALUES (1)", b"\x03INSERT t VALUES (2)"]

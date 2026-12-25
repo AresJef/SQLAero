@@ -16,6 +16,8 @@ import pytest
 from sqlaero import _sqlaero, json_dumps
 from tests._support.provider_control import interrupt_native
 
+pytestmark = pytest.mark.optional_provider
+
 pa = pytest.importorskip("pyarrow")
 
 

@@ -13,6 +13,8 @@ from sqlaero import JSON, Cursor, DictCursor, SSCursor, SSDictCursor, _sqlaero, 
 from sqlaero.errors import DataError
 from tests._support.mysql_env import live, requires_mysql
 
+pytestmark = pytest.mark.optional_provider
+
 np = pytest.importorskip("numpy")
 
 def box(value: Any):

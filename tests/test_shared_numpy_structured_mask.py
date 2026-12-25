@@ -10,6 +10,8 @@ import pytest
 
 from sqlaero import _sqlaero, json_dumps
 
+pytestmark = pytest.mark.optional_provider
+
 np = pytest.importorskip("numpy")
 
 

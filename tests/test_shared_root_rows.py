@@ -13,6 +13,8 @@ from sqlaero import _sqlaero, json_dumps
 from sqlaero.errors import SQLAeroError
 from tests._support.mysql_env import live, requires_mysql
 
+pytestmark = pytest.mark.optional_provider
+
 np = pytest.importorskip("numpy")
 
 

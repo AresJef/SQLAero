@@ -7,6 +7,8 @@ from sqlaero import Cursor, DictCursor, SSCursor, SSDictCursor, _sqlaero, json_d
 from sqlaero.errors import ProgrammingError
 from tests._support.mysql_env import live, requires_mysql
 
+pytestmark = pytest.mark.optional_provider
+
 pd=pytest.importorskip("pandas")
 pa=pytest.importorskip("pyarrow")
 
