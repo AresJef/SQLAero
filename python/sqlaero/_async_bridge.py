@@ -72,8 +72,8 @@ async def _run(operation: Any, request: Any = None, *, cleanup: Any = None) -> A
 
 
 async def _drive(state: Any) -> Any:
-    done, work = state.step(None, None)
-    while not done:
+    work = state.step(None, None)
+    while not state.done:
         try:
             if isinstance(work, _native._PoolWait):
                 waiter = _Waiter(work)
@@ -85,9 +85,9 @@ async def _drive(state: Any) -> Any:
         except BaseException as error:
             if isinstance(work, _native._PoolWait):
                 work.cancel()
-            done, work = state.step(None, error)
+            work = state.step(None, error)
         else:
-            done, work = state.step(reply, None)
+            work = state.step(reply, None)
     return work
 
 
@@ -95,17 +95,40 @@ async def _local(cursor: Any, method: str, *args: Any) -> Any:
     return _native._cursor_local(cursor, method, args)
 
 
+def _consume(task: asyncio.Task[Any]) -> None:
+    if not task.cancelled():
+        task.exception()
+
+
 async def _group(jobs: Any, timeout: float | None) -> Any:
     tasks: list[asyncio.Task[Any]] = []
     try:
-        for job in jobs:
-            tasks.append(asyncio.create_task(job))
-        async with asyncio.timeout(timeout):
-            return await asyncio.gather(*tasks, return_exceptions=timeout is not None)
-    except BaseException:
+        for state in jobs:
+            # Stage native states so partial construction leaves no orphan coroutine.
+            job = _drive(state)
+            try:
+                task = asyncio.create_task(job)
+            except BaseException:
+                job.close()
+                raise
+            try:
+                tasks.append(task)
+            except BaseException:
+                task.cancel()
+                task.add_done_callback(_consume)
+                raise
+        if timeout is None:
+            return await asyncio.gather(*tasks)
+        # Preserve failures delivered before the common close deadline.
+        done, _ = await asyncio.wait(tasks, timeout=timeout)
+        return [task.exception() for task in tasks if task in done and not task.cancelled()]
+    finally:
         for task in tasks:
-            task.cancel()
-        raise
+            if not task.done():
+                task.add_done_callback(_consume)
+                task.cancel()
+            else:
+                _consume(task)
 
 
 async def _attempts(iterator: Any) -> Any:

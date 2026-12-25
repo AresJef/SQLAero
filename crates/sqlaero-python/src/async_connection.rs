@@ -1516,6 +1516,16 @@ pub(crate) fn exit<'py>(
 pub(crate) fn initialize<'py>(conn: &Bound<'py, AsyncConnection>) -> PyResult<Bound<'py, PyAny>> {
     ConnectionFlow::start(conn, Phase::Initialize, None)
 }
+/// Stage an idle connection for concurrent close without creating a coroutine.
+pub(crate) fn close_step<'py>(conn: &Bound<'py, AsyncConnection>) -> PyResult<Bound<'py, PyAny>> {
+    ConnectionFlow {
+        owner: conn.clone().into_any().unbind(),
+        phase: Phase::Command(Kind::Close),
+        value: None,
+    }
+    .into_step(conn.py())
+}
+
 impl ConnectionFlow {
     fn start<'py>(
         conn: &Bound<'py, AsyncConnection>,

@@ -1476,12 +1476,11 @@ impl PoolFlow {
                                     operation: Some(py_util::py_new(py, operation)?),
                                     initializing: false,
                                 };
-                                jobs.append(job.drive(py)?)?;
+                                jobs.append(job.into_step(py)?)?;
                             }
                             if !jobs.is_empty() {
                                 return async_bridge::wait(
-                                    async_bridge::module(py)?
-                                        .call_method1("_group", (jobs, py.None()))?,
+                                    async_bridge::hook(py, b"_group")?.call1((jobs, py.None()))?,
                                 );
                             }
                             round.get().finish(py)?;
@@ -1519,16 +1518,12 @@ impl PoolFlow {
                         let jobs = py_util::tuple_from_values(
                             py,
                             idle.bind(py).iter().map(|c| {
-                                AsyncConnection::coroutine(
-                                    c.cast::<AsyncConnection>()?,
-                                    Kind::Close,
-                                    None,
-                                )
+                                async_connection::close_step(c.cast::<AsyncConnection>()?)
                             }),
                         )?;
                         return async_bridge::wait(
-                            async_bridge::module(py)?
-                                .call_method1("_group", (jobs, py_util::float_f64(py, timeout)?))?,
+                            async_bridge::hook(py, b"_group")?
+                                .call1((jobs, py_util::float_f64(py, timeout)?))?,
                         );
                     }
                     false
@@ -1594,7 +1589,7 @@ struct WarmFlow {
     operation: Option<Py<Operation>>,
     initializing: bool,
 }
-async_bridge::stepper!(WarmStep, WarmFlow, round, operation);
+async_bridge::stepper!(@state WarmStep, WarmFlow, round, operation);
 impl WarmFlow {
     fn advance(&mut self, py: Python<'_>, reply: &Bound<'_, PyAny>, error: Option<PyErr>) -> Step {
         if let Some(error) = error {
@@ -1681,7 +1676,7 @@ impl BorrowFlow {
                 if let Some(probe) = request.probe(py)? {
                     self.phase = BorrowPhase::Probe;
                     return async_bridge::wait(
-                        async_bridge::module(py)?.call_method1("_run", (probe, owner.bind(py)))?,
+                        async_bridge::hook(py, b"_run")?.call1((probe, owner.bind(py)))?,
                     );
                 }
             }
@@ -1706,10 +1701,8 @@ impl BorrowFlow {
             {
                 self.phase = BorrowPhase::Dial;
                 return async_bridge::wait(
-                    async_bridge::module(py)?.call_method1(
-                        "_run",
-                        (py_util::bound_new(py, operation)?, owner.bind(py)),
-                    )?,
+                    async_bridge::hook(py, b"_run")?
+                        .call1((py_util::bound_new(py, operation)?, owner.bind(py)))?,
                 );
             }
             if let Some(conn) = request.deliver(py, connected.take())? {
@@ -1785,12 +1778,13 @@ impl ReturnFlow {
             let cleanup = self.cleanup.as_ref().ok_or_else(|| inactive(py))?;
             if let Some(operation) = operation {
                 let kwargs = py_util::dict_new(py)?;
-                kwargs.set_item("cleanup", cleanup.bind(py))?;
-                return async_bridge::wait(async_bridge::module(py)?.call_method(
-                    "_run",
-                    (operation,),
-                    Some(&kwargs),
-                )?);
+                kwargs.set_item(
+                    pyo3::types::PyString::from_bytes(py, b"cleanup")?,
+                    cleanup.bind(py),
+                )?;
+                return async_bridge::wait(
+                    async_bridge::hook(py, b"_run")?.call((operation,), Some(&kwargs))?,
+                );
             }
             cleanup
                 .get()

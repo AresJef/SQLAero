@@ -56,7 +56,7 @@ pub(crate) fn module(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
     {
         return Ok(module);
     }
-    py.import(NAME)
+    py.import(name.bind(py))
 }
 
 fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -76,7 +76,10 @@ fn wrong_loop(py: Python<'_>) -> PyErr {
 fn running(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
     static GET: OnceLock<Py<PyAny>> = OnceLock::new();
     let get = once_try_init(&GET, || {
-        Ok(py.import("_asyncio")?.getattr("get_running_loop")?.unbind())
+        Ok(py
+            .import(PyString::from_bytes(py, b"_asyncio")?)?
+            .getattr(PyString::from_bytes(py, b"get_running_loop")?)?
+            .unbind())
     })?;
     get.bind(py).call0().map_err(|error| {
         if error.is_instance_of::<PyRuntimeError>(py) {
@@ -243,7 +246,7 @@ impl Acquire {
         }
     }
     fn __await__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        acquire(self.consume(py)?.bind(py))?.call_method0("__await__")
+        acquire(self.consume(py)?.bind(py))?.call_method0(PyString::from_bytes(py, b"__await__")?)
     }
     fn __aenter__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
         let py = slf.py();
@@ -1221,12 +1224,22 @@ pub(crate) fn cancelled(value: &Bound<'_, PyAny>) -> bool {
 static CANCELLED: OnceLock<Py<PyAny>> = OnceLock::new();
 pub(crate) fn prepare_driver(py: Python<'_>) -> PyResult<()> {
     once_try_init(&CANCELLED, || {
-        Ok(py.import("asyncio")?.getattr("CancelledError")?.unbind())
+        Ok(py
+            .import(PyString::from_bytes(py, b"asyncio")?)?
+            .getattr(PyString::from_bytes(py, b"CancelledError")?)?
+            .unbind())
     })?;
     Ok(())
 }
 
+// Keep the completion bit native. Returning the object directly avoids a
+// fallible tuple allocation after an operation or lease has changed hands.
 pub(crate) type Step = PyResult<(bool, Py<PyAny>)>;
+
+/// Resolve a hook on each call so injection and module replacement stay visible.
+pub(crate) fn hook<'py>(py: Python<'py>, name: &[u8]) -> PyResult<Bound<'py, PyAny>> {
+    module(py)?.getattr(PyString::from_bytes(py, name)?)
+}
 pub(crate) fn wait(work: Bound<'_, PyAny>) -> Step {
     Ok((false, work.unbind()))
 }
@@ -1235,14 +1248,22 @@ pub(crate) fn wait(work: Bound<'_, PyAny>) -> Step {
 // including when a traceback keeps the Python driver frame alive.
 macro_rules! stepper {
     ($class:ident, $state:ident, $($field:ident),+) => {
-        #[pyclass(module = "sqlaero._sqlaero")]
-        struct $class(Option<$state>);
+        crate::async_bridge::stepper!(@state $class, $state, $($field),+);
 
         impl $state {
             fn drive(self, py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
                 crate::async_bridge::prepare_driver(py)?;
-                let state = crate::py_util::bound_new(py, $class(Some(self)))?;
-                crate::async_bridge::module(py)?.call_method1("_drive", (state,))
+                crate::async_bridge::hook(py, b"_drive")?.call1((self.into_step(py)?,))
+            }
+        }
+    };
+    (@state $class:ident, $state:ident, $($field:ident),+) => {
+        #[pyclass(module = "sqlaero._sqlaero")]
+        struct $class(Option<$state>);
+
+        impl $state {
+            fn into_step(self, py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
+                crate::py_util::bound_new(py, $class(Some(self))).map(Bound::into_any)
             }
         }
 
@@ -1253,7 +1274,7 @@ macro_rules! stepper {
                 py: Python<'_>,
                 reply: &Bound<'_, PyAny>,
                 error: &Bound<'_, PyAny>,
-            ) -> crate::async_bridge::Step {
+            ) -> PyResult<Py<PyAny>> {
                 let state = self.0.as_mut().ok_or_else(|| {
                     crate::errors::internal_state(py, "Inactive async driver")
                 })?;
@@ -1262,7 +1283,12 @@ macro_rules! stepper {
                 if !matches!(result, Ok((false, _))) {
                     self.0 = None;
                 }
-                result
+                result.map(|(_, value)| value)
+            }
+
+            #[getter]
+            fn done(&self) -> bool {
+                self.0.is_none()
             }
 
             fn __traverse__(

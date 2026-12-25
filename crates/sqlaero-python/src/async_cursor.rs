@@ -55,6 +55,14 @@ impl Selection {
         })
     }
 }
+fn flag(py: Python<'_>, value: bool) -> PyResult<Bound<'_, PyAny>> {
+    crate::py_util::bool_obj(py, value).map(Bound::into_any)
+}
+
+fn optional<'py>(py: Python<'py>, value: Option<Bound<'py, PyAny>>) -> Bound<'py, PyAny> {
+    value.unwrap_or_else(|| py.None().into_bound(py))
+}
+
 macro_rules! async_cursor_api {
     ($($option:tt),* $(,)?) => {
         async_cursor_api!(@classes [$($option),*];
@@ -247,7 +255,7 @@ macro_rules! async_cursor_api {
                 Ok(slf)
             }
             fn __aenter__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-                CursorFlow::start(slf.as_any(), "enter", (), None)
+                CursorFlow::start(slf.as_any(), "enter", [], None)
             }
             fn __aexit__<'py>(
                 slf: &Bound<'py, Self>,
@@ -255,7 +263,7 @@ macro_rules! async_cursor_api {
                 value: &Bound<'py, PyAny>,
                 _tb: &Bound<'py, PyAny>,
             ) -> PyResult<Bound<'py, PyAny>> {
-                CursorFlow::start(slf.as_any(), "close", (), Some(value))
+                CursorFlow::start(slf.as_any(), "close", [], Some(value))
             }
             /// Execute bound SQL and return the first-result count when known.
             #[pyo3(text_signature = "($self, sql, args=..., *, many=False, itemize=True)")]
@@ -267,15 +275,16 @@ macro_rules! async_cursor_api {
                 many: Argument<'py>,
                 itemize: Argument<'py>,
             ) -> PyResult<Bound<'py, PyAny>> {
-                CursorFlow::start(slf.as_any(), "execute", (
-                        sql,
-                        args.0.is_some(),
-                        args.0,
-                        many.0.is_some(),
-                        many.0,
-                        itemize.0.is_some(),
-                        itemize.0,
-                    ), None)
+                let py = slf.py();
+                CursorFlow::start(slf.as_any(), "execute", [
+                    sql.clone(),
+                    flag(py, args.0.is_some())?,
+                    optional(py, args.0),
+                    flag(py, many.0.is_some())?,
+                    optional(py, many.0),
+                    flag(py, itemize.0.is_some())?,
+                    optional(py, itemize.0),
+                ], None)
             }
             /// Await the cursor operation on its owning loop.
             #[pyo3(signature=(sql, args))]
@@ -284,7 +293,16 @@ macro_rules! async_cursor_api {
                 sql: &Bound<'py, PyAny>,
                 args: &Bound<'py, PyAny>,
             ) -> PyResult<Bound<'py, PyAny>> {
-                CursorFlow::start(slf.as_any(), "executemany", (sql, true, args, true, true, true, true), None)
+                let present = crate::py_util::bool_obj(slf.py(), true)?.into_any();
+                CursorFlow::start(slf.as_any(), "executemany", [
+                    sql.clone(),
+                    present.clone(),
+                    args.clone(),
+                    present.clone(),
+                    present.clone(),
+                    present.clone(),
+                    present,
+                ], None)
             }
             /// Await the cursor operation on its owning loop.
             #[pyo3(text_signature = "($self, sql, source, args=...)")]
@@ -295,7 +313,13 @@ macro_rules! async_cursor_api {
                 source: &Bound<'py, PyAny>,
                 args: Argument<'py>,
             ) -> PyResult<Bound<'py, PyAny>> {
-                CursorFlow::start(slf.as_any(), "load_local", (sql, args.0.is_some(), args.0, source), None)
+                let py = slf.py();
+                CursorFlow::start(slf.as_any(), "load_local", [
+                    sql.clone(),
+                    flag(py, args.0.is_some())?,
+                    optional(py, args.0),
+                    source.clone(),
+                ], None)
             }
             /// Await the cursor operation on its owning loop.
             #[pyo3(text_signature = "($self, proc_name, args=(), *, database=None, parameter_modes=None)")]
@@ -307,13 +331,14 @@ macro_rules! async_cursor_api {
                 database: Option<&Bound<'py, PyAny>>,
                 parameter_modes: Option<&Bound<'py, PyAny>>,
             ) -> PyResult<Bound<'py, PyAny>> {
-                CursorFlow::start(slf.as_any(), "callproc", (
-                        proc_name,
-                        args.0.is_some(),
-                        args.0,
-                        database,
-                        parameter_modes,
-                    ), None)
+                let py = slf.py();
+                CursorFlow::start(slf.as_any(), "callproc", [
+                    proc_name.clone(),
+                    flag(py, args.0.is_some())?,
+                    optional(py, args.0),
+                    optional(py, database.cloned()),
+                    optional(py, parameter_modes.cloned()),
+                ], None)
             }
             /// Await the cursor operation on its owning loop.
             #[pyo3(signature=(value, mode=Argument::default()), text_signature = "($self, value, mode='relative')")]
@@ -327,9 +352,10 @@ macro_rules! async_cursor_api {
                     None => PyString::from_bytes(slf.py(), b"relative")?.into_any(),
                 };
                 if !slf.get().core.streaming {
-                    return async_bridge::module(slf.py())?.call_method1("_local", (slf, "scroll", value, mode));
+                    let method = PyString::from_bytes(slf.py(), b"scroll")?;
+                    return async_bridge::hook(slf.py(), b"_local")?.call1((slf, method, value, mode));
                 }
-                CursorFlow::start(slf.as_any(), "scroll", (value, mode), None)
+                CursorFlow::start(slf.as_any(), "scroll", [value.clone(), mode], None)
             }
             /// Await the cursor operation on its owning loop.
             #[pyo3(signature=(size=None))]
@@ -338,38 +364,42 @@ macro_rules! async_cursor_api {
                 size: Option<&Bound<'py, PyAny>>,
             ) -> PyResult<Bound<'py, PyAny>> {
                 if !slf.get().core.streaming {
-                    return async_bridge::module(slf.py())?.call_method1("_local", (slf, "fetchmany", size));
+                    let method = PyString::from_bytes(slf.py(), b"fetchmany")?;
+                    return async_bridge::hook(slf.py(), b"_local")?.call1((slf, method, size));
                 }
-                CursorFlow::start(slf.as_any(), "fetchmany", (size,), None)
+                CursorFlow::start(slf.as_any(), "fetchmany", [optional(slf.py(), size.cloned())], None)
             }
             /// Fetch one row or one columnar record.
             fn fetchone<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
                 if !slf.get().core.streaming {
-                    return async_bridge::module(slf.py())?.call_method1("_local", (slf, "fetchone"));
+                    let method = PyString::from_bytes(slf.py(), b"fetchone")?;
+                    return async_bridge::hook(slf.py(), b"_local")?.call1((slf, method));
                 }
-                CursorFlow::start(slf.as_any(), "fetchone", (), None)
+                CursorFlow::start(slf.as_any(), "fetchone", [], None)
             }
             /// Await the cursor operation on its owning loop.
             fn fetchall<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
                 if !slf.get().core.streaming {
-                    return async_bridge::module(slf.py())?.call_method1("_local", (slf, "fetchall"));
+                    let method = PyString::from_bytes(slf.py(), b"fetchall")?;
+                    return async_bridge::hook(slf.py(), b"_local")?.call1((slf, method));
                 }
-                CursorFlow::start(slf.as_any(), "fetchall", (), None)
+                CursorFlow::start(slf.as_any(), "fetchall", [], None)
             }
             /// Await the cursor operation on its owning loop.
             fn close<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-                CursorFlow::start(slf.as_any(), "close", (), None)
+                CursorFlow::start(slf.as_any(), "close", [], None)
             }
             /// Await the cursor operation on its owning loop.
             fn nextset<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-                CursorFlow::start(slf.as_any(), "nextset", (), None)
+                CursorFlow::start(slf.as_any(), "nextset", [], None)
             }
             /// Await the cursor operation on its owning loop.
             fn __anext__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
                 if !slf.get().core.streaming {
-                    return async_bridge::module(slf.py())?.call_method1("_local", (slf, "__anext__"));
+                    let method = PyString::from_bytes(slf.py(), b"__anext__")?;
+                    return async_bridge::hook(slf.py(), b"_local")?.call1((slf, method));
                 }
-                CursorFlow::start(slf.as_any(), "__anext__", (), None)
+                CursorFlow::start(slf.as_any(), "__anext__", [], None)
             }
         }
 
@@ -2356,7 +2386,7 @@ pub(crate) fn drain<'py>(
     cursor: &Bound<'py, PyAny>,
     scope: &Bound<'py, crate::async_transaction::Transaction>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    CursorFlow::start(cursor, "close", (scope,), None)
+    CursorFlow::start(cursor, "close", [scope.clone().into_any()], None)
 }
 
 #[pyfunction]
@@ -2437,14 +2467,14 @@ struct CursorFlow {
 }
 async_bridge::stepper!(CursorStep, CursorFlow, cursor, args, primary, driver);
 impl CursorFlow {
-    fn start<'py>(
+    fn start<'py, const N: usize>(
         cursor: &Bound<'py, PyAny>,
         method: &'static str,
-        args: impl IntoPyObject<'py, Target = PyTuple, Output = Bound<'py, PyTuple>>,
+        args: [Bound<'py, PyAny>; N],
         primary: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let py = cursor.py();
-        let args = args.into_pyobject(py).map_err(Into::into)?.unbind();
+        let args = crate::py_util::tuple_from_ready(py, args)?.unbind();
         Self {
             cursor: cursor.clone().unbind(),
             method,

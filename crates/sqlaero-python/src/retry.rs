@@ -358,11 +358,8 @@ impl Retry {
     }
     fn __aiter__(slf: PyRef<'_, Self>) -> PyResult<Py<PyAny>> {
         let py = slf.py();
-        Ok(crate::async_bridge::module(py)?
-            .call_method1(
-                "_attempts",
-                (crate::py_util::py_new(py, Self::__iter__(slf))?,),
-            )?
+        Ok(crate::async_bridge::hook(py, b"_attempts")?
+            .call1((crate::py_util::py_new(py, Self::__iter__(slf))?,))?
             .unbind())
     }
     fn __iter__(slf: PyRef<'_, Self>) -> RetryIterator {
@@ -444,7 +441,7 @@ impl RetryIterator {
         slf
     }
     fn __next__(&self, py: Python<'_>) -> PyResult<Option<RetryAttempt>> {
-        let Some((attempt, delay)) = self._next_attempt(py)? else {
+        let Some((attempt, delay)) = self.next_attempt(py)? else {
             return Ok(None);
         };
         wait(py, delay).inspect_err(|_| {
@@ -456,7 +453,29 @@ impl RetryIterator {
         lock(py, &self.state)?.cancel();
         Ok(())
     }
-    fn _next_attempt(&self, py: Python<'_>) -> PyResult<Option<(RetryAttempt, f64)>> {
+    fn _next_attempt<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyTuple>>> {
+        let Some((attempt, delay)) = self.next_attempt(py)? else {
+            return Ok(None);
+        };
+        (|| {
+            let attempt = py_util::bound_new(py, attempt)?.into_any();
+            let delay = py_util::float_f64(py, delay)?.into_any();
+            py_util::tuple_from_ready(py, [attempt, delay]).map(Some)
+        })()
+        .inspect_err(|_| {
+            let _ = self._cancel(py);
+        })
+    }
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        visit.call(&self.owner)
+    }
+    fn __clear__(&mut self) {
+        self.owner = None;
+    }
+}
+
+impl RetryIterator {
+    fn next_attempt(&self, py: Python<'_>) -> PyResult<Option<(RetryAttempt, f64)>> {
         let owner = self.owner.as_ref().ok_or_else(|| {
             crate::errors::builtin_message::<PyRuntimeError>(py, "retry traversal was released")
         })?;
@@ -477,12 +496,6 @@ impl RetryIterator {
             },
             seconds,
         )))
-    }
-    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
-        visit.call(&self.owner)
-    }
-    fn __clear__(&mut self) {
-        self.owner = None;
     }
 }
 
