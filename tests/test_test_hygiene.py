@@ -513,10 +513,18 @@ class WorkflowTests(unittest.TestCase):
         bundle = self.jobs("gil-nogil-validation")["bundle"]
         self.assertNotRegex(workflow, r"(?m)^ +needs:.*\bbundle\b")
         self.assertIn("permissions:\n      contents: read\n      actions: write", bundle)
-        uploads = re.findall(r"(?m)^          name: (.+)$", bundle.split("actions/upload-artifact@", 1)[1])
-        self.assertEqual(uploads, ["validated-distributions", "release-manifest"])
-        self.assertTrue(bundle.rstrip().endswith("""      - name: Clean up intermediate matrix wheel artifacts
-        uses: actions/github-script@v7
+        self.assert_terminal_cleanup(bundle)
+
+    def assert_terminal_cleanup(self, bundle: str) -> None:
+        steps = re.split(r"(?m)^      - ", bundle)[1:]
+        self.assertTrue(steps)
+        uploads = [
+            re.findall(r"(?m)^          name: (.+)$", step)
+            for step in steps[:-1] if "uses: actions/upload-artifact@" in step
+        ]
+        self.assertEqual(uploads, [["validated-distributions"], ["release-manifest"]])
+        cleanup = re.sub(r"^name: [^\n]+\n        ", "", steps[-1], count=1)
+        self.assertEqual(cleanup.rstrip(), """uses: actions/github-script@v7
         continue-on-error: true
         with:
           script: |
@@ -527,7 +535,27 @@ class WorkflowTests(unittest.TestCase):
               try {
                 await actions.deleteArtifact({...context.repo, artifact_id: a.id})
               } catch (error) { core.warning(error.message) }
-            }"""))
+            }""")
+
+    def test_cleanup_step_variants(self) -> None:
+        bundle = self.jobs("gil-nogil-validation")["bundle"]
+        before, marker, final = bundle.rpartition("\n      - ")
+        action = "uses: actions/github-script@v7"
+        self.assertIn(action, final)
+        template = action + final.rsplit(action, 1)[1]
+        unnamed = before + marker + template
+        named = before + marker + "name: Remove intermediate wheels\n        " + template
+        self.assert_terminal_cleanup(named)
+        self.assert_terminal_cleanup(unnamed)
+
+        for invalid in (
+            before + marker + "if: always()\n        " + template,
+            named.replace(action, "if: success()\n        " + action),
+            unnamed.replace("'distributions-'", "'stage-'"),
+            unnamed + "\n      - run: echo done\n",
+        ):
+            with self.assertRaises(AssertionError, msg=invalid[len(before):]):
+                self.assert_terminal_cleanup(invalid)
 
     def test_workflow_roles_and_fixture_ports(self) -> None:
         roles = {"ci": {"native-smoke", "linux-smoke"}, "gil-nogil-validation": {"source", "build", "bundle"},
