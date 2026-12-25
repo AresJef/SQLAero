@@ -167,8 +167,21 @@ jobs:
           python -I -B tools/test_hygiene.py verify-cargo --require-target managed_outputs_native --cmd cargo test -p sqlaero-core --test managed_outputs_native --locked -- --ignored --test-threads=1
           python tests/_native_signal.py
           python tests/_native_signal.py --pytest -q --deselect=tests/test_benchmark_concurrency.py::test_parallel tests --junitxml=probe-evidence/python-tests.xml
-          python -c 'from pathlib import Path; import json; from tools.release_artifacts import test_totals; p=Path("probe-evidence/providers.json"); print(test_totals(Path("probe-evidence/python-tests.xml"), json.loads(p.read_text())["platform"], p))'
+          python -c 'from pathlib import Path; import json; from tools.release_artifacts import test_totals; p=Path("probe-evidence/providers.json"); print(test_totals(Path("probe-evidence/python-tests.xml"), json.loads(p.read_text())["platform"], p, full_suite=True))'
           python -m pip check
+      - name: Verify internal probes on the native interpreter
+        if: ${{ !inputs.published }}
+        run: |
+          set -euo pipefail
+          split=$(python -c 'from tools.release_artifacts import split_probe_builds; print(int(split_probe_builds()))')
+          if [[ "$split" == 1 ]]; then
+            maturin build --release --locked --features internal-probes --interpreter python --out internal-wheels
+            python -m pip install --force-reinstall --no-deps internal-wheels/*.whl
+            python tools/release_artifacts.py identity --kind original --wheel internal-wheels/*.whl --output probe-evidence/internal/identity.json
+          fi
+          python tests/_native_signal.py --pytest -q --internal-probes tests/test_async_*.py --junitxml=probe-evidence/internal.xml
+          python tools/release_artifacts.py probe-results --xml probe-evidence/internal.xml --providers probe-evidence/providers.json --allow-skips probe-evidence/internal-skips.json
+          python -I -B tools/test_hygiene.py verify-junit --xml probe-evidence/internal.xml --allow-skips-json probe-evidence/internal-skips.json
       - name: Stop only this job's isolated servers
         if: always()
         run: python tools/mysql_fixture.py stop
@@ -233,6 +246,7 @@ jobs:
           PYTHON_MINOR: ${{ inputs.python || '3.13' }}
           EVIDENCE_DIR: probe-evidence
           WHEEL_DIR: probe-wheels
+          RUN_INTERNAL_PROBES: "1"
         run: bash tools/linux_wheel.sh host "${{ inputs.published && 'pypi' || 'probe' }}"
       - name: Stop only this jobs isolated servers
         if: always()

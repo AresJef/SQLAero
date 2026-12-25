@@ -157,7 +157,7 @@ def test_savepoints_after_duplicate_key(label: str) -> None:
 
 
 @pytest.mark.parametrize("pooled", [False, True])
-@pytest.mark.parametrize("phase", ["claim", "cancel", "before"])
+@pytest.mark.parametrize("phase", [pytest.param("claim", marks=pytest.mark.internal_probe), "cancel", "before"])
 def test_managed_entry_delivery(pooled: bool, phase: str) -> None:
     received = Event()
     respond = Event()

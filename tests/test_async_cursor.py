@@ -359,6 +359,7 @@ def test_async_args_before_refresh(prepared: bool, dirty: bool) -> None:
 @pytest.mark.optional_provider
 @pytest.mark.parametrize("prepared", [False, True])
 @pytest.mark.parametrize("cancel", [False, True])
+@pytest.mark.internal_probe
 def test_arrow_released_with_retained_traceback(cancel: bool, prepared: bool) -> None:
     arrow: Any = pytest.importorskip("pyarrow")
     native: Any = import_module("sqlaero._sqlaero")

@@ -613,7 +613,7 @@ class WorkflowTests(unittest.TestCase):
                 self.assert_terminal_cleanup(invalid)
 
     def test_workflow_roles_and_fixture_ports(self) -> None:
-        roles = {"ci": {"native-smoke", "linux-smoke"}, "gil-nogil-validation": {"source", "build", "bundle"},
+        roles = {"ci": {"native-smoke", "linux-smoke"}, "gil-nogil-validation": {"source", "build", "bundle", "internal-probes"},
                  "pypi-verify": {"resolve", "verify"}, "release": {"preflight", "github-release", "pypi-publish"}}
         for name, expected in roles.items():
             source = self.workflows[name]

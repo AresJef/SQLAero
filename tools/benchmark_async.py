@@ -4,6 +4,8 @@ Run with an isolated wheel interpreter and SQLAERO_TEST_MYSQL_ROOT set.
 Example: python -I -B tools/benchmark_async.py pool 2000 --clients 50
 The fixture needs a benchmark_rows table with (id, label, amount) equal
 to (i, 'row' + str(i), i / 4) for i = 1..10000 (INT, VARCHAR, DOUBLE).
+In fetchone and anext modes each call drains one prefilled AsyncCursor.
+All SQL, cursor setup, EOF checks and row verification are outside the window.
 Use a fresh process per sample. JSON includes all request durations in ns.
 """
 from __future__ import annotations
@@ -11,6 +13,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import AsyncExitStack
 import hashlib
 import importlib
 import importlib.metadata
@@ -18,6 +21,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import sysconfig
 import threading
 import time
 from time import perf_counter_ns as clock
@@ -34,9 +38,17 @@ def stats(pool: Any) -> dict[str, Any]:
 
 def main() -> None:
     gil = getattr(sys, "_is_gil_enabled")
-    states = [gil()]
+    states: list[bool] = []
+
+    def record_gil() -> None:
+        enabled = gil()
+        if sysconfig.get_config_var("Py_GIL_DISABLED") and enabled:
+            raise RuntimeError("Free-threaded benchmark enabled the GIL")
+        states.append(enabled)
+
+    record_gil()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["single", "pool", "threads", "sync"])
+    parser.add_argument("mode", choices=["single", "pool", "threads", "sync", "fetchone", "anext"])
     parser.add_argument("calls", type=int)
     parser.add_argument("--driver", choices=["sqlaero", "aiomysql", "asyncmy"], default="sqlaero")
     parser.add_argument("--clients", type=int, default=1)
@@ -51,6 +63,9 @@ def main() -> None:
     if clients < 1 or args.calls <= 0 or args.calls % clients or (args.mode == "single" and clients != 1):
         parser.error("Use equal positive calls per client and one client in single mode")
     native = args.driver == "sqlaero"
+    buffered = args.mode in ("fetchone", "anext")
+    if buffered and (not native or clients != 1 or args.cursor != "Cursor"):
+        parser.error("Buffered reads require one native AsyncCursor client")
     if not native and (args.mode == "sync" or args.prepared or args.cursor not in
                        ("Cursor", "DictCursor", "SSCursor")):
         parser.error("Unsupported external driver configuration")
@@ -67,7 +82,7 @@ def main() -> None:
     driver: Any = importlib.import_module(args.driver)
     module = importlib.import_module("sqlaero._sqlaero" if native else args.driver)
     path = Path(str(module.__file__))
-    states.append(gil())
+    record_gil()
     sql = ("SELECT 1" if args.rows == 1 else
            f"SELECT id,label,amount FROM benchmark_rows ORDER BY id LIMIT {args.rows}")
     expected = ([(1,)] if args.rows == 1 else
@@ -100,6 +115,8 @@ def main() -> None:
 
         for _ in range(5):
             request()
+        if index == 0:
+            record_gil()
         begin(index)
         for _ in range(count):
             start = clock()
@@ -121,6 +138,40 @@ def main() -> None:
                 pool = await driver.create_pool(minsize=10, maxsize=10, **options)
         else:
             connection = await (driver.aconnect(**options) if native else driver.connect(**options))
+
+        async def drain(cursor: Any, rows: list[Any]) -> None:
+            if args.mode == "fetchone":
+                for _ in range(args.rows):
+                    rows.append(await cursor.fetchone())
+            else:
+                for _ in range(args.rows):
+                    rows.append(await cursor.__anext__())
+
+        async def read_buffered() -> None:
+            async with connection.cursor(factory, **kwargs) as warmup:
+                await warmup.execute(sql)
+                warm_rows: list[Any] = []
+                await drain(warmup, warm_rows)
+                if warm_rows != expected:
+                    raise ValueError("Incorrect buffered warmup")
+
+            async with AsyncExitStack() as stack:
+                cursors: list[Any] = []
+                for _ in range(count):
+                    cursor = await stack.enter_async_context(connection.cursor(factory, **kwargs))
+                    await cursor.execute(sql)
+                    cursors.append(cursor)
+                results: list[list[Any]] = [[] for _ in cursors]
+                record_gil()
+                begin(index)
+                for cursor, rows in zip(cursors, results, strict=True):
+                    start = clock()
+                    await drain(cursor, rows)
+                    samples[index].append(clock() - start)
+                finish(index)
+                for cursor, rows in zip(cursors, results, strict=True):
+                    if rows != expected or await cursor.fetchone() is not None:
+                        raise ValueError("Incorrect buffered result")
 
         async def query(db: Any, verify: bool) -> None:
             async with db.cursor(factory, **kwargs) as cursor:
@@ -163,9 +214,14 @@ def main() -> None:
                 samples[slot].append(clock() - start)
 
         try:
+            if buffered:
+                await read_buffered()
+                return
             await request(True)
             for _ in range(4):
                 await request(False)
+            if index == 0:
+                record_gil()
             begin(index)
             if pool is None:
                 await client(index)
@@ -198,13 +254,12 @@ def main() -> None:
     else:
         with ThreadPoolExecutor(threads) as executor:
             list(executor.map(worker, range(threads)))
-    states.append(gil())
     if args.mode == "sync":
         counters.update(stats(pool))
         pool.close()
     if len(set(ids)) != threads or any(len(values) != count for values in samples):
         raise RuntimeError("Incomplete workload")
-    if len(set(states)) != 1 or max(starts) >= min(ends):
+    if gil() != states[0] or len(set(states)) != 1 or max(starts) >= min(ends):
         raise RuntimeError("GIL changed or workers failed to overlap")
     elapsed = max(ends) - min(starts)
     print(json.dumps(dict(config=vars(args), pid=os.getpid(), threads=ids, gil=states,

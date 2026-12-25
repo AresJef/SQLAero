@@ -930,6 +930,7 @@ def test_parallel_open_eof(close: bool, good: int) -> None:
     asyncio.run(run())
 
 
+@pytest.mark.internal_probe
 def test_late_open_after_reopen() -> None:
     async def run() -> None:
         def ready(s: socket.socket) -> None:
@@ -1227,6 +1228,7 @@ def test_local_grant_revalidation(mode: str) -> None:
 
 
 @pytest.mark.parametrize("early", [True, False])
+@pytest.mark.internal_probe
 def test_local_grant_attachment(early: bool) -> None:
     async def run() -> None:
         pool = AsyncPool(settings, max_size=1, acquire_timeout=None)

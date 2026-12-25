@@ -47,6 +47,7 @@ async def exchange(peer: Any, reader: asyncio.StreamReader, writer: asyncio.Stre
 
 @pytest.mark.parametrize("eager", [False, True])
 @pytest.mark.parametrize("packet", [1, 2])
+@pytest.mark.internal_probe
 def test_attach_barrier(eager: bool, packet: int) -> None:
     calls: list[int] = []
 
@@ -82,6 +83,7 @@ def test_attach_barrier(eager: bool, packet: int) -> None:
 
 
 @pytest.mark.parametrize("mode", ["sigint", "exit", "closed"])
+@pytest.mark.internal_probe
 def test_runner_shutdown(mode: str) -> None:
     isolated(__file__, mode)
 
@@ -127,6 +129,7 @@ def shutdown() -> None:
     assert not pending.done()
 
 
+@pytest.mark.internal_probe
 def test_acquire_ownership(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.warns(RuntimeWarning, match="unconsumed"):
         unused = async_probe._acquire(1)
@@ -175,6 +178,7 @@ def test_acquire_ownership(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")
+@pytest.mark.internal_probe
 def test_quiescent_forks() -> None:
     isolated(__file__, "fork")
 
@@ -314,6 +318,7 @@ def forks() -> None:
             assert os.waitpid(pid, 0) == (pid, 0)
 
 
+@pytest.mark.internal_probe
 def test_prepare_snapshot() -> None:
     async def run() -> None:
         async with endpoint() as (port, reader, accepted):
@@ -352,6 +357,7 @@ async def settle(peer: Any, task: asyncio.Task[Any], reusable: bool) -> None:
 
 
 @pytest.mark.parametrize("cut", ["set", "stream", "sent", "resume"])
+@pytest.mark.internal_probe
 def test_settlement(cut: str) -> None:
     async def run() -> None:
         async with endpoint() as (port, reader, accepted):
@@ -454,6 +460,7 @@ def closed_loop() -> None:
         asyncio.run(run(tls_context(Path(directory))))
 
 
+@pytest.mark.internal_probe
 def test_tls_preflush(tmp_path: Path) -> None:
     context = tls_context(tmp_path)
 
@@ -474,6 +481,7 @@ def test_tls_preflush(tmp_path: Path) -> None:
     asyncio.run(run())
 
 
+@pytest.mark.internal_probe
 def test_blocking_isolation() -> None:
     async def run() -> None:
         async with endpoint() as (port, reader, accepted):
@@ -522,6 +530,7 @@ if __name__ == "__main__":
 
 
 @pytest.mark.parametrize("stage", ["header", "rows", "SET @x=1", "COMMIT"])
+@pytest.mark.internal_probe
 def test_cancel_after_wake(stage: str, monkeypatch: pytest.MonkeyPatch) -> None:
     async def run() -> None:
         async with endpoint() as (port, reader, accepted):
@@ -578,6 +587,7 @@ def stream_request(peer: Any) -> Any:
 
 
 @pytest.mark.parametrize("rows", [False, True])
+@pytest.mark.internal_probe
 def test_stream_closed_loop(rows: bool) -> None:
     def launch(port: int) -> tuple[Any, Any, int]:
         async def start() -> tuple[Any, Any, int]:
@@ -620,6 +630,7 @@ def test_stream_closed_loop(rows: bool) -> None:
 
 
 @pytest.mark.parametrize("action", ["close", "interrupt", "deliver"])
+@pytest.mark.internal_probe
 def test_ready_stream_ownership(action: str) -> None:
     async def run() -> None:
         async with endpoint() as (port, reader, accepted):
@@ -660,6 +671,7 @@ def test_ready_stream_ownership(action: str) -> None:
     asyncio.run(run())
 
 
+@pytest.mark.internal_probe
 def test_prepare_cancel_write_gate(monkeypatch: pytest.MonkeyPatch) -> None:
     async def run() -> None:
         async with endpoint(allow_reset=True) as (port, reader, accepted):
@@ -712,6 +724,7 @@ def test_prepare_cancel_write_gate(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize("action", ["deliver", "cancel", "clear"])
+@pytest.mark.internal_probe
 def test_operation_releases_waiter_reference(action: str) -> None:
     import ctypes
 
@@ -746,6 +759,7 @@ def test_operation_releases_waiter_reference(action: str) -> None:
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")
+@pytest.mark.internal_probe
 def test_fork_ignores_unix_socket_pair() -> None:
     supervised_fork(__name__, "fork_socket_pair")
 

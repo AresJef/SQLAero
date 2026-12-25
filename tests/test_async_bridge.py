@@ -82,6 +82,7 @@ async def listener(*, hold: bool = False) -> AsyncGenerator[tuple[int, list[byte
                         raise result
 
 
+@pytest.mark.internal_probe
 def test_bound_loop_identity_and_local_completion() -> None:
     async def bind() -> Any:
         owner = bridge._BoundLoop()
@@ -95,6 +96,7 @@ def test_bound_loop_identity_and_local_completion() -> None:
         assert error.value.code == SQLAeroErrorCode.ASYNC_EVENT_LOOP == 65560
 
 
+@pytest.mark.internal_probe
 def test_strong_fallback_is_collectible() -> None:
     class Sentinel:
         pass
@@ -119,6 +121,7 @@ def test_strong_fallback_is_collectible() -> None:
     assert ref() is None
 
 
+@pytest.mark.internal_probe
 def test_pre_attach_cancel_and_reuse() -> None:
     def cancel(_: int) -> str:
         task = asyncio.current_task()
@@ -139,6 +142,7 @@ def test_pre_attach_cancel_and_reuse() -> None:
     asyncio.run(run())
 
 
+@pytest.mark.internal_probe
 def test_acquire_once_and_warning() -> None:
     async def run() -> None:
         async with listener() as (port, _, _):
@@ -165,6 +169,7 @@ def test_acquire_once_and_warning() -> None:
     asyncio.run(run())
 
 
+@pytest.mark.internal_probe
 def test_exit_suppresses_unused_warning() -> None:
     result = subprocess.run(
         [sys.executable, "-I", "-B", "-Walways", "-c",
@@ -175,6 +180,7 @@ def test_exit_suppresses_unused_warning() -> None:
     assert "RuntimeWarning" not in result.stderr
 
 
+@pytest.mark.internal_probe
 def test_cancel_between_notification_and_enter(monkeypatch: pytest.MonkeyPatch) -> None:
     async def run() -> None:
         async with listener() as (port, packets, closed):
@@ -194,6 +200,7 @@ def test_cancel_between_notification_and_enter(monkeypatch: pytest.MonkeyPatch) 
     asyncio.run(run())
 
 
+@pytest.mark.internal_probe
 def test_callback_guards() -> None:
     async def convert(_: int) -> str:
         raise AssertionError("must not run")
@@ -223,6 +230,7 @@ def test_callback_guards() -> None:
 
 
 @pytest.mark.parametrize("charset", ["utf8mb4", "latin1"])
+@pytest.mark.internal_probe
 def test_pending_row_context(charset: str) -> None:
     calls: list[str] = []
 
@@ -248,6 +256,7 @@ def test_pending_row_context(charset: str) -> None:
 
 @pytest.mark.optional_provider
 @pytest.mark.parametrize("provider", ["numpy", "pyarrow", "pandas", "polars"])
+@pytest.mark.internal_probe
 def test_native_rollover(provider: str) -> None:
     module: Any = (
         pytest.importorskip(provider) if provider in ("pyarrow", "polars")
@@ -305,6 +314,7 @@ async def rollover(
         assert await reader.read() == b""
 
 
+@pytest.mark.internal_probe
 def test_replay_and_cancel() -> None:
     calls: list[str] = []
 
@@ -343,6 +353,7 @@ def test_replay_and_cancel() -> None:
     asyncio.run(run())
 
 
+@pytest.mark.internal_probe
 def test_timezone_and_binary() -> None:
     class Zone(tzinfo):
         calls = 0
@@ -360,6 +371,7 @@ def test_timezone_and_binary() -> None:
     asyncio.run(rollover([source] * 3, [payload] * 3))
 
 
+@pytest.mark.internal_probe
 def test_loopback_callback_guards() -> None:
     calls: list[int] = []
 
@@ -418,6 +430,7 @@ def test_loopback_callback_guards() -> None:
 
 @pytest.mark.optional_provider
 @pytest.mark.parametrize("provider", ["numpy", "pandas", "polars", "pyarrow"])
+@pytest.mark.internal_probe
 def test_provider_rollover_ownership(provider: str) -> None:
     module: Any = (
         pytest.importorskip(provider) if provider in ("pyarrow", "polars")
@@ -457,6 +470,7 @@ def test_provider_rollover_ownership(provider: str) -> None:
             assert (exports - start[0], pulls - start[1], drops - start[2]) == (1, 3, 1)
 
 
+@pytest.mark.internal_probe
 def test_pending_cancel_stops_before_third_conversion() -> None:
     calls: list[int] = []
 
@@ -487,6 +501,7 @@ def test_pending_cancel_stops_before_third_conversion() -> None:
 
 
 @pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.internal_probe
 def test_cancel_before_first_write_settles_once(stream: bool) -> None:
     async def run() -> None:
         async with listener() as (port, packets, _):
@@ -512,6 +527,7 @@ def test_cancel_before_first_write_settles_once(stream: bool) -> None:
 
 
 @pytest.mark.optional_provider
+@pytest.mark.internal_probe
 def test_arrow_export_and_release() -> None:
     pa: Any = pytest.importorskip("pyarrow")
 
@@ -532,6 +548,7 @@ def test_arrow_export_and_release() -> None:
     asyncio.run(run())
 
 
+@pytest.mark.internal_probe
 def test_sent_cancel_precedes_delayed_drop() -> None:
     async def run() -> None:
         async with listener(hold=True) as (port, packets, _):
@@ -553,6 +570,7 @@ def test_sent_cancel_precedes_delayed_drop() -> None:
     asyncio.run(run())
 
 
+@pytest.mark.internal_probe
 def test_later_attach_cancel_and_reuse() -> None:
     calls: list[int] = []
 
@@ -579,6 +597,7 @@ def test_later_attach_cancel_and_reuse() -> None:
 
 
 @pytest.mark.optional_provider
+@pytest.mark.internal_probe
 def test_cancelled_arrow_releases_before_gc() -> None:
     pa: Any = pytest.importorskip("pyarrow")
 
@@ -602,6 +621,7 @@ def test_cancelled_arrow_releases_before_gc() -> None:
 
 @pytest.mark.optional_provider
 @pytest.mark.parametrize("provider", ["pyarrow", "pandas", "polars"])
+@pytest.mark.internal_probe
 def test_table_stream_survives_column_rollover(provider: str) -> None:
     numbers = [1, 2, 3, 4]
     if provider == "polars":
@@ -639,6 +659,7 @@ def test_table_stream_survives_column_rollover(provider: str) -> None:
 
 
 @pytest.mark.optional_provider
+@pytest.mark.internal_probe
 def test_arrow_capsule_observer_does_not_delay_release() -> None:
     pa: Any = pytest.importorskip("pyarrow")
     pa.array([1])
@@ -664,6 +685,7 @@ def test_arrow_capsule_observer_does_not_delay_release() -> None:
     assert native._async_arrow_counts()[2] == start[2] + 1
 
 
+@pytest.mark.internal_probe
 def test_cross_loop_exit_preserves_acquisition() -> None:
     async def run() -> None:
         async with listener() as (port, packets, closed):
@@ -690,6 +712,7 @@ def test_cross_loop_exit_preserves_acquisition() -> None:
     asyncio.run(run())
 
 
+@pytest.mark.internal_probe
 def test_dual_protocol_args_rejected_before_binding() -> None:
     class Dual(list[object]):
         async def __aiter__(self) -> AsyncIterator[int]:
@@ -756,6 +779,7 @@ def test_sync_converter_does_not_probe_instance_metadata() -> None:
     assert calls == [9, 9]
 
 
+@pytest.mark.internal_probe
 def test_cancelled_operation_cannot_restart() -> None:
     async def run() -> None:
         peer = native._AsyncPeer(native._scalar_types)

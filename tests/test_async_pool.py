@@ -18,6 +18,7 @@ from tests._support.subprocess_runner import isolated
 from tests._support.timing import wait_until_async as wait_until
 
 
+@pytest.mark.internal_probe
 def test_cold_stats() -> None:
     isolated("""
         pool = sqlaero.AsyncPool(sqlaero.ConnectOptions(user="offline"))
@@ -182,7 +183,7 @@ def notification_probe(size: int, mode: str, script: str, label: str | None = No
                  "ssl=sqlaero.SSL(mode='DISABLED'), operation_timeout=5)\n" + script)
 
 
-@pytest.mark.parametrize("mode", ["cancel", "closed", "transient"])
+@pytest.mark.parametrize("mode", ["cancel", pytest.param("closed", marks=pytest.mark.internal_probe), "transient"])
 def test_pool_notification_batch(mode: str) -> None:
     notification_probe(33, mode, f"mode = {mode!r}\nimport sys\n" + inspect.cleandoc("""
         import asyncio
@@ -277,13 +278,20 @@ def test_pool_notification_batch(mode: str) -> None:
     """))
 
 
-@pytest.mark.parametrize("size", [1, 4, 5, 32, 33])
+@pytest.mark.parametrize("size", [
+    1,
+    pytest.param(4, marks=pytest.mark.internal_probe),
+    pytest.param(5, marks=pytest.mark.internal_probe),
+    pytest.param(32, marks=pytest.mark.internal_probe),
+    33,
+])
 def test_pool_notification_batch_size(size: int) -> None:
     notification_size(size)
 
 
 @requires_mysql
 @pytest.mark.parametrize("label", ["84", "97"])
+@pytest.mark.internal_probe
 def test_notification_mysql_smoke(label: str) -> None:
     notification_size(4, label)
 
@@ -394,7 +402,7 @@ def notification_size(size: int, label: str | None = None) -> None:
     """), label)
 
 
-@pytest.mark.parametrize("mode", ["late", "drop"])
+@pytest.mark.parametrize("mode", ["late", pytest.param("drop", marks=pytest.mark.internal_probe)])
 def test_pool_notification_batch_handle(mode: str) -> None:
     notification_probe(2, mode, f"mode = {mode!r}\nimport sys\n" + inspect.cleandoc("""
         import asyncio
@@ -595,6 +603,7 @@ def test_pool_post_recovery() -> None:
     """))
 
 
+@pytest.mark.internal_probe
 def test_queue_wait_collects_nonweak_loop() -> None:
     isolated("""
         import asyncio, gc
@@ -712,6 +721,7 @@ def test_cancel_inflight_pool_probe() -> None:
         asyncio.run(run())
 
 
+@pytest.mark.internal_probe
 def test_closed_receiver_relays_grant() -> None:
     isolated("""
         import asyncio
@@ -750,6 +760,7 @@ def test_closed_receiver_relays_grant() -> None:
     """)
 
 
+@pytest.mark.internal_probe
 def test_closed_candidate_is_replaced_before_publication() -> None:
     from unittest.mock import patch
     from tests._support.commands import acknowledge, quit_only
@@ -855,6 +866,7 @@ def test_deep_local_return_preserves_task_wakeup() -> None:
 
 
 @pytest.mark.parametrize("followers", [1, 4])
+@pytest.mark.internal_probe
 def test_failed_warmup_collects_nonweak_followers(followers: int) -> None:
     isolated(f"count = {followers}\n" + inspect.cleandoc("""
         import asyncio, gc

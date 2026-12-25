@@ -894,6 +894,283 @@ def prepare_providers(identity: Path, output: Path) -> None:
 
 Identity = tuple[str, str]
 
+
+def split_probe_builds() -> bool:
+    """Select the test contract from the checkout, independently of the installed wheel."""
+    manifest = ROOT / 'crates/sqlaero-python/Cargo.toml'
+    return 'internal-probes' in tomllib.loads(manifest.read_text(encoding='utf-8')).get('features', {})
+
+
+# Independent JUnit identities include parameter IDs so a missing case cannot
+# be offset by an extra pass in another module or build.
+PROBE_CASES: set[Identity] = {
+    ('tests.test_async_bridge', 'test_bound_loop_identity_and_local_completion'),
+    ('tests.test_async_bridge', 'test_strong_fallback_is_collectible'),
+    ('tests.test_async_bridge', 'test_pre_attach_cancel_and_reuse'),
+    ('tests.test_async_bridge', 'test_acquire_once_and_warning'),
+    ('tests.test_async_bridge', 'test_exit_suppresses_unused_warning'),
+    ('tests.test_async_bridge', 'test_cancel_between_notification_and_enter'),
+    ('tests.test_async_bridge', 'test_callback_guards'),
+    *(('tests.test_async_bridge', f'test_pending_row_context[{case}]')
+      for case in ('utf8mb4', 'latin1')),
+    *(('tests.test_async_bridge', f'test_native_rollover[{case}]')
+      for case in ('numpy', 'pyarrow', 'pandas', 'polars')),
+    ('tests.test_async_bridge', 'test_replay_and_cancel'),
+    ('tests.test_async_bridge', 'test_timezone_and_binary'),
+    ('tests.test_async_bridge', 'test_loopback_callback_guards'),
+    *(('tests.test_async_bridge', f'test_provider_rollover_ownership[{case}]')
+      for case in ('numpy', 'pandas', 'polars', 'pyarrow')),
+    ('tests.test_async_bridge', 'test_pending_cancel_stops_before_third_conversion'),
+    *(('tests.test_async_bridge', f'test_cancel_before_first_write_settles_once[{case}]')
+      for case in ('True', 'False')),
+    ('tests.test_async_bridge', 'test_arrow_export_and_release'),
+    ('tests.test_async_bridge', 'test_sent_cancel_precedes_delayed_drop'),
+    ('tests.test_async_bridge', 'test_later_attach_cancel_and_reuse'),
+    ('tests.test_async_bridge', 'test_cancelled_arrow_releases_before_gc'),
+    *(('tests.test_async_bridge', f'test_table_stream_survives_column_rollover[{case}]')
+      for case in ('pyarrow', 'pandas', 'polars')),
+    ('tests.test_async_bridge', 'test_arrow_capsule_observer_does_not_delay_release'),
+    ('tests.test_async_bridge', 'test_cross_loop_exit_preserves_acquisition'),
+    ('tests.test_async_bridge', 'test_dual_protocol_args_rejected_before_binding'),
+    ('tests.test_async_bridge', 'test_cancelled_operation_cannot_restart'),
+    ('tests.test_async_cancellation_matrix', 'test_late_open_after_reopen'),
+    *(('tests.test_async_cancellation_matrix', f'test_local_grant_attachment[{case}]')
+      for case in ('True', 'False')),
+    *(('tests.test_async_connection', f'test_managed_entry_delivery[{case}]')
+      for case in ('claim-False', 'claim-True')),
+    *(('tests.test_async_cursor', f'test_arrow_released_with_retained_traceback[{case}]')
+      for case in ('False-False', 'False-True', 'True-False', 'True-True')),
+    *(('tests.test_async_lifecycle', f'test_attach_barrier[{case}]')
+      for case in ('1-False', '1-True', '2-False', '2-True')),
+    *(('tests.test_async_lifecycle', f'test_runner_shutdown[{case}]')
+      for case in ('sigint', 'exit', 'closed')),
+    ('tests.test_async_lifecycle', 'test_acquire_ownership'),
+    ('tests.test_async_lifecycle', 'test_quiescent_forks'),
+    ('tests.test_async_lifecycle', 'test_prepare_snapshot'),
+    *(('tests.test_async_lifecycle', f'test_settlement[{case}]')
+      for case in ('set', 'stream', 'sent', 'resume')),
+    ('tests.test_async_lifecycle', 'test_tls_preflush'),
+    ('tests.test_async_lifecycle', 'test_blocking_isolation'),
+    *(('tests.test_async_lifecycle', f'test_cancel_after_wake[{case}]')
+      for case in ('header', 'rows', 'SET @x=1', 'COMMIT')),
+    *(('tests.test_async_lifecycle', f'test_stream_closed_loop[{case}]')
+      for case in ('False', 'True')),
+    *(('tests.test_async_lifecycle', f'test_ready_stream_ownership[{case}]')
+      for case in ('close', 'interrupt', 'deliver')),
+    ('tests.test_async_lifecycle', 'test_prepare_cancel_write_gate'),
+    *(('tests.test_async_lifecycle', f'test_operation_releases_waiter_reference[{case}]')
+      for case in ('deliver', 'cancel', 'clear')),
+    ('tests.test_async_lifecycle', 'test_fork_ignores_unix_socket_pair'),
+    ('tests.test_async_pool', 'test_cold_stats'),
+    ('tests.test_async_pool', 'test_pool_notification_batch[closed]'),
+    *(('tests.test_async_pool', f'test_pool_notification_batch_size[{case}]')
+      for case in ('4', '5', '32')),
+    *(('tests.test_async_pool', f'test_notification_mysql_smoke[{case}]')
+      for case in ('84', '97')),
+    ('tests.test_async_pool', 'test_pool_notification_batch_handle[drop]'),
+    ('tests.test_async_pool', 'test_queue_wait_collects_nonweak_loop'),
+    ('tests.test_async_pool', 'test_closed_receiver_relays_grant'),
+    ('tests.test_async_pool', 'test_closed_candidate_is_replaced_before_publication'),
+    *(('tests.test_async_pool', f'test_failed_warmup_collects_nonweak_followers[{case}]')
+      for case in ('1', '4')),
+    ('tests.test_async_runtime', 'test_sync_never_starts_runtime'),
+    ('tests.test_async_runtime', 'test_runtime_limits_and_reuse'),
+    ('tests.test_async_runtime', 'test_two_forks_preserve_parent_socket_and_isolate_failure'),
+    ('tests.test_async_runtime', 'test_shutdown_drains_attaching_notifier_and_seals_runtime'),
+    ('tests.test_async_runtime', 'test_cold_start_inside_import_finder_does_not_block_other_starter'),
+    ('tests.test_async_runtime', 'test_forked_child_runs_inherited_exit_hook_on_normal_exit'),
+    *(('tests.test_async_runtime', f'test_shutdown_waits_for_loop_post[{case}]')
+      for case in ('slow', 'fast', 'closed')),
+    ('tests.test_async_runtime', 'test_pool_notification_recovery[True]'),
+}
+
+RELEASE_CASES: set[Identity] = {
+    ('tests.test_async_bridge', 'test_sync_converter_does_not_probe_instance_metadata'),
+    ('tests.test_async_bridge', 'test_converter_wrappers_and_cycles'),
+    ('tests.test_async_bridge', 'test_sync_converter_defers_inspect'),
+    ('tests.test_async_bridge', 'test_repeated_cancel_waits_for_settlement'),
+    ('tests.test_async_bridge', 'test_loaded_bridge_uses_current_hooks_without_imports'),
+    *(('tests.test_async_bridge', f'test_bridge_import_fallback[{case}]')
+      for case in (
+          'blocked', 'missing', 'nonmodule', 'initializing', 'private_table', 'replace_entry',
+          'replace_table', 'descriptor_error',
+      )),
+    *(('tests.test_async_bridge', f'test_sql_notification_retry_without_replay[{case}]')
+      for case in ('False', 'True')),
+    *(('tests.test_async_bridge', f'test_loop_close_discards_accepted_notification[{case}]')
+      for case in (
+          'False-0-False', 'False-0-True', 'False-1-False', 'False-1-True', 'True-0-False', 'True-0-True',
+          'True-1-False', 'True-1-True',
+      )),
+    *(('tests.test_async_cancellation_matrix', f'test_cancel_exit[{case}]')
+      for case in (
+          'transaction', 'pool_transaction', 'stream', 'pool_stream', 'direct', 'connection', 'clean',
+          'dirty',
+      )),
+    *(('tests.test_async_cancellation_matrix', f'test_cancel_pool_shutdown[{case}]')
+      for case in ('body', 'close', 'deadline')),
+    ('tests.test_async_cancellation_matrix', 'test_cancel_before_and_after_send'),
+    ('tests.test_async_cancellation_matrix', 'test_rollback_failure_preserves_primary'),
+    *(('tests.test_async_cancellation_matrix', f'test_pool_transaction_reset_budget[{case}]')
+      for case in ('2', '3')),
+    *(('tests.test_async_cancellation_matrix', f'test_pool_transaction_closed_inside[{case}]')
+      for case in ('False', 'True')),
+    *(('tests.test_async_cancellation_matrix', f'test_queued_grant_expires_before_io[{case}]')
+      for case in ('False', 'True')),
+    ('tests.test_async_cancellation_matrix', 'test_return_local_errors'),
+    ('tests.test_async_cancellation_matrix', 'test_savepoints'),
+    *(('tests.test_async_cancellation_matrix', f'test_savepoint_refresh_or_ping_interruption[{case}]')
+      for case in ('True-True', 'True-False', 'False-True', 'False-False')),
+    *(('tests.test_async_cancellation_matrix', f'test_ping_after_deferred_statement_close[{case}]')
+      for case in ('False', 'True')),
+    *(('tests.test_async_cancellation_matrix', f'test_pool_ping_and_rollback_budget[{case}]')
+      for case in ('True', 'False')),
+    ('tests.test_async_cancellation_matrix', 'test_transaction_preflight_reuse'),
+    *(('tests.test_async_cancellation_matrix', f'test_cancel_buffered_sibling[{case}]')
+      for case in ('False-False', 'False-True', 'True-False', 'True-True')),
+    *(('tests.test_async_cancellation_matrix', f'test_prepare_stage[{case}]')
+      for case in (
+          'execute-args0-False', 'execute-args0-True', 'executemany-args1-False', 'executemany-args1-True',
+          'callproc-args2-False', 'callproc-args2-True',
+      )),
+    *(('tests.test_async_cancellation_matrix', f'test_parallel_open_eof[{case}]')
+      for case in ('0-False', '0-True', '1-False', '1-True')),
+    *(('tests.test_async_cancellation_matrix', f'test_pool_return_failure[{case}]')
+      for case in (
+          'False-err-2', 'False-err-3', 'False-eof-2', 'False-eof-3', 'False-timeout-2', 'False-timeout-3',
+          'True-err-2', 'True-err-3', 'True-eof-2', 'True-eof-3', 'True-timeout-2', 'True-timeout-3',
+      )),
+    *(('tests.test_async_cancellation_matrix', f'test_pool_return_cancel[{case}]')
+      for case in ('2', '3')),
+    *(('tests.test_async_cancellation_matrix', f'test_call_delivery_deadline[{case}]')
+      for case in (
+          'init-False-False', 'init-False-True', 'init-True-False', 'init-True-True', 'business-False-False',
+          'business-False-True', 'business-True-False', 'business-True-True', 'tail-False-False',
+          'tail-False-True', 'tail-True-False', 'tail-True-True', 'output-False-False', 'output-False-True',
+          'output-True-False', 'output-True-True',
+      )),
+    *(('tests.test_async_cancellation_matrix', f'test_acquire_timeout_after_io[{case}]')
+      for case in ('False', 'True')),
+    *(('tests.test_async_cancellation_matrix', f'test_call_rescue_diagnostic[{case}]')
+      for case in ('ok-False', 'ok-True', 'err-False', 'err-True', 'disconnect-False', 'disconnect-True')),
+    *(('tests.test_async_cancellation_matrix', f'test_streaming_call_close_deadline[{case}]')
+      for case in ('business-False', 'business-True', 'output-False', 'output-True')),
+    *(('tests.test_async_cancellation_matrix', f'test_streaming_call_output_visibility[{case}]')
+      for case in ('False', 'True')),
+    *(('tests.test_async_cancellation_matrix', f'test_local_grant_cancel_before_resume[{case}]')
+      for case in ('None', '3.0')),
+    *(('tests.test_async_cancellation_matrix', f'test_local_grant_revalidation[{case}]')
+      for case in ('close', 'lifetime', 'idle', 'ping')),
+    *(('tests.test_async_cancellation_matrix', f'test_pool_sent_cancel_settlement[{case}]')
+      for case in ('False', 'True')),
+    ('tests.test_async_cancellation_matrix', 'test_pool_unsent_cancel_settlement'),
+    ('tests.test_async_cancellation_matrix', 'test_pool_ready_row_cancel_settlement'),
+    *(('tests.test_async_cancellation_matrix', f'test_pool_failed_ping_settlement[{case}]')
+      for case in ('False', 'True')),
+    *(('tests.test_async_cancellation_matrix', f'test_pool_unclaimed_settlement[{case}]')
+      for case in (
+          'False-header', 'False-eof', 'False-timeout', 'False-ack', 'True-header', 'True-eof',
+          'True-timeout', 'True-ack',
+      )),
+    *(('tests.test_async_cancellation_matrix', f'test_pool_reset_init_settlement[{case}]')
+      for case in ('unit', 'confirmation')),
+    *(('tests.test_async_cancellation_matrix', f'test_pool_local_settlement[{case}]')
+      for case in ('truncate', 'timeout', 'cancel')),
+    ('tests.test_async_connection', 'test_direct_acquisition'),
+    ('tests.test_async_connection', 'test_unknown_transaction_status_is_probed'),
+    *(('tests.test_async_connection', f'test_session[{case}]')
+      for case in ('zlib-84', 'zlib-97', 'zstd-84', 'zstd-97')),
+    *(('tests.test_async_connection', f'test_savepoints_after_duplicate_key[{case}]')
+      for case in ('84', '97')),
+    *(('tests.test_async_connection', f'test_managed_entry_delivery[{case}]')
+      for case in ('cancel-False', 'cancel-True', 'before-False', 'before-True')),
+    *(('tests.test_async_connection', f'test_managed_rollback_fact[{case}]')
+      for case in (
+          'before-False-False', 'before-False-True', 'before-True-False', 'before-True-True',
+          'awaiting-False-False', 'awaiting-False-True', 'awaiting-True-False', 'awaiting-True-True',
+          'server_err-False-False', 'server_err-False-True', 'server_err-True-False', 'server_err-True-True',
+          'after-False-False', 'after-False-True', 'after-True-False', 'after-True-True',
+      )),
+    *(('tests.test_async_connection', f'test_managed_commit_error_keeps_rollback_fact[{case}]')
+      for case in ('False', 'True')),
+    *(('tests.test_async_connection', f'test_managed_rollback_local_failure[{case}]')
+      for case in ('False', 'True')),
+    *(('tests.test_async_connection', f'test_managed_drain_error_then_rollback[{case}]')
+      for case in ('False', 'True')),
+    *(('tests.test_async_connection', f'test_managed_rollback_interrupted[{case}]')
+      for case in (
+          'gc-False-False-False', 'gc-False-False-True', 'gc-False-True-False', 'gc-False-True-True',
+          'gc-True-False-False', 'gc-True-False-True', 'gc-True-True-False', 'gc-True-True-True',
+          'close-False-False-False', 'close-False-False-True', 'close-False-True-False',
+          'close-False-True-True', 'close-True-False-False', 'close-True-False-True',
+          'close-True-True-False', 'close-True-True-True', 'throw-False-False-False',
+          'throw-False-False-True', 'throw-False-True-False', 'throw-False-True-True',
+          'throw-True-False-False', 'throw-True-False-True', 'throw-True-True-False', 'throw-True-True-True',
+      )),
+    *(('tests.test_async_connection', f'test_managed_commit_busy_rollback[{case}]')
+      for case in ('False', 'True')),
+    *(('tests.test_async_connection', f'test_error_constructor_reenters_connection[{case}]')
+      for case in ('1', '500', 'None')),
+    *(('tests.test_async_cursor', f'test_cursor_families[{case}]')
+      for case in ('84', '97')),
+    *(('tests.test_async_cursor', f'test_cursor_lifetime_and_cache[{case}]')
+      for case in ('84', '97')),
+    *(('tests.test_async_cursor', f'test_stream_pause_resume[{case}]')
+      for case in ('84', '97')),
+    *(('tests.test_async_cursor', f'test_multi_batch_callbacks[{case}]')
+      for case in ('84', '97')),
+    *(('tests.test_async_cursor', f'test_call_outputs[{case}]')
+      for case in (
+          '84-False-False', '84-False-True', '84-True-False', '84-True-True', '97-False-False',
+          '97-False-True', '97-True-False', '97-True-True',
+      )),
+    *(('tests.test_async_cursor', f'test_local_sources[{case}]')
+      for case in ('84', '97')),
+    ('tests.test_async_cursor', 'test_async_cursor_property_docs'),
+    *(('tests.test_async_cursor', f'test_stream_cancel_exit[{case}]')
+      for case in (
+          'unused-True', 'unused-False', 'closed-True', 'closed-False', 'eof-True', 'eof-False',
+          'before_send-True', 'before_send-False', 'unread-True', 'unread-False',
+      )),
+    *(('tests.test_async_cursor', f'test_idle_stream_cancel_preserves_busy_sibling[{case}]')
+      for case in ('True', 'False')),
+    *(('tests.test_async_cursor', f'test_async_args_before_refresh[{case}]')
+      for case in ('False-False', 'False-True', 'True-False', 'True-True')),
+    ('tests.test_async_cursor', 'test_load_local_preparation'),
+    *(('tests.test_async_cursor', f'test_split_call_pause[{case}]')
+      for case in (
+          'close', 'context', 'pool_close', 'acquire', 'transaction', 'resume', 'cursor_close', 'fork',
+      )),
+    ('tests.test_async_lifecycle', 'test_fork_cancels_undelivered_operation'),
+    ('tests.test_async_nogil', 'test_multiloop'),
+    ('tests.test_async_nogil', 'test_multiloop_mysql'),
+    ('tests.test_async_pool', 'test_leaked_checkout'),
+    *(('tests.test_async_pool', f'test_pool_delivery[{case}]')
+      for case in ('84', '97')),
+    *(('tests.test_async_pool', f'test_pool_fork[{case}]')
+      for case in ('84', '97')),
+    *(('tests.test_async_pool', f'test_leak_from_thread_wakes_waiter[{case}]')
+      for case in ('84', '97')),
+    *(('tests.test_async_pool', f'test_pool_notification_batch[{case}]')
+      for case in ('cancel', 'transient')),
+    *(('tests.test_async_pool', f'test_pool_notification_batch_size[{case}]')
+      for case in ('1', '33')),
+    ('tests.test_async_pool', 'test_pool_notification_batch_handle[late]'),
+    ('tests.test_async_pool', 'test_deep_close_preserves_queue_outcome'),
+    ('tests.test_async_pool', 'test_pool_post_recovery'),
+    *(('tests.test_async_pool', f'test_close_cancellation_accounting[{case}]')
+      for case in ('caller', 'timeout', 'body')),
+    ('tests.test_async_pool', 'test_cancel_inflight_pool_probe'),
+    ('tests.test_async_pool', 'test_deep_local_return_preserves_task_wakeup'),
+    ('tests.test_async_pool', 'test_idle_connection_collects_nonweak_loop'),
+    ('tests.test_async_runtime', 'test_pool_notification_recovery[False]'),
+    ('tests.test_pool', 'test_native_resources_reject_pickle'),
+    ('tests.test_error_diagnostics', 'test_error_pickle_roundtrip'),
+    ('tests.test_error_diagnostics', 'test_error_pickle_excludes_rollback_diagnostics'),
+    ('tests.test_error_diagnostics', 'test_error_restore_payload_and_exports'),
+}
+
+
 WINDOWS_BASELINE = {
     ('tests.test_benchmark_parallel', name):
     'Parallel performance observations require POSIX resource snapshots and are measured on macOS'
@@ -918,7 +1195,7 @@ WINDOWS_NA = {
 }
 
 
-def allowed_skips(target: str | None, capabilities: dict[str, Any] | None) -> dict[Identity, str]:
+def _all_skips(target: str | None, capabilities: dict[str, Any] | None) -> dict[Identity, str]:
     """Select exact JUnit identities and reasons from verified runtime capabilities."""
     windows = target in ('windows-x86_64', 'windows-arm64')
     allowed = (WINDOWS_BASELINE if windows else UNIX_BASELINE).copy()
@@ -959,11 +1236,27 @@ def allowed_skips(target: str | None, capabilities: dict[str, Any] | None) -> di
     return allowed
 
 
-def test_totals(path: Path, target: str | None = None, providers: Path | None = None) -> dict[str, int]:
+def allowed_skips(target: str | None, capabilities: dict[str, Any] | None, *,
+                  probes: bool | None = None) -> dict[Identity, str]:
+    """Default to the checkout's release policy, combined until the feature exists."""
+    allowed = _all_skips(target, capabilities)
+    if probes is None:
+        if not (ROOT / 'crates/sqlaero-python/Cargo.toml').is_file() or not split_probe_builds():
+            return allowed
+        probes = False
+    return {case: reason for case, reason in allowed.items() if (case in PROBE_CASES) == probes}
+
+
+def test_totals(path: Path, target: str | None = None, providers: Path | None = None, *,
+                probes: bool | None = None, full_suite: bool = False) -> dict[str, int]:
     """Reconcile each suite with its actual cases and require at least one pass."""
     root = ElementTree.parse(path).getroot()
     capabilities = json.loads(providers.read_text(encoding='utf-8')) if providers is not None else None
-    allowed = allowed_skips(target, capabilities)
+    # Standalone readers of partial reports can run without a checkout.
+    checkout = (ROOT / 'crates/sqlaero-python/Cargo.toml').is_file()
+    if probes is None and (full_suite or checkout) and split_probe_builds():
+        probes = False
+    allowed = allowed_skips(target, capabilities, probes=probes)
     seen: set[Identity] = set()
     skipped: set[Identity] = set()
     fields = ('tests', 'failures', 'errors', 'skipped')
@@ -1004,7 +1297,17 @@ def test_totals(path: Path, target: str | None = None, providers: Path | None = 
     if totals['tests'] != sum(1 for _ in root.iter('testcase')) or totals['tests'] <= totals['skipped']:
         raise AssertionError(('Expected passing testcases in suites', path, totals))
     baseline = WINDOWS_BASELINE if target in ('windows-x86_64', 'windows-arm64') else UNIX_BASELINE
-    if providers is not None and not skipped.issuperset(baseline):
+    if probes:
+        if seen != PROBE_CASES or skipped != allowed.keys():
+            raise AssertionError(('Incorrect probe suite', PROBE_CASES - seen, seen - PROBE_CASES,
+                                  allowed.keys() - skipped))
+    elif probes is False and seen & PROBE_CASES:
+        raise AssertionError(('Probe cases in release suite', seen & PROBE_CASES))
+    if full_suite and not probes:
+        required = RELEASE_CASES if probes is False else RELEASE_CASES | PROBE_CASES
+        if not required <= seen:
+            raise AssertionError(('Missing required cases', required - seen))
+    if not probes and providers is not None and not skipped.issuperset(baseline):
         raise AssertionError(('Missing platform skips', path, baseline.keys() - skipped))
     return totals
 
@@ -1061,7 +1364,8 @@ def manifest(directory: Path, identities: Path, output: Path, free_threaded: boo
             if free_threaded and not provider_path.is_file():
                 raise AssertionError(('40-runtime validation requires actual provider evidence', provider_path))
             provider_evidence = provider_path if provider_path.is_file() else None
-            totals = test_totals(path.with_name(f'python-{kind}.xml'), target=key[0], providers=provider_evidence)
+            totals = test_totals(path.with_name(f'python-{kind}.xml'), target=key[0],
+                                 providers=provider_evidence, full_suite=True)
             if provider_evidence is None:
                 if totals['skipped'] != (len(WINDOWS_PARALLEL_NA) if key[0].startswith('windows-') else 1):
                     raise AssertionError((path, totals))
@@ -1089,6 +1393,10 @@ def main() -> None:
     """Expose shared identity operations used by the existing workflows."""
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
+    probes = commands.add_parser('probe-results')
+    probes.add_argument('--xml', type=Path, required=True)
+    probes.add_argument('--providers', type=Path, required=True)
+    probes.add_argument('--allow-skips', type=Path, required=True)
     identity = commands.add_parser('identity')
     identity.add_argument('--wheel', type=Path, required=True)
     identity.add_argument('--output', type=Path, required=True)
@@ -1118,7 +1426,14 @@ def main() -> None:
     fetch.add_argument('--destination', type=Path, required=True)
     fetch.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
-    if args.command == 'identity':
+    if args.command == 'probe-results':
+        capabilities = json.loads(args.providers.read_text(encoding='utf-8'))
+        target = capabilities['platform']
+        print(test_totals(args.xml, target, args.providers, probes=True))
+        skips = allowed_skips(target, capabilities, probes=True)
+        args.allow_skips.write_text(json.dumps([(*case, reason) for case, reason in skips.items()]),
+                                    encoding='utf-8')
+    elif args.command == 'identity':
         installed(args.wheel, args.output, args.kind, args.sdist)
     elif args.command == 'add-musl-licenses':
         add_musl_licenses(args.wheel)

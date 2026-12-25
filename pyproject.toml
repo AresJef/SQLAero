@@ -62,6 +62,7 @@ pythonVersion = "3.13"
 testpaths = ["tests"]
 addopts = "--strict-markers"
 markers = [
+    "internal_probe: requires the internal-probes extension build",
     "mysql: isolated owned MySQL 8.4/9.7 fixture tests",
     "mutable_tls: isolated mutable TLS/admin mutation tests",
     "nogil: free-threaded CPython 3.14t/3.15t tests",

@@ -7,6 +7,7 @@ import ast
 from importlib import metadata
 import inspect
 import json
+from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
 import subprocess
@@ -330,7 +331,13 @@ def test_installed_consumer_contracts(tmp_path: Path, record_property: Callable[
         source = samples / (name + ".txt" if "negative" in name else name)
         (tmp_path / name).write_bytes(source.read_bytes())
     async_source = (tmp_path / "async_negative.py").read_text(encoding="utf-8")
-    async_lines = {index for index, line in enumerate(async_source.splitlines()) if line.endswith("# reject")}
+    async_rules = Counter(
+        (index, rule)
+        for index, line in enumerate(async_source.splitlines())
+        for rule in line.partition("# reject ")[2].split()
+    )
+    assert async_rules
+    actual_rules: Counter[tuple[int, str]] = Counter()
 
     configuration = tmp_path / "pyrightconfig.json"
     configuration.write_text(json.dumps({
@@ -349,7 +356,7 @@ def test_installed_consumer_contracts(tmp_path: Path, record_property: Callable[
         "construction_negative.py": construction,
         "escape_negative.py": {3, 4, 5},
         "json_negative.py": json_lines,
-        "async_negative.py": async_lines,
+        "async_negative.py": {index for index, _ in async_rules},
     }
     observed: dict[str, list[int]] = {name: [] for name in expected}
     for entry in json.loads(result.stdout)["generalDiagnostics"]:
@@ -357,7 +364,11 @@ def test_installed_consumer_contracts(tmp_path: Path, record_property: Callable[
         assert name in expected and entry["severity"] == "error", result.stdout
         if name == "json_negative.py":
             assert entry["rule"] == "reportArgumentType", result.stdout
-        observed[name].append(entry["range"]["start"]["line"])
+        line = entry["range"]["start"]["line"]
+        if name == "async_negative.py":
+            actual_rules[line, entry["rule"]] += 1
+        observed[name].append(line)
+    assert actual_rules == async_rules
     for name, lines in expected.items():
         assert set(observed[name]) == lines, result.stdout
         if name != "async_negative.py":

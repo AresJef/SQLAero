@@ -7,6 +7,7 @@ import pytest
 from tests._support.subprocess_runner import isolated
 
 
+@pytest.mark.internal_probe
 def test_sync_never_starts_runtime() -> None:
     isolated("""
         assert not hasattr(sqlaero, "_async_runtime_info")
@@ -25,6 +26,7 @@ def test_sync_never_starts_runtime() -> None:
     """)
 
 
+@pytest.mark.internal_probe
 def test_runtime_limits_and_reuse() -> None:
     isolated("""
         import atexit
@@ -49,6 +51,7 @@ def test_runtime_limits_and_reuse() -> None:
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires os.register_at_fork")
+@pytest.mark.internal_probe
 def test_two_forks_preserve_parent_socket_and_isolate_failure() -> None:
     isolated("""
         import traceback
@@ -111,6 +114,7 @@ def test_two_forks_preserve_parent_socket_and_isolate_failure() -> None:
     """)
 
 
+@pytest.mark.internal_probe
 def test_shutdown_drains_attaching_notifier_and_seals_runtime() -> None:
     isolated("""
         native._async_start()
@@ -126,6 +130,7 @@ def test_shutdown_drains_attaching_notifier_and_seals_runtime() -> None:
     """)
 
 
+@pytest.mark.internal_probe
 def test_cold_start_inside_import_finder_does_not_block_other_starter() -> None:
     isolated("""
         import faulthandler
@@ -198,6 +203,7 @@ def test_cold_start_inside_import_finder_does_not_block_other_starter() -> None:
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires os.register_at_fork")
+@pytest.mark.internal_probe
 def test_forked_child_runs_inherited_exit_hook_on_normal_exit() -> None:
     isolated("""
         import atexit
@@ -221,6 +227,7 @@ def test_forked_child_runs_inherited_exit_hook_on_normal_exit() -> None:
 
 
 @pytest.mark.parametrize("mode", [pytest.param("slow", marks=pytest.mark.heavy), "fast", "closed"])
+@pytest.mark.internal_probe
 def test_shutdown_waits_for_loop_post(mode: str) -> None:
     isolated(f"mode = {mode!r}\n" + textwrap.dedent("""
         import asyncio
@@ -272,7 +279,7 @@ def test_shutdown_waits_for_loop_post(mode: str) -> None:
     """))
 
 
-@pytest.mark.parametrize("closed", [False, True])
+@pytest.mark.parametrize("closed", [False, pytest.param(True, marks=pytest.mark.internal_probe)])
 def test_pool_notification_recovery(closed: bool) -> None:
     from pathlib import Path
 

@@ -844,3 +844,78 @@ def test_native_result_chain_uses_only_the_saved_python_failure_boundary() -> No
         assert 'Arc::new(error)' not in source
         assert 'native_failure' not in source
         assert not re.search(r'\b(?:chain\.fail|pending\.failure)\(', source)
+
+
+def _production_rust(source: str) -> str:
+    """Keep string starts and mask only the item governed by each cfg(test)."""
+    strings: dict[int, str] = {}
+    code = list(_rust_code(source, strings))
+    for offset in strings:
+        if source[offset] in ('"', 'r'):
+            code[offset] = '"'
+    masked = ''.join(code)
+    end = 0
+    for attr in re.finditer(r'#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]', masked):
+        if attr.start() < end:
+            continue
+        depth = 0
+        for token in re.finditer(r'[{};,()\[\]]', masked[attr.end():]):
+            char = token.group()
+            if char in '({[':
+                depth += 1
+            elif char in ')}]':
+                depth -= 1
+            if depth == 0 and char in '};,':
+                end = attr.end() + token.end()
+                code[attr.start():end] = ' ' * (end - attr.start())
+                break
+    return ''.join(code)
+
+
+@pytest.fixture(scope="module")
+def production_rust() -> dict[str, str]:
+    return {
+        path.relative_to(PYTHON).as_posix(): _production_rust(path.read_text(encoding='utf-8'))
+        for path in PYTHON.rglob('*.rs')
+        if path.name != 'tests.rs' and not path.name.endswith('_tests.rs')
+    }
+
+
+def test_native_error_strings_use_fallible_construction(production_rust: dict[str, str]) -> None:
+    literal = re.compile(r'\bPy\w*Error\s*::\s*new_err\s*\(\s*\(*\s*"')
+    for path, code in production_rust.items():
+        assert not literal.search(code), path
+
+
+def test_native_allocations_use_warmed_classes(production_rust: dict[str, str]) -> None:
+    # These expressions return already initialized classes. Check their actual
+    # registrations below. Other expressions must use py_new or bound_new.
+    expressions = {
+        ('cursor.rs', 'base.get().with_outputs('): 'OutputTypes',
+        ('call_output.rs', 'saved.with_numpy_vector('): 'OutputTypes',
+        ('errors/diagnostics.rs', 'value)'): 'ErrorInfo',
+        ('output/geometry.rs', 'Self{'): 'Geometry',
+    }
+    registration = re.compile(r'\b(?:register_class|register_cursor|class_type)::<(?:\w+::)*(\w+)>\(')
+    warmed: set[str] = set()
+    for module, function in (('lib.rs', '_sqlaero'), ('errors.rs', 'register'), ('input.rs', 'prewarm')):
+        body = production_rust[module].split(f'fn {function}(', 1)[1].split('\n}', 1)[0]
+        warmed.update(registration.findall(body))
+    allocation = re.compile(r'\b(?:Py|Bound)\s*::\s*new\s*\(')
+    for path, code in production_rust.items():
+        if path == 'py_util.rs':
+            continue
+        for call in allocation.finditer(code):
+            args = re.sub(r'\s+', '', code[call.end():call.end() + 200])
+            value = args.partition(',')[2]
+            constructor = re.match(r'(?:\w+::)*?(\w+)(?:\{|::\w+\()', value)
+            name = constructor[1] if constructor else None
+            for (owner, prefix), target in expressions.items():
+                if path == owner and value.startswith(prefix):
+                    name = target
+            assert name in warmed, (path, args[:80])
+
+
+def test_native_registration_uses_fallible_helpers(production_rust: dict[str, str]) -> None:
+    for path in ('lib.rs', 'errors.rs'):
+        assert not re.search(r'\bmodule\s*\.\s*add(?:_class)?\b', production_rust[path]), path

@@ -314,7 +314,7 @@ jobs:
           from tools.release_artifacts import test_totals
           providers = Path("validation-evidence/original-providers.json")
           platform = json.loads(providers.read_text(encoding="utf-8"))["platform"]
-          print(test_totals(Path("validation-evidence/python-original.xml"), platform, providers))
+          print(test_totals(Path("validation-evidence/python-original.xml"), platform, providers, full_suite=True))
           PY
           python -m pip check
       - name: Record the fixed diagnostic performance batches
@@ -382,7 +382,7 @@ jobs:
           from tools.release_artifacts import test_totals
           providers = Path("validation-evidence/sdist-providers.json")
           platform = json.loads(providers.read_text(encoding="utf-8"))["platform"]
-          print(test_totals(Path("validation-evidence/python-sdist.xml"), platform, providers))
+          print(test_totals(Path("validation-evidence/python-sdist.xml"), platform, providers, full_suite=True))
           subprocess.run([str(python), '-m', 'pip', 'check'], check=True)
           PY
       - name: Stop only this job's owned servers
@@ -496,3 +496,60 @@ jobs:
                 await actions.deleteArtifact({...context.repo, artifact_id: a.id})
               } catch (error) { core.warning(error.message) }
             }
+
+  internal-probes:
+    if: ${{ !inputs.packaging_only }}
+    name: Internal probes / CPython ${{ matrix.python }}
+    runs-on: macos-26
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.13.17', '3.15.1t']
+    defaults:
+      run:
+        shell: bash
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+      SQLAERO_NATIVE_MYSQL: '1'
+      SQLAERO_TEST_CALLPROC_PREFIX: 'sqlaero_ci_call'
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: ${{ matrix.python }}
+          architecture: arm64
+      - uses: ./.github/actions/native-environment
+      - name: Build and verify the internal wheel
+        run: |
+          set -euo pipefail
+          split=$(python -c 'from tools.release_artifacts import split_probe_builds; print(int(split_probe_builds()))')
+          if [[ "$split" == 1 ]]; then
+            maturin build --release --locked --features internal-probes --interpreter python --out internal-wheels
+          else
+            maturin build --release --locked --interpreter python --out internal-wheels
+          fi
+          python -m pip install --no-deps internal-wheels/*.whl
+          python tools/release_artifacts.py identity --kind original --wheel internal-wheels/*.whl --output probe-evidence/identity.json
+          python tools/release_artifacts.py providers --identity probe-evidence/identity.json --output probe-evidence/providers.json
+      - name: Run probes against owned servers
+        run: |
+          set -euo pipefail
+          python tools/mysql_fixture.py prepare > probe-evidence/mysql-instances.json
+          python tests/_native_signal.py --pytest -q --internal-probes tests/test_async_*.py --junitxml=probe-evidence/internal.xml
+          python tools/release_artifacts.py probe-results --xml probe-evidence/internal.xml --providers probe-evidence/providers.json --allow-skips probe-evidence/internal-skips.json
+          python -I -B tools/test_hygiene.py verify-junit --xml probe-evidence/internal.xml --allow-skips-json probe-evidence/internal-skips.json
+      - name: Stop owned servers
+        if: always()
+        run: python tools/mysql_fixture.py stop
+      - name: Preserve probe reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: internal-probes-${{ matrix.python }}
+          path: probe-evidence/
+          if-no-files-found: warn
+          retention-days: 7

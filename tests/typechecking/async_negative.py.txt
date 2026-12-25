@@ -14,36 +14,36 @@ async def lookup(key: int, *, prefix: str) -> str:
 
 async def reject(conn: sa.AsyncConnection, pool: sa.AsyncPool, cur: sa.AsyncCursor,
                  sync_pool: sa.Pool, options: sa.ConnectOptions) -> None:
-    with conn:  # reject
+    with conn:  # reject reportGeneralTypeIssues reportGeneralTypeIssues
         pass
-    with pool:  # reject
+    with pool:  # reject reportGeneralTypeIssues reportGeneralTypeIssues
         pass
-    with cur:  # reject
+    with cur:  # reject reportGeneralTypeIssues reportGeneralTypeIssues
         pass
-    for _row in cur:  # reject
+    for _row in cur:  # reject reportUnknownVariableType reportGeneralTypeIssues
         pass
-    with conn.transaction():  # reject
+    with conn.transaction():  # reject reportGeneralTypeIssues reportGeneralTypeIssues
         pass
-    with pool.transaction():  # reject
+    with pool.transaction():  # reject reportGeneralTypeIssues reportGeneralTypeIssues
         pass
-    with pool.acquire():  # reject
+    with pool.acquire():  # reject reportGeneralTypeIssues reportGeneralTypeIssues
         pass
-    pool.transaction(sa.AsyncCursor)  # reject
-    sync_pool.transaction(sa.Cursor)  # reject
-    sa.AsyncConnection()  # reject
-    sa.AsyncCursor()  # reject
-    conn.aclose()  # reject
-    await conn.cursor()  # reject
-    await conn.escape(1)  # reject
-    await pool.stats()  # reject
-    await cur.mogrify("SELECT 1")  # reject
-    await sa.aconnect(options, host="x")  # reject
-    await cur.load_local("LOAD ...", bytearray(b"x"))  # reject
-    label("bad", prefix="x")  # reject
-    await label(1, prefix="x")  # reject
-    lookup(1, prefix="x")  # reject
-    await lookup("bad", prefix="x")  # reject
-    await lookup(1, "x")  # reject
-    conn.closed = True  # reject
-    cur.prepared = True  # reject
-    pool.min_size = 2  # reject
+    pool.transaction(sa.AsyncCursor)  # reject reportCallIssue
+    sync_pool.transaction(sa.Cursor)  # reject reportCallIssue
+    sa.AsyncConnection()  # reject reportCallIssue
+    sa.AsyncCursor()  # reject reportCallIssue
+    conn.aclose()  # reject reportUnknownMemberType reportAttributeAccessIssue
+    await conn.cursor()  # reject reportGeneralTypeIssues
+    await conn.escape(1)  # reject reportGeneralTypeIssues reportGeneralTypeIssues reportGeneralTypeIssues
+    await pool.stats()  # reject reportGeneralTypeIssues
+    await cur.mogrify("SELECT 1")  # reject reportGeneralTypeIssues reportGeneralTypeIssues
+    await sa.aconnect(options, host="x")  # reject reportCallIssue
+    await cur.load_local("LOAD ...", bytearray(b"x"))  # reject reportArgumentType
+    label("bad", prefix="x")  # reject reportArgumentType
+    await label(1, prefix="x")  # reject reportGeneralTypeIssues
+    lookup(1, prefix="x")  # reject reportUnusedCoroutine
+    await lookup("bad", prefix="x")  # reject reportArgumentType
+    await lookup(1, "x")  # reject reportCallIssue
+    conn.closed = True  # reject reportAttributeAccessIssue
+    cur.prepared = True  # reject reportAttributeAccessIssue
+    pool.min_size = 2  # reject reportAttributeAccessIssue

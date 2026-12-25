@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tarfile
 import tomllib
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -29,6 +30,7 @@ from zipfile import ZipFile, ZipInfo
 
 import pytest
 
+from tests import conftest
 from tools import release_artifacts, release_publish as publish
 
 PARALLEL_NAMES = tuple(sorted(release_artifacts.WINDOWS_PARALLEL_NA))
@@ -98,12 +100,16 @@ def add_musl_fixture_inputs(
     archive.writestr(f'{dist_info}/RECORD', record.getvalue())
 
 
-def write_skips(path: Path, names: tuple[str, ...], classname: str, reason: str) -> None:
+def write_skips(path: Path, names: tuple[str, ...], classname: str, reason: str,
+                passes: set[tuple[str, str]] | None = None) -> None:
     from xml.etree import ElementTree
 
-    suite = ElementTree.Element('testsuite', tests=str(len(names) + 1), failures='0',
+    if passes is None:
+        passes = {('tests.test_smoke', 'test_pass')}
+    suite = ElementTree.Element('testsuite', tests=str(len(names) + len(passes)), failures='0',
                                errors='0', skipped=str(len(names)))
-    ElementTree.SubElement(suite, 'testcase', classname='tests.test_smoke', name='test_pass')
+    for module, test in sorted(passes):
+        ElementTree.SubElement(suite, 'testcase', classname=module, name=test)
     for name in names:
         case = ElementTree.SubElement(suite, 'testcase', classname=classname, name=name)
         ElementTree.SubElement(case, 'skipped', message=reason)
@@ -406,10 +412,13 @@ def prepare_manifest(
                 report: dict[str, object] = {'platform': target, 'free_threaded': free, 'unavailable': {}}
                 (folder / f'{kind}-providers.json').write_text(json.dumps(report))
             names = PARALLEL_NAMES[:windows_count] if target.startswith('windows-') else (UNIX_NAME,)[:unix_count]
+            passes = release_artifacts.RELEASE_CASES.copy()
+            if not release_artifacts.split_probe_builds():
+                passes.update(release_artifacts.PROBE_CASES)
             write_skips(folder / f'python-{kind}.xml', names,
                         'tests.test_benchmark_parallel' if target.startswith('windows-')
                         else 'tests.test_public_connection',
-                        PARALLEL_REASON if target.startswith('windows-') else UNIX_REASON)
+                        PARALLEL_REASON if target.startswith('windows-') else UNIX_REASON, passes)
 
     def wheel_record(path: Path) -> dict[str, object]:
         return records[path.name]
@@ -530,11 +539,14 @@ def test_columnar_release_cases_are_collected(tmp_path: Path) -> None:
         gaps = {'pyarrow': 'NO_FIXED_PROVIDER_WHEEL_WINDOWS_ARM64'}
         if free:
             gaps['polars'] = 'NO_FIXED_POLARS_RUNTIME_FREE_THREADED_ABI'
-        expected.update(release_artifacts.allowed_skips(target, {
+        capabilities = {
             'platform': target, 'free_threaded': free, 'unavailable': gaps,
             'has_os_mkfifo': False, 'has_socket_af_unix': False,
-        }))
+        }
+        for internal in (False, True):
+            expected.update(release_artifacts.allowed_skips(target, capabilities, probes=internal))
     modules = {module or node for module, node in expected}
+    modules.update(module for module, _ in release_artifacts.RELEASE_CASES | release_artifacts.PROBE_CASES)
     required = release_artifacts.REQUIRED_INPUT_COLLECTION
     assert all(('', module) not in expected for module in required)
     modules.update(required)
@@ -547,13 +559,21 @@ from pathlib import Path
 class Export:
     def __init__(self):
         self.skipped = []
+        self.nodes = []
+        self.probes = []
+
+    def pytest_itemcollected(self, item):
+        self.nodes.append(item.nodeid)
+        if item.get_closest_marker('internal_probe') is not None:
+            self.probes.append(item.nodeid)
 
     def pytest_collectreport(self, report):
         if report.skipped:
             self.skipped.append([report.nodeid, *report.longrepr])
 
     def pytest_collection_finish(self, session):
-        results = {'nodes': [item.nodeid for item in session.items], 'skipped': self.skipped}
+        results = {'nodes': self.nodes, 'probes': self.probes, 'skipped': self.skipped,
+                   'selected': [item.nodeid for item in session.items]}
         Path(sys.argv[1]).write_text(json.dumps(results))
 
 sys.exit(pytest.main(sys.argv[2:], plugins=[Export()]))
@@ -567,6 +587,20 @@ sys.exit(pytest.main(sys.argv[2:], plugins=[Export()]))
     assert result.returncode == 0, result.stdout + result.stderr
     collected = json.loads(export.read_text())
     nodes: set[str] = set(collected['nodes'])
+    assert len(nodes) == len(collected['nodes'])
+    probes = set[str](collected['probes'])
+    selected = nodes - probes if release_artifacts.split_probe_builds() else nodes
+    assert set(collected['selected']) == selected
+
+    def node_ids(cases: set[tuple[str, str]]) -> set[str]:
+        return {module.replace('.', '/') + '.py::' + name for module, name in cases}
+
+    release = node_ids(release_artifacts.RELEASE_CASES)
+    assert probes == node_ids(release_artifacts.PROBE_CASES)
+    assert not probes & release
+    assert release <= nodes
+    assert {node for node in nodes if node.startswith('tests/test_async_')} == {
+        node for node in probes | release if node.startswith('tests/test_async_')}
     files = {node.split('::')[0] for node in nodes}
     # A local checkout may lack any optional backend. Verify pytest's actual
     # skip site and cause without granting these exceptions to release builds.
@@ -1139,6 +1173,13 @@ def test_shared_arrow_case_na_needs_the_fixed_provider_gap(
     report, capabilities = feature_report(tmp_path, 'windows-arm64', False,
         [(module, name, reason)],
         {'pyarrow': 'NO_FIXED_PROVIDER_WHEEL_WINDOWS_ARM64'} if declared else {})
+    if (module, name) in release_artifacts.PROBE_CASES:
+        policy = release_artifacts.allowed_skips('windows-arm64', json.loads(capabilities.read_text()), probes=True)
+        assert (policy.get((module, name)) == reason) == declared
+        if release_artifacts.split_probe_builds():
+            with pytest.raises(AssertionError, match='Unexpected skipped requirement'):
+                release_artifacts.test_totals(report, 'windows-arm64', capabilities)
+            return
     if declared:
         assert release_artifacts.test_totals(report, 'windows-arm64', capabilities)['skipped'] == len(PARALLEL_NAMES) + 1
     else:
@@ -1297,8 +1338,12 @@ def test_windows_pool_skips_are_exact_on_both_abis(tmp_path: Path, target: str, 
     cases = [(module, name, reason) for (module, name), reason in release_artifacts.WINDOWS_NA.items()
              if module != 'tests.test_tls_expansion']
     assert len(release_artifacts.WINDOWS_POOL_NA) == 46
+    assert len(cases) == 46 + 8
+    if release_artifacts.split_probe_builds():
+        cases = [case for case in cases if case[:2] not in release_artifacts.PROBE_CASES]
+        assert len(cases) == 46 + 4
     report, capabilities = feature_report(tmp_path, target, free, cases)
-    assert release_artifacts.test_totals(report, target, capabilities)['skipped'] == 24 + 46 + 8
+    assert release_artifacts.test_totals(report, target, capabilities)['skipped'] == 24 + len(cases)
     with pytest.raises(AssertionError, match='Unexpected skipped requirement'):
         release_artifacts.test_totals(report, target)
 
@@ -2152,3 +2197,82 @@ def test_artifact_redirect_drops_github_authorization(monkeypatch: pytest.Monkey
     redirect = HTTPRedirectHandler().redirect_request(
         first, io.BytesIO(), 302, 'Found', HTTPMessage(), 'https://storage.example.invalid/archive')
     assert redirect is not None and not redirect.has_header('Authorization')
+
+
+def test_probe_build_contract(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    manifest = tmp_path / 'crates/sqlaero-python/Cargo.toml'
+    manifest.parent.mkdir(parents=True)
+    monkeypatch.setattr(release_artifacts, 'ROOT', tmp_path)
+    manifest.write_text('[features]\n# internal-probes = []\n')
+    assert not release_artifacts.split_probe_builds()
+    manifest.write_text('[features]\ninternal-probes = []\n')
+    assert release_artifacts.split_probe_builds()
+    report = tmp_path / 'release.xml'
+    write_skips(report, (), '', '', release_artifacts.RELEASE_CASES)
+    assert release_artifacts.test_totals(report, full_suite=True)['tests'] == 271
+    write_skips(report, (), '', '', release_artifacts.RELEASE_CASES | release_artifacts.PROBE_CASES)
+    with pytest.raises(AssertionError):
+        release_artifacts.test_totals(report, full_suite=True)
+    symbols = {name: object() for name in (
+        '_async_exit_test', '_async_start', '_async_loopback', '_AsyncPeer', '_AsyncBatch')}
+    conftest.check_probe_symbols(SimpleNamespace(), False)
+    conftest.check_probe_symbols(SimpleNamespace(**symbols), True)
+    for name in symbols:
+        with pytest.raises(pytest.UsageError, match=name):
+            conftest.check_probe_symbols(SimpleNamespace(**{name: symbols[name]}), False)
+        with pytest.raises(pytest.UsageError, match=name):
+            conftest.check_probe_symbols(SimpleNamespace(**{k: v for k, v in symbols.items() if k != name}), True)
+
+
+@pytest.mark.parametrize('probes', [False, True])
+def test_junit_requires_complete_disjoint_tracks(tmp_path: Path, probes: bool) -> None:
+    report = tmp_path / 'track.xml'
+    required = release_artifacts.PROBE_CASES if probes else release_artifacts.RELEASE_CASES
+    other = release_artifacts.RELEASE_CASES if probes else release_artifacts.PROBE_CASES
+    assert len(required) == (96 if probes else 271)
+    write_skips(report, (), '', '', required)
+    assert release_artifacts.test_totals(report, probes=probes, full_suite=True)['tests'] == len(required)
+    for cases in (required - {min(required)}, required | {min(other)}):
+        write_skips(report, (), '', '', cases)
+        with pytest.raises(AssertionError):
+            release_artifacts.test_totals(report, probes=probes, full_suite=True)
+
+
+def test_probe_skips_require_exact_platform_and_provider(tmp_path: Path) -> None:
+    from xml.etree import ElementTree
+
+    target = 'windows-arm64'
+    capabilities = dict(platform=target, free_threaded=True, unavailable={
+        'pyarrow': 'NO_FIXED_PROVIDER_WHEEL_WINDOWS_ARM64',
+        'polars': 'NO_FIXED_POLARS_RUNTIME_FREE_THREADED_ABI',
+    })
+    providers = tmp_path / 'providers.json'
+    providers.write_text(json.dumps(capabilities))
+    release = release_artifacts.allowed_skips(target, capabilities, probes=False)
+    probes = release_artifacts.allowed_skips(target, capabilities, probes=True)
+    assert not release.keys() & probes.keys()
+    default = release_artifacts.allowed_skips(target, capabilities)
+    assert default == (release if release_artifacts.split_probe_builds() else release | probes)
+    assert len(probes) == 4 + 11 + 3
+    assert probes['tests.test_async_runtime', 'test_two_forks_preserve_parent_socket_and_isolate_failure'] == (
+        'requires os.register_at_fork')
+    assert probes['tests.test_async_runtime', 'test_forked_child_runs_inherited_exit_hook_on_normal_exit'] == (
+        'requires os.register_at_fork')
+    assert ('tests.test_async_pool', 'test_pool_fork[84]') in release
+    report = tmp_path / 'probes.xml'
+    write_skips(report, (), '', '', release_artifacts.PROBE_CASES)
+    tree = ElementTree.parse(report)
+    suite = tree.getroot()
+    suite.set('skipped', str(len(probes)))
+    for case in suite:
+        key = case.attrib['classname'], case.attrib['name']
+        if key in probes:
+            ElementTree.SubElement(case, 'skipped', message=probes[key])
+    tree.write(report)
+    assert release_artifacts.test_totals(report, target, providers, probes=True)['skipped'] == len(probes)
+    skipped = suite.find('testcase/skipped')
+    assert skipped is not None
+    skipped.set('message', 'wrong reason')
+    tree.write(report)
+    with pytest.raises(AssertionError):
+        release_artifacts.test_totals(report, target, providers, probes=True)
