@@ -2001,11 +2001,13 @@ fn driver_unwind_blocks_close_and_reuse_even_when_cancel_seals_first() {
                     std::thread::scope(|scope| {
                         scope.spawn(|| {
                             slot.cancel();
-                            assert!(matches!(
-                                connection.try_close_command(),
-                                Err(AccessError::Busy)
-                            ));
-                            assert!(matches!(connection.try_owned(None), Err(AccessError::Busy)));
+                            let expected = if sent {
+                                AccessError::Closed
+                            } else {
+                                AccessError::Busy
+                            };
+                            assert_eq!(connection.try_close_command().err(), Some(expected));
+                            assert_eq!(connection.try_owned(None).err(), Some(expected));
                         });
                     });
                     panic!("driver failure");

@@ -328,6 +328,7 @@ pub(crate) trait Wake: Send + Sync + 'static {
     fn confirm(&self) -> bool;
     fn abandon(&self);
     fn fault(self: Arc<Self>);
+    fn shutdown(&self);
 }
 
 // Preserve the bound _wake callback, including custom loop and local stack
@@ -366,9 +367,41 @@ pub(crate) fn bind_waiter(future: &Bound<'_, PyAny>, target: &Arc<impl Wake>) ->
     Ok(weak)
 }
 
+// asyncio owns the bound method until its Handle runs or is discarded.
+// Keep the weakref on the receiver, never an extra strong edge to the Handle.
+#[pyclass(frozen)]
+struct Posted(Weak<dyn Wake>);
+
+#[pymethods]
+impl Posted {
+    fn __call__(&self, py: Python<'_>, _reference: &Bound<'_, PyAny>) {
+        let Some(target) = self.0.upgrade() else {
+            return;
+        };
+        if target.pid() != id() {
+            return;
+        }
+        let Some(receiver) = target.pending() else {
+            return;
+        };
+        // A custom _wake may defer set_result on a live loop. Only loop
+        // closure invalidates all queued copies of the callback at once.
+        let closed = receiver.bind(py).upgrade().is_none_or(|waiter| {
+            waiter
+                .call_method0("get_loop")
+                .and_then(|owner| owner.call_method0("is_closed"))
+                .and_then(|closed| closed.is_truthy())
+                .unwrap_or(true)
+        });
+        if closed {
+            target.abandon()
+        }
+    }
+}
+
 // None is terminal (lost receiver, closed loop or shutdown). Only a rejected
 // post to a live receiver warrants another attempt.
-fn post(target: &dyn Wake, retry: bool) -> Option<bool> {
+fn post(target: &Arc<impl Wake>, retry: bool) -> Option<bool> {
     if target.pid() != id() {
         return None;
     }
@@ -395,7 +428,17 @@ fn post(target: &dyn Wake, retry: bool) -> Option<bool> {
         if async_rt::is_exiting() {
             return None;
         }
-        Some(post.call1((wake,)).is_ok())
+        let dropped = Py::new(py, Posted(Arc::downgrade(target) as Weak<dyn Wake>)).ok()?;
+        let Ok(handle) = post.call1((&wake,)) else {
+            return Some(false);
+        };
+        // Standard loops return a Handle. Custom posts may only retain the
+        // callback and return None. Keep both alive through registration.
+        let watch = PyWeakrefReference::new_with(&handle, &dropped)
+            .or_else(|_| PyWeakrefReference::new_with(&wake, dropped))
+            .ok()?;
+        waiter.setattr("_posted_wake", watch).ok()?;
+        Some(true)
     })
     .flatten()
 }
@@ -426,7 +469,7 @@ pub(crate) fn notify<T: Wake>(target: &Arc<T>, local: Option<Python<'_>>) -> boo
             return true;
         }
     } else {
-        match post(target.as_ref(), false) {
+        match post(target, false) {
             Some(true) => return true,
             None => return false,
             Some(false) => {}
@@ -443,12 +486,12 @@ pub(crate) fn notify<T: Wake>(target: &Arc<T>, local: Option<Python<'_>>) -> boo
     let shutdown = OnShutdown(weak.clone());
     runtime
         .spawn(
-            None,
+            async_rt::ownership(None),
             async move {
                 let _shutdown = shutdown;
                 for _ in 0..3 {
                     let Some(target) = weak.upgrade() else { return };
-                    match post(target.as_ref(), true) {
+                    match post(&target, true) {
                         Some(true) => return,
                         Some(false) => {}
                         None => break,
@@ -480,13 +523,32 @@ struct Shared {
     settling: Arc<AtomicBool>,
 }
 
-static ACTIVE: Mutex<Vec<Weak<Shared>>> = Mutex::new(Vec::new());
+static ACTIVE: Mutex<Vec<Weak<dyn Wake>>> = Mutex::new(Vec::new());
+
+pub(crate) fn register_active(py: Python<'_>, target: &Arc<impl Wake>) -> PyResult<()> {
+    static HOOK: OnceLock<()> = OnceLock::new();
+    once_try_init(&HOOK, || async_rt::register_exit_hook(py, revoke_all))?;
+    let mut active = lock(&ACTIVE);
+    if async_rt::is_exiting() {
+        drop(active);
+        return Err(invalid());
+    }
+    if active.len() == active.capacity() {
+        active.retain(|entry| entry.strong_count() > 0);
+    }
+    if active.try_reserve(1).is_err() {
+        drop(active);
+        return Err(errors::memory_error(py));
+    }
+    active.push(Arc::downgrade(target) as Weak<dyn Wake>);
+    Ok(())
+}
 
 fn revoke_all() {
     let active = std::mem::take(&mut *lock(&ACTIVE));
     for entry in active {
         if let Some(shared) = entry.upgrade() {
-            shared.revoke();
+            shared.shutdown();
         }
     }
 }
@@ -643,6 +705,15 @@ impl Drain {
     }
 }
 
+struct Publication(Weak<Shared>, Option<Arc<Notifications>>);
+impl async_rt::Publish for Publication {
+    fn publish(self) {
+        if let Some(shared) = self.0.upgrade() {
+            shared.notify(self.1);
+        }
+    }
+}
+
 impl Shared {
     fn revoke(&self) {
         self.release(false);
@@ -685,7 +756,7 @@ impl Shared {
         }
     }
 
-    fn complete(self: &Arc<Self>, outcome: Outcome, notifications: Option<Arc<Notifications>>) {
+    fn complete(&self, outcome: Outcome) {
         {
             let mut state = lock(&self.state);
             if state.phase != Phase::Running {
@@ -693,6 +764,12 @@ impl Shared {
             }
             state.phase = Phase::Confirmed;
             state.outcome = Some(outcome);
+        }
+    }
+
+    fn notify(self: &Arc<Self>, notifications: Option<Arc<Notifications>>) {
+        if self.pending().is_none() {
+            return;
         }
         let Some(_guard) = async_rt::try_enter_notify() else {
             self.revoke();
@@ -712,6 +789,9 @@ impl Shared {
 }
 
 impl Wake for Shared {
+    fn shutdown(&self) {
+        self.revoke()
+    }
     fn pid(&self) -> u32 {
         self.pid
     }
@@ -750,7 +830,8 @@ impl Wake for Shared {
             registration.discard_closed(false);
         }
         drop(old);
-        self.complete(Outcome::Fault, None);
+        self.complete(Outcome::Fault);
+        self.notify(None);
     }
 }
 
@@ -839,8 +920,7 @@ impl Operation {
             Task::Session(_) => {}
         }
         let runtime = async_rt::ensure_runtime(py)?;
-        static HOOK: OnceLock<()> = OnceLock::new();
-        once_try_init(&HOOK, || async_rt::register_exit_hook(py, revoke_all))?;
+        register_active(py, &self.shared)?;
         let waiter = bind_waiter(future, &self.shared)?;
         let weak = Arc::downgrade(&self.shared);
         let mut state = lock(&self.shared.state);
@@ -848,26 +928,9 @@ impl Operation {
             drop(state);
             return Err(invalid());
         }
-        {
-            let mut active = lock(&ACTIVE);
-            if async_rt::is_exiting() {
-                drop(active);
-                drop(state);
-                return Err(invalid());
-            }
-            if active.len() == active.capacity() {
-                active.retain(|entry| entry.strong_count() > 0);
-            }
-            if active.try_reserve(1).is_err() {
-                drop(active);
-                drop(state);
-                return Err(errors::memory_error(py));
-            }
-            active.push(weak.clone());
-        }
         state.phase = Phase::Running;
         state.waiter = Some(waiter);
-        let slot = state.slot.clone();
+        let ownership = async_rt::ownership(state.slot.clone());
         drop(state);
         let cancel = self.shared.cancel.clone();
         let notifications = self.owner.get().notifications.clone();
@@ -875,7 +938,7 @@ impl Operation {
         let success = weak.clone();
         let handle = runtime
             .spawn(
-                slot,
+                ownership,
                 async move {
                     match work {
                         Task::Probe(work) => {
@@ -886,8 +949,13 @@ impl Operation {
                 },
                 move |outcome| {
                     if let Some(shared) = success.upgrade() {
-                        shared.complete(outcome, notifications);
+                        #[cfg(test)]
+                        if matches!(&outcome, Outcome::Session(result) if matches!(**result, Delivery::Alive(_))) {
+                            async_rt::fault_tests::complete_ping();
+                        }
+                        shared.complete(outcome);
                     }
+                    Publication(success, notifications)
                 },
                 move || failure.fault(),
             )
@@ -1080,6 +1148,21 @@ fn _async_cancelled_error(py: Python<'_>) -> PyResult<Py<PyAny>> {
         Ok(py.import("asyncio")?.getattr("CancelledError")?.unbind())
     })?
     .clone_ref(py))
+}
+
+#[cfg(test)]
+#[pyfunction]
+pub(crate) fn batch_probe(py: Python<'_>, overflow: bool) -> PyResult<Operation> {
+    let owner = BoundLoop::pool(py)?;
+    if overflow && let Some(queue) = &owner.notifications {
+        lock(&queue.pending).resize_with(32, Weak::new);
+    }
+    Ok(Operation::new(
+        Py::new(py, owner)?,
+        Arc::default(),
+        Work::slow(0),
+        false,
+    ))
 }
 
 pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {

@@ -57,9 +57,9 @@ impl PidRuntime {
         connection.reattach_tokio().map_err(|_| unavailable())
     }
 
-    pub(crate) fn spawn<F, C, H>(
+    pub(crate) fn spawn<F, C, H, P, D: Send + 'static>(
         &self,
-        slot: Option<Arc<SharedOperationSlot>>,
+        ownership: Ownership<D>,
         future: F,
         complete: C,
         failed: H,
@@ -67,12 +67,15 @@ impl PidRuntime {
     where
         F: Future + Send + 'static,
         F::Output: Send + 'static,
-        C: FnOnce(F::Output) + Send + 'static,
+        C: FnOnce(F::Output) -> P + Send + 'static,
+        P: Publish + Send + 'static,
         H: FnOnce() + Send + 'static,
     {
+        let Ownership { slot, driver } = ownership;
         let task = Task {
             future: Some(future),
             slot,
+            driver,
             failed: Some(failed),
         };
         if self.pid != id() || !open() {
@@ -108,20 +111,37 @@ pub(crate) fn open() -> bool {
     !is_exiting() && !PAUSED.load(SeqCst)
 }
 
+pub(crate) struct Ownership<D> {
+    slot: Option<Arc<SharedOperationSlot>>,
+    driver: Option<D>,
+}
+
+pub(crate) fn ownership(slot: Option<Arc<SharedOperationSlot>>) -> Ownership<impl Drop + Send> {
+    let driver = slot.as_ref().map(|slot| slot.driver());
+    Ownership { slot, driver }
+}
+
+// Publish to the event loop only after native completion and settlement.
+pub(crate) trait Publish {
+    fn publish(self);
+}
+impl Publish for () {
+    fn publish(self) {}
+}
+
 // The task owns the fault callback even before its first poll. Once pinned,
 // the release guard destroys the future in place on cancellation as well.
-struct Task<F, H: FnOnce()> {
+struct Task<F, H: FnOnce(), D> {
+    driver: Option<D>,
     future: Option<F>,
     slot: Option<Arc<SharedOperationSlot>>,
     failed: Option<H>,
 }
 
-impl<F, H: FnOnce()> Task<F, H> {
-    fn guarded<T>(&self, action: impl FnOnce() -> T) -> std::thread::Result<T> {
-        catch_unwind(AssertUnwindSafe(|| match &self.slot {
-            Some(slot) => slot.drive(action),
-            None => action(),
-        }))
+impl<F, H: FnOnce(), D> Task<F, H, D> {
+    fn release(&mut self) -> bool {
+        let driver = self.driver.take();
+        catch_unwind(AssertUnwindSafe(|| drop(driver))).is_ok()
     }
 
     fn fault(&mut self) {
@@ -129,11 +149,12 @@ impl<F, H: FnOnce()> Task<F, H> {
             if let Some(slot) = &self.slot {
                 let _ = catch_unwind(AssertUnwindSafe(|| slot.retire_failed()));
             }
+            self.release();
             let _ = catch_unwind(AssertUnwindSafe(failed));
         }
     }
 
-    async fn run(mut self, complete: impl FnOnce(F::Output))
+    async fn run<P: Publish>(mut self, complete: impl FnOnce(F::Output) -> P)
     where
         F: Future,
     {
@@ -143,29 +164,21 @@ impl<F, H: FnOnce()> Task<F, H> {
             future,
         };
         let result = poll_fn(|cx| {
-            let guard = &mut guard;
-            let poll = guard.task.guarded(|| {
-                let Some(future) = guard.future.as_mut().as_pin_mut() else {
-                    return Poll::Ready(None);
-                };
-                let polled = catch_unwind(AssertUnwindSafe(|| future.poll(cx)));
-                let Ok(polled) = polled else {
-                    if let Some(slot) = &guard.task.slot {
-                        slot.retire_failed();
-                    }
-                    return Poll::Ready(None);
-                };
-                let output = std::task::ready!(polled);
-                // A destructor panic unwinds through the slot's driver guard
-                // before the outer catch can publish a successful completion.
-                guard.future.set(None);
-                Poll::Ready(Some(output))
-            });
-            poll.unwrap_or(Poll::Ready(None))
+            let Some(future) = guard.future.as_mut().as_pin_mut() else {
+                return Poll::Ready(None);
+            };
+            let Ok(polled) = catch_unwind(AssertUnwindSafe(|| future.poll(cx))) else {
+                return Poll::Ready(None);
+            };
+            let output = std::task::ready!(polled);
+            let released = catch_unwind(AssertUnwindSafe(|| guard.future.set(None)));
+            Poll::Ready(released.ok().map(|()| output))
         })
         .await;
         if let Some(output) = result
-            && catch_unwind(AssertUnwindSafe(|| complete(output))).is_ok()
+            && let Ok(publication) = catch_unwind(AssertUnwindSafe(|| complete(output)))
+            && guard.task.release()
+            && catch_unwind(AssertUnwindSafe(|| publication.publish())).is_ok()
         {
             guard.task.failed = None;
         } else {
@@ -174,24 +187,25 @@ impl<F, H: FnOnce()> Task<F, H> {
     }
 }
 
-struct Release<'a, F, H: FnOnce()> {
-    task: &'a mut Task<F, H>,
+struct Release<'a, F, H: FnOnce(), D> {
+    task: &'a mut Task<F, H, D>,
     future: Pin<&'a mut Option<F>>,
 }
 
-impl<F, H: FnOnce()> Drop for Release<'_, F, H> {
+impl<F, H: FnOnce(), D> Drop for Release<'_, F, H, D> {
     fn drop(&mut self) {
-        if self.future.is_some() && self.task.guarded(|| self.future.set(None)).is_err() {
+        if self.future.is_some()
+            && catch_unwind(AssertUnwindSafe(|| self.future.set(None))).is_err()
+        {
             self.task.fault();
         }
     }
 }
 
-impl<F, H: FnOnce()> Drop for Task<F, H> {
+impl<F, H: FnOnce(), D> Drop for Task<F, H, D> {
     fn drop(&mut self) {
-        if let Some(future) = self.future.take()
-            && self.guarded(|| drop(future)).is_err()
-        {
+        let future = self.future.take();
+        if catch_unwind(AssertUnwindSafe(|| drop(future))).is_err() || !self.release() {
             self.fault();
         }
     }
@@ -510,4 +524,4 @@ pub(super) use probe::{_async_exit_test, _async_loopback, _async_start};
 
 #[cfg(test)]
 #[path = "async_fault_tests.rs"]
-mod fault_tests;
+pub(crate) mod fault_tests;

@@ -46,6 +46,7 @@ fn poll_release_and_completion_faults_settle_exactly_once() {
                 ready: true,
             }),
             slot: None,
+            driver: None::<()>,
             failed: Some(|| {
                 failures.fetch_add(1, SeqCst);
             }),
@@ -73,11 +74,12 @@ fn cancellation_only_reports_unexpected_destructor_failure() {
                         ready: false,
                     }),
                     slot: None,
+                    driver: None::<()>,
                     failed: Some(|| {
                         failures.fetch_add(1, SeqCst);
                     }),
                 };
-                let mut future = pin!(task.run(|()| unreachable!()));
+                let mut future = pin!(task.run(|()| -> () { unreachable!() }));
                 if polled {
                     assert!(
                         future
@@ -218,4 +220,256 @@ fn unexpected_probe_fault_signals_internal_error() -> PyResult<()> {
             Ok(())
         })
     })
+}
+
+static CASE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+static PARKED: AtomicBool = AtomicBool::new(false);
+static RELEASE: AtomicBool = AtomicBool::new(false);
+
+#[pyfunction]
+fn parked() -> bool {
+    PARKED.load(SeqCst)
+}
+
+#[pyfunction]
+fn resume_release() {
+    RELEASE.store(true, SeqCst);
+}
+
+pub(crate) fn complete_ping() {
+    if CASE.get() == Some(&"complete") {
+        PARKED.store(true, SeqCst);
+        let start = Instant::now();
+        while !RELEASE.load(SeqCst) && start.elapsed() < TIMEOUT {
+            std::thread::yield_now();
+        }
+        panic!("completion fault");
+    }
+}
+
+pub(crate) async fn before_command(kind: crate::async_connection::Kind) {
+    use crate::async_connection::Kind;
+    let Some(&case) = CASE.get() else { return };
+    if kind == Kind::Rollback && case == "rollback" {
+        panic!("rollback fault")
+    }
+    if kind != Kind::Ping || !matches!(case, "parked" | "clean") {
+        return;
+    }
+    struct DelayedDrop(bool);
+    impl Drop for DelayedDrop {
+        fn drop(&mut self) {
+            let start = Instant::now();
+            while !RELEASE.load(SeqCst) && start.elapsed() < TIMEOUT {
+                std::thread::yield_now();
+            }
+            assert!(!self.0, "late cancellation fault");
+        }
+    }
+    let _delay = DelayedDrop(case == "parked");
+    PARKED.store(true, SeqCst);
+    std::future::pending::<()>().await;
+}
+
+#[test]
+fn physical_handoff_and_cleanup_diagnostics() -> PyResult<()> {
+    crate::in_fresh_process(
+        ["parked", "clean", "complete", "rollback", "posts"],
+        |case| {
+            CASE.set(case).unwrap();
+            Python::initialize();
+            Python::attach(|py| {
+                let module = PyModule::new(py, "sqlaero._sqlaero")?;
+                crate::_sqlaero(&module)?;
+                let globals = dict_new(py)?;
+                globals.set_item("native", module)?;
+                globals.set_item("case", case)?;
+                globals.set_item(
+                    "root",
+                    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
+                )?;
+                globals.set_item(
+                    "batch_probe",
+                    wrap_pyfunction!(crate::async_bridge::batch_probe, py)?,
+                )?;
+                globals.set_item("parked", wrap_pyfunction!(parked, py)?)?;
+                globals.set_item("resume_release", wrap_pyfunction!(resume_release, py)?)?;
+                py.run(
+                    c"
+import asyncio, sys, threading, weakref
+sys.modules['sqlaero._sqlaero'] = native
+sys.path[:0] = [str(root), str(root / 'python')]
+import sqlaero as s
+from sqlaero import _async_bridge as bridge
+from tests._support.loopback import capture
+from tests._support.commands import begin, silence, quit_only, acknowledge
+
+async def cancellation():
+    pool = s.AsyncPool(settings, max_size=1)
+    conn = await pool.acquire()
+    op = conn._operation(9, None)
+    task = asyncio.create_task(bridge._run(op))
+    while not parked():
+        await asyncio.sleep(0)
+    if case != 'complete':
+        task.cancel()
+        await asyncio.sleep(0)
+    try:
+        assert op.settling()
+        try:
+            await conn.close()
+        except native.InterfaceBusyError:
+            pass
+        else:
+            raise AssertionError('physical transfer during destruction')
+    finally:
+        resume_release()
+    try:
+        await task
+    except asyncio.CancelledError:
+        assert case != 'complete'
+    except native.InternalError as error:
+        assert case == 'complete' and error.code == 65547
+    else:
+        raise AssertionError('missing cancellation or fault')
+    assert not op.settling()
+    assert conn.closed == (case != 'clean')
+    await conn.close()
+    assert pool.stats().discards == int(case != 'clean')
+    async with pool.acquire() as other:
+        await other.cursor().execute('DO 1')
+        other._retire()
+    assert pool.stats().connects == (1 if case == 'clean' else 2)
+    await pool.close()
+
+async def rollback(primary):
+    pool = s.AsyncPool(settings, max_size=1)
+    try:
+        async with pool.acquire() as conn:
+            await conn.begin()
+            if primary is not None:
+                raise primary
+    except Exception as err:
+        if primary is None:
+            assert isinstance(err, native.InternalError) and err.code == 65547
+        else:
+            assert err is primary and err.__context__ is None
+            assert len(err.__notes__) == 1 and '65547' in err.__notes__[0]
+            if isinstance(err, native.SQLAeroError):
+                assert [e.code for e in err.error_info.additional_errors] == [65547]
+    else:
+        raise AssertionError('missing failure')
+    assert conn.closed and pool.stats().discards == 1
+    await pool.close()
+
+def usable(peer):
+    acknowledge(peer, b'\\x03DO 1')
+    silence(peer)
+
+if case in ('parked', 'clean'):
+    with capture(*([silence, usable] if case == 'parked' else [usable])) as settings:
+        asyncio.run(asyncio.wait_for(cancellation(), 5))
+elif case == 'complete':
+    def ping(peer):
+        acknowledge(peer, b'\\x0e')
+        silence(peer)
+    with capture(ping, usable) as settings:
+        asyncio.run(asyncio.wait_for(cancellation(), 5))
+elif case == 'rollback':
+    def server(peer):
+        begin(peer)
+        silence(peer)
+    for primary in (None, ValueError('business'), native.InternalError('business')):
+        with capture(server) as settings:
+            asyncio.run(asyncio.wait_for(rollback(primary), 5))
+else:
+    class Loop(asyncio.SelectorEventLoop):
+        def call_soon_threadsafe(self, callback, *args, **kwargs):
+            if type(callback).__name__ == 'Drain':
+                raise MemoryError
+            self.calls += 1
+            if self.calls <= reject:
+                raise MemoryError
+            handle = super().call_soon_threadsafe(callback, *args, **kwargs)
+            accepted.set()
+            return handle
+
+    def server(peer):
+        silence(peer)
+        eof.set()
+
+    async def connect():
+        return await s.aconnect(settings)
+
+    async def grant():
+        pool = s.AsyncPool(s.ConnectOptions(user='offline'), max_size=1, acquire_timeout=None)
+        held = pool._start(False)
+        op = pool._start(False)
+        waiter = bridge._Waiter(op)
+        op.start(waiter)
+        del held
+        return pool, waiter
+
+    async def batch():
+        global pending
+        pending = bridge._Waiter(batch_probe(overflow))
+        pending.start()
+        loop.stop()
+
+    for reject in (0,1):
+        for overflow in (False,True):
+            loop = Loop()
+            loop.calls = 0
+            accepted = threading.Event()
+            loop.create_task(batch())
+            loop.run_forever()
+            assert accepted.wait(3)
+            loop.close()
+            assert not pending.done()
+            assert weakref.getweakrefcount(pending) == 0
+
+        loop = Loop()
+        loop.calls = 0
+        accepted = threading.Event()
+        eof = threading.Event()
+        with capture(server) as settings:
+            task = loop.create_task(connect())
+            loop.call_soon(loop.call_soon, loop.stop)
+            loop.run_forever()
+            assert accepted.wait(3)
+            loop.close()
+            assert eof.wait(3) and not task.done()
+            task.get_coro().close()
+        loop = Loop()
+        loop.calls = 0
+        accepted.clear()
+        async def setup():
+            global pool, waiter
+            pool, waiter = await grant()
+            loop.stop()
+        loop.create_task(setup())
+        loop.run_forever()
+        assert accepted.wait(3)
+        loop.close()
+        assert pool.stats().connecting == 0 and pool.stats().cancellations == 1
+        waiter.operation.cancel()
+        assert pool.stats().cancellations == 1
+
+    loop = Loop()
+    loop.calls = 0
+    accepted.clear()
+    loop.create_task(setup())
+    loop.run_forever()
+    assert accepted.wait(3)
+    assert native._async_exit_test()
+    assert pool.stats().connecting == 0 and pool.stats().cancellations == 1
+    loop.close()
+    assert pool.stats().cancellations == 1
+",
+                    Some(&globals),
+                    None,
+                )
+            })
+        },
+    )
 }

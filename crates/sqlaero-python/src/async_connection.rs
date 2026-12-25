@@ -327,6 +327,8 @@ impl Job {
                 .await
                 .unwrap_or_else(|e| Delivery::Failed(e, stage, None)),
             Self::Command(command) => {
+                #[cfg(test)]
+                async_rt::fault_tests::before_command(command.kind).await;
                 let mut progress = Progress {
                     kind: command.kind,
                     codec: None,

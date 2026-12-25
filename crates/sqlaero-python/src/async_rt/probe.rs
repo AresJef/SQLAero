@@ -20,7 +20,7 @@ pub(super) fn run<T: Send + 'static>(
     let sender = result.clone();
     let failure = result.clone();
     rt.spawn(
-        None,
+        ownership(None),
         task,
         move |value| {
             *lock(&sender.0) = Some(Ok(value));
@@ -163,6 +163,6 @@ pub(crate) fn _async_exit_test(py: Python<'_>) -> PyResult<bool> {
         && REVOKED.load(SeqCst)
         && NOTIFYING.load(SeqCst) == 0
         && try_enter_notify().is_none()
-        && rt.spawn(None, async {}, |()| {}, || {}).is_err()
+        && rt.spawn(ownership(None), async {}, |()| {}, || {}).is_err()
         && ensure_runtime(py).is_err())
 }

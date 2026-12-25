@@ -258,6 +258,9 @@ impl Node {
 }
 
 impl Wake for Node {
+    fn shutdown(&self) {
+        self.cancel()
+    }
     fn pid(&self) -> u32 {
         self.pid
     }
@@ -370,7 +373,7 @@ impl QueueWait {
             let failure = weak.clone();
             let shutdown = async_bridge::OnShutdown(weak.clone());
             let handle = runtime.spawn(
-                None,
+                async_rt::ownership(None),
                 async move {
                     let _shutdown = shutdown;
                     tokio::time::sleep(duration.saturating_sub(start.elapsed())).await;
@@ -634,6 +637,7 @@ impl AsyncPool {
         };
         let node = receiver.ok_or_else(|| errors::internal_state(py, "Missing pool waiter"))?;
         lock(&node.state).ticket = Some(wait.0);
+        async_bridge::register_active(py, &node).inspect_err(|_| node.cancel())?;
         Ok(Py::new(
             py,
             QueueWait {
@@ -1096,7 +1100,24 @@ impl Cleanup {
             if let Ok(native) = error.extract::<PyRef<'_, errors::SQLAeroError>>()
                 && matches!(native.code(), Some(py_util::SignedInteger::Small(code)) if *code == ClientErrorCode::InternalState as i128)
             {
-                return Err(PyErr::from_value(error.clone()));
+                let secondary = PyErr::from_value(error.clone());
+                // The bridge catches the cleanup error inside _return. Its
+                // explicit primary argument also distinguishes close() in an
+                // unrelated exception handler from a failing context exit.
+                let primary = py
+                    .import("sys")?
+                    .call_method0("_getframe")?
+                    .getattr("f_locals")?
+                    .get_item("primary")?;
+                if primary.is_none() {
+                    return Err(secondary);
+                }
+                errors::additional(
+                    py,
+                    &PyErr::from_value(primary),
+                    secondary,
+                    "connection.close",
+                );
             }
         }
         Ok(())

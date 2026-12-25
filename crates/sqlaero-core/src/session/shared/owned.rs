@@ -190,11 +190,12 @@ struct DriverState {
     settlement: Option<bool>,
 }
 
-struct DriverGuard<'a>(&'a SharedOperationSlot);
+/// Exclusive runtime ownership through suspension, destruction and completion.
+pub struct DriverGuard(Arc<SharedOperationSlot>);
 
-impl Drop for DriverGuard<'_> {
+impl Drop for DriverGuard {
     fn drop(&mut self) {
-        let slot = self.0;
+        let slot = &self.0;
         if std::thread::panicking() {
             slot.mark_failed();
         }
@@ -210,14 +211,20 @@ impl Drop for DriverGuard<'_> {
 }
 
 impl SharedOperationSlot {
-    /// Hold settlement until the exclusive driver's poll or destruction returns.
+    /// Defer settlement until the exclusive driver has relinquished all work.
     /// Cancellation still seals immediately and never waits for the driver.
-    pub fn drive<T>(&self, action: impl FnOnce() -> T) -> T {
+    #[must_use]
+    pub fn driver(self: &Arc<Self>) -> DriverGuard {
         *self
             .driver
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(DriverState::default());
-        let _guard = DriverGuard(self);
+        DriverGuard(self.clone())
+    }
+
+    #[cfg(test)]
+    fn drive<T>(self: &Arc<Self>, action: impl FnOnce() -> T) -> T {
+        let _guard = self.driver();
         action()
     }
 
@@ -264,15 +271,6 @@ impl SharedOperationSlot {
         if std::thread::panicking() {
             self.mark_failed();
         }
-        if let Some(driver) = self
-            .driver
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_mut()
-        {
-            driver.settlement.get_or_insert(success);
-            return;
-        }
         let mut guard = match self.state.try_lock() {
             Ok(g) => g,
             Err(TryLockError::WouldBlock) => return,
@@ -281,13 +279,8 @@ impl SharedOperationSlot {
                 e.into_inner()
             }
         };
-        let Some(operation) = guard.take() else {
+        let Some(operation) = guard.as_ref() else {
             return;
-        };
-        let cancelled = self.gate.cancelled() && !self.connection.is_closed();
-        drop(guard);
-        let permit = WirePermit {
-            connection: &self.connection,
         };
         let reusable = !self.failed()
             && operation.healthy
@@ -298,6 +291,29 @@ impl SharedOperationSlot {
                     .is_some_and(|flag| flag.load(Ordering::Acquire)))
             && (!operation.sent || (success && operation.delivered))
             && !self.connection.is_closed();
+        // A cancelled sent exchange can be destroyed immediately. Only
+        // restoration can transfer the socket to a new physical generation.
+        if reusable
+            && let Some(driver) = self
+                .driver
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_mut()
+        {
+            driver.settlement.get_or_insert(success);
+            // The last driver may retry settlement immediately after taking
+            // its lock. Release the operation before handing that lock back.
+            drop(guard);
+            return;
+        }
+        let Some(operation) = guard.take() else {
+            return;
+        };
+        let cancelled = self.gate.cancelled() && !self.connection.is_closed();
+        drop(guard);
+        let permit = WirePermit {
+            connection: &self.connection,
+        };
         if reusable && let Ok(mut storage) = self.connection.wire.lock() {
             *storage = Some(operation.wire);
         } else {
