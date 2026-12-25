@@ -857,7 +857,9 @@ def test_loaded_bridge_uses_current_hooks_without_imports() -> None:
                     bridge._run = hook
                     await cursor.execute("DO 1")
                     hook.assert_called_once()
+                    assert not cursor.closed
                     await cursor.close()
+                    assert cursor.closed
                 finally:
                     bridge._run = original
             assert hook.call_count == 1
