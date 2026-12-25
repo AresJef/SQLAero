@@ -45,14 +45,13 @@ def fixture_root() -> Path:
     if configured is not None and not configured.strip():
         raise ValueError('SQLAERO_TEST_MYSQL_ROOT must not be empty')
     root = _DEFAULT_ROOT if configured is None else Path(configured).absolute()
-    resolved = root.resolve()
+    resolved = check_destination(root, 'SQLAERO_TEST_MYSQL_ROOT')
     if root.is_symlink() or contains_directory(resolved, Path.cwd()) or contains_directory(resolved, REPOSITORY):
         raise ValueError(f'Unsafe SQLAERO_TEST_MYSQL_ROOT: {root}')
-    check_destination(root, 'SQLAERO_TEST_MYSQL_ROOT')
     return resolved
 
 
-def check_destination(path: Path, option: str = '--output') -> None:
+def check_destination(path: Path, option: str = '--output') -> Path:
     """Reject writes under protected checkout directories, including aliases."""
     resolved = path.resolve()
     for name in ('evidence', 'dist'):
@@ -70,6 +69,7 @@ def check_destination(path: Path, option: str = '--output') -> None:
                 alias = probe.with_name(probe.name.swapcase())
                 if part.name == name or (alias.exists() and alias.samefile(probe)):
                     raise ValueError(f'Unsafe {option}: {path}')
+    return resolved
 
 
 ROOT = fixture_root()
@@ -122,15 +122,14 @@ def run(command: list[str], *, data: str | None = None) -> str:
 
 def diagnostics(destination: Path) -> None:
     """Export only known logs, never account state, option files or private keys."""
-    check_destination(destination)
+    destination = check_destination(destination)
     destination.mkdir(parents=True, exist_ok=True)
     for label in VERSIONS:
         for name in ('initialize.log', 'server.log', 'launcher.log'):
             path = ROOT / label / name
             if path.is_file():
                 text = path.read_text(encoding='utf-8', errors='replace')
-                output = destination / f'mysql-{label}-{name}'
-                check_destination(output)
+                output = check_destination(destination / f'mysql-{label}-{name}')
                 output.write_text(redact(text), encoding='utf-8')
 
 
@@ -152,7 +151,7 @@ def openssl_program() -> str:
 
 def feature_environment(output: Path) -> None:
     """Opt in only this owned fixture to mutable TLS tests in the Actions job."""
-    check_destination(output)
+    output = check_destination(output)
     openssl = openssl_program()
     with output.open('a', encoding='utf-8') as stream:
         stream.write(f'SQLAERO_OPENSSL={openssl}\n')

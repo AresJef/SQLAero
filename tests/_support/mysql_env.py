@@ -15,26 +15,24 @@ if TYPE_CHECKING:
     from sqlaero import Connection, ConnectOptions
 
 
-def _resolved_root(variable: str) -> Path | None:
-    raw = os.environ.get(variable, "")
-    if not raw.strip():
-        return None
-    try:
-        return Path(raw).resolve()
-    except (OSError, ValueError, RuntimeError):
-        return None
-
-
 def _mutable_tls_enabled() -> bool:
-    root = _resolved_root("SQLAERO_TEST_MYSQL_ROOT")
-    return root is not None and root == _resolved_root("SQLAERO_TEST_MUTABLE_TLS_ROOT")
+    selected = os.environ.get("SQLAERO_TEST_MYSQL_ROOT", "")
+    mutable = os.environ.get("SQLAERO_TEST_MUTABLE_TLS_ROOT", "")
+    if not selected.strip() or not mutable.strip():
+        return False
+    try:
+        root = Path(selected).resolve(strict=True)
+        target = Path(mutable).resolve(strict=True)
+        return root.is_dir() and target.is_dir() and root.samefile(target)
+    except (OSError, ValueError, RuntimeError):
+        return False
 
 
-_selected_root = _resolved_root("SQLAERO_TEST_MYSQL_ROOT")
-ROOT = _selected_root or Path()
+_selected_root = os.environ.get("SQLAERO_TEST_MYSQL_ROOT", "")
+ROOT = Path(_selected_root).resolve() if _selected_root.strip() else Path()
 mysql_marks = [
     pytest.mark.mysql,
-    pytest.mark.skipif(_selected_root is None,
+    pytest.mark.skipif(not _selected_root.strip(),
                        reason="requires explicitly selected owned MySQL fixtures"),
 ]
 
@@ -46,7 +44,7 @@ def requires_mysql[F: Callable[..., object]](function: F) -> F:
 
 
 def fixture_state(label: str) -> dict[str, Any]:
-    if _selected_root is None or not os.environ.get("SQLAERO_TEST_MYSQL_ROOT", "").strip():
+    if not _selected_root.strip() or not os.environ.get("SQLAERO_TEST_MYSQL_ROOT", "").strip():
         raise RuntimeError("select an owned MySQL fixture first")
     return json.loads((ROOT / label / "state.json").read_text())
 

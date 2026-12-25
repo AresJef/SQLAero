@@ -158,29 +158,48 @@ def is_tests_directory(node: ast.expr) -> bool:
     return literal(node).rstrip("/").split("/")[-1] == "tests"
 
 
-def subprocess_import(call: ast.Call, path: Path) -> bool:
+def python_script(call: ast.Call) -> str:
     command = call.args[0] if call.args else next((kw.value for kw in call.keywords if kw.arg == "args"), None)
-    if command is None:
+    if not isinstance(command, (ast.List, ast.Tuple)) or not command.elts:
+        return ""
+    executable = command.elts[0]
+    name = literal(executable).replace("\\", "/").rsplit("/", 1)[-1]
+    if symbol(executable) != "sys.executable" and not re.fullmatch(r"python(?:\d+(?:\.\d+)?t?)?(?:\.exe)?", name, re.I):
+        return ""
+
+    # Stop at the script selector. Later arguments are data for sys.argv.
+    args = iter(command.elts[1:])
+    for arg in args:
+        option = literal(arg)
+        if option == "-":
+            return next((literal(kw.value) for kw in call.keywords if kw.arg == "input"), "")
+        if option in {"-W", "-X", "--check-hash-based-pycs"}:
+            next(args, None)
+        elif option.startswith("-c"):
+            return option[2:] or literal(next(args, None))
+        elif not option.startswith("-") or option == "--" or option.startswith("-m"):
+            break
+    return ""
+
+
+def subprocess_import(call: ast.Call, path: Path) -> bool:
+    script = python_script(call)
+    if "tests.test_" not in script:
+        return False
+    try:
+        tree = ast.parse(script)
+    except (SyntaxError, ValueError):
         return False
     current = ".".join(path.with_suffix("").parts)
-    parts = command.elts if isinstance(command, (ast.List, ast.Tuple)) else [command]
-    for part in parts:
-        script = literal(part)
-        if "tests.test_" not in script:
+    for statement in ast.walk(tree):
+        if isinstance(statement, ast.ImportFrom):
+            imports = [statement.module or ""]
+        elif isinstance(statement, ast.Import):
+            imports = [alias.name for alias in statement.names]
+        else:
             continue
-        try:
-            tree = ast.parse(script)
-        except (SyntaxError, ValueError):
-            continue
-        for statement in ast.walk(tree):
-            if isinstance(statement, ast.ImportFrom):
-                imports = [statement.module or ""]
-            elif isinstance(statement, ast.Import):
-                imports = [alias.name for alias in statement.names]
-            else:
-                continue
-            if any(name.startswith("tests.test_") and name != current for name in imports):
-                return True
+        if any(name.startswith("tests.test_") and name != current for name in imports):
+            return True
     return False
 
 
@@ -295,7 +314,7 @@ COMMAND = re.compile(r"\bCommand\s*::\s*new\s*\(\s*&?\s*([^;]+)")
 CURRENT_EXE = re.compile(r"\bcurrent_exe\s*\(")
 WRITE_OPTION = re.compile(r"\.\s*(?:write|append|truncate|create|create_new)\s*\(\s*true\s*\)")
 WRITE = re.compile(r"\b(?:fs::(?:write|create_dir_all)|File::create|OpenOptions::new)\s*\([^;]*")
-LET = re.compile(r"\blet\s+(?:mut\s+)?(\w+)\s*=\s*[^;]+;")
+LET = re.compile(r"\blet\s+(?:mut\s+)?(\w+)\s*(?::[^=;]+)?=\s*[^;]+;")
 ASSERTION = re.compile(r"\bassert(?:_eq)?\s*!\s*\([^;]+")
 
 
@@ -371,10 +390,16 @@ def rust_hits(source: str, docs: str | None) -> Iterator[Hit]:
                 yield line(command.start()), "RS-REEXEC-ZERO", "exact re-exec -> check stdout for one pass"
         if any(name in source[start:end] for name in ("evidence", "dist")):
             aliases: set[str] = set()
-            for statement in LET.finditer(code, start, end):
-                if any(PROTECTED.search(v) for v in literals(statement.start(), statement.end())):
-                    aliases.add(statement[1])
+            bindings = LET.finditer(code, start, end)
+            binding = next(bindings, None)
             for write in WRITE.finditer(code, start, end):
+                # A new binding takes effect after its initializer completes.
+                while binding is not None and binding.end() <= write.start():
+                    if any(PROTECTED.search(v) for v in literals(binding.start(), binding.end())):
+                        aliases.add(binding[1])
+                    else:
+                        aliases.discard(binding[1])
+                    binding = next(bindings, None)
                 if write.group().startswith("OpenOptions") and not WRITE_OPTION.search(write.group()):
                     continue
                 # fs::write's second argument is payload, not the destination.

@@ -78,6 +78,9 @@ class HygieneTests(unittest.TestCase):
             "PY-CROSS-TEST-IMPORT": [
                 "subprocess.run([sys.executable, '-c', 'from tests.test_other import f'])",
                 "subprocess.Popen(args=('python', '-c', 'import tests.test_other as mod'))",
+                "subprocess.run([sys.executable, '-B', '-'], input='import tests.test_other', text=True)",
+                "import subprocess as sp; sp.run(args=('python3.13', '-X', 'dev', '-cimport tests.test_other'))",
+                "from subprocess import run as go; go(args=['python', '-'], input='from tests.test_other import f')",
                 "import test_other", "from test_other import f", "from tests import test_other",
                 "importlib.import_module('tests.test_other')", "import_module('test_other')",
                 "sys.path.insert(0, str(Path(__file__).parent))", "sys.path.insert(0, 'tests')",
@@ -248,9 +251,26 @@ def test_fixture():
                  '#[test] fn read() { OpenOptions::new().read(true).write(false).open("evidence/ref"); }')
         self.assertEqual(hygiene.check(self.root), [])
 
+    def test_rust_write_uses_current_binding(self) -> None:
+        path = "crates/probe/tests/bindings.rs"
+        for directory in ("dist", "evidence"):
+            for separator in ("/", "\\"):
+                binding = f'let mut out: &str = r"{directory}{separator}log";'
+                write = 'fs::write(out, b"data").unwrap();'
+                self.expect_hit(path, f'fn save() {{ {binding} {write} }}', 2, "RS-EVIDENCE-WRITE")
+                self.put(path, f'fn save(out: &str) {{ {write} {binding} let _ = fs::read(out); '
+                         f'let out = "scratch"; {write} }}')
+                self.assertEqual(hygiene.check(self.root), [])
+
     def test_subprocess_controls(self) -> None:
         self.put("tests/test_process.py", """
 example = 'import tests.test_other'
+subprocess.run([sys.executable, '-c', 'import sys; print(sys.argv[1])', 'import tests.test_other'])
+subprocess.run(['grep', 'import tests.test_other'], input='import tests.test_other')
+subprocess.run(['python', '-m', 'tool', '-', '-c', 'import tests.test_other'], input='import tests.test_other')
+subprocess.run(['python', 'script.py', '-'], input='from tests.test_other import x')
+subprocess.run(['python', '-'], input='# import tests.test_other')
+subprocess.run(['python', '-'], input='import tests._support.commands')
 subprocess.run(['python', '-c', 'from tests.test_process import helper'])
 subprocess.run(['python', '-c', '# from tests.test_other import f'])
 subprocess.Popen(['python', '-c', 'print("import tests.test_other")'])

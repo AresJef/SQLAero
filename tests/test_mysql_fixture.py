@@ -337,3 +337,58 @@ def test_fixture_output_rejects_protected_aliases_before_writing(
             with pytest.raises(ValueError, match='--output'):
                 export(external)
             assert not (protected / 'log').exists()
+
+
+@pytest.mark.parametrize('invalid', [
+    'missing', 'file', 'missing/../owned', 'file/../owned',
+    *(['loop/../owned'] if sys.platform != 'win32' else []),
+])
+def test_mutable_tls_rejects_invalid_components_on_either_side(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, invalid: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / 'owned').mkdir()
+    (tmp_path / 'file').touch()
+    if invalid.startswith('loop/'):
+        (tmp_path / 'loop').symlink_to('loop', target_is_directory=True)
+    for selected, mutable in [('owned', invalid), (invalid, 'owned'), (invalid, invalid)]:
+        monkeypatch.setenv('SQLAERO_TEST_MYSQL_ROOT', selected)
+        monkeypatch.setenv('SQLAERO_TEST_MUTABLE_TLS_ROOT', mutable)
+        env = runpy.run_path(str(MYSQL_ENV))
+        assert env['requires_mutable_tls'].args[0] is True
+        assert env['mysql_marks'][1].args[0] is False
+
+
+@pytest.mark.parametrize('name', ['evidence', 'dist'])
+@pytest.mark.parametrize('action', ['diagnostics', 'environment'])
+def test_normalized_exports_leave_protected_prefixes_untouched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, action: str,
+) -> None:
+    checkout = tmp_path / 'checkout'
+    checkout.mkdir()
+    protected = checkout / name
+    owned = tmp_path / 'owned'
+    (owned / '84').mkdir(parents=True)
+    (owned / '84/server.log').write_text('ready')
+    monkeypatch.setattr(mysql_fixture, 'REPOSITORY', checkout)
+    monkeypatch.setattr(mysql_fixture, 'ROOT', owned)
+    monkeypatch.setenv('SQLAERO_OPENSSL', sys.executable)
+
+    def export(path: Path, expected: Path) -> None:
+        monkeypatch.setattr(sys, 'argv', ['mysql_fixture.py', action, '--output', str(path)])
+        mysql_fixture.main()
+        if action == 'diagnostics':
+            assert (expected / 'mysql-84-server.log').read_text() == 'ready'
+        else:
+            assert f'SQLAERO_TEST_MUTABLE_TLS_ROOT={owned}\n' in expected.read_text()
+
+    export(protected / '../logs', checkout / 'logs')
+    assert not protected.exists()
+    protected.mkdir()
+    export(protected / 'new/../../safe', checkout / 'safe')
+    assert not (protected / 'new').exists()
+    if sys.platform != 'win32':
+        link = tmp_path / 'alias'
+        link.symlink_to(protected, target_is_directory=True)
+        export(link / 'nested/../../external', checkout / 'external')
+        assert not (protected / 'nested').exists()
