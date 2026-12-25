@@ -21,7 +21,8 @@ scheduling. Its hooks have distinct responsibilities.
   16 frames of stack headroom before local wakeup so recursion failure
   leaves a pending future eligible for a shallow repost.
 - `_group` schedules concurrent jobs, respects a shared close timeout,
-  preserves completed failures and cancels and drains outstanding tasks.
+  preserves completed failures and registers `_consume` as a done callback
+  before cancelling pending tasks without waiting for them to finish.
   `_attempts` yields native retry decisions and awaits the requested delays.
 
 Keep all 13 public async classes free of single-underscore bridge members

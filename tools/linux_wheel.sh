@@ -95,7 +95,7 @@ PY
     -v /var/run/docker.sock:/var/run/docker.sock \
     -e SQLAERO_TEST_MYSQL_ROOT -e SQLAERO_NATIVE_MYSQL=1 \
     -e SQLAERO_TEST_MYSQL_PORT_84 -e SQLAERO_TEST_MYSQL_PORT_97 \
-    -e RUN_STATIC_CHECKS -e RUN_CORE_TESTS -e RUN_INTERNAL_PROBES \
+    -e RUN_STATIC_CHECKS -e RUN_CORE_TESTS \
     -e SQLAERO_TEST_TLS="$SQLAERO_TEST_MYSQL_ROOT/tls" \
     -e SQLAERO_TEST_MUTABLE_TLS_ROOT -e SQLAERO_TEST_CALLPROC_PREFIX \
     -e LINUX_LIBC -e PYTHON_MINOR -e PYTHON_FLAVOR -e LINUX_IMAGE_DIGEST \
@@ -219,22 +219,20 @@ if [[ "$mode" != packaging ]]; then
   phase original-test test_package python original
 fi
 if [[ "$mode" == probe ]]; then
-  if [[ "${RUN_INTERNAL_PROBES:-0}" == 1 ]]; then
-    phase internal-build maturin build --release --locked --target "$target" --features internal-probes \
-      --compatibility "$compatibility" --interpreter python --out internal-wheels
-    if [[ "$LINUX_LIBC" == musl ]]; then
-      python tools/release_artifacts.py add-musl-licenses --wheel internal-wheels/*.whl
-    fi
-    python -m pip install --force-reinstall --no-deps internal-wheels/*.whl
-    python tools/release_artifacts.py identity --kind original --wheel internal-wheels/*.whl \
-      --output "$evidence/internal/identity.json"
-    python tests/_native_signal.py --pytest -q --internal-probes tests/test_async_*.py \
-      --junitxml="$evidence/internal.xml"
-    python tools/release_artifacts.py probe-results --xml "$evidence/internal.xml" \
-      --providers "$evidence/original-providers.json" --allow-skips "$evidence/internal-skips.json"
-    python -I -B tools/test_hygiene.py verify-junit --xml "$evidence/internal.xml" \
-      --allow-skips-json "$evidence/internal-skips.json"
+  phase internal-build maturin build --release --locked --target "$target" --features internal-probes \
+    --compatibility "$compatibility" --interpreter python --out internal-wheels
+  if [[ "$LINUX_LIBC" == musl ]]; then
+    python tools/release_artifacts.py add-musl-licenses --wheel internal-wheels/*.whl
   fi
+  python -m pip install --force-reinstall --no-deps internal-wheels/*.whl
+  python tools/release_artifacts.py identity --kind original --wheel internal-wheels/*.whl \
+    --output "$evidence/internal/identity.json"
+  python tests/_native_signal.py --pytest -q --internal-probes tests/test_async_*.py \
+    --junitxml="$evidence/internal.xml"
+  python tools/release_artifacts.py probe-results --xml "$evidence/internal.xml" \
+    --providers "$evidence/original-providers.json" --allow-skips "$evidence/internal-skips.json"
+  python -I -B tools/test_hygiene.py verify-junit --xml "$evidence/internal.xml" \
+    --allow-skips-json "$evidence/internal-skips.json"
   exit
 fi
 if [[ "$mode" == build && "$PYTHON_MINOR" == 3.13 ]]; then

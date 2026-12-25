@@ -243,7 +243,6 @@ jobs:
           PYTHON_MINOR: ${{ inputs.python || '3.13' }}
           EVIDENCE_DIR: probe-evidence
           WHEEL_DIR: probe-wheels
-          RUN_INTERNAL_PROBES: "1"
         run: bash tools/linux_wheel.sh host "${{ inputs.published && 'pypi' || 'probe' }}"
       - name: Stop only this jobs isolated servers
         if: always()
