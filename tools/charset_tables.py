@@ -1,5 +1,9 @@
 """Generate factual MySQL codec tables from the two private test instances.
 
+The default run updates crates/sqlaero-core/src/charset/single_byte.rs.
+With --lexer it updates lexer_space.rs in the same directory instead.
+--output-dir controls observation and identity files only.
+
 This is a bounded build-time data extractor, not a product runtime codec.
 It copies no server source code; every mapping is an observed SQL result.
 """
@@ -148,7 +152,7 @@ def emit(output_dir: Path, names: list[str], tables: dict[str, list[tuple[int, i
             lines.append("        " + ", ".join(f"(0x{point:X}, 0x{byte:02X})" for point, byte in entries[offset:offset + 8]) + ",")
         lines.append("    ],")
     lines.append("];\n")
-    output = ROOT / "crates/sqlaero-core/src/charset/single_byte.rs"
+    output = output_file(ROOT / "crates/sqlaero-core/src/charset", "single_byte.rs")
     output.write_text("\n".join(lines))
     identity = {
         "names": names, "observations_per_server": 24 * 256,
@@ -302,7 +306,7 @@ def lexer_space(input_dir: Path, output_dir: Path) -> None:
             masks = [sum(1 << bit for bit in range(64) if flags[name][base + bit]) for base in range(0, 256, 64)]
             output.append("    [" + ", ".join(f"0x{mask:016X}" for mask in masks) + f"], // {name}")
         output.append("];\n")
-    path = ROOT / "crates/sqlaero-core/src/charset/lexer_space.rs"
+    path = output_file(ROOT / "crates/sqlaero-core/src/charset", "lexer_space.rs")
     path.write_text("\n".join(output))
     output_file(output_dir, "lexer-space-identity.json").write_text(json.dumps({
         "observations_per_server": len(seen), "both_identical": True,

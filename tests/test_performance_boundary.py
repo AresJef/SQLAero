@@ -5,6 +5,7 @@
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from argparse import Namespace
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -43,15 +44,28 @@ def test_network_recipe_requires_an_explicit_fixture(
         network_target(case, None, {})
 
 
+@pytest.mark.parametrize("fields", [
+    {}, {"port": None}, {"port": ""}, {"port": "abc"}, {"port": "15384"},
+    {"port": True}, {"port": 15384.0}, {"port": 0}, {"port": 65536},
+])
+def test_tcp_requires_valid_fixture_port(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fields: dict[str, object],
+) -> None:
+    (tmp_path / "97").mkdir()
+    (tmp_path / "97/state.json").write_text(json.dumps({"test_password": "fixture-only", **fields}))
+    monkeypatch.setenv("SQLAERO_TEST_MYSQL_ROOT", str(tmp_path))
+    case = Case("connect/97/tcp/disabled/cached", {"server": "97", "transport": "tcp"}, "connect")
+    with pytest.raises(ValueError, match="port"):
+        network_target(case, None, {})
+
+
 @pytest.mark.parametrize("current", [False, True])
 def test_connection_measurement_prepares_each_public_key_contract(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, current: bool,
 ) -> None:
-    import json
-
     (tmp_path / '84').mkdir()
     (tmp_path / '84/state.json').write_text(json.dumps({
-        'test_password': 'owned-test-only', 'port': 13384,
+        'test_password': 'owned-test-only', 'port': 15384,
     }))
     monkeypatch.setenv('SQLAERO_TEST_MYSQL_ROOT', str(tmp_path))
     observed: dict[str, object] = {}
@@ -77,7 +91,7 @@ def test_connection_measurement_prepares_each_public_key_contract(
     task.call()
     assert observed['key'] == tmp_path / '84/data/public_key.pem'
     assert observed['contract'] == ('current' if current else 'legacy')
-    assert observed['user'] == 'sqlaero' and observed['port'] == 13384
+    assert observed['user'] == 'sqlaero' and observed['port'] == 15384
 
 
 def test_mixed_valid_and_misspelled_case_ids_do_not_silently_reduce_coverage(tmp_path: Path) -> None:

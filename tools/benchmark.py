@@ -611,6 +611,13 @@ def output_directory(path: str | Path) -> Path:
     return directory
 
 
+def output_file(path: Path) -> Path:
+    """Reject existing links before opening a benchmark output."""
+    if path.is_symlink() or (path.exists() and path.stat().st_nlink > 1):
+        raise ValueError(f"Linked benchmark output file: {path}")
+    return path
+
+
 def load_legacy() -> Any:
     spec = importlib.util.spec_from_file_location("list_rust", required_path("SQLAERO_BENCHMARK_LEGACY"))
     if spec is None or spec.loader is None:
@@ -940,6 +947,13 @@ def target(case: Case, native: Any, legacy: Any | None, sessions: dict[str, Any]
     return network_target(case, native, sessions)
 
 
+def fixture_port(secret: dict[str, Any]) -> int:
+    port = secret.get("port")
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("Fixture state.json requires an integer port in 1..65535")
+    return port
+
+
 def network_target(case: Case, native: Any, sessions: dict[str, Any]) -> Task:
     """Use real public API calls; query preparation is never hidden in fetch."""
     spec = cast(dict[str, Any], case.value)
@@ -951,7 +965,7 @@ def network_target(case: Case, native: Any, sessions: dict[str, Any]) -> Task:
     if transport == "unix":
         settings["unix_socket"] = fixture / f"{label}.sock"
     else:
-        settings.update(host="127.0.0.1", port=int(secret.get("port", 13384 if label == "84" else 13397)))
+        settings.update(host="127.0.0.1", port=fixture_port(secret))
         settings["ssl"] = native.SSL(mode="DISABLED")
         # Only public option preparation differs between the frozen baseline
         # and the current API. Signature inspection is outside every timing.
@@ -1174,7 +1188,7 @@ def tls_target(case: Case, native: Any, sessions: dict[str, Any]) -> Task:
     if key not in sessions:
         secret = json.loads((fixture / str(spec["server"]) / "state.json").read_text())
         connection = native.connect(user="sqlaero", password=secret["test_password"],
-                                    host="127.0.0.1", port=int(secret["port"]),
+                                    host="127.0.0.1", port=fixture_port(secret),
                                     database="sqlaero_test", operation_timeout=10,
                                     ssl=native.SSL(**policy))
         info = connection.tls_info
@@ -1234,7 +1248,7 @@ def feature_settings(spec: dict[str, Any], native: Any, fixture: Path) -> dict[s
     if spec["transport"] == "unix":
         settings["unix_socket"] = fixture / f"{label}.sock"
     else:
-        settings.update(host="127.0.0.1", port=int(secret["port"]),
+        settings.update(host="127.0.0.1", port=fixture_port(secret),
                         server_public_key=fixture / label / "data/public_key.pem")
         settings["ssl"] = (native.SSL(mode="VERIFY_IDENTITY", ca_file=fixture / "tls/ca.pem",
                                        server_name="localhost") if spec["tls"] == "verified"
@@ -1384,7 +1398,7 @@ def feature_target(case: Case, native: Any, sessions: dict[str, Any]) -> Task:
             finish_local()
             directory = tempfile.TemporaryDirectory(prefix="sqlaero-feature-")
             source = Path(directory.name) / "source.tsv"
-            source.write_bytes(spec["payload"])
+            output_file(source).write_bytes(spec["payload"])
             if spec.get("mode") == "bytes":
                 source = spec["payload"]
             cursor = connection.cursor()
@@ -1754,7 +1768,7 @@ def quality(sample: dict[str, Any], minimum_ns: int) -> str | None:
 
 
 def append(path: Path, value: object) -> None:
-    with path.open("a") as stream:
+    with output_file(path).open("a") as stream:
         stream.write(json.dumps(value, sort_keys=True) + "\n")
 
 
@@ -1827,7 +1841,7 @@ def collect(args: argparse.Namespace) -> None:
     started = time.perf_counter_ns()
     deadline = started + int(args.seconds * 1e9)
     role_a = "legacy" if args.legacy else "native"
-    records_path = directory / "groups.jsonl"
+    records_path = output_file(directory / "groups.jsonl")
     existing: set[tuple[int, str, str]] = set()
     contract = {"runner_sha256": digest(Path(__file__)), "phase": args.command,
                 "python": sys.version, "machine": platform.machine(),
@@ -1838,7 +1852,7 @@ def collect(args: argparse.Namespace) -> None:
                 "config_sha256": digest(Path(args.config)) if args.config else None,
                 "specified_output_changes": output_contracts,
                 "cases": [case.identity() for case in selected]}
-    contract_path = directory / "contract.json"
+    contract_path = output_file(directory / "contract.json")
     if contract_path.exists() and json.loads(contract_path.read_text()) != contract:
         raise ValueError("Collection identity changed; preserve this run and use a new data directory")
     contract_path.write_text(json.dumps(contract, indent=2))
@@ -1855,7 +1869,7 @@ def collect(args: argparse.Namespace) -> None:
                 existing.update((cycle, case_id, order) for order in orders)
         # A partial real process cycle remains raw evidence. It is not joined
         # to a different PID; repeat its complete two-order cluster instead.
-        if args.command == "calibrate" and (directory / "config.json").exists():
+        if args.command == "calibrate" and output_file(directory / "config.json").exists():
             saved = json.loads((directory / "config.json").read_text())
             parameters.update({str(key): int(value) for key, value in saved["calls"].items()})
     metadata = {"runner_sha256": digest(Path(__file__)), "phase": args.command,
@@ -1870,7 +1884,7 @@ def collect(args: argparse.Namespace) -> None:
     rejections: Counter[str] = Counter()
     isolated: set[str] = set()
     completed = 0
-    with (directory / "workers.log").open("a") as log:
+    with output_file(directory / "workers.log").open("a") as log:
         for cycle in range(args.cycles):
             needed = [case for case in selected if any((cycle, case.id, order) not in existing
                                                        for order in ("AB", "BA"))]
@@ -1925,7 +1939,7 @@ def collect(args: argparse.Namespace) -> None:
                             n = min(10_000_000, max(n + 1, math.ceil(n * args.target_ms * 1e6 / max(fastest, 1))))
                         parameters[case.id] = n
                         append(directory / "calibration.jsonl", {"case": case.id, "n": n, "probes": probes})
-                        (directory / "config.json").write_text(json.dumps({"calls": parameters,
+                        output_file(directory / "config.json").write_text(json.dumps({"calls": parameters,
                             "cycles": args.cycles, "target_ms": args.target_ms,
                             "warmup_calls": args.warmup_calls,
                             "minimum_ms": args.minimum_ms, "runner_sha256": metadata["runner_sha256"],
@@ -1989,7 +2003,7 @@ def collect(args: argparse.Namespace) -> None:
                                 time.sleep(1)
                         if case.id in isolated:
                             break
-                    (directory / "checkpoint.json").write_text(json.dumps({
+                    output_file(directory / "checkpoint.json").write_text(json.dumps({
                         "complete_groups": len(existing), "last": [cycle, case.id],
                         "rejections": dict(rejections), "elapsed_ns": time.perf_counter_ns() - started}, indent=2))
                 print(json.dumps({"cycle_complete": cycle, "new_groups": completed}), flush=True)
@@ -2003,7 +2017,7 @@ def collect(args: argparse.Namespace) -> None:
                      "warmup_calls": args.warmup_calls,
                      "target_ms": args.target_ms, "minimum_ms": args.minimum_ms,
                      "runner_sha256": metadata["runner_sha256"], "cases": metadata["cases"]}
-    (directory / "config.json").write_text(json.dumps(config_output, indent=2))
+    output_file(directory / "config.json").write_text(json.dumps(config_output, indent=2))
     print(json.dumps({"complete": not isolated, "groups": len(existing), "elapsed_ns": time.perf_counter_ns() - started,
                       "rejections": dict(rejections), "isolated": sorted(isolated)}), flush=True)
 
@@ -2054,7 +2068,7 @@ def summarize(directory: Path) -> None:
                        "reference_mean_ns": statistics.mean(a_values),
                        "candidate_mean_ns": statistics.mean(b_values),
                        "quality": "VALID_GROUPS_ONLY", "performance": "NOT_AUTOMATICALLY_ACCEPTED"})
-    (directory / "summary.json").write_text(json.dumps({"numpy": np.__version__, "seed": 20261026,
+    output_file(directory / "summary.json").write_text(json.dumps({"numpy": np.__version__, "seed": 20261026,
         "resamples": 20000, "cluster": "real process cycle, preserving AB and BA", "cases": report}, indent=2))
     print(json.dumps({"summarized": len(report), "path": str(directory / "summary.json")}))
 
@@ -2121,7 +2135,7 @@ def smoke(directory: Path, seconds: float) -> None:
               'python': sys.version, 'platform': platform.platform(), 'machine': platform.machine(),
               'native': native_file, 'native_sha256': digest(Path(native_file)),
               'elapsed_seconds': time.monotonic() - started, 'cases': results}
-    (directory / 'performance-smoke.json').write_text(json.dumps(output, indent=2) + '\n', encoding='utf-8')
+    output_file(directory / 'performance-smoke.json').write_text(json.dumps(output, indent=2) + '\n', encoding='utf-8')
     print(json.dumps(output))
 
 
@@ -2383,7 +2397,7 @@ def parallel(args: argparse.Namespace) -> None:
         'seconds_budget': args.seconds,
         'timing_scope': 'start-barrier release through all fixed batches reaching the stop barrier; excludes preparation, checks and close',
     }
-    (directory / 'parallel-contract.json').write_text(json.dumps(contract, indent=2) + '\n')
+    output_file(directory / 'parallel-contract.json').write_text(json.dumps(contract, indent=2) + '\n')
     deadline = time.monotonic() + args.seconds
     for cycle in range(args.cycles):
         trial = parallel_trial(case, native, args.threads, args.calls, args.python_work,

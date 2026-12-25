@@ -2,6 +2,7 @@
 # pyright: reportPrivateUsage=false
 from __future__ import annotations
 
+from argparse import Namespace
 import base64
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -554,11 +555,11 @@ def test_output_changes_require_exact_native_input_output_and_spec_evidence(runn
             runner.comparison_semantics(case, old, new, {"decimal-policy": entry}, reference_hash, candidate_hash)
 
 
-def test_calibration_roundtrip_keeps_exact_output_policy_contract(
+@pytest.fixture
+def calibration(
     runner: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Exercise the controller handoff, with no synthetic timing claims."""
-    from argparse import Namespace
+) -> Namespace:
+    """Prepare an offline controller with deterministic worker samples."""
 
     case = runner.Case("escape/decimal-handoff", 7)
     old: dict[str, object] = {"type": "native-owner", "sha256": "12.5"}
@@ -597,24 +598,70 @@ def test_calibration_roundtrip_keeps_exact_output_policy_contract(
         return {"sha256": package}
 
     monkeypatch.setattr(runner, "package_identity", package_identity)
-    output = tmp_path / "calibration"
-    runner.collect(Namespace(command="calibrate", case=[case.id], prefix=[], legacy=False,
-                             output=output, config=seed, reference="A", candidate="B",
-                             cycles=1, seconds=5, target_ms=2, minimum_ms=1, warmup_calls=1))
+    return Namespace(command="calibrate", case=[case.id], prefix=[], legacy=False,
+                     output=tmp_path / "calibration", config=seed, reference="A", candidate="B",
+                     cycles=1, seconds=5, target_ms=2, minimum_ms=1, warmup_calls=1)
+
+
+def test_calibration_roundtrip_keeps_exact_output_policy_contract(
+    runner: Any, tmp_path: Path, calibration: Namespace,
+) -> None:
+    """Exercise the controller handoff, with no synthetic timing claims."""
+    output = calibration.output
+    expected = json.loads(calibration.config.read_text())["specified_output_changes"]
+    runner.collect(calibration)
     contract = json.loads((output / "contract.json").read_text())
     assert contract["runner_sha256"] == hashlib.sha256(Path(runner.__file__).read_bytes()).hexdigest()
     saved = json.loads((output / "config.json").read_text())
-    assert saved["specified_output_changes"] == {case.id: entry}
+    assert saved["specified_output_changes"] == expected
     groups = [json.loads(line) for line in (output / "groups.jsonl").read_text().splitlines()]
     assert len(groups) == 2
     assert all(group["comparison_semantics"] == "SPECIFIED_OUTPUT_CHANGE" for group in groups)
     measured = tmp_path / "measurement"
-    runner.collect(Namespace(command="run", case=[case.id], prefix=[], legacy=False,
+    runner.collect(Namespace(command="run", case=calibration.case, prefix=[], legacy=False,
                              output=measured, config=output / "config.json", reference="A", candidate="B",
                              cycles=1, seconds=5, target_ms=2, minimum_ms=1, warmup_calls=1))
     measured_groups = [json.loads(line) for line in (measured / "groups.jsonl").read_text().splitlines()]
     assert len(measured_groups) == 2
     assert all(group["comparison_semantics"] == "SPECIFIED_OUTPUT_CHANGE" for group in measured_groups)
+
+
+@pytest.mark.parametrize("filename", ["checkpoint.json", "invocations.jsonl", "workers.log"])
+@pytest.mark.parametrize("link", ["hardlink", "symlink"] if sys.platform != "win32" else ["hardlink"])
+def test_benchmark_output_rejects_links(
+    runner: Any, tmp_path: Path, calibration: Namespace, filename: str, link: str,
+) -> None:
+    calibration.output.mkdir()
+    original = tmp_path / "original"
+    original.write_bytes(b"unchanged")
+    output = calibration.output / filename
+    if link == "symlink":
+        output.symlink_to(original)
+    else:
+        output.hardlink_to(original)
+    with pytest.raises(ValueError):
+        runner.collect(calibration)
+    assert original.read_bytes() == b"unchanged"
+
+
+def test_benchmark_resume_overwrites_config_and_appends_invocations(
+    runner: Any, calibration: Namespace,
+) -> None:
+    runner.collect(calibration)
+    output = calibration.output
+    config = output / "config.json"
+    saved = json.loads(config.read_text())
+    config.write_text(json.dumps({**saved, "obsolete": True}))
+    groups = (output / "groups.jsonl").read_bytes()
+    invocations = output / "invocations.jsonl"
+    first = invocations.read_text().splitlines()
+    assert len(first) == 1
+    runner.collect(calibration)
+    assert json.loads(config.read_text()) == saved
+    assert (output / "groups.jsonl").read_bytes() == groups
+    resumed = invocations.read_text().splitlines()
+    assert len(resumed) == 2 and resumed[:1] == first
+    assert json.loads(resumed[1])["phase"] == "calibrate"
 
 
 @pytest.mark.parametrize('protected', ['evidence', 'dist'])
