@@ -949,8 +949,12 @@ def target(case: Case, native: Any, legacy: Any | None, sessions: dict[str, Any]
 
 def fixture_port(secret: dict[str, Any]) -> int:
     port = secret.get("port")
+    if isinstance(port, str) and port.isascii() and port.isdecimal():
+        digits = port.lstrip("0")
+        if 1 <= len(digits) <= 5:
+            port = int(digits)
     if type(port) is not int or not 1 <= port <= 65535:
-        raise ValueError("Fixture state.json requires an integer port in 1..65535")
+        raise ValueError("Fixture state.json requires an integer or ASCII decimal port in 1..65535")
     return port
 
 

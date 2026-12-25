@@ -45,7 +45,9 @@ def test_network_recipe_requires_an_explicit_fixture(
 
 
 @pytest.mark.parametrize("fields", [
-    {}, {"port": None}, {"port": ""}, {"port": "abc"}, {"port": "15384"},
+    {}, {"port": None}, {"port": ""}, {"port": " "}, {"port": "abc"},
+    {"port": " 15384 "}, {"port": "+15384"}, {"port": "-1"}, {"port": "15384.0"},
+    {"port": "１５３８４"}, {"port": "0"}, {"port": "65536"}, {"port": False},
     {"port": True}, {"port": 15384.0}, {"port": 0}, {"port": 65536},
 ])
 def test_tcp_requires_valid_fixture_port(
@@ -59,13 +61,14 @@ def test_tcp_requires_valid_fixture_port(
         network_target(case, None, {})
 
 
+@pytest.mark.parametrize("port", ["15384", 15384])
 @pytest.mark.parametrize("current", [False, True])
 def test_connection_measurement_prepares_each_public_key_contract(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, current: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, current: bool, port: str | int,
 ) -> None:
     (tmp_path / '84').mkdir()
     (tmp_path / '84/state.json').write_text(json.dumps({
-        'test_password': 'owned-test-only', 'port': 15384,
+        'test_password': 'owned-test-only', 'port': port,
     }))
     monkeypatch.setenv('SQLAERO_TEST_MYSQL_ROOT', str(tmp_path))
     observed: dict[str, object] = {}
@@ -91,7 +94,8 @@ def test_connection_measurement_prepares_each_public_key_contract(
     task.call()
     assert observed['key'] == tmp_path / '84/data/public_key.pem'
     assert observed['contract'] == ('current' if current else 'legacy')
-    assert observed['user'] == 'sqlaero' and observed['port'] == 15384
+    assert observed['user'] == 'sqlaero'
+    assert type(observed['port']) is int and observed['port'] == 15384
 
 
 def test_mixed_valid_and_misspelled_case_ids_do_not_silently_reduce_coverage(tmp_path: Path) -> None:
