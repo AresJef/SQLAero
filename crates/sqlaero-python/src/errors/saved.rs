@@ -12,6 +12,37 @@ use sqlaero_core::error::ClientErrorCode;
 use std::borrow::Cow;
 use std::ffi::CStr;
 
+/// One GC-visible snapshot, shared by distinct strong follower references.
+#[pyclass]
+pub(crate) struct SavedFailureOwner(Option<SavedFailure>);
+
+impl SavedFailureOwner {
+    pub(crate) fn capture(py: Python<'_>, error: &PyErr) -> PyResult<Py<Self>> {
+        py_util::py_new(py, Self(Some(SavedFailure::capture(py, error)?)))
+    }
+    pub(crate) fn restore(&self, py: Python<'_>) -> PyErr {
+        self.0
+            .as_ref()
+            .map_or_else(|| memory_error(py), |saved| saved.restore(py))
+    }
+}
+
+#[pymethods]
+impl SavedFailureOwner {
+    fn __traverse__(
+        &self,
+        visit: pyo3::class::PyVisit<'_>,
+    ) -> Result<(), pyo3::class::PyTraverseError> {
+        if let Some(saved) = &self.0 {
+            saved.traverse(&visit)?;
+        }
+        Ok(())
+    }
+    fn __clear__(&mut self) {
+        self.0 = None;
+    }
+}
+
 /// A bounded, frame-free failure boundary owned only by the Python binding.
 /// No exception instance, traceback, arbitrary arguments or custom state survive.
 pub(crate) struct SavedFailure {

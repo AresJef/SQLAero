@@ -15,6 +15,13 @@ use pyo3::{
 };
 use std::sync::{Arc, Mutex};
 
+/// Initialize internal types without publishing them on the module.
+pub(crate) fn prewarm(py: Python<'_>) -> PyResult<()> {
+    crate::class_type::<PolarsWatch>(py)?;
+    crate::class_type::<_ArrowStreamExport>(py)?;
+    Ok(())
+}
+
 #[pyclass(frozen)]
 pub(super) struct _ArrowStreamExport(pub(super) Mutex<Option<(SchemaRef, Vec<RecordBatch>)>>);
 #[pymethods]
@@ -26,14 +33,14 @@ impl _ArrowStreamExport {
         requested_schema: Option<Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyCapsule>> {
         let _ = requested_schema;
-        let (schema, batches) = self
+        let stream = self
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-            .ok_or_else(|| {
-                errors::client(py, Code::SessionState, "Arrow stream already consumed")
-            })?;
+            .take();
+        let (schema, batches) = stream.ok_or_else(|| {
+            errors::client(py, Code::SessionState, "Arrow stream already consumed")
+        })?;
         let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
         let stream = FFI_ArrowArrayStream::new(py_util::boxed(py, reader)?);
         py_util::capsule_from_value(py, stream, c"arrow_array_stream")
@@ -80,8 +87,7 @@ pub(super) fn watch_polars<'py>(
     copies: Vec<Arc<ChargeToken>>,
 ) -> PyResult<Bound<'py, PolarsWatch>> {
     let py = frame.py();
-    crate::class_type::<PolarsWatch>(py)?;
-    let watch = Bound::new(py, PolarsWatch(Mutex::new(None)))?;
+    let watch = crate::py_util::bound_new(py, PolarsWatch(Mutex::new(None)))?;
     let reference = PyWeakrefReference::new_with(frame, &watch)?;
     // CPython does not retain weakrefs. Keep this registration alive through
     // its callback, never the frame. Commit or referent death breaks the link
@@ -143,10 +149,7 @@ pub(super) fn export(
         .map_err(|_| errors::memory_error(py))?;
     charges.extend(copies.iter().cloned());
     let mut watch = None;
-    // Bound::new uses type_object_raw, which panics on cold initialization
-    // failure. Initialize privately and propagate the allocation error first.
-    crate::class_type::<_ArrowStreamExport>(py)?;
-    let export = Bound::new(
+    let export = crate::py_util::bound_new(
         py,
         _ArrowStreamExport(Mutex::new(Some((plan.schema.clone(), batches)))),
     )?;

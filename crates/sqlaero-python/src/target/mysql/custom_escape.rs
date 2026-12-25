@@ -261,7 +261,10 @@ fn asynchronous_converter(converter: &Bound<'_, PyAny>, types: &ConverterTypes) 
                 let seen = wrappers.get_or_insert_with(HashSet::new);
                 seen.try_reserve(1).map_err(|_| errors::memory_error(py))?;
                 if pointer == first || !seen.insert(pointer) {
-                    return Err(PyTypeError::new_err("cyclic CustomEscape converter"));
+                    return Err(crate::errors::builtin_message::<PyTypeError>(
+                        py,
+                        "cyclic CustomEscape converter",
+                    ));
                 }
             } else {
                 first_wrapper = Some(pointer);
@@ -304,7 +307,8 @@ impl CustomEscape {
             let _conversion = Conversion::enter(py)?;
             let types = converter_types(py)?;
             if asynchronous_converter(&converter, types)? {
-                return Err(PyTypeError::new_err(
+                return Err(crate::errors::builtin_message::<PyTypeError>(
+                    py,
                     "CustomEscape requires a synchronous converter",
                 ));
             }
@@ -314,7 +318,8 @@ impl CustomEscape {
             if !result.is_exact_instance_of::<PyString>() && result.get_type().is(&types.coroutine)
             {
                 result.call_method0("close")?;
-                return Err(PyTypeError::new_err(
+                return Err(crate::errors::builtin_message::<PyTypeError>(
+                    py,
                     "CustomEscape converter returned a coroutine",
                 ));
             }

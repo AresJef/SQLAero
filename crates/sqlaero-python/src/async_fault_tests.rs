@@ -473,3 +473,67 @@ else:
         },
     )
 }
+
+#[test]
+fn reentrant_resource_drop_and_shared_failure_cycles() -> PyResult<()> {
+    crate::in_fresh_process(["cycles"], |_| {
+        Python::initialize();
+        Python::attach(|py| {
+            let module = PyModule::new(py, "native")?;
+            crate::_sqlaero(&module)?;
+            let globals = dict_new(py)?;
+            globals.set_item("native", module)?;
+            py.run(c"
+import asyncio, gc, faulthandler
+faulthandler.dump_traceback_later(10, exit=True)
+events = []
+class Reenter:
+    def __del__(self):
+        acquisition.claim(None)
+        events.append('returned')
+acquisition = native._AsyncAcquire(lambda: None)
+acquisition.claim(Reenter())
+acquisition.claim(None)
+assert events == ['returned']
+events.clear()
+
+class Loop:
+    __slots__ = ('link',)
+    def __del__(self):
+        events.append('loop')
+
+def make_cycle(count):
+    loop = Loop()
+    asyncio.events._set_running_loop(loop)
+    try:
+        pool = native.AsyncPool(native.ConnectOptions(user='offline'), max_size=1)
+        warm = pool._start(True)
+        if not count:
+            loop.link = warm
+            assert gc.is_tracked(warm)
+            return
+        index, operation = warm.reserve()
+        followers = [pool._start(True) for _ in range(count)]
+        class Failure(Exception):
+            marker = Loop()
+        Failure.marker.link = followers
+        failure = Failure('dial')
+        failure.add_note('retained')
+        warm.failed(index, failure)
+        owners = [next(x for x in gc.get_referents(f) if type(x).__name__ == 'SavedFailureOwner') for f in followers]
+        assert all(x is owners[0] for x in owners)
+        assert Failure in gc.get_referents(owners[0])
+    finally:
+        asyncio.events._set_running_loop(None)
+
+for count in (0, 1, 4):
+    make_cycle(count)
+    gc.collect()
+    gc.collect()
+    assert len(events) == (2 if count else 1), (count, events)
+    events.clear()
+faulthandler.cancel_dump_traceback_later()
+", Some(&globals), None)
+        })
+    })
+}

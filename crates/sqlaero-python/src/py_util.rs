@@ -9,6 +9,39 @@ use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple, PyT
 use std::fmt::{self, Write};
 use std::sync::OnceLock;
 
+/// Resolve a cold PyClass without entering PyO3's infallible type_object_raw.
+/// PyO3 wraps a failed type allocation in a RuntimeError with the original cause.
+pub(crate) fn class_type<T: pyo3::PyClass>(
+    py: Python<'_>,
+) -> PyResult<&Bound<'_, pyo3::types::PyType>> {
+    T::lazy_type_object().get_or_try_init(py).map_err(|error| {
+        if error.is_instance_of::<pyo3::exceptions::PyRuntimeError>(py)
+            && let Some(cause) = error.cause(py)
+            && cause.is_instance_of::<pyo3::exceptions::PyMemoryError>(py)
+        {
+            return cause;
+        }
+        error
+    })
+}
+
+/// Resolve the type fallibly before PyO3 enters its allocation path.
+pub(crate) fn bound_new<T>(py: Python<'_>, value: T) -> PyResult<Bound<'_, T>>
+where
+    T: pyo3::PyClass + Into<pyo3::PyClassInitializer<T>>,
+{
+    class_type::<T>(py)?;
+    Bound::new(py, value)
+}
+
+/// Create an owned reference after fallible type initialization.
+pub(crate) fn py_new<T>(py: Python<'_>, value: T) -> PyResult<Py<T>>
+where
+    T: pyo3::PyClass + Into<pyo3::PyClassInitializer<T>>,
+{
+    bound_new(py, value).map(Bound::unbind)
+}
+
 /// Read type flags without Python attribute lookup or integer allocation.
 pub(crate) fn type_flags(typ: &Bound<'_, PyType>) -> std::ffi::c_ulong {
     // SAFETY: The bound reference keeps the type alive on this attached thread.
@@ -276,6 +309,11 @@ pub(crate) fn codepoints<'py>(py: Python<'py>, data: &[u32]) -> PyResult<Bound<'
 /// Allocate one boundary-owned strategy fallibly, using the same global
 /// allocation/layout that Box will later release. No upstream storage is read.
 pub(crate) fn boxed<T>(py: Python<'_>, value: T) -> PyResult<Box<T>> {
+    try_boxed(value).map_err(|()| errors::memory_error(py))
+}
+
+/// Allocate on a detached worker without constructing a Python exception.
+pub(crate) fn try_boxed<T>(value: T) -> Result<Box<T>, ()> {
     let layout = std::alloc::Layout::new::<T>();
     let pointer = if layout.size() == 0 {
         std::ptr::NonNull::<T>::dangling()
@@ -283,7 +321,7 @@ pub(crate) fn boxed<T>(py: Python<'_>, value: T) -> PyResult<Box<T>> {
         // SAFETY: Layout::new is valid for T; alloc returns suitably aligned
         // storage or NULL. NULL is checked before any write or ownership move.
         let raw = unsafe { std::alloc::alloc(layout) }.cast::<T>();
-        std::ptr::NonNull::new(raw).ok_or_else(|| errors::memory_error(py))?
+        std::ptr::NonNull::new(raw).ok_or(())?
     };
     // SAFETY: this is the unique suitably aligned allocation for exactly T
     // (or its valid ZST dangling pointer). Initialize before giving Box the
@@ -819,7 +857,12 @@ unsafe extern "C" fn capsule_box_destructor<T>(capsule: *mut pyo3::ffi::PyObject
     if !ptr.is_null() {
         // SAFETY: this destructor is paired with the original Box<T> pointer.
         // The capsule is dying and relinquishes its sole ownership here.
-        drop(unsafe { Box::<T>::from_raw(ptr.cast()) });
+        let value = unsafe { Box::<T>::from_raw(ptr.cast()) };
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(value)))
+        {
+            // A panic payload can itself have a panicking destructor.
+            std::mem::forget(payload);
+        }
     }
 }
 
@@ -913,4 +956,23 @@ mod capsule_tests {
             assert_eq!(count.load(Ordering::SeqCst), 1);
         });
     }
+}
+
+#[cfg(test)]
+#[test]
+fn capsule_contains_panicking_drop() -> PyResult<()> {
+    struct PanicOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            panic!("injected capsule destructor failure");
+        }
+    }
+    Python::initialize();
+    Python::attach(|py| {
+        let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        drop(capsule_from_value(py, PanicOnDrop(ran.clone()), c"test")?);
+        assert!(ran.load(std::sync::atomic::Ordering::SeqCst));
+        Ok(())
+    })
 }

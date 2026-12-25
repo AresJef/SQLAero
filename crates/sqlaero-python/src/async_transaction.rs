@@ -270,10 +270,12 @@ impl Transaction {
     }
     fn _claim(&self, py: Python<'_>, cursor: Py<PyAny>) -> PyResult<()> {
         self.connection.get().check(py)?;
-        *self
+        let old = self
             .cursor
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cursor);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .replace(cursor);
+        drop(old);
         self.claimed();
         Ok(())
     }
@@ -287,14 +289,14 @@ impl Transaction {
             .cursor
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-            .ok_or_else(|| {
-                errors::client(
-                    py,
-                    ClientErrorCode::SessionState,
-                    "Transaction has no active cursor",
-                )
-            })?;
+            .take();
+        let cursor = cursor.ok_or_else(|| {
+            errors::client(
+                py,
+                ClientErrorCode::SessionState,
+                "Transaction has no active cursor",
+            )
+        })?;
         self.reset_budget(py).inspect_err(|_| self.__clear__())?;
         Ok(cursor)
     }
@@ -304,8 +306,11 @@ impl Transaction {
     fn __repr__(&self) -> &'static str {
         "_AsyncTransaction()"
     }
-    fn __reduce__(&self) -> PyResult<()> {
-        Err(PyTypeError::new_err("cannot pickle a transaction"))
+    fn __reduce__(&self, py: Python<'_>) -> PyResult<()> {
+        Err(crate::errors::builtin_message::<PyTypeError>(
+            py,
+            "cannot pickle a transaction",
+        ))
     }
     fn __traverse__(
         &self,

@@ -154,6 +154,12 @@ pub(crate) struct NumpyArrayApi {
     boolean: Canonical,
 }
 
+/// Initialize internal types without publishing them on the module.
+pub(crate) fn prewarm(py: Python<'_>) -> PyResult<()> {
+    crate::class_type::<MaskedType>(py)?;
+    Ok(())
+}
+
 // NumPy can import numpy.ma on first attribute access. These keys and the
 // first qualified mask base stay with this interpreter's array API.
 #[pyclass(frozen)]
@@ -327,7 +333,7 @@ impl NumpyArrayApi {
             base,
             flags,
             schemas: crate::py_util::tuple_from_ready_vec(py, schemas)?.unbind(),
-            masked: Py::new(py, MaskedType::new(module)?)?,
+            masked: crate::py_util::py_new(py, MaskedType::new(module)?)?,
             datetime_data: datetime_data.clone().unbind(),
             item,
             record,

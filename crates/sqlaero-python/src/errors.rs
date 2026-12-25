@@ -15,7 +15,7 @@ use std::sync::Mutex;
 mod diagnostics;
 mod saved;
 pub(crate) use diagnostics::ErrorInfo;
-pub(crate) use saved::{SavedFailure, intrinsic_error_summary};
+pub(crate) use saved::{SavedFailure, SavedFailureOwner, intrinsic_error_summary};
 use saved::{intrinsic_argument_summary, native_summary, saved_summary};
 
 pub(crate) fn template_error(py: Python<'_>, error: TemplateError) -> PyErr {
@@ -710,8 +710,8 @@ fn native_display<'py>(
 
 /// Register all public native exceptions, immutable diagnostics and code enums.
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add_class::<SQLAeroError>()?;
-    module.add_class::<ErrorInfo>()?;
+    crate::register_class::<SQLAeroError>(module)?;
+    crate::register_class::<ErrorInfo>(module)?;
     let py = module.py();
     module.add("InterfaceError", py.get_type::<InterfaceError>())?;
     module.add("InterfaceBusyError", py.get_type::<InterfaceBusyError>())?;

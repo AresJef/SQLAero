@@ -23,7 +23,7 @@ fn entries<'py, T>(
     let py = value.py();
     let tuple = if value.is_instance_of::<PyTuple>() || value.is_instance_of::<PyList>() {
         crate::input::sequence::snapshot_tuple_or_list(value, || {
-            PyTypeError::new_err("expected a tuple or list")
+            crate::errors::builtin_message::<PyTypeError>(py, "expected a tuple or list")
         })?
     } else {
         py_util::tuple_from_ready(py, [value.clone()])?
@@ -343,7 +343,10 @@ impl Retry {
     fn __aiter__(slf: PyRef<'_, Self>) -> PyResult<Py<PyAny>> {
         let py = slf.py();
         Ok(crate::async_bridge::module(py)?
-            .call_method1("_attempts", (Py::new(py, Self::__iter__(slf))?,))?
+            .call_method1(
+                "_attempts",
+                (crate::py_util::py_new(py, Self::__iter__(slf))?,),
+            )?
             .unbind())
     }
     fn __iter__(slf: PyRef<'_, Self>) -> RetryIterator {

@@ -43,6 +43,7 @@ pub(super) enum Failure {
     Query(QueryError),
     Connect(ConnectError),
     Access(AccessError),
+    Memory,
     Unavailable,
 }
 impl Failure {
@@ -51,7 +52,8 @@ impl Failure {
             Self::Query(e) => errors::query(py, e),
             Self::Connect(e) => errors::establish(py, e),
             Self::Access(e) => errors::access(py, e),
-            Self::Unavailable => super::invalid(),
+            Self::Memory => errors::memory_error(py),
+            Self::Unavailable => super::invalid(py),
         }
     }
 }
@@ -180,6 +182,7 @@ impl async_rt::ForkTransport for Peer {
 }
 
 pub(super) struct Work {
+    ticket: Option<sqlaero_core::session::shared::OperationSettlement>,
     delay: Option<Duration>,
     dial: Option<(u16, bool)>,
     request: Option<Request>,
@@ -188,6 +191,32 @@ pub(super) struct Work {
     cut: usize,
 }
 impl Work {
+    pub(super) fn prepare(
+        &mut self,
+        py: Python<'_>,
+        peer: &Arc<Peer>,
+        settling: Arc<AtomicBool>,
+    ) -> PyResult<()> {
+        if self.delay.is_some() || self.dial.is_some() {
+            return Ok(());
+        }
+        let counter = Arc::downgrade(peer);
+
+        self.ticket = Some(crate::py_util::boxed(py, move |restored| {
+            if let Some(peer) = counter.upgrade() {
+                let mut queue = lock(&peer.queue);
+                if queue.0 == 1 {
+                    queue.0 = 0;
+                    queue.1 += 1;
+                }
+                peer.reusable.store(restored, SeqCst);
+                peer.settlements.fetch_add(1, SeqCst);
+            }
+            settling.store(false, SeqCst);
+        })?);
+        Ok(())
+    }
+
     pub(super) fn slow(milliseconds: u16) -> Self {
         Self {
             delay: Some(Duration::from_millis(u64::from(milliseconds))),
@@ -196,6 +225,7 @@ impl Work {
     }
     pub(super) fn connect(port: u16, tls: bool, timeout: Duration) -> Self {
         Self {
+            ticket: None,
             delay: None,
             dial: Some((port, tls)),
             request: None,
@@ -206,6 +236,7 @@ impl Work {
     }
     pub(super) fn request(request: Request, budget: IoBudget, stream: bool, cut: usize) -> Self {
         Self {
+            ticket: None,
             delay: None,
             dial: None,
             request: Some(request),
@@ -216,6 +247,7 @@ impl Work {
     }
     pub(super) fn resume(cut: usize) -> Self {
         Self {
+            ticket: None,
             delay: None,
             dial: None,
             request: None,
@@ -369,7 +401,7 @@ impl Drop for ColdRegistration {
     }
 }
 
-pub(super) async fn drive(weak: &Weak<Shared>, work: Work) -> Outcome {
+pub(super) async fn drive(weak: &Weak<Shared>, mut work: Work) -> Outcome {
     let gate = async_rt::current_blocking_gate().ok_or(Failure::Unavailable)?;
     if let Some(delay) = work.delay {
         tokio::task::spawn_blocking(move || std::thread::sleep(delay))
@@ -385,20 +417,7 @@ pub(super) async fn drive(weak: &Weak<Shared>, work: Work) -> Outcome {
         return dial(peer, cancel, port, secure, work.budget, &gate).await;
     }
     let peer = Arc::downgrade(&shared.peer);
-    let counter = peer.clone();
-    let settling = shared.settling.clone();
-    let ticket = Some(Box::new(move |restored| {
-        if let Some(peer) = counter.upgrade() {
-            let mut queue = lock(&peer.queue);
-            if queue.0 == 1 {
-                queue.0 = 0;
-                queue.1 += 1;
-            }
-            peer.reusable.store(restored, SeqCst);
-            peer.settlements.fetch_add(1, SeqCst);
-        }
-        settling.store(false, SeqCst);
-    }) as sqlaero_core::session::shared::OperationSettlement);
+    let ticket = work.ticket.take();
     let (connection, lease, stream, _registration) = {
         let mut state = lock(&shared.state);
         if state.phase != Phase::Running {
@@ -439,7 +458,8 @@ pub(super) async fn drive(weak: &Weak<Shared>, work: Work) -> Outcome {
     }
     // Freeze the actual native future at a poll boundary. Cancellation settles
     // the slot immediately even while the peer keeps this destructor delayed.
-    let mut future: Parked = Box::pin(exchange);
+    let mut future: Parked =
+        Box::into_pin(crate::py_util::try_boxed(exchange).map_err(|()| Failure::Memory)?);
     for _ in 0..cut {
         let poll = std::future::poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await;
         if let Poll::Ready(result) = poll {

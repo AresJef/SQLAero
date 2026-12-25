@@ -58,8 +58,8 @@ pub(crate) fn module(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
 fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
     value.lock().unwrap_or_else(PoisonError::into_inner)
 }
-fn invalid() -> PyErr {
-    PyRuntimeError::new_err("inactive asynchronous operation")
+fn invalid(py: Python<'_>) -> PyErr {
+    errors::builtin_message::<PyRuntimeError>(py, "inactive asynchronous operation")
 }
 fn wrong_loop(py: Python<'_>) -> PyErr {
     errors::client(
@@ -86,6 +86,15 @@ fn running(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
 enum Reference {
     Weak(Py<PyWeakrefReference>),
     Strong(Py<PyAny>),
+}
+
+/// Initialize internal types without publishing them on the module.
+pub(crate) fn prewarm(py: Python<'_>) -> PyResult<()> {
+    crate::class_type::<Drain>(py)?;
+    crate::class_type::<Confirm>(py)?;
+    crate::class_type::<Posted>(py)?;
+    crate::class_type::<Packet>(py)?;
+    Ok(())
 }
 
 #[pyclass(frozen, name = "_BoundLoop", module = "sqlaero._sqlaero")]
@@ -122,7 +131,11 @@ impl BoundLoop {
             return Err(wrong_loop(py));
         }
         let current = running(py)?;
-        let matches = match &*lock(&self.reference) {
+        let reference = lock(&self.reference).as_ref().map(|entry| match entry {
+            Reference::Strong(value) => Reference::Strong(value.clone_ref(py)),
+            Reference::Weak(value) => Reference::Weak(value.clone_ref(py)),
+        });
+        let matches = match &reference {
             Some(Reference::Strong(value)) => current.is(value),
             Some(Reference::Weak(value)) => value
                 .bind(py)
@@ -184,7 +197,8 @@ impl Acquire {
                 "acquisition already consumed",
             ));
         }
-        lock(&self.factory).take().ok_or_else(invalid)
+        let factory = lock(&self.factory).take();
+        factory.ok_or_else(|| invalid(py))
     }
 }
 impl Drop for Acquire {
@@ -225,7 +239,8 @@ impl Acquire {
         module(py)?.call_method1("_enter", (slf, factory))
     }
     fn claim(&self, resource: Py<PyAny>) {
-        *lock(&self.resource) = Some(resource);
+        let old = lock(&self.resource).replace(resource);
+        drop(old);
     }
     fn __aexit__<'py>(
         slf: &Bound<'py, Self>,
@@ -236,10 +251,8 @@ impl Acquire {
         module(slf.py())?.call_method1("_release", (slf, _ty, _value, _tb))
     }
     fn release(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let resource = lock(&self.resource)
-            .as_ref()
-            .map(|peer| peer.clone_ref(py))
-            .ok_or_else(invalid)?;
+        let resource = lock(&self.resource).as_ref().map(|peer| peer.clone_ref(py));
+        let resource = resource.ok_or_else(|| invalid(py))?;
         if let Ok(peer) = resource.cast_bound::<Client>(py) {
             peer.get().check(py)?;
         } else {
@@ -248,21 +261,20 @@ impl Acquire {
                 .get()
                 .check(py)?;
         }
-        let claimed = lock(&self.resource)
-            .take_if(|peer| peer.is(&resource))
-            .ok_or_else(invalid)?;
-        Ok(claimed)
+        let claimed = lock(&self.resource).take_if(|peer| peer.is(&resource));
+        claimed.ok_or_else(|| invalid(py))
     }
     fn __repr__(&self) -> &'static str {
         "_AsyncAcquire(...)"
     }
-    fn __reduce__(&self) -> PyResult<()> {
-        Err(PyTypeError::new_err(
+    fn __reduce__(&self, py: Python<'_>) -> PyResult<()> {
+        Err(crate::errors::builtin_message::<PyTypeError>(
+            py,
             "cannot pickle an asynchronous acquisition",
         ))
     }
-    fn __reduce_ex__(&self, _protocol: i32) -> PyResult<()> {
-        self.__reduce__()
+    fn __reduce_ex__(&self, py: Python<'_>, _protocol: i32) -> PyResult<()> {
+        self.__reduce__(py)
     }
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
         visit.call(&*lock(&self.factory))?;
@@ -304,13 +316,13 @@ enum Phase {
 }
 
 enum Task {
-    Probe(Box<Work>),
+    Probe(Box<Work>, Box<Option<wire::Outcome>>),
     Session(Job),
 }
 enum Outcome {
     Fault,
-    Probe(Box<wire::Outcome>),
-    Session(Box<Delivery>),
+    Probe(Box<Option<wire::Outcome>>),
+    Session(Delivery),
 }
 struct State {
     phase: Phase,
@@ -363,7 +375,7 @@ impl Confirm {
 pub(crate) fn bind_waiter(future: &Bound<'_, PyAny>, target: &Arc<impl Wake>) -> PyResult<Waiter> {
     let weak = Arc::new(PyWeakrefReference::new(future)?.unbind());
     let confirm = Confirm(Arc::downgrade(target) as Weak<dyn Wake>);
-    future.setattr("set_result", Py::new(future.py(), confirm)?)?;
+    future.setattr("set_result", crate::py_util::py_new(future.py(), confirm)?)?;
     Ok(weak)
 }
 
@@ -428,7 +440,8 @@ fn post(target: &Arc<impl Wake>, retry: bool) -> Option<bool> {
         if async_rt::is_exiting() {
             return None;
         }
-        let dropped = Py::new(py, Posted(Arc::downgrade(target) as Weak<dyn Wake>)).ok()?;
+        let dropped =
+            crate::py_util::py_new(py, Posted(Arc::downgrade(target) as Weak<dyn Wake>)).ok()?;
         let Ok(handle) = post.call1((&wake,)) else {
             return Some(false);
         };
@@ -531,7 +544,7 @@ pub(crate) fn register_active(py: Python<'_>, target: &Arc<impl Wake>) -> PyResu
     let mut active = lock(&ACTIVE);
     if async_rt::is_exiting() {
         drop(active);
-        return Err(invalid());
+        return Err(invalid(py));
     }
     if active.len() == active.capacity() {
         active.retain(|entry| entry.strong_count() > 0);
@@ -581,7 +594,7 @@ impl Notifications {
             let Some(owner) = self.event_loop.bind(py).upgrade() else {
                 return;
             };
-            let drain = match Py::new(
+            let drain = match crate::py_util::py_new(
                 py,
                 Drain {
                     queue: self.clone(),
@@ -671,7 +684,7 @@ impl Drop for Drain {
 impl Drain {
     fn __call__(&self, py: Python<'_>) -> PyResult<()> {
         if self.queue.pid != id() {
-            return Err(invalid());
+            return Err(invalid(py));
         }
         // A custom loop may queue this callback before reporting a failure.
         if self.consumed.swap(true, SeqCst) {
@@ -850,15 +863,20 @@ impl Operation {
     pub(crate) fn slot(&self) -> Option<Arc<SharedOperationSlot>> {
         lock(&self.shared.state).slot.clone()
     }
-    fn new(owner: Py<BoundLoop>, peer: Arc<Peer>, work: Work, revoke_peer: bool) -> Self {
-        Self::build(
-            owner,
-            peer,
-            Task::Probe(Box::new(work)),
-            revoke_peer,
-            None,
-            Arc::default(),
-        )
+    fn new(
+        py: Python<'_>,
+        owner: Py<BoundLoop>,
+        peer: Arc<Peer>,
+        mut work: Work,
+        revoke_peer: bool,
+    ) -> PyResult<Self> {
+        let settling = Arc::default();
+        work.prepare(py, &peer, Arc::clone(&settling))?;
+        let task = Task::Probe(
+            crate::py_util::boxed(py, work)?,
+            crate::py_util::boxed(py, None)?,
+        );
+        Ok(Self::build(owner, peer, task, revoke_peer, None, settling))
     }
     pub(crate) fn session(
         owner: Py<BoundLoop>,
@@ -911,10 +929,10 @@ impl Operation {
         let py = future.py();
         self.owner.get().check_owner(py, Some(&self.shared.peer))?;
         let work = lock(&self.work).take();
-        let mut work = work.ok_or_else(invalid)?;
+        let mut work = work.ok_or_else(|| invalid(py))?;
         match &mut work {
-            Task::Probe(work) => work.check(py)?,
-            Task::Session(Job::Reset(_, setup)) => setup
+            Task::Probe(work, _) => work.check(py)?,
+            Task::Session(Job::Reset(_, setup, _)) => setup
                 .park_reset(&self.shared.cancel)
                 .map_err(|error| errors::initialize(py, error))?,
             Task::Session(_) => {}
@@ -926,7 +944,7 @@ impl Operation {
         let mut state = lock(&self.shared.state);
         if state.phase != Phase::PendingAttach {
             drop(state);
-            return Err(invalid());
+            return Err(invalid(py));
         }
         state.phase = Phase::Running;
         state.waiter = Some(waiter);
@@ -941,16 +959,17 @@ impl Operation {
                 ownership,
                 async move {
                     match work {
-                        Task::Probe(work) => {
-                            Outcome::Probe(Box::new(wire::drive(&weak, *work).await))
+                        Task::Probe(work, mut output) => {
+                            *output = Some(wire::drive(&weak, *work).await);
+                            Outcome::Probe(output)
                         }
-                        Task::Session(job) => Outcome::Session(Box::new(job.drive(&cancel).await)),
+                        Task::Session(job) => Outcome::Session(job.drive(&cancel).await),
                     }
                 },
                 move |outcome| {
                     if let Some(shared) = success.upgrade() {
                         #[cfg(test)]
-                        if matches!(&outcome, Outcome::Session(result) if matches!(**result, Delivery::Alive(_))) {
+                        if matches!(&outcome, Outcome::Session(Delivery::Alive(_))) {
                             async_rt::fault_tests::complete_ping();
                         }
                         shared.complete(outcome);
@@ -981,7 +1000,8 @@ impl Operation {
     }
     fn cancel(&self) {
         self.shared.revoke();
-        drop(lock(&self.work).take());
+        let work = lock(&self.work).take();
+        drop(work);
     }
     fn deliver(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         self.owner.get().check_owner(py, Some(&self.shared.peer))?;
@@ -989,16 +1009,16 @@ impl Operation {
             let mut state = lock(&self.shared.state);
             if state.phase != Phase::Notified {
                 drop(state);
-                return Err(invalid());
+                return Err(invalid(py));
             }
             state.phase = Phase::Delivered;
             (state.outcome.take(), state.waiter.take())
         };
         drop(waiter);
-        let (count, pending) = match outcome.ok_or_else(invalid)? {
+        let (count, pending) = match outcome.ok_or_else(|| invalid(py))? {
             Outcome::Fault => return Err(async_rt::internal(py)),
             Outcome::Session(result) => return result.deliver(py, self.owner.clone_ref(py)),
-            Outcome::Probe(result) => *result,
+            Outcome::Probe(mut result) => result.take().ok_or_else(|| invalid(py))?,
         }
         .map_err(|error| error.python(py))?;
         if let Some(stream) = pending {
@@ -1029,7 +1049,7 @@ struct Client {
 impl Client {
     #[new]
     fn new(py: Python<'_>, types: Py<crate::input::ScalarTypes>) -> PyResult<Self> {
-        let owner = Py::new(py, BoundLoop::new(py)?)?;
+        let owner = crate::py_util::py_new(py, BoundLoop::new(py)?)?;
         let peer = Arc::new(Peer::default());
         async_rt::register_transport(
             py,
@@ -1038,7 +1058,10 @@ impl Client {
         Ok(Self {
             owner,
             peer,
-            reader: Py::new(py, Reader::empty(types.get().output_types().clone_ref(py)))?,
+            reader: crate::py_util::py_new(
+                py,
+                Reader::empty(types.get().output_types().clone_ref(py)),
+            )?,
             ticket: Mutex::default(),
         })
     }
@@ -1050,12 +1073,13 @@ impl Client {
         timeout_ms: u64,
     ) -> PyResult<Operation> {
         self.check(py)?;
-        Ok(Operation::new(
+        Operation::new(
+            py,
             self.owner.clone_ref(py),
             self.peer.clone(),
             Work::connect(port, tls, Duration::from_millis(timeout_ms)),
             true,
-        ))
+        )
     }
     fn check(&self, py: Python<'_>) -> PyResult<()> {
         self.owner.get().check_owner(py, Some(&self.peer))
@@ -1063,7 +1087,8 @@ impl Client {
     fn begin(&self, py: Python<'_>) -> PyResult<()> {
         self.check(py)?;
         let ticket = Reader::owned_operation(self.reader.clone_ref(py), py)?;
-        *lock(&self.ticket) = Some(ticket);
+        let old = lock(&self.ticket).replace(ticket);
+        drop(old);
         self.peer.reset_prefix();
         Ok(())
     }
@@ -1082,29 +1107,25 @@ impl Client {
         self.check(py)?;
         let work = if let Some(packet) = packet.as_mut() {
             Work::request(
-                packet.request.take().ok_or_else(invalid)?,
-                packet.budget.take().ok_or_else(invalid)?,
+                packet.request.take().ok_or_else(|| invalid(py))?,
+                packet.budget.take().ok_or_else(|| invalid(py))?,
                 stream,
                 cut,
             )
         } else {
             Work::resume(cut)
         };
-        Ok(Operation::new(
-            self.owner.clone_ref(py),
-            self.peer.clone(),
-            work,
-            false,
-        ))
+        Operation::new(py, self.owner.clone_ref(py), self.peer.clone(), work, false)
     }
     fn slow(&self, py: Python<'_>, milliseconds: u16) -> PyResult<Operation> {
         self.check(py)?;
-        Ok(Operation::new(
+        Operation::new(
+            py,
             self.owner.clone_ref(py),
             self.peer.clone(),
             Work::slow(milliseconds),
             false,
-        ))
+        )
     }
     fn queue_slot(&self, py: Python<'_>) -> PyResult<()> {
         self.check(py)?;
@@ -1157,16 +1178,16 @@ pub(crate) fn batch_probe(py: Python<'_>, overflow: bool) -> PyResult<Operation>
     if overflow && let Some(queue) = &owner.notifications {
         lock(&queue.pending).resize_with(32, Weak::new);
     }
-    Ok(Operation::new(
-        Py::new(py, owner)?,
+    Operation::new(
+        py,
+        crate::py_util::py_new(py, owner)?,
         Arc::default(),
         Work::slow(0),
         false,
-    ))
+    )
 }
 
 pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    let py = module.py();
     module.setattr(
         "_async_cancelled_error",
         wrap_pyfunction!(_async_cancelled_error, module)?,
@@ -1175,13 +1196,154 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
         "_async_arrow_counts",
         wrap_pyfunction!(crate::input::arrow::_async_arrow_counts, module)?,
     )?;
-    module.setattr("_BoundLoop", crate::class_type::<BoundLoop>(py)?)?;
-    module.setattr("_AsyncAcquire", crate::class_type::<Acquire>(py)?)?;
-    module.setattr("_AsyncPeer", crate::class_type::<Client>(py)?)?;
-    module.setattr("_AsyncOperation", crate::class_type::<Operation>(py)?)?;
-    module.setattr(
-        "_PoolWait",
-        crate::class_type::<crate::async_pool::QueueWait>(py)?,
-    )?;
+    crate::register_private::<BoundLoop>(module)?;
+    crate::register_private::<Acquire>(module)?;
+    crate::register_private::<Client>(module)?;
+    crate::register_private::<Operation>(module)?;
+    crate::register_private::<crate::async_pool::QueueWait>(module)?;
     Planner::register_batch(module)
+}
+
+#[cfg(test)]
+#[test]
+fn bridge_handoff_sizes() {
+    eprintln!(
+        "Outcome {} Probe {}",
+        size_of::<Outcome>(),
+        size_of::<wire::Outcome>()
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn cold_notification_types_report_memory_error() -> PyResult<()> {
+    crate::in_fresh_process(["Drain", "Confirm", "Posted", "Operation"], |name| {
+        Python::initialize();
+        Python::attach(|py| {
+            let probe = crate::providers::AllocationProbe::new(py)?;
+            let module = PyModule::new(py, "loop")?;
+            let queue = Arc::new(Notifications {
+                pid: id(),
+                event_loop: PyWeakrefReference::new(&module)?.unbind(),
+                pending: Mutex::default(),
+            });
+            let initialize = || -> PyResult<()> {
+                match name {
+                    "Drain" => {
+                        let drain = Drain {
+                            queue: queue.clone(),
+                            consumed: AtomicBool::new(true),
+                        };
+                        crate::py_util::py_new(py, drain)?;
+                    }
+                    "Confirm" => {
+                        crate::py_util::py_new(py, Confirm(Weak::<Shared>::new()))?;
+                    }
+                    "Posted" => {
+                        crate::py_util::bound_new(py, Posted(Weak::<Shared>::new()))?;
+                    }
+                    _ => {
+                        crate::class_type::<Operation>(py)?;
+                    }
+                }
+                Ok(())
+            };
+            let (result, ignored) = probe.run(0, initialize)?;
+            assert!(!ignored);
+            assert!(
+                result
+                    .unwrap_err()
+                    .is_instance_of::<pyo3::exceptions::PyMemoryError>(py)
+            );
+            initialize()?;
+            Ok(())
+        })
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn pool_connection_cycles_without_weakrefs() -> PyResult<()> {
+    // Use real loopback traffic, then bind the delivered connection to a
+    // non-weakrefable loop for collection without driving any more I/O.
+    #[pyfunction]
+    fn bind_loop(py: Python<'_>, owner: &BoundLoop) -> PyResult<()> {
+        let replacement = BoundLoop::new(py)?
+            .reference
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        assert!(matches!(replacement, Some(Reference::Strong(_))));
+        let old = std::mem::replace(&mut *lock(&owner.reference), replacement);
+        drop(old);
+        Ok(())
+    }
+    crate::in_fresh_process(["idle", "request", "cleanup"], |case| {
+        Python::initialize();
+        Python::attach(|py| {
+            let module = PyModule::new(py, "native")?;
+            crate::_sqlaero(&module)?;
+            let globals = crate::py_util::dict_new(py)?;
+            globals.set_item("native", module)?;
+            globals.set_item("case", case)?;
+            globals.set_item("bind_loop", wrap_pyfunction!(bind_loop, py)?)?;
+            globals.set_item(
+                "root",
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
+            )?;
+            py.run(
+                c"
+import asyncio, gc, sys
+sys.modules['sqlaero._sqlaero'] = native
+sys.path[:0] = [str(root), str(root / 'python')]
+import sqlaero as s
+from tests._support.loopback import capture
+from tests._support.commands import begin, silence
+collected = []
+class Loop:
+    __slots__ = ('link',)
+    def __del__(self):
+        collected.append(case)
+
+def server(peer):
+    if case == 'cleanup':
+        begin(peer)
+    silence(peer)
+
+async def cycle():
+    pool = s.AsyncPool(settings, max_size=1)
+    connection = await pool.acquire()
+    if case == 'cleanup':
+        await connection.begin()
+        target = connection._pool_return(False)
+    else:
+        await connection.close()
+        assert pool.stats().idle == 1
+        target = pool if case == 'idle' else pool._start(False)
+    assert gc.is_tracked(target)
+    held = next(x for x in gc.get_referents(target) if isinstance(x, native.AsyncConnection))
+    owner = next(x for x in gc.get_referents(held) if isinstance(x, native._BoundLoop))
+    proxy = Loop()
+    proxy.link = target
+    original = asyncio.get_running_loop()
+    try:
+        asyncio.events._set_running_loop(proxy)
+        bind_loop(owner)
+    finally:
+        asyncio.events._set_running_loop(original)
+
+async def verify():
+    await cycle()
+    await asyncio.sleep(0)
+    gc.collect()
+    gc.collect()
+    assert collected == [case], collected
+
+with capture(server) as settings:
+    asyncio.run(asyncio.wait_for(verify(), 5))
+",
+                Some(&globals),
+                None,
+            )
+        })
+    })
 }

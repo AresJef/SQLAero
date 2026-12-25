@@ -54,18 +54,13 @@ fn watcher_interpreter() -> Option<usize> {
     None
 }
 
-/// Resolve a cold PyClass without entering PyO3's infallible type_object_raw.
-/// PyO3 wraps a failed type allocation in a RuntimeError with the original cause.
-fn class_type<T: pyo3::PyClass>(py: Python<'_>) -> PyResult<&Bound<'_, pyo3::types::PyType>> {
-    T::lazy_type_object().get_or_try_init(py).map_err(|error| {
-        if error.is_instance_of::<pyo3::exceptions::PyRuntimeError>(py)
-            && let Some(cause) = error.cause(py)
-            && cause.is_instance_of::<pyo3::exceptions::PyMemoryError>(py)
-        {
-            return cause;
-        }
-        error
-    })
+use py_util::class_type;
+
+/// Publish a class without adding it to the module export list.
+fn register_private<T: pyo3::PyClass>(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    let py = module.py();
+    let name = pyo3::types::PyString::from_bytes(py, <T as pyo3::PyClass>::NAME.as_bytes())?;
+    module.setattr(name, class_type::<T>(py)?)
 }
 
 fn register_class<T: pyo3::PyClass>(module: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -116,28 +111,25 @@ fn register_cursor<T: pyo3::PyClass>(module: &Bound<'_, PyModule>) -> PyResult<(
 
 #[pymodule(gil_used = false)]
 fn _sqlaero(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    let py = module.py();
+    input::prewarm(py)?;
+    output::columnar::prewarm(py)?;
+    async_bridge::prewarm(py)?;
+    async_cursor::prewarm(py)?;
+    async_connection::prewarm(py)?;
+    async_pool::prewarm(py)?;
+    class_type::<async_rt::probe::Loopback>(py)?;
+    class_type::<errors::SavedFailureOwner>(py)?;
     errors::register(module)?;
     async_bridge::register(module)?;
     let aconnect = wrap_pyfunction!(async_connection::aconnect, module)?;
     aconnect.setattr("__module__", "sqlaero")?;
     module.add_function(aconnect)?;
     async_cursor::register(module)?;
-    module.setattr(
-        "AsyncPool",
-        class_type::<async_pool::AsyncPool>(module.py())?,
-    )?;
-    module.setattr(
-        "_AsyncPoolTransaction",
-        class_type::<async_pool::PoolTransaction>(module.py())?,
-    )?;
-    module.setattr(
-        "_AsyncTransaction",
-        class_type::<async_transaction::Transaction>(module.py())?,
-    )?;
-    module.setattr(
-        "AsyncConnection",
-        class_type::<async_connection::AsyncConnection>(module.py())?,
-    )?;
+    crate::register_private::<async_pool::AsyncPool>(module)?;
+    crate::register_private::<async_pool::PoolTransaction>(module)?;
+    crate::register_private::<async_transaction::Transaction>(module)?;
+    crate::register_private::<async_connection::AsyncConnection>(module)?;
     module.setattr(
         "_async_runtime_info",
         wrap_pyfunction!(async_rt::_async_runtime_info, module)?,
@@ -157,13 +149,13 @@ fn _sqlaero(module: &Bound<'_, PyModule>) -> PyResult<()> {
 
     module.add(
         "_scalar_types",
-        Py::new(module.py(), input::ScalarTypes::new(module.py())?)?,
+        crate::py_util::py_new(module.py(), input::ScalarTypes::new(module.py())?)?,
     )?;
     module.add_function(wrap_pyfunction!(probe::_parse_size, module)?)?;
     module.add_function(wrap_pyfunction!(probe::_decode_json, module)?)?;
-    module.add_class::<target::json::Json>()?;
-    module.add_class::<target::mysql::column::Column>()?;
-    module.add_class::<target::mysql::custom_escape::CustomEscape>()?;
+    crate::register_class::<target::json::Json>(module)?;
+    crate::register_class::<target::mysql::column::Column>(module)?;
+    crate::register_class::<target::mysql::custom_escape::CustomEscape>(module)?;
     target::mysql::sql_func::register(module)?;
     target::mysql::sql_intv::register(module)?;
     target::mysql::sql_type::register(module)?;
@@ -192,27 +184,27 @@ fn _sqlaero(module: &Bound<'_, PyModule>) -> PyResult<()> {
     )?)?;
     module.add_function(wrap_pyfunction!(target::mysql::command::_sql_utf8, module)?)?;
     module.add_function(wrap_pyfunction!(probe::_warnings_from_packets, module)?)?;
-    module.add_class::<probe::_EncodedValue>()?;
-    module.add_class::<probe::_ValueEncoder>()?;
+    crate::register_class::<probe::_EncodedValue>(module)?;
+    crate::register_class::<probe::_ValueEncoder>(module)?;
     module.add_function(wrap_pyfunction!(probe::_encode_value, module)?)?;
     module.add_function(wrap_pyfunction!(probe::_prepare_encoder, module)?)?;
     module.add_function(wrap_pyfunction!(probe::_decode_text, module)?)?;
     module.add_function(wrap_pyfunction!(probe::_bind_sql, module)?)?;
     module.add_function(wrap_pyfunction!(probe::_decode_field, module)?)?;
     module.add_function(wrap_pyfunction!(probe::_decode_binary_field, module)?)?;
-    module.add_class::<reader::Reader>()?;
-    module.add_class::<metadata::Columns>()?;
-    module.add_class::<metadata::ColumnInfo>()?;
-    module.add_class::<config::Ssl>()?;
+    crate::register_class::<reader::Reader>(module)?;
+    crate::register_class::<metadata::Columns>(module)?;
+    crate::register_class::<metadata::ColumnInfo>(module)?;
+    crate::register_class::<config::Ssl>(module)?;
     register_class::<connect_options::ConnectOptions>(module)?;
-    module.add_class::<compression::Compression>()?;
+    crate::register_class::<compression::Compression>(module)?;
     module.add_function(wrap_pyfunction!(compression::_parse_compression, module)?)?;
-    module.add_class::<tls_info::TlsInfo>()?;
-    module.add_class::<tls_info::TlsCertificate>()?;
-    module.add_class::<pool::Pool>()?;
-    module.add_class::<pool::PoolStats>()?;
-    module.add_class::<pool::PoolTransaction>()?;
-    module.add_class::<connection::Connection>()?;
+    crate::register_class::<tls_info::TlsInfo>(module)?;
+    crate::register_class::<tls_info::TlsCertificate>(module)?;
+    crate::register_class::<pool::Pool>(module)?;
+    crate::register_class::<pool::PoolStats>(module)?;
+    crate::register_class::<pool::PoolTransaction>(module)?;
+    crate::register_class::<connection::Connection>(module)?;
     register_class::<output::geometry::Geometry>(module)?;
     register_class::<vector::Vector>(module)?;
     register_cursor::<cursor::ArrowCursor>(module)?;
@@ -225,11 +217,11 @@ fn _sqlaero(module: &Bound<'_, PyModule>) -> PyResult<()> {
     register_cursor::<cursor::DictCursor>(module)?;
     register_cursor::<cursor::SSCursor>(module)?;
     register_cursor::<cursor::SSDictCursor>(module)?;
-    module.add_class::<transaction::Transaction>()?;
-    module.add_class::<retry::RetryRule>()?;
-    module.add_class::<retry::Retry>()?;
-    module.add_class::<retry::RetryAttempt>()?;
-    module.add_class::<retry::RetryIterator>()?;
+    crate::register_class::<transaction::Transaction>(module)?;
+    crate::register_class::<retry::RetryRule>(module)?;
+    crate::register_class::<retry::Retry>(module)?;
+    crate::register_class::<retry::RetryAttempt>(module)?;
+    crate::register_class::<retry::RetryIterator>(module)?;
     module.add_function(wrap_pyfunction!(connection::connect, module)?)?;
     module.add_function(wrap_pyfunction!(probe::_rows_from_packets, module)?)?;
     Ok(())

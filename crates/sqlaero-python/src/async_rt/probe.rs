@@ -112,13 +112,19 @@ impl Loopback {
     }
 
     fn exchange(&self, py: Python<'_>) -> PyResult<u8> {
+        enum ExchangeError {
+            Unavailable,
+            Io(std::io::Error),
+        }
         let owner = self.0.clone();
         run(py, async move {
             let mut stream = {
                 let mut socket = lock(&owner);
-                let mut stream = socket.transport.take().ok_or_else(unavailable)?;
+                let mut stream = socket.transport.take().ok_or(ExchangeError::Unavailable)?;
                 if socket.detached {
-                    stream.reattach_tokio().map_err(|_| unavailable())?;
+                    stream
+                        .reattach_tokio()
+                        .map_err(|_| ExchangeError::Unavailable)?;
                     socket.detached = false;
                 }
                 stream
@@ -128,16 +134,26 @@ impl Loopback {
             stream
                 .wait_async(Direction::Read, &mut budget)
                 .await
-                .map_err(|_| unavailable())?;
-            stream.io(&mut budget).read_exact(&mut byte)?;
+                .map_err(|_| ExchangeError::Unavailable)?;
+            stream
+                .io(&mut budget)
+                .read_exact(&mut byte)
+                .map_err(ExchangeError::Io)?;
             stream
                 .wait_async(Direction::Write, &mut budget)
                 .await
-                .map_err(|_| unavailable())?;
-            stream.io(&mut budget).write_all(&byte)?;
+                .map_err(|_| ExchangeError::Unavailable)?;
+            stream
+                .io(&mut budget)
+                .write_all(&byte)
+                .map_err(ExchangeError::Io)?;
             lock(&owner).transport = Some(stream);
             Ok(byte[0])
         })?
+        .map_err(|error| match error {
+            ExchangeError::Unavailable => unavailable(),
+            ExchangeError::Io(error) => error.into(),
+        })
     }
 }
 

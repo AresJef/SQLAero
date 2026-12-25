@@ -1493,8 +1493,10 @@ impl SuspendedRows {
         } else if self.native_shape.is_some() {
             let source = mysql_source(&root, types, budget)?;
             if source.as_ref().map(|source| source.shape()) != self.native_shape {
-                return Err(pyo3::exceptions::PyTypeError::new_err(
-                    "batch source shape changed while suspended",
+                return Err(crate::errors::builtin_message::<
+                    pyo3::exceptions::PyTypeError,
+                >(
+                    py, "batch source shape changed while suspended"
                 ));
             }
             source

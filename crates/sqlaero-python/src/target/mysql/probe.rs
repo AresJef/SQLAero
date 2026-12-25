@@ -4,7 +4,6 @@ use crate::input::ScalarTypes;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyString};
-use sqlaero_core::bind::Context;
 use sqlaero_core::bind::value::TextSink;
 use sqlaero_core::charset::codec::Codec;
 use sqlaero_core::transport::deadline::{IoBudget, TimeoutKind};
@@ -24,16 +23,7 @@ pub(crate) fn _encode_native_scalar<'py>(
     let py = module.py();
     let owner = ScalarTypes::from_module(module)?;
     let types = owner.get();
-    let encoding = sqlaero_core::charset::resolve(charset, None)
-        .map_err(|error| crate::errors::builtin_message::<PyValueError>(py, error.to_string()))?;
-    let context = Context {
-        codec: Codec::new(encoding.charset),
-        no_backslash_escapes: no_backslash,
-        vector_supported: false,
-        ansi_quotes: false,
-        utc_confirmed,
-        limit,
-    };
+    let context = crate::probe::context(py, charset, no_backslash, false, utc_confirmed, limit)?;
     let mut request = Vec::new();
     super::scalar::write_native(
         types,
@@ -60,16 +50,7 @@ pub(crate) fn _encode_native_rows<'py>(
     let py = module.py();
     let owner = ScalarTypes::from_module(module)?;
     let types = owner.get();
-    let encoding = sqlaero_core::charset::resolve(charset, None)
-        .map_err(|error| crate::errors::builtin_message::<PyValueError>(py, error.to_string()))?;
-    let context = Context {
-        codec: Codec::new(encoding.charset),
-        no_backslash_escapes: no_backslash,
-        vector_supported: false,
-        ansi_quotes: false,
-        utc_confirmed: true,
-        limit: 67_108_864,
-    };
+    let context = crate::probe::context(py, charset, no_backslash, false, true, 67_108_864)?;
     let budget = IoBudget::new(TimeoutKind::Operation, None, None, None);
     let mut rows = super::binding::Rows::new(data, many, itemize, types, &budget)?;
     let mut result = Vec::new();
@@ -112,20 +93,7 @@ pub(crate) fn _plan_sql<'py>(
     let py = module.py();
     let owner = ScalarTypes::from_module(module)?;
     let types = owner.get();
-    let mut context = Context {
-        codec: Codec::new(
-            sqlaero_core::charset::resolve(None, None)
-                .map_err(|error| {
-                    crate::errors::builtin_message::<PyValueError>(py, error.to_string())
-                })?
-                .charset,
-        ),
-        no_backslash_escapes: false,
-        vector_supported: false,
-        ansi_quotes: false,
-        utc_confirmed: true,
-        limit,
-    };
+    let mut context = crate::probe::context(py, None, false, false, true, limit)?;
     let changed = change_charset
         .map(|name| {
             sqlaero_core::charset::resolve(Some(name), None)
@@ -178,15 +146,6 @@ pub(crate) fn _escape_projection<'py>(
     let py = module.py();
     let owner = ScalarTypes::from_module(module)?;
     let types = owner.get();
-    let encoding = sqlaero_core::charset::resolve(charset, None)
-        .map_err(|error| crate::errors::builtin_message::<PyValueError>(py, error.to_string()))?;
-    let context = Context {
-        codec: Codec::new(encoding.charset),
-        no_backslash_escapes: no_backslash,
-        vector_supported: false,
-        ansi_quotes: false,
-        utc_confirmed: true,
-        limit: 1,
-    };
+    let context = crate::probe::context(py, charset, no_backslash, false, true, 1)?;
     super::binding::escape(data, many, itemize, types, &context)
 }

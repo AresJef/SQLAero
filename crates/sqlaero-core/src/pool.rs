@@ -415,6 +415,19 @@ pub struct Turn<'a, T, W = (), E = ()>(&'a mut Pool<T, W, E>);
 pub type Entered<'a, T, W, E> = (Turn<'a, T, W, E>, Option<Inherited<T, W, E>>);
 
 impl<T, W, E> Pool<T, W, E> {
+    /// Borrow every retained connection and failure, including queued transfers.
+    pub fn retained_values(&self) -> impl Iterator<Item = Result<&T, &E>> {
+        self.idle
+            .iter()
+            .chain(&self.spare)
+            .map(|entry| Ok(&entry.value))
+            .chain(self.ready.iter().filter_map(|wake| match &wake.grant {
+                Grant::Candidate(_, entry, _) => Some(Ok(&entry.value)),
+                Grant::Failed(error) => Some(Err(error)),
+                Grant::Connect(_) | Grant::Closed | Grant::Opened | Grant::Retry => None,
+            }))
+    }
+
     /// Validate sizes and positive enabled durations before allocating slots.
     /// # Errors
     /// Rejects inconsistent sizes and zero durations.
@@ -527,7 +540,7 @@ impl<T> Turn<'_, T> {
     }
 }
 
-impl<T, W, E: Clone> Turn<'_, T, W, E> {
+impl<T, W, E> Turn<'_, T, W, E> {
     /// Current state and counters.
     pub fn snapshot(&self) -> (State, PoolStats) {
         (self.0.state, self.0.stats())
@@ -643,14 +656,14 @@ impl<T, W, E: Clone> Turn<'_, T, W, E> {
         }
         Some(expired)
     }
-    fn abort(&mut self, failure: Option<&E>) -> VecDeque<Entry<T>> {
+    fn abort(&mut self, failure: impl Fn() -> Grant<T, E>) -> VecDeque<Entry<T>> {
         let p = &mut self.0;
         p.opening_gen += 1;
         p.counts.connecting = 0;
         p.state = State::Created;
         let partial = std::mem::replace(&mut p.idle, std::mem::take(&mut p.spare));
         p.counts.discards += partial.len() as u64;
-        self.followers(|| failure.cloned().map_or(Grant::Retry, Grant::Failed));
+        self.followers(failure);
         if !self.0.waiters.is_empty() {
             self.ensure_open_for_acquire();
             self.dispatch_dials();
@@ -703,7 +716,7 @@ impl<T, W, E: Clone> Turn<'_, T, W, E> {
         match self.0.state {
             State::Opening => {
                 self.0.counts.cancellations += u64::from(cancelled);
-                self.abort(None)
+                self.abort(|| Grant::Retry)
             }
             State::Closed => {
                 // Close already detached the partial warmup and must stay terminal.
@@ -958,7 +971,20 @@ impl<T, W, E: Clone> Turn<'_, T, W, E> {
         }
     }
     /// Settle one failed attempt and detach any revoked warmup sessions.
-    pub fn connect_failed(&mut self, dial: Dial, failure: &Failure<E>) -> VecDeque<Entry<T>> {
+    pub fn connect_failed(&mut self, dial: Dial, failure: &Failure<E>) -> VecDeque<Entry<T>>
+    where
+        E: Clone,
+    {
+        self.connect_failed_with(dial, failure, E::clone)
+    }
+
+    /// Duplicate one host reference for each admitted follower.
+    pub fn connect_failed_with(
+        &mut self,
+        dial: Dial,
+        failure: &Failure<E>,
+        retain: impl Fn(&E) -> E,
+    ) -> VecDeque<Entry<T>> {
         if !self.current(&dial) {
             if self.settle_failed_sibling(dial) && matches!(failure, Failure::Error(_)) {
                 self.0.counts.connect_errors += 1;
@@ -986,7 +1012,7 @@ impl<T, W, E: Clone> Turn<'_, T, W, E> {
                     .failed_siblings
                     .store(self.0.counts.connecting, Relaxed);
             }
-            return self.abort(error);
+            return self.abort(|| error.map_or(Grant::Retry, |error| Grant::Failed(retain(error))));
         }
         self.dispatch_dials();
         VecDeque::new()
@@ -1171,4 +1197,28 @@ impl<T, W, E: Clone> Turn<'_, T, W, E> {
         self.dispatch(now);
         result.map(|()| None)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn retained_values_include_spare_and_undelivered_grants() {
+    let mut pool = Pool::new(PoolConfig::default(), 1).unwrap();
+    let entry = |value| Entry {
+        value,
+        timing: Timing::new(Instant::now(), None, 0),
+    };
+    pool.idle.push_back(entry(1));
+    pool.spare.push_back(entry(2));
+    pool.ready.push_back(Wakeup {
+        waiter: (),
+        grant: Grant::Candidate(Slot(0, false), entry(3), false),
+    });
+    pool.ready.push_back(Wakeup {
+        waiter: (),
+        grant: Grant::Failed(4),
+    });
+    assert_eq!(
+        pool.retained_values().collect::<Vec<_>>(),
+        [Ok(&1), Ok(&2), Ok(&3), Err(&4)]
+    );
 }

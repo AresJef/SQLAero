@@ -1,13 +1,12 @@
 #![deny(unsafe_code)]
 //! Process-local executor. Only operation windows may retain a generation.
 
-mod probe;
+pub(super) mod probe;
 
 use crate::{errors::memory_error, py_util::dict_new};
 use pyo3::{
     exceptions::PyRuntimeError,
     prelude::*,
-    sync::MutexExt,
     types::{PyCFunction, PyDict},
 };
 use sqlaero_core::session::shared::SharedOperationSlot;
@@ -229,7 +228,9 @@ impl Drop for PidRuntime {
 }
 
 fn unavailable() -> PyErr {
-    PyRuntimeError::new_err("async runtime unavailable")
+    Python::attach(|py| {
+        crate::errors::builtin_message::<PyRuntimeError>(py, "async runtime unavailable")
+    })
 }
 fn check_open() -> PyResult<()> {
     if is_exiting() || PAUSED.load(SeqCst) {
@@ -298,7 +299,14 @@ pub(crate) fn ensure_runtime(py: Python<'_>) -> PyResult<Arc<PidRuntime>> {
         .max_blocking_threads(BLOCKING)
         .thread_name("sqlaero-async")
         .enable_all()
-        .build()?;
+        .build();
+    let runtime = match runtime {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            drop(slot);
+            return Err(error.into());
+        }
+    };
     let rt = Arc::new(PidRuntime {
         pid: id(),
         workers,
@@ -327,7 +335,15 @@ fn install_callbacks(py: Python<'_>) -> PyResult<()> {
 }
 
 fn register_callbacks(py: Python<'_>) -> PyResult<()> {
-    static INSTALL_LOCK: Mutex<()> = Mutex::new(());
+    static BUSY: Mutex<bool> = Mutex::new(false);
+    static FINISHED: Condvar = Condvar::new();
+    struct Registration;
+    impl Drop for Registration {
+        fn drop(&mut self) {
+            *lock(&BUSY) = false;
+            FINISHED.notify_all();
+        }
+    }
     #[cfg(unix)]
     static FORK_INSTALLED: AtomicBool = AtomicBool::new(false);
 
@@ -353,9 +369,15 @@ fn register_callbacks(py: Python<'_>) -> PyResult<()> {
         .cast_into::<PyCFunction>()?;
     let exit_callback = wrap_pyfunction!(shutdown, py)?;
 
-    let _guard = INSTALL_LOCK
-        .lock_py_attached(py)
-        .unwrap_or_else(PoisonError::into_inner);
+    // Reserve the installation, then release the mutex before Python runs.
+    // A contender must also release its interpreter attachment while waiting.
+    let _registration = py.detach(|| {
+        let mut busy = FINISHED
+            .wait_while(lock(&BUSY), |busy| *busy)
+            .unwrap_or_else(PoisonError::into_inner);
+        *busy = true;
+        Registration
+    });
     if INSTALLED.load(SeqCst) {
         return Ok(());
     }

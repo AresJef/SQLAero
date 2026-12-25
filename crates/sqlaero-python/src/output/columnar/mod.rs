@@ -3,6 +3,7 @@
 
 mod accounting;
 mod bridge;
+pub(crate) use bridge::prewarm;
 mod builder;
 mod schema;
 #[cfg(test)]

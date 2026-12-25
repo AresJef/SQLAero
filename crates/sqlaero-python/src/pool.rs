@@ -89,10 +89,21 @@ impl Drop for Inherited {
     }
 }
 
-#[derive(Clone)]
 pub(crate) enum OpenError {
-    Saved(Arc<errors::SavedFailure>),
+    Saved(Py<errors::SavedFailureOwner>),
     CaptureFailed,
+}
+
+impl OpenError {
+    pub(crate) fn capture(py: Python<'_>, error: &PyErr) -> Self {
+        errors::SavedFailureOwner::capture(py, error).map_or(Self::CaptureFailed, Self::Saved)
+    }
+    pub(crate) fn clone_ref(&self, py: Python<'_>) -> Self {
+        match self {
+            Self::Saved(owner) => Self::Saved(owner.clone_ref(py)),
+            Self::CaptureFailed => Self::CaptureFailed,
+        }
+    }
 }
 
 type Transfer = Grant<Physical, OpenError>;
@@ -350,14 +361,11 @@ impl Shared {
             Err(error) => {
                 let failure = match &error {
                     OpError::Signal(_) => Failure::Cancelled,
-                    OpError::Failure(err) => {
-                        Failure::Error(match errors::SavedFailure::capture(py, err) {
-                            Ok(saved) => OpenError::Saved(Arc::new(saved)),
-                            Err(_) => OpenError::CaptureFailed,
-                        })
-                    }
+                    OpError::Failure(err) => Failure::Error(OpenError::capture(py, err)),
                 };
-                drop(self.transition(|turn, _| turn.connect_failed(dial, &failure)));
+                drop(self.transition(|turn, _| {
+                    turn.connect_failed_with(dial, &failure, |error| error.clone_ref(py))
+                }));
                 Err(error)
             }
         }
@@ -380,7 +388,7 @@ impl Shared {
                         Grant::Retry => continue,
                         Grant::Failed(error) => {
                             return Err(match error {
-                                OpenError::Saved(saved) => saved.restore(py),
+                                OpenError::Saved(saved) => saved.borrow(py).restore(py),
                                 OpenError::CaptureFailed => errors::client(
                                     py,
                                     ClientErrorCode::InternalState,
@@ -523,7 +531,7 @@ impl Shared {
                     self.options.get(),
                     physical,
                 )?;
-                let wrapped = Py::new(py, conn)?;
+                let wrapped = crate::py_util::py_new(py, conn)?;
                 OpError::check(py, budget)?;
                 Ok(wrapped)
             })();
@@ -710,7 +718,8 @@ impl Connection {
         let pending = Mutex::new(Some(ticket));
         let settle: Settlement = Arc::new(move |physical| {
             drop(physical);
-            if let Some(ticket) = lock(&pending).take() {
+            let ticket = lock(&pending).take();
+            if let Some(ticket) = ticket {
                 ticket.settle(if cancelled {
                     Return::Cancelled
                 } else {
@@ -803,6 +812,23 @@ pub(crate) fn no_pickle(py: Python<'_>) -> PyErr {
 }
 #[pymethods]
 impl Pool {
+    fn __traverse__(
+        &self,
+        visit: pyo3::class::PyVisit<'_>,
+    ) -> Result<(), pyo3::class::PyTraverseError> {
+        visit.call(&self.shared.options)?;
+        // Synchronous physical sessions contain no interpreter references.
+        for value in lock(&self.shared.state).core.retained_values() {
+            if let Err(OpenError::Saved(owner)) = value {
+                visit.call(owner)?;
+            }
+        }
+        Ok(())
+    }
+    fn __clear__(&self) {
+        drop(self.shared.transition(|turn, _| turn.close()));
+    }
+
     #[new]
     #[pyo3(signature=(options,/,*,min_size=Argument::default(),max_size=Argument::default(),acquire_timeout=Argument::default(),max_idle_time=Argument::default(),max_lifetime=Argument::default(),max_waiting=Argument::default()),text_signature="(options, /, *, min_size=1, max_size=10, acquire_timeout=30, max_idle_time=600, max_lifetime=3600, max_waiting=None)")]
     fn new(
@@ -1074,7 +1100,8 @@ impl PoolTransaction {
             }
             return Err(error.into());
         }
-        *lock(&self.scope) = Some(scope);
+        let old = lock(&self.scope).replace(scope);
+        drop(old);
         Ok(conn)
     }
     fn __exit__(
@@ -1095,10 +1122,13 @@ impl PoolTransaction {
         let exit = scope.finish_scope(py, value, true);
         let conn = scope.connection.get();
         // A retired checkout already accounted for the signal via Return::Cancelled.
-        if exit.as_ref().is_ok_and(|exit| exit.interrupted)
-            && let Some(ticket) = lock(&conn.checkout).as_ref()
-        {
-            ticket.pool.transition(|turn, _| turn.cancel(ticket.epoch));
+        if exit.as_ref().is_ok_and(|exit| exit.interrupted) {
+            let active = lock(&conn.checkout)
+                .as_ref()
+                .map(|ticket| (ticket.pool.clone(), ticket.epoch));
+            if let Some((pool, epoch)) = active {
+                pool.transition(|turn, _| turn.cancel(epoch));
+            }
         }
         let confirmed = exit.as_ref().is_ok_and(|exit| exit.commit_confirmed);
         let result = exit.and_then(|exit| exit.result);

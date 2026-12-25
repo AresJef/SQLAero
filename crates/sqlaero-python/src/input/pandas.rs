@@ -36,6 +36,12 @@ pub(crate) struct PandasTypes {
     sources: Py<source::SourceTypes>,
 }
 
+/// Initialize internal types without publishing them on the module.
+pub(crate) fn prewarm(py: Python<'_>) -> PyResult<()> {
+    crate::class_type::<source::SourceTypes>(py)?;
+    Ok(())
+}
+
 impl PandasTypes {
     /// Prepare the already-used provider on its own optional boundary path.
     pub(super) fn new(
@@ -63,7 +69,7 @@ impl PandasTypes {
             timedelta_storage,
             timestamp,
             timedelta,
-            sources: Py::new(py, sources)?,
+            sources: crate::py_util::py_new(py, sources)?,
         }))
     }
 

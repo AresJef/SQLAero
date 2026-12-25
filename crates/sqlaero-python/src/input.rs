@@ -49,6 +49,17 @@ pub(crate) fn actual_type_is_subtype(
     unsafe { pyo3::ffi::PyType_IsSubtype(candidate.as_ptr().cast(), base.as_ptr().cast()) != 0 }
 }
 
+/// Initialize internal types without publishing them on the module.
+pub(crate) fn prewarm(py: Python<'_>) -> PyResult<()> {
+    crate::class_type::<ScalarTypes>(py)?;
+    crate::class_type::<ArrowProvider>(py)?;
+    crate::class_type::<ExportProof>(py)?;
+    crate::class_type::<crate::types::OutputTypes>(py)?;
+    numpy::prewarm(py)?;
+    pandas::prewarm(py)?;
+    Ok(())
+}
+
 /// Module-owned immutable type references; there is no process-global Python
 /// type pointer or per-value import, and a future interpreter can own its state.
 #[pyclass(frozen)]
@@ -276,7 +287,7 @@ impl ScalarTypes {
         .unbind();
         let mut module_keys = ModuleKeys::new(py)?;
         module_keys.watch_exports = true;
-        let arrow = Py::new(
+        let arrow = crate::py_util::py_new(
             py,
             ArrowProvider {
                 keys: ModuleKeys {
@@ -312,7 +323,7 @@ impl ScalarTypes {
             pandas: OptionalProvider::new(py, b"pandas", b"Series")?,
             polars: OptionalProvider::new(py, b"polars", b"Series")?,
             arrow,
-            output_types: Py::new(py, OutputTypes::new(decimal_type.unbind()))?,
+            output_types: crate::py_util::py_new(py, OutputTypes::new(decimal_type.unbind()))?,
         })
     }
 
@@ -1013,7 +1024,7 @@ impl<T> OptionalProvider<T> {
         let types = crate::py_util::boxed(py, types)?;
         let proof = if let Some(registry) = &self.active {
             let identity = std::ptr::from_ref(types.as_ref()).addr();
-            let proof = Py::new(py, ExportProof { bindings })?;
+            let proof = crate::py_util::py_new(py, ExportProof { bindings })?;
             let mut active = registry.lock().unwrap_or_else(|e| e.into_inner());
             if active.try_reserve(1).is_err() {
                 drop(active);
@@ -1320,7 +1331,7 @@ fn provider_observation_rearms_and_drop_preserves_raised_exception() {
         assert_eq!(registration.validated.load(Ordering::Acquire), revision());
         module.add("DataFrame", py.None()).unwrap();
         assert!(!bindings.matches(&modules, true).unwrap());
-        let error = pyo3::exceptions::PyValueError::new_err("pending");
+        let error = crate::errors::builtin_message::<pyo3::exceptions::PyValueError>(py, "pending");
         let original = error.value(py).clone();
         error.restore(py);
         drop(types);

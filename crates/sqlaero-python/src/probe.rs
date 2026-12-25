@@ -36,16 +36,7 @@ pub(crate) fn _encode_scalar<'py>(
     let owner = input::ScalarTypes::from_module(module)?;
     let types = owner.get();
     let mut request = Vec::new();
-    let encoding = sqlaero_core::charset::resolve(charset, None)
-        .map_err(|error| errors::builtin_format::<PyValueError>(py, format_args!("{error}")))?;
-    let context = sqlaero_core::bind::Context {
-        codec: sqlaero_core::charset::codec::Codec::new(encoding.charset),
-        no_backslash_escapes: no_backslash,
-        vector_supported: false,
-        ansi_quotes: false,
-        utc_confirmed,
-        limit,
-    };
+    let context = crate::probe::context(py, charset, no_backslash, false, utc_confirmed, limit)?;
     target::mysql::scalar::write(types, data, &mut request, &context, None)?;
     Ok(py_util::bytes(module.py(), &request)?.cast_into()?)
 }
@@ -134,16 +125,7 @@ pub(crate) fn _prepare_encoder(
 ) -> PyResult<_ValueEncoder> {
     let py = module.py();
     let types = input::ScalarTypes::from_module(module)?.unbind();
-    let encoding = sqlaero_core::charset::resolve(None, None)
-        .map_err(|error| errors::builtin_format::<PyValueError>(py, format_args!("{error}")))?;
-    let context = sqlaero_core::bind::Context {
-        codec: sqlaero_core::charset::codec::Codec::new(encoding.charset),
-        no_backslash_escapes: no_backslash,
-        vector_supported: false,
-        ansi_quotes: false,
-        utc_confirmed: true,
-        limit: 67108864,
-    };
+    let context = crate::probe::context(py, None, no_backslash, false, true, 67108864)?;
     Ok(_ValueEncoder { types, context })
 }
 
@@ -208,11 +190,7 @@ pub(crate) fn _bind_sql<'py>(
     timeout_ns: Option<u64>,
     limit: usize,
 ) -> PyResult<Bound<'py, pyo3::types::PyList>> {
-    use sqlaero_core::{
-        bind::Context,
-        charset::{codec::Codec, resolve},
-        transport::deadline::{IoBudget, TimeoutKind},
-    };
+    use sqlaero_core::transport::deadline::{IoBudget, TimeoutKind};
     let py = module.py();
     let origin = IoBudget::new(
         TimeoutKind::Operation,
@@ -224,20 +202,7 @@ pub(crate) fn _bind_sql<'py>(
     crate::control::check(py, &budget)?;
     let owner = input::ScalarTypes::from_module(module)?;
     let types = owner.get();
-    let context = Context {
-        codec: Codec::new(
-            resolve(charset, None)
-                .map_err(|error| {
-                    errors::builtin_format::<PyValueError>(py, format_args!("{error}"))
-                })?
-                .charset,
-        ),
-        no_backslash_escapes: no_backslash,
-        vector_supported: false,
-        ansi_quotes,
-        utc_confirmed: true,
-        limit,
-    };
+    let context = crate::probe::context(py, charset, no_backslash, ansi_quotes, true, limit)?;
     let mut planner = target::mysql::binding::Planner::new(
         sql,
         Some(args),
@@ -496,4 +461,25 @@ pub(crate) fn _rows_from_packets(
         _ => result.clear_result(py)?,
     }
     Ok(result)
+}
+
+/// Resolve a probe context using the same defaults for all encoders.
+pub(crate) fn context(
+    py: Python<'_>,
+    charset: Option<&str>,
+    no_backslash_escapes: bool,
+    ansi_quotes: bool,
+    utc_confirmed: bool,
+    limit: usize,
+) -> PyResult<sqlaero_core::bind::Context> {
+    let encoding = sqlaero_core::charset::resolve(charset, None)
+        .map_err(|error| errors::builtin_format::<PyValueError>(py, format_args!("{error}")))?;
+    Ok(sqlaero_core::bind::Context {
+        codec: sqlaero_core::charset::codec::Codec::new(encoding.charset),
+        no_backslash_escapes,
+        vector_supported: false,
+        ansi_quotes,
+        utc_confirmed,
+        limit,
+    })
 }

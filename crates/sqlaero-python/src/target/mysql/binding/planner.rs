@@ -677,7 +677,7 @@ impl Planner<'_, '_> {
         })
     }
     pub(crate) fn register_batch(module: &Bound<'_, PyModule>) -> PyResult<()> {
-        module.setattr("_AsyncBatch", crate::class_type::<Batch>(module.py())?)
+        crate::register_private::<Batch>(module)
     }
 }
 
@@ -725,8 +725,9 @@ impl Batch {
         ansi: bool,
     ) -> PyResult<Option<crate::async_bridge::Packet>> {
         use sqlaero_core::charset::{codec::Codec, resolve};
-        let encoding = resolve(Some(charset), None)
-            .map_err(|_| pyo3::exceptions::PyValueError::new_err("invalid charset"))?;
+        let encoding = resolve(Some(charset), None).map_err(|_| {
+            crate::errors::builtin_message::<pyo3::exceptions::PyValueError>(py, "invalid charset")
+        })?;
         let context = Context {
             codec: Codec::new(encoding.charset),
             no_backslash_escapes: no_backslash,
@@ -781,9 +782,9 @@ pub(crate) fn synchronous_args(py: Python<'_>, args: Option<&Bound<'_, PyAny>>) 
             .get_type()
             .is_subclass(&py.import("collections.abc")?.getattr("AsyncIterable")?)?
     {
-        return Err(pyo3::exceptions::PyTypeError::new_err(
-            "args must be synchronous, not AsyncIterable",
-        ));
+        return Err(crate::errors::builtin_message::<
+            pyo3::exceptions::PyTypeError,
+        >(py, "args must be synchronous, not AsyncIterable"));
     }
     Ok(())
 }

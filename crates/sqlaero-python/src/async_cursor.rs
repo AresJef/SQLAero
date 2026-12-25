@@ -72,7 +72,7 @@ macro_rules! async_cursor_api {
     };
     (@classes $options:tt;$(($class:ident,$format:ident,$stream:literal)),*)=>{
         pub(crate) fn register(module:&Bound<'_,PyModule>)->PyResult<()> {
-            $(module.setattr(stringify!($class),crate::class_type::<$class>(module.py())?)?;)*
+            $(crate::register_private::<$class>(module)?;)*
             Ok(())
         }
         pub(crate) fn selector(py:Python<'_>,value:&Bound<'_,PyAny>)->Option<(CursorFormat,bool)>{
@@ -88,7 +88,7 @@ macro_rules! async_cursor_api {
                 let core=Arc::new(Core::with_format(connection.clone().unbind(),types,options,self.format,self.streaming,self.prepared));
                 let live=Arc::default();
                 match (self.format,self.streaming) {
-                    $((CursorFormat::$format,$stream)=>Ok(Py::new(py,$class{core,live})?.into_any()),)*
+                    $((CursorFormat::$format,$stream)=>Ok(crate::py_util::py_new(py,$class{core,live})?.into_any()),)*
                 }
             }
         }
@@ -222,13 +222,14 @@ macro_rules! async_cursor_api {
             fn __clear__(&self) {
                 self.core.clear();
                 self.core.retire();
-                drop(lock(&self.live.state).take());
+                let old = lock(&self.live.state).take();
+                drop(old);
             }
             fn __repr__(&self) -> &'static str {
                 concat!(stringify!($class), "()")
             }
-            fn __reduce__(&self) -> PyResult<()> {
-                Err(PyTypeError::new_err("cannot pickle an asynchronous cursor"))
+            fn __reduce__(&self, py: Python<'_>) -> PyResult<()> {
+                Err(crate::errors::builtin_message::<PyTypeError>(py, "cannot pickle an asynchronous cursor"))
             }
             fn _check_loop(&self, py: Python<'_>) -> PyResult<()> {
                 self.core.connection.get().check(py)
@@ -243,7 +244,8 @@ macro_rules! async_cursor_api {
                 self.live.retire.store(true,SeqCst);
                 if let Ok(_operation) = self.core.reader.operation(py) {
                     self.core.retire();
-                    drop(lock(&self.live.state).take());
+                    let old = lock(&self.live.state).take();
+                    drop(old);
                 }
             }
             fn _abort(&self) {
@@ -251,7 +253,8 @@ macro_rules! async_cursor_api {
                 connection.retire();
                 connection.abandon(true);
                 self.core.retire();
-                drop(lock(&self.live.state).take());
+                let old = lock(&self.live.state).take();
+                drop(old);
             }
             fn _abort_cursor(&self) {
                 let live = lock(&self.live.state).take();
@@ -504,6 +507,7 @@ impl Drop for Permit {
 // The native task takes one query step to its next delivery boundary.
 // Python input continuations and result conversion stay with the loop driver.
 pub(crate) struct Work {
+    reply: Box<Option<Reply>>,
     native: Arc<Native>,
     lease: OwnedLease,
     settling: Arc<AtomicBool>,
@@ -535,13 +539,20 @@ pub(crate) struct Reply {
     outcome: FailureOutcome,
     codec: Option<OutputCodec>,
 }
+/// Initialize internal types without publishing them on the module.
+pub(crate) fn prewarm(py: Python<'_>) -> PyResult<()> {
+    crate::class_type::<Received>(py)?;
+    crate::class_type::<Driver>(py)?;
+    Ok(())
+}
+
 #[pyclass(module = "sqlaero._sqlaero")]
 struct Received {
-    reply: Option<Box<Reply>>,
+    reply: Box<Option<Reply>>,
 }
 impl Reply {
-    pub(crate) fn deliver(self: Box<Self>, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        Ok(Py::new(py, Received { reply: Some(self) })?.into_any())
+    pub(crate) fn deliver(reply: Box<Option<Self>>, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        Ok(crate::py_util::py_new(py, Received { reply })?.into_any())
     }
 }
 fn malformed() -> QueryError {
@@ -569,7 +580,7 @@ impl Work {
         mut self,
         gate: &AsyncBlockingGate,
         cancel: &CancelGate,
-    ) -> Box<Reply> {
+    ) -> Box<Option<Reply>> {
         let mut codec = None;
         let requested = self.skip;
         let result = self.exchange(gate, cancel, &mut codec).await;
@@ -626,7 +637,7 @@ impl Work {
                 outcome = FailureOutcome::ServerErr;
             }
         }
-        Box::new(Reply {
+        *self.reply = Some(Reply {
             permit: Permit {
                 lease: Some(self.lease),
                 cleanup: Some(self.slots),
@@ -639,7 +650,8 @@ impl Work {
             recovered,
             outcome,
             codec,
-        })
+        });
+        self.reply
     }
     async fn exchange(
         &mut self,
@@ -973,7 +985,10 @@ impl Driver {
             }
             if method == "load_local" {
                 args.get_item(0)?.cast::<PyString>().map_err(|_| {
-                    PyTypeError::new_err("sql must be str; already encoded bytes are not accepted")
+                    crate::errors::builtin_message::<PyTypeError>(
+                        py,
+                        "sql must be str; already encoded bytes are not accepted",
+                    )
                 })?;
                 if core.prepared {
                     return Err(errors::client(
@@ -1083,7 +1098,10 @@ impl Driver {
                     }
                     .and_then(|n| usize::try_from(n).ok())
                     .ok_or_else(|| {
-                        pyo3::exceptions::PyIndexError::new_err("scroll target out of range")
+                        crate::errors::builtin_message::<pyo3::exceptions::PyIndexError>(
+                            py,
+                            "scroll target out of range",
+                        )
                     })?;
                     let delta = target.checked_sub(current).ok_or_else(|| {
                         errors::client(
@@ -1151,10 +1169,9 @@ impl Driver {
             pending.resume(py, types, &control)?
         } else {
             let values = self.args.take().ok_or_else(|| invalid(py))?.into_bound(py);
-            let sql = values
-                .get_item(0)?
-                .cast_into::<PyString>()
-                .map_err(|_| PyTypeError::new_err("sql or proc_name must be str"))?;
+            let sql = values.get_item(0)?.cast_into::<PyString>().map_err(|_| {
+                crate::errors::builtin_message::<PyTypeError>(py, "sql or proc_name must be str")
+            })?;
             let args = if values.get_item(1)?.is_truthy()? {
                 Some(values.get_item(2)?)
             } else {
@@ -1257,19 +1274,18 @@ impl Driver {
             .ok_or_else(|| invalid(py))?;
         let facts = conn.facts(py)?;
         let key = sqlaero_core::session::cache::Key::new(source, &context, &facts, capacity);
-        let id = lease
-            .with_cache(|cache| {
-                if let Some(handle) = handle {
-                    if let Some(key) = key {
-                        cache.install(key, capacity, handle, template.request.clone());
-                    }
-                    Some(handle.id)
-                } else {
-                    key.and_then(|key| cache.resolve(&key, &template.request, template.parameters))
+        let id = lease.with_cache(|cache| {
+            if let Some(handle) = handle {
+                if let Some(key) = key {
+                    cache.install(key, capacity, handle, template.request.clone());
                 }
-            })
-            .map_err(|e| errors::query(py, e))?;
+                Some(handle.id)
+            } else {
+                key.and_then(|key| cache.resolve(&key, &template.request, template.parameters))
+            }
+        });
         drop(facts);
+        let id = id.map_err(|e| errors::query(py, e))?;
         if id.is_some() {
             self.publish_plan(py, true)?;
         }
@@ -1360,15 +1376,16 @@ impl Driver {
                 let scope = sqlaero_core::memory::Scope::new(pool, conn.result_limit)
                     .map_err(|e| output::memory(py, e))?;
                 let policy = Policy {
-                    multi_statements: !self.core.prepared
-                        && !plan.output_positions.is_empty()
-                        && conn.facts(py)?.multi_statements.ok_or_else(|| {
+                    multi_statements: !self.core.prepared && !plan.output_positions.is_empty() && {
+                        let enabled = conn.facts(py)?.multi_statements;
+                        enabled.ok_or_else(|| {
                             errors::client(
                                 py,
                                 ClientErrorCode::SessionState,
                                 "CALL requires a confirmed multi_statements policy",
                             )
-                        })?,
+                        })?
+                    },
                     streaming: self.core.streaming,
                     send_limit: conn.max_send,
                 };
@@ -1496,7 +1513,8 @@ impl Driver {
     fn handoff(&mut self, py: Python<'_>) -> PyResult<()> {
         if !self.begun && self.sent.load(SeqCst) {
             self.core.handoff(py, &mut self.begun, &mut self.snapshot)?;
-            drop(lock(&self.saved.state).take());
+            let old = lock(&self.saved.state).take();
+            drop(old);
         }
         Ok(())
     }
@@ -1581,6 +1599,7 @@ impl Driver {
             None
         };
         let work = Work {
+            reply: crate::py_util::boxed(py, None)?,
             native: conn.native.clone(),
             lease,
             settling: permit.settling.clone(),
@@ -1598,11 +1617,11 @@ impl Driver {
             input,
         };
         self.waiting = Some(permit.settling.clone());
-        Ok(Py::new(
+        Ok(crate::py_util::py_new(
             py,
             Operation::session(
                 conn.owner.clone_ref(py),
-                Job::Cursor(Box::new(work)),
+                Job::Cursor(crate::py_util::boxed(py, work)?),
                 Some(slot),
                 permit.settling.clone(),
             ),
@@ -1796,26 +1815,26 @@ impl Driver {
                     return Err(invalid(py));
                 };
                 let mut facts = conn.facts(py)?;
-                if self.core.prepared {
-                    facts
-                        .confirm_initialization(&rows)
-                        .map_err(|e| errors::wire(py, e))?;
+                let confirmation = if self.core.prepared {
+                    facts.confirm_initialization(&rows).map(|_| ())
                 } else {
-                    facts
-                        .confirm_context(&rows)
-                        .map_err(|e| errors::wire(py, e))?;
+                    facts.confirm_context(&rows)
+                };
+                if let Err(error) = confirmation {
+                    drop(facts);
+                    return Err(errors::wire(py, error));
                 }
                 if facts.needs_context() || self.core.prepared && facts.database.is_none() {
+                    drop(facts);
                     return Err(errors::client(
                         py,
                         ClientErrorCode::SessionState,
                         "The prepared statement schema or lexical context is unconfirmed",
                     ));
                 }
-                let context = facts
-                    .execution_context(conn.max_send)
-                    .map_err(|_| invalid(py))?;
+                let context = facts.execution_context(conn.max_send);
                 drop(facts);
+                let context = context.map_err(|_| invalid(py))?;
                 conn.native
                     .remember_context(context)
                     .map_err(|e| errors::access(py, e))?;
@@ -2129,9 +2148,9 @@ impl Driver {
                     return Ok(py.None());
                 }
                 if rows.is_complete() {
-                    return Err(pyo3::exceptions::PyIndexError::new_err(
-                        "scroll target exceeds the result",
-                    ));
+                    return Err(crate::errors::builtin_message::<
+                        pyo3::exceptions::PyIndexError,
+                    >(py, "scroll target exceeds the result"));
                 }
                 let limit = (*remaining).min(1024);
                 self.submit(py, limit)
@@ -2215,7 +2234,7 @@ impl Driver {
                     .reply
                     .take()
                     .ok_or_else(|| invalid(py))?;
-                self.accept(py, *reply)?;
+                self.accept(py, reply)?;
                 if let Some(live) = &self.live
                     && let Some(budget) = &live.budget
                 {
@@ -2285,11 +2304,13 @@ impl Driver {
             live.source = self.source.clone();
             live.index = self.index;
             live.returned = Some(Instant::now());
-            *lock(&self.saved.state) = Some(live);
+            let old = lock(&self.saved.state).replace(live);
+            drop(old);
         }
         if self.saved.retire.load(SeqCst) {
             self.core.retire();
-            drop(lock(&self.saved.state).take());
+            let old = lock(&self.saved.state).take();
+            drop(old);
         }
         self.core.reader.finish_operation();
         // Tracebacks can keep the finished driver alive after the caller catches an error.
