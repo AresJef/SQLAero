@@ -820,8 +820,9 @@ On the local development checkout, `AGENTS.md` points to the active
 specifications, development rules, and validation gates. Activate `.venv` from
 the checkout root (with `rustup` selecting the toolchain in
 `rust-toolchain.toml`); Orca worktrees bootstrap via `orca.yaml`.
+New worktrees keep `dist/` local to each checkout. The optional
 `dist/local-development/LOCAL.json` records the selected build and artifact
-hashes. These entries are specific to the local checkout. Use
+hashes. Use
 [Build from source](#build-from-source) to set up a fresh checkout.
 
 ### Historical measurements
@@ -829,8 +830,8 @@ hashes. These entries are specific to the local checkout. Use
 The following figures belong to the original alpha evidence and do not describe
 the later repair artifacts or this Beta. The [previous Beta notes](docs/releases/v0.2.0b6.md)
 explain those boundaries. Native build, installed-package and source-rebuild
-checks are available in the [release workflow runs](https://github.com/AresJef/SQLAero/actions/workflows/release.yml);
-local formal performance measurements are kept separate from CI observations.
+checks are available in the [GIL and NoGIL validation runs](https://github.com/AresJef/SQLAero/actions/workflows/gil-nogil-validation.yml).
+Local formal performance measurements are kept separate from CI observations.
 
 On the measured macOS arm64 / CPython 3.13.3 machine, the original frozen W06 combination
 passed 480 main and 204 independent protection scenarios against its initial

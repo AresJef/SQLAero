@@ -19,10 +19,6 @@ scripts:
     export PATH
 
     if [ -n "${ORCA_ROOT_PATH:-}" ] && [ "$ORCA_ROOT_PATH" != "$PWD" ]; then
-      if [ -d "$ORCA_ROOT_PATH/dist" ] && [ ! -e dist ]; then
-        ln -s "$ORCA_ROOT_PATH/dist" dist
-      fi
-
       if [ ! -e .venv ] && [ -d "$ORCA_ROOT_PATH/.venv" ]; then
         if [ "$(uname -s)" = "Darwin" ] && cp -cR "$ORCA_ROOT_PATH/.venv" .venv 2>/dev/null; then
           python3 - "$ORCA_ROOT_PATH/.venv" "$PWD/.venv" <<'PY'
@@ -45,6 +41,8 @@ scripts:
         else
           echo "[orca setup] Notice: skipped cloning .venv; create one per README.md#build-from-source."
         fi
+      elif [ ! -e .venv ]; then
+        echo "[orca setup] Notice: no parent .venv; create one per README.md#build-from-source."
       fi
     fi
 

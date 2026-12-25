@@ -47,7 +47,7 @@ PY
 ```sh
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test -p sqlaero-core -p sqlaero-transcode --locked
+python -I -B tools/test_hygiene.py verify-cargo --require-target sqlaero_core --require-target sqlaero_transcode --cmd cargo test -p sqlaero-core -p sqlaero-transcode --locked
 python tests/_native_signal.py --pytest -q -m "not mysql and not nogil and not benchmark_tool and not live_net and not heavy" tests
 pyright
 ```
@@ -91,8 +91,14 @@ Use dedicated MySQL 8.4 and 9.7 installations. On macOS the fixture can locate
 Homebrew `mysql@8.4`, `mysql@9.7` and `openssl@4`. Elsewhere select native
 installations with `SQLAERO_MYSQL_84_ROOT` and `SQLAERO_MYSQL_97_ROOT`.
 `SQLAERO_OPENSSL` selects the OpenSSL executable. Never use a daily server.
-Choose unused loopback ports and a fresh private root. Keep the fixtures
-running for any other selected database layers and always stop them on exit.
+
+Every fixture command requires a private `SQLAERO_TEST_MYSQL_ROOT`. There is
+no shared default. For `prepare`, explicitly set `SQLAERO_TEST_MYSQL_PORT_84`
+and `SQLAERO_TEST_MYSQL_PORT_97` to distinct, unused loopback ports.
+The fixture rejects concurrent preparation or reuse of an active instance
+under the same root. Keep the servers running for the selected layers and
+always run `stop` on exit. It verifies worktree ownership before shutdown
+and succeeds when no instances are running.
 
 ```sh
 export SQLAERO_TEST_MYSQL_ROOT="$(mktemp -d)"
@@ -170,11 +176,19 @@ one test thread. The embedded command uses the executable selected above.
 Run the static check before committing and calibrate the checker after edits.
 Capture the actual runner status immediately, including failures.
 
+Offline runs, [ci.yml](../.github/workflows/ci.yml),
+[gil-nogil-validation.yml](../.github/workflows/gil-nogil-validation.yml)
+and [linux_wheel.sh](../tools/linux_wheel.sh) use
+`python -I -B tools/test_hygiene.py verify-cargo --require-target TARGET --cmd COMMAND`
+for Cargo and embedded test runs. Place all verifier options, including
+`--json`, before `--cmd`. For the Cargo commands in the ignored-test table,
+use this prefix with `sqlaero_core` for `--lib` or the target named by
+`--test`. The `embedded_tests` function already requires `_sqlaero`.
+
 ```sh
 python -I -B tools/test_hygiene.py check
 python -I -B tools/test_hygiene.py --self-test
 python -O -I -S -B tools/test_hygiene.py --self-test
-python -I -B tools/test_hygiene.py verify-cargo --require-target sqlaero_core --require-target sqlaero_transcode --cmd cargo test -p sqlaero-core -p sqlaero-transcode --locked
 mkdir -p .local
 # POSIX with all applicable provider wheels installed.
 python - <<'PY'
