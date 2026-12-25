@@ -94,6 +94,8 @@ PY
     -v "$SQLAERO_TEST_MYSQL_ROOT:$SQLAERO_TEST_MYSQL_ROOT" \
     -v /var/run/docker.sock:/var/run/docker.sock \
     -e SQLAERO_TEST_MYSQL_ROOT -e SQLAERO_NATIVE_MYSQL=1 \
+    -e SQLAERO_TEST_MYSQL_PORT_84 -e SQLAERO_TEST_MYSQL_PORT_97 \
+    -e RUN_STATIC_CHECKS -e RUN_CORE_TESTS \
     -e SQLAERO_TEST_TLS="$SQLAERO_TEST_MYSQL_ROOT/tls" \
     -e SQLAERO_TEST_MUTABLE_TLS_ROOT -e SQLAERO_TEST_CALLPROC_PREFIX \
     -e LINUX_LIBC -e PYTHON_MINOR -e PYTHON_FLAVOR -e LINUX_IMAGE_DIGEST \
@@ -165,6 +167,20 @@ test_package() {
   "$interpreter" -m pip check
 }
 
+if [[ "$mode" != packaging ]]; then
+  if [[ "${RUN_STATIC_CHECKS:-1}" == 1 ]]; then
+    cargo fmt --all --check
+    python -I -B tools/error_catalog.py --check
+    python -I -B tools/test_hygiene.py check
+  fi
+  # PyPA's static CPython lacks libpython.so for the embedded Rust tests.
+  # macOS and Windows exercise those binaries with the same GIL runtimes.
+  if [[ "${RUN_CORE_TESTS:-1}" == 1 ]]; then
+    python -I -B tools/test_hygiene.py verify-cargo --require-target sqlaero_core --require-target sqlaero_transcode --cmd cargo test -p sqlaero-core -p sqlaero-transcode --locked
+  fi
+  cargo clippy --workspace --all-targets --locked -- -D warnings
+  pyright --pythonpath "$PYO3_PYTHON" --pythonversion "$PYTHON_MINOR"
+fi
 if [[ "$mode" == pypi ]]; then
   phase pypi-download python tools/release_artifacts.py download \
     --version "$RELEASE_VERSION" --manifest release-manifest.json --destination "$wheels" \
@@ -172,44 +188,36 @@ if [[ "$mode" == pypi ]]; then
   phase pypi-install python -m pip install --no-deps "$wheels"/*.whl
   python tools/release_artifacts.py identity --kind pypi --wheel "$wheels"/*.whl \
     --output "$evidence/pypi-wheel-identity.json"
-  phase pypi-test test_package python pypi
-  exit
+else
+  phase original-build maturin build --release --locked --target "$target" \
+    --compatibility "$compatibility" --interpreter python --out "$wheels"
+  if [[ "$LINUX_LIBC" == musl ]]; then
+    python tools/release_artifacts.py add-musl-licenses --wheel "$wheels"/*.whl
+  fi
+  phase original-install python -m pip install --no-deps "$wheels"/*.whl
+  sdist_arguments=()
+  if [[ "$mode" == build || "$mode" == packaging ]]; then sdist_arguments=(--sdist source-dist/*.tar.gz); fi
+  python tools/release_artifacts.py identity --kind original --wheel "$wheels"/*.whl \
+    "${sdist_arguments[@]}" --output "$evidence/original-wheel-identity.json"
 fi
-
 if [[ "$mode" != packaging ]]; then
-  cargo fmt --all --check
-  # PyPA builds CPython with --disable-shared, so there is no libpython.so
-  # for the embedded sqlaero-python Rust test executable to link against.
-  # macOS and Windows CI run those white-box tests. Each Linux target runs
-  # both Rust crates here and the complete installed-wheel Python suite below.
-  cargo test -p sqlaero-core -p sqlaero-transcode --locked
-  cargo clippy --workspace --all-targets --locked -- -D warnings
-  python tools/error_catalog.py --check
-  python tools/test_hygiene.py check
-  pyright --pythonpath "$PYO3_PYTHON" --pythonversion "$PYTHON_MINOR"
-fi
-phase original-build maturin build --release --locked --target "$target" \
-  --compatibility "$compatibility" --interpreter python --out "$wheels"
-if [[ "$LINUX_LIBC" == musl ]]; then
-  python tools/release_artifacts.py add-musl-licenses --wheel "$wheels"/*.whl
-fi
-phase original-install python -m pip install --no-deps "$wheels"/*.whl
-sdist_arguments=()
-if [[ "$mode" == build || "$mode" == packaging ]]; then sdist_arguments=(--sdist source-dist/*.tar.gz); fi
-python tools/release_artifacts.py identity --kind original --wheel "$wheels"/*.whl \
-  "${sdist_arguments[@]}" --output "$evidence/original-wheel-identity.json"
-if [[ "$mode" != packaging ]]; then
-  cargo test -p sqlaero-core --lib transport::tls:: --locked -- --ignored --test-threads=1
-  cargo test -p sqlaero-core --test establish --locked -- --ignored --test-threads=1
-  cargo test -p sqlaero-core --test component_contracts --locked -- --ignored --test-threads=1
-  cargo test -p sqlaero-core --test protocol_wire --locked -- --ignored --test-threads=1
-  cargo test -p sqlaero-core --test prepared_protocol --locked -- --ignored --test-threads=1
-  cargo test -p sqlaero-core --test stream_native --locked -- --ignored --test-threads=1
-  cargo test -p sqlaero-core --test local_infile_native --locked -- --ignored --test-threads=1
-  cargo test -p sqlaero-core --test managed_outputs_native --locked -- --ignored --test-threads=1
+  if [[ "${RUN_CORE_TESTS:-1}" == 1 ]]; then
+    python -I -B tools/test_hygiene.py verify-cargo --require-target sqlaero_core --cmd cargo test -p sqlaero-core --lib transport::tls:: --locked -- --ignored --test-threads=1
+    python -I -B tools/test_hygiene.py verify-cargo --require-target establish --cmd cargo test -p sqlaero-core --test establish --locked -- --ignored --test-threads=1
+    python -I -B tools/test_hygiene.py verify-cargo --require-target component_contracts --cmd cargo test -p sqlaero-core --test component_contracts --locked -- --ignored --test-threads=1
+    python -I -B tools/test_hygiene.py verify-cargo --require-target protocol_wire --cmd cargo test -p sqlaero-core --test protocol_wire --locked -- --ignored --test-threads=1
+    python -I -B tools/test_hygiene.py verify-cargo --require-target prepared_protocol --cmd cargo test -p sqlaero-core --test prepared_protocol --locked -- --ignored --test-threads=1
+    python -I -B tools/test_hygiene.py verify-cargo --require-target stream_native --cmd cargo test -p sqlaero-core --test stream_native --locked -- --ignored --test-threads=1
+    python -I -B tools/test_hygiene.py verify-cargo --require-target local_infile_native --cmd cargo test -p sqlaero-core --test local_infile_native --locked -- --ignored --test-threads=1
+    python -I -B tools/test_hygiene.py verify-cargo --require-target managed_outputs_native --cmd cargo test -p sqlaero-core --test managed_outputs_native --locked -- --ignored --test-threads=1
+  fi
   if [[ "$mode" == build && "$PYTHON_MINOR" == 3.13 ]]; then
-    cargo test -p sqlaero-core --test system_trust --locked -- --ignored --test-threads=1
-    cargo test -p sqlaero-core --test tls_append --locked -- --ignored --test-threads=1
+    python -I -B tools/test_hygiene.py verify-cargo --require-target system_trust --cmd cargo test -p sqlaero-core --test system_trust --locked -- --ignored --test-threads=1
+    python -I -B tools/test_hygiene.py verify-cargo --require-target tls_append --cmd cargo test -p sqlaero-core --test tls_append --locked -- --ignored --test-threads=1
+  fi
+  if [[ "$mode" == pypi ]]; then
+    phase pypi-test test_package python pypi
+    exit
   fi
   phase original-test test_package python original
 fi

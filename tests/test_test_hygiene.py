@@ -3,6 +3,7 @@
 import hashlib
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -324,6 +325,27 @@ const C: &CStr = cr#"#[ignore]"#;
         self.cli("verify-cargo", "--require-target", Path(sys.executable).name.removesuffix(".exe"),
                  "--cmd", sys.executable, "-I", "-c", f"print({log!r})")
 
+    def test_required_native_targets(self) -> None:
+        summary = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"
+        log = "running 1 test\n" + summary
+        omitted = "SQLAERO_RUST_NA:module::test:unsupported platform\n" + log
+        for binary in ("_sqlaero-abcde123", "_sqlaero-123456789abcdef0.exe"):
+            target = hygiene.binary_target(binary)
+            report = hygiene.verify_cargo(log, ["_sqlaero"], 1, target)
+            self.assertEqual(report["effective_passed"], 1)
+            with self.assertRaises(ValueError):
+                hygiene.verify_cargo(omitted, ["_sqlaero"], 1, target)
+
+        targets = ["sqlaero_core", "sqlaero_transcode"]
+        core = "Running unittests src/lib.rs (target/debug/deps/sqlaero_core-abcdef1234)\n"
+        transcode = r"Running unittests src\lib.rs (target\debug\deps\sqlaero_transcode-abcdef1234.exe)" + "\n"
+        first = core + log + "\n"
+        report = hygiene.verify_cargo(first + transcode + log, targets, 1)
+        self.assertEqual(report["effective_passed"], 2)
+        for missing in ("", transcode + omitted):
+            with self.assertRaises(ValueError):
+                hygiene.verify_cargo(first + missing, targets, 1)
+
     def test_cargo_accounting(self) -> None:
         summary = "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"
         ignored = summary.replace("2 passed", "0 passed").replace("0 ignored", "2 ignored")
@@ -425,3 +447,119 @@ const C: &CStr = cr#"#[ignore]"#;
             with self.assertRaises(ValueError):
                 hygiene.verify_nogil(report, wheel, True)
         self.cli("--verify-nogil", "--python", str(self.root / "missing"), status=1)
+
+
+class WorkflowTests(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = hygiene.ROOT / ".github/workflows"
+        self.workflows = {path.stem: path.read_text(encoding="utf-8") for path in directory.glob("*.yml")}
+        self.linux = (hygiene.ROOT / "tools/linux_wheel.sh").read_text(encoding="utf-8")
+
+    def jobs(self, workflow: str) -> dict[str, str]:
+        sections = re.split(r"(?m)^  ([\w-]+): *$", self.workflows[workflow].split("\njobs:\n")[1])
+        return dict(zip(sections[1::2], sections[2::2], strict=True))
+
+    def test_native_test_commands(self) -> None:
+        common = ["sqlaero_core sqlaero_transcode", "sqlaero_core", "establish", "component_contracts",
+                  "protocol_wire", "prepared_protocol", "stream_native", "local_infile_native", "managed_outputs_native"]
+        extended = [*common, "system_trust", "tls_append"]
+        expected = {"ci": common, "gil-nogil-validation": extended, "linux_wheel": extended}
+        for name, source in {**self.workflows, "linux_wheel": self.linux}.items():
+            commands = re.findall(r"(?m)^.*\bcargo\s+test\b.*$", source)
+            targets: list[str] = []
+            for command in commands:
+                prefix, args = command.split(" --cmd cargo test ")
+                self.assertIn("tools/test_hygiene.py verify-cargo --require-target ", prefix)
+                required = re.findall(r"--require-target (\w+)", prefix)
+                targets.append(" ".join(required))
+                self.assertIn("--locked", args.split())
+                if "--test " in args:
+                    self.assertEqual(required, [args.split("--test ")[1].split()[0]])
+            self.assertCountEqual(targets, expected.get(name, []), name)
+            if name in ("ci", "gil-nogil-validation"):
+                self.assertRegex(source, r'"verify-cargo",\s*"--require-target",\s*"_sqlaero",\s*"--cmd",\s*executable,')
+                self.assertNotRegex(source, r"subprocess.run\(\s*\[\s*executable,")
+                calls = [line for line in source.splitlines() if '"$SQLAERO_EMBEDDED_TEST_BIN"' in line]
+                self.assertEqual(len(calls), 1)
+                self.assertIn('verify-cargo --require-target _sqlaero --cmd "$SQLAERO_EMBEDDED_TEST_BIN"', calls[0])
+
+    def test_job_and_artifact_limits(self) -> None:
+        full = "inputs.platform == 'all' && inputs.runtime == 'all' && !inputs.packaging_only"
+        distribution_days: list[int] = []
+        for workflow, source in self.workflows.items():
+            jobs = self.jobs(workflow)
+            self.assertTrue(jobs)
+            self.assertEqual(len(jobs), source.count("runs-on:"))
+            for job in jobs.values():
+                self.assertRegex(job, r"(?m)^    timeout-minutes: [1-9]\d* *$")
+                if "strategy:" in job:
+                    self.assertRegex(job, r"(?m)^      fail-fast: false *$")
+            for step in re.split(r"(?m)^      - ", source):
+                if "uses: actions/upload-artifact@" not in step:
+                    continue
+                artifact, = re.findall(r"(?m)^          name: (.+)$", step)
+                days, = re.findall(r"(?m)^          retention-days: (\d+) *$", step)
+                intermediate = artifact in {"canonical-sdist", "publish-plan"}
+                if artifact.startswith("distributions-"):
+                    intermediate = "if: " + full in step
+                    if not intermediate:
+                        self.assertIn("if: ${{ !(" + full + ") }}", step)
+                    distribution_days.append(int(days))
+                self.assertEqual(int(days), 2 if intermediate else 7, artifact)
+        self.assertCountEqual(distribution_days, [2, 7])
+
+    def test_terminal_cleanup(self) -> None:
+        workflow = self.workflows["gil-nogil-validation"]
+        bundle = self.jobs("gil-nogil-validation")["bundle"]
+        self.assertNotRegex(workflow, r"(?m)^ +needs:.*\bbundle\b")
+        self.assertIn("permissions:\n      contents: read\n      actions: write", bundle)
+        uploads = re.findall(r"(?m)^          name: (.+)$", bundle.split("actions/upload-artifact@", 1)[1])
+        self.assertEqual(uploads, ["validated-distributions", "release-manifest"])
+        self.assertTrue(bundle.rstrip().endswith("""      - name: Clean up intermediate matrix wheel artifacts
+        uses: actions/github-script@v7
+        continue-on-error: true
+        with:
+          script: |
+            const actions = github.rest.actions
+            const {data} = await actions.listWorkflowRunArtifacts({...context.repo, run_id: context.runId})
+            for (const a of data.artifacts) {
+              if (!a.name.startsWith('distributions-')) continue
+              try {
+                await actions.deleteArtifact({...context.repo, artifact_id: a.id})
+              } catch (error) { core.warning(error.message) }
+            }"""))
+
+    def test_workflow_roles_and_fixture_ports(self) -> None:
+        roles = {"ci": {"native-smoke", "linux-smoke"}, "gil-nogil-validation": {"source", "build", "bundle"},
+                 "pypi-verify": {"resolve", "verify"}, "release": {"preflight", "github-release", "pypi-publish"}}
+        for name, expected in roles.items():
+            source = self.workflows[name]
+            self.assertEqual(set(self.jobs(name)), expected)
+            self.assertNotIn("workflow_call:", source)
+            if name != "ci":
+                self.assertEqual(re.findall(r"(?m)^  (\w+):", source.split("\npermissions:")[0]), ["workflow_dispatch"])
+            header = source.split("\njobs:")[0]
+            self.assertNotRegex(header, r"\bwrite(?:-all)?\b")
+            if name != "release":
+                self.assertNotIn("release_publish.py", source)
+                self.assertNotIn("gh-action-pypi-publish", source)
+                writes = re.findall(r"(?m)^ +([\w-]+): write\b", source)
+                self.assertEqual(writes, ["actions"] if name == "gil-nogil-validation" else [])
+        release = self.jobs("release")
+        for job, grants in {"preflight": [], "github-release": ["contents"], "pypi-publish": ["id-token"]}.items():
+            self.assertEqual(re.findall(r"(?m)^ +([\w-]+): write\b", release[job]), grants)
+        for name in ("github-release", "pypi-publish"):
+            self.assertIn("run-id: ${{ needs.preflight.outputs.build_run_id }}", release[name])
+            self.assertIn("needs.preflight.outputs.plan_sha256", release[name])
+            self.assertIn("sha256sum --check", release[name])
+        self.assertIn("github.ref == 'refs/heads/main'", release["preflight"])
+        self.assertIn("release_publish.py preflight", release["preflight"])
+        self.assertIn("release_publish.py publish-github", release["github-release"])
+        self.assertIn("release_publish.py prepare-pypi-upload", release["pypi-publish"])
+        self.assertIn("release_publish.py verify-pypi", release["pypi-publish"])
+        self.assertIn("if: steps.stage.outputs.upload_needed == 'true'", release["pypi-publish"])
+        self.assertNotIn("skip-existing", release["pypi-publish"])
+        action = (hygiene.ROOT / ".github/actions/native-environment/action.yml").read_text(encoding="utf-8")
+        for port in ("SQLAERO_TEST_MYSQL_PORT_84", "SQLAERO_TEST_MYSQL_PORT_97"):
+            self.assertIn(port + "=", action)
+            self.assertIn("-e " + port, self.linux)

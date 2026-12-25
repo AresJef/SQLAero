@@ -27,11 +27,21 @@ runs:
         "$vpython" - <<'PY'
         import os
         from pathlib import Path
+        import socket
         import sys
+        with socket.socket() as mysql84, socket.socket() as mysql97:
+            mysql84.bind(('127.0.0.1', 0))
+            mysql97.bind(('127.0.0.1', 0))
+            port84 = mysql84.getsockname()[1]
+            port97 = mysql97.getsockname()[1]
+            if min(port84, port97) < 1024 or port84 == port97:
+                raise RuntimeError('Expected two distinct unprivileged MySQL ports')
         with Path(os.environ['GITHUB_PATH']).open('a', encoding='utf-8') as output:
             output.write(str(Path(sys.executable).parent) + '\n')
         with Path(os.environ['GITHUB_ENV']).open('a', encoding='utf-8') as output:
             root: Path = Path(os.environ['RUNNER_TEMP']) / 'sqlaero-mysql'
+            output.write(f'SQLAERO_TEST_MYSQL_PORT_84={port84}\n')
+            output.write(f'SQLAERO_TEST_MYSQL_PORT_97={port97}\n')
             output.write('PYO3_PYTHON=' + sys.executable + '\n')
             output.write('SQLAERO_TEST_MYSQL_ROOT=' + str(root) + '\n')
             output.write('SQLAERO_TEST_TLS=' + str(root / 'tls') + '\n')

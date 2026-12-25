@@ -1,23 +1,26 @@
 name: GIL and NoGIL installation validation
 
 on:
-  workflow_call:
+  workflow_dispatch:
     inputs:
       platform:
-        type: string
+        description: Select a native platform or all eight platforms.
+        type: choice
+        options: [all, macos-arm64, macos-x86_64, windows-x86_64, windows-arm64, linux-glibc-x86_64, linux-glibc-aarch64, linux-musl-x86_64, linux-musl-aarch64]
         default: all
       runtime:
-        type: string
+        description: Select a CPython runtime or all five runtimes.
+        type: choice
+        options: [all, '3.13', '3.14', '3.15', '3.14t', '3.15t']
         default: all
       packaging_only:
+        description: Build musllinux packages without running installation tests.
         type: boolean
         default: false
       require_release_notes:
+        description: Require release notes for the selected project version.
         type: boolean
         default: false
-    outputs:
-      version:
-        value: ${{ jobs.source.outputs.version }}
 
 permissions:
   contents: read
@@ -67,6 +70,9 @@ jobs:
         run: |
           set -euo pipefail
           rustup toolchain install 1.99.1 --profile minimal --component clippy --component rustfmt
+          cargo fmt --all --check
+          python -I -B tools/error_catalog.py --check
+          python -I -B tools/test_hygiene.py check
           python -m venv .source-venv
           .source-venv/bin/python -m pip install --disable-pip-version-check maturin==1.15.0
           if [[ "$PACKAGING_ONLY" != true ]]; then
@@ -101,24 +107,24 @@ jobs:
                   {'version': '3.15.1t', 'minor': '3.15', 'runtime': '3.15t', 'flavor': 'freethreaded'},
               ]
               platforms = [
-                  {'name': 'macos-arm64', 'runner': 'macos-26', 'architecture': 'arm64'},
-                  {'name': 'macos-x86_64', 'runner': 'macos-15-intel', 'architecture': 'x64'},
-                  {'name': 'windows-x86_64', 'runner': 'windows-2022', 'architecture': 'x64'},
-                  {'name': 'windows-arm64', 'runner': 'windows-11-arm', 'architecture': 'arm64'},
-                  {'name': 'linux-glibc-x86_64', 'runner': 'ubuntu-24.04', 'architecture': 'x64'},
-                  {'name': 'linux-glibc-aarch64', 'runner': 'ubuntu-24.04-arm', 'architecture': 'arm64'},
-                  {'name': 'linux-musl-x86_64', 'runner': 'ubuntu-24.04', 'architecture': 'x64'},
-                  {'name': 'linux-musl-aarch64', 'runner': 'ubuntu-24.04-arm', 'architecture': 'arm64'},
+                  'macos-arm64',
+                  'macos-x86_64',
+                  'windows-x86_64',
+                  'windows-arm64',
+                  'linux-glibc-x86_64',
+                  'linux-glibc-aarch64',
+                  'linux-musl-x86_64',
+                  'linux-musl-aarch64',
               ]
               selected_runtime = os.environ['VALIDATION_RUNTIME']
               selected_platform = os.environ['VALIDATION_PLATFORM']
               if os.environ['PACKAGING_ONLY'] == 'true':
-                  platforms = [row for row in platforms if row['name'].startswith('linux-musl-')]
+                  platforms = [row for row in platforms if row.startswith('linux-musl-')]
               assert selected_runtime == 'all' or any(row['runtime'] == selected_runtime for row in runtimes)
-              assert selected_platform == 'all' or any(row['name'] == selected_platform for row in platforms)
+              assert selected_platform == 'all' or selected_platform in platforms
               matrix = {
                   'python': [row for row in runtimes if selected_runtime == 'all' or row['runtime'] == selected_runtime],
-                  'platform': [row for row in platforms if selected_platform == 'all' or row['name'] == selected_platform],
+                  'platform': [row for row in platforms if selected_platform == 'all' or row == selected_platform],
               }
               output.write('matrix=' + json.dumps(matrix, separators=(',', ':')) + '\n')
           PY
@@ -127,7 +133,7 @@ jobs:
           name: canonical-sdist
           path: source-dist/*.tar.gz
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 2
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: source-evidence
@@ -136,9 +142,9 @@ jobs:
           retention-days: 7
 
   build:
-    name: ${{ matrix.platform.name }} / CPython ${{ matrix.python.runtime }}
+    name: ${{ matrix.platform }} / CPython ${{ matrix.python.runtime }}
     needs: source
-    runs-on: ${{ matrix.platform.runner }}
+    runs-on: ${{ fromJSON('{"macos-arm64":"macos-26","macos-x86_64":"macos-15-intel","windows-x86_64":"windows-2022","windows-arm64":"windows-11-arm","linux-glibc-x86_64":"ubuntu-24.04","linux-glibc-aarch64":"ubuntu-24.04-arm","linux-musl-x86_64":"ubuntu-24.04","linux-musl-aarch64":"ubuntu-24.04-arm"}')[matrix.platform] }}
     timeout-minutes: 70
     strategy:
       fail-fast: false
@@ -150,7 +156,7 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: '11.0'
       SQLAERO_NATIVE_MYSQL: '1'
       SQLAERO_TEST_CALLPROC_PREFIX: 'sqlaero_ci_call'
-      PYTEST_ADDOPTS: ${{ startsWith(matrix.platform.name, 'windows-') && '-vv' || '' }}
+      PYTEST_ADDOPTS: ${{ startsWith(matrix.platform, 'windows-') && '-vv' || '' }}
       HOMEBREW_NO_AUTO_UPDATE: '1'
       EXPECTED_SDIST_SHA: ${{ needs.source.outputs.sha256 }}
     steps:
@@ -160,7 +166,7 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: ${{ matrix.python.version }}
-          architecture: ${{ matrix.platform.architecture }}
+          architecture: ${{ (endsWith(matrix.platform, 'arm64') || endsWith(matrix.platform, 'aarch64')) && 'arm64' || 'x64' }}
       - name: Prepare the shared native test environment
         if: ${{ !inputs.packaging_only }}
         uses: ./.github/actions/native-environment
@@ -180,7 +186,9 @@ jobs:
       - name: Build and test both original and sdist wheels in the native target libc
         if: runner.os == 'Linux'
         env:
-          LINUX_LIBC: ${{ contains(matrix.platform.name, '-musl-') && 'musl' || 'glibc' }}
+          RUN_STATIC_CHECKS: '0'
+          RUN_CORE_TESTS: ${{ (inputs.runtime != 'all' || matrix.python.runtime == '3.13') && '1' || '0' }}
+          LINUX_LIBC: ${{ contains(matrix.platform, '-musl-') && 'musl' || 'glibc' }}
           PYTHON_MINOR: ${{ matrix.python.minor }}
           PYTHON_FLAVOR: ${{ matrix.python.flavor }}
         run: bash tools/linux_wheel.sh host ${{ inputs.packaging_only && 'packaging' || 'build' }}
@@ -191,12 +199,12 @@ jobs:
           mkdir -p validation-evidence
           rustc --version
           python --version
-          cargo fmt --all --check
-          cargo test -p sqlaero-core -p sqlaero-transcode --locked
           cargo clippy --workspace --all-targets --locked -- -D warnings
-          python tools/error_catalog.py --check
-          python tools/test_hygiene.py check
           pyright --pythonversion "${{ matrix.python.minor }}"
+      - name: Test both platform crates
+        if: runner.os != 'Linux' && (inputs.runtime != 'all' || matrix.python.runtime == '3.13')
+        run: |
+          python -I -B tools/test_hygiene.py verify-cargo --require-target sqlaero_core --require-target sqlaero_transcode --cmd cargo test -p sqlaero-core -p sqlaero-transcode --locked
       - name: Build the original native wheel
         id: native-build
         if: runner.os != 'Linux'
@@ -255,7 +263,11 @@ jobs:
           ))
           if sys.platform == "win32":
               env["PATH"] = str(base) + os.pathsep + env["PATH"]
-          subprocess.run([executable, "--test-threads=1"], check=True, env=env)
+          subprocess.run(
+              [sys.executable, "-I", "-B", "tools/test_hygiene.py", "verify-cargo",
+               "--require-target", "_sqlaero", "--cmd", executable, "--test-threads=1"],
+              check=True, env=env,
+          )
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as output:
               print(f"SQLAERO_EMBEDDED_TEST_BIN={executable}", file=output)
               for key in ("PYTHONHOME", "PYTHONPATH"):
@@ -270,22 +282,25 @@ jobs:
             (
               export PYTHONHOME="$SQLAERO_EMBEDDED_PYTHONHOME" PYTHONPATH="$SQLAERO_EMBEDDED_PYTHONPATH"
               if [[ "$RUNNER_OS" == Windows ]]; then export PATH="$(cygpath -u "$PYTHONHOME"):$PATH"; fi
-              "$SQLAERO_EMBEDDED_TEST_BIN" call::flow::tests:: --ignored --test-threads=1
+              python -I -B tools/test_hygiene.py verify-cargo --require-target _sqlaero --cmd "$SQLAERO_EMBEDDED_TEST_BIN" call::flow::tests:: --ignored --test-threads=1
             )
           fi
-          cargo test -p sqlaero-core --lib transport::tls:: --locked -- --ignored --test-threads=1
-          cargo test -p sqlaero-core --test establish --locked -- --ignored --test-threads=1
-          cargo test -p sqlaero-core --test component_contracts --locked -- --ignored --test-threads=1
-          cargo test -p sqlaero-core --test protocol_wire --locked -- --ignored --test-threads=1
-          cargo test -p sqlaero-core --test prepared_protocol --locked -- --ignored --test-threads=1
-          cargo test -p sqlaero-core --test stream_native --locked -- --ignored --test-threads=1
-          cargo test -p sqlaero-core --test local_infile_native --locked -- --ignored --test-threads=1
-          cargo test -p sqlaero-core --test managed_outputs_native --locked -- --ignored --test-threads=1
+      - name: Test core MySQL behavior
+        if: runner.os != 'Linux' && (inputs.runtime != 'all' || matrix.python.runtime == '3.13')
+        run: |
+          python -I -B tools/test_hygiene.py verify-cargo --require-target sqlaero_core --cmd cargo test -p sqlaero-core --lib transport::tls:: --locked -- --ignored --test-threads=1
+          python -I -B tools/test_hygiene.py verify-cargo --require-target establish --cmd cargo test -p sqlaero-core --test establish --locked -- --ignored --test-threads=1
+          python -I -B tools/test_hygiene.py verify-cargo --require-target component_contracts --cmd cargo test -p sqlaero-core --test component_contracts --locked -- --ignored --test-threads=1
+          python -I -B tools/test_hygiene.py verify-cargo --require-target protocol_wire --cmd cargo test -p sqlaero-core --test protocol_wire --locked -- --ignored --test-threads=1
+          python -I -B tools/test_hygiene.py verify-cargo --require-target prepared_protocol --cmd cargo test -p sqlaero-core --test prepared_protocol --locked -- --ignored --test-threads=1
+          python -I -B tools/test_hygiene.py verify-cargo --require-target stream_native --cmd cargo test -p sqlaero-core --test stream_native --locked -- --ignored --test-threads=1
+          python -I -B tools/test_hygiene.py verify-cargo --require-target local_infile_native --cmd cargo test -p sqlaero-core --test local_infile_native --locked -- --ignored --test-threads=1
+          python -I -B tools/test_hygiene.py verify-cargo --require-target managed_outputs_native --cmd cargo test -p sqlaero-core --test managed_outputs_native --locked -- --ignored --test-threads=1
       - name: Verify real system trust on each platform
         if: matrix.python.runtime == '3.13' && runner.os != 'Linux'
         run: |
-          cargo test -p sqlaero-core --test system_trust --locked -- --ignored --test-threads=1
-          cargo test -p sqlaero-core --test tls_append --locked -- --ignored --test-threads=1
+          python -I -B tools/test_hygiene.py verify-cargo --require-target system_trust --cmd cargo test -p sqlaero-core --test system_trust --locked -- --ignored --test-threads=1
+          python -I -B tools/test_hygiene.py verify-cargo --require-target tls_append --cmd cargo test -p sqlaero-core --test tls_append --locked -- --ignored --test-threads=1
       - name: Test the installed original wheel
         if: runner.os != 'Linux'
         id: original-test
@@ -307,7 +322,7 @@ jobs:
         timeout-minutes: 3
         run: python tools/benchmark.py smoke --seconds 180 --output validation-evidence
       - name: Verify positional columns with Pandas 2.2.3
-        if: matrix.platform.name == 'macos-arm64' && matrix.python.runtime == '3.13' && !inputs.packaging_only
+        if: matrix.platform == 'macos-arm64' && matrix.python.runtime == '3.13' && !inputs.packaging_only
         run: |
           set -euo pipefail
           python -m venv "$RUNNER_TEMP/pandas-compat"
@@ -380,16 +395,25 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: diagnostic-wheel-${{ matrix.platform.name }}-cp${{ matrix.python.runtime }}
+          name: diagnostic-wheel-${{ matrix.platform }}-cp${{ matrix.python.runtime }}
           path: |
             dist/*.whl
             sdist-wheels/*.whl
           if-no-files-found: warn
           retention-days: 7
-      - name: Save the exact validated original wheel
+      - name: Stage the original wheel for bundling
+        if: inputs.platform == 'all' && inputs.runtime == 'all' && !inputs.packaging_only
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: distributions-${{ matrix.platform.name }}-cp${{ matrix.python.runtime }}
+          name: distributions-${{ matrix.platform }}-cp${{ matrix.python.runtime }}
+          path: dist/*.whl
+          if-no-files-found: error
+          retention-days: 2
+      - name: Preserve the unbundled original wheel
+        if: ${{ !(inputs.platform == 'all' && inputs.runtime == 'all' && !inputs.packaging_only) }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: distributions-${{ matrix.platform }}-cp${{ matrix.python.runtime }}
           path: dist/*.whl
           if-no-files-found: error
           retention-days: 7
@@ -397,7 +421,7 @@ jobs:
         if: inputs.packaging_only
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: rebuilt-${{ matrix.platform.name }}-cp${{ matrix.python.runtime }}
+          name: rebuilt-${{ matrix.platform }}-cp${{ matrix.python.runtime }}
           path: sdist-wheels/*.whl
           if-no-files-found: error
           retention-days: 7
@@ -405,7 +429,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: validation-${{ matrix.platform.name }}-cp${{ matrix.python.runtime }}
+          name: validation-${{ matrix.platform }}-cp${{ matrix.python.runtime }}
           path: validation-evidence/
           if-no-files-found: warn
           retention-days: 7
@@ -416,6 +440,9 @@ jobs:
     needs: [source, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: write
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -456,4 +483,16 @@ jobs:
             SHA256SUMS
           if-no-files-found: error
           retention-days: 7
-
+      - name: Clean up intermediate matrix wheel artifacts
+        uses: actions/github-script@v7
+        continue-on-error: true
+        with:
+          script: |
+            const actions = github.rest.actions
+            const {data} = await actions.listWorkflowRunArtifacts({...context.repo, run_id: context.runId})
+            for (const a of data.artifacts) {
+              if (!a.name.startsWith('distributions-')) continue
+              try {
+                await actions.deleteArtifact({...context.repo, artifact_id: a.id})
+              } catch (error) { core.warning(error.message) }
+            }

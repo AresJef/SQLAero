@@ -20,33 +20,13 @@ on:
         description: Verify the current project version from PyPI instead of building its wheel.
         type: boolean
         default: false
-      full_validation:
-        description: Validate the selected part of the GIL and NoGIL artifact matrix, without publishing.
-        type: boolean
-        default: false
-      validation_runtime:
-        description: Runtime for full artifact validation; all includes the five approved runtimes.
-        type: choice
-        default: all
-        options: [all, '3.13', '3.14', '3.15', '3.14t', '3.15t']
-      packaging_only:
-        description: With full validation, build and check only the selected musllinux packaging artifacts.
-        type: boolean
-        default: false
 
 permissions:
   contents: read
 
 jobs:
-  gil-nogil-validation:
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.full_validation }}
-    uses: ./.github/workflows/gil-nogil-validation.yml
-    with:
-      platform: ${{ inputs.platform }}
-      runtime: ${{ inputs.validation_runtime }}
-      packaging_only: ${{ inputs.packaging_only }}
   native-smoke:
-    if: ${{ !inputs.full_validation && !startsWith(inputs.platform, 'linux-') }}
+    if: ${{ !startsWith(inputs.platform, 'linux-') }}
     name: Native probe / ${{ matrix.platform }} / CPython ${{ inputs.python || '3.13' }}
     runs-on: ${{ fromJSON('{"macos-arm64":"macos-26","macos-x86_64":"macos-15-intel","windows-x86_64":"windows-2022","windows-arm64":"windows-11-arm"}')[matrix.platform] }}
     timeout-minutes: 45
@@ -80,10 +60,10 @@ jobs:
           rustc --version
           python --version
           cargo fmt --all --check
-          cargo test -p sqlaero-core -p sqlaero-transcode --locked
+          python -I -B tools/test_hygiene.py verify-cargo --require-target sqlaero_core --require-target sqlaero_transcode --cmd cargo test -p sqlaero-core -p sqlaero-transcode --locked
           cargo clippy --workspace --all-targets --locked -- -D warnings
-          python tools/error_catalog.py --check
-          python tools/test_hygiene.py check
+          python -I -B tools/error_catalog.py --check
+          python -I -B tools/test_hygiene.py check
           pyright --pythonversion "${{ inputs.python || '3.13' }}"
       - name: Build the native probe wheel
         if: ${{ !inputs.published }}
@@ -158,7 +138,11 @@ jobs:
           ))
           if sys.platform == "win32":
               env["PATH"] = str(base) + os.pathsep + env["PATH"]
-          subprocess.run([executable, "--test-threads=1"], check=True, env=env)
+          subprocess.run(
+              [sys.executable, "-I", "-B", "tools/test_hygiene.py", "verify-cargo",
+               "--require-target", "_sqlaero", "--cmd", executable, "--test-threads=1"],
+              check=True, env=env,
+          )
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as output:
               print(f"SQLAERO_EMBEDDED_TEST_BIN={executable}", file=output)
               for key in ("PYTHONHOME", "PYTHONPATH"):
@@ -171,16 +155,16 @@ jobs:
           (
             export PYTHONHOME="$SQLAERO_EMBEDDED_PYTHONHOME" PYTHONPATH="$SQLAERO_EMBEDDED_PYTHONPATH"
             if [[ "$RUNNER_OS" == Windows ]]; then export PATH="$(cygpath -u "$PYTHONHOME"):$PATH"; fi
-            "$SQLAERO_EMBEDDED_TEST_BIN" call::flow::tests:: --ignored --test-threads=1
+            python -I -B tools/test_hygiene.py verify-cargo --require-target _sqlaero --cmd "$SQLAERO_EMBEDDED_TEST_BIN" call::flow::tests:: --ignored --test-threads=1
           )
-          cargo test -p sqlaero-core --lib transport::tls:: --locked -- --ignored --test-threads=1
-          cargo test -p sqlaero-core --test establish --locked -- --ignored --test-threads=1
-          cargo test -p sqlaero-core --test component_contracts --locked -- --ignored --test-threads=1
-          cargo test -p sqlaero-core --test protocol_wire --locked -- --ignored --test-threads=1
-          cargo test -p sqlaero-core --test prepared_protocol --locked -- --ignored --test-threads=1
-          cargo test -p sqlaero-core --test stream_native --locked -- --ignored --test-threads=1
-          cargo test -p sqlaero-core --test local_infile_native --locked -- --ignored --test-threads=1
-          cargo test -p sqlaero-core --test managed_outputs_native --locked -- --ignored --test-threads=1
+          python -I -B tools/test_hygiene.py verify-cargo --require-target sqlaero_core --cmd cargo test -p sqlaero-core --lib transport::tls:: --locked -- --ignored --test-threads=1
+          python -I -B tools/test_hygiene.py verify-cargo --require-target establish --cmd cargo test -p sqlaero-core --test establish --locked -- --ignored --test-threads=1
+          python -I -B tools/test_hygiene.py verify-cargo --require-target component_contracts --cmd cargo test -p sqlaero-core --test component_contracts --locked -- --ignored --test-threads=1
+          python -I -B tools/test_hygiene.py verify-cargo --require-target protocol_wire --cmd cargo test -p sqlaero-core --test protocol_wire --locked -- --ignored --test-threads=1
+          python -I -B tools/test_hygiene.py verify-cargo --require-target prepared_protocol --cmd cargo test -p sqlaero-core --test prepared_protocol --locked -- --ignored --test-threads=1
+          python -I -B tools/test_hygiene.py verify-cargo --require-target stream_native --cmd cargo test -p sqlaero-core --test stream_native --locked -- --ignored --test-threads=1
+          python -I -B tools/test_hygiene.py verify-cargo --require-target local_infile_native --cmd cargo test -p sqlaero-core --test local_infile_native --locked -- --ignored --test-threads=1
+          python -I -B tools/test_hygiene.py verify-cargo --require-target managed_outputs_native --cmd cargo test -p sqlaero-core --test managed_outputs_native --locked -- --ignored --test-threads=1
           python tests/_native_signal.py
           python tests/_native_signal.py --pytest -q --deselect=tests/test_benchmark_concurrency.py::test_parallel tests --junitxml=probe-evidence/python-tests.xml
           python -c 'from pathlib import Path; import json; from tools.release_artifacts import test_totals; p=Path("probe-evidence/providers.json"); print(test_totals(Path("probe-evidence/python-tests.xml"), json.loads(p.read_text())["platform"], p))'
@@ -201,7 +185,7 @@ jobs:
           retention-days: 7
 
   linux-smoke:
-    if: ${{ !inputs.full_validation && (github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || startsWith(inputs.platform, 'linux-')) }}
+    if: ${{ (github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || startsWith(inputs.platform, 'linux-')) }}
     name: Linux probe / ${{ matrix.platform }} / CPython ${{ inputs.python || '3.13' }}
     runs-on: ${{ endsWith(matrix.platform, 'aarch64') && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 60

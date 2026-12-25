@@ -1,201 +1,169 @@
-name: Build and publish native distributions
+name: Publish validated distributions
 
 on:
-  # PRs run the representative native probes in ci.yml. The complete 40-way release
-  # matrix runs explicitly, so publishing never repeats a successful PR build.
-  push:
-    tags: ["v*"]
   workflow_dispatch:
     inputs:
-      publish:
-        description: Publish the exact tested bundle after all gates; main branch only.
-        type: boolean
-        default: false
+      build_run_id:
+        description: Run ID of the complete GIL and NoGIL validation
+        type: string
+        required: true
+      expected_sha:
+        description: Full source commit SHA of the validated distributions
+        type: string
+        required: true
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-publish
   cancel-in-progress: false
 
 jobs:
-  validate:
+  preflight:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: read
-    uses: ./.github/workflows/gil-nogil-validation.yml
-    with:
-      platform: all
-      runtime: all
-      packaging_only: false
-      require_release_notes: true
-
-  github-release:
-    name: Publish the exact tested Beta to GitHub
-    if: (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main')
-    needs: [validate]
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
+      actions: read
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      expected_sha: ${{ steps.plan.outputs.expected_sha }}
+      build_run_id: ${{ steps.plan.outputs.build_run_id }}
+      plan_sha256: ${{ steps.plan.outputs.plan_sha256 }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: validated-distributions
-          path: dist
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: release-manifest
-      - name: Verify the final bundle and publish the authored notes
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          (cd dist && sha256sum --check ../SHA256SUMS)
-          release_tag="v$RELEASE_VERSION"
-          if [[ "$GITHUB_REF_TYPE" != tag ]]; then
-            # The full matrix and local preflight precede this job. Creating
-            # the tag here publishes the already tested files, without a second
-            # rebuild; the scoped GITHUB_TOKEN does not start another tag run.
-            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
-              -f "ref=refs/tags/$release_tag" -f "sha=$GITHUB_SHA"
-          else
-            test "$GITHUB_REF_NAME" = "$release_tag"
-          fi
-          gh release create "$release_tag" dist/* SHA256SUMS release-manifest.json --verify-tag --prerelease --title "SQLAero $release_tag" --notes-file "docs/releases/$release_tag.md"
-
-  pypi-publish:
-    name: Publish the same 41 files through Trusted Publishing
-    needs: github-release
-    runs-on: ubuntu-24.04
-    environment: pypi
-    permissions:
-      id-token: write
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: validated-distributions
-          path: dist
-      - name: Publish the same validated distributions
-        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
-
-  pypi-verify:
-    name: PyPI / ${{ matrix.platform.name }} / CPython ${{ matrix.python.runtime }}
-    needs: [validate, pypi-publish]
-    runs-on: ${{ matrix.platform.runner }}
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        python:
-          - {version: '3.13.17', minor: '3.13', runtime: '3.13', flavor: gil}
-          - {version: '3.14.9', minor: '3.14', runtime: '3.14', flavor: gil}
-          - {version: '3.15.1', minor: '3.15', runtime: '3.15', flavor: gil}
-          - {version: '3.14.9t', minor: '3.14', runtime: '3.14t', flavor: freethreaded}
-          - {version: '3.15.1t', minor: '3.15', runtime: '3.15t', flavor: freethreaded}
-        platform:
-          - {name: macos-arm64, runner: macos-26, architecture: arm64}
-          - {name: macos-x86_64, runner: macos-15-intel, architecture: x64}
-          - {name: windows-x86_64, runner: windows-2022, architecture: x64}
-          - {name: windows-arm64, runner: windows-11-arm, architecture: arm64}
-          - {name: linux-glibc-x86_64, runner: ubuntu-24.04, architecture: x64}
-          - {name: linux-glibc-aarch64, runner: ubuntu-24.04-arm, architecture: arm64}
-          - {name: linux-musl-x86_64, runner: ubuntu-24.04, architecture: x64}
-          - {name: linux-musl-aarch64, runner: ubuntu-24.04-arm, architecture: arm64}
-    defaults:
-      run:
-        shell: bash
-    env:
-      SQLAERO_NATIVE_MYSQL: '1'
-      SQLAERO_TEST_CALLPROC_PREFIX: 'sqlaero_ci_call'
-      PYTEST_ADDOPTS: ${{ startsWith(matrix.platform.name, 'windows-') && '-vv' || '' }}
-      HOMEBREW_NO_AUTO_UPDATE: '1'
-      RELEASE_VERSION: ${{ needs.validate.outputs.version }}
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
-          python-version: ${{ matrix.python.version }}
-          architecture: ${{ matrix.platform.architecture }}
-      - name: Prepare the shared native test environment
-        uses: ./.github/actions/native-environment
-      - name: Select only this job's owned mutable TLS fixture
-        run: python tools/mysql_fixture.py environment --output "$GITHUB_ENV"
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: release-manifest
-      - name: Download and test the actual PyPI wheel inside its target libc
-        if: runner.os == 'Linux'
+          python-version: '3.13.17'
+      - name: Audit the build attempts and freeze the publication plan
+        id: plan
         env:
-          LINUX_LIBC: ${{ contains(matrix.platform.name, '-musl-') && 'musl' || 'glibc' }}
-          PYTHON_MINOR: ${{ matrix.python.minor }}
-          PYTHON_FLAVOR: ${{ matrix.python.flavor }}
-          WHEEL_DIR: pypi-wheels
+          GH_TOKEN: ${{ github.token }}
+          BUILD_RUN_ID: ${{ inputs.build_run_id }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
         run: |
           set -euo pipefail
-          mkdir -p validation-evidence
-          python tools/mysql_fixture.py prepare > validation-evidence/mysql-instances.json
-          bash tools/linux_wheel.sh host pypi
-      - name: Download the exact version from official PyPI and check its hash
-        if: runner.os != 'Linux'
-        id: pypi-download
-        run: |
-          set -euo pipefail
-          python tools/release_artifacts.py download --version "$RELEASE_VERSION" \
-            --manifest release-manifest.json --destination pypi-wheels \
-            --output validation-evidence/pypi-download.json
-      - name: Install and verify the downloaded PyPI wheel
-        if: runner.os != 'Linux'
-        id: pypi-test
-        run: |
-          set -euo pipefail
-          python -m pip install --no-deps pypi-wheels/*.whl
-          python tools/release_artifacts.py identity --kind pypi --wheel pypi-wheels/*.whl --output validation-evidence/pypi-wheel-identity.json
-          python tools/release_artifacts.py providers --identity validation-evidence/pypi-wheel-identity.json --output validation-evidence/pypi-providers.json
-          python tools/mysql_fixture.py prepare > validation-evidence/mysql-instances.json
-          python tests/_native_signal.py
-          python tests/_native_signal.py --pytest -q tests --junitxml=validation-evidence/python-pypi.xml
-          python - <<'PY'
-          import json
-          from pathlib import Path
-          from tools.release_artifacts import test_totals
-          providers = Path('validation-evidence/pypi-providers.json')
-          target = json.loads(providers.read_text(encoding='utf-8'))['platform']
-          print(test_totals(Path('validation-evidence/python-pypi.xml'), target, providers))
-          PY
-          python -m pip check
-      - name: Verify the published canonical sdist bytes
-        if: matrix.platform.name == 'linux-glibc-x86_64' && matrix.python.runtime == '3.13'
-        run: |
-          python - <<'PY'
+          python -I -B tools/release_publish.py preflight --repo "$GITHUB_REPOSITORY" \
+            --build-run-id "$BUILD_RUN_ID" --expected-sha "$EXPECTED_SHA" --work-dir release-work --json
+          python -I -B - <<'PY'
           import hashlib
           import json
+          import os
           from pathlib import Path
-          import urllib.request
-          manifest = json.loads(Path('release-manifest.json').read_text(encoding='utf-8'))
-          with urllib.request.urlopen(f"https://pypi.org/pypi/sqlaero/{manifest['version']}/json", timeout=30) as response:
-              files = json.load(response)['urls']
-          sdist = next(row for row in files if row['filename'] == manifest['sdist']['file'])
-          assert sdist['digests']['sha256'] == manifest['sdist']['sha256']
-          with urllib.request.urlopen(sdist['url'], timeout=60) as response:
-              raw = response.read()
-          assert hashlib.sha256(raw).hexdigest() == manifest['sdist']['sha256']
-          Path('validation-evidence/pypi-sdist.json').write_text(json.dumps({'url': sdist['url'], 'sha256': hashlib.sha256(raw).hexdigest()}, indent=2) + '\n', encoding='utf-8')
+          import shutil
+
+          work = Path('release-work')
+          bundle = Path('publish-plan-bundle')
+          bundle.mkdir()
+          raw = (work / 'publish-plan.json').read_bytes()
+          plan = json.loads(raw)
+          for name in ('publish-plan.json', 'release-manifest.json', 'SHA256SUMS', plan['notes_path']):
+              destination = bundle / name
+              destination.parent.mkdir(parents=True, exist_ok=True)
+              shutil.copyfile(work / name, destination)
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              for key in ('version', 'tag', 'expected_sha', 'build_run_id'):
+                  print(f'{key}={plan[key]}', file=output)
+              print(f'plan_sha256={hashlib.sha256(raw).hexdigest()}', file=output)
           PY
-      - name: Stop only this job's owned servers
-        if: always()
-        run: python tools/mysql_fixture.py stop
-      - name: Preserve PyPI installation evidence
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: pypi-validation-${{ matrix.platform.name }}-cp${{ matrix.python.runtime }}
-          path: validation-evidence/
-          if-no-files-found: warn
-          retention-days: 7
+          name: publish-plan
+          path: publish-plan-bundle/
+          if-no-files-found: error
+          retention-days: 2
+
+  github-release:
+    needs: [preflight]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13.17'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: publish-plan
+          path: release-work
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: validated-distributions
+          run-id: ${{ needs.preflight.outputs.build_run_id }}
+          github-token: ${{ github.token }}
+          path: release-work/validated-distributions
+      - name: Authenticate the preflight plan
+        env:
+          PLAN_SHA256: ${{ needs.preflight.outputs.plan_sha256 }}
+        run: |
+          printf '%s  release-work/publish-plan.json\n' "$PLAN_SHA256" | sha256sum --check --strict
+      - name: Reconcile the tag, release notes and all GitHub assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -I -B tools/release_publish.py publish-github --repo "$GITHUB_REPOSITORY" \
+            --plan release-work/publish-plan.json --work-dir release-work --json
+
+  pypi-publish:
+    needs: [preflight, github-release]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: pypi
+    permissions:
+      id-token: write
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13.17'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: publish-plan
+          path: release-work
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: validated-distributions
+          run-id: ${{ needs.preflight.outputs.build_run_id }}
+          github-token: ${{ github.token }}
+          path: release-work/validated-distributions
+      - name: Authenticate the preflight plan
+        env:
+          PLAN_SHA256: ${{ needs.preflight.outputs.plan_sha256 }}
+        run: |
+          printf '%s  release-work/publish-plan.json\n' "$PLAN_SHA256" | sha256sum --check --strict
+      - name: Stage only missing PyPI files
+        id: stage
+        run: |
+          set -euo pipefail
+          python -I -B tools/release_publish.py prepare-pypi-upload --plan release-work/publish-plan.json \
+            --work-dir release-work --stage-dir pypi-stage --output pypi-stage-plan.json --json
+          python -I -B - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          from pathlib import Path
+          stage = json.loads(Path('pypi-stage-plan.json').read_bytes())
+          print('upload_needed=' + json.dumps(stage['upload_needed']))
+          PY
+      - name: Publish missing distributions through Trusted Publishing
+        if: steps.stage.outputs.upload_needed == 'true'
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: pypi-stage
+      - name: Verify all PyPI digests and the published sdist bytes
+        run: python -I -B tools/release_publish.py verify-pypi --plan release-work/publish-plan.json --verify-sdist-bytes --json
