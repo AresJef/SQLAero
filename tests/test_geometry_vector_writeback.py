@@ -128,6 +128,7 @@ for obj in (array("f", [1]), array("d", [1]), array("i", [1]), bytearray(4), mem
 """], check=True, timeout=30)
 
 
+@pytest.mark.optional_provider
 def test_numpy_lifetime(monkeypatch: pytest.MonkeyPatch) -> None:
     np = import_module("numpy")
     data = np.array([1, 2, 3], dtype=">i4")
@@ -369,6 +370,7 @@ def test_call_packet_preflight(label: str, mode: str) -> None:
             assert limit.value.code == 65538 and questions(db) == before + 1
 
 
+@pytest.mark.optional_provider
 @requires_mysql
 def test_scalar_interop(monkeypatch: pytest.MonkeyPatch) -> None:
     g, v = Geometry.from_wkb(POINT), Vector.from_bytes(EXTREMES)
@@ -495,6 +497,7 @@ def test_decoded_geometry_writeback(label: str) -> None:
         assert cur.fetchall() == tuple((struct.pack("<I", 3857) + wkb, 3857, wkb) for wkb in expected)
 
 
+@pytest.mark.optional_provider
 @requires_mysql
 def test_decoded_vector_writeback() -> None:
     np = import_module("numpy")

@@ -115,6 +115,7 @@ def check_array(array: Any, raw: bytes) -> None:
         array.setflags(write=True)
 
 
+@pytest.mark.optional_provider
 @pytest.mark.parametrize("prepared", [False, True])
 def test_vector(label: str, prepared: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     with live(label) as conn, conn.cursor(prepared=prepared) as cur:
@@ -159,6 +160,7 @@ def test_vector(label: str, prepared: bool, monkeypatch: pytest.MonkeyPatch) -> 
         assert attempts == 2
 
 
+@pytest.mark.optional_provider
 @pytest.mark.parametrize("prepared", [False, True])
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_nested(label: str, prepared: bool, backend: str, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -198,6 +200,7 @@ def test_nested(label: str, prepared: bool, backend: str, monkeypatch: pytest.Mo
                         assert struct.pack("<fff", *values[0][1]) == RAW
 
 
+@pytest.mark.optional_provider
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_vector_out(label: str, backend: str, monkeypatch: pytest.MonkeyPatch) -> None:
     provider(backend)

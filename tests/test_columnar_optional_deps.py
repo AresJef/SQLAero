@@ -23,6 +23,7 @@ def test_missing(label: str) -> None:
     isolated(label, "missing")
 
 
+@pytest.mark.optional_provider
 @requires_mysql
 @mysql_labels
 @pytest.mark.parametrize("backend", BACKENDS)
@@ -31,6 +32,7 @@ def test_isolated(label: str, backend: str) -> None:
     isolated(label, backend)
 
 
+@pytest.mark.optional_provider
 @requires_mysql
 @mysql_labels
 @pytest.mark.parametrize("backend", BACKENDS)
@@ -95,6 +97,7 @@ def check_minimum(db: Any, backend: str | None, package: str, version: str | Non
             assert rows(cur.fetchall(), backend) == [(17,)]
 
 
+@pytest.mark.optional_provider
 @requires_mysql
 @mysql_labels
 @pytest.mark.parametrize("version", ["2.0.2", None])
