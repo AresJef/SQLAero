@@ -1717,3 +1717,63 @@ def test_expiry_during_publication(stage: str) -> None:
         finally:
             pool.close()
             server.result(timeout=6)
+
+
+def test_native_resources_reject_pickle() -> None:
+    import asyncio
+    import struct
+
+    import sqlaero
+    from sqlaero.retry import Retry, RetryRule
+    from tests._support.commands import quit_only
+    from tests._support.loopback import capture, connection
+
+    seen: set[type[object]] = set()
+
+    def reject(value: Any) -> None:
+        with pytest.raises(TypeError):
+            value.__reduce__()
+        for protocol in (10**20, "bad"):
+            with pytest.raises(TypeError):
+                value.__reduce_ex__(protocol)
+        for protocol in range(6):
+            with pytest.raises(TypeError):
+                pickle.dumps(value, protocol)
+        seen.add(value.__class__)
+
+    def check_connection(conn: Any, *, asynchronous: bool) -> None:
+        reject(conn)
+        reject(conn.transaction())
+        for name in sqlaero.__all__:
+            if name.endswith("Cursor") and name.startswith("Async") == asynchronous:
+                cursor = conn.cursor(getattr(sqlaero, name))
+                assert type(cursor) is getattr(sqlaero, name)
+                reject(cursor)
+
+    settings = ConnectOptions(user="fixture")
+    pool = Pool(settings, min_size=0)
+    rule = RetryRule(error_types=ValueError)
+    retry = Retry(rule)
+    iterator = iter(retry)
+    for value in (
+        settings, pool, pool.stats(), pool.transaction(), rule, retry, iterator, next(iterator),
+        SSL(), sqlaero.Compression(algorithms="zlib"), SQLAeroError().error_info,
+        sqlaero.Geometry.from_wkb(struct.pack("<BIdd", 1, 1, 1.0, 2.0)), sqlaero.Vector([1.0, 2.0]),
+    ):
+        reject(value)
+    with connection(quit_only) as conn:
+        check_connection(conn, asynchronous=False)
+
+    async def run() -> None:
+        with capture(quit_only) as options:
+            acquisition = sqlaero.aconnect(options)
+            reject(acquisition)
+            async with acquisition as conn:
+                check_connection(conn, asynchronous=True)
+        pool = sqlaero.AsyncPool(settings, min_size=0)
+        reject(pool)
+        reject(pool.transaction())
+        await pool.close()
+
+    asyncio.run(run())
+    assert len(seen) == 40

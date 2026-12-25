@@ -6,6 +6,7 @@ import inspect
 import os
 import socket
 from pathlib import Path
+from typing import Any
 
 import pytest
 from sqlaero import AsyncConnection, AsyncPool
@@ -162,9 +163,10 @@ def test_leak_from_thread_wakes_waiter(label: str) -> None:
 def notification_probe(size: int, mode: str, script: str, label: str | None = None) -> None:
     from tests._support.commands import acknowledge, quit_only
 
+    prelude = (f"import sys\nsys.path.insert(0, {str(Path(__file__).resolve().parents[1])!r})\n"
+               "from tests._support.async_probe import pending_ping\n")
     if label is not None:
-        isolated(f"import sys\nsys.path.insert(0, {str(Path(__file__).resolve().parents[1])!r})\n"
-                 f"from tests._support.mysql_env import options\nsettings = options({label!r})\n" + script)
+        isolated(prelude + f"from tests._support.mysql_env import options\nsettings = options({label!r})\n" + script)
         return
 
     def ping(peer: socket.socket) -> None:
@@ -176,7 +178,7 @@ def notification_probe(size: int, mode: str, script: str, label: str | None = No
 
     scripts = [ping, silence] if mode == "drop" else [ping] * size
     with capture(*scripts) as settings:
-        isolated(f"settings = sqlaero.ConnectOptions(user='fixture', port={settings.port}, "
+        isolated(prelude + f"settings = sqlaero.ConnectOptions(user='fixture', port={settings.port}, "
                  "ssl=sqlaero.SSL(mode='DISABLED'), operation_timeout=5)\n" + script)
 
 
@@ -230,8 +232,8 @@ def test_pool_notification_batch(mode: str) -> None:
         async def exercise():
             connections = [await pool.acquire() for _ in range(33)]
             loop.intercept = True
-            # Native command tag 9 is COM_PING. Hold only the first post.
-            waiters = [bridge._Waiter(conn._operation(9, None)) for conn in connections]
+            # Prepare COM_PING through the public API. Hold only the first post.
+            waiters = [bridge._Waiter(await pending_ping(conn)) for conn in connections]
             waiters[0].start()
             assert entered.wait(5)
             for waiter in waiters[1:]:
@@ -336,7 +338,7 @@ def notification_size(size: int, label: str | None = None) -> None:
         async def exercise():
             pool = sqlaero.AsyncPool(settings, max_size=size)
             connections = [await pool.acquire() for _ in range(size)]
-            waiters = [Waiter(conn._operation(9, None)) for conn in connections]
+            waiters = [Waiter(await pending_ping(conn)) for conn in connections]
             group.update(waiters)
             assert len(group) == size
             loop.intercept = True
@@ -432,7 +434,7 @@ def test_pool_notification_batch_handle(mode: str) -> None:
 
         async def exercise():
             connections = [await pool.acquire() for _ in range(2)]
-            first, second = [Waiter(conn._operation(9, None)) for conn in connections]
+            first, second = [Waiter(await pending_ping(conn)) for conn in connections]
             loop.intercept = True
             first.start()
             assert queued.wait(5)
@@ -483,9 +485,12 @@ def test_pool_notification_batch_handle(mode: str) -> None:
 
 def test_deep_close_preserves_queue_outcome() -> None:
     assert inspect.getdoc(AsyncPool)
-    isolated("""
+    isolated(f"import sys\nsys.path.insert(0, {str(Path(__file__).parent.parent)!r})\n"
+             + inspect.cleandoc("""
         import asyncio, sys
         import sqlaero.errors
+        from tests._support.async_probe import reserved_slot
+
         def remaining(depth=0):
             try:
                 return remaining(depth + 1)
@@ -501,19 +506,19 @@ def test_deep_close_preserves_queue_outcome() -> None:
         async def run(depth):
             pool = sqlaero.AsyncPool(sqlaero.ConnectOptions(user="offline"),
                                      max_size=1, acquire_timeout=0.05)
-            held = pool._start(False)
-            waiting = asyncio.ensure_future(pool.acquire())
-            await asyncio.sleep(0)
-            assert pool.stats().waiting == 1
-            await close(pool, depth)
-            try:
-                await asyncio.wait_for(waiting, 2)
-            except sqlaero.errors.InterfaceError as error:
-                assert error.code == 65559
-            else:
-                raise AssertionError
-            stats = pool.stats()
-            assert stats.waiting == stats.cancellations == stats.timeouts == 0
+            with reserved_slot(pool):
+                waiting = asyncio.ensure_future(pool.acquire())
+                await asyncio.sleep(0)
+                assert pool.stats().waiting == 1
+                await close(pool, depth)
+                try:
+                    await asyncio.wait_for(waiting, 2)
+                except sqlaero.errors.InterfaceError as error:
+                    assert error.code == 65559
+                else:
+                    raise AssertionError
+                stats = pool.stats()
+                assert stats.waiting == stats.cancellations == stats.timeouts == 0
 
         async def exercise():
             limit = remaining()
@@ -521,59 +526,73 @@ def test_deep_close_preserves_queue_outcome() -> None:
                 await run(depth)
 
         asyncio.run(exercise())
-    """)
+    """))
 
 
 def test_pool_post_recovery() -> None:
-    isolated("""
+    isolated(f"import sys\nsys.path.insert(0, {str(Path(__file__).parent.parent)!r})\n"
+             + inspect.cleandoc("""
         import asyncio
         from sqlaero import _async_bridge as bridge
 
         import sqlaero.errors
+        from tests._support.async_probe import reserved_slot
 
         async def run(mode):
             timeout = mode == "timeout"
             pool = sqlaero.AsyncPool(sqlaero.ConnectOptions(user="offline"),
                                      max_size=1, acquire_timeout=0.05 if timeout else None)
-            held = pool._start(False)
-            operation = pool._start(False)
-            waiter = bridge._Waiter(operation)
-            post = waiter._post
-            calls = []
+            with reserved_slot(pool):
+                calls = []
 
-            def flaky(callback):
-                calls.append(callback)
-                if len(calls) == 1:
-                    if mode == "posted":
-                        post(callback)
-                    if mode == "cancel":
-                        waiter.cancel("interrupted")
-                    raise MemoryError
-                return post(callback)
+                class Waiter(bridge._Waiter):
+                    def __init__(self, operation, *args, **kwargs):
+                        super().__init__(operation, *args, **kwargs)
+                        post = self._post
 
-            waiter._post = flaky
-            operation.start(waiter)
-            if not timeout:
-                await pool.close()
-            if mode == "cancel":
-                assert waiter.cancelled() and pool.stats().cancellations == 1
-            else:
-                await asyncio.wait_for(waiter, 2)
-                try:
-                    operation.deliver()
-                except sqlaero.errors.SQLAeroError as error:
-                    assert error.code == (65557 if timeout else 65559)
+                        def flaky(callback):
+                            calls.append(callback)
+                            if len(calls) == 1:
+                                if mode == "posted":
+                                    post(callback)
+                                if mode == "cancel":
+                                    self.cancel("interrupted")
+                                raise MemoryError
+                            return post(callback)
+
+                        self._post = flaky
+
+                from unittest.mock import patch
+                with patch.object(bridge, "_Waiter", Waiter):
+                    waiting = asyncio.ensure_future(pool.acquire())
+                    await asyncio.sleep(0)
+                assert pool.stats().waiting == 1
+                if not timeout:
+                    await pool.close()
+                if mode == "cancel":
+                    try:
+                        await asyncio.wait_for(waiting, 2)
+                    except asyncio.CancelledError as error:
+                        assert error.args == ("interrupted",)
+                    else:
+                        raise AssertionError
+                    assert waiting.cancelled() and pool.stats().cancellations == 1
                 else:
-                    raise AssertionError
-                assert pool.stats().cancellations == 0
-                assert len(calls) == 2 or mode == "posted"
-            assert pool.stats().timeouts == int(timeout)
-            assert pool.stats().waiting == 0
-            await pool.close()
+                    try:
+                        await asyncio.wait_for(waiting, 2)
+                    except sqlaero.errors.SQLAeroError as error:
+                        assert error.code == (65557 if timeout else 65559)
+                    else:
+                        raise AssertionError
+                    assert pool.stats().cancellations == 0
+                    assert len(calls) == 2 or mode == "posted"
+                assert pool.stats().timeouts == int(timeout)
+                assert pool.stats().waiting == 0
+                await pool.close()
 
         for mode in ("close", "timeout", "posted", "cancel"):
             asyncio.run(run(mode))
-    """)
+    """))
 
 
 def test_queue_wait_collects_nonweak_loop() -> None:
@@ -622,11 +641,17 @@ def test_close_cancellation_accounting(mode: str) -> None:
         pool = AsyncPool(settings)
         entered = asyncio.Event()
 
-        async def block(*args: object) -> None:
+        from importlib import import_module
+        bridge = import_module("sqlaero._async_bridge")
+        original = bridge._run
+
+        async def block(operation: Any, *args: object, **kwargs: Any) -> Any:
+            if not pool.closed:
+                return await original(operation, *args, **kwargs)
             entered.set()
             await asyncio.Future[None]()
 
-        with patch("sqlaero._async_bridge._command", block):
+        with patch.object(bridge, "_run", block):
             if mode == "body":
                 with pytest.raises(asyncio.CancelledError):
                     async with pool:
@@ -738,15 +763,15 @@ def test_closed_candidate_is_replaced_before_publication() -> None:
         bridge = import_module("sqlaero._async_bridge")
         original = bridge._run
         pool = AsyncPool(settings, max_size=1)
-        initialize = bridge._initialized
         candidates: list[AsyncConnection] = []
 
         async def remember(*args: object) -> AsyncConnection:
-            connection = await initialize(*args)
-            candidates.append(connection)
+            connection = await original(*args)
+            if isinstance(connection, AsyncConnection):
+                candidates.append(connection)
             return connection
 
-        with patch.object(bridge, "_initialized", remember):
+        with patch.object(bridge, "_run", remember):
             await pool.open()
         previous, = candidates
         await asyncio.sleep(0.55)
@@ -826,4 +851,88 @@ def test_deep_local_return_preserves_task_wakeup() -> None:
         for depth in (0, *(limit - margin for margin in range(17, 4, -1))):
             with capture(server) as settings:
                 asyncio.run(run(settings, depth))
+    """))
+
+
+@pytest.mark.parametrize("followers", [1, 4])
+def test_failed_warmup_collects_nonweak_followers(followers: int) -> None:
+    isolated(f"count = {followers}\n" + inspect.cleandoc("""
+        import asyncio, gc
+        freed = []
+
+        class Loop:
+            __slots__ = ("link", "label")
+            def __init__(self, label):
+                self.label = label
+            def __del__(self):
+                freed.append(self.label)
+
+        def abandon():
+            loop = Loop("owner")
+            asyncio._set_running_loop(loop)
+            try:
+                pool = sqlaero.AsyncPool(sqlaero.ConnectOptions(user="offline"), max_size=1)
+                leader = pool._start(True)
+                index, operation = leader.reserve()
+                class Failure(Exception):
+                    marker = Loop("failure")
+                Failure.marker.link = [pool._start(True) for _ in range(count)]
+                failure = Failure("dial")
+                failure.add_note("retained")
+                leader.failed(index, failure)
+                assert pool.stats().connect_errors == 1
+                assert len(Failure.marker.link) == count
+            finally:
+                asyncio._set_running_loop(None)
+
+        abandon()
+        gc.collect()
+        gc.collect()
+        assert sorted(freed) == ["failure", "owner"], freed
+    """))
+
+
+def test_idle_connection_collects_nonweak_loop() -> None:
+    from tests._support.subprocess_runner import run_scripted_peer
+
+    run_scripted_peer(inspect.cleandoc("""
+        import asyncio, gc
+        from sqlaero import AsyncPool
+        from tests._support.loopback import capture
+        from tests._support.commands import silence
+
+        freed = []
+
+        class Loop:
+            __slots__ = ("pool", "driver")
+            def __init__(self, driver):
+                self.driver = driver
+            def __getattr__(self, name):
+                return getattr(self.driver, name)
+            def __del__(self):
+                freed.append("loop")
+
+        async def exercise(loop):
+            pool = loop.pool = AsyncPool(settings, max_size=1)
+            conn = await pool.acquire()
+            await conn.close()
+            assert pool.stats().idle == pool.stats().total == 1
+
+        def abandon():
+            driver = asyncio.new_event_loop()
+            loop = Loop(driver)
+            try:
+                driver.call_soon(asyncio._set_running_loop, loop)
+                task = asyncio.Task(exercise(loop), loop=loop)
+                task.add_done_callback(lambda done: driver.stop())
+                driver.run_forever()
+                task.result()
+            finally:
+                driver.close()
+
+        with capture(silence) as settings:
+            abandon()
+            gc.collect()
+            gc.collect()
+            assert freed == ["loop"], freed
     """))

@@ -22,6 +22,7 @@ from sqlaero import AsyncPool, ConnectOptions, CustomEscape, aconnect
 from sqlaero.errors import InterfaceError, SQLAeroErrorCode
 from sqlaero.retry import Retry, RetryRule
 from tests._support.commands import acknowledge, begin, quit_only
+from tests._support import async_probe
 from tests._support.loopback import capture, endpoint
 from tests._support.wire import receive
 
@@ -84,11 +85,11 @@ async def listener(*, hold: bool = False) -> AsyncGenerator[tuple[int, list[byte
 def test_bound_loop_identity_and_local_completion() -> None:
     async def bind() -> Any:
         owner = bridge._BoundLoop()
-        assert await bridge._local(owner, 17) == 17
+        assert await async_probe._local(owner, 17) == 17
         return owner
 
     owner = asyncio.run(bind())
-    for check in (owner.check, lambda: asyncio.run(bridge._local(owner))):
+    for check in (owner.check, lambda: asyncio.run(async_probe._local(owner))):
         with pytest.raises(InterfaceError) as error:
             check()
         assert error.value.code == SQLAeroErrorCode.ASYNC_EVENT_LOOP == 65560
@@ -127,12 +128,12 @@ def test_pre_attach_cancel_and_reuse() -> None:
 
     async def run() -> None:
         async with listener() as (port, packets, _):
-            async with bridge._acquire(port) as peer:
+            async with async_probe._acquire(port) as peer:
                 with pytest.raises(asyncio.CancelledError) as error:
-                    await bridge._execute(peer, "SELECT %s", (CustomEscape(1, cancel),))
+                    await async_probe._execute(peer, "SELECT %s", (CustomEscape(1, cancel),))
                 assert error.value.args == ("local",)
                 assert peer.state()[:4] == (True, False, False, 0)
-                await bridge._execute(peer, "SELECT 2")
+                await async_probe._execute(peer, "SELECT 2")
                 assert packets == [b"\x03SELECT 2"]
 
     asyncio.run(run())
@@ -141,7 +142,7 @@ def test_pre_attach_cancel_and_reuse() -> None:
 def test_acquire_once_and_warning() -> None:
     async def run() -> None:
         async with listener() as (port, _, _):
-            acquisition = bridge._acquire(port)
+            acquisition = async_probe._acquire(port)
             assert repr(acquisition) == "_AsyncAcquire(...)"
             with pytest.raises(TypeError):
                 pickle.dumps(acquisition)
@@ -152,13 +153,13 @@ def test_acquire_once_and_warning() -> None:
             with pytest.raises(InterfaceError):
                 await acquisition.__aenter__()
         async with listener() as (port, _, _):
-            second = bridge._acquire(port)
+            second = async_probe._acquire(port)
             async with second:
                 with pytest.raises(InterfaceError):
                     await second
 
     with pytest.warns(RuntimeWarning, match="unconsumed"):
-        unused = bridge._acquire(1)
+        unused = async_probe._acquire(1)
         del unused
         gc.collect()
     asyncio.run(run())
@@ -167,8 +168,8 @@ def test_acquire_once_and_warning() -> None:
 def test_exit_suppresses_unused_warning() -> None:
     result = subprocess.run(
         [sys.executable, "-I", "-B", "-Walways", "-c",
-         "from sqlaero import _async_bridge as b, _sqlaero as n; "
-         "item=b._acquire(1); assert n._async_exit_test(); del item"],
+         "from sqlaero import aconnect, _sqlaero as n; "
+         "item=aconnect(user='unused'); assert n._async_exit_test(); del item"],
         capture_output=True, text=True, timeout=10, check=True,
     )
     assert "RuntimeWarning" not in result.stderr
@@ -184,7 +185,7 @@ def test_cancel_between_notification_and_enter(monkeypatch: pytest.MonkeyPatch) 
                 task.cancel("unclaimed")
 
             monkeypatch.setattr(bridge._Waiter, "_wake", cancel)
-            task = asyncio.create_task(bridge._acquire(port).__aenter__())
+            task = asyncio.create_task(async_probe._acquire(port).__aenter__())
             with pytest.raises(asyncio.CancelledError, match="unclaimed"):
                 await task
             await asyncio.wait_for(closed.wait(), 2)
@@ -234,8 +235,8 @@ def test_pending_row_context(charset: str) -> None:
         second = first if charset == "utf8mb4" else b"\x03INSERT t VALUES ('\xe9')"
         item = CustomEscape("é", quote)
         async with listener() as (port, packets, _):
-            async with bridge._acquire(port) as peer:
-                assert await bridge._executemany(
+            async with async_probe._acquire(port) as peer:
+                assert await async_probe._executemany(
                     peer, SQL, [item, item], limit=len(first), change_charset=charset,
                 ) == 2
                 assert packets == [first, second]
@@ -263,8 +264,8 @@ def test_native_rollover(provider: str) -> None:
     async def run(data: Any) -> None:
         expected = [f"\x03INSERT t VALUES ({value})".encode() for value in values]
         async with listener() as (port, packets, _):
-            async with bridge._acquire(port) as peer:
-                await bridge._executemany(peer, SQL, data, limit=len(expected[0]))
+            async with async_probe._acquire(port) as peer:
+                await async_probe._executemany(peer, SQL, data, limit=len(expected[0]))
                 assert packets == expected
 
     ref = weakref.ref(source)
@@ -280,9 +281,9 @@ async def rollover(
 ) -> None:
     ends: list[int] = []
     async with endpoint() as (port, reader, accepted):
-        async with bridge._acquire(port) as peer:
+        async with async_probe._acquire(port) as peer:
             writer = await accepted
-            task = asyncio.create_task(bridge._executemany(
+            task = asyncio.create_task(async_probe._executemany(
                 peer, SQL, source, limit=len(expected[0]), confirmed=ends.append,
                 change_charset="latin1" if change else None,
             ))
@@ -320,7 +321,7 @@ def test_replay_and_cancel() -> None:
 
     async def run() -> None:
         async with endpoint() as (port, reader, accepted):
-            async with bridge._acquire(port) as peer:
+            async with async_probe._acquire(port) as peer:
                 def stop(end: int) -> None:
                     assert end == 1
                     assert calls == ["é", "é"]
@@ -328,7 +329,7 @@ def test_replay_and_cancel() -> None:
                     assert task is not None
                     task.cancel("local")
 
-                task = asyncio.create_task(bridge._executemany(
+                task = asyncio.create_task(async_probe._executemany(
                     peer, SQL, [item] * 3, limit=len(first), confirmed=stop,
                 ))
                 assert await receive(reader) == first
@@ -394,11 +395,11 @@ def test_loopback_callback_guards() -> None:
         mock.assert_called_once_with(1)
         assert calls == [1, 2]
         async with endpoint() as (port, reader, accepted):
-            async with bridge._acquire(port) as peer:
+            async with async_probe._acquire(port) as peer:
                 await accepted
                 callback = AsyncCall()
                 with pytest.raises(TypeError, match="synchronous"):
-                    await bridge._execute(peer, "SELECT %s", (native.CustomEscape(1, callback),))
+                    await async_probe._execute(peer, "SELECT %s", (native.CustomEscape(1, callback),))
                 coroutine = callback(1)
 
                 def unexpected(_: int) -> Coroutine[Any, Any, str]:
@@ -406,10 +407,10 @@ def test_loopback_callback_guards() -> None:
 
                 with pytest.raises(TypeError, match="coroutine"):
                     item = native.CustomEscape(1, unexpected)
-                    await bridge._execute(peer, "SELECT %s", (item,))
+                    await async_probe._execute(peer, "SELECT %s", (item,))
                 assert inspect.getcoroutinestate(coroutine) == inspect.CORO_CLOSED
                 with pytest.raises(TypeError, match="AsyncIterable"):
-                    await bridge._executemany(peer, SQL, Dual([1, 2]))
+                    await async_probe._executemany(peer, SQL, Dual([1, 2]))
             assert await reader.read() == b""
 
     asyncio.run(run())
@@ -471,11 +472,11 @@ def test_pending_cancel_stops_before_third_conversion() -> None:
 
     async def run() -> None:
         async with listener() as (port, packets, _):
-            async with bridge._acquire(port) as peer:
+            async with async_probe._acquire(port) as peer:
                 data = [CustomEscape(value, convert) for value in (1, 2, 3)]
                 expected = b"\x03INSERT t VALUES (1)"
                 with pytest.raises(asyncio.CancelledError, match="prefix"):
-                    await bridge._executemany(
+                    await async_probe._executemany(
                         peer, SQL, data, limit=len(expected), confirmed=stop,
                     )
                 assert calls == [1, 2]
@@ -489,10 +490,10 @@ def test_pending_cancel_stops_before_third_conversion() -> None:
 def test_cancel_before_first_write_settles_once(stream: bool) -> None:
     async def run() -> None:
         async with listener() as (port, packets, _):
-            async with bridge._acquire(port) as peer:
+            async with async_probe._acquire(port) as peer:
                 peer.queue_slot()
                 task = asyncio.create_task(
-                    bridge._execute(peer, "SET @x=1", stream=stream, cut=1)
+                    async_probe._execute(peer, "SET @x=1", stream=stream, cut=1)
                 )
                 async with asyncio.timeout(2):
                     while not peer.state()[-1]:
@@ -504,7 +505,7 @@ def test_cancel_before_first_write_settles_once(stream: bool) -> None:
                     await task
                 peer.release_cut()
                 assert peer.state()[3:5] == (1, True)
-                await bridge._execute(peer, "SELECT 2")
+                await async_probe._execute(peer, "SELECT 2")
                 assert packets == [b"\x03SELECT 2"]
 
     asyncio.run(run())
@@ -516,11 +517,11 @@ def test_arrow_export_and_release() -> None:
 
     async def run() -> None:
         async with listener() as (port, packets, _):
-            async with bridge._acquire(port) as peer:
+            async with async_probe._acquire(port) as peer:
                 origin = native._async_arrow_counts()
                 data = pa.chunked_array([[1, 2], [3], [4]])
                 ref = weakref.ref(data)
-                await bridge._executemany(peer, SQL, data, limit=20, change_charset="latin1")
+                await async_probe._executemany(peer, SQL, data, limit=20, change_charset="latin1")
                 assert len(packets) == 4
                 exported, pulled, dropped = native._async_arrow_counts()
                 assert (exported-origin[0], pulled-origin[1], dropped-origin[2]) == (1, 3, 1)
@@ -534,9 +535,9 @@ def test_arrow_export_and_release() -> None:
 def test_sent_cancel_precedes_delayed_drop() -> None:
     async def run() -> None:
         async with listener(hold=True) as (port, packets, _):
-            async with bridge._acquire(port) as peer:
+            async with async_probe._acquire(port) as peer:
                 peer.queue_slot()
-                task = asyncio.create_task(bridge._execute(peer, "SET @x=1", cut=3))
+                task = asyncio.create_task(async_probe._execute(peer, "SET @x=1", cut=3))
                 async with asyncio.timeout(2):
                     while not peer.state()[-1] or not packets:
                         await asyncio.sleep(0)
@@ -565,13 +566,13 @@ def test_later_attach_cancel_and_reuse() -> None:
 
     async def run() -> None:
         async with listener() as (port, packets, _):
-            async with bridge._acquire(port) as peer:
+            async with async_probe._acquire(port) as peer:
                 data = [CustomEscape(value, convert) for value in (1, 2, 3)]
                 with pytest.raises(asyncio.CancelledError, match="local"):
-                    await bridge._executemany(peer, SQL, data, limit=20)
+                    await async_probe._executemany(peer, SQL, data, limit=20)
                 assert calls == [1, 2, 3]
                 assert peer.state()[5:7] == (1, 1)
-                await bridge._execute(peer, "SELECT 1")
+                await async_probe._execute(peer, "SELECT 1")
                 assert packets == [b"\x03INSERT t VALUES (1)", b"\x03SELECT 1"]
 
     asyncio.run(run())
@@ -583,10 +584,10 @@ def test_cancelled_arrow_releases_before_gc() -> None:
 
     async def run() -> None:
         async with listener(hold=True) as (port, packets, _):
-            async with bridge._acquire(port) as peer:
+            async with async_probe._acquire(port) as peer:
                 start = native._async_arrow_counts()
                 data = pa.chunked_array([[1, 2], [3], [4]])
-                task = asyncio.create_task(bridge._executemany(peer, SQL, data, limit=20))
+                task = asyncio.create_task(async_probe._executemany(peer, SQL, data, limit=20))
                 async with asyncio.timeout(2):
                     while not packets:
                         await asyncio.sleep(0)
@@ -624,9 +625,9 @@ def test_table_stream_survives_column_rollover(provider: str) -> None:
     async def run() -> None:
         expected = [f"\x03INSERT t VALUES ({i},{i})".encode() for i in numbers]
         async with listener() as (port, packets, _):
-            async with bridge._acquire(port) as peer:
+            async with async_probe._acquire(port) as peer:
                 start = native._async_arrow_counts()
-                await bridge._executemany(
+                await async_probe._executemany(
                     peer, "INSERT t VALUES (%s,%s)", data, limit=len(expected[0]),
                 )
                 assert packets == expected
@@ -666,7 +667,7 @@ def test_arrow_capsule_observer_does_not_delay_release() -> None:
 def test_cross_loop_exit_preserves_acquisition() -> None:
     async def run() -> None:
         async with listener() as (port, packets, closed):
-            owner = bridge._acquire(port)
+            owner = async_probe._acquire(port)
             peer = await owner.__aenter__()
             exit_coro = owner.__aexit__(None, None, None)
             with pytest.raises(InterfaceError) as error:
@@ -679,7 +680,7 @@ def test_cross_loop_exit_preserves_acquisition() -> None:
                 await asyncio.to_thread(peer.close)
             assert close_error.value.code == SQLAeroErrorCode.ASYNC_EVENT_LOOP
             assert not closed.is_set()
-            await bridge._execute(peer, "SELECT 1")
+            await async_probe._execute(peer, "SELECT 1")
             assert packets == [b"\x03SELECT 1"]
             await owner.__aexit__(None, None, None)
             await asyncio.wait_for(closed.wait(), 2)
@@ -718,15 +719,15 @@ def test_dual_protocol_args_rejected_before_binding() -> None:
 
     async def run() -> None:
         async with listener() as (port, packets, _):
-            async with bridge._acquire(port) as peer:
+            async with async_probe._acquire(port) as peer:
                 with pytest.raises(TypeError, match="AsyncIterable"):
                     native._AsyncBatch(native._scalar_types, SQL, data, True, False, 5000)
                 with pytest.raises(TypeError, match="AsyncIterable"):
-                    await bridge._executemany(peer, SQL, data)
+                    await async_probe._executemany(peer, SQL, data)
                 with pytest.raises(TypeError, match="AsyncIterable"):
-                    await bridge._execute(peer, "SELECT %s,%s", data)
+                    await async_probe._execute(peer, "SELECT %s,%s", data)
                 assert calls == []
-                await bridge._execute(peer, "SELECT 1")
+                await async_probe._execute(peer, "SELECT 1")
                 assert packets == [b"\x03SELECT 1"]
 
     asyncio.run(run())
@@ -842,6 +843,7 @@ def test_loaded_bridge_uses_current_hooks_without_imports() -> None:
     def script(peer: socket.socket) -> None:
         begin(peer)
         acknowledge(peer, b"\x03COMMIT AND NO CHAIN NO RELEASE")
+        acknowledge(peer, b"\x03DO 1")
         quit_only(peer)
 
     async def run() -> None:
@@ -849,14 +851,15 @@ def test_loaded_bridge_uses_current_hooks_without_imports() -> None:
             async with conn.transaction():
                 pass
             async with conn.cursor() as cursor:
-                original = bridge._cursor
+                original = bridge._run
                 hook = Mock(wraps=original)
                 try:
-                    bridge._cursor = hook
+                    bridge._run = hook
+                    await cursor.execute("DO 1")
+                    hook.assert_called_once()
                     await cursor.close()
-                    hook.assert_called_once_with(cursor, "close")
                 finally:
-                    bridge._cursor = original
+                    bridge._run = original
             assert hook.call_count == 1
         await AsyncPool(settings).close()
         attempts = 0
@@ -953,3 +956,156 @@ def test_bridge_import_fallback(case: str) -> None:
         await pool.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("late_error", [False, True])
+def test_sql_notification_retry_without_replay(late_error: bool) -> None:
+    from threading import Event
+
+    confirmed = Event()
+    returned = Event()
+
+    class Loop(asyncio.SelectorEventLoop):
+        armed = False
+        posts = 0
+
+        def call_soon_threadsafe(self, callback: Any, *args: Any, **kwargs: Any) -> asyncio.Handle:
+            if not self.armed:
+                return super().call_soon_threadsafe(callback, *args, **kwargs)
+            self.posts += 1
+            if self.posts < (4 if late_error else 2):
+                raise MemoryError
+            handle = super().call_soon_threadsafe(callback, *args, **kwargs)
+            if late_error:
+                # Make the final scheduler error race a confirmed delivery.
+                if confirmed.wait(4):
+                    returned.set()
+                raise MemoryError
+            return handle
+
+    def peer(sock: socket.socket) -> None:
+        acknowledge(sock, b"\x03DO 42")
+        acknowledge(sock, b"\x0e")
+        quit_only(sock)
+
+    async def run() -> None:
+        async with aconnect(settings) as conn:
+            loop.armed = True
+            async with asyncio.timeout(5):
+                assert await conn.cursor().execute("DO 42") == 0
+            loop.armed = False
+            if late_error:
+                assert returned.is_set()
+            assert loop.posts == (4 if late_error else 2)
+            assert await conn.ping()
+
+    from unittest.mock import patch
+
+    wake = bridge._Waiter._wake
+
+    def acknowledge_wake(waiter: Any) -> None:
+        wake(waiter)
+        if loop.armed and late_error:
+            confirmed.set()
+            assert returned.wait(5)
+
+    with capture(peer) as settings, patch.object(bridge._Waiter, "_wake", acknowledge_wake):
+        loop = Loop()
+        asyncio.run(run(), loop_factory=lambda: loop)
+
+
+@pytest.mark.parametrize("pooled", [False, True])
+@pytest.mark.parametrize("reject", [0, 1])
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_loop_close_discards_accepted_notification(pooled: bool, reject: int, confirmed: bool) -> None:
+    from tests._support.subprocess_runner import run_scripted_peer
+
+    params = f"pooled = {pooled!r}\nreject = {reject}\nconfirmed = {confirmed!r}\n"
+    run_scripted_peer(params + inspect.cleandoc("""
+        import asyncio, threading
+        from unittest.mock import patch
+        from sqlaero import AsyncPool, aconnect, _async_bridge
+        from tests._support.commands import silence, checkout
+        from tests._support.loopback import capture
+        from tests._support.timing import wait_until
+
+        accepted = threading.Event()
+        eof = threading.Event()
+
+        class Loop(asyncio.SelectorEventLoop):
+            posts = 0
+            def call_soon_threadsafe(self, callback, *args, **kwargs):
+                self.posts += 1
+                if self.posts <= reject:
+                    raise MemoryError
+                handle = super().call_soon_threadsafe(callback, *args, **kwargs)
+                self.notify = callback
+                accepted.set()
+                return handle
+
+        def stop_before_dispatch():
+            # A second copy can win while the accepted Handle is still queued.
+            if confirmed and accepted.wait(4):
+                loop.notify()
+            loop.stop()
+
+        def peer(sock):
+            silence(sock)
+            eof.set()
+
+        async def connect():
+            return await aconnect(settings)
+
+        async def fail_dial(operation, *args, **kwargs):
+            # Release the first reservation only after the second task queues.
+            await release
+            operation.cancel()
+            raise LookupError
+
+        loop = Loop()
+        errors = []
+        loop.set_exception_handler(lambda loop, context: errors.append(context))
+        try:
+            with capture(*(() if pooled else (peer,))) as settings:
+                if pooled:
+                    pool = AsyncPool(settings, max_size=1, acquire_timeout=None)
+                    release = loop.create_future()
+                    with patch.object(_async_bridge, "_run", fail_dial):
+                        owner = loop.create_task(checkout(pool))
+                        pending = loop.create_task(checkout(pool))
+                        loop.call_soon(loop.stop)
+                        loop.run_forever()
+                        assert pool.stats().waiting == pool.stats().connecting == 1
+                        release.set_result(None)
+                        loop.call_soon(stop_before_dispatch)
+                        loop.run_forever()
+                        assert type(owner.exception()) is LookupError
+                        assert pool.stats().connecting == 1
+                else:
+                    pending = loop.create_task(connect())
+                    loop.call_soon(loop.call_soon, stop_before_dispatch)
+                    loop.run_forever()
+                assert accepted.wait(4) and loop.posts == reject + 1
+                loop.close()
+                if confirmed:
+                    assert loop.notify.__self__.done()
+                    if pooled:
+                        assert pool.stats().connecting == 1 and pool.stats().cancellations == 0
+                    else:
+                        asyncio._set_running_loop(loop)
+                        try:
+                            connection = loop.notify.__self__.operation.deliver()
+                            assert not connection.closed
+                        finally:
+                            asyncio._set_running_loop(None)
+                        del connection
+                elif pooled:
+                    wait_until(lambda: pool.stats().connecting == 0)
+                    assert pool.stats().cancellations == 1 and pool.stats().waiting == 0
+                else:
+                    assert eof.wait(4)
+                assert not pending.done() and not errors
+                pending.get_coro().close()
+        finally:
+            loop.close()
+    """))

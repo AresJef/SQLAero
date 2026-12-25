@@ -955,7 +955,7 @@ def test_late_open_after_reopen() -> None:
             tasks: dict[int, asyncio.Task[Any]] = {}
             while (reservation := owner.reserve()) is not None:
                 index, operation = reservation
-                tasks[index] = asyncio.create_task(_async_bridge._initialized(operation))
+                tasks[index] = asyncio.create_task(_async_bridge._run(operation))
             await wait_until(
                 lambda: waiting.is_set() and sum((t.done() for t in tasks.values())) == 4
             )

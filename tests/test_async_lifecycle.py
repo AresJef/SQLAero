@@ -23,6 +23,7 @@ if __name__ == "__main__":
 
 from sqlaero import CustomEscape
 from sqlaero.errors import InterfaceError, SQLAeroErrorCode
+from tests._support import async_probe
 from tests._support.loopback import endpoint, assert_fork_drops_client
 from tests._support.subprocess_runner import isolated_file as isolated, supervised_fork
 from tests._support.wire import OK, frame, receive
@@ -38,7 +39,7 @@ HEADER = frame(1, b"\1") + frame(2, COLUMN) + frame(3, EOF)
 
 
 async def exchange(peer: Any, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-    task = asyncio.create_task(bridge._execute(peer, "SELECT 9"))
+    task = asyncio.create_task(async_probe._execute(peer, "SELECT 9"))
     assert await receive(reader) == b"\x03SELECT 9"
     writer.write(frame(1, OK))
     await task
@@ -62,10 +63,10 @@ def test_attach_barrier(eager: bool, packet: int) -> None:
         if eager:
             asyncio.get_running_loop().set_task_factory(asyncio.eager_task_factory)
         async with endpoint() as (port, reader, accepted):
-            async with bridge._acquire(port) as peer:
+            async with async_probe._acquire(port) as peer:
                 writer = await accepted
                 data = [CustomEscape(i, convert) for i in range(1, 2 * packet)]
-                task = asyncio.create_task(bridge._executemany(peer, SQL, data, limit=20))
+                task = asyncio.create_task(async_probe._executemany(peer, SQL, data, limit=20))
                 if packet == 2:
                     assert await receive(reader) == b"\x03INSERT t VALUES (1)"
                     writer.write(frame(1, OK))
@@ -91,10 +92,10 @@ async def interrupt() -> None:
         return "1"
 
     async with endpoint() as (port, reader, accepted):
-        async with bridge._acquire(port) as peer:
+        async with async_probe._acquire(port) as peer:
             writer = await accepted
             with pytest.raises(asyncio.CancelledError):
-                await bridge._execute(peer, "SELECT %s", (CustomEscape(1, convert),))
+                await async_probe._execute(peer, "SELECT %s", (CustomEscape(1, convert),))
             assert peer.state()[:4] == (True, False, False, 0)
             await exchange(peer, reader, writer)
         assert await reader.read() == b""
@@ -128,13 +129,13 @@ def shutdown() -> None:
 
 def test_acquire_ownership(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.warns(RuntimeWarning, match="unconsumed"):
-        unused = bridge._acquire(1)
+        unused = async_probe._acquire(1)
         del unused
         gc.collect()
 
     async def run() -> None:
         async with endpoint() as (port, reader, accepted):
-            owner = bridge._acquire(port)
+            owner = async_probe._acquire(port)
             peer = await owner.__aenter__()
             with pytest.raises(InterfaceError):
                 await owner
@@ -147,7 +148,7 @@ def test_acquire_ownership(monkeypatch: pytest.MonkeyPatch) -> None:
             await owner.__aexit__(None, None, None)
             assert await reader.read() == b""
         async with endpoint() as (port, reader, accepted):
-            owner = bridge._acquire(port)
+            owner = async_probe._acquire(port)
             peer = await owner
             with pytest.raises(InterfaceError):
                 await owner
@@ -164,7 +165,7 @@ def test_acquire_ownership(monkeypatch: pytest.MonkeyPatch) -> None:
                 task.cancel("unclaimed")
 
             monkeypatch.setattr(bridge._Waiter, "_wake", revoke)
-            task = asyncio.create_task(bridge._acquire(port).__aenter__())
+            task = asyncio.create_task(async_probe._acquire(port).__aenter__())
             with pytest.raises(asyncio.CancelledError, match="unclaimed"):
                 await task
             await accepted
@@ -189,7 +190,7 @@ async def child_query(peers: list[Any]) -> None:
             inherited.check()
         assert error.value.code == SQLAeroErrorCode.ASYNC_EVENT_LOOP == 65560
     async with endpoint() as (port, reader, accepted):
-        async with bridge._acquire(port) as peer:
+        async with async_probe._acquire(port) as peer:
             await exchange(peer, reader, await accepted)
 
 
@@ -203,8 +204,8 @@ def forks() -> None:
 
     async def setup(listener: socket.socket) -> Any:
         port = listener.getsockname()[1]
-        owner = bridge._acquire(port)
-        for connect in (bridge._connect(port), owner.__aenter__(), bridge._connect(port)):
+        owner = async_probe._acquire(port)
+        for connect in (async_probe._connect(port), owner.__aenter__(), async_probe._connect(port)):
             peers.append(await connect)
             remote, _ = listener.accept()
             remote.settimeout(2)
@@ -214,7 +215,7 @@ def forks() -> None:
         failed.settimeout(2)
         sockets.append(failed)
         sockets[2].sendall(HEADER)
-        assert await bridge._execute(peers[2], "SELECT 1", stream=True) == 0
+        assert await async_probe._execute(peers[2], "SELECT 1", stream=True) == 0
         assert sockets[2].recv(13, socket.MSG_WAITALL) == frame(0, b"\x03SELECT 1")
         assert info()["registered_transports"] == 4
         return owner, bad
@@ -224,7 +225,7 @@ def forks() -> None:
             assert peer.state()[:3] == (True, True, index == 2)
         for peer, remote in zip(peers[:2], sockets[:2], strict=True):
             remote.sendall(frame(1, OK))
-            await bridge._execute(peer, "SELECT 9")
+            await async_probe._execute(peer, "SELECT 9")
             assert remote.recv(13, socket.MSG_WAITALL) == frame(0, b"\x03SELECT 9")
             assert peer.state()[:2] == (True, False)
 
@@ -232,7 +233,7 @@ def forks() -> None:
         sockets[2].sendall(frame(4, b"\1a") + frame(5, b"\1b") + frame(6, EOF))
         rows: list[int] = []
         while peers[2].state()[2]:
-            rows.append(await bridge._resume(peers[2]))
+            rows.append(await async_probe._resume(peers[2]))
         assert rows == [1, 1, 0]
         await owner.__aexit__(None, None, None)
         peers[0].close()
@@ -316,10 +317,10 @@ def forks() -> None:
 def test_prepare_snapshot() -> None:
     async def run() -> None:
         async with endpoint() as (port, reader, accepted):
-            async with bridge._acquire(port) as peer:
+            async with async_probe._acquire(port) as peer:
                 writer = await accepted
                 data = [17]
-                task = asyncio.create_task(bridge._execute(peer, "SELECT %s", data, prepared=True))
+                task = asyncio.create_task(async_probe._execute(peer, "SELECT %s", data, prepared=True))
                 assert await receive(reader) == b"\x16SELECT ?"
                 data[:] = [50, 51]
                 writer.write(frame(1, b"\0\x09\0\0\0\0\0\x01\0\0\0\0") + frame(2, COLUMN) + frame(3, EOF))
@@ -354,17 +355,17 @@ async def settle(peer: Any, task: asyncio.Task[Any], reusable: bool) -> None:
 def test_settlement(cut: str) -> None:
     async def run() -> None:
         async with endpoint() as (port, reader, accepted):
-            async with bridge._acquire(port) as peer:
+            async with async_probe._acquire(port) as peer:
                 writer = await accepted
                 if cut == "resume":
-                    header = asyncio.create_task(bridge._execute(peer, "SELECT 1", stream=True))
+                    header = asyncio.create_task(async_probe._execute(peer, "SELECT 1", stream=True))
                     assert await receive(reader) == b"\x03SELECT 1"
                     writer.write(HEADER)
                     assert await header == 0
                     assert peer.state()[2]
-                    operation = bridge._resume(peer, cut=1)
+                    operation = async_probe._resume(peer, cut=1)
                 else:
-                    operation = bridge._execute(
+                    operation = async_probe._execute(
                         peer, "SET @x=1", stream=cut == "stream", cut=3 if cut == "sent" else 1,
                     )
                 peer.queue_slot()
@@ -458,13 +459,13 @@ def test_tls_preflush(tmp_path: Path) -> None:
 
     async def run() -> None:
         async with endpoint() as (port, reader, accepted):
-            connect = asyncio.create_task(bridge._connect(port, tls=True))
+            connect = asyncio.create_task(async_probe._connect(port, tls=True))
             writer = await accepted
             await authenticate(reader, writer, context)
             peer = await connect
             try:
                 peer.queue_slot()
-                task = asyncio.create_task(bridge._execute(peer, "SET @x=1", cut=2))
+                task = asyncio.create_task(async_probe._execute(peer, "SET @x=1", cut=2))
                 await settle(peer, task, False)
                 assert await reader.read() == b""
             finally:
@@ -476,7 +477,7 @@ def test_tls_preflush(tmp_path: Path) -> None:
 def test_blocking_isolation() -> None:
     async def run() -> None:
         async with endpoint() as (port, reader, accepted):
-            async with bridge._acquire(port) as peer:
+            async with async_probe._acquire(port) as peer:
                 writer = await accepted
                 submitted = asyncio.Event()
                 slow = [bridge._Waiter(peer.slow(600)) for _ in range(16)]
@@ -502,7 +503,7 @@ def test_blocking_isolation() -> None:
                     assert task.cancel()
                 await asyncio.gather(*slow, return_exceptions=True)
                 assert all(task.cancelled() for task in slow)
-                assert await asyncio.wait_for(bridge._slow(peer, 1), 3) == 0
+                assert await asyncio.wait_for(async_probe._slow(peer, 1), 3) == 0
             assert await reader.read() == b""
 
     asyncio.run(run())
@@ -524,19 +525,19 @@ if __name__ == "__main__":
 def test_cancel_after_wake(stage: str, monkeypatch: pytest.MonkeyPatch) -> None:
     async def run() -> None:
         async with endpoint() as (port, reader, accepted):
-            async with bridge._acquire(port) as peer:
+            async with async_probe._acquire(port) as peer:
                 writer = await accepted
                 stream = stage in ("header", "rows")
                 sql = "SELECT 1" if stream else stage
                 if stage == "rows":
-                    header = asyncio.create_task(bridge._execute(peer, sql, stream=True))
+                    header = asyncio.create_task(async_probe._execute(peer, sql, stream=True))
                     assert await receive(reader) == b"\x03SELECT 1"
                     writer.write(HEADER)
                     assert await header == 0
                     assert peer.state()[2]
-                    operation = bridge._resume(peer)
+                    operation = async_probe._resume(peer)
                 else:
-                    operation = bridge._execute(peer, sql, stream=stream)
+                    operation = async_probe._execute(peer, sql, stream=stream)
                 before = peer.state()[3]
                 wake = bridge._Waiter._wake
 
@@ -559,7 +560,7 @@ def test_cancel_after_wake(stage: str, monkeypatch: pytest.MonkeyPatch) -> None:
                 if stream:
                     assert await reader.read() == b""
                     with pytest.raises(InterfaceError) as error:
-                        await bridge._execute(peer, "SELECT 9")
+                        await async_probe._execute(peer, "SELECT 9")
                     assert error.value.code == 65537
                 else:
                     assert peer.state()[4:7] == (True, 1, 0)
@@ -580,9 +581,9 @@ def stream_request(peer: Any) -> Any:
 def test_stream_closed_loop(rows: bool) -> None:
     def launch(port: int) -> tuple[Any, Any, int]:
         async def start() -> tuple[Any, Any, int]:
-            peer = await bridge._connect(port)
+            peer = await async_probe._connect(port)
             if rows:
-                assert await bridge._execute(peer, "SELECT 1", stream=True) == 0
+                assert await async_probe._execute(peer, "SELECT 1", stream=True) == 0
             before = peer.state()[3]
             waiter = bridge._Waiter(peer.request(None, True) if rows else stream_request(peer))
             waiter.start()
@@ -622,7 +623,7 @@ def test_stream_closed_loop(rows: bool) -> None:
 def test_ready_stream_ownership(action: str) -> None:
     async def run() -> None:
         async with endpoint() as (port, reader, accepted):
-            async with bridge._acquire(port) as peer:
+            async with async_probe._acquire(port) as peer:
                 writer = await accepted
                 op = stream_request(peer)
                 coro = bridge._run(op)
@@ -644,8 +645,8 @@ def test_ready_stream_ownership(action: str) -> None:
                     op.cancel()
                     assert peer.state()[2]
                     writer.write(frame(4, b"\x011") + frame(5, EOF))
-                    assert await bridge._resume(peer) == 1
-                    assert await bridge._resume(peer) == 0
+                    assert await async_probe._resume(peer) == 1
+                    assert await async_probe._resume(peer) == 0
                     await exchange(peer, reader, writer)
                 else:
                     if action == "close":
@@ -662,7 +663,7 @@ def test_ready_stream_ownership(action: str) -> None:
 def test_prepare_cancel_write_gate(monkeypatch: pytest.MonkeyPatch) -> None:
     async def run() -> None:
         async with endpoint(allow_reset=True) as (port, reader, accepted):
-            async with bridge._acquire(port) as peer:
+            async with async_probe._acquire(port) as peer:
                 writer = await accepted
                 attached: list[Any] = []
                 start = bridge._Waiter.start
@@ -672,7 +673,7 @@ def test_prepare_cancel_write_gate(monkeypatch: pytest.MonkeyPatch) -> None:
                     attached.append(waiter)
 
                 monkeypatch.setattr(bridge._Waiter, "start", capture)
-                task = asyncio.create_task(bridge._execute(peer, "SELECT %s", [17], prepared=True))
+                task = asyncio.create_task(async_probe._execute(peer, "SELECT %s", [17], prepared=True))
                 assert await receive(reader) == b"\x16SELECT ?"
                 waiter, = attached
                 posted = False
@@ -719,7 +720,7 @@ def test_operation_releases_waiter_reference(action: str) -> None:
 
     async def run() -> None:
         async with endpoint() as (port, reader, accepted):
-            async with bridge._acquire(port) as peer:
+            async with async_probe._acquire(port) as peer:
                 writer = await accepted
                 op = stream_request(peer)
                 waiter = bridge._Waiter(op)
@@ -761,7 +762,7 @@ def fork_socket_pair() -> None:
 
     async def run() -> None:
         async with endpoint() as (port, _, accepted):
-            peer = await bridge._connect(port)
+            peer = await async_probe._connect(port)
             try:
                 await accepted
                 left, right = socket.socketpair()  # AF_UNIX on fork-capable platforms.

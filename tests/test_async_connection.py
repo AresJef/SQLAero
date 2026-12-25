@@ -189,21 +189,17 @@ def test_managed_entry_delivery(pooled: bool, phase: str) -> None:
         connections: list[AsyncConnection] = []
         scopes: list[Any] = []
         parked: asyncio.Future[_async_bridge._Waiter] = asyncio.get_running_loop().create_future()
-        borrow = _async_bridge._borrow
-        enter = _async_bridge._transaction_enter
+        original = _async_bridge._run
         wake = _async_bridge._Waiter._wake
 
-        async def observe_borrow(source: AsyncPool) -> AsyncConnection:
-            conn = await borrow(source)
-            connections.append(conn)
-            return conn
-
-        async def observe_entry(scope: Any, owner: Any = None) -> Any:
-            scopes.append(scope)
-            return await enter(scope, owner)
+        async def observe_connection(*args: Any, **kwargs: Any) -> Any:
+            result = await original(*args, **kwargs)
+            if isinstance(result, AsyncConnection):
+                connections.append(result)
+            return result
 
         def park(waiter: _async_bridge._Waiter) -> None:
-            if scopes and not parked.done():
+            if connections and not parked.done():
                 parked.set_result(waiter)
             elif phase == "before":
                 start(waiter)
@@ -223,8 +219,19 @@ def test_managed_entry_delivery(pooled: bool, phase: str) -> None:
             await buffered.execute("SELECT 7")
         # Hold BEGIN before dispatch or after native settlement, before delivery.
         hook = "start" if phase == "before" else "_wake"
-        with (patch.object(_async_bridge, "_borrow", observe_borrow),
-              patch.object(_async_bridge, "_transaction_enter", observe_entry),
+        # Only the stale-revocation probe needs the hidden pooled scope.
+        if pooled and phase == "claim":
+            enter = _async_bridge._transaction_enter
+
+            async def observe_entry(scope: Any, owner: Any = None) -> Any:
+                scopes.append(scope)
+                return await enter(scope, owner)
+
+            capture_scope = patch.object(_async_bridge, "_transaction_enter", observe_entry)
+        else:
+            scopes.append(manager)
+            capture_scope = nullcontext()
+        with (capture_scope, patch.object(_async_bridge, "_run", observe_connection),
               patch.object(_async_bridge._Waiter, hook, park)):
             task = asyncio.create_task(manager.__aenter__())
             waiter = await asyncio.wait_for(parked, 4)
@@ -438,22 +445,41 @@ def test_managed_rollback_local_failure(confirmed: bool) -> None:
 
 @pytest.mark.parametrize("business", [False, True])
 def test_managed_drain_error_then_rollback(business: bool) -> None:
+    from sqlaero.errors import DatabaseError
+
     def peer(sock: socket.socket) -> None:
         begin(sock)
+        assert _request(sock) == b"\x03SELECT 7"
+        _send(sock, [*_rows([column("x")], [(b"7",)], status=3)[:2],
+                     b"\xff\x6b\x06#02000drain rejected"])
         assert _request(sock) == b"\x03ROLLBACK AND NO CHAIN NO RELEASE"
         _send(sock, [b"\xff\x6c\x06#45000rollback denied"])
         silence(sock)
 
     async def run() -> None:
         conn = await aconnect(settings)
+        error = OperationalError("business", code=65537, is_server_error=False)
         drain = OperationalError("drain", code=65537, is_server_error=False)
-        primary = OperationalError("business", code=65537, is_server_error=False) if business else drain
-        with patch.object(_async_bridge, "_cursor", side_effect=drain):
-            with pytest.raises(OperationalError) as caught:
-                async with conn.transaction():
-                    if business:
-                        raise primary
-        assert caught.value is primary and conn.closed
+        # Inject the local failure only while materializing the stream error.
+        original = DatabaseError.__init__
+
+        def fail_drain(exc: DatabaseError, *args: Any, **kwargs: Any) -> None:
+            original(exc, *args, **kwargs)
+            if exc.code == 1643:
+                raise drain
+
+        with patch.object(DatabaseError, "__init__", fail_drain), pytest.raises(OperationalError) as caught:
+            async with conn.transaction(streaming=True) as cursor:
+                await cursor.execute("SELECT 7")
+                if business:
+                    raise error
+        primary = caught.value
+        assert conn.closed
+        if business:
+            assert primary is error
+            assert primary.error_info.additional_errors[0].code == drain.code
+        else:
+            assert primary is drain
         assert primary.__notes__.count(_ROLLBACK_FACTS["server_err"]) == 1
         details = primary.error_info.additional_errors
         expected = ["transaction.drain"] if business else []
@@ -620,3 +646,58 @@ def test_managed_commit_busy_rollback(pooled: bool) -> None:
 
     with capture(peer) as settings:
         asyncio.run(run())
+
+
+@pytest.mark.parametrize("limit", [1, 500, None])
+def test_error_constructor_reenters_connection(limit: int | None) -> None:
+    from tests._support.subprocess_runner import run_scripted_peer
+
+    run_scripted_peer(f"limit = {limit!r}\n" + inspect.cleandoc("""
+        import asyncio
+        from unittest.mock import patch
+        from sqlaero import AsyncConnection, aconnect, _async_bridge
+        from sqlaero.errors import OperationalError, OperationalTimeoutError
+        from tests._support.commands import quit_only, silence
+        from tests._support.loopback import capture
+
+        async def exercise():
+            observed = []
+            connections = []
+            cls = OperationalTimeoutError if limit is None else OperationalError
+            original = cls.__init__
+            run = _async_bridge._run
+
+            async def remember(*args, **kwargs):
+                result = await run(*args, **kwargs)
+                if isinstance(result, AsyncConnection):
+                    connections.append(result)
+                return result
+
+            def observe(error, *args, **kwargs):
+                original(error, *args, **kwargs)
+                observed.append((error.code, connections[0].operation_timeout))
+
+            with patch.object(_async_bridge, "_run", remember), patch.object(cls, "__init__", observe):
+                try:
+                    if limit is None:
+                        conn = await aconnect(settings)
+                        conn.operation_timeout = 1e-9
+                        async with conn.transaction():
+                            raise AssertionError("unexpected BEGIN")
+                    else:
+                        await aconnect(settings.replace(init_sql=["SELECT 1"], total_result_memory_limit=limit))
+                except cls as error:
+                    expected = 65544 if limit is None else 65538
+                    assert error.code == expected and observed[0][0] == expected
+                    assert observed[0][1] == connections[0].operation_timeout
+                else:
+                    raise AssertionError("missing resource or deadline error")
+            assert cls.__init__ is original
+            if limit is None:
+                assert not conn.closed
+                conn.operation_timeout = 5
+                await conn.close()
+
+        with capture(quit_only if limit is None else silence) as settings:
+            asyncio.run(exercise())
+    """))

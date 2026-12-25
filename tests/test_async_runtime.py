@@ -316,7 +316,8 @@ def test_pool_notification_recovery(closed: bool) -> None:
 
         async def exercise():
             conn = await pool.acquire()
-            waiter = bridge._Waiter(conn._operation(9, None))
+            from tests._support.async_probe import pending_ping
+            waiter = bridge._Waiter(await pending_ping(conn))
             loop.intercept = True
             waiter.start()
             assert entered.wait(5)

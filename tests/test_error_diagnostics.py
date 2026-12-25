@@ -2,7 +2,11 @@
 
 from collections.abc import Generator
 from contextlib import contextmanager
+from importlib import import_module
+import multiprocessing
+import pickle
 import socket
+from typing import Any, Self
 from threading import Event
 from concurrent.futures import ThreadPoolExecutor
 import errno
@@ -13,7 +17,8 @@ import tracemalloc
 import weakref
 
 import pytest
-from sqlaero import Connection
+import sqlaero
+from sqlaero import Connection, errors
 from sqlaero.errors import ErrorInfo, SQLAeroError
 
 from tests._native_signal import NativeAlarm
@@ -1423,3 +1428,110 @@ def rollback_failure_peer(response: bytes | None) -> Generator[tuple[Connection,
 
     with _connection(script) as connection:
         yield connection, rollback_received
+
+
+class NarrowError(SQLAeroError):
+    def __init__(self, message: str) -> None:
+        self.ephemeral = message
+
+
+class RewritingError(SQLAeroError):
+    def __new__(
+        cls, message: str = "", *, code: int | None = None, is_server_error: bool | None = None,
+    ) -> Self:
+        construct: Any = SQLAeroError.__new__
+        return construct(cls, "prefix:" + message, code=code, is_server_error=is_server_error)
+
+
+def pickle_sources() -> Generator[SQLAeroError]:
+    classes = (
+        SQLAeroError, errors.InterfaceError, errors.InterfaceBusyError, errors.DatabaseError,
+        errors.DataError, errors.OperationalError, errors.OperationalTimeoutError,
+        errors.IntegrityError, errors.InternalError, errors.ProgrammingError,
+        errors.NotSupportedError, NarrowError, RewritingError,
+    )
+    # Bypass subclass constructors to exercise even states outside their signatures.
+    construct: Any = SQLAeroError.__new__
+    for cls in classes:
+        for args in ((), ("",), ("msg",)):
+            for code in (None, 0, -1, 65547, 10**5000, -(10**5000)):
+                for flag in (None, False, True):
+                    yield construct(cls, *args, code=code, is_server_error=flag)
+    yield NarrowError("msg")
+    yield RewritingError("msg", code=-1, is_server_error=True)
+
+
+def check_restored(source: SQLAeroError, restored: SQLAeroError) -> None:
+    assert type(restored) is type(source)
+    assert restored.args == source.args and restored.message == source.message
+    assert restored.code == source.code and type(restored.code) is type(source.code)
+    assert restored.is_server_error is source.is_server_error
+    assert not vars(restored)
+    info = restored.error_info
+    assert info.exception_type is type(source) and info.message == source.message
+    assert info.code == source.code and info.is_server_error is source.is_server_error
+    assert info.stage is info.native_type is info.os_errno is None
+    assert info.cause is info.context is info.traceback is None
+    assert info.additional_errors == info.notes == ()
+
+
+def repickle_errors(rows: list[list[bytes]]) -> list[list[bytes]]:
+    returned: list[list[bytes]] = []
+    for source, row in zip(pickle_sources(), rows, strict=True):
+        outputs: list[bytes] = []
+        for protocol, blob in zip(range(6), row, strict=True):
+            restored = pickle.loads(blob)
+            check_restored(source, restored)
+            outputs.append(pickle.dumps(restored, protocol))
+        returned.append(outputs)
+    return returned
+
+
+def test_error_pickle_roundtrip() -> None:
+    rows: list[list[bytes]] = []
+    for source in pickle_sources():
+        source.__cause__ = ValueError("cause")
+        source.add_note("diagnostic")
+        source.__dict__["extra"] = lambda: None
+        assert source.error_info.cause is not None
+        rows.append([pickle.dumps(source, protocol) for protocol in range(6)])
+    assert len(rows) == 13 * 3 * 6 * 3 + 2
+    repickle_errors(rows)
+    with multiprocessing.get_context("spawn").Pool(1) as pool:
+        returned = pool.apply_async(repickle_errors, (rows,)).get(timeout=60)
+    repickle_errors(returned)
+
+
+def test_error_pickle_excludes_rollback_diagnostics() -> None:
+    source = SQLAeroError("primary", code=65547, is_server_error=False)
+    with rollback_failure_peer(b"\xff\x6c\x06#45000rollback failed") as (conn, received):
+        with pytest.raises(SQLAeroError) as caught:
+            with conn.transaction():
+                raise source
+        assert caught.value is source and received.is_set()
+    assert [detail.stage for detail in source.error_info.additional_errors] == ["transaction.rollback"]
+    assert source.error_info.notes and source.error_info.traceback
+    for protocol in range(6):
+        check_restored(source, pickle.loads(pickle.dumps(source, protocol)))
+
+
+def test_error_restore_payload_and_exports() -> None:
+    native = import_module("sqlaero._sqlaero")
+    assert len(set(sqlaero.__all__)) == len(sqlaero.__all__) == 43
+    for name in ("_restore_error", "_restore_unspecified_error"):
+        assert name not in sqlaero.__all__ and name not in native.__all__
+        restore = getattr(native, name)
+        origin = (True,) if name == "_restore_error" else ()
+        for cls in (object, Exception, 42, None, SQLAeroError()):
+            with pytest.raises(TypeError):
+                restore(cls, (), None, *origin)
+        for args in (list[str](), ("x", "y"), (42,), type("Args", (tuple,), {})(),
+                     (type("Message", (str,), {})("x"),)):
+            with pytest.raises(TypeError):
+                restore(SQLAeroError, args, None, *origin)
+        for payload in (b"", 1, bytearray(b"x"), "x", type("Payload", (bytes,), {})(b"x")):
+            with pytest.raises(TypeError):
+                restore(SQLAeroError, (), payload, *origin)
+    for flag in (0, 1, None, "x", object()):
+        with pytest.raises(TypeError):
+            native._restore_error(SQLAeroError, (), None, flag)
