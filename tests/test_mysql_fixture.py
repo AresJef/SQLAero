@@ -11,6 +11,7 @@ from pathlib import Path
 import runpy
 import sys
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -448,6 +449,101 @@ def private_root(monkeypatch: pytest.MonkeyPatch) -> Generator[Path, None, None]
 def invoke(monkeypatch: pytest.MonkeyPatch, action: str, *arguments: str) -> None:
     monkeypatch.setattr(sys, 'argv', ['mysql_fixture.py', action, *arguments])
     mysql_fixture.main()
+
+
+def run_environment(root: Path, output: Path) -> subprocess.CompletedProcess[bytes]:
+    command = [sys.executable, '-I', '-B', mysql_fixture.__file__, 'environment', '--output', str(output)]
+    env = dict(os.environ, SQLAERO_OPENSSL=sys.executable, SQLAERO_TEST_MYSQL_ROOT=str(root))
+    return subprocess.run(command, env=env, capture_output=True, timeout=10)
+
+
+def assert_environment_rejected(root: Path) -> None:
+    output = root / 'github-env'
+    for original in (None, b'PRESERVE=1\r\n'):
+        if original is not None:
+            output.write_bytes(original)
+        result = run_environment(root, output)
+        assert result.returncode != 0
+        if original is None:
+            assert not os.path.lexists(output)
+        else:
+            assert output.read_bytes() == original
+
+
+@pytest.mark.parametrize(('label', 'field'), [('84', 'owner_repo'), ('84', 'root'), ('97', 'owner_repo')])
+def test_environment_checks_both_owners(private_root: Path, label: str, field: str) -> None:
+    state = {'owner_repo': str(mysql_fixture.REPOSITORY), 'root': str(private_root)}
+    for version in ('84', '97'):
+        recorded = state.copy()
+        if version == label:
+            recorded[field] = str(private_root / 'other')
+        (private_root / version / 'state.json').write_text(json.dumps(recorded))
+    assert_environment_rejected(private_root)
+
+
+def test_environment_respects_existing_lock(private_root: Path) -> None:
+    with mysql_fixture.operation_lock(private_root):
+        lock = private_root / '.fixture.lock'
+        original = lock.read_bytes()
+        assert_environment_rejected(private_root)
+        assert lock.read_bytes() == original
+
+
+@pytest.mark.parametrize(('entry', 'kind'), [
+    ('97/data', 'directory'), ('97/mysql.pid', 'file'),
+    ('97/state.json', 'directory'), ('97/state.json', 'file'),
+    *([('97/state.json', 'link'), ('97/mysql.pid', 'link'), ('97/data', 'link'),
+       ('97.sock', 'link'), ('97.sock', 'file'), ('97.sock', 'directory'), ('97.sock', 'socket')]
+      if sys.platform != 'win32' else []),
+])
+def test_environment_rejects_unregistered_instances(private_root: Path, entry: str, kind: str) -> None:
+    path = private_root / entry
+    if kind == 'socket':
+        with socket.socket(socket.AF_UNIX) as probe:
+            probe.bind(str(path))
+            probe.listen()
+            assert_environment_rejected(private_root)
+        return
+    if kind == 'directory':
+        path.mkdir()
+    elif kind == 'link':
+        path.symlink_to('missing')
+    else:
+        path.write_text('{' if path.name == 'state.json' else '123')
+    assert_environment_rejected(private_root)
+
+
+@pytest.mark.parametrize('before_prepare', [True, False])
+def test_environment_and_prepare_share_the_private_root(
+    private_root: Path, monkeypatch: pytest.MonkeyPatch, before_prepare: bool,
+) -> None:
+    root = private_root / 'fresh'
+    output = private_root / 'github-env'
+    monkeypatch.setenv('SQLAERO_TEST_MYSQL_ROOT', str(root))
+    expected = f'SQLAERO_OPENSSL={Path(sys.executable).resolve()}\nSQLAERO_TEST_MUTABLE_TLS_ROOT={root}\n'
+    if before_prepare:
+        for count in (1, 2):
+            run_environment(root, output).check_returncode()
+            assert output.read_text() == expected * count
+            assert not list(root.iterdir())
+
+    def register(root: Path, label: str, port: int, tls: Path, binary: Path,
+                 state: dict[str, object], cleanup: object) -> dict[str, object]:
+        directory = root / label
+        (directory / 'data').mkdir(parents=True)
+        (directory / 'mysql.pid').write_text('123')
+        (directory / 'state.json').write_text(json.dumps(state))
+        return state
+
+    monkeypatch.setattr(mysql_fixture, 'program', Mock(return_value=Path(sys.executable)))
+    monkeypatch.setattr(mysql_fixture, 'run', Mock(return_value='offline'))
+    monkeypatch.setattr(mysql_fixture, 'certificates', Mock(return_value=root / 'tls'))
+    monkeypatch.setattr(mysql_fixture, 'launch', register)
+    invoke(monkeypatch, 'prepare')
+    assert all((root / label / 'state.json').is_file() for label in ('84', '97'))
+    run_environment(root, output).check_returncode()
+    assert output.read_text() == expected * (3 if before_prepare else 1)
+    assert not (root / '.fixture.lock').exists()
 
 
 def test_prepare_rejects_duplicate_ports(private_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:

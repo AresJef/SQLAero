@@ -210,15 +210,38 @@ def openssl_program() -> str:
     return str(Path(executable).resolve())
 
 
+def fixture_entry_exists(path: Path) -> bool:
+    """Count dangling links as entries and propagate inspection failures."""
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
 def feature_environment(output: Path) -> None:
     """Opt in only this owned fixture to mutable TLS tests in the Actions job."""
     root = fixture_root()
     output = check_destination(output)
     ensure_private_root(root)
-    openssl = openssl_program()
-    with output.open('a', encoding='utf-8') as stream:
-        stream.write(f'SQLAERO_OPENSSL={openssl}\n')
-        stream.write(f'SQLAERO_TEST_MUTABLE_TLS_ROOT={root}\n')
+    with operation_lock(root):
+        for label in VERSIONS:
+            directory = root / label
+            reject_link(directory)
+            if fixture_entry_exists(directory / 'state.json'):
+                owned_state(root, label)
+                continue
+            # CI exports before prepare, so an uninitialized instance is valid.
+            remnants = [directory / 'data', directory / 'mysql.pid']
+            if os.name == 'posix':
+                remnants.append(root / f'{label}.sock')
+            for path in remnants:
+                if fixture_entry_exists(path):
+                    raise RuntimeError(f'Unregistered MySQL fixture entry: {path}')
+        openssl = openssl_program()
+        with output.open('a', encoding='utf-8') as stream:
+            stream.write(f'SQLAERO_OPENSSL={openssl}\n')
+            stream.write(f'SQLAERO_TEST_MUTABLE_TLS_ROOT={root}\n')
 
 
 def certificates(root: Path) -> Path:
