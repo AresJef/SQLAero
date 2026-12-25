@@ -892,6 +892,14 @@ impl ErrorInfo {
 
 #[pymethods]
 impl ErrorInfo {
+    fn __reduce__(&self, py: Python<'_>) -> PyResult<()> {
+        crate::py_util::no_pickle(py, "ErrorInfo objects cannot be pickled")
+    }
+
+    fn __reduce_ex__(&self, py: Python<'_>, _protocol: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.__reduce__(py)
+    }
+
     /// Reliable handling stage, or None when no stage was recorded.
     #[getter]
     fn stage(&self) -> Option<&str> {

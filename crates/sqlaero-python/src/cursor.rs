@@ -2556,6 +2556,14 @@ macro_rules! cursor_api {
     (@impl $class:ident; $(($name:ident,$set:ident,$doc:literal)),* $(,)?) => {
         #[pymethods]
         impl $class {
+            fn __reduce__(&self, py: Python<'_>) -> PyResult<()> {
+                crate::py_util::no_pickle(py, concat!(stringify!($class), " objects cannot be pickled"))
+            }
+
+            fn __reduce_ex__(&self, py: Python<'_>, _protocol: &Bound<'_, PyAny>) -> PyResult<()> {
+                self.__reduce__(py)
+            }
+
             /// Preview every complete planned request without sending SQL or advancing results.
             ///
             /// One request returns str. Multiple requests return list[str] in send order,

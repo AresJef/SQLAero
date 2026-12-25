@@ -79,6 +79,14 @@ impl RetryRule {
 }
 #[pymethods]
 impl RetryRule {
+    fn __reduce__(&self, py: Python<'_>) -> PyResult<()> {
+        crate::py_util::no_pickle(py, "RetryRule objects cannot be pickled")
+    }
+
+    fn __reduce_ex__(&self, py: Python<'_>, _protocol: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.__reduce__(py)
+    }
+
     #[new]
     #[pyo3(signature=(*,error_types=None,error_codes=None))]
     fn new(
@@ -228,6 +236,14 @@ impl Retry {
 }
 #[pymethods]
 impl Retry {
+    fn __reduce__(&self, py: Python<'_>) -> PyResult<()> {
+        crate::py_util::no_pickle(py, "Retry objects cannot be pickled")
+    }
+
+    fn __reduce_ex__(&self, py: Python<'_>, _protocol: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.__reduce__(py)
+    }
+
     #[new]
     #[pyo3(signature=(*rules,max_attempts=Argument::default(),wait_interval=Argument::default(),wait_multiplier=Argument::default(),max_wait_interval=Argument::default(),wait_jitter=Argument::default()))]
     #[pyo3(
@@ -416,6 +432,14 @@ pub(crate) struct RetryIterator {
 }
 #[pymethods]
 impl RetryIterator {
+    fn __reduce__(&self, py: Python<'_>) -> PyResult<()> {
+        crate::py_util::no_pickle(py, "_RetryIterator objects cannot be pickled")
+    }
+
+    fn __reduce_ex__(&self, py: Python<'_>, _protocol: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.__reduce__(py)
+    }
+
     fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
         slf
     }
@@ -477,6 +501,14 @@ const ASYNC_ENTERED: u8 = 2;
 const FINISHED: u8 = 3;
 #[pymethods]
 impl RetryAttempt {
+    fn __reduce__(&self, py: Python<'_>) -> PyResult<()> {
+        crate::py_util::no_pickle(py, "RetryAttempt objects cannot be pickled")
+    }
+
+    fn __reduce_ex__(&self, py: Python<'_>, _protocol: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.__reduce__(py)
+    }
+
     fn __enter__(slf: PyRef<'_, Self>) -> PyResult<PyRef<'_, Self>> {
         slf._enter_mode(slf.py(), false)?;
         Ok(slf)

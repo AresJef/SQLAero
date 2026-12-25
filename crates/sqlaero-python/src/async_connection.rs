@@ -1409,8 +1409,6 @@ macro_rules! async_methods {
             fn __repr__(&self) -> &'static str {
                 if self.native.is_closed() { "AsyncConnection(closed=True)" } else { "AsyncConnection(closed=False)" }
             }
-            fn __reduce__(&self, py: Python<'_>) -> PyResult<()> { Err(crate::errors::builtin_message::<PyTypeError>(py, "cannot pickle an asynchronous connection")) }
-            fn __reduce_ex__(&self, py: Python<'_>, _protocol: i32) -> PyResult<()> { self.__reduce__(py) }
             fn __traverse__(&self, visit: pyo3::class::PyVisit<'_>) -> Result<(), pyo3::class::PyTraverseError> {
                 visit.call(&self.owner)?;
                 visit.call(&self.types)?;

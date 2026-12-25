@@ -229,7 +229,11 @@ macro_rules! async_cursor_api {
                 concat!(stringify!($class), "()")
             }
             fn __reduce__(&self, py: Python<'_>) -> PyResult<()> {
-                Err(crate::errors::builtin_message::<PyTypeError>(py, "cannot pickle an asynchronous cursor"))
+                crate::py_util::no_pickle(py, "cannot pickle an asynchronous cursor")
+            }
+
+            fn __reduce_ex__(&self, py: Python<'_>, _protocol: &Bound<'_, PyAny>) -> PyResult<()> {
+                self.__reduce__(py)
             }
             fn _check_loop(&self, py: Python<'_>) -> PyResult<()> {
                 self.core.connection.get().check(py)

@@ -807,9 +807,6 @@ pub(crate) fn pool_config(
         },
     })
 }
-pub(crate) fn no_pickle(py: Python<'_>) -> PyErr {
-    errors::builtin_message::<PyTypeError>(py, "Pool objects cannot be pickled")
-}
 #[pymethods]
 impl Pool {
     fn __traverse__(
@@ -942,10 +939,11 @@ impl Pool {
         )
     }
     fn __reduce__(&self, py: Python<'_>) -> PyResult<()> {
-        Err(no_pickle(py))
+        crate::py_util::no_pickle(py, "Pool objects cannot be pickled")
     }
+
     fn __reduce_ex__(&self, py: Python<'_>, _protocol: &Bound<'_, PyAny>) -> PyResult<()> {
-        Err(no_pickle(py))
+        self.__reduce__(py)
     }
     #[getter]
     fn acquire_timeout<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
@@ -994,10 +992,11 @@ impl PoolStats {
         errors::message(py, format_args!("{self:?}"))
     }
     fn __reduce__(&self, py: Python<'_>) -> PyResult<()> {
-        Err(no_pickle(py))
+        crate::py_util::no_pickle(py, "Pool objects cannot be pickled")
     }
+
     fn __reduce_ex__(&self, py: Python<'_>, _protocol: &Bound<'_, PyAny>) -> PyResult<()> {
-        Err(no_pickle(py))
+        self.__reduce__(py)
     }
     #[getter]
     fn total(&self) -> usize {
@@ -1077,6 +1076,14 @@ pub(crate) struct PoolTransaction {
 }
 #[pymethods]
 impl PoolTransaction {
+    fn __reduce__(&self, py: Python<'_>) -> PyResult<()> {
+        crate::py_util::no_pickle(py, "_PoolTransaction objects cannot be pickled")
+    }
+
+    fn __reduce_ex__(&self, py: Python<'_>, _protocol: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.__reduce__(py)
+    }
+
     fn __enter__(&self, py: Python<'_>) -> PyResult<Py<Connection>> {
         if self.entered.swap(true, std::sync::atomic::Ordering::AcqRel) {
             return Err(errors::client(

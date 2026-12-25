@@ -5,7 +5,7 @@ use crate::py_util;
 use py_util::dict_new as dictionary;
 use pyo3::exceptions::{PyException, PyRuntimeError, PyTypeError, PyWarning};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyInt, PyString, PyTuple, PyType};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyInt, PyString, PyTuple, PyType};
 use sqlaero_core::bind::template::TemplateError;
 use sqlaero_core::error::{ClientErrorCode, ExceptionClass};
 use sqlaero_core::protocol::framing::WireError;
@@ -629,6 +629,56 @@ impl SQLAeroError {
     #[pyo3(signature = (*_args, **_kwargs))]
     fn __init__(&self, _args: &Bound<'_, PyTuple>, _kwargs: Option<&Bound<'_, PyDict>>) {}
 
+    /// Preserve immutable constructor state only, including the actual subclass.
+    fn __reduce__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyTuple>> {
+        let py = slf.py();
+        let (args, code, server) = {
+            let error = slf.borrow();
+            (
+                error.args(py).into_bound(py).into_any(),
+                error.python_code(py)?,
+                error.is_server_error,
+            )
+        };
+        // Decimal text in protocols 0 and 1 can exceed Python's digit limit.
+        let payload = if let Some(code) = code {
+            let bits = integer_bit_length(&code)?.extract::<usize>()?;
+            let length = py_util::int_usize(py, bits / 8 + 1)?;
+            let order = PyString::from_bytes(py, b"little")?;
+            let options = dictionary(py)?;
+            options.set_item(
+                PyString::from_bytes(py, b"signed")?,
+                py_util::bool_obj(py, true)?,
+            )?;
+            attribute(&code, c"to_bytes")?.call((length, order), Some(&options))?
+        } else {
+            py.None().into_bound(py)
+        };
+        let module = py.import(PyString::from_bytes(py, b"sqlaero._sqlaero")?)?;
+        let cls = slf.get_type().into_any();
+        let (restore, state) = if let Some(server) = server {
+            let flag = py_util::bool_obj(py, server)?.into_any();
+            (
+                c"_restore_error",
+                py_util::tuple_from_ready(py, [cls, args, payload, flag])?,
+            )
+        } else {
+            // An omitted origin is distinct from both client and server errors.
+            (
+                c"_restore_unspecified_error",
+                py_util::tuple_from_ready(py, [cls, args, payload])?,
+            )
+        };
+        py_util::tuple_from_ready(py, [attribute(&module, restore)?, state.into_any()])
+    }
+
+    fn __reduce_ex__<'py>(
+        slf: &Bound<'py, Self>,
+        _protocol: &Bound<'_, PyAny>,
+    ) -> PyResult<Bound<'py, PyTuple>> {
+        Self::__reduce__(slf)
+    }
+
     /// Return the original message, without a display prefix or server request.
     #[getter]
     fn message(&self, py: Python<'_>) -> Py<PyString> {
@@ -730,6 +780,77 @@ impl SQLAeroError {
     }
 }
 
+/// Restore a declared client or server error without invoking subclass hooks.
+#[pyfunction]
+fn _restore_error<'py>(
+    cls: &Bound<'py, PyAny>,
+    args: &Bound<'py, PyAny>,
+    code_payload: &Bound<'py, PyAny>,
+    is_server_error: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyAny>> {
+    if !is_server_error.is_exact_instance_of::<PyBool>() {
+        return Err(builtin_message::<PyTypeError>(
+            cls.py(),
+            "is_server_error must be bool",
+        ));
+    }
+    restore_error(cls, args, code_payload, Some(is_server_error))
+}
+
+/// Restore a manually constructed exception with no declared origin.
+#[pyfunction]
+fn _restore_unspecified_error<'py>(
+    cls: &Bound<'py, PyAny>,
+    args: &Bound<'py, PyAny>,
+    code_payload: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyAny>> {
+    restore_error(cls, args, code_payload, None)
+}
+
+fn restore_error<'py>(
+    cls: &Bound<'py, PyAny>,
+    args: &Bound<'py, PyAny>,
+    code_payload: &Bound<'py, PyAny>,
+    server: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let py = cls.py();
+    let base = py_util::class_type::<SQLAeroError>(py)?;
+    let invalid = |message: &'static str| builtin_message::<PyTypeError>(py, message);
+    let typ = cls
+        .cast::<PyType>()
+        .map_err(|_| invalid("cls must be a type"))?;
+    if !typ.is_subclass(base)? {
+        return Err(invalid("cls must derive from SQLAeroError"));
+    }
+    let args = args
+        .cast_exact::<PyTuple>()
+        .map_err(|_| invalid("args must be an exact tuple"))?;
+    if args.len() > 1 || (args.len() == 1 && !args.get_item(0)?.is_exact_instance_of::<PyString>())
+    {
+        return Err(invalid("expected zero arguments or one exact str"));
+    }
+    let kwargs = dictionary(py)?;
+    if !code_payload.is_none() {
+        let payload = code_payload
+            .cast_exact::<PyBytes>()
+            .map_err(|_| invalid("code payload must be exact bytes or None"))?;
+        if payload.as_bytes().is_empty() {
+            return Err(invalid("code payload cannot be empty"));
+        }
+        let code = py_util::int_signed_le_bytes(py, payload.as_bytes())?;
+        kwargs.set_item(PyString::from_bytes(py, b"code")?, code)?;
+    }
+    if let Some(server) = server {
+        kwargs.set_item(PyString::from_bytes(py, b"is_server_error")?, server)?;
+    }
+    let new = attribute(base, c"__new__")?;
+    if args.is_empty() {
+        new.call((cls,), Some(&kwargs))
+    } else {
+        new.call((cls, args.get_item(0)?), Some(&kwargs))
+    }
+}
+
 fn native_label(
     body: &Bound<'_, PyString>,
     code: Option<&SignedInteger>,
@@ -774,6 +895,15 @@ fn native_display<'py>(
 
 /// Register all public native exceptions, immutable diagnostics and code enums.
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    for function in [
+        wrap_pyfunction!(_restore_error, module)?,
+        wrap_pyfunction!(_restore_unspecified_error, module)?,
+    ] {
+        module.setattr(
+            attribute(&function, c"__name__")?.cast::<PyString>()?,
+            function,
+        )?;
+    }
     crate::register_class::<SQLAeroError>(module)?;
     crate::register_class::<ErrorInfo>(module)?;
     let py = module.py();

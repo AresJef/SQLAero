@@ -42,6 +42,14 @@ impl Compression {
 
 #[pymethods]
 impl Compression {
+    fn __reduce__(&self, py: Python<'_>) -> PyResult<()> {
+        crate::py_util::no_pickle(py, "Compression objects cannot be pickled")
+    }
+
+    fn __reduce_ex__(&self, py: Python<'_>, _protocol: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.__reduce__(py)
+    }
+
     #[new]
     #[pyo3(signature = (*, algorithms, zstd_compression_level=Argument::default()),
         text_signature = "(*, algorithms, zstd_compression_level=3)")]

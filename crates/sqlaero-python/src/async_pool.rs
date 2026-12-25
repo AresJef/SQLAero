@@ -8,7 +8,7 @@ use crate::{
     config::{self, Argument},
     connect_options::ConnectOptions,
     connection, errors,
-    pool::{OpenError, PoolStats, closed, no_pickle, pool_config},
+    pool::{OpenError, PoolStats, closed, pool_config},
     py_util,
 };
 use pyo3::{
@@ -549,7 +549,11 @@ impl AsyncPool {
         }
     }
     fn __reduce__(&self, py: Python<'_>) -> PyResult<()> {
-        Err(no_pickle(py))
+        crate::py_util::no_pickle(py, "Pool objects cannot be pickled")
+    }
+
+    fn __reduce_ex__(&self, py: Python<'_>, _protocol: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.__reduce__(py)
     }
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
         visit.call(&self.shared.options)?;
@@ -1423,7 +1427,11 @@ impl PoolTransaction {
         "_AsyncPoolTransaction()"
     }
     fn __reduce__(&self, py: Python<'_>) -> PyResult<()> {
-        Err(no_pickle(py))
+        crate::py_util::no_pickle(py, "Pool objects cannot be pickled")
+    }
+
+    fn __reduce_ex__(&self, py: Python<'_>, _protocol: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.__reduce__(py)
     }
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
         visit.call(&self.pool)?;

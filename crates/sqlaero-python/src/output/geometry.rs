@@ -248,6 +248,14 @@ fn extract_srid(value: &Bound<'_, PyAny>) -> PyResult<u32> {
 
 #[pymethods]
 impl Geometry {
+    fn __reduce__(&self, py: Python<'_>) -> PyResult<()> {
+        crate::py_util::no_pickle(py, "Geometry objects cannot be pickled")
+    }
+
+    fn __reduce_ex__(&self, py: Python<'_>, _protocol: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.__reduce__(py)
+    }
+
     /// Create a geometry from exact bytes containing two-dimensional OGC WKB.
     /// The SRID defaults to zero and must be a non-boolean int in 0..=4294967295.
     /// Validation checks structure only, preserving byte order and non-finite coordinates.

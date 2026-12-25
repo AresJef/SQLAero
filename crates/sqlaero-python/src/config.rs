@@ -529,6 +529,14 @@ impl Ssl {
 }
 #[pymethods]
 impl Ssl {
+    fn __reduce__(&self, py: Python<'_>) -> PyResult<()> {
+        crate::py_util::no_pickle(py, "SSL objects cannot be pickled")
+    }
+
+    fn __reduce_ex__(&self, py: Python<'_>, _protocol: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.__reduce__(py)
+    }
+
     /// Prepare immutable TLS policy and PEM materials. All options are keyword
     /// only. mode=None uses VERIFY_IDENTITY for TCP and DISABLED for Unix.
     /// Paths accept str or os.PathLike, without expansion or canonicalization.

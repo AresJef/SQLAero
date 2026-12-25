@@ -268,12 +268,10 @@ impl Acquire {
         "_AsyncAcquire(...)"
     }
     fn __reduce__(&self, py: Python<'_>) -> PyResult<()> {
-        Err(crate::errors::builtin_message::<PyTypeError>(
-            py,
-            "cannot pickle an asynchronous acquisition",
-        ))
+        crate::py_util::no_pickle(py, "cannot pickle an asynchronous acquisition")
     }
-    fn __reduce_ex__(&self, py: Python<'_>, _protocol: i32) -> PyResult<()> {
+
+    fn __reduce_ex__(&self, py: Python<'_>, _protocol: &Bound<'_, PyAny>) -> PyResult<()> {
         self.__reduce__(py)
     }
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {

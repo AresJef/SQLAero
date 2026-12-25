@@ -6,7 +6,7 @@ use crate::{
     connection::FailureOutcome,
     errors, transaction,
 };
-use pyo3::{exceptions::PyTypeError, prelude::*};
+use pyo3::prelude::*;
 use sqlaero_core::error::ClientErrorCode;
 use sqlaero_core::transport::deadline::IoBudget;
 use std::sync::{
@@ -307,10 +307,11 @@ impl Transaction {
         "_AsyncTransaction()"
     }
     fn __reduce__(&self, py: Python<'_>) -> PyResult<()> {
-        Err(crate::errors::builtin_message::<PyTypeError>(
-            py,
-            "cannot pickle a transaction",
-        ))
+        crate::py_util::no_pickle(py, "cannot pickle a transaction")
+    }
+
+    fn __reduce_ex__(&self, py: Python<'_>, _protocol: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.__reduce__(py)
     }
     fn __traverse__(
         &self,

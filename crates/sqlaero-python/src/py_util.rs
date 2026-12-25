@@ -9,6 +9,11 @@ use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple, PyT
 use std::fmt::{self, Write};
 use std::sync::OnceLock;
 
+/// Reject serialization without interpreting the caller's protocol object.
+pub(crate) fn no_pickle(py: Python<'_>, message: &'static str) -> PyResult<()> {
+    Err(errors::builtin_message::<PyTypeError>(py, message))
+}
+
 /// Resolve a cold PyClass without entering PyO3's infallible type_object_raw.
 /// PyO3 wraps a failed type allocation in a RuntimeError with the original cause.
 pub(crate) fn class_type<T: pyo3::PyClass>(

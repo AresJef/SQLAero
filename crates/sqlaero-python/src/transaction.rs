@@ -169,6 +169,14 @@ impl Drop for Transaction {
 }
 #[pymethods]
 impl Transaction {
+    fn __reduce__(&self, py: Python<'_>) -> PyResult<()> {
+        crate::py_util::no_pickle(py, "_Transaction objects cannot be pickled")
+    }
+
+    fn __reduce_ex__(&self, py: Python<'_>, _protocol: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.__reduce__(py)
+    }
+
     fn __traverse__(
         &self,
         visit: pyo3::class::PyVisit<'_>,
