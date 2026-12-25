@@ -8,6 +8,7 @@ import ast
 import base64
 from collections.abc import Mapping
 import csv
+from email.message import Message
 import hashlib
 import io
 from importlib.util import find_spec
@@ -19,11 +20,13 @@ import subprocess
 import sys
 import tarfile
 import tomllib
-from zipfile import ZipFile
+from typing import Any
+from urllib.error import HTTPError
+from zipfile import ZipFile, ZipInfo
 
 import pytest
 
-from tools import release_artifacts
+from tools import release_artifacts, release_publish as publish
 
 PARALLEL_NAMES = tuple(sorted(release_artifacts.WINDOWS_PARALLEL_NA))
 PARALLEL_REASON = ('Parallel performance observations require POSIX resource snapshots '
@@ -1437,3 +1440,580 @@ for report, target, capabilities in json.loads(sys.argv[1]):
                                 cwd=tmp_path, capture_output=True, text=True, timeout=20)
         assert result.returncode == 0, result.stderr
         assert result.stdout.splitlines() == [report for report, _, _ in reports]
+
+
+REPO = 'owner/SQLAero'
+COMMIT = 'a' * 40
+RUN = '/actions/runs/42'
+ROOT_API = f'https://api.github.com/repos/{REPO}'
+CHECK = '/check-runs/77'
+VERSION = '1.2.3b4'
+TAG = 'v' + VERSION
+REF = f'/git/ref/tags/{TAG}'
+PYPI = f'https://pypi.org/pypi/sqlaero/{VERSION}/json'
+SOURCE = f'sqlaero-{VERSION}.tar.gz'
+NOTES = f'/contents/docs/releases/{TAG}.md?ref={COMMIT}'
+Row = dict[str, Any]
+
+
+def http_error(code: int) -> HTTPError:
+    return HTTPError('fixture', code, 'offline', Message(), None)
+
+
+def archive_bytes(files: dict[str, bytes], link: bool = False) -> bytes:
+    stream = io.BytesIO()
+    with ZipFile(stream, 'w') as archive:
+        for name, data in files.items():
+            member = ZipInfo(name)
+            if link:
+                member.external_attr = 0o120777 << 16
+            archive.writestr(member, data)
+    return stream.getvalue()
+
+
+class OfflineRelease:
+    """In-memory REST resources. Every unknown request fails locally."""
+
+    def __init__(self, *history: str):
+        self.writes: list[str] = []
+        self.reads: list[str] = []
+        self.races: set[str] = set()
+        self.assets: list[Row] = []
+        self.releases: list[Row] = []
+        self.replies: Row = {
+            RUN: dict(id=42, repository=dict(full_name=REPO), path='.github/workflows/gil-nogil-validation.yml@main',
+                      event='workflow_dispatch', head_branch='main', head_sha=COMMIT, status='completed',
+                      conclusion='success', run_attempt=len(history)),
+            CHECK: dict(id=77, app=dict(slug='github-actions'), head_sha=COMMIT, output=dict(annotations_count=1)),
+            CHECK + '/annotations?per_page=100&page=1': [
+                dict(annotation_level='failure', path='.github', message='Not acquired by runner of type hosted')],
+            REF: http_error(404), '/releases?per_page=100&page=1': self.releases,
+            '/releases/91/assets?per_page=100&page=1': self.assets, PYPI: http_error(404),
+            NOTES: b'# Changes\r\n',
+        }
+        for i, result in enumerate(history, 1):
+            path = f'{RUN}/attempts/{i}'
+            self.replies[path] = dict(id=42, run_attempt=i, head_sha=COMMIT, status='completed', conclusion=result)
+            job = dict(id=i, run_id=42, run_attempt=i, status='completed', conclusion=result,
+                       runner_name=None, steps=[], labels=['windows-11-arm'], check_run_url=ROOT_API + CHECK)
+            self.replies[path + '/jobs?per_page=100&page=1'] = dict(total_count=1, jobs=[job])
+        self.client = publish.GitHub(REPO, self.transport)
+
+    def transport(self, method: str, url: str, data: bytes | None, accept: str) -> bytes:
+        path = url.removeprefix(ROOT_API)
+        if method == 'GET':
+            self.reads.append(path)
+            result = self.replies[path]
+            if isinstance(result, Exception):
+                raise result
+            if callable(result):
+                result = result()
+            return result if isinstance(result, bytes) else json.dumps(result).encode()
+        assert data is not None
+        self.writes.append(path)
+        if path == '/git/refs':
+            assert json.loads(data) == dict(ref=f'refs/tags/{TAG}', sha=COMMIT)
+            self.replies[REF] = dict(ref=f'refs/tags/{TAG}', object=dict(type='commit', sha=COMMIT))
+        elif path == '/releases':
+            assert json.loads(data) == dict(tag_name=TAG, name=f'SQLAero {TAG}', body='# Changes\r\n',
+                                            prerelease=True, target_commitish=COMMIT, draft=True)
+            self.releases.append(dict(id=91, **json.loads(data)))
+        elif path == '/releases/91':
+            assert method == 'PATCH' and json.loads(data) == {'draft': False} and len(self.assets) == 43
+            self.releases[0]['draft'] = False
+        else:
+            assert method == 'POST' and path.startswith(f'https://uploads.github.com/repos/{REPO}/releases/91/assets?name=')
+            asset_id = len(self.assets) + 100
+            self.assets.append(dict(name=path.split('=')[1], size=len(data), id=asset_id, state='uploaded',
+                                    digest='sha256:' + hashlib.sha256(data).hexdigest()))
+            self.replies[f'/releases/assets/{asset_id}'] = data
+        if path in self.races:
+            raise http_error(422)
+        return b'{}'
+
+    def audit(self) -> list[Row]:
+        return self.client.audit(42, COMMIT)[1]
+
+
+@pytest.mark.parametrize('history', [
+    ('success',), ('failure', 'success'), ('failure', 'timed_out', 'success'),
+    ('failure', 'cancelled', 'failure', 'success'),
+])
+def test_run_history_counts_attempts_including_partial_reruns(history: tuple[str, ...]) -> None:
+    api = OfflineRelease(*history)
+    if history[0] == 'failure':
+        page = api.replies[RUN + '/attempts/1/jobs?per_page=100&page=1']
+        page['jobs'].extend([dict(page['jobs'][0], id=901), dict(page['jobs'][0], id=902, conclusion='success')])
+        page['total_count'] = 3
+    classes = {'success': 'effective_success', 'cancelled': 'exempt_unacquired'}
+    assert [row['classification'] for row in api.audit()] == [classes.get(result, 'real_failure') for result in history]
+    assert api.reads.count(RUN) == 2 and not api.writes
+
+
+@pytest.mark.parametrize('history', [
+    ('failure', 'failure', 'failure', 'success'), ('success', 'success'),
+    ('success', 'cancelled', 'success'), ('failure', 'success', 'failure', 'success'), ('skipped',),
+])
+def test_reject_green_reruns_and_excess_failures(history: tuple[str, ...]) -> None:
+    api = OfflineRelease(*history)
+    with pytest.raises(ValueError):
+        api.audit()
+    assert not api.writes
+
+
+@pytest.mark.parametrize('case', [
+    'manual', 'concurrency', 'raw_details', 'runner', 'steps', 'unsupported', 'empty_labels', 'other_repo',
+    'wrong_app', 'wrong_sha', 'wrong_id', 'no_annotations', 'count', 'no_failure', 'wrong_path', 'mixed',
+    'missing_phrase', 'success_only', 'late_cancel',
+])
+def test_cancelled_attempt_requires_positive_hosted_evidence(case: str) -> None:
+    api = OfflineRelease('cancelled', 'success')
+    page = api.replies[RUN + '/attempts/1/jobs?per_page=100&page=1']
+    job = page['jobs'][0]
+    check = api.replies[CHECK]
+    annotations = api.replies[CHECK + '/annotations?per_page=100&page=1']
+    annotation = annotations[0]
+    if case == 'manual':
+        annotation['message'] += ' manually cancelled'
+    elif case == 'concurrency':
+        annotation['title'] = 'Superseded by newer request'
+    elif case == 'raw_details':
+        annotation['raw_details'] = 'Cancelled by operator'
+    elif case == 'runner':
+        job['runner_name'] = 'host-1'
+    elif case == 'steps':
+        job['steps'] = [{'name': 'checkout'}]
+    elif case in ('unsupported', 'empty_labels'):
+        job['labels'] = ['ubuntu-latest', 'self-hosted'] if case == 'unsupported' else []
+    elif case == 'other_repo':
+        job['check_run_url'] = 'https://api.github.com/repos/another/repo/check-runs/77'
+    elif case == 'wrong_app':
+        check['app']['slug'] = 'other'
+    elif case == 'wrong_sha':
+        check['head_sha'] = 'b' * 40
+    elif case == 'wrong_id':
+        check['id'] = 78
+    elif case == 'no_annotations':
+        annotations.clear()
+        check['output']['annotations_count'] = 0
+    elif case == 'count':
+        check['output']['annotations_count'] = 2
+    elif case == 'no_failure':
+        annotation['annotation_level'] = 'warning'
+    elif case == 'wrong_path':
+        annotation['path'] = 'README.md'
+    elif case == 'mixed':
+        page['jobs'].append(dict(job, id=99, conclusion='failure'))
+        page['total_count'] = 2
+    elif case == 'missing_phrase':
+        annotation['message'] = 'cancelled'
+    elif case == 'success_only':
+        job['conclusion'] = 'success'
+    else:
+        annotations.extend([dict(message='pending')] * 99)
+        api.replies[CHECK + '/annotations?per_page=100&page=2'] = [dict(message='higher priority')]
+        check['output']['annotations_count'] = 101
+    assert api.audit()[0]['classification'] == 'real_failure'
+    assert not api.writes
+
+
+@pytest.mark.parametrize(('key', 'value'), [
+    ('path', 'other/gil-nogil-validation.yml'), ('event', 'pull_request'), ('head_branch', 'dev'),
+    ('head_sha', 'f' * 40), ('repository', {'full_name': 'other/repo'}), ('status', 'in_progress'),
+    ('id', 43), ('conclusion', 'failure'), ('run_attempt', 0),
+])
+def test_build_run_trust_boundary(key: str, value: object) -> None:
+    api = OfflineRelease('success')
+    api.replies[RUN][key] = value
+    with pytest.raises(ValueError):
+        api.audit()
+    assert not api.writes
+
+
+@pytest.mark.parametrize('case', ['empty', 'duplicate', 'short', 'changed_total', 'drift', 'api', 'wrong_attempt',
+                                  'wrong_run', 'missing_steps', 'invalid_steps', 'skipped', 'wrong_sha'])
+def test_attempt_pages_must_be_complete_and_stable(case: str) -> None:
+    api = OfflineRelease('success')
+    path = RUN + '/attempts/1/jobs?per_page=100&page='
+    first = api.replies[path + '1']
+    job = first['jobs'][0]
+    if case == 'empty':
+        first.update(total_count=0, jobs=[])
+    elif case in ('duplicate', 'short', 'changed_total'):
+        first.update(total_count=101, jobs=[dict(job, id=i) for i in range(1, 101)])
+        api.replies[path + '2'] = dict(total_count=102 if case == 'changed_total' else 101,
+                                       jobs=[] if case == 'short' else [dict(job, id=1 if case == 'duplicate' else 101)])
+    elif case == 'drift':
+        run = api.replies[RUN]
+        api.replies[RUN] = iter([run, dict(run, run_attempt=2)]).__next__
+    elif case == 'api':
+        api.replies[path + '1'] = http_error(503)
+    elif case == 'wrong_attempt':
+        job['run_attempt'] = 2
+    elif case == 'wrong_run':
+        job['run_id'] = 99
+    elif case == 'missing_steps':
+        del job['steps']
+    elif case == 'invalid_steps':
+        job['steps'] = None
+    elif case == 'skipped':
+        job['conclusion'] = 'skipped'
+    else:
+        api.replies[RUN + '/attempts/1']['head_sha'] = 'b' * 40
+    with pytest.raises((ValueError, KeyError, HTTPError)):
+        api.audit()
+    assert not api.writes
+
+
+@pytest.fixture
+def bundle() -> tuple[OfflineRelease, Row, dict[str, bytes]]:
+    api = OfflineRelease('success')
+    api.replies[RUN + '/artifacts?per_page=100&page=1'] = dict(total_count=2, artifacts=[
+        dict(id=i, name=name, expired=False, workflow_run=dict(id=42, head_sha=COMMIT))
+        for i, name in enumerate(('validated-distributions', 'release-manifest'), 10)])
+    files = {SOURCE: b'canonical source'}
+    wheels: list[Row] = []
+    evidence: list[Row] = []
+    for target, platform in release_artifacts.PLATFORM_TAGS.items():
+        for python, abi in [('cp313', 'cp313'), ('cp314', 'cp314'), ('cp315', 'cp315'),
+                            ('cp314', 'cp314t'), ('cp315', 'cp315t')]:
+            name = f'sqlaero-{VERSION}-{python}-{abi}-{platform}.whl'
+            files[name] = name.encode()
+            checksum = hashlib.sha256(files[name]).hexdigest()
+            wheels.append(dict(file=name, version=VERSION, platform=target, python=python, abi=abi,
+                               sha256=checksum, bytes=len(files[name])))
+            for kind in ('original', 'sdist'):
+                evidence.append(dict(kind=kind, platform=target, python=python, abi=abi, wheel_sha256=checksum,
+                                     tests=dict(tests=12, skipped=1, failures=0, errors=0),
+                                     providers=dict(platform=target, free_threaded=abi.endswith('t'))))
+    manifest = dict(version=VERSION, source_commit=COMMIT, wheels=wheels, evidence=evidence,
+                    sdist=dict(file=SOURCE, bytes=len(files[SOURCE]), sha256=hashlib.sha256(files[SOURCE]).hexdigest()))
+    return api, manifest, files
+
+
+def prepare_archives(api: OfflineRelease, manifest: Row, files: dict[str, bytes]) -> None:
+    sums = ''.join(f'{hashlib.sha256(data).hexdigest()}  {name}\n' for name, data in files.items())
+    api.replies['/actions/artifacts/11/zip'] = archive_bytes({
+        'release-manifest.json': json.dumps(manifest).encode(), 'SHA256SUMS': sums.encode()})
+    api.replies['/actions/artifacts/10/zip'] = archive_bytes(files)
+
+
+@pytest.fixture
+def candidate(tmp_path: Path, bundle: tuple[OfflineRelease, Row, dict[str, bytes]]) -> tuple[OfflineRelease, Row]:
+    api, manifest, files = bundle
+    prepare_archives(api, manifest, files)
+    plan = publish.preflight(api.client, 42, COMMIT, tmp_path)
+    assert plan['artifact_ids'] == {'validated-distributions': 10, 'release-manifest': 11}
+    assert len(plan['github_assets']) == 43 and len(plan['pypi_files']) == 41
+    assert plan['notes_sha256'] == hashlib.sha256(b'# Changes\r\n').hexdigest()
+    assert not api.writes
+    return api, json.loads(json.dumps(plan))
+
+
+@pytest.mark.parametrize('case', [
+    'duplicate', 'expired', 'absent', 'other_run', 'other_sha', 'zip_slip', 'absolute', 'link', 'extra',
+    'missing', 'bytes', 'sums', 'duplicate_sum', 'source', 'notes', 'blank_notes', 'tag', 'wheel',
+    'evidence', 'duplicate_identity', 'wrong_hash', 'invalid_version', 'test_failure',
+])
+def test_preflight_rejects_unbound_inputs(
+    tmp_path: Path, bundle: tuple[OfflineRelease, Row, dict[str, bytes]], case: str,
+) -> None:
+    api, manifest, files = bundle
+    page = api.replies[RUN + '/artifacts?per_page=100&page=1']
+    artifact = page['artifacts'][0]
+    if case == 'duplicate':
+        page['artifacts'].append(dict(artifact, id=12))
+        page['total_count'] = 3
+    elif case == 'expired':
+        artifact['expired'] = True
+    elif case == 'absent':
+        page['artifacts'].pop()
+        page['total_count'] = 1
+    elif case == 'other_run':
+        artifact['workflow_run']['id'] = 43
+    elif case == 'other_sha':
+        artifact['workflow_run']['head_sha'] = 'b' * 40
+    elif case == 'source':
+        manifest['source_commit'] = 'b' * 40
+    elif case == 'notes':
+        api.replies[NOTES] = http_error(404)
+    elif case == 'blank_notes':
+        api.replies[NOTES] = b'\n'
+    elif case == 'tag':
+        api.replies[RUN]['head_branch'] = 'v2.0.0'
+    elif case == 'wheel':
+        manifest['wheels'].pop()
+    elif case == 'evidence':
+        manifest['evidence'].pop()
+    elif case == 'duplicate_identity':
+        manifest['evidence'][0] = manifest['evidence'][1]
+    elif case == 'wrong_hash':
+        manifest['sdist']['sha256'] = '0' * 64
+    elif case == 'invalid_version':
+        manifest['version'] = '../bad'
+    elif case == 'test_failure':
+        manifest['evidence'][0]['tests']['failures'] = 1
+    prepare_archives(api, manifest, files)
+    if case in ('zip_slip', 'absolute', 'extra', 'missing', 'bytes', 'link'):
+        if case == 'missing':
+            files.pop(SOURCE)
+        elif case == 'bytes':
+            files[SOURCE] = b'altered'
+        elif case != 'link':
+            files[{'zip_slip': '../escape', 'absolute': '/escape', 'extra': 'setup.py'}[case]] = b'bad'
+        api.replies['/actions/artifacts/10/zip'] = archive_bytes(files, case == 'link')
+    elif case in ('sums', 'duplicate_sum'):
+        sums = [f'{hashlib.sha256(data).hexdigest()}  {name}\n' for name, data in files.items()]
+        sums[0] = sums[1] if case == 'duplicate_sum' else f'{"b" * 64}  {SOURCE}\n'
+        api.replies['/actions/artifacts/11/zip'] = archive_bytes({
+            'release-manifest.json': json.dumps(manifest).encode(), 'SHA256SUMS': ''.join(sums).encode()})
+    with pytest.raises((ValueError, KeyError, HTTPError)):
+        publish.preflight(api.client, 42, COMMIT, tmp_path)
+    assert not api.writes and not (tmp_path / 'escape').exists()
+
+
+@pytest.mark.parametrize('race', [False, True])
+def test_release_exact_writes_then_zero_writes(tmp_path: Path, candidate: tuple[OfflineRelease, Row], race: bool) -> None:
+    api, plan = candidate
+    uploads = [f'https://uploads.github.com/repos/{REPO}/releases/91/assets?name=' + row['name']
+               for row in plan['github_assets']]
+    if race:
+        api.races.update(['/git/refs', '/releases', uploads[0]])
+    else:
+        api.replies[REF] = [dict(ref=f'refs/tags/{TAG}1')]
+    publish.publish_github(api.client, plan, tmp_path)
+    assert api.writes == ['/git/refs', '/releases', *sorted(uploads), '/releases/91']
+    api.writes.clear()
+    api.releases[0]['body'] = '# Changes\n\n'
+    publish.publish_github(api.client, plan, tmp_path)
+    assert not api.writes
+
+
+@pytest.fixture
+def published(tmp_path: Path, candidate: tuple[OfflineRelease, Row]) -> tuple[OfflineRelease, Row]:
+    api, plan = candidate
+    publish.publish_github(api.client, plan, tmp_path)
+    api.writes.clear()
+    api.reads.clear()
+    return api, plan
+
+
+def test_resume_partial_draft_with_legacy_digests(tmp_path: Path, published: tuple[OfflineRelease, Row]) -> None:
+    api, plan = published
+    api.releases[0]['draft'] = True
+    del api.assets[0]['digest']
+    absent = [api.assets.pop()['name'] for _ in range(2)]
+    publish.publish_github(api.client, plan, tmp_path)
+    assert '/releases/assets/100' in api.reads
+    assert [path.split('=')[-1] for path in api.writes] == [*sorted(absent), '/releases/91']
+
+
+@pytest.mark.parametrize('same', [True, False])
+def test_annotated_tag_must_resolve_to_commit(
+    tmp_path: Path, published: tuple[OfflineRelease, Row], same: bool,
+) -> None:
+    api, plan = published
+    api.replies[REF] = [dict(ref=f'refs/tags/{TAG}', object=dict(type='tag', sha='f' * 40))]
+    api.replies['/git/tags/' + 'f' * 40] = dict(object=dict(type='commit', sha=COMMIT if same else '0' * 40))
+    if same:
+        publish.publish_github(api.client, plan, tmp_path)
+    else:
+        with pytest.raises(ValueError):
+            publish.publish_github(api.client, plan, tmp_path)
+    assert not api.writes
+
+
+@pytest.mark.parametrize('case', ['duplicate', 'extra', 'state', 'digest', 'size', 'legacy', 'name', 'body',
+                                  'prerelease', 'draft_target', 'duplicate_release', 'tag_api', 'release_api',
+                                  'assets_api', 'invalid_ref', 'invalid_release', 'local_notes', 'local_wheel', 'local_manifest', 'local_sums'])
+def test_release_conflicts_fail_before_any_write(
+    tmp_path: Path, published: tuple[OfflineRelease, Row], case: str,
+) -> None:
+    api, plan = published
+    asset = api.assets[0]
+    release = api.releases[0]
+    if case == 'duplicate':
+        api.assets.append(asset)
+    elif case == 'extra':
+        asset['name'] = 'surprise'
+    elif case == 'state':
+        asset['state'] = 'starter'
+    elif case == 'digest':
+        asset['digest'] = 'sha256:' + 'b' * 64
+    elif case == 'size':
+        asset['size'] += 1
+    elif case == 'legacy':
+        del asset['digest']
+        api.replies['/releases/assets/100'] = b'x' * asset['size']
+    elif case in ('name', 'body', 'prerelease'):
+        release[case] = False if case == 'prerelease' else 'changed'
+    elif case == 'draft_target':
+        release.update(draft=True, target_commitish='main')
+    elif case == 'duplicate_release':
+        api.releases.append(release)
+    elif case == 'invalid_ref':
+        api.replies[REF] = [dict(ref=None)]
+    elif case == 'invalid_release':
+        release['tag_name'] = None
+    elif case == 'tag_api':
+        api.replies[REF] = http_error(403)
+    elif case == 'release_api':
+        api.replies[REF] = http_error(404)
+        api.replies['/releases?per_page=100&page=1'] = http_error(429)
+    elif case == 'assets_api':
+        api.replies['/releases/91/assets?per_page=100&page=1'] = http_error(503)
+    else:
+        paths = dict(local_notes=plan['notes_path'], local_wheel='validated-distributions/' + plan['pypi_files'][0]['name'],
+                     local_manifest='release-manifest.json', local_sums='SHA256SUMS')
+        (tmp_path / paths[case]).write_bytes(b'tampered')
+    with pytest.raises((ValueError, HTTPError)):
+        publish.publish_github(api.client, plan, tmp_path)
+    assert not api.writes
+
+
+def index_rows(plan: Row) -> list[Row]:
+    return [dict(filename=row['name'], digests=dict(sha256=row['sha256']),
+                 url='https://files.pythonhosted.org/packages/' + row['name']) for row in plan['pypi_files']]
+
+
+@pytest.mark.parametrize('present', [0, 17, 41])
+def test_stage_only_missing_pypi_files(tmp_path: Path, candidate: tuple[OfflineRelease, Row], present: int) -> None:
+    api, plan = candidate
+    rows = index_rows(plan)
+    if present:
+        api.replies[PYPI] = dict(urls=rows[:present])
+    stage = tmp_path / 'upload'
+    local = tmp_path / 'validated-distributions'
+    result = publish.prepare_pypi(plan, local, stage, api.transport)
+    missing = sorted(row['filename'] for row in rows[present:])
+    assert result == dict(upload_needed=present != 41, files=missing)
+    assert sorted(path.name for path in stage.iterdir()) == missing
+    assert all((stage / name).read_bytes() == (local / name).read_bytes() for name in missing)
+    assert not api.writes
+
+
+@pytest.mark.parametrize('case', ['hash', 'extra', 'duplicate', 'invalid', 'timeout', 'offline', '403', '429',
+                                  '503', 'changed', 'extra_local', 'subdir'])
+def test_pypi_uncertainty_never_stages_files(tmp_path: Path, candidate: tuple[OfflineRelease, Row], case: str) -> None:
+    api, plan = candidate
+    local = tmp_path / 'validated-distributions'
+    stage = tmp_path / 'upload'
+    rows = index_rows(plan)
+    api.replies[PYPI] = dict(urls=rows)
+    if case == 'hash':
+        rows[0]['digests']['sha256'] = 'e' * 64
+    elif case == 'extra':
+        rows.append(dict(rows[0], filename='unexpected.whl'))
+    elif case == 'duplicate':
+        rows.append(rows[0])
+    elif case == 'invalid':
+        api.replies[PYPI] = dict(urls="invalid")
+    elif case == 'timeout':
+        api.replies[PYPI] = TimeoutError()
+    elif case == 'offline':
+        api.replies[PYPI] = ConnectionError()
+    elif case.isdigit():
+        api.replies[PYPI] = http_error(int(case))
+    elif case == 'changed':
+        (local / SOURCE).write_bytes(b'changed')
+    elif case == 'extra_local':
+        (local / 'unexpected').touch()
+    else:
+        (local / 'unexpected').mkdir()
+    with pytest.raises((OSError, ValueError)):
+        publish.prepare_pypi(plan, local, stage, api.transport)
+    assert not stage.exists() and not api.writes
+
+
+@pytest.mark.parametrize('use_manifest', [True, False])
+def test_verify_pypi_waits_for_all_files_and_checks_sdist_bytes(
+    tmp_path: Path, candidate: tuple[OfflineRelease, Row], use_manifest: bool,
+) -> None:
+    api, plan = candidate
+    source = json.loads((tmp_path / 'release-manifest.json').read_bytes()) if use_manifest else plan
+    rows = index_rows(plan)
+    api.replies[PYPI] = iter([dict(urls=rows[:-1]), dict(urls=rows)]).__next__
+    url = 'https://files.pythonhosted.org/packages/' + SOURCE
+    api.replies[url] = b'canonical source'
+    delays: list[float] = []
+    result = publish.verify_pypi(source, True, interval=0, transport=api.transport, sleep=delays.append)
+    assert result == dict(version=VERSION, verified=41, attempts=2, sdist_bytes=True)
+    assert delays == [0] and api.reads[-3:] == [PYPI, PYPI, url] and not api.writes
+
+
+@pytest.mark.parametrize('case', ['absent', 'partial', 'timeout', 'bad_bytes', 'extra', 'bad_hash'])
+def test_verify_pypi_bounds_retries_and_rejects_conflicts(candidate: tuple[OfflineRelease, Row], case: str) -> None:
+    api, plan = candidate
+    rows = index_rows(plan)
+    if case == 'timeout':
+        api.replies[PYPI] = TimeoutError()
+    elif case != 'absent':
+        api.replies[PYPI] = dict(urls=rows)
+        if case == 'partial':
+            rows.pop()
+        elif case == 'extra':
+            rows.append(dict(rows[0], filename='surprise.whl'))
+        elif case == 'bad_hash':
+            rows[0]['digests']['sha256'] = '0' * 64
+        else:
+            api.replies['https://files.pythonhosted.org/packages/' + SOURCE] = b'wrong source'
+    delays: list[float] = []
+    with pytest.raises((ValueError, TimeoutError)):
+        publish.verify_pypi(plan, True, transport=api.transport, sleep=delays.append)
+    expected = 6 if case in ('absent', 'partial', 'timeout') else 1
+    assert api.reads.count(PYPI) == expected and len(delays) == expected - 1 and not api.writes
+
+
+@pytest.mark.parametrize('case', ['symlink', 'hardlink', 'parent_link', 'dist', 'evidence'])
+def test_publish_outputs_reject_protected_paths(tmp_path: Path, case: str) -> None:
+    target = tmp_path / 'original'
+    target.write_bytes(b'unchanged')
+    output = tmp_path / 'output'
+    if case == 'symlink':
+        output.symlink_to(target)
+    elif case == 'hardlink':
+        output.hardlink_to(target)
+    elif case == 'parent_link':
+        output.symlink_to(tmp_path)
+        output /= 'new'
+    else:
+        output = tmp_path / case / 'new'
+    with pytest.raises(ValueError):
+        publish.write(output, b'replaced')
+    assert target.read_bytes() == b'unchanged' and not (tmp_path / 'new').exists()
+
+
+def test_all_cancelled_jobs_need_positive_evidence_on_every_page() -> None:
+    api = OfflineRelease('cancelled', 'failure', 'failure', 'success')
+    page = api.replies[RUN + '/attempts/1/jobs?per_page=100&page=1']
+    job = page['jobs'][0]
+    page.update(total_count=101, jobs=[dict(job, id=i, conclusion='success') for i in range(100, 199)] + [job])
+    second = dict(job, id=200, runner_name='', labels=['macos-26-intel'])
+    api.replies[RUN + '/attempts/1/jobs?per_page=100&page=2'] = dict(total_count=101, jobs=[second])
+    assert api.audit()[0]['classification'] == 'exempt_unacquired'
+    second['runner_name'] = 'assigned'
+    with pytest.raises(ValueError):
+        api.audit()
+    assert not api.writes
+
+
+@pytest.mark.parametrize('case', ['missing', 'corrupt', 'moved_tag'])
+def test_draft_stays_private_if_final_readback_changes(
+    tmp_path: Path, candidate: tuple[OfflineRelease, Row], case: str,
+) -> None:
+    api, plan = candidate
+
+    def assets() -> list[Row]:
+        if len(api.assets) == 43:
+            if case == 'missing':
+                return api.assets[:-1]
+            if case == 'corrupt':
+                api.assets[-1]['digest'] = 'sha256:' + '0' * 64
+            else:
+                api.replies[REF]['object']['sha'] = 'b' * 40
+        return api.assets
+
+    api.replies['/releases/91/assets?per_page=100&page=1'] = assets
+    with pytest.raises(ValueError):
+        publish.publish_github(api.client, plan, tmp_path)
+    assert len(api.writes) == 45 and api.releases[0]['draft'] is True
