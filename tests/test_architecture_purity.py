@@ -859,13 +859,17 @@ def _production_rust(source: str) -> str:
         if attr.start() < end:
             continue
         depth = 0
-        for token in re.finditer(r'[{};,()\[\]]', masked[attr.end():]):
+        function = False
+        for token in re.finditer(r'\bfn\s+\w+|[{};,()\[\]]', masked[attr.end():]):
             char = token.group()
+            if depth == 0 and char.startswith('fn'):
+                # Generic parameters and where clauses can contain top-level commas.
+                function = True
             if char in '({[':
                 depth += 1
             elif char in ')}]':
                 depth -= 1
-            if depth == 0 and char in '};,':
+            if depth == 0 and (char in '};' or (char == ',' and not function)):
                 end = attr.end() + token.end()
                 code[attr.start():end] = ' ' * (end - attr.start())
                 break
@@ -882,9 +886,18 @@ def production_rust() -> dict[str, str]:
 
 
 def test_native_error_strings_use_fallible_construction(production_rust: dict[str, str]) -> None:
-    literal = re.compile(r'\bPy\w*Error\s*::\s*new_err\s*\(\s*\(*\s*"')
+    # A message may come from a parameter, a constant or a macro. Only the
+    # known non-string arguments are safe to pass directly to PyO3.
+    constructor = re.compile(r'\b(Py\w+)\s*::\s*new_err\s*(?:::\s*<[^;{}]+?>\s*)?\(')
+    key = re.compile(r'\s*key\s*\.\s*clone\s*\(\s*\)\s*\.\s*unbind\s*\(\s*\)\s*\)')
+    unit = re.compile(r'\s*\(\s*\)\s*\)')
     for path, code in production_rust.items():
-        assert not literal.search(code), path
+        for call in constructor.finditer(code):
+            if path == 'metadata.rs' and call[1] == 'PyKeyError':
+                assert key.match(code, call.end()), path
+            else:
+                assert call[1] in ('PyStopIteration', 'PyStopAsyncIteration'), (path, call[1])
+                assert unit.match(code, call.end()), path
 
 
 def test_native_allocations_use_warmed_classes(production_rust: dict[str, str]) -> None:
@@ -901,11 +914,19 @@ def test_native_allocations_use_warmed_classes(production_rust: dict[str, str]) 
     for module, function in (('lib.rs', '_sqlaero'), ('errors.rs', 'register'), ('input.rs', 'prewarm')):
         body = production_rust[module].split(f'fn {function}(', 1)[1].split('\n}', 1)[0]
         warmed.update(registration.findall(body))
-    allocation = re.compile(r'\b(?:Py|Bound)\s*::\s*new\s*\(')
+    # Only this allocation resolves the generic class at the call site.
+    controlled = re.search(
+        r'\bfn\s+bound_new\s*<\s*T\s*>\s*\([^;{}]*\{\s*'
+        r'class_type\s*::\s*<\s*T\s*>\s*\(\s*py\s*\)\s*\?\s*;\s*'
+        r'(?P<allocation>Bound\s*::\s*new\s*\(\s*py\s*,\s*value\s*\))\s*\}',
+        production_rust['py_util.rs'],
+    )
+    assert controlled is not None, 'bound_new must resolve T fallibly before allocation'
+    allocation = re.compile(r'\b(?:Py|Bound)\s*::\s*(?:<[^;{}]+?>\s*::\s*)?new\s*\(')
     for path, code in production_rust.items():
-        if path == 'py_util.rs':
-            continue
         for call in allocation.finditer(code):
+            if path == 'py_util.rs' and call.start() == controlled.start('allocation'):
+                continue
             args = re.sub(r'\s+', '', code[call.end():call.end() + 200])
             value = args.partition(',')[2]
             constructor = re.match(r'(?:\w+::)*?(\w+)(?:\{|::\w+\()', value)
