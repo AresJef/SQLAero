@@ -510,11 +510,15 @@ impl RetryAttempt {
     }
 
     fn __enter__(slf: PyRef<'_, Self>) -> PyResult<PyRef<'_, Self>> {
-        slf._enter_mode(slf.py(), false)?;
+        slf.enter_mode(slf.py(), false)?;
         Ok(slf)
     }
     fn __aenter__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-        crate::async_bridge::module(slf.py())?.call_method1("_attempt_enter", (slf,))
+        AttemptFlow {
+            attempt: slf.clone().unbind(),
+            value: None,
+        }
+        .drive(slf.py())
     }
     fn __aexit__<'py>(
         slf: &Bound<'py, Self>,
@@ -522,25 +526,11 @@ impl RetryAttempt {
         value: &Bound<'py, PyAny>,
         _tb: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        crate::async_bridge::module(slf.py())?.call_method1("_attempt_exit", (slf, value))
-    }
-    fn _enter_mode(&self, py: Python<'_>, asynchronous: bool) -> PyResult<()> {
-        let mode = if asynchronous {
-            ASYNC_ENTERED
-        } else {
-            SYNC_ENTERED
-        };
-        if self
-            .phase
-            .compare_exchange(FRESH, mode, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Err(crate::errors::builtin_message::<PyRuntimeError>(
-                py,
-                "RetryAttempt can be entered only once",
-            ));
+        AttemptFlow {
+            attempt: slf.clone().unbind(),
+            value: Some(value.clone().unbind()),
         }
-        Ok(())
+        .drive(slf.py())
     }
     fn __exit__(
         &self,
@@ -549,41 +539,7 @@ impl RetryAttempt {
         value: &Bound<'_, PyAny>,
         _traceback: &Bound<'_, PyAny>,
     ) -> PyResult<bool> {
-        self._exit_mode(py, value, false)
-    }
-    fn _exit_mode(
-        &self,
-        py: Python<'_>,
-        value: &Bound<'_, PyAny>,
-        asynchronous: bool,
-    ) -> PyResult<bool> {
-        let mode = if asynchronous {
-            ASYNC_ENTERED
-        } else {
-            SYNC_ENTERED
-        };
-        if self
-            .phase
-            .compare_exchange(mode, FINISHED, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Err(crate::errors::builtin_message::<PyRuntimeError>(
-                py,
-                "RetryAttempt has no active context to exit",
-            ));
-        }
-        let matched = if value.is_none() {
-            false
-        } else {
-            let owner = self.owner.as_ref().ok_or_else(|| {
-                crate::errors::builtin_message::<PyRuntimeError>(py, "retry attempt was released")
-            })?;
-            owner
-                .borrow(py)
-                .matches(py, &PyErr::from_value(value.clone()))?
-        };
-        let finished = lock(py, &self.state)?.finish(matched);
-        finished.map_err(|message| crate::errors::builtin_message::<PyRuntimeError>(py, message))
+        self.exit_mode(py, value, false)
     }
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
         visit.call(&self.owner)
@@ -643,5 +599,88 @@ mod tests {
             );
             assert_eq!(lock(py, &iterator.state).unwrap().begin(), Ok(Some(0.0)));
         });
+    }
+}
+
+impl RetryAttempt {
+    fn enter_mode(&self, py: Python<'_>, asynchronous: bool) -> PyResult<()> {
+        let mode = if asynchronous {
+            ASYNC_ENTERED
+        } else {
+            SYNC_ENTERED
+        };
+        if self
+            .phase
+            .compare_exchange(FRESH, mode, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(crate::errors::builtin_message::<PyRuntimeError>(
+                py,
+                "RetryAttempt can be entered only once",
+            ));
+        }
+        Ok(())
+    }
+    fn exit_mode(
+        &self,
+        py: Python<'_>,
+        value: &Bound<'_, PyAny>,
+        asynchronous: bool,
+    ) -> PyResult<bool> {
+        let mode = if asynchronous {
+            ASYNC_ENTERED
+        } else {
+            SYNC_ENTERED
+        };
+        if self
+            .phase
+            .compare_exchange(mode, FINISHED, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(crate::errors::builtin_message::<PyRuntimeError>(
+                py,
+                "RetryAttempt has no active context to exit",
+            ));
+        }
+        let matched = if value.is_none() {
+            false
+        } else {
+            let owner = self.owner.as_ref().ok_or_else(|| {
+                crate::errors::builtin_message::<PyRuntimeError>(py, "retry attempt was released")
+            })?;
+            owner
+                .borrow(py)
+                .matches(py, &PyErr::from_value(value.clone()))?
+        };
+        let finished = lock(py, &self.state)?.finish(matched);
+        finished.map_err(|message| crate::errors::builtin_message::<PyRuntimeError>(py, message))
+    }
+}
+struct AttemptFlow {
+    attempt: Py<RetryAttempt>,
+    value: Option<Py<PyAny>>,
+}
+crate::async_bridge::stepper!(AttemptStep, AttemptFlow, attempt, value);
+pub(crate) fn prewarm(py: Python<'_>) -> PyResult<()> {
+    crate::class_type::<AttemptStep>(py)?;
+    Ok(())
+}
+impl AttemptFlow {
+    fn advance(
+        &mut self,
+        py: Python<'_>,
+        _reply: &Bound<'_, PyAny>,
+        _error: Option<PyErr>,
+    ) -> crate::async_bridge::Step {
+        let attempt = self.attempt.bind(py).try_borrow()?;
+        if let Some(value) = &self.value {
+            let matched = attempt.exit_mode(py, value.bind(py), true)?;
+            return Ok((
+                true,
+                crate::py_util::bool_obj(py, matched)?.into_any().unbind(),
+            ));
+        }
+        attempt.enter_mode(py, true)?;
+        Ok((true, self.attempt.clone_ref(py).into_any()))
     }
 }

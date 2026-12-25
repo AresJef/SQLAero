@@ -1,7 +1,7 @@
 #![deny(unsafe_code)]
 //! Loop-bound asynchronous connections. Python input and delivery stay on the loop.
 use crate::{
-    async_bridge::{Acquire, BoundLoop, Operation},
+    async_bridge::{self, Acquire, BoundLoop, Operation, Step},
     async_pool, async_rt, config,
     connect_options::{ConnectOptions, ParseMode, RawConnectArgs},
     connection::{self, CommandRole, ConnectionState, FailureOutcome, SessionSettings},
@@ -38,18 +38,13 @@ use std::sync::{
     atomic::{AtomicBool, Ordering::SeqCst},
 };
 
-// Keep the private coroutine tag and diagnostic stage tied to one variant.
+// Keep each command and its diagnostic stage tied to one variant.
 macro_rules! command_kinds {
     ($($kind:ident => $method:ident),+ $(,)?) => {
         #[derive(Clone, Copy, PartialEq, Eq)]
-        #[repr(u8)]
         pub(crate) enum Kind { $($kind,)+ Initialize }
 
         impl Kind {
-            fn from_code(py: Python<'_>, code: u8) -> PyResult<Self> {
-                $(if code == Self::$kind as u8 { return Ok(Self::$kind); })+
-                Err(errors::internal_state(py, "invalid command"))
-            }
             fn stage(self) -> &'static str {
                 match self {
                     $(Self::$kind => concat!("connection.", stringify!($method)),)+
@@ -122,6 +117,7 @@ pub(crate) fn aconnect<'py>(
 
 /// Initialize internal types without publishing them on the module.
 pub(crate) fn prewarm(py: Python<'_>) -> PyResult<()> {
+    crate::class_type::<ConnectionStep>(py)?;
     crate::class_type::<Factory>(py)?;
     Ok(())
 }
@@ -134,7 +130,12 @@ struct Factory {
 #[pymethods]
 impl Factory {
     fn __call__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-        crate::async_bridge::module(slf.py())?.call_method1("_open", (slf,))
+        ConnectionFlow {
+            owner: slf.clone().into_any().unbind(),
+            phase: Phase::Dial,
+            value: None,
+        }
+        .drive(slf.py())
     }
     fn start(&self, py: Python<'_>) -> PyResult<Operation> {
         let owner = crate::py_util::py_new(py, BoundLoop::new(py)?)?;
@@ -717,7 +718,7 @@ impl AsyncConnection {
         kind: Kind,
         value: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        crate::async_bridge::module(slf.py())?.call_method1("_command", (slf, kind as u8, value))
+        ConnectionFlow::start(slf, Phase::Command(kind), value)
     }
     fn lease(&self, py: Python<'_>, kind: Kind) -> PyResult<(OwnedLease, Arc<AtomicBool>)> {
         self.acquire_owned(py, kind, None)
@@ -893,11 +894,11 @@ impl AsyncConnection {
     pub(crate) fn operation(
         &self,
         py: Python<'_>,
-        code: u8,
+        kind: Kind,
         value: &Bound<'_, PyAny>,
     ) -> PyResult<Py<PyAny>> {
         self.check(py)?;
-        let kind = Kind::from_code(py, code)?;
+
         self.prepare(py, kind, value, None, None)
             .map_err(|e| errors::at(py, e, kind.stage()))
     }
@@ -1377,35 +1378,27 @@ macro_rules! async_methods {
                 Ok(crate::async_transaction::Transaction::new(slf.clone().unbind(),Some(selection)))
             }
             fn __aenter__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-                crate::async_bridge::module(slf.py())?.call_method1("_connection_enter", (slf,))
+                crate::async_connection::enter(slf)
             }
             fn __aexit__<'py>(slf: &Bound<'py, Self>, _ty: &Bound<'py, PyAny>, value: &Bound<'py, PyAny>, _tb: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
-                crate::async_bridge::module(slf.py())?.call_method1("_connection_exit", (slf, value))
+                crate::async_connection::exit(slf,value)
             }
-            fn _check_open(&self, py: Python<'_>) -> PyResult<()> { self.check(py)?; self.open(py) }
-            fn _check_loop(&self, py: Python<'_>) -> PyResult<()> { self.check(py) }
-            #[pyo3(signature=(cancelled,scope=None,entering_transaction=false))]
-            fn _pool_return(
-                &self,
-                py: Python<'_>,
-                cancelled: bool,
-                scope: Option<&crate::async_transaction::Transaction>,
-                entering_transaction: bool,
-            ) -> PyResult<Option<crate::async_pool::Cleanup>> {
-                self.pool_return(py, cancelled, scope, entering_transaction)
+            #[cfg(feature = "internal-probes")]
+            fn _abandon(&self, cancelled: bool) {
+                self.abandon(cancelled);
             }
-            fn _pooled(&self) -> bool {
-                self.checkout().lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some()
+            #[cfg(any(test, feature = "internal-probes"))]
+            fn _retire(&self) {
+                self.retire();
             }
-            fn _abandon(&self,cancelled:bool){self.abandon(cancelled);}
-            fn _retire(&self) { self.retire(); }
-            fn _record_cleanup(&self, py: Python<'_>, primary: &Bound<'_, PyAny>, secondary: &Bound<'_, PyAny>) {
-                errors::additional(py, &PyErr::from_value(primary.clone()), PyErr::from_value(secondary.clone()), "connection.close");
+            #[cfg(test)]
+            fn _pool_return(&self, py: Python<'_>, cancelled: bool) -> PyResult<Option<crate::async_pool::Cleanup>> {
+                self.pool_return(py, cancelled, false)
             }
-            fn _initialize(&self, py: Python<'_>) -> PyResult<Option<crate::async_bridge::Operation>> {
-                self.initialize(py).map_err(|error| errors::at(py, error, "connect"))
+            #[cfg(test)]
+            fn _ping_operation(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+                self.operation(py, crate::async_connection::Kind::Ping, py.None().bind(py))
             }
-            fn _operation(&self, py: Python<'_>, kind: u8, value: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> { self.operation(py, kind, value) }
             fn __repr__(&self) -> &'static str {
                 if self.native.is_closed() { "AsyncConnection(closed=True)" } else { "AsyncConnection(closed=False)" }
             }
@@ -1421,7 +1414,7 @@ macro_rules! async_methods {
             }
             /// Await the MySQL close operation on the owning event loop.
             fn close<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-                crate::async_bridge::module(slf.py())?.call_method1("_close_connection",(slf,crate::async_connection::Kind::Close as u8))
+                Self::coroutine(slf,crate::async_connection::Kind::Close,None)
             }
             /// Await the MySQL begin operation on the owning event loop.
             fn begin<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
@@ -1495,4 +1488,156 @@ fn handoff_sizes() {
         size_of::<Response>(),
         size_of::<Delivery>()
     );
+}
+
+#[derive(Clone, Copy)]
+enum Phase {
+    Dial,
+    Connected,
+    Initialize,
+    Enter,
+    Exit,
+    Command(Kind),
+    Reply,
+    Closing,
+}
+struct ConnectionFlow {
+    owner: Py<PyAny>,
+    phase: Phase,
+    value: Option<Py<PyAny>>,
+}
+async_bridge::stepper!(ConnectionStep, ConnectionFlow, owner, value);
+pub(crate) fn exit<'py>(
+    conn: &Bound<'py, AsyncConnection>,
+    value: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyAny>> {
+    ConnectionFlow::start(conn, Phase::Exit, Some(value))
+}
+pub(crate) fn initialize<'py>(conn: &Bound<'py, AsyncConnection>) -> PyResult<Bound<'py, PyAny>> {
+    ConnectionFlow::start(conn, Phase::Initialize, None)
+}
+impl ConnectionFlow {
+    fn start<'py>(
+        conn: &Bound<'py, AsyncConnection>,
+        phase: Phase,
+        value: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        Self {
+            owner: conn.clone().into_any().unbind(),
+            phase,
+            value: value.filter(|v| !v.is_none()).map(|v| v.clone().unbind()),
+        }
+        .drive(conn.py())
+    }
+    fn advance(&mut self, py: Python<'_>, reply: &Bound<'_, PyAny>, error: Option<PyErr>) -> Step {
+        if matches!(self.phase, Phase::Dial) {
+            let op = self.owner.cast_bound::<Factory>(py)?.get().start(py)?;
+            self.phase = Phase::Connected;
+            return Ok((false, crate::py_util::py_new(py, op)?.into_any()));
+        }
+        if matches!(self.phase, Phase::Connected) {
+            if let Some(error) = error {
+                return Err(error);
+            }
+            self.owner = reply.clone().unbind();
+            self.phase = Phase::Initialize;
+            return self.advance(py, reply, None);
+        }
+        let owner = self.owner.cast_bound::<AsyncConnection>(py)?;
+        let conn = owner.get();
+        let result = (|| {
+            if let Some(error) = error {
+                return Err(error);
+            }
+            match self.phase {
+                Phase::Initialize => {
+                    if let Some(op) = conn
+                        .initialize(py)
+                        .map_err(|e| errors::at(py, e, "connect"))?
+                    {
+                        return Ok((false, crate::py_util::py_new(py, op)?.into_any()));
+                    }
+                    Ok((true, self.owner.clone_ref(py)))
+                }
+                Phase::Enter => {
+                    conn.check(py)?;
+                    conn.open(py)?;
+                    Ok((true, self.owner.clone_ref(py)))
+                }
+                Phase::Command(_) | Phase::Exit => {
+                    let exiting = matches!(self.phase, Phase::Exit);
+                    let kind = if let Phase::Command(kind) = self.phase {
+                        kind
+                    } else {
+                        Kind::Close
+                    };
+                    if kind == Kind::Close {
+                        conn.check(py)?;
+                        let pooled = conn
+                            .checkout()
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .is_some();
+                        if pooled {
+                            self.phase = Phase::Reply;
+                            return async_bridge::wait(async_pool::return_connection(
+                                owner,
+                                self.value.take(),
+                                false,
+                                false,
+                            )?);
+                        }
+                        if exiting
+                            && self
+                                .value
+                                .as_ref()
+                                .is_some_and(|v| async_bridge::cancelled(v.bind(py)))
+                        {
+                            conn.retire();
+                            return Ok((true, py.None()));
+                        }
+                    }
+                    self.phase = if exiting {
+                        Phase::Closing
+                    } else {
+                        Phase::Reply
+                    };
+                    let op = conn.operation(
+                        py,
+                        kind,
+                        self.value.as_ref().unwrap_or(&py.None()).bind(py),
+                    )?;
+                    Ok((!op.bind(py).is_instance_of::<Operation>(), op))
+                }
+                Phase::Reply | Phase::Closing => Ok((true, reply.clone().unbind())),
+                _ => Err(errors::internal_state(py, "Invalid connection phase")),
+            }
+        })();
+        match result {
+            Err(error) if matches!(self.phase, Phase::Initialize) => {
+                conn.retire();
+                Err(error)
+            }
+            Err(error) if matches!(self.phase, Phase::Closing) => {
+                if async_bridge::cancelled(error.value(py).as_any()) {
+                    conn.retire();
+                } else if let Some(primary) = &self.value
+                    && error.is_instance_of::<pyo3::exceptions::PyException>(py)
+                {
+                    errors::additional(
+                        py,
+                        &PyErr::from_value(primary.bind(py).clone()),
+                        error,
+                        "connection.close",
+                    );
+                    return Ok((true, py.None()));
+                }
+                Err(error)
+            }
+            result => result,
+        }
+    }
+}
+pub(crate) fn enter<'py>(conn: &Bound<'py, AsyncConnection>) -> PyResult<Bound<'py, PyAny>> {
+    ConnectionFlow::start(conn, Phase::Enter, None)
 }

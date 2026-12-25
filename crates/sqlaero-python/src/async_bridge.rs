@@ -1,5 +1,6 @@
 #![deny(unsafe_code)]
 //! Loop-owned inputs and delivery. Only native requests enter the reactor.
+#[cfg(feature = "internal-probes")]
 mod wire;
 
 use crate::async_connection::{Delivery, Job};
@@ -7,6 +8,9 @@ use crate::{
     async_rt, errors,
     providers::{ImportKeys, loaded_module, module_dict, provider_key},
     py_util::once_try_init,
+};
+#[cfg(feature = "internal-probes")]
+use crate::{
     reader::{OwnedOperation, Reader},
     target::mysql::binding::{Planner, Request},
 };
@@ -17,22 +21,22 @@ use pyo3::{
     types::{PyString, PyWeakrefMethods, PyWeakrefReference},
 };
 use smallvec::SmallVec;
+#[cfg(feature = "internal-probes")]
+use sqlaero_core::transport::deadline::{IoBudget, TimeoutKind};
 use sqlaero_core::{
-    error::ClientErrorCode,
-    session::shared::SharedOperationSlot,
-    transport::{
-        asynchronous::CancelGate,
-        deadline::{IoBudget, TimeoutKind},
-    },
+    error::ClientErrorCode, session::shared::SharedOperationSlot,
+    transport::asynchronous::CancelGate,
 };
+#[cfg(feature = "internal-probes")]
+use std::time::Duration;
 use std::{
     process::id,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
         atomic::{AtomicBool, Ordering::SeqCst},
     },
-    time::Duration,
 };
+#[cfg(feature = "internal-probes")]
 use wire::{Peer, Work};
 
 /// Resolve the current bridge without retaining the module or its hooks.
@@ -90,9 +94,11 @@ enum Reference {
 
 /// Initialize internal types without publishing them on the module.
 pub(crate) fn prewarm(py: Python<'_>) -> PyResult<()> {
+    crate::class_type::<AcquireStep>(py)?;
     crate::class_type::<Drain>(py)?;
     crate::class_type::<Confirm>(py)?;
     crate::class_type::<Posted>(py)?;
+    #[cfg(feature = "internal-probes")]
     crate::class_type::<Packet>(py)?;
     Ok(())
 }
@@ -123,8 +129,13 @@ impl BoundLoop {
         Ok(owner)
     }
 
-    fn check_owner(&self, py: Python<'_>, peer: Option<&Peer>) -> PyResult<()> {
+    fn check_owner(
+        &self,
+        py: Python<'_>,
+        #[cfg(feature = "internal-probes")] peer: Option<&Peer>,
+    ) -> PyResult<()> {
         if self.pid != id() {
+            #[cfg(feature = "internal-probes")]
             if let Some(peer) = peer {
                 peer.close();
             }
@@ -167,7 +178,11 @@ impl BoundLoop {
         })
     }
     pub(crate) fn check(&self, py: Python<'_>) -> PyResult<()> {
-        self.check_owner(py, None)
+        self.check_owner(
+            py,
+            #[cfg(feature = "internal-probes")]
+            None,
+        )
     }
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
         match &*lock(&self.reference) {
@@ -228,15 +243,17 @@ impl Acquire {
         }
     }
     fn __await__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.consume(py)?
-            .bind(py)
-            .call0()?
-            .call_method0("__await__")
+        acquire(self.consume(py)?.bind(py))?.call_method0("__await__")
     }
     fn __aenter__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
         let py = slf.py();
         let factory = slf.get().consume(py)?;
-        module(py)?.call_method1("_enter", (slf, factory))
+        Acquisition {
+            owner: slf.clone().unbind(),
+            factory: Some(factory),
+            exit: None,
+        }
+        .drive(py)
     }
     fn claim(&self, resource: Py<PyAny>) {
         let old = lock(&self.resource).replace(resource);
@@ -248,18 +265,23 @@ impl Acquire {
         _value: &Bound<'py, PyAny>,
         _tb: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        module(slf.py())?.call_method1("_release", (slf, _ty, _value, _tb))
+        Acquisition {
+            owner: slf.clone().unbind(),
+            factory: None,
+            exit: Some(_value.clone().unbind()),
+        }
+        .drive(slf.py())
     }
     fn release(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let resource = lock(&self.resource).as_ref().map(|peer| peer.clone_ref(py));
         let resource = resource.ok_or_else(|| invalid(py))?;
-        if let Ok(peer) = resource.cast_bound::<Client>(py) {
-            peer.get().check(py)?;
+        if let Ok(conn) = resource.cast_bound::<crate::async_connection::AsyncConnection>(py) {
+            conn.get().check(py)?;
         } else {
-            resource
-                .cast_bound::<crate::async_connection::AsyncConnection>(py)?
-                .get()
-                .check(py)?;
+            #[cfg(feature = "internal-probes")]
+            resource.cast_bound::<Client>(py)?.get().check(py)?;
+            #[cfg(not(feature = "internal-probes"))]
+            return Err(invalid(py));
         }
         let claimed = lock(&self.resource).take_if(|peer| peer.is(&resource));
         claimed.ok_or_else(|| invalid(py))
@@ -285,11 +307,13 @@ impl Acquire {
     }
 }
 
+#[cfg(feature = "internal-probes")]
 #[pyclass(module = "sqlaero._sqlaero")]
 pub(crate) struct Packet {
     request: Option<Request>,
     budget: Option<IoBudget>,
 }
+#[cfg(feature = "internal-probes")]
 impl Packet {
     pub(crate) fn new(request: Request, outer: &IoBudget, py: Python<'_>) -> PyResult<Self> {
         let mut budget = IoBudget::new(TimeoutKind::Operation, None, None, None);
@@ -314,11 +338,13 @@ enum Phase {
 }
 
 enum Task {
+    #[cfg(feature = "internal-probes")]
     Probe(Box<Work>, Box<Option<wire::Outcome>>),
     Session(Job),
 }
 enum Outcome {
     Fault,
+    #[cfg(feature = "internal-probes")]
     Probe(Box<Option<wire::Outcome>>),
     Session(Delivery),
 }
@@ -529,7 +555,9 @@ struct Shared {
     pooled: Option<Weak<crate::async_connection::Registration>>,
     state: Mutex<State>,
     cancel: Arc<CancelGate>,
+    #[cfg(feature = "internal-probes")]
     peer: Arc<Peer>,
+    #[cfg(feature = "internal-probes")]
     revoke_peer: bool,
     settling: Arc<AtomicBool>,
 }
@@ -762,6 +790,7 @@ impl Shared {
         if let Some(abort) = abort {
             abort.abort();
         }
+        #[cfg(feature = "internal-probes")]
         if self.revoke_peer {
             self.peer.close();
         }
@@ -836,6 +865,7 @@ impl Wake for Shared {
         if let Some(slot) = slot {
             slot.retire_failed();
         }
+        #[cfg(feature = "internal-probes")]
         self.peer.close();
         if let Some(registration) = self.pooled.as_ref().and_then(Weak::upgrade) {
             registration.discard_closed(false);
@@ -861,12 +891,13 @@ impl Operation {
     pub(crate) fn slot(&self) -> Option<Arc<SharedOperationSlot>> {
         lock(&self.shared.state).slot.clone()
     }
+    #[cfg(feature = "internal-probes")]
     fn new(
         py: Python<'_>,
         owner: Py<BoundLoop>,
-        peer: Arc<Peer>,
+        #[cfg(feature = "internal-probes")] peer: Arc<Peer>,
         mut work: Work,
-        revoke_peer: bool,
+        #[cfg(feature = "internal-probes")] revoke_peer: bool,
     ) -> PyResult<Self> {
         let settling = Arc::default();
         work.prepare(py, &peer, Arc::clone(&settling))?;
@@ -884,8 +915,10 @@ impl Operation {
     ) -> Self {
         Self::build(
             owner,
+            #[cfg(feature = "internal-probes")]
             Arc::default(),
             Task::Session(job),
+            #[cfg(feature = "internal-probes")]
             false,
             slot,
             settling,
@@ -893,9 +926,9 @@ impl Operation {
     }
     fn build(
         owner: Py<BoundLoop>,
-        peer: Arc<Peer>,
+        #[cfg(feature = "internal-probes")] peer: Arc<Peer>,
         work: Task,
-        revoke_peer: bool,
+        #[cfg(feature = "internal-probes")] revoke_peer: bool,
         slot: Option<Arc<SharedOperationSlot>>,
         settling: Arc<AtomicBool>,
     ) -> Self {
@@ -913,7 +946,9 @@ impl Operation {
                     waiter: None,
                 }),
                 cancel: Arc::default(),
+                #[cfg(feature = "internal-probes")]
                 peer,
+                #[cfg(feature = "internal-probes")]
                 revoke_peer,
                 settling,
             }),
@@ -925,10 +960,15 @@ impl Operation {
 impl Operation {
     fn start(&self, future: &Bound<'_, PyAny>) -> PyResult<()> {
         let py = future.py();
-        self.owner.get().check_owner(py, Some(&self.shared.peer))?;
+        self.owner.get().check_owner(
+            py,
+            #[cfg(feature = "internal-probes")]
+            Some(&self.shared.peer),
+        )?;
         let work = lock(&self.work).take();
         let mut work = work.ok_or_else(|| invalid(py))?;
         match &mut work {
+            #[cfg(feature = "internal-probes")]
             Task::Probe(work, _) => work.check(py)?,
             Task::Session(Job::Reset(_, setup, _)) => setup
                 .park_reset(&self.shared.cancel)
@@ -957,6 +997,7 @@ impl Operation {
                 ownership,
                 async move {
                     match work {
+                        #[cfg(feature = "internal-probes")]
                         Task::Probe(work, mut output) => {
                             *output = Some(wire::drive(&weak, *work).await);
                             Outcome::Probe(output)
@@ -1002,7 +1043,11 @@ impl Operation {
         drop(work);
     }
     fn deliver(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        self.owner.get().check_owner(py, Some(&self.shared.peer))?;
+        self.owner.get().check_owner(
+            py,
+            #[cfg(feature = "internal-probes")]
+            Some(&self.shared.peer),
+        )?;
         let (outcome, waiter) = {
             let mut state = lock(&self.shared.state);
             if state.phase != Phase::Notified {
@@ -1013,19 +1058,24 @@ impl Operation {
             (state.outcome.take(), state.waiter.take())
         };
         drop(waiter);
-        let (count, pending) = match outcome.ok_or_else(|| invalid(py))? {
-            Outcome::Fault => return Err(async_rt::internal(py)),
-            Outcome::Session(result) => return result.deliver(py, self.owner.clone_ref(py)),
-            Outcome::Probe(mut result) => result.take().ok_or_else(|| invalid(py))?,
+        match outcome.ok_or_else(|| invalid(py))? {
+            Outcome::Fault => Err(async_rt::internal(py)),
+            Outcome::Session(result) => result.deliver(py, self.owner.clone_ref(py)),
+            #[cfg(feature = "internal-probes")]
+            Outcome::Probe(mut result) => {
+                let (count, pending) = result
+                    .take()
+                    .ok_or_else(|| invalid(py))?
+                    .map_err(|error| error.python(py))?;
+                if let Some(stream) = pending {
+                    self.shared
+                        .peer
+                        .install(stream)
+                        .map_err(|error| error.python(py))?;
+                }
+                Ok(crate::py_util::int_usize(py, count)?.into_any().unbind())
+            }
         }
-        .map_err(|error| error.python(py))?;
-        if let Some(stream) = pending {
-            self.shared
-                .peer
-                .install(stream)
-                .map_err(|error| error.python(py))?;
-        }
-        Ok(crate::py_util::int_usize(py, count)?.into_any().unbind())
     }
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
         visit.call(&self.owner)?;
@@ -1036,13 +1086,16 @@ impl Operation {
     }
 }
 
+#[cfg(feature = "internal-probes")]
 #[pyclass(frozen, module = "sqlaero._sqlaero", name = "_AsyncPeer")]
 struct Client {
     owner: Py<BoundLoop>,
+    #[cfg(feature = "internal-probes")]
     peer: Arc<Peer>,
     reader: Py<Reader>,
     ticket: Mutex<Option<OwnedOperation>>,
 }
+#[cfg(feature = "internal-probes")]
 #[pymethods]
 impl Client {
     #[new]
@@ -1160,15 +1213,77 @@ impl Client {
     }
 }
 
-#[pyfunction]
-fn _async_cancelled_error(py: Python<'_>) -> PyResult<Py<PyAny>> {
-    static CANCELLED: OnceLock<Py<PyAny>> = OnceLock::new();
-    Ok(once_try_init(&CANCELLED, || {
+pub(crate) fn cancelled(value: &Bound<'_, PyAny>) -> bool {
+    CANCELLED
+        .get()
+        .is_some_and(|ty| value.is_instance(ty.bind(value.py())).unwrap_or(false))
+}
+static CANCELLED: OnceLock<Py<PyAny>> = OnceLock::new();
+pub(crate) fn prepare_driver(py: Python<'_>) -> PyResult<()> {
+    once_try_init(&CANCELLED, || {
         Ok(py.import("asyncio")?.getattr("CancelledError")?.unbind())
-    })?
-    .clone_ref(py))
+    })?;
+    Ok(())
 }
 
+pub(crate) type Step = PyResult<(bool, Py<PyAny>)>;
+pub(crate) fn wait(work: Bound<'_, PyAny>) -> Step {
+    Ok((false, work.unbind()))
+}
+
+// Only the loop owns the continuation. Drop all references on completion,
+// including when a traceback keeps the Python driver frame alive.
+macro_rules! stepper {
+    ($class:ident, $state:ident, $($field:ident),+) => {
+        #[pyclass(module = "sqlaero._sqlaero")]
+        struct $class(Option<$state>);
+
+        impl $state {
+            fn drive(self, py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
+                crate::async_bridge::prepare_driver(py)?;
+                let state = crate::py_util::bound_new(py, $class(Some(self)))?;
+                crate::async_bridge::module(py)?.call_method1("_drive", (state,))
+            }
+        }
+
+        #[pymethods]
+        impl $class {
+            fn step(
+                &mut self,
+                py: Python<'_>,
+                reply: &Bound<'_, PyAny>,
+                error: &Bound<'_, PyAny>,
+            ) -> crate::async_bridge::Step {
+                let state = self.0.as_mut().ok_or_else(|| {
+                    crate::errors::internal_state(py, "Inactive async driver")
+                })?;
+                let error = (!error.is_none()).then(|| PyErr::from_value(error.clone()));
+                let result = state.advance(py, reply, error);
+                if !matches!(result, Ok((false, _))) {
+                    self.0 = None;
+                }
+                result
+            }
+
+            fn __traverse__(
+                &self,
+                visit: pyo3::class::PyVisit<'_>,
+            ) -> Result<(), pyo3::class::PyTraverseError> {
+                if let Some(state) = &self.0 {
+                    $(visit.call(&state.$field)?;)+
+                }
+                Ok(())
+            }
+
+            fn __clear__(&mut self) {
+                self.0 = None;
+            }
+        }
+    }
+}
+pub(crate) use stepper;
+
+#[cfg(feature = "internal-probes")]
 #[cfg(test)]
 #[pyfunction]
 pub(crate) fn batch_probe(py: Python<'_>, overflow: bool) -> PyResult<Operation> {
@@ -1187,8 +1302,8 @@ pub(crate) fn batch_probe(py: Python<'_>, overflow: bool) -> PyResult<Operation>
 
 pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.setattr(
-        pyo3::types::PyString::from_bytes(module.py(), b"_async_cancelled_error")?,
-        wrap_pyfunction!(_async_cancelled_error, module)?,
+        pyo3::types::PyString::from_bytes(module.py(), b"_cursor_local")?,
+        wrap_pyfunction!(crate::async_cursor::_cursor_local, module)?,
     )?;
     module.setattr(
         pyo3::types::PyString::from_bytes(module.py(), b"_async_arrow_counts")?,
@@ -1196,12 +1311,16 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     )?;
     crate::register_private::<BoundLoop>(module)?;
     crate::register_private::<Acquire>(module)?;
+    #[cfg(feature = "internal-probes")]
     crate::register_private::<Client>(module)?;
     crate::register_private::<Operation>(module)?;
     crate::register_private::<crate::async_pool::QueueWait>(module)?;
-    Planner::register_batch(module)
+    #[cfg(feature = "internal-probes")]
+    Planner::register_batch(module)?;
+    Ok(())
 }
 
+#[cfg(feature = "internal-probes")]
 #[cfg(test)]
 #[test]
 fn bridge_handoff_sizes() {
@@ -1344,4 +1463,44 @@ with capture(server) as settings:
             )
         })
     })
+}
+
+struct Acquisition {
+    owner: Py<Acquire>,
+    factory: Option<Py<PyAny>>,
+    exit: Option<Py<PyAny>>,
+}
+stepper!(AcquireStep, Acquisition, owner, factory, exit);
+impl Acquisition {
+    fn advance(&mut self, py: Python<'_>, reply: &Bound<'_, PyAny>, error: Option<PyErr>) -> Step {
+        if let Some(error) = error {
+            return Err(error);
+        }
+        if let Some(factory) = self.factory.take() {
+            return wait(acquire(factory.bind(py))?);
+        }
+        if let Some(value) = self.exit.take() {
+            let resource = self.owner.get().release(py)?;
+            if let Ok(connection) =
+                resource.cast_bound::<crate::async_connection::AsyncConnection>(py)
+            {
+                return wait(crate::async_connection::exit(connection, value.bind(py))?);
+            }
+            #[cfg(feature = "internal-probes")]
+            resource.cast_bound::<Client>(py)?.get().close(py)?;
+            return Ok((true, py.None()));
+        }
+        if !reply.is_none() {
+            self.owner.get().claim(reply.clone().unbind());
+        }
+        Ok((true, reply.clone().unbind()))
+    }
+}
+
+fn acquire<'py>(factory: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    if let Ok(pool) = factory.cast::<crate::async_pool::AsyncPool>() {
+        crate::async_pool::borrow(pool)
+    } else {
+        factory.call0()
+    }
 }

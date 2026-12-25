@@ -134,9 +134,12 @@ fn prewarm(py: Python<'_>) -> PyResult<()> {
     input::prewarm(py)?;
     output::columnar::prewarm(py)?;
     async_bridge::prewarm(py)?;
+    retry::prewarm(py)?;
+    async_transaction::prewarm(py)?;
     async_cursor::prewarm(py)?;
     async_connection::prewarm(py)?;
     async_pool::prewarm(py)?;
+    #[cfg(feature = "internal-probes")]
     class_type::<async_rt::probe::Loopback>(py)?;
     class_type::<errors::SavedFailureOwner>(py)?;
     Ok(())
@@ -163,14 +166,17 @@ fn _sqlaero(module: &Bound<'_, PyModule>) -> PyResult<()> {
         PyString::from_bytes(py, b"_async_runtime_info")?,
         wrap_pyfunction!(async_rt::_async_runtime_info, module)?,
     )?;
+    #[cfg(feature = "internal-probes")]
     module.setattr(
         PyString::from_bytes(py, b"_async_start")?,
         wrap_pyfunction!(async_rt::_async_start, module)?,
     )?;
+    #[cfg(feature = "internal-probes")]
     module.setattr(
         PyString::from_bytes(py, b"_async_loopback")?,
         wrap_pyfunction!(async_rt::_async_loopback, module)?,
     )?;
+    #[cfg(feature = "internal-probes")]
     module.setattr(
         PyString::from_bytes(py, b"_async_exit_test")?,
         wrap_pyfunction!(async_rt::_async_exit_test, module)?,

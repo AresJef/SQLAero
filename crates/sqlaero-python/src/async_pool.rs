@@ -1,7 +1,7 @@
 #![deny(unsafe_code)]
 //! Loop-owned pool operations over the shared FIFO state machine.
 use crate::{
-    async_bridge::{self, Acquire, BoundLoop, Operation, Wake},
+    async_bridge::{self, Acquire, BoundLoop, Operation, Step, Wake},
     async_connection::{self, AsyncConnection, Job, Kind},
     async_rt,
     async_transaction::Transaction,
@@ -333,6 +333,11 @@ impl Wake for Node {
 
 /// Initialize internal types without publishing them on the module.
 pub(crate) fn prewarm(py: Python<'_>) -> PyResult<()> {
+    crate::class_type::<PoolStep>(py)?;
+    crate::class_type::<BorrowStep>(py)?;
+    crate::class_type::<WarmStep>(py)?;
+    crate::class_type::<ReturnStep>(py)?;
+    crate::class_type::<PoolTransactionStep>(py)?;
     crate::class_type::<Warmup>(py)?;
     crate::class_type::<Request>(py)?;
     crate::class_type::<Cleanup>(py)?;
@@ -577,14 +582,14 @@ impl AsyncPool {
     }
     /// Warm the minimum size concurrently.
     fn open<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-        crate::async_bridge::module(slf.py())?.call_method1("_pool_open", (slf, false))
+        PoolFlow::start(slf, PoolPhase::Open(false), None)
     }
     fn __aenter__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-        crate::async_bridge::module(slf.py())?.call_method1("_pool_open", (slf, true))
+        PoolFlow::start(slf, PoolPhase::Open(true), None)
     }
     /// Seal the pool and close all idle sessions.
     fn close<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-        crate::async_bridge::module(slf.py())?.call_method1("_pool_close", (slf, slf.py().None()))
+        PoolFlow::start(slf, PoolPhase::Close, None)
     }
     fn __aexit__<'py>(
         slf: &Bound<'py, Self>,
@@ -592,112 +597,19 @@ impl AsyncPool {
         value: &Bound<'py, PyAny>,
         _tb: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        crate::async_bridge::module(slf.py())?.call_method1("_pool_close", (slf, value))
+        PoolFlow::start(slf, PoolPhase::Close, Some(value))
     }
     /// Return a single-use awaitable and asynchronous context manager.
     fn acquire(slf: &Bound<'_, Self>) -> PyResult<Acquire> {
-        Ok(Acquire::new(slf.getattr("_borrow")?.unbind()))
+        Ok(Acquire::new(slf.clone().into_any().unbind()))
     }
-    fn _borrow<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-        crate::async_bridge::module(slf.py())?.call_method1("_borrow", (slf,))
-    }
+    #[cfg(any(test, feature = "internal-probes"))]
     fn _start(&self, py: Python<'_>, opening: bool) -> PyResult<Py<PyAny>> {
-        let pool = &self.shared;
-        let owner = pool.bind(py)?;
-        let start = Instant::now();
-        // Immediate checkout and idempotent open never need a notification.
-        let mut receiver = None;
-        let node_owner = owner.clone_ref(py);
-        let register = || {
-            let node = Arc::new(Node {
-                pool: pool.clone(),
-                owner: node_owner,
-                pid: id(),
-                start,
-                state: Mutex::default(),
-            });
-            let sender = Arc::downgrade(&node);
-            receiver = Some(node);
-            sender
-        };
-        let wait = if opening {
-            match pool
-                .turn(|turn| turn.begin_open(start, register))
-                .map_err(|_| errors::memory_error(py))?
-            {
-                Open::Ready => return Ok(py.None()),
-                Open::Closed => return Err(closed(py)),
-                Open::Start(ticket) => {
-                    return Ok(crate::py_util::py_new(
-                        py,
-                        Warmup {
-                            pool: pool.clone(),
-                            owner: Mutex::new(Some(owner)),
-                            round: Mutex::new(Some(ticket)),
-                            dials: Mutex::default(),
-                        },
-                    )?
-                    .into_any());
-                }
-                Open::Pending(ticket) => (ticket, None),
-            }
-        } else {
-            let mut expired = Vec::new();
-            match pool
-                .turn(|turn| turn.acquire_with(start, &mut expired, register))
-                .map_err(|_| errors::memory_error(py))?
-            {
-                pool::Acquire::Wait(ticket) => (ticket, pool.config.acquire_timeout),
-                pool::Acquire::Candidate(slot, entry, ping) => {
-                    return Request::wrap(
-                        py,
-                        pool.clone(),
-                        start,
-                        Grant::Candidate(slot, entry, ping),
-                    );
-                }
-                pool::Acquire::Connect(dial) => {
-                    return Request::wrap(py, pool.clone(), start, Grant::Connect(dial));
-                }
-                pool::Acquire::Closed => return Err(closed(py)),
-                pool::Acquire::RejectWaitLimit => {
-                    return Err(errors::client(
-                        py,
-                        ClientErrorCode::PoolWaitLimit,
-                        "Pool waiting limit reached",
-                    ));
-                }
-            }
-        };
-        let node = receiver.ok_or_else(|| errors::internal_state(py, "Missing pool waiter"))?;
-        lock(&node.state).ticket = Some(wait.0);
-        async_bridge::register_active(py, &node).inspect_err(|_| node.cancel())?;
-        Ok(crate::py_util::py_new(
-            py,
-            QueueWait {
-                node,
-                timeout: wait.1,
-            },
-        )?
-        .into_any())
+        self.start(py, opening)
     }
-    fn _seal(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        self.shared.bind(py)?;
-        let (epoch, idle) = self.shared.turn(|turn| (turn.epoch(), turn.close()));
-        let values = py_util::tuple_from_values(
-            py,
-            idle.into_iter()
-                .map(|entry| Ok(entry.value.into_bound(py).into_any())),
-        )?;
-        Ok(py_util::tuple_from_ready(
-            py,
-            [py_util::int_u64(py, epoch)?.into_any(), values.into_any()],
-        )?
-        .into_any()
-        .unbind())
-    }
-    fn _cancel_close(&self, epoch: u64) {
-        self.shared.turn(|turn| turn.cancel(epoch));
+    #[cfg(all(test, feature = "internal-probes"))]
+    fn _seal(&self, py: Python<'_>) -> PyResult<(u64, Py<pyo3::types::PyTuple>)> {
+        self.seal(py)
     }
     /// Borrow an AsyncConnection inside a single-use managed transaction.
     fn transaction(slf: &Bound<'_, Self>) -> PyResult<PoolTransaction> {
@@ -1183,34 +1095,8 @@ impl Cleanup {
             .give_back(py, conn, true);
         Ok(())
     }
-    fn failed(&self, py: Python<'_>, cancelled: bool) -> PyResult<()> {
+    fn failed(&self, cancelled: bool) {
         self.discard(cancelled);
-        if !cancelled {
-            let error = py.import("sys")?.call_method0("exception")?;
-            if let Ok(native) = error.extract::<PyRef<'_, errors::SQLAeroError>>()
-                && matches!(native.code(), Some(py_util::SignedInteger::Small(code)) if *code == ClientErrorCode::InternalState as i128)
-            {
-                let secondary = PyErr::from_value(error.clone());
-                // The bridge catches the cleanup error inside _return. Its
-                // explicit primary argument also distinguishes close() in an
-                // unrelated exception handler from a failing context exit.
-                let primary = py
-                    .import("sys")?
-                    .call_method0("_getframe")?
-                    .getattr("f_locals")?
-                    .get_item("primary")?;
-                if primary.is_none() {
-                    return Err(secondary);
-                }
-                errors::additional(
-                    py,
-                    &PyErr::from_value(primary),
-                    secondary,
-                    "connection.close",
-                );
-            }
-        }
-        Ok(())
     }
 }
 impl Cleanup {
@@ -1252,7 +1138,6 @@ impl AsyncConnection {
         &self,
         py: Python<'_>,
         cancelled: bool,
-        _scope: Option<&Transaction>,
         entering_transaction: bool,
     ) -> PyResult<Option<Cleanup>> {
         self.check(py)?;
@@ -1366,6 +1251,7 @@ impl AsyncConnection {
                 ticket.discard(cancelled);
                 if matches!(plan, ReturnPlan::Reset | ReturnPlan::Rollback)
                     && error.is_instance_of::<PyException>(py)
+                    && !internal(error.value(py))
                 {
                     return Ok(None);
                 }
@@ -1384,7 +1270,7 @@ pub(crate) struct PoolTransaction {
 #[pymethods]
 impl PoolTransaction {
     fn __aenter__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-        crate::async_bridge::module(slf.py())?.call_method1("_pool_transaction_enter", (slf,))
+        PoolTransactionFlow::start(slf, None)
     }
     fn __aexit__<'py>(
         slf: &Bound<'py, Self>,
@@ -1392,36 +1278,15 @@ impl PoolTransaction {
         value: &Bound<'py, PyAny>,
         _tb: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        crate::async_bridge::module(slf.py())?.call_method1("_pool_transaction_exit", (slf, value))
+        PoolTransactionFlow::start(slf, Some(value))
     }
-    fn _preflight(&self, py: Python<'_>) -> PyResult<Py<AsyncPool>> {
-        let pool = &self.pool.get().shared;
-        pool.bind(py)?;
-        if self.used.swap(true, SeqCst) {
-            return Err(errors::client(
-                py,
-                ClientErrorCode::SessionState,
-                "Transaction was already entered",
-            ));
-        }
-        Ok(self.pool.clone_ref(py))
-    }
-    fn _transaction(&self, py: Python<'_>, connection: Conn) -> PyResult<Py<Transaction>> {
-        crate::py_util::py_new(py, Transaction::new(connection, None))
-    }
-    fn _claim(&self, conn: Conn, scope: Py<Transaction>) {
-        let mut active = lock(&self.active);
-        let old = active.replace((conn, scope));
-        if let Some((_, scope)) = active.as_ref() {
-            scope.get().claimed();
-        }
-        drop(active);
-        drop(old);
-    }
-    fn _take(&self, py: Python<'_>) -> PyResult<(Conn, Py<Transaction>)> {
-        self.pool.get().shared.bind(py)?;
-        let active = lock(&self.active).take();
-        active.ok_or_else(|| inactive(py))
+    #[cfg(feature = "internal-probes")]
+    fn _revoke(&self, py: Python<'_>, cancelled: bool) -> PyResult<()> {
+        let scope = lock(&self.active)
+            .as_ref()
+            .map(|(_, scope)| scope.clone_ref(py));
+        scope.ok_or_else(|| inactive(py))?.get().revoke(cancelled);
+        Ok(())
     }
     fn __repr__(&self) -> &'static str {
         "_AsyncPoolTransaction()"
@@ -1446,5 +1311,682 @@ impl PoolTransaction {
         if let Some((conn, _)) = active {
             conn.get().abandon(false);
         }
+    }
+}
+
+impl AsyncPool {
+    fn start(&self, py: Python<'_>, opening: bool) -> PyResult<Py<PyAny>> {
+        let pool = &self.shared;
+        let owner = pool.bind(py)?;
+        let start = Instant::now();
+        // Immediate checkout and idempotent open never need a notification.
+        let mut receiver = None;
+        let node_owner = owner.clone_ref(py);
+        let register = || {
+            let node = Arc::new(Node {
+                pool: pool.clone(),
+                owner: node_owner,
+                pid: id(),
+                start,
+                state: Mutex::default(),
+            });
+            let sender = Arc::downgrade(&node);
+            receiver = Some(node);
+            sender
+        };
+        let wait = if opening {
+            match pool
+                .turn(|turn| turn.begin_open(start, register))
+                .map_err(|_| errors::memory_error(py))?
+            {
+                Open::Ready => return Ok(py.None()),
+                Open::Closed => return Err(closed(py)),
+                Open::Start(ticket) => {
+                    return Ok(crate::py_util::py_new(
+                        py,
+                        Warmup {
+                            pool: pool.clone(),
+                            owner: Mutex::new(Some(owner)),
+                            round: Mutex::new(Some(ticket)),
+                            dials: Mutex::default(),
+                        },
+                    )?
+                    .into_any());
+                }
+                Open::Pending(ticket) => (ticket, None),
+            }
+        } else {
+            let mut expired = Vec::new();
+            match pool
+                .turn(|turn| turn.acquire_with(start, &mut expired, register))
+                .map_err(|_| errors::memory_error(py))?
+            {
+                pool::Acquire::Wait(ticket) => (ticket, pool.config.acquire_timeout),
+                pool::Acquire::Candidate(slot, entry, ping) => {
+                    return Request::wrap(
+                        py,
+                        pool.clone(),
+                        start,
+                        Grant::Candidate(slot, entry, ping),
+                    );
+                }
+                pool::Acquire::Connect(dial) => {
+                    return Request::wrap(py, pool.clone(), start, Grant::Connect(dial));
+                }
+                pool::Acquire::Closed => return Err(closed(py)),
+                pool::Acquire::RejectWaitLimit => {
+                    return Err(errors::client(
+                        py,
+                        ClientErrorCode::PoolWaitLimit,
+                        "Pool waiting limit reached",
+                    ));
+                }
+            }
+        };
+        let node = receiver.ok_or_else(|| errors::internal_state(py, "Missing pool waiter"))?;
+        lock(&node.state).ticket = Some(wait.0);
+        async_bridge::register_active(py, &node).inspect_err(|_| node.cancel())?;
+        Ok(crate::py_util::py_new(
+            py,
+            QueueWait {
+                node,
+                timeout: wait.1,
+            },
+        )?
+        .into_any())
+    }
+    fn seal(&self, py: Python<'_>) -> PyResult<(u64, Py<pyo3::types::PyTuple>)> {
+        self.shared.bind(py)?;
+        let (epoch, idle) = self.shared.turn(|turn| (turn.epoch(), turn.close()));
+        let values = py_util::tuple_from_values(
+            py,
+            idle.into_iter()
+                .map(|entry| Ok(entry.value.into_bound(py).into_any())),
+        )?;
+        Ok((epoch, values.unbind()))
+    }
+    fn cancel_close(&self, epoch: u64) {
+        self.shared.turn(|turn| turn.cancel(epoch));
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PoolPhase {
+    Open(bool),
+    Opening(bool),
+    Waiting(bool),
+    Close,
+    Closing(u64),
+}
+struct PoolFlow {
+    pool: Py<AsyncPool>,
+    phase: PoolPhase,
+    primary: Option<Py<PyAny>>,
+    round: Option<Py<Warmup>>,
+    idle: Option<Py<pyo3::types::PyTuple>>,
+}
+async_bridge::stepper!(PoolStep, PoolFlow, pool, primary, round, idle);
+fn internal(error: &Bound<'_, PyAny>) -> bool {
+    let Ok(native) = error.extract::<PyRef<'_, errors::SQLAeroError>>() else {
+        return false;
+    };
+    matches!(native.code(), Some(py_util::SignedInteger::Small(code))
+        if *code == ClientErrorCode::InternalState as i128)
+}
+impl PoolFlow {
+    fn start<'py>(
+        pool: &Bound<'py, AsyncPool>,
+        phase: PoolPhase,
+        value: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        Self {
+            pool: pool.clone().unbind(),
+            phase,
+            primary: value.filter(|v| !v.is_none()).map(|v| v.clone().unbind()),
+            round: None,
+            idle: None,
+        }
+        .drive(pool.py())
+    }
+    fn advance(&mut self, py: Python<'_>, reply: &Bound<'_, PyAny>, error: Option<PyErr>) -> Step {
+        let pool = self.pool.get();
+        let result = (|| {
+            if let Some(error) = error {
+                return Err(error);
+            }
+            let entering = match self.phase {
+                PoolPhase::Open(entering) | PoolPhase::Waiting(entering) => {
+                    if matches!(self.phase, PoolPhase::Open(_))
+                        || reply.is(&py_util::bool_obj(py, false)?)
+                    {
+                        let item = pool.start(py, true)?;
+                        if item.bind(py).is_instance_of::<QueueWait>() {
+                            self.phase = PoolPhase::Waiting(entering);
+                            return Ok((false, item));
+                        }
+                        if !item.is_none(py) {
+                            let round = item.into_bound(py).cast_into::<Warmup>()?.unbind();
+                            self.round = Some(round.clone_ref(py));
+                            self.phase = PoolPhase::Opening(entering);
+                            let jobs = py_util::list(py, [])?;
+                            while let Some((index, operation)) = round.get().reserve(py)? {
+                                let job = WarmFlow {
+                                    round: round.clone_ref(py),
+                                    index,
+                                    operation: Some(py_util::py_new(py, operation)?),
+                                    initializing: false,
+                                };
+                                jobs.append(job.drive(py)?)?;
+                            }
+                            if !jobs.is_empty() {
+                                return async_bridge::wait(
+                                    async_bridge::module(py)?
+                                        .call_method1("_group", (jobs, py.None()))?,
+                                );
+                            }
+                            round.get().finish(py)?;
+                        }
+                    }
+                    entering
+                }
+                PoolPhase::Opening(entering) => {
+                    self.round
+                        .as_ref()
+                        .ok_or_else(|| inactive(py))?
+                        .get()
+                        .finish(py)?;
+                    entering
+                }
+                PoolPhase::Close => {
+                    let (epoch, idle) = pool.seal(py)?;
+                    self.phase = PoolPhase::Closing(epoch);
+                    self.idle = Some(idle.clone_ref(py));
+                    if !idle.bind(py).is_empty()
+                        && !self
+                            .primary
+                            .as_ref()
+                            .is_some_and(|v| async_bridge::cancelled(v.bind(py)))
+                    {
+                        let timeout = pool
+                            .shared
+                            .options
+                            .get()
+                            .config
+                            .inputs()
+                            .timeouts
+                            .connect
+                            .map_or(2.0, |d| d.as_secs_f64().min(2.0));
+                        let jobs = py_util::tuple_from_values(
+                            py,
+                            idle.bind(py).iter().map(|c| {
+                                AsyncConnection::coroutine(
+                                    c.cast::<AsyncConnection>()?,
+                                    Kind::Close,
+                                    None,
+                                )
+                            }),
+                        )?;
+                        return async_bridge::wait(
+                            async_bridge::module(py)?
+                                .call_method1("_group", (jobs, py_util::float_f64(py, timeout)?))?,
+                        );
+                    }
+                    false
+                }
+                PoolPhase::Closing(_) => {
+                    for result in reply.try_iter()? {
+                        let result = result?;
+                        if internal(&result) {
+                            let error = PyErr::from_value(result);
+                            if let Some(primary) = &self.primary {
+                                errors::additional(
+                                    py,
+                                    &PyErr::from_value(primary.bind(py).clone()),
+                                    error,
+                                    "pool.close",
+                                );
+                            } else {
+                                return Err(error);
+                            }
+                        }
+                    }
+                    false
+                }
+            };
+            Ok((
+                true,
+                if entering {
+                    self.pool.clone_ref(py).into_any()
+                } else {
+                    py.None()
+                },
+            ))
+        })();
+        if matches!(result, Ok((false, _))) {
+            return result;
+        }
+        if let Some(idle) = self.idle.take() {
+            for conn in idle.bind(py).iter() {
+                conn.cast::<AsyncConnection>()?.get().retire();
+            }
+        }
+        if let Err(error) = &result {
+            let cancelled = async_bridge::cancelled(error.value(py).as_any());
+            if let Some(round) = self.round.take() {
+                round.get().stop(cancelled);
+            }
+            if let PoolPhase::Closing(epoch) = self.phase {
+                if cancelled {
+                    pool.cancel_close(epoch);
+                }
+                if error.is_instance_of::<pyo3::exceptions::PyTimeoutError>(py) {
+                    return Ok((true, py.None()));
+                }
+            }
+        }
+        result
+    }
+}
+
+struct WarmFlow {
+    round: Py<Warmup>,
+    index: usize,
+    operation: Option<Py<Operation>>,
+    initializing: bool,
+}
+async_bridge::stepper!(WarmStep, WarmFlow, round, operation);
+impl WarmFlow {
+    fn advance(&mut self, py: Python<'_>, reply: &Bound<'_, PyAny>, error: Option<PyErr>) -> Step {
+        if let Some(error) = error {
+            if error.is_instance_of::<PyException>(py) {
+                self.round
+                    .get()
+                    .failed(py, self.index, error.value(py).as_any());
+            }
+            return Err(error);
+        }
+        if let Some(operation) = self.operation.take() {
+            return Ok((false, operation.into_any()));
+        }
+        let conn = reply.cast::<AsyncConnection>()?;
+        if !self.initializing {
+            self.initializing = true;
+            return async_bridge::wait(async_connection::initialize(conn)?);
+        }
+        self.round
+            .get()
+            .connected(py, self.index, conn.clone().unbind())?;
+        Ok((true, py.None()))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BorrowPhase {
+    Start,
+    Waiting,
+    Probe,
+    Dial,
+    Initialize,
+}
+struct BorrowFlow {
+    pool: Py<AsyncPool>,
+    phase: BorrowPhase,
+    request: Option<Py<Request>>,
+}
+async_bridge::stepper!(BorrowStep, BorrowFlow, pool, request);
+pub(crate) fn borrow<'py>(pool: &Bound<'py, AsyncPool>) -> PyResult<Bound<'py, PyAny>> {
+    BorrowFlow {
+        pool: pool.clone().unbind(),
+        phase: BorrowPhase::Start,
+        request: None,
+    }
+    .drive(pool.py())
+}
+impl BorrowFlow {
+    fn advance(&mut self, py: Python<'_>, reply: &Bound<'_, PyAny>, error: Option<PyErr>) -> Step {
+        let result = self.resume(py, reply, error);
+        if let Err(error) = &result
+            && let Some(request) = &self.request
+        {
+            let value = error.value(py).as_any();
+            request.get().failed(async_bridge::cancelled(value), value);
+        }
+        result
+    }
+    fn resume(&mut self, py: Python<'_>, reply: &Bound<'_, PyAny>, error: Option<PyErr>) -> Step {
+        if let Some(error) = error
+            && !(matches!(self.phase, BorrowPhase::Probe)
+                && error.is_instance_of::<errors::SQLAeroError>(py)
+                && !crate::pool::acquire_deadline(error.value(py)))
+        {
+            return Err(error);
+        }
+        if matches!(self.phase, BorrowPhase::Start | BorrowPhase::Waiting) {
+            let item = if matches!(self.phase, BorrowPhase::Start) {
+                self.pool.get().start(py, false)?
+            } else {
+                reply.clone().unbind()
+            };
+            if item.bind(py).is_instance_of::<QueueWait>() {
+                self.phase = BorrowPhase::Waiting;
+                return Ok((false, item));
+            }
+            self.request = Some(item.into_bound(py).cast_into::<Request>()?.unbind());
+        }
+        let owner = self.request.as_ref().ok_or_else(|| inactive(py))?;
+        let request = owner.get();
+        let mut connected = None;
+        match self.phase {
+            BorrowPhase::Start | BorrowPhase::Waiting => {
+                if let Some(probe) = request.probe(py)? {
+                    self.phase = BorrowPhase::Probe;
+                    return async_bridge::wait(
+                        async_bridge::module(py)?.call_method1("_run", (probe, owner.bind(py)))?,
+                    );
+                }
+            }
+            BorrowPhase::Probe => {
+                if !reply.is_truthy()? {
+                    request.replace(py)?;
+                }
+            }
+            BorrowPhase::Dial => {
+                self.phase = BorrowPhase::Initialize;
+                return async_bridge::wait(async_connection::initialize(
+                    reply.cast::<AsyncConnection>()?,
+                )?);
+            }
+            BorrowPhase::Initialize => {
+                connected = Some(reply.cast::<AsyncConnection>()?.clone().unbind())
+            }
+        }
+        loop {
+            if connected.is_none()
+                && let Some(operation) = request.dial(py)?
+            {
+                self.phase = BorrowPhase::Dial;
+                return async_bridge::wait(
+                    async_bridge::module(py)?.call_method1(
+                        "_run",
+                        (py_util::bound_new(py, operation)?, owner.bind(py)),
+                    )?,
+                );
+            }
+            if let Some(conn) = request.deliver(py, connected.take())? {
+                return Ok((true, conn.into_any()));
+            }
+        }
+    }
+}
+
+struct ReturnFlow {
+    connection: Conn,
+    primary: Option<Py<PyAny>>,
+    scoped: bool,
+    entering: bool,
+    cleanup: Option<Py<Cleanup>>,
+    reset: Option<Conn>,
+}
+async_bridge::stepper!(ReturnStep, ReturnFlow, connection, primary, cleanup, reset);
+pub(crate) fn return_connection<'py>(
+    connection: &Bound<'py, AsyncConnection>,
+    primary: Option<Py<PyAny>>,
+    scoped: bool,
+    entering: bool,
+) -> PyResult<Bound<'py, PyAny>> {
+    ReturnFlow {
+        connection: connection.clone().unbind(),
+        primary,
+        scoped,
+        entering,
+        cleanup: None,
+        reset: None,
+    }
+    .drive(connection.py())
+}
+impl ReturnFlow {
+    fn advance(&mut self, py: Python<'_>, reply: &Bound<'_, PyAny>, error: Option<PyErr>) -> Step {
+        let conn = self.connection.get();
+        let cancelled = self
+            .primary
+            .as_ref()
+            .is_some_and(|v| async_bridge::cancelled(v.bind(py)));
+        let result = (|| {
+            if let Some(error) = error {
+                return Err(error);
+            }
+            let operation = if self.cleanup.is_none() {
+                let Some(cleanup) = conn.pool_return(py, cancelled, self.entering)? else {
+                    return Ok((true, py.None()));
+                };
+                self.cleanup = Some(py_util::py_new(py, cleanup)?);
+                Some(
+                    self.cleanup
+                        .as_ref()
+                        .ok_or_else(|| inactive(py))?
+                        .get()
+                        .start(py)?,
+                )
+            } else {
+                if self.reset.is_none() && !reply.is_none() {
+                    self.reset = Some(reply.cast::<AsyncConnection>()?.clone().unbind());
+                }
+                if let Some(reset) = &self.reset {
+                    reset
+                        .get()
+                        .initialize(py)
+                        .map_err(|e| errors::at(py, e, "connect"))?
+                        .map(|op| py_util::py_new(py, op).map(Py::into_any))
+                        .transpose()?
+                } else {
+                    None
+                }
+            };
+            let cleanup = self.cleanup.as_ref().ok_or_else(|| inactive(py))?;
+            if let Some(operation) = operation {
+                let kwargs = py_util::dict_new(py)?;
+                kwargs.set_item("cleanup", cleanup.bind(py))?;
+                return async_bridge::wait(async_bridge::module(py)?.call_method(
+                    "_run",
+                    (operation,),
+                    Some(&kwargs),
+                )?);
+            }
+            cleanup
+                .get()
+                .finish(py, self.reset.as_ref().map(|c| c.clone_ref(py)))?;
+            Ok((true, py.None()))
+        })();
+        let Err(error) = result else {
+            return result;
+        };
+        let value = error.value(py).as_any();
+        if let Some(cleanup) = &self.cleanup {
+            if let Some(reset) = &self.reset {
+                reset.get().retire();
+            }
+            cleanup.get().discard(async_bridge::cancelled(value));
+            if !error.is_instance_of::<PyException>(py) {
+                return Err(error);
+            }
+            if !internal(value) {
+                return Ok((true, py.None()));
+            }
+        } else if self.scoped || cancelled {
+            conn.abandon(cancelled);
+        }
+        if let Some(primary) = &self.primary
+            && !async_bridge::cancelled(value)
+            && !error.is_instance_of::<pyo3::exceptions::PyGeneratorExit>(py)
+        {
+            errors::additional(
+                py,
+                &PyErr::from_value(primary.bind(py).clone()),
+                error,
+                "connection.close",
+            );
+            Ok((true, py.None()))
+        } else {
+            Err(error)
+        }
+    }
+}
+
+impl PoolTransaction {
+    fn preflight(&self, py: Python<'_>) -> PyResult<Py<AsyncPool>> {
+        let pool = &self.pool.get().shared;
+        pool.bind(py)?;
+        if self.used.swap(true, SeqCst) {
+            return Err(errors::client(
+                py,
+                ClientErrorCode::SessionState,
+                "Transaction was already entered",
+            ));
+        }
+        Ok(self.pool.clone_ref(py))
+    }
+    fn new_scope(&self, py: Python<'_>, connection: Conn) -> PyResult<Py<Transaction>> {
+        crate::py_util::py_new(py, Transaction::new(connection, None))
+    }
+    fn claim(&self, conn: Conn, scope: Py<Transaction>) {
+        let mut active = lock(&self.active);
+        let old = active.replace((conn, scope));
+        if let Some((_, scope)) = active.as_ref() {
+            scope.get().claimed();
+        }
+        drop(active);
+        drop(old);
+    }
+    fn take(&self, py: Python<'_>) -> PyResult<(Conn, Py<Transaction>)> {
+        self.pool.get().shared.bind(py)?;
+        let active = lock(&self.active).take();
+        active.ok_or_else(|| inactive(py))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum TransactionPhase {
+    Enter,
+    Borrow,
+    Claim,
+    Exit,
+    Release,
+    Returned,
+}
+struct PoolTransactionFlow {
+    owner: Py<PoolTransaction>,
+    phase: TransactionPhase,
+    connection: Option<Conn>,
+    scope: Option<Py<Transaction>>,
+    primary: Option<Py<PyAny>>,
+    propagate: bool,
+}
+async_bridge::stepper!(
+    PoolTransactionStep,
+    PoolTransactionFlow,
+    owner,
+    connection,
+    scope,
+    primary
+);
+impl PoolTransactionFlow {
+    fn start<'py>(
+        owner: &Bound<'py, PoolTransaction>,
+        value: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        Self {
+            owner: owner.clone().unbind(),
+            phase: if value.is_some() {
+                TransactionPhase::Exit
+            } else {
+                TransactionPhase::Enter
+            },
+            connection: None,
+            scope: None,
+            primary: value.filter(|v| !v.is_none()).map(|v| v.clone().unbind()),
+            propagate: false,
+        }
+        .drive(owner.py())
+    }
+    fn advance(&mut self, py: Python<'_>, reply: &Bound<'_, PyAny>, error: Option<PyErr>) -> Step {
+        use TransactionPhase::*;
+        let owner = self.owner.get();
+        let result = (|| {
+            if let Some(error) = error {
+                return Err(error);
+            }
+            match self.phase {
+                Enter => {
+                    let pool = owner.preflight(py)?;
+                    self.phase = Borrow;
+                    async_bridge::wait(borrow(pool.bind(py))?)
+                }
+                Borrow => {
+                    let conn = reply.cast::<AsyncConnection>()?;
+                    self.connection = Some(conn.clone().unbind());
+                    self.phase = Claim;
+                    let scope = owner.new_scope(py, conn.clone().unbind())?;
+                    self.scope = Some(scope.clone_ref(py));
+                    async_bridge::wait(crate::async_transaction::enter(scope.bind(py))?)
+                }
+                Claim => {
+                    owner.claim(
+                        self.connection.take().ok_or_else(|| inactive(py))?,
+                        self.scope.take().ok_or_else(|| inactive(py))?,
+                    );
+                    Ok((true, reply.clone().unbind()))
+                }
+                Exit => {
+                    let (conn, scope) = owner.take(py)?;
+                    self.connection = Some(conn);
+                    self.scope = Some(scope.clone_ref(py));
+                    self.phase = Release;
+                    async_bridge::wait(crate::async_transaction::exit(
+                        scope.bind(py),
+                        self.primary.as_ref().unwrap_or(&py.None()).bind(py),
+                    )?)
+                }
+                Release => Ok((true, py.None())),
+                Returned => {
+                    if self.propagate
+                        && let Some(primary) = self.primary.take()
+                    {
+                        return Err(PyErr::from_value(primary.into_bound(py)));
+                    }
+                    Ok((true, py.None()))
+                }
+            }
+        })();
+        if matches!(result, Ok((false, _))) || self.connection.is_none() {
+            return result;
+        }
+        if self.phase == Returned {
+            if self.primary.is_none()
+                && !self.propagate
+                && let Err(error) = &result
+                && let Some(scope) = &self.scope
+                && scope.get().exit_confirmed()
+            {
+                scope.get().confirmed(py, error.value(py).as_any(), true);
+            }
+            return result;
+        }
+        let conn = self.connection.as_ref().ok_or_else(|| inactive(py))?;
+        if let Err(error) = result {
+            if error.is_instance_of::<pyo3::exceptions::PyGeneratorExit>(py) {
+                conn.get().abandon(false);
+                return Err(error);
+            }
+            self.primary = Some(error.into_value(py).into_any());
+            self.propagate = true;
+        }
+        let entering = self.phase == Claim;
+        self.phase = Returned;
+        async_bridge::wait(return_connection(
+            conn.bind(py),
+            self.primary.as_ref().map(|v| v.clone_ref(py)),
+            !entering,
+            entering,
+        )?)
     }
 }

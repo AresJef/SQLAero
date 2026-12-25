@@ -94,6 +94,7 @@ fn cancellation_only_reports_unexpected_destructor_failure() {
     }
 }
 
+#[cfg(feature = "internal-probes")]
 #[test]
 fn final_post_races_acknowledgement_and_cancellation() -> PyResult<()> {
     crate::in_fresh_process(["wake"], |_| {
@@ -193,6 +194,7 @@ asyncio.run(exercise())
     })
 }
 
+#[cfg(feature = "internal-probes")]
 #[test]
 fn unexpected_probe_fault_signals_internal_error() -> PyResult<()> {
     crate::in_fresh_process(["probe"], |_| {
@@ -288,10 +290,12 @@ fn physical_handoff_and_cleanup_diagnostics() -> PyResult<()> {
                     "root",
                     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
                 )?;
+                #[cfg(feature = "internal-probes")]
                 globals.set_item(
                     "batch_probe",
                     wrap_pyfunction!(crate::async_bridge::batch_probe, py)?,
                 )?;
+                globals.set_item("shutdown", wrap_pyfunction!(shutdown, py)?)?;
                 globals.set_item("parked", wrap_pyfunction!(parked, py)?)?;
                 globals.set_item("resume_release", wrap_pyfunction!(resume_release, py)?)?;
                 py.run(
@@ -307,7 +311,7 @@ from tests._support.commands import begin, silence, quit_only, acknowledge
 async def cancellation():
     pool = s.AsyncPool(settings, max_size=1)
     conn = await pool.acquire()
-    op = conn._operation(9, None)
+    op = conn._ping_operation()
     task = asyncio.create_task(bridge._run(op))
     while not parked():
         await asyncio.sleep(0)
@@ -376,6 +380,10 @@ elif case == 'complete':
     with capture(ping, usable) as settings:
         asyncio.run(asyncio.wait_for(cancellation(), 5))
 elif case == 'rollback':
+    def deny_frames(event, args):
+        if event == 'sys._getframe':
+            raise AssertionError('frame inspection during return')
+    sys.addaudithook(deny_frames)
     def server(peer):
         begin(peer)
         silence(peer)
@@ -417,7 +425,7 @@ else:
         loop.stop()
 
     for reject in (0,1):
-        for overflow in (False,True):
+        for overflow in ((False,True) if 'batch_probe' in globals() else ()):
             loop = Loop()
             loop.calls = 0
             accepted = threading.Event()
@@ -461,7 +469,10 @@ else:
     loop.create_task(setup())
     loop.run_forever()
     assert accepted.wait(3)
-    assert native._async_exit_test()
+    if hasattr(native, '_async_exit_test'):
+        assert native._async_exit_test()
+    else:
+        shutdown()
     assert pool.stats().connecting == 0 and pool.stats().cancellations == 1
     loop.close()
     assert pool.stats().cancellations == 1
@@ -584,14 +595,25 @@ import sqlaero as s
 from tests._support.loopback import capture
 from tests._support.commands import silence
 
+from sqlaero import _async_bridge as bridge
+
 async def check(limit):
     observed = []
+    run = bridge._run
+    conn = None
+    async def capture_connection(*args, **kwargs):
+        nonlocal conn
+        result = await run(*args, **kwargs)
+        if isinstance(result, native.AsyncConnection):
+            conn = result
+        return result
+    bridge._run = capture_connection
     cls = native.OperationalError if limit else native.OperationalTimeoutError
     original = cls.__init__
     def observe(exc, *args, **kw):
         original(exc, *args, **kw)
-        current = sys._getframe(1).f_locals['connection'] if limit else conn
-        observed.append((exc.code, current.operation_timeout))
+        assert isinstance(conn, native.AsyncConnection)
+        observed.append((exc.code, conn.operation_timeout))
     if not limit:
         conn = await s.aconnect(settings)
     cls.__init__ = observe
@@ -620,6 +642,7 @@ async def check(limit):
             assert not conn.closed
     finally:
         cls.__init__ = original
+        bridge._run = run
         if not limit:
             conn._retire()
 

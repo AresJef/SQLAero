@@ -187,7 +187,6 @@ def test_managed_entry_delivery(pooled: bool, phase: str) -> None:
     async def run() -> None:
         pool = AsyncPool(settings, max_size=1)
         connections: list[AsyncConnection] = []
-        scopes: list[Any] = []
         parked: asyncio.Future[_async_bridge._Waiter] = asyncio.get_running_loop().create_future()
         original = _async_bridge._run
         wake = _async_bridge._Waiter._wake
@@ -219,19 +218,7 @@ def test_managed_entry_delivery(pooled: bool, phase: str) -> None:
             await buffered.execute("SELECT 7")
         # Hold BEGIN before dispatch or after native settlement, before delivery.
         hook = "start" if phase == "before" else "_wake"
-        # Only the stale-revocation probe needs the hidden pooled scope.
-        if pooled and phase == "claim":
-            enter = _async_bridge._transaction_enter
-
-            async def observe_entry(scope: Any, owner: Any = None) -> Any:
-                scopes.append(scope)
-                return await enter(scope, owner)
-
-            capture_scope = patch.object(_async_bridge, "_transaction_enter", observe_entry)
-        else:
-            scopes.append(manager)
-            capture_scope = nullcontext()
-        with (capture_scope, patch.object(_async_bridge, "_run", observe_connection),
+        with (patch.object(_async_bridge, "_run", observe_connection),
               patch.object(_async_bridge._Waiter, hook, park)):
             task = asyncio.create_task(manager.__aenter__())
             waiter = await asyncio.wait_for(parked, 4)
@@ -255,7 +242,7 @@ def test_managed_entry_delivery(pooled: bool, phase: str) -> None:
             await task
             command_task = asyncio.create_task(sibling.execute("DO 5"))
             await wait_until(received.is_set)
-            scopes[0]._revoke(True)
+            manager._revoke(True)
             respond.set()
             await command_task
             if pooled:

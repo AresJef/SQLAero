@@ -1,6 +1,7 @@
 #![deny(unsafe_code)]
 //! Process-local executor. Only operation windows may retain a generation.
 
+#[cfg(feature = "internal-probes")]
 pub(super) mod probe;
 
 use crate::{errors::memory_error, py_util::dict_new};
@@ -13,7 +14,9 @@ use sqlaero_core::session::shared::SharedOperationSlot;
 use sqlaero_core::transport::asynchronous::AsyncBlockingGate;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(any(test, feature = "internal-probes"))]
+use std::time::Instant;
 use std::{
     future::poll_fn,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -246,6 +249,7 @@ pub(crate) fn is_exiting() -> bool {
 pub(crate) fn current_generation() -> u64 {
     GENERATION.load(SeqCst)
 }
+#[cfg(feature = "internal-probes")]
 pub(crate) fn origin_pid() -> Option<u32> {
     CURRENT
         .read()
@@ -542,6 +546,7 @@ pub(super) fn _async_runtime_info(py: Python<'_>) -> PyResult<Bound<'_, PyDict>>
     Ok(info)
 }
 
+#[cfg(feature = "internal-probes")]
 pub(super) use probe::{_async_exit_test, _async_loopback, _async_start};
 
 #[cfg(test)]

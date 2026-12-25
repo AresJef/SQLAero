@@ -430,8 +430,10 @@ impl State {
 
 /// A concrete per-Cursor operation owner. It never owns the connection wire.
 pub(crate) struct Operation<'a>(&'a Reader);
+#[cfg(feature = "internal-probes")]
 pub(crate) struct OwnedOperation(Py<Reader>);
 
+#[cfg(feature = "internal-probes")]
 impl Drop for OwnedOperation {
     fn drop(&mut self) {
         self.0.get().finish_operation();
@@ -919,6 +921,7 @@ impl Reader {
         Ok(Operation(self))
     }
 
+    #[cfg(feature = "internal-probes")]
     pub(crate) fn owned_operation(owner: Py<Self>, py: Python<'_>) -> PyResult<OwnedOperation> {
         owner.get().begin_operation(py)?;
         Ok(OwnedOperation(owner))

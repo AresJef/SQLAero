@@ -1,6 +1,7 @@
 #![deny(unsafe_code)]
 //! A single-use scope. Only connection-level transactions own a cursor.
 use crate::{
+    async_bridge::{self, Step},
     async_connection::{AsyncConnection, ControlOutcome, Kind},
     async_cursor::Selection,
     connection::FailureOutcome,
@@ -101,7 +102,7 @@ impl Drop for Transaction {
 #[pymethods]
 impl Transaction {
     fn __aenter__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-        crate::async_bridge::module(slf.py())?.call_method1("_transaction_enter", (slf,))
+        enter(slf)
     }
     fn __aexit__<'py>(
         slf: &Bound<'py, Self>,
@@ -109,199 +110,11 @@ impl Transaction {
         value: &Bound<'py, PyAny>,
         _tb: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        crate::async_bridge::module(slf.py())?.call_method1(
-            "_transaction_exit",
-            (slf, slf.get().connection.bind(slf.py()), value),
-        )
+        exit(slf, value)
     }
-    fn _start(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let conn = self.connection.get();
-        let enter_error = |error| errors::at(py, error, "transaction.enter");
-        conn.check(py).map_err(enter_error)?;
-        conn.open(py).map_err(enter_error)?;
-        let reused = self.used.swap(true, SeqCst);
-        if reused || conn.transaction_scope.swap(true, SeqCst) {
-            if !reused {
-                self.used.store(false, SeqCst);
-            }
-            return Err(enter_error(errors::client(
-                py,
-                ClientErrorCode::SessionState,
-                "Cannot reuse or nest a managed transaction",
-            )));
-        }
-        self.owns.store(true, SeqCst);
-        (|| {
-            let budget = conn.runtime(py)?.timeouts.operation();
-            let target = match &self.selection {
-                Some(selection) => selection.create(self.connection.bind(py), true)?,
-                None => self.connection.clone_ref(py).into_any(),
-            };
-            conn.open(py)?;
-            crate::control::check(py, &budget)?;
-            self.set_budget(budget);
-            self.entering.store(true, SeqCst);
-            Ok(target)
-        })()
-        .inspect_err(|_| {
-            self.release();
-            self.used.store(false, SeqCst);
-        })
-        .map_err(enter_error)
-    }
-    fn _begin(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        if !self.entering.load(SeqCst) {
-            return Err(errors::internal_state(py, "Inactive transaction entry"));
-        }
-        let operation = self.command(py, Kind::Begin, self.entry_outcome.clone())?;
-        // The operation already owns the wire and cannot start until returned.
-        // Keep siblings out after native settlement until this scope claims it.
-        self.connection.get().entry_pending.store(true, SeqCst);
-        Ok(operation)
-    }
-    fn _end(&self, py: Python<'_>, commit: bool) -> PyResult<Py<PyAny>> {
-        self.exit_outcome.reset();
-        let kind = if commit { Kind::Commit } else { Kind::Rollback };
-        self.command(py, kind, self.exit_outcome.clone())
-    }
-    fn _can_rollback(&self, py: Python<'_>, primary: &Bound<'_, PyAny>) -> bool {
-        let note = if self.connection.get().native.is_closed() {
-            transaction::ROLLBACK_UNAVAILABLE
-        } else if self
-            .deadline
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .is_none_or(|budget| budget.check().is_err())
-        {
-            self.connection.get().retire();
-            "ROLLBACK was not attempted because the existing operation deadline expired."
-        } else {
-            return true;
-        };
-        errors::note(py, &PyErr::from_value(primary.clone()), note);
-        false
-    }
-    fn _drain_failure(&self, py: Python<'_>, error: &Bound<'_, PyAny>) {
-        let error = errors::at(py, PyErr::from_value(error.clone()), "transaction.drain");
-        errors::note(py, &error, transaction::DRAIN_FAILED);
-    }
-    fn _busy(&self, py: Python<'_>, primary: &Bound<'_, PyAny>, commit: bool) {
-        let primary = PyErr::from_value(primary.clone());
-        if commit {
-            let _ = errors::at(py, primary.clone_ref(py), "transaction.exit");
-        }
-        let action = if commit { "COMMIT" } else { "ROLLBACK" };
-        let cleanup = if self.selection.is_some() {
-            "The scope cursor was retired without cancelling the in-flight operation."
-        } else {
-            "The pool transaction did not cancel the in-flight operation."
-        };
-        errors::note_format(
-            py,
-            &primary,
-            format_args!(
-                "{action} was not attempted because the connection or cursor was busy. No transaction-control command was sent by this exit. {cleanup}"
-            ),
-        );
-    }
-    fn _confirmed(&self, py: Python<'_>, error: &Bound<'_, PyAny>, commit: bool) {
-        errors::note(
-            py,
-            &PyErr::from_value(error.clone()),
-            if commit {
-                transaction::COMMIT_CONFIRMED
-            } else {
-                transaction::ROLLBACK_CONFIRMED
-            },
-        );
-    }
-    fn _exit_confirmed(&self) -> bool {
-        self.exit_outcome.confirmed()
-    }
-    fn _cleanup(
-        &self,
-        py: Python<'_>,
-        primary: &Bound<'_, PyAny>,
-        secondary: &Bound<'_, PyAny>,
-        rollback: bool,
-    ) {
-        let error = PyErr::from_value(primary.clone());
-        if rollback {
-            let outcome = self.exit_outcome.get();
-            if matches!(outcome, FailureOutcome::NotSent)
-                && secondary.is_instance_of::<errors::InterfaceBusyError>()
-            {
-                errors::note(
-                    py,
-                    &error,
-                    "ROLLBACK was not attempted because the connection or cursor was busy. No rollback request was sent. The in-flight operation was not cancelled.",
-                );
-            } else if !outcome.unknown() || !primary.is(secondary) {
-                transaction::note_rollback_failure(py, &error, outcome);
-            }
-        }
-        errors::additional(
-            py,
-            &error,
-            PyErr::from_value(secondary.clone()),
-            if rollback {
-                "transaction.rollback"
-            } else {
-                "transaction.drain"
-            },
-        );
-    }
+    #[cfg(feature = "internal-probes")]
     fn _revoke(&self, cancelled: bool) {
-        // Revocation belongs only to this single-use entry. A claimed or
-        // previously revoked scope has no authority over a newer operation.
-        if !self.entering.swap(false, SeqCst) {
-            return;
-        }
-        let conn = self.connection.get();
-        if self.entry_outcome.confirmed() {
-            conn.native.retire();
-            if cancelled {
-                conn.cancel_closed();
-            }
-        }
-        conn.entry_pending.store(false, SeqCst);
-        self.release();
-    }
-    fn _claim(&self, py: Python<'_>, cursor: Py<PyAny>) -> PyResult<()> {
-        self.connection.get().check(py)?;
-        let old = self
-            .cursor
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .replace(cursor);
-        drop(old);
-        self.claimed();
-        Ok(())
-    }
-    fn _take(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        self.connection.get().check(py)?;
-        if self.selection.is_none() {
-            self.reset_budget(py).inspect_err(|_| self.__clear__())?;
-            return Ok(py.None());
-        }
-        let cursor = self
-            .cursor
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        let cursor = cursor.ok_or_else(|| {
-            errors::client(
-                py,
-                ClientErrorCode::SessionState,
-                "Transaction has no active cursor",
-            )
-        })?;
-        self.reset_budget(py).inspect_err(|_| self.__clear__())?;
-        Ok(cursor)
-    }
-    fn _release(&self) {
-        self.release();
+        self.revoke(cancelled);
     }
     fn __repr__(&self) -> &'static str {
         "_AsyncTransaction()"
@@ -336,5 +149,407 @@ impl Transaction {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
         drop(old);
+    }
+}
+
+impl Transaction {
+    fn start_entry(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let conn = self.connection.get();
+        let enter_error = |error| errors::at(py, error, "transaction.enter");
+        conn.check(py).map_err(enter_error)?;
+        conn.open(py).map_err(enter_error)?;
+        let reused = self.used.swap(true, SeqCst);
+        if reused || conn.transaction_scope.swap(true, SeqCst) {
+            if !reused {
+                self.used.store(false, SeqCst);
+            }
+            return Err(enter_error(errors::client(
+                py,
+                ClientErrorCode::SessionState,
+                "Cannot reuse or nest a managed transaction",
+            )));
+        }
+        self.owns.store(true, SeqCst);
+        (|| {
+            let budget = conn.runtime(py)?.timeouts.operation();
+            let target = match &self.selection {
+                Some(selection) => selection.create(self.connection.bind(py), true)?,
+                None => self.connection.clone_ref(py).into_any(),
+            };
+            conn.open(py)?;
+            crate::control::check(py, &budget)?;
+            self.set_budget(budget);
+            self.entering.store(true, SeqCst);
+            Ok(target)
+        })()
+        .inspect_err(|_| {
+            self.release();
+            self.used.store(false, SeqCst);
+        })
+        .map_err(enter_error)
+    }
+    fn begin_entry(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        if !self.entering.load(SeqCst) {
+            return Err(errors::internal_state(py, "Inactive transaction entry"));
+        }
+        let operation = self.command(py, Kind::Begin, self.entry_outcome.clone())?;
+        // The operation already owns the wire and cannot start until returned.
+        // Keep siblings out after native settlement until this scope claims it.
+        self.connection.get().entry_pending.store(true, SeqCst);
+        Ok(operation)
+    }
+    fn end_command(&self, py: Python<'_>, commit: bool) -> PyResult<Py<PyAny>> {
+        self.exit_outcome.reset();
+        let kind = if commit { Kind::Commit } else { Kind::Rollback };
+        self.command(py, kind, self.exit_outcome.clone())
+    }
+    fn can_rollback(&self, py: Python<'_>, primary: &Bound<'_, PyAny>) -> bool {
+        let note = if self.connection.get().native.is_closed() {
+            transaction::ROLLBACK_UNAVAILABLE
+        } else if self
+            .deadline
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_none_or(|budget| budget.check().is_err())
+        {
+            self.connection.get().retire();
+            "ROLLBACK was not attempted because the existing operation deadline expired."
+        } else {
+            return true;
+        };
+        errors::note(py, &PyErr::from_value(primary.clone()), note);
+        false
+    }
+    fn drain_failure(&self, py: Python<'_>, error: &Bound<'_, PyAny>) {
+        let error = errors::at(py, PyErr::from_value(error.clone()), "transaction.drain");
+        errors::note(py, &error, transaction::DRAIN_FAILED);
+    }
+    fn busy(&self, py: Python<'_>, primary: &Bound<'_, PyAny>, commit: bool) {
+        let primary = PyErr::from_value(primary.clone());
+        if commit {
+            let _ = errors::at(py, primary.clone_ref(py), "transaction.exit");
+        }
+        let action = if commit { "COMMIT" } else { "ROLLBACK" };
+        let cleanup = if self.selection.is_some() {
+            "The scope cursor was retired without cancelling the in-flight operation."
+        } else {
+            "The pool transaction did not cancel the in-flight operation."
+        };
+        errors::note_format(
+            py,
+            &primary,
+            format_args!(
+                "{action} was not attempted because the connection or cursor was busy. No transaction-control command was sent by this exit. {cleanup}"
+            ),
+        );
+    }
+    pub(crate) fn confirmed(&self, py: Python<'_>, error: &Bound<'_, PyAny>, commit: bool) {
+        errors::note(
+            py,
+            &PyErr::from_value(error.clone()),
+            if commit {
+                transaction::COMMIT_CONFIRMED
+            } else {
+                transaction::ROLLBACK_CONFIRMED
+            },
+        );
+    }
+    pub(crate) fn exit_confirmed(&self) -> bool {
+        self.exit_outcome.confirmed()
+    }
+    fn cleanup(
+        &self,
+        py: Python<'_>,
+        primary: &Bound<'_, PyAny>,
+        secondary: &Bound<'_, PyAny>,
+        rollback: bool,
+    ) {
+        let error = PyErr::from_value(primary.clone());
+        if rollback {
+            let outcome = self.exit_outcome.get();
+            if matches!(outcome, FailureOutcome::NotSent)
+                && secondary.is_instance_of::<errors::InterfaceBusyError>()
+            {
+                errors::note(
+                    py,
+                    &error,
+                    "ROLLBACK was not attempted because the connection or cursor was busy. No rollback request was sent. The in-flight operation was not cancelled.",
+                );
+            } else if !outcome.unknown() || !primary.is(secondary) {
+                transaction::note_rollback_failure(py, &error, outcome);
+            }
+        }
+        errors::additional(
+            py,
+            &error,
+            PyErr::from_value(secondary.clone()),
+            if rollback {
+                "transaction.rollback"
+            } else {
+                "transaction.drain"
+            },
+        );
+    }
+    pub(crate) fn revoke(&self, cancelled: bool) {
+        // Revocation belongs only to this single-use entry. A claimed or
+        // previously revoked scope has no authority over a newer operation.
+        if !self.entering.swap(false, SeqCst) {
+            return;
+        }
+        let conn = self.connection.get();
+        if self.entry_outcome.confirmed() {
+            conn.native.retire();
+            if cancelled {
+                conn.cancel_closed();
+            }
+        }
+        conn.entry_pending.store(false, SeqCst);
+        self.release();
+    }
+    fn claim(&self, py: Python<'_>, cursor: Py<PyAny>) -> PyResult<()> {
+        self.connection.get().check(py)?;
+        let old = self
+            .cursor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .replace(cursor);
+        drop(old);
+        self.claimed();
+        Ok(())
+    }
+    fn take(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.connection.get().check(py)?;
+        if self.selection.is_none() {
+            self.reset_budget(py).inspect_err(|_| self.__clear__())?;
+            return Ok(py.None());
+        }
+        let cursor = self
+            .cursor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let cursor = cursor.ok_or_else(|| {
+            errors::client(
+                py,
+                ClientErrorCode::SessionState,
+                "Transaction has no active cursor",
+            )
+        })?;
+        self.reset_budget(py).inspect_err(|_| self.__clear__())?;
+        Ok(cursor)
+    }
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Phase {
+    Enter,
+    Claim,
+    Exit,
+    Drain,
+    Commit,
+    Rollback,
+}
+struct TransactionFlow {
+    scope: Py<Transaction>,
+    phase: Phase,
+    target: Option<Py<PyAny>>,
+    primary: Option<Py<PyAny>>,
+    business: bool,
+}
+async_bridge::stepper!(TransactionStep, TransactionFlow, scope, target, primary);
+pub(crate) fn prewarm(py: Python<'_>) -> PyResult<()> {
+    crate::class_type::<TransactionStep>(py)?;
+    Ok(())
+}
+pub(crate) fn enter<'py>(scope: &Bound<'py, Transaction>) -> PyResult<Bound<'py, PyAny>> {
+    TransactionFlow {
+        scope: scope.clone().unbind(),
+        phase: Phase::Enter,
+        target: None,
+        primary: None,
+        business: false,
+    }
+    .drive(scope.py())
+}
+pub(crate) fn exit<'py>(
+    scope: &Bound<'py, Transaction>,
+    value: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyAny>> {
+    TransactionFlow {
+        scope: scope.clone().unbind(),
+        phase: Phase::Exit,
+        target: None,
+        primary: (!value.is_none()).then(|| value.clone().unbind()),
+        business: !value.is_none(),
+    }
+    .drive(scope.py())
+}
+impl TransactionFlow {
+    fn advance(&mut self, py: Python<'_>, _reply: &Bound<'_, PyAny>, error: Option<PyErr>) -> Step {
+        let scope = self.scope.get();
+        if self.phase == Phase::Enter {
+            self.target = Some(scope.start_entry(py)?);
+            self.phase = Phase::Claim;
+            return scope
+                .begin_entry(py)
+                .map(|operation| (false, operation))
+                .inspect_err(|error| {
+                    scope.revoke(async_bridge::cancelled(error.value(py).as_any()))
+                });
+        }
+        if self.phase == Phase::Claim {
+            return (|| {
+                if let Some(error) = error {
+                    return Err(error);
+                }
+                let target = self
+                    .target
+                    .take()
+                    .ok_or_else(|| errors::internal_state(py, "Missing transaction target"))?;
+                if scope.selection.is_some() {
+                    scope.claim(py, target.clone_ref(py))?;
+                }
+                Ok((true, target))
+            })()
+            .inspect_err(|error| scope.revoke(async_bridge::cancelled(error.value(py).as_any())));
+        }
+        if self.phase == Phase::Exit {
+            let cursor = scope.take(py)?;
+            self.target = (!cursor.is_none(py)).then_some(cursor);
+        }
+        let result = self.resume(py, error);
+        if !matches!(result, Ok((false, _))) {
+            self.scope.get().release();
+        }
+        result
+    }
+    fn resume(&mut self, py: Python<'_>, mut error: Option<PyErr>) -> Step {
+        let scope = self.scope.get();
+        let conn = scope.connection.get();
+        let cursor = self.target.as_ref().map(|c| c.bind(py));
+        if self.phase == Phase::Exit {
+            if self
+                .primary
+                .as_ref()
+                .is_some_and(|v| async_bridge::cancelled(v.bind(py)))
+            {
+                if let Some(cursor) = cursor {
+                    crate::async_cursor::revoke(cursor, true)?;
+                } else {
+                    conn.abandon(true);
+                }
+                return Ok((true, py.None()));
+            }
+            self.phase = Phase::Drain;
+            if let Some(cursor) = cursor {
+                match crate::async_cursor::drain(cursor, self.scope.bind(py)) {
+                    Ok(work) => return async_bridge::wait(work),
+                    Err(e) => error = Some(e),
+                }
+            }
+        }
+        loop {
+            if let Some(failure) = error.take() {
+                let value = failure.value(py).as_any();
+                // Closing a nested coroutine cannot schedule another await.
+                // Preserve the interrupted rollback fact on the business error.
+                if failure.is_instance_of::<pyo3::exceptions::PyGeneratorExit>(py) {
+                    if self.phase == Phase::Rollback
+                        && let Some(primary) = &self.primary
+                    {
+                        scope.cleanup(py, primary.bind(py), value, true);
+                    }
+                    if !scope.exit_confirmed() {
+                        conn.retire();
+                    }
+                    return Err(failure);
+                }
+                if async_bridge::cancelled(value) {
+                    if let Some(cursor) = cursor
+                        && (self.phase == Phase::Drain || !scope.exit_confirmed())
+                    {
+                        crate::async_cursor::revoke(cursor, true)?;
+                    }
+                    conn.abandon(true);
+                    return Err(failure);
+                }
+                let busy = value.is_instance_of::<errors::InterfaceBusyError>();
+                match self.phase {
+                    Phase::Drain => {
+                        if let Some(cursor) = cursor {
+                            crate::async_cursor::revoke(cursor, false)?;
+                        }
+                        if let Some(primary) = &self.primary {
+                            scope.cleanup(py, primary.bind(py), value, false);
+                        } else {
+                            if !busy {
+                                scope.drain_failure(py, value);
+                            }
+                            self.primary = Some(value.clone().unbind());
+                        }
+                        if busy {
+                            scope.busy(
+                                py,
+                                self.primary.as_ref().map_or(value, |p| p.bind(py)),
+                                !self.business,
+                            );
+                            break;
+                        }
+                    }
+                    Phase::Commit => {
+                        if scope.exit_confirmed() {
+                            scope.confirmed(py, value, true);
+                            return Err(failure);
+                        }
+                        if busy {
+                            scope.busy(py, value, true);
+                            return Err(failure);
+                        }
+                        self.primary = Some(value.clone().unbind());
+                    }
+                    Phase::Rollback => {
+                        if !scope.exit_confirmed() && !busy {
+                            conn.retire();
+                        }
+                        if let Some(primary) = &self.primary {
+                            scope.cleanup(py, primary.bind(py), value, true);
+                        }
+                        break;
+                    }
+                    _ => return Err(failure),
+                }
+            } else if self.phase == Phase::Commit {
+                return Ok((true, py.None()));
+            } else if self.phase == Phase::Rollback {
+                if let Some(primary) = &self.primary {
+                    scope.confirmed(py, primary.bind(py), false);
+                }
+                break;
+            }
+            if let Some(primary) = &self.primary
+                && !scope.can_rollback(py, primary.bind(py))
+            {
+                break;
+            }
+            let commit = self.primary.is_none();
+            self.phase = if commit {
+                Phase::Commit
+            } else {
+                Phase::Rollback
+            };
+            match scope
+                .end_command(py, commit)
+                .map(|operation| (false, operation))
+            {
+                Ok(step) => return Ok(step),
+                Err(e) => error = Some(e),
+            }
+        }
+        if !self.business
+            && let Some(primary) = self.primary.take()
+        {
+            return Err(PyErr::from_value(primary.into_bound(py)));
+        }
+        Ok((true, py.None()))
     }
 }

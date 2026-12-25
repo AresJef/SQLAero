@@ -656,6 +656,7 @@ pub(crate) struct Continuation {
     finished: bool,
 }
 
+#[cfg(feature = "internal-probes")]
 #[pyclass(module = "sqlaero._sqlaero", name = "_AsyncBatch")]
 struct Batch {
     continuation: Option<Continuation>,
@@ -676,11 +677,13 @@ impl Planner<'_, '_> {
             finished: self.finished,
         })
     }
+    #[cfg(feature = "internal-probes")]
     pub(crate) fn register_batch(module: &Bound<'_, PyModule>) -> PyResult<()> {
         crate::register_private::<Batch>(module)
     }
 }
 
+#[cfg(feature = "internal-probes")]
 #[pymethods]
 impl Batch {
     #[new]

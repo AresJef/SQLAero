@@ -2,7 +2,7 @@
 //! Loop-owned binding, result publication and suspended stream state.
 use super::*;
 use crate::{
-    async_bridge::Operation,
+    async_bridge::{self, Operation, Step},
     async_connection::{AsyncConnection, Job, Kind},
     connection::{self, CommandRole, ConnectionState, FailureOutcome},
     reader::StreamRows,
@@ -78,6 +78,13 @@ macro_rules! async_cursor_api {
         pub(crate) fn selector(py:Python<'_>,value:&Bound<'_,PyAny>)->Option<(CursorFormat,bool)>{
             $(if value.is(py.get_type::<$class>()){return Some((CursorFormat::$format,$stream));})*
             None
+        }
+        fn parts<'a>(cursor: &'a Bound<'_, PyAny>) -> PyResult<Parts<'a>> {
+            $(if let Ok(cursor) = cursor.cast::<$class>() {
+                let cursor = cursor.get();
+                return Ok(Parts { core: &cursor.core, live: &cursor.live });
+            })*
+            Err(invalid(cursor.py()))
         }
         impl Selection {
             pub(crate) fn create(&self,connection:&Bound<'_,AsyncConnection>,preflight:bool)->PyResult<Py<PyAny>>{
@@ -235,61 +242,12 @@ macro_rules! async_cursor_api {
             fn __reduce_ex__(&self, py: Python<'_>, _protocol: &Bound<'_, PyAny>) -> PyResult<()> {
                 self.__reduce__(py)
             }
-            fn _check_loop(&self, py: Python<'_>) -> PyResult<()> {
-                self.core.connection.get().check(py)
-            }
-            fn _check(&self, py: Python<'_>) -> PyResult<()> {
-                self._check_loop(py)?;
-                let _operation = self.core.reader.operation(py)?;
-                if self.core.streaming { self.core.connection.get().open(py)?; }
-                self.core.reader.open(py)
-            }
-            fn _retire(&self,py:Python<'_>) {
-                self.live.retire.store(true,SeqCst);
-                if let Ok(_operation) = self.core.reader.operation(py) {
-                    self.core.retire();
-                    let old = lock(&self.live.state).take();
-                    drop(old);
-                }
-            }
-            fn _abort(&self) {
-                let connection = self.core.connection.get();
-                connection.retire();
-                connection.abandon(true);
-                self.core.retire();
-                let old = lock(&self.live.state).take();
-                drop(old);
-            }
-            fn _abort_cursor(&self) {
-                let live = lock(&self.live.state).take();
-                if self.core.streaming && live.as_ref().is_some_and(|live| {
-                    live.owner.is_some() || live.slots.load(SeqCst)
-                }) {
-                    self._abort();
-                } else {
-                    self.core.retire();
-                }
-                drop(live);
-            }
-            fn _cleanup(&self, py: Python<'_>, value: &Bound<'_, PyAny>, error: &Bound<'_, PyAny>) {
-                errors::additional(
-                    py,
-                    &PyErr::from_value(value.clone()),
-                    PyErr::from_value(error.clone()),
-                    "cursor.close",
-                );
-            }
-            fn _begin(&self, py: Python<'_>, method: &str, args: &Bound<'_, PyTuple>) -> PyResult<Driver> {
-                self._check_loop(py)?;
-                Driver::new(py, self.core.clone(), self.live.clone(), method, args)
-            }
             fn __aiter__(slf: PyRef<'_, Self>) -> PyResult<PyRef<'_, Self>> {
-                slf._check_loop(slf.py())?;
+                slf.core.connection.get().check(slf.py())?;
                 Ok(slf)
             }
             fn __aenter__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-                crate::async_bridge::module(slf.py())?
-                    .call_method1("_cursor_enter", (slf,))
+                CursorFlow::start(slf.as_any(), "enter", (), None)
             }
             fn __aexit__<'py>(
                 slf: &Bound<'py, Self>,
@@ -297,12 +255,11 @@ macro_rules! async_cursor_api {
                 value: &Bound<'py, PyAny>,
                 _tb: &Bound<'py, PyAny>,
             ) -> PyResult<Bound<'py, PyAny>> {
-                crate::async_bridge::module(slf.py())?
-                    .call_method1("_cursor_exit", (slf, value))
+                CursorFlow::start(slf.as_any(), "close", (), Some(value))
             }
             /// Execute bound SQL and return the first-result count when known.
             #[pyo3(text_signature = "($self, sql, args=..., *, many=False, itemize=True)")]
-            #[pyo3(signature=(sql,args=Argument::default(),*,many=Argument::default(),itemize=Argument::default()))]
+            #[pyo3(signature=(sql, args=Argument::default(), *, many=Argument::default(), itemize=Argument::default()))]
             fn execute<'py>(
                 slf: &Bound<'py, Self>,
                 sql: &Bound<'py, PyAny>,
@@ -310,11 +267,7 @@ macro_rules! async_cursor_api {
                 many: Argument<'py>,
                 itemize: Argument<'py>,
             ) -> PyResult<Bound<'py, PyAny>> {
-                crate::async_bridge::module(slf.py())?.call_method1(
-                    "_cursor",
-                    (
-                        slf,
-                        "execute",
+                CursorFlow::start(slf.as_any(), "execute", (
                         sql,
                         args.0.is_some(),
                         args.0,
@@ -322,38 +275,31 @@ macro_rules! async_cursor_api {
                         many.0,
                         itemize.0.is_some(),
                         itemize.0,
-                    ),
-                )
+                    ), None)
             }
             /// Await the cursor operation on its owning loop.
-            #[pyo3(signature=(sql,args))]
+            #[pyo3(signature=(sql, args))]
             fn executemany<'py>(
                 slf: &Bound<'py, Self>,
                 sql: &Bound<'py, PyAny>,
                 args: &Bound<'py, PyAny>,
             ) -> PyResult<Bound<'py, PyAny>> {
-                crate::async_bridge::module(slf.py())?.call_method1(
-                    "_cursor",
-                    (slf, "executemany", sql, true, args, true, true, true, true),
-                )
+                CursorFlow::start(slf.as_any(), "executemany", (sql, true, args, true, true, true, true), None)
             }
             /// Await the cursor operation on its owning loop.
             #[pyo3(text_signature = "($self, sql, source, args=...)")]
-            #[pyo3(signature=(sql,source,args=Argument::default()))]
+            #[pyo3(signature=(sql, source, args=Argument::default()))]
             fn load_local<'py>(
                 slf: &Bound<'py, Self>,
                 sql: &Bound<'py, PyAny>,
                 source: &Bound<'py, PyAny>,
                 args: Argument<'py>,
             ) -> PyResult<Bound<'py, PyAny>> {
-                crate::async_bridge::module(slf.py())?.call_method1(
-                    "_cursor",
-                    (slf, "load_local", sql, args.0.is_some(), args.0, source),
-                )
+                CursorFlow::start(slf.as_any(), "load_local", (sql, args.0.is_some(), args.0, source), None)
             }
             /// Await the cursor operation on its owning loop.
             #[pyo3(text_signature = "($self, proc_name, args=(), *, database=None, parameter_modes=None)")]
-            #[pyo3(signature=(proc_name,args=Argument::default(),*,database=None,parameter_modes=None))]
+            #[pyo3(signature=(proc_name, args=Argument::default(), *, database=None, parameter_modes=None))]
             fn callproc<'py>(
                 slf: &Bound<'py, Self>,
                 proc_name: &Bound<'py, PyAny>,
@@ -361,28 +307,29 @@ macro_rules! async_cursor_api {
                 database: Option<&Bound<'py, PyAny>>,
                 parameter_modes: Option<&Bound<'py, PyAny>>,
             ) -> PyResult<Bound<'py, PyAny>> {
-                crate::async_bridge::module(slf.py())?.call_method1(
-                    "_cursor",
-                    (
-                        slf,
-                        "callproc",
+                CursorFlow::start(slf.as_any(), "callproc", (
                         proc_name,
                         args.0.is_some(),
                         args.0,
                         database,
                         parameter_modes,
-                    ),
-                )
+                    ), None)
             }
             /// Await the cursor operation on its owning loop.
-            #[pyo3(signature=(value,mode="relative"))]
+            #[pyo3(signature=(value, mode=Argument::default()), text_signature = "($self, value, mode='relative')")]
             fn scroll<'py>(
                 slf: &Bound<'py, Self>,
                 value: &Bound<'py, PyAny>,
-                mode: &str,
+                mode: Argument<'py>,
             ) -> PyResult<Bound<'py, PyAny>> {
-                crate::async_bridge::module(slf.py())?
-                    .call_method1("_cursor", (slf, "scroll", value, mode))
+                let mode = match mode.0 {
+                    Some(mode) => mode,
+                    None => PyString::from_bytes(slf.py(), b"relative")?.into_any(),
+                };
+                if !slf.get().core.streaming {
+                    return async_bridge::module(slf.py())?.call_method1("_local", (slf, "scroll", value, mode));
+                }
+                CursorFlow::start(slf.as_any(), "scroll", (value, mode), None)
             }
             /// Await the cursor operation on its owning loop.
             #[pyo3(signature=(size=None))]
@@ -390,33 +337,39 @@ macro_rules! async_cursor_api {
                 slf: &Bound<'py, Self>,
                 size: Option<&Bound<'py, PyAny>>,
             ) -> PyResult<Bound<'py, PyAny>> {
-                crate::async_bridge::module(slf.py())?
-                    .call_method1("_cursor", (slf, "fetchmany", size))
+                if !slf.get().core.streaming {
+                    return async_bridge::module(slf.py())?.call_method1("_local", (slf, "fetchmany", size));
+                }
+                CursorFlow::start(slf.as_any(), "fetchmany", (size,), None)
             }
             /// Fetch one row or one columnar record.
             fn fetchone<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-                crate::async_bridge::module(slf.py())?
-                    .call_method1("_cursor", (slf, "fetchone"))
+                if !slf.get().core.streaming {
+                    return async_bridge::module(slf.py())?.call_method1("_local", (slf, "fetchone"));
+                }
+                CursorFlow::start(slf.as_any(), "fetchone", (), None)
             }
             /// Await the cursor operation on its owning loop.
             fn fetchall<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-                crate::async_bridge::module(slf.py())?
-                    .call_method1("_cursor", (slf, "fetchall"))
+                if !slf.get().core.streaming {
+                    return async_bridge::module(slf.py())?.call_method1("_local", (slf, "fetchall"));
+                }
+                CursorFlow::start(slf.as_any(), "fetchall", (), None)
             }
             /// Await the cursor operation on its owning loop.
             fn close<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-                crate::async_bridge::module(slf.py())?
-                    .call_method1("_cursor", (slf, "close"))
+                CursorFlow::start(slf.as_any(), "close", (), None)
             }
             /// Await the cursor operation on its owning loop.
             fn nextset<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-                crate::async_bridge::module(slf.py())?
-                    .call_method1("_cursor", (slf, "nextset"))
+                CursorFlow::start(slf.as_any(), "nextset", (), None)
             }
             /// Await the cursor operation on its owning loop.
             fn __anext__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-                crate::async_bridge::module(slf.py())?
-                    .call_method1("_cursor", (slf, "__anext__"))
+                if !slf.get().core.streaming {
+                    return async_bridge::module(slf.py())?.call_method1("_local", (slf, "__anext__"));
+                }
+                CursorFlow::start(slf.as_any(), "__anext__", (), None)
             }
         }
 
@@ -545,6 +498,7 @@ pub(crate) struct Reply {
 }
 /// Initialize internal types without publishing them on the module.
 pub(crate) fn prewarm(py: Python<'_>) -> PyResult<()> {
+    crate::class_type::<CursorStep>(py)?;
     crate::class_type::<Received>(py)?;
     crate::class_type::<Driver>(py)?;
     Ok(())
@@ -1120,15 +1074,10 @@ impl Driver {
                     Action::Local(py.None())
                 }
             }
-            "fetchall" => Action::Read(None, false),
-            "fetchmany" => Action::Read(
-                Some(reader.fetch_size(py, Some(&args.get_item(0)?))?),
-                false,
-            ),
-            "__anext__" if reader.format.provider().is_some() => {
-                Action::Read(Some(reader.fetch_size(py, None)?), true)
+            _ => {
+                let (count, one) = read_plan(py, reader, method, args)?;
+                Action::Read(count, one)
             }
-            _ => Action::Read(Some(1), true),
         };
         Ok(())
     }
@@ -2214,7 +2163,7 @@ impl Driver {
                         || core.connection.get().open(py),
                     )?
                 } else {
-                    reader.read_owned(py, *count, *one)?
+                    return read_buffered(py, reader, *count, *one, self.stage);
                 };
                 if self.stage == "cursor.__anext__" && value.is_none() {
                     return Err(PyStopAsyncIteration::new_err(()));
@@ -2346,5 +2295,245 @@ impl Driver {
         self.snapshot = None;
         self.args = None;
         self.primary = None;
+    }
+}
+
+struct Parts<'a> {
+    core: &'a Arc<Core>,
+    live: &'a Arc<Suspended>,
+}
+impl Parts<'_> {
+    fn check_loop(&self, py: Python<'_>) -> PyResult<()> {
+        self.core.connection.get().check(py)
+    }
+    fn check_open(&self, py: Python<'_>) -> PyResult<()> {
+        let _operation = self.core.reader.operation(py)?;
+        if self.core.streaming {
+            self.core.connection.get().open(py)?;
+        }
+        self.core.reader.open(py)
+    }
+    fn retire(&self, py: Python<'_>) {
+        self.live.retire.store(true, SeqCst);
+        if let Ok(_operation) = self.core.reader.operation(py) {
+            self.core.retire();
+            let old = lock(&self.live.state).take();
+            drop(old);
+        }
+    }
+    fn abort(&self) {
+        let connection = self.core.connection.get();
+        connection.retire();
+        connection.abandon(true);
+        self.core.retire();
+        let old = lock(&self.live.state).take();
+        drop(old);
+    }
+    fn abort_cursor(&self) {
+        let live = lock(&self.live.state).take();
+        if self.core.streaming
+            && live
+                .as_ref()
+                .is_some_and(|live| live.owner.is_some() || live.slots.load(SeqCst))
+        {
+            self.abort();
+        } else {
+            self.core.retire();
+        }
+        drop(live);
+    }
+}
+pub(crate) fn revoke(cursor: &Bound<'_, PyAny>, cancelled: bool) -> PyResult<()> {
+    let parts = parts(cursor)?;
+    if cancelled {
+        parts.abort();
+    } else {
+        parts.retire(cursor.py());
+    }
+    Ok(())
+}
+pub(crate) fn drain<'py>(
+    cursor: &Bound<'py, PyAny>,
+    scope: &Bound<'py, crate::async_transaction::Transaction>,
+) -> PyResult<Bound<'py, PyAny>> {
+    CursorFlow::start(cursor, "close", (scope,), None)
+}
+
+#[pyfunction]
+pub(crate) fn _cursor_local(
+    py: Python<'_>,
+    cursor: &Bound<'_, PyAny>,
+    method: &str,
+    args: &Bound<'_, PyTuple>,
+) -> PyResult<Py<PyAny>> {
+    let parts = parts(cursor)?;
+    let core = parts.core;
+    if core.streaming {
+        return Err(invalid(py));
+    }
+    parts.check_loop(py)?;
+    let reader = &core.reader;
+    let _guard = reader.operation(py)?;
+    if parts.live.retire.load(SeqCst) {
+        core.retire();
+    }
+    let stage = match method {
+        "fetchone" => "cursor.fetchone",
+        "fetchmany" => "cursor.fetchmany",
+        "fetchall" => "cursor.fetchall",
+        "__anext__" => "cursor.__anext__",
+        "scroll" => "cursor.scroll",
+        _ => return Err(invalid(py)),
+    };
+    (|| {
+        reader.open(py)?;
+        if method == "scroll" {
+            let mode = args.get_item(1)?;
+            reader.scroll_owned(py, &args.get_item(0)?, mode.extract::<&str>()?)?;
+            return Ok(py.None());
+        }
+        let (count, one) = read_plan(py, reader, method, args)?;
+        read_buffered(py, reader, count, one, stage)
+    })()
+    .map_err(|error| errors::at(py, error, stage))
+}
+fn read_plan(
+    py: Python<'_>,
+    reader: &Reader,
+    method: &str,
+    args: &Bound<'_, PyTuple>,
+) -> PyResult<(Option<usize>, bool)> {
+    Ok(match method {
+        "fetchall" => (None, false),
+        "fetchmany" => (
+            Some(reader.fetch_size(py, Some(&args.get_item(0)?))?),
+            false,
+        ),
+        "__anext__" if reader.format.provider().is_some() => {
+            (Some(reader.fetch_size(py, None)?), true)
+        }
+        _ => (Some(1), true),
+    })
+}
+fn read_buffered(
+    py: Python<'_>,
+    reader: &Reader,
+    count: Option<usize>,
+    one: bool,
+    stage: &str,
+) -> PyResult<Py<PyAny>> {
+    let value = reader.read_owned(py, count, one)?;
+    if stage == "cursor.__anext__" && value.is_none() {
+        return Err(PyStopAsyncIteration::new_err(()));
+    }
+    Ok(value.unbind())
+}
+struct CursorFlow {
+    cursor: Py<PyAny>,
+    method: &'static str,
+    args: Py<PyTuple>,
+    primary: Option<Py<PyAny>>,
+    driver: Option<Py<Driver>>,
+}
+async_bridge::stepper!(CursorStep, CursorFlow, cursor, args, primary, driver);
+impl CursorFlow {
+    fn start<'py>(
+        cursor: &Bound<'py, PyAny>,
+        method: &'static str,
+        args: impl IntoPyObject<'py, Target = PyTuple, Output = Bound<'py, PyTuple>>,
+        primary: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let py = cursor.py();
+        let args = args.into_pyobject(py).map_err(Into::into)?.unbind();
+        Self {
+            cursor: cursor.clone().unbind(),
+            method,
+            args,
+            primary: primary.map(|v| v.clone().unbind()),
+            driver: None,
+        }
+        .drive(py)
+    }
+    fn advance(&mut self, py: Python<'_>, reply: &Bound<'_, PyAny>, error: Option<PyErr>) -> Step {
+        let cursor = self.cursor.bind(py);
+        let parts = parts(cursor)?;
+        if self.driver.is_none() {
+            parts.check_loop(py)?;
+            if self.method == "enter" {
+                parts.check_open(py)?;
+                return Ok((true, self.cursor.clone_ref(py)));
+            }
+            if self
+                .primary
+                .as_ref()
+                .is_some_and(|p| async_bridge::cancelled(p.bind(py)))
+            {
+                parts.abort_cursor();
+                return Ok((true, py.None()));
+            }
+        }
+        let result = (|| {
+            if let Some(error) = error {
+                return Err(error);
+            }
+            if self.driver.is_none() {
+                let driver = Driver::new(
+                    py,
+                    parts.core.clone(),
+                    parts.live.clone(),
+                    self.method,
+                    self.args.bind(py),
+                )?;
+                self.driver = Some(crate::py_util::py_new(py, driver)?);
+            }
+            let mut driver = self
+                .driver
+                .as_ref()
+                .ok_or_else(|| invalid(py))?
+                .bind(py)
+                .try_borrow_mut()?;
+            let value = driver.step(
+                py,
+                if reply.is_none() {
+                    None
+                } else {
+                    Some(reply.cast::<Received>()?)
+                },
+            )?;
+            Ok((driver.waiting.is_none(), value))
+        })();
+        if matches!(result, Ok((false, _))) {
+            return result;
+        }
+        let cancelled = result
+            .as_ref()
+            .is_err_and(|e| async_bridge::cancelled(e.value(py).as_any()));
+        if let Some(driver) = self.driver.take() {
+            let mut driver = driver.bind(py).try_borrow_mut()?;
+            if cancelled {
+                driver.cancel(py);
+            } else {
+                driver.finish();
+            }
+        }
+        if let Some(primary) = &self.primary
+            && let Err(error) = result
+        {
+            if cancelled {
+                parts.abort_cursor();
+            } else if !primary.is_none(py)
+                && !error.is_instance_of::<pyo3::exceptions::PyGeneratorExit>(py)
+            {
+                errors::additional(
+                    py,
+                    &PyErr::from_value(primary.bind(py).clone()),
+                    error,
+                    "cursor.close",
+                );
+                return Ok((true, py.None()));
+            }
+            return Err(error);
+        }
+        result
     }
 }
