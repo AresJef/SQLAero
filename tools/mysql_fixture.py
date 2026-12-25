@@ -39,14 +39,14 @@ def fixture_root() -> Path:
         raise ValueError('SQLAERO_TEST_MYSQL_ROOT must not be empty')
     root = Path(configured).absolute()
     resolved = check_destination(root, 'SQLAERO_TEST_MYSQL_ROOT')
-    if root.is_symlink() or contains_directory(resolved, Path.cwd()) or contains_directory(resolved, REPOSITORY):
+    if contains_directory(resolved, Path.cwd()) or contains_directory(resolved, REPOSITORY):
         raise ValueError(f'Unsafe SQLAERO_TEST_MYSQL_ROOT: {root}')
     return resolved
 
 
 def check_destination(path: Path, option: str = '--output') -> Path:
     """Reject writes under protected checkout directories, including aliases."""
-    resolved = path.resolve()
+    resolved = checked_leaf(path, option)
     for name in ('evidence', 'dist'):
         protected = REPOSITORY / name
         if contains_directory(protected, resolved) or resolved.is_relative_to(protected.resolve()):
@@ -82,6 +82,15 @@ def fixture_ports() -> dict[str, int]:
 def reject_link(path: Path, option: str = 'fixture file') -> None:
     if path.is_symlink() or (path.is_file() and path.stat().st_nlink > 1):
         raise ValueError(f'Linked {option}: {path}')
+
+
+def checked_leaf(path: Path, option: str) -> Path:
+    """Resolve parent aliases and missing/.. without following a final link."""
+    # Path drops trailing dots. A trailing .. selects the parent itself.
+    path = path.absolute()
+    target = path.resolve() if path.name == '..' else path.parent.resolve() / path.name
+    reject_link(target, option)
+    return target
 
 
 def ensure_private_root(root: Path) -> None:
@@ -173,7 +182,6 @@ def run(command: list[str], *, data: str | None = None) -> str:
 def diagnostics(destination: Path) -> None:
     """Export only known logs, never account state, option files or private keys."""
     root = fixture_root()
-    reject_link(destination, '--output')
     destination = check_destination(destination)
     destination.mkdir(parents=True, exist_ok=True)
     for label in VERSIONS:
@@ -181,15 +189,13 @@ def diagnostics(destination: Path) -> None:
             path = root / label / name
             if path.is_file():
                 text = path.read_text(encoding='utf-8', errors='replace')
-                output = destination / f'mysql-{label}-{name}'
-                reject_link(output, '--output')
-                check_destination(output)
+                output = check_destination(destination / f'mysql-{label}-{name}')
                 output.write_text(redact(text), encoding='utf-8')
 
 
 def write_private(path: Path, content: str) -> None:
     """Write in the private fixture root; POSIX files additionally use mode 0600."""
-    reject_link(path)
+    path = checked_leaf(path, 'fixture file')
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(descriptor, 'w', encoding='utf-8', newline='\n') as output:
         output.write(content)
@@ -207,7 +213,6 @@ def openssl_program() -> str:
 def feature_environment(output: Path) -> None:
     """Opt in only this owned fixture to mutable TLS tests in the Actions job."""
     root = fixture_root()
-    reject_link(output, '--output')
     output = check_destination(output)
     ensure_private_root(root)
     openssl = openssl_program()
@@ -402,6 +407,7 @@ def prepare(root: Path) -> None:
 def launch(root: Path, label: str, port: int, tls: Path, binary: Path,
            state: dict[str, Any], cleanup: ExitStack) -> dict[str, Any]:
     """Initialize, launch and verify one independent native MySQL instance."""
+    windows = sys.platform == 'win32'
     version = VERSIONS[label]
     directory = root / label
     directory.mkdir(mode=0o700, exist_ok=True)
@@ -419,7 +425,7 @@ def launch(root: Path, label: str, port: int, tls: Path, binary: Path,
     write_private(config, '\n'.join([
         '[mysqld]', f'basedir={config_path(binary.parent.parent)}', f'datadir={config_path(data)}',
         'bind-address=127.0.0.1', f'port={port}', f'pid-file={config_path(pidfile)}',
-        *([f'socket={config_path(socket)}'] if os.name != 'nt' else []),
+        *([f'socket={config_path(socket)}'] if not windows else []),
         f'log-error={config_path(directory / "server.log")}', 'mysqlx=0', 'skip-name-resolve=ON',
         'max-allowed-packet=64M', 'local-infile=OFF', f'ssl-ca={config_path(tls / "ca.pem")}',
         f'ssl-cert={config_path(tls / "server.pem")}', f'ssl-key={config_path(tls / "server-key.pem")}', '',
@@ -439,36 +445,47 @@ def launch(root: Path, label: str, port: int, tls: Path, binary: Path,
     launcher_log = directory / 'launcher.log'
     reject_link(launcher_log)
     with launcher_log.open('ab') as output:
+        # Keep the handle bound to the server, not the Windows restart monitor.
         process = subprocess.Popen([str(binary), f'--defaults-file={config}',
+                                    *(['--no-monitor'] if windows else []),
                                     *([f'--init-file={bootstrap.as_posix()}'] if fresh else [])],
                                    stdin=subprocess.DEVNULL, stdout=output, stderr=output,
-                                   start_new_session=os.name != 'nt')
+                                   start_new_session=not windows)
         cleanup.callback(rollback, process, pidfile)
     end = time.monotonic() + 60
     while True:
         if process.poll() is not None or time.monotonic() >= end:
             raise RuntimeError(f'MySQL {version} did not become ready; inspect {directory}')
-        if ready_endpoint(port, None if os.name == 'nt' else socket):
-            break
+        listening = ready_endpoint(port, None if windows else socket)
+        try:
+            content = pidfile.read_bytes()
+        except FileNotFoundError:
+            content = b''
+        digits = content.strip()
+        if digits.isdigit():
+            if int(digits) == process.pid:
+                if listening:
+                    break
+            elif content.endswith(b'\n') or not str(process.pid).encode().startswith(digits):
+                # An unterminated prefix can still be a partial write of our PID.
+                raise RuntimeError(f'Unexpected MySQL {version} PID')
         time.sleep(0.1)
     endpoint = (f'protocol=TCP\nhost=127.0.0.1\nport={port}\n'
                 f'ssl-mode=VERIFY_IDENTITY\nssl-ca={config_path(tls / "ca.pem")}\n'
-                if os.name == 'nt' else f'protocol=SOCKET\nsocket={config_path(socket)}\n')
+                if windows else f'protocol=SOCKET\nsocket={config_path(socket)}\n')
     for account, user, password in [
         ('root', 'root', state['root_password']), ('test', 'sqlaero', state['test_password']),
     ]:
         write_private(directory / f'{account}.cnf', f'[client]\n{endpoint}'
                       f'user={user}\npassword={password}\n')
-    if int(pidfile.read_text()) != process.pid:
-        raise RuntimeError(f'Unexpected MySQL {version} PID')
     state.update({'pid': process.pid, 'mysql': str(program(label, 'mysql')), 'port': str(port),
-                  'transport': 'tcp' if os.name == 'nt' else 'unix'})
+                  'transport': 'tcp' if windows else 'unix'})
     write_private(state_path, json.dumps(state))
     actual = run(mysql_command(label), data='SELECT VERSION(), @@port, @@datadir, @@socket;').rstrip('\r\n')
     server, actual_port, datadir, actual_socket = actual.split('\t')
     if (not server.startswith(version + '.') or int(actual_port) != port
             or not Path(datadir).is_dir() or not data.samefile(datadir)
-            or (os.name == 'posix' and actual_socket != str(socket))):
+            or (not windows and actual_socket != str(socket))):
         raise RuntimeError(f'Unexpected MySQL {version} instance: {actual}')
     partial_revokes = run(mysql_command(label), data='SELECT @@GLOBAL.partial_revokes;').strip()
     if partial_revokes not in ('0', '1'):
@@ -486,7 +503,7 @@ def launch(root: Path, label: str, port: int, tls: Path, binary: Path,
     return {'line': version, 'identity': state['identity'], 'owner_repo': str(REPOSITORY),
             'root': str(root), 'actual': actual,
             'port': port, 'socket': str(socket), 'tcp_tls_verified': True,
-            'unix_verified': os.name != 'nt', 'pid': process.pid}
+            'unix_verified': not windows, 'pid': process.pid}
 
 
 def stop(root: Path) -> None:

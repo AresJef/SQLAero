@@ -551,11 +551,29 @@ def test_linked_exports_and_shutdown_files_are_rejected(
     assert original.read_text() == 'preserved'
 
 
-@pytest.mark.parametrize('failure', ['port', 'datadir', 'launch'] + (['socket'] if os.name == 'posix' else []))
+@pytest.mark.parametrize('failure', [
+    'port', 'datadir', 'launch', 'windows-port', 'wrong-pid', 'timeout', 'exit',
+    *(['socket'] if os.name == 'posix' else []),
+])
 def test_failed_second_launch_rolls_back_only_started_children(
     private_root: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
 ) -> None:
     stopped: list[int] = []
+    running: set[int] = set()
+    windows = failure in ('windows-port', 'wrong-pid', 'timeout', 'exit') or sys.platform == 'win32'
+    clock = 0.0
+    writes = iter([b'', b'8', b'84\n'])
+
+    def advance(seconds: float) -> None:
+        nonlocal clock
+        if running == {84}:
+            (private_root / '84/mysql.pid').write_bytes(next(writes))
+            clock += seconds
+        elif failure == 'timeout' and clock < 60:
+            clock += 60
+        else:
+            pytest.fail('Unexpected readiness retry')
+
     ports = mysql_fixture.fixture_ports()
     for label in ports:
         directory = private_root / label
@@ -570,13 +588,27 @@ def test_failed_second_launch_rolls_back_only_started_children(
             label = Path(command[0]).parent.name
             if label == '97' and failure == 'launch':
                 raise OSError('launch failed')
+            assert command[1].startswith('--defaults-file=')
+            assert ('--no-monitor' in command) == windows
             self.pid = int(label)
-            (private_root / label / 'mysql.pid').write_text(str(self.pid))
+            running.add(self.pid)
+            if label == '97':
+                assert json.loads((private_root / '84/state.json').read_text())['pid'] == 84
+                assert (private_root / '84/mysql.pid').read_bytes() == b'84\n'
+                pidfile = private_root / label / 'mysql.pid'
+                if failure == 'wrong-pid':
+                    pidfile.write_bytes(b'9\n')
+                elif failure not in ('timeout', 'exit'):
+                    pidfile.write_text(str(self.pid))
 
-        def poll(self) -> None:
+        def poll(self) -> int | None:
+            if self.pid == 97 and failure == 'exit':
+                running.discard(self.pid)
+                return 1
             return None
 
         def terminate(self) -> None:
+            running.remove(self.pid)
             stopped.append(self.pid)
 
         def wait(self, timeout: int) -> int:
@@ -586,12 +618,13 @@ def test_failed_second_launch_rolls_back_only_started_children(
         label = Path(command[0]).parent.name
         if data is None:
             return 'native'
-        if data == 'SELECT VERSION(), @@port, @@datadir, @@socket;':
+        if '@@datadir' in data.lower():
+            assert all(field in data.lower() for field in ('version()', '@@port', '@@socket'))
             port = ports[label]
             directory = private_root / label / 'data'
             endpoint = private_root / f'{label}.sock'
             if label == '97':
-                if failure == 'port':
+                if failure in ('port', 'windows-port'):
                     port = ports['84']
                 elif failure == 'datadir':
                     directory = private_root / '84/data'
@@ -605,8 +638,14 @@ def test_failed_second_launch_rolls_back_only_started_children(
         return private_root / label / name
 
     def ready(port: int, endpoint: Path | None) -> bool:
-        return any((private_root / label / 'mysql.pid').exists() for label in ports)
+        if not running:
+            return False
+        assert (endpoint is None) == windows
+        return not (failure == 'wrong-pid' and 97 in running)
 
+    if windows:
+        monkeypatch.setattr(mysql_fixture, 'sys', SimpleNamespace(platform='win32'))
+    monkeypatch.setattr(mysql_fixture, 'time', SimpleNamespace(monotonic=lambda: clock, sleep=advance))
     monkeypatch.setattr(mysql_fixture, 'program', program)
     monkeypatch.setattr(mysql_fixture, 'run', native)
     monkeypatch.setattr(mysql_fixture, 'ready_endpoint', ready)
@@ -615,8 +654,15 @@ def test_failed_second_launch_rolls_back_only_started_children(
     expected = 'launch failed' if failure == 'launch' else '9.7'
     with pytest.raises(OSError if failure == 'launch' else RuntimeError, match=expected):
         invoke(monkeypatch, 'prepare')
-    assert stopped == ([84] if failure == 'launch' else [97, 84])
-    assert not list(private_root.glob('*/mysql.pid'))
+    assert not running
+    assert stopped == ([84] if failure in ('launch', 'exit') else [97, 84])
+    if failure == 'wrong-pid':
+        assert (private_root / '97/mysql.pid').read_bytes() == b'9\n'
+        assert not (private_root / '84/mysql.pid').exists()
+    else:
+        assert not list(private_root.glob('*/mysql.pid'))
+    if failure in ('timeout', 'exit', 'wrong-pid'):
+        assert not (private_root / '97/root.cnf').exists()
     assert not (private_root / 'instances.json').exists()
 
 
@@ -661,3 +707,43 @@ def test_stopped_instance_requires_unchanged_executable(
     with pytest.raises(RuntimeError, match='identity'):
         invoke(monkeypatch, 'prepare')
     assert json.loads(path.read_text())['identity'] == 'old'
+
+
+@pytest.mark.parametrize('target', [
+    'hard', *(['symbolic', 'logs', 'root'] if os.name == 'posix' else []),
+])
+def test_missing_parent_does_not_hide_final_links(
+    private_root: Path, monkeypatch: pytest.MonkeyPatch, target: str,
+) -> None:
+    (private_root / '84/server.log').write_text('fixture log')
+    original = private_root / 'original'
+    original.write_bytes(b'unchanged')
+    alias = private_root / 'alias'
+    missing = private_root / 'missing'
+    selected = missing / '..' / alias.name
+    if target == 'hard':
+        alias.hardlink_to(original)
+    elif target == 'symbolic':
+        alias.symlink_to(original)
+    else:
+        alias.symlink_to(private_root / '97', target_is_directory=True)
+    monkeypatch.setenv('SQLAERO_OPENSSL', sys.executable)
+    with pytest.raises(ValueError, match='SQLAERO_TEST_MYSQL_ROOT' if target == 'root' else '--output'):
+        if target == 'root':
+            monkeypatch.setenv('SQLAERO_TEST_MYSQL_ROOT', str(selected))
+            mysql_fixture.fixture_root()
+        else:
+            action = 'diagnostics' if target == 'logs' else 'environment'
+            invoke(monkeypatch, action, '--output', str(selected))
+    assert original.read_bytes() == b'unchanged'
+    assert not list((private_root / '97').iterdir())
+    assert not missing.exists()
+
+
+def test_trailing_dot_components_keep_the_selected_directory(
+    private_root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for suffix in ('.', 'missing/..'):
+        monkeypatch.setenv('SQLAERO_TEST_MYSQL_ROOT', f'{private_root}/{suffix}')
+        assert mysql_fixture.fixture_root() == private_root
+        assert not (private_root / 'missing').exists()
